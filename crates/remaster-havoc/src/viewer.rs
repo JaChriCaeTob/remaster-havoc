@@ -30,6 +30,7 @@ use crate::render::lighting::Lighting;
 use crate::render::lights::LevelLights;
 use crate::render::wind::{self, Wind, WindUniform};
 use crate::settings::Display;
+use crate::play::{Keys, Play};
 use crate::water_activity::WaterActivity;
 use crate::render::characters::CharacterSceneData;
 use crate::render::environment::Environment;
@@ -77,6 +78,15 @@ pub struct LevelView {
     wind: Option<Wind>,
     /// A gust was asked for (G, or `--gust` once the level is shown).
     gust: bool,
+    /// Playing Rayman (P): the camera follows him and the keys move him.
+    play: Option<Play>,
+    /// Play as soon as the level is shown (`--play`, `--play-here`).
+    play_requested: bool,
+    play_here_requested: bool,
+    /// Where to put Rayman once his scripts have started (Shift+P).
+    teleport: Option<Vec3>,
+    /// Why playing couldn't start, shown for a moment.
+    play_note: Option<(String, Instant)>,
 }
 
 impl LevelView {
@@ -109,6 +119,65 @@ impl LevelView {
             ambient_ripples: true,
             wind: None,
             gust: false,
+            play: None,
+            play_requested: false,
+            play_here_requested: false,
+            teleport: None,
+            play_note: None,
+        }
+    }
+
+    /// Starts playing Rayman once the level is shown (developer option);
+    /// `here` first puts him on the ground under the camera.
+    pub fn request_play(&mut self, here: bool) {
+        self.play_requested = true;
+        self.play_here_requested = here;
+    }
+
+    /// Puts Rayman on the ground under `from` (Shift+P, a debug teleport).
+    /// His scripts place him at the start of the level in their first
+    /// moments, so this waits until a second has passed.
+    fn bring_player_to(&mut self, from: Vec3) -> bool {
+        let State::Ready(scene) = &mut self.state else { return false };
+        let Some(world) = scene.world_mut() else { return false };
+        if world.clock.time_ms < 1000 {
+            self.teleport = Some(from);
+            return true;
+        }
+        let Some(a) = world.main_actor else { return false };
+        let Some(hit) = world.collision.ray(from, from - Vec3::Z * 200.0, true) else {
+            self.play_note = Some(("No ground under the camera to put Rayman on".to_owned(), Instant::now()));
+            return false;
+        };
+        log::info!("Rayman put at {:?}", hit.point);
+        let actor = &mut world.actors[a];
+        actor.set_position(hit.point + Vec3::Z * 0.05);
+        actor.prev_transform = actor.transform;
+        actor.speed = Vec3::ZERO;
+        true
+    }
+
+    /// Raw mouse motion, in counts.
+    pub fn mouse_motion(&mut self, dx: f32, dy: f32) {
+        if let Some(play) = &mut self.play {
+            play.mouse(dx, dy);
+        }
+    }
+
+    /// Whether the cursor should be captured (while playing).
+    pub fn wants_mouse_lock(&self) -> bool {
+        self.play.is_some()
+    }
+
+    fn start_playing(&mut self) {
+        let player = match &self.state {
+            State::Ready(scene) => scene.player(),
+            _ => None,
+        };
+        match player {
+            // keep looking the way the free camera looks
+            Some(_) => self.play = Some(Play::new(Vec3::new(self.camera.yaw.cos(), self.camera.yaw.sin(), 0.0))),
+            None => self.play_note = Some(("Playing needs Character scripts on (Options) and a level with Rayman".to_owned(), Instant::now())),
         }
     }
 
@@ -230,6 +299,33 @@ impl LevelView {
         let mut action = None;
 
         // the view has no text fields, so the keys are always the camera's
+        let keys = ui.input(|i| {
+            let axis = |pos: &[Key], neg: &[Key]| {
+                let down = |ks: &[Key]| ks.iter().any(|k| i.key_down(*k));
+                down(pos) as i32 as f32 - down(neg) as i32 as f32
+            };
+            let keys = Keys {
+                move_axis: [axis(&[Key::D, Key::ArrowRight], &[Key::A, Key::ArrowLeft]), axis(&[Key::W, Key::ArrowUp], &[Key::S, Key::ArrowDown])],
+                jump: i.key_down(Key::Space),
+                shoot: i.pointer.primary_down() || i.key_down(Key::K),
+                strafe: i.pointer.secondary_down() || i.modifiers.shift,
+                crouch: i.key_down(Key::C) || i.modifiers.ctrl,
+            };
+            (keys, i.key_pressed(Key::P), i.modifiers.shift)
+        });
+        let (keys, play_key, shift) = (keys.0, keys.1, keys.2);
+        let requested = matches!(self.state, State::Ready(_)) && std::mem::take(&mut self.play_requested);
+        if (play_key || requested) && self.play.is_none() {
+            let here = if requested { std::mem::take(&mut self.play_here_requested) } else { shift };
+            if !here || self.bring_player_to(self.camera.position) {
+                self.start_playing();
+            }
+        } else if play_key {
+            self.play = None;
+        }
+        if self.play.is_some() {
+            return self.play_frame(ui, dt, keys);
+        }
         let (input, fast, wheel, esc, splash_key, gust_key) = ui.input(|i| {
             let axis = |pos: &[Key], neg: &[Key]| {
                 let down = |ks: &[Key]| ks.iter().any(|k| i.key_down(*k));
@@ -272,6 +368,11 @@ impl LevelView {
             State::Failed(_) => format!("{} could not be loaded", self.name),
         };
         let mut lines = Vec::new();
+        if let Some((note, at)) = &self.play_note {
+            if at.elapsed().as_secs_f32() < 4.0 {
+                lines.push(note.clone());
+            }
+        }
         match &self.state {
             State::Ready(scene) => {
                 let p = self.camera.position;
@@ -326,11 +427,82 @@ impl LevelView {
         let mut top = vec![(painter.layout_no_wrap(title, display(30.0), MIST), 4.0)];
         top.extend(lines.into_iter().map(|l| (painter.layout_no_wrap(l, body(14.0), LILAC), 2.0)));
         panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 8.0), top);
-        let hint = "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · G gust · Esc back";
+        let hint = "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · G gust · P play Rayman (Shift+P: here) · Esc back";
         let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
         let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
         panel(at, vec![(hint, 0.0)]);
         action
+    }
+
+    /// A frame of playing: the keys go to the game, the camera follows Rayman.
+    fn play_frame(&mut self, ui: &mut egui::Ui, dt: f32, keys: Keys) -> Option<ViewAction> {
+        let (esc, wheel, splash_key) = ui.input(|i| (i.key_pressed(Key::Escape), i.smooth_scroll_delta().y, i.key_pressed(Key::F)));
+        if let Some(at) = self.teleport.take() {
+            self.bring_player_to(at);
+        }
+        let Some(play) = self.play.as_mut() else { return None };
+        if wheel != 0.0 {
+            play.zoom(wheel);
+        }
+        let State::Ready(scene) = &mut self.state else {
+            self.play = None;
+            return None;
+        };
+        let input = play.input(keys);
+        let Some(world) = scene.world_mut() else {
+            self.play = None;
+            return None;
+        };
+        world.input = input;
+        let Some((position, facing, speed)) = scene.player() else {
+            self.play = None;
+            return None;
+        };
+        let moving = Vec3::new(speed.x, speed.y, 0.0).length() > 1.0;
+        let camera = play.update(dt, position, facing, moving, scene.camera_collision());
+        self.camera = FlyCamera { speed: self.camera.speed, fov_y: self.camera.fov_y, ..camera };
+        // Rayman wading leaves a wake; F splashes where the camera looks
+        let splash = std::mem::take(&mut self.splash) || splash_key;
+        self.water.update(scene, position + Vec3::Z * 0.4, self.camera.forward(), dt, splash, self.ambient_ripples);
+        if let Some(wind) = &mut self.wind {
+            wind.update(dt, self.camera.position);
+        }
+        if esc {
+            self.play = None;
+        }
+
+        let screen = ui.max_rect();
+        let painter = ui.painter().clone();
+        let pad = 18.0;
+        let mut lines = vec![format!("Playing Rayman · at {:.1}, {:.1}, {:.1} · speed {:.1}", position.x, position.y, position.z, Vec3::new(speed.x, speed.y, 0.0).length())];
+        if let Some(world) = scene.world() {
+            if let Some(a) = world.main_actor {
+                let r = &world.actors[a].motion.report;
+                let touching: Vec<&str> = [(r.ground.is_some(), "ground"), (r.wall.is_some(), "wall"), (r.ceiling.is_some(), "ceiling"), (r.water.is_some(), "water")].iter().filter(|t| t.0).map(|t| t.1).collect();
+                lines.push(if touching.is_empty() { "In the air".to_owned() } else { format!("Touching {}", touching.join(", ")) });
+            }
+        }
+        let backdrop = NIGHT.gamma_multiply(0.72);
+        let panel = |pos: egui::Pos2, galleys: Vec<(std::sync::Arc<egui::Galley>, f32)>| {
+            let height: f32 = galleys.iter().map(|(g, gap)| g.size().y + gap).sum();
+            let width = galleys.iter().map(|(g, _)| g.size().x).fold(0.0, f32::max);
+            let rect = egui::Rect::from_min_size(pos, egui::vec2(width, height)).expand2(egui::vec2(12.0, 8.0));
+            painter.rect_filled(rect, 10.0, backdrop);
+            let mut y = pos.y;
+            for (g, gap) in galleys {
+                let h = g.size().y;
+                painter.galley(egui::pos2(pos.x, y), g, MIST);
+                y += h + gap;
+            }
+        };
+        let mut top = vec![(painter.layout_no_wrap(self.name.clone(), display(30.0), MIST), 4.0)];
+        top.extend(lines.into_iter().map(|l| (painter.layout_no_wrap(l, body(14.0), LILAC), 2.0)));
+        panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 8.0), top);
+        let hint = "Mouse to look · WASD to move · Space jump · Left click shoot · Right click or Shift strafe · C crouch · wheel zooms · P or Esc free camera";
+        let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
+        let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
+        panel(at, vec![(hint, 0.0)]);
+        None
     }
 }
 

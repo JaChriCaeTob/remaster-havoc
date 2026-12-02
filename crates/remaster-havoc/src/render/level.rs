@@ -17,6 +17,7 @@ use r3_data::level::geometry::{transform_point, Material, StaticGeometry, Wrap, 
 use r3_data::level::memory::Ptr;
 use r3_data::level::scene::NodeId;
 use r3_data::level::{Level, TextureInfo};
+use r3_sim::collide::{CollisionWorld, Surface};
 use r3_sim::{ActorId, World};
 
 use super::characters::{CharacterRuntime, CharacterSceneData};
@@ -176,6 +177,8 @@ pub struct LevelSceneData {
     pub missing: Vec<String>,
     /// Fog and background colour by sector.
     pub environment: Environment,
+    /// What the playing camera can't go through.
+    pub camera_collision: CollisionWorld,
     /// Texture slots by archive path.
     texture_slots: HashMap<String, usize>,
     /// Characters, posed each frame.
@@ -211,6 +214,7 @@ impl LevelSceneData {
             cloths: Vec::new(),
             missing: Vec::new(),
             environment: Environment::default(),
+            camera_collision: CollisionWorld::default(),
             texture_slots: HashMap::new(),
             characters: CharacterSceneData::default(),
             lights: LevelLights::default(),
@@ -293,7 +297,40 @@ impl LevelSceneData {
         }
         out.texture_slots = texture_slots;
         out.build_cloth(&mirrored);
+        out.camera_collision = out.solid_surfaces();
         out
+    }
+
+    /// The level's solid surfaces as they are drawn, for keeping the playing
+    /// camera out of walls: the game's collision meshes are coarser than
+    /// what you see. Plants, glass, glows and water let the camera through;
+    /// cut-out rock and fences don't.
+    fn solid_surfaces(&self) -> CollisionWorld {
+        let mut world = CollisionWorld::default();
+        for d in &self.draws {
+            let m = &self.materials[d.material];
+            let texture = &self.textures[m.layers[0].texture];
+            let see_through = m.additive
+                || m.weighted
+                || m.reflective()
+                || m.water().is_some()
+                || m.foliage().is_some()
+                || m.modern.is_some_and(|l| matches!(l, ModernLook::Cloth(_)))
+                || texture.light
+                || (texture.transparent && texture.data.alpha == AlphaUse::Blend);
+            if see_through {
+                continue;
+            }
+            let corners = &self.vertices[d.vertices.start as usize..d.vertices.end as usize];
+            for t in corners.chunks_exact(3) {
+                let [a, b, c] = [t[0], t[1], t[2]].map(|v| Vec3::from(v.position));
+                let normal = (b - a).cross(c - a).normalize_or_zero();
+                if normal != Vec3::ZERO {
+                    world.add(Surface { a, b, c, normal, flags: 0, ai_type: 0 });
+                }
+            }
+        }
+        world
     }
 
     /// Makes cloth of the parts that are cloth (`kind = "cloth"`): they are
@@ -899,7 +936,7 @@ impl LevelScene {
                 let actor = &world.actors[a];
                 let light = &actor.internal_light;
                 let internal = (light.mode != 0).then_some((light.ambient, light.direction, light.color));
-                rt.set(actor.state, world.display_frame(a, self.sim_time), actor.render_transform(), actor.visible(), internal);
+                rt.set(actor.state, world.display_frame(a, self.sim_time), world.display_transform(a, self.sim_time, SIM_STEP), actor.visible(), internal);
             }
         }
         self.update_movers(queue);
@@ -913,6 +950,26 @@ impl LevelScene {
     /// The simulation, for looking at what the characters think.
     pub fn world(&self) -> Option<&World> {
         self.world.as_ref()
+    }
+
+    /// What the playing camera can't go through.
+    pub fn camera_collision(&self) -> &CollisionWorld {
+        &self.data.camera_collision
+    }
+
+    /// The simulation, while the characters follow their scripts.
+    pub fn world_mut(&mut self) -> Option<&mut World> {
+        self.world.as_mut().filter(|_| self.ai_on)
+    }
+
+    /// Where the player's character is drawn this frame (between ticks),
+    /// which way it faces and how fast it goes.
+    pub fn player(&self) -> Option<(Vec3, Vec3, Vec3)> {
+        let world = self.world.as_ref().filter(|_| self.ai_on)?;
+        let a = world.main_actor?;
+        let m = world.display_transform(a, self.sim_time, SIM_STEP);
+        let actor = &world.actors[a];
+        Some((m.w_axis.truncate(), actor.sighting(), actor.speed))
     }
 
     pub fn character_count(&self) -> usize {

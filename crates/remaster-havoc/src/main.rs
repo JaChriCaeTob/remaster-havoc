@@ -8,6 +8,7 @@ mod data;
 mod fonts;
 mod gpu;
 mod modern;
+mod play;
 mod render;
 mod rework;
 mod settings;
@@ -21,9 +22,9 @@ use std::sync::Arc;
 use egui_wgpu::wgpu;
 use egui_winit::winit;
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use data::GameData;
 use settings::Settings;
@@ -65,6 +66,8 @@ struct App {
     view: Option<viewer::LevelView>,
     running: Option<Running>,
     dev: DevOptions,
+    /// The cursor is captured for playing (raw mouse motion turns the camera).
+    mouse_locked: bool,
 }
 
 impl App {
@@ -117,6 +120,12 @@ impl App {
                     Some(v) => v.request_gust(),
                     None => log::warn!("--gust goes after --view"),
                 },
+                // after `--view`: play Rayman from where he starts, or (`--play-here`)
+                // from the ground under the camera
+                "--play" | "--play-here" => match &mut view {
+                    Some(v) => v.request_play(arg == "--play-here"),
+                    None => log::warn!("{arg} goes after --view"),
+                },
                 // after `--view`: splash the water where the camera looks
                 "--splash" => match &mut view {
                     Some(v) => v.request_splash(),
@@ -125,7 +134,7 @@ impl App {
                 other => log::warn!("unknown option {other}"),
             }
         }
-        Self { settings, assets, fonts_installed: None, data, menu, view, running: None, dev }
+        Self { settings, assets, fonts_installed: None, data, menu, view, running: None, dev, mouse_locked: false }
     }
 
     fn apply_display(&mut self) {
@@ -226,6 +235,21 @@ impl App {
         if let Some(viewer::ViewAction::Close) = view_action {
             self.view = None;
         }
+        let lock = self.view.as_ref().is_some_and(|v| v.wants_mouse_lock());
+        if lock != self.mouse_locked {
+            if let Some(r) = &self.running {
+                let grabbed = if lock {
+                    r.window.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| r.window.set_cursor_grab(CursorGrabMode::Confined))
+                } else {
+                    r.window.set_cursor_grab(CursorGrabMode::None)
+                };
+                if let Err(e) = grabbed {
+                    log::warn!("cursor capture: {e}");
+                }
+                r.window.set_cursor_visible(!lock);
+            }
+            self.mouse_locked = lock;
+        }
         for action in actions {
             match action {
                 ui::Action::Quit => event_loop.exit(),
@@ -316,6 +340,15 @@ impl ApplicationHandler for App {
                 if response.repaint {
                     r.window.request_redraw();
                 }
+            }
+        }
+    }
+
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        // raw mouse motion, for the camera while playing
+        if let (DeviceEvent::MouseMotion { delta }, true) = (event, self.mouse_locked) {
+            if let Some(view) = &mut self.view {
+                view.mouse_motion(delta.0 as f32, delta.1 as f32);
             }
         }
     }
