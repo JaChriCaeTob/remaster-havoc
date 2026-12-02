@@ -96,10 +96,11 @@ impl LevelView {
                 Ok(Ok(loaded)) => {
                     let scene = LevelScene::upload(device, queue, renderer, loaded.data);
                     log::info!(
-                        "{}: {} triangles, {} draws, loaded in {} ms",
+                        "{}: {} triangles, {} draws ({} reflective surfaces), loaded in {} ms",
                         self.name,
                         scene.triangles(),
                         scene.draws.len(),
+                        scene.reflective_surfaces(),
                         loaded.took.as_millis()
                     );
                     if !scene.missing().is_empty() {

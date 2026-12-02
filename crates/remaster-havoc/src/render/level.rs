@@ -64,10 +64,28 @@ pub struct MaterialData {
     pub cull: bool,
 }
 
+/// Layer operation of a reflection mask: the layer's alpha is how strongly
+/// the surface reflects. The levels fake reflections with mirrored copies of
+/// the scene built under such surfaces (lamps, windows, whole houses), and
+/// the surface lets them show through by that amount.
+pub const REFLECTION_MASK: u32 = 9;
+
+impl MaterialData {
+    pub fn reflective(&self) -> bool {
+        self.layers.len() > 1 && self.operation == REFLECTION_MASK
+    }
+}
+
 pub struct DrawData {
     pub vertices: Range<u32>,
     pub material: usize,
     pub center: [f32; 3],
+    /// Bounding box.
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+    /// For reflective floors and water: their plane (normal pointing up,
+    /// distance from the origin).
+    pub plane: Option<([f32; 3], f32)>,
 }
 
 /// What [`LevelSceneData::build`] needs for a texture: its archive entry and
@@ -153,7 +171,17 @@ impl LevelSceneData {
                 let end = out.vertices.len() as u32;
                 if end > start {
                     out.triangles += part.triangles.len();
-                    out.draws.push(DrawData { vertices: start..end, material: index, center: (center / (end - start) as f32).into() });
+                    let positions: Vec<Vec3> = out.vertices[start as usize..].iter().map(|v| Vec3::from(v.position)).collect();
+                    let (lo, hi) = positions.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+                    let plane = if out.materials[index].reflective() { horizontal_plane(&positions) } else { None };
+                    out.draws.push(DrawData {
+                        vertices: start..end,
+                        material: index,
+                        center: (center / (end - start) as f32).into(),
+                        lo: lo.into(),
+                        hi: hi.into(),
+                        plane: plane.map(|(n, d)| (n.into(), d)),
+                    });
                 }
             }
         }
@@ -236,6 +264,25 @@ fn repeat() -> Wrap {
     Wrap { repeat_u: true, repeat_v: true, mirror_u: false, mirror_v: false }
 }
 
+/// The plane of a triangle list (three vertices per triangle) when it is flat
+/// and faces up or down, as reflective floors and water do. The normal points
+/// up.
+fn horizontal_plane(positions: &[Vec3]) -> Option<(Vec3, f32)> {
+    let area: Vec3 = positions.chunks_exact(3).map(|t| (t[1] - t[0]).cross(t[2] - t[0])).sum();
+    let mut n = area.try_normalize()?;
+    if n.z < 0.0 {
+        n = -n;
+    }
+    if n.z < 0.7 {
+        return None;
+    }
+    let (lo, hi) = positions.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+    let d = positions.iter().map(|&p| n.dot(p)).sum::<f32>() / positions.len() as f32;
+    // flat: no vertex further from the plane than 2% of the surface's size
+    let flat = positions.iter().all(|&p| (n.dot(p) - d).abs() <= 0.02 * (hi - lo).length());
+    flat.then_some((n, d))
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct MaterialUniform {
@@ -254,6 +301,22 @@ pub struct GpuDraw {
     pub blend: Blend,
     pub cull: bool,
     center: Vec3,
+    lo: Vec3,
+    hi: Vec3,
+    plane: Option<(Vec3, f32)>,
+}
+
+impl GpuDraw {
+    /// Whether this draw lies under a reflective surface, seen from `eye`:
+    /// within its footprint and wholly on the far side of its plane.
+    fn behind(&self, surface: &GpuDraw, eye: Vec3) -> bool {
+        let Some((n, d)) = surface.plane else { return false };
+        // the plane faces up or down, so the footprint is the XY extent
+        let overlaps = self.lo.x < surface.hi.x && self.hi.x > surface.lo.x && self.lo.y < surface.hi.y && self.hi.y > surface.lo.y;
+        let eye_side = n.dot(eye) - d;
+        let mut corners = (0..8).map(|k| Vec3::select(glam::BVec3::new(k & 1 != 0, k & 2 != 0, k & 4 != 0), self.hi, self.lo));
+        overlaps && corners.all(|c| (n.dot(c) - d) * eye_side < 0.0)
+    }
 }
 
 /// A level's static geometry on the GPU.
@@ -323,7 +386,7 @@ impl LevelScene {
                 let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
                 let u = MaterialUniform {
                     scroll: [m.layers[0].scroll[0], m.layers[0].scroll[1], scroll1[0], scroll1[1]],
-                    params: [m.layers.len() as u32, m.operation, (blend == Blend::Additive) as u32, 0],
+                    params: [m.layers.len() as u32, m.operation, blend.shader_code(), 0],
                 };
                 queue.write_buffer(uniform, 0, bytemuck::bytes_of(&u));
                 let layer1 = m.layers.get(1).unwrap_or(&m.layers[0]);
@@ -352,27 +415,43 @@ impl LevelScene {
                 blend: self.materials[d.material].blend,
                 cull: self.data.materials[d.material].cull,
                 center: Vec3::from(d.center),
+                lo: Vec3::from(d.lo),
+                hi: Vec3::from(d.hi),
+                plane: d.plane.map(|(n, dist)| (Vec3::from(n), dist)),
             })
             .collect();
     }
 
     /// Draw order: opaque and cut-out geometry by material, then blended
     /// geometry from far to near.
+    ///
+    /// Reflective surfaces are drawn over the mirrored scene beneath them, so
+    /// the blended geometry under them (mirrored lamps and windows) goes
+    /// first, then the surfaces, then the remaining blended geometry.
     pub fn draw_order(&self, eye: Vec3) -> Vec<usize> {
         let blended = |i: &usize| matches!(self.draws[*i].blend, Blend::Alpha | Blend::Additive);
-        let (mut blend, mut solid): (Vec<usize>, Vec<usize>) = (0..self.draws.len()).partition(blended);
+        let (blend, mut solid): (Vec<usize>, Vec<usize>) = (0..self.draws.len()).partition(blended);
         solid.sort_by_key(|&i| {
             let d = &self.draws[i];
             (d.blend, d.cull, d.material)
         });
+        let (mut surfaces, others): (Vec<usize>, Vec<usize>) = blend.into_iter().partition(|&i| self.draws[i].plane.is_some());
+        let under_a_surface = |i: &usize| surfaces.iter().any(|&s| self.draws[*i].behind(&self.draws[s], eye));
+        let (mut under, mut rest): (Vec<usize>, Vec<usize>) = others.into_iter().partition(under_a_surface);
         let distance = |i: usize| self.draws[i].center.distance_squared(eye);
-        blend.sort_by(|&a, &b| distance(b).total_cmp(&distance(a)));
-        solid.extend(blend);
+        for group in [&mut under, &mut surfaces, &mut rest] {
+            group.sort_by(|&a, &b| distance(b).total_cmp(&distance(a)));
+            solid.extend_from_slice(group);
+        }
         solid
     }
 
     pub fn triangles(&self) -> usize {
         self.data.triangles
+    }
+
+    pub fn reflective_surfaces(&self) -> usize {
+        self.draws.iter().filter(|d| d.plane.is_some()).count()
     }
 
     pub fn missing(&self) -> &[String] {
@@ -385,12 +464,39 @@ fn blend_of(m: &MaterialData, textures: &[TextureSlot]) -> Blend {
     if m.additive || first.light {
         return Blend::Additive;
     }
-    if m.weighted {
+    if m.weighted || m.reflective() {
         return Blend::Alpha;
     }
     match (first.transparent, first.data.alpha) {
         (false, _) | (true, AlphaUse::None) => Blend::Opaque,
         (true, AlphaUse::Cutout) => Blend::Cutout,
         (true, AlphaUse::Blend) => Blend::Alpha,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quad(z: [f32; 4]) -> Vec<Vec3> {
+        let p = [Vec3::new(0.0, 0.0, z[0]), Vec3::new(10.0, 0.0, z[1]), Vec3::new(10.0, 10.0, z[2]), Vec3::new(0.0, 10.0, z[3])];
+        vec![p[0], p[1], p[2], p[0], p[2], p[3]]
+    }
+
+    #[test]
+    fn flat_surfaces_have_an_upward_plane() {
+        let (n, d) = horizontal_plane(&quad([2.0; 4])).unwrap();
+        assert!((n - Vec3::Z).length() < 1e-5 && (d - 2.0).abs() < 1e-5);
+        // wound the other way (seen from below): the normal still points up
+        let mut down = quad([2.0; 4]);
+        down.reverse();
+        assert!(horizontal_plane(&down).unwrap().0.z > 0.99);
+    }
+
+    #[test]
+    fn walls_and_bumpy_surfaces_have_none() {
+        let wall = vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 10.0)];
+        assert!(horizontal_plane(&wall).is_none());
+        assert!(horizontal_plane(&quad([0.0, 0.0, 3.0, 0.0])).is_none());
     }
 }

@@ -11,7 +11,8 @@ struct Camera {
 struct Material {
     // xy: layer 0 scroll per second (u, v), zw: layer 1
     scroll: vec4<f32>,
-    // x: layer count, y: layer 1 operation, z: 1 = additive material
+    // x: layer count, y: layer 1 operation,
+    // z: blending (0 none or cut-out, 1 additive, 2 alpha)
     params: vec4<u32>,
 };
 
@@ -51,10 +52,19 @@ fn vs_main(v: VertexIn) -> VertexOut {
     return out;
 }
 
-fn shade(in: VertexOut) -> vec4<f32> {
+struct Shaded {
+    color: vec4<f32>,
+    // Reflective surfaces: rgb is what the surface turns towards, a how
+    // much of what lies behind it (the mirrored copy of the scene that the
+    // levels build under such surfaces) shows through.
+    reflection: vec4<f32>,
+};
+
+fn shade(in: VertexOut) -> Shaded {
     let t0 = textureSample(tex0, samp0, in.uv0);
     let t1 = textureSample(tex1, samp1, in.uv1);
     var c = mix(vec4<f32>(0.0), in.color * t0, in.weights.x);
+    var reflection = vec4<f32>(0.0);
     if (material.params.x > 1u) {
         let w = in.weights.y;
         switch material.params.y {
@@ -64,19 +74,27 @@ fn shade(in: VertexOut) -> vec4<f32> {
             case 4u: { c = c * mix(vec4<f32>(1.0), vec4<f32>(t1.rgb, 1.0), t1.a * w); }
             // lightmap
             case 6u: { c = c + vec4<f32>(t1.rgb * w, 0.0); }
+            // reflection mask: the texture's alpha is the reflection strength
+            case 9u: { reflection = vec4<f32>(t1.rgb, t1.a * w); }
             // blended over the layer below
             default: { c = mix(c, in.color * t1, w); }
         }
     }
-    return c;
+    return Shaded(c, reflection);
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let c = shade(in);
-    if (material.params.z == 1u) {
+    let s = shade(in);
+    let c = s.color;
+    switch material.params.z {
         // additive: the blend state adds rgb; alpha scales it
-        return vec4<f32>(c.rgb * c.a, 1.0);
+        case 1u: { return vec4<f32>(c.rgb * c.a, 1.0); }
+        // alpha: premultiplied for the blend state
+        case 2u: {
+            let r = s.reflection;
+            return vec4<f32>(mix(c.rgb, r.rgb, r.a) * c.a, c.a * (1.0 - r.a));
+        }
+        default: { return c; }
     }
-    return c;
 }

@@ -27,8 +27,20 @@ const CLEAR: wgpu::Color = wgpu::Color { r: 0.06, g: 0.05, b: 0.1, a: 1.0 };
 pub enum Blend {
     Opaque,
     Cutout,
+    /// Premultiplied alpha blending.
     Alpha,
     Additive,
+}
+
+impl Blend {
+    /// The shader's code for the blending (`Material.params.z`).
+    pub fn shader_code(self) -> u32 {
+        match self {
+            Blend::Opaque | Blend::Cutout => 0,
+            Blend::Additive => 1,
+            Blend::Alpha => 2,
+        }
+    }
 }
 
 /// Per-frame values for the shader.
@@ -225,7 +237,7 @@ fn pipeline(
 ) -> wgpu::RenderPipeline {
     let (color_blend, depth_write) = match blend {
         Blend::Opaque | Blend::Cutout => (None, true),
-        Blend::Alpha => (Some(wgpu::BlendState::ALPHA_BLENDING), false),
+        Blend::Alpha => (Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), false),
         Blend::Additive => (
             Some(wgpu::BlendState {
                 color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
