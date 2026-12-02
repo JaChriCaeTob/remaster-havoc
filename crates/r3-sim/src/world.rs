@@ -1,17 +1,20 @@
 //! The simulated level: its characters (actors), their minds and the clock
 //! the scripts run by.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use glam::{Mat3, Mat4, Vec3};
 use r3_data::level::ai::{Ai, DsgValue, Tree};
 use r3_data::level::graph::Graph;
-use r3_data::level::character::Characters;
+use r3_data::level::character::{Characters, Mechanics};
+use r3_data::level::collision::{CollSet, Collision};
 use r3_data::level::memory::Ptr;
 use r3_data::level::scene::{NodeId, NodeKind};
 use r3_data::level::Level;
 
+use crate::collide::CollisionWorld;
+use crate::dynamics::{Body, BodySphere, Motion, Move};
 use crate::interp::Wait;
 use crate::value::Value;
 
@@ -27,6 +30,8 @@ pub struct StateInfo {
     /// The state that follows by itself when the animation ends.
     pub next: Option<Ptr>,
     pub custom_bits: u8,
+    /// What the physics does in this state.
+    pub mechanics: Option<Mechanics>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -179,6 +184,11 @@ pub struct Actor {
     /// Plays in the level; the others wait in the pool for `GenerateObject`.
     pub active: bool,
     pub mind: Option<MindState>,
+    /// What of it touches the level, and how it moves.
+    pub body: Option<Body>,
+    pub motion: Motion,
+    /// Where it was before the last tick, for drawing between ticks.
+    pub prev_transform: Mat4,
     /// What it is put back to when generated.
     start: Start,
 }
@@ -222,8 +232,13 @@ impl Actor {
 /// What the player does with the pad and keys.
 #[derive(Debug, Clone, Default)]
 pub struct Input {
-    /// Stick: horizontal and vertical, -1 to 1.
+    /// Stick: right and forward, -1 to 1.
     pub stick: [f32; 2],
+    /// The stick in the world, as the camera sees it (length 0 to 1).
+    pub world_stick: Vec3,
+    /// The game's input actions held, by name (`Action_Sauter`). An
+    /// `Action_` name also holds its `Key_` and `Pad_` versions.
+    pub held: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -254,6 +269,13 @@ pub struct World {
     pub(crate) texts: Vec<Arc<str>>,
     pub clock: Clock,
     pub input: Input,
+    /// What the level's surfaces are for bodies.
+    pub collision: CollisionWorld,
+    /// The game's input actions by address, with their names.
+    pub(crate) actions: HashMap<Ptr, String>,
+    /// The actions held this tick and the tick before.
+    pub(crate) held_now: HashSet<Ptr>,
+    pub(crate) held_before: HashSet<Ptr>,
     /// Black bars above and below the picture, as the cut scenes have them.
     pub cinemascope: bool,
     pub(crate) rng: u64,
@@ -273,7 +295,7 @@ impl World {
             let bank = &characters.banks[c.bank];
             for (at, s) in &c.states {
                 let frames = s.animation.and_then(|a| bank.frames(a as usize)).unwrap_or(0) as f32;
-                states.entry(*at).or_insert(StateInfo { frames, speed: s.speed as f32, next: s.next.filter(|n| n != at && c.states.contains_key(n)), custom_bits: s.custom_bits });
+                states.entry(*at).or_insert(StateInfo { frames, speed: s.speed as f32, next: s.next.filter(|n| n != at && c.states.contains_key(n)), custom_bits: s.custom_bits, mechanics: s.mechanics });
             }
         }
         for (id, node) in level.scene.nodes.iter().enumerate() {
@@ -341,7 +363,47 @@ impl World {
             })
             .collect();
         let seed = level.name.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| (h ^ b as u64).wrapping_mul(0x1000_0000_01b3));
-        World::from_parts(Parts { ai, actors, states, waypoints, graphs, spos, texts, seed })
+        let mut world = World::from_parts(Parts { ai, actors, states, waypoints, graphs, spos, texts, seed });
+        world.attach_physics(level);
+        world
+    }
+
+    /// Reads what the physics needs: the level's collision meshes, the
+    /// characters' bodies and the names of the input actions.
+    fn attach_physics(&mut self, level: &Level) {
+        match Collision::read(level) {
+            Ok(c) => self.collision = CollisionWorld::new(&c, &self.spo_of_node),
+            Err(e) => log::warn!("{}: no collision: {e}", level.name),
+        }
+        let mut materials = HashMap::new();
+        for actor in &mut self.actors {
+            let Ok(Some(set)) = level.memory.cursor(actor.data.add(0x14)).ptr() else { continue };
+            let set = match CollSet::read(&level.memory, set, &mut materials) {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!("{}: collision set of {}: {e}", level.name, actor.name);
+                    continue;
+                }
+            };
+            let spheres: Vec<BodySphere> = set
+                .zdm
+                .iter()
+                .filter_map(|zone| {
+                    let s = zone.spheres.first()?;
+                    let c = zone.vertices.get(s.centre as usize)?;
+                    Some(BodySphere { centre: Vec3::from(*c), radius: s.radius })
+                })
+                .collect();
+            if !spheres.is_empty() {
+                actor.body = Some(Body { spheres });
+            }
+        }
+        self.actions = level.fix.entry_actions.iter().map(|e| (e.at, e.name.clone())).collect();
+    }
+
+    /// The address of an input action by name.
+    pub fn action(&self, name: &str) -> Option<Ptr> {
+        self.actions.iter().find(|(_, n)| n.as_str() == name).map(|(p, _)| *p)
     }
 
     pub fn from_parts(parts: Parts) -> World {
@@ -394,6 +456,9 @@ impl World {
                 active: init.active,
                 start: Start { state: init.state },
                 mind,
+                body: None,
+                motion: Motion::default(),
+                prev_transform: init.transform,
             });
         }
         let main_actor = actors.iter().position(|a| a.name.eq_ignore_ascii_case("rayman")).or_else(|| actors.iter().position(|a| a.family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("rayman"))));
@@ -422,6 +487,10 @@ impl World {
             texts,
             clock: Clock { time_ms: 0, delta_ms: 0, frame: 0, seconds: 0.0 },
             input: Input::default(),
+            collision: CollisionWorld::default(),
+            actions: HashMap::new(),
+            held_now: HashSet::new(),
+            held_before: HashSet::new(),
             cinemascope: false,
             rng: seed | 1,
             unimplemented: HashMap::new(),
@@ -501,7 +570,9 @@ impl World {
         self.clock.delta_ms = time.saturating_sub(self.clock.time_ms);
         self.clock.time_ms = time;
         self.clock.frame += 1;
+        self.read_input();
         for a in 0..self.actors.len() {
+            self.actors[a].prev_transform = self.actors[a].transform;
             self.advance_animation(a, dt);
         }
         let ai = self.ai.clone();
@@ -510,6 +581,55 @@ impl World {
                 self.run_mind(&ai, a);
             }
         }
+        self.collision.follow(&self.spos);
+        for a in 0..self.actors.len() {
+            self.move_actor(a, dt);
+        }
+    }
+
+    /// Which input actions are held, from the names the player holds.
+    fn read_input(&mut self) {
+        self.held_before = std::mem::take(&mut self.held_now);
+        for (at, name) in &self.actions {
+            let held = self.input.held.contains(name)
+                || ["Key_", "Pad_"].iter().any(|p| name.strip_prefix(p).is_some_and(|rest| self.input.held.contains(&format!("Action_{rest}"))));
+            if held {
+                self.held_now.insert(*at);
+            }
+        }
+    }
+
+    /// Moves a character with a body by its state's mechanics.
+    fn move_actor(&mut self, a: ActorId, dt: f32) {
+        let actor = &self.actors[a];
+        let mechanics = actor.state.and_then(|s| self.states.get(&s)).and_then(|s| s.mechanics);
+        let (Some(mechanics), Some(body), true) = (mechanics, actor.body.as_ref(), actor.active) else {
+            self.actors[a].motion.clear_requests();
+            return;
+        };
+        let mv = Move { collision: &self.collision, mechanics, dt };
+        let mut motion = actor.motion.clone();
+        let (transform, speed) = mv.run(actor.transform, actor.scale, actor.speed, body, &mut motion);
+        motion.clear_requests();
+        let actor = &mut self.actors[a];
+        actor.transform = transform;
+        actor.speed = speed;
+        actor.motion = motion;
+    }
+
+    /// Where and how an actor is drawn `extra` seconds after the last tick,
+    /// between its last two places.
+    pub fn display_transform(&self, a: ActorId, extra: f32, step: f32) -> Mat4 {
+        let actor = &self.actors[a];
+        let t = (extra / step.max(1e-6)).clamp(0.0, 1.0);
+        let mut m = actor.render_transform();
+        let from = actor.prev_transform.w_axis.truncate();
+        let to = actor.transform.w_axis.truncate();
+        // a jump (teleport, generation) isn't smoothed
+        if from.distance(to) < 5.0 {
+            m.w_axis = from.lerp(to, t).extend(1.0);
+        }
+        m
     }
 
     fn advance_animation(&mut self, a: ActorId, dt: f32) {
@@ -544,6 +664,7 @@ impl World {
         actor.state = Some(state);
         actor.frame = 0.0;
         actor.action_ended = false;
+        actor.motion.overrides = Default::default();
     }
 
     pub(crate) fn random(&mut self) -> u32 {

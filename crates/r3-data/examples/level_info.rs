@@ -23,6 +23,11 @@ fn main() {
     let h = &level.header;
     println!("{} ({}), loading screen {:?}", level.name, h.timestamp, h.loading_screen);
     println!("fix: {} levels, first {:?}, {} languages, {} fix textures, {} fix characters", level.fix.levels.len(), level.fix.first_level, level.fix.languages.len(), level.fix.textures.len(), level.fix.characters.len());
+    if std::env::var_os("ENTRY_ACTIONS").is_some() {
+        for e in &level.fix.entry_actions {
+            println!("input {} {:?} {:?}", e.at, e.name, e.name2);
+        }
+    }
     for l in &level.fix.languages {
         println!("  language {} / {}: {} texts", l.name, l.own_name, l.texts.entries.len());
     }

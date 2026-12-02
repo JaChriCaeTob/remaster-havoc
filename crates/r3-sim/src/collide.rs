@@ -184,6 +184,12 @@ impl CollisionWorld {
         }
     }
 
+    /// Adds a fixed surface.
+    pub fn add(&mut self, s: Surface) {
+        self.surfaces.push(s);
+        self.index(self.surfaces.len() as u32 - 1);
+    }
+
     pub fn triangle_count(&self) -> usize {
         self.surfaces.len() + self.movers.iter().map(|m| m.surfaces.len()).sum::<usize>()
     }
@@ -255,6 +261,11 @@ impl CollisionWorld {
     /// The first surface along a segment from `from` to `to`. With `front_only`
     /// surfaces seen from behind let it through.
     pub fn ray(&self, from: Vec3, to: Vec3, front_only: bool) -> Option<RayHit> {
+        self.ray_where(from, to, front_only, |flags| flags & (flags::NO_COLLISION | flags::WATER) == 0)
+    }
+
+    /// Like [`Self::ray`], among the surfaces whose flags pass `keep`.
+    pub fn ray_where(&self, from: Vec3, to: Vec3, front_only: bool, keep: impl Fn(u16) -> bool) -> Option<RayHit> {
         let d = to - from;
         let length = d.length();
         if length < 1e-6 {
@@ -263,6 +274,9 @@ impl CollisionWorld {
         let dir = d / length;
         let mut best: Option<RayHit> = None;
         let consider = |s: &Surface, origin: Vec3, dir: Vec3, back: &dyn Fn(Vec3) -> Vec3, best: &mut Option<RayHit>| {
+            if !keep(s.flags) {
+                return;
+            }
             if let Some(t) = hit_triangle(s, origin, dir, length, front_only) {
                 if best.as_ref().is_none_or(|b| t < b.distance) {
                     let normal = back(s.normal);

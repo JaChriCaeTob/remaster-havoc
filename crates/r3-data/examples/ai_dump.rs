@@ -48,5 +48,10 @@ fn main() {
                 println!("schedule:\n{}", printer.script(s));
             }
         }
+        if all {
+            for mc in &model.macros {
+                println!("--- macro@{}\n{}", mc.at, printer.script(&mc.script));
+            }
+        }
     }
 }

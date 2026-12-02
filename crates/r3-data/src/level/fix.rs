@@ -63,6 +63,31 @@ pub struct Fix {
     pub font_count: u8,
     pub menu_pages: Vec<Option<Ptr>>,
     pub animation_bank: Option<Ptr>,
+    /// The game's input actions (what scripts test with `PressedBut` and co).
+    pub entry_actions: Vec<EntryAction>,
+}
+
+/// An input action (0x1C bytes): u32 keyword count, ptr keywords (the
+/// default binding, as a small tree of input functions), ptr name, ptr
+/// second name, i32 (−2), u32, u8 active, 3 bytes. Scripts name actions by
+/// their address.
+#[derive(Debug, Clone)]
+pub struct EntryAction {
+    pub at: Ptr,
+    pub name: String,
+    pub name2: String,
+}
+
+impl EntryAction {
+    fn read(mem: &Memory, at: Ptr) -> Result<EntryAction> {
+        let mut c = mem.cursor(at);
+        c.u32()?;
+        c.ptr()?;
+        let text = |p: Option<Ptr>| -> Result<String> { p.map_or(Ok(String::new()), |p| mem.cursor(p).c_str()) };
+        let name = text(c.ptr()?)?;
+        let name2 = text(c.ptr()?)?;
+        Ok(EntryAction { at, name, name2 })
+    }
 }
 
 impl Fix {
@@ -102,9 +127,10 @@ impl Fix {
 
         // input
         c.skip(0x16BC)?;
-        c.u32()?;
-        c.ptr_some("entry actions")?;
+        let num_entry_actions = c.u32()? as usize;
+        let entry_actions_at = c.ptr_some("entry actions")?;
         c.skip(0x418)?;
+        let entry_actions = (0..num_entry_actions).map(|i| EntryAction::read(mem, entry_actions_at.add((i * 0x1C) as u32))).collect::<Result<Vec<_>>>()?;
         // the key and pad name table holds values that aren't relocated; skip it
         c.skip(4)?;
         c.skip(0x100)?;
@@ -152,7 +178,7 @@ impl Fix {
             None => TextTable::default(),
         };
 
-        Ok(Fix { timestamp, levels, first_level, languages, misc_texts, textures, characters, font_count, menu_pages, animation_bank })
+        Ok(Fix { timestamp, levels, first_level, languages, misc_texts, textures, characters, font_count, menu_pages, animation_bank, entry_actions })
     }
 }
 

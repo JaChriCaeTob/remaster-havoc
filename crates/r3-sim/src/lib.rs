@@ -5,7 +5,9 @@
 
 mod builtins;
 pub mod collide;
+pub mod dynamics;
 mod network;
+mod physics;
 mod spatial;
 mod interp;
 mod value;

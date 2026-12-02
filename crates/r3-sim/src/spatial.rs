@@ -119,6 +119,7 @@ impl World {
     fn edit_transform(&mut self, a: ActorId, f: impl FnOnce(&Mat4) -> Mat4) {
         let actor = &mut self.actors[a];
         actor.transform = f(&actor.transform);
+        actor.motion.turned = true;
     }
 
     /// The functions about places, directions and vectors. `None` when `name`

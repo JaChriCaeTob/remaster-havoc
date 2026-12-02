@@ -260,7 +260,7 @@ fn a_wait_inside_a_block_and_a_macro_resumes_inside_them() {
 fn an_animation_ends_and_the_script_sees_it() {
     let a = ptr(0x700);
     let b = ptr(0x704);
-    let states: HashMap<_, _> = [(a, StateInfo { frames: 6.0, speed: 60.0, next: None, custom_bits: 0 }), (b, StateInfo { frames: 100.0, speed: 60.0, next: None, custom_bits: 0 })].into();
+    let states: HashMap<_, _> = [(a, StateInfo { frames: 6.0, speed: 60.0, next: None, custom_bits: 0, mechanics: None }), (b, StateInfo { frames: 100.0, speed: 60.0, next: None, custom_bits: 0, mechanics: None })].into();
     // when the animation ends, go to state b and count it
     let body = branch(
         "If",

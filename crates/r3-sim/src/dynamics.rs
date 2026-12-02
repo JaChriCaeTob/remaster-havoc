@@ -1,0 +1,442 @@
+//! How characters move: the speeds scripts propose and impose, the state's
+//! mechanics (gravity, inertia, limits) and the collision response against
+//! the level, which leaves a report scripts read (`CollideWithGround`...).
+//!
+//! A character has a body when its collision set has movement zones (ZDM);
+//! the first zone's sphere is what touches the level (Rayman's is 0.8 units
+//! around a point 0.8 above his feet). It moves by itself only in states
+//! with a mechanics card.
+//!
+//! What the card's fields do is read from how the game's data uses them
+//! (raymap names the flags); the exact formulas of the original are not
+//! known:
+//! - a proposed speed is where the horizontal speed goes; with the inertia
+//!   flag the speed keeps `inertia` of its difference from it per 1/60 s
+//!   (1 ignores proposals, as in the air after a jump), without it the
+//!   speed is the proposal;
+//! - an imposed speed replaces the speed along its axes;
+//! - with no proposal the character stops on the ground and keeps its speed
+//!   in the air (or slows by its inertia);
+//! - gravity pulls down by the card's value; the speed limit flag caps each
+//!   axis at the maximum inertia.
+
+use glam::{Mat4, Vec3};
+use r3_data::level::character::Mechanics;
+use r3_data::level::collision::flags as surface;
+
+use crate::collide::{CollisionWorld, Contact, Kind};
+
+/// Bits of a mechanics card's flags (names from raymap).
+pub mod mech {
+    pub const ANIMATION: u32 = 1 << 0;
+    pub const COLLISION: u32 = 1 << 1;
+    pub const GRAVITY: u32 = 1 << 2;
+    pub const TILT: u32 = 1 << 3;
+    pub const GYMNASTICS: u32 = 1 << 4;
+    pub const ON_GROUND: u32 = 1 << 5;
+    pub const CLIMBING: u32 = 1 << 6;
+    pub const SPIDER: u32 = 1 << 7;
+    pub const SHOOT: u32 = 1 << 8;
+    pub const COLLISION_CONTROL: u32 = 1 << 9;
+    pub const KEEP_Z_SPEED: u32 = 1 << 10;
+    pub const SPEED_LIMIT: u32 = 1 << 11;
+    pub const INERTIA: u32 = 1 << 12;
+    pub const STREAM: u32 = 1 << 13;
+    pub const STICK_ON_PLATFORM: u32 = 1 << 14;
+    pub const SCALE: u32 = 1 << 15;
+    pub const SWIM: u32 = 1 << 17;
+}
+
+/// A sphere of a character's body, in its own axes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BodySphere {
+    pub centre: Vec3,
+    pub radius: f32,
+}
+
+/// The movement zones of a character: what touches the level.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Body {
+    pub spheres: Vec<BodySphere>,
+}
+
+/// One surface a body touched.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Touch {
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub flags: u16,
+    pub ai_type: u32,
+    /// The object scripts move that the surface belongs to.
+    pub mover: Option<usize>,
+}
+
+impl Touch {
+    fn of(c: &Contact) -> Touch {
+        Touch { point: c.point, normal: c.face, flags: c.flags, ai_type: c.ai_type, mover: c.mover }
+    }
+}
+
+/// What a body touched in its last move.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CollisionReport {
+    pub ground: Option<Touch>,
+    pub wall: Option<Touch>,
+    pub ceiling: Option<Touch>,
+    pub water: Option<Touch>,
+}
+
+impl CollisionReport {
+    pub fn nothing(&self) -> bool {
+        self.ground.is_none() && self.wall.is_none() && self.ceiling.is_none()
+    }
+
+    /// The surface touched first in order of what matters for standing.
+    pub fn any(&self) -> Option<Touch> {
+        self.ground.or(self.wall).or(self.ceiling)
+    }
+}
+
+/// Changes scripts make to the mechanics of the current state
+/// (`SetMechanicGravity(1)`, `SetMechanicInertiaXYZ`...). A new state clears them.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MechanicsOverride {
+    /// Flags switched on and off.
+    pub on: u32,
+    pub off: u32,
+    pub gravity_factor: Option<f32>,
+    pub inertia: [Option<f32>; 3],
+    pub speed_max: Option<Vec3>,
+}
+
+impl MechanicsOverride {
+    pub fn set_flag(&mut self, flag: u32, on: bool) {
+        if on {
+            self.on |= flag;
+            self.off &= !flag;
+        } else {
+            self.off |= flag;
+            self.on &= !flag;
+        }
+    }
+}
+
+/// A character's movement between ticks.
+#[derive(Debug, Clone, Default)]
+pub struct Motion {
+    /// Asked for this tick (world axes), cleared after each move.
+    pub proposed: Option<Vec3>,
+    pub imposed: [Option<f32>; 3],
+    /// A script set where it looks this tick: it doesn't turn by itself.
+    pub turned: bool,
+    pub overrides: MechanicsOverride,
+    pub on_ground: bool,
+    pub report: CollisionReport,
+    /// The moving object stood on, and where it was then.
+    pub(crate) platform: Option<(usize, Mat4)>,
+    /// Goes through the level (debug noclip).
+    pub ghost: bool,
+}
+
+impl Motion {
+    pub(crate) fn clear_requests(&mut self) {
+        self.proposed = None;
+        self.imposed = [None; 3];
+        self.turned = false;
+    }
+}
+
+/// How far a body is kept off surfaces it touches, and how far a contact
+/// counts as touching.
+const SKIN: f32 = 0.02;
+/// How far below its feet a walking body looks for ground to stay on: a
+/// small step, or as much as a steep slope drops over the distance walked.
+const STEP_DOWN: f32 = 0.12;
+const STEP_DOWN_SLOPE: f32 = 1.2;
+/// How fast a character turns to face where it walks (radians a second).
+const TURN_RATE: f32 = 12.0;
+
+/// One move of one body: new speed and position from the requests and the
+/// mechanics, then out of the level's surfaces.
+pub(crate) struct Move<'a> {
+    pub collision: &'a CollisionWorld,
+    pub mechanics: Mechanics,
+    pub dt: f32,
+}
+
+impl Move<'_> {
+    /// Returns the new transform and speed.
+    pub fn run(&self, transform: Mat4, scale: Vec3, speed: Vec3, body: &Body, motion: &mut Motion) -> (Mat4, Vec3) {
+        let m = &self.mechanics;
+        let o = motion.overrides;
+        let flags = (m.flags | o.on) & !o.off;
+        let flag = |f: u32| flags & f != 0;
+        let mut transform = transform;
+
+        // carried by the platform it stands on
+        if let Some((spo, then)) = motion.platform {
+            if let Some(now) = self.collision.mover_delta(spo) {
+                transform = now * then.inverse() * transform;
+            }
+        }
+
+        let ticks = self.dt * 60.0;
+        let inertia = |k: usize| o.inertia[k].unwrap_or(m.inertia[k]).clamp(0.0, 1.0);
+        let mut v = speed;
+        match motion.proposed {
+            Some(p) => {
+                for k in 0..2 {
+                    v[k] = if flag(mech::INERTIA) { p[k] + (v[k] - p[k]) * inertia(k).powf(ticks) } else { p[k] };
+                }
+                if p.z != 0.0 && !flag(mech::KEEP_Z_SPEED) {
+                    v.z = if flag(mech::INERTIA) { p.z + (v.z - p.z) * inertia(2).powf(ticks) } else { p.z };
+                }
+            }
+            None if flag(mech::INERTIA) => {
+                for k in 0..2 {
+                    v[k] *= inertia(k).powf(ticks);
+                }
+            }
+            None if motion.on_ground => {
+                v.x = 0.0;
+                v.y = 0.0;
+            }
+            None => {}
+        }
+        for k in 0..3 {
+            if let Some(i) = motion.imposed[k] {
+                v[k] = i;
+            }
+        }
+        if flag(mech::GRAVITY) {
+            v.z -= m.gravity * o.gravity_factor.unwrap_or(1.0) * self.dt;
+        }
+        if flag(mech::SPEED_LIMIT) {
+            for k in 0..3 {
+                let limit = o.speed_max.map_or(m.max_inertia[k], |s| s[k]);
+                if limit > 0.0 {
+                    v[k] = v[k].clamp(-limit, limit);
+                }
+            }
+        }
+
+        // face where it walks, unless a script turned it
+        let flat = Vec3::new(v.x, v.y, 0.0);
+        if !motion.turned && motion.proposed.is_some() && flat.length() > 0.5 {
+            transform = turn_toward(transform, flat, TURN_RATE * self.dt);
+        }
+
+        let position = transform.w_axis.truncate();
+        let Some(sphere) = body.spheres.first().filter(|_| !motion.ghost) else {
+            motion.report = CollisionReport::default();
+            motion.on_ground = false;
+            motion.platform = None;
+            transform.w_axis = (position + v * self.dt).extend(1.0);
+            return (transform, v);
+        };
+        let radius = sphere.radius * scale.max_element().max(1e-3);
+        let offset = transform.transform_vector3(sphere.centre * scale);
+        let mut centre = position + offset;
+        let delta = v * self.dt;
+        let steps = ((delta.length() / (radius * 0.5)).ceil() as usize).clamp(1, 32);
+        let mut report = CollisionReport::default();
+        for _ in 0..steps {
+            centre += delta / steps as f32;
+            resolve(self.collision, &mut centre, radius, &mut v, &mut report);
+        }
+        // walking down a slope or off a small step: stay on the ground
+        if motion.on_ground && report.ground.is_none() && v.z <= 0.0 {
+            let reach = STEP_DOWN + Vec3::new(delta.x, delta.y, 0.0).length() * STEP_DOWN_SLOPE;
+            if let Some(hit) = self.collision.ray(centre, centre - Vec3::Z * (radius + reach), true) {
+                if Kind::of(hit.normal) == Kind::Ground && hit.flags & surface::NO_COLLISION == 0 && hit.flags & surface::WATER == 0 {
+                    centre.z = hit.point.z + radius;
+                    report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, ai_type: hit.ai_type, mover: None });
+                    resolve(self.collision, &mut centre, radius, &mut v, &mut report);
+                }
+            }
+        }
+        if report.ground.is_some() && v.z < 0.0 {
+            v.z = 0.0;
+        }
+        motion.on_ground = report.ground.is_some();
+        motion.platform = report.ground.and_then(|g| g.mover).and_then(|spo| self.collision.mover_delta(spo).map(|d| (spo, d)));
+        motion.report = report;
+        transform.w_axis = (centre - offset).extend(1.0);
+        (transform, v)
+    }
+}
+
+/// Pushes a sphere out of what it is in, takes away the speed into those
+/// surfaces and notes what it touches.
+fn resolve(collision: &CollisionWorld, centre: &mut Vec3, radius: f32, v: &mut Vec3, report: &mut CollisionReport) {
+    let mut contacts = Vec::new();
+    for _ in 0..4 {
+        contacts.clear();
+        collision.contacts(*centre, radius, SKIN, &mut contacts);
+        let mut deepest: Option<Contact> = None;
+        for c in &contacts {
+            if c.flags & surface::NO_COLLISION != 0 {
+                continue;
+            }
+            if c.is_water() {
+                report.water.get_or_insert(Touch::of(c));
+                continue;
+            }
+            let slot = match Kind::of(c.push) {
+                Kind::Ground => &mut report.ground,
+                Kind::Wall => &mut report.wall,
+                Kind::Ceiling => &mut report.ceiling,
+            };
+            slot.get_or_insert(Touch::of(c));
+            if c.depth > 0.0 && deepest.as_ref().is_none_or(|d| c.depth > d.depth) {
+                deepest = Some(*c);
+            }
+        }
+        let Some(c) = deepest else { break };
+        if Kind::of(c.push) == Kind::Ground {
+            // ground holds the body up without letting it slide down a slope
+            centre.z += c.depth / c.push.z;
+            if v.z < 0.0 {
+                v.z = 0.0;
+            }
+        } else {
+            *centre += c.push * c.depth;
+            let into = v.dot(c.push);
+            if into < 0.0 {
+                *v -= c.push * into;
+            }
+        }
+    }
+}
+
+/// Turns a transform about the vertical towards a horizontal direction, at
+/// most `max` radians. Characters look along their −Y axis.
+pub fn turn_toward(m: Mat4, direction: Vec3, max: f32) -> Mat4 {
+    let look = -m.y_axis.truncate();
+    let now = look.y.atan2(look.x);
+    let want = direction.y.atan2(direction.x);
+    let mut d = want - now;
+    while d > std::f32::consts::PI {
+        d -= std::f32::consts::TAU;
+    }
+    while d < -std::f32::consts::PI {
+        d += std::f32::consts::TAU;
+    }
+    let angle = d.clamp(-max, max);
+    if angle.abs() < 1e-6 {
+        return m;
+    }
+    let position = m.w_axis;
+    let mut out = Mat4::from_rotation_z(angle) * Mat4::from_cols(m.x_axis, m.y_axis, m.z_axis, glam::Vec4::W);
+    out.w_axis = position;
+    out
+}
+
+/// The speed that throws something from `from` to `to` so that it rises
+/// `height` above the higher of the two (`JumpImpulsion`). An estimate: the
+/// original's formula is not known.
+pub fn jump_impulse(from: Vec3, to: Vec3, height: f32, gravity: f32) -> Vec3 {
+    let g = gravity.max(0.1);
+    let apex = from.z.max(to.z) + height.max(0.0);
+    let up = (2.0 * g * (apex - from.z)).max(0.0).sqrt();
+    let time = up / g + (2.0 * (apex - to.z).max(0.0) / g).sqrt();
+    let flat = Vec3::new(to.x - from.x, to.y - from.y, 0.0);
+    let across = if time > 1e-4 { flat / time } else { Vec3::ZERO };
+    Vec3::new(across.x, across.y, up)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collide::Surface;
+
+    fn card(flags: u32, gravity: f32, inertia: [f32; 3]) -> Mechanics {
+        Mechanics { kind: 1, flags, gravity, max_rebound: 0.0, slope_limit: 1.0, inertia, tilt_intensity: 0.0, tilt_inertia: 0.0, tilt_origin: 0.0, max_inertia: [40.0; 3] }
+    }
+
+    fn floor() -> CollisionWorld {
+        let mut w = CollisionWorld::default();
+        let (a, b, c, d) = (Vec3::new(-50.0, -50.0, 0.0), Vec3::new(50.0, -50.0, 0.0), Vec3::new(50.0, 50.0, 0.0), Vec3::new(-50.0, 50.0, 0.0));
+        w.add(Surface { a, b, c, normal: Vec3::Z, flags: 0, ai_type: 0 });
+        w.add(Surface { a, b: c, c: d, normal: Vec3::Z, flags: 0, ai_type: 0 });
+        // a wall at x = 5 facing −X
+        let (e, f, g, h) = (Vec3::new(5.0, -50.0, 0.0), Vec3::new(5.0, 50.0, 0.0), Vec3::new(5.0, 50.0, 10.0), Vec3::new(5.0, -50.0, 10.0));
+        w.add(Surface { a: e, b: g, c: f, normal: -Vec3::X, flags: 0, ai_type: 0 });
+        w.add(Surface { a: e, b: h, c: g, normal: -Vec3::X, flags: 0, ai_type: 0 });
+        w
+    }
+
+    fn rayman() -> Body {
+        Body { spheres: vec![BodySphere { centre: Vec3::new(0.0, 0.0, 0.8), radius: 0.8 }] }
+    }
+
+    #[test]
+    fn a_body_falls_lands_and_walks_into_a_wall() {
+        let world = floor();
+        let mv = Move { collision: &world, mechanics: card(mech::GRAVITY, 25.0, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mut motion = Motion::default();
+        let (mut t, mut v) = (Mat4::from_translation(Vec3::new(0.0, 0.0, 3.0)), Vec3::ZERO);
+        for _ in 0..120 {
+            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+            motion.clear_requests();
+        }
+        assert!(motion.on_ground);
+        assert!(t.w_axis.z.abs() < 0.05, "standing at {}", t.w_axis.z);
+        assert!(v.z.abs() < 1e-4);
+        // walk along +X for two seconds: stops at the wall, still on the ground
+        for _ in 0..120 {
+            motion.proposed = Some(Vec3::new(6.0, 0.0, 0.0));
+            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+            motion.clear_requests();
+        }
+        assert!((t.w_axis.x - 4.2).abs() < 0.05, "stopped at {}", t.w_axis.x);
+        assert!(motion.report.wall.is_some() && motion.on_ground);
+        // it turned to face where it walked (its −Y axis along +X)
+        assert!((-t.y_axis.truncate()).dot(Vec3::X) > 0.99);
+    }
+
+    #[test]
+    fn inertia_one_keeps_an_imposed_jump() {
+        let world = floor();
+        let mv = Move { collision: &world, mechanics: card(mech::GRAVITY | mech::INERTIA, 25.0, [1.0, 1.0, 1.0]), dt: 1.0 / 60.0 };
+        let mut motion = Motion { on_ground: true, ..Default::default() };
+        let (mut t, mut v) = (Mat4::IDENTITY, Vec3::ZERO);
+        motion.imposed = [Some(-3.0), Some(0.0), Some(10.0)];
+        (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+        motion.clear_requests();
+        let mut top: f32 = 0.0;
+        for _ in 0..30 {
+            motion.proposed = Some(Vec3::ZERO);
+            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+            motion.clear_requests();
+            top = top.max(t.w_axis.z);
+        }
+        // 10 up against 25 down rises 2 units; the proposal didn't stop it
+        assert!((top - 2.0).abs() < 0.2, "rose {top}");
+        assert!((v.x + 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn jump_impulse_reaches_its_target() {
+        let (from, to) = (Vec3::ZERO, Vec3::new(6.0, 0.0, 1.0));
+        let v = jump_impulse(from, to, 2.0, 25.0);
+        // fly it
+        let (mut p, mut s, dt) = (from, v, 1.0 / 600.0);
+        let mut best = f32::MAX;
+        for _ in 0..6000 {
+            s.z -= 25.0 * dt;
+            p += s * dt;
+            best = best.min(p.distance(to));
+        }
+        assert!(best < 0.05, "missed by {best}");
+    }
+
+    #[test]
+    fn turning_takes_the_short_way() {
+        let m = Mat4::IDENTITY; // looks along −Y
+        let t = turn_toward(m, Vec3::X, 0.1);
+        let look = -t.y_axis.truncate();
+        // from −Y towards +X is a left turn (counter-clockwise)
+        assert!(look.x > 0.0 && look.y < 0.0);
+    }
+}

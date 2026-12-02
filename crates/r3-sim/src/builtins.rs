@@ -116,7 +116,7 @@ impl World {
             "HasTheCapabilityNumber" => u32::try_from(arg(1).int()).ok().is_some_and(|n| n < 32 && (arg(0).int() >> n) & 1 == 1),
             "IsNullVector" => arg(0).vector().length_squared() < 1e-12,
             "IsInModel" => self.actors[me].mind.as_ref().is_some_and(|m| Some(m.model) == arg(0).ptr()),
-            other => match self.network_condition(other, &args) {
+            other => match self.network_condition(other, &args).or_else(|| self.physics_condition(other, &args, me)) {
                 Some(b) => b,
                 None => {
                     // collisions, buttons, sub-animations, sound...
@@ -286,7 +286,7 @@ impl World {
                 _ => Value::Int(0),
             },
             "CapabilityAtBitNumber" => Value::Int(u32::try_from(arg(0).int()).ok().filter(|n| *n < 32).map_or(0, |n| 1i32.wrapping_shl(n))),
-            other => match self.spatial_function(other, &args, me).or_else(|| self.network_function(other, &args, me)) {
+            other => match self.spatial_function(other, &args, me).or_else(|| self.network_function(other, &args, me)).or_else(|| self.physics_function(other, &args, me)) {
                 Some(v) => v,
                 None => {
                     self.missing("Function", other);
@@ -426,7 +426,7 @@ impl World {
                 }
             }
             other => {
-                if !self.spatial_procedure(other, &args, me) && !self.network_procedure(other, &args) {
+                if !self.spatial_procedure(other, &args, me) && !self.network_procedure(other, &args) && !self.physics_procedure(other, &args, me) {
                     // physics, camera, sound, text on screen...
                     self.missing("Procedure", other);
                 }
@@ -466,10 +466,11 @@ impl World {
             Some("PrevComportIntell") => Value::Ptr(actor.mind.as_ref().and_then(|m| m.prev_rule)),
             Some("PrevComportReflex") => Value::Ptr(actor.mind.as_ref().and_then(|m| m.prev_reflex)),
             Some("ShadowScaleX") | Some("ShadowScaleY") => Value::Float(1.0),
-            Some("PadGlobalVector") => Value::Vector(Vec3::ZERO),
-            Some("PadHorizontalAxis") => Value::Float(self.input.stick[0]),
-            Some("PadVerticalAxis") => Value::Float(self.input.stick[1]),
-            Some("PadAnalogForce") | Some("PadTrueAnalogForce") => Value::Float(Vec3::new(self.input.stick[0], self.input.stick[1], 0.0).length().min(1.0)),
+            // the game measures the stick from -100 to 100
+            Some("PadGlobalVector") => Value::Vector(self.input.world_stick * 100.0),
+            Some("PadHorizontalAxis") => Value::Float(self.input.stick[0] * 100.0),
+            Some("PadVerticalAxis") => Value::Float(self.input.stick[1] * 100.0),
+            Some("PadAnalogForce") | Some("PadTrueAnalogForce") => Value::Float((Vec3::new(self.input.stick[0], self.input.stick[1], 0.0).length() * 100.0).min(100.0)),
             Some("PadRotationAngle") => Value::Float(self.input.stick[1].atan2(self.input.stick[0])),
             Some("PadSector") | Some("SystemDate") | Some("SystemTime") => Value::Int(0),
             other => {
