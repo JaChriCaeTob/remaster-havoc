@@ -5,7 +5,7 @@ A new engine for Rayman 3: Hoodlum Havoc, written in Rust. It runs natively
 installed copy of the game. **No game data is included**; you need your own copy
 (the GOG release works).
 
-This is a long-term project. The engine does not run levels yet. So far it has:
+This is a long-term project. Levels can't be played yet. So far it has:
 
 - **The menu**, the app's frame from the start: keyboard and mouse, options
   (fullscreen, vsync, menu size, game folder), saved settings.
@@ -13,7 +13,12 @@ This is a long-term project. The engine does not run levels yet. So far it has:
   (all 4,074 textures in the GOG release decode).
 - **Levels**: all 61 levels load (their memory image with relocated pointers,
   the scene graph, characters, families, the game's text and texture lists).
-  The **Levels** page shows what each one holds. They aren't drawn yet.
+  The **Levels** page shows what each one holds.
+- **Level viewer**: any level's static geometry in 3D, with a free camera
+  (**View in 3D** on the Levels page). It draws the game's materials: up to
+  two texture layers, baked lighting, cut-outs, transparency, additive
+  surfaces and scrolling textures. Characters, water surfaces and skies that
+  are objects of their own come with step 3.
 - **Texture viewer and rework workflow**: browse every texture, export any of
   them as PNG, and the engine uses your edited PNGs in place of the originals.
 - **Native fonts**: all text, in the menus and in the game, comes from font
@@ -32,6 +37,23 @@ isn't found, set the folder in Options → Game data (the game folder, or the
 `Gamedatabin` folder inside it).
 
 Settings are stored in `~/.config/remaster-havoc/settings.toml`.
+
+## Looking around a level
+
+Levels → pick a level → **View in 3D**. The camera starts just behind
+Rayman's starting point.
+
+| Input | Does |
+| --- | --- |
+| Drag with the mouse | Look around |
+| W A S D or the arrow keys | Move |
+| E or Space / Q | Up / down |
+| Shift | Four times faster |
+| Mouse wheel | Set the speed |
+| Esc | Back to the Levels page |
+
+The overlay shows the camera's position and facing, the same values
+`--camera` takes. Reworked textures update while the level is shown.
 
 ## The rework folder
 
@@ -142,7 +164,7 @@ The app's own menu draws its shapes in code, with colours in
 | Crate | What it does |
 | --- | --- |
 | `crates/r3-data` | Reads the game's files: CNT archives, GF textures, levels (`level/`), finding the install. No graphics dependencies. |
-| `crates/remaster-havoc` | The application: window, GPU, menu, texture viewer, the rework folder (`rework.rs`), fonts (`fonts.rs`), text textures (`text.rs`), and `assets.rs`, which every texture lookup goes through. |
+| `crates/remaster-havoc` | The application: window, GPU, menu, texture viewer, the level viewer (`viewer.rs`) and renderer (`render/`), the rework folder (`rework.rs`), fonts (`fonts.rs`), text textures (`text.rs`), and `assets.rs`, which every texture lookup goes through. |
 
 Developer options:
 
@@ -150,6 +172,9 @@ Developer options:
 - `--select` picks something on that page: a texture folder or texture
   (`menu`, `menu/mnu_opti.gf`), or a level and optionally an object in it
   (`wood_10`, `wood_10/Rayman`).
+- `--view wood_10` opens a level in the viewer; after it,
+  `--camera x,y,z,yaw,pitch` places the camera (angles in degrees, as the
+  viewer's overlay shows them).
 - `--screenshot out.bmp [--wait 2]` saves the app's own frame after the given
   number of seconds, then quits.
 - `tools/capture.sh out.bmp [options…]` does the same in a headless
@@ -213,10 +238,23 @@ it follows against these tables, so a misread structure fails at once instead
 of producing garbage. The header layouts and the scene graph's node format are
 documented in `crates/r3-data/src/level/`.
 
+Static geometry (`level/geometry.rs`) hangs off the scene graph's
+GeometricObject nodes: node → physical object → visual set (levels of detail)
+→ mesh. A mesh has its vertices and normals, up to four sets of per-vertex
+blend weights, and elements; triangle elements carry a material, their
+triangles and separate texture-coordinate indices per UV map. Materials list
+up to four texture layers, each with a blend operation, a UV map, wrapping and
+scrolling. The baked lighting is per instance (one colour per vertex, values
+above 1 included; the renderer clamps them like the original's `D3DCOLOR`).
+
+Engine space is right-handed with Z up; front faces wind counter-clockwise.
+Texture V runs bottom to top, the decoded images top to bottom, so the
+renderer uses 1 − v. Scroll speeds are per frame at 60 frames a second.
+
 ## Roadmap
 
 1. Level files (`.lvl`/`.ptr`): loading with pointer relocation, the scene graph. **Done** for every level; meshes, materials and the rest of each object follow in the steps that need them.
-2. Level geometry and a free camera to look around a level.
+2. Level geometry and a free camera to look around a level. **Done**: static geometry with its materials and baked light, for every level. Animated textures and the lightmap layer follow when needed.
 3. Characters: meshes, skeletons and animation.
 4. The behaviour scripts (AI) as an interpreter.
 5. Collision and physics; Rayman controls.
@@ -224,12 +262,21 @@ documented in `crates/r3-data/src/level/`.
 7. Game flow: level transitions, saves, the HUD.
 8. Playable start to finish.
 
+Planned for later: a **compressed texture cache**. Reworked PNGs stay the
+format you edit; the engine converts each one once to a GPU-compressed format
+(BC7, with mipmaps) in a cache folder and converts it again only when the PNG
+changes. That keeps video memory and load times low for large reworks (all
+textures at 4× would take 5.7 GiB uncompressed, about 1.4 GiB as BC7). The
+original textures stay uncompressed: they are small and compression would
+blur them. The renderer's texture upload accepts compressed data from step 2
+on, so the cache only touches the asset side.
+
 Alongside these, a **debug menu** for testing, growing with the engine:
 
 | Feature | Available from step |
 | --- | --- |
-| Level select, object tree of the loaded level | 1–2 |
-| Free camera, noclip, teleport (to a point or an object) | 2, then 5 for noclip on Rayman |
+| Level select, object tree of the loaded level | 1–2 (the Levels page, done) |
+| Free camera, noclip, teleport (to a point or an object) | 2 (free camera done), then 5 for noclip on Rayman |
 | Spawning objects and enemies | 3–4 |
 | Suit powers on demand, with a duration timer | 4 |
 | Health, lives, invincibility, game speed | 5–7 |

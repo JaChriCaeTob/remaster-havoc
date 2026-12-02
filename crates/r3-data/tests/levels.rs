@@ -9,7 +9,8 @@ use r3_data::cnt::CntArchive;
 use r3_data::install;
 use r3_data::level::memory::FileId;
 use r3_data::level::scene::NodeKind;
-use r3_data::level::{self, Level};
+use r3_data::level::geometry::StaticGeometry;
+use r3_data::level::{self, Level, TextureInfo};
 
 fn data() -> Option<PathBuf> {
     std::env::var_os("R3_DATA").map(PathBuf::from).or_else(install::guess)
@@ -57,6 +58,31 @@ fn every_level_loads() {
                 missing.insert(t.name.clone());
             }
         }
+        let geo = StaticGeometry::read(&level).unwrap_or_else(|e| panic!("{name}: geometry: {e}"));
+        assert!(!geo.instances.is_empty(), "{name}: no static geometry");
+        for m in geo.materials.values() {
+            for layer in &m.layers {
+                let t = TextureInfo::read(&level.memory, layer.texture).unwrap_or_else(|e| panic!("{name}: material texture: {e}"));
+                // a few materials have a 0×0 unnamed texture that the engine fills at runtime
+                if t.name.is_empty() {
+                    assert_eq!((t.width, t.height), (0, 0), "{name}: unnamed texture with a size");
+                } else if !archived.contains(&t.archive_path().to_ascii_lowercase()) {
+                    missing.insert(t.name.clone());
+                }
+            }
+        }
+        let lit = geo.instances.iter().filter(|i| i.colors.is_some()).count();
+        let mut other: Vec<u16> = geo.meshes.values().flat_map(|m| m.other_elements.iter().copied()).collect();
+        other.sort();
+        other.dedup();
+        eprintln!(
+            "{name:10} geometry: {:4} instances ({lit:4} lit), {:4} meshes, {:6} triangles, {:4} materials, {} patched, other elements {other:?}",
+            geo.instances.len(),
+            geo.meshes.len(),
+            geo.triangle_count(),
+            geo.materials.len(),
+            geo.skipped,
+        );
         eprintln!(
             "{name:10} {:>8} B lvl, transit {:5}, {:4} nodes ({characters:3} characters, {:4} geometry), {:3} families, {:4} textures, screen {:?}",
             level.memory.len(FileId::Lvl),

@@ -67,16 +67,25 @@ impl LevelBrowser {
         self.selected = None;
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    /// Returns a level to show in 3D, when asked for.
+    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let mut view = None;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Levels").font(display(40.0)));
             ui.add_space(24.0);
             ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter levels").desired_width(200.0));
+            if let Some(Loaded { name, result: Ok(_), .. }) = &self.loaded {
+                ui.add_space(16.0);
+                if primary_button(ui, "View in 3D").clicked() {
+                    view = Some(name.clone());
+                }
+            }
         });
         let note = match &self.loaded {
-            Some(Loaded { name, result: Ok(_), took }) => {
-                (format!("{name} loaded in {} ms. Levels can't be played yet; this shows what they hold.", took.as_millis()), LILAC)
-            }
+            Some(Loaded { name, result: Ok(_), took }) => (
+                format!("{name} loaded in {} ms. Levels can't be played yet; look around them in 3D, or through what they hold.", took.as_millis()),
+                LILAC,
+            ),
             Some(Loaded { name, result: Err(e), .. }) => (format!("{name} could not be loaded: {e}"), BERRY),
             None => ("Pick a level to see what it holds: its sectors, characters and static geometry.".to_owned(), LILAC),
         };
@@ -95,6 +104,7 @@ impl LevelBrowser {
         ui.scope_builder(column(tree), |ui| self.tree(ui));
         ui.scope_builder(column(detail), |ui| self.detail(ui));
         ui.advance_cursor_after_rect(area);
+        view
     }
 
     fn level_list(&mut self, ui: &mut egui::Ui, width: f32) {

@@ -27,6 +27,8 @@ pub enum Action {
     SettingsChanged,
     /// The game folder changed: reopen the data.
     ReloadData,
+    /// Show a level in 3D.
+    ViewLevel(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,7 +202,9 @@ impl Menu {
                 }
                 Ok(d) => {
                     let browser = self.levels.get_or_insert_with(|| levels::LevelBrowser::new(d));
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| browser.show(ui));
+                    if let Some(name) = ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| browser.show(ui)).inner {
+                        actions.push(Action::ViewLevel(name));
+                    }
                 }
                 Err(e) => {
                     painter.text(area.min, Align2::LEFT_TOP, e, body(18.0), BERRY);

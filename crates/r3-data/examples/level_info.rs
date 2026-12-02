@@ -36,6 +36,46 @@ fn main() {
     }
     println!("object types: {} / {} / {}", level.object_types.tables[0].len(), level.object_types.tables[1].len(), level.object_types.tables[2].len());
     println!("fix character placements: {}", h.fix_character_placements.len());
+    match r3_data::level::geometry::StaticGeometry::read(&level) {
+        Ok(geo) => {
+            let colors: Vec<[f32; 4]> = geo.instances.iter().filter_map(|i| i.colors.clone()).flatten().collect();
+            let n = colors.len().max(1) as f32;
+            let mean: Vec<f32> = (0..4).map(|k| colors.iter().map(|c| c[k]).sum::<f32>() / n).collect();
+            let full = colors.iter().filter(|c| c[0] >= 1.0 || c[1] >= 1.0 || c[2] >= 1.0).count();
+            let mut all: Vec<f32> = colors.iter().flat_map(|c| [c[0], c[1], c[2]]).collect();
+            all.sort_by(f32::total_cmp);
+            let q = |f: f32| all.get(((all.len() as f32 - 1.0) * f) as usize).copied().unwrap_or(0.0);
+            println!("baked light rgb quantiles 0/10/50/90/99/100%: {:.2} {:.2} {:.2} {:.2} {:.2} {:.2}", q(0.0), q(0.1), q(0.5), q(0.9), q(0.99), q(1.0));
+            println!(
+                "geometry: {} instances, {} triangles, {} materials; baked light mean {mean:.2?}, {full} of {} vertices at full",
+                geo.instances.len(),
+                geo.triangle_count(),
+                geo.materials.len(),
+                colors.len()
+            );
+            if let Some((lo, hi)) = geo.bounds() {
+                println!("bounds {lo:.0?} .. {hi:.0?}");
+            }
+            let mut layers = std::collections::BTreeMap::new();
+            for m in geo.materials.values() {
+                *layers.entry((m.layers.len(), m.is_transparent(), m.layers.iter().map(|l| (l.operation, l.uv_map, l.blend_index)).collect::<Vec<_>>())).or_insert(0) += 1;
+            }
+            for (k, v) in layers {
+                println!("  materials with (layers, transparent, [(op, uv map, blend)]) {k:?}: {v}");
+            }
+            let mut coefs = std::collections::BTreeMap::new();
+            for m in geo.materials.values() {
+                let key = format!("ambient {:.2?} diffuse {:.2?} flags {:#x}", m.ambient, m.diffuse, m.flags);
+                *coefs.entry(key).or_insert(0) += 1;
+            }
+            for (k, v) in coefs.iter().take(12) {
+                println!("  {v:3} × {k}");
+            }
+            let blended = geo.meshes.values().filter(|m| m.blend_weights.iter().any(|b| b.is_some())).count();
+            println!("  meshes with blend weights: {blended} of {}", geo.meshes.len());
+        }
+        Err(e) => println!("geometry: {e}"),
+    }
     let r = level.scene.roots;
     println!("roots: {r:?}");
     let s = &level.scene;

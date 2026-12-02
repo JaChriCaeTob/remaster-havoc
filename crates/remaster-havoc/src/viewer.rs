@@ -1,0 +1,339 @@
+//! The level viewer: a level's geometry with a free camera. It is the first
+//! part of the debug tools (level select, free camera; teleport, noclip and
+//! the rest follow as the engine grows).
+//!
+//! Loading runs on a worker thread: reading the level, building its geometry
+//! and decoding its textures. Only the upload happens on the main thread.
+
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui::Key;
+use egui_wgpu::wgpu;
+use glam::Vec3;
+use r3_data::cnt::CntArchive;
+use r3_data::level::geometry::StaticGeometry;
+use r3_data::level::Level;
+
+use crate::assets::Assets;
+use crate::data::GameData;
+use crate::render::level::TextureLookup;
+use crate::render::{CameraUniform, FlyCamera, LevelScene, LevelSceneData, Renderer};
+use crate::ui::theme::*;
+
+/// What the viewer asks the application to do.
+pub enum ViewAction {
+    /// Back to the menu.
+    Close,
+}
+
+struct Loaded {
+    data: LevelSceneData,
+    camera: FlyCamera,
+    took: Duration,
+}
+
+enum State {
+    Loading(Receiver<Result<Loaded, String>>),
+    Ready(Box<LevelScene>),
+    Failed(String),
+}
+
+pub struct LevelView {
+    pub name: String,
+    state: State,
+    camera: FlyCamera,
+    /// A camera given on the command line, used instead of the start camera.
+    fixed_camera: Option<FlyCamera>,
+    archives: Vec<(String, Arc<CntArchive>)>,
+    /// The assets the textures were loaded with.
+    assets: Arc<Assets>,
+    shown: Instant,
+    last_frame: Option<Instant>,
+    frame_ms: f32,
+    took: Duration,
+}
+
+impl LevelView {
+    pub fn open(name: &str, data: &GameData, assets: Arc<Assets>) -> LevelView {
+        let (tx, rx) = channel();
+        let dir = data.dir.clone();
+        let archives: Vec<_> = data.archives.iter().filter(|(n, _)| n.starts_with("tex32")).cloned().collect();
+        let level_name = name.to_owned();
+        let worker_archives = archives.clone();
+        let worker_assets = assets.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let result = load(&dir, &level_name, &worker_archives, &worker_assets).map(|(data, camera)| Loaded { data, camera, took: start.elapsed() });
+            let _ = tx.send(result);
+        });
+        LevelView {
+            name: name.to_owned(),
+            state: State::Loading(rx),
+            camera: FlyCamera::new(Vec3::ZERO, 0.0, 0.0),
+            fixed_camera: None,
+            archives,
+            assets,
+            shown: Instant::now(),
+            last_frame: None,
+            frame_ms: 0.0,
+            took: Duration::ZERO,
+        }
+    }
+
+    /// Starts from this camera instead of the level's start (developer option).
+    pub fn set_camera(&mut self, camera: FlyCamera) {
+        self.camera = camera;
+        self.fixed_camera = Some(camera);
+    }
+
+    /// Uploads a finished load, and reloads textures whose rework PNG changed.
+    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, assets: &Arc<Assets>) {
+        if let State::Loading(rx) = &self.state {
+            match rx.try_recv() {
+                Ok(Ok(loaded)) => {
+                    let scene = LevelScene::upload(device, queue, renderer, loaded.data);
+                    log::info!(
+                        "{}: {} triangles, {} draws, loaded in {} ms",
+                        self.name,
+                        scene.triangles(),
+                        scene.draws.len(),
+                        loaded.took.as_millis()
+                    );
+                    if !scene.missing().is_empty() {
+                        log::warn!("{}: textures not found: {:?}", self.name, scene.missing());
+                    }
+                    self.camera = self.fixed_camera.unwrap_or(loaded.camera);
+                    self.took = loaded.took;
+                    self.shown = Instant::now();
+                    self.state = State::Ready(Box::new(scene));
+                }
+                Ok(Err(e)) => {
+                    log::error!("{}: {e}", self.name);
+                    self.state = State::Failed(e);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.state = State::Failed("the loader stopped".into()),
+            }
+        }
+        if assets.version != self.assets.version {
+            // textures loaded before this point are reloaded once the level is ready
+            if let State::Ready(scene) = &mut self.state {
+                reload_changed(scene, device, queue, renderer, assets, &self.assets, &self.archives);
+                self.assets = assets.clone();
+            }
+        }
+    }
+
+    pub fn scene(&self) -> Option<&LevelScene> {
+        match &self.state {
+            State::Ready(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn camera_uniform(&self, aspect: f32) -> CameraUniform {
+        let p = self.camera.position;
+        CameraUniform {
+            view_proj: self.camera.view_proj(aspect).to_cols_array_2d(),
+            eye: [p.x, p.y, p.z, 1.0],
+            time: [self.shown.elapsed().as_secs_f32(), 0.0, 0.0, 0.0],
+        }
+    }
+
+    /// Camera controls and the overlay.
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<ViewAction> {
+        let now = Instant::now();
+        let dt = self.last_frame.map_or(0.0, |t| (now - t).as_secs_f32()).min(0.1);
+        self.last_frame = Some(now);
+        self.frame_ms += (dt * 1000.0 - self.frame_ms) * 0.1;
+        ui.ctx().request_repaint();
+
+        let screen = ui.max_rect();
+        let painter = ui.painter().clone();
+        let response = ui.interact(screen, ui.scope_id().with("view"), egui::Sense::click_and_drag());
+        let mut action = None;
+
+        // the view has no text fields, so the keys are always the camera's
+        let (input, fast, wheel, esc) = ui.input(|i| {
+            let axis = |pos: &[Key], neg: &[Key]| {
+                let down = |ks: &[Key]| ks.iter().any(|k| i.key_down(*k));
+                down(pos) as i32 as f32 - down(neg) as i32 as f32
+            };
+            let input = Vec3::new(
+                axis(&[Key::D, Key::ArrowRight], &[Key::A, Key::ArrowLeft]),
+                axis(&[Key::W, Key::ArrowUp], &[Key::S, Key::ArrowDown]),
+                axis(&[Key::E, Key::Space], &[Key::Q]),
+            );
+            (input, i.modifiers.shift, i.smooth_scroll_delta().y, i.key_pressed(Key::Escape))
+        });
+        self.camera.fly(input, dt, fast);
+        if esc {
+            action = Some(ViewAction::Close);
+        }
+        if response.dragged() {
+            let d = response.drag_delta();
+            self.camera.look(d.x, d.y);
+        }
+        if wheel != 0.0 {
+            self.camera.speed = (self.camera.speed * (1.0 + wheel * 0.002)).clamp(1.0, 400.0);
+        }
+
+        // overlay
+        let pad = 18.0;
+        let title = match &self.state {
+            State::Loading(_) => format!("Loading {}…", self.name),
+            State::Ready(_) => self.name.clone(),
+            State::Failed(_) => format!("{} could not be loaded", self.name),
+        };
+        let mut lines = Vec::new();
+        match &self.state {
+            State::Ready(scene) => {
+                let p = self.camera.position;
+                lines.push(format!(
+                    "{} triangles · loaded in {} ms · {:.1} ms a frame",
+                    group_digits(scene.triangles()),
+                    self.took.as_millis(),
+                    self.frame_ms
+                ));
+                lines.push(format!(
+                    "Camera {:.1}, {:.1}, {:.1} · facing {:.0}°, {:.0}° · speed {:.0}",
+                    p.x,
+                    p.y,
+                    p.z,
+                    self.camera.yaw.to_degrees().rem_euclid(360.0),
+                    self.camera.pitch.to_degrees(),
+                    self.camera.speed
+                ));
+                if !scene.missing().is_empty() {
+                    lines.push(format!("{} textures not found", scene.missing().len()));
+                }
+            }
+            State::Failed(e) => lines.push(e.clone()),
+            State::Loading(_) => {}
+        }
+        // text on a dark backdrop, readable over bright skies
+        let backdrop = NIGHT.gamma_multiply(0.72);
+        let panel = |pos: egui::Pos2, galleys: Vec<(std::sync::Arc<egui::Galley>, f32)>| {
+            let height: f32 = galleys.iter().map(|(g, gap)| g.size().y + gap).sum();
+            let width = galleys.iter().map(|(g, _)| g.size().x).fold(0.0, f32::max);
+            let rect = egui::Rect::from_min_size(pos, egui::vec2(width, height)).expand2(egui::vec2(12.0, 8.0));
+            painter.rect_filled(rect, 10.0, backdrop);
+            let mut y = pos.y;
+            for (g, gap) in galleys {
+                let h = g.size().y;
+                painter.galley(egui::pos2(pos.x, y), g, MIST);
+                y += h + gap;
+            }
+        };
+        let mut top = vec![(painter.layout_no_wrap(title, display(30.0), MIST), 4.0)];
+        top.extend(lines.into_iter().map(|l| (painter.layout_no_wrap(l, body(14.0), LILAC), 2.0)));
+        panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 8.0), top);
+        let hint = "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · Esc back";
+        let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
+        let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
+        panel(at, vec![(hint, 0.0)]);
+        action
+    }
+}
+
+/// Reads the level, builds its geometry and decodes its textures.
+fn load(dir: &std::path::Path, name: &str, archives: &[(String, Arc<CntArchive>)], assets: &Assets) -> Result<(LevelSceneData, FlyCamera), String> {
+    let level = Level::load(dir, name).map_err(|e| e.to_string())?;
+    let geo = StaticGeometry::read(&level).map_err(|e| e.to_string())?;
+    let index = texture_index(archives);
+    let mut resolve = |path: &str| match index.get(path) {
+        Some(&(a, e)) => {
+            let (archive_name, archive) = &archives[a];
+            match assets.texture(archive_name, archive, e, false) {
+                Ok(t) => TextureLookup { source: Some((a, e)), images: Some(t.mips) },
+                Err(err) => {
+                    log::warn!("{path}: {err}");
+                    TextureLookup { source: Some((a, e)), images: None }
+                }
+            }
+        }
+        None => TextureLookup { source: None, images: None },
+    };
+    let data = LevelSceneData::build(&level, &geo, &mut resolve);
+    let camera = start_camera(&level, &data);
+    Ok((data, camera))
+}
+
+/// Texture paths (lower case) to archive and entry index.
+fn texture_index(archives: &[(String, Arc<CntArchive>)]) -> HashMap<String, (usize, usize)> {
+    let mut index = HashMap::new();
+    for (a, (_, archive)) in archives.iter().enumerate() {
+        for (e, entry) in archive.entries().iter().enumerate() {
+            index.entry(entry.path.to_ascii_lowercase()).or_insert((a, e));
+        }
+    }
+    index
+}
+
+/// Behind and above where Rayman starts, or overlooking the level.
+fn start_camera(level: &Level, data: &LevelSceneData) -> FlyCamera {
+    let is_rayman = |at| level.scene.nodes.iter().any(|n| n.at == at && n.title().eq_ignore_ascii_case("rayman"));
+    if let Some((_, t)) = level.header.fix_character_placements.iter().find(|(at, _)| is_rayman(*at)) {
+        let pos = Vec3::from(t.position());
+        // characters face along their -Y axis
+        let facing = -Vec3::new(t.columns[1][0], t.columns[1][1], 0.0).normalize_or(Vec3::X);
+        let eye = pos - facing * 3.0 + Vec3::Z * 2.0;
+        return FlyCamera::looking_at(eye, pos + facing * 12.0 + Vec3::Z * 1.0);
+    }
+    match data.bounds {
+        Some((lo, hi)) => {
+            let center = (lo + hi) * 0.5;
+            let size = (hi - lo).max_element();
+            FlyCamera::looking_at(center + Vec3::new(-0.4, -0.4, 0.3) * size, center)
+        }
+        None => FlyCamera::new(Vec3::ZERO, 0.0, 0.0),
+    }
+}
+
+/// Reloads the textures whose rework PNG (or text entry) changed.
+fn reload_changed(
+    scene: &mut LevelScene,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut Renderer,
+    assets: &Assets,
+    older: &Assets,
+    archives: &[(String, Arc<CntArchive>)],
+) {
+    let changes = assets.changes_since(older);
+    let texts_changed = changes.fonts || changes.texts;
+    let changed: Vec<_> = scene
+        .texture_sources()
+        .filter(|&(_, _, (a, e))| {
+            let (archive_name, archive) = &archives[a];
+            let path = &archive.entries()[e].path;
+            changes.files.contains(&assets.rework.path_for(archive_name, path)) || (texts_changed && assets.texts.get(path).is_some())
+        })
+        .map(|(slot, _, source)| (slot, source))
+        .collect();
+    for (slot, (a, e)) in changed {
+        let (archive_name, archive) = &archives[a];
+        match assets.texture(archive_name, archive, e, false) {
+            Ok(t) => {
+                log::info!("reloaded {}", archive.entries()[e].path);
+                scene.replace_texture(device, queue, renderer, slot, t.mips);
+            }
+            Err(err) => log::warn!("{}: {err}", archive.entries()[e].path),
+        }
+    }
+}
+
+fn group_digits(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}

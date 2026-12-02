@@ -44,7 +44,7 @@ impl Gpu {
 
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
-        // the UI renderer wants a non-sRGB target; the 3D renderer will draw into its own
+        // non-sRGB: the UI and the level renderer both work in gamma space, as the game did
         let format = caps
             .formats
             .iter()

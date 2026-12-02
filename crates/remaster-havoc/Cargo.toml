@@ -5,11 +5,13 @@ version.workspace = true
 
 [dependencies]
 ab_glyph = "0.2.32"
+bytemuck = { version = "1.25.2", features = ["derive"] }
 dirs = "7.0.0"
 egui = "0.38.0"
 egui-wgpu = "0.38.0"
 egui-winit = "0.38.0"
 env_logger = "0.11.12"
+glam = { version = "0.34.3", features = ["bytemuck"] }
 log = "0.4.35"
 png = "0.18.1"
 pollster = "1.0.3"

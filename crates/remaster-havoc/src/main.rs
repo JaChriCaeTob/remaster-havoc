@@ -6,10 +6,12 @@ mod capture;
 mod data;
 mod fonts;
 mod gpu;
+mod render;
 mod rework;
 mod settings;
 mod text;
 mod ui;
+mod viewer;
 
 use std::sync::Arc;
 
@@ -29,6 +31,7 @@ struct Running {
     egui: egui::Context,
     egui_input: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
+    renderer: render::Renderer,
 }
 
 /// Developer options from the command line.
@@ -41,6 +44,13 @@ struct DevOptions {
     started: Option<std::time::Instant>,
 }
 
+/// `--camera x,y,z,yaw,pitch` (angles in degrees), as the viewer's overlay shows it.
+fn parse_camera(s: &str) -> Option<render::FlyCamera> {
+    let v: Vec<f32> = s.split(',').map(|p| p.trim().parse().ok()).collect::<Option<_>>()?;
+    let [x, y, z, yaw, pitch] = v[..] else { return None };
+    Some(render::FlyCamera::new(glam::Vec3::new(x, y, z), yaw.to_radians(), pitch.to_radians()))
+}
+
 struct App {
     settings: Settings,
     assets: assets::AssetHub,
@@ -48,6 +58,8 @@ struct App {
     fonts_installed: Option<u64>,
     data: Result<GameData, String>,
     menu: ui::Menu,
+    /// A level shown in 3D, in front of the menu.
+    view: Option<viewer::LevelView>,
     running: Option<Running>,
     dev: DevOptions,
 }
@@ -62,6 +74,7 @@ impl App {
         let assets = assets::AssetHub::new(settings.rework());
         let mut menu = ui::Menu::new(&settings);
         let mut dev = DevOptions::default();
+        let mut view = None;
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -75,10 +88,31 @@ impl App {
                 // after `--page textures`: `--select bonus` or `--select bonus/ball_water.gf`;
                 // after `--page levels`: `--select wood_10`
                 "--select" => menu.select(&args.next().unwrap_or_default()),
+                // `--view wood_10`: show a level in 3D (Esc returns to the levels page)
+                "--view" => {
+                    let name = args.next().unwrap_or_default();
+                    match &data {
+                        Ok(d) if d.levels.iter().any(|l| l.eq_ignore_ascii_case(&name)) => {
+                            menu.open("levels", &data, &assets.current());
+                            menu.select(&name);
+                            view = Some(viewer::LevelView::open(&name, d, assets.current()));
+                        }
+                        Ok(_) => log::warn!("no level named {name}"),
+                        Err(e) => log::warn!("{e}"),
+                    }
+                }
+                // after `--view`: `--camera x,y,z,yaw,pitch`
+                "--camera" => match args.next().as_deref().and_then(parse_camera) {
+                    Some(camera) => match &mut view {
+                        Some(v) => v.set_camera(camera),
+                        None => log::warn!("--camera goes after --view"),
+                    },
+                    None => log::warn!("--camera wants x,y,z,yaw,pitch"),
+                },
                 other => log::warn!("unknown option {other}"),
             }
         }
-        Self { settings, assets, fonts_installed: None, data, menu, running: None, dev }
+        Self { settings, assets, fonts_installed: None, data, menu, view, running: None, dev }
     }
 
     fn apply_display(&mut self) {
@@ -99,12 +133,17 @@ impl App {
             ui::theme::install_fonts(&r.egui, &assets.fonts);
             self.fonts_installed = Some(assets.fonts_version);
         }
+        if let Some(view) = &mut self.view {
+            view.update(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &assets);
+        }
         let raw_input = r.egui_input.take_egui_input(&r.window);
         let mut actions = Vec::new();
+        let mut view_action = None;
         let gpu_name = r.gpu.adapter_name.clone();
-        let (settings, data, menu) = (&mut self.settings, &self.data, &mut self.menu);
-        let mut output = r.egui.run_ui(raw_input, |ui| {
-            actions = menu.show(ui, settings, data, &assets, &gpu_name);
+        let (settings, data, menu, view) = (&mut self.settings, &self.data, &mut self.menu, &mut self.view);
+        let mut output = r.egui.run_ui(raw_input, |ui| match view {
+            Some(view) => view_action = view.ui(ui),
+            None => actions = menu.show(ui, settings, data, &assets, &gpu_name),
         });
         r.egui_input.handle_platform_output(&r.window, output.platform_output);
         let primitives = r.egui.tessellate(output.shapes, output.pixels_per_point);
@@ -115,21 +154,29 @@ impl App {
             }
         }
         if let gpu::Frame::Ready(frame) = r.gpu.acquire() {
-            let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
             let mut encoder = r.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
             let screen = egui_wgpu::ScreenDescriptor {
                 size_in_pixels: [r.gpu.config.width, r.gpu.config.height],
                 pixels_per_point: output.pixels_per_point,
             };
             let extra = r.egui_renderer.update_buffers(&r.gpu.device, &r.gpu.queue, &mut encoder, &primitives, &screen);
+            let size = (r.gpu.config.width, r.gpu.config.height);
+            let scene = self.view.as_ref().and_then(|v| Some((v, v.scene()?)));
+            if let Some((view, scene)) = scene {
+                let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
+                r.renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &target, size, scene, &camera);
+            }
+            // the UI goes over the level, when one was drawn
+            let load = if scene.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
             {
                 let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("ui"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
+                        view: &target,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
@@ -162,9 +209,17 @@ impl App {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::wait_duration(d));
         }
 
+        if let Some(viewer::ViewAction::Close) = view_action {
+            self.view = None;
+        }
         for action in actions {
             match action {
                 ui::Action::Quit => event_loop.exit(),
+                ui::Action::ViewLevel(name) => {
+                    if let Ok(d) = &self.data {
+                        self.view = Some(viewer::LevelView::open(&name, d, assets.clone()));
+                    }
+                }
                 ui::Action::SettingsChanged => {
                     self.settings.save();
                     self.apply_display();
@@ -174,6 +229,7 @@ impl App {
                     self.data = open_data(&self.settings);
                     self.assets = assets::AssetHub::new(self.settings.rework());
                     self.fonts_installed = None;
+                    self.view = None;
                     self.menu.data_changed();
                 }
             }
@@ -228,7 +284,8 @@ impl ApplicationHandler for App {
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
         let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, gpu.config.format, egui_wgpu::RendererOptions::default());
-        self.running = Some(Running { window, gpu, egui, egui_input, egui_renderer });
+        let renderer = render::Renderer::new(&gpu.device, gpu.config.format);
+        self.running = Some(Running { window, gpu, egui, egui_input, egui_renderer, renderer });
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {

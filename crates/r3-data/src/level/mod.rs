@@ -1,6 +1,6 @@
 //! Levels: the `.lvl`/`.ptr` files, read into a relocated memory image
-//! ([`memory`]), the fix header ([`fix`]), the level header and the scene
-//! graph ([`scene`]).
+//! ([`memory`]), the fix header ([`fix`]), the level header, the scene
+//! graph ([`scene`]) and the static geometry ([`geometry`]).
 //!
 //! A level is loaded together with the fix (`Gamedatabin/fix.lvl`, always
 //! loaded) and, for most levels, a transit file (`<level>/transit.lvl`, the
@@ -40,6 +40,7 @@
 //! `ptr next, ptr previous, ptr header, ptr name, u8, u8 id, u16`.
 
 pub mod fix;
+pub mod geometry;
 pub mod memory;
 pub mod scene;
 
