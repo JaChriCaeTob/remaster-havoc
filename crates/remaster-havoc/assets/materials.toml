@@ -341,3 +341,141 @@ texture = "sk8/sk8_flower3.gf"
 kind = "foliage"
 sway = 0.9
 flutter = 0.3
+
+# Cloth: flags, banners, tents and curtains that the wind moves.
+#
+# Fixed points come from the level: what touches other geometry is held (pole,
+# post, rail, ground). `pin = "top"` also holds the highest points, for things
+# that hang from their upper edge. A piece nothing holds stays a still mesh.
+#   stiffness  0..1   low flutters and folds, high is a tarp
+#   hold       0..1   pull back to the authored shape (weight and fabric memory)
+#   wind       0..3   how much the wind moves it (light fabric more)
+#   reach      units  how close to other geometry counts as touching
+
+[[material]]
+texture = 'mountain\mo_3flags.gf'
+kind = 'cloth'
+pin = 'top'
+stiffness = 0.3
+hold = 0.15
+wind = 1.2
+
+[[material]]
+texture = 'lande\mo_flag.gf'
+kind = 'cloth'
+stiffness = 0.3
+hold = 0.2
+wind = 1.2
+
+# Tents: stretched tight, they only breathe in the wind.
+
+[[material]]
+texture = 'wood/wood_tent.gf'
+kind = 'cloth'
+stiffness = 0.9
+hold = 0.45
+wind = 1.2
+
+[[material]]
+texture = 'wood/wood_tent02.gf'
+kind = 'cloth'
+stiffness = 0.9
+hold = 0.45
+wind = 1.2
+
+[[material]]
+texture = 'wood/wood_tent03.gf'
+kind = 'cloth'
+stiffness = 0.9
+hold = 0.45
+wind = 1.2
+
+[[material]]
+texture = 'wood/wood_tent04.gf'
+kind = 'cloth'
+stiffness = 0.9
+hold = 0.45
+wind = 1.2
+
+[[material]]
+texture = 'lande/lan_tente.gf'
+kind = 'cloth'
+stiffness = 0.9
+hold = 0.45
+wind = 1.2
+
+[[material]]
+texture = 'lande/lan_tente01.gf'
+kind = 'cloth'
+stiffness = 0.9
+hold = 0.45
+wind = 1.2
+
+[[material]]
+texture = 'mountain/mo_newtent01.gf'
+kind = 'cloth'
+stiffness = 0.9
+hold = 0.45
+wind = 1.2
+
+[[material]]
+texture = 'mountain/mo_newtent02.gf'
+kind = 'cloth'
+stiffness = 0.9
+hold = 0.45
+wind = 1.2
+
+[[material]]
+texture = 'mountain/mo_tent03.gf'
+kind = 'cloth'
+stiffness = 0.9
+hold = 0.45
+wind = 1.2
+
+[[material]]
+texture = 'mountain/mo_tent_snow1.gf'
+kind = 'cloth'
+stiffness = 0.9
+hold = 0.45
+wind = 1.2
+
+[[material]]
+texture = 'mountain/mo_tent_snow2.gf'
+kind = 'cloth'
+stiffness = 0.9
+hold = 0.45
+wind = 1.2
+
+# Tarps and cloths hung up outdoors.
+
+[[material]]
+texture = 'lande/lan_tissu.gf'
+kind = 'cloth'
+stiffness = 0.7
+hold = 0.3
+wind = 1.0
+
+[[material]]
+texture = 'lande/lan_tisu.gf'
+kind = 'cloth'
+stiffness = 0.7
+hold = 0.3
+wind = 1.0
+
+# Curtains hang from their rail.
+
+[[material]]
+texture = 'maraisbego/mar_curtain1.gf'
+kind = 'cloth'
+pin = 'top'
+stiffness = 0.4
+hold = 0.25
+wind = 1.0
+
+[[material]]
+texture = 'maraisbego/mar_curtain2.gf'
+kind = 'cloth'
+pin = 'top'
+stiffness = 0.4
+hold = 0.25
+wind = 1.0

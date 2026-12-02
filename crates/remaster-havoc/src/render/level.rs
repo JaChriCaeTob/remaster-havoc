@@ -18,9 +18,11 @@ use r3_data::level::memory::Ptr;
 use r3_data::level::{Level, TextureInfo};
 
 use super::characters::{CharacterRuntime, CharacterSceneData};
+use super::cloth::{self, Cloth};
 use super::environment::{Environment, Fog};
-use crate::modern::{FoliageLook, ModernLook, ModernMaterials, WaterLook};
+use crate::modern::{ClothLook, FoliageLook, ModernLook, ModernMaterials, WaterLook};
 use super::texture::{AlphaUse, TextureData};
+use super::wind::WindUniform;
 use super::{Blend, Renderer};
 
 /// Front faces wind counter-clockwise in the engine's right-handed space.
@@ -98,6 +100,26 @@ impl MaterialData {
             _ => None,
         }
     }
+
+    pub fn cloth(&self) -> Option<ClothLook> {
+        match self.modern {
+            Some(ModernLook::Cloth(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Whether other things can be fixed to a surface with this material
+    /// (cloth, water, glows and fading cards can't hold anything).
+    fn solid(&self) -> bool {
+        self.cloth().is_none() && self.water().is_none() && !self.reflective() && !self.additive && !self.weighted
+    }
+}
+
+/// A piece of cloth in the level: which vertices of the scene's vertex
+/// buffer it moves.
+pub struct ClothPiece {
+    pub cloth: Cloth,
+    pub vertices: Range<u32>,
 }
 
 pub struct DrawData {
@@ -128,6 +150,8 @@ pub struct LevelSceneData {
     pub triangles: usize,
     /// Triangles of plants that move in the wind.
     pub plant_triangles: usize,
+    /// Flags, banners, tents and curtains that the wind moves.
+    pub cloths: Vec<ClothPiece>,
     /// Texture names that couldn't be found or read.
     pub missing: Vec<String>,
     /// Fog and background colour by sector.
@@ -160,6 +184,7 @@ impl LevelSceneData {
             bounds: geo.bounds().map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi))),
             triangles: 0,
             plant_triangles: 0,
+            cloths: Vec::new(),
             missing: Vec::new(),
             environment: Environment::default(),
             texture_slots: HashMap::new(),
@@ -167,6 +192,8 @@ impl LevelSceneData {
         };
         let mut texture_slots = std::mem::take(&mut out.texture_slots);
         let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
+        // per draw: a mirrored copy (reflection built into the level)
+        let mut mirrored: Vec<bool> = Vec::new();
 
         for inst in &geo.instances {
             let mesh = &geo.meshes[&inst.mesh];
@@ -184,7 +211,8 @@ impl LevelSceneData {
                 let mut center = Vec3::ZERO;
                 // plants move in the wind; mirrored copies (reflections built into
                 // the level, flipped in Z) stay still, as they'd bend the wrong way
-                let moves = out.materials[index].foliage().is_some() && !mirrors_z(&inst.transform);
+                let flipped = mirrors_z(&inst.transform);
+                let moves = out.materials[index].foliage().is_some() && !flipped;
                 for (t, tri) in part.triangles.iter().enumerate() {
                     for (corner, &vi) in tri.iter().enumerate() {
                         let vi = vi as usize;
@@ -224,6 +252,7 @@ impl LevelSceneData {
                     let (lo, hi) = positions.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
                     let m = &out.materials[index];
                     let plane = if m.reflective() || m.water().is_some() { horizontal_plane(&positions) } else { None };
+                    mirrored.push(flipped);
                     out.draws.push(DrawData {
                         vertices: start..end,
                         material: index,
@@ -236,7 +265,50 @@ impl LevelSceneData {
             }
         }
         out.texture_slots = texture_slots;
+        out.build_cloth(&mirrored);
         out
+    }
+
+    /// Makes cloth of the parts that are cloth (`kind = "cloth"`): they are
+    /// fixed where they touch the rest of the level, see `cloth.rs`.
+    fn build_cloth(&mut self, mirrored: &[bool]) {
+        let mut made = 0;
+        let mut still = 0;
+        for draw in 0..self.draws.len() {
+            let Some(look) = self.materials[self.draws[draw].material].cloth() else { continue };
+            if mirrored[draw] {
+                continue;
+            }
+            let range = self.draws[draw].vertices.clone();
+            let corners: Vec<Vec3> = self.vertices[range.start as usize..range.end as usize].iter().map(|v| Vec3::from(v.position)).collect();
+            // what it can be fixed to: the solid triangles around it
+            let (lo, hi) = (Vec3::from(self.draws[draw].lo) - Vec3::splat(look.reach + 0.1), Vec3::from(self.draws[draw].hi) + Vec3::splat(look.reach + 0.1));
+            let mut obstacles: Vec<[Vec3; 3]> = Vec::new();
+            for (i, d) in self.draws.iter().enumerate() {
+                if i == draw || !self.materials[d.material].solid() || Vec3::from(d.lo).cmpgt(hi).any() || Vec3::from(d.hi).cmplt(lo).any() {
+                    continue;
+                }
+                for tri in self.vertices[d.vertices.start as usize..d.vertices.end as usize].chunks_exact(3) {
+                    obstacles.push([tri[0], tri[1], tri[2]].map(|v| Vec3::from(v.position)));
+                }
+            }
+            match Cloth::new(&corners, look, &obstacles) {
+                Ok(cloth) => {
+                    let (lo, hi) = cloth.reach_bounds();
+                    let d = &mut self.draws[draw];
+                    d.lo = lo.into();
+                    d.hi = hi.into();
+                    let c = cloth.centre();
+                    log::debug!("cloth at {:.1}, {:.1}, {:.1}: {} points, {} held", c.x, c.y, c.z, cloth.particles(), cloth.pins());
+                    self.cloths.push(ClothPiece { cloth, vertices: range });
+                    made += 1;
+                }
+                Err(_) => still += 1,
+            }
+        }
+        if made + still > 0 {
+            log::info!("cloth: {made} pieces move, {still} stay still (nothing holds them)");
+        }
     }
 
     /// Adds a material of a character mesh; returns its index.
@@ -452,6 +524,8 @@ pub struct LevelScene {
     uniforms: Vec<wgpu::Buffer>,
     /// Modern looks from `materials.toml` are drawn.
     modern: bool,
+    /// Cloth in the wind, with the vertices it moves.
+    cloths: Vec<ClothRuntime>,
     /// Posed characters, rebuilt every frame.
     pub dynamic_buffer: Option<wgpu::Buffer>,
     characters: Vec<CharacterRuntime>,
@@ -459,14 +533,29 @@ pub struct LevelScene {
     static_draws: usize,
 }
 
+struct ClothRuntime {
+    piece: ClothPiece,
+    /// The vertices as built; the cloth only changes their positions.
+    vertices: Vec<Vertex>,
+    /// Waiting at its authored pose (modern materials off, or never moved).
+    at_rest: bool,
+}
+
+/// Cloth farther from the eye than this (game units) isn't simulated.
+const CLOTH_RANGE: f32 = 350.0;
+
 impl LevelScene {
     pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, mut data: LevelSceneData) -> LevelScene {
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("level vertices"),
             contents: bytemuck::cast_slice(&data.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
-        // the vertices live on the GPU now
+        // cloth rewrites its own vertices; the rest of them live on the GPU only
+        let cloths = std::mem::take(&mut data.cloths)
+            .into_iter()
+            .map(|piece| ClothRuntime { vertices: data.vertices[piece.vertices.start as usize..piece.vertices.end as usize].to_vec(), piece, at_rest: true })
+            .collect();
         data.vertices = Vec::new();
         let textures = data
             .textures
@@ -495,6 +584,7 @@ impl LevelScene {
             textures,
             uniforms,
             modern: true,
+            cloths,
             dynamic_buffer: None,
             characters,
             static_draws: 0,
@@ -589,6 +679,37 @@ impl LevelScene {
             })
             .collect();
         self.static_draws = self.draws.len();
+    }
+
+    /// How many pieces of cloth move in this level.
+    pub fn cloth_count(&self) -> usize {
+        self.cloths.len()
+    }
+
+    /// Lets the cloth near the eye move in the wind and uploads where it is.
+    pub fn update_cloth(&mut self, queue: &wgpu::Queue, dt: f32, time: f32, wind: &WindUniform, eye: Vec3) {
+        for c in &mut self.cloths {
+            let active = self.modern && wind.steady[3] != 0.0 && c.piece.cloth.centre().distance(eye) < CLOTH_RANGE;
+            if !active {
+                // modern off: back to the authored pose, once
+                if !self.modern && !c.at_rest {
+                    c.piece.cloth.reset();
+                    c.at_rest = true;
+                    Self::write_cloth(queue, &self.vertex_buffer, c);
+                }
+                continue;
+            }
+            c.piece.cloth.advance(dt, time, &|p, t| cloth::air_velocity(wind, p, t));
+            c.at_rest = false;
+            Self::write_cloth(queue, &self.vertex_buffer, c);
+        }
+    }
+
+    fn write_cloth(queue: &wgpu::Queue, buffer: &wgpu::Buffer, c: &mut ClothRuntime) {
+        for (i, v) in c.vertices.iter_mut().enumerate() {
+            v.position = c.piece.cloth.corner_position(i).into();
+        }
+        queue.write_buffer(buffer, c.piece.vertices.start as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&c.vertices));
     }
 
     pub fn character_count(&self) -> usize {

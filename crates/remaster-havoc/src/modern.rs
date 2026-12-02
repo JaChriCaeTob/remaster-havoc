@@ -31,10 +31,35 @@ pub struct FoliageLook {
     pub hanging: bool,
 }
 
+/// Which points of a piece of cloth are fixed (see `render/cloth.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClothPins {
+    /// Where it touches other geometry: the pole, the post, the rail, the ground.
+    Contact,
+    /// Where it touches other geometry, and its highest points: for banners
+    /// and curtains that hang from their upper edge.
+    Top,
+}
+
+/// Cloth that the wind moves: flags, banners, tents, curtains.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClothLook {
+    /// How stiff the fabric is, 0..1: low flutters and folds, high is a tarp.
+    pub stiffness: f32,
+    /// How strongly it is pulled back to the shape the artists gave it, 0..1.
+    pub hold: f32,
+    /// How much the wind moves it: 0 not at all, 1 normal, light fabric more.
+    pub wind: f32,
+    pub pins: ClothPins,
+    /// How close to other geometry (game units) counts as touching it.
+    pub reach: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModernLook {
     Water(WaterLook),
     Foliage(FoliageLook),
+    Cloth(ClothLook),
 }
 
 #[derive(Deserialize)]
@@ -53,6 +78,11 @@ struct Entry {
     sway: Option<f32>,
     flutter: Option<f32>,
     hanging: Option<bool>,
+    stiffness: Option<f32>,
+    hold: Option<f32>,
+    wind: Option<f32>,
+    pin: Option<String>,
+    reach: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -92,6 +122,23 @@ impl ModernMaterials {
                     flutter: e.flutter.unwrap_or(0.8).clamp(0.0, 2.0),
                     hanging: e.hanging.unwrap_or(false),
                 }),
+                "cloth" => {
+                    let pins = match e.pin.as_deref().unwrap_or("contact") {
+                        "contact" => ClothPins::Contact,
+                        "top" => ClothPins::Top,
+                        other => {
+                            log::warn!("{source}: {}: unknown pin rule {other:?} (contact or top)", e.texture);
+                            continue;
+                        }
+                    };
+                    ModernLook::Cloth(ClothLook {
+                        stiffness: e.stiffness.unwrap_or(0.5).clamp(0.0, 1.0),
+                        hold: e.hold.unwrap_or(0.35).clamp(0.0, 1.0),
+                        wind: e.wind.unwrap_or(1.0).clamp(0.0, 3.0),
+                        pins,
+                        reach: e.reach.unwrap_or(0.4).clamp(0.0, 5.0),
+                    })
+                }
                 other => {
                     log::warn!("{source}: {}: unknown kind {other:?}", e.texture);
                     continue;
@@ -134,6 +181,17 @@ mod tests {
         assert_eq!((f.sway, f.flutter), (0.3, 0.8));
         let builtin = ModernMaterials::load(Path::new("/nonexistent"));
         assert!(matches!(builtin.get("wood/wood_veg02.gf"), Some(ModernLook::Foliage(_))));
+    }
+
+    #[test]
+    fn cloth_entries_parse() {
+        let mut m = ModernMaterials::default();
+        m.add("[[material]]\ntexture = 'mountain\\mo_3flags.gf'\nkind = 'cloth'\npin = 'top'\nhold = 0.2\n", "test");
+        let Some(ModernLook::Cloth(c)) = m.get("mountain/mo_3flags.gf") else { panic!() };
+        assert_eq!((c.pins, c.hold, c.stiffness), (ClothPins::Top, 0.2, 0.5));
+        // a pin rule that doesn't exist is reported, not guessed
+        m.add("[[material]]\ntexture = 'a\\b.gf'\nkind = 'cloth'\npin = 'middle'\n", "test");
+        assert!(m.get("a/b.gf").is_none());
     }
 
     /// Every texture the built-in table names exists in the game (skipped

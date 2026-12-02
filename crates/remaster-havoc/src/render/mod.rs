@@ -14,6 +14,7 @@
 pub mod camera;
 pub mod characters;
 pub mod environment;
+pub mod cloth;
 pub mod foliage;
 pub mod level;
 pub mod texture;

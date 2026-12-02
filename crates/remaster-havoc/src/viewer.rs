@@ -140,16 +140,19 @@ impl LevelView {
         if let State::Ready(scene) = &mut self.state {
             scene.set_modern(device, queue, renderer, display.modern_materials);
             scene.update_characters(device, queue, dt);
+            let wind = self.wind.as_ref().map_or(WindUniform::CALM, |w| w.uniform());
+            scene.update_cloth(queue, dt, self.shown.elapsed().as_secs_f32(), &wind, self.camera.position);
         }
         if let State::Loading(rx) = &self.state {
             match rx.try_recv() {
                 Ok(Ok(loaded)) => {
                     let scene = LevelScene::upload(device, queue, renderer, loaded.data);
                     log::info!(
-                        "{}: {} triangles ({} plants), {} draws ({} reflective surfaces), {} characters, loaded in {} ms",
+                        "{}: {} triangles ({} plants, {} pieces of cloth), {} draws ({} reflective surfaces), {} characters, loaded in {} ms",
                         self.name,
                         scene.triangles(),
                         scene.plant_triangles(),
+                        scene.cloth_count(),
                         scene.draws.len(),
                         scene.reflective_surfaces(),
                         scene.character_count(),

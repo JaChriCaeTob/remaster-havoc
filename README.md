@@ -124,6 +124,51 @@ or clump shakes around its own centre. Mirrored copies of the scene that levels
 build under water for reflections don't move, since modern water renders the
 real scene instead.
 
+### Cloth
+
+**Cloth** is flags, banners, tents, tarps and curtains that the same wind
+moves (`render/cloth.rs`). The levels hold them as plain meshes. That mesh is
+the cloth's rest pose: with no wind it is exactly what the artists made, and
+the wind displaces it while a weak pull (the cloth's weight and the fabric's
+memory of its shape) brings it back. Nothing sags, flies off or ends up where
+the artists never put it.
+
+```toml
+[[material]]
+texture = "mountain/mo_3flags.gf"
+kind = "cloth"
+pin = "top"        # which points are fixed, see below
+stiffness = 0.3    # 0..1: low flutters and folds, high is a tarp
+hold = 0.15        # 0..1: pull back to the authored shape (a tent 0.45, a banner 0.15)
+wind = 1.2         # how much the wind moves it, light fabric more
+# reach = 0.4      # how close to other geometry (units) counts as touching
+```
+
+**Fixed points** are what keeps a flag from breaking, so they are decided
+carefully, from the level itself:
+
+- **contact** (always): every point that touches other solid geometry is held:
+  the pole, the post, the curtain rail, the ground a tent is staked into.
+  Water, glows, fading cards and other cloth hold nothing.
+- **`pin = "top"`**: also the highest points, for banners and curtains that
+  hang from their upper edge.
+- A piece of cloth that nothing holds stays a still mesh, and so does any
+  loose part of a mesh that nothing holds, and cloth that is held nearly
+  everywhere (more than 70%). The level log says how many pieces move and how
+  many stay still.
+
+The solver is position based: the mesh's points are welded by position, every
+edge keeps its length, every pair of triangles that share an edge keeps from
+folding too sharply, and every free point is tethered to the pin it hangs from,
+so it can never get farther from it than the cloth itself reaches. If a point
+ever goes wrong (not a number, or far outside the cloth's reach) the piece goes
+back to its authored pose. The air pushes on each triangle with the square of
+its speed through the air, the wind comes from the same weather as the plants
+(a Rust copy of the shader's `wind_at`) with small fast eddies on top, and
+levels with strength 0 stay still. Cloth is simulated at 60 steps a second
+within 350 units of the camera. There are no collisions yet: a flag can blow
+through its pole.
+
 ### Wind in each level
 
 `assets/wind.toml` gives every level a **strength** and a **turbulence**
@@ -385,7 +430,7 @@ switch away:
 
 | Needs | Step | Modernizations |
 | --- | --- | --- |
-| The level renderer | 2 (now) | Modern water (**done**). Waterfalls, lava and acid as flowing modern surfaces. Plants swaying in the wind (**done**: gusts that roll through the level, per-level strength and turbulence; flags and cloth, banners and hanging chains would use the same wind, as a `kind = "cloth"`, still to do). Skies with moving clouds where levels have only a flat colour. Bloom on lums, lamps and glows; tone mapping and per-level colour grading; ambient occlusion; volumetric fog and light shafts in the forests. Dynamic lighting from the levels' own lights (the sectors' lamps are read now). Anti-aliasing and resolution options. The BC7 texture cache. |
+| The level renderer | 2 (now) | Modern water (**done**). Waterfalls, lava and acid as flowing modern surfaces. Plants swaying in the wind (**done**: gusts that roll through the level, per-level strength and turbulence; **cloth** done: flags, banners, tents, tarps and curtains with fixed points taken from the level, see Cloth; hanging chains and cloth collisions with characters, at step 5, still to do). Skies with moving clouds where levels have only a flat colour. Bloom on lums, lamps and glows; tone mapping and per-level colour grading; ambient occlusion; volumetric fog and light shafts in the forests. Dynamic lighting from the levels' own lights (the sectors' lamps are read now). Anti-aliasing and resolution options. The BC7 texture cache. |
 | Characters | 3 | Real-time shadows for characters (and later the level). Character lighting from the sector lights, rim light. GPU particles for lum trails, sparkles and splashes. |
 | AI scripts | 4 | Effects tied to game events: hits, power-ups and suit transformations with modern particles and screen effects. |
 | Collision, physics, Rayman | 5 | **Reactivity** (plants already sway in the wind; this adds what bodies do to them): plants that bend away when Rayman or an enemy walks through them, water ripples and splash particles from every body, footprints in snow and mud, grass that springs back. They share one interaction field around Rayman, built like the water's ripple field, that bodies push into and plants and water read. Also: the modern orbit camera with raw mouse input, movement feel options (jump buffering, coyote time), a simulation step decoupled from the frame rate for smooth play above 60 fps. |

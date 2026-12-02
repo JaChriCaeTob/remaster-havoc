@@ -49,6 +49,68 @@ impl WindUniform {
     pub const CALM: WindUniform = WindUniform { steady: [1.0, 0.0, 0.0, 0.0], extra: [0.0; 4], gusts: [[0.0; 4]; MAX_GUSTS * 2] };
 }
 
+impl WindUniform {
+    /// The wind at a point, the same as `wind_at` in `level.wgsl` (keep the two
+    /// in step): xy is the push, z how hard it blows. Things that move on the
+    /// CPU (cloth) feel the wind the plants feel.
+    pub fn at(&self, p: Vec2, time: f32) -> Vec3 {
+        let dir = Vec2::new(self.steady[0], self.steady[1]);
+        let side = Vec2::new(-dir.y, dir.x);
+        let steady = self.steady[2];
+        let turbulence = self.extra[0];
+        let gustiness = 0.45 + 1.1 * noise2((p - dir * time * 7.0) * 0.011);
+        let mut push = dir * (steady * gustiness);
+        let along = noise2(Vec2::new(p.dot(dir) * 0.045 - time * 0.9, p.dot(side) * 0.06 + 11.3)) - 0.5;
+        let across = noise2(Vec2::new(p.dot(side) * 0.05 + time * 0.7, p.dot(dir) * 0.05 + 47.1)) - 0.5;
+        push += dir * (along * 0.5 * (0.25 + steady) * (0.3 + 1.4 * turbulence));
+        push += side * (across * (0.25 + steady) * (0.1 + 1.0 * turbulence));
+        let mut blow = steady * gustiness;
+        for pair in self.gusts.chunks_exact(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if a[2] <= 0.0 {
+                continue;
+            }
+            let d = p - Vec2::new(a[0], a[1]);
+            let gdir = Vec2::new(a[3].cos(), a[3].sin());
+            let gside = Vec2::new(-gdir.y, gdir.x);
+            let u = -d.dot(gdir) / b[0];
+            let c = d.dot(gside) / b[1];
+            let rag = 0.55 + 0.9 * noise2(Vec2::new(c * 2.2 + b[2], b[2] * 0.7));
+            let across = (-c * c).exp() * rag;
+            let qa = u / 0.12;
+            let ahead = 0.18 * (-qa * qa).exp();
+            let rise = (1.0 - (-u.max(0.0) / 0.07).exp()) * (-u.max(0.0) / 0.5).exp();
+            let qr = (u - 0.95) / 0.3;
+            let rebound = -0.4 * (-qr * qr).exp();
+            let profile = if u >= 0.0 { rise + rebound } else { ahead };
+            push += gdir * (a[2] * across * profile);
+            blow += a[2] * across * (ahead + rise);
+        }
+        let soft = push / (1.0 + 0.55 * push.length());
+        soft.extend(blow.clamp(0.0, 1.6))
+    }
+}
+
+fn pcg(v: u32) -> u32 {
+    let s = v.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let w = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277_803_737);
+    (w >> 22) ^ w
+}
+
+fn hash2(x: i32, y: i32) -> f32 {
+    pcg((x as u32).wrapping_add(pcg(y as u32))) as f32 / 4_294_967_295.0
+}
+
+/// Smooth random numbers (value noise) 0..1, the same as `noise2` in `level.wgsl`.
+pub fn noise2(p: Vec2) -> f32 {
+    let (ix, iy) = (p.x.floor(), p.y.floor());
+    let (fx, fy) = (p.x - ix, p.y - iy);
+    let (ux, uy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let (ix, iy) = (ix as i32, iy as i32);
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    lerp(lerp(hash2(ix, iy), hash2(ix + 1, iy), ux), lerp(hash2(ix, iy + 1), hash2(ix + 1, iy + 1), ux), uy)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Gust {
     centre: Vec2,
@@ -304,6 +366,29 @@ mod tests {
         w.update(1.0, Vec3::ZERO);
         assert_eq!(w.uniform().steady[3], 0.0);
         assert!(w.uniform().steady[2] < 0.01);
+    }
+
+    #[test]
+    fn noise_is_smooth_and_bounded() {
+        let mut last = noise2(Vec2::new(0.0, 3.3));
+        for i in 1..2000 {
+            let n = noise2(Vec2::new(i as f32 * 0.01, 3.3));
+            assert!((0.0..=1.0).contains(&n));
+            assert!((n - last).abs() < 0.1, "jump at {i}");
+            last = n;
+        }
+        // negative coordinates work too
+        assert!((0.0..=1.0).contains(&noise2(Vec2::new(-4.7, -9.1))));
+    }
+
+    #[test]
+    fn the_wind_at_a_point_pushes_along_the_wind() {
+        let mut w = Wind::new(11, Vec3::ZERO, Climate { strength: 0.6, turbulence: 0.2 });
+        w.update(1.0, Vec3::ZERO);
+        let u = w.uniform();
+        let dir = Vec2::new(u.steady[0], u.steady[1]);
+        let mean: f32 = (0..200).map(|i| u.at(Vec2::new(i as f32 * 7.0, 40.0), 3.0).truncate().dot(dir)).sum::<f32>() / 200.0;
+        assert!(mean > 0.1, "{mean}");
     }
 
     #[test]
