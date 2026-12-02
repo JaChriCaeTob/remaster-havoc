@@ -356,6 +356,9 @@ impl Menu {
                         segmented(ui, &mut settings.display.light_shadows, &[("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)]);
                     });
                 }
+                setting(ui, "Character scripts", "Characters follow the scripts of the game: they pick behaviours and animations by themselves. Collision and physics are not in yet, so some stand oddly (Rayman falls). Off plays each one's first animation.", |ui| {
+                    toggle(ui, &mut settings.display.character_ai);
+                });
                 setting(ui, "Ambient ripples", "Small ripples now and then on modern water.", |ui| {
                     toggle(ui, &mut settings.display.ambient_ripples);
                 });

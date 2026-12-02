@@ -36,6 +36,8 @@ pub struct Display {
     pub dynamic_lights: bool,
     /// How many of the nearest lights cast shadows.
     pub light_shadows: LightShadows,
+    /// Characters follow their scripts (their AI) instead of just playing one animation.
+    pub character_ai: bool,
 }
 
 /// How many lights cast shadows.
@@ -67,7 +69,7 @@ impl Default for Settings {
 
 impl Default for Display {
     fn default() -> Self {
-        Self { fullscreen: false, vsync: true, ui_scale: 1.0, modern_materials: true, ambient_ripples: true, character_shadows: true, dynamic_lights: true, light_shadows: LightShadows::default() }
+        Self { fullscreen: false, vsync: true, ui_scale: 1.0, modern_materials: true, ambient_ripples: true, character_shadows: true, dynamic_lights: true, light_shadows: LightShadows::default(), character_ai: true }
     }
 }
 

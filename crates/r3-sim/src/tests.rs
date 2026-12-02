@@ -1,0 +1,310 @@
+//! Scripts built by hand, run in a world of a few made-up characters.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use glam::{Mat4, Vec3};
+use r3_data::level::ai::{Ai, AiModel, Behavior, DsgEntry, DsgLayout, DsgType, DsgValue, Macro, Mind, Node, NodeKind, Script};
+use r3_data::level::ai_names as names;
+use r3_data::level::memory::{FileId, Ptr};
+
+use crate::world::{ActorInit, Parts, StateInfo};
+use crate::{Value, World};
+
+fn ptr(n: u32) -> Ptr {
+    Ptr::new(FileId::Lvl, n)
+}
+
+/// A script node with the nodes under it.
+struct T(Node, Vec<T>);
+
+fn node(kind: NodeKind, param: u32, children: Vec<T>) -> T {
+    T(Node { param, ptr: None, kind, indent: 0 }, children)
+}
+
+fn index(table: &[&str], name: &str) -> u32 {
+    table.iter().position(|n| *n == name).unwrap_or_else(|| panic!("no {name} in the table")) as u32
+}
+
+fn int(i: i32) -> T {
+    node(NodeKind::Constant, i as u32, vec![])
+}
+fn real(f: f32) -> T {
+    node(NodeKind::Real, f.to_bits(), vec![])
+}
+fn var(i: u32) -> T {
+    node(NodeKind::DsgVarRef, i, vec![])
+}
+fn keyword(name: &str, children: Vec<T>) -> T {
+    node(NodeKind::KeyWord, index(names::KEYWORDS, name), children)
+}
+fn op(name: &str, children: Vec<T>) -> T {
+    node(NodeKind::Operator, index(names::OPERATORS, name), children)
+}
+fn cond(name: &str, children: Vec<T>) -> T {
+    node(NodeKind::Condition, index(names::CONDITIONS, name), children)
+}
+fn func(name: &str, children: Vec<T>) -> T {
+    node(NodeKind::Function, index(names::FUNCTIONS, name), children)
+}
+fn proc(name: &str, children: Vec<T>) -> T {
+    node(NodeKind::Procedure, index(names::PROCEDURES, name), children)
+}
+fn meta(name: &str, children: Vec<T>) -> T {
+    node(NodeKind::MetaAction, index(names::META_ACTIONS, name), children)
+}
+fn pointer(kind: NodeKind, p: Ptr) -> T {
+    T(Node { param: 0, ptr: Some(p), kind, indent: 0 }, vec![])
+}
+fn set(target: T, value: T) -> T {
+    op("Operator_Affect", vec![target, value])
+}
+/// `if (cond) { then } else { other }`
+fn branch(keyword_name: &str, condition: T, then: Vec<T>, other: Option<Vec<T>>) -> Vec<T> {
+    let mut v = vec![keyword(keyword_name, vec![condition]), keyword("Then", then)];
+    if let Some(o) = other {
+        v.push(keyword("Else", o));
+    }
+    v
+}
+
+fn script(statements: Vec<T>) -> Script {
+    fn flatten(t: T, indent: u8, out: &mut Vec<Node>) {
+        out.push(Node { indent, ..t.0 });
+        for c in t.1 {
+            flatten(c, indent + 1, out);
+        }
+    }
+    let mut nodes = Vec::new();
+    for s in statements {
+        flatten(s, 1, &mut nodes);
+    }
+    Script { nodes, end: Some(NodeKind::EndTree) }
+}
+
+/// A behaviour of one script per statement list.
+fn behavior(at: u32, scripts: Vec<Vec<T>>) -> Behavior {
+    Behavior { at: ptr(at), scripts: scripts.into_iter().map(script).collect(), schedule: None }
+}
+
+const MODEL: u32 = 0x10;
+
+fn model(rules: Vec<Behavior>, macros: Vec<Macro>, vars: &[DsgType]) -> AiModel {
+    let entries = vars.iter().enumerate().map(|(i, ty)| DsgEntry { offset: i as u32 * 4, ty: *ty, save: 0, init: 0 }).collect();
+    AiModel { at: ptr(MODEL), rules, reflexes: vec![], macros, dsg: DsgLayout { entries, defaults: vec![] }, flags: 0 }
+}
+
+fn default_value(ty: &DsgType) -> DsgValue {
+    match ty {
+        DsgType::Float => DsgValue::Float(0.0),
+        DsgType::Boolean => DsgValue::Bool(false),
+        DsgType::Perso | DsgType::Comport | DsgType::Action => DsgValue::Pointer(None),
+        DsgType::Vector => DsgValue::Vector([0.0; 3]),
+        _ => DsgValue::Int(0),
+    }
+}
+
+/// `count` characters with minds of the same model, which starts in `first`.
+fn world(model: AiModel, first: u32, count: usize, vars: &[DsgType], states: HashMap<Ptr, StateInfo>) -> World {
+    let minds = (0..count)
+        .map(|i| Mind { node: i, model: ptr(MODEL), rule: Some(ptr(first)), reflex: None, default_rule: None, default_reflex: None, values: vars.iter().map(default_value).collect(), initial: vec![] })
+        .collect();
+    let ai = Arc::new(Ai::from_parts(vec![model], minds, HashMap::new()));
+    let actors = (0..count)
+        .map(|i| ActorInit {
+            node: i,
+            data: ptr(0x1000 + i as u32 * 0x100),
+            name: format!("actor{i}"),
+            model: None,
+            family: None,
+            transform: Mat4::from_translation(Vec3::new(i as f32 * 10.0, 0.0, 0.0)),
+            state: states.keys().min().copied(),
+        })
+        .collect();
+    World::from_parts(Parts { ai, actors, states, waypoints: HashMap::new(), texts: vec![], seed: 7 })
+}
+
+fn simple(rules: Vec<Behavior>, vars: &[DsgType]) -> World {
+    world(model(rules, vec![], vars), 1, 1, vars, HashMap::new())
+}
+
+fn ticks(w: &mut World, n: usize) {
+    for _ in 0..n {
+        w.step(1.0 / 60.0);
+    }
+}
+
+fn v(w: &World, actor: usize, i: usize) -> Value {
+    w.actors[actor].mind.as_ref().unwrap().vars[i].clone()
+}
+
+#[test]
+fn assignments_take_the_size_of_the_variable() {
+    let mut w = simple(vec![behavior(1, vec![vec![set(var(0), int(300)), set(var(1), real(2.9)), set(var(2), int(5))]])], &[DsgType::UByte, DsgType::Int, DsgType::Float]);
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), Value::Int(44));
+    assert_eq!(v(&w, 0, 1), Value::Int(2));
+    assert_eq!(v(&w, 0, 2), Value::Float(5.0));
+}
+
+#[test]
+fn if_then_else_picks_a_branch() {
+    let mut body = branch("If", cond("Cond_Greater", vec![var(0), int(3)]), vec![set(var(1), int(10))], Some(vec![set(var(1), int(20))]));
+    body.insert(0, set(var(0), int(5)));
+    body.extend(branch("IfNot", cond("Cond_Greater", vec![var(0), int(3)]), vec![set(var(2), int(1))], None));
+    let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Int, DsgType::Int, DsgType::Int]);
+    ticks(&mut w, 1);
+    assert_eq!((v(&w, 0, 1), v(&w, 0, 2)), (Value::Int(10), Value::Int(0)));
+}
+
+#[test]
+fn a_loop_repeats_what_is_between_its_ends() {
+    let body = vec![proc("Boucle", vec![int(3)]), op("Operator_PlusAffect", vec![var(0), int(2)]), proc("FinBoucle", vec![]), op("Operator_PlusAffect", vec![var(1), int(1)])];
+    let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Int, DsgType::Int]);
+    ticks(&mut w, 1);
+    assert_eq!((v(&w, 0, 0), v(&w, 0, 1)), (Value::Int(6), Value::Int(1)));
+}
+
+#[test]
+fn every_script_of_a_behaviour_runs() {
+    let mut w = simple(vec![behavior(1, vec![vec![set(var(0), int(1))], vec![set(var(1), int(2))]])], &[DsgType::Int, DsgType::Int]);
+    ticks(&mut w, 1);
+    assert_eq!((v(&w, 0, 0), v(&w, 0, 1)), (Value::Int(1), Value::Int(2)));
+}
+
+#[test]
+fn nth_tick_conditions_only_hold_on_every_nth_tick() {
+    let body = branch("If4", cond("Cond_Equal", vec![int(1), int(1)]), vec![op("Operator_PlusPlusAffect", vec![var(0)])], None);
+    let other = branch("IfNot4", cond("Cond_Equal", vec![int(1), int(1)]), vec![op("Operator_PlusPlusAffect", vec![var(1)])], None);
+    let mut w = simple(vec![behavior(1, vec![body, other])], &[DsgType::Int, DsgType::Int]);
+    ticks(&mut w, 16);
+    assert_eq!((v(&w, 0, 0), v(&w, 0, 1)), (Value::Int(4), Value::Int(12)));
+}
+
+#[test]
+fn a_dot_reads_and_writes_another_characters_variables() {
+    // actor 0 copies actor 1's variable 0 into its own variable 1 and sets actor 1's variable 1
+    let other = pointer(NodeKind::PersoRef, ptr(0x1100));
+    let other2 = pointer(NodeKind::PersoRef, ptr(0x1100));
+    let body = vec![set(var(1), op("Operator_Dot", vec![other, var(0)])), set(op("Operator_Dot", vec![other2, var(1)]), int(7))];
+    let vars = [DsgType::Int, DsgType::Int];
+    let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 2, &vars, HashMap::new());
+    // actor 1 does nothing, and has a value to be read
+    w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[1].mind.as_mut().unwrap().vars[0] = Value::Int(42);
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 1), Value::Int(42));
+    assert_eq!(v(&w, 1, 1), Value::Int(7));
+}
+
+#[test]
+fn ultra_acts_on_another_character_with_arguments_from_the_caller() {
+    // actor0 runs `actor1.(ChangeOneCustomBit(var0, 1))`, so the bit is set on actor 1
+    let other = pointer(NodeKind::PersoRef, ptr(0x1100));
+    let body = vec![set(var(0), int(5)), op("Operator_Ultra", vec![other, proc("ChangeOneCustomBit", vec![var(0), int(1)])])];
+    let vars = [DsgType::Int];
+    let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 2, &vars, HashMap::new());
+    w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    ticks(&mut w, 1);
+    assert_eq!(w.actors[1].custom_bits, 1 << 5);
+    assert_eq!(w.actors[0].custom_bits, 0);
+}
+
+#[test]
+fn a_changed_behaviour_runs_from_the_next_tick() {
+    let to_second = vec![proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))])];
+    let second = vec![op("Operator_PlusAffect", vec![var(0), int(1)])];
+    let mut w = simple(vec![behavior(1, vec![to_second]), behavior(2, vec![second])], &[DsgType::Int]);
+    ticks(&mut w, 1);
+    assert_eq!(w.actors[0].mind.as_ref().unwrap().rule, Some(ptr(2)));
+    assert_eq!(w.actors[0].mind.as_ref().unwrap().prev_rule, Some(ptr(1)));
+    assert_eq!(v(&w, 0, 0), Value::Int(0));
+    ticks(&mut w, 3);
+    assert_eq!(v(&w, 0, 0), Value::Int(3));
+}
+
+#[test]
+fn a_wait_goes_on_where_the_script_stopped() {
+    // var0 = 1; wait 100 ms; var0 = 2; var1 counts how often the script got past the wait
+    let body = vec![set(var(0), int(1)), meta("TIME_FrozenWait", vec![int(100)]), set(var(0), int(2)), op("Operator_PlusPlusAffect", vec![var(1)])];
+    let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Int, DsgType::Int]);
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), Value::Int(1));
+    ticks(&mut w, 4);
+    assert_eq!((v(&w, 0, 0), v(&w, 0, 1)), (Value::Int(1), Value::Int(0)), "still waiting after 5 ticks");
+    ticks(&mut w, 2);
+    assert_eq!((v(&w, 0, 0), v(&w, 0, 1)), (Value::Int(2), Value::Int(1)), "the wait is over after about 100 ms");
+}
+
+#[test]
+fn a_wait_inside_a_block_and_a_macro_resumes_inside_them() {
+    // macro: var1 += 1; wait 50 ms; var1 += 10
+    let macro_script = script(vec![op("Operator_PlusAffect", vec![var(1), int(1)]), meta("TIME_FrozenWait", vec![int(50)]), op("Operator_PlusAffect", vec![var(1), int(10)])]);
+    let macros = vec![Macro { at: ptr(0x50), script: macro_script }];
+    // script: if (var0 == 0) { var0 = 1; macro(); var2 += 1 }
+    let call = pointer(NodeKind::SubRoutine, ptr(0x50));
+    let body = branch("If", cond("Cond_Equal", vec![var(0), int(0)]), vec![set(var(0), int(1)), call, op("Operator_PlusAffect", vec![var(2), int(1)])], None);
+    let vars = [DsgType::Int, DsgType::Int, DsgType::Int];
+    let mut w = world(model(vec![behavior(1, vec![body])], macros, &vars), 1, 1, &vars, HashMap::new());
+    ticks(&mut w, 1);
+    assert_eq!((v(&w, 0, 1), v(&w, 0, 2)), (Value::Int(1), Value::Int(0)));
+    // the condition is false now, so only a resume can get to the rest
+    ticks(&mut w, 6);
+    assert_eq!((v(&w, 0, 1), v(&w, 0, 2)), (Value::Int(11), Value::Int(1)), "{:?}", w.actors[0].mind.as_ref().unwrap().vars);
+    ticks(&mut w, 30);
+    assert_eq!((v(&w, 0, 1), v(&w, 0, 2)), (Value::Int(11), Value::Int(1)), "it ran once");
+}
+
+#[test]
+fn an_animation_ends_and_the_script_sees_it() {
+    let a = ptr(0x700);
+    let b = ptr(0x704);
+    let states: HashMap<_, _> = [(a, StateInfo { frames: 6.0, speed: 60.0, next: None, custom_bits: 0 }), (b, StateInfo { frames: 100.0, speed: 60.0, next: None, custom_bits: 0 })].into();
+    // when the animation ends, go to state b and count it
+    let body = branch(
+        "If",
+        cond("CheckActionEnd", vec![]),
+        vec![proc("ChangeAction", vec![pointer(NodeKind::ActionRef, b)]), op("Operator_PlusPlusAffect", vec![var(0)])],
+        None,
+    );
+    let vars = [DsgType::Int];
+    let mut w = world(model(vec![behavior(1, vec![body])], vec![], &vars), 1, 1, &vars, states);
+    assert_eq!(w.actors[0].state, Some(a));
+    ticks(&mut w, 5);
+    assert_eq!((w.actors[0].state, v(&w, 0, 0)), (Some(a), Value::Int(0)));
+    ticks(&mut w, 1);
+    assert_eq!((w.actors[0].state, v(&w, 0, 0)), (Some(b), Value::Int(1)));
+    assert_eq!(w.actors[0].frame, 0.0);
+    ticks(&mut w, 50);
+    assert_eq!(v(&w, 0, 0), Value::Int(1), "state b runs 100 frames");
+}
+
+#[test]
+fn what_is_not_simulated_is_counted_and_scripts_go_on() {
+    let body = vec![proc("SetColliderType", vec![int(1), int(2)]), set(var(0), int(9))];
+    let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Int]);
+    ticks(&mut w, 3);
+    assert_eq!(v(&w, 0, 0), Value::Int(9));
+    assert_eq!(w.unimplemented[&("Procedure", "SetColliderType")], 3);
+}
+
+#[test]
+fn time_functions_follow_the_clock() {
+    let body = vec![set(var(0), func("GetTime", vec![])), set(var(1), func("GetDeltaT", vec![])), set(var(2), cond("IsTimeElapsed", vec![int(0), int(100)]))];
+    let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Int, DsgType::Int, DsgType::Boolean]);
+    ticks(&mut w, 3);
+    assert_eq!(v(&w, 0, 0), Value::Int(50));
+    assert_eq!(v(&w, 0, 2), Value::Bool(false));
+    ticks(&mut w, 6);
+    assert_eq!(v(&w, 0, 2), Value::Bool(true));
+    assert!(matches!(v(&w, 0, 1), Value::Int(16 | 17)));
+}
+
+#[test]
+fn many_custom_bits_change_only_the_bits_of_the_mask() {
+    let body = vec![proc("ChangeManyCustomBits", vec![int(0b1100), int(0b0100)]), proc("ChangeOneCustomBit", vec![int(0), int(1)])];
+    let mut w = simple(vec![behavior(1, vec![body])], &[]);
+    w.actors[0].custom_bits = 0b1010;
+    ticks(&mut w, 1);
+    assert_eq!(w.actors[0].custom_bits, 0b0111);
+}

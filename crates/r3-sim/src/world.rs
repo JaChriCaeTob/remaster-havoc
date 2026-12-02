@@ -1,0 +1,421 @@
+//! The simulated level: its characters (actors), their minds and the clock
+//! the scripts run by.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use glam::{Mat3, Mat4, Vec3};
+use r3_data::level::ai::{Ai, DsgType, DsgValue, Tree};
+use r3_data::level::character::Characters;
+use r3_data::level::memory::Ptr;
+use r3_data::level::scene::{NodeId, NodeKind};
+use r3_data::level::Level;
+
+use crate::interp::Wait;
+use crate::value::Value;
+
+pub type ActorId = usize;
+
+/// What the engine knows of a state (action) of a family, for the clock.
+#[derive(Debug, Clone, Copy)]
+pub struct StateInfo {
+    /// Length of its animation in frames (0 when it has none).
+    pub frames: f32,
+    /// Frames a second.
+    pub speed: f32,
+    /// The state that follows by itself when the animation ends.
+    pub next: Option<Ptr>,
+    pub custom_bits: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Waypoint {
+    pub position: Vec3,
+    pub radius: f32,
+}
+
+/// A character as the level places it.
+#[derive(Debug, Clone)]
+pub struct ActorInit {
+    pub node: NodeId,
+    /// Where its data is: how scripts name it.
+    pub data: Ptr,
+    pub name: String,
+    pub model: Option<String>,
+    pub family: Option<String>,
+    pub transform: Mat4,
+    pub state: Option<Ptr>,
+}
+
+/// What [`World::from_parts`] is made of.
+pub struct Parts {
+    pub ai: Arc<Ai>,
+    pub actors: Vec<ActorInit>,
+    pub states: HashMap<Ptr, StateInfo>,
+    pub waypoints: HashMap<Ptr, Waypoint>,
+    pub texts: Vec<Arc<str>>,
+    /// Seeds the random numbers scripts use.
+    pub seed: u64,
+}
+
+/// A character's mind while it runs.
+#[derive(Debug, Clone)]
+pub struct MindState {
+    pub model: Ptr,
+    /// The behaviours in force (the rule and the reflex).
+    pub rule: Option<Ptr>,
+    pub reflex: Option<Ptr>,
+    /// The ones before them.
+    pub prev_rule: Option<Ptr>,
+    pub prev_reflex: Option<Ptr>,
+    pub vars: Vec<Value>,
+    pub initial: Vec<Value>,
+    /// Scripts that wait (`TIME_FrozenWait`...), by index in the behaviour.
+    pub(crate) rule_waits: Vec<Option<Wait>>,
+    pub(crate) reflex_waits: Vec<Option<Wait>>,
+    /// How often the behaviours were changed.
+    pub(crate) switches: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Actor {
+    pub node: NodeId,
+    pub data: Ptr,
+    pub name: String,
+    pub model: Option<String>,
+    pub family: Option<String>,
+    pub transform: Mat4,
+    pub speed: Vec3,
+    /// What it is doing and how far into its animation.
+    pub state: Option<Ptr>,
+    pub frame: f32,
+    /// Its animation ended (or came round) since the last tick.
+    pub action_ended: bool,
+    pub action_return: i32,
+    /// Factor on the animation's speed.
+    pub anim_rate: f32,
+    pub custom_bits: u64,
+    pub custom: HashMap<(u8, i32), Value>,
+    pub hit_points: i32,
+    pub hit_points_max: i32,
+    pub alive: bool,
+    pub mind: Option<MindState>,
+}
+
+impl Actor {
+    pub fn position(&self) -> Vec3 {
+        self.transform.w_axis.truncate()
+    }
+
+    pub fn set_position(&mut self, p: Vec3) {
+        self.transform.w_axis = p.extend(1.0);
+    }
+
+    /// The axes of its orientation, normalised.
+    pub fn rotation(&self) -> Mat3 {
+        Mat3::from_cols(self.transform.x_axis.truncate().normalize_or(Vec3::X), self.transform.y_axis.truncate().normalize_or(Vec3::Y), self.transform.z_axis.truncate().normalize_or(Vec3::Z))
+    }
+}
+
+/// What the player does with the pad and keys.
+#[derive(Debug, Clone, Default)]
+pub struct Input {
+    /// Stick: horizontal and vertical, -1 to 1.
+    pub stick: [f32; 2],
+}
+
+#[derive(Debug, Clone)]
+pub struct Clock {
+    /// Milliseconds since the level started.
+    pub time_ms: u32,
+    /// What the last tick took.
+    pub delta_ms: u32,
+    pub frame: u64,
+    seconds: f64,
+}
+
+pub struct World {
+    pub(crate) ai: Arc<Ai>,
+    pub actors: Vec<Actor>,
+    pub(crate) by_data: HashMap<Ptr, ActorId>,
+    /// The character the player plays (what scripts call `MainActor`).
+    pub main_actor: Option<ActorId>,
+    pub(crate) states: HashMap<Ptr, StateInfo>,
+    pub waypoints: HashMap<Ptr, Waypoint>,
+    pub(crate) texts: Vec<Arc<str>>,
+    pub clock: Clock,
+    pub input: Input,
+    pub(crate) rng: u64,
+    /// What scripts called that the simulation does not do yet, and how often.
+    pub unimplemented: HashMap<(&'static str, &'static str), u64>,
+    pub(crate) behaviours: HashMap<Ptr, Arc<Vec<Vec<Tree>>>>,
+    pub(crate) macros: HashMap<Ptr, Arc<Vec<Tree>>>,
+}
+
+impl World {
+    /// The level's characters with their minds, as the level starts.
+    pub fn new(level: &Level, ai: Arc<Ai>, characters: &Characters) -> World {
+        let mut actors = Vec::new();
+        let mut states = HashMap::new();
+        let model_of: HashMap<NodeId, usize> = characters.characters.iter().enumerate().map(|(i, c)| (c.node, i)).collect();
+        for c in &characters.characters {
+            let bank = &characters.banks[c.bank];
+            for (at, s) in &c.states {
+                let frames = s.animation.and_then(|a| bank.frames(a as usize)).unwrap_or(0) as f32;
+                states.entry(*at).or_insert(StateInfo { frames, speed: s.speed as f32, next: s.next.filter(|n| n != at && c.states.contains_key(n)), custom_bits: s.custom_bits });
+            }
+        }
+        for (id, node) in level.scene.nodes.iter().enumerate() {
+            let (Some(info), Some(data)) = (&node.character, node.data) else { continue };
+            if node.kind != NodeKind::Character {
+                continue;
+            }
+            let model = model_of.get(&id).map(|&i| &characters.characters[i]);
+            let transform = match model {
+                Some(m) => Mat4::from_cols_array_2d(&m.transform),
+                None => {
+                    let placement = level.header.fix_character_placements.iter().find(|(at, _)| *at == node.at).map(|(_, t)| t.columns);
+                    Mat4::from_cols_array_2d(&placement.unwrap_or_else(|| level.scene.world_transform(id)))
+                }
+            };
+            actors.push(ActorInit {
+                node: id,
+                data,
+                name: node.title(),
+                model: info.model.clone(),
+                family: info.family.clone(),
+                transform,
+                state: model.and_then(|m| m.state).or_else(|| model.and_then(|m| m.states.keys().min().copied())),
+            });
+        }
+        let texts = level.fix.languages.first().map(|l| l.texts.entries.iter().map(|t| Arc::from(t.as_str())).collect()).unwrap_or_default();
+        let waypoints = read_waypoints(level, &ai);
+        let seed = level.name.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| (h ^ b as u64).wrapping_mul(0x1000_0000_01b3));
+        World::from_parts(Parts { ai, actors, states, waypoints, texts, seed })
+    }
+
+    pub fn from_parts(parts: Parts) -> World {
+        let Parts { ai, actors: inits, states, waypoints, texts, seed } = parts;
+        let mut actors = Vec::with_capacity(inits.len());
+        let mut by_data = HashMap::new();
+        for init in inits {
+            let mind = ai.minds.iter().find(|m| m.node == init.node).and_then(|m| {
+                let model = ai.model(m.model)?;
+                let convert = |values: &[DsgValue]| -> Vec<Value> { model.dsg.entries.iter().zip(values).map(|(e, v)| Value::from_dsg(e.ty, v, &texts)).collect() };
+                let vars = convert(&m.values);
+                let initial = if m.initial.is_empty() { vars.clone() } else { convert(&m.initial) };
+                Some(MindState {
+                    model: m.model,
+                    rule: m.rule.or(m.default_rule),
+                    reflex: m.reflex.or(m.default_reflex),
+                    prev_rule: None,
+                    prev_reflex: None,
+                    vars,
+                    initial,
+                    rule_waits: Vec::new(),
+                    reflex_waits: Vec::new(),
+                    switches: 0,
+                })
+            });
+            by_data.insert(init.data, actors.len());
+            actors.push(Actor {
+                node: init.node,
+                data: init.data,
+                name: init.name,
+                model: init.model,
+                family: init.family,
+                transform: init.transform,
+                speed: Vec3::ZERO,
+                state: init.state,
+                frame: 0.0,
+                action_ended: false,
+                action_return: 0,
+                anim_rate: 1.0,
+                custom_bits: 0,
+                custom: HashMap::new(),
+                hit_points: 1,
+                hit_points_max: 1,
+                alive: true,
+                mind,
+            });
+        }
+        let main_actor = actors.iter().position(|a| a.name.eq_ignore_ascii_case("rayman")).or_else(|| actors.iter().position(|a| a.family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("rayman"))));
+        World {
+            ai,
+            actors,
+            by_data,
+            main_actor,
+            states,
+            waypoints,
+            texts,
+            clock: Clock { time_ms: 0, delta_ms: 0, frame: 0, seconds: 0.0 },
+            input: Input::default(),
+            rng: seed | 1,
+            unimplemented: HashMap::new(),
+            behaviours: HashMap::new(),
+            macros: HashMap::new(),
+        }
+    }
+
+    pub fn actor_of(&self, data: Ptr) -> Option<ActorId> {
+        self.by_data.get(&data).copied()
+    }
+
+    /// The actor with this name (a character's instance name).
+    pub fn find(&self, name: &str) -> Option<ActorId> {
+        self.actors.iter().position(|a| a.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The actor that stands for a scene node.
+    pub fn actor_for_node(&self, node: NodeId) -> Option<ActorId> {
+        self.actors.iter().position(|a| a.node == node)
+    }
+
+    /// How far into its animation an actor is `extra` seconds from the last
+    /// step, for showing steps smoothly. Stays inside the animation.
+    pub fn display_frame(&self, a: ActorId, extra: f32) -> f32 {
+        let actor = &self.actors[a];
+        match actor.state.and_then(|s| self.states.get(&s)) {
+            Some(info) if info.frames > 0.0 => (actor.frame + extra * info.speed * actor.anim_rate).min(info.frames - 0.001).max(0.0),
+            _ => actor.frame,
+        }
+    }
+
+    pub fn ai(&self) -> &Arc<Ai> {
+        &self.ai
+    }
+
+    /// Advances the simulation by `dt` seconds: animations first, then every
+    /// mind runs its behaviours once.
+    pub fn step(&mut self, dt: f32) {
+        self.clock.seconds += dt as f64;
+        let time = (self.clock.seconds * 1000.0).round() as u32;
+        self.clock.delta_ms = time.saturating_sub(self.clock.time_ms);
+        self.clock.time_ms = time;
+        self.clock.frame += 1;
+        for a in 0..self.actors.len() {
+            self.advance_animation(a, dt);
+        }
+        let ai = self.ai.clone();
+        for a in 0..self.actors.len() {
+            if self.actors[a].mind.is_some() && self.actors[a].alive {
+                self.run_mind(&ai, a);
+            }
+        }
+    }
+
+    fn advance_animation(&mut self, a: ActorId, dt: f32) {
+        let has_mind = self.actors[a].mind.is_some();
+        let actor = &mut self.actors[a];
+        actor.action_ended = false;
+        let Some(info) = actor.state.and_then(|s| self.states.get(&s)).copied() else { return };
+        if info.frames <= 0.0 {
+            return;
+        }
+        actor.frame += dt * info.speed * actor.anim_rate;
+        if actor.frame >= info.frames {
+            actor.action_ended = true;
+            match info.next {
+                // characters without a mind of their own follow the chain of states
+                Some(next) if !has_mind => {
+                    actor.state = Some(next);
+                    actor.frame = 0.0;
+                }
+                _ => actor.frame %= info.frames,
+            }
+        }
+    }
+
+    /// Puts an actor in a state, at the start of its animation.
+    pub fn change_action(&mut self, a: ActorId, state: Option<Ptr>) {
+        let Some(state) = state else { return };
+        if !self.states.contains_key(&state) {
+            return;
+        }
+        let actor = &mut self.actors[a];
+        actor.state = Some(state);
+        actor.frame = 0.0;
+        actor.action_ended = false;
+    }
+
+    pub(crate) fn random(&mut self) -> u32 {
+        // xorshift64*
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as u32
+    }
+
+    /// Notes something a script used that is not done yet.
+    pub(crate) fn missing(&mut self, kind: &'static str, name: &'static str) {
+        let n = self.unimplemented.entry((kind, name)).or_insert(0);
+        *n += 1;
+        if *n == 1 {
+            log::debug!("not simulated yet: {kind} {name}");
+        }
+    }
+
+    /// What a mind runs, with the names of the behaviours, for a debug view.
+    pub fn describe(&self, a: ActorId) -> String {
+        let actor = &self.actors[a];
+        let Some(m) = &actor.mind else { return format!("{}: no mind", actor.name) };
+        let name = |p: Option<Ptr>| p.and_then(|p| self.ai.behavior_ref(p)).map_or("none".to_string(), |r| format!("{}[{}]", if r.reflex { "reflex" } else { "rule" }, r.index));
+        format!("{}: rule {}, reflex {}", actor.name, name(m.rule), name(m.reflex))
+    }
+}
+
+/// Where scripts and variables name waypoints, and what is there: a
+/// position, then the radius.
+fn read_waypoints(level: &Level, ai: &Ai) -> HashMap<Ptr, Waypoint> {
+    let mut at = std::collections::HashSet::new();
+    let add_value = |ty: DsgType, v: &DsgValue, at: &mut std::collections::HashSet<Ptr>| match (ty, v) {
+        (DsgType::WayPoint, DsgValue::Pointer(Some(p))) => {
+            at.insert(*p);
+        }
+        (DsgType::WayPointArray, DsgValue::Array(items)) => {
+            for i in items {
+                if let DsgValue::Pointer(Some(p)) = i {
+                    at.insert(*p);
+                }
+            }
+        }
+        _ => {}
+    };
+    for mind in &ai.minds {
+        let Some(model) = ai.model(mind.model) else { continue };
+        for (e, v) in model.dsg.entries.iter().zip(&mind.values) {
+            add_value(e.ty, v, &mut at);
+        }
+        for (e, v) in model.dsg.entries.iter().zip(&mind.initial) {
+            add_value(e.ty, v, &mut at);
+        }
+    }
+    for model in ai.models.values() {
+        for b in model.rules.iter().chain(&model.reflexes) {
+            for s in &b.scripts {
+                for n in &s.nodes {
+                    if n.kind == r3_data::level::ai::NodeKind::WayPointRef {
+                        at.extend(n.ptr);
+                    }
+                }
+            }
+        }
+        for m in &model.macros {
+            for n in &m.script.nodes {
+                if n.kind == r3_data::level::ai::NodeKind::WayPointRef {
+                    at.extend(n.ptr);
+                }
+            }
+        }
+    }
+    at.into_iter()
+        .filter_map(|p| {
+            let mut c = level.memory.cursor(p);
+            let position = Vec3::new(c.f32().ok()?, c.f32().ok()?, c.f32().ok()?);
+            let radius = c.f32().ok()?;
+            (position.is_finite() && radius.is_finite()).then_some((p, Waypoint { position, radius }))
+        })
+        .collect()
+}

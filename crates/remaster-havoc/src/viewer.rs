@@ -15,7 +15,9 @@ use egui_wgpu::wgpu;
 use glam::Vec3;
 use r3_data::cnt::CntArchive;
 use r3_data::level::geometry::StaticGeometry;
+use r3_data::level::ai::Ai;
 use r3_data::level::character::Characters;
+use r3_sim::World;
 use r3_data::level::sector::Sector;
 use r3_data::level::Level;
 
@@ -143,6 +145,7 @@ impl LevelView {
             scene.set_modern(device, queue, renderer, display.modern_materials);
             scene.set_shadows(display.character_shadows);
             scene.set_lights(queue, display.dynamic_lights, display.light_shadows.slots());
+            scene.set_character_ai(display.character_ai);
             scene.update_characters(device, queue, dt, self.camera.position);
             let wind = self.wind.as_ref().map_or(WindUniform::CALM, |w| w.uniform());
             scene.update_cloth(queue, dt, self.shown.elapsed().as_secs_f32(), &wind, self.camera.position);
@@ -295,6 +298,10 @@ impl LevelView {
                         "No wind here".to_owned()
                     });
                 }
+                if let Some(world) = scene.world() {
+                    let minds = world.actors.iter().filter(|a| a.mind.is_some()).count();
+                    lines.push(format!("Scripts: {minds} characters think · {} kinds of calls not simulated yet", world.unimplemented.len()));
+                }
                 if !scene.missing().is_empty() {
                     lines.push(format!("{} textures not found", scene.missing().len()));
                 }
@@ -348,6 +355,14 @@ fn load(dir: &std::path::Path, name: &str, archives: &[(String, Arc<CntArchive>)
     let modern = ModernMaterials::load(&assets.rework.materials_file());
     let mut data = LevelSceneData::build(&level, &geo, &modern, &mut resolve);
     let characters = Characters::read(&level).map_err(|e| e.to_string())?;
+    // the scripts that drive the characters; without them the characters just play their animations
+    data.world = match Ai::read(&level) {
+        Ok(ai) => Some(World::new(&level, Arc::new(ai), &characters)),
+        Err(e) => {
+            log::warn!("{}: the characters' scripts can't be read: {e}", level.name);
+            None
+        }
+    };
     let characters = CharacterSceneData::build(&level, characters, &mut data, &modern, &mut resolve);
     data.characters = characters;
     let sectors = Sector::read_all(&level.memory, &level.scene).map_err(|e| e.to_string())?;

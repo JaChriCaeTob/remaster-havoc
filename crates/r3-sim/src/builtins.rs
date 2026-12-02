@@ -1,0 +1,393 @@
+//! What the functions, procedures and conditions the scripts call do, and
+//! the fields they read and write.
+//!
+//! Only what does not need collision, the camera, sound or the player's input
+//! is done here: those come with their own steps. A call to anything else is
+//! counted in [`World::unimplemented`] and gives a neutral value (nothing,
+//! zero, false), so scripts run on.
+
+use std::cmp::Ordering;
+
+use glam::Vec3;
+use r3_data::level::ai::{Ai, Tree};
+use r3_data::level::memory::Ptr;
+
+use crate::interp::Cx;
+use crate::value::Value;
+use crate::world::{ActorId, World};
+
+fn compare(a: &Value, b: &Value) -> Option<Ordering> {
+    let whole = |v: &Value| matches!(v, Value::Int(_) | Value::Bool(_));
+    if whole(a) && whole(b) {
+        Some(a.int().cmp(&b.int()))
+    } else {
+        a.float().partial_cmp(&b.float())
+    }
+}
+
+impl World {
+    /// The arguments of a call, evaluated in the scope of the script.
+    fn args(&mut self, ai: &Ai, t: &Tree, cx: Cx) -> Vec<Value> {
+        let scope = Cx::of(cx.scope);
+        t.children.iter().map(|c| self.eval(ai, c, scope)).collect()
+    }
+
+    fn arg_actor(&self, args: &[Value], i: usize) -> Option<ActorId> {
+        args.get(i).and_then(|v| self.actor_of_value(v))
+    }
+
+    // ---- conditions
+
+    pub(crate) fn condition(&mut self, ai: &Ai, t: &Tree, cx: Cx) -> Value {
+        let Some(name) = t.node.name() else {
+            self.missing("Condition", "of unknown number");
+            return Value::Bool(false);
+        };
+        let scope = Cx::of(cx.scope);
+        // the ones that do not look at everything
+        match name {
+            "Cond_And" => {
+                let a = t.children.first().is_some_and(|c| self.eval(ai, c, scope).truthy());
+                return Value::Bool(a && t.children.get(1).is_some_and(|c| self.eval(ai, c, scope).truthy()));
+            }
+            "Cond_Or" => {
+                let a = t.children.first().is_some_and(|c| self.eval(ai, c, scope).truthy());
+                return Value::Bool(a || t.children.get(1).is_some_and(|c| self.eval(ai, c, scope).truthy()));
+            }
+            _ => {}
+        }
+        let args = self.args(ai, t, cx);
+        let me = cx.me;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
+        let b = match name {
+            "Cond_Not" => !arg(0).truthy(),
+            "Cond_XOR" => arg(0).truthy() != arg(1).truthy(),
+            "Cond_Equal" => arg(0).same(&arg(1)),
+            "Cond_Different" => !arg(0).same(&arg(1)),
+            "Cond_Lesser" => compare(&arg(0), &arg(1)) == Some(Ordering::Less),
+            "Cond_Greater" => compare(&arg(0), &arg(1)) == Some(Ordering::Greater),
+            "Cond_LesserOrEqual" => matches!(compare(&arg(0), &arg(1)), Some(Ordering::Less | Ordering::Equal)),
+            "Cond_GreaterOrEqual" => matches!(compare(&arg(0), &arg(1)), Some(Ordering::Greater | Ordering::Equal)),
+            "IsValidObject" | "IsPersoActive" => self.arg_actor(&args, 0).is_some_and(|a| self.actors[a].alive),
+            "IsValidWayPoint" => arg(0).ptr().is_some_and(|p| self.waypoints.contains_key(&p)),
+            "IsValidAction" => arg(0).ptr().is_some_and(|p| self.states.contains_key(&p)),
+            "IsValidText" => matches!(arg(0), Value::Text(ref s) if !s.is_empty()),
+            "IsValidGraph" | "IsValidSPO" | "IsValidVMT" => arg(0).ptr().is_some(),
+            "IsInComport" | "IsInReflexComport" => {
+                let reflex = name == "IsInReflexComport";
+                let (who, comport) = if args.len() >= 2 { (self.arg_actor(&args, 0), arg(1).ptr()) } else { (Some(me), arg(0).ptr()) };
+                who.and_then(|a| self.actors[a].mind.as_ref()).is_some_and(|m| (if reflex { m.reflex } else { m.rule }) == comport && comport.is_some())
+            }
+            "IsInAction" => self.actors[me].state.is_some() && self.actors[me].state == arg(0).ptr(),
+            "CheckActionEnd" | "CheckAnimEnd" => self.actors[me].action_ended,
+            "IsCustomBitSet" => u32::try_from(arg(0).int()).ok().is_some_and(|b| b < 64 && (self.actors[me].custom_bits >> b) & 1 == 1),
+            "IsCurrentStateCustomBitSet" => self.actors[me].state.and_then(|s| self.states.get(&s)).is_some_and(|s| s.custom_bits as i32 & arg(0).int() != 0),
+            // far from the player: every character stays active
+            "IsTooFar" => false,
+            "IsTimeElapsed" => (self.clock.time_ms as i64) - (arg(0).int() as i64) >= arg(1).int() as i64,
+            "HasTheCapability" => {
+                let (v, m) = (arg(0).int(), arg(1).int());
+                v & m == m
+            }
+            "HasOneOfTheCapabilities" => arg(0).int() & arg(1).int() != 0,
+            "HasTheCapabilityNumber" => u32::try_from(arg(1).int()).ok().is_some_and(|n| n < 32 && (arg(0).int() >> n) & 1 == 1),
+            "IsNullVector" => arg(0).vector().length_squared() < 1e-12,
+            "IsInModel" => self.actors[me].mind.as_ref().is_some_and(|m| Some(m.model) == arg(0).ptr()),
+            other => {
+                // collisions, buttons, sub-animations, sound...
+                self.missing("Condition", other);
+                false
+            }
+        };
+        Value::Bool(b)
+    }
+
+    // ---- functions
+
+    pub(crate) fn function(&mut self, ai: &Ai, t: &Tree, cx: Cx) -> Value {
+        let Some(name) = t.node.name() else {
+            self.missing("Function", "of unknown number");
+            return Value::Void;
+        };
+        let scope = Cx::of(cx.scope);
+        if name == "TernOp" {
+            let pick = if t.children.first().is_some_and(|c| self.eval(ai, c, scope).truthy()) { 1 } else { 2 };
+            return t.children.get(pick).map_or(Value::Void, |c| self.eval(ai, c, scope));
+        }
+        let args = self.args(ai, t, cx);
+        let me = cx.me;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
+        let f = |i: usize| args.get(i).map_or(0.0, |v| v.float());
+        let pos_of = |this: &World, a: Option<ActorId>| a.map(|a| this.actors[a].position());
+        match name {
+            "GetTime" => Value::Int(self.clock.time_ms as i32),
+            "GetElapsedTime" => Value::Int(self.clock.time_ms as i32 - arg(0).int()),
+            "GetDeltaT" | "GetFrameLength" => Value::Int(self.clock.delta_ms as i32),
+            "GetPersoAbsolutePosition" | "GetMyAbsolutePosition" => Value::Vector(self.actors[me].position()),
+            "GetPersoSighting" => Value::Vector(self.actors[me].rotation().x_axis),
+            "GetPersoHorizon" => Value::Vector(self.actors[me].rotation().y_axis),
+            "GetPersoBanking" => Value::Vector(self.actors[me].rotation().z_axis),
+            "DistanceToPerso" | "DistanceToPersoCenter" | "DistanceXToPerso" | "DistanceYToPerso" | "DistanceZToPerso" | "DistanceXYToPerso" | "DistanceXToPersoCenter"
+            | "DistanceYToPersoCenter" | "DistanceXYToPersoCenter" => match pos_of(self, self.arg_actor(&args, 0)) {
+                Some(other) => {
+                    let d = other - self.actors[me].position();
+                    let d = if name.contains("XY") {
+                        d.truncate().extend(0.0)
+                    } else if name.contains("DistanceX") {
+                        Vec3::new(d.x, 0.0, 0.0)
+                    } else if name.contains("DistanceY") {
+                        Vec3::new(0.0, d.y, 0.0)
+                    } else if name.contains("DistanceZ") {
+                        Vec3::new(0.0, 0.0, d.z)
+                    } else {
+                        d
+                    };
+                    Value::Float(d.length())
+                }
+                None => Value::Float(1.0e6),
+            },
+            "GetAngleAroundZToPerso" => match pos_of(self, self.arg_actor(&args, 0)) {
+                Some(other) => {
+                    let d = other - self.actors[me].position();
+                    let facing = self.actors[me].rotation().x_axis;
+                    let angle = d.y.atan2(d.x) - facing.y.atan2(facing.x);
+                    Value::Float((angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI)
+                }
+                None => Value::Float(0.0),
+            },
+            "GetWPAbsolutePosition" => arg(0).ptr().and_then(|p| self.waypoints.get(&p)).map_or(Value::Vector(Vec3::ZERO), |w| Value::Vector(w.position)),
+            "GetRadiusWP" => arg(0).ptr().and_then(|p| self.waypoints.get(&p)).map_or(Value::Float(0.0), |w| Value::Float(w.radius)),
+            "DistanceToWP" => arg(0).ptr().and_then(|p| self.waypoints.get(&p)).map_or(Value::Float(1.0e6), |w| Value::Float((w.position - self.actors[me].position()).length())),
+            "GetHitPoints" => Value::Int(self.arg_actor(&args, 0).map_or(0, |a| self.actors[a].hit_points)),
+            "GetHitPointsMax" => Value::Int(self.arg_actor(&args, 0).map_or(0, |a| self.actors[a].hit_points_max)),
+            "GetOneCustomLong" => self.actors[me].custom.get(&(b'l', arg(0).int())).cloned().unwrap_or(Value::Int(0)),
+            "GetOneCustomFloat" => self.actors[me].custom.get(&(b'f', arg(0).int())).cloned().unwrap_or(Value::Float(0.0)),
+            "GetOneCustomVector" => self.actors[me].custom.get(&(b'v', arg(0).int())).cloned().unwrap_or(Value::Vector(Vec3::ZERO)),
+            "Int" => Value::Int(arg(0).float() as i32),
+            "Real" => Value::Float(arg(0).float()),
+            "RandomInt" => {
+                let (lo, hi) = (arg(0).int(), arg(1).int());
+                let (lo, hi) = (lo.min(hi), lo.max(hi));
+                Value::Int(lo + (self.random() as u64 % ((hi - lo) as u64 + 1)) as i32)
+            }
+            "RandomReal" => {
+                let (lo, hi) = (f(0), f(1));
+                Value::Float(lo + (hi - lo) * (self.random() as f32 / u32::MAX as f32))
+            }
+            "Sinus" => Value::Float(f(0).sin()),
+            "Cosinus" => Value::Float(f(0).cos()),
+            "Square" => Value::Float(f(0) * f(0)),
+            "SquareRoot" => Value::Float(f(0).max(0.0).sqrt()),
+            "DegreeToRadian" => Value::Float(f(0).to_radians()),
+            "RadianToDegree" => Value::Float(f(0).to_degrees()),
+            "MinimumReal" => Value::Float(f(0).min(f(1))),
+            "MaximumReal" => Value::Float(f(0).max(f(1))),
+            "AbsoluteValue" => match arg(0) {
+                Value::Int(i) => Value::Int(i.wrapping_abs()),
+                other => Value::Float(other.float().abs()),
+            },
+            "Sign" => Value::Float(if f(0) > 0.0 { 1.0 } else if f(0) < 0.0 { -1.0 } else { 0.0 }),
+            "LimitRealInRange" => Value::Float(f(0).clamp(f(1).min(f(2)), f(1).max(f(2)))),
+            "Modulo" => {
+                // wraps into the range
+                let (lo, hi) = (f(1), f(2));
+                let range = hi - lo;
+                Value::Float(if range > 0.0 { f(0) - range * ((f(0) - lo) / range).floor() } else { f(0) })
+            }
+            "TernSup" => if f(0) > f(1) { arg(2) } else { arg(3) },
+            "TernInf" => if f(0) < f(1) { arg(2) } else { arg(3) },
+            "AbsoluteVector" | "VecteurLocalToGlobal" => Value::Vector(self.actors[me].rotation() * arg(0).vector()),
+            "RelativeVector" | "VecteurGlobalToLocal" => Value::Vector(self.actors[me].rotation().transpose() * arg(0).vector()),
+            "Normalize" => Value::Vector(arg(0).vector().normalize_or_zero()),
+            "GetVectorNorm" => Value::Float(arg(0).vector().length()),
+            "DotProduct" => Value::Float(arg(0).vector().dot(arg(1).vector())),
+            "CrossProduct" => Value::Vector(arg(0).vector().cross(arg(1).vector())),
+            "ScaledVector" => Value::Vector(arg(0).vector() * f(1)),
+            "RotateVector" => {
+                let axis = arg(2).vector().normalize_or_zero();
+                if axis == Vec3::ZERO {
+                    arg(0)
+                } else {
+                    Value::Vector(glam::Quat::from_axis_angle(axis, f(1)) * arg(0).vector())
+                }
+            }
+            "CapabilityAtBitNumber" => Value::Int(u32::try_from(arg(0).int()).ok().filter(|n| *n < 32).map_or(0, |n| 1i32.wrapping_shl(n))),
+            other => {
+                self.missing("Function", other);
+                Value::Void
+            }
+        }
+    }
+
+    // ---- procedures
+
+    pub(crate) fn procedure(&mut self, ai: &Ai, t: &Tree, cx: Cx) -> Value {
+        let Some(name) = t.node.name() else {
+            self.missing("Procedure", "of unknown number");
+            return Value::Void;
+        };
+        if name == "SetCurrentValueAsInit" {
+            if let Some(var) = t.children.first() {
+                if let Some(mind) = self.actors[cx.scope].mind.as_mut() {
+                    if let (Some(v), Some(slot)) = (mind.vars.get(var.node.param as usize).cloned(), mind.initial.get_mut(var.node.param as usize)) {
+                        *slot = v;
+                    }
+                }
+            }
+            return Value::Void;
+        }
+        let args = self.args(ai, t, cx);
+        let me = cx.me;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
+        match name {
+            "None" | "FinBoucle" | "Boucle" => {}
+            "ChangeMyComport" => self.change_comport(me, Some(arg(0).ptr()), None),
+            "ChangeMyComportReflex" => self.change_comport(me, None, Some(arg(0).ptr())),
+            "ChangeMyComportAndMyReflex" => self.change_comport(me, Some(arg(0).ptr()), Some(arg(1).ptr())),
+            "ChangeComport" => {
+                if let Some(a) = self.arg_actor(&args, 0) {
+                    self.change_comport(a, Some(arg(1).ptr()), None);
+                }
+            }
+            "ChangeComportReflex" => {
+                if let Some(a) = self.arg_actor(&args, 0) {
+                    self.change_comport(a, None, Some(arg(1).ptr()));
+                }
+            }
+            "ChangeAction" | "ChangeActionForce" | "ChangeActionSmooth" | "ChangeActionForceSmooth" | "ChangeActionSmoothNL" | "ChangeActionForceSmoothNL" | "ChangeActionWithEvents"
+            | "ChangeActionWithEventsSmooth" | "ChangeActionWithEventsSmoothNL" | "ChangeActionSmoothProportional" | "ChangeActionSmoothSymetric" | "ChangeActionSmoothNoSpeed" => {
+                // the smooth ones blend from the old animation, which is not done yet
+                self.change_action(me, arg(0).ptr());
+            }
+            "SetActionReturn" => self.actors[me].action_return = arg(0).int(),
+            "ChangeOneCustomBit" => {
+                if let Some(bit) = u32::try_from(arg(0).int()).ok().filter(|b| *b < 64) {
+                    if arg(1).truthy() {
+                        self.actors[me].custom_bits |= 1 << bit;
+                    } else {
+                        self.actors[me].custom_bits &= !(1 << bit);
+                    }
+                }
+            }
+            "ChangeManyCustomBits" => {
+                // the bits of the mask take the value of the same bits in the second number
+                let (mask, values) = (arg(0).int() as u32 as u64, arg(1).int() as u32 as u64);
+                let a = &mut self.actors[me];
+                a.custom_bits = (a.custom_bits & !mask) | (values & mask);
+            }
+            "SetBrainComputeFrequency" => {}
+            "ChangePersoSighting" | "ChangePersoAnySighting" => {
+                let a = &mut self.actors[me];
+                let forward = arg(0).vector();
+                // the facing turns to the vector, the character stays upright
+                let forward = if name == "ChangePersoSighting" { Vec3::new(forward.x, forward.y, 0.0) } else { forward };
+                if forward.length_squared() > 1e-10 {
+                    let x = forward.normalize();
+                    let side = Vec3::Z.cross(x);
+                    let y = if side.length_squared() > 1e-8 { side.normalize() } else { a.rotation().y_axis };
+                    let z = x.cross(y);
+                    let p = a.position();
+                    a.transform = glam::Mat4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), p.extend(1.0));
+                }
+            }
+            "RotatePersoAroundZ" => {
+                let a = &mut self.actors[me];
+                let r = glam::Mat3::from_rotation_z(arg(0).float()) * a.rotation();
+                let p = a.position();
+                a.transform = glam::Mat4::from_cols(r.x_axis.extend(0.0), r.y_axis.extend(0.0), r.z_axis.extend(0.0), p.extend(1.0));
+            }
+            "ChangeOneCustomLong" => {
+                self.actors[me].custom.insert((b'l', arg(0).int()), Value::Int(arg(1).int()));
+            }
+            "ChangeOneCustomFloat" => {
+                self.actors[me].custom.insert((b'f', arg(0).int()), Value::Float(arg(1).float()));
+            }
+            "ChangeOneCustomVector" => {
+                self.actors[me].custom.insert((b'v', arg(0).int()), Value::Vector(arg(1).vector()));
+            }
+            "FixePositionPerso" | "FixePositionPersoWithInterpol" => {
+                if let Some(a) = self.arg_actor(&args, 0) {
+                    self.actors[a].set_position(arg(1).vector());
+                }
+            }
+            "SetHitPoints" => {
+                if let Some(a) = self.arg_actor(&args, 0) {
+                    self.actors[a].hit_points = arg(1).int();
+                }
+            }
+            "SetHitPointsMax" => {
+                if let Some(a) = self.arg_actor(&args, 0) {
+                    self.actors[a].hit_points_max = arg(1).int();
+                }
+            }
+            "KillPerso" | "KillPersoAndClearVariable" => {
+                if let Some(a) = self.arg_actor(&args, 0) {
+                    self.actors[a].alive = false;
+                }
+            }
+            "FactorAnimationFrameRate" => self.actors[me].anim_rate = arg(0).float().max(0.0),
+            "PrintInLogWindow" => {
+                if let Value::Text(s) = arg(0) {
+                    log::debug!("{}: {s}", self.actors[cx.scope].name);
+                }
+            }
+            other => {
+                // physics, camera, sound, text on screen...
+                self.missing("Procedure", other);
+            }
+        }
+        Value::Void
+    }
+
+    /// Puts a character in other behaviours. `None` leaves one as it is.
+    pub fn change_comport(&mut self, a: ActorId, rule: Option<Option<Ptr>>, reflex: Option<Option<Ptr>>) {
+        let Some(mind) = self.actors[a].mind.as_mut() else { return };
+        if let Some(rule) = rule {
+            mind.prev_rule = mind.rule;
+            mind.rule = rule;
+            mind.rule_waits.clear();
+        }
+        if let Some(reflex) = reflex {
+            mind.prev_reflex = mind.reflex;
+            mind.reflex = reflex;
+            mind.reflex_waits.clear();
+        }
+        mind.switches += 1;
+    }
+
+    // ---- fields
+
+    pub(crate) fn field(&mut self, name: Option<&'static str>, a: ActorId) -> Value {
+        let actor = &self.actors[a];
+        match name {
+            Some("Position") => Value::Vector(actor.position()),
+            Some("Orientation") => Value::Vector(actor.rotation().x_axis),
+            Some("Speed") => Value::Vector(actor.speed),
+            Some("NormSpeed") => Value::Float(actor.speed.length()),
+            Some("AbsoluteAxisX") => Value::Vector(actor.rotation().x_axis),
+            Some("AbsoluteAxisY") => Value::Vector(actor.rotation().y_axis),
+            Some("AbsoluteAxisZ") => Value::Vector(actor.rotation().z_axis),
+            Some("PrevComportIntell") => Value::Ptr(actor.mind.as_ref().and_then(|m| m.prev_rule)),
+            Some("PrevComportReflex") => Value::Ptr(actor.mind.as_ref().and_then(|m| m.prev_reflex)),
+            Some("ShadowScaleX") | Some("ShadowScaleY") => Value::Float(1.0),
+            Some("PadGlobalVector") => Value::Vector(Vec3::ZERO),
+            Some("PadHorizontalAxis") => Value::Float(self.input.stick[0]),
+            Some("PadVerticalAxis") => Value::Float(self.input.stick[1]),
+            Some("PadAnalogForce") | Some("PadTrueAnalogForce") => Value::Float(Vec3::new(self.input.stick[0], self.input.stick[1], 0.0).length().min(1.0)),
+            Some("PadRotationAngle") => Value::Float(self.input.stick[1].atan2(self.input.stick[0])),
+            Some("PadSector") | Some("SystemDate") | Some("SystemTime") => Value::Int(0),
+            other => {
+                self.missing("Field", other.unwrap_or("?"));
+                Value::Void
+            }
+        }
+    }
+
+    pub(crate) fn set_field(&mut self, name: Option<&'static str>, a: ActorId, value: Value) {
+        match name {
+            Some("Position") => self.actors[a].set_position(value.vector()),
+            Some("Speed") => self.actors[a].speed = value.vector(),
+            other => self.missing("Assignment to field", other.unwrap_or("?")),
+        }
+    }
+}

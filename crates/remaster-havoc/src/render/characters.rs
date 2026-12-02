@@ -12,6 +12,7 @@ use glam::{Mat4, Vec3};
 use r3_data::level::anim::AnimBank;
 use r3_data::level::character::{CharacterModel, Characters, MorphTarget};
 use r3_data::level::memory::Ptr;
+use r3_data::level::scene::NodeId;
 use r3_data::level::Level;
 
 use super::level::{LevelSceneData, TextureLookup, Vertex};
@@ -46,11 +47,22 @@ pub struct CharacterSceneData {
     lighting: Lighting,
 }
 
-/// What a character is doing: its state and how far into its animation.
+/// What a character is doing: its state and how far into its animation, and
+/// where it stands once the simulation moves it.
 #[derive(Debug, Clone, Copy)]
 pub struct CharacterRuntime {
     state: Option<Ptr>,
     frame: f32,
+    /// Instead of where the level put it.
+    transform: Option<Mat4>,
+    visible: bool,
+}
+
+impl CharacterRuntime {
+    /// Takes over what the simulation says the character does.
+    pub fn set(&mut self, state: Option<Ptr>, frame: f32, transform: Mat4, visible: bool) {
+        *self = CharacterRuntime { state, frame, transform: Some(transform), visible };
+    }
 }
 
 /// A posed character draw: material, vertex range, centre.
@@ -122,14 +134,16 @@ impl CharacterSceneData {
 
     /// Every character in its current state, at the start of its animation.
     pub fn start(&self) -> Vec<CharacterRuntime> {
-        self.characters.iter().map(|c| CharacterRuntime { state: c.state.or_else(|| c.states.keys().next().copied()), frame: 0.0 }).collect()
+        self.characters.iter().map(|c| CharacterRuntime { state: c.state.or_else(|| c.states.keys().next().copied()), frame: 0.0, transform: None, visible: true }).collect()
     }
 
-    /// Advances the animations by `dt` seconds and poses every character:
-    /// world-space vertices and their draws.
-    pub fn pose(&self, runtime: &mut [CharacterRuntime], dt: f32) -> (Vec<Vertex>, Vec<PosedDraw>) {
-        let mut vertices = Vec::new();
-        let mut draws = Vec::new();
+    /// The scene nodes the characters stand for, in the order of the runtimes.
+    pub fn nodes(&self) -> Vec<NodeId> {
+        self.characters.iter().map(|c| c.node).collect()
+    }
+
+    /// Advances the animations by `dt` seconds, for when no simulation does.
+    pub fn advance(&self, runtime: &mut [CharacterRuntime], dt: f32) {
         for (model, rt) in self.characters.iter().zip(runtime.iter_mut()) {
             let bank = &self.banks[model.bank];
             let Some(state) = rt.state.and_then(|s| model.states.get(&s)) else { continue };
@@ -146,10 +160,22 @@ impl CharacterSceneData {
                     None => rt.frame %= frames as f32,
                 }
             }
+        }
+    }
+
+    /// Poses every character: world-space vertices and their draws.
+    pub fn pose(&self, runtime: &[CharacterRuntime]) -> (Vec<Vertex>, Vec<PosedDraw>) {
+        let mut vertices = Vec::new();
+        let mut draws = Vec::new();
+        for (model, rt) in self.characters.iter().zip(runtime.iter()) {
+            if !rt.visible {
+                continue;
+            }
+            let bank = &self.banks[model.bank];
             let Some(state) = rt.state.and_then(|s| model.states.get(&s)) else { continue };
             let Some(animation) = state.animation.map(|a| a as usize) else { continue };
             let Ok(pose) = bank.pose(animation, rt.frame) else { continue };
-            let character = Mat4::from_cols_array_2d(&model.transform);
+            let character = rt.transform.unwrap_or_else(|| Mat4::from_cols_array_2d(&model.transform));
             let lit = self.lighting.at(character.w_axis.truncate());
             for (ci, channel) in pose.channels.iter().enumerate() {
                 let Some(entry) = channel.object.and_then(|o| model.objects.get(o as usize).copied().flatten()) else { continue };

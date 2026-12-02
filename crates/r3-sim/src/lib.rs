@@ -1,0 +1,15 @@
+//! The simulation of a level: its characters, the scripts that drive them and
+//! the clock they run by. The engine's rules (collision, physics, sound)
+//! come on top of this in later steps; the scripts call into them and get a
+//! neutral answer until then (see [`World::unimplemented`]).
+
+mod builtins;
+mod interp;
+mod value;
+mod world;
+
+#[cfg(test)]
+mod tests;
+
+pub use value::Value;
+pub use world::{Actor, ActorId, ActorInit, Clock, Input, MindState, Parts, StateInfo, Waypoint, World};

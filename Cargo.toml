@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/r3-data", "crates/remaster-havoc"]
+members = ["crates/r3-data", "crates/r3-sim", "crates/remaster-havoc"]
 
 [workspace.package]
 edition = "2021"

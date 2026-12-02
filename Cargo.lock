@@ -2147,6 +2147,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "r3-sim"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "log",
+ "r3-data",
+]
+
+[[package]]
 name = "range-alloc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2266,6 +2275,7 @@ dependencies = [
  "png",
  "pollster",
  "r3-data",
+ "r3-sim",
  "serde",
  "toml",
 ]

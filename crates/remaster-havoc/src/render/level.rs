@@ -16,6 +16,7 @@ use r3_data::gf::Image;
 use r3_data::level::geometry::{transform_point, Material, StaticGeometry, Wrap, ANIMATION_TIME_UNIT};
 use r3_data::level::memory::Ptr;
 use r3_data::level::{Level, TextureInfo};
+use r3_sim::{ActorId, World};
 
 use super::characters::{CharacterRuntime, CharacterSceneData};
 use super::cloth::{self, Cloth};
@@ -178,6 +179,8 @@ pub struct LevelSceneData {
     pub characters: CharacterSceneData,
     /// The point lights of the sectors (see `lights.rs`).
     pub lights: LevelLights,
+    /// The characters' minds and what they do (`r3-sim`).
+    pub world: Option<World>,
 }
 
 /// At most this many texture layers are drawn per material.
@@ -208,6 +211,7 @@ impl LevelSceneData {
             texture_slots: HashMap::new(),
             characters: CharacterSceneData::default(),
             lights: LevelLights::default(),
+            world: None,
         };
         let mut texture_slots = std::mem::take(&mut out.texture_slots);
         let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
@@ -557,6 +561,14 @@ pub struct LevelScene {
     /// Characters cast shadows (a setting).
     shadows_on: bool,
     characters: Vec<CharacterRuntime>,
+    /// The simulation of the characters, if the level's scripts could be read.
+    world: Option<World>,
+    /// The actor of each character in `characters`.
+    actor_of: Vec<Option<ActorId>>,
+    /// Time not yet simulated, seconds.
+    sim_time: f32,
+    /// The characters follow their scripts (a setting).
+    ai_on: bool,
     /// `draws` holds the level's draws first, then this frame's characters.
     static_draws: usize,
     /// The level's point lights.
@@ -570,6 +582,11 @@ struct ClothRuntime {
     /// Waiting at its authored pose (modern materials off, or never moved).
     at_rest: bool,
 }
+
+/// The scripts run at this rate, whatever the frame rate is.
+const SIM_STEP: f32 = 1.0 / 60.0;
+/// Steps taken at most in one frame.
+const MAX_SIM_STEPS: usize = 6;
 
 /// Cloth farther from the eye than this (game units) isn't simulated.
 const CLOTH_RANGE: f32 = 350.0;
@@ -606,6 +623,8 @@ impl LevelScene {
             })
             .collect();
         let characters = data.characters.start();
+        let world = data.world.take();
+        let actor_of = data.characters.nodes().iter().map(|n| world.as_ref().and_then(|w| w.actor_for_node(*n))).collect();
         let lights = SceneLights::new(device, queue, &renderer.lights, std::mem::take(&mut data.lights));
         let mut scene = LevelScene {
             vertex_buffer,
@@ -620,6 +639,10 @@ impl LevelScene {
             shadow: None,
             shadows_on: true,
             characters,
+            world,
+            actor_of,
+            sim_time: 0.0,
+            ai_on: true,
             static_draws: 0,
             lights,
         };
@@ -761,13 +784,50 @@ impl LevelScene {
         queue.write_buffer(buffer, c.piece.vertices.start as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&c.vertices));
     }
 
+    /// Steps the simulation (scripts and animation clocks) in fixed ticks and
+    /// hands what it says to the characters.
+    fn simulate(&mut self, dt: f32) {
+        let Some(world) = self.world.as_mut().filter(|_| self.ai_on) else {
+            self.data.characters.advance(&mut self.characters, dt);
+            return;
+        };
+        self.sim_time += dt;
+        let mut steps = 0;
+        while self.sim_time >= SIM_STEP && steps < MAX_SIM_STEPS {
+            world.step(SIM_STEP);
+            self.sim_time -= SIM_STEP;
+            steps += 1;
+        }
+        if steps == MAX_SIM_STEPS {
+            // too slow to catch up: drop the backlog
+            self.sim_time = 0.0;
+        }
+        for (rt, actor) in self.characters.iter_mut().zip(&self.actor_of) {
+            if let Some(a) = *actor {
+                let actor = &world.actors[a];
+                rt.set(actor.state, world.display_frame(a, self.sim_time), actor.transform, actor.alive);
+            }
+        }
+    }
+
+    /// Whether the characters follow their scripts or just play their animations.
+    pub fn set_character_ai(&mut self, on: bool) {
+        self.ai_on = on;
+    }
+
+    /// The simulation, for looking at what the characters think.
+    pub fn world(&self) -> Option<&World> {
+        self.world.as_ref()
+    }
+
     pub fn character_count(&self) -> usize {
         self.data.characters.count()
     }
 
     /// Advances and poses the characters, and uploads them for this frame.
     pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32, eye: Vec3) {
-        let (vertices, posed) = self.data.characters.pose(&mut self.characters, dt);
+        self.simulate(dt);
+        let (vertices, posed) = self.data.characters.pose(&self.characters);
         self.draws.truncate(self.static_draws);
         self.shadow = None;
         if vertices.is_empty() {

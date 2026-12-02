@@ -10,7 +10,7 @@
 //! state (0x34):       ptr next in family, ptr animation reference,
 //!                     list transitions, list prohibited states,
 //!                     0x20 ptr next state (automatic), ptr, ptr, ptr,
-//!                     u8, 0x31 u8 speed (frames a second), u8, u8
+//!                     u8 custom bits, 0x31 u8 speed (frames a second), u8, u8
 //! animation ref:      u16 frames, u8 speed, u8 channels, ptr events,
 //!                     ptr morph data, 0x0C u16 animation (in the family's
 //!                     bank), u8 events, u8
@@ -44,6 +44,8 @@ pub struct State {
     pub speed: u8,
     /// The state that follows when the animation ends.
     pub next: Option<Ptr>,
+    /// What scripts ask of the state with `IsCurrentStateCustomBitSet`.
+    pub custom_bits: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -164,12 +166,13 @@ fn read_states(mem: &Memory, family: Ptr) -> Result<HashMap<Ptr, State>> {
         let next_in_family = c.ptr()?;
         let anim_ref = c.ptr()?;
         let next = loose_ptr(mem, s.add(0x20));
+        let custom_bits = mem.cursor(s.add(0x30)).u8()?;
         let speed = mem.cursor(s.add(0x31)).u8()?;
         let animation = match anim_ref {
             Some(r) => Some(mem.cursor(r.add(0x0C)).u16()?),
             None => None,
         };
-        states.insert(s, State { at: s, animation, speed, next });
+        states.insert(s, State { at: s, animation, speed, next, custom_bits });
         at = next_in_family;
     }
     Ok(states)

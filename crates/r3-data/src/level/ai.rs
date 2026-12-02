@@ -376,6 +376,23 @@ impl Ai {
         Ok(ai)
     }
 
+    /// An AI made of given models and minds, with their behaviours and macros indexed as when read.
+    pub fn from_parts(models: Vec<AiModel>, minds: Vec<Mind>, strings: HashMap<Ptr, String>) -> Ai {
+        let mut ai = Ai { minds, strings, ..Ai::default() };
+        for model in models {
+            for (reflex, list) in [(false, &model.rules), (true, &model.reflexes)] {
+                for (index, b) in list.iter().enumerate() {
+                    ai.behaviors.insert(b.at, BehaviorRef { model: model.at, reflex, index });
+                }
+            }
+            for (index, m) in model.macros.iter().enumerate() {
+                ai.macros.insert(m.at, (model.at, index));
+            }
+            ai.models.insert(model.at, model);
+        }
+        ai
+    }
+
     pub fn model(&self, at: Ptr) -> Option<&AiModel> {
         self.models.get(&at)
     }
