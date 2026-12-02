@@ -18,7 +18,10 @@ This is a long-term project. Levels can't be played yet. So far it has:
   (**View in 3D** on the Levels page). It draws the game's materials: up to
   two texture layers, baked lighting, cut-outs, transparency, additive
   surfaces, scrolling and animated textures, reflective water and floors,
-  and each sector's fog and background colour. Characters come with step 3.
+  and each sector's fog and background colour.
+- **Characters and their scripts**: every character is drawn with the game's
+  skeletal and morph animation, and the behaviour scripts of the game run on
+  them (see Character scripts). Collision and physics are not in yet.
 - **Modern water** (Options → Display → Modern materials, on by default):
   real reflections, depth and shore foam, waves that follow each river's
   flow, and ripples where something touches the surface (see Modern
@@ -200,9 +203,11 @@ another one clearly beats it. Edges are soft (nine taps), and the surface is
 pushed along its normal by about a texel so it doesn't shadow itself.
 
 *Level lights* and *Light shadows* are in the options. Not done yet: lights
-that flicker or switch on and off (the intensity of each light is already
-there, scripts come with step 4), cloth, plants and water in the shadow maps,
-and the lights on characters and water.
+that flicker or switch on and off (each light has an intensity, but the
+scripts that would change it call `PersoLightOn`, `SetPersoLightPulse`,
+`ChangeLightIntensity` and the like on lights attached to characters, and
+those calls aren't connected to the renderer yet), cloth, plants and water in
+the shadow maps, and the lights on characters and water.
 
 ### Wind in each level
 
@@ -227,6 +232,47 @@ entries (`[default]` there sets the value for levels without one).
 | Hoodlum Headquarters (`fact_*`, `snipe_00`) | 0 | 0 |
 | The Tower of the Leptys (`tower_*`, `lept_15`) | 0.12–0.5 | 0.35–0.6 |
 | Skating courses, bonus levels, the rest | 0.2–0.4 | 0.3–0.4 |
+
+## Character scripts
+
+Every character of a level with a *mind* runs the game's own behaviour
+scripts (`r3-sim`), on a fixed clock of 60 ticks a second that is independent
+of the frame rate (the renderer blends between ticks). Each tick the animation
+clock advances first, then each active character's reflex and rule run. A
+behaviour is a list of scripts, all run from the top every tick; changing
+behaviour (`ChangeMyComport` and friends) takes effect on the next tick. A
+script can wait on a meta action (`Wait`, a timer, an animation ending): it
+suspends at that node and resumes from it, also inside blocks and macros.
+Scripts change a character's state and animation, so characters now pick their
+poses by themselves instead of looping their first one. Characters without a
+mind still follow each state's next state, as in step 3.
+
+*Character scripts* in the options switches this off: every character then
+plays the animation of its starting state and follows the next states, as in
+step 3.
+
+What the scripts reach beyond themselves comes with the later steps. Until then
+a call the simulation doesn't know does nothing and answers neutrally, and is
+counted: `run_level` lists these by how often the game's scripts make them,
+and the HUD of the viewer shows how many kinds there are. What doesn't work yet:
+
+- Everything physical: the scripts ask what a character collides with
+  (`HitByCollider`, `CollideWith…`, the colliders and the movement procedures,
+  step 5). Rayman ends up in a falling pose for lack of a floor.
+- Input (step 5), the camera calls `Cam_…`, sound `SND_…` (step 6), and the
+  HUD, text and effects (`LaunchAGO`, `JffTxt…`, step 7).
+- Waypoint networks and graphs (`Network…`, `Reseau…`): the characters that
+  take their first step from a graph, such as the snipers, wait for them.
+- Moving a character as a super object (`SetSPOCoordinates`, `RotateSPO…`),
+  its modules (`GetModule…`, `SetModuleAbsolutePosition`), and a few
+  functions whose use is still unclear (the unnamed ones, `GetTractionFactor`
+  and the neighbouring `PS2_MagicBox…` calls).
+- Changing between actions is a cut, not a blend, and sub-animations don't play.
+- `SetBrainComputeFrequency` is ignored, so every character thinks every tick
+  (about 0.2 ms a tick for the 224 characters of `wood_10`) and the activation
+  by distance isn't there yet.
+- Lights that characters carry (`PersoLightOn`, `SetPersoLightPulse`,
+  `ChangeLightIntensity`…) don't reach the renderer; see Level lights.
 
 ## The rework folder
 
@@ -337,6 +383,7 @@ The app's own menu draws its shapes in code, with colours in
 | Crate | What it does |
 | --- | --- |
 | `crates/r3-data` | Reads the game's files: CNT archives, GF textures, levels (`level/`), finding the install. No graphics dependencies. |
+| `crates/r3-sim` | The simulation of a level: its characters and the interpreter for their behaviour scripts, on a fixed 60 Hz clock. No graphics dependencies; the viewer asks it for each character's state, animation frame and place. |
 | `crates/remaster-havoc` | The application: window, GPU, menu, texture viewer, the level viewer (`viewer.rs`) and renderer (`render/`), the rework folder (`rework.rs`), fonts (`fonts.rs`), text textures (`text.rs`), and `assets.rs`, which every texture lookup goes through. |
 
 Developer options:
@@ -358,6 +405,18 @@ Developer options:
   archive; `--example gf_export -- <file.cnt> <out dir> [folder…]` writes its
   textures as PNG; `--example level_info -- <data folder> <level> [depth]`
   prints a level's header facts and scene graph.
+- The scripts have their own tools. `cargo run -p r3-data --example ai_stats --
+  [level…]` counts what the levels' minds hold (all levels without names);
+  `--example ai_dump -- <level> [character] [all]` prints a character's
+  behaviours as readable script (the characters with a mind when none is
+  named); `--example ai_sigs -- function|procedure|condition` lists how the
+  game's own scripts call each one (argument counts and kinds), and
+  `--example ai_where -- function|procedure|condition <index> [count]` shows
+  where one is used.
+  `cargo run --release -p r3-sim --example run_level -- <level> [seconds]
+  [--actors] [--watch <name>] [--rayman x,y,z]` runs a level's scripts without
+  a window, lists what each character did and which calls the simulation
+  doesn't do yet, most used first.
 - `R3_PREVIEW=<dir> cargo test -p remaster-havoc -- --ignored previews` writes
   every text texture next to its original, for tuning their style.
 
@@ -446,12 +505,49 @@ the fog (colour, start and end distance, amount at both) and the background
 colour the screen is cleared to. The renderer uses the fog of the sector the
 camera is in (highest priority, then smallest), as raymap does.
 
+### Behaviour scripts (the AI)
+
+Each character with behaviour has a *brain*, which points to a *mind*: its model
+(the behaviours it can have), its intelligence (the *reflex* and *rule* behaviour
+it is in now) and its DSG memory (the variables its scripts use, typed, with their
+starting values; 35 types, arrays included). A model lists *behaviours*
+(12 bytes: a pointer to its scripts, one to its schedule, a count), the scripts
+of a behaviour, and macros (8 bytes) the scripts call as subroutines. All 61
+levels read; as everywhere, each pointer followed is checked against the
+`.ptr` tables, and a test reads every script of every level.
+
+A script is a list of 8-byte nodes: a 4-byte parameter, 2 bytes of data, the
+indent, and the type. The indent gives the tree: the node list is a tree in
+prefix order, with statements at indent 1, so a node's children follow it at
+the next indent. An `If` has its condition as a child and is followed by
+sibling `Then` and `Else` nodes. The kinds in use: keywords (`If`,
+`Boucle`/loops, `Break`, the `IfN` timers…), operators (assign, compare, the
+arithmetic, `.` for "of that character"), conditions, functions, procedures,
+meta actions (the ones a script can wait on), constants, DSG variable
+references, and references to actions, behaviours, characters, families,
+models, waypoints, graphs, sound events and texts. Each node's index refers to
+a name table, which the game doesn't store; the names are the ones raymap lists
+(`ai_names.rs`): 37 keywords, 29 operators, 178 conditions, 876 procedures, 12
+meta actions, 20 fields and 451 functions.
+
+**The function table of raymap is five entries short for the PC game.** From
+function 209 on, the game's index is raymap's index plus five; five functions of
+the PC version aren't in its table (they are `UnnamedFunction204` to `208` here).
+This was found by looking at how each function is used: with raymap's names,
+`GetNbFrame` got graphs as arguments and function 448 did not exist. A test pins
+a few anchors (`NetworkTestTheEnds` at 203, `NetworkGetTypeOfWP` at 213,
+`GetPersoSighting` at 245, `AGO_GetHandle` at 448). The region around 226 to
+240 (`GetTractionFactor`, the `PS2_MagicBox` calls) is the least certain.
+
+The `ai_dump` example prints a level's scripts as pseudo-code, which is the quick
+way to check a reading against what a character is doing.
+
 ## Roadmap
 
 1. Level files (`.lvl`/`.ptr`): loading with pointer relocation, the scene graph. **Done** for every level; meshes, materials and the rest of each object follow in the steps that need them.
 2. Level geometry and a free camera to look around a level. **Done**: static geometry with its materials, baked light, reflective surfaces, animated textures, and sector fog with the background colour, for every level. (The PC levels have no lightmaps: no material uses the lightmap operation, and `lightmap/lm.tga` is a texture the engine fills at runtime.)
-3. Characters: meshes, skeletons and animation. **In progress**: every character with a model (3,256 in the 61 levels) is drawn in its current state with the game's skeletal animation (skinned on the CPU), looping and following each state's next state. Characters are lit by the lights of the sector they stand in (`render/lighting.rs`): its ambient light, its parallel lights (they shine along their Z axis), and the four strongest point lights at their place (spherical, hotspot and type 7 lights, full strength inside `near`, fading to nothing at `far`; the cone of spot lights is not read yet, so they act as point lights), shaded per vertex; light colours can exceed 1 or be negative, a dark light. Characters outside every sector with lights get a soft light from above. **Morph animation** (faces, mouths, wings that flap): an animation names, per channel and frame, up to ten *morph targets* with how far to go (0 to 1). A target is a *patch* in the character's object list (a visual set of kind 1: the mesh it applies to, and offsets for some of its vertices), so a morphed mesh is its vertices plus each target's offsets times its progress, applied before skinning; progress blends smoothly between frames. A test checks, for every morph in the 61 levels, that the target patches the mesh of the channel it morphs. **Shadows**: characters cast real-time shadows onto the level (`render/shadow.rs`, `shadow_map.rs`). The sun is the strongest parallel light of the sector the characters stand in (the sky light when there is none), and its share of the sector's light sets how dark a shadow is. Characters near the camera (within 90 units) are drawn into one 2048² depth map from the sun; the level shader looks it up with a nine-tap soft comparison and darkens what lies behind. The map is fitted to the characters in coarse steps and moved in whole texels, so edges don't crawl. Characters don't shadow themselves, and the level's own baked lighting casts nothing. Off with *Character shadows* in the options. Still to do: state changes driven by the AI (step 4), and lip sync from the game's sound (step 6).
-4. The behaviour scripts (AI) as an interpreter.
+3. Characters: meshes, skeletons and animation. **In progress**: every character with a model (3,256 in the 61 levels) is drawn in its current state with the game's skeletal animation (skinned on the CPU), looping and following each state's next state. Characters are lit by the lights of the sector they stand in (`render/lighting.rs`): its ambient light, its parallel lights (they shine along their Z axis), and the four strongest point lights at their place (spherical, hotspot and type 7 lights, full strength inside `near`, fading to nothing at `far`; the cone of spot lights is not read yet, so they act as point lights), shaded per vertex; light colours can exceed 1 or be negative, a dark light. Characters outside every sector with lights get a soft light from above. **Morph animation** (faces, mouths, wings that flap): an animation names, per channel and frame, up to ten *morph targets* with how far to go (0 to 1). A target is a *patch* in the character's object list (a visual set of kind 1: the mesh it applies to, and offsets for some of its vertices), so a morphed mesh is its vertices plus each target's offsets times its progress, applied before skinning; progress blends smoothly between frames. A test checks, for every morph in the 61 levels, that the target patches the mesh of the channel it morphs. **Shadows**: characters cast real-time shadows onto the level (`render/shadow.rs`, `shadow_map.rs`). The sun is the strongest parallel light of the sector the characters stand in (the sky light when there is none), and its share of the sector's light sets how dark a shadow is. Characters near the camera (within 90 units) are drawn into one 2048² depth map from the sun; the level shader looks it up with a nine-tap soft comparison and darkens what lies behind. The map is fitted to the characters in coarse steps and moved in whole texels, so edges don't crawl. Characters don't shadow themselves, and the level's own baked lighting casts nothing. Off with *Character shadows* in the options. The state changes come from the scripts (step 4); lip sync from the game's sound is still to do (step 6).
+4. The behaviour scripts (AI) as an interpreter. **Done** as far as scripts go (`r3-sim`, see Character scripts): all scripts of all 61 levels are read and run on a fixed 60 Hz clock, with suspending at waits, behaviour switches, loops, timers, characters generated from the pool of their kind, and the game's variables. Everything the scripts ask of the engine that belongs to a later step (collision, input, camera, sound, HUD, waypoint networks) does nothing and answers neutrally until then; the viewer counts those calls.
 5. Collision and physics; Rayman controls.
 6. Sound and music.
 7. Game flow: level transitions, saves, the HUD.
@@ -465,7 +561,7 @@ switch away:
 
 | Needs | Step | Modernizations |
 | --- | --- | --- |
-| The level renderer | 2 (now) | Modern water (**done**). Waterfalls, lava and acid as flowing modern surfaces. Plants swaying in the wind (**done**: gusts that roll through the level, per-level strength and turbulence; **cloth** done: flags, banners, tents, tarps and curtains with fixed points taken from the level, see Cloth; hanging chains and cloth collisions with characters, at step 5, still to do). Skies with moving clouds where levels have only a flat colour. Bloom on lums, lamps and glows; tone mapping and per-level colour grading; ambient occlusion; volumetric fog and light shafts in the forests. Dynamic lighting from the levels' own lights (**done**: real point lights with shadows, see Level lights; flicker and switching wait for step 4). Anti-aliasing and resolution options. The BC7 texture cache. |
+| The level renderer | 2 (now) | Modern water (**done**). Waterfalls, lava and acid as flowing modern surfaces. Plants swaying in the wind (**done**: gusts that roll through the level, per-level strength and turbulence; **cloth** done: flags, banners, tents, tarps and curtains with fixed points taken from the level, see Cloth; hanging chains and cloth collisions with characters, at step 5, still to do). Skies with moving clouds where levels have only a flat colour. Bloom on lums, lamps and glows; tone mapping and per-level colour grading; ambient occlusion; volumetric fog and light shafts in the forests. Dynamic lighting from the levels' own lights (**done**: real point lights with shadows, see Level lights; flicker and switching wait for the scripts' light calls to reach the renderer). Anti-aliasing and resolution options. The BC7 texture cache. |
 | Characters | 3 | Real-time shadows for characters (**done**; the level's own shadows later). Character lighting from the sector lights (**done**), spot light cones, rim light. GPU particles for lum trails, sparkles and splashes. |
 | AI scripts | 4 | Effects tied to game events: hits, power-ups and suit transformations with modern particles and screen effects. |
 | Collision, physics, Rayman | 5 | **Reactivity** (plants already sway in the wind; this adds what bodies do to them): plants that bend away when Rayman or an enemy walks through them, water ripples and splash particles from every body, footprints in snow and mud, grass that springs back. They share one interaction field around Rayman, built like the water's ripple field, that bodies push into and plants and water read. Also: the modern orbit camera with raw mouse input, movement feel options (jump buffering, coyote time), a simulation step decoupled from the frame rate for smooth play above 60 fps. |
@@ -476,11 +572,27 @@ switch away:
 Planned for later, from the level lights (see Level lights):
 
 - Lights that flicker and switch on and off. Each light already carries an
-  intensity (0 or 1); the AI scripts of step 4 change it.
+  intensity (0 or 1); the scripts' light calls (`PersoLightOn`/`Off`,
+  `SetPersoLightPulse`, `ChangeLightIntensity`, `ActivateInternalLight`…) need
+  a write path from the simulation to it.
 - Cloth, plants and water in the lights' shadow maps (only the level's static
   geometry and the characters cast now).
 - Characters and water lit by the same per-pixel lights. Characters keep their
   per-vertex lighting from the sector lights, and water has none.
+
+Planned for later, from the scripts (see Character scripts):
+
+- Waypoint networks and graphs (reading the graph structures, `Network…` and
+  `Reseau…`), so characters such as the snipers can start up.
+- With step 5: collision and the physical calls, input (`Button…`, the pad
+  fields), `Cam_…` for the camera; with step 6: `SND_…`; with step 7: `LaunchAGO`
+  and the HUD and text calls.
+- Moving characters as super objects, modules and bones, smooth blending
+  between actions, sub-animations, `SetBrainComputeFrequency` and activation
+  by distance, `ChangeActionRandom`.
+- The unnamed functions 204 to 208 and the uncertain region around 226 to 240.
+- A debug view of one character's mind (behaviour, script position, variables)
+  in the debug menu.
 
 Planned for later: a **compressed texture cache**. Reworked PNGs stay the
 format you edit; the engine converts each one once to a GPU-compressed format
