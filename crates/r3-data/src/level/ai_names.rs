@@ -80,6 +80,13 @@ pub const OPERATORS: &[&str] = &[
 ];
 
 /// Functions: values computed from the game (distances, positions, random numbers).
+///
+/// raymap's table lacks five functions of the PC game, between
+/// `NetworkTestTheEnds` and `ReseauLitCapaciteLiaisonDansGraph` (indices 204
+/// to 208, probably the "Index" variants of the network functions). Every
+/// later name is five higher than raymap has it; the scripts show it (`AGO_GetHandle`
+/// comes right after `LaunchAGO`, `GetPersoSighting` is used where a facing
+/// is wanted). They are unnamed here.
 pub const FUNCTIONS: &[&str] = &[
     "GetPersoAbsolutePosition",
     "GetMyAbsolutePosition",
@@ -285,6 +292,11 @@ pub const FUNCTIONS: &[&str] = &[
     "NetworkGetIndexOfWPInMSWay",
     "NetworkForceWPToCurrent",
     "NetworkTestTheEnds",
+    "UnnamedFunction204",
+    "UnnamedFunction205",
+    "UnnamedFunction206",
+    "UnnamedFunction207",
+    "UnnamedFunction208",
     "ReseauLitCapaciteLiaisonDansGraph",
     "ReseauChangeCapaciteLiaisonDansGraph",
     "ReseauLitPoidsLiaisonDansGraph",

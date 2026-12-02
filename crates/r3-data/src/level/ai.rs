@@ -644,8 +644,13 @@ mod tests {
     #[test]
     fn the_tables_have_the_sizes_the_game_has() {
         assert_eq!((names::KEYWORDS.len(), names::OPERATORS.len(), names::CONDITIONS.len()), (37, 29, 178));
-        assert_eq!((names::FUNCTIONS.len(), names::PROCEDURES.len(), names::FIELDS.len(), names::META_ACTIONS.len()), (446, 876, 20, 12));
+        assert_eq!((names::FUNCTIONS.len(), names::PROCEDURES.len(), names::FIELDS.len(), names::META_ACTIONS.len()), (451, 876, 20, 12));
         assert_eq!(names::KEYWORDS[16], "Then");
+        // the five functions raymap lacks sit before the network functions on graphs
+        assert_eq!(names::FUNCTIONS[203], "NetworkTestTheEnds");
+        assert_eq!(names::FUNCTIONS[213], "NetworkGetTypeOfWP");
+        assert_eq!(names::FUNCTIONS[245], "GetPersoSighting");
+        assert_eq!(names::FUNCTIONS[448], "AGO_GetHandle");
         assert_eq!(node(1, NodeKind::KeyWord, 17).name(), Some("Else"));
         assert_eq!(node(1, NodeKind::Constant, 17).name(), None);
     }
