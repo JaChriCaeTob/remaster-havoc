@@ -33,7 +33,9 @@
 //! keyframe (14):     u16 frame, u16 flags (0x80: last), u16 quaternion,
 //!                    u16 quaternion 2, u16 scale vector, u16 position vector,
 //!                    u16 interpolation (/8192)
-//! event (12), morph data (0x26): not used yet
+//! event (12): not used yet
+//! morph data (0x26): i16 channel, u16 frame, u8 count, 3 bytes, 10 × u16
+//!                    object to morph to, 10 × u8 progress (0 to 100)
 //! deformation (8):   i16 channel id, u16 bone, i16 linked channel id, u16 linked bone
 //! ```
 //!
@@ -54,6 +56,20 @@ pub struct A3d {
     pub start_deformations: u16,
     pub start_only_frames: u16,
     pub start_channels: u16,
+    pub num_morph_data: u16,
+    pub start_morph_data: u16,
+    pub num_ntto: u16,
+    pub start_ntto: u16,
+}
+
+/// A channel's mesh blends towards other objects' meshes (the same vertices
+/// in another shape: facial expressions, a mouth) at a frame of an animation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MorphData {
+    pub channel: i16,
+    pub frame: u16,
+    /// Object list index to morph to, and how far (0..1).
+    pub targets: Vec<(u16, f32)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -100,6 +116,7 @@ pub struct AnimBank {
     pub frame_keyframes: Vec<u32>,
     pub keyframes: Vec<Keyframe>,
     pub deformations: Vec<Deformation>,
+    pub morphs: Vec<MorphData>,
 }
 
 const STACKS: usize = 13;
@@ -156,6 +173,10 @@ impl AnimBank {
                         start_deformations: f[25],
                         start_only_frames: f[26],
                         start_channels: f[27],
+                        num_morph_data: f[20],
+                        start_morph_data: f[29],
+                        num_ntto: f[4],
+                        start_ntto: f[24],
                     });
                 }
             }
@@ -221,6 +242,24 @@ impl AnimBank {
                     bank.keyframes.push(Keyframe { frame, flags, quaternion, scale, position });
                 }
             }
+            if let Some((mut a, n)) = array(11)? {
+                for _ in 0..n {
+                    let channel = a.u16()? as i16;
+                    let frame = a.u16()?;
+                    let count = a.u8()? as usize;
+                    a.skip(3)?;
+                    let mut objects = [0u16; 10];
+                    for o in &mut objects {
+                        *o = a.u16()?;
+                    }
+                    let mut progress = [0u8; 10];
+                    for p in &mut progress {
+                        *p = a.u8()?;
+                    }
+                    let targets = (0..count.min(10)).map(|i| (objects[i], progress[i] as f32 / 100.0)).collect();
+                    bank.morphs.push(MorphData { channel, frame, targets });
+                }
+            }
             if let Some((mut a, n)) = array(12)? {
                 for _ in 0..n {
                     let channel = a.u16()? as i16;
@@ -244,6 +283,10 @@ pub struct ChannelPose {
     pub world: Mat4,
     /// The object list entry it draws, `None` for bones and helpers.
     pub object: Option<u16>,
+    /// Morph targets (object list entries, see `character::MorphTarget`) the
+    /// mesh blends towards at this frame, and how far (0..1): each target's
+    /// offsets, times this, are added to the mesh's vertices.
+    pub morphs: Vec<(u16, f32)>,
 }
 
 /// A posed animation: its channels, and for skinned meshes which channel
@@ -298,7 +341,28 @@ impl AnimBank {
 
             let number = *self.ntto_numbers.get(ch.ntto_number as usize + of.ntto_number as usize).ok_or_else(|| bad("NTTO number"))?;
             let (flags, object) = *self.ntto.get(number as usize).ok_or_else(|| bad("NTTO"))?;
-            out.push(ChannelPose { id: ch.id, world: IDENTITY, object: (flags & 0xFF == 0).then_some(object) });
+            out.push(ChannelPose { id: ch.id, world: IDENTITY, object: (flags & 0xFF == 0).then_some(object), morphs: Vec::new() });
+        }
+
+        // morphing: where the animation has morph data for a channel at this
+        // frame, its targets, blended with the next frame's
+        let start = a.start_morph_data as usize;
+        if let Some(list) = self.morphs.get(start..start + a.num_morph_data as usize).filter(|l| !l.is_empty()) {
+            let at = |frame: u32, id: i16| list.iter().find(|m| m.channel == id && m.frame as u32 == frame);
+            let blend = frame.fract();
+            for c in &mut out {
+                let Some(now) = at(f, c.id) else { continue };
+                let next = at((f + 1) % frames, c.id);
+                c.morphs = now
+                    .targets
+                    .iter()
+                    .map(|&(object, progress)| {
+                        let later = next.and_then(|n| n.targets.iter().find(|t| t.0 == object)).map_or(progress, |t| t.1);
+                        (object, progress + (later - progress) * blend)
+                    })
+                    .filter(|m| m.1 != 0.0)
+                    .collect();
+            }
         }
 
         // this frame's hierarchy, by channel id (several channels may share one)

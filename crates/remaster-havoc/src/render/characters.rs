@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use glam::{Mat4, Vec3};
 use r3_data::level::anim::AnimBank;
-use r3_data::level::character::{CharacterModel, Characters};
+use r3_data::level::character::{CharacterModel, Characters, MorphTarget};
 use r3_data::level::memory::Ptr;
 use r3_data::level::Level;
 
@@ -161,9 +161,12 @@ impl CharacterSceneData {
                     }
                     skin
                 };
+                // morphing (faces, mouths): the targets' offsets, before skinning
+                let morphed = (!channel.morphs.is_empty()).then(|| morph(&mesh.vertices, &channel.morphs, &model.morph_targets));
+                let source = morphed.as_deref().unwrap_or(&mesh.vertices);
                 let posed: Vec<(Vec3, Vec3)> = (0..mesh.vertices.len())
                     .map(|i| {
-                        let v = mesh.vertices[i];
+                        let v = source[i];
                         let n = mesh.normals.get(i).copied().unwrap_or(Vec3::Z);
                         match mesh.weights.get(i) {
                             Some(ws) if !mesh.bones.is_empty() => {
@@ -203,5 +206,52 @@ impl CharacterSceneData {
             }
         }
         (vertices, draws)
+    }
+}
+
+/// A mesh's vertices with morph targets applied: each target's offsets, times
+/// how far it is morphed, are added (targets add up; offsets for vertices the
+/// mesh doesn't have are ignored).
+fn morph(vertices: &[Vec3], morphs: &[(u16, f32)], targets: &HashMap<u16, MorphTarget>) -> Vec<Vec3> {
+    let mut out = vertices.to_vec();
+    for &(object, progress) in morphs {
+        let Some(target) = targets.get(&object) else { continue };
+        for &(i, offset) in &target.vertices {
+            if let Some(v) = out.get_mut(i as usize) {
+                *v += Vec3::from(offset) * progress;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn targets() -> HashMap<u16, MorphTarget> {
+        let at = Ptr::new(r3_data::level::memory::FileId::Lvl, 0);
+        HashMap::from([
+            (5, MorphTarget { mesh: at, vertices: vec![(0, [1.0, 0.0, 0.0]), (2, [0.0, 2.0, 0.0])] }),
+            (6, MorphTarget { mesh: at, vertices: vec![(0, [0.0, 0.0, 4.0]), (99, [9.0, 9.0, 9.0])] }),
+        ])
+    }
+
+    #[test]
+    fn a_morph_adds_its_offsets_by_how_far_it_goes() {
+        let base = vec![Vec3::ZERO, Vec3::ONE, Vec3::ONE];
+        let half = morph(&base, &[(5, 0.5)], &targets());
+        assert_eq!(half, vec![Vec3::new(0.5, 0.0, 0.0), Vec3::ONE, Vec3::new(1.0, 2.0, 1.0)]);
+        // not at all: the mesh as it is
+        assert_eq!(morph(&base, &[(5, 0.0)], &targets()), base);
+    }
+
+    #[test]
+    fn morphs_add_up_and_ignore_what_does_not_exist() {
+        let base = vec![Vec3::ZERO, Vec3::ONE, Vec3::ONE];
+        let both = morph(&base, &[(5, 1.0), (6, 0.25), (7, 1.0)], &targets());
+        // vertex 99 isn't in the mesh, target 7 isn't known: neither does harm
+        assert_eq!(both[0], Vec3::new(1.0, 0.0, 1.0));
+        assert_eq!(both.len(), 3);
     }
 }

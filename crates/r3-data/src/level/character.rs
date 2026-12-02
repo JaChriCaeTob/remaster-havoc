@@ -21,7 +21,9 @@
 //! ```
 //!
 //! A physical object leads to its meshes as for static geometry (visual set,
-//! most detailed LOD). Fix characters (Rayman) are placed by the level
+//! most detailed LOD). A visual set of kind 1 is a *patch*, a morph target:
+//! ptr base mesh, u32 count, ptr vertices; each vertex u16 index, u16, and
+//! 3 × f32 position (the base mesh's vertex moves there when morphed fully). Fix characters (Rayman) are placed by the level
 //! header's placement list instead of their scene node.
 
 use std::collections::HashMap;
@@ -51,6 +53,15 @@ pub struct ObjectEntry {
     pub mesh: Ptr,
 }
 
+/// A morph target: positions that some vertices of a base mesh take on.
+#[derive(Debug, Clone)]
+pub struct MorphTarget {
+    /// The mesh it applies to.
+    pub mesh: Ptr,
+    /// Vertex index and its position when fully morphed.
+    pub vertices: Vec<(u16, [f32; 3])>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CharacterModel {
     pub node: NodeId,
@@ -62,6 +73,9 @@ pub struct CharacterModel {
     pub states: HashMap<Ptr, State>,
     /// The current object list's entries, by index.
     pub objects: Vec<Option<ObjectEntry>>,
+    /// Morph targets in the object list, by entry index (animations morph
+    /// towards these).
+    pub morph_targets: HashMap<u16, MorphTarget>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -110,6 +124,7 @@ impl Characters {
 
             let states = read_states(mem, family)?;
             let mut objects = Vec::new();
+            let mut morph_targets = HashMap::new();
             if let Some(list) = object_list {
                 let mut l = mem.cursor(list);
                 l.ptr()?;
@@ -119,14 +134,20 @@ impl Characters {
                 if let Some(entries) = entries {
                     for i in 0..count {
                         let at = entries.add((i * 0x14) as u32);
-                        objects.push(read_entry(mem, at, &mut out)?);
+                        let entry = read_entry(mem, at, &mut out)?;
+                        if entry.is_none() {
+                            if let Some(target) = read_morph_target(mem, at)? {
+                                morph_targets.insert(i as u16, target);
+                            }
+                        }
+                        objects.push(entry);
                     }
                 }
             }
             let placement = level.header.fix_character_placements.iter().find(|(at, _)| *at == node.at).map(|(_, t)| t.columns);
             let transform = placement.unwrap_or_else(|| level.scene.world_transform(id));
             let state = state.filter(|s| states.contains_key(s));
-            out.characters.push(CharacterModel { node: id, transform, bank: bank.min(out.banks.len() - 1), state, states, objects });
+            out.characters.push(CharacterModel { node: id, transform, bank: bank.min(out.banks.len() - 1), state, states, objects, morph_targets });
         }
         Ok(out)
     }
@@ -192,4 +213,40 @@ fn read_entry(mem: &Memory, at: Ptr, out: &mut Characters) -> Result<Option<Obje
         out.meshes.insert(mesh_at, mesh);
     }
     Ok(Some(ObjectEntry { scale, mesh: mesh_at }))
+}
+
+/// The morph target of an object list entry whose visual set is a patch.
+fn read_morph_target(mem: &Memory, at: Ptr) -> Result<Option<MorphTarget>> {
+    let mut c = mem.cursor(at);
+    c.skip(4)?;
+    let physical = loose_ptr(mem, c.pos());
+    c.skip(4)?;
+    let a = c.u32()?;
+    c.skip(4)?;
+    let b = c.u32()?;
+    let Some(physical) = physical.filter(|_| a != 0 || b != 0) else { return Ok(None) };
+    let Some(visual_set) = mem.cursor(physical).ptr()? else { return Ok(None) };
+    let mut vs = mem.cursor(visual_set);
+    vs.u32()?;
+    let num_lods = vs.u16()?;
+    let kind = vs.u16()?;
+    if num_lods == 0 || kind != 1 {
+        return Ok(None);
+    }
+    vs.ptr()?; // LOD distances
+    let Some(lods) = vs.ptr()? else { return Ok(None) };
+    let Some(patch) = mem.cursor(lods).ptr()? else { return Ok(None) };
+    let mut p = mem.cursor(patch);
+    let Some(mesh) = p.ptr()? else { return Ok(None) };
+    let count = p.u32()? as usize;
+    let Some(vertices_at) = p.ptr()? else { return Ok(None) };
+    let mut v = mem.cursor(vertices_at);
+    let vertices = (0..count)
+        .map(|_| {
+            let index = v.u16()?;
+            v.u16()?;
+            Ok((index, [v.f32()?, v.f32()?, v.f32()?]))
+        })
+        .collect::<Result<_>>()?;
+    Ok(Some(MorphTarget { mesh, vertices }))
 }

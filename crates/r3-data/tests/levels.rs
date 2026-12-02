@@ -123,3 +123,41 @@ fn every_character_poses() {
     eprintln!("{posed_total} characters posed");
     assert!(posed_total > 1000);
 }
+
+/// Morph data of the animations names channels and morph targets; every
+/// target is a patch of the very mesh its channel draws, with vertices that
+/// exist, and the pose reports the morphs.
+#[test]
+fn morph_targets_patch_the_mesh_of_their_channel() {
+    let Some(dir) = data() else {
+        eprintln!("no installed game found, skipping");
+        return;
+    };
+    let (mut checked, mut posed) = (0, 0);
+    for name in level::level_names(&dir).unwrap() {
+        let level = Level::load(&dir, &name).unwrap();
+        let characters = Characters::read(&level).unwrap();
+        for model in &characters.characters {
+            let bank = &characters.banks[model.bank];
+            for state in model.states.values() {
+                let Some(animation) = state.animation.map(|a| a as usize) else { continue };
+                let Some(a3d) = bank.a3d.get(animation).filter(|a| a.num_morph_data > 0) else { continue };
+                for m in &bank.morphs[a3d.start_morph_data as usize..(a3d.start_morph_data + a3d.num_morph_data) as usize] {
+                    let pose = bank.pose(animation, m.frame as f32).unwrap();
+                    let channel = pose.channels.iter().find(|c| c.id == m.channel).unwrap_or_else(|| panic!("{name}: morph of channel {} not in animation {animation}", m.channel));
+                    let own = channel.object.and_then(|o| model.objects.get(o as usize).copied().flatten()).map(|e| e.mesh);
+                    for &(object, _) in &m.targets {
+                        // a few targets lie in object lists we don't read; the rest are checked
+                        let Some(target) = model.morph_targets.get(&object) else { continue };
+                        assert_eq!(Some(target.mesh), own, "{name}: animation {animation}: target {object} patches another mesh");
+                        let vertices = characters.meshes[&target.mesh].vertices.len();
+                        assert!(target.vertices.iter().all(|(i, _)| (*i as usize) < vertices), "{name}: target {object} has a vertex past the mesh");
+                        checked += 1;
+                    }
+                    posed += pose.channels.iter().map(|c| c.morphs.len()).sum::<usize>();
+                }
+            }
+        }
+    }
+    assert!(checked > 10_000 && posed > 0, "checked {checked} targets, {posed} posed morphs");
+}
