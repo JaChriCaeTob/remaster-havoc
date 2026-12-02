@@ -150,8 +150,8 @@ impl World {
             "GetElapsedTime" => Value::Int(self.clock.time_ms as i32 - arg(0).int()),
             "GetDeltaT" | "GetFrameLength" => Value::Int(self.clock.delta_ms as i32),
             "GetPersoAbsolutePosition" | "GetMyAbsolutePosition" => Value::Vector(self.actors[me].position()),
-            "GetPersoSighting" => Value::Vector(self.actors[me].rotation().x_axis),
-            "GetPersoHorizon" => Value::Vector(self.actors[me].rotation().y_axis),
+            "GetPersoSighting" => Value::Vector(self.actors[me].sighting()),
+            "GetPersoHorizon" => Value::Vector(self.actors[me].rotation().x_axis),
             "GetPersoBanking" => Value::Vector(self.actors[me].rotation().z_axis),
             "DistanceToPerso" | "DistanceToPersoCenter" | "DistanceXToPerso" | "DistanceYToPerso" | "DistanceZToPerso" | "DistanceXYToPerso" | "DistanceXToPersoCenter"
             | "DistanceYToPersoCenter" | "DistanceXYToPersoCenter" => match pos_of(self, self.arg_actor(&args, 0)) {
@@ -175,7 +175,7 @@ impl World {
             "GetAngleAroundZToPerso" => match pos_of(self, self.arg_actor(&args, 0)) {
                 Some(other) => {
                     let d = other - self.actors[me].position();
-                    let facing = self.actors[me].rotation().x_axis;
+                    let facing = self.actors[me].sighting();
                     let angle = d.y.atan2(d.x) - facing.y.atan2(facing.x);
                     Value::Float((angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI)
                 }
@@ -457,7 +457,7 @@ impl World {
         let actor = &self.actors[a];
         match name {
             Some("Position") => Value::Vector(actor.position()),
-            Some("Orientation") => Value::Vector(actor.rotation().x_axis),
+            Some("Orientation") => Value::Vector(actor.sighting()),
             Some("Speed") => Value::Vector(actor.speed),
             Some("NormSpeed") => Value::Float(actor.speed.length()),
             Some("AbsoluteAxisX") => Value::Vector(actor.rotation().x_axis),

@@ -365,7 +365,8 @@ fn a_script_moves_turns_and_hides_an_object_of_the_level() {
     assert!(w.spos[0].version > 0);
     assert_eq!(v(&w, 0, 0), Value::Vector(Vec3::new(1.0, 2.0, 3.0)));
     let facing = v(&w, 0, 1).vector();
-    assert!((facing - Vec3::Y).length() < 1e-5, "{facing:?}");
+    // it looks along −Y, turned a quarter to the left
+    assert!((facing - Vec3::X).length() < 1e-5, "{facing:?}");
     // what takes the object from where the level put it to where it is
     assert_eq!(w.spos[0].delta().w_axis.truncate(), Vec3::new(1.0, 2.0, 3.0));
 }
@@ -376,7 +377,7 @@ fn a_character_turns_about_its_own_axes() {
     let mut w = simple(vec![behavior(1, vec![body])], &[]);
     ticks(&mut w, 1);
     let r = w.actors[0].rotation();
-    // turned left, then rolled about its own forward axis
+    // turned left, then rolled about its own X axis
     assert!((r.x_axis - Vec3::Y).length() < 1e-5, "{:?}", r.x_axis);
     assert!((r.z_axis - Vec3::X).length() < 1e-5 || (r.z_axis + Vec3::X).length() < 1e-5, "{:?}", r.z_axis);
 }

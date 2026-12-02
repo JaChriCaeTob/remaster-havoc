@@ -2,8 +2,10 @@
 //! hide characters and the level's placed objects (super objects), and the
 //! vector functions the scripts use to steer.
 //!
-//! Turning is about an object's own axes (X forward, Y to its left, Z up),
-//! through its place. Moving an object by script does not look at what is in
+//! An object looks along its −Y axis (its *sighting*; scripts walk forward
+//! with a speed of (0, −1, 0), and the level's camera looks that way), X is
+//! its *horizon* and Z its *banking*, up. Turning is about an object's own
+//! axes, through its place. Moving an object by script does not look at what is in
 //! the way yet (the `Type1` calls take a list of characters to collide with:
 //! step 5).
 
@@ -39,6 +41,14 @@ pub(crate) fn turned_about(m: &Mat4, axis: Vec3, angle: f32, pivot: Vec3) -> Mat
     compose(after, at)
 }
 
+/// The matrix of an object that looks along `sighting` with its top
+/// towards `up`: X (its horizon) is the side, right-handed with Y and Z.
+fn looking(sighting: Vec3, top: Vec3, at: Vec3) -> Mat4 {
+    let y = -sighting;
+    let x = y.cross(top);
+    compose(Mat3::from_cols(x, y, x.cross(y)), at)
+}
+
 /// Faces along `forward`. An upright object (`upright`) turns about Z only;
 /// otherwise it tips to look along the vector.
 pub(crate) fn facing(m: &Mat4, forward: Vec3, upright: bool) -> Mat4 {
@@ -46,25 +56,22 @@ pub(crate) fn facing(m: &Mat4, forward: Vec3, upright: bool) -> Mat4 {
     if forward.length_squared() < 1e-10 {
         return *m;
     }
-    let x = forward.normalize();
-    let side = Vec3::Z.cross(x);
-    let y = if side.length_squared() > 1e-8 { side.normalize() } else { rot_of(m).y_axis };
-    let z = x.cross(y);
-    compose(Mat3::from_cols(x, y, z), m.w_axis.truncate())
+    let f = forward.normalize();
+    // straight up or down the top is the one it had
+    let top = if Vec3::Z.cross(f).length_squared() > 1e-8 { Vec3::Z } else { rot_of(m).z_axis };
+    looking(f, top, m.w_axis.truncate())
 }
 
 /// Faces along `sighting` with its top towards `banking`.
 pub(crate) fn oriented(m: &Mat4, sighting: Vec3, banking: Vec3) -> Mat4 {
-    let x = sighting.normalize_or_zero();
-    if x == Vec3::ZERO {
+    let f = sighting.normalize_or_zero();
+    if f == Vec3::ZERO {
         return *m;
     }
     // the top, made square with the facing
-    let top = banking - x * banking.dot(x);
-    let z = if top.length_squared() > 1e-8 { top.normalize() } else { rot_of(m).z_axis - x * rot_of(m).z_axis.dot(x) };
-    let z = z.normalize_or(Vec3::Z);
-    let y = z.cross(x);
-    compose(Mat3::from_cols(x, y, z), m.w_axis.truncate())
+    let top = banking - f * banking.dot(f);
+    let z = if top.length_squared() > 1e-8 { top.normalize() } else { rot_of(m).z_axis - f * rot_of(m).z_axis.dot(f) };
+    looking(f, z.normalize_or(Vec3::Z), m.w_axis.truncate())
 }
 
 /// The angle from `a` to `b` in degrees, seen along an axis: 0 about Z (a turn
@@ -121,8 +128,8 @@ impl World {
         let spo_axis = |this: &World, axis: fn(Mat3) -> Vec3| this.spo_arg(args, 0).map_or(Value::Vector(Vec3::ZERO), |i| Value::Vector(axis(rot_of(&this.spos[i].world))));
         Some(match name {
             "GetSPOCoordinates" => self.spo_arg(args, 0).map_or(Value::Vector(Vec3::ZERO), |i| Value::Vector(self.spos[i].world.w_axis.truncate())),
-            "GetSPOSighting" => spo_axis(self, |r| r.x_axis),
-            "GetSPOHorizon" => spo_axis(self, |r| r.y_axis),
+            "GetSPOSighting" => spo_axis(self, |r| -r.y_axis),
+            "GetSPOHorizon" => spo_axis(self, |r| r.x_axis),
             "GetSPOBanking" => spo_axis(self, |r| r.z_axis),
             // the part of the first vector that lies along the second
             "VectorContribution" => {
@@ -188,7 +195,7 @@ impl World {
             "ChangeSightingAccordingTime" => {
                 let (target, speed) = (arg(0).vector(), arg(1).float().clamp(0.0, 1.0));
                 let k = 1.0 - (1.0 - speed).powf(self.clock.delta_ms as f32 / (1000.0 / 60.0));
-                let now = self.actors[me].rotation().x_axis;
+                let now = self.actors[me].sighting();
                 let toward = Vec3::new(target.x, target.y, 0.0).normalize_or_zero();
                 if toward != Vec3::ZERO {
                     let flat = Vec3::new(now.x, now.y, 0.0).normalize_or(toward);

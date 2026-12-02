@@ -84,7 +84,7 @@ impl World {
     /// degrees of where the character faces (0 asks for none) and is none of
     /// the two to leave out.
     fn closest_waypoint(&self, a: ActorId, graph: &Graph, kind: u32, half_angle: f32, leave_out: [Option<Ptr>; 2]) -> Value {
-        let (at, facing) = (self.actors[a].position(), self.actors[a].rotation().x_axis);
+        let (at, facing) = (self.actors[a].position(), self.actors[a].sighting());
         let limit = half_angle.to_radians().cos();
         let mut best: Option<(f32, Ptr)> = None;
         for n in &graph.nodes {

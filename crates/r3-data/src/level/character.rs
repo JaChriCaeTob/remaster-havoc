@@ -9,8 +9,11 @@
 //!                     list, 0x2C list object lists, ..., 0x4E u8 animation bank
 //! state (0x34):       ptr next in family, ptr animation reference,
 //!                     list transitions, list prohibited states,
-//!                     0x20 ptr next state (automatic), ptr, ptr, ptr,
+//!                     0x20 ptr next state (automatic), 0x24 ptr mechanics, ptr, ptr,
 //!                     u8 custom bits, 0x31 u8 speed (frames a second), u8, u8
+//! mechanics:          u32 type, u32 flags, f32 gravity, f32 maximum rebound, u32,
+//!                     f32 slope limit, 3 × f32 inertia (x, y, z up), f32 tilt
+//!                     intensity, inertia, origin, 3 × f32 maximum inertia
 //! animation ref:      u16 frames, u8 speed, u8 channels, ptr events,
 //!                     ptr morph data, 0x0C u16 animation (in the family's
 //!                     bank), u8 events, u8
@@ -35,6 +38,25 @@ use super::scene::{NodeId, NodeKind};
 use super::Level;
 use crate::{Error, Result};
 
+/// What the physics does with a character in a state (the game's *mechanics
+/// ID card*). Vectors are in game axes (x, y, z up).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mechanics {
+    pub kind: u32,
+    pub flags: u32,
+    /// Downward acceleration.
+    pub gravity: f32,
+    pub max_rebound: f32,
+    /// Steepest slope that can be stood on (a cosine, 0 for none).
+    pub slope_limit: f32,
+    /// How quickly speed along each axis decays (1 keeps it).
+    pub inertia: [f32; 3],
+    pub tilt_intensity: f32,
+    pub tilt_inertia: f32,
+    pub tilt_origin: f32,
+    pub max_inertia: [f32; 3],
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct State {
     pub at: Ptr,
@@ -46,6 +68,7 @@ pub struct State {
     pub next: Option<Ptr>,
     /// What scripts ask of the state with `IsCurrentStateCustomBitSet`.
     pub custom_bits: u8,
+    pub mechanics: Option<Mechanics>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -172,10 +195,30 @@ fn read_states(mem: &Memory, family: Ptr) -> Result<HashMap<Ptr, State>> {
             Some(r) => Some(mem.cursor(r.add(0x0C)).u16()?),
             None => None,
         };
-        states.insert(s, State { at: s, animation, speed, next, custom_bits });
+        let mechanics = match loose_ptr(mem, s.add(0x24)) {
+            Some(m) => Some(read_mechanics(mem, m)?),
+            None => None,
+        };
+        states.insert(s, State { at: s, animation, speed, next, custom_bits, mechanics });
         at = next_in_family;
     }
     Ok(states)
+}
+
+fn read_mechanics(mem: &Memory, at: Ptr) -> Result<Mechanics> {
+    let mut c = mem.cursor(at);
+    let kind = c.u32()?;
+    let flags = c.u32()?;
+    let gravity = c.f32()?;
+    let max_rebound = c.f32()?;
+    c.u32()?;
+    let slope_limit = c.f32()?;
+    let inertia = [c.f32()?, c.f32()?, c.f32()?];
+    let tilt_intensity = c.f32()?;
+    let tilt_inertia = c.f32()?;
+    let tilt_origin = c.f32()?;
+    let max_inertia = [c.f32()?, c.f32()?, c.f32()?];
+    Ok(Mechanics { kind, flags, gravity, max_rebound, slope_limit, inertia, tilt_intensity, tilt_inertia, tilt_origin, max_inertia })
 }
 
 fn read_entry(mem: &Memory, at: Ptr, out: &mut Characters) -> Result<Option<ObjectEntry>> {

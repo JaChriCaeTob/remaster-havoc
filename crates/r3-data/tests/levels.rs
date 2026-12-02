@@ -161,3 +161,50 @@ fn morph_targets_patch_the_mesh_of_their_channel() {
     }
     assert!(checked > 10_000 && posed > 0, "checked {checked} targets, {posed} posed morphs");
 }
+
+#[test]
+fn every_levels_collision_geometry_reads_and_stays_inside_its_vertices() {
+    let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from).or_else(r3_data::install::guess) else {
+        eprintln!("no installed game found, skipping");
+        return;
+    };
+    let (mut triangles, mut spheres, mut boxes, mut instances) = (0usize, 0usize, 0usize, 0usize);
+    let mut with_material = 0usize;
+    let mut kinds = std::collections::BTreeMap::<u16, usize>::new();
+    for name in r3_data::level::level_names(&dir).unwrap() {
+        let level = r3_data::level::Level::load(&dir, &name).unwrap();
+        let c = r3_data::level::collision::Collision::read(&level).unwrap_or_else(|e| panic!("{name}: {e}"));
+        instances += c.instances.len();
+        for (at, m) in &c.meshes {
+            for t in &m.triangles {
+                assert_eq!(t.triangles.len(), t.normals.len(), "{name}: mesh {at}: normals and triangles differ");
+                for tri in &t.triangles {
+                    assert!(tri.iter().all(|&i| (i as usize) < m.vertices.len()), "{name}: mesh {at}: triangle outside the vertices");
+                }
+                for n in &t.normals {
+                    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    assert!((len - 1.0).abs() < 0.05 || len == 0.0, "{name}: mesh {at}: normal of length {len}");
+                }
+                if t.material.is_some_and(|p| c.materials.contains_key(&p)) {
+                    with_material += t.triangles.len();
+                }
+                triangles += t.triangles.len();
+            }
+            for s in &m.spheres {
+                assert!((s.centre as usize) < m.vertices.len(), "{name}: sphere centre outside");
+                spheres += 1;
+            }
+            for b in &m.boxes {
+                assert!((b.min as usize) < m.vertices.len() && (b.max as usize) < m.vertices.len(), "{name}: box corner outside");
+                boxes += 1;
+            }
+        }
+        for m in c.materials.values() {
+            if let Some(cm) = m.collide {
+                *kinds.entry(cm.flags).or_default() += 1;
+            }
+        }
+    }
+    eprintln!("{instances} placed meshes: {triangles} triangles ({with_material} with a material), {spheres} spheres, {boxes} boxes; material flags {kinds:?}");
+    assert!(triangles > 0);
+}

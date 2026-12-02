@@ -207,6 +207,12 @@ impl Actor {
         self.active && self.spo_flags & Spo::INVISIBLE == 0
     }
 
+    /// The way it looks, along its −Y axis: where it walks to when the speed
+    /// asks for forward, and where the camera of a character looks.
+    pub fn sighting(&self) -> Vec3 {
+        -self.rotation().y_axis
+    }
+
     /// The axes of its orientation, normalised.
     pub fn rotation(&self) -> Mat3 {
         Mat3::from_cols(self.transform.x_axis.truncate().normalize_or(Vec3::X), self.transform.y_axis.truncate().normalize_or(Vec3::Y), self.transform.z_axis.truncate().normalize_or(Vec3::Z))
