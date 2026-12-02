@@ -4,6 +4,7 @@
 //! neutral answer until then (see [`World::unimplemented`]).
 
 mod builtins;
+pub mod collide;
 mod network;
 mod spatial;
 mod interp;
