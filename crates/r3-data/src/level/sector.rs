@@ -1,0 +1,167 @@
+//! Sectors and their lights. A sector node's data (Rayman 3 PC):
+//!
+//! ```text
+//! 0x00 list characters
+//! 0x0C list static lights   entries: ptr light, ptr next
+//! 0x18 list dynamic lights
+//! 0x24 list graphic sectors, 0x30 list collision sectors,
+//! 0x3C list activity sectors, 0x48 list sound sectors, 0x54 list
+//! 0x60 border: 3 × f32 min, 3 × f32 max
+//! 0x78 u32, u8 virtual, u8, u8, u8 priority, u32, u8
+//! ```
+//!
+//! (Every list is a double list header: ptr first, ptr last, u32 count.)
+//!
+//! A light (0x110 bytes):
+//!
+//! ```text
+//! 0x00 u8 on, u8 casts shadows, u8 rotating, u8 pulsing, u32
+//! 0x08 u16 type (1 parallel, 2 spherical, 3 hotspot, 4 ambient,
+//!      5 parallel within a box, 6 fog, 7 parallel other, 8 sphere other)
+//! 0x0C f32 far, f32 near, f32 little alpha / fog infinite,
+//!      f32 big alpha / fog blend near, f32 rotation step, f32 pulse step,
+//!      f32 pulse range, f32 rotation angle, f32
+//! 0x30 transformation (matrix), 4 × u32, 2 × u32
+//! 0x9C 4 × f32 colour, f32 shadow intensity, 4 × u8 flags,
+//!      5 × (3 × f32) inner min, outer min, inner max, outer max, outer centre,
+//!      f32, f32 intensity min / fog blend far, f32 intensity max
+//! 0xFC 4 × f32 background colour, u32
+//! ```
+//!
+//! A fog light also sets the colour the screen is cleared to, so levels
+//! without sky geometry (swamp_60) show that colour behind everything.
+
+use super::memory::{Memory, Ptr, Transform};
+use super::scene::{NodeId, NodeKind, Scene};
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightKind {
+    Parallel,
+    Spherical,
+    Hotspot,
+    Ambient,
+    ParallelInBox,
+    Fog,
+    Other(u16),
+}
+
+impl LightKind {
+    fn from_raw(v: u16) -> LightKind {
+        match v {
+            1 => LightKind::Parallel,
+            2 => LightKind::Spherical,
+            3 => LightKind::Hotspot,
+            4 => LightKind::Ambient,
+            5 => LightKind::ParallelInBox,
+            6 => LightKind::Fog,
+            v => LightKind::Other(v),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Light {
+    pub at: Ptr,
+    pub on: bool,
+    pub kind: LightKind,
+    /// Range: for fog, where it starts and where it is complete.
+    pub near: f32,
+    pub far: f32,
+    /// Fog: how much fog there is at `near` and at `far` (0..1).
+    pub fog_blend_near: f32,
+    pub fog_blend_far: f32,
+    /// Fog: whether everything beyond `far` is fully fogged.
+    pub fog_infinite: f32,
+    pub transform: Transform,
+    pub color: [f32; 4],
+    pub background_color: [f32; 4],
+}
+
+impl Light {
+    pub fn read(mem: &Memory, at: Ptr) -> Result<Light> {
+        let mut c = mem.cursor(at);
+        let on = c.u8()? != 0;
+        c.skip(3 + 4)?;
+        let kind = LightKind::from_raw(c.u16()?);
+        c.u16()?;
+        let far = c.f32()?;
+        let near = c.f32()?;
+        let fog_infinite = c.f32()?;
+        let fog_blend_near = c.f32()?;
+        c.skip(5 * 4)?;
+        let transform = c.matrix()?;
+        c.skip(16 + 8)?;
+        debug_assert_eq!(c.pos().offset - at.offset, 0x9C);
+        let vec4 = |c: &mut super::memory::Cursor| -> Result<[f32; 4]> { Ok([c.f32()?, c.f32()?, c.f32()?, c.f32()?]) };
+        let color = vec4(&mut c)?;
+        c.skip(4 + 4 + 5 * 12 + 4)?;
+        let fog_blend_far = c.f32()?;
+        c.f32()?;
+        let background_color = vec4(&mut c)?;
+        Ok(Light { at, on, kind, near, far, fog_blend_near, fog_blend_far, fog_infinite, transform, color, background_color })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Sector {
+    pub node: NodeId,
+    pub lights: Vec<Light>,
+    /// Bounding box (min, max).
+    pub border: ([f32; 3], [f32; 3]),
+    pub priority: u8,
+    pub is_virtual: bool,
+}
+
+impl Sector {
+    pub fn read(mem: &Memory, node: NodeId, at: Ptr) -> Result<Sector> {
+        let mut c = mem.cursor(at);
+        c.list()?; // characters
+        let lights_list = c.list()?;
+        // dynamic lights, graphic, collision, activity and sound sectors, one more
+        for _ in 0..6 {
+            c.list()?;
+        }
+        let border = ([c.f32()?, c.f32()?, c.f32()?], [c.f32()?, c.f32()?, c.f32()?]);
+        c.u32()?;
+        let is_virtual = c.u8()? != 0;
+        c.skip(2)?;
+        let priority = c.u8()?;
+
+        let mut lights = Vec::new();
+        let mut entry = lights_list.head;
+        for _ in 0..lights_list.count {
+            let Some(e) = entry else { break };
+            let mut ec = mem.cursor(e);
+            let light = ec.ptr_some("sector light")?;
+            lights.push(Light::read(mem, light)?);
+            entry = ec.ptr()?;
+        }
+        if lights.len() != lights_list.count as usize {
+            return Err(Error::Format(format!("sector {at}: {} of {} lights linked", lights.len(), lights_list.count)));
+        }
+        Ok(Sector { node, lights, border, priority, is_virtual })
+    }
+
+    /// Every sector in the scene graph.
+    pub fn read_all(mem: &Memory, scene: &Scene) -> Result<Vec<Sector>> {
+        let mut out = Vec::new();
+        for (id, node) in scene.nodes.iter().enumerate() {
+            if node.kind == NodeKind::Sector {
+                if let Some(data) = node.data {
+                    out.push(Sector::read(mem, id, data)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn contains(&self, p: [f32; 3]) -> bool {
+        (0..3).all(|k| self.border.0[k] <= p[k] && p[k] <= self.border.1[k])
+    }
+
+    /// The sector's fog, if it has one switched on.
+    pub fn fog(&self) -> Option<&Light> {
+        self.lights.iter().find(|l| l.kind == LightKind::Fog && l.on)
+    }
+}

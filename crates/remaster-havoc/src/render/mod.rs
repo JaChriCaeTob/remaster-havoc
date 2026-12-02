@@ -7,6 +7,7 @@
 //! they need no sorting and get smooth edges.
 
 pub mod camera;
+pub mod environment;
 pub mod level;
 pub mod texture;
 
@@ -20,7 +21,6 @@ pub use level::{LevelScene, LevelSceneData};
 
 pub const SAMPLES: u32 = 4;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const CLEAR: wgpu::Color = wgpu::Color { r: 0.06, g: 0.05, b: 0.1, a: 1.0 };
 
 /// How a draw blends with what is behind it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -50,6 +50,28 @@ pub struct CameraUniform {
     pub view_proj: [[f32; 4]; 4],
     pub eye: [f32; 4],
     pub time: [f32; 4],
+    /// rgb: fog colour, a: 1 with fog, 0 without
+    pub fog_color: [f32; 4],
+    /// near, far, amount at near, amount from far on
+    pub fog: [f32; 4],
+    /// What the screen is cleared to (not used by the shader).
+    pub background: [f32; 4],
+}
+
+impl CameraUniform {
+    pub fn set_fog(&mut self, fog: Option<environment::Fog>) {
+        match fog {
+            Some(f) => {
+                self.fog_color = [f.color[0], f.color[1], f.color[2], 1.0];
+                self.fog = [f.near, f.far, f.blend_near, f.blend_far];
+                self.background = [f.background[0], f.background[1], f.background[2], 1.0];
+            }
+            None => {
+                self.fog_color = [0.0; 4];
+                self.background = [0.0, 0.0, 0.0, 1.0];
+            }
+        }
+    }
 }
 
 struct Targets {
@@ -193,6 +215,8 @@ impl Renderer {
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(camera));
         let eye = glam::Vec3::from_slice(&camera.eye[..3]);
         let order = scene.draw_order(eye);
+        let [r, g, b, _] = camera.background.map(f64::from);
+        let clear = wgpu::Color { r, g, b, a: 1.0 };
         let targets = self.targets(device, size);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("level"),
@@ -200,7 +224,7 @@ impl Renderer {
                 view: &targets.color,
                 depth_slice: None,
                 resolve_target: Some(target),
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(CLEAR), store: wgpu::StoreOp::Discard },
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Discard },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &targets.depth,
@@ -221,7 +245,7 @@ impl Renderer {
                 pass.set_pipeline(&self.pipelines[&key]);
                 current = Some(key);
             }
-            pass.set_bind_group(1, &scene.materials[d.material].bind_group, &[]);
+            pass.set_bind_group(1, scene.materials[d.material].bind_group(camera.time[0]), &[]);
             pass.draw(d.vertices.clone(), 0..1);
         }
     }

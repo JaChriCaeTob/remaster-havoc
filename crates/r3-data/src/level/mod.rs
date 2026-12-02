@@ -43,6 +43,7 @@ pub mod fix;
 pub mod geometry;
 pub mod memory;
 pub mod scene;
+pub mod sector;
 
 use std::path::Path;
 

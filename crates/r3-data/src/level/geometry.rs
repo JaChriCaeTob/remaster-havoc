@@ -92,6 +92,8 @@ pub struct Part {
     /// For each UV map, the UV index of each triangle's corners.
     pub uv_maps: Vec<Vec<[u16; 3]>>,
     pub uvs: Vec<[f32; 2]>,
+    /// Lightmap slot, -1 for none.
+    pub lightmap: i16,
 }
 
 #[derive(Debug, Clone)]
@@ -187,7 +189,7 @@ fn read_part(c: &mut Cursor) -> Result<Part> {
     let num_triangles = c.u16()? as usize;
     let num_uvs = c.u16()? as usize;
     let num_uv_maps = c.u16()? as usize;
-    c.u16()?; // lightmap index
+    let lightmap = c.u16()? as i16;
     let triangles_at = c.ptr()?;
     let mapping_at = c.ptr()?;
     c.ptr()?; // face normals
@@ -212,7 +214,7 @@ fn read_part(c: &mut Cursor) -> Result<Part> {
         }
         None => Vec::new(),
     };
-    Ok(Part { material, triangles, uv_maps, uvs })
+    Ok(Part { material, triangles, uv_maps, uvs, lightmap })
 }
 
 /// How a texture layer repeats.
@@ -263,9 +265,17 @@ pub struct Material {
     pub color: [f32; 4],
     pub properties: u8,
     pub layers: Vec<Layer>,
-    /// Texture animation: textures with how long each shows.
+    /// Texture animation: textures with how long each shows, in tenths of a
+    /// second (see [`ANIMATION_TIME_UNIT`]). It replaces the first layer's
+    /// texture, starting with the first entry.
     pub animation: Vec<(Option<Ptr>, f32)>,
 }
+
+/// Seconds per unit of a texture animation frame's duration. Not confirmed
+/// against the original: chosen from what the data implies (blinking eyes
+/// shown 20 units open and 2 closed, flame sprites 1 unit per frame, a
+/// cheering crowd 0.7), where a tenth of a second gives natural speeds.
+pub const ANIMATION_TIME_UNIT: f32 = 0.1;
 
 impl Material {
     pub fn read(mem: &Memory, at: Ptr) -> Result<Material> {
@@ -313,6 +323,11 @@ impl Material {
 
     pub fn culls_back_faces(&self) -> bool {
         self.flags & (1 << 10) != 0
+    }
+
+    /// The texture animation is held on its current frame.
+    pub fn animation_locked(&self) -> bool {
+        self.properties & 1 != 0
     }
 }
 

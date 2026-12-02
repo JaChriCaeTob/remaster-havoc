@@ -17,8 +17,8 @@ This is a long-term project. Levels can't be played yet. So far it has:
 - **Level viewer**: any level's static geometry in 3D, with a free camera
   (**View in 3D** on the Levels page). It draws the game's materials: up to
   two texture layers, baked lighting, cut-outs, transparency, additive
-  surfaces, scrolling textures and reflective water and floors. Characters
-  come with step 3.
+  surfaces, scrolling and animated textures, reflective water and floors,
+  and each sector's fog and background colour. Characters come with step 3.
 - **Texture viewer and rework workflow**: browse every texture, export any of
   them as PNG, and the engine uses your edited PNGs in place of the originals.
 - **Native fonts**: all text, in the menus and in the game, comes from font
@@ -260,10 +260,21 @@ much of the mirrored copy shows through. Water, wet roads and polished
 floors in swamp_50/60/81–83, moor_60 and tower_30 use it. The renderer draws
 blended geometry under such a surface before the surface itself.
 
+Animated textures replace a material's first texture with a list of frames,
+each with a duration. The unit is taken as a tenth of a second: blinking eyes
+are listed as 20 units open and 2 closed, flame sprites as 1 unit per frame,
+and raymap sets a texture animation speed of 10 for Rayman 3. This isn't
+confirmed against the original executable.
+
+Sectors (`level/sector.rs`) carry their lights. A fog light (type 6) sets
+the fog (colour, start and end distance, amount at both) and the background
+colour the screen is cleared to. The renderer uses the fog of the sector the
+camera is in (highest priority, then smallest), as raymap does.
+
 ## Roadmap
 
 1. Level files (`.lvl`/`.ptr`): loading with pointer relocation, the scene graph. **Done** for every level; meshes, materials and the rest of each object follow in the steps that need them.
-2. Level geometry and a free camera to look around a level. **Done**: static geometry with its materials, baked light and reflective surfaces, for every level. Still open: animated textures, the lightmap layer, and the background colour behind levels without sky geometry (swamp_60).
+2. Level geometry and a free camera to look around a level. **Done**: static geometry with its materials, baked light, reflective surfaces, animated textures, and sector fog with the background colour, for every level. (The PC levels have no lightmaps: no material uses the lightmap operation, and `lightmap/lm.tga` is a texture the engine fills at runtime.)
 3. Characters: meshes, skeletons and animation.
 4. The behaviour scripts (AI) as an interpreter.
 5. Collision and physics; Rayman controls.

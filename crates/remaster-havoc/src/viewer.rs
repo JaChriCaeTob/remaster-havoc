@@ -15,10 +15,12 @@ use egui_wgpu::wgpu;
 use glam::Vec3;
 use r3_data::cnt::CntArchive;
 use r3_data::level::geometry::StaticGeometry;
+use r3_data::level::sector::Sector;
 use r3_data::level::Level;
 
 use crate::assets::Assets;
 use crate::data::GameData;
+use crate::render::environment::Environment;
 use crate::render::level::TextureLookup;
 use crate::render::{CameraUniform, FlyCamera, LevelScene, LevelSceneData, Renderer};
 use crate::ui::theme::*;
@@ -137,11 +139,16 @@ impl LevelView {
 
     pub fn camera_uniform(&self, aspect: f32) -> CameraUniform {
         let p = self.camera.position;
-        CameraUniform {
+        let mut u = CameraUniform {
             view_proj: self.camera.view_proj(aspect).to_cols_array_2d(),
             eye: [p.x, p.y, p.z, 1.0],
             time: [self.shown.elapsed().as_secs_f32(), 0.0, 0.0, 0.0],
-        }
+            fog_color: [0.0; 4],
+            fog: [0.0; 4],
+            background: [0.0, 0.0, 0.0, 1.0],
+        };
+        u.set_fog(self.scene().and_then(|s| s.fog_at(p)));
+        u
     }
 
     /// Camera controls and the overlay.
@@ -258,7 +265,9 @@ fn load(dir: &std::path::Path, name: &str, archives: &[(String, Arc<CntArchive>)
         }
         None => TextureLookup { source: None, images: None },
     };
-    let data = LevelSceneData::build(&level, &geo, &mut resolve);
+    let mut data = LevelSceneData::build(&level, &geo, &mut resolve);
+    let sectors = Sector::read_all(&level.memory, &level.scene).map_err(|e| e.to_string())?;
+    data.environment = Environment::new(&sectors);
     let camera = start_camera(&level, &data);
     Ok((data, camera))
 }

@@ -6,6 +6,11 @@ struct Camera {
     eye: vec4<f32>,
     // x: seconds since the level was shown
     time: vec4<f32>,
+    // rgb: fog colour, a: 1 with fog
+    fog_color: vec4<f32>,
+    // near, far, amount at near, amount from far on
+    fog: vec4<f32>,
+    background: vec4<f32>,
 };
 
 struct Material {
@@ -38,6 +43,7 @@ struct VertexOut {
     @location(1) uv0: vec2<f32>,
     @location(2) uv1: vec2<f32>,
     @location(3) weights: vec2<f32>,
+    @location(4) world: vec3<f32>,
 };
 
 @vertex
@@ -49,6 +55,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.uv0 = v.uv0 + material.scroll.xy * t;
     out.uv1 = v.uv1 + material.scroll.zw * t;
     out.weights = v.weights;
+    out.world = v.position;
     return out;
 }
 
@@ -83,18 +90,34 @@ fn shade(in: VertexOut) -> Shaded {
     return Shaded(c, reflection);
 }
 
+// How much of the sector's fog covers this point (0..1).
+fn fog_amount(world: vec3<f32>) -> f32 {
+    if (camera.fog_color.a == 0.0) {
+        return 0.0;
+    }
+    let d = distance(world, camera.eye.xyz);
+    let f = camera.fog;
+    var t = select(0.0, 1.0, d >= f.x);
+    if (f.y > f.x) {
+        t = clamp((d - f.x) / (f.y - f.x), 0.0, 1.0);
+    }
+    return mix(f.z, f.w, t);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let s = shade(in);
     let c = s.color;
+    let fog = fog_amount(in.world);
     switch material.params.z {
-        // additive: the blend state adds rgb; alpha scales it
-        case 1u: { return vec4<f32>(c.rgb * c.a, 1.0); }
+        // additive: the blend state adds rgb; alpha scales it; fog hides it
+        case 1u: { return vec4<f32>(c.rgb * c.a * (1.0 - fog), 1.0); }
         // alpha: premultiplied for the blend state
         case 2u: {
             let r = s.reflection;
-            return vec4<f32>(mix(c.rgb, r.rgb, r.a) * c.a, c.a * (1.0 - r.a));
+            let rgb = mix(mix(c.rgb, r.rgb, r.a), camera.fog_color.rgb, fog);
+            return vec4<f32>(rgb * c.a, c.a * (1.0 - r.a));
         }
-        default: { return c; }
+        default: { return vec4<f32>(mix(c.rgb, camera.fog_color.rgb, fog), c.a); }
     }
 }

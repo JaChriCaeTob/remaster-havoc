@@ -13,10 +13,11 @@ use egui_wgpu::wgpu;
 use egui_wgpu::wgpu::util::DeviceExt;
 use glam::Vec3;
 use r3_data::gf::Image;
-use r3_data::level::geometry::{transform_point, Material, StaticGeometry, Wrap};
+use r3_data::level::geometry::{transform_point, Material, StaticGeometry, Wrap, ANIMATION_TIME_UNIT};
 use r3_data::level::memory::Ptr;
 use r3_data::level::{Level, TextureInfo};
 
+use super::environment::{Environment, Fog};
 use super::texture::{AlphaUse, TextureData};
 use super::{Blend, Renderer};
 
@@ -62,6 +63,9 @@ pub struct MaterialData {
     /// Layer 0 fades by per-vertex weights, so the material needs blending.
     pub weighted: bool,
     pub cull: bool,
+    /// Texture animation of layer 0: texture slots with how long each shows
+    /// (seconds). Empty when the material doesn't animate.
+    pub animation: Vec<(usize, f32)>,
 }
 
 /// Layer operation of a reflection mask: the layer's alpha is how strongly
@@ -104,6 +108,8 @@ pub struct LevelSceneData {
     pub triangles: usize,
     /// Texture names that couldn't be found or read.
     pub missing: Vec<String>,
+    /// Fog and background colour by sector.
+    pub environment: Environment,
 }
 
 /// At most this many texture layers are drawn per material.
@@ -128,6 +134,7 @@ impl LevelSceneData {
             bounds: geo.bounds().map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi))),
             triangles: 0,
             missing: Vec::new(),
+            environment: Environment::default(),
         };
         let mut texture_slots: HashMap<String, usize> = HashMap::new();
         let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
@@ -203,6 +210,7 @@ impl LevelSceneData {
                 additive: false,
                 weighted: false,
                 cull: false,
+                animation: Vec::new(),
             };
         };
         let mut layers = Vec::new();
@@ -223,7 +231,22 @@ impl LevelSceneData {
         let additive = first.is_some_and(|l| l.operation == 1)
             || m.layers.iter().any(|l| l.properties & 0x20 != 0 && (l.properties as u32) & 0x8000_0000 == 0);
         let weighted = first.is_some_and(|l| mesh.blend_weights.get(l.blend_index as usize).is_some_and(|w| w.is_some()));
+        let mut animation = Vec::new();
+        if !m.animation_locked() {
+            for &(texture, duration) in &m.animation {
+                let slot = match texture.map(|t| TextureInfo::read(&level.memory, t)) {
+                    Some(Ok(info)) if !info.name.is_empty() => self.texture(&info, slots, resolve),
+                    _ => WHITE,
+                };
+                animation.push((slot, duration * ANIMATION_TIME_UNIT));
+            }
+        }
+        // a frame shown for no time would never end the cycle
+        if animation.iter().map(|a| a.1).sum::<f32>() <= 0.0 {
+            animation.clear();
+        }
         MaterialData {
+            animation,
             operation: m.layers.get(1).map_or(0, |l| l.operation as u32),
             layers,
             additive,
@@ -291,8 +314,29 @@ struct MaterialUniform {
 }
 
 pub struct GpuMaterial {
-    pub bind_group: wgpu::BindGroup,
+    /// One per texture animation frame (just one without animation).
+    bind_groups: Vec<wgpu::BindGroup>,
+    /// When each animation frame ends, in seconds into the cycle.
+    frame_ends: Vec<f32>,
     blend: Blend,
+}
+
+impl GpuMaterial {
+    /// The bind group for the animation frame shown `time` seconds in.
+    pub fn bind_group(&self, time: f32) -> &wgpu::BindGroup {
+        &self.bind_groups[animation_frame(&self.frame_ends, time)]
+    }
+}
+
+/// Which animation frame shows `time` seconds in, given when each frame ends
+/// in the looping cycle.
+fn animation_frame(frame_ends: &[f32], time: f32) -> usize {
+    let cycle = frame_ends.last().copied().unwrap_or(0.0);
+    if frame_ends.len() < 2 || cycle <= 0.0 {
+        return 0;
+    }
+    let t = time.rem_euclid(cycle);
+    frame_ends.partition_point(|&end| end <= t).min(frame_ends.len() - 1)
 }
 
 pub struct GpuDraw {
@@ -391,18 +435,29 @@ impl LevelScene {
                 queue.write_buffer(uniform, 0, bytemuck::bytes_of(&u));
                 let layer1 = m.layers.get(1).unwrap_or(&m.layers[0]);
                 let (sampler0, sampler1) = (renderer.sampler(device, m.layers[0].wrap), renderer.sampler(device, layer1.wrap));
-                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("material"),
-                    layout: &renderer.material_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.textures[m.layers[0].texture]) },
-                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler0) },
-                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.textures[layer1.texture]) },
-                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&sampler1) },
-                    ],
-                });
-                GpuMaterial { bind_group, blend }
+                let group = |texture0: usize| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("material"),
+                        layout: &renderer.material_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.textures[texture0]) },
+                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler0) },
+                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.textures[layer1.texture]) },
+                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&sampler1) },
+                        ],
+                    })
+                };
+                let (bind_groups, frame_ends) = if m.animation.is_empty() {
+                    (vec![group(m.layers[0].texture)], vec![0.0])
+                } else {
+                    let ends = m.animation.iter().scan(0.0, |end, a| {
+                        *end += a.1;
+                        Some(*end)
+                    });
+                    (m.animation.iter().map(|a| group(a.0)).collect(), ends.collect())
+                };
+                GpuMaterial { bind_groups, frame_ends, blend }
             })
             .collect();
         self.draws = self
@@ -454,6 +509,10 @@ impl LevelScene {
         self.draws.iter().filter(|d| d.plane.is_some()).count()
     }
 
+    pub fn fog_at(&self, eye: Vec3) -> Option<Fog> {
+        self.data.environment.fog_at(eye)
+    }
+
     pub fn missing(&self) -> &[String] {
         &self.data.missing
     }
@@ -491,6 +550,17 @@ mod tests {
         let mut down = quad([2.0; 4]);
         down.reverse();
         assert!(horizontal_plane(&down).unwrap().0.z > 0.99);
+    }
+
+    #[test]
+    fn animation_frames_loop() {
+        // eyes: open 2 s, closed 0.2 s
+        let ends = [2.0, 2.2];
+        assert_eq!(animation_frame(&ends, 0.0), 0);
+        assert_eq!(animation_frame(&ends, 1.99), 0);
+        assert_eq!(animation_frame(&ends, 2.1), 1);
+        assert_eq!(animation_frame(&ends, 2.3), 0);
+        assert_eq!(animation_frame(&[0.0], 5.0), 0);
     }
 
     #[test]
