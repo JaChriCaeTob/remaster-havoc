@@ -530,7 +530,7 @@ impl World {
     }
 
     /// Stores into what an assignment's left side names.
-    fn assign(&mut self, ai: &Ai, target: &Tree, value: Value, cx: Cx) {
+    pub(crate) fn assign(&mut self, ai: &Ai, target: &Tree, value: Value, cx: Cx) {
         match target.node.kind {
             NodeKind::DsgVarRef | NodeKind::DsgVar | NodeKind::DsgVarId => self.set_var(ai, cx.scope, target.node.param, value),
             NodeKind::Field => self.set_field(target.node.name(), cx.me, value),

@@ -126,6 +126,18 @@ impl App {
                     Some(v) => v.request_play(arg == "--play-here"),
                     None => log::warn!("{arg} goes after --view"),
                 },
+                // after `--view`: hold the stick while playing, `--stick 0,1` forward
+                "--stick" => {
+                    let stick = args.next().and_then(|s| {
+                        let (x, y) = s.split_once(',')?;
+                        Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
+                    });
+                    match (&mut view, stick) {
+                        (Some(v), Some(stick)) => v.hold_stick(stick),
+                        (None, _) => log::warn!("--stick goes after --view"),
+                        (_, None) => log::warn!("--stick wants x,y"),
+                    }
+                }
                 // after `--view`: splash the water where the camera looks
                 "--splash" => match &mut view {
                     Some(v) => v.request_splash(),

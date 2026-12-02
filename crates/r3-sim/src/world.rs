@@ -7,7 +7,8 @@ use std::sync::Arc;
 use glam::{Mat3, Mat4, Vec3};
 use r3_data::level::ai::{Ai, DsgValue, Tree};
 use r3_data::level::graph::Graph;
-use r3_data::level::character::{Characters, Mechanics};
+use r3_data::level::anim::AnimBank;
+use r3_data::level::character::{AnimEvent, Characters, Mechanics};
 use r3_data::level::collision::{CollSet, Collision};
 use r3_data::level::memory::Ptr;
 use r3_data::level::scene::{NodeId, NodeKind};
@@ -32,6 +33,8 @@ pub struct StateInfo {
     pub custom_bits: u8,
     /// What the physics does in this state.
     pub mechanics: Option<Mechanics>,
+    /// Its animation: the bank and the animation in it.
+    pub animation: Option<(usize, u16)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -129,6 +132,8 @@ pub struct Way {
     pub capabilities: u32,
     pub path: Vec<Ptr>,
     pub index: i32,
+    /// Walking past the end starts again at the beginning.
+    pub circular: bool,
 }
 
 /// A character's mind while it runs.
@@ -164,6 +169,10 @@ pub struct Actor {
     pub frame: f32,
     /// Its animation ended (or came round) since the last tick.
     pub action_ended: bool,
+    /// The user events (by bit) its animation passed this tick, for
+    /// `UserEvent_IsSet`, and the channel each happened on.
+    pub user_events: u32,
+    pub(crate) user_event_channels: [i16; 32],
     pub action_return: i32,
     /// Factor on the animation's speed.
     pub anim_rate: f32,
@@ -176,6 +185,8 @@ pub struct Actor {
     /// The flags of its super object, like [`Spo::flags`].
     pub spo_flags: u32,
     pub internal_light: InternalLight,
+    /// The message another character left it (see [`crate::Collider`]).
+    pub collider: Option<crate::Collider>,
     pub way: Way,
     /// How far it looks for what it searches (`ACTIndiquePlageValeur`).
     pub range: (f32, f32),
@@ -241,6 +252,26 @@ pub struct Input {
     pub held: HashSet<String>,
 }
 
+/// The stick as scripts see it this tick (`PadGlobalVector`,
+/// `PadAnalogForce`...), in the game's units: read from the input when the
+/// tick starts; scripts may scale it for the rest of the tick (Rayman's
+/// landing does `PadGlobalVector *= 0.25`, and the same to the others).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PadReading {
+    /// In the world as the camera sees it, up to 100 long.
+    pub global: Vec3,
+    /// Right and forward, -100 to 100.
+    pub horizontal: f32,
+    pub vertical: f32,
+    /// How far it is pushed, 0 to 100.
+    pub force: f32,
+    pub true_force: f32,
+    /// Degrees from where the main character looks to where the stick
+    /// points, a turn to the left positive: a running rule turns Rayman by
+    /// it once it passes 7.
+    pub rotation: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Clock {
     /// Milliseconds since the level started.
@@ -258,6 +289,11 @@ pub struct World {
     /// The character the player plays (what scripts call `MainActor`).
     pub main_actor: Option<ActorId>,
     pub(crate) states: HashMap<Ptr, StateInfo>,
+    /// What the animations of states do at their frames (only states whose
+    /// animation has events).
+    pub(crate) state_events: HashMap<Ptr, Arc<[AnimEvent]>>,
+    /// The animations, for where a channel is when an event happens.
+    pub(crate) banks: Arc<Vec<AnimBank>>,
     pub waypoints: HashMap<Ptr, Waypoint>,
     pub graphs: HashMap<Ptr, Graph>,
     /// The objects of the level that scripts move.
@@ -269,6 +305,7 @@ pub struct World {
     pub(crate) texts: Vec<Arc<str>>,
     pub clock: Clock,
     pub input: Input,
+    pub pad: PadReading,
     /// What the level's surfaces are for bodies.
     pub collision: CollisionWorld,
     /// The game's input actions by address, with their names.
@@ -290,12 +327,23 @@ impl World {
     pub fn new(level: &Level, ai: Arc<Ai>, characters: &Characters) -> World {
         let mut actors = Vec::new();
         let mut states = HashMap::new();
+        let mut state_events = HashMap::new();
         let model_of: HashMap<NodeId, usize> = characters.characters.iter().enumerate().map(|(i, c)| (c.node, i)).collect();
         for c in &characters.characters {
             let bank = &characters.banks[c.bank];
             for (at, s) in &c.states {
                 let frames = s.animation.and_then(|a| bank.frames(a as usize)).unwrap_or(0) as f32;
-                states.entry(*at).or_insert(StateInfo { frames, speed: s.speed as f32, next: s.next.filter(|n| n != at && c.states.contains_key(n)), custom_bits: s.custom_bits, mechanics: s.mechanics });
+                states.entry(*at).or_insert(StateInfo {
+                    frames,
+                    speed: s.speed as f32,
+                    next: s.next.filter(|n| n != at && c.states.contains_key(n)),
+                    custom_bits: s.custom_bits,
+                    mechanics: s.mechanics,
+                    animation: s.animation.map(|a| (c.bank, a)),
+                });
+                if !s.events.is_empty() {
+                    state_events.entry(*at).or_insert_with(|| Arc::from(s.events.as_slice()));
+                }
             }
         }
         for (id, node) in level.scene.nodes.iter().enumerate() {
@@ -365,6 +413,8 @@ impl World {
         let seed = level.name.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| (h ^ b as u64).wrapping_mul(0x1000_0000_01b3));
         let mut world = World::from_parts(Parts { ai, actors, states, waypoints, graphs, spos, texts, seed });
         world.attach_physics(level);
+        world.state_events = state_events;
+        world.banks = Arc::new(characters.banks.clone());
         world
     }
 
@@ -441,6 +491,8 @@ impl World {
                 state: init.state,
                 frame: 0.0,
                 action_ended: false,
+                user_events: 0,
+                user_event_channels: [0; 32],
                 action_return: 0,
                 anim_rate: 1.0,
                 custom_bits: 0,
@@ -450,6 +502,7 @@ impl World {
                 scale: Vec3::ONE,
                 spo_flags: 0,
                 internal_light: InternalLight::default(),
+                collider: None,
                 way: Way::default(),
                 range: (0.0, 0.0),
                 too_far: 0.0,
@@ -479,6 +532,8 @@ impl World {
             by_data,
             main_actor,
             states,
+            state_events: HashMap::new(),
+            banks: Arc::new(Vec::new()),
             waypoints,
             graphs,
             spos,
@@ -487,6 +542,7 @@ impl World {
             texts,
             clock: Clock { time_ms: 0, delta_ms: 0, frame: 0, seconds: 0.0 },
             input: Input::default(),
+            pad: PadReading::default(),
             collision: CollisionWorld::default(),
             actions: HashMap::new(),
             held_now: HashSet::new(),
@@ -549,6 +605,7 @@ impl World {
         a.action_ended = false;
         a.custom_bits = 0;
         a.custom.clear();
+        a.collider = None;
         if let Some(m) = a.mind.as_mut() {
             m.vars = m.initial.clone();
             m.rule_waits.clear();
@@ -587,8 +644,13 @@ impl World {
         }
     }
 
-    /// Which input actions are held, from the names the player holds.
+    /// Which input actions are held, from the names the player holds, and
+    /// where the stick is.
     fn read_input(&mut self) {
+        let [x, y] = self.input.stick;
+        let force = (x * x + y * y).sqrt().min(1.0) * 100.0;
+        self.pad = PadReading { global: self.input.world_stick * 100.0, horizontal: x * 100.0, vertical: y * 100.0, force, true_force: force, rotation: 0.0 };
+        self.pad.rotation = self.pad_rotation();
         self.held_before = std::mem::take(&mut self.held_now);
         for (at, name) in &self.actions {
             let held = self.input.held.contains(name)
@@ -596,6 +658,15 @@ impl World {
             if held {
                 self.held_now.insert(*at);
             }
+        }
+    }
+
+    /// [`PadReading::rotation`] for where the main character looks now.
+    pub(crate) fn pad_rotation(&self) -> f32 {
+        let along = Vec3::new(self.pad.global.x, self.pad.global.y, 0.0);
+        match self.main_actor {
+            Some(m) if along.length() > 1e-3 => crate::dynamics::turn_to(&self.actors[m].transform, along).to_degrees(),
+            _ => 0.0,
         }
     }
 
@@ -636,11 +707,32 @@ impl World {
         let has_mind = self.actors[a].mind.is_some();
         let actor = &mut self.actors[a];
         actor.action_ended = false;
-        let Some(info) = actor.state.and_then(|s| self.states.get(&s)).copied() else { return };
+        actor.user_events = 0;
+        let Some(state) = actor.state else { return };
+        let Some(info) = self.states.get(&state).copied() else { return };
         if info.frames <= 0.0 {
             return;
         }
+        let before = actor.frame;
         actor.frame += dt * info.speed * actor.anim_rate;
+        // how fast the frames it passed move it (states with the animation flag)
+        if let Some(bank) = info.animation.filter(|_| dt > 0.0).and_then(|(b, n)| Some((self.banks.get(b)?, n))) {
+            actor.motion.animated = Some(animation_step(bank.0, bank.1 as usize, before, actor.frame) * actor.scale / dt);
+        }
+        // the events of the frames it passed: from where it was up to where it is
+        if let Some(events) = self.state_events.get(&state) {
+            let (from, to) = (before, actor.frame);
+            // it comes round to its start unless the chain of states moves on
+            let wrapped = to >= info.frames && !(info.next.is_some() && !has_mind);
+            for e in events.iter() {
+                let f = e.frame as f32;
+                let passed = (from <= f && f < to.min(info.frames)) || (wrapped && f < to - info.frames);
+                if let (true, Some(n)) = (passed, e.user_event()) {
+                    actor.user_events |= 1 << n;
+                    actor.user_event_channels[n as usize] = e.channel;
+                }
+            }
+        }
         if actor.frame >= info.frames {
             actor.action_ended = true;
             match info.next {
@@ -652,6 +744,15 @@ impl World {
                 _ => actor.frame %= info.frames,
             }
         }
+    }
+
+    /// Where a channel (bone) of an actor's animation is now, in the world.
+    pub fn channel_transform(&self, a: ActorId, channel: i16) -> Option<Mat4> {
+        let actor = &self.actors[a];
+        let (bank, animation) = self.states.get(&actor.state?)?.animation?;
+        let pose = self.banks.get(bank)?.pose(animation as usize, actor.frame).ok()?;
+        let c = pose.channels.iter().find(|c| c.id == channel)?;
+        Some(actor.render_transform() * Mat4::from_cols_array_2d(&c.world))
     }
 
     /// Puts an actor in a state, at the start of its animation.
@@ -705,4 +806,25 @@ fn read_waypoints(level: &Level, at: std::collections::HashSet<Ptr>) -> HashMap<
             (position.is_finite() && radius.is_finite()).then_some((p, Waypoint { position, radius }))
         })
         .collect()
+}
+
+/// How far an animation moves its character from frame `from` to frame `to`
+/// (counting on past its end), in its own axes: each frame's step, a frame
+/// passed in part counting in part.
+fn animation_step(bank: &AnimBank, animation: usize, from: f32, to: f32) -> Vec3 {
+    let mut step = Vec3::ZERO;
+    let mut f = from.max(0.0);
+    // a tick passes a frame or two; the bound keeps a long pause cheap
+    for _ in 0..256 {
+        if f >= to {
+            break;
+        }
+        let whole = f.floor();
+        let end = (whole + 1.0).min(to);
+        if let Some(s) = bank.step(animation, whole as u32) {
+            step += Vec3::from(s) * (end - f);
+        }
+        f = end;
+    }
+    step
 }

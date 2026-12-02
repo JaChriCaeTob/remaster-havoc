@@ -119,7 +119,6 @@ impl World {
     fn edit_transform(&mut self, a: ActorId, f: impl FnOnce(&Mat4) -> Mat4) {
         let actor = &mut self.actors[a];
         actor.transform = f(&actor.transform);
-        actor.motion.turned = true;
     }
 
     /// The functions about places, directions and vectors. `None` when `name`
@@ -151,20 +150,21 @@ impl World {
 
     /// The procedures about places and directions. `false` when `name` isn't
     /// one of them.
+    /// Turns take degrees (`RotatePersoAroundZ(180f)`, `RotateSPOAroundX(SPO, 30f)`).
     pub(crate) fn spatial_procedure(&mut self, name: &str, args: &[Value], me: ActorId) -> bool {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
-        let angle = arg(0).float();
+        let angle = arg(0).float().to_radians();
         match name {
             // characters
             "RotatePersoAroundX" => self.edit_transform(me, |m| turned(m, Vec3::X, angle)),
             "RotatePersoAroundY" => self.edit_transform(me, |m| turned(m, Vec3::Y, angle)),
             "RotatePersoAroundZ" => self.edit_transform(me, |m| turned(m, Vec3::Z, angle)),
             "RotatePersoAroundVector" => {
-                let (axis, angle) = (arg(0).vector(), arg(1).float());
+                let (axis, angle) = (arg(0).vector(), arg(1).float().to_radians());
                 self.edit_transform(me, |m| turned(m, axis, angle));
             }
             "RotatePersoAroundVectorWithOffset" => {
-                let (axis, angle, pivot) = (arg(0).vector(), arg(1).float(), arg(2).vector());
+                let (axis, angle, pivot) = (arg(0).vector(), arg(1).float().to_radians(), arg(2).vector());
                 self.edit_transform(me, |m| turned_about(m, axis, angle, pivot));
             }
             "RotatePersoAroundXwithOffset" | "RotatePersoAroundYwithOffset" | "RotatePersoAroundZwithOffset" => {
@@ -227,13 +227,13 @@ impl World {
                         b'Y' => Vec3::Y,
                         _ => Vec3::Z,
                     };
-                    let angle = arg(1).float();
+                    let angle = arg(1).float().to_radians();
                     self.spo_edit(i, |m| turned(m, axis, angle));
                 }
             }
             "RotateSPOAroundAxis" => {
                 if let Some(i) = self.spo_arg(args, 0) {
-                    let (angle, axis) = (arg(1).float(), arg(2).vector());
+                    let (angle, axis) = (arg(1).float().to_radians(), arg(2).vector());
                     // the axis is given in the world's frame
                     self.spo_edit(i, |m| turned(m, rot_of(m).transpose() * axis, angle));
                 }

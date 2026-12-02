@@ -79,6 +79,27 @@ impl World {
             }
             _ => {}
         }
+        // a user event of the animation, and where it happened (the channel's
+        // place, then which way it looks) into the variables given
+        if let "UserEvent_IsSet" | "UserEvent_IsSet2" | "UserEvent_IsSet3" = name {
+            let n = t.children.first().map_or(-1, |c| self.eval(ai, c, cx).int());
+            let me = cx.me;
+            let Some(n) = u32::try_from(n).ok().filter(|n| *n < 32) else { return Value::Bool(false) };
+            if self.actors[me].user_events & (1 << n) == 0 {
+                return Value::Bool(false);
+            }
+            if t.children.len() > 1 {
+                let channel = self.actors[me].user_event_channels[n as usize];
+                let m = self.channel_transform(me, channel).unwrap_or(self.actors[me].transform);
+                if let Some(target) = t.children.get(1) {
+                    self.assign(ai, target, Value::Vector(m.w_axis.truncate()), cx);
+                }
+                if let Some(target) = t.children.get(2) {
+                    self.assign(ai, target, Value::Vector(-m.y_axis.truncate().normalize_or_zero()), cx);
+                }
+            }
+            return Value::Bool(true);
+        }
         let args = self.args(ai, t, cx);
         let me = cx.me;
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
@@ -116,7 +137,7 @@ impl World {
             "HasTheCapabilityNumber" => u32::try_from(arg(1).int()).ok().is_some_and(|n| n < 32 && (arg(0).int() >> n) & 1 == 1),
             "IsNullVector" => arg(0).vector().length_squared() < 1e-12,
             "IsInModel" => self.actors[me].mind.as_ref().is_some_and(|m| Some(m.model) == arg(0).ptr()),
-            other => match self.network_condition(other, &args).or_else(|| self.physics_condition(other, &args, me)) {
+            other => match self.network_condition(other, &args).or_else(|| self.physics_condition(other, &args, me)).or_else(|| self.collider_condition(other, me)) {
                 Some(b) => b,
                 None => {
                     // collisions, buttons, sub-animations, sound...
@@ -250,12 +271,13 @@ impl World {
             }
             "VectorCombination" => Value::Vector(arg(0).vector() * f(1) + arg(2).vector() * (1.0 - f(1))),
             "ScaledVector" => Value::Vector(arg(0).vector() * f(1)),
+            // by degrees: scripts turn the stick a quarter with 90
             "RotateVector" => {
                 let axis = arg(2).vector().normalize_or_zero();
                 if axis == Vec3::ZERO {
                     arg(0)
                 } else {
-                    Value::Vector(glam::Quat::from_axis_angle(axis, f(1)) * arg(0).vector())
+                    Value::Vector(glam::Quat::from_axis_angle(axis, f(1).to_radians()) * arg(0).vector())
                 }
             }
             "GetNbFrame" => Value::Int(self.actors[me].state.and_then(|s| self.states.get(&s)).map_or(0, |s| s.frames as i32)),
@@ -286,7 +308,7 @@ impl World {
                 _ => Value::Int(0),
             },
             "CapabilityAtBitNumber" => Value::Int(u32::try_from(arg(0).int()).ok().filter(|n| *n < 32).map_or(0, |n| 1i32.wrapping_shl(n))),
-            other => match self.spatial_function(other, &args, me).or_else(|| self.network_function(other, &args, me)).or_else(|| self.physics_function(other, &args, me)) {
+            other => match self.spatial_function(other, &args, me).or_else(|| self.network_function(other, &args, me)).or_else(|| self.physics_function(other, &args, me)).or_else(|| self.collider_function(other, &args, me)) {
                 Some(v) => v,
                 None => {
                     self.missing("Function", other);
@@ -419,14 +441,15 @@ impl World {
                     self.actors[a].active = false;
                 }
             }
-            "FactorAnimationFrameRate" => self.actors[me].anim_rate = arg(0).float().max(0.0),
+            // in percent: 100 plays the animation at its own speed
+            "FactorAnimationFrameRate" => self.actors[me].anim_rate = arg(0).float().max(0.0) / 100.0,
             "PrintInLogWindow" => {
                 if let Value::Text(s) = arg(0) {
                     log::debug!("{}: {s}", self.actors[cx.scope].name);
                 }
             }
             other => {
-                if !self.spatial_procedure(other, &args, me) && !self.network_procedure(other, &args) && !self.physics_procedure(other, &args, me) {
+                if !self.spatial_procedure(other, &args, me) && !self.network_procedure(other, &args) && !self.physics_procedure(other, &args, me) && !self.collider_procedure(other, &args, me) {
                     // physics, camera, sound, text on screen...
                     self.missing("Procedure", other);
                 }
@@ -466,12 +489,12 @@ impl World {
             Some("PrevComportIntell") => Value::Ptr(actor.mind.as_ref().and_then(|m| m.prev_rule)),
             Some("PrevComportReflex") => Value::Ptr(actor.mind.as_ref().and_then(|m| m.prev_reflex)),
             Some("ShadowScaleX") | Some("ShadowScaleY") => Value::Float(1.0),
-            // the game measures the stick from -100 to 100
-            Some("PadGlobalVector") => Value::Vector(self.input.world_stick * 100.0),
-            Some("PadHorizontalAxis") => Value::Float(self.input.stick[0] * 100.0),
-            Some("PadVerticalAxis") => Value::Float(self.input.stick[1] * 100.0),
-            Some("PadAnalogForce") | Some("PadTrueAnalogForce") => Value::Float((Vec3::new(self.input.stick[0], self.input.stick[1], 0.0).length() * 100.0).min(100.0)),
-            Some("PadRotationAngle") => Value::Float(self.input.stick[1].atan2(self.input.stick[0])),
+            Some("PadGlobalVector") => Value::Vector(self.pad.global),
+            Some("PadHorizontalAxis") => Value::Float(self.pad.horizontal),
+            Some("PadVerticalAxis") => Value::Float(self.pad.vertical),
+            Some("PadAnalogForce") => Value::Float(self.pad.force),
+            Some("PadTrueAnalogForce") => Value::Float(self.pad.true_force),
+            Some("PadRotationAngle") => Value::Float(self.pad.rotation),
             Some("PadSector") | Some("SystemDate") | Some("SystemTime") => Value::Int(0),
             other => {
                 self.missing("Field", other.unwrap_or("?"));
@@ -484,6 +507,12 @@ impl World {
         match name {
             Some("Position") => self.actors[a].set_position(value.vector()),
             Some("Speed") => self.actors[a].speed = value.vector(),
+            Some("PadGlobalVector") => self.pad.global = value.vector(),
+            Some("PadHorizontalAxis") => self.pad.horizontal = value.float(),
+            Some("PadVerticalAxis") => self.pad.vertical = value.float(),
+            Some("PadAnalogForce") => self.pad.force = value.float(),
+            Some("PadTrueAnalogForce") => self.pad.true_force = value.float(),
+            Some("PadRotationAngle") => self.pad.rotation = value.float(),
             other => self.missing("Assignment to field", other.unwrap_or("?")),
         }
     }

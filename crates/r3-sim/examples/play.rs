@@ -35,6 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let right = glam::Vec3::new(-facing.y, facing.x, 0.0) * -1.0;
     world.input.stick = stick;
     world.input.world_stick = (facing * stick[1] + right * stick[0]).clamp_length_max(1.0);
+    println!("stick {stick:?} points along {:.3} in the world", world.input.world_stick);
     let buttons: std::collections::HashSet<String> = args.iter().skip(3).cloned().collect();
     let ticks = (seconds * 60.0) as usize;
     let every: usize = std::env::var("EVERY").ok().and_then(|s| s.parse().ok()).unwrap_or(15);
@@ -62,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 r.water.is_some()
             );
             if std::env::var_os("MIND").is_some() {
-                println!("       {}", world.describe(me));
+                println!("       {} · custom bits {:#x}", world.describe(me), world.actors[me].custom_bits);
             }
         }
     }

@@ -5,6 +5,7 @@
 
 mod builtins;
 pub mod collide;
+mod collider;
 pub mod dynamics;
 mod network;
 mod physics;
@@ -16,5 +17,6 @@ mod world;
 #[cfg(test)]
 mod tests;
 
+pub use collider::Collider;
 pub use value::Value;
-pub use world::{Actor, ActorId, ActorInit, Clock, Input, InternalLight, MindState, Parts, Spo, SpoInit, StateInfo, Waypoint, Way, World};
+pub use world::{Actor, ActorId, ActorInit, Clock, Input, InternalLight, MindState, PadReading, Parts, Spo, SpoInit, StateInfo, Waypoint, Way, World};

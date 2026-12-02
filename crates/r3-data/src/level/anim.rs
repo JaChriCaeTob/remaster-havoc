@@ -33,7 +33,9 @@
 //! keyframe (14):     u16 frame, u16 flags (0x80: last), u16 quaternion,
 //!                    u16 quaternion 2, u16 scale vector, u16 position vector,
 //!                    u16 interpolation (/8192)
-//! event (12): not used yet
+//! event (12):       read through each state's animation reference instead
+//!                    (see `character`): this stack's array only holds the
+//!                    first animation's events where it points
 //! morph data (0x26): i16 channel, u16 frame, u8 count, 3 bytes, 10 × u16
 //!                    object to morph to, 10 × u8 progress (0 to 100)
 //! deformation (8):   i16 channel id, u16 bone, i16 linked channel id, u16 linked bone
@@ -74,6 +76,12 @@ pub struct MorphData {
 
 #[derive(Debug, Clone, Copy)]
 pub struct OnlyFrame {
+    /// Indices into the bank's quaternions and vectors: how the character
+    /// turns and moves during the frame, in its own axes (65535 for none).
+    /// Rayman's walk moves (0, −0.1, 0) a frame, forward along −Y; his feet
+    /// slide back by as much while they are on the ground.
+    pub quaternion: u16,
+    pub vector: u16,
     pub num_hierarchies: u16,
     pub start_hierarchies: u16,
     pub ntto_number: u16,
@@ -177,6 +185,7 @@ impl AnimBank {
                         start_morph_data: f[29],
                         num_ntto: f[4],
                         start_ntto: f[24],
+
                     });
                 }
             }
@@ -205,12 +214,13 @@ impl AnimBank {
             }
             if let Some((mut a, n)) = array(5)? {
                 for _ in 0..n {
-                    a.skip(4)?; // quaternion, vector
+                    let quaternion = a.u16()?;
+                    let vector = a.u16()?;
                     let num_hierarchies = a.u16()?;
                     let start_hierarchies = a.u16()?;
                     a.skip(4)?;
                     let ntto_number = a.u16()?;
-                    bank.only_frames.push(OnlyFrame { num_hierarchies, start_hierarchies, ntto_number });
+                    bank.only_frames.push(OnlyFrame { quaternion, vector, num_hierarchies, start_hierarchies, ntto_number });
                 }
             }
             if let Some((mut a, n)) = array(6)? {
@@ -302,6 +312,15 @@ impl AnimBank {
     /// Frames in animation `a3d`.
     pub fn frames(&self, a3d: usize) -> Option<u32> {
         self.a3d.get(a3d).map(|a| a.num_only_frames.max(1) as u32)
+    }
+
+    /// How far the character moves during `frame` (wrapped to the length)
+    /// of animation `a3d`, in its own axes; `None` when it doesn't.
+    pub fn step(&self, a3d: usize, frame: u32) -> Option<[f32; 3]> {
+        let a = self.a3d.get(a3d)?;
+        let f = frame % a.num_only_frames.max(1) as u32;
+        let of = self.only_frames.get(a.start_only_frames as usize + f as usize)?;
+        self.vectors.get(of.vector as usize).copied()
     }
 
     /// The channels of animation `a3d` at `frame` (wrapped to its length);

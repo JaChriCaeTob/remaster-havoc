@@ -92,7 +92,14 @@ ripples modern water.
 `--view <level> --play` starts playing right away; `--play-here` (after
 `--camera …`) first puts Rayman on the ground under the camera, a debug
 teleport (his intro script places him at the start in its first second,
-so the teleport waits for it). Rebinding and controllers come later (step 8).
+so the teleport waits for it). `--stick x,y` holds the stick (right,
+forward) while playing, for checking movement without input. Rebinding and
+controllers come later (step 8).
+
+A level starts the way the game does: Rayman walks in along the level's
+arrival path (the director of the arrival holds him and sends the camera
+along), and the keys are his once he stands; in `wood_10` that is about 4
+seconds.
 
 ## Modern materials
 
@@ -287,7 +294,31 @@ doors, rotating decorations). The simulation keeps where each is, the renderer
 rewrites its vertices when it changes (hidden ones are squeezed to a point), and
 the objects attached to it go with it. Characters turn about their own axes
 (`RotatePersoAround…`, `SetFullPersoOrientation`, `ChangeSightingAccordingTime`),
-can be resized (`ZoomPerso`) and hidden (`ActChangeSpoFlag`).
+can be resized (`ZoomPerso`) and hidden (`ActChangeSpoFlag`). Turns are in
+degrees (`RotatePersoAroundZ(180f)`, `RotateVector(PadGlobalVector, 90f, …)`;
+one script converts a camera angle with `RadianToDegree` before turning by it),
+and `FactorAnimationFrameRate` is a percentage (100 plays an animation at its
+own speed).
+
+**Colliders.** Characters leave each other messages: a kind, numbers, vectors
+and characters, written with a priority (`"Rayman".(SetColliderType(50, 14))`,
+`SetColliderReal`, `SetColliderVector`, `SetColliderActor`) and read by the
+receiver (`HitByCollider`, `GetColliderType`, `GetCollider…`) until it clears
+them (`ReinitCollider`). A message only replaces or fills one of the same or a
+lower priority, which is how a cut scene keeps the camera while Rayman tells it
+every tick how to follow him. The kinds are the scripts' business: for Rayman 14
+is the walk into a level, 13 a teleport, 0 being hurt; for the camera 3 is
+following Rayman.
+
+**Animation events.** Animations carry events at frames: sounds, and the *user
+events* scripts ask about (`UserEvent_IsSet3(3, position, direction)`: when a
+foot lands, when an attack hits, when to fire). Each animation's events are
+read through its reference in the state (a count and an array of 12-byte
+records: what happens, the frame, the channel); what happens is a code and a
+kind, kind 3 being user event `code − 6`. Events fire when the animation clock
+passes their frame, and scripts get the position and direction of the
+event's channel: Rayman's running rule asks for event 3 with where and which
+way, to launch effects at his feet.
 
 **Waypoint graphs.** All 1,220 graphs scripts name are read (nodes, the kind of
 each waypoint, arcs with capabilities and weights). Scripts can ask for a
@@ -314,11 +345,10 @@ answers neutrally, and is counted: `run_level` lists these by how often the
 game's scripts make them (`run_level all` sums all levels), and the HUD of the
 viewer shows how many kinds there are. What doesn't work yet:
 
-- Hits between characters: the colliders (`HitByCollider`, `SetCollider…`,
-  `GetColliderActor`), the zones characters touch each other with
-  (`CollidePersoAllZDDWithPerso`, ZDD and ZDE) and the objects a character
-  stands on or bumps into by name (`GetSPO_GetCollidedSPO`). Step 5 continues
-  with these.
+- Hits between characters: the zones characters touch each other with
+  (`CollidePersoAllZDDWithPerso`, ZDD and ZDE; picking things up, as health,
+  goes through these) and the objects a character stands on or bumps into by
+  name (`GetSPO_GetCollidedSPO`). Step 5 continues with these.
 - The game's camera calls `Cam_…` (the viewer's own camera follows Rayman),
   sound `SND_…` (step 6), and the
   HUD, text, cut scenes, score and effects (`LaunchAGO`, `JffTxt…`, `StartCine`,
@@ -327,11 +357,7 @@ viewer shows how many kinds there are. What doesn't work yet:
 - What aims at things around the player: `NearerActorOfFamilyInFieldOfVision`
   (the bit mask isn't family numbers; it is matched against something not found
   yet), `NetworkCloserWPOfType`, the magic points (`LitPointsDeMagie…`).
-- Animation events. Animations carry records that scripts ask about
-  (`UserEvent_IsSet`: when an attack lands, when to fire). They are 12 bytes
-  with a frame and a kind in them (the first animation of `wood_10` reads as
-  frames 7, 14, 26, 33), but where each animation's records start isn't worked
-  out, so they are not read.
+- Sound events of animations (step 6).
 - Modules (bones): `GetModuleSighting`, `SetModuleAbsolutePosition`,
   `RotateModule…`, `SetPersoAtModulePosition`: head turning, things carried in a
   hand. They need the skeleton's pose in the simulation and a way to override it.
@@ -354,24 +380,38 @@ by the engine's rules in every state that has a *mechanics card*
 (Rayman's: 0.8 units round a point 0.8 above his feet). Each tick, after the
 scripts have run:
 
-1. The speeds scripts asked for apply: a *proposed* speed is where the
+1. In states whose card has the *animation* flag, the animation moves the
+   character: each frame of it carries a step in the character's own axes
+   (Rayman's walk 0.1 forward a frame, his run 0.225, at 60 frames a second;
+   his feet slide back by as much while they are on the ground). Every moving
+   animation of Rayman's has the flag, and his walking and running rules ask
+   for no speed. Gravity keeps the vertical speed unless the step has one
+   (climbing); a script's own proposal wins over the animation (the strafing
+   walk proposes its speed and slows its animation to match).
+2. The speeds scripts asked for apply: a *proposed* speed is where the
    horizontal speed goes (with the card's inertia flag the speed keeps
    `inertia` of the difference per 1/60 s, so 1 ignores proposals, as in the
    air after a jump; without it the speed is the proposal), an *imposed*
    speed replaces the speed along its axes, and with no proposal a character
    stops on the ground and flies on in the air. Proposals in the character's
    own axes (`ProposeSpeed`) are turned into the world's.
-2. Gravity pulls by the card's value (times `SetMechanicGravityFactor`), the
-   speed limit flag caps each axis, and scripts switch the card's flags on
-   and off (`SetMechanicGravity(1)`, `SetMechanicInertiaXYZ`…) until the
-   next state.
-3. The body moves in steps of half its radius and is pushed out of what it
+3. Gravity pulls by the card's value, or by what `SetMechanicGravityFactor`
+   sets in its place (the "factor" is the gravity itself: Rayman's fall sets
+   40 where his card has 25), the speed limit flag caps each axis, and
+   scripts switch the card's flags on and off (`SetMechanicGravity(1)`,
+   `SetMechanicInertiaXYZ`…) until the next state.
+4. The body moves in steps of half its radius and is pushed out of what it
    touches: ground holds it up without sliding it down slopes, walls and
    ceilings take away the speed into them. Walking down a slope or a small
    step keeps it on the ground; walking off a ledge makes it fall. It is
    carried by a moving object it stands on.
-4. It turns to face where it walks, unless a script turned it this tick.
-5. What it touched is the collision report scripts read: `CollideWithGround`,
+5. Characters don't turn by themselves: scripts turn them. Rayman turns
+   towards the stick through `"StdCamer".(ReadAnalogJoystick(…))`, which
+   each of his moving rules calls every tick: with its sixth and seventh
+   numbers set (off while strafing) it turns him past a dead zone, keeping
+   the fifth number's share of the turn per 1/60 s (0.8 walking, 0.9
+   running); what its third, fourth and last numbers do isn't known.
+6. What it touched is the collision report scripts read: `CollideWithGround`,
    `CollideWithWall`, `CollideWithCeiling`, `CollideWithWater`,
    `CollideWithNothing`, the surface's flags
    (`CmtIdentifierContainsMask(GetCollideMaterialType2(1), …)`: kind 1 is the
@@ -387,18 +427,22 @@ Input: the fix lists the game's input actions by name (`Action_Sauter`,
 `Action_Tirer`, `Action_Strafe`, with `Key_` and `Pad_` versions), and the
 scripts test them by address (`PressedBut`, `JustPressedBut`, `ReleasedBut`,
 `JustReleasedBut`). The stick is measured from −100 to 100 as the scripts
-expect (`InputAnalogicValue2(0) < 5` is their dead zone), and
-`PadGlobalVector` is the stick turned by the camera.
+expect (`InputAnalogicValue2(0) < 5` is their dead zone). The pad fields are
+read once a tick and scripts may scale them for the rest of it (Rayman's
+landing does `PadGlobalVector *= 0.25`): `PadGlobalVector` is the stick
+turned by the camera, `PadRotationAngle` the degrees from where Rayman looks
+to it (a rule turns him by it once it passes 7).
 
 What the card's fields do is worked out from how the game's data uses them
 (raymap names the flags). Not done yet: the other movement zones (only zone
 0 moves; zone masks test it alone), `SetMechanicNeverFall` (keeping a
 character from walking off a ledge), swimming, climbing and hanging
 (`CLIMBING`, `SWIM`, the hangable ceilings), slides and trampolines, the
-`ANIMATION` flag (movement taken from the animation), and bodies pushing each
-other. `cargo run --release -p r3-sim --example play -- <level> [seconds]
-[x,y] [Action_…]` plays a level without a window with the stick and buttons
-held and traces the main character.
+turns animations may carry (each frame has a quaternion too; none of
+Rayman's turns), `PadSector`, and bodies pushing each other. `cargo run
+--release -p r3-sim --example play -- <level> [seconds] [x,y] [Action_…]`
+plays a level without a window with the stick and buttons held and traces
+the main character.
 
 ## The rework folder
 
@@ -674,7 +718,7 @@ way to check a reading against what a character is doing.
 2. Level geometry and a free camera to look around a level. **Done**: static geometry with its materials, baked light, reflective surfaces, animated textures, and sector fog with the background colour, for every level. (The PC levels have no lightmaps: no material uses the lightmap operation, and `lightmap/lm.tga` is a texture the engine fills at runtime.)
 3. Characters: meshes, skeletons and animation. **In progress**: every character with a model (3,256 in the 61 levels) is drawn in its current state with the game's skeletal animation (skinned on the CPU), looping and following each state's next state. Characters are lit by the lights of the sector they stand in (`render/lighting.rs`): its ambient light, its parallel lights (they shine along their Z axis), and the four strongest point lights at their place (spherical, hotspot and type 7 lights, full strength inside `near`, fading to nothing at `far`; the cone of spot lights is not read yet, so they act as point lights), shaded per vertex; light colours can exceed 1 or be negative, a dark light. Characters outside every sector with lights get a soft light from above. **Morph animation** (faces, mouths, wings that flap): an animation names, per channel and frame, up to ten *morph targets* with how far to go (0 to 1). A target is a *patch* in the character's object list (a visual set of kind 1: the mesh it applies to, and offsets for some of its vertices), so a morphed mesh is its vertices plus each target's offsets times its progress, applied before skinning; progress blends smoothly between frames. A test checks, for every morph in the 61 levels, that the target patches the mesh of the channel it morphs. **Shadows**: characters cast real-time shadows onto the level (`render/shadow.rs`, `shadow_map.rs`). The sun is the strongest parallel light of the sector the characters stand in (the sky light when there is none), and its share of the sector's light sets how dark a shadow is. Characters near the camera (within 90 units) are drawn into one 2048² depth map from the sun; the level shader looks it up with a nine-tap soft comparison and darkens what lies behind. The map is fitted to the characters in coarse steps and moved in whole texels, so edges don't crawl. Characters don't shadow themselves, and the level's own baked lighting casts nothing. Off with *Character shadows* in the options. The state changes come from the scripts (step 4); lip sync from the game's sound is still to do (step 6).
 4. The behaviour scripts (AI) as an interpreter. **Done** as far as scripts go (`r3-sim`, see Character scripts): all scripts of all 61 levels are read and run on a fixed 60 Hz clock, with suspending at waits, behaviour switches, loops, timers, characters generated from the pool of their kind, and the game's variables. Everything the scripts ask of the engine that belongs to a later step (collision, input, camera, sound, HUD, waypoint networks) does nothing and answers neutrally until then; the viewer counts those calls.
-5. Collision and physics; Rayman controls. **In progress**: the level's collision, bodies with gravity, the scripts' speeds and mechanics, the collision report, the game's input actions, and playing Rayman in the viewer with a modern orbit camera (see Physics, Playing Rayman). Rayman lands, runs and jumps by his own scripts. Next: hits between characters (colliders, ZDD/ZDE zones), the remaining movement (swimming, climbing, hanging, never-fall), the game's camera calls.
+5. Collision and physics; Rayman controls. **In progress**: the level's collision, bodies with gravity, the scripts' speeds and mechanics, the collision report, the game's input actions, colliders, animation events, movement taken from the animations, turning towards the stick, and playing Rayman in the viewer with a modern orbit camera (see Physics, Playing Rayman). Rayman walks into the level, then walks, runs, strafes, falls and jumps by his own scripts. Next: hits between characters (ZDD/ZDE zones: pickups such as health), the remaining movement (swimming, climbing, hanging, never-fall), the game's camera calls.
 6. Sound and music.
 7. Game flow: level transitions, saves, the HUD.
 8. Playable start to finish.
@@ -706,17 +750,15 @@ Planned for later, from the level lights (see Level lights):
 
 Planned for later, from the scripts (see Character scripts):
 
-- With step 5: collision and the physical calls, input (`Button…`, the pad
-  fields), `Cam_…` for the camera, and what aims at things around the player
+- With step 5: the zones characters touch each other with (ZDD, ZDE),
+  `Cam_…` for the camera, and what aims at things around the player
   (`NearerActorOfFamilyInFieldOfVision`, `NetworkCloserWPOfType`); with step 6:
-  `SND_…`; with step 7: `LaunchAGO`, the HUD and text calls, cut scenes, score
-  and magic points.
-- Reading the animation events (`UserEvent_IsSet`): where each animation's
-  records start.
+  `SND_…` and the sound events of animations; with step 7: `LaunchAGO`, the
+  HUD and text calls, cut scenes, score and magic points.
 - Modules and bones (head turning, carried things), smooth blending between
   actions, sub-animations, `ChangeActionRandom`, texture and mesh effects
   (`FixeDecalageTexture`, `SkinMaterial`).
-- The unnamed functions 204 to 208 and the uncertain region around 226 to 240.
+- The unnamed functions 82 to 86 and the uncertain region around 226 to 240.
 - A debug view of one character's mind (behaviour, script position, variables)
   in the debug menu.
 

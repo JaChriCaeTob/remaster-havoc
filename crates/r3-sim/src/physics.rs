@@ -3,7 +3,7 @@
 
 use glam::Vec3;
 
-use crate::dynamics::{jump_impulse, mech, CollisionReport, Touch};
+use crate::dynamics::{jump_impulse, mech, turn_to, turn_toward, CollisionReport, Touch};
 use crate::value::Value;
 use crate::world::{ActorId, World};
 
@@ -34,6 +34,14 @@ impl World {
     fn held(&self, args: &[Value]) -> (bool, bool) {
         let Some(at) = args.first().and_then(|v| v.ptr()) else { return (false, false) };
         (self.held_now.contains(&at), self.held_before.contains(&at))
+    }
+
+    /// The gravity pulling a character now: what a script set, else its
+    /// state's card's (25, the jumping and falling cards', for a state
+    /// without one).
+    fn gravity_of(&self, a: ActorId) -> f32 {
+        let card = self.actors[a].state.and_then(|s| self.states.get(&s)).and_then(|s| s.mechanics).map_or(25.0, |m| m.gravity);
+        self.actors[a].motion.overrides.gravity.unwrap_or(card)
     }
 
     /// How far the stick is pushed, 0 to 100, as the game measures it.
@@ -77,6 +85,15 @@ impl World {
         let r = *self.report(me);
         Some(match name {
             "InputAnalogicValue" | "InputAnalogicValue2" | "InputAnalogicValueX" => Value::Float(self.analog()),
+            // the stick of a pad (the argument), as the PadXxx fields give it
+            "PAD2_GetGlobalVector" => Value::Vector(self.pad.global),
+            "PAD2_GetHorizontalAxis" => Value::Float(self.pad.horizontal),
+            "PAD2_GetVerticalAxis" => Value::Float(self.pad.vertical),
+            "PAD2_GetAnalogForce" => Value::Float(self.pad.force),
+            "PAD2_GetTrueAnalogForce" => Value::Float(self.pad.true_force),
+            "PAD2_GetRotationAngle" => Value::Float(self.pad.rotation),
+            "PAD2_GetPadSector" => Value::Int(0),
+            "PAD_GetHorizontalInvertion" | "PAD_GetVerticalInvertion" => Value::Int(0),
             "GetCollideMaterialType" => Value::Int(r.any().map_or(0, |t| t.flags as i32)),
             "GetCollideMaterialType2" => Value::Int(touch_of(&r, arg(0).int()).map_or(0, |t| t.flags as i32)),
             "GetCollidePoint" => Value::Vector(r.any().map_or(Vec3::ZERO, |t| t.point)),
@@ -97,17 +114,39 @@ impl World {
                 let (from, along, mask) = (arg(0).vector(), arg(1).vector(), arg(3).int() as u16);
                 Value::Vector(self.collision.ray_where(from, from + along, false, |f| f & mask != 0).map_or(Vec3::ZERO, |h| h.point))
             }
-            "GetMechanicGravityFactor" => Value::Float(self.actors[me].motion.overrides.gravity_factor.unwrap_or(1.0)),
-            "JumpImpulsion" => {
-                let gravity = self.actors[me].state.and_then(|s| self.states.get(&s)).and_then(|s| s.mechanics).map_or(25.0, |m| m.gravity);
-                let factor = self.actors[me].motion.overrides.gravity_factor.unwrap_or(1.0);
-                Value::Vector(jump_impulse(arg(0).vector(), arg(1).vector(), arg(2).float(), gravity * factor))
-            }
+            "GetMechanicGravityFactor" => Value::Float(self.gravity_of(me)),
+            "JumpImpulsion" => Value::Vector(jump_impulse(arg(0).vector(), arg(1).vector(), arg(2).float(), self.gravity_of(me))),
             _ => return None,
         })
     }
 
+    /// `ReadAnalogJoystick(pad, dead zone, ?, ?, smoothing, read, turn, ?)`,
+    /// which the camera runs for Rayman every tick of his moving rules:
+    /// with `read` and `turn`, turns the main character towards the stick
+    /// (as the camera sees it) once it is pushed past the dead zone (in
+    /// percent). Smoothing is how much of the turn is left after 1/60 s:
+    /// 0.8 walking, 0.9 running, 0 (with no turn) while strafing. What the
+    /// third, fourth and last numbers do isn't known.
+    fn read_analog_joystick(&mut self, args: &[Value]) {
+        let f = |i: usize| args.get(i).map_or(0.0, |v| v.float());
+        let flag = |i: usize| args.get(i).is_some_and(|v| v.truthy());
+        let direction = Vec3::new(self.pad.global.x, self.pad.global.y, 0.0);
+        let Some(main) = self.main_actor.filter(|_| flag(5) && flag(6)) else { return };
+        if self.pad.force <= f(1) || direction.length() < 1e-3 {
+            return;
+        }
+        let left = f(4).clamp(0.0, 1.0).powf(self.clock.delta_ms as f32 / (1000.0 / 60.0));
+        let m = &mut self.actors[main].transform;
+        let angle = turn_to(m, direction) * (1.0 - left);
+        *m = turn_toward(*m, direction, angle.abs());
+        self.pad.rotation = self.pad_rotation();
+    }
+
     pub(crate) fn physics_procedure(&mut self, name: &str, args: &[Value], me: ActorId) -> bool {
+        if name == "ReadAnalogJoystick" {
+            self.read_analog_joystick(args);
+            return true;
+        }
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
         let f = |i: usize| args.get(i).map_or(0.0, |v| v.float());
         let rot = self.actors[me].rotation();
@@ -157,7 +196,7 @@ impl World {
             "SetMechanicInertia" => motion.overrides.set_flag(mech::INERTIA, arg(0).truthy()),
             "SetMechanicStream" => motion.overrides.set_flag(mech::STREAM, arg(0).truthy()),
             "SetMechanicScale" => motion.overrides.set_flag(mech::SCALE, arg(0).truthy()),
-            "SetMechanicGravityFactor" => motion.overrides.gravity_factor = Some(f(0)),
+            "SetMechanicGravityFactor" => motion.overrides.gravity = Some(f(0)),
             "SetMechanicInertiaX" => motion.overrides.inertia[0] = Some(f(0)),
             "SetMechanicInertiaY" => motion.overrides.inertia[1] = Some(f(0)),
             "SetMechanicInertiaZ" => motion.overrides.inertia[2] = Some(f(0)),

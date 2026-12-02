@@ -17,6 +17,9 @@
 //! animation ref:      u16 frames, u8 speed, u8 channels, ptr events,
 //!                     ptr morph data, 0x0C u16 animation (in the family's
 //!                     bank), u8 events, u8
+//! event (12):         ptr what happens, u16 id, u16 frame, u16 channel, u16
+//! what happens:       u32 code, u32 kind (0 a sound, 3 a user event: user
+//!                     event `code − 6`, which scripts ask with `UserEvent_IsSet`)
 //! object list:        ptr next, ptr entries, ptr, u16 entry count, u16
 //! object list entry:  ptr scale (3 × f32), ptr physical object, u32 a,
 //! (0x14)              u16, u16, u32 b; the physical object is valid when
@@ -57,7 +60,29 @@ pub struct Mechanics {
     pub max_inertia: [f32; 3],
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Something an animation does at one of its frames: play a sound, tell
+/// the scripts (a *user event*), throw particles…
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnimEvent {
+    pub frame: u16,
+    /// The channel (bone) where it happens.
+    pub channel: i16,
+    pub id: u16,
+    /// What happens: `kind` 0 is a sound, 3 a user event.
+    pub what: Option<Ptr>,
+    pub kind: u32,
+    pub code: u32,
+}
+
+impl AnimEvent {
+    /// The number scripts ask with `UserEvent_IsSet(n)`. Every family of
+    /// the game whose scripts ask for one has its events this way.
+    pub fn user_event(&self) -> Option<u8> {
+        (self.kind == 3 && (6..6 + 32).contains(&self.code)).then(|| (self.code - 6) as u8)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct State {
     pub at: Ptr,
     /// Animation in the family's bank.
@@ -69,6 +94,8 @@ pub struct State {
     /// What scripts ask of the state with `IsCurrentStateCustomBitSet`.
     pub custom_bits: u8,
     pub mechanics: Option<Mechanics>,
+    /// What the animation does at its frames.
+    pub events: Vec<AnimEvent>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -195,14 +222,41 @@ fn read_states(mem: &Memory, family: Ptr) -> Result<HashMap<Ptr, State>> {
             Some(r) => Some(mem.cursor(r.add(0x0C)).u16()?),
             None => None,
         };
+        let events = match anim_ref {
+            Some(r) => read_events(mem, r)?,
+            None => Vec::new(),
+        };
         let mechanics = match loose_ptr(mem, s.add(0x24)) {
             Some(m) => Some(read_mechanics(mem, m)?),
             None => None,
         };
-        states.insert(s, State { at: s, animation, speed, next, custom_bits, mechanics });
+        states.insert(s, State { at: s, animation, speed, next, custom_bits, mechanics, events });
         at = next_in_family;
     }
     Ok(states)
+}
+
+fn read_events(mem: &Memory, anim_ref: Ptr) -> Result<Vec<AnimEvent>> {
+    let count = mem.cursor(anim_ref.add(0x0E)).u8()? as u32;
+    let Some(at) = loose_ptr(mem, anim_ref.add(4)) else { return Ok(Vec::new()) };
+    let mut events = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let e = at.add(i * 12);
+        let what = loose_ptr(mem, e);
+        let mut c = mem.cursor(e.add(4));
+        let id = c.u16()?;
+        let frame = c.u16()?;
+        let channel = c.u16()? as i16;
+        let (code, kind) = match what {
+            Some(w) => {
+                let mut c = mem.cursor(w);
+                (c.u32()?, c.u32()?)
+            }
+            None => (0, u32::MAX),
+        };
+        events.push(AnimEvent { frame, channel, id, what, kind, code });
+    }
+    Ok(events)
 }
 
 fn read_mechanics(mem: &Memory, at: Ptr) -> Result<Mechanics> {

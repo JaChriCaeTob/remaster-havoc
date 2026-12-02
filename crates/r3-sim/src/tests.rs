@@ -44,6 +44,10 @@ fn op(name: &str, children: Vec<T>) -> T {
 fn cond(name: &str, children: Vec<T>) -> T {
     node(NodeKind::Condition, index(names::CONDITIONS, name), children)
 }
+fn field(name: &str) -> T {
+    node(NodeKind::Field, index(names::FIELDS, name), vec![])
+}
+
 fn func(name: &str, children: Vec<T>) -> T {
     node(NodeKind::Function, index(names::FUNCTIONS, name), children)
 }
@@ -212,6 +216,38 @@ fn ultra_acts_on_another_character_with_arguments_from_the_caller() {
 }
 
 #[test]
+fn a_collider_message_waits_for_its_reader_and_a_higher_priority_keeps_it() {
+    let other = || pointer(NodeKind::PersoRef, ptr(0x1100));
+    let to_other = |p: T| op("Operator_Ultra", vec![other(), p]);
+    let sender = vec![
+        to_other(proc("SetColliderType", vec![int(100), int(3)])),
+        to_other(proc("SetColliderReal", vec![int(100), int(1), real(2.5)])),
+        // ranks lower: neither replaces nor fills the waiting message
+        to_other(proc("SetColliderType", vec![int(50), int(7)])),
+        to_other(proc("SetColliderReal", vec![int(50), int(1), real(9.0)])),
+        to_other(proc("SetColliderActor", vec![int(100), int(0), keyword("Me", vec![])])),
+    ];
+    let reader = vec![
+        set(var(0), cond("HitByCollider", vec![])),
+        set(var(1), func("GetColliderType", vec![])),
+        set(var(2), func("GetColliderReal", vec![int(1)])),
+        set(var(3), func("GetColliderActor", vec![int(0)])),
+        proc("ReinitCollider", vec![]),
+        set(var(4), cond("HitByCollider", vec![])),
+    ];
+    let vars = [DsgType::Boolean, DsgType::Int, DsgType::Float, DsgType::Perso, DsgType::Boolean];
+    let mut w = world(model(vec![behavior(1, vec![sender]), behavior(2, vec![reader])], vec![], &vars), 1, 2, &vars, HashMap::new());
+    w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 1, 0), Value::Bool(true));
+    assert_eq!(v(&w, 1, 1), Value::Int(3));
+    assert_eq!(v(&w, 1, 2), Value::Float(2.5));
+    assert_eq!(v(&w, 1, 3), Value::Ptr(Some(w.actors[0].data)));
+    assert_eq!(v(&w, 1, 4), Value::Bool(false));
+    assert!(w.actors[1].collider.is_none());
+}
+
+#[test]
 fn a_changed_behaviour_runs_from_the_next_tick() {
     let to_second = vec![proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))])];
     let second = vec![op("Operator_PlusAffect", vec![var(0), int(1)])];
@@ -260,7 +296,7 @@ fn a_wait_inside_a_block_and_a_macro_resumes_inside_them() {
 fn an_animation_ends_and_the_script_sees_it() {
     let a = ptr(0x700);
     let b = ptr(0x704);
-    let states: HashMap<_, _> = [(a, StateInfo { frames: 6.0, speed: 60.0, next: None, custom_bits: 0, mechanics: None }), (b, StateInfo { frames: 100.0, speed: 60.0, next: None, custom_bits: 0, mechanics: None })].into();
+    let states: HashMap<_, _> = [(a, StateInfo { frames: 6.0, speed: 60.0, next: None, custom_bits: 0, mechanics: None, animation: None }), (b, StateInfo { frames: 100.0, speed: 60.0, next: None, custom_bits: 0, mechanics: None, animation: None })].into();
     // when the animation ends, go to state b and count it
     let body = branch(
         "If",
@@ -281,12 +317,70 @@ fn an_animation_ends_and_the_script_sees_it() {
 }
 
 #[test]
+fn the_stick_turns_the_main_character_smoothly_and_frame_rates_are_percent() {
+    let a = ptr(0x700);
+    let states: HashMap<_, _> = [(a, StateInfo { frames: 1000.0, speed: 60.0, next: None, custom_bits: 0, mechanics: None, animation: None })].into();
+    // read the stick with a dead zone of 5 and half the turn left after 1/60 s
+    let read = |turn: i32| proc("ReadAnalogJoystick", vec![int(0), real(5.0), real(1.0), real(0.0), real(0.5), int(1), int(turn), int(0)]);
+    let looks = |w: &World| -w.actors[0].transform.y_axis.truncate();
+    for turn in [1, 0] {
+        let body = vec![read(turn), proc("FactorAnimationFrameRate", vec![real(50.0)])];
+        let mut w = world(model(vec![behavior(1, vec![body])], vec![], &[]), 1, 1, &[], states.clone());
+        w.main_actor = Some(0);
+        // pushed fully to the right, which the camera turns into +X; it looks along −Y
+        w.input.stick = [1.0, 0.0];
+        w.input.world_stick = Vec3::X;
+        ticks(&mut w, 1);
+        if turn == 0 {
+            assert!(looks(&w).dot(-Vec3::Y) > 0.999, "it doesn't turn when told not to");
+            continue;
+        }
+        // half of the quarter turn
+        let half = Vec3::new(1.0, -1.0, 0.0).normalize();
+        assert!(looks(&w).dot(half) > 0.999, "looks along {}", looks(&w));
+        ticks(&mut w, 60);
+        assert!(looks(&w).dot(Vec3::X) > 0.999);
+        // the first tick played at the full rate, the next 60 at half
+        assert!((w.actors[0].frame - 31.0).abs() < 1e-3, "frame {}", w.actors[0].frame);
+        // inside the dead zone it keeps looking where it does
+        w.input.stick = [0.0, 0.04];
+        w.input.world_stick = Vec3::Y * 0.04;
+        ticks(&mut w, 10);
+        assert!(looks(&w).dot(Vec3::X) > 0.999);
+    }
+}
+
+#[test]
+fn scripts_read_the_stick_from_where_the_character_looks_and_may_scale_it() {
+    let body = vec![
+        set(var(0), field("PadRotationAngle")),
+        op("Operator_MulAffect", vec![field("PadGlobalVector"), real(0.25)]),
+        set(var(1), field("PadGlobalVector")),
+        set(var(2), func("RotateVector", vec![field("PadGlobalVector"), real(90.0), node(NodeKind::Vector, 0, vec![real(0.0), real(0.0), real(1.0)])])),
+    ];
+    let vars = [DsgType::Float, DsgType::Vector, DsgType::Vector];
+    let mut w = simple(vec![behavior(1, vec![body])], &vars);
+    w.main_actor = Some(0);
+    // it looks along −Y; the stick points along +X, a quarter to the left
+    w.input.stick = [1.0, 0.0];
+    w.input.world_stick = Vec3::X;
+    ticks(&mut w, 1);
+    assert!((v(&w, 0, 0).float() - 90.0).abs() < 1e-3, "{:?}", v(&w, 0, 0));
+    assert!((v(&w, 0, 1).vector() - Vec3::X * 25.0).length() < 1e-4);
+    assert!((v(&w, 0, 2).vector() - Vec3::Y * 25.0).length() < 1e-4, "{:?}", v(&w, 0, 2));
+    // the next tick reads the stick afresh
+    ticks(&mut w, 1);
+    assert!((w.pad.global - Vec3::X * 25.0).length() < 1e-4, "scaled again this tick");
+    assert_eq!(w.pad.force, 100.0);
+}
+
+#[test]
 fn what_is_not_simulated_is_counted_and_scripts_go_on() {
-    let body = vec![proc("SetColliderType", vec![int(1), int(2)]), set(var(0), int(9))];
+    let body = vec![proc("SetModuleAbsolutePosition", vec![int(1), int(2)]), set(var(0), int(9))];
     let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Int]);
     ticks(&mut w, 3);
     assert_eq!(v(&w, 0, 0), Value::Int(9));
-    assert_eq!(w.unimplemented[&("Procedure", "SetColliderType")], 3);
+    assert_eq!(w.unimplemented[&("Procedure", "SetModuleAbsolutePosition")], 3);
 }
 
 #[test]
@@ -350,7 +444,7 @@ fn a_script_moves_turns_and_hides_an_object_of_the_level() {
     let spo = || pointer(NodeKind::SuperObjectRef, object);
     let body = vec![
         proc("SetSPOCoordinates", vec![spo(), vec3(1.0, 2.0, 3.0)]),
-        proc("RotateSPOAroundZ", vec![spo(), real(std::f32::consts::FRAC_PI_2)]),
+        proc("RotateSPOAroundZ", vec![spo(), real(90.0)]),
         proc("SPO_ChangeFlag", vec![spo(), int(1), int(1)]),
         set(var(0), func("GetSPOCoordinates", vec![spo()])),
         set(var(1), func("GetSPOSighting", vec![spo()])),
@@ -373,7 +467,7 @@ fn a_script_moves_turns_and_hides_an_object_of_the_level() {
 
 #[test]
 fn a_character_turns_about_its_own_axes() {
-    let body = vec![proc("RotatePersoAroundZ", vec![real(std::f32::consts::FRAC_PI_2)]), proc("RotatePersoAroundX", vec![real(std::f32::consts::FRAC_PI_2)])];
+    let body = vec![proc("RotatePersoAroundZ", vec![real(90.0)]), proc("RotatePersoAroundX", vec![real(90.0)])];
     let mut w = simple(vec![behavior(1, vec![body])], &[]);
     ticks(&mut w, 1);
     let r = w.actors[0].rotation();
@@ -397,20 +491,20 @@ fn the_cheapest_way_in_a_graph_is_found_and_walked_by_index() {
     let g = ptr(0x600);
     let wp = |i: u32| pointer(NodeKind::WayPointRef, ptr(0x700 + i * 0x10));
     let body = vec![
-        set(var(0), func("NetworkAllocateGraphToMSWay", vec![pointer(NodeKind::GraphRef, g), int(0), wp(0), int(0)])),
-        set(var(1), func("NetworkBuildOrderedPath", vec![wp(0), wp(3), int(0)])),
+        set(var(0), func("NetworkAllocateGraphToMSWay", vec![pointer(NodeKind::GraphRef, g)])),
+        set(var(1), func("ReseauCheminLePlusCourt", vec![pointer(NodeKind::GraphRef, g), wp(0), wp(3)])),
         set(var(2), func("ReseauLitDernierIndex", vec![])),
-        set(var(3), func("NetworkGetIndexOfWPInMSWay", vec![int(2)])),
+        set(var(3), func("ReseauLitWPAIndex", vec![int(2)])),
         set(var(4), func("NetworkGetTypeOfWP", vec![pointer(NodeKind::GraphRef, g), wp(2)])),
         proc("ChangeTypeOfWP", vec![pointer(NodeKind::GraphRef, g), wp(2), int(0b1000), int(4)]),
         set(var(5), func("NetworkGetTypeOfWP", vec![pointer(NodeKind::GraphRef, g), wp(2)])),
     ];
-    let vars = [DsgType::Int, DsgType::Boolean, DsgType::Int, DsgType::WayPoint, DsgType::Int, DsgType::Int];
+    let vars = [DsgType::Int, DsgType::Int, DsgType::Int, DsgType::WayPoint, DsgType::Int, DsgType::Int];
     let m = model(vec![behavior(1, vec![body])], vec![], &vars);
     let mut w = world(m, 1, 1, &vars, HashMap::new());
     let wps = line_graph(&mut w, g);
     ticks(&mut w, 1);
-    assert_eq!(v(&w, 0, 1), Value::Bool(true));
+    assert_eq!(v(&w, 0, 1), Value::Int(4));
     // the way along the line (weight 3) beats the shortcut (weight 10)
     assert_eq!(v(&w, 0, 2), Value::Int(3));
     assert_eq!(v(&w, 0, 3), Value::Ptr(Some(wps[2])));

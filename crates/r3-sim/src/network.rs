@@ -10,6 +10,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
 use r3_data::level::graph::Graph;
+use glam::Vec3;
 use r3_data::level::memory::Ptr;
 
 use crate::value::Value;
@@ -79,32 +80,6 @@ impl World {
         graph.nodes[from].arcs.iter().find(|arc| arc.to == to)
     }
 
-    /// The closest waypoint of a graph to a character that fits: it has the
-    /// kind (all of its bits; 0 asks for none), lies within `half_angle`
-    /// degrees of where the character faces (0 asks for none) and is none of
-    /// the two to leave out.
-    fn closest_waypoint(&self, a: ActorId, graph: &Graph, kind: u32, half_angle: f32, leave_out: [Option<Ptr>; 2]) -> Value {
-        let (at, facing) = (self.actors[a].position(), self.actors[a].sighting());
-        let limit = half_angle.to_radians().cos();
-        let mut best: Option<(f32, Ptr)> = None;
-        for n in &graph.nodes {
-            let Some(wp) = n.waypoint else { continue };
-            if leave_out.contains(&Some(wp)) || n.kind & kind != kind {
-                continue;
-            }
-            let Some(w) = self.waypoints.get(&wp) else { continue };
-            let to = w.position - at;
-            if half_angle > 0.0 && to.normalize_or_zero().dot(facing) < limit {
-                continue;
-            }
-            let d = to.length();
-            if best.is_none_or(|(b, _)| d < b) {
-                best = Some((d, wp));
-            }
-        }
-        Value::Ptr(best.map(|(_, p)| p))
-    }
-
     /// The conditions about waypoints. `None` when `name` isn't one of them.
     pub(crate) fn network_condition(&mut self, name: &str, args: &[Value]) -> Option<bool> {
         Some(match name {
@@ -118,118 +93,209 @@ impl World {
         })
     }
 
+    /// The closest waypoint of a graph to `at` that fits: its kind has all the
+    /// bits of `kind` (exactly `kind` when `exact`), it lies within
+    /// `half_angle` degrees of `axis` (0 asks for none) and is none of the two
+    /// to leave out.
+    #[allow(clippy::too_many_arguments)]
+    fn closest_waypoint_to(&self, at: Vec3, axis: Vec3, graph: &Graph, kind: u32, exact: bool, half_angle: f32, leave_out: [Option<Ptr>; 2]) -> Value {
+        let limit = half_angle.to_radians().cos();
+        let axis = axis.normalize_or_zero();
+        let mut best: Option<(f32, Ptr)> = None;
+        for n in &graph.nodes {
+            let Some(wp) = n.waypoint else { continue };
+            let fits = if exact { n.kind == kind } else { n.kind & kind == kind };
+            if leave_out.contains(&Some(wp)) || !fits {
+                continue;
+            }
+            let Some(w) = self.waypoints.get(&wp) else { continue };
+            let to = w.position - at;
+            if half_angle > 0.0 && axis != Vec3::ZERO && to.normalize_or_zero().dot(axis) < limit {
+                continue;
+            }
+            let d = to.length();
+            if best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, wp));
+            }
+        }
+        Value::Ptr(best.map(|(_, p)| p))
+    }
+
+    /// The waypoint of a graph most in line with `axis` from the character:
+    /// the smallest angle wins, nearer breaks ties.
+    fn waypoint_in_axis(&self, at: Vec3, axis: Vec3, graph: &Graph, kind: u32, leave_out: [Option<Ptr>; 2]) -> Value {
+        let axis = axis.normalize_or_zero();
+        let mut best: Option<(f32, f32, Ptr)> = None;
+        for n in &graph.nodes {
+            let Some(wp) = n.waypoint else { continue };
+            if leave_out.contains(&Some(wp)) || n.kind & kind != kind {
+                continue;
+            }
+            let Some(w) = self.waypoints.get(&wp) else { continue };
+            let to = w.position - at;
+            let cos = if axis == Vec3::ZERO { 1.0 } else { to.normalize_or_zero().dot(axis) };
+            let d = to.length();
+            if best.is_none_or(|(bc, bd, _)| cos > bc + 1e-4 || ((cos - bc).abs() <= 1e-4 && d < bd)) {
+                best = Some((cos, d, wp));
+            }
+        }
+        Value::Ptr(best.map(|(_, _, p)| p))
+    }
+
+    /// The waypoint an arc from `wp` leads to whose target has (or whose arc
+    /// allows) the capabilities asked for; 0 takes any.
+    fn next_waypoint(graph: &Graph, wp: Option<Ptr>, caps: u32, by_arc: bool) -> Value {
+        let Some(from) = wp.and_then(|w| node_of(graph, w)) else { return Value::NOBODY };
+        let arc = graph.nodes[from].arcs.iter().find(|a| {
+            caps == 0 || if by_arc { a.capabilities & caps != 0 } else { graph.nodes[a.to].kind & caps != 0 }
+        });
+        Value::Ptr(arc.and_then(|a| graph.nodes[a.to].waypoint))
+    }
+
+    /// Makes `path` (node indices of `graph`) the character's way.
+    fn set_way(&mut self, me: ActorId, graph: Ptr, nodes: &[usize], circular: bool) -> Value {
+        let Some(g) = self.graphs.get(&graph) else { return Value::Int(0) };
+        let path: Vec<Ptr> = nodes.iter().filter_map(|&n| g.nodes[n].waypoint).collect();
+        let way = &mut self.actors[me].way;
+        way.graph = Some(graph);
+        way.circular = circular;
+        way.index = 0;
+        way.path = path;
+        Value::Int(way.path.len() as i32)
+    }
+
     /// The functions about waypoints and graphs. `None` when `name` isn't one
     /// of them.
     pub(crate) fn network_function(&mut self, name: &str, args: &[Value], me: ActorId) -> Option<Value> {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
+        let (at, facing) = (self.actors[me].position(), self.actors[me].sighting());
         Some(match name {
             "NetworkGetTypeOfWP" => match (self.graph_of(args.first()), arg(1).ptr()) {
                 (Some((_, g)), Some(wp)) => node_of(g, wp).map_or(Value::Int(0), |n| Value::Int(g.nodes[n].kind as i32)),
                 _ => Value::Int(0),
             },
-            // the waypoint of the graph nearest to the character, within a cone
+            // (graph, 0): the waypoint of the graph nearest to the character
+            "ReseauWPLePlusProche" => match self.graph_of(args.first()) {
+                Some((_, g)) => self.closest_waypoint_to(at, facing, g, 0, false, 0.0, [None, None]),
+                None => Value::NOBODY,
+            },
+            // (graph, 0, kind, leave out, leave out)
+            "NetworkCloserWPOfType" | "NetworkCloserCollisionWPOfType" | "NetworkCloserWPOfExactType" => {
+                let exact = name == "NetworkCloserWPOfExactType";
+                // the exact variant is asked from a point (the first argument), the others from the character
+                let (from, graph) = match (exact, arg(0)) {
+                    (true, Value::Vector(v)) => (v, self.actors[me].way.graph.and_then(|p| self.graphs.get(&p)).or_else(|| self.graphs.values().next())),
+                    _ => (at, self.graph_of(args.first()).map(|(_, g)| g)),
+                };
+                match graph {
+                    Some(g) => self.closest_waypoint_to(from, facing, g, arg(2).int() as u32, exact, 0.0, [arg(3).ptr(), arg(4).ptr()]),
+                    None => Value::NOBODY,
+                }
+            }
+            "NetWorkCloserCollisionWP" => Value::NOBODY,
+            // (graph, 0, leave out, leave out, axis) and (graph, 0, kind, leave out, leave out, axis)
+            "ReseauWPLePlusDansLAxe" | "ReseauWPLePlusDansLAxe2" => match self.graph_of(args.first()) {
+                Some((_, g)) => {
+                    let (kind, out, axis) = if name == "ReseauWPLePlusDansLAxe" { (0, [arg(2).ptr(), arg(3).ptr()], arg(4).vector()) } else { (arg(2).int() as u32, [arg(3).ptr(), arg(4).ptr()], arg(5).vector()) };
+                    self.waypoint_in_axis(at, axis, g, kind, out)
+                }
+                None => Value::NOBODY,
+            },
+            // (graph, from, axis, half angle, kind, leave out, leave out)
             "ReseauWPLePlusProcheAvecAngle" => match self.graph_of(args.first()) {
-                Some((_, g)) => {
-                    let leave_out = [arg(3).ptr(), arg(4).ptr()];
-                    self.closest_waypoint(me, g, arg(2).int() as u32, arg(1).float(), leave_out)
-                }
+                Some((_, g)) => self.closest_waypoint_to(arg(1).vector(), arg(2).vector(), g, arg(4).int() as u32, false, arg(3).float(), [arg(5).ptr(), arg(6).ptr()]),
                 None => Value::NOBODY,
             },
-            // the one it is heading for: nearest among those ahead, else the nearest
-            "ReseauWPLePlusDansLAxe" => match self.graph_of(args.first()) {
-                Some((_, g)) => {
-                    let ahead = self.closest_waypoint(me, g, 0, 90.0, [None, None]);
-                    if ahead.ptr().is_some() {
-                        ahead
-                    } else {
-                        self.closest_waypoint(me, g, 0, 0.0, [None, None])
-                    }
-                }
+            "NetworkNextWPWithCapa" | "NetworkNextWPOfType" => match self.graph_of(args.first()) {
+                Some((_, g)) => Self::next_waypoint(g, arg(1).ptr(), arg(2).int() as u32, name == "NetworkNextWPWithCapa"),
                 None => Value::NOBODY,
             },
+            // (graph, kind, waypoint, mode): gives the kind to the waypoints next to one; how many
+            "NetworkAffectTypeOfConnectedWP" => {
+                let (kinds, wp) = (arg(1).int() as u32, arg(2).ptr());
+                let Some(g) = arg(0).ptr().and_then(|p| self.graphs.get_mut(&p)) else { return Some(Value::Int(0)) };
+                let Some(from) = wp.and_then(|w| node_of(g, w)) else { return Some(Value::Int(0)) };
+                let targets: Vec<usize> = g.nodes[from].arcs.iter().map(|a| a.to).collect();
+                for &t in &targets {
+                    g.nodes[t].kind |= kinds;
+                }
+                Value::Int(targets.len() as i32)
+            }
+            // the whole graph, in its order, becomes the way
             "NetworkAllocateGraphToMSWay" => match self.graph_of(args.first()) {
-                Some((p, _)) => {
-                    let way = &mut self.actors[me].way;
-                    way.graph = Some(p);
-                    way.capabilities = arg(1).int() as u32;
-                    way.path.clear();
-                    way.path.extend(arg(2).ptr());
-                    way.index = 0;
-                    Value::Int(1)
+                Some((p, g)) => {
+                    let nodes: Vec<usize> = (0..g.nodes.len()).collect();
+                    self.set_way(me, p, &nodes, false)
                 }
                 None => Value::Int(0),
             },
-            // the cheapest way from one waypoint to another, in the character's graph
-            "NetworkBuildOrderedPath" => {
-                let walker = arg(2).int() as u32;
-                let graph = self.actors[me].way.graph.and_then(|p| self.graphs.get(&p));
-                let found = graph.and_then(|g| {
-                    let (from, to) = (node_of(g, arg(0).ptr()?)?, node_of(g, arg(1).ptr()?)?);
-                    let path = cheapest(g, from, to, walker)?;
-                    Some(path.iter().filter_map(|&n| g.nodes[n].waypoint).collect::<Vec<_>>())
-                });
-                let way = &mut self.actors[me].way;
+            // (graph, start): the graph's waypoints in order, from the start (round to it again)
+            "NetworkBuildOrderedPath" | "NetworkBuildOrderedPathCircular" => {
+                let Some((p, g)) = self.graph_of(args.first()) else { return Some(Value::Int(0)) };
+                let Some(start) = arg(1).ptr().and_then(|w| node_of(g, w)) else { return Some(Value::Int(0)) };
+                let circular = name == "NetworkBuildOrderedPathCircular";
+                let n = g.nodes.len();
+                let nodes: Vec<usize> = if circular { (0..n).map(|i| (start + i) % n).collect() } else { (start..n).collect() };
+                self.set_way(me, p, &nodes, circular)
+            }
+            // (graph, from, to): the cheapest way between two waypoints
+            "ReseauCheminLePlusCourt" => {
+                let Some((p, g)) = self.graph_of(args.first()) else { return Some(Value::Int(0)) };
+                let walker = self.actors[me].way.capabilities;
+                let found = (|| cheapest(g, node_of(g, arg(1).ptr()?)?, node_of(g, arg(2).ptr()?)?, walker))();
                 match found {
-                    Some(path) => {
-                        way.capabilities = walker;
-                        way.path = path;
-                        way.index = 0;
-                        Value::Bool(true)
-                    }
-                    None => Value::Bool(false),
+                    Some(nodes) => self.set_way(me, p, &nodes, false),
+                    None => Value::Int(0),
                 }
             }
-            // a random way along the arcs, round and back to where it started
-            "NetworkBuildRandomCircularPath" | "NetworkBuildRandomPath" => {
-                let circular = name == "NetworkBuildRandomCircularPath";
-                let Some((p, g)) = self.graph_of(args.first()) else { return Some(Value::Bool(false)) };
-                let (Some(start), walker) = (arg(1).ptr().and_then(|w| node_of(g, w)), self.actors[me].way.capabilities) else { return Some(Value::Bool(false)) };
+            // (graph, start): a random walk along the arcs
+            "NetworkBuildRandomPath" => {
+                let Some((p, g)) = self.graph_of(args.first()) else { return Some(Value::Int(0)) };
+                let Some(start) = arg(1).ptr().and_then(|w| node_of(g, w)) else { return Some(Value::Int(0)) };
+                let walker = self.actors[me].way.capabilities;
                 let g = g.clone();
-                let mut path = vec![start];
-                let mut at = start;
-                let mut closed = !circular;
-                for _ in 0..MAX_WALK {
-                    let options: Vec<usize> = g.nodes[at].arcs.iter().filter(|a| passable(a.capabilities, walker)).map(|a| a.to).collect();
+                let mut nodes = vec![start];
+                for _ in 0..MAX_WALK.min(8) {
+                    let at = *nodes.last().unwrap();
+                    let options: Vec<usize> = g.nodes[at].arcs.iter().filter(|a| passable(a.capabilities, walker)).map(|a| a.to).filter(|n| nodes.len() < 2 || *n != nodes[nodes.len() - 2]).collect();
                     if options.is_empty() {
                         break;
                     }
-                    // prefer going on to coming straight back
-                    let forward: Vec<usize> = options.iter().copied().filter(|n| path.len() < 2 || *n != path[path.len() - 2]).collect();
-                    let pool = if forward.is_empty() { &options } else { &forward };
-                    at = pool[self.random() as usize % pool.len()];
-                    path.push(at);
-                    if circular && at == start {
-                        closed = true;
-                        break;
-                    }
-                    if !circular && path.len() >= 8 {
-                        break;
-                    }
+                    nodes.push(options[self.random() as usize % options.len()]);
                 }
-                let way = &mut self.actors[me].way;
-                if closed && path.len() > 1 {
-                    way.graph = Some(p);
-                    way.path = path.iter().filter_map(|&n| g.nodes[n].waypoint).collect();
-                    way.index = 0;
-                }
-                Value::Bool(closed && path.len() > 1)
+                self.set_way(me, p, &nodes, false)
             }
-            "NetworkGetIndexOfWPInMSWay" => {
-                let index = arg(0).int();
-                self.way_waypoint(me, index)
-            }
-            "ReseauLitWPAIndex" => self.way_waypoint(me, arg(0).int()),
             "ReseauLitIndexCourant" => Value::Int(self.actors[me].way.index),
             "ReseauForceIndexCourant" => {
                 let way = &mut self.actors[me].way;
                 way.index = arg(0).int().clamp(0, way.path.len().max(1) as i32 - 1);
                 Value::Int(way.index)
             }
+            "ReseauLitPremierIndex" => Value::Int(0),
             "ReseauLitDernierIndex" => Value::Int(self.actors[me].way.path.len() as i32 - 1),
-            "ReseauDecrementIndex" => {
+            // moves along the way; -1 past its end (a round way starts again)
+            "ReseauIncrementIndex" | "ReseauDecrementIndex" => {
+                let step = if args.is_empty() { 1 } else { arg(0).int() };
+                let step = if name == "ReseauDecrementIndex" { -step } else { step };
                 let way = &mut self.actors[me].way;
-                way.index = (way.index - 1).max(0);
+                let len = way.path.len() as i32;
+                if len == 0 {
+                    return Some(Value::Int(-1));
+                }
+                let next = way.index + step;
+                if way.circular {
+                    way.index = next.rem_euclid(len);
+                } else if (0..len).contains(&next) {
+                    way.index = next;
+                } else {
+                    return Some(Value::Int(-1));
+                }
                 Value::Int(way.index)
+            }
+            "ReseauLitWPAIndex" => self.way_waypoint(me, arg(0).int()),
+            "NetworkGetIndexOfWPInMSWay" => {
+                let wp = arg(0).ptr();
+                Value::Int(wp.and_then(|w| self.actors[me].way.path.iter().position(|p| *p == w)).map_or(-1, |i| i as i32))
             }
             "NetworkForceWPToCurrent" => {
                 let wp = arg(0).ptr();
@@ -239,8 +305,9 @@ impl World {
                 }
                 Value::Int(way.index)
             }
+            // the arc from the waypoint at an index to the next one
             "ReseauLitPoidsLiaisonAIndex" | "ReseauLitCapaciteLiaisonAIndex" => {
-                let index = if name == "ReseauLitPoidsLiaisonAIndex" { arg(0).int() } else { self.actors[me].way.index };
+                let index = arg(0).int();
                 let way = &self.actors[me].way;
                 let arc = usize::try_from(index).ok().and_then(|i| Some((way.path.get(i)?, way.path.get(i + 1)?))).and_then(|(a, b)| {
                     let g = self.graphs.get(&way.graph?)?;

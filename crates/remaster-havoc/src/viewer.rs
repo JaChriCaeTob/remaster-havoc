@@ -83,6 +83,8 @@ pub struct LevelView {
     /// Play as soon as the level is shown (`--play`, `--play-here`).
     play_requested: bool,
     play_here_requested: bool,
+    /// A stick held while playing, whatever the keys (`--stick`).
+    held_stick: Option<[f32; 2]>,
     /// Where to put Rayman once his scripts have started (Shift+P).
     teleport: Option<Vec3>,
     /// Why playing couldn't start, shown for a moment.
@@ -122,6 +124,7 @@ impl LevelView {
             play: None,
             play_requested: false,
             play_here_requested: false,
+            held_stick: None,
             teleport: None,
             play_note: None,
         }
@@ -132,6 +135,12 @@ impl LevelView {
     pub fn request_play(&mut self, here: bool) {
         self.play_requested = true;
         self.play_here_requested = here;
+    }
+
+    /// Holds the stick (right, forward) while playing, for checking
+    /// movement without input (developer option).
+    pub fn hold_stick(&mut self, stick: [f32; 2]) {
+        self.held_stick = Some(stick);
     }
 
     /// Puts Rayman on the ground under `from` (Shift+P, a debug teleport).
@@ -313,7 +322,10 @@ impl LevelView {
             };
             (keys, i.key_pressed(Key::P), i.modifiers.shift)
         });
-        let (keys, play_key, shift) = (keys.0, keys.1, keys.2);
+        let (mut keys, play_key, shift) = (keys.0, keys.1, keys.2);
+        if let Some(stick) = self.held_stick {
+            keys.move_axis = stick;
+        }
         let requested = matches!(self.state, State::Ready(_)) && std::mem::take(&mut self.play_requested);
         if (play_key || requested) && self.play.is_none() {
             let here = if requested { std::mem::take(&mut self.play_here_requested) } else { shift };

@@ -728,8 +728,13 @@ mod tests {
         assert_eq!((names::KEYWORDS.len(), names::OPERATORS.len(), names::CONDITIONS.len()), (37, 29, 178));
         assert_eq!((names::FUNCTIONS.len(), names::PROCEDURES.len(), names::FIELDS.len(), names::META_ACTIONS.len()), (451, 876, 20, 12));
         assert_eq!(names::KEYWORDS[16], "Then");
-        // the five functions raymap lacks sit before the network functions on graphs
-        assert_eq!(names::FUNCTIONS[203], "NetworkTestTheEnds");
+        // the five functions raymap lacks sit before the colour functions
+        assert_eq!(names::FUNCTIONS[79], "CountGeneratedObjects");
+        assert_eq!(names::FUNCTIONS[93], "ColorRedGreenBlue");
+        assert_eq!(names::FUNCTIONS[114], "PAD2_GetGlobalVector");
+        assert_eq!(names::FUNCTIONS[117], "PAD2_GetAnalogForce");
+        assert_eq!(names::FUNCTIONS[206], "NetworkGetIndexOfWPInMSWay");
+        assert_eq!(names::FUNCTIONS[208], "NetworkTestTheEnds");
         assert_eq!(names::FUNCTIONS[213], "NetworkGetTypeOfWP");
         assert_eq!(names::FUNCTIONS[245], "GetPersoSighting");
         assert_eq!(names::FUNCTIONS[448], "AGO_GetHandle");

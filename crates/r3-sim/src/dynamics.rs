@@ -10,6 +10,13 @@
 //! What the card's fields do is read from how the game's data uses them
 //! (raymap names the flags); the exact formulas of the original are not
 //! known:
+//! - with the animation flag the animation moves the character: each frame
+//!   of it carries a step in the character's own axes (Rayman's walk 0.1
+//!   forward, his run 0.225, his climbing up and sideways), which becomes
+//!   its speed as if proposed. Gravity keeps the vertical speed unless the
+//!   step has one; without gravity the step's is the speed. A script's own
+//!   proposal wins over the animation (the strafing walk proposes the speed
+//!   it wants and plays its animation slower to match);
 //! - a proposed speed is where the horizontal speed goes; with the inertia
 //!   flag the speed keeps `inertia` of its difference from it per 1/60 s
 //!   (1 ignores proposals, as in the air after a jump), without it the
@@ -19,6 +26,9 @@
 //!   in the air (or slows by its inertia);
 //! - gravity pulls down by the card's value; the speed limit flag caps each
 //!   axis at the maximum inertia.
+//!
+//! Characters don't turn by themselves to face where they go: scripts turn
+//! them, and Rayman turns towards the stick through `ReadAnalogJoystick`.
 
 use glam::{Mat4, Vec3};
 use r3_data::level::character::Mechanics;
@@ -104,7 +114,10 @@ pub struct MechanicsOverride {
     /// Flags switched on and off.
     pub on: u32,
     pub off: u32,
-    pub gravity_factor: Option<f32>,
+    /// The gravity in place of the card's (`SetMechanicGravityFactor`: the
+    /// card's value is where this "factor" starts, and scripts set it to
+    /// 40 for Rayman's fall where his card has 25).
+    pub gravity: Option<f32>,
     pub inertia: [Option<f32>; 3],
     pub speed_max: Option<Vec3>,
 }
@@ -127,8 +140,9 @@ pub struct Motion {
     /// Asked for this tick (world axes), cleared after each move.
     pub proposed: Option<Vec3>,
     pub imposed: [Option<f32>; 3],
-    /// A script set where it looks this tick: it doesn't turn by itself.
-    pub turned: bool,
+    /// How fast its animation moves it this tick, in its own axes (units
+    /// a second); used in states with the animation flag.
+    pub animated: Option<Vec3>,
     pub overrides: MechanicsOverride,
     pub on_ground: bool,
     pub report: CollisionReport,
@@ -142,7 +156,7 @@ impl Motion {
     pub(crate) fn clear_requests(&mut self) {
         self.proposed = None;
         self.imposed = [None; 3];
-        self.turned = false;
+        self.animated = None;
     }
 }
 
@@ -153,8 +167,6 @@ const SKIN: f32 = 0.02;
 /// small step, or as much as a steep slope drops over the distance walked.
 const STEP_DOWN: f32 = 0.12;
 const STEP_DOWN_SLOPE: f32 = 1.2;
-/// How fast a character turns to face where it walks (radians a second).
-const TURN_RATE: f32 = 12.0;
 
 /// One move of one body: new speed and position from the requests and the
 /// mechanics, then out of the level's surfaces.
@@ -183,12 +195,16 @@ impl Move<'_> {
         let ticks = self.dt * 60.0;
         let inertia = |k: usize| o.inertia[k].unwrap_or(m.inertia[k]).clamp(0.0, 1.0);
         let mut v = speed;
-        match motion.proposed {
+        // the animation's step, turned into the world, when no script proposes
+        let animated = motion.animated.filter(|_| flag(mech::ANIMATION) && motion.proposed.is_none());
+        let animated = animated.map(|a| transform.transform_vector3(a));
+        match motion.proposed.or(animated) {
             Some(p) => {
                 for k in 0..2 {
                     v[k] = if flag(mech::INERTIA) { p[k] + (v[k] - p[k]) * inertia(k).powf(ticks) } else { p[k] };
                 }
-                if p.z != 0.0 && !flag(mech::KEEP_Z_SPEED) {
+                let vertical = p.z != 0.0 || (animated.is_some() && !flag(mech::GRAVITY));
+                if vertical && !flag(mech::KEEP_Z_SPEED) {
                     v.z = if flag(mech::INERTIA) { p.z + (v.z - p.z) * inertia(2).powf(ticks) } else { p.z };
                 }
             }
@@ -209,7 +225,7 @@ impl Move<'_> {
             }
         }
         if flag(mech::GRAVITY) {
-            v.z -= m.gravity * o.gravity_factor.unwrap_or(1.0) * self.dt;
+            v.z -= o.gravity.unwrap_or(m.gravity) * self.dt;
         }
         if flag(mech::SPEED_LIMIT) {
             for k in 0..3 {
@@ -218,12 +234,6 @@ impl Move<'_> {
                     v[k] = v[k].clamp(-limit, limit);
                 }
             }
-        }
-
-        // face where it walks, unless a script turned it
-        let flat = Vec3::new(v.x, v.y, 0.0);
-        if !motion.turned && motion.proposed.is_some() && flat.length() > 0.5 {
-            transform = turn_toward(transform, flat, TURN_RATE * self.dt);
         }
 
         let position = transform.w_axis.truncate();
@@ -309,9 +319,10 @@ fn resolve(collision: &CollisionWorld, centre: &mut Vec3, radius: f32, v: &mut V
     }
 }
 
-/// Turns a transform about the vertical towards a horizontal direction, at
-/// most `max` radians. Characters look along their −Y axis.
-pub fn turn_toward(m: Mat4, direction: Vec3, max: f32) -> Mat4 {
+/// How far a transform has to turn about the vertical, the short way, to look
+/// along a horizontal direction (radians, counter-clockwise positive).
+/// Characters look along their −Y axis.
+pub fn turn_to(m: &Mat4, direction: Vec3) -> f32 {
     let look = -m.y_axis.truncate();
     let now = look.y.atan2(look.x);
     let want = direction.y.atan2(direction.x);
@@ -322,7 +333,13 @@ pub fn turn_toward(m: Mat4, direction: Vec3, max: f32) -> Mat4 {
     while d < -std::f32::consts::PI {
         d += std::f32::consts::TAU;
     }
-    let angle = d.clamp(-max, max);
+    d
+}
+
+/// Turns a transform about the vertical towards a horizontal direction, at
+/// most `max` radians.
+pub fn turn_toward(m: Mat4, direction: Vec3, max: f32) -> Mat4 {
+    let angle = turn_to(&m, direction).clamp(-max, max);
     if angle.abs() < 1e-6 {
         return m;
     }
@@ -391,8 +408,38 @@ mod tests {
         }
         assert!((t.w_axis.x - 4.2).abs() < 0.05, "stopped at {}", t.w_axis.x);
         assert!(motion.report.wall.is_some() && motion.on_ground);
-        // it turned to face where it walked (its −Y axis along +X)
-        assert!((-t.y_axis.truncate()).dot(Vec3::X) > 0.99);
+        // it didn't turn by itself
+        assert!((-t.y_axis.truncate()).dot(-Vec3::Y) > 0.99);
+    }
+
+    #[test]
+    fn an_animation_moves_its_character_along_where_it_looks() {
+        let world = floor();
+        // Rayman's walking card: animation, gravity, on ground...
+        let mv = Move { collision: &world, mechanics: card(0x2825, 9.81, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mut motion = Motion { on_ground: true, ..Default::default() };
+        // looking along +X (its −Y axis turned there)
+        let mut t = turn_toward(Mat4::IDENTITY, Vec3::X, 4.0);
+        let mut v = Vec3::ZERO;
+        for _ in 0..60 {
+            // the run animation: 0.225 a frame at 60 frames a second
+            motion.animated = Some(Vec3::new(0.0, -0.225 * 60.0, 0.0));
+            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+            motion.clear_requests();
+        }
+        // ran up to the wall at x = 5 (body radius 0.8), on the ground
+        assert!((t.w_axis.x - 4.2).abs() < 0.05, "at {}", t.w_axis.x);
+        assert!(t.w_axis.y.abs() < 1e-3 && motion.on_ground);
+        // a script's proposal wins over the animation
+        motion.animated = Some(Vec3::new(0.0, -13.5, 0.0));
+        motion.proposed = Some(Vec3::new(-3.0, 0.0, 0.0));
+        (_, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+        assert!((v.x + 3.0).abs() < 1e-4);
+        // without the flag the animation doesn't move it
+        let still = Move { mechanics: card(mech::GRAVITY, 9.81, [0.0; 3]), ..mv };
+        let mut motion = Motion { on_ground: true, animated: Some(Vec3::new(0.0, -13.5, 0.0)), ..Default::default() };
+        let (_, v) = still.run(Mat4::IDENTITY, Vec3::ONE, Vec3::ZERO, &rayman(), &mut motion);
+        assert!(v.length() < 1e-4);
     }
 
     #[test]
