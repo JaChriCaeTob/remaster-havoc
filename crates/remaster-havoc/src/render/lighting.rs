@@ -1,0 +1,224 @@
+//! Lighting of characters from the levels' own lights.
+//!
+//! Static geometry carries its lighting baked into vertex colours (the PC
+//! levels have no lightmaps); characters move, so the game lights them from
+//! the lights of the sector they stand in: an **ambient** light, **parallel**
+//! lights (the sun, a moon: they shine along their Z axis), and **point**
+//! lights (spherical lights, and the hotspot and type 7 lights: full strength
+//! inside `near`, fading to nothing at `far`). Light colours can be brighter
+//! than 1, and negative: a dark light takes light away.
+//!
+//! A character takes the lights of the best sector around it (highest
+//! priority, then the smallest) that has any. Of the point lights it uses the
+//! few that matter most at its place, as the hardware lighting of the time
+//! did, and shades each vertex by its normal.
+
+use glam::Vec3;
+use r3_data::level::sector::{LightKind, Sector};
+
+/// Point lights that light one character.
+const MAX_POINTS: usize = 4;
+
+#[derive(Debug, Clone, Copy)]
+struct Point {
+    position: Vec3,
+    color: Vec3,
+    near: f32,
+    far: f32,
+}
+
+impl Point {
+    /// How much of the light reaches `p`: 1 inside `near`, 0 from `far`.
+    fn reach(&self, p: Vec3) -> f32 {
+        let d = self.position.distance(p);
+        if d <= self.near {
+            1.0
+        } else if d >= self.far {
+            0.0
+        } else {
+            1.0 - (d - self.near) / (self.far - self.near)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct SectorLights {
+    lo: Vec3,
+    hi: Vec3,
+    priority: u8,
+    ambient: Vec3,
+    /// Direction the light travels in, and its colour.
+    parallel: Vec<(Vec3, Vec3)>,
+    points: Vec<Point>,
+}
+
+impl SectorLights {
+    fn is_lit(&self) -> bool {
+        self.ambient != Vec3::ZERO || !self.parallel.is_empty() || !self.points.is_empty()
+    }
+}
+
+/// All the sectors' lights of a level.
+#[derive(Debug, Clone, Default)]
+pub struct Lighting {
+    sectors: Vec<SectorLights>,
+}
+
+/// The light on one character: what shades its vertices.
+#[derive(Debug, Clone)]
+pub struct Lit {
+    ambient: Vec3,
+    parallel: Vec<(Vec3, Vec3)>,
+    points: Vec<(Point, f32)>,
+}
+
+impl Lit {
+    /// A soft light from above, for characters outside every sector with lights.
+    pub fn stand_in() -> Lit {
+        Lit { ambient: Vec3::splat(0.62), parallel: vec![(-Vec3::new(0.3, 0.2, 0.93).normalize(), Vec3::splat(0.38))], points: Vec::new() }
+    }
+
+    /// The colour (a multiplier of the texture) of a surface at `p` facing `normal`.
+    pub fn shade(&self, p: Vec3, normal: Vec3) -> Vec3 {
+        let mut light = self.ambient;
+        for &(travels, color) in &self.parallel {
+            light += color * normal.dot(-travels).max(0.0);
+        }
+        for &(point, reach) in &self.points {
+            let to = point.position - p;
+            // a point on the light itself is lit from every side
+            let facing = if to.length_squared() < 1e-6 { 1.0 } else { normal.dot(to.normalize()).max(0.0) };
+            light += point.color * (reach * facing);
+        }
+        light.clamp(Vec3::ZERO, Vec3::ONE)
+    }
+}
+
+impl Lighting {
+    pub fn new(sectors: &[Sector]) -> Lighting {
+        let sectors = sectors
+            .iter()
+            .filter(|s| s.border.0.iter().zip(&s.border.1).all(|(lo, hi)| lo <= hi))
+            .map(|s| {
+                let mut out = SectorLights { lo: Vec3::from(s.border.0), hi: Vec3::from(s.border.1), priority: s.priority, ..Default::default() };
+                for l in s.lights.iter().filter(|l| l.on) {
+                    let color = Vec3::new(l.color[0], l.color[1], l.color[2]);
+                    match l.kind {
+                        LightKind::Ambient => out.ambient += color,
+                        // the light shines along its Z axis
+                        LightKind::Parallel | LightKind::ParallelInBox => {
+                            let z = l.transform.columns[2];
+                            out.parallel.push((Vec3::new(z[0], z[1], z[2]).normalize_or(-Vec3::Z), color));
+                        }
+                        LightKind::Spherical | LightKind::Hotspot | LightKind::Other(7) => {
+                            out.points.push(Point { position: Vec3::from(l.transform.position()), color, near: l.near.max(0.0), far: l.far.max(l.near) });
+                        }
+                        LightKind::Fog | LightKind::Other(_) => {}
+                    }
+                }
+                out
+            })
+            .collect();
+        Lighting { sectors }
+    }
+
+    /// The light at `position`, or the stand-in when no sector with lights is around it.
+    pub fn at(&self, position: Vec3) -> Lit {
+        let volume = |s: &SectorLights| (s.hi - s.lo).max(Vec3::ZERO).element_product();
+        let best = self
+            .sectors
+            .iter()
+            .filter(|s| s.is_lit() && position.cmpge(s.lo).all() && position.cmple(s.hi).all())
+            .max_by(|a, b| a.priority.cmp(&b.priority).then(volume(b).total_cmp(&volume(a))));
+        let Some(s) = best else { return Lit::stand_in() };
+        // the point lights that matter most here: strongest where the character is
+        let strength = |p: &Point| p.color.abs().max_element() * p.reach(position);
+        let mut points: Vec<(Point, f32)> = s.points.iter().map(|p| (*p, p.reach(position))).filter(|(p, r)| *r > 0.0 && p.color != Vec3::ZERO).collect();
+        points.sort_by(|a, b| strength(&b.0).total_cmp(&strength(&a.0)));
+        points.truncate(MAX_POINTS);
+        Lit { ambient: s.ambient, parallel: s.parallel.clone(), points }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lit(ambient: f32, parallel: &[(Vec3, f32)], points: Vec<(Point, f32)>) -> Lit {
+        Lit { ambient: Vec3::splat(ambient), parallel: parallel.iter().map(|&(d, c)| (d, Vec3::splat(c))).collect(), points }
+    }
+
+    fn point(at: Vec3, color: f32, near: f32, far: f32) -> Point {
+        Point { position: at, color: Vec3::splat(color), near, far }
+    }
+
+    #[test]
+    fn a_point_light_fades_between_near_and_far() {
+        let p = point(Vec3::ZERO, 1.0, 2.0, 6.0);
+        assert_eq!(p.reach(Vec3::new(1.0, 0.0, 0.0)), 1.0);
+        assert_eq!(p.reach(Vec3::new(4.0, 0.0, 0.0)), 0.5);
+        assert_eq!(p.reach(Vec3::new(6.0, 0.0, 0.0)), 0.0);
+        // a light whose near and far are one value is a sharp edge, not a division by zero
+        let sharp = point(Vec3::ZERO, 1.0, 3.0, 3.0);
+        assert_eq!((sharp.reach(Vec3::new(2.0, 0.0, 0.0)), sharp.reach(Vec3::new(4.0, 0.0, 0.0))), (1.0, 0.0));
+    }
+
+    #[test]
+    fn a_parallel_light_shines_on_what_faces_it() {
+        // travelling down: lights up faces, leaves the underside to the ambient light
+        let l = lit(0.2, &[(-Vec3::Z, 0.5)], vec![]);
+        assert!((l.shade(Vec3::ZERO, Vec3::Z).x - 0.7).abs() < 1e-6);
+        assert!((l.shade(Vec3::ZERO, -Vec3::Z).x - 0.2).abs() < 1e-6);
+        // a surface edge-on gets half of nothing: no light
+        assert!((l.shade(Vec3::ZERO, Vec3::X).x - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn point_lights_light_the_side_that_faces_them() {
+        let l = lit(0.0, &[], vec![(point(Vec3::new(5.0, 0.0, 0.0), 0.8, 10.0, 10.0), 1.0)]);
+        assert!(l.shade(Vec3::ZERO, Vec3::X).x > 0.79);
+        assert_eq!(l.shade(Vec3::ZERO, -Vec3::X).x, 0.0);
+    }
+
+    #[test]
+    fn dark_lights_take_light_away_and_the_result_stays_in_range() {
+        let dark = lit(0.5, &[], vec![(point(Vec3::new(1.0, 0.0, 0.0), -0.4, 5.0, 5.0), 1.0)]);
+        assert!((dark.shade(Vec3::ZERO, Vec3::X).x - 0.1).abs() < 1e-6);
+        let bright = lit(0.9, &[(-Vec3::Z, 3.0)], vec![]);
+        assert_eq!(bright.shade(Vec3::ZERO, Vec3::Z), Vec3::ONE);
+        let darker = lit(0.1, &[], vec![(point(Vec3::new(1.0, 0.0, 0.0), -2.0, 5.0, 5.0), 1.0)]);
+        assert_eq!(darker.shade(Vec3::ZERO, Vec3::X), Vec3::ZERO);
+    }
+
+    fn sector(lo: f32, hi: f32, priority: u8, ambient: f32, points: Vec<Point>) -> SectorLights {
+        SectorLights { lo: Vec3::splat(lo), hi: Vec3::splat(hi), priority, ambient: Vec3::splat(ambient), parallel: vec![], points }
+    }
+
+    #[test]
+    fn the_best_sector_around_a_character_lights_it() {
+        let lighting = Lighting { sectors: vec![sector(-100.0, 100.0, 1, 0.3, vec![]), sector(-10.0, 10.0, 1, 0.6, vec![]), sector(-5.0, 5.0, 0, 0.9, vec![])] };
+        // the smaller sector wins at equal priority, a higher priority beats both
+        assert_eq!(lighting.at(Vec3::ZERO).ambient.x, 0.6);
+        assert_eq!(lighting.at(Vec3::splat(50.0)).ambient.x, 0.3);
+        let prio = Lighting { sectors: vec![sector(-10.0, 10.0, 1, 0.6, vec![]), sector(-100.0, 100.0, 9, 0.3, vec![])] };
+        assert_eq!(prio.at(Vec3::ZERO).ambient.x, 0.3);
+    }
+
+    #[test]
+    fn outside_every_sector_with_lights_the_stand_in_applies() {
+        let lighting = Lighting { sectors: vec![sector(-1.0, 1.0, 0, 0.0, vec![])] };
+        assert_eq!(lighting.at(Vec3::splat(40.0)).ambient.x, 0.62);
+        // a sector with no lights at all doesn't make a character black
+        assert_eq!(lighting.at(Vec3::ZERO).ambient.x, 0.62);
+    }
+
+    #[test]
+    fn only_the_strongest_few_point_lights_are_used() {
+        let points: Vec<Point> = (0..10).map(|i| point(Vec3::new(i as f32, 0.0, 0.0), 1.0, 20.0, 20.0)).chain([point(Vec3::new(2.0, 0.0, 0.0), 5.0, 20.0, 20.0)]).collect();
+        let lighting = Lighting { sectors: vec![sector(-100.0, 100.0, 0, 0.1, points)] };
+        let lit = lighting.at(Vec3::ZERO);
+        assert_eq!(lit.points.len(), MAX_POINTS);
+        // the five-times-brighter one is among them
+        assert!(lit.points.iter().any(|(p, _)| p.color.x == 5.0));
+    }
+}

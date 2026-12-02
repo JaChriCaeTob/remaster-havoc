@@ -16,6 +16,7 @@ pub mod characters;
 pub mod environment;
 pub mod cloth;
 pub mod foliage;
+pub mod lighting;
 pub mod level;
 pub mod texture;
 pub mod water;

@@ -24,6 +24,7 @@ use crate::climate::Climates;
 use crate::data::GameData;
 use crate::modern::ModernMaterials;
 use crate::render::water::WaterInput;
+use crate::render::lighting::Lighting;
 use crate::render::wind::{self, Wind, WindUniform};
 use crate::settings::Display;
 use crate::water_activity::WaterActivity;
@@ -348,6 +349,7 @@ fn load(dir: &std::path::Path, name: &str, archives: &[(String, Arc<CntArchive>)
     data.characters = characters;
     let sectors = Sector::read_all(&level.memory, &level.scene).map_err(|e| e.to_string())?;
     data.environment = Environment::new(&sectors);
+    data.characters.set_lighting(Lighting::new(&sectors));
     let camera = start_camera(&level, &data);
     Ok((data, camera))
 }

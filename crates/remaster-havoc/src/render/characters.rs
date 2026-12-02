@@ -2,8 +2,8 @@
 //! state's animation every frame and skinned on the CPU (a level has a few
 //! dozen characters of a thousand vertices or so).
 //!
-//! Lighting is a stand-in until the sectors' lights are applied to
-//! characters: a soft light from above.
+//! Characters are lit by the lights of the sector they stand in
+//! (`lighting.rs`), vertex by vertex.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -15,6 +15,7 @@ use r3_data::level::memory::Ptr;
 use r3_data::level::Level;
 
 use super::level::{LevelSceneData, TextureLookup, Vertex};
+use super::lighting::Lighting;
 use crate::modern::ModernMaterials;
 
 /// A triangle list of a character mesh with one material.
@@ -41,6 +42,7 @@ pub struct CharacterSceneData {
     banks: Vec<AnimBank>,
     characters: Vec<CharacterModel>,
     meshes: HashMap<Ptr, CharacterMesh>,
+    lighting: Lighting,
 }
 
 /// What a character is doing: its state and how far into its animation.
@@ -100,11 +102,16 @@ impl CharacterSceneData {
             );
         }
         let characters_list = characters.characters.into_iter().filter(|c| c.objects.iter().any(|o| o.is_some())).collect();
-        CharacterSceneData { banks: characters.banks, characters: characters_list, meshes }
+        CharacterSceneData { banks: characters.banks, characters: characters_list, meshes, lighting: Lighting::default() }
     }
 
     pub fn count(&self) -> usize {
         self.characters.len()
+    }
+
+    /// The level's lights, which light the characters.
+    pub fn set_lighting(&mut self, lighting: Lighting) {
+        self.lighting = lighting;
     }
 
     /// Every character in its current state, at the start of its animation.
@@ -137,6 +144,7 @@ impl CharacterSceneData {
             let Some(animation) = state.animation.map(|a| a as usize) else { continue };
             let Ok(pose) = bank.pose(animation, rt.frame) else { continue };
             let character = Mat4::from_cols_array_2d(&model.transform);
+            let lit = self.lighting.at(character.w_axis.truncate());
             for (ci, channel) in pose.channels.iter().enumerate() {
                 let Some(entry) = channel.object.and_then(|o| model.objects.get(o as usize).copied().flatten()) else { continue };
                 let Some(mesh) = self.meshes.get(&entry.mesh) else { continue };
@@ -181,9 +189,9 @@ impl CharacterSceneData {
                         for k in order {
                             let (vi, uv0, uv1) = tri[k];
                             let Some(&(p, n)) = posed.get(vi as usize) else { continue };
-                            let light = 0.62 + 0.38 * n.dot(Vec3::new(0.3, 0.2, 0.93)).max(0.0);
+                            let light = lit.shade(p, n);
                             let d = part.diffuse;
-                            vertices.push(Vertex { position: p.into(), color: [d[0] * light, d[1] * light, d[2] * light, d[3]], uv0, uv1, weights: [1.0; 2], wind: [0.0; 4] });
+                            vertices.push(Vertex { position: p.into(), color: [d[0] * light.x, d[1] * light.y, d[2] * light.z, d[3]], uv0, uv1, weights: [1.0; 2], wind: [0.0; 4] });
                             center += p;
                         }
                     }
