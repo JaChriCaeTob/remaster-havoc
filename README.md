@@ -13,6 +13,10 @@ This is a long-term project. The engine does not run levels yet. So far it has:
   (all 4,074 textures in the GOG release decode).
 - **Texture viewer and rework workflow**: browse every texture, export any of
   them as PNG, and the engine uses your edited PNGs in place of the originals.
+- **Native fonts**: all text, in the menus and in the game, comes from font
+  files by role. Swap a font by dropping a `.ttf`/`.otf` into the rework folder.
+  Textures that are text (titles such as "Stage clear") are generated from the
+  fonts instead of loaded as images.
 
 ## Building and running
 
@@ -26,26 +30,31 @@ isn't found, set the folder in Options → Game data (the game folder, or the
 
 Settings are stored in `~/.config/remaster-havoc/settings.toml`.
 
-## Reworking textures
+## The rework folder
 
-Textures, the interface ones in particular, are meant to be easy to rework.
-Each texture can be replaced by a PNG in the rework folder
+Everything you change lives in the rework folder
 (`~/.local/share/remaster-havoc/rework` on Linux by default, changeable in
-Options → Game data):
+Options → Game data). Changes show up within a second while the engine runs.
 
 ```text
 rework/
   textures/menu/mnu_opti.png    replaces menu/mnu_opti.gf from tex32_1.cnt / tex32_2.cnt
-  textures/texts/typoray3.png   (fonts)
   vignettes/loadingb_01.png     replaces loadingb_01.gf from vignette.cnt (loading screens)
+  fonts/game_text.ttf           replaces the font of a role (see Fonts)
+  text.toml                     text textures: words and style (see Text textures)
 ```
+
+A texture comes from, in this order: your PNG, a text texture entry, the
+original.
+
+## Reworking textures
 
 The workflow:
 
-1. Open **Textures**. The **Interface** group lists the menu, font and
-   loading-screen textures.
-2. Use **Export … for rework** (whole folder) or **Export for rework** (one
-   texture). It writes the original as PNG into the rework folder. Existing
+1. Open **Textures**. The **Interface** group lists the textures generated from
+   text, then the menu, font and loading-screen textures.
+2. Use **Export … for rework** (whole folder) or **Export original for
+   rework** (one texture). It writes the original as PNG into the rework folder. Existing
    files are never overwritten.
 3. Edit the PNG in any image editor. Higher resolutions are fine; keep the
    aspect ratio.
@@ -56,25 +65,95 @@ The two tex32 archives share one namespace, as in the game, so one PNG
 replaces a texture wherever it is used. Delete a PNG to return to the
 original.
 
-The app's own menu draws its shapes in code, with colours and fonts in
-`crates/remaster-havoc/src/ui/theme.rs` and font files in
-`crates/remaster-havoc/assets/fonts`.
+## Fonts
+
+All text is drawn from fonts, by role. Each role has a built-in font; a
+TrueType or OpenType file named after the role in `rework/fonts/` replaces it.
+The **Fonts** page shows every role with a sample and where its font comes
+from.
+
+| Role (file name) | Used for | Built in |
+| --- | --- | --- |
+| `game_text` | Dialogue, messages, the HUD | Inter SemiBold |
+| `titles` | Text the game draws as images ("Stage clear", mini-game names) | Lilita One |
+| `small_text` | Small print | Inter |
+| `menu_title` | Menu headings and entries | Lilita One |
+| `menu_text` | Menu body text | Inter |
+| `menu_text_bold` | Buttons and labels | Inter SemiBold |
+
+The game's own bitmap fonts (`texts/typoray3.gf`, `polices.gf`) aren't used:
+their text is drawn with `game_text` and `small_text`. The game's font sheet
+also holds button symbols (arrows, controller buttons). The engine will draw
+those as icons once it shows game text.
+
+## Text textures
+
+Some textures are just text: the "Stage clear" and "Congratulations!" titles
+and the mini-game names. They are generated from a font instead of loaded as
+images, so a new font or new words change them without redrawing anything.
+Each is described by an entry: the words, the font role, colours, outline and
+shadow. The text goes in the area of the original that held its text, so it
+lands where the game's surfaces expect it, at up to 4× the original
+resolution.
+
+The built-in entries are in `crates/remaster-havoc/assets/text/titles.toml`.
+Entries in `rework/text.toml` replace them (same `path`) or add new ones. The
+**Edit text** button in the texture viewer creates that file with
+instructions. For example:
+
+```toml
+[[texture]]
+path = "bonus/stageclear_ps2.gf"      # the texture's path in its archive
+text = "STAGE CLEAR"                  # \n starts a new line
+font = "titles"                       # a font role
+color = ["#ffd629", "#f2b300"]        # one colour, or top and bottom of a gradient
+outline = { color = "#1a0c08", width = 2 }
+shadow = { color = "#00000070", offset = [2, 2] }
+
+# text on a picture, e.g. a story screen: cover the old text, write the new
+[[texture]]
+path = "FRANCAIS/Knaar_00.gf"
+over_original = true
+area = [40, 300, 560, 120]            # x, y, width, height in original pixels
+background = "#000000"
+size = 18                             # wraps to the area instead of filling it
+font = "game_text"
+text = "Your own words here."
+
+# keep a texture as its original image
+[[texture]]
+path = "bonus/en_ship_map_ps2.gf"
+enabled = false
+```
+
+The mini-game titles had small pictures worked into their lettering
+(balloons, a target, a rocket). Generated from a font they are plain
+lettering in the original colours. Switch one off as above to keep the
+original, or rework it as a PNG.
+
+The app's own menu draws its shapes in code, with colours in
+`crates/remaster-havoc/src/ui/theme.rs`.
 
 ## Layout
 
 | Crate | What it does |
 | --- | --- |
 | `crates/r3-data` | Reads the game's files: CNT archives, GF textures, finding the install. No graphics dependencies. |
-| `crates/remaster-havoc` | The application: window, GPU, menu, texture viewer, rework folder. |
+| `crates/remaster-havoc` | The application: window, GPU, menu, texture viewer, the rework folder (`rework.rs`), fonts (`fonts.rs`), text textures (`text.rs`), and `assets.rs`, which every texture lookup goes through. |
 
 Developer options:
 
-- `--page home|textures|options|data` opens a page directly.
+- `--page home|textures|fonts|options|data` opens a page directly.
 - `--select menu` or `--select menu/mnu_opti.gf` selects a folder or texture.
 - `--screenshot out.bmp [--wait 2]` saves the app's own frame after the given
   number of seconds, then quits.
+- `tools/capture.sh out.bmp [options…]` does the same in a headless
+  compositor (cage), so no window opens on the desktop.
 - `cargo run -p r3-data --example cnt_list -- <file.cnt> [folder…]` lists an
-  archive.
+  archive; `--example gf_export -- <file.cnt> <out dir> [folder…]` writes its
+  textures as PNG.
+- `R3_PREVIEW=<dir> cargo test -p remaster-havoc -- --ignored previews` writes
+  every text texture next to its original, for tuning their style.
 
 Tests: `cargo test`. The tests that read the installed game are skipped when no
 install is found; `R3_DATA=<folder>` points them at one.
@@ -124,4 +203,5 @@ stop up to 255 bytes short of the end; the missing bytes repeat the last value.
 
 Rayman 3 is a trademark of Ubisoft. This project is not affiliated with
 Ubisoft. It contains no game data and works only with a copy of the game you
-own. The fonts are under the SIL Open Font License (see `assets/fonts`).
+own. The text texture entries name what the game's titles say, nothing more.
+The fonts are under the SIL Open Font License (see `assets/fonts`).

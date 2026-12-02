@@ -6,6 +6,8 @@
 //! ```text
 //! textures/<path in tex32_1.cnt or tex32_2.cnt>.png   e.g. textures/menu/mnu_opti.png
 //! vignettes/<path in vignette.cnt>.png                 e.g. vignettes/loadingb_01.png
+//! fonts/<role>.ttf or .otf                             see crate::fonts
+//! text.toml                                            see crate::text
 //! ```
 //!
 //! The two tex32 archives share one namespace, as they do in the game, so one
@@ -48,6 +50,16 @@ impl Rework {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Font files that replace the built-in fonts (see `crate::fonts`).
+    pub fn fonts_dir(&self) -> PathBuf {
+        self.root.join("fonts")
+    }
+
+    /// Text texture entries (see `crate::text`).
+    pub fn text_file(&self) -> PathBuf {
+        self.root.join("text.toml")
     }
 
     /// Where the reworked version of a texture lives (whether or not it exists).
@@ -105,7 +117,8 @@ impl Rework {
         }
     }
 
-    /// Modification times of the PNG files in the rework folder.
+    /// Modification times of the files in the rework folder (leaving out
+    /// exports still being written).
     pub fn scan(&self) -> HashMap<PathBuf, SystemTime> {
         let mut found = HashMap::new();
         let mut stack = vec![self.root.clone()];
@@ -116,7 +129,7 @@ impl Rework {
                 let path = entry.path();
                 if meta.is_dir() {
                     stack.push(path);
-                } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+                } else if !path.extension().is_some_and(|e| e == "part") {
                     found.insert(path, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
                 }
             }

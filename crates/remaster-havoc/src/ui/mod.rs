@@ -11,7 +11,11 @@ use std::path::PathBuf;
 use egui::{Align2, Key, Pos2, Rect, Vec2};
 use theme::*;
 
+use std::sync::Arc;
+
+use crate::assets::Assets;
 use crate::data::GameData;
+use crate::fonts::{Role, Source};
 use crate::settings::Settings;
 
 /// Things the menu asks the application to do.
@@ -28,11 +32,13 @@ pub enum Action {
 enum Page {
     Home,
     Textures,
+    Fonts,
     Options,
     Quit,
 }
 
-const ENTRIES: [(&str, Page); 3] = [("Textures", Page::Textures), ("Options", Page::Options), ("Quit", Page::Quit)];
+const ENTRIES: [(&str, Page); 4] =
+    [("Textures", Page::Textures), ("Fonts", Page::Fonts), ("Options", Page::Options), ("Quit", Page::Quit)];
 
 pub struct Menu {
     page: Page,
@@ -58,9 +64,10 @@ impl Menu {
     }
 
     /// Opens a page by name (developer option `--page`).
-    pub fn open(&mut self, page: &str, data: &Result<GameData, String>, settings: &Settings) {
+    pub fn open(&mut self, page: &str, data: &Result<GameData, String>, assets: &Arc<Assets>) {
         self.page = match page {
             "textures" => Page::Textures,
+            "fonts" => Page::Fonts,
             "options" => Page::Options,
             "data" => {
                 self.options_tab = 1;
@@ -69,7 +76,7 @@ impl Menu {
             _ => Page::Home,
         };
         if let (Page::Textures, Ok(d)) = (self.page, data) {
-            self.textures.get_or_insert_with(|| textures::TextureViewer::new(d, settings.rework()));
+            self.textures.get_or_insert_with(|| textures::TextureViewer::new(d, assets.clone()));
         }
     }
 
@@ -90,6 +97,7 @@ impl Menu {
         ui: &mut egui::Ui,
         settings: &mut Settings,
         data: &Result<GameData, String>,
+        assets: &Arc<Assets>,
         gpu_name: &str,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -151,7 +159,8 @@ impl Menu {
             let area = Rect::from_min_max(Pos2::new(left, top + 150.0), Pos2::new(screen.max.x - 40.0, screen.max.y - 50.0));
             match data {
                 Ok(d) => {
-                    let viewer = self.textures.get_or_insert_with(|| textures::TextureViewer::new(d, settings.rework()));
+                    let viewer = self.textures.get_or_insert_with(|| textures::TextureViewer::new(d, assets.clone()));
+                    viewer.set_assets(assets.clone());
                     ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| viewer.show(ui));
                 }
                 Err(e) => {
@@ -214,6 +223,7 @@ impl Menu {
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| match self.page {
             Page::Home => home(ui, data, gpu_name),
+            Page::Fonts => fonts_page(ui, assets),
             Page::Options => {
                 if let Some(a) = self.options(ui, settings, data) {
                     actions.push(a);
@@ -343,7 +353,7 @@ impl Menu {
                     }
                     if ui.button("Open folder").clicked() {
                         let root = settings.rework().root().to_path_buf();
-                        if let Err(e) = std::fs::create_dir_all(&root).and_then(|_| textures::open_in_file_manager(&root)) {
+                        if let Err(e) = std::fs::create_dir_all(&root).and_then(|_| textures::open_path(&root)) {
                             log::warn!("could not open {}: {e}", root.display());
                         }
                     }
@@ -386,6 +396,52 @@ fn setting(ui: &mut egui::Ui, label: &str, note: &str, control: impl FnOnce(&mut
     );
     ui.advance_cursor_after_rect(row);
     ui.add_space(10.0);
+}
+
+/// The font of each role, with a sample, and how to replace it.
+fn fonts_page(ui: &mut egui::Ui, assets: &Assets) {
+    let dir = assets.rework.fonts_dir();
+    ui.add_space(60.0);
+    ui.label(
+        egui::RichText::new(
+            "All text is drawn from fonts. To use another font for a role, put a TrueType or OpenType file named \
+             after the role in the fonts folder. Changes show up right away.",
+        )
+        .color(LILAC),
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui.button("Open fonts folder").clicked() {
+            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| textures::open_path(&dir)) {
+                log::warn!("could not open {}: {e}", dir.display());
+            }
+        }
+        ui.add(egui::Label::new(egui::RichText::new(textures::pretty_path(&dir)).color(LILAC).font(body(14.0))).truncate());
+    });
+    for e in &assets.fonts.errors {
+        ui.colored_label(BERRY, format!("Not a usable font, the built-in one is used: {e}"));
+    }
+    ui.add_space(12.0);
+    egui::ScrollArea::vertical().id_salt("fonts").show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 3.0;
+        for role in Role::ALL {
+            let font = assets.fonts.get(role);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(role.label()).font(semibold(18.0)));
+                let (source, color) = match &font.source {
+                    Source::BuiltIn(name) => {
+                        (format!("{name}, built in · replace with fonts/{}.ttf or .otf", role.key()), LILAC)
+                    }
+                    Source::File(path) => (format!("fonts/{}", path.file_name().unwrap_or_default().to_string_lossy()), ACCENT),
+                };
+                ui.add(egui::Label::new(egui::RichText::new(source).color(color).font(body(14.0))).truncate());
+            });
+            ui.label(egui::RichText::new(role.about()).color(LILAC).font(body(14.0)));
+            ui.add(egui::Label::new(egui::RichText::new(role.sample()).font(role_font(role, 26.0))).truncate());
+            ui.add_space(14.0);
+        }
+    });
 }
 
 fn home(ui: &mut egui::Ui, data: &Result<GameData, String>, gpu_name: &str) {

@@ -1,11 +1,14 @@
 //! Remaster Havoc: a new engine for Rayman 3, running natively. It needs an
 //! installed copy of the game and reads its data files; no game data is bundled.
 
+mod assets;
 mod capture;
 mod data;
+mod fonts;
 mod gpu;
 mod rework;
 mod settings;
+mod text;
 mod ui;
 
 use std::sync::Arc;
@@ -40,6 +43,9 @@ struct DevOptions {
 
 struct App {
     settings: Settings,
+    assets: assets::AssetHub,
+    /// Fonts version the menus were last given.
+    fonts_installed: Option<u64>,
     data: Result<GameData, String>,
     menu: ui::Menu,
     running: Option<Running>,
@@ -53,6 +59,7 @@ impl App {
             settings.game_dir = r3_data::install::guess();
         }
         let data = open_data(&settings);
+        let assets = assets::AssetHub::new(settings.rework());
         let mut menu = ui::Menu::new(&settings);
         let mut dev = DevOptions::default();
         let mut args = std::env::args().skip(1);
@@ -63,14 +70,14 @@ impl App {
                 // `--page home|textures|options|data`
                 "--page" => {
                     let page = args.next().unwrap_or_default();
-                    menu.open(&page, &data, &settings);
+                    menu.open(&page, &data, &assets.current());
                 }
                 // `--select bonus` or `--select bonus/ball_water.gf`, after `--page textures`
                 "--select" => menu.select_texture(&args.next().unwrap_or_default()),
                 other => log::warn!("unknown option {other}"),
             }
         }
-        Self { settings, data, menu, running: None, dev }
+        Self { settings, assets, fonts_installed: None, data, menu, running: None, dev }
     }
 
     fn apply_display(&mut self) {
@@ -85,12 +92,18 @@ impl App {
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let Some(r) = &mut self.running else { return };
+        self.assets.refresh();
+        let assets = self.assets.current();
+        if self.fonts_installed != Some(assets.fonts_version) {
+            ui::theme::install_fonts(&r.egui, &assets.fonts);
+            self.fonts_installed = Some(assets.fonts_version);
+        }
         let raw_input = r.egui_input.take_egui_input(&r.window);
         let mut actions = Vec::new();
         let gpu_name = r.gpu.adapter_name.clone();
         let (settings, data, menu) = (&mut self.settings, &self.data, &mut self.menu);
         let mut output = r.egui.run_ui(raw_input, |ui| {
-            actions = menu.show(ui, settings, data, &gpu_name);
+            actions = menu.show(ui, settings, data, &assets, &gpu_name);
         });
         r.egui_input.handle_platform_output(&r.window, output.platform_output);
         let primitives = r.egui.tessellate(output.shapes, output.pixels_per_point);
@@ -158,6 +171,8 @@ impl App {
                 ui::Action::ReloadData => {
                     self.settings.save();
                     self.data = open_data(&self.settings);
+                    self.assets = assets::AssetHub::new(self.settings.rework());
+                    self.fonts_installed = None;
                     self.menu.data_changed();
                 }
             }
@@ -201,7 +216,7 @@ impl ApplicationHandler for App {
             }
         };
         let egui = egui::Context::default();
-        ui::theme::install(&egui);
+        ui::theme::install_style(&egui);
         egui.set_zoom_factor(self.settings.display.ui_scale);
         let egui_input = egui_winit::State::new(
             egui.clone(),

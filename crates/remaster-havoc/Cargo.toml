@@ -4,6 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+ab_glyph = "0.2.32"
 dirs = "7.0.0"
 egui = "0.38.0"
 egui-wgpu = "0.38.0"

@@ -1,7 +1,10 @@
-//! Look of the menus: a night palette with one warm accent, display type
-//! Lilita One, text Inter (both SIL Open Font License, see assets/fonts).
+//! Look of the menus: a night palette with one warm accent. Fonts come from
+//! the font roles (see `crate::fonts`): built in are Lilita One for titles and
+//! Inter for text (both SIL Open Font License, see assets/fonts).
 
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId};
+
+use crate::fonts::{FontSet, Role};
 
 pub const NIGHT: Color32 = Color32::from_rgb(0x1e, 0x14, 0x33); // background
 pub const NIGHT_DEEP: Color32 = Color32::from_rgb(0x13, 0x0c, 0x22); // background, bottom
@@ -12,35 +15,42 @@ pub const MIST: Color32 = Color32::from_rgb(0xec, 0xe6, 0xf7); // text
 pub const LILAC: Color32 = Color32::from_rgb(0x9c, 0x92, 0xb8); // secondary text
 pub const BERRY: Color32 = Color32::from_rgb(0xf2, 0x54, 0x5b); // errors, destructive
 
+/// The font of a role at a size.
+pub fn role_font(role: Role, size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(role.key().into()))
+}
+
 pub fn display(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("display".into()))
+    role_font(Role::MenuTitle, size)
 }
 
 pub fn semibold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("semibold".into()))
+    role_font(Role::MenuTextBold, size)
 }
 
 pub fn body(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
-pub fn install(ctx: &egui::Context) {
+/// Makes the role fonts available to the menus (again, after they changed).
+pub fn install_fonts(ctx: &egui::Context, set: &FontSet) {
     let mut fonts = FontDefinitions::default();
-    let add = |fonts: &mut FontDefinitions, name: &str, data: &'static [u8]| {
-        fonts.font_data.insert(name.to_owned(), FontData::from_static(data).into());
-    };
-    add(&mut fonts, "inter", include_bytes!("../../assets/fonts/Inter-Regular.ttf"));
-    add(&mut fonts, "inter-semibold", include_bytes!("../../assets/fonts/Inter-SemiBold.ttf"));
-    add(&mut fonts, "lilita", include_bytes!("../../assets/fonts/LilitaOne-Regular.ttf"));
+    // egui's own fonts stay behind each role as fallbacks for missing characters
     let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let family = |first: &[&str]| -> Vec<String> {
-        first.iter().map(|s| s.to_string()).chain(fallback.iter().cloned()).collect()
-    };
-    fonts.families.insert(FontFamily::Proportional, family(&["inter"]));
-    fonts.families.insert(FontFamily::Name("semibold".into()), family(&["inter-semibold", "inter"]));
-    fonts.families.insert(FontFamily::Name("display".into()), family(&["lilita", "inter"]));
+    for role in Role::ALL {
+        let name = format!("role-{}", role.key());
+        let bytes = set.get(role).bytes.as_ref().clone();
+        fonts.font_data.insert(name.clone(), FontData::from_owned(bytes).into());
+        let family: Vec<String> = std::iter::once(name).chain(fallback.iter().cloned()).collect();
+        if role == Role::MenuText {
+            fonts.families.insert(FontFamily::Proportional, family.clone());
+        }
+        fonts.families.insert(FontFamily::Name(role.key().into()), family);
+    }
     ctx.set_fonts(fonts);
+}
 
+pub fn install_style(ctx: &egui::Context) {
     ctx.all_styles_mut(|style| {
         use egui::TextStyle;
         style.text_styles.insert(TextStyle::Body, body(18.0));

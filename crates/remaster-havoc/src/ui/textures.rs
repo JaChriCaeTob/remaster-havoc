@@ -1,7 +1,8 @@
 //! Texture viewer: browses the game's textures and is where they get reworked.
 //! Any texture, or a whole folder, can be exported as PNG into the rework
-//! folder; edited PNGs replace the originals (see `crate::rework`) and show up
-//! here as soon as they are saved.
+//! folder; edited PNGs replace the originals. Textures that hold text are
+//! generated from fonts (see `crate::text`). Changes show up as soon as files
+//! are saved.
 //!
 //! Decoding runs on a worker thread; finished images are uploaded a few per frame.
 
@@ -9,15 +10,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::SystemTime;
 
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions, Vec2};
 use r3_data::cnt::CntArchive;
 use r3_data::gf;
 
 use super::theme::*;
+use crate::assets::{Assets, OriginalInfo, TextureSource};
 use crate::data::GameData;
-use crate::rework::{ExportReport, Rework};
+use crate::fonts::Role;
+use crate::rework::ExportReport;
 
 /// A texture: (archive index, entry index).
 type Item = (usize, usize);
@@ -27,7 +29,7 @@ struct Key {
     item: Item,
     /// Full size for the detail pane, or a thumbnail.
     full: bool,
-    /// The original even when there is a reworked version.
+    /// The original even when it is replaced.
     original: bool,
 }
 
@@ -38,12 +40,10 @@ struct Decoded {
 
 #[derive(Clone)]
 struct Info {
-    reworked: bool,
+    source: TextureSource,
     width: u32,
     height: u32,
-    original_format: gf::GfFormat,
-    original_size: (u32, u32),
-    original_levels: u32,
+    original: OriginalInfo,
 }
 
 /// A list of textures in the side bar.
@@ -53,7 +53,7 @@ struct Collection {
     items: Vec<Item>,
 }
 
-/// The interface textures, listed first: (name, archive, folder; `None` = all).
+/// The interface folders, listed first: (name, archive, folder; `None` = all).
 const INTERFACE: [(&str, &str, Option<&str>); 5] = [
     ("menu", "tex32_1.cnt", Some("menu")),
     ("menupc", "tex32_1.cnt", Some("menupc")),
@@ -62,6 +62,13 @@ const INTERFACE: [(&str, &str, Option<&str>); 5] = [
     ("loading screens", "vignette.cnt", None),
 ];
 
+/// The game's bitmap fonts, which the engine replaces with font roles.
+const FONT_SHEETS: [(&str, Role); 2] = [("texts/typoray3.gf", Role::GameText), ("polices.gf", Role::SmallText)];
+
+fn font_sheet(path: &str) -> Option<Role> {
+    FONT_SHEETS.iter().find(|(p, _)| p.eq_ignore_ascii_case(path)).map(|(_, r)| *r)
+}
+
 struct Status {
     text: String,
     error: bool,
@@ -69,20 +76,19 @@ struct Status {
 
 pub struct TextureViewer {
     archives: Vec<(String, Arc<CntArchive>)>,
-    rework: Rework,
+    assets: Arc<Assets>,
     collections: Vec<Collection>,
     current: usize,
     selected: Option<Item>,
     show_original: bool,
     filter: String,
-    requests: Sender<Key>,
+    requests: Sender<(Key, Arc<Assets>)>,
     results: Receiver<Decoded>,
     requested: HashSet<Key>,
+    /// Requests sent to the worker and not answered yet.
+    pending: usize,
     images: HashMap<Key, (TextureHandle, Info)>,
     errors: HashMap<Key, String>,
-    /// Reworked files and their modification times, rescanned every second.
-    reworked: HashMap<PathBuf, SystemTime>,
-    next_scan: f64,
     export_tx: Sender<Status>,
     export_rx: Receiver<Status>,
     exporting: bool,
@@ -90,17 +96,17 @@ pub struct TextureViewer {
 }
 
 impl TextureViewer {
-    pub fn new(data: &GameData, rework: Rework) -> Self {
+    pub fn new(data: &GameData, assets: Arc<Assets>) -> Self {
         let archives = data.archives.clone();
-        let collections = collections(&archives);
-        let (requests, worker_rx) = channel::<Key>();
+        let collections = collections(&archives, &assets);
+        let (requests, worker_rx) = channel::<(Key, Arc<Assets>)>();
         let (worker_tx, results) = channel::<Decoded>();
-        let (worker_archives, worker_rework) = (archives.clone(), rework.clone());
+        let worker_archives = archives.clone();
         std::thread::Builder::new()
             .name("texture-decoder".into())
             .spawn(move || {
-                for key in worker_rx {
-                    let result = load(&worker_archives, &worker_rework, key);
+                for (key, assets) in worker_rx {
+                    let result = load(&worker_archives, &assets, key);
                     if worker_tx.send(Decoded { key, result }).is_err() {
                         break;
                     }
@@ -110,7 +116,7 @@ impl TextureViewer {
         let (export_tx, export_rx) = channel();
         Self {
             archives,
-            rework,
+            assets,
             collections,
             current: 0,
             selected: None,
@@ -119,10 +125,9 @@ impl TextureViewer {
             requests,
             results,
             requested: HashSet::new(),
+            pending: 0,
             images: HashMap::new(),
             errors: HashMap::new(),
-            reworked: HashMap::new(),
-            next_scan: 0.0,
             export_tx,
             export_rx,
             exporting: false,
@@ -138,7 +143,7 @@ impl TextureViewer {
             return;
         }
         for (ci, c) in self.collections.iter().enumerate() {
-            if let Some(&item) = c.items.iter().find(|&&(a, e)| self.archives[a].1.entries()[e].path.eq_ignore_ascii_case(path)) {
+            if let Some(&item) = c.items.iter().find(|&&(a, e)| self.entry(&(a, e)).path.eq_ignore_ascii_case(path)) {
                 self.current = ci;
                 self.selected = Some(item);
                 return;
@@ -146,23 +151,60 @@ impl TextureViewer {
         }
     }
 
-    fn rework_path(&self, (a, e): Item) -> PathBuf {
-        self.rework.path_for(&self.archives[a].0, &self.archives[a].1.entries()[e].path)
+    /// Switches to newer assets, redoing the textures they affect.
+    pub fn set_assets(&mut self, assets: Arc<Assets>) {
+        if assets.version == self.assets.version {
+            return;
+        }
+        let changes = assets.changes_since(&self.assets);
+        let texts_or_fonts = changes.texts || changes.fonts;
+        let stale: Vec<Key> = self
+            .requested
+            .iter()
+            .filter(|k| {
+                let (name, path) = (&self.archives[k.item.0].0, &self.entry(&k.item).path);
+                !k.original
+                    && (changes.files.contains(&assets.rework.path_for(name, path))
+                        || (texts_or_fonts && (self.assets.texts.mentions(path) || assets.texts.mentions(path))))
+            })
+            .copied()
+            .collect();
+        for key in stale {
+            // decoded again on the next frame; the old image stays until then
+            self.requested.remove(&key);
+        }
+        if changes.texts {
+            let name = self.collections.get(self.current).map(|c| (c.group.clone(), c.name.clone()));
+            self.collections = collections(&self.archives, &assets);
+            self.current = name
+                .and_then(|(g, n)| self.collections.iter().position(|c| c.group == g && c.name == n))
+                .unwrap_or(0);
+        }
+        self.assets = assets;
     }
 
-    fn is_reworked(&self, item: Item) -> bool {
-        self.reworked.contains_key(&self.rework_path(item))
+    fn entry(&self, (a, e): &Item) -> &r3_data::cnt::CntEntry {
+        &self.archives[*a].1.entries()[*e]
+    }
+
+    fn source(&self, item: Item) -> TextureSource {
+        self.assets.source(&self.archives[item.0].0, &self.entry(&item).path)
+    }
+
+    fn rework_path(&self, item: Item) -> PathBuf {
+        self.assets.rework.path_for(&self.archives[item.0].0, &self.entry(&item).path)
     }
 
     fn request(&mut self, key: Key) {
-        if self.requested.insert(key) {
-            let _ = self.requests.send(key);
+        if self.requested.insert(key) && self.requests.send((key, self.assets.clone())).is_ok() {
+            self.pending += 1;
         }
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
         for _ in 0..24 {
             let Ok(d) = self.results.try_recv() else { break };
+            self.pending = self.pending.saturating_sub(1);
             match d.result {
                 Ok((image, info)) => {
                     let name = format!("tex-{:?}", d.key);
@@ -176,47 +218,20 @@ impl TextureViewer {
                 }
             }
         }
-        if self.requested.len() > self.images.len() + self.errors.len() {
+        if self.pending > 0 {
             ctx.request_repaint();
         }
         while let Ok(status) = self.export_rx.try_recv() {
             self.exporting = false;
             self.status = Some(status);
-            self.next_scan = 0.0;
         }
-    }
-
-    /// Picks up reworked files that were added, changed or removed.
-    fn rescan(&mut self) {
-        let scan = self.rework.scan();
-        if scan == self.reworked {
-            return;
-        }
-        let changed: HashSet<PathBuf> = scan
-            .iter()
-            .filter(|(p, t)| self.reworked.get(*p) != Some(t))
-            .map(|(p, _)| p.clone())
-            .chain(self.reworked.keys().filter(|p| !scan.contains_key(*p)).cloned())
-            .collect();
-        let stale: Vec<Key> = self
-            .requested
-            .iter()
-            .filter(|k| !k.original && changed.contains(&self.rework_path(k.item)))
-            .copied()
-            .collect();
-        for key in stale {
-            // dropped from `requested` so it is decoded again; the old image
-            // stays on screen until the new one arrives
-            self.requested.remove(&key);
-        }
-        self.reworked = scan;
     }
 
     fn export(&mut self, items: Vec<Item>) {
-        let (archives, rework, tx) = (self.archives.clone(), self.rework.clone(), self.export_tx.clone());
+        let (archives, rework, tx) = (self.archives.clone(), self.assets.rework.clone(), self.export_tx.clone());
         let target = match items.as_slice() {
             [one] => self.rework_path(*one).parent().map(Path::to_path_buf).unwrap_or_default(),
-            _ => self.rework.root().to_path_buf(),
+            _ => rework.root().to_path_buf(),
         };
         self.exporting = true;
         self.status = Some(Status { text: format!("Exporting {} textures…", items.len()), error: false });
@@ -240,21 +255,31 @@ impl TextureViewer {
         });
     }
 
-    fn open_folder(&mut self, dir: &Path) {
-        if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| open_in_file_manager(dir)) {
-            self.status = Some(Status { text: format!("Could not open {}: {e}", pretty_path(dir)), error: true });
+    fn open(&mut self, path: &Path) {
+        if let Err(e) = open_path(path) {
+            self.status = Some(Status { text: format!("Could not open {}: {e}", pretty_path(path)), error: true });
         }
+    }
+
+    /// Opens the rework folder's `text.toml`, creating it with instructions first.
+    fn edit_text_entries(&mut self) {
+        let file = self.assets.rework.text_file();
+        if !file.exists() {
+            let made = file
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|_| std::fs::write(&file, crate::text::USER_FILE_TEMPLATE));
+            if let Err(e) = made {
+                self.status = Some(Status { text: format!("Could not create {}: {e}", pretty_path(&file)), error: true });
+                return;
+            }
+        }
+        self.open(&file);
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.receive(&ctx);
-        let now = ui.input(|i| i.time);
-        if now >= self.next_scan {
-            self.rescan();
-            self.next_scan = now + 1.0;
-        }
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
 
         let visible = self.visible_items();
         ui.horizontal(|ui| {
@@ -263,8 +288,9 @@ impl TextureViewer {
             ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter by name").desired_width(260.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Open rework folder").clicked() {
-                    let root = self.rework.root().to_path_buf();
-                    self.open_folder(&root);
+                    let root = self.assets.rework.root().to_path_buf();
+                    let _ = std::fs::create_dir_all(&root);
+                    self.open(&root);
                 }
                 let count = if visible.len() == 1 { "1 texture".to_owned() } else { format!("{} textures", visible.len()) };
                 let button = egui::Button::new(format!("Export {count} for rework"));
@@ -273,9 +299,14 @@ impl TextureViewer {
                 }
             });
         });
-        let (text, color) = match &self.status {
-            Some(s) => (s.text.clone(), if s.error { BERRY } else { ACCENT }),
-            None => (format!("Reworked textures replace the originals. Rework folder: {}", pretty_path(self.rework.root())), LILAC),
+        let problems: Vec<&String> = self.assets.texts.errors.iter().chain(&self.assets.fonts.errors).collect();
+        let (text, color) = match (&self.status, problems.first()) {
+            (Some(s), _) => (s.text.clone(), if s.error { BERRY } else { ACCENT }),
+            (None, Some(problem)) => (problem.to_string(), BERRY),
+            (None, None) => (
+                format!("Reworked textures replace the originals. Rework folder: {}", pretty_path(self.assets.rework.root())),
+                LILAC,
+            ),
         };
         ui.label(egui::RichText::new(text).color(color).font(body(14.0)));
         ui.add_space(8.0);
@@ -302,11 +333,11 @@ impl TextureViewer {
     /// Items of the current collection that match the filter.
     fn visible_items(&self) -> Vec<Item> {
         let filter = self.filter.to_lowercase();
-        self.collections[self.current]
-            .items
+        let Some(c) = self.collections.get(self.current) else { return Vec::new() };
+        c.items
             .iter()
             .copied()
-            .filter(|&(a, e)| filter.is_empty() || self.archives[a].1.entries()[e].name().to_lowercase().contains(&filter))
+            .filter(|item| filter.is_empty() || self.entry(item).name().to_lowercase().contains(&filter))
             .collect()
     }
 
@@ -368,12 +399,21 @@ impl TextureViewer {
         } else if self.errors.contains_key(&key) {
             painter.text(img_rect.center(), egui::Align2::CENTER_CENTER, "!", display(30.0), BERRY);
         }
-        if self.is_reworked(item) {
-            let badge = egui::Rect::from_min_size(img_rect.min + Vec2::new(8.0, 8.0), Vec2::new(66.0, 20.0));
-            painter.rect_filled(badge, 10.0, ACCENT);
-            painter.text(badge.center(), egui::Align2::CENTER_CENTER, "reworked", semibold(12.0), NIGHT);
+        let path = &self.entry(&item).path;
+        let badge = match self.source(item) {
+            TextureSource::Reworked => Some(("reworked", ACCENT)),
+            TextureSource::Text => Some(("from text", MIST)),
+            TextureSource::Original => font_sheet(path).map(|_| ("font sheet", LILAC)),
+        };
+        if let Some((label, color)) = badge {
+            let galley = painter.layout_no_wrap(label.to_owned(), semibold(12.0), NIGHT);
+            let size = galley.size() + Vec2::new(16.0, 6.0);
+            // bottom left: titles keep their text at the top of the texture
+            let r = egui::Rect::from_min_size(egui::pos2(img_rect.min.x + 8.0, img_rect.max.y - 8.0 - size.y), size);
+            painter.rect_filled(r, 10.0, color);
+            painter.galley(r.min + Vec2::new(8.0, 3.0), galley, NIGHT);
         }
-        let name = self.archives[item.0].1.entries()[item.1].name();
+        let name = self.entry(&item).name();
         painter.text(
             egui::pos2(rect.min.x + 2.0, img_rect.max.y + 4.0),
             egui::Align2::LEFT_TOP,
@@ -387,19 +427,24 @@ impl TextureViewer {
     }
 
     fn detail(&mut self, ui: &mut egui::Ui, item: Item) {
-        let entry = self.archives[item.0].1.entries()[item.1].clone();
-        let reworked = self.is_reworked(item);
+        let entry = self.entry(&item).clone();
+        let source = self.source(item);
         let rework_path = self.rework_path(item);
         ui.label(egui::RichText::new(entry.name()).font(display(28.0)));
         ui.label(egui::RichText::new(&entry.path).color(LILAC).font(body(14.0)));
         ui.add_space(6.0);
-        if reworked {
+        let replaced = match source {
+            TextureSource::Reworked => Some("Reworked"),
+            TextureSource::Text => Some("From text"),
+            TextureSource::Original => None,
+        };
+        if let Some(label) = replaced {
             let mut original = self.show_original;
-            segmented(ui, &mut original, &[("Reworked", false), ("Original", true)]);
+            segmented(ui, &mut original, &[(label, false), ("Original", true)]);
             self.show_original = original;
             ui.add_space(6.0);
         }
-        let key = Key { item, full: true, original: reworked && self.show_original };
+        let key = Key { item, full: true, original: replaced.is_some() && self.show_original };
         self.request(key);
         match (self.images.get(&key), self.errors.get(&key)) {
             (Some((tex, info)), _) => {
@@ -407,7 +452,7 @@ impl TextureViewer {
                 let top_left = ui.cursor().min;
                 let bounds = egui::Rect::from_min_size(
                     top_left,
-                    Vec2::new(ui.available_width(), (ui.available_height() - 150.0).max(120.0)),
+                    Vec2::new(ui.available_width(), (ui.available_height() - 170.0).max(120.0)),
                 );
                 let r = fit(bounds, info.width, info.height);
                 let r = r.translate(top_left - r.min);
@@ -415,19 +460,24 @@ impl TextureViewer {
                 checker(ui.painter(), r);
                 ui.painter().image(tex.id(), r, full_uv(), Color32::WHITE);
                 ui.add_space(8.0);
-                let (ow, oh) = info.original_size;
-                if info.reworked {
-                    ui.label(format!("{} × {}, reworked", info.width, info.height));
-                    ui.label(egui::RichText::new(format!("Original {ow} × {oh}")).color(LILAC));
-                } else {
-                    ui.label(format!("{ow} × {oh}"));
-                    let format = match info.original_format {
-                        gf::GfFormat::Rgb888 => "24-bit colour",
-                        gf::GfFormat::Argb8888 => "32-bit colour with alpha",
-                        gf::GfFormat::Rgb565 => "16-bit colour",
-                        gf::GfFormat::Argb4444 => "16-bit colour with alpha",
-                    };
-                    ui.label(egui::RichText::new(format!("{format}, {} mip levels", info.original_levels)).color(LILAC));
+                let o = info.original;
+                match info.source {
+                    TextureSource::Original => {
+                        let format = match o.format {
+                            gf::GfFormat::Rgb888 => "24-bit colour",
+                            gf::GfFormat::Argb8888 => "32-bit colour with alpha",
+                            gf::GfFormat::Rgb565 => "16-bit colour",
+                            gf::GfFormat::Argb4444 => "16-bit colour with alpha",
+                        };
+                        let levels = if o.levels == 1 { "1 mip level".to_owned() } else { format!("{} mip levels", o.levels) };
+                        ui.label(format!("{} × {}, {format}, {levels}", o.width, o.height));
+                    }
+                    TextureSource::Reworked => {
+                        ui.label(format!("{} × {}, reworked (original {} × {})", info.width, info.height, o.width, o.height));
+                    }
+                    TextureSource::Text => {
+                        ui.label(format!("{} × {}, from text (original {} × {})", info.width, info.height, o.width, o.height));
+                    }
                 }
             }
             (None, Some(e)) => {
@@ -437,27 +487,69 @@ impl TextureViewer {
                 ui.label(egui::RichText::new("Decoding…").color(LILAC));
             }
         }
-        ui.add_space(10.0);
+        if let (TextureSource::Text, Some(def)) = (source, self.assets.texts.get(&entry.path)) {
+            let font = self.assets.fonts.get(def.font);
+            ui.label(
+                egui::RichText::new(format!("“{}” in the {} font", def.text.replace('\n', " "), def.font.label().to_lowercase()))
+                    .color(LILAC),
+            );
+            if let crate::fonts::Source::File(path) = &font.source {
+                let shown = path.strip_prefix(self.assets.rework.root()).unwrap_or(path);
+                ui.label(egui::RichText::new(format!("Font file: {}", shown.display())).color(LILAC).font(body(13.0)));
+            }
+        }
+        if let (TextureSource::Original, Some(role)) = (source, font_sheet(&entry.path)) {
+            ui.label(
+                egui::RichText::new(format!(
+                    "A bitmap font. The engine draws this text with the {} font instead; change it on the Fonts page.",
+                    role.label().to_lowercase()
+                ))
+                .color(LILAC),
+            );
+        }
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if !reworked && ui.add_enabled(!self.exporting, egui::Button::new("Export for rework")).clicked() {
+            if source == TextureSource::Text && ui.button("Edit text").clicked() {
+                self.edit_text_entries();
+            }
+            if source != TextureSource::Reworked && ui.add_enabled(!self.exporting, egui::Button::new("Export original for rework")).clicked() {
                 self.export(vec![item]);
             }
-            if ui.button("Open folder").clicked() {
+            if source == TextureSource::Reworked && ui.button("Open folder").clicked() {
                 let dir = rework_path.parent().map(Path::to_path_buf).unwrap_or_default();
-                self.open_folder(&dir);
+                self.open(&dir);
             }
         });
-        let shown = rework_path.strip_prefix(self.rework.root()).unwrap_or(&rework_path);
-        ui.label(egui::RichText::new(format!("Rework file: {}", shown.display())).color(LILAC).font(body(13.0)));
+        if source != TextureSource::Text {
+            let shown = rework_path.strip_prefix(self.assets.rework.root()).unwrap_or(&rework_path);
+            ui.label(egui::RichText::new(format!("Rework file: {}", shown.display())).color(LILAC).font(body(13.0)));
+        }
     }
 }
 
-/// Side bar: the interface textures first, then every folder of each tex32 archive.
-fn collections(archives: &[(String, Arc<CntArchive>)]) -> Vec<Collection> {
+/// Side bar: the interface textures and the textures generated from text
+/// first, then every folder of each tex32 archive.
+fn collections(archives: &[(String, Arc<CntArchive>)], assets: &Assets) -> Vec<Collection> {
     let mut out = Vec::new();
+    let add = |out: &mut Vec<Collection>, name: &str, items: Vec<Item>| {
+        if !items.is_empty() {
+            out.push(Collection { group: "Interface".into(), name: name.into(), items });
+        }
+    };
+    let titles: Vec<Item> = assets
+        .texts
+        .paths()
+        .iter()
+        .filter_map(|path| {
+            archives.iter().enumerate().find_map(|(a, (_, archive))| {
+                archive.entries().iter().position(|e| e.path.eq_ignore_ascii_case(path)).map(|i| (a, i))
+            })
+        })
+        .collect();
+    add(&mut out, "from text", titles);
     for (name, archive, folder) in INTERFACE {
         let Some(a) = archives.iter().position(|(n, _)| n == archive) else { continue };
-        let items: Vec<Item> = archives[a]
+        let items = archives[a]
             .1
             .entries()
             .iter()
@@ -465,9 +557,7 @@ fn collections(archives: &[(String, Arc<CntArchive>)]) -> Vec<Collection> {
             .filter(|(_, e)| folder.is_none_or(|f| e.dir() == f))
             .map(|(i, _)| (a, i))
             .collect();
-        if !items.is_empty() {
-            out.push(Collection { group: "Interface".into(), name: name.into(), items });
-        }
+        add(&mut out, name, items);
     }
     for (a, (name, archive)) in archives.iter().enumerate() {
         if !name.starts_with("tex32") {
@@ -485,40 +575,16 @@ fn collections(archives: &[(String, Arc<CntArchive>)]) -> Vec<Collection> {
     out
 }
 
-/// Loads a texture for display: the reworked version when there is one (unless
-/// the original is asked for), else the original. Thumbnails are at most 128 px.
-fn load(archives: &[(String, Arc<CntArchive>)], rework: &Rework, key: Key) -> Result<(ColorImage, Info), String> {
+/// Loads a texture for display, at most 128 pixels for thumbnails.
+fn load(archives: &[(String, Arc<CntArchive>)], assets: &Assets, key: Key) -> Result<(ColorImage, Info), String> {
     let (name, archive) = &archives[key.item.0];
-    let entry = &archive.entries()[key.item.1];
-    let raw = archive.read(entry).map_err(|e| e.to_string())?;
-    if !key.original {
-        if let Some(image) = rework.load(name, &entry.path) {
-            let image = image?;
-            let (format, w, h, levels) = gf::peek(&raw).map_err(|e| e.to_string())?;
-            let info = Info {
-                reworked: true,
-                width: image.width,
-                height: image.height,
-                original_format: format,
-                original_size: (w, h),
-                original_levels: levels,
-            };
-            return Ok((shrink_to(&image, if key.full { 2048 } else { 128 }), info));
-        }
-    }
-    let tex = gf::decode(&raw).map_err(|e| e.to_string())?;
-    let info = Info {
-        reworked: false,
-        width: tex.width(),
-        height: tex.height(),
-        original_format: tex.format,
-        original_size: (tex.width(), tex.height()),
-        original_levels: tex.mips.len() as u32,
-    };
+    let tex = assets.texture(name, archive, key.item.1, key.original)?;
+    let full = &tex.mips[0];
+    let info = Info { source: tex.source, width: full.width, height: full.height, original: tex.original };
     let image = if key.full {
-        shrink_to(&tex.mips[0], 2048)
+        shrink_to(full, 2048)
     } else {
-        let mip = tex.mips.iter().find(|m| m.width <= 128 && m.height <= 128).unwrap_or(&tex.mips[0]);
+        let mip = tex.mips.iter().find(|m| m.width <= 128 && m.height <= 128).unwrap_or(full);
         shrink_to(mip, 128)
     };
     Ok((image, info))
@@ -535,21 +601,27 @@ fn shrink_to(img: &gf::Image, max: u32) -> ColorImage {
     let mut out = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
         for x in 0..w {
+            // average in premultiplied alpha, so transparent pixels add no colour
             let mut acc = [0u32; 4];
             let mut n = 0;
             for sy in (y * f)..((y + 1) * f).min(img.height) {
                 for sx in (x * f)..((x + 1) * f).min(img.width) {
-                    let p = ((sy * img.width + sx) * 4) as usize;
-                    for c in 0..4 {
-                        acc[c] += img.rgba[p + c] as u32;
-                    }
+                    let p = &img.rgba[((sy * img.width + sx) * 4) as usize..][..4];
+                    let a = p[3] as u32;
+                    acc[0] += p[0] as u32 * a;
+                    acc[1] += p[1] as u32 * a;
+                    acc[2] += p[2] as u32 * a;
+                    acc[3] += a;
                     n += 1;
                 }
             }
             let o = ((y * w + x) * 4) as usize;
-            for c in 0..4 {
-                out[o + c] = (acc[c] / n.max(1)) as u8;
+            if acc[3] > 0 {
+                for c in 0..3 {
+                    out[o + c] = (acc[c] / acc[3]) as u8;
+                }
             }
+            out[o + 3] = (acc[3] / n.max(1)) as u8;
         }
     }
     ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &out)
@@ -601,8 +673,8 @@ pub fn pretty_path(path: &Path) -> String {
     }
 }
 
-/// Opens a folder in the desktop's file manager.
-pub fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
+/// Opens a folder in the file manager, or a file in its default application.
+pub fn open_path(path: &Path) -> std::io::Result<()> {
     let program = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -610,7 +682,7 @@ pub fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
     } else {
         "xdg-open"
     };
-    let mut child = std::process::Command::new(program).arg(dir).spawn()?;
+    let mut child = std::process::Command::new(program).arg(path).spawn()?;
     // reap it when it exits
     std::thread::spawn(move || child.wait());
     Ok(())
