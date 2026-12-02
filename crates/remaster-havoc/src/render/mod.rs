@@ -17,6 +17,8 @@ pub mod environment;
 pub mod cloth;
 pub mod foliage;
 pub mod lighting;
+pub mod shadow;
+pub mod shadow_map;
 pub mod level;
 pub mod texture;
 pub mod water;
@@ -136,6 +138,7 @@ pub struct Renderer {
     samplers: HashMap<Wrap, wgpu::Sampler>,
     camera: CameraSlot,
     reflection_camera: CameraSlot,
+    shadow: shadow_map::ShadowMap,
     water: water::Water,
     targets: Option<Targets>,
 }
@@ -177,9 +180,10 @@ impl Renderer {
             label: Some("material"),
             entries: &[uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT), texture(1), sampler(2), texture(3), sampler(4)],
         });
+        let shadow = shadow_map::ShadowMap::new(device, &camera_layout, &material_layout);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("level"),
-            bind_group_layouts: &[Some(&camera_layout), Some(&material_layout)],
+            bind_group_layouts: &[Some(&camera_layout), Some(&material_layout), Some(&shadow.receive_layout)],
             immediate_size: 0,
         });
         let mut pipelines = HashMap::new();
@@ -193,7 +197,7 @@ impl Renderer {
         let camera = CameraSlot::new(device, &camera_layout, "camera");
         let reflection_camera = CameraSlot::new(device, &camera_layout, "reflection camera");
         let water = water::Water::new(device, format, &camera_layout, &material_layout);
-        Self { format, material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, water, targets: None }
+        Self { format, material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, shadow, water, targets: None }
     }
 
     /// The sampler for a texture layer's wrapping.
@@ -270,6 +274,9 @@ impl Renderer {
         let clear = wgpu::Color { r, g, b, a: 1.0 };
         self.targets(device, size);
 
+        // characters' shadows first: every pass below reads the map
+        self.shadow.render(queue, encoder, scene, time);
+
         let has_water = scene.draws.iter().any(|d| d.blend == Blend::Water);
         let plane = if has_water { scene.reflection_plane(eye) } else { None };
         if has_water {
@@ -301,7 +308,7 @@ impl Renderer {
                     multiview_mask: None,
                 });
                 pass.set_bind_group(0, &self.reflection_camera.group, &[]);
-                draw_list(&mut pass, &self.pipelines, scene, &order, true, time);
+                draw_list(&mut pass, &self.pipelines, &self.shadow.receive_group, scene, &order, true, time);
             }
             None => self.water.no_reflection(),
         }
@@ -330,7 +337,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.camera.group, &[]);
-            draw_list(&mut pass, &self.pipelines, scene, &order[..split], false, time);
+            draw_list(&mut pass, &self.pipelines, &self.shadow.receive_group, scene, &order[..split], false, time);
         }
 
         // blended geometry and water, over it; depth is only read
@@ -365,6 +372,8 @@ impl Renderer {
                 let key = (d.blend, d.cull, false);
                 if current != Some(key) {
                     pass.set_pipeline(&self.pipelines[&key]);
+                    // group 2 is the water's after a water draw: the shadow map again
+                    pass.set_bind_group(2, &self.shadow.receive_group, &[]);
                     current = Some(key);
                 }
             }
@@ -388,7 +397,16 @@ fn set_buffer(pass: &mut wgpu::RenderPass<'_>, scene: &LevelScene, d: &level::Gp
 }
 
 /// Draws the given draws (no water) with the level pipelines.
-fn draw_list(pass: &mut wgpu::RenderPass<'_>, pipelines: &HashMap<PipelineKey, wgpu::RenderPipeline>, scene: &LevelScene, order: &[usize], mirrored: bool, time: f32) {
+fn draw_list(
+    pass: &mut wgpu::RenderPass<'_>,
+    pipelines: &HashMap<PipelineKey, wgpu::RenderPipeline>,
+    shadow: &wgpu::BindGroup,
+    scene: &LevelScene,
+    order: &[usize],
+    mirrored: bool,
+    time: f32,
+) {
+    pass.set_bind_group(2, shadow, &[]);
     let mut current = None;
     let mut buffer = None;
     for &i in order {

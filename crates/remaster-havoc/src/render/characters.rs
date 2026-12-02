@@ -15,7 +15,8 @@ use r3_data::level::memory::Ptr;
 use r3_data::level::Level;
 
 use super::level::{LevelSceneData, TextureLookup, Vertex};
-use super::lighting::Lighting;
+use super::lighting::{sun_of, Lighting};
+use super::shadow::Sun;
 use crate::modern::ModernMaterials;
 
 /// A triangle list of a character mesh with one material.
@@ -107,6 +108,11 @@ impl CharacterSceneData {
 
     pub fn count(&self) -> usize {
         self.characters.len()
+    }
+
+    /// The sun at a place (the strongest parallel light of the sector there).
+    pub fn sun_at(&self, position: Vec3) -> Sun {
+        sun_of(&self.lighting.at(position))
     }
 
     /// The level's lights, which light the characters.

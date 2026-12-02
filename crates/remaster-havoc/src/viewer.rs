@@ -140,7 +140,8 @@ impl LevelView {
         self.last_update = Some(now);
         if let State::Ready(scene) = &mut self.state {
             scene.set_modern(device, queue, renderer, display.modern_materials);
-            scene.update_characters(device, queue, dt);
+            scene.set_shadows(display.character_shadows);
+            scene.update_characters(device, queue, dt, self.camera.position);
             let wind = self.wind.as_ref().map_or(WindUniform::CALM, |w| w.uniform());
             scene.update_cloth(queue, dt, self.shown.elapsed().as_secs_f32(), &wind, self.camera.position);
         }

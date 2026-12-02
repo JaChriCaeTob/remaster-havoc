@@ -342,8 +342,11 @@ impl Menu {
                         settings.display.ui_scale = size;
                     }
                 });
-                setting(ui, "Modern materials", "Water with real reflections, depth and ripples. Off shows the original textures.", |ui| {
+                setting(ui, "Modern materials", "Water with real reflections, depth and ripples; plants and cloth that move in the wind. Off shows the original textures.", |ui| {
                     toggle(ui, &mut settings.display.modern_materials);
+                });
+                setting(ui, "Character shadows", "Characters cast soft shadows on the level, from the level's own light.", |ui| {
+                    toggle(ui, &mut settings.display.character_shadows);
                 });
                 setting(ui, "Ambient ripples", "Small ripples now and then on modern water.", |ui| {
                     toggle(ui, &mut settings.display.ambient_ripples);

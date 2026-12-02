@@ -22,6 +22,7 @@ use super::cloth::{self, Cloth};
 use super::environment::{Environment, Fog};
 use crate::modern::{ClothLook, FoliageLook, ModernLook, ModernMaterials, WaterLook};
 use super::texture::{AlphaUse, TextureData};
+use super::shadow::{self, ShadowFit};
 use super::wind::WindUniform;
 use super::{Blend, Renderer};
 
@@ -74,6 +75,8 @@ pub struct MaterialData {
     pub animation: Vec<(usize, f32)>,
     /// A modern look from `materials.toml`, used when modern materials are on.
     pub modern: Option<ModernLook>,
+    /// Characters' shadows fall on it (everything but characters).
+    pub receives_shadow: bool,
 }
 
 /// Layer operation of a reflection mask: the layer's alpha is how strongly
@@ -114,6 +117,17 @@ impl MaterialData {
         self.cloth().is_none() && self.water().is_none() && !self.reflective() && !self.additive && !self.weighted
     }
 }
+
+/// The shadow of this frame's characters: the fitted map and the draws that
+/// cast into it.
+pub struct ShadowView {
+    pub fit: ShadowFit,
+    /// Indices into `LevelScene::draws`.
+    pub casters: Vec<usize>,
+}
+
+/// Characters farther than this (game units) from the eye cast no shadows.
+const SHADOW_RANGE: f32 = 90.0;
 
 /// A piece of cloth in the level: which vertices of the scene's vertex
 /// buffer it moves.
@@ -324,6 +338,8 @@ impl LevelSceneData {
         let mut data = self.material(level, material, mesh, &mut slots, resolve);
         self.texture_slots = slots;
         data.modern = modern.get(&self.textures[data.layers[0].texture].path);
+        // characters don't shadow themselves (the map has no normals to bias by)
+        data.receives_shadow = false;
         self.materials.push(data);
         self.materials.len() - 1
     }
@@ -345,6 +361,7 @@ impl LevelSceneData {
                 cull: false,
                 animation: Vec::new(),
                 modern: None,
+                receives_shadow: true,
             };
         };
         let mut layers = Vec::new();
@@ -381,6 +398,7 @@ impl LevelSceneData {
         }
         MaterialData {
             modern: None,
+            receives_shadow: true,
             animation,
             operation: m.layers.get(1).map_or(0, |l| l.operation as u32),
             layers,
@@ -528,6 +546,10 @@ pub struct LevelScene {
     cloths: Vec<ClothRuntime>,
     /// Posed characters, rebuilt every frame.
     pub dynamic_buffer: Option<wgpu::Buffer>,
+    /// What the characters near the eye shadow this frame.
+    pub shadow: Option<ShadowView>,
+    /// Characters cast shadows (a setting).
+    shadows_on: bool,
     characters: Vec<CharacterRuntime>,
     /// `draws` holds the level's draws first, then this frame's characters.
     static_draws: usize,
@@ -586,6 +608,8 @@ impl LevelScene {
             modern: true,
             cloths,
             dynamic_buffer: None,
+            shadow: None,
+            shadows_on: true,
             characters,
             static_draws: 0,
         };
@@ -629,7 +653,7 @@ impl LevelScene {
                 };
                 let u = MaterialUniform {
                     scroll: [m.layers[0].scroll[0], m.layers[0].scroll[1], scroll1[0], scroll1[1]],
-                    params: [m.layers.len() as u32, m.operation, blend.shader_code(), 0],
+                    params: [m.layers.len() as u32, m.operation, blend.shader_code(), !m.receives_shadow as u32],
                     water,
                     water2,
                     wind,
@@ -681,6 +705,11 @@ impl LevelScene {
         self.static_draws = self.draws.len();
     }
 
+    /// Switches the characters' shadows on or off.
+    pub fn set_shadows(&mut self, on: bool) {
+        self.shadows_on = on;
+    }
+
     /// How many pieces of cloth move in this level.
     pub fn cloth_count(&self) -> usize {
         self.cloths.len()
@@ -717,9 +746,10 @@ impl LevelScene {
     }
 
     /// Advances and poses the characters, and uploads them for this frame.
-    pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32) {
+    pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32, eye: Vec3) {
         let (vertices, posed) = self.data.characters.pose(&mut self.characters, dt);
         self.draws.truncate(self.static_draws);
+        self.shadow = None;
         if vertices.is_empty() {
             return;
         }
@@ -733,7 +763,15 @@ impl LevelScene {
             }));
         }
         queue.write_buffer(self.dynamic_buffer.as_ref().unwrap(), 0, bytes);
+        // the characters near the eye cast shadows (opaque and cut-out parts)
+        let mut casters = Vec::new();
+        let mut points = Vec::new();
         for d in posed {
+            let blend = self.materials[d.material].blend;
+            if matches!(blend, Blend::Opaque | Blend::Cutout) && d.center.distance(eye) < SHADOW_RANGE {
+                casters.push(self.draws.len());
+                points.extend(vertices[d.vertices.start as usize..d.vertices.end as usize].iter().map(|v| Vec3::from(v.position)));
+            }
             self.draws.push(GpuDraw {
                 vertices: d.vertices,
                 material: d.material,
@@ -745,6 +783,11 @@ impl LevelScene {
                 hi: d.center,
                 plane: None,
             });
+        }
+        if self.shadows_on && !points.is_empty() {
+            let centre = points.iter().copied().sum::<Vec3>() / points.len() as f32;
+            let sun = self.data.characters.sun_at(centre);
+            self.shadow = shadow::fit(&points, sun).map(|fit| ShadowView { fit, casters });
         }
     }
 

@@ -16,6 +16,8 @@
 use glam::Vec3;
 use r3_data::level::sector::{LightKind, Sector};
 
+use super::shadow::Sun;
+
 /// Point lights that light one character.
 const MAX_POINTS: usize = 4;
 
@@ -56,6 +58,16 @@ impl SectorLights {
     fn is_lit(&self) -> bool {
         self.ambient != Vec3::ZERO || !self.parallel.is_empty() || !self.points.is_empty()
     }
+}
+
+/// The sun at a place: the sector's strongest parallel light, and how much of
+/// the light there it is.
+pub fn sun_of(lit: &Lit) -> Sun {
+    let strongest = lit.parallel.iter().max_by(|a, b| a.1.element_sum().total_cmp(&b.1.element_sum()));
+    let Some(&(travels, color)) = strongest else { return Sun::new(Vec3::new(-0.3, -0.2, -0.93), 0.0) };
+    let (sun, ambient) = (color.max(Vec3::ZERO).element_sum() / 3.0, lit.ambient.max(Vec3::ZERO).element_sum() / 3.0);
+    // a shadow takes the sun's part of the light away
+    Sun::new(travels, if sun + ambient > 0.0 { sun / (sun + ambient) } else { 0.0 })
 }
 
 /// All the sectors' lights of a level.
@@ -210,6 +222,18 @@ mod tests {
         assert_eq!(lighting.at(Vec3::splat(40.0)).ambient.x, 0.62);
         // a sector with no lights at all doesn't make a character black
         assert_eq!(lighting.at(Vec3::ZERO).ambient.x, 0.62);
+    }
+
+    #[test]
+    fn the_sun_is_the_strongest_parallel_light_and_a_shadow_takes_its_share() {
+        let l = lit(0.3, &[(Vec3::new(0.0, 0.0, -1.0), 0.2), (Vec3::new(0.5, 0.0, -0.9), 0.9)], vec![]);
+        let sun = sun_of(&l);
+        assert!(sun.travel.x > 0.3, "{:?}", sun.travel);
+        assert!((sun.strength - 0.9 / 1.2).abs() < 1e-5);
+        // no parallel light, no sun: no shadows
+        assert_eq!(sun_of(&lit(0.5, &[], vec![])).strength, 0.0);
+        // the stand-in light has one
+        assert!(sun_of(&Lit::stand_in()).strength > 0.3);
     }
 
     #[test]

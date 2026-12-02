@@ -26,7 +26,8 @@ struct Material {
     // xy: layer 0 scroll per second (u, v), zw: layer 1
     scroll: vec4<f32>,
     // x: layer count, y: layer 1 operation,
-    // z: blending (0 none or cut-out, 1 additive, 2 alpha)
+    // z: blending (0 none or cut-out, 1 additive, 2 alpha), w: 1 when the
+    // surface takes no shadows (characters)
     params: vec4<u32>,
     // modern water (see water.wgsl)
     water: vec4<f32>,
@@ -41,6 +42,16 @@ struct Material {
 @group(1) @binding(2) var samp0: sampler;
 @group(1) @binding(3) var tex1: texture_2d<f32>;
 @group(1) @binding(4) var samp1: sampler;
+
+// Shadows of characters (shadow.rs): the sun's view of the world and its map
+struct Shadow {
+    view_proj: mat4x4<f32>,
+    // x: how much light a shadow takes away (0: none), y: one texel, z: bias
+    params: vec4<f32>,
+};
+@group(2) @binding(0) var<uniform> shadow: Shadow;
+@group(2) @binding(1) var shadow_map: texture_depth_2d;
+@group(2) @binding(2) var shadow_sampler: sampler_comparison;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -221,13 +232,42 @@ fn fog_amount(world: vec3<f32>) -> f32 {
     return mix(f.z, f.w, t);
 }
 
+// How much light reaches a point after the characters' shadows (0..1). Edges
+// are soft (nine taps), and fade out towards the map's border.
+fn shadow_light(world: vec3<f32>) -> f32 {
+    if (shadow.params.x <= 0.0 || material.params.w != 0u) {
+        return 1.0;
+    }
+    let p = shadow.view_proj * vec4<f32>(world, 1.0);
+    let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    // outside the map there is no shadow
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    if (edge <= 0.0 || p.z >= 1.0) {
+        return 1.0;
+    }
+    var lit = 0.0;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let at = uv + vec2<f32>(f32(dx), f32(dy)) * shadow.params.y * 1.5;
+            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, at, p.z - shadow.params.z);
+        }
+    }
+    lit = lit / 9.0;
+    let fade = clamp(edge / 0.05, 0.0, 1.0);
+    return 1.0 - shadow.params.x * (1.0 - lit) * fade;
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (dot(camera.clip.xyz, in.world) < camera.clip.w) {
         discard;
     }
     let s = shade(in);
-    let c = s.color;
+    var c = s.color;
+    // additive things (glows) are light themselves; the rest is darkened in shadow
+    if (material.params.z != 1u) {
+        c = vec4<f32>(c.rgb * shadow_light(in.world), c.a);
+    }
     let fog = fog_amount(in.world);
     switch material.params.z {
         // additive: the blend state adds rgb; alpha scales it; fog hides it
