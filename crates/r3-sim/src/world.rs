@@ -45,6 +45,8 @@ pub struct ActorInit {
     pub family: Option<String>,
     pub transform: Mat4,
     pub state: Option<Ptr>,
+    /// In the world that plays, not in the pool of characters waiting to be generated.
+    pub active: bool,
 }
 
 /// What [`World::from_parts`] is made of.
@@ -98,8 +100,16 @@ pub struct Actor {
     pub custom: HashMap<(u8, i32), Value>,
     pub hit_points: i32,
     pub hit_points_max: i32,
-    pub alive: bool,
+    /// Plays in the level; the others wait in the pool for `GenerateObject`.
+    pub active: bool,
     pub mind: Option<MindState>,
+    /// What it is put back to when generated.
+    start: Start,
+}
+
+#[derive(Debug, Clone)]
+struct Start {
+    state: Option<Ptr>,
 }
 
 impl Actor {
@@ -178,7 +188,20 @@ impl World {
                     Mat4::from_cols_array_2d(&placement.unwrap_or_else(|| level.scene.world_transform(id)))
                 }
             };
+            let inactive = level.scene.roots.inactive_dynamic_world.is_some_and(|root| {
+                let mut at = id;
+                loop {
+                    if at == root {
+                        break true;
+                    }
+                    match level.scene.nodes[at].parent {
+                        Some(p) => at = p,
+                        None => break false,
+                    }
+                }
+            });
             actors.push(ActorInit {
+                active: !inactive,
                 node: id,
                 data,
                 name: node.title(),
@@ -235,7 +258,8 @@ impl World {
                 custom: HashMap::new(),
                 hit_points: 1,
                 hit_points_max: 1,
-                alive: true,
+                active: init.active,
+                start: Start { state: init.state },
                 mind,
             });
         }
@@ -281,6 +305,35 @@ impl World {
         }
     }
 
+    /// Brings a character of the pool of `template`'s kind into the level at
+    /// a place, as if it had just started. `None` when none is free.
+    pub fn generate(&mut self, template: ActorId, at: Vec3) -> Option<ActorId> {
+        let (model, family) = {
+            let t = &self.actors[template];
+            (t.mind.as_ref().map(|m| m.model), t.family.clone())
+        };
+        let free = (0..self.actors.len()).find(|&i| {
+            let a = &self.actors[i];
+            !a.active && a.family == family && a.mind.as_ref().map(|m| m.model) == model
+        })?;
+        let a = &mut self.actors[free];
+        a.active = true;
+        a.set_position(at);
+        a.speed = Vec3::ZERO;
+        a.state = a.start.state;
+        a.frame = 0.0;
+        a.action_ended = false;
+        a.custom_bits = 0;
+        a.custom.clear();
+        if let Some(m) = a.mind.as_mut() {
+            m.vars = m.initial.clone();
+            m.rule_waits.clear();
+            m.reflex_waits.clear();
+            m.switches += 1;
+        }
+        Some(free)
+    }
+
     pub fn ai(&self) -> &Arc<Ai> {
         &self.ai
     }
@@ -298,7 +351,7 @@ impl World {
         }
         let ai = self.ai.clone();
         for a in 0..self.actors.len() {
-            if self.actors[a].mind.is_some() && self.actors[a].alive {
+            if self.actors[a].mind.is_some() && self.actors[a].active {
                 self.run_mind(&ai, a);
             }
         }

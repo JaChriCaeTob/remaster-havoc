@@ -542,6 +542,17 @@ impl World {
                     }
                 }
                 (Some("Operator_ModelCast"), [_, inner]) => self.assign(ai, inner, value, cx),
+                (Some(component @ (".X" | ".Y" | ".Z")), [inner]) => {
+                    // a part of a vector variable
+                    let mut v = self.eval(ai, inner, cx).vector();
+                    let x = value.float();
+                    match component {
+                        ".X" => v.x = x,
+                        ".Y" => v.y = x,
+                        _ => v.z = x,
+                    }
+                    self.assign(ai, inner, Value::Vector(v), cx);
+                }
                 (Some("Operator_Array"), [array, index]) => {
                     let i = self.eval(ai, index, cx).int();
                     if let Value::Array(mut items) = self.eval(ai, array, cx) {

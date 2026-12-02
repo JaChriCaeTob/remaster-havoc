@@ -61,7 +61,7 @@ fn main() {
         for a in 0..world.actors.len() {
             if world.actors[a].mind.is_some() {
                 let p = world.actors[a].position();
-                println!("{}  at ({:.1}, {:.1}, {:.1})", world.describe(a), p.x, p.y, p.z);
+                println!("{}  at ({:.1}, {:.1}, {:.1}){}", world.describe(a), p.x, p.y, p.z, if world.actors[a].active { "" } else { "  (in the pool)" });
             }
         }
     }

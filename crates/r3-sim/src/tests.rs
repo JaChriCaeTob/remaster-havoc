@@ -119,6 +119,7 @@ fn world(model: AiModel, first: u32, count: usize, vars: &[DsgType], states: Has
             family: None,
             transform: Mat4::from_translation(Vec3::new(i as f32 * 10.0, 0.0, 0.0)),
             state: states.keys().min().copied(),
+            active: true,
         })
         .collect();
     World::from_parts(Parts { ai, actors, states, waypoints: HashMap::new(), texts: vec![], seed: 7 })
@@ -307,4 +308,34 @@ fn many_custom_bits_change_only_the_bits_of_the_mask() {
     w.actors[0].custom_bits = 0b1010;
     ticks(&mut w, 1);
     assert_eq!(w.actors[0].custom_bits, 0b0111);
+}
+
+#[test]
+fn a_part_of_a_vector_can_be_assigned() {
+    let body = vec![set(var(0), node(NodeKind::Vector, 0, vec![real(1.0), real(2.0), real(3.0)])), set(op(".Z", vec![var(0)]), real(9.0))];
+    let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Vector]);
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), Value::Vector(Vec3::new(1.0, 2.0, 9.0)));
+}
+
+#[test]
+fn generated_objects_come_from_the_pool_of_their_kind() {
+    // actor 0 generates one of actor 1's kind, at a place, and keeps it in var 0
+    let template = pointer(NodeKind::PersoRef, ptr(0x1100));
+    let at = node(NodeKind::Vector, 0, vec![real(5.0), real(6.0), real(7.0)]);
+    let body = vec![set(var(0), func("GenerateObject", vec![template, at]))];
+    let vars = [DsgType::Perso];
+    let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 3, &vars, HashMap::new());
+    w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[2].mind.as_mut().unwrap().rule = Some(ptr(2));
+    // actor 2 waits in the pool (it has the same model as actor 1)
+    w.actors[2].active = false;
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), Value::Ptr(Some(w.actors[2].data)));
+    assert!(w.actors[2].active);
+    assert_eq!(w.actors[2].position(), Vec3::new(5.0, 6.0, 7.0));
+    // none is free any more
+    w.actors[0].mind.as_mut().unwrap().vars[0] = Value::NOBODY;
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), Value::NOBODY);
 }

@@ -68,7 +68,7 @@ impl World {
             "Cond_Greater" => compare(&arg(0), &arg(1)) == Some(Ordering::Greater),
             "Cond_LesserOrEqual" => matches!(compare(&arg(0), &arg(1)), Some(Ordering::Less | Ordering::Equal)),
             "Cond_GreaterOrEqual" => matches!(compare(&arg(0), &arg(1)), Some(Ordering::Greater | Ordering::Equal)),
-            "IsValidObject" | "IsPersoActive" => self.arg_actor(&args, 0).is_some_and(|a| self.actors[a].alive),
+            "IsValidObject" | "IsPersoActive" | "Alw_IsMine" => self.arg_actor(&args, 0).is_some_and(|a| self.actors[a].active),
             "IsValidWayPoint" => arg(0).ptr().is_some_and(|p| self.waypoints.contains_key(&p)),
             "IsValidAction" => arg(0).ptr().is_some_and(|p| self.states.contains_key(&p)),
             "IsValidText" => matches!(arg(0), Value::Text(ref s) if !s.is_empty()),
@@ -160,6 +160,17 @@ impl World {
             "DistanceToWP" => arg(0).ptr().and_then(|p| self.waypoints.get(&p)).map_or(Value::Float(1.0e6), |w| Value::Float((w.position - self.actors[me].position()).length())),
             "GetHitPoints" => Value::Int(self.arg_actor(&args, 0).map_or(0, |a| self.actors[a].hit_points)),
             "GetHitPointsMax" => Value::Int(self.arg_actor(&args, 0).map_or(0, |a| self.actors[a].hit_points_max)),
+            "GenerateObject" => match self.arg_actor(&args, 0) {
+                Some(template) => match self.generate(template, arg(1).vector()) {
+                    Some(a) => Value::Ptr(Some(self.actors[a].data)),
+                    None => {
+                        // every one of its kind is in the level already
+                        self.missing("GenerateObject", "with no free character");
+                        Value::NOBODY
+                    }
+                },
+                None => Value::NOBODY,
+            },
             "GetOneCustomLong" => self.actors[me].custom.get(&(b'l', arg(0).int())).cloned().unwrap_or(Value::Int(0)),
             "GetOneCustomFloat" => self.actors[me].custom.get(&(b'f', arg(0).int())).cloned().unwrap_or(Value::Float(0.0)),
             "GetOneCustomVector" => self.actors[me].custom.get(&(b'v', arg(0).int())).cloned().unwrap_or(Value::Vector(Vec3::ZERO)),
@@ -202,6 +213,16 @@ impl World {
             "GetVectorNorm" => Value::Float(arg(0).vector().length()),
             "DotProduct" => Value::Float(arg(0).vector().dot(arg(1).vector())),
             "CrossProduct" => Value::Vector(arg(0).vector().cross(arg(1).vector())),
+            // value * k + target * (1 - k), k being what is left of the factor after this tick
+            "TemporalRealCombination" => {
+                let k = f(1).clamp(0.0, 1.0).powf(self.clock.delta_ms as f32 / (1000.0 / 60.0));
+                Value::Float(f(0) * k + f(2) * (1.0 - k))
+            }
+            "TemporalVectorCombination" => {
+                let k = f(1).clamp(0.0, 1.0).powf(self.clock.delta_ms as f32 / (1000.0 / 60.0));
+                Value::Vector(arg(0).vector() * k + arg(2).vector() * (1.0 - k))
+            }
+            "VectorCombination" => Value::Vector(arg(0).vector() * f(1) + arg(2).vector() * (1.0 - f(1))),
             "ScaledVector" => Value::Vector(arg(0).vector() * f(1)),
             "RotateVector" => {
                 let axis = arg(2).vector().normalize_or_zero();
@@ -322,7 +343,7 @@ impl World {
             }
             "KillPerso" | "KillPersoAndClearVariable" => {
                 if let Some(a) = self.arg_actor(&args, 0) {
-                    self.actors[a].alive = false;
+                    self.actors[a].active = false;
                 }
             }
             "FactorAnimationFrameRate" => self.actors[me].anim_rate = arg(0).float().max(0.0),

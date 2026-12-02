@@ -805,7 +805,7 @@ impl LevelScene {
         for (rt, actor) in self.characters.iter_mut().zip(&self.actor_of) {
             if let Some(a) = *actor {
                 let actor = &world.actors[a];
-                rt.set(actor.state, world.display_frame(a, self.sim_time), actor.transform, actor.alive);
+                rt.set(actor.state, world.display_frame(a, self.sim_time), actor.transform, actor.active);
             }
         }
     }
