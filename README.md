@@ -55,6 +55,7 @@ Rayman's starting point.
 | Shift | Four times faster |
 | Mouse wheel | Set the speed |
 | F | Splash the water where the camera looks |
+| G | Send a gust of wind over the camera |
 | Esc | Back to the Levels page |
 
 The overlay shows the camera's position and facing, the same values
@@ -65,7 +66,7 @@ Flying the camera through modern water leaves a wake.
 
 `crates/remaster-havoc/assets/materials.toml` gives materials a modern look,
 chosen by the texture on their first layer; `rework/materials.toml` adds or
-replaces entries. One kind exists so far:
+replaces entries. Two kinds exist:
 
 **Water** replaces the original water texture with a physically based
 surface. Each frame the level is rendered mirrored in the nearest water
@@ -92,6 +93,60 @@ The built-in table covers the swamp, the moor's ponds and lake, the forest
 rivers and the tower's pool. Waterfalls keep their original look for now.
 Turning Modern materials off draws everything as the original did,
 including the reflection trick below.
+
+**Foliage** makes plants move in the wind: forest leaves and the painted
+tree crowns, grass, bushes, flowers, fir trees, roots that hang from above.
+
+```toml
+[[material]]
+texture = "wood/wood_veg02.gf"
+kind = "foliage"
+sway = 0.5        # how far the plant bends: 1 is a bush or grass, less for stiff things
+flutter = 1.0     # how much the leaves shake, 0 to 2
+# hanging = true  # roots and vines: bend from the top instead of the base
+```
+
+The wind is not a wave function. It has three layers, as in a field seen from
+a hill. A **steady wind** wanders in direction and drifts in strength, with
+calm spells and stronger spells, and blows in patches that travel with it.
+**Gusts** are fronts that roll through the level: a gust has a steep leading
+edge, a long fading push behind it and a rebound after it (plants swing back
+past upright), is a few dozen units wide, and arrives at random intervals,
+more often in stronger wind. A plant that a gust passes bends in turn and
+springs back, so one can watch a gust cross a field, and nothing is stored per
+plant: where a gust is decides how a point moves. Leaves also **shake**
+faster and harder the harder it blows, each leaf in its own time. The same
+level always has the same weather (seeded by its name); G sends a gust.
+
+Plants bend as a whole, from their base (a plant is what stands together
+within a few units), with a bend that keeps their length, and each leaf
+or clump shakes around its own centre. Mirrored copies of the scene that levels
+build under water for reflections don't move, since modern water renders the
+real scene instead.
+
+### Wind in each level
+
+`assets/wind.toml` gives every level a **strength** and a **turbulence**
+(0 to 1), chosen from what the level is: the game's chapters and whether a
+level is outdoors, in a cave or in a building. `rework/wind.toml` replaces
+entries (`[default]` there sets the value for levels without one).
+
+| Strength | Turbulence |
+| --- | --- |
+| How hard the wind blows. 0 is no wind at all (indoors, caves, factories); 0.3 a breeze; 0.6 steady wind on open heath; 0.85 a storm on a summit. It also sets how strong the gusts are. | How varied the wind is. Low is steady, in one direction. High swirls: the main direction wanders further, gusts come more often, from changing directions, with eddies between. |
+
+| Level | Strength | Turbulence |
+| --- | --- | --- |
+| Fairy Council chambers, menu rooms, temple halls | 0 | 0 |
+| Clearleaf Forest (`wood_*`, `intro_10`, `intro_15`, `menumap`) | 0.22–0.35 | 0.45–0.6 |
+| The Bog of Murk (`swamp_*`, `raz_map`) | 0.08–0.17 | 0.3–0.4 |
+| The Land of the Livid Dead (`moor_*`) | 0.55–0.66 | 0.5–0.55 |
+| The Desert of the Knaaren (`knaar_10`) and its caves (`knaar_20`–`69`) | 0.62 / 0.04 | 0.6 / 0.3 |
+| The Summit Beyond the Clouds (`mount_*`, `sentinel`) | 0.75–0.85 | 0.6–0.7 |
+| The sea (`sea_10`) | 0.8 | 0.45 |
+| Hoodlum Headquarters (`fact_*`, `snipe_00`) | 0 | 0 |
+| The Tower of the Leptys (`tower_*`, `lept_15`) | 0.12–0.5 | 0.35–0.6 |
+| Skating courses, bonus levels, the rest | 0.2–0.4 | 0.3–0.4 |
 
 ## The rework folder
 
@@ -213,6 +268,8 @@ Developer options:
 - `--view wood_10` opens a level in the viewer; after it,
   `--camera x,y,z,yaw,pitch` places the camera (angles in degrees, as the
   viewer's overlay shows them).
+- `--splash` and `--gust` go after `--view`: splash the water where the camera
+  looks, or send a gust of wind over the camera, once the level is shown.
 - `--screenshot out.bmp [--wait 2]` saves the app's own frame after the given
   number of seconds, then quits.
 - `tools/capture.sh out.bmp [options…]` does the same in a headless
@@ -328,10 +385,10 @@ switch away:
 
 | Needs | Step | Modernizations |
 | --- | --- | --- |
-| The level renderer | 2 (now) | Modern water (**done**). Waterfalls, lava and acid as flowing modern surfaces. Plants swaying in the wind (`kind = "foliage"`, leaves bend by height above their base). Skies with moving clouds where levels have only a flat colour. Bloom on lums, lamps and glows; tone mapping and per-level colour grading; ambient occlusion; volumetric fog and light shafts in the forests. Dynamic lighting from the levels' own lights (the sectors' lamps are read now). Anti-aliasing and resolution options. The BC7 texture cache. |
+| The level renderer | 2 (now) | Modern water (**done**). Waterfalls, lava and acid as flowing modern surfaces. Plants swaying in the wind (**done**: gusts that roll through the level, per-level strength and turbulence; flags and cloth, banners and hanging chains would use the same wind, as a `kind = "cloth"`, still to do). Skies with moving clouds where levels have only a flat colour. Bloom on lums, lamps and glows; tone mapping and per-level colour grading; ambient occlusion; volumetric fog and light shafts in the forests. Dynamic lighting from the levels' own lights (the sectors' lamps are read now). Anti-aliasing and resolution options. The BC7 texture cache. |
 | Characters | 3 | Real-time shadows for characters (and later the level). Character lighting from the sector lights, rim light. GPU particles for lum trails, sparkles and splashes. |
 | AI scripts | 4 | Effects tied to game events: hits, power-ups and suit transformations with modern particles and screen effects. |
-| Collision, physics, Rayman | 5 | **Reactivity**: plants that bend away when Rayman or an enemy walks through them, water ripples and splash particles from every body, footprints in snow and mud, grass that springs back. They share one interaction field around Rayman, built like the water's ripple field, that bodies push into and plants and water read. Also: the modern orbit camera with raw mouse input, movement feel options (jump buffering, coyote time), a simulation step decoupled from the frame rate for smooth play above 60 fps. |
+| Collision, physics, Rayman | 5 | **Reactivity** (plants already sway in the wind; this adds what bodies do to them): plants that bend away when Rayman or an enemy walks through them, water ripples and splash particles from every body, footprints in snow and mud, grass that springs back. They share one interaction field around Rayman, built like the water's ripple field, that bodies push into and plants and water read. Also: the modern orbit camera with raw mouse input, movement feel options (jump buffering, coyote time), a simulation step decoupled from the frame rate for smooth play above 60 fps. |
 | Sound | 6 | 3D positional sound, reverb by sector, music crossfades, higher-quality resampling. |
 | Game flow | 7 | Widescreen HUD that scales (not pushed down on 16:9), checkpoints and saving anywhere, level and chapter replay, a speedrun timer, photo mode (the free camera), accessibility: subtitles, colour-blind-friendly lums, assist options. |
 | Playable | 8 | Controller support with button prompts, full rebinding (several keys per action, mouse buttons), a modding guide for reworks and materials. |

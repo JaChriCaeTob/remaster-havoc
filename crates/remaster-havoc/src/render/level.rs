@@ -19,7 +19,7 @@ use r3_data::level::{Level, TextureInfo};
 
 use super::characters::{CharacterRuntime, CharacterSceneData};
 use super::environment::{Environment, Fog};
-use crate::modern::{ModernLook, ModernMaterials, WaterLook};
+use crate::modern::{FoliageLook, ModernLook, ModernMaterials, WaterLook};
 use super::texture::{AlphaUse, TextureData};
 use super::{Blend, Renderer};
 
@@ -34,6 +34,8 @@ pub struct Vertex {
     pub uv0: [f32; 2],
     pub uv1: [f32; 2],
     pub weights: [f32; 2],
+    /// Plants in the wind (see `foliage.rs`); zero for everything that stands still.
+    pub wind: [f32; 4],
 }
 
 /// A texture of the level, with where it came from so it can be reloaded.
@@ -86,7 +88,14 @@ impl MaterialData {
     pub fn water(&self) -> Option<WaterLook> {
         match self.modern {
             Some(ModernLook::Water(w)) => Some(w),
-            None => None,
+            _ => None,
+        }
+    }
+
+    pub fn foliage(&self) -> Option<FoliageLook> {
+        match self.modern {
+            Some(ModernLook::Foliage(f)) => Some(f),
+            _ => None,
         }
     }
 }
@@ -117,6 +126,8 @@ pub struct LevelSceneData {
     pub textures: Vec<TextureSlot>,
     pub bounds: Option<(Vec3, Vec3)>,
     pub triangles: usize,
+    /// Triangles of plants that move in the wind.
+    pub plant_triangles: usize,
     /// Texture names that couldn't be found or read.
     pub missing: Vec<String>,
     /// Fog and background colour by sector.
@@ -148,6 +159,7 @@ impl LevelSceneData {
             }],
             bounds: geo.bounds().map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi))),
             triangles: 0,
+            plant_triangles: 0,
             missing: Vec::new(),
             environment: Environment::default(),
             texture_slots: HashMap::new(),
@@ -170,6 +182,9 @@ impl LevelSceneData {
                 let layers: Vec<_> = material.map(|m| m.layers.iter().take(MAX_LAYERS).collect()).unwrap_or_default();
                 let start = out.vertices.len() as u32;
                 let mut center = Vec3::ZERO;
+                // plants move in the wind; mirrored copies (reflections built into
+                // the level, flipped in Z) stay still, as they'd bend the wrong way
+                let moves = out.materials[index].foliage().is_some() && !mirrors_z(&inst.transform);
                 for (t, tri) in part.triangles.iter().enumerate() {
                     for (corner, &vi) in tri.iter().enumerate() {
                         let vi = vi as usize;
@@ -190,7 +205,16 @@ impl LevelSceneData {
                                 weights[k] = w[vi];
                             }
                         }
-                        out.vertices.push(Vertex { position, color, uv0: uv[0], uv1: uv[1], weights });
+                        out.vertices.push(Vertex { position, color, uv0: uv[0], uv1: uv[1], weights, wind: [0.0; 4] });
+                    }
+                }
+                if moves {
+                    out.plant_triangles += part.triangles.len();
+                    let corners: Vec<(u16, Vec3)> =
+                        part.triangles.iter().flatten().zip(&out.vertices[start as usize..]).map(|(&vi, v)| (vi, Vec3::from(v.position))).collect();
+                    let hanging = out.materials[index].foliage().is_some_and(|f| f.hanging);
+                    for (v, w) in out.vertices[start as usize..].iter_mut().zip(super::foliage::wind_data(&corners, hanging)) {
+                        v.wind = w;
                     }
                 }
                 let end = out.vertices.len() as u32;
@@ -322,6 +346,12 @@ impl LevelSceneData {
     }
 }
 
+/// Whether a placement flips the Z axis (reflections built into levels).
+fn mirrors_z(m: &r3_data::level::geometry::Mat4) -> bool {
+    let c = |i: usize| Vec3::new(m[i][0], m[i][1], m[i][2]);
+    c(0).cross(c(1)).dot(c(2)) < 0.0
+}
+
 fn repeat() -> Wrap {
     Wrap { repeat_u: true, repeat_v: true, mirror_u: false, mirror_v: false }
 }
@@ -354,6 +384,9 @@ struct MaterialUniform {
     water: [f32; 4],
     /// Modern water: x wave strength
     water2: [f32; 4],
+    /// Plants: x how far they bend, y how much the leaves shake; zero when
+    /// the material doesn't move
+    wind: [f32; 4],
 }
 
 pub struct GpuMaterial {
@@ -500,11 +533,16 @@ impl LevelScene {
                     }
                     None => ([0.0; 4], [0.0; 4]),
                 };
+                let wind = match m.foliage() {
+                    Some(f) if self.modern => [f.sway, f.flutter, 0.0, 0.0],
+                    _ => [0.0; 4],
+                };
                 let u = MaterialUniform {
                     scroll: [m.layers[0].scroll[0], m.layers[0].scroll[1], scroll1[0], scroll1[1]],
                     params: [m.layers.len() as u32, m.operation, blend.shader_code(), 0],
                     water,
                     water2,
+                    wind,
                 };
                 queue.write_buffer(uniform, 0, bytemuck::bytes_of(&u));
                 let layer1 = m.layers.get(1).unwrap_or(&m.layers[0]);
@@ -611,6 +649,10 @@ impl LevelScene {
             solid.extend_from_slice(group);
         }
         solid
+    }
+
+    pub fn plant_triangles(&self) -> usize {
+        self.data.plant_triangles
     }
 
     pub fn triangles(&self) -> usize {

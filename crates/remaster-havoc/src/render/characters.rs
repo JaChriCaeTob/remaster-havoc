@@ -183,7 +183,7 @@ impl CharacterSceneData {
                             let Some(&(p, n)) = posed.get(vi as usize) else { continue };
                             let light = 0.62 + 0.38 * n.dot(Vec3::new(0.3, 0.2, 0.93)).max(0.0);
                             let d = part.diffuse;
-                            vertices.push(Vertex { position: p.into(), color: [d[0] * light, d[1] * light, d[2] * light, d[3]], uv0, uv1, weights: [1.0; 2] });
+                            vertices.push(Vertex { position: p.into(), color: [d[0] * light, d[1] * light, d[2] * light, d[3]], uv0, uv1, weights: [1.0; 2], wind: [0.0; 4] });
                             center += p;
                         }
                     }

@@ -12,6 +12,15 @@
 #   color     the water's colour; by default the average colour of the
 #             original texture
 #
+# kind = "foliage": plants that move in the wind. The wind is not a wave:
+# it wanders in direction and strength, with calm spells, and gusts roll
+# through the level, plants bend one after another as a gust passes and swing
+# back after it, and leaves rustle harder the more it blows (see wind.rs).
+#
+#   sway      how far the plant bends: 1 is a bush or grass, less for stiff
+#             things (fir trees)
+#   flutter   how much the leaves shake, 0 to 2
+#
 # Add or replace entries in rework/materials.toml (same `texture` replaces).
 # Switch the modern looks off in Options → Display.
 
@@ -56,3 +65,279 @@ texture = "tower/tow_water04.gf"
 kind = "water"
 clarity = 3.0
 waves = 0.4
+
+# the forest (wood_*, intro_*, menumap): leaf clumps on trees, bushes and ground plants
+[[material]]
+texture = "wood/wood_veg02.gf"
+kind = "foliage"
+sway = 0.5
+flutter = 1.0
+
+[[material]]
+texture = "wood/wood_veg02_night.gf"
+kind = "foliage"
+sway = 0.5
+flutter = 1.0
+
+[[material]]
+texture = "wood/wood_veg10.gf"
+kind = "foliage"
+sway = 0.6
+flutter = 0.8
+
+[[material]]
+texture = "wood/wood_veg05.gf"
+kind = "foliage"
+sway = 0.6
+flutter = 0.8
+
+[[material]]
+texture = "wood/wood_veg11.gf"
+kind = "foliage"
+sway = 0.6
+flutter = 0.8
+
+[[material]]
+texture = "wood/wood_vegehaut_night.gf"
+kind = "foliage"
+sway = 0.5
+flutter = 1.0
+
+[[material]]
+texture = "wood/wood_blueleaf.gf"
+kind = "foliage"
+sway = 0.5
+flutter = 1.0
+
+[[material]]
+texture = "wood/wood_greenleaf.gf"
+kind = "foliage"
+sway = 0.5
+flutter = 1.0
+
+[[material]]
+texture = "wood/wood_leaf_night.gf"
+kind = "foliage"
+sway = 0.5
+flutter = 1.0
+
+[[material]]
+texture = "gc_bonus/wood_greenleaf_cj.gf"
+kind = "foliage"
+sway = 0.5
+flutter = 1.0
+
+# fir trees of the mountains (stiff)
+[[material]]
+texture = "mountain/mo_sapin01.gf"
+kind = "foliage"
+sway = 0.25
+flutter = 0.4
+
+# the bayou
+[[material]]
+texture = "maraisbego/mar_plantegen.gf"
+kind = "foliage"
+sway = 0.7
+flutter = 0.8
+
+[[material]]
+texture = "maraisbego/mar_veg05.gf"
+kind = "foliage"
+sway = 0.6
+flutter = 0.8
+
+[[material]]
+texture = "maraisbego/raz_grass1.gf"
+kind = "foliage"
+sway = 0.9
+flutter = 0.5
+
+# the moor: heather, bushes and the tall grass sprites
+[[material]]
+texture = "lande/lan_veg01.gf"
+kind = "foliage"
+sway = 0.6
+flutter = 0.8
+
+[[material]]
+texture = "lande/lan_veg03.gf"
+kind = "foliage"
+sway = 0.6
+flutter = 0.8
+
+[[material]]
+texture = "lande/lan_spritegrass5.gf"
+kind = "foliage"
+sway = 1.0
+flutter = 0.4
+
+[[material]]
+texture = "lande/lan_spritegrass6.gf"
+kind = "foliage"
+sway = 1.0
+flutter = 0.4
+
+# bonus levels
+[[material]]
+texture = "bonus/rm_bushes1.gf"
+kind = "foliage"
+sway = 0.7
+flutter = 0.8
+
+[[material]]
+texture = "bonus/rm_bushes2.gf"
+kind = "foliage"
+sway = 0.7
+flutter = 0.8
+
+[[material]]
+texture = "gc_bonus/astro_plant1.gf"
+kind = "foliage"
+sway = 0.6
+flutter = 0.8
+
+# the painted tree crowns of the forest: big cards that sway as a whole
+[[material]]
+texture = "wood/wood_canopee02.gf"
+kind = "foliage"
+sway = 0.35
+flutter = 0.5
+
+[[material]]
+texture = "wood/wood_canopee03_night.gf"
+kind = "foliage"
+sway = 0.35
+flutter = 0.5
+
+[[material]]
+texture = "wood/wood_canopee04.gf"
+kind = "foliage"
+sway = 0.35
+flutter = 0.5
+
+[[material]]
+texture = "gc_bonus/wood_canopee04_fan.gf"
+kind = "foliage"
+sway = 0.35
+flutter = 0.5
+
+# grass and undergrowth far away
+[[material]]
+texture = "wood/wood_grass_background.gf"
+kind = "foliage"
+sway = 0.4
+flutter = 0.2
+
+[[material]]
+texture = "wood/wood_grass_back_night.gf"
+kind = "foliage"
+sway = 0.4
+flutter = 0.2
+
+# grass tufts
+[[material]]
+texture = "wood/wood_veg06.gf"
+kind = "foliage"
+sway = 0.9
+flutter = 0.3
+
+# roots and tendrils that hang from above
+[[material]]
+texture = "wood/wood_veg01.gf"
+kind = "foliage"
+sway = 0.5
+flutter = 0.3
+hanging = true
+
+[[material]]
+texture = "wood/wood_veg12.gf"
+kind = "foliage"
+sway = 0.6
+flutter = 0.8
+
+[[material]]
+texture = "wood/wood_littleveg_spritegen.gf"
+kind = "foliage"
+sway = 0.8
+flutter = 0.6
+
+# grass sprites in other levels
+[[material]]
+texture = "maraisbego/mar_grass2a.gf"
+kind = "foliage"
+sway = 1.0
+flutter = 0.4
+
+[[material]]
+texture = "lande/lan_spritegrass4.gf"
+kind = "foliage"
+sway = 1.0
+flutter = 0.4
+
+[[material]]
+texture = "lande/lan_spritegrass60.gf"
+kind = "foliage"
+sway = 1.0
+flutter = 0.4
+
+[[material]]
+texture = "leptys/lep_grass_spritegen.gf"
+kind = "foliage"
+sway = 1.0
+flutter = 0.4
+
+# palms and flowers of the bonus levels
+[[material]]
+texture = "bonus/rm_tree1.gf"
+kind = "foliage"
+sway = 0.3
+flutter = 0.5
+
+[[material]]
+texture = "bonus/rm_tree2.gf"
+kind = "foliage"
+sway = 0.3
+flutter = 0.5
+
+[[material]]
+texture = "maraisbego/mar_tree1.gf"
+kind = "foliage"
+sway = 0.3
+flutter = 0.5
+
+[[material]]
+texture = "bonus/rm_flower1.gf"
+kind = "foliage"
+sway = 0.9
+flutter = 0.3
+
+[[material]]
+texture = "bonus/rm_flower3.gf"
+kind = "foliage"
+sway = 0.9
+flutter = 0.3
+
+[[material]]
+texture = "bonus/rm_flower4.gf"
+kind = "foliage"
+sway = 0.9
+flutter = 0.3
+
+[[material]]
+texture = "bonus/rm_flower5.gf"
+kind = "foliage"
+sway = 0.9
+flutter = 0.3
+
+[[material]]
+texture = "sk8/sk8_flower1.gf"
+kind = "foliage"
+sway = 0.9
+flutter = 0.3
+
+[[material]]
+texture = "sk8/sk8_flower3.gf"
+kind = "foliage"
+sway = 0.9
+flutter = 0.3

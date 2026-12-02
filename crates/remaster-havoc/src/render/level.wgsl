@@ -14,6 +14,12 @@ struct Camera {
     // xyz: normal, w: distance; points with dot(normal, p) < distance are
     // cut away (reflection pass); a zero normal keeps everything
     clip: vec4<f32>,
+    // The wind (wind.rs). steady: xy direction, z strength, w 1 when blowing.
+    // extra: x turbulence. gusts: per gust two vectors; xy centre of the
+    // front, z amplitude, w direction (radians); x length, y width, z seed
+    wind_steady: vec4<f32>,
+    wind_extra: vec4<f32>,
+    wind_gusts: array<vec4<f32>, 16>,
 };
 
 struct Material {
@@ -25,6 +31,8 @@ struct Material {
     // modern water (see water.wgsl)
     water: vec4<f32>,
     water2: vec4<f32>,
+    // plants: x how far they bend, y how much the leaves shake; 0 = still
+    wind: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -41,6 +49,9 @@ struct VertexIn {
     @location(3) uv1: vec2<f32>,
     // how much of layer 0 and layer 1 shows at this vertex
     @location(4) weights: vec2<f32>,
+    // plants in the wind (foliage.rs): height 0..1, height in units, piece
+    // seed, distance from the piece's centre
+    @location(5) wind: vec4<f32>,
 };
 
 struct VertexOut {
@@ -52,16 +63,116 @@ struct VertexOut {
     @location(4) world: vec3<f32>,
 };
 
+// ---- wind -----------------------------------------------------------------
+// No sine waves: gusts that roll over the land, steady wind that drifts in
+// patches, and noise. Nothing is stored per plant; where a gust is decides how
+// a point moves.
+
+fn pcg(v: u32) -> u32 {
+    let s = v * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+fn hash2(p: vec2<i32>) -> f32 {
+    return f32(pcg(u32(p.x) + pcg(u32(p.y)))) / 4294967295.0;
+}
+
+// Smooth random numbers (value noise), 0..1.
+fn noise2(p: vec2<f32>) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash2(i), hash2(i + vec2<i32>(1, 0)), u.x), mix(hash2(i + vec2<i32>(0, 1)), hash2(i + vec2<i32>(1, 1)), u.x), u.y);
+}
+
+// How the wind pushes plants at `p`: xy is the push (its direction is the way
+// they lean, its length how far; opposite to a gust while they swing back),
+// z how hard it blows there (for the rustling).
+fn wind_at(p: vec2<f32>, time: f32) -> vec3<f32> {
+    let dir = camera.wind_steady.xy;
+    let side = vec2<f32>(-dir.y, dir.x);
+    let steady = camera.wind_steady.z;
+    let turbulence = camera.wind_extra.x;
+    // steady wind in patches that drift along with it, stronger here, calmer there
+    let gustiness = 0.45 + 1.1 * noise2((p - dir * time * 7.0) * 0.011);
+    var push = dir * (steady * gustiness);
+    // eddies: wobbles that travel with the wind, a second or two long; in
+    // turbulent wind they are bigger and push sideways too
+    let along = noise2(vec2<f32>(dot(p, dir) * 0.045 - time * 0.9, dot(p, side) * 0.06 + 11.3)) - 0.5;
+    let across = noise2(vec2<f32>(dot(p, side) * 0.05 + time * 0.7, dot(p, dir) * 0.05 + 47.1)) - 0.5;
+    push += dir * (along * 0.5 * (0.25 + steady) * (0.3 + 1.4 * turbulence));
+    push += side * (across * (0.25 + steady) * (0.1 + 1.0 * turbulence));
+    var blow = steady * gustiness;
+    for (var i = 0u; i < 8u; i++) {
+        let a = camera.wind_gusts[i * 2u];
+        let b = camera.wind_gusts[i * 2u + 1u];
+        if (a.z <= 0.0) {
+            continue;
+        }
+        let d = p - a.xy;
+        // each gust travels in its own direction
+        let gdir = vec2<f32>(cos(a.w), sin(a.w));
+        let gside = vec2<f32>(-gdir.y, gdir.x);
+        // u: how far behind the gust's front this point is (negative: ahead of it)
+        let u = -dot(d, gdir) / b.x;
+        let c = dot(d, gside) / b.y;
+        // the front is ragged across its width
+        let rag = 0.55 + 0.9 * noise2(vec2<f32>(c * 2.2 + b.z, b.z * 0.7));
+        let across = exp(-c * c) * rag;
+        // a short push ahead of the front, then a steep rise and a long fade
+        // behind it, then a rebound: plants swing back past upright
+        let qa = u / 0.12;
+        let ahead = 0.18 * exp(-qa * qa);
+        let rise = (1.0 - exp(-max(u, 0.0) / 0.07)) * exp(-max(u, 0.0) / 0.5);
+        let qr = (u - 0.95) / 0.3;
+        let rebound = -0.4 * exp(-qr * qr);
+        let profile = select(ahead, rise + rebound, u >= 0.0);
+        push += gdir * (a.z * across * profile);
+        blow += a.z * across * (ahead + rise);
+    }
+    // calm stays gentle, strong wind doesn't snap plants
+    let soft = push / (1.0 + 0.55 * length(push));
+    return vec3<f32>(soft, clamp(blow, 0.0, 1.6));
+}
+
+fn wind_offset(pos: vec3<f32>, wind: vec4<f32>) -> vec3<f32> {
+    let time = camera.time.x;
+    let w = wind_at(pos.xy, time);
+    let push = w.xy;
+    let strength = length(push);
+    let lean = select(vec2<f32>(0.0), push / strength, strength > 1e-5);
+    let side = vec2<f32>(-lean.y, lean.x);
+    let t = pow(wind.x, 1.5);
+    // the plant bends as a whole: a bend of angle theta about its base
+    let theta = strength * material.wind.x * 0.9 * t;
+    // the lever is negative for plants that hang from above
+    let along = abs(wind.y) * sin(theta);
+    // and sways a little across, not in step with the push
+    let across = abs(wind.y) * t * material.wind.x * 0.16 * (noise2(pos.xy * 0.03 + vec2<f32>(time * 0.45, 3.7)) - 0.5) * (0.3 + strength);
+    var offset = vec3<f32>(lean * along + side * across, wind.y * (cos(theta) - 1.0));
+    // leaves shake faster and harder as the wind rises; each piece in its own time
+    let k = wind.z * 91.7;
+    let tt = time * (2.2 + 3.2 * w.z) + k;
+    let shake = vec3<f32>(noise2(vec2<f32>(tt, k)), noise2(vec2<f32>(tt + 17.0, k)), noise2(vec2<f32>(tt + 41.0, k))) - 0.5;
+    offset += shake * 2.0 * material.wind.y * pow(w.z, 1.4) * wind.w * 0.2;
+    return offset;
+}
+
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
     var out: VertexOut;
-    out.clip = camera.view_proj * vec4<f32>(v.position, 1.0);
+    var position = v.position;
+    if (material.wind.x > 0.0 && camera.wind_steady.w > 0.0) {
+        position += wind_offset(position, v.wind);
+    }
+    out.clip = camera.view_proj * vec4<f32>(position, 1.0);
     out.color = v.color;
     let t = camera.time.x;
     out.uv0 = v.uv0 + material.scroll.xy * t;
     out.uv1 = v.uv1 + material.scroll.zw * t;
     out.weights = v.weights;
-    out.world = v.position;
+    out.world = position;
     return out;
 }
 

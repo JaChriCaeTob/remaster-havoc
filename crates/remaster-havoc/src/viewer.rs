@@ -20,9 +20,11 @@ use r3_data::level::sector::Sector;
 use r3_data::level::Level;
 
 use crate::assets::Assets;
+use crate::climate::Climates;
 use crate::data::GameData;
 use crate::modern::ModernMaterials;
 use crate::render::water::WaterInput;
+use crate::render::wind::{self, Wind, WindUniform};
 use crate::settings::Display;
 use crate::water_activity::WaterActivity;
 use crate::render::characters::CharacterSceneData;
@@ -67,6 +69,10 @@ pub struct LevelView {
     /// A splash was asked for (F, or `--splash` once the level is shown).
     splash: bool,
     ambient_ripples: bool,
+    /// The level's weather, from the moment it is shown.
+    wind: Option<Wind>,
+    /// A gust was asked for (G, or `--gust` once the level is shown).
+    gust: bool,
 }
 
 impl LevelView {
@@ -97,7 +103,15 @@ impl LevelView {
             last_update: None,
             splash: false,
             ambient_ripples: true,
+            wind: None,
+            gust: false,
         }
+    }
+
+    /// Sends a gust over the camera once the level is shown (developer
+    /// option, for checking the wind without input).
+    pub fn request_gust(&mut self) {
+        self.gust = true;
     }
 
     /// Splashes the water where the camera looks once the level is shown
@@ -132,9 +146,10 @@ impl LevelView {
                 Ok(Ok(loaded)) => {
                     let scene = LevelScene::upload(device, queue, renderer, loaded.data);
                     log::info!(
-                        "{}: {} triangles, {} draws ({} reflective surfaces), {} characters, loaded in {} ms",
+                        "{}: {} triangles ({} plants), {} draws ({} reflective surfaces), {} characters, loaded in {} ms",
                         self.name,
                         scene.triangles(),
+                        scene.plant_triangles(),
                         scene.draws.len(),
                         scene.reflective_surfaces(),
                         scene.character_count(),
@@ -144,6 +159,9 @@ impl LevelView {
                         log::warn!("{}: textures not found: {:?}", self.name, scene.missing());
                     }
                     self.camera = self.fixed_camera.unwrap_or(loaded.camera);
+                    let climate = Climates::load(&assets.rework.wind_file()).for_level(&self.name);
+                    log::info!("{}: wind strength {:.2}, turbulence {:.2}", self.name, climate.strength, climate.turbulence);
+                    self.wind = Some(Wind::new(wind::seed_of(&self.name), self.camera.position, climate));
                     self.took = loaded.took;
                     self.shown = Instant::now();
                     self.state = State::Ready(Box::new(scene));
@@ -182,6 +200,7 @@ impl LevelView {
             fog: [0.0; 4],
             background: [0.0, 0.0, 0.0, 1.0],
             clip: [0.0, 0.0, 0.0, -1.0],
+            wind: self.wind.as_ref().map_or(WindUniform::CALM, |w| w.uniform()),
         };
         u.set_fog(self.scene().and_then(|s| s.fog_at(p)));
         u
@@ -201,7 +220,7 @@ impl LevelView {
         let mut action = None;
 
         // the view has no text fields, so the keys are always the camera's
-        let (input, fast, wheel, esc, splash_key) = ui.input(|i| {
+        let (input, fast, wheel, esc, splash_key, gust_key) = ui.input(|i| {
             let axis = |pos: &[Key], neg: &[Key]| {
                 let down = |ks: &[Key]| ks.iter().any(|k| i.key_down(*k));
                 down(pos) as i32 as f32 - down(neg) as i32 as f32
@@ -211,12 +230,18 @@ impl LevelView {
                 axis(&[Key::W, Key::ArrowUp], &[Key::S, Key::ArrowDown]),
                 axis(&[Key::E, Key::Space], &[Key::Q]),
             );
-            (input, i.modifiers.shift, i.smooth_scroll_delta().y, i.key_pressed(Key::Escape), i.key_pressed(Key::F))
+            (input, i.modifiers.shift, i.smooth_scroll_delta().y, i.key_pressed(Key::Escape), i.key_pressed(Key::F), i.key_pressed(Key::G))
         });
         self.camera.fly(input, dt, fast);
         if let State::Ready(scene) = &self.state {
             let splash = std::mem::take(&mut self.splash) || splash_key;
             self.water.update(scene, self.camera.position, self.camera.forward(), dt, splash, self.ambient_ripples);
+        }
+        if let Some(wind) = &mut self.wind {
+            wind.update(dt, self.camera.position);
+            if std::mem::take(&mut self.gust) || gust_key {
+                wind.gust_now(self.camera.position);
+            }
         }
         if esc {
             action = Some(ViewAction::Close);
@@ -255,6 +280,14 @@ impl LevelView {
                     self.camera.pitch.to_degrees(),
                     self.camera.speed
                 ));
+                if let Some(w) = &self.wind {
+                    let (angle, strength) = w.describe();
+                    lines.push(if w.blows() {
+                        format!("Wind from {:.0}° · strength {:.0}% · {} gusts", angle, strength * 100.0, w.gust_count())
+                    } else {
+                        "No wind here".to_owned()
+                    });
+                }
                 if !scene.missing().is_empty() {
                     lines.push(format!("{} textures not found", scene.missing().len()));
                 }
@@ -279,7 +312,7 @@ impl LevelView {
         let mut top = vec![(painter.layout_no_wrap(title, display(30.0), MIST), 4.0)];
         top.extend(lines.into_iter().map(|l| (painter.layout_no_wrap(l, body(14.0), LILAC), 2.0)));
         panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 8.0), top);
-        let hint = "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · Esc back";
+        let hint = "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · G gust · Esc back";
         let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
         let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
         panel(at, vec![(hint, 0.0)]);

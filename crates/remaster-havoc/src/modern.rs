@@ -19,9 +19,22 @@ pub struct WaterLook {
     pub color: Option<[f32; 3]>,
 }
 
+/// A plant that moves in the wind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoliageLook {
+    /// How far it bends in the wind: 0 stands still, 1 is a bush or grass,
+    /// less for big stiff things such as fir trees.
+    pub sway: f32,
+    /// How much the leaves shake in the wind (rustling), 0 to 2.
+    pub flutter: f32,
+    /// Hangs from above (roots, vines): bends from its top, not its base.
+    pub hanging: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModernLook {
     Water(WaterLook),
+    Foliage(FoliageLook),
 }
 
 #[derive(Deserialize)]
@@ -37,6 +50,9 @@ struct Entry {
     clarity: Option<f32>,
     waves: Option<f32>,
     color: Option<String>,
+    sway: Option<f32>,
+    flutter: Option<f32>,
+    hanging: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -71,6 +87,11 @@ impl ModernMaterials {
                     waves: e.waves.unwrap_or(0.5).clamp(0.0, 1.0),
                     color: e.color.as_deref().and_then(parse_color),
                 }),
+                "foliage" => ModernLook::Foliage(FoliageLook {
+                    sway: e.sway.unwrap_or(0.6).clamp(0.0, 2.0),
+                    flutter: e.flutter.unwrap_or(0.8).clamp(0.0, 2.0),
+                    hanging: e.hanging.unwrap_or(false),
+                }),
                 other => {
                     log::warn!("{source}: {}: unknown kind {other:?}", e.texture);
                     continue;
@@ -103,6 +124,34 @@ mod tests {
     fn builtin_table_parses() {
         let m = ModernMaterials::load(Path::new("/nonexistent"));
         assert!(matches!(m.get("maraisbego/mar_eau2.gf"), Some(ModernLook::Water(_))));
+    }
+
+    #[test]
+    fn foliage_entries_parse() {
+        let mut m = ModernMaterials::default();
+        m.add("[[material]]\ntexture = 'wood\\wood_veg02.gf'\nkind = 'foliage'\nsway = 0.3\n", "test");
+        let Some(ModernLook::Foliage(f)) = m.get("wood/wood_veg02.gf") else { panic!() };
+        assert_eq!((f.sway, f.flutter), (0.3, 0.8));
+        let builtin = ModernMaterials::load(Path::new("/nonexistent"));
+        assert!(matches!(builtin.get("wood/wood_veg02.gf"), Some(ModernLook::Foliage(_))));
+    }
+
+    /// Every texture the built-in table names exists in the game (skipped
+    /// without an install), so a misspelt path doesn't silently do nothing.
+    #[test]
+    fn builtin_textures_exist() {
+        let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from).or_else(r3_data::install::guess).and_then(|d| r3_data::install::data_dir(&d)) else {
+            eprintln!("no installed game found, skipping");
+            return;
+        };
+        let mut paths = std::collections::HashSet::new();
+        for archive in ["tex32_1.cnt", "tex32_2.cnt"] {
+            let a = r3_data::cnt::CntArchive::open(dir.join(archive)).unwrap();
+            paths.extend(a.entries().iter().map(|e| e.path.to_ascii_lowercase()));
+        }
+        let table = ModernMaterials::load(Path::new("/nonexistent"));
+        let missing: Vec<_> = table.by_texture.keys().filter(|k| !paths.contains(*k)).collect();
+        assert!(missing.is_empty(), "textures not in the game: {missing:?}");
     }
 
     #[test]

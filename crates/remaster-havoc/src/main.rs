@@ -3,6 +3,7 @@
 
 mod assets;
 mod capture;
+mod climate;
 mod data;
 mod fonts;
 mod gpu;
@@ -110,6 +111,11 @@ impl App {
                         None => log::warn!("--camera goes after --view"),
                     },
                     None => log::warn!("--camera wants x,y,z,yaw,pitch"),
+                },
+                // after `--view`: send a gust of wind over the camera
+                "--gust" => match &mut view {
+                    Some(v) => v.request_gust(),
+                    None => log::warn!("--gust goes after --view"),
                 },
                 // after `--view`: splash the water where the camera looks
                 "--splash" => match &mut view {

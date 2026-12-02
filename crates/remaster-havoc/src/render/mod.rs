@@ -14,9 +14,11 @@
 pub mod camera;
 pub mod characters;
 pub mod environment;
+pub mod foliage;
 pub mod level;
 pub mod texture;
 pub mod water;
+pub mod wind;
 
 use std::collections::HashMap;
 
@@ -72,6 +74,8 @@ pub struct CameraUniform {
     pub background: [f32; 4],
     /// Points with dot(xyz, p) < w are cut away; zero keeps everything.
     pub clip: [f32; 4],
+    /// The wind plants move in.
+    pub wind: wind::WindUniform,
 }
 
 impl CameraUniform {
@@ -425,7 +429,7 @@ fn pipeline(
         (true, wgpu::FrontFace::Ccw) => wgpu::FrontFace::Cw,
         (true, wgpu::FrontFace::Cw) => wgpu::FrontFace::Ccw,
     };
-    let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2, 3 => Float32x2, 4 => Float32x2];
+    let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2, 3 => Float32x2, 4 => Float32x2, 5 => Float32x4];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(&format!("level {blend:?}{}{}", if cull { " culled" } else { "" }, if mirrored { " mirrored" } else { "" })),
         layout: Some(layout),

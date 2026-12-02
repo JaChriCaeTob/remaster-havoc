@@ -62,6 +62,11 @@ impl Rework {
         self.root.join("text.toml")
     }
 
+    /// How windy each level is (see `crate::climate`).
+    pub fn wind_file(&self) -> PathBuf {
+        self.root.join("wind.toml")
+    }
+
     /// Modern material entries (see `crate::modern`).
     pub fn materials_file(&self) -> PathBuf {
         self.root.join("materials.toml")
