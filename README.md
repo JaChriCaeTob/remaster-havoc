@@ -202,12 +202,12 @@ shadows move for next to nothing. A light that has a shadow keeps it unless
 another one clearly beats it. Edges are soft (nine taps), and the surface is
 pushed along its normal by about a texel so it doesn't shadow itself.
 
-*Level lights* and *Light shadows* are in the options. Not done yet: lights
-that flicker or switch on and off (each light has an intensity, but the
-scripts that would change it call `PersoLightOn`, `SetPersoLightPulse`,
-`ChangeLightIntensity` and the like on lights attached to characters, and
-those calls aren't connected to the renderer yet), cloth, plants and water in
-the shadow maps, and the lights on characters and water.
+*Level lights* and *Light shadows* are in the options. The lights never flicker
+or switch on and off: no script of the game does it (the scripts' light calls
+only light characters, see Character scripts), so there is nothing in the
+original to follow, and flicker would be a modern addition. Not done yet:
+cloth, plants and water in the shadow maps, and the lights on characters and
+water.
 
 ### Wind in each level
 
@@ -251,28 +251,67 @@ mind still follow each state's next state, as in step 3.
 plays the animation of its starting state and follows the next states, as in
 step 3.
 
-What the scripts reach beyond themselves comes with the later steps. Until then
-a call the simulation doesn't know does nothing and answers neutrally, and is
-counted: `run_level` lists these by how often the game's scripts make them,
-and the HUD of the viewer shows how many kinds there are. What doesn't work yet:
+**Objects of the level.** The scripts move, turn and hide the level's placed
+objects (the game's *super objects*: `SetSPOCoordinates`, `RotateSPOAroundX/Y/Z`,
+`ChangeSPOSighting`, `SPO_ChangeFlag`; 1,925 objects in the 61 levels, platforms,
+doors, rotating decorations). The simulation keeps where each is, the renderer
+rewrites its vertices when it changes (hidden ones are squeezed to a point), and
+the objects attached to it go with it. Characters turn about their own axes
+(`RotatePersoAround…`, `SetFullPersoOrientation`, `ChangeSightingAccordingTime`),
+can be resized (`ZoomPerso`) and hidden (`ActChangeSpoFlag`).
+
+**Waypoint graphs.** All 1,220 graphs scripts name are read (nodes, the kind of
+each waypoint, arcs with capabilities and weights). Scripts can ask for a
+waypoint's kind and change it, find the closest waypoint of a graph, and build
+ways: the cheapest way between two waypoints, or a random walk round and back,
+which a character then walks by index (`NetworkBuildOrderedPath`,
+`NetworkBuildRandomCircularPath`, `NetworkGetIndexOfWPInMSWay`…). What the game
+doesn't say is guessed from how its scripts use the calls: the modes of
+`ChangeTypeOfWP` (0 takes kinds away, 1 sets, 4 adds, 5 restores), which arcs a
+walker may take, and `CollisionWP` (inside the waypoint's radius).
+
+**Internal lights.** The scripts never change the level's lights: no script of
+the game calls anything that switches or flickers a sector light (see Level
+lights). What they do call is `ActivateInternalLight` and
+`SetInternalLightParams`, a light a character carries for itself: Rayman in the
+cut scenes, the glow of a fly, the colours of the credits. They are read as an
+ambient glow, the direction a light shines along, and its colour, and added to
+the character's lighting; the meaning of the three parameters is read from how
+the scripts use them.
+
+What the scripts reach beyond themselves comes with the later steps, or isn't
+worked out. Until then a call the simulation doesn't know does nothing and
+answers neutrally, and is counted: `run_level` lists these by how often the
+game's scripts make them (`run_level all` sums all levels), and the HUD of the
+viewer shows how many kinds there are. What doesn't work yet:
 
 - Everything physical: the scripts ask what a character collides with
   (`HitByCollider`, `CollideWith…`, the colliders and the movement procedures,
   step 5). Rayman ends up in a falling pose for lack of a floor.
 - Input (step 5), the camera calls `Cam_…`, sound `SND_…` (step 6), and the
-  HUD, text and effects (`LaunchAGO`, `JffTxt…`, step 7).
-- Waypoint networks and graphs (`Network…`, `Reseau…`): the characters that
-  take their first step from a graph, such as the snipers, wait for them.
-- Moving a character as a super object (`SetSPOCoordinates`, `RotateSPO…`),
-  its modules (`GetModule…`, `SetModuleAbsolutePosition`), and a few
-  functions whose use is still unclear (the unnamed ones, `GetTractionFactor`
-  and the neighbouring `PS2_MagicBox…` calls).
+  HUD, text, cut scenes, score and effects (`LaunchAGO`, `JffTxt…`, `StartCine`,
+  `R3SetScore`, step 7). The black bars of `ToggleCinemascopeOn` are recorded
+  (`World::cinemascope`) and not drawn.
+- What aims at things around the player: `NearerActorOfFamilyInFieldOfVision`
+  (the bit mask isn't family numbers; it is matched against something not found
+  yet), `NetworkCloserWPOfType`, the magic points (`LitPointsDeMagie…`).
+- Animation events. Animations carry records that scripts ask about
+  (`UserEvent_IsSet`: when an attack lands, when to fire). They are 12 bytes
+  with a frame and a kind in them (the first animation of `wood_10` reads as
+  frames 7, 14, 26, 33), but where each animation's records start isn't worked
+  out, so they are not read.
+- Modules (bones): `GetModuleSighting`, `SetModuleAbsolutePosition`,
+  `RotateModule…`, `SetPersoAtModulePosition`: head turning, things carried in a
+  hand. They need the skeleton's pose in the simulation and a way to override it.
+- Texture and mesh effects the scripts ask of the renderer (`FixeDecalageTexture`,
+  `SkinMaterial`, `SinEffect_…`, channels switched off).
+- Functions whose use is still unclear: the unnamed ones, `GetTractionFactor`
+  and the neighbouring `PS2_MagicBox…` calls.
 - Changing between actions is a cut, not a blend, and sub-animations don't play.
-- `SetBrainComputeFrequency` is ignored, so every character thinks every tick
-  (about 0.2 ms a tick for the 224 characters of `wood_10`) and the activation
-  by distance isn't there yet.
-- Lights that characters carry (`PersoLightOn`, `SetPersoLightPulse`,
-  `ChangeLightIntensity`…) don't reach the renderer; see Level lights.
+- `SetBrainComputeFrequency` and the activation by distance (`IsTooFar`) are
+  ignored on purpose: every character thinks every tick (about 0.2 ms a tick
+  for the 224 characters of `wood_10`). The level-of-detail lists
+  (`SetCheapCharacter…`) are ignored too.
 
 ## The rework folder
 
@@ -571,10 +610,8 @@ switch away:
 
 Planned for later, from the level lights (see Level lights):
 
-- Lights that flicker and switch on and off. Each light already carries an
-  intensity (0 or 1); the scripts' light calls (`PersoLightOn`/`Off`,
-  `SetPersoLightPulse`, `ChangeLightIntensity`, `ActivateInternalLight`…) need
-  a write path from the simulation to it.
+- Lights that flicker and switch on and off, as a modern addition (the game's
+  scripts never do it). Each light already carries an intensity (0 or 1).
 - Cloth, plants and water in the lights' shadow maps (only the level's static
   geometry and the characters cast now).
 - Characters and water lit by the same per-pixel lights. Characters keep their
@@ -582,14 +619,16 @@ Planned for later, from the level lights (see Level lights):
 
 Planned for later, from the scripts (see Character scripts):
 
-- Waypoint networks and graphs (reading the graph structures, `Network…` and
-  `Reseau…`), so characters such as the snipers can start up.
 - With step 5: collision and the physical calls, input (`Button…`, the pad
-  fields), `Cam_…` for the camera; with step 6: `SND_…`; with step 7: `LaunchAGO`
-  and the HUD and text calls.
-- Moving characters as super objects, modules and bones, smooth blending
-  between actions, sub-animations, `SetBrainComputeFrequency` and activation
-  by distance, `ChangeActionRandom`.
+  fields), `Cam_…` for the camera, and what aims at things around the player
+  (`NearerActorOfFamilyInFieldOfVision`, `NetworkCloserWPOfType`); with step 6:
+  `SND_…`; with step 7: `LaunchAGO`, the HUD and text calls, cut scenes, score
+  and magic points.
+- Reading the animation events (`UserEvent_IsSet`): where each animation's
+  records start.
+- Modules and bones (head turning, carried things), smooth blending between
+  actions, sub-animations, `ChangeActionRandom`, texture and mesh effects
+  (`FixeDecalageTexture`, `SkinMaterial`).
 - The unnamed functions 204 to 208 and the uncertain region around 226 to 240.
 - A debug view of one character's mind (behaviour, script position, variables)
   in the debug menu.
