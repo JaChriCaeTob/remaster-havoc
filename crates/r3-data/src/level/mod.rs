@@ -46,6 +46,7 @@ pub mod anim;
 pub mod character;
 pub mod fix;
 pub mod geometry;
+pub mod graph;
 pub mod memory;
 pub mod scene;
 pub mod sector;

@@ -11,10 +11,11 @@ use std::ops::Range;
 
 use egui_wgpu::wgpu;
 use egui_wgpu::wgpu::util::DeviceExt;
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use r3_data::gf::Image;
 use r3_data::level::geometry::{transform_point, Material, StaticGeometry, Wrap, ANIMATION_TIME_UNIT};
 use r3_data::level::memory::Ptr;
+use r3_data::level::scene::NodeId;
 use r3_data::level::{Level, TextureInfo};
 use r3_sim::{ActorId, World};
 
@@ -141,6 +142,8 @@ pub struct ClothPiece {
 
 pub struct DrawData {
     pub vertices: Range<u32>,
+    /// The scene node of the static object it belongs to.
+    pub node: NodeId,
     pub material: usize,
     pub center: [f32; 3],
     /// Bounding box.
@@ -278,6 +281,7 @@ impl LevelSceneData {
                     mirrored.push(flipped);
                     out.draws.push(DrawData {
                         vertices: start..end,
+                        node: inst.node,
                         material: index,
                         center: (center / (end - start) as f32).into(),
                         lo: lo.into(),
@@ -554,6 +558,8 @@ pub struct LevelScene {
     modern: bool,
     /// Cloth in the wind, with the vertices it moves.
     cloths: Vec<ClothRuntime>,
+    /// Objects of the level that scripts move.
+    movers: Vec<Mover>,
     /// Posed characters, rebuilt every frame.
     pub dynamic_buffer: Option<wgpu::Buffer>,
     /// What the characters near the eye shadow this frame.
@@ -573,6 +579,55 @@ pub struct LevelScene {
     static_draws: usize,
     /// The level's point lights.
     pub lights: SceneLights,
+}
+
+/// An object of the level that scripts move: its vertices as the level has
+/// them, from which they are placed again whenever it changes.
+struct Mover {
+    spo: usize,
+    /// Which version of the object was last drawn.
+    seen: u32,
+    parts: Vec<MoverPart>,
+}
+
+struct MoverPart {
+    /// Index in the level's draws.
+    draw: usize,
+    vertices: Range<u32>,
+    rest: Vec<Vertex>,
+    lo: Vec3,
+    hi: Vec3,
+}
+
+impl Mover {
+    /// Places the object's vertices (and its draws' bounds) where its place
+    /// and visibility say, and writes them to the buffer. Hidden objects are
+    /// squeezed to a point, which nothing draws.
+    fn place(&mut self, queue: &wgpu::Queue, buffer: &wgpu::Buffer, draws: &mut [GpuDraw], delta: Mat4, visible: bool) {
+        for part in &self.parts {
+            let moved = moved_vertices(&part.rest, delta, visible);
+            queue.write_buffer(buffer, part.vertices.start as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&moved));
+            // the box that holds the moved box
+            let corners = (0..8).map(|k| delta.transform_point3(Vec3::select(glam::BVec3::new(k & 1 != 0, k & 2 != 0, k & 4 != 0), part.hi, part.lo)));
+            let (lo, hi) = corners.fold((Vec3::MAX, Vec3::MIN), |(lo, hi), c| (lo.min(c), hi.max(c)));
+            let d = &mut draws[part.draw];
+            d.lo = lo;
+            d.hi = hi;
+            d.center = (lo + hi) * 0.5;
+        }
+    }
+}
+
+/// The vertices of an object after it moved by `delta`; hidden, all of them are one point.
+fn moved_vertices(rest: &[Vertex], delta: Mat4, visible: bool) -> Vec<Vertex> {
+    let centre = rest.first().map_or([0.0; 3], |v| v.position);
+    rest.iter()
+        .map(|v| {
+            let mut v = *v;
+            v.position = if visible { delta.transform_point3(Vec3::from(v.position)).into() } else { centre };
+            v
+        })
+        .collect()
 }
 
 struct ClothRuntime {
@@ -603,6 +658,7 @@ impl LevelScene {
             .into_iter()
             .map(|piece| ClothRuntime { vertices: data.vertices[piece.vertices.start as usize..piece.vertices.end as usize].to_vec(), piece, at_rest: true })
             .collect();
+        let movers = Self::build_movers(&data);
         data.vertices = Vec::new();
         let textures = data
             .textures
@@ -635,6 +691,7 @@ impl LevelScene {
             uniforms,
             modern: true,
             cloths,
+            movers,
             dynamic_buffer: None,
             shadow: None,
             shadows_on: true,
@@ -648,6 +705,37 @@ impl LevelScene {
         };
         scene.rebuild_materials(device, queue, renderer);
         scene
+    }
+
+    /// The objects scripts move, with the vertices they have as the level made them.
+    fn build_movers(data: &LevelSceneData) -> Vec<Mover> {
+        let Some(world) = data.world.as_ref() else { return Vec::new() };
+        let mut by_spo: HashMap<usize, Vec<MoverPart>> = HashMap::new();
+        for (i, d) in data.draws.iter().enumerate() {
+            let Some(spo) = world.spo_for_node(d.node) else { continue };
+            let rest = data.vertices[d.vertices.start as usize..d.vertices.end as usize].to_vec();
+            by_spo.entry(spo).or_default().push(MoverPart { draw: i, vertices: d.vertices.clone(), rest, lo: Vec3::from(d.lo), hi: Vec3::from(d.hi) });
+        }
+        let mut movers: Vec<Mover> = by_spo.into_iter().map(|(spo, parts)| Mover { spo, seen: 0, parts }).collect();
+        movers.sort_by_key(|m| m.spo);
+        movers
+    }
+
+    /// How many objects of the level scripts move.
+    pub fn mover_count(&self) -> usize {
+        self.movers.len()
+    }
+
+    /// Puts the objects scripts moved where they are now.
+    fn update_movers(&mut self, queue: &wgpu::Queue) {
+        let Some(world) = self.world.as_ref() else { return };
+        for m in &mut self.movers {
+            let spo = &world.spos[m.spo];
+            if spo.version != m.seen {
+                m.seen = spo.version;
+                m.place(queue, &self.vertex_buffer, &mut self.draws, spo.delta(), spo.visible());
+            }
+        }
     }
 
     /// The archive entries of the level's textures, by slot.
@@ -736,6 +824,10 @@ impl LevelScene {
             })
             .collect();
         self.static_draws = self.draws.len();
+        // the bounds of what moved are the level's again: place it once more
+        for m in &mut self.movers {
+            m.seen = u32::MAX;
+        }
     }
 
     /// How many of `draws` are the level's own (the rest are this frame's characters).
@@ -786,7 +878,7 @@ impl LevelScene {
 
     /// Steps the simulation (scripts and animation clocks) in fixed ticks and
     /// hands what it says to the characters.
-    fn simulate(&mut self, dt: f32) {
+    fn simulate(&mut self, queue: &wgpu::Queue, dt: f32) {
         let Some(world) = self.world.as_mut().filter(|_| self.ai_on) else {
             self.data.characters.advance(&mut self.characters, dt);
             return;
@@ -805,9 +897,12 @@ impl LevelScene {
         for (rt, actor) in self.characters.iter_mut().zip(&self.actor_of) {
             if let Some(a) = *actor {
                 let actor = &world.actors[a];
-                rt.set(actor.state, world.display_frame(a, self.sim_time), actor.transform, actor.active);
+                let light = &actor.internal_light;
+                let internal = (light.mode != 0).then_some((light.ambient, light.direction, light.color));
+                rt.set(actor.state, world.display_frame(a, self.sim_time), actor.render_transform(), actor.visible(), internal);
             }
         }
+        self.update_movers(queue);
     }
 
     /// Whether the characters follow their scripts or just play their animations.
@@ -826,7 +921,7 @@ impl LevelScene {
 
     /// Advances and poses the characters, and uploads them for this frame.
     pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32, eye: Vec3) {
-        self.simulate(dt);
+        self.simulate(queue, dt);
         let (vertices, posed) = self.data.characters.pose(&self.characters);
         self.draws.truncate(self.static_draws);
         self.shadow = None;
@@ -972,6 +1067,24 @@ mod tests {
         let mut down = quad([2.0; 4]);
         down.reverse();
         assert!(horizontal_plane(&down).unwrap().0.z > 0.99);
+    }
+
+    fn vertex(p: [f32; 3]) -> Vertex {
+        Vertex { position: p, color: [1.0; 4], uv0: [0.0; 2], uv1: [0.0; 2], weights: [1.0; 2], wind: [0.0; 4] }
+    }
+
+    #[test]
+    fn a_moved_object_is_its_rest_vertices_moved_and_a_hidden_one_is_a_point() {
+        let rest = [vertex([1.0, 0.0, 0.0]), vertex([0.0, 1.0, 0.0]), vertex([0.0, 0.0, 1.0])];
+        let delta = Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)) * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let moved = moved_vertices(&rest, delta, true);
+        // (1,0,0) turns to (0,1,0), then 10 along X
+        assert!((Vec3::from(moved[0].position) - Vec3::new(10.0, 1.0, 0.0)).length() < 1e-5);
+        assert!((Vec3::from(moved[2].position) - Vec3::new(10.0, 0.0, 1.0)).length() < 1e-5);
+        // everything but the position stays as it was
+        assert_eq!(moved[1].color, rest[1].color);
+        let hidden = moved_vertices(&rest, delta, false);
+        assert!(hidden.iter().all(|v| v.position == rest[0].position));
     }
 
     #[test]

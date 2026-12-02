@@ -300,7 +300,7 @@ impl LevelView {
                 }
                 if let Some(world) = scene.world() {
                     let minds = world.actors.iter().filter(|a| a.mind.is_some()).count();
-                    lines.push(format!("Scripts: {minds} characters think · {} kinds of calls not simulated yet", world.unimplemented.len()));
+                    lines.push(format!("Scripts: {minds} characters think, {} objects move · {} kinds of calls not simulated yet", scene.mover_count(), world.unimplemented.len()));
                 }
                 if !scene.missing().is_empty() {
                     lines.push(format!("{} textures not found", scene.missing().len()));

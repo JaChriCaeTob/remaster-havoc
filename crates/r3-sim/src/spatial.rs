@@ -1,0 +1,278 @@
+//! Where things are and which way they face: the calls that move, turn and
+//! hide characters and the level's placed objects (super objects), and the
+//! vector functions the scripts use to steer.
+//!
+//! Turning is about an object's own axes (X forward, Y to its left, Z up),
+//! through its place. Moving an object by script does not look at what is in
+//! the way yet (the `Type1` calls take a list of characters to collide with:
+//! step 5).
+
+use glam::{Mat3, Mat4, Vec3};
+
+use crate::value::Value;
+use crate::world::{ActorId, World};
+
+/// The axes of a transform, each of length 1.
+pub(crate) fn rot_of(m: &Mat4) -> Mat3 {
+    Mat3::from_cols(m.x_axis.truncate().normalize_or(Vec3::X), m.y_axis.truncate().normalize_or(Vec3::Y), m.z_axis.truncate().normalize_or(Vec3::Z))
+}
+
+pub(crate) fn compose(r: Mat3, p: Vec3) -> Mat4 {
+    Mat4::from_cols(r.x_axis.extend(0.0), r.y_axis.extend(0.0), r.z_axis.extend(0.0), p.extend(1.0))
+}
+
+/// Turned by `angle` (radians) about an axis given in the object's own frame.
+pub(crate) fn turned(m: &Mat4, axis: Vec3, angle: f32) -> Mat4 {
+    let axis = axis.normalize_or_zero();
+    if axis == Vec3::ZERO {
+        return *m;
+    }
+    compose(rot_of(m) * Mat3::from_axis_angle(axis, angle), m.w_axis.truncate())
+}
+
+/// Turned about a point given in the object's own frame instead of its origin.
+pub(crate) fn turned_about(m: &Mat4, axis: Vec3, angle: f32, pivot: Vec3) -> Mat4 {
+    let before = rot_of(m);
+    let turned = turned(m, axis, angle);
+    let after = rot_of(&turned);
+    let at = m.w_axis.truncate() + before * pivot - after * pivot;
+    compose(after, at)
+}
+
+/// Faces along `forward`. An upright object (`upright`) turns about Z only;
+/// otherwise it tips to look along the vector.
+pub(crate) fn facing(m: &Mat4, forward: Vec3, upright: bool) -> Mat4 {
+    let forward = if upright { Vec3::new(forward.x, forward.y, 0.0) } else { forward };
+    if forward.length_squared() < 1e-10 {
+        return *m;
+    }
+    let x = forward.normalize();
+    let side = Vec3::Z.cross(x);
+    let y = if side.length_squared() > 1e-8 { side.normalize() } else { rot_of(m).y_axis };
+    let z = x.cross(y);
+    compose(Mat3::from_cols(x, y, z), m.w_axis.truncate())
+}
+
+/// Faces along `sighting` with its top towards `banking`.
+pub(crate) fn oriented(m: &Mat4, sighting: Vec3, banking: Vec3) -> Mat4 {
+    let x = sighting.normalize_or_zero();
+    if x == Vec3::ZERO {
+        return *m;
+    }
+    // the top, made square with the facing
+    let top = banking - x * banking.dot(x);
+    let z = if top.length_squared() > 1e-8 { top.normalize() } else { rot_of(m).z_axis - x * rot_of(m).z_axis.dot(x) };
+    let z = z.normalize_or(Vec3::Z);
+    let y = z.cross(x);
+    compose(Mat3::from_cols(x, y, z), m.w_axis.truncate())
+}
+
+/// The angle from `a` to `b` in degrees, seen along an axis: 0 about Z (a turn
+/// to the left is positive), 1 about Y, 2 about X.
+fn vector_angle(a: Vec3, b: Vec3, mode: i32) -> f32 {
+    let axis = match mode {
+        1 => Vec3::Y,
+        2 => Vec3::X,
+        _ => Vec3::Z,
+    };
+    let (a, b) = (a - axis * a.dot(axis), b - axis * b.dot(axis));
+    if a.length_squared() < 1e-12 || b.length_squared() < 1e-12 {
+        return 0.0;
+    }
+    let angle = a.angle_between(b);
+    let sign = if axis.dot(a.cross(b)) < 0.0 { -1.0 } else { 1.0 };
+    (angle * sign).to_degrees()
+}
+
+impl World {
+    fn spo_arg(&self, args: &[Value], i: usize) -> Option<usize> {
+        args.get(i).and_then(|v| v.ptr()).and_then(|p| self.spo_by_at.get(&p).copied())
+    }
+
+    /// Changes where an object is, noting that it changed.
+    fn spo_edit(&mut self, i: usize, f: impl FnOnce(&Mat4) -> Mat4) {
+        let spo = &mut self.spos[i];
+        let new = f(&spo.world);
+        if new != spo.world {
+            spo.world = new;
+            spo.version = spo.version.wrapping_add(1);
+        }
+    }
+
+    fn spo_flag(&mut self, i: usize, bit: i32, on: bool) {
+        let Some(mask) = u32::try_from(bit).ok().filter(|b| *b < 32).map(|b| 1u32 << b) else { return };
+        let spo = &mut self.spos[i];
+        let flags = if on { spo.flags | mask } else { spo.flags & !mask };
+        if flags != spo.flags {
+            spo.flags = flags;
+            spo.version = spo.version.wrapping_add(1);
+        }
+    }
+
+    fn edit_transform(&mut self, a: ActorId, f: impl FnOnce(&Mat4) -> Mat4) {
+        let actor = &mut self.actors[a];
+        actor.transform = f(&actor.transform);
+    }
+
+    /// The functions about places, directions and vectors. `None` when `name`
+    /// isn't one of them.
+    pub(crate) fn spatial_function(&mut self, name: &str, args: &[Value], me: ActorId) -> Option<Value> {
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
+        let spo_axis = |this: &World, axis: fn(Mat3) -> Vec3| this.spo_arg(args, 0).map_or(Value::Vector(Vec3::ZERO), |i| Value::Vector(axis(rot_of(&this.spos[i].world))));
+        Some(match name {
+            "GetSPOCoordinates" => self.spo_arg(args, 0).map_or(Value::Vector(Vec3::ZERO), |i| Value::Vector(self.spos[i].world.w_axis.truncate())),
+            "GetSPOSighting" => spo_axis(self, |r| r.x_axis),
+            "GetSPOHorizon" => spo_axis(self, |r| r.y_axis),
+            "GetSPOBanking" => spo_axis(self, |r| r.z_axis),
+            // the part of the first vector that lies along the second
+            "VectorContribution" => {
+                let along = arg(1).vector().normalize_or_zero();
+                Value::Vector(along * arg(0).vector().dot(along))
+            }
+            "VectorAngle" => Value::Float(vector_angle(arg(0).vector(), arg(1).vector(), arg(2).int())),
+            "VectorCos" => {
+                let (a, b) = (arg(0).vector().normalize_or_zero(), arg(1).vector().normalize_or_zero());
+                Value::Float(a.dot(b))
+            }
+            _ => {
+                let _ = me;
+                return None;
+            }
+        })
+    }
+
+    /// The procedures about places and directions. `false` when `name` isn't
+    /// one of them.
+    pub(crate) fn spatial_procedure(&mut self, name: &str, args: &[Value], me: ActorId) -> bool {
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
+        let angle = arg(0).float();
+        match name {
+            // characters
+            "RotatePersoAroundX" => self.edit_transform(me, |m| turned(m, Vec3::X, angle)),
+            "RotatePersoAroundY" => self.edit_transform(me, |m| turned(m, Vec3::Y, angle)),
+            "RotatePersoAroundZ" => self.edit_transform(me, |m| turned(m, Vec3::Z, angle)),
+            "RotatePersoAroundVector" => {
+                let (axis, angle) = (arg(0).vector(), arg(1).float());
+                self.edit_transform(me, |m| turned(m, axis, angle));
+            }
+            "RotatePersoAroundVectorWithOffset" => {
+                let (axis, angle, pivot) = (arg(0).vector(), arg(1).float(), arg(2).vector());
+                self.edit_transform(me, |m| turned_about(m, axis, angle, pivot));
+            }
+            "RotatePersoAroundXwithOffset" | "RotatePersoAroundYwithOffset" | "RotatePersoAroundZwithOffset" => {
+                let axis = match name.as_bytes()[17] {
+                    b'X' => Vec3::X,
+                    b'Y' => Vec3::Y,
+                    _ => Vec3::Z,
+                };
+                let pivot = arg(1).vector();
+                self.edit_transform(me, |m| turned_about(m, axis, angle, pivot));
+            }
+            "SetPersoAbsolutePosition" => self.actors[me].set_position(arg(0).vector()),
+            "RelativeMovePerso" => {
+                let by = arg(0).vector();
+                let a = &mut self.actors[me];
+                let p = a.position() + a.rotation() * by;
+                a.set_position(p);
+            }
+            "ZoomPerso" => self.actors[me].scale = arg(0).vector(),
+            "ChangePersoSighting" => {
+                let forward = arg(0).vector();
+                self.edit_transform(me, |m| facing(m, forward, true));
+            }
+            "ChangePersoAnySighting" => {
+                let forward = arg(0).vector();
+                self.edit_transform(me, |m| facing(m, forward, false));
+            }
+            // turns towards a direction a part of the way each tick
+            "ChangeSightingAccordingTime" => {
+                let (target, speed) = (arg(0).vector(), arg(1).float().clamp(0.0, 1.0));
+                let k = 1.0 - (1.0 - speed).powf(self.clock.delta_ms as f32 / (1000.0 / 60.0));
+                let now = self.actors[me].rotation().x_axis;
+                let toward = Vec3::new(target.x, target.y, 0.0).normalize_or_zero();
+                if toward != Vec3::ZERO {
+                    let flat = Vec3::new(now.x, now.y, 0.0).normalize_or(toward);
+                    // the shorter way round, and never through the opposite
+                    let mixed = flat.lerp(toward, k);
+                    let mixed = if mixed.length_squared() < 1e-6 { toward } else { mixed };
+                    self.edit_transform(me, |m| facing(m, mixed, true));
+                }
+            }
+            // which way it faces (first vector), which way is up for it (second); the
+            // last number says which of the two comes first
+            "SetFullPersoOrientation" => {
+                let (a, b, mode) = (arg(0).vector(), arg(1).vector(), arg(2).int());
+                let (sighting, banking) = if mode == 2 { (b, a) } else { (a, b) };
+                self.edit_transform(me, |m| oriented(m, sighting, banking));
+            }
+            // objects of the level
+            "SetSPOCoordinates" | "SetSPOCoordinatesAndMoveType1" | "SetSPOCoordinatesAndMoveType2" | "SetSPOCoordsAndMoveType1NoInt" => {
+                if let Some(i) = self.spo_arg(args, 0) {
+                    let to = arg(1).vector();
+                    self.spo_edit(i, |m| compose(rot_of(m), to));
+                }
+            }
+            "RotateSPOAroundX" | "RotateSPOAroundXType1" | "RotateSPOAroundY" | "RotateSPOAroundYType1" | "RotateSPOAroundZ" | "RotateSPOAroundZType1" => {
+                if let Some(i) = self.spo_arg(args, 0) {
+                    let axis = match name.as_bytes()[15] {
+                        b'X' => Vec3::X,
+                        b'Y' => Vec3::Y,
+                        _ => Vec3::Z,
+                    };
+                    let angle = arg(1).float();
+                    self.spo_edit(i, |m| turned(m, axis, angle));
+                }
+            }
+            "RotateSPOAroundAxis" => {
+                if let Some(i) = self.spo_arg(args, 0) {
+                    let (angle, axis) = (arg(1).float(), arg(2).vector());
+                    // the axis is given in the world's frame
+                    self.spo_edit(i, |m| turned(m, rot_of(m).transpose() * axis, angle));
+                }
+            }
+            "ChangeSPOSighting" | "ChangeSPOSightingType1" | "ChangeSPOAnySighting" | "ChangeSPOAnySightingType1" => {
+                if let Some(i) = self.spo_arg(args, 0) {
+                    let forward = arg(1).vector();
+                    let upright = !name.contains("Any");
+                    self.spo_edit(i, |m| facing(m, forward, upright));
+                }
+            }
+            "RotateSPOToIdentity" => {
+                if let Some(i) = self.spo_arg(args, 0) {
+                    self.spo_edit(i, |m| compose(Mat3::IDENTITY, m.w_axis.truncate()));
+                }
+            }
+            "SPO_ChangeFlag" => {
+                if let Some(i) = self.spo_arg(args, 0) {
+                    self.spo_flag(i, arg(1).int(), arg(2).truthy());
+                }
+            }
+            "SPO_ChangeFlagRecursively" => {
+                if let Some(i) = self.spo_arg(args, 0) {
+                    self.spo_flag(i, arg(1).int(), arg(2).truthy());
+                }
+            }
+            // the same for the character's own super object
+            "ActChangeSpoFlag" => {
+                if let Some(mask) = u32::try_from(arg(0).int()).ok().filter(|b| *b < 32).map(|b| 1u32 << b) {
+                    let a = &mut self.actors[me];
+                    if arg(1).truthy() {
+                        a.spo_flags |= mask;
+                    } else {
+                        a.spo_flags &= !mask;
+                    }
+                }
+            }
+            // the light a character carries for itself
+            "ActivateInternalLight" => self.actors[me].internal_light.mode = arg(0).int(),
+            "SetInternalLightParams" => {
+                let l = &mut self.actors[me].internal_light;
+                l.ambient = arg(0).vector();
+                l.direction = arg(1).vector();
+                l.color = arg(2).vector();
+            }
+            _ => return false,
+        }
+        true
+    }
+}

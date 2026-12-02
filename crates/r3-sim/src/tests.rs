@@ -122,7 +122,7 @@ fn world(model: AiModel, first: u32, count: usize, vars: &[DsgType], states: Has
             active: true,
         })
         .collect();
-    World::from_parts(Parts { ai, actors, states, waypoints: HashMap::new(), texts: vec![], seed: 7 })
+    World::from_parts(Parts { ai, actors, states, waypoints: HashMap::new(), graphs: HashMap::new(), spos: vec![], texts: vec![], seed: 7 })
 }
 
 fn simple(rules: Vec<Behavior>, vars: &[DsgType]) -> World {
@@ -338,4 +338,82 @@ fn generated_objects_come_from_the_pool_of_their_kind() {
     w.actors[0].mind.as_mut().unwrap().vars[0] = Value::NOBODY;
     ticks(&mut w, 1);
     assert_eq!(v(&w, 0, 0), Value::NOBODY);
+}
+
+fn vec3(x: f32, y: f32, z: f32) -> T {
+    node(NodeKind::Vector, 0, vec![real(x), real(y), real(z)])
+}
+
+#[test]
+fn a_script_moves_turns_and_hides_an_object_of_the_level() {
+    let object = ptr(0x500);
+    let spo = || pointer(NodeKind::SuperObjectRef, object);
+    let body = vec![
+        proc("SetSPOCoordinates", vec![spo(), vec3(1.0, 2.0, 3.0)]),
+        proc("RotateSPOAroundZ", vec![spo(), real(std::f32::consts::FRAC_PI_2)]),
+        proc("SPO_ChangeFlag", vec![spo(), int(1), int(1)]),
+        set(var(0), func("GetSPOCoordinates", vec![spo()])),
+        set(var(1), func("GetSPOSighting", vec![spo()])),
+    ];
+    let m = model(vec![behavior(1, vec![body])], vec![], &[DsgType::Vector, DsgType::Vector]);
+    let mut w = world(m, 1, 1, &[DsgType::Vector, DsgType::Vector], HashMap::new());
+    w.spos.push(crate::Spo { node: 9, at: object, world: Mat4::IDENTITY, rest: Mat4::IDENTITY, flags: 0, version: 0 });
+    w.spo_by_at.insert(object, 0);
+    ticks(&mut w, 1);
+    assert_eq!(w.spos[0].world.w_axis.truncate(), Vec3::new(1.0, 2.0, 3.0));
+    assert!(!w.spos[0].visible());
+    assert!(w.spos[0].version > 0);
+    assert_eq!(v(&w, 0, 0), Value::Vector(Vec3::new(1.0, 2.0, 3.0)));
+    let facing = v(&w, 0, 1).vector();
+    assert!((facing - Vec3::Y).length() < 1e-5, "{facing:?}");
+    // what takes the object from where the level put it to where it is
+    assert_eq!(w.spos[0].delta().w_axis.truncate(), Vec3::new(1.0, 2.0, 3.0));
+}
+
+#[test]
+fn a_character_turns_about_its_own_axes() {
+    let body = vec![proc("RotatePersoAroundZ", vec![real(std::f32::consts::FRAC_PI_2)]), proc("RotatePersoAroundX", vec![real(std::f32::consts::FRAC_PI_2)])];
+    let mut w = simple(vec![behavior(1, vec![body])], &[]);
+    ticks(&mut w, 1);
+    let r = w.actors[0].rotation();
+    // turned left, then rolled about its own forward axis
+    assert!((r.x_axis - Vec3::Y).length() < 1e-5, "{:?}", r.x_axis);
+    assert!((r.z_axis - Vec3::X).length() < 1e-5 || (r.z_axis + Vec3::X).length() < 1e-5, "{:?}", r.z_axis);
+}
+
+fn line_graph(w: &mut World, at: Ptr) -> Vec<Ptr> {
+    use r3_data::level::graph::{Arc, Graph, GraphNode};
+    let wps: Vec<Ptr> = (0..4).map(|i| ptr(0x700 + i * 0x10)).collect();
+    let arcs = |to: &[(usize, i32)]| to.iter().map(|&(to, weight)| Arc { to, capabilities: 0, weight }).collect::<Vec<_>>();
+    let shape = [vec![(1, 1), (3, 10)], vec![(0, 1), (2, 1)], vec![(1, 1), (3, 1)], vec![(2, 1), (0, 10)]];
+    let nodes = (0..4).map(|i| GraphNode { at: ptr(0x800 + i as u32 * 0x20), waypoint: Some(wps[i]), kind: 1 << i, initial_kind: 1 << i, arcs: arcs(&shape[i]) }).collect();
+    w.graphs.insert(at, Graph { at: Some(at), nodes });
+    wps
+}
+
+#[test]
+fn the_cheapest_way_in_a_graph_is_found_and_walked_by_index() {
+    let g = ptr(0x600);
+    let wp = |i: u32| pointer(NodeKind::WayPointRef, ptr(0x700 + i * 0x10));
+    let body = vec![
+        set(var(0), func("NetworkAllocateGraphToMSWay", vec![pointer(NodeKind::GraphRef, g), int(0), wp(0), int(0)])),
+        set(var(1), func("NetworkBuildOrderedPath", vec![wp(0), wp(3), int(0)])),
+        set(var(2), func("ReseauLitDernierIndex", vec![])),
+        set(var(3), func("NetworkGetIndexOfWPInMSWay", vec![int(2)])),
+        set(var(4), func("NetworkGetTypeOfWP", vec![pointer(NodeKind::GraphRef, g), wp(2)])),
+        proc("ChangeTypeOfWP", vec![pointer(NodeKind::GraphRef, g), wp(2), int(0b1000), int(4)]),
+        set(var(5), func("NetworkGetTypeOfWP", vec![pointer(NodeKind::GraphRef, g), wp(2)])),
+    ];
+    let vars = [DsgType::Int, DsgType::Boolean, DsgType::Int, DsgType::WayPoint, DsgType::Int, DsgType::Int];
+    let m = model(vec![behavior(1, vec![body])], vec![], &vars);
+    let mut w = world(m, 1, 1, &vars, HashMap::new());
+    let wps = line_graph(&mut w, g);
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 1), Value::Bool(true));
+    // the way along the line (weight 3) beats the shortcut (weight 10)
+    assert_eq!(v(&w, 0, 2), Value::Int(3));
+    assert_eq!(v(&w, 0, 3), Value::Ptr(Some(wps[2])));
+    assert_eq!(w.actors[0].way.path, wps);
+    assert_eq!(v(&w, 0, 4), Value::Int(0b100));
+    assert_eq!(v(&w, 0, 5), Value::Int(0b1100));
 }

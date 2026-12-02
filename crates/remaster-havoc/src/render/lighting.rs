@@ -90,6 +90,15 @@ impl Lit {
         Lit { ambient: Vec3::splat(0.62), parallel: vec![(-Vec3::new(0.3, 0.2, 0.93).normalize(), Vec3::splat(0.38))], points: Vec::new() }
     }
 
+    /// Adds the light a character carries for itself (see `InternalLight`):
+    /// an ambient glow, and a light that shines along `direction`.
+    pub fn add_own_light(&mut self, ambient: Vec3, direction: Vec3, color: Vec3) {
+        self.ambient += ambient;
+        if color != Vec3::ZERO && direction.length_squared() > 1e-8 {
+            self.parallel.push((direction.normalize(), color));
+        }
+    }
+
     /// The colour (a multiplier of the texture) of a surface at `p` facing `normal`.
     pub fn shade(&self, p: Vec3, normal: Vec3) -> Vec3 {
         let mut light = self.ambient;
@@ -234,6 +243,18 @@ mod tests {
         assert_eq!(sun_of(&lit(0.5, &[], vec![])).strength, 0.0);
         // the stand-in light has one
         assert!(sun_of(&Lit::stand_in()).strength > 0.3);
+    }
+
+    #[test]
+    fn a_character_can_carry_a_light_of_its_own() {
+        let mut l = lit(0.1, &[], vec![]);
+        l.add_own_light(Vec3::splat(0.2), Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.5, 0.0, 0.0));
+        let top = l.shade(Vec3::ZERO, Vec3::Z);
+        assert!((top.x - 0.8).abs() < 1e-6 && (top.y - 0.3).abs() < 1e-6, "{top:?}");
+        // no direction, no colour: only the glow
+        let mut glow = lit(0.1, &[], vec![]);
+        glow.add_own_light(Vec3::splat(0.2), Vec3::ZERO, Vec3::splat(1.0));
+        assert!((glow.shade(Vec3::ZERO, Vec3::Z).x - 0.3).abs() < 1e-6);
     }
 
     #[test]

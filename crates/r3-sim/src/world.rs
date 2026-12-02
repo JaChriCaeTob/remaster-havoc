@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use glam::{Mat3, Mat4, Vec3};
-use r3_data::level::ai::{Ai, DsgType, DsgValue, Tree};
+use r3_data::level::ai::{Ai, DsgValue, Tree};
+use r3_data::level::graph::Graph;
 use r3_data::level::character::Characters;
 use r3_data::level::memory::Ptr;
 use r3_data::level::scene::{NodeId, NodeKind};
@@ -55,9 +56,74 @@ pub struct Parts {
     pub actors: Vec<ActorInit>,
     pub states: HashMap<Ptr, StateInfo>,
     pub waypoints: HashMap<Ptr, Waypoint>,
+    pub graphs: HashMap<Ptr, Graph>,
+    /// The super objects scripts move (static objects of the level).
+    pub spos: Vec<SpoInit>,
     pub texts: Vec<Arc<str>>,
     /// Seeds the random numbers scripts use.
     pub seed: u64,
+}
+
+/// A static object of the level that scripts move, turn and hide.
+#[derive(Debug, Clone)]
+pub struct SpoInit {
+    pub node: NodeId,
+    /// Where scripts find it.
+    pub at: Ptr,
+    /// Where the level puts it.
+    pub world: Mat4,
+    /// The scene nodes that go with it (its children): they move as it does.
+    pub followers: Vec<NodeId>,
+}
+
+/// A super object (a placed object of the level) that scripts move.
+#[derive(Debug, Clone)]
+pub struct Spo {
+    pub node: NodeId,
+    pub at: Ptr,
+    /// Where it is now, and where the level put it.
+    pub world: Mat4,
+    pub rest: Mat4,
+    /// Bit set of the super object's flags: bit 0 no collision, bit 1 invisible.
+    pub flags: u32,
+    /// Changes by one whenever it moves, turns or changes its flags.
+    pub version: u32,
+}
+
+impl Spo {
+    pub const INVISIBLE: u32 = 1 << 1;
+
+    pub fn visible(&self) -> bool {
+        self.flags & Self::INVISIBLE == 0
+    }
+
+    /// What takes the object from where the level put it to where it is.
+    pub fn delta(&self) -> Mat4 {
+        self.world * self.rest.inverse()
+    }
+}
+
+/// The light a character carries for itself (`ActivateInternalLight`,
+/// `SetInternalLightParams`): scripts light up Rayman's surroundings in
+/// cut scenes, the glow of a fly, the colours of the credits.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct InternalLight {
+    /// 0 is off.
+    pub mode: i32,
+    pub ambient: Vec3,
+    /// What it shines along.
+    pub direction: Vec3,
+    pub color: Vec3,
+}
+
+/// The way (list of waypoints) a character walks along, built by scripts.
+#[derive(Debug, Clone, Default)]
+pub struct Way {
+    pub graph: Option<Ptr>,
+    /// What the traveller can do: arcs asking for more are not taken.
+    pub capabilities: u32,
+    pub path: Vec<Ptr>,
+    pub index: i32,
 }
 
 /// A character's mind while it runs.
@@ -100,6 +166,16 @@ pub struct Actor {
     pub custom: HashMap<(u8, i32), Value>,
     pub hit_points: i32,
     pub hit_points_max: i32,
+    /// Size factors (`ZoomPerso`).
+    pub scale: Vec3,
+    /// The flags of its super object, like [`Spo::flags`].
+    pub spo_flags: u32,
+    pub internal_light: InternalLight,
+    pub way: Way,
+    /// How far it looks for what it searches (`ACTIndiquePlageValeur`).
+    pub range: (f32, f32),
+    /// How far from the player it stays awake.
+    pub too_far: f32,
     /// Plays in the level; the others wait in the pool for `GenerateObject`.
     pub active: bool,
     pub mind: Option<MindState>,
@@ -119,6 +195,16 @@ impl Actor {
 
     pub fn set_position(&mut self, p: Vec3) {
         self.transform.w_axis = p.extend(1.0);
+    }
+
+    /// Where and how it is drawn: its place and facing, and its size.
+    pub fn render_transform(&self) -> Mat4 {
+        self.transform * Mat4::from_scale(self.scale)
+    }
+
+    /// Its super object isn't hidden.
+    pub fn visible(&self) -> bool {
+        self.active && self.spo_flags & Spo::INVISIBLE == 0
     }
 
     /// The axes of its orientation, normalised.
@@ -152,9 +238,18 @@ pub struct World {
     pub main_actor: Option<ActorId>,
     pub(crate) states: HashMap<Ptr, StateInfo>,
     pub waypoints: HashMap<Ptr, Waypoint>,
+    pub graphs: HashMap<Ptr, Graph>,
+    /// The objects of the level that scripts move.
+    pub spos: Vec<Spo>,
+    pub(crate) spo_by_at: HashMap<Ptr, usize>,
+    /// For each scene node of an object that scripts move (and of what is
+    /// attached to it), which of `spos` moves it.
+    pub(crate) spo_of_node: HashMap<NodeId, usize>,
     pub(crate) texts: Vec<Arc<str>>,
     pub clock: Clock,
     pub input: Input,
+    /// Black bars above and below the picture, as the cut scenes have them.
+    pub cinemascope: bool,
     pub(crate) rng: u64,
     /// What scripts called that the simulation does not do yet, and how often.
     pub unimplemented: HashMap<(&'static str, &'static str), u64>,
@@ -212,13 +307,39 @@ impl World {
             });
         }
         let texts = level.fix.languages.first().map(|l| l.texts.entries.iter().map(|t| Arc::from(t.as_str())).collect()).unwrap_or_default();
-        let waypoints = read_waypoints(level, &ai);
+        let refs = ai.references();
+        let graphs = match r3_data::level::graph::read_graphs(&level.memory, refs.graphs.iter().copied()) {
+            Ok(g) => g,
+            Err(e) => {
+                log::warn!("{}: the waypoint graphs can't be read: {e}", level.name);
+                HashMap::new()
+            }
+        };
+        let mut places = refs.waypoints.clone();
+        places.extend(graphs.values().flat_map(|g| g.nodes.iter().filter_map(|n| n.waypoint)));
+        let waypoints = read_waypoints(level, places);
+        let spos = refs
+            .super_objects
+            .iter()
+            .filter_map(|&at| {
+                let node = level.scene.nodes.iter().position(|n| n.at == at)?;
+                let mut followers = Vec::new();
+                let mut stack: Vec<NodeId> = level.scene.nodes[node].children.clone();
+                while let Some(n) = stack.pop() {
+                    if matches!(level.scene.nodes[n].kind, NodeKind::Ipo | NodeKind::Ipo2) && !refs.super_objects.contains(&level.scene.nodes[n].at) {
+                        followers.push(n);
+                    }
+                    stack.extend(level.scene.nodes[n].children.iter().copied());
+                }
+                Some(SpoInit { node, at, world: Mat4::from_cols_array_2d(&level.scene.world_transform(node)), followers })
+            })
+            .collect();
         let seed = level.name.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| (h ^ b as u64).wrapping_mul(0x1000_0000_01b3));
-        World::from_parts(Parts { ai, actors, states, waypoints, texts, seed })
+        World::from_parts(Parts { ai, actors, states, waypoints, graphs, spos, texts, seed })
     }
 
     pub fn from_parts(parts: Parts) -> World {
-        let Parts { ai, actors: inits, states, waypoints, texts, seed } = parts;
+        let Parts { ai, actors: inits, states, waypoints, graphs, spos: spo_inits, texts, seed } = parts;
         let mut actors = Vec::with_capacity(inits.len());
         let mut by_data = HashMap::new();
         for init in inits {
@@ -258,12 +379,29 @@ impl World {
                 custom: HashMap::new(),
                 hit_points: 1,
                 hit_points_max: 1,
+                scale: Vec3::ONE,
+                spo_flags: 0,
+                internal_light: InternalLight::default(),
+                way: Way::default(),
+                range: (0.0, 0.0),
+                too_far: 0.0,
                 active: init.active,
                 start: Start { state: init.state },
                 mind,
             });
         }
         let main_actor = actors.iter().position(|a| a.name.eq_ignore_ascii_case("rayman")).or_else(|| actors.iter().position(|a| a.family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("rayman"))));
+        let mut spos = Vec::with_capacity(spo_inits.len());
+        let mut spo_by_at = HashMap::new();
+        let mut spo_of_node = HashMap::new();
+        for init in spo_inits {
+            spo_by_at.insert(init.at, spos.len());
+            spo_of_node.insert(init.node, spos.len());
+            for f in init.followers {
+                spo_of_node.entry(f).or_insert(spos.len());
+            }
+            spos.push(Spo { node: init.node, at: init.at, world: init.world, rest: init.world, flags: 0, version: 0 });
+        }
         World {
             ai,
             actors,
@@ -271,9 +409,14 @@ impl World {
             main_actor,
             states,
             waypoints,
+            graphs,
+            spos,
+            spo_by_at,
+            spo_of_node,
             texts,
             clock: Clock { time_ms: 0, delta_ms: 0, frame: 0, seconds: 0.0 },
             input: Input::default(),
+            cinemascope: false,
             rng: seed | 1,
             unimplemented: HashMap::new(),
             behaviours: HashMap::new(),
@@ -288,6 +431,12 @@ impl World {
     /// The actor with this name (a character's instance name).
     pub fn find(&self, name: &str) -> Option<ActorId> {
         self.actors.iter().position(|a| a.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Which object that scripts move a scene node belongs to: the node itself
+    /// or the one it is attached to.
+    pub fn spo_for_node(&self, node: NodeId) -> Option<usize> {
+        self.spo_of_node.get(&node).copied()
     }
 
     /// The actor that stands for a scene node.
@@ -419,50 +568,8 @@ impl World {
     }
 }
 
-/// Where scripts and variables name waypoints, and what is there: a
-/// position, then the radius.
-fn read_waypoints(level: &Level, ai: &Ai) -> HashMap<Ptr, Waypoint> {
-    let mut at = std::collections::HashSet::new();
-    let add_value = |ty: DsgType, v: &DsgValue, at: &mut std::collections::HashSet<Ptr>| match (ty, v) {
-        (DsgType::WayPoint, DsgValue::Pointer(Some(p))) => {
-            at.insert(*p);
-        }
-        (DsgType::WayPointArray, DsgValue::Array(items)) => {
-            for i in items {
-                if let DsgValue::Pointer(Some(p)) = i {
-                    at.insert(*p);
-                }
-            }
-        }
-        _ => {}
-    };
-    for mind in &ai.minds {
-        let Some(model) = ai.model(mind.model) else { continue };
-        for (e, v) in model.dsg.entries.iter().zip(&mind.values) {
-            add_value(e.ty, v, &mut at);
-        }
-        for (e, v) in model.dsg.entries.iter().zip(&mind.initial) {
-            add_value(e.ty, v, &mut at);
-        }
-    }
-    for model in ai.models.values() {
-        for b in model.rules.iter().chain(&model.reflexes) {
-            for s in &b.scripts {
-                for n in &s.nodes {
-                    if n.kind == r3_data::level::ai::NodeKind::WayPointRef {
-                        at.extend(n.ptr);
-                    }
-                }
-            }
-        }
-        for m in &model.macros {
-            for n in &m.script.nodes {
-                if n.kind == r3_data::level::ai::NodeKind::WayPointRef {
-                    at.extend(n.ptr);
-                }
-            }
-        }
-    }
+/// What is at the places of waypoints: a position, then the radius.
+fn read_waypoints(level: &Level, at: std::collections::HashSet<Ptr>) -> HashMap<Ptr, Waypoint> {
     at.into_iter()
         .filter_map(|p| {
             let mut c = level.memory.cursor(p);

@@ -62,3 +62,37 @@ fn every_script_of_every_level_parses_and_prints() {
     }
     assert!(scripts > 10_000 && nodes > 100_000, "{scripts} scripts, {nodes} nodes");
 }
+
+#[test]
+fn every_graph_the_scripts_name_reads_and_its_arcs_stay_inside() {
+    let Some(dir) = data() else {
+        eprintln!("no installed game found, skipping");
+        return;
+    };
+    let (mut graphs, mut nodes, mut arcs, mut with_waypoint) = (0, 0, 0, 0);
+    let mut super_objects = 0;
+    for name in level::level_names(&dir).unwrap() {
+        let level = Level::load(&dir, &name).unwrap();
+        let ai = Ai::read(&level).unwrap();
+        let refs = ai.references();
+        let read = level::graph::read_graphs(&level.memory, refs.graphs.iter().copied()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (at, g) in &read {
+            graphs += 1;
+            for n in &g.nodes {
+                nodes += 1;
+                with_waypoint += n.waypoint.is_some() as usize;
+                for a in &n.arcs {
+                    assert!(a.to < g.nodes.len(), "{name}: graph {at}: arc leaves the graph");
+                    arcs += 1;
+                }
+            }
+        }
+        // every super object scripts name is a node of the scene
+        for p in &refs.super_objects {
+            assert!(level.scene.nodes.iter().any(|n| n.at == *p), "{name}: super object {p} is not in the scene");
+            super_objects += 1;
+        }
+    }
+    eprintln!("{graphs} graphs, {nodes} nodes ({with_waypoint} with a waypoint), {arcs} arcs, {super_objects} super objects");
+    assert!(graphs > 0 && nodes > 0);
+}

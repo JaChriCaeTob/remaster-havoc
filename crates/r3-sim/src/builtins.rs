@@ -25,6 +25,29 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     }
 }
 
+/// What the original did to save time and memory (level of detail lists and the
+/// like) and has no meaning here: these calls are left out on purpose.
+const IGNORED: &[&str] = &[
+    "SetCheapCharacterListMinDistance",
+    "SetCheapCharacterListMode",
+    "SetCheapCharacterListAura",
+    "SetCheapCharacterListTimer",
+    "SetCheapCharacterListRefObj",
+    "SetCheapCharacterOptions",
+    "AddCheapCharacter",
+    "DesactivateCheapCharacter",
+    "SetCharacterNotResearched",
+    "SetDynamicAlwaysActive",
+    "ActiveBrainDuringTransitions",
+    "ReinitTableObjects",
+    "HierFreezeEngine",
+    "ChangeScreenClip",
+    "ChangeScreenSize",
+    "ChangeScreenPos",
+    "SetDefaultFormatCharacter",
+    "MonitoringSetVariable",
+];
+
 impl World {
     /// The arguments of a call, evaluated in the scope of the script.
     fn args(&mut self, ai: &Ai, t: &Tree, cx: Cx) -> Vec<Value> {
@@ -93,11 +116,14 @@ impl World {
             "HasTheCapabilityNumber" => u32::try_from(arg(1).int()).ok().is_some_and(|n| n < 32 && (arg(0).int() >> n) & 1 == 1),
             "IsNullVector" => arg(0).vector().length_squared() < 1e-12,
             "IsInModel" => self.actors[me].mind.as_ref().is_some_and(|m| Some(m.model) == arg(0).ptr()),
-            other => {
-                // collisions, buttons, sub-animations, sound...
-                self.missing("Condition", other);
-                false
-            }
+            other => match self.network_condition(other, &args) {
+                Some(b) => b,
+                None => {
+                    // collisions, buttons, sub-animations, sound...
+                    self.missing("Condition", other);
+                    false
+                }
+            },
         };
         Value::Bool(b)
     }
@@ -232,11 +258,41 @@ impl World {
                     Value::Vector(glam::Quat::from_axis_angle(axis, f(1)) * arg(0).vector())
                 }
             }
+            "GetNbFrame" => Value::Int(self.actors[me].state.and_then(|s| self.states.get(&s)).map_or(0, |s| s.frames as i32)),
+            "GetSpeedAnim" => Value::Float(self.actors[me].state.and_then(|s| self.states.get(&s)).map_or(0.0, |s| s.speed)),
+            "GetTooFarLimit" => Value::Float(self.actors[me].too_far),
+            "SubAndGetHitPoints" => match self.arg_actor(&args, 0) {
+                Some(a) => {
+                    self.actors[a].hit_points -= arg(1).int();
+                    Value::Int(self.actors[a].hit_points)
+                }
+                None => Value::Int(0),
+            },
+            // how many of the kind of this character are playing
+            "CountGeneratedObjects" => match self.arg_actor(&args, 0) {
+                Some(of) => {
+                    let (model, family) = (self.actors[of].mind.as_ref().map(|m| m.model), self.actors[of].family.clone());
+                    Value::Int(self.actors.iter().filter(|a| a.active && a.family == family && a.mind.as_ref().map(|m| m.model) == model).count() as i32)
+                }
+                None => Value::Int(0),
+            },
+            "EmptyString" => Value::text(""),
+            "StringCompare" => match (arg(0), arg(1)) {
+                (Value::Text(a), Value::Text(b)) => Value::Int(match a.cmp(&b) {
+                    Ordering::Less => -1,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                }),
+                _ => Value::Int(0),
+            },
             "CapabilityAtBitNumber" => Value::Int(u32::try_from(arg(0).int()).ok().filter(|n| *n < 32).map_or(0, |n| 1i32.wrapping_shl(n))),
-            other => {
-                self.missing("Function", other);
-                Value::Void
-            }
+            other => match self.spatial_function(other, &args, me).or_else(|| self.network_function(other, &args, me)) {
+                Some(v) => v,
+                None => {
+                    self.missing("Function", other);
+                    Value::Void
+                }
+            },
         }
     }
 
@@ -296,27 +352,44 @@ impl World {
                 let a = &mut self.actors[me];
                 a.custom_bits = (a.custom_bits & !mask) | (values & mask);
             }
-            "SetBrainComputeFrequency" => {}
-            "ChangePersoSighting" | "ChangePersoAnySighting" => {
-                let a = &mut self.actors[me];
-                let forward = arg(0).vector();
-                // the facing turns to the vector, the character stays upright
-                let forward = if name == "ChangePersoSighting" { Vec3::new(forward.x, forward.y, 0.0) } else { forward };
-                if forward.length_squared() > 1e-10 {
-                    let x = forward.normalize();
-                    let side = Vec3::Z.cross(x);
-                    let y = if side.length_squared() > 1e-8 { side.normalize() } else { a.rotation().y_axis };
-                    let z = x.cross(y);
-                    let p = a.position();
-                    a.transform = glam::Mat4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), p.extend(1.0));
+            // how often a mind thinks is a saving the original needed; every mind thinks every tick here
+            "SetBrainComputeFrequency" | "SetLightComputeFrequency" => {}
+            "SetMainActor" => {
+                if let Some(a) = self.arg_actor(&args, 0) {
+                    self.main_actor = Some(a);
                 }
             }
-            "RotatePersoAroundZ" => {
-                let a = &mut self.actors[me];
-                let r = glam::Mat3::from_rotation_z(arg(0).float()) * a.rotation();
-                let p = a.position();
-                a.transform = glam::Mat4::from_cols(r.x_axis.extend(0.0), r.y_axis.extend(0.0), r.z_axis.extend(0.0), p.extend(1.0));
+            "SetHitPointsInit" => {
+                if let Some(a) = self.arg_actor(&args, 0) {
+                    self.actors[a].hit_points = arg(1).int();
+                    self.actors[a].hit_points_max = self.actors[a].hit_points_max.max(arg(1).int());
+                }
             }
+            // the top 32 custom bits, with the mask and values like the lower ones
+            "ChangeManyCustomBitsExtended" => {
+                let (mask, values) = ((arg(0).int() as u32 as u64) << 32, (arg(1).int() as u32 as u64) << 32);
+                let a = &mut self.actors[me];
+                a.custom_bits = (a.custom_bits & !mask) | (values & mask);
+            }
+            "ChangeTooFarLimit" => self.actors[me].too_far = arg(0).float(),
+            // how far it sees, for the calls that look for something
+            "ACTIndiquePlageValeur" => self.actors[me].range = (arg(0).float(), arg(1).float()),
+            "ChangeRandomFrame" => {
+                let frames = self.actors[me].state.and_then(|s| self.states.get(&s)).map_or(0.0, |s| s.frames);
+                if frames > 0.0 {
+                    self.actors[me].frame = (self.random() as f32 / u32::MAX as f32) * frames;
+                }
+            }
+            "ChangeCurrFrame" => {
+                let frames = self.actors[me].state.and_then(|s| self.states.get(&s)).map_or(0.0, |s| s.frames);
+                if frames > 0.0 {
+                    self.actors[me].frame = (arg(0).float().max(0.0)).min(frames - 0.001);
+                }
+            }
+            "ToggleCinemascopeOn" => self.cinemascope = true,
+            "ToggleCinemascopeOff" => self.cinemascope = false,
+            // hints for what to draw when the original ran short of time or memory
+            n if IGNORED.contains(&n) => {}
             "ChangeOneCustomLong" => {
                 self.actors[me].custom.insert((b'l', arg(0).int()), Value::Int(arg(1).int()));
             }
@@ -353,8 +426,10 @@ impl World {
                 }
             }
             other => {
-                // physics, camera, sound, text on screen...
-                self.missing("Procedure", other);
+                if !self.spatial_procedure(other, &args, me) && !self.network_procedure(other, &args) {
+                    // physics, camera, sound, text on screen...
+                    self.missing("Procedure", other);
+                }
             }
         }
         Value::Void

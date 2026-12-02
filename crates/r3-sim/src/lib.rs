@@ -4,6 +4,8 @@
 //! neutral answer until then (see [`World::unimplemented`]).
 
 mod builtins;
+mod network;
+mod spatial;
 mod interp;
 mod value;
 mod world;
@@ -12,4 +14,4 @@ mod world;
 mod tests;
 
 pub use value::Value;
-pub use world::{Actor, ActorId, ActorInit, Clock, Input, MindState, Parts, StateInfo, Waypoint, World};
+pub use world::{Actor, ActorId, ActorInit, Clock, Input, InternalLight, MindState, Parts, Spo, SpoInit, StateInfo, Waypoint, Way, World};

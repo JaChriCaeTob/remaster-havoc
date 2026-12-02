@@ -361,6 +361,14 @@ pub struct Ai {
     macros: HashMap<Ptr, (Ptr, usize)>,
 }
 
+/// What scripts name by pointer: the places, graphs and super objects of the level.
+#[derive(Debug, Default)]
+pub struct References {
+    pub waypoints: std::collections::HashSet<Ptr>,
+    pub graphs: std::collections::HashSet<Ptr>,
+    pub super_objects: std::collections::HashSet<Ptr>,
+}
+
 const MAX_NODES: usize = 1 << 16;
 
 impl Ai {
@@ -374,6 +382,63 @@ impl Ai {
             }
         }
         Ok(ai)
+    }
+
+    /// Every waypoint, graph and super object a script or a variable of a
+    /// mind names (variables as they are and as they start).
+    pub fn references(&self) -> References {
+        let mut r = References::default();
+        let add = |ty: DsgType, v: &DsgValue, r: &mut References| match (ty, v) {
+            (DsgType::WayPoint, DsgValue::Pointer(Some(p))) => {
+                r.waypoints.insert(*p);
+            }
+            (DsgType::Graph, DsgValue::Pointer(Some(p))) => {
+                r.graphs.insert(*p);
+            }
+            (DsgType::SuperObject, DsgValue::Pointer(Some(p))) => {
+                r.super_objects.insert(*p);
+            }
+            (DsgType::WayPointArray | DsgType::GraphArray | DsgType::SuperObjectArray, DsgValue::Array(items)) => {
+                for i in items {
+                    if let DsgValue::Pointer(Some(p)) = i {
+                        match ty {
+                            DsgType::WayPointArray => r.waypoints.insert(*p),
+                            DsgType::GraphArray => r.graphs.insert(*p),
+                            _ => r.super_objects.insert(*p),
+                        };
+                    }
+                }
+            }
+            _ => {}
+        };
+        for mind in &self.minds {
+            let Some(model) = self.model(mind.model) else { continue };
+            for (e, v) in model.dsg.entries.iter().zip(mind.values.iter().chain(&mind.initial)) {
+                add(e.ty, v, &mut r);
+            }
+        }
+        let nodes = |list: &[Node], r: &mut References| {
+            for n in list {
+                let Some(p) = n.ptr else { continue };
+                match n.kind {
+                    NodeKind::WayPointRef => r.waypoints.insert(p),
+                    NodeKind::GraphRef | NodeKind::Graph => r.graphs.insert(p),
+                    NodeKind::SuperObjectRef => r.super_objects.insert(p),
+                    _ => false,
+                };
+            }
+        };
+        for model in self.models.values() {
+            for b in model.rules.iter().chain(&model.reflexes) {
+                for s in &b.scripts {
+                    nodes(&s.nodes, &mut r);
+                }
+            }
+            for m in &model.macros {
+                nodes(&m.script.nodes, &mut r);
+            }
+        }
+        r
     }
 
     /// An AI made of given models and minds, with their behaviours and macros indexed as when read.

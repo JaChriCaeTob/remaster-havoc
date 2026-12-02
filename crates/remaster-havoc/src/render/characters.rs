@@ -56,12 +56,14 @@ pub struct CharacterRuntime {
     /// Instead of where the level put it.
     transform: Option<Mat4>,
     visible: bool,
+    /// A light the character carries: ambient, the direction it shines along, colour.
+    internal_light: Option<(Vec3, Vec3, Vec3)>,
 }
 
 impl CharacterRuntime {
     /// Takes over what the simulation says the character does.
-    pub fn set(&mut self, state: Option<Ptr>, frame: f32, transform: Mat4, visible: bool) {
-        *self = CharacterRuntime { state, frame, transform: Some(transform), visible };
+    pub fn set(&mut self, state: Option<Ptr>, frame: f32, transform: Mat4, visible: bool, internal_light: Option<(Vec3, Vec3, Vec3)>) {
+        *self = CharacterRuntime { state, frame, transform: Some(transform), visible, internal_light };
     }
 }
 
@@ -134,7 +136,7 @@ impl CharacterSceneData {
 
     /// Every character in its current state, at the start of its animation.
     pub fn start(&self) -> Vec<CharacterRuntime> {
-        self.characters.iter().map(|c| CharacterRuntime { state: c.state.or_else(|| c.states.keys().next().copied()), frame: 0.0, transform: None, visible: true }).collect()
+        self.characters.iter().map(|c| CharacterRuntime { state: c.state.or_else(|| c.states.keys().next().copied()), frame: 0.0, transform: None, visible: true, internal_light: None }).collect()
     }
 
     /// The scene nodes the characters stand for, in the order of the runtimes.
@@ -176,7 +178,10 @@ impl CharacterSceneData {
             let Some(animation) = state.animation.map(|a| a as usize) else { continue };
             let Ok(pose) = bank.pose(animation, rt.frame) else { continue };
             let character = rt.transform.unwrap_or_else(|| Mat4::from_cols_array_2d(&model.transform));
-            let lit = self.lighting.at(character.w_axis.truncate());
+            let mut lit = self.lighting.at(character.w_axis.truncate());
+            if let Some((ambient, direction, color)) = rt.internal_light {
+                lit.add_own_light(ambient, direction, color);
+            }
             for (ci, channel) in pose.channels.iter().enumerate() {
                 let Some(entry) = channel.object.and_then(|o| model.objects.get(o as usize).copied().flatten()) else { continue };
                 let Some(mesh) = self.meshes.get(&entry.mesh) else { continue };

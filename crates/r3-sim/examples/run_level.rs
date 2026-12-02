@@ -17,6 +17,29 @@ fn main() {
     };
     let seconds: f32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(20.0);
     let dir = std::env::var_os("R3_DATA").map(std::path::PathBuf::from).or_else(r3_data::install::guess).expect("no game install found (set R3_DATA)");
+    if name == "all" {
+        // every level, summed: what the game's scripts ask for most across the game
+        let mut total = std::collections::HashMap::<(&str, &str), u64>::new();
+        for level_name in r3_data::level::level_names(&dir).unwrap() {
+            let level = Level::load(&dir, &level_name).unwrap();
+            let ai = Arc::new(Ai::read(&level).unwrap());
+            let characters = Characters::read(&level).unwrap();
+            let mut world = World::new(&level, ai, &characters);
+            for _ in 0..(seconds * 60.0) as usize {
+                world.step(1.0 / 60.0);
+            }
+            for (k, n) in &world.unimplemented {
+                *total.entry(*k).or_default() += n;
+            }
+        }
+        let mut total: Vec<_> = total.into_iter().collect();
+        total.sort_by(|a, b| b.1.cmp(&a.1));
+        println!("{} things not simulated yet in all levels:", total.len());
+        for ((kind, what), n) in &total {
+            println!("  {n:9} {kind} {what}");
+        }
+        return;
+    }
     let level = Level::load(&dir, name).unwrap();
     let ai = Arc::new(Ai::read(&level).unwrap());
     let characters = Characters::read(&level).unwrap();
@@ -56,6 +79,14 @@ fn main() {
     println!("{} things not simulated yet:", missing.len());
     for (what, n) in missing.iter().take(60) {
         println!("  {n:8} {what}");
+    }
+    let moved: Vec<_> = world.spos.iter().filter(|s| s.version > 0).collect();
+    println!("{} of {} scripted objects changed", moved.len(), world.spos.len());
+    if args.iter().any(|a| a == "--objects") {
+        for s in &moved {
+            let (from, to) = (s.rest.w_axis.truncate(), s.world.w_axis.truncate());
+            println!("  object at ({:.1}, {:.1}, {:.1}) now at ({:.1}, {:.1}, {:.1}){}", from.x, from.y, from.z, to.x, to.y, to.z, if s.visible() { "" } else { "  hidden" });
+        }
     }
     if args.iter().any(|a| a == "--actors") {
         for a in 0..world.actors.len() {
