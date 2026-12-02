@@ -3,6 +3,7 @@
 //! The main menu only offers what works: the engine does not run levels yet,
 //! so there is no "play" entry until it does.
 
+mod levels;
 mod textures;
 pub mod theme;
 
@@ -31,14 +32,27 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Home,
+    Levels,
     Textures,
     Fonts,
     Options,
     Quit,
 }
 
-const ENTRIES: [(&str, Page); 4] =
-    [("Textures", Page::Textures), ("Fonts", Page::Fonts), ("Options", Page::Options), ("Quit", Page::Quit)];
+const ENTRIES: [(&str, Page); 5] = [
+    ("Levels", Page::Levels),
+    ("Textures", Page::Textures),
+    ("Fonts", Page::Fonts),
+    ("Options", Page::Options),
+    ("Quit", Page::Quit),
+];
+
+impl Page {
+    /// Pages that take the whole screen below the title.
+    fn is_full_screen(self) -> bool {
+        matches!(self, Page::Levels | Page::Textures)
+    }
+}
 
 pub struct Menu {
     page: Page,
@@ -48,6 +62,7 @@ pub struct Menu {
     folder_edit: String,
     rework_edit: String,
     textures: Option<textures::TextureViewer>,
+    levels: Option<levels::LevelBrowser>,
 }
 
 impl Menu {
@@ -60,12 +75,14 @@ impl Menu {
             folder_edit: settings.game_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             rework_edit: settings.rework().root().display().to_string(),
             textures: None,
+            levels: None,
         }
     }
 
     /// Opens a page by name (developer option `--page`).
     pub fn open(&mut self, page: &str, data: &Result<GameData, String>, assets: &Arc<Assets>) {
         self.page = match page {
+            "levels" => Page::Levels,
             "textures" => Page::Textures,
             "fonts" => Page::Fonts,
             "options" => Page::Options,
@@ -75,21 +92,39 @@ impl Menu {
             }
             _ => Page::Home,
         };
-        if let (Page::Textures, Ok(d)) = (self.page, data) {
-            self.textures.get_or_insert_with(|| textures::TextureViewer::new(d, assets.clone()));
+        match (self.page, data) {
+            (Page::Textures, Ok(d)) => {
+                self.textures.get_or_insert_with(|| textures::TextureViewer::new(d, assets.clone()));
+            }
+            (Page::Levels, Ok(d)) => {
+                self.levels.get_or_insert_with(|| levels::LevelBrowser::new(d));
+            }
+            _ => {}
         }
     }
 
-    /// Selects a texture folder or texture (developer option `--select`).
-    pub fn select_texture(&mut self, path: &str) {
-        if let Some(t) = &mut self.textures {
-            t.select(path);
+    /// Selects something on the open page (developer option `--select`): a
+    /// texture folder or texture, or a level.
+    pub fn select(&mut self, what: &str) {
+        match self.page {
+            Page::Textures => {
+                if let Some(t) = &mut self.textures {
+                    t.select(what);
+                }
+            }
+            Page::Levels => {
+                if let Some(l) = &mut self.levels {
+                    l.select(what);
+                }
+            }
+            _ => {}
         }
     }
 
     /// The game data was (re)opened.
     pub fn data_changed(&mut self) {
         self.textures = None;
+        self.levels = None;
     }
 
     pub fn show(
@@ -140,7 +175,7 @@ impl Menu {
         if esc && self.page != Page::Home {
             self.page = Page::Home;
         }
-        let nav_open = self.page != Page::Home && self.page != Page::Textures;
+        let nav_open = self.page != Page::Home && !self.page.is_full_screen();
         let mut clicked = None;
         if self.page == Page::Home {
             if down {
@@ -154,14 +189,18 @@ impl Menu {
             }
         }
 
-        // the texture viewer takes the whole screen below the title
-        if self.page == Page::Textures {
+        // the level browser and the texture viewer take the whole screen below the title
+        if self.page.is_full_screen() {
             let area = Rect::from_min_max(Pos2::new(left, top + 150.0), Pos2::new(screen.max.x - 40.0, screen.max.y - 50.0));
             match data {
-                Ok(d) => {
+                Ok(d) if self.page == Page::Textures => {
                     let viewer = self.textures.get_or_insert_with(|| textures::TextureViewer::new(d, assets.clone()));
                     viewer.set_assets(assets.clone());
                     ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| viewer.show(ui));
+                }
+                Ok(d) => {
+                    let browser = self.levels.get_or_insert_with(|| levels::LevelBrowser::new(d));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| browser.show(ui));
                 }
                 Err(e) => {
                     painter.text(area.min, Align2::LEFT_TOP, e, body(18.0), BERRY);
@@ -243,7 +282,7 @@ impl Menu {
                     }
                 });
             }
-            Page::Textures => {}
+            Page::Levels | Page::Textures => {}
         });
 
         painter.text(
@@ -455,8 +494,8 @@ fn home(ui: &mut egui::Ui, data: &Result<GameData, String>, gpu_name: &str) {
             ui.add_space(24.0);
             ui.label(
                 egui::RichText::new(
-                    "The engine reads the game's files but cannot run levels yet. \
-                     Next up: level geometry, then a first look around a level.",
+                    "The engine loads every level's scene graph, characters and texture lists, \
+                     but cannot show or run levels yet. Next up: level geometry and a free camera.",
                 )
                 .color(LILAC),
             );

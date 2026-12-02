@@ -12,7 +12,7 @@ const ARCHIVES: [&str; 3] = ["tex32_1.cnt", "tex32_2.cnt", "vignette.cnt"];
 pub struct GameData {
     pub dir: PathBuf,
     pub archives: Vec<(String, Arc<CntArchive>)>,
-    /// Level folders (those holding `<name>.lvl`).
+    /// The game's level list, in its order (from the fix).
     pub levels: Vec<String>,
 }
 
@@ -25,15 +25,7 @@ impl GameData {
             let archive = CntArchive::open(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
             archives.push((name.to_owned(), Arc::new(archive)));
         }
-        let mut levels: Vec<String> = std::fs::read_dir(&dir)
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                e.path().join(format!("{name}.lvl")).is_file().then_some(name)
-            })
-            .collect();
-        levels.sort();
+        let levels = r3_data::level::level_names(&dir).map_err(|e| format!("fix.lvl: {e}"))?;
         Ok(Self { dir, archives, levels })
     }
 

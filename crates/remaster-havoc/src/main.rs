@@ -67,13 +67,14 @@ impl App {
             match arg.as_str() {
                 "--screenshot" => dev.screenshot = args.next().map(Into::into),
                 "--wait" => dev.wait = args.next().and_then(|s| s.parse().ok()),
-                // `--page home|textures|options|data`
+                // `--page home|levels|textures|fonts|options|data`
                 "--page" => {
                     let page = args.next().unwrap_or_default();
                     menu.open(&page, &data, &assets.current());
                 }
-                // `--select bonus` or `--select bonus/ball_water.gf`, after `--page textures`
-                "--select" => menu.select_texture(&args.next().unwrap_or_default()),
+                // after `--page textures`: `--select bonus` or `--select bonus/ball_water.gf`;
+                // after `--page levels`: `--select wood_10`
+                "--select" => menu.select(&args.next().unwrap_or_default()),
                 other => log::warn!("unknown option {other}"),
             }
         }

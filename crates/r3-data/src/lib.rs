@@ -4,11 +4,14 @@
 //! data is bundled. Formats so far:
 //! - [`cnt`]: texture archives (`tex32_1.cnt`, `tex32_2.cnt`, `vignette.cnt`, ...)
 //! - [`gf`]: the textures inside them
+//! - [`level`]: levels (`.lvl`/`.ptr`): the relocated memory image, the fix
+//!   and level headers, the scene graph
 //! - [`install`]: locating the game's data folder
 
 pub mod cnt;
 pub mod gf;
 pub mod install;
+pub mod level;
 
 use std::fmt;
 

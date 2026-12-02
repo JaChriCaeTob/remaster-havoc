@@ -11,6 +11,9 @@ This is a long-term project. The engine does not run levels yet. So far it has:
   (fullscreen, vsync, menu size, game folder), saved settings.
 - **Game data access**: the CNT archives and GF textures are decoded natively
   (all 4,074 textures in the GOG release decode).
+- **Levels**: all 61 levels load (their memory image with relocated pointers,
+  the scene graph, characters, families, the game's text and texture lists).
+  The **Levels** page shows what each one holds. They aren't drawn yet.
 - **Texture viewer and rework workflow**: browse every texture, export any of
   them as PNG, and the engine uses your edited PNGs in place of the originals.
 - **Native fonts**: all text, in the menus and in the game, comes from font
@@ -138,20 +141,23 @@ The app's own menu draws its shapes in code, with colours in
 
 | Crate | What it does |
 | --- | --- |
-| `crates/r3-data` | Reads the game's files: CNT archives, GF textures, finding the install. No graphics dependencies. |
+| `crates/r3-data` | Reads the game's files: CNT archives, GF textures, levels (`level/`), finding the install. No graphics dependencies. |
 | `crates/remaster-havoc` | The application: window, GPU, menu, texture viewer, the rework folder (`rework.rs`), fonts (`fonts.rs`), text textures (`text.rs`), and `assets.rs`, which every texture lookup goes through. |
 
 Developer options:
 
-- `--page home|textures|fonts|options|data` opens a page directly.
-- `--select menu` or `--select menu/mnu_opti.gf` selects a folder or texture.
+- `--page home|levels|textures|fonts|options|data` opens a page directly.
+- `--select` picks something on that page: a texture folder or texture
+  (`menu`, `menu/mnu_opti.gf`), or a level and optionally an object in it
+  (`wood_10`, `wood_10/Rayman`).
 - `--screenshot out.bmp [--wait 2]` saves the app's own frame after the given
   number of seconds, then quits.
 - `tools/capture.sh out.bmp [options…]` does the same in a headless
   compositor (cage), so no window opens on the desktop.
 - `cargo run -p r3-data --example cnt_list -- <file.cnt> [folder…]` lists an
   archive; `--example gf_export -- <file.cnt> <out dir> [folder…]` writes its
-  textures as PNG.
+  textures as PNG; `--example level_info -- <data folder> <level> [depth]`
+  prints a level's header facts and scene graph.
 - `R3_PREVIEW=<dir> cargo test -p remaster-havoc -- --ignored previews` writes
   every text texture next to its original, for tuning their style.
 
@@ -188,9 +194,28 @@ archives) store a low-byte plane and a high-byte plane. Rows are stored
 bottom-up, so the game's texture coordinates need `v' = 1 - v`. A few files
 stop up to 255 bytes short of the end; the missing bytes repeat the last value.
 
+### Levels (`fix.lvl`, `<level>/<level>.lvl`, `<level>/transit.lvl`)
+
+A level is three blocks of the game's memory saved to disk: the fix (always
+loaded: Rayman, the camera, the menu, the game's text), the level, and for
+most levels a transit block carried over from the previous one. The first 4
+bytes of a `.lvl` aren't part of the block. Pointers inside are stored as
+offsets; the `.ptr` file next to each lists them:
+
+```text
+u32 count, count × (i32 target file, u32 location)
+then 16-byte fill-ins to the end: (u32 location, i32 file, u32 offset, i32 target file)
+```
+
+File ids are 0 fix, 1 level, 2 transit. Fill-ins set pointers in other files
+(the fix's pointers into the current level). The reader checks every pointer
+it follows against these tables, so a misread structure fails at once instead
+of producing garbage. The header layouts and the scene graph's node format are
+documented in `crates/r3-data/src/level/`.
+
 ## Roadmap
 
-1. Level files (`.lvl`/`.ptr`): loading with pointer relocation, the scene graph.
+1. Level files (`.lvl`/`.ptr`): loading with pointer relocation, the scene graph. **Done** for every level; meshes, materials and the rest of each object follow in the steps that need them.
 2. Level geometry and a free camera to look around a level.
 3. Characters: meshes, skeletons and animation.
 4. The behaviour scripts (AI) as an interpreter.
@@ -198,6 +223,16 @@ stop up to 255 bytes short of the end; the missing bytes repeat the last value.
 6. Sound and music.
 7. Game flow: level transitions, saves, the HUD.
 8. Playable start to finish.
+
+Alongside these, a **debug menu** for testing, growing with the engine:
+
+| Feature | Available from step |
+| --- | --- |
+| Level select, object tree of the loaded level | 1–2 |
+| Free camera, noclip, teleport (to a point or an object) | 2, then 5 for noclip on Rayman |
+| Spawning objects and enemies | 3–4 |
+| Suit powers on demand, with a duration timer | 4 |
+| Health, lives, invincibility, game speed | 5–7 |
 
 ## Legal
 
