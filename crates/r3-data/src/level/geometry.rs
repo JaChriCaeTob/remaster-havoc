@@ -107,8 +107,92 @@ pub struct Mesh {
     /// Per-vertex weights that blend texture layers into each other.
     pub blend_weights: [Option<Vec<f32>>; 4],
     pub parts: Vec<Part>,
-    /// Element types that aren't triangles (3 sprites, 13 and 15 bones).
+    /// Bones and per-vertex weights of a skinned (character) mesh.
+    pub deform: Option<DeformSet>,
+    /// Element types that aren't read (3 sprites).
     pub other_elements: Vec<u16>,
+}
+
+/// A skinned mesh's bones (element type 13 or 15):
+///
+/// ```text
+/// deform set:  ptr weights, ptr bones, u16 weight count, u8 bone count, u8
+/// weights:     per entry: ptr list, u16 vertex, u8 count, u8
+///              list: count × (u16 weight (65535 = 1), u8 bone, u8)
+/// bones:       per bone (0x38): 3 × f32 position, 9 × f32 (three columns),
+///              f32, u16, u8 index, u8
+/// ```
+///
+/// Bone 0 is the mesh itself; file bone k is bone k + 1. A bone's matrix
+/// takes mesh space to the bone's space (the inverse of its rest pose).
+/// Vertices without a weight entry follow bone 0.
+#[derive(Debug, Clone)]
+pub struct DeformSet {
+    /// Index 0 is the identity.
+    pub bones: Vec<Mat4>,
+    /// Per vertex: up to four (bone, weight), weights summing to 1.
+    pub weights: Vec<Vec<(u8, f32)>>,
+}
+
+impl DeformSet {
+    pub fn read(mem: &Memory, at: Ptr, num_vertices: usize) -> Result<DeformSet> {
+        let mut c = mem.cursor(at);
+        let weights_at = c.ptr()?;
+        let bones_at = c.ptr()?;
+        let num_weights = c.u16()? as usize;
+        let num_bones = c.u8()? as usize;
+        let mut bones = vec![IDENTITY];
+        if let Some(b) = bones_at {
+            let mut b = mem.cursor(b);
+            for _ in 0..num_bones {
+                let pos = [b.f32()?, b.f32()?, b.f32()?];
+                let mut cols = [[0.0; 4]; 4];
+                for col in cols.iter_mut().take(3) {
+                    *col = [b.f32()?, b.f32()?, b.f32()?, 0.0];
+                }
+                cols[3] = [pos[0], pos[1], pos[2], 1.0];
+                b.skip(4 + 2 + 2)?;
+                bones.push(cols);
+            }
+        }
+        let mut weights = vec![vec![(0u8, 1.0f32)]; num_vertices];
+        if let Some(w) = weights_at {
+            let mut w = mem.cursor(w);
+            for _ in 0..num_weights {
+                let list = w.ptr()?;
+                let vertex = w.u16()? as usize;
+                let count = w.u8()? as usize;
+                w.u8()?;
+                let (Some(list), true) = (list, vertex < num_vertices) else { continue };
+                let mut l = mem.cursor(list);
+                let mut entries = Vec::with_capacity(count + 1);
+                let mut total = 0.0;
+                for _ in 0..count {
+                    let weight = l.u16()? as f32 / 65535.0;
+                    let bone = l.u8()?;
+                    l.u8()?;
+                    if (bone as usize) < bones.len() {
+                        entries.push((bone, weight));
+                        total += weight;
+                    }
+                }
+                // whatever is left follows the mesh
+                if total < 1.0 {
+                    entries.push((0, 1.0 - total));
+                }
+                entries.sort_by(|a, b| b.1.total_cmp(&a.1));
+                entries.truncate(4);
+                let sum: f32 = entries.iter().map(|e| e.1).sum();
+                if sum > 0.0 {
+                    for e in &mut entries {
+                        e.1 /= sum;
+                    }
+                    weights[vertex] = entries;
+                }
+            }
+        }
+        Ok(DeformSet { bones, weights })
+    }
 }
 
 impl Mesh {
@@ -148,6 +232,7 @@ impl Mesh {
 
         let mut parts = Vec::new();
         let mut other_elements = Vec::new();
+        let mut deform = None;
         if num_elements > 0 {
             let types_at = types_at.ok_or_else(|| Error::Format(format!("mesh {at}: elements without types")))?;
             let elements_at = elements_at.ok_or_else(|| Error::Format(format!("mesh {at}: no element table")))?;
@@ -158,11 +243,12 @@ impl Mesh {
                 let element = elements.ptr()?;
                 match (kind, element) {
                     (1, Some(e)) => parts.push(read_part(&mut mem.cursor(e))?),
+                    (13 | 15, Some(e)) => deform = Some(DeformSet::read(mem, e, num_vertices)?),
                     _ => other_elements.push(kind),
                 }
             }
         }
-        let mesh = Mesh { at, name, look_at, vertices, normals, blend_weights, parts, other_elements };
+        let mesh = Mesh { at, name, look_at, vertices, normals, blend_weights, parts, deform, other_elements };
         mesh.check()?;
         Ok(mesh)
     }

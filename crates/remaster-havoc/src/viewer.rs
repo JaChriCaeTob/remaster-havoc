@@ -15,6 +15,7 @@ use egui_wgpu::wgpu;
 use glam::Vec3;
 use r3_data::cnt::CntArchive;
 use r3_data::level::geometry::StaticGeometry;
+use r3_data::level::character::Characters;
 use r3_data::level::sector::Sector;
 use r3_data::level::Level;
 
@@ -24,6 +25,7 @@ use crate::modern::ModernMaterials;
 use crate::render::water::WaterInput;
 use crate::settings::Display;
 use crate::water_activity::WaterActivity;
+use crate::render::characters::CharacterSceneData;
 use crate::render::environment::Environment;
 use crate::render::level::TextureLookup;
 use crate::render::{CameraUniform, FlyCamera, LevelScene, LevelSceneData, Renderer};
@@ -61,6 +63,7 @@ pub struct LevelView {
     frame_ms: f32,
     took: Duration,
     water: WaterActivity,
+    last_update: Option<Instant>,
     /// A splash was asked for (F, or `--splash` once the level is shown).
     splash: bool,
     ambient_ripples: bool,
@@ -91,6 +94,7 @@ impl LevelView {
             frame_ms: 0.0,
             took: Duration::ZERO,
             water: WaterActivity::default(),
+            last_update: None,
             splash: false,
             ambient_ripples: true,
         }
@@ -116,19 +120,24 @@ impl LevelView {
     /// Uploads a finished load, and reloads textures whose rework PNG changed.
     pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, assets: &Arc<Assets>, display: &Display) {
         self.ambient_ripples = display.ambient_ripples;
+        let now = Instant::now();
+        let dt = self.last_update.map_or(0.0, |t| (now - t).as_secs_f32()).min(0.1);
+        self.last_update = Some(now);
         if let State::Ready(scene) = &mut self.state {
             scene.set_modern(device, queue, renderer, display.modern_materials);
+            scene.update_characters(device, queue, dt);
         }
         if let State::Loading(rx) = &self.state {
             match rx.try_recv() {
                 Ok(Ok(loaded)) => {
                     let scene = LevelScene::upload(device, queue, renderer, loaded.data);
                     log::info!(
-                        "{}: {} triangles, {} draws ({} reflective surfaces), loaded in {} ms",
+                        "{}: {} triangles, {} draws ({} reflective surfaces), {} characters, loaded in {} ms",
                         self.name,
                         scene.triangles(),
                         scene.draws.len(),
                         scene.reflective_surfaces(),
+                        scene.character_count(),
                         loaded.took.as_millis()
                     );
                     if !scene.missing().is_empty() {
@@ -298,6 +307,9 @@ fn load(dir: &std::path::Path, name: &str, archives: &[(String, Arc<CntArchive>)
     };
     let modern = ModernMaterials::load(&assets.rework.materials_file());
     let mut data = LevelSceneData::build(&level, &geo, &modern, &mut resolve);
+    let characters = Characters::read(&level).map_err(|e| e.to_string())?;
+    let characters = CharacterSceneData::build(&level, characters, &mut data, &modern, &mut resolve);
+    data.characters = characters;
     let sectors = Sector::read_all(&level.memory, &level.scene).map_err(|e| e.to_string())?;
     data.environment = Environment::new(&sectors);
     let camera = start_camera(&level, &data);

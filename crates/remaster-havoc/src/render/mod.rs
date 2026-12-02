@@ -12,6 +12,7 @@
 //! opaque pass's depth.
 
 pub mod camera;
+pub mod characters;
 pub mod environment;
 pub mod level;
 pub mod texture;
@@ -294,7 +295,6 @@ impl Renderer {
                     multiview_mask: None,
                 });
                 pass.set_bind_group(0, &self.reflection_camera.group, &[]);
-                pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
                 draw_list(&mut pass, &self.pipelines, scene, &order, true, time);
             }
             None => self.water.no_reflection(),
@@ -324,7 +324,6 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.camera.group, &[]);
-            pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
             draw_list(&mut pass, &self.pipelines, scene, &order[..split], false, time);
         }
 
@@ -344,10 +343,13 @@ impl Renderer {
             multiview_mask: None,
         });
         pass.set_bind_group(0, &self.camera.group, &[]);
-        pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
         let mut current = None;
+        let mut buffer = None;
         for &i in &order[split..] {
             let d = &scene.draws[i];
+            if !set_buffer(&mut pass, scene, d, &mut buffer) {
+                continue;
+            }
             if d.blend == Blend::Water {
                 let Some(group) = &water_group else { continue };
                 pass.set_pipeline(self.water.pipeline(d.cull));
@@ -366,11 +368,28 @@ impl Renderer {
     }
 }
 
+/// Binds the vertex buffer a draw's vertices are in, if not bound yet;
+/// false when it has none.
+fn set_buffer(pass: &mut wgpu::RenderPass<'_>, scene: &LevelScene, d: &level::GpuDraw, bound: &mut Option<bool>) -> bool {
+    if *bound == Some(d.dynamic) {
+        return true;
+    }
+    let buffer = if d.dynamic { scene.dynamic_buffer.as_ref() } else { Some(&scene.vertex_buffer) };
+    let Some(buffer) = buffer else { return false };
+    pass.set_vertex_buffer(0, buffer.slice(..));
+    *bound = Some(d.dynamic);
+    true
+}
+
 /// Draws the given draws (no water) with the level pipelines.
 fn draw_list(pass: &mut wgpu::RenderPass<'_>, pipelines: &HashMap<PipelineKey, wgpu::RenderPipeline>, scene: &LevelScene, order: &[usize], mirrored: bool, time: f32) {
     let mut current = None;
+    let mut buffer = None;
     for &i in order {
         let d = &scene.draws[i];
+        if !set_buffer(pass, scene, d, &mut buffer) {
+            continue;
+        }
         let key = (d.blend, d.cull, mirrored);
         if current != Some(key) {
             pass.set_pipeline(&pipelines[&key]);

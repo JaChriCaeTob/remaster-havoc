@@ -1,0 +1,199 @@
+//! Characters in the level viewer: their meshes, posed by their current
+//! state's animation every frame and skinned on the CPU (a level has a few
+//! dozen characters of a thousand vertices or so).
+//!
+//! Lighting is a stand-in until the sectors' lights are applied to
+//! characters: a soft light from above.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use glam::{Mat4, Vec3};
+use r3_data::level::anim::AnimBank;
+use r3_data::level::character::{CharacterModel, Characters};
+use r3_data::level::memory::Ptr;
+use r3_data::level::Level;
+
+use super::level::{LevelSceneData, TextureLookup, Vertex};
+use crate::modern::ModernMaterials;
+
+/// A triangle list of a character mesh with one material.
+#[derive(Debug, Clone)]
+struct MeshPart {
+    material: usize,
+    diffuse: [f32; 4],
+    /// Per triangle corner: vertex index, texture coordinates of both layers.
+    corners: Vec<(u16, [f32; 2], [f32; 2])>,
+}
+
+#[derive(Debug, Clone)]
+struct CharacterMesh {
+    vertices: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    parts: Vec<MeshPart>,
+    /// Skinned meshes: bone matrices (mesh to bone space) and per-vertex weights.
+    bones: Vec<Mat4>,
+    weights: Vec<Vec<(u8, f32)>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CharacterSceneData {
+    banks: Vec<AnimBank>,
+    characters: Vec<CharacterModel>,
+    meshes: HashMap<Ptr, CharacterMesh>,
+}
+
+/// What a character is doing: its state and how far into its animation.
+#[derive(Debug, Clone, Copy)]
+pub struct CharacterRuntime {
+    state: Option<Ptr>,
+    frame: f32,
+}
+
+/// A posed character draw: material, vertex range, centre.
+pub struct PosedDraw {
+    pub material: usize,
+    pub vertices: Range<u32>,
+    pub center: Vec3,
+}
+
+impl CharacterSceneData {
+    /// Prepares the characters' meshes, adding their materials to `scene`.
+    pub fn build(level: &Level, characters: Characters, scene: &mut LevelSceneData, modern: &ModernMaterials, resolve: &mut dyn FnMut(&str) -> TextureLookup) -> CharacterSceneData {
+        let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
+        let mut meshes = HashMap::new();
+        for (at, mesh) in &characters.meshes {
+            let mut parts = Vec::new();
+            for part in &mesh.parts {
+                let material = part.material.and_then(|p| characters.materials.get(&p));
+                let index = *material_slots.entry(part.material).or_insert_with(|| scene.add_material(level, material, mesh, modern, resolve));
+                let layers: Vec<_> = material.map(|m| m.layers.iter().take(2).collect()).unwrap_or_default();
+                let mut corners = Vec::with_capacity(part.triangles.len() * 3);
+                for (t, tri) in part.triangles.iter().enumerate() {
+                    for (corner, &vi) in tri.iter().enumerate() {
+                        let mut uv = [[0.0; 2]; 2];
+                        for (k, layer) in layers.iter().enumerate() {
+                            if !part.uv_maps.is_empty() {
+                                let map = &part.uv_maps[layer.uv_map as usize % part.uv_maps.len()];
+                                let [u, v] = part.uvs[map[t][corner] as usize];
+                                uv[k] = [u, 1.0 - v];
+                            }
+                        }
+                        corners.push((vi, uv[0], uv[1]));
+                    }
+                }
+                parts.push(MeshPart { material: index, diffuse: material.map_or([1.0; 4], |m| m.diffuse), corners });
+            }
+            let (bones, weights) = match &mesh.deform {
+                Some(d) => (d.bones.iter().map(Mat4::from_cols_array_2d).collect(), d.weights.clone()),
+                None => (Vec::new(), Vec::new()),
+            };
+            meshes.insert(
+                *at,
+                CharacterMesh {
+                    vertices: mesh.vertices.iter().map(|v| Vec3::from(*v)).collect(),
+                    normals: mesh.normals.iter().map(|v| Vec3::from(*v)).collect(),
+                    parts,
+                    bones,
+                    weights,
+                },
+            );
+        }
+        let characters_list = characters.characters.into_iter().filter(|c| c.objects.iter().any(|o| o.is_some())).collect();
+        CharacterSceneData { banks: characters.banks, characters: characters_list, meshes }
+    }
+
+    pub fn count(&self) -> usize {
+        self.characters.len()
+    }
+
+    /// Every character in its current state, at the start of its animation.
+    pub fn start(&self) -> Vec<CharacterRuntime> {
+        self.characters.iter().map(|c| CharacterRuntime { state: c.state.or_else(|| c.states.keys().next().copied()), frame: 0.0 }).collect()
+    }
+
+    /// Advances the animations by `dt` seconds and poses every character:
+    /// world-space vertices and their draws.
+    pub fn pose(&self, runtime: &mut [CharacterRuntime], dt: f32) -> (Vec<Vertex>, Vec<PosedDraw>) {
+        let mut vertices = Vec::new();
+        let mut draws = Vec::new();
+        for (model, rt) in self.characters.iter().zip(runtime.iter_mut()) {
+            let bank = &self.banks[model.bank];
+            let Some(state) = rt.state.and_then(|s| model.states.get(&s)) else { continue };
+            let Some(animation) = state.animation.map(|a| a as usize) else { continue };
+            let Some(frames) = bank.frames(animation) else { continue };
+            rt.frame += dt * state.speed as f32;
+            if rt.frame >= frames as f32 {
+                // the animation ended: on to the next state, or round again
+                match state.next.filter(|n| *n != state.at && model.states.contains_key(n)) {
+                    Some(next) => {
+                        rt.state = Some(next);
+                        rt.frame = 0.0;
+                    }
+                    None => rt.frame %= frames as f32,
+                }
+            }
+            let Some(state) = rt.state.and_then(|s| model.states.get(&s)) else { continue };
+            let Some(animation) = state.animation.map(|a| a as usize) else { continue };
+            let Ok(pose) = bank.pose(animation, rt.frame) else { continue };
+            let character = Mat4::from_cols_array_2d(&model.transform);
+            for (ci, channel) in pose.channels.iter().enumerate() {
+                let Some(entry) = channel.object.and_then(|o| model.objects.get(o as usize).copied().flatten()) else { continue };
+                let Some(mesh) = self.meshes.get(&entry.mesh) else { continue };
+                let object = character * Mat4::from_cols_array_2d(&channel.world) * Mat4::from_scale(Vec3::from(entry.scale));
+                // per bone: mesh space to world
+                let skin: Vec<Mat4> = if mesh.bones.is_empty() {
+                    vec![object]
+                } else {
+                    let mut skin = vec![object; mesh.bones.len()];
+                    for &(mesh_channel, bone, link) in &pose.bone_links {
+                        if mesh_channel == ci && bone < mesh.bones.len() {
+                            skin[bone] = character * Mat4::from_cols_array_2d(&pose.channels[link].world) * mesh.bones[bone];
+                        }
+                    }
+                    skin
+                };
+                let posed: Vec<(Vec3, Vec3)> = (0..mesh.vertices.len())
+                    .map(|i| {
+                        let v = mesh.vertices[i];
+                        let n = mesh.normals.get(i).copied().unwrap_or(Vec3::Z);
+                        match mesh.weights.get(i) {
+                            Some(ws) if !mesh.bones.is_empty() => {
+                                let (mut p, mut nn) = (Vec3::ZERO, Vec3::ZERO);
+                                for &(b, w) in ws {
+                                    let m = skin[(b as usize).min(skin.len() - 1)];
+                                    p += m.transform_point3(v) * w;
+                                    nn += m.transform_vector3(n) * w;
+                                }
+                                (p, nn.normalize_or(Vec3::Z))
+                            }
+                            _ => (object.transform_point3(v), object.transform_vector3(n).normalize_or(Vec3::Z)),
+                        }
+                    })
+                    .collect();
+                // a mirrored object (negative scale) winds the other way
+                let mirrored = object.determinant() < 0.0;
+                for part in &mesh.parts {
+                    let start = vertices.len() as u32;
+                    let mut center = Vec3::ZERO;
+                    for tri in part.corners.chunks_exact(3) {
+                        let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
+                        for k in order {
+                            let (vi, uv0, uv1) = tri[k];
+                            let Some(&(p, n)) = posed.get(vi as usize) else { continue };
+                            let light = 0.62 + 0.38 * n.dot(Vec3::new(0.3, 0.2, 0.93)).max(0.0);
+                            let d = part.diffuse;
+                            vertices.push(Vertex { position: p.into(), color: [d[0] * light, d[1] * light, d[2] * light, d[3]], uv0, uv1, weights: [1.0; 2] });
+                            center += p;
+                        }
+                    }
+                    let end = vertices.len() as u32;
+                    if end > start {
+                        draws.push(PosedDraw { material: part.material, vertices: start..end, center: center / (end - start) as f32 });
+                    }
+                }
+            }
+        }
+        (vertices, draws)
+    }
+}

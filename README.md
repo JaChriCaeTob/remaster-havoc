@@ -313,7 +313,7 @@ camera is in (highest priority, then smallest), as raymap does.
 
 1. Level files (`.lvl`/`.ptr`): loading with pointer relocation, the scene graph. **Done** for every level; meshes, materials and the rest of each object follow in the steps that need them.
 2. Level geometry and a free camera to look around a level. **Done**: static geometry with its materials, baked light, reflective surfaces, animated textures, and sector fog with the background colour, for every level. (The PC levels have no lightmaps: no material uses the lightmap operation, and `lightmap/lm.tga` is a texture the engine fills at runtime.)
-3. Characters: meshes, skeletons and animation.
+3. Characters: meshes, skeletons and animation. **In progress**: every character with a model (3,256 in the 61 levels) is drawn in its current state with the game's skeletal animation (skinned on the CPU), looping and following each state's next state. Stand-in lighting until the sectors' lights apply to characters. Still to do: facial and morph animation, state changes driven by the AI (step 4), character shadows.
 4. The behaviour scripts (AI) as an interpreter.
 5. Collision and physics; Rayman controls.
 6. Sound and music.

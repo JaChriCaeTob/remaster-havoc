@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 use r3_data::cnt::CntArchive;
 use r3_data::install;
+use r3_data::level::character::Characters;
 use r3_data::level::memory::FileId;
 use r3_data::level::scene::NodeKind;
 use r3_data::level::geometry::StaticGeometry;
@@ -97,4 +98,28 @@ fn every_level_loads() {
     let mut missing: Vec<_> = missing.into_iter().collect();
     missing.sort();
     assert!(missing.is_empty(), "textures not in the archives: {missing:?}");
+}
+
+/// Every level's characters read, and each one's current state poses at
+/// frame 0 without error.
+#[test]
+fn every_character_poses() {
+    let Some(dir) = data().and_then(|d| install::data_dir(&d)) else {
+        eprintln!("no installed game found, skipping");
+        return;
+    };
+    let mut posed_total = 0;
+    for name in r3_data::level::level_names(&dir).expect("level list") {
+        let level = Level::load(&dir, &name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let ch = Characters::read(&level).unwrap_or_else(|e| panic!("{name}: characters: {e}"));
+        for c in &ch.characters {
+            let Some(anim) = c.state.and_then(|s| c.states.get(&s)).and_then(|s| s.animation) else { continue };
+            ch.banks[c.bank]
+                .pose(anim as usize, 0.0)
+                .unwrap_or_else(|e| panic!("{name}: {}: {e}", level.scene.nodes[c.node].title()));
+            posed_total += 1;
+        }
+    }
+    eprintln!("{posed_total} characters posed");
+    assert!(posed_total > 1000);
 }

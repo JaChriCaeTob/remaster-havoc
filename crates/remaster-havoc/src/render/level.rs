@@ -17,6 +17,7 @@ use r3_data::level::geometry::{transform_point, Material, StaticGeometry, Wrap, 
 use r3_data::level::memory::Ptr;
 use r3_data::level::{Level, TextureInfo};
 
+use super::characters::{CharacterRuntime, CharacterSceneData};
 use super::environment::{Environment, Fog};
 use crate::modern::{ModernLook, ModernMaterials, WaterLook};
 use super::texture::{AlphaUse, TextureData};
@@ -120,6 +121,10 @@ pub struct LevelSceneData {
     pub missing: Vec<String>,
     /// Fog and background colour by sector.
     pub environment: Environment,
+    /// Texture slots by archive path.
+    texture_slots: HashMap<String, usize>,
+    /// Characters, posed each frame.
+    pub characters: CharacterSceneData,
 }
 
 /// At most this many texture layers are drawn per material.
@@ -145,8 +150,10 @@ impl LevelSceneData {
             triangles: 0,
             missing: Vec::new(),
             environment: Environment::default(),
+            texture_slots: HashMap::new(),
+            characters: CharacterSceneData::default(),
         };
-        let mut texture_slots: HashMap<String, usize> = HashMap::new();
+        let mut texture_slots = std::mem::take(&mut out.texture_slots);
         let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
 
         for inst in &geo.instances {
@@ -204,7 +211,25 @@ impl LevelSceneData {
                 }
             }
         }
+        out.texture_slots = texture_slots;
         out
+    }
+
+    /// Adds a material of a character mesh; returns its index.
+    pub fn add_material(
+        &mut self,
+        level: &Level,
+        material: Option<&Material>,
+        mesh: &r3_data::level::geometry::Mesh,
+        modern: &ModernMaterials,
+        resolve: &mut dyn FnMut(&str) -> TextureLookup,
+    ) -> usize {
+        let mut slots = std::mem::take(&mut self.texture_slots);
+        let mut data = self.material(level, material, mesh, &mut slots, resolve);
+        self.texture_slots = slots;
+        data.modern = modern.get(&self.textures[data.layers[0].texture].path);
+        self.materials.push(data);
+        self.materials.len() - 1
     }
 
     fn material(
@@ -362,6 +387,8 @@ pub struct GpuDraw {
     pub material: usize,
     pub blend: Blend,
     pub cull: bool,
+    /// In the per-frame buffer (posed characters) instead of the level's.
+    pub dynamic: bool,
     center: Vec3,
     lo: Vec3,
     hi: Vec3,
@@ -392,6 +419,11 @@ pub struct LevelScene {
     uniforms: Vec<wgpu::Buffer>,
     /// Modern looks from `materials.toml` are drawn.
     modern: bool,
+    /// Posed characters, rebuilt every frame.
+    pub dynamic_buffer: Option<wgpu::Buffer>,
+    characters: Vec<CharacterRuntime>,
+    /// `draws` holds the level's draws first, then this frame's characters.
+    static_draws: usize,
 }
 
 impl LevelScene {
@@ -421,7 +453,19 @@ impl LevelScene {
                 })
             })
             .collect();
-        let mut scene = LevelScene { vertex_buffer, draws: Vec::new(), materials: Vec::new(), data, textures, uniforms, modern: true };
+        let characters = data.characters.start();
+        let mut scene = LevelScene {
+            vertex_buffer,
+            draws: Vec::new(),
+            materials: Vec::new(),
+            data,
+            textures,
+            uniforms,
+            modern: true,
+            dynamic_buffer: None,
+            characters,
+            static_draws: 0,
+        };
         scene.rebuild_materials(device, queue, renderer);
         scene
     }
@@ -499,12 +543,50 @@ impl LevelScene {
                 material: d.material,
                 blend: self.materials[d.material].blend,
                 cull: self.data.materials[d.material].cull,
+                dynamic: false,
                 center: Vec3::from(d.center),
                 lo: Vec3::from(d.lo),
                 hi: Vec3::from(d.hi),
                 plane: d.plane.map(|(n, dist)| (Vec3::from(n), dist)),
             })
             .collect();
+        self.static_draws = self.draws.len();
+    }
+
+    pub fn character_count(&self) -> usize {
+        self.data.characters.count()
+    }
+
+    /// Advances and poses the characters, and uploads them for this frame.
+    pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32) {
+        let (vertices, posed) = self.data.characters.pose(&mut self.characters, dt);
+        self.draws.truncate(self.static_draws);
+        if vertices.is_empty() {
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&vertices);
+        if self.dynamic_buffer.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
+            self.dynamic_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("characters"),
+                size: (bytes.len() as u64 * 3 / 2).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        queue.write_buffer(self.dynamic_buffer.as_ref().unwrap(), 0, bytes);
+        for d in posed {
+            self.draws.push(GpuDraw {
+                vertices: d.vertices,
+                material: d.material,
+                blend: self.materials[d.material].blend,
+                cull: self.data.materials[d.material].cull,
+                dynamic: true,
+                center: d.center,
+                lo: d.center,
+                hi: d.center,
+                plane: None,
+            });
+        }
     }
 
     /// Draw order: opaque and cut-out geometry by material, then blended
