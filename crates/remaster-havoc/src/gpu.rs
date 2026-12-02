@@ -1,0 +1,111 @@
+//! Window surface and GPU device.
+
+use std::sync::Arc;
+
+use egui_wgpu::wgpu;
+use egui_winit::winit::window::Window;
+
+pub struct Gpu {
+    pub surface: wgpu::Surface<'static>,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub config: wgpu::SurfaceConfiguration,
+    pub adapter_name: String,
+}
+
+pub enum Frame {
+    Ready(wgpu::SurfaceTexture),
+    /// Nothing to draw into right now (minimised, occluded, timed out).
+    Skip,
+}
+
+impl Gpu {
+    pub fn new(window: Arc<Window>, vsync: bool) -> Result<Self, String> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let surface = instance.create_surface(window.clone()).map_err(|e| format!("surface: {e}"))?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| format!("no suitable GPU: {e}"))?;
+        let info = adapter.get_info();
+        let adapter_name = format!("{} ({:?})", info.name, info.backend);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("remaster-havoc"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            experimental_features: Default::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: Default::default(),
+        }))
+        .map_err(|e| format!("device: {e}"))?;
+
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        // the UI renderer wants a non-sRGB target; the 3D renderer will draw into its own
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+            .unwrap_or(caps.formats[0]);
+        let config = wgpu::SurfaceConfiguration {
+            // COPY_SRC for screenshots, where the surface allows it
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_SRC),
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: present_mode(vsync),
+            desired_maximum_frame_latency: 2,
+            alpha_mode: caps.alpha_modes[0],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            view_formats: vec![],
+        };
+        surface.configure(&device, &config);
+        log::info!("GPU: {adapter_name}, surface {format:?}");
+        Ok(Self { surface, device, queue, config, adapter_name })
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    pub fn set_vsync(&mut self, vsync: bool) {
+        let mode = present_mode(vsync);
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
+            self.surface.configure(&self.device, &self.config);
+        }
+    }
+
+    pub fn acquire(&mut self) -> Frame {
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) => Frame::Ready(t),
+            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                // still usable; reconfigure for the next frame
+                self.surface.configure(&self.device, &self.config);
+                Frame::Ready(t)
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                Frame::Skip
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => Frame::Skip,
+            wgpu::CurrentSurfaceTexture::Validation => {
+                log::error!("surface validation error");
+                Frame::Skip
+            }
+        }
+    }
+}
+
+fn present_mode(vsync: bool) -> wgpu::PresentMode {
+    if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync }
+}

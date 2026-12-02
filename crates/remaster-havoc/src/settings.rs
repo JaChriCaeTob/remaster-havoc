@@ -1,0 +1,72 @@
+//! Player settings, stored as TOML in the user's config folder
+//! (`~/.config/remaster-havoc/settings.toml` on Linux).
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::rework::Rework;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The game's data folder (`Gamedatabin`), or the game folder containing it.
+    pub game_dir: Option<PathBuf>,
+    /// Folder with reworked textures; unset means the default
+    /// (`~/.local/share/remaster-havoc/rework` on Linux).
+    pub rework_dir: Option<PathBuf>,
+    pub display: Display,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Display {
+    pub fullscreen: bool,
+    pub vsync: bool,
+    /// Size of menus and text relative to the default.
+    pub ui_scale: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { game_dir: None, rework_dir: None, display: Display::default() }
+    }
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Self { fullscreen: false, vsync: true, ui_scale: 1.0 }
+    }
+}
+
+fn path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("remaster-havoc").join("settings.toml"))
+}
+
+impl Settings {
+    pub fn rework(&self) -> Rework {
+        Rework::new(self.rework_dir.clone().unwrap_or_else(Rework::default_root))
+    }
+
+    pub fn load() -> Self {
+        let Some(path) = path() else { return Self::default() };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
+                log::warn!("{}: {e}; using defaults", path.display());
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) {
+        let Some(path) = path() else { return };
+        let result = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|_| std::fs::write(&path, toml::to_string_pretty(self).unwrap_or_default()));
+        if let Err(e) = result {
+            log::warn!("could not save {}: {e}", path.display());
+        }
+    }
+}

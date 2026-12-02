@@ -1,0 +1,416 @@
+//! Menus. Everything is drawn with egui over the (future) game view.
+//!
+//! The main menu only offers what works: the engine does not run levels yet,
+//! so there is no "play" entry until it does.
+
+mod textures;
+pub mod theme;
+
+use std::path::PathBuf;
+
+use egui::{Align2, Key, Pos2, Rect, Vec2};
+use theme::*;
+
+use crate::data::GameData;
+use crate::settings::Settings;
+
+/// Things the menu asks the application to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Quit,
+    /// Settings changed (already applied to the shared copy): apply and save.
+    SettingsChanged,
+    /// The game folder changed: reopen the data.
+    ReloadData,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Home,
+    Textures,
+    Options,
+    Quit,
+}
+
+const ENTRIES: [(&str, Page); 3] = [("Textures", Page::Textures), ("Options", Page::Options), ("Quit", Page::Quit)];
+
+pub struct Menu {
+    page: Page,
+    hover: usize,
+    dot_y: Option<f32>,
+    options_tab: usize,
+    folder_edit: String,
+    rework_edit: String,
+    textures: Option<textures::TextureViewer>,
+}
+
+impl Menu {
+    pub fn new(settings: &Settings) -> Self {
+        Self {
+            page: Page::Home,
+            hover: 0,
+            dot_y: None,
+            options_tab: 0,
+            folder_edit: settings.game_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            rework_edit: settings.rework().root().display().to_string(),
+            textures: None,
+        }
+    }
+
+    /// Opens a page by name (developer option `--page`).
+    pub fn open(&mut self, page: &str, data: &Result<GameData, String>, settings: &Settings) {
+        self.page = match page {
+            "textures" => Page::Textures,
+            "options" => Page::Options,
+            "data" => {
+                self.options_tab = 1;
+                Page::Options
+            }
+            _ => Page::Home,
+        };
+        if let (Page::Textures, Ok(d)) = (self.page, data) {
+            self.textures.get_or_insert_with(|| textures::TextureViewer::new(d, settings.rework()));
+        }
+    }
+
+    /// Selects a texture folder or texture (developer option `--select`).
+    pub fn select_texture(&mut self, path: &str) {
+        if let Some(t) = &mut self.textures {
+            t.select(path);
+        }
+    }
+
+    /// The game data was (re)opened.
+    pub fn data_changed(&mut self) {
+        self.textures = None;
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &mut Settings,
+        data: &Result<GameData, String>,
+        gpu_name: &str,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let screen = ui.max_rect();
+        let painter = ui.painter().clone();
+        // background: night gradient with a soft glow in the upper right
+        painter.rect_filled(screen, 0.0, NIGHT);
+        let mesh = {
+            let mut m = egui::Mesh::default();
+            let i = m.vertices.len() as u32;
+            m.colored_vertex(screen.left_top(), NIGHT);
+            m.colored_vertex(screen.right_top(), NIGHT);
+            m.colored_vertex(screen.right_bottom(), NIGHT_DEEP);
+            m.colored_vertex(screen.left_bottom(), NIGHT_DEEP);
+            m.add_triangle(i, i + 1, i + 2);
+            m.add_triangle(i, i + 2, i + 3);
+            m
+        };
+        painter.add(egui::Shape::mesh(mesh));
+        let glow = Pos2::new(screen.min.x + screen.width() * 0.82, screen.min.y + screen.height() * 0.12);
+        for k in (1..=40).rev() {
+            painter.circle_filled(glow, 16.0 * k as f32, egui::Color32::from_rgba_unmultiplied(0x6b, 0x4f, 0xa8, 3));
+        }
+
+        let left = screen.min.x + screen.width() * 0.07;
+        let top = screen.min.y + screen.height() * 0.11;
+        painter.text(Pos2::new(left - 4.0, top), Align2::LEFT_TOP, "Remaster Havoc", display(84.0), MIST);
+        painter.text(
+            Pos2::new(left, top + 92.0),
+            Align2::LEFT_TOP,
+            "A new engine for Rayman 3, in Rust",
+            semibold(20.0),
+            ACCENT,
+        );
+
+        // keyboard: arrows move, Enter opens, Esc goes back
+        let (up, down, enter, esc) = ui.input(|i| {
+            (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Enter), i.key_pressed(Key::Escape))
+        });
+        if esc && self.page != Page::Home {
+            self.page = Page::Home;
+        }
+        let nav_open = self.page != Page::Home && self.page != Page::Textures;
+        let mut clicked = None;
+        if self.page == Page::Home {
+            if down {
+                self.hover = (self.hover + 1) % ENTRIES.len();
+            }
+            if up {
+                self.hover = (self.hover + ENTRIES.len() - 1) % ENTRIES.len();
+            }
+            if enter {
+                clicked = Some(self.hover);
+            }
+        }
+
+        // the texture viewer takes the whole screen below the title
+        if self.page == Page::Textures {
+            let area = Rect::from_min_max(Pos2::new(left, top + 150.0), Pos2::new(screen.max.x - 40.0, screen.max.y - 50.0));
+            match data {
+                Ok(d) => {
+                    let viewer = self.textures.get_or_insert_with(|| textures::TextureViewer::new(d, settings.rework()));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| viewer.show(ui));
+                }
+                Err(e) => {
+                    painter.text(area.min, Align2::LEFT_TOP, e, body(18.0), BERRY);
+                }
+            }
+            painter.text(
+                Pos2::new(left, screen.max.y - 30.0),
+                Align2::LEFT_CENTER,
+                "Esc returns to the menu",
+                body(14.0),
+                LILAC,
+            );
+            return actions;
+        }
+
+        // entries on the left
+        let y0 = top + 230.0;
+        let step = 64.0;
+        let x = left + 38.0;
+        let mut mouse_hover = None;
+        for (i, (label, page)) in ENTRIES.iter().enumerate() {
+            let pos = Pos2::new(x, y0 + i as f32 * step);
+            let galley = painter.layout_no_wrap(label.to_string(), display(44.0), MIST);
+            let rect = Rect::from_min_size(pos, galley.size() + Vec2::new(40.0, 0.0));
+            let resp = ui.interact(rect, ui.scope_id().with(("entry", i)), egui::Sense::click());
+            if resp.hovered() {
+                mouse_hover = Some(i);
+            }
+            if resp.clicked() {
+                clicked = Some(i);
+            }
+            let active = if nav_open { *page == self.page } else { i == self.hover };
+            painter.text(pos, Align2::LEFT_TOP, label, display(44.0), if active { MIST } else { LILAC.gamma_multiply(0.9) });
+        }
+        if let (Some(i), false) = (mouse_hover, nav_open) {
+            self.hover = i;
+        }
+        if let Some(i) = clicked {
+            let page = ENTRIES[i].1;
+            self.hover = i;
+            self.page = if self.page == page { Page::Home } else { page };
+        }
+        let dot_index = if nav_open { ENTRIES.iter().position(|(_, p)| *p == self.page).unwrap_or(0) } else { self.hover };
+        let target = y0 + dot_index as f32 * step + 26.0;
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        let y = self.dot_y.get_or_insert(target);
+        *y += (target - *y) * (1.0 - (-dt * 14.0).exp());
+        if (*y - target).abs() > 0.5 {
+            ui.ctx().request_repaint();
+        }
+        let t = ui.input(|i| i.time) as f32;
+        glow_dot(&painter, Pos2::new(left + 12.0, *y), 8.0, 1.0 + 0.12 * (t * 2.4).sin());
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+
+        // right side
+        let right = Rect::from_min_max(
+            Pos2::new(screen.min.x + screen.width() * 0.44, top + 60.0),
+            Pos2::new(screen.max.x - screen.width() * 0.06, screen.max.y - 80.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| match self.page {
+            Page::Home => home(ui, data, gpu_name),
+            Page::Options => {
+                if let Some(a) = self.options(ui, settings, data) {
+                    actions.push(a);
+                }
+            }
+            Page::Quit => {
+                ui.add_space(140.0);
+                ui.label(egui::RichText::new("Quit?").font(display(46.0)));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new("Quit").color(NIGHT)).fill(BERRY)).clicked() || enter
+                    {
+                        actions.push(Action::Quit);
+                    }
+                    if ui.button("Stay").clicked() {
+                        self.page = Page::Home;
+                    }
+                });
+            }
+            Page::Textures => {}
+        });
+
+        painter.text(
+            Pos2::new(screen.max.x - 40.0, screen.max.y - 30.0),
+            Align2::RIGHT_CENTER,
+            concat!("Remaster Havoc ", env!("CARGO_PKG_VERSION")),
+            body(14.0),
+            LILAC.gamma_multiply(0.7),
+        );
+        actions
+    }
+
+    fn options(&mut self, ui: &mut egui::Ui, settings: &mut Settings, data: &Result<GameData, String>) -> Option<Action> {
+        let mut action = None;
+        ui.add_space(100.0);
+        ui.horizontal(|ui| {
+            for (i, name) in ["Display", "Game data"].iter().enumerate() {
+                let sel = self.options_tab == i;
+                let text = egui::RichText::new(*name).font(display(32.0)).color(if sel { MIST } else { LILAC });
+                let resp = ui.add(egui::Button::new(text).frame(false));
+                if sel {
+                    let r = resp.rect;
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(Pos2::new(r.min.x + 4.0, r.max.y - 2.0), Pos2::new(r.max.x - 4.0, r.max.y + 2.0)),
+                        2.0,
+                        ACCENT,
+                    );
+                }
+                if resp.clicked() {
+                    self.options_tab = i;
+                }
+                ui.add_space(16.0);
+            }
+        });
+        ui.add_space(18.0);
+        let before = settings.clone();
+        match self.options_tab {
+            0 => {
+                setting(ui, "Fullscreen", "Borderless, at the desktop resolution.", |ui| {
+                    toggle(ui, &mut settings.display.fullscreen);
+                });
+                setting(ui, "Vertical sync", "Matches the frame rate to the display. Off can tear.", |ui| {
+                    toggle(ui, &mut settings.display.vsync);
+                });
+                setting(ui, "Menu size", "Scale of menus and text.", |ui| {
+                    // snap older free-form values to the nearest choice
+                    let mut size = MENU_SIZES
+                        .iter()
+                        .map(|(_, v)| *v)
+                        .min_by(|a, b| (a - settings.display.ui_scale).abs().total_cmp(&(b - settings.display.ui_scale).abs()))
+                        .unwrap_or(1.0);
+                    if segmented(ui, &mut size, &MENU_SIZES).changed() {
+                        settings.display.ui_scale = size;
+                    }
+                });
+            }
+            _ => {
+                ui.label(egui::RichText::new("Folder of your installed copy").font(semibold(18.0)));
+                ui.label(
+                    egui::RichText::new("The game folder, or the Gamedatabin folder inside it. Nothing is copied from it.")
+                        .color(LILAC),
+                );
+                ui.add_space(6.0);
+                ui.add(egui::TextEdit::singleline(&mut self.folder_edit).desired_width(ui.available_width() - 20.0));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "Use this folder").clicked() {
+                        let p = PathBuf::from(self.folder_edit.trim());
+                        settings.game_dir = (!self.folder_edit.trim().is_empty()).then_some(p);
+                        action = Some(Action::ReloadData);
+                    }
+                    if ui.button("Find automatically").clicked() {
+                        if let Some(found) = r3_data::install::guess() {
+                            self.folder_edit = found.display().to_string();
+                            settings.game_dir = Some(found);
+                        }
+                        action = Some(Action::ReloadData);
+                    }
+                });
+                ui.add_space(10.0);
+                match data {
+                    Ok(d) => ui.label(
+                        egui::RichText::new(format!("Found: {} levels, {} textures", d.levels.len(), d.texture_count()))
+                            .color(ACCENT),
+                    ),
+                    Err(e) => ui.colored_label(BERRY, e),
+                };
+
+                ui.add_space(36.0);
+                ui.label(egui::RichText::new("Reworked textures").font(semibold(18.0)));
+                ui.label(
+                    egui::RichText::new(
+                        "Your edited PNG versions of the game's textures, used in place of the originals. \
+                         Export textures from the texture viewer to start.",
+                    )
+                    .color(LILAC),
+                );
+                ui.add_space(6.0);
+                ui.add(egui::TextEdit::singleline(&mut self.rework_edit).desired_width(ui.available_width() - 20.0));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let edit = self.rework_edit.trim();
+                    if ui.button("Use this folder").clicked() && !edit.is_empty() {
+                        let p = PathBuf::from(edit);
+                        settings.rework_dir = (p != crate::rework::Rework::default_root()).then_some(p);
+                        action = Some(Action::ReloadData);
+                    }
+                    if ui.button("Open folder").clicked() {
+                        let root = settings.rework().root().to_path_buf();
+                        if let Err(e) = std::fs::create_dir_all(&root).and_then(|_| textures::open_in_file_manager(&root)) {
+                            log::warn!("could not open {}: {e}", root.display());
+                        }
+                    }
+                    if settings.rework_dir.is_some() && ui.button("Default folder").clicked() {
+                        settings.rework_dir = None;
+                        self.rework_edit = settings.rework().root().display().to_string();
+                        action = Some(Action::ReloadData);
+                    }
+                });
+            }
+        }
+        if *settings != before && action.is_none() {
+            action = Some(Action::SettingsChanged);
+        }
+        action
+    }
+}
+
+const MENU_SIZES: [(&str, f32); 4] = [("Small", 0.85), ("Normal", 1.0), ("Large", 1.2), ("Larger", 1.4)];
+
+/// One settings row: label and note on the left, the control in a column on
+/// the right, so controls line up from row to row.
+fn setting(ui: &mut egui::Ui, label: &str, note: &str, control: impl FnOnce(&mut egui::Ui)) {
+    let row = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width().min(820.0), 64.0));
+    let split = row.min.x + row.width() * 0.5;
+    ui.painter().line_segment(
+        [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
+        egui::Stroke::new(1.0, DUSK),
+    );
+    let text = Rect::from_min_max(row.min, Pos2::new(split - 16.0, row.max.y));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(label).font(semibold(18.0)));
+        ui.label(egui::RichText::new(note).color(LILAC).font(body(14.0)));
+    });
+    let control_rect = Rect::from_min_max(Pos2::new(split, row.min.y), row.max);
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(control_rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        control,
+    );
+    ui.advance_cursor_after_rect(row);
+    ui.add_space(10.0);
+}
+
+fn home(ui: &mut egui::Ui, data: &Result<GameData, String>, gpu_name: &str) {
+    ui.add_space(110.0);
+    match data {
+        Ok(d) => {
+            ui.label(egui::RichText::new("Game data").color(LILAC));
+            ui.label(egui::RichText::new(format!("{} levels", d.levels.len())).font(display(56.0)));
+            ui.label(egui::RichText::new(format!("{} textures in {} archives", d.texture_count(), d.archives.len())));
+            ui.label(egui::RichText::new(d.dir.display().to_string()).color(LILAC).font(body(14.0)));
+            ui.add_space(24.0);
+            ui.label(
+                egui::RichText::new(
+                    "The engine reads the game's files but cannot run levels yet. \
+                     Next up: level geometry, then a first look around a level.",
+                )
+                .color(LILAC),
+            );
+        }
+        Err(e) => {
+            ui.label(egui::RichText::new("Game data not found").font(display(46.0)));
+            ui.colored_label(BERRY, e);
+            ui.label(egui::RichText::new("Set the folder of your installed copy in Options → Game data.").color(LILAC));
+        }
+    }
+    ui.add_space(24.0);
+    ui.label(egui::RichText::new(format!("Running natively on {gpu_name}")).color(LILAC).font(body(14.0)));
+}

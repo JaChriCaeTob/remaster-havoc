@@ -1,0 +1,6 @@
+[package]
+name = "r3-data"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
