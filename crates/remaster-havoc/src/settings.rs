@@ -32,6 +32,31 @@ pub struct Display {
     pub ambient_ripples: bool,
     /// Characters cast shadows on the level.
     pub character_shadows: bool,
+    /// The levels' lights shine on the level for real, per pixel.
+    pub dynamic_lights: bool,
+    /// How many of the nearest lights cast shadows.
+    pub light_shadows: LightShadows,
+}
+
+/// How many lights cast shadows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LightShadows {
+    Off,
+    #[default]
+    Few,
+    Many,
+}
+
+impl LightShadows {
+    /// Lights with a shadow map at once.
+    pub fn slots(self) -> usize {
+        match self {
+            LightShadows::Off => 0,
+            LightShadows::Few => 3,
+            LightShadows::Many => crate::render::lights::MAX_SLOTS,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -42,7 +67,7 @@ impl Default for Settings {
 
 impl Default for Display {
     fn default() -> Self {
-        Self { fullscreen: false, vsync: true, ui_scale: 1.0, modern_materials: true, ambient_ripples: true, character_shadows: true }
+        Self { fullscreen: false, vsync: true, ui_scale: 1.0, modern_materials: true, ambient_ripples: true, character_shadows: true, dynamic_lights: true, light_shadows: LightShadows::default() }
     }
 }
 

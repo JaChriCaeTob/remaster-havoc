@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::assets::Assets;
 use crate::data::GameData;
 use crate::fonts::{Role, Source};
-use crate::settings::Settings;
+use crate::settings::{LightShadows, Settings};
 
 /// Things the menu asks the application to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -348,6 +348,14 @@ impl Menu {
                 setting(ui, "Character shadows", "Characters cast soft shadows on the level, from the level's own light.", |ui| {
                     toggle(ui, &mut settings.display.character_shadows);
                 });
+                setting(ui, "Level lights", "The lights of the level shine on it for real, in every pixel, instead of only what is baked into the level.", |ui| {
+                    toggle(ui, &mut settings.display.dynamic_lights);
+                });
+                if settings.display.dynamic_lights {
+                    setting(ui, "Light shadows", "How many of the lights nearest to you cast shadows.", |ui| {
+                        segmented(ui, &mut settings.display.light_shadows, &[("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)]);
+                    });
+                }
                 setting(ui, "Ambient ripples", "Small ripples now and then on modern water.", |ui| {
                     toggle(ui, &mut settings.display.ambient_ripples);
                 });

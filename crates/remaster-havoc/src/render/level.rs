@@ -20,6 +20,8 @@ use r3_data::level::{Level, TextureInfo};
 use super::characters::{CharacterRuntime, CharacterSceneData};
 use super::cloth::{self, Cloth};
 use super::environment::{Environment, Fog};
+use super::light_pass::SceneLights;
+use super::lights::LevelLights;
 use crate::modern::{ClothLook, FoliageLook, ModernLook, ModernMaterials, WaterLook};
 use super::texture::{AlphaUse, TextureData};
 use super::shadow::{self, ShadowFit};
@@ -174,6 +176,8 @@ pub struct LevelSceneData {
     texture_slots: HashMap<String, usize>,
     /// Characters, posed each frame.
     pub characters: CharacterSceneData,
+    /// The point lights of the sectors (see `lights.rs`).
+    pub lights: LevelLights,
 }
 
 /// At most this many texture layers are drawn per material.
@@ -203,6 +207,7 @@ impl LevelSceneData {
             environment: Environment::default(),
             texture_slots: HashMap::new(),
             characters: CharacterSceneData::default(),
+            lights: LevelLights::default(),
         };
         let mut texture_slots = std::mem::take(&mut out.texture_slots);
         let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
@@ -512,9 +517,10 @@ pub struct GpuDraw {
     pub cull: bool,
     /// In the per-frame buffer (posed characters) instead of the level's.
     pub dynamic: bool,
-    center: Vec3,
-    lo: Vec3,
-    hi: Vec3,
+    pub center: Vec3,
+    /// Bounding box (characters: just their centre).
+    pub lo: Vec3,
+    pub hi: Vec3,
     plane: Option<(Vec3, f32)>,
 }
 
@@ -553,6 +559,8 @@ pub struct LevelScene {
     characters: Vec<CharacterRuntime>,
     /// `draws` holds the level's draws first, then this frame's characters.
     static_draws: usize,
+    /// The level's point lights.
+    pub lights: SceneLights,
 }
 
 struct ClothRuntime {
@@ -598,6 +606,7 @@ impl LevelScene {
             })
             .collect();
         let characters = data.characters.start();
+        let lights = SceneLights::new(device, queue, &renderer.lights, std::mem::take(&mut data.lights));
         let mut scene = LevelScene {
             vertex_buffer,
             draws: Vec::new(),
@@ -612,6 +621,7 @@ impl LevelScene {
             shadows_on: true,
             characters,
             static_draws: 0,
+            lights,
         };
         scene.rebuild_materials(device, queue, renderer);
         scene
@@ -703,6 +713,16 @@ impl LevelScene {
             })
             .collect();
         self.static_draws = self.draws.len();
+    }
+
+    /// How many of `draws` are the level's own (the rest are this frame's characters).
+    pub fn static_draw_count(&self) -> usize {
+        self.static_draws
+    }
+
+    /// Switches the level's point lights on or off, and sets how many cast shadows.
+    pub fn set_lights(&mut self, queue: &wgpu::Queue, on: bool, shadows: usize) {
+        self.lights.set(queue, on, shadows);
     }
 
     /// Switches the characters' shadows on or off.

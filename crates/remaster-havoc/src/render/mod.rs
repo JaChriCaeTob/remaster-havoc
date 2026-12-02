@@ -16,7 +16,9 @@ pub mod characters;
 pub mod environment;
 pub mod cloth;
 pub mod foliage;
+pub mod light_pass;
 pub mod lighting;
+pub mod lights;
 pub mod shadow;
 pub mod shadow_map;
 pub mod level;
@@ -139,6 +141,7 @@ pub struct Renderer {
     camera: CameraSlot,
     reflection_camera: CameraSlot,
     shadow: shadow_map::ShadowMap,
+    pub(crate) lights: light_pass::LightPass,
     water: water::Water,
     targets: Option<Targets>,
 }
@@ -181,9 +184,10 @@ impl Renderer {
             entries: &[uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT), texture(1), sampler(2), texture(3), sampler(4)],
         });
         let shadow = shadow_map::ShadowMap::new(device, &camera_layout, &material_layout);
+        let lights = light_pass::LightPass::new(device, &camera_layout, &material_layout);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("level"),
-            bind_group_layouts: &[Some(&camera_layout), Some(&material_layout), Some(&shadow.receive_layout)],
+            bind_group_layouts: &[Some(&camera_layout), Some(&material_layout), Some(&shadow.receive_layout), Some(&lights.layout)],
             immediate_size: 0,
         });
         let mut pipelines = HashMap::new();
@@ -197,7 +201,7 @@ impl Renderer {
         let camera = CameraSlot::new(device, &camera_layout, "camera");
         let reflection_camera = CameraSlot::new(device, &camera_layout, "reflection camera");
         let water = water::Water::new(device, format, &camera_layout, &material_layout);
-        Self { format, material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, shadow, water, targets: None }
+        Self { format, material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, shadow, lights, water, targets: None }
     }
 
     /// The sampler for a texture layer's wrapping.
@@ -276,6 +280,7 @@ impl Renderer {
 
         // characters' shadows first: every pass below reads the map
         self.shadow.render(queue, encoder, scene, time);
+        self.lights.render(queue, encoder, scene, eye, time);
 
         let has_water = scene.draws.iter().any(|d| d.blend == Blend::Water);
         let plane = if has_water { scene.reflection_plane(eye) } else { None };
@@ -374,6 +379,7 @@ impl Renderer {
                     pass.set_pipeline(&self.pipelines[&key]);
                     // group 2 is the water's after a water draw: the shadow map again
                     pass.set_bind_group(2, &self.shadow.receive_group, &[]);
+                    pass.set_bind_group(3, &scene.lights.bind_group, &[]);
                     current = Some(key);
                 }
             }
@@ -407,6 +413,7 @@ fn draw_list(
     time: f32,
 ) {
     pass.set_bind_group(2, shadow, &[]);
+    pass.set_bind_group(3, &scene.lights.bind_group, &[]);
     let mut current = None;
     let mut buffer = None;
     for &i in order {

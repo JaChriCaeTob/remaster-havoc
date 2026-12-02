@@ -53,6 +53,39 @@ struct Shadow {
 @group(2) @binding(1) var shadow_map: texture_depth_2d;
 @group(2) @binding(2) var shadow_sampler: sampler_comparison;
 
+// The levels' point lights (lights.rs): a grid of cells that list the lights
+// reaching them, and the shadow maps of the nearest few (light_pass.rs)
+struct LightGrid {
+    // xyz: the grid's low corner, w: a cell's width
+    origin_cell: vec4<f32>,
+    // xyz: cells in each direction
+    dims: vec4<u32>,
+    // x: how strongly the lights shine (0: off), y: the share of baked light that stays
+    look: vec4<f32>,
+};
+struct PointLight {
+    // xyz: where, w: radius of full strength
+    position_near: vec4<f32>,
+    // rgb: colour, w: reach
+    color_far: vec4<f32>,
+    // xyz: low corner of its sector's box, w: intensity
+    lo_intensity: vec4<f32>,
+    hi: vec4<f32>,
+};
+struct PointShadows {
+    // per slot: x the light's index, y 1 when its map is ready
+    slots: array<vec4<f32>, 6>,
+    // per slot six faces: +x -x +y -y +z -z
+    faces: array<mat4x4<f32>, 36>,
+};
+@group(3) @binding(0) var<uniform> light_grid: LightGrid;
+@group(3) @binding(1) var<storage, read> point_lights: array<PointLight>;
+@group(3) @binding(2) var<storage, read> light_cells: array<vec2<u32>>;
+@group(3) @binding(3) var<storage, read> light_indices: array<u32>;
+@group(3) @binding(4) var<uniform> point_shadows: PointShadows;
+@group(3) @binding(5) var point_shadow_maps: texture_depth_2d_array;
+@group(3) @binding(6) var point_shadow_sampler: sampler_comparison;
+
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) color: vec4<f32>,
@@ -195,10 +228,10 @@ struct Shaded {
     reflection: vec4<f32>,
 };
 
-fn shade(in: VertexOut) -> Shaded {
+fn shade(in: VertexOut, color: vec4<f32>) -> Shaded {
     let t0 = textureSample(tex0, samp0, in.uv0);
     let t1 = textureSample(tex1, samp1, in.uv1);
-    var c = mix(vec4<f32>(0.0), in.color * t0, in.weights.x);
+    var c = mix(vec4<f32>(0.0), color * t0, in.weights.x);
     var reflection = vec4<f32>(0.0);
     if (material.params.x > 1u) {
         let w = in.weights.y;
@@ -212,7 +245,7 @@ fn shade(in: VertexOut) -> Shaded {
             // reflection mask: the texture's alpha is the reflection strength
             case 9u: { reflection = vec4<f32>(t1.rgb, t1.a * w); }
             // blended over the layer below
-            default: { c = mix(c, in.color * t1, w); }
+            default: { c = mix(c, color * t1, w); }
         }
     }
     return Shaded(c, reflection);
@@ -257,12 +290,119 @@ fn shadow_light(world: vec3<f32>) -> f32 {
     return 1.0 - shadow.params.x * (1.0 - lit) * fade;
 }
 
+// How much of a point light's light reaches a point (0..1): the shadow map
+// of the face that looks at it, with soft edges (nine taps). The surface leans
+// away from the light a little, by about the size of a texel, so it doesn't
+// shadow itself.
+fn point_shadow(slot: u32, light: PointLight, world: vec3<f32>, normal: vec3<f32>) -> f32 {
+    let to = world - light.position_near.xyz;
+    let a = abs(to);
+    var face = 5u;
+    if (a.x >= a.y && a.x >= a.z) {
+        face = select(1u, 0u, to.x > 0.0);
+    } else if (a.y >= a.z) {
+        face = select(3u, 2u, to.y > 0.0);
+    } else {
+        face = select(5u, 4u, to.z > 0.0);
+    }
+    let depth = max(a.x, max(a.y, a.z));
+    let texel = 2.0 * depth / 512.0;
+    let p = point_shadows.faces[slot * 6u + face] * vec4<f32>(world + normal * (texel * 2.0), 1.0);
+    if (p.w <= 0.0) {
+        return 1.0;
+    }
+    let ndc = p.xyz / p.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    // depth is not linear: a bias in units, turned into one in depth
+    let near = 0.15;
+    let far = light.color_far.w;
+    let slope = far * near / ((far - near) * depth * depth);
+    let reference = ndc.z - slope * (0.04 + texel);
+    var lit = 0.0;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let at = uv + vec2<f32>(f32(dx), f32(dy)) / 512.0;
+            lit += textureSampleCompareLevel(point_shadow_maps, point_shadow_sampler, at, i32(slot * 6u + face), reference);
+        }
+    }
+    return lit / 9.0;
+}
+
+// The light the level's point lights add at a point on a surface facing `n`.
+fn dynamic_light(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let c = floor((world - light_grid.origin_cell.xyz) / light_grid.origin_cell.w);
+    if (any(c < vec3<f32>(0.0)) || any(c >= vec3<f32>(light_grid.dims.xyz))) {
+        return vec3<f32>(0.0);
+    }
+    let ci = vec3<u32>(c);
+    let cell = light_cells[(ci.z * light_grid.dims.y + ci.y) * light_grid.dims.x + ci.x];
+    var sum = vec3<f32>(0.0);
+    for (var k = 0u; k < cell.y; k++) {
+        let index = light_indices[cell.x + k];
+        let l = point_lights[index];
+        let to = l.position_near.xyz - world;
+        let d = length(to);
+        let near = l.position_near.w;
+        let far = l.color_far.w;
+        if (d >= far || l.lo_intensity.w <= 0.0) {
+            continue;
+        }
+        // a light shines inside its sector's box, fading out over the last units
+        let e = min(world - l.lo_intensity.xyz, l.hi.xyz - world);
+        let inside = clamp(min(e.x, min(e.y, e.z)) / 2.0, 0.0, 1.0);
+        // full strength near the light, nothing at its reach; a surface turned
+        // away gets a little (the light wraps around)
+        let reach = 1.0 - smoothstep(near * 0.5, far, d);
+        let facing = clamp((dot(n, to / max(d, 1e-4)) + 0.3) / 1.3, 0.0, 1.0);
+        let strength = l.lo_intensity.w * reach * facing * inside;
+        if (strength <= 0.002) {
+            continue;
+        }
+        var visible = 1.0;
+        for (var s = 0u; s < 6u; s++) {
+            let slot = point_shadows.slots[s];
+            if (slot.y > 0.5 && u32(slot.x) == index) {
+                visible = point_shadow(s, l, world, n);
+            }
+        }
+        sum += l.color_far.rgb * (strength * visible);
+    }
+    // strong lights (some are four times brighter than white) bend over
+    // instead of burning out to white
+    let s = sum * light_grid.look.x;
+    return s / (1.0 + 0.8 * max(s, vec3<f32>(0.0)));
+}
+
+// The colour of the vertex's light after the level's lights: what is baked,
+// slightly less (the lights are part of it), and what they add.
+fn lit_color(in: VertexOut, dx: vec3<f32>, dy: vec3<f32>) -> vec4<f32> {
+    // characters carry their own light, glows are light, and the lights may be off
+    if (material.params.w != 0u || material.params.z == 1u || light_grid.look.x <= 0.0 || light_grid.dims.x == 0u) {
+        return in.color;
+    }
+    // the surface's normal from its screen derivatives, turned to the eye
+    var n = cross(dx, dy);
+    let len = length(n);
+    n = select(vec3<f32>(0.0, 0.0, 1.0), n / max(len, 1e-12), len > 1e-9);
+    if (dot(n, camera.eye.xyz - in.world) < 0.0) {
+        n = -n;
+    }
+    // what is already bright has little room left: the lights count most in the dark
+    let baked = in.color.rgb;
+    let room = 1.0 - 0.65 * clamp(dot(baked, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+    let added = dynamic_light(in.world, n) * room;
+    return vec4<f32>(max(baked * light_grid.look.y + added, vec3<f32>(0.0)), in.color.a);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    // derivatives need every pixel of a quad: before anything is discarded
+    let dx = dpdx(in.world);
+    let dy = dpdy(in.world);
     if (dot(camera.clip.xyz, in.world) < camera.clip.w) {
         discard;
     }
-    let s = shade(in);
+    let s = shade(in, lit_color(in, dx, dy));
     var c = s.color;
     // additive things (glows) are light themselves; the rest is darkened in shadow
     if (material.params.z != 1u) {

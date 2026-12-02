@@ -169,6 +169,41 @@ levels with strength 0 stay still. Cloth is simulated at 60 steps a second
 within 350 units of the camera. There are no collisions yet: a flag can blow
 through its pole.
 
+### Level lights
+
+The levels' point lights (spherical, hotspot and type 7 lights, about 23,000 in the
+61 levels) shine on the level for real, per pixel, with a normal taken from the
+surface, and the nearest few cast shadows. The level's own lighting is baked
+into its vertex colours (radiosity that already includes these lights: vertices
+within a light's radius are 10 to 20 percent brighter than at its edge), so the
+lights are added to it: the baked colour keeps 82 percent of its value, the
+lights add their share (55 percent of their colour, bent over so a light four
+times brighter than white doesn't burn out, and less where the surface is
+already bright). Characters keep the per-vertex lighting of step 3, and glows
+are light themselves.
+
+A light belongs to its sector, as in the game: it lights what lies inside the
+sector's box and fades out over the last two units, since the boxes are only
+roughly where rooms end. Lights that reach more than 40 units are the game's
+sky fill for characters and are left out. The lights are put in a grid of cells
+(4 units, wider in big levels; `render/lights.rs`) when the level loads, each
+cell listing the brightest 24 that reach it; the level shader looks up its
+pixel's cell and loops over those. A test builds the grid of all 61 levels.
+
+Shadows (`render/light_pass.rs`): the lights nearest to the camera (3 with
+*Few*, 6 with *Many*, none with *Off*) get a cube shadow map of six 512 pixel
+faces. What stands still in the level is drawn into a cache once, when the
+light gets its slot (two lights a frame at most); every frame the cache is
+copied and the characters near the light are drawn over the copy, so their
+shadows move for next to nothing. A light that has a shadow keeps it unless
+another one clearly beats it. Edges are soft (nine taps), and the surface is
+pushed along its normal by about a texel so it doesn't shadow itself.
+
+*Level lights* and *Light shadows* are in the options. Not done yet: lights
+that flicker or switch on and off (the intensity of each light is already
+there, scripts come with step 4), cloth, plants and water in the shadow maps,
+and the lights on characters and water.
+
 ### Wind in each level
 
 `assets/wind.toml` gives every level a **strength** and a **turbulence**
@@ -430,7 +465,7 @@ switch away:
 
 | Needs | Step | Modernizations |
 | --- | --- | --- |
-| The level renderer | 2 (now) | Modern water (**done**). Waterfalls, lava and acid as flowing modern surfaces. Plants swaying in the wind (**done**: gusts that roll through the level, per-level strength and turbulence; **cloth** done: flags, banners, tents, tarps and curtains with fixed points taken from the level, see Cloth; hanging chains and cloth collisions with characters, at step 5, still to do). Skies with moving clouds where levels have only a flat colour. Bloom on lums, lamps and glows; tone mapping and per-level colour grading; ambient occlusion; volumetric fog and light shafts in the forests. Dynamic lighting from the levels' own lights (the sectors' lamps are read now). Anti-aliasing and resolution options. The BC7 texture cache. |
+| The level renderer | 2 (now) | Modern water (**done**). Waterfalls, lava and acid as flowing modern surfaces. Plants swaying in the wind (**done**: gusts that roll through the level, per-level strength and turbulence; **cloth** done: flags, banners, tents, tarps and curtains with fixed points taken from the level, see Cloth; hanging chains and cloth collisions with characters, at step 5, still to do). Skies with moving clouds where levels have only a flat colour. Bloom on lums, lamps and glows; tone mapping and per-level colour grading; ambient occlusion; volumetric fog and light shafts in the forests. Dynamic lighting from the levels' own lights (**done**: real point lights with shadows, see Level lights; flicker and switching wait for step 4). Anti-aliasing and resolution options. The BC7 texture cache. |
 | Characters | 3 | Real-time shadows for characters (**done**; the level's own shadows later). Character lighting from the sector lights (**done**), spot light cones, rim light. GPU particles for lum trails, sparkles and splashes. |
 | AI scripts | 4 | Effects tied to game events: hits, power-ups and suit transformations with modern particles and screen effects. |
 | Collision, physics, Rayman | 5 | **Reactivity** (plants already sway in the wind; this adds what bodies do to them): plants that bend away when Rayman or an enemy walks through them, water ripples and splash particles from every body, footprints in snow and mud, grass that springs back. They share one interaction field around Rayman, built like the water's ripple field, that bodies push into and plants and water read. Also: the modern orbit camera with raw mouse input, movement feel options (jump buffering, coyote time), a simulation step decoupled from the frame rate for smooth play above 60 fps. |

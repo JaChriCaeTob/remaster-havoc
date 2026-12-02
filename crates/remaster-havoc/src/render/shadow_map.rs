@@ -14,8 +14,56 @@ pub struct ShadowMap {
     /// What the level shader binds (group 2).
     pub receive_layout: wgpu::BindGroupLayout,
     pub receive_group: wgpu::BindGroup,
+    casters: Casters,
+}
+
+/// The pipelines that draw casters into a depth map (the sun's and the
+/// point lights'): opaque parts, and cut-out parts that test their alpha.
+pub struct Casters {
     opaque: wgpu::RenderPipeline,
     cutout: wgpu::RenderPipeline,
+}
+
+impl Casters {
+    pub fn new(device: &wgpu::Device, camera_layout: &wgpu::BindGroupLayout, material_layout: &wgpu::BindGroupLayout) -> Casters {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shadow"), source: wgpu::ShaderSource::Wgsl(include_str!("shadow.wgsl").into()) });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadow"), bind_group_layouts: &[Some(camera_layout), Some(material_layout)], immediate_size: 0 });
+        let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2];
+        let make = |cutout: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(if cutout { "shadow cutout" } else { "shadow opaque" }),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_shadow"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<level::Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attributes })],
+                },
+                // no culling: both sides of a thin part block the light
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: cutout.then_some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_cutout"), compilation_options: Default::default(), targets: &[] }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        Casters { opaque: make(false), cutout: make(true) }
+    }
+
+    pub fn pipeline(&self, cutout: bool) -> &wgpu::RenderPipeline {
+        if cutout {
+            &self.cutout
+        } else {
+            &self.opaque
+        }
+    }
 }
 
 impl ShadowMap {
@@ -84,35 +132,8 @@ impl ShadowMap {
             ],
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shadow"), source: wgpu::ShaderSource::Wgsl(include_str!("shadow.wgsl").into()) });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadow"), bind_group_layouts: &[Some(camera_layout), Some(material_layout)], immediate_size: 0 });
-        let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2];
-        let make = |cutout: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(if cutout { "shadow cutout" } else { "shadow opaque" }),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_shadow"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<level::Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attributes })],
-                },
-                // no culling: both sides of a thin part block the light
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: Default::default(),
-                    bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
-                }),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: cutout.then_some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_cutout"), compilation_options: Default::default(), targets: &[] }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        ShadowMap { view, buffer, pass_group, receive_layout, receive_group, opaque: make(false), cutout: make(true) }
+        let casters = Casters::new(device, camera_layout, material_layout);
+        ShadowMap { view, buffer, pass_group, receive_layout, receive_group, casters }
     }
 
     /// Uploads this frame's shadow (or none) and draws the characters into the map.
@@ -145,7 +166,7 @@ impl ShadowMap {
             let d = &scene.draws[i];
             let cutout = d.blend == Blend::Cutout;
             if current != Some(cutout) {
-                pass.set_pipeline(if cutout { &self.cutout } else { &self.opaque });
+                pass.set_pipeline(self.casters.pipeline(cutout));
                 current = Some(cutout);
             }
             pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
