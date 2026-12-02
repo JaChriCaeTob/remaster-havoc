@@ -19,6 +19,10 @@ This is a long-term project. Levels can't be played yet. So far it has:
   two texture layers, baked lighting, cut-outs, transparency, additive
   surfaces, scrolling and animated textures, reflective water and floors,
   and each sector's fog and background colour. Characters come with step 3.
+- **Modern water** (Options → Display → Modern materials, on by default):
+  real reflections, depth and shore foam, waves that follow each river's
+  flow, and ripples where something touches the surface (see Modern
+  materials).
 - **Texture viewer and rework workflow**: browse every texture, export any of
   them as PNG, and the engine uses your edited PNGs in place of the originals.
 - **Native fonts**: all text, in the menus and in the game, comes from font
@@ -50,10 +54,44 @@ Rayman's starting point.
 | E or Space / Q | Up / down |
 | Shift | Four times faster |
 | Mouse wheel | Set the speed |
+| F | Splash the water where the camera looks |
 | Esc | Back to the Levels page |
 
 The overlay shows the camera's position and facing, the same values
 `--camera` takes. Reworked textures update while the level is shown.
+Flying the camera through modern water leaves a wake.
+
+## Modern materials
+
+`crates/remaster-havoc/assets/materials.toml` gives materials a modern look,
+chosen by the texture on their first layer; `rework/materials.toml` adds or
+replaces entries. One kind exists so far:
+
+**Water** replaces the original water texture with a physically based
+surface. Each frame the level is rendered mirrored in the nearest water
+plane for reflections (Fresnel-weighted), the opaque scene's depth tells how
+much water lies in front of the bed (clear water shows it, deep or murky
+water turns to the water's colour, the shallows get foam), waves made from
+layered noise drift along the original texture's scroll direction (rivers
+flow downstream), and a 64 × 64 unit ripple simulation around the camera
+(wave equation on the GPU, 60 steps a second) adds rings wherever something
+disturbs the surface: a splash bobs a few times, so it throws several
+rings. The water's colour comes from the original texture. Entries set how
+clear the water is and how strong its waves are:
+
+```toml
+[[material]]
+texture = "maraisbego/mar_eau2.gf"   # the swamp
+kind = "water"
+clarity = 1.5                        # units you see into the water
+waves = 0.35                         # 0 to 1
+# color = "#20302c"                  # instead of the original texture's
+```
+
+The built-in table covers the swamp, the moor's ponds and lake, the forest
+rivers and the tower's pool. Waterfalls keep their original look for now.
+Turning Modern materials off draws everything as the original did,
+including the reflection trick below.
 
 ## The rework folder
 
@@ -282,6 +320,22 @@ camera is in (highest priority, then smallest), as raymap does.
 7. Game flow: level transitions, saves, the HUD.
 8. Playable start to finish.
 
+### Modernization track
+
+Modern effects run alongside the steps. Each goes in at the first step that
+provides what it needs, behind a setting, so the original look stays one
+switch away:
+
+| Needs | Step | Modernizations |
+| --- | --- | --- |
+| The level renderer | 2 (now) | Modern water (**done**). Waterfalls, lava and acid as flowing modern surfaces. Plants swaying in the wind (`kind = "foliage"`, leaves bend by height above their base). Skies with moving clouds where levels have only a flat colour. Bloom on lums, lamps and glows; tone mapping and per-level colour grading; ambient occlusion; volumetric fog and light shafts in the forests. Dynamic lighting from the levels' own lights (the sectors' lamps are read now). Anti-aliasing and resolution options. The BC7 texture cache. |
+| Characters | 3 | Real-time shadows for characters (and later the level). Character lighting from the sector lights, rim light. GPU particles for lum trails, sparkles and splashes. |
+| AI scripts | 4 | Effects tied to game events: hits, power-ups and suit transformations with modern particles and screen effects. |
+| Collision, physics, Rayman | 5 | **Reactivity**: plants that bend away when Rayman or an enemy walks through them, water ripples and splash particles from every body, footprints in snow and mud, grass that springs back. They share one interaction field around Rayman, built like the water's ripple field, that bodies push into and plants and water read. Also: the modern orbit camera with raw mouse input, movement feel options (jump buffering, coyote time), a simulation step decoupled from the frame rate for smooth play above 60 fps. |
+| Sound | 6 | 3D positional sound, reverb by sector, music crossfades, higher-quality resampling. |
+| Game flow | 7 | Widescreen HUD that scales (not pushed down on 16:9), checkpoints and saving anywhere, level and chapter replay, a speedrun timer, photo mode (the free camera), accessibility: subtitles, colour-blind-friendly lums, assist options. |
+| Playable | 8 | Controller support with button prompts, full rebinding (several keys per action, mouse buttons), a modding guide for reworks and materials. |
+
 Planned for later: a **compressed texture cache**. Reworked PNGs stay the
 format you edit; the engine converts each one once to a GPU-compressed format
 (BC7, with mipmaps) in a cache folder and converts it again only when the PNG
@@ -297,6 +351,7 @@ Alongside these, a **debug menu** for testing, growing with the engine:
 | --- | --- |
 | Level select, object tree of the loaded level | 1–2 (the Levels page, done) |
 | Free camera, noclip, teleport (to a point or an object) | 2 (free camera done), then 5 for noclip on Rayman |
+| Splash the water (F), ambient ripples on or off | 2 (done) |
 | Spawning objects and enemies | 3–4 |
 | Suit powers on demand, with a duration timer | 4 |
 | Health, lives, invincibility, game speed | 5–7 |

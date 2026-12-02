@@ -342,6 +342,12 @@ impl Menu {
                         settings.display.ui_scale = size;
                     }
                 });
+                setting(ui, "Modern materials", "Water with real reflections, depth and ripples. Off shows the original textures.", |ui| {
+                    toggle(ui, &mut settings.display.modern_materials);
+                });
+                setting(ui, "Ambient ripples", "Small ripples now and then on modern water.", |ui| {
+                    toggle(ui, &mut settings.display.ambient_ripples);
+                });
             }
             _ => {
                 ui.label(egui::RichText::new("Folder of your installed copy").font(semibold(18.0)));

@@ -1,0 +1,441 @@
+//! Modern water: the ripple simulation, the reflection target and the water
+//! surface's pipeline. See `water.wgsl` for how a surface is shaded and
+//! `ripples.wgsl` for the simulation.
+//!
+//! Anything that touches water calls [`Water::drop`]-style disturbances
+//! through [`WaterInput`]: the viewer's camera and debug splashes now,
+//! characters and projectiles once they move (step 5).
+
+use std::collections::HashMap;
+
+use egui_wgpu::wgpu;
+use glam::{Mat4, Vec2, Vec3};
+
+use super::level::Vertex;
+use super::{CameraUniform, DEPTH_FORMAT, SAMPLES};
+
+/// Texels along each side of the ripple field.
+const FIELD_TEXELS: u32 = 256;
+/// Size of a ripple texel in game units (the field covers 64 × 64 units).
+const FIELD_CELL: f32 = 0.25;
+/// Simulation steps per second.
+const STEPS_PER_SECOND: f32 = 60.0;
+const MAX_DROPS: usize = 16;
+
+/// Something disturbing the water this frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Drop {
+    pub position: Vec2,
+    /// Radius of the disturbed area, in units.
+    pub radius: f32,
+    /// How far the surface is pushed down, in units.
+    pub depth: f32,
+}
+
+/// What the water needs from the frame.
+#[derive(Debug, Clone, Default)]
+pub struct WaterInput {
+    /// Seconds since the last frame.
+    pub dt: f32,
+    /// Where the ripple field is centred.
+    pub focus: Vec2,
+    pub drops: Vec<Drop>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SimUniform {
+    shift: [i32; 2],
+    size: u32,
+    drop_count: u32,
+    origin: [f32; 2],
+    cell: f32,
+    c2: f32,
+    damping: f32,
+    _pad: [f32; 3],
+    drops: [[f32; 4]; MAX_DROPS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct WaterUniform {
+    inv_view_proj: [[f32; 4]; 4],
+    reflect_plane: [f32; 4],
+    ripples: [f32; 4],
+    screen: [f32; 4],
+}
+
+struct Ripples {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    textures: [wgpu::TextureView; 2],
+    /// Uniform buffers, one per step of a frame (each step has its own values).
+    uniforms: Vec<wgpu::Buffer>,
+    /// The texture holding the latest heights.
+    current: usize,
+    /// Texel coordinates of the field's corner.
+    origin: [i32; 2],
+    /// Simulation time not yet stepped.
+    pending: f32,
+    /// Drops waiting for the next step.
+    queued: Vec<Drop>,
+}
+
+struct Reflection {
+    size: (u32, u32),
+    color: wgpu::TextureView,
+    resolved: wgpu::TextureView,
+    depth: wgpu::TextureView,
+}
+
+pub struct Water {
+    layout: wgpu::BindGroupLayout,
+    pipelines: HashMap<bool, wgpu::RenderPipeline>,
+    uniform: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    ripples: Ripples,
+    reflection: Option<Reflection>,
+    /// Whether the reflection target holds this frame's reflection.
+    reflected: bool,
+    format: wgpu::TextureFormat,
+}
+
+impl Water {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, camera_layout: &wgpu::BindGroupLayout, material_layout: &wgpu::BindGroupLayout) -> Water {
+        let fragment = wgpu::ShaderStages::FRAGMENT;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("water"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: fragment,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: fragment,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: true },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: fragment,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: fragment,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: fragment, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("water"), source: wgpu::ShaderSource::Wgsl(include_str!("water.wgsl").into()) });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("water"),
+            bind_group_layouts: &[Some(camera_layout), Some(material_layout), Some(&layout)],
+            immediate_size: 0,
+        });
+        let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2, 3 => Float32x2, 4 => Float32x2];
+        let mut pipelines = HashMap::new();
+        for cull in [false, true] {
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("water"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &attributes,
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: super::level::FRONT_FACE,
+                    cull_mode: cull.then_some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            pipelines.insert(cull, pipeline);
+        }
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("water"),
+            size: std::mem::size_of::<WaterUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("water"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Water { layout, pipelines, uniform, sampler, ripples: Ripples::new(device), reflection: None, reflected: false, format }
+    }
+
+    pub fn pipeline(&self, cull: bool) -> &wgpu::RenderPipeline {
+        &self.pipelines[&cull]
+    }
+
+    /// Steps the ripples by the frame's time and applies its drops.
+    pub fn simulate(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, input: &WaterInput) {
+        self.ripples.simulate(device, queue, encoder, input);
+    }
+
+    /// The target to render this frame's reflection into, the screen's size:
+    /// colour (multisampled), its resolve, depth.
+    pub fn reflection_target(&mut self, device: &wgpu::Device, size: (u32, u32)) -> (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView) {
+        if self.reflection.as_ref().is_none_or(|r| r.size != size) {
+            let make = |format, samples, usage, label| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: samples,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            };
+            let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+            self.reflection = Some(Reflection {
+                size,
+                color: make(self.format, SAMPLES, attachment, "reflection"),
+                resolved: make(self.format, 1, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "reflection resolved"),
+                depth: make(DEPTH_FORMAT, SAMPLES, attachment, "reflection depth"),
+            });
+        }
+        self.reflected = true;
+        let r = self.reflection.as_ref().unwrap();
+        (&r.color, &r.resolved, &r.depth)
+    }
+
+    pub fn no_reflection(&mut self) {
+        self.reflected = false;
+    }
+
+    /// The bind group for drawing water this frame.
+    pub fn bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &CameraUniform,
+        plane: Option<(Vec3, f32)>,
+        size: (u32, u32),
+        scene_depth: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let view_proj = Mat4::from_cols_array_2d(&camera.view_proj);
+        let field = self.ripples.field_rect();
+        let reflect_plane = match plane.filter(|_| self.reflected) {
+            Some((n, d)) => [n.x, n.y, n.z, d],
+            None => [0.0; 4],
+        };
+        let u = WaterUniform {
+            inv_view_proj: view_proj.inverse().to_cols_array_2d(),
+            reflect_plane,
+            ripples: [field.0.x, field.0.y, field.1, 1.0 / FIELD_TEXELS as f32],
+            screen: [size.0 as f32, size.1 as f32, if self.reflected { 1.0 } else { 0.0 }, 0.0],
+        };
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
+        if self.reflection.is_none() {
+            // a placeholder, so the layout is always satisfied
+            self.reflection_target(device, (2, 2));
+            self.reflected = false;
+        }
+        let reflection = &self.reflection.as_ref().unwrap().resolved;
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("water"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(reflection) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.ripples.textures[self.ripples.current]) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        })
+    }
+}
+
+/// The camera mirrored in a plane, for rendering what the water reflects;
+/// geometry below the plane is cut away.
+pub fn mirrored_camera(camera: &CameraUniform, plane: (Vec3, f32)) -> CameraUniform {
+    let (n, d) = plane;
+    let reflect = Mat4::from_cols_array_2d(&[
+        [1.0 - 2.0 * n.x * n.x, -2.0 * n.y * n.x, -2.0 * n.z * n.x, 0.0],
+        [-2.0 * n.x * n.y, 1.0 - 2.0 * n.y * n.y, -2.0 * n.z * n.y, 0.0],
+        [-2.0 * n.x * n.z, -2.0 * n.y * n.z, 1.0 - 2.0 * n.z * n.z, 0.0],
+        [2.0 * d * n.x, 2.0 * d * n.y, 2.0 * d * n.z, 1.0],
+    ]);
+    let view_proj = Mat4::from_cols_array_2d(&camera.view_proj) * reflect;
+    let eye = Vec3::from_slice(&camera.eye[..3]);
+    let mirrored_eye = eye - 2.0 * (n.dot(eye) - d) * n;
+    let mut out = *camera;
+    out.view_proj = view_proj.to_cols_array_2d();
+    out.eye = [mirrored_eye.x, mirrored_eye.y, mirrored_eye.z, 1.0];
+    // a little below the surface, so the shore meets its reflection
+    out.clip = [n.x, n.y, n.z, d - 0.05];
+    out
+}
+
+impl Ripples {
+    fn new(device: &wgpu::Device) -> Ripples {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ripples"), source: wgpu::ShaderSource::Wgsl(include_str!("ripples.wgsl").into()) });
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ripples"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: compute,
+                    ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: wgpu::TextureFormat::Rgba16Float, view_dimension: wgpu::TextureViewDimension::D2 },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ripples"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ripples"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("step"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let texture = |label| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: FIELD_TEXELS, height: FIELD_TEXELS, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        Ripples { pipeline, layout, textures: [texture("ripples a"), texture("ripples b")], uniforms: Vec::new(), current: 0, origin: [0, 0], pending: 0.0, queued: Vec::new() }
+    }
+
+    /// The field's corner in world units and its size.
+    fn field_rect(&self) -> (Vec2, f32) {
+        (Vec2::new(self.origin[0] as f32, self.origin[1] as f32) * FIELD_CELL, FIELD_TEXELS as f32 * FIELD_CELL)
+    }
+
+    fn simulate(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, input: &WaterInput) {
+        self.queued.extend_from_slice(&input.drops);
+        self.queued.truncate(MAX_DROPS);
+        self.pending = (self.pending + input.dt).min(4.0 / STEPS_PER_SECOND);
+        let steps = (self.pending * STEPS_PER_SECOND) as usize;
+        if steps == 0 {
+            return;
+        }
+        self.pending -= steps as f32 / STEPS_PER_SECOND;
+        // keep the focus in the middle, moving in whole texels
+        let half = FIELD_TEXELS as i32 / 2;
+        let origin = [(input.focus.x / FIELD_CELL).floor() as i32 - half, (input.focus.y / FIELD_CELL).floor() as i32 - half];
+        let mut shift = [origin[0] - self.origin[0], origin[1] - self.origin[1]];
+        self.origin = origin;
+        while self.uniforms.len() < steps {
+            self.uniforms.push(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ripples"),
+                size: std::mem::size_of::<SimUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        for step in 0..steps {
+            let mut u = SimUniform {
+                shift,
+                size: FIELD_TEXELS,
+                drop_count: 0,
+                origin: [origin[0] as f32 * FIELD_CELL, origin[1] as f32 * FIELD_CELL],
+                cell: FIELD_CELL,
+                c2: 0.3,
+                damping: 0.993,
+                _pad: [0.0; 3],
+                drops: [[0.0; 4]; MAX_DROPS],
+            };
+            if step == 0 {
+                for (slot, d) in u.drops.iter_mut().zip(self.queued.drain(..)) {
+                    *slot = [d.position.x, d.position.y, d.radius, d.depth];
+                    u.drop_count += 1;
+                }
+            }
+            shift = [0, 0];
+            queue.write_buffer(&self.uniforms[step], 0, bytemuck::bytes_of(&u));
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ripples"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.uniforms[step].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.textures[self.current]) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.textures[1 - self.current]) },
+                ],
+            });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ripples"), timestamp_writes: None });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(FIELD_TEXELS.div_ceil(8), FIELD_TEXELS.div_ceil(8), 1);
+            drop(pass);
+            self.current = 1 - self.current;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirrored_camera_reflects_the_eye_and_cuts_below() {
+        let mut camera: CameraUniform = bytemuck::Zeroable::zeroed();
+        camera.view_proj = Mat4::IDENTITY.to_cols_array_2d();
+        camera.eye = [1.0, 2.0, 5.0, 1.0];
+        let m = mirrored_camera(&camera, (Vec3::Z, 1.0));
+        assert_eq!(&m.eye[..3], &[1.0, 2.0, -3.0]);
+        // a point above the plane maps to its mirror image
+        let p = Mat4::from_cols_array_2d(&m.view_proj).transform_point3(Vec3::new(0.0, 0.0, 3.0));
+        assert!((p - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-5);
+        assert_eq!(m.clip, [0.0, 0.0, 1.0, 0.95]);
+    }
+}

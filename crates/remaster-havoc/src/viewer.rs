@@ -20,6 +20,10 @@ use r3_data::level::Level;
 
 use crate::assets::Assets;
 use crate::data::GameData;
+use crate::modern::ModernMaterials;
+use crate::render::water::WaterInput;
+use crate::settings::Display;
+use crate::water_activity::WaterActivity;
 use crate::render::environment::Environment;
 use crate::render::level::TextureLookup;
 use crate::render::{CameraUniform, FlyCamera, LevelScene, LevelSceneData, Renderer};
@@ -56,6 +60,10 @@ pub struct LevelView {
     last_frame: Option<Instant>,
     frame_ms: f32,
     took: Duration,
+    water: WaterActivity,
+    /// A splash was asked for (F, or `--splash` once the level is shown).
+    splash: bool,
+    ambient_ripples: bool,
 }
 
 impl LevelView {
@@ -82,7 +90,21 @@ impl LevelView {
             last_frame: None,
             frame_ms: 0.0,
             took: Duration::ZERO,
+            water: WaterActivity::default(),
+            splash: false,
+            ambient_ripples: true,
         }
+    }
+
+    /// Splashes the water where the camera looks once the level is shown
+    /// (developer option, for checking ripples without input).
+    pub fn request_splash(&mut self) {
+        self.splash = true;
+    }
+
+    /// The water's input for this frame.
+    pub fn water_input(&mut self) -> WaterInput {
+        self.water.take()
     }
 
     /// Starts from this camera instead of the level's start (developer option).
@@ -92,7 +114,11 @@ impl LevelView {
     }
 
     /// Uploads a finished load, and reloads textures whose rework PNG changed.
-    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, assets: &Arc<Assets>) {
+    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, assets: &Arc<Assets>, display: &Display) {
+        self.ambient_ripples = display.ambient_ripples;
+        if let State::Ready(scene) = &mut self.state {
+            scene.set_modern(device, queue, renderer, display.modern_materials);
+        }
         if let State::Loading(rx) = &self.state {
             match rx.try_recv() {
                 Ok(Ok(loaded)) => {
@@ -146,6 +172,7 @@ impl LevelView {
             fog_color: [0.0; 4],
             fog: [0.0; 4],
             background: [0.0, 0.0, 0.0, 1.0],
+            clip: [0.0, 0.0, 0.0, -1.0],
         };
         u.set_fog(self.scene().and_then(|s| s.fog_at(p)));
         u
@@ -165,7 +192,7 @@ impl LevelView {
         let mut action = None;
 
         // the view has no text fields, so the keys are always the camera's
-        let (input, fast, wheel, esc) = ui.input(|i| {
+        let (input, fast, wheel, esc, splash_key) = ui.input(|i| {
             let axis = |pos: &[Key], neg: &[Key]| {
                 let down = |ks: &[Key]| ks.iter().any(|k| i.key_down(*k));
                 down(pos) as i32 as f32 - down(neg) as i32 as f32
@@ -175,9 +202,13 @@ impl LevelView {
                 axis(&[Key::W, Key::ArrowUp], &[Key::S, Key::ArrowDown]),
                 axis(&[Key::E, Key::Space], &[Key::Q]),
             );
-            (input, i.modifiers.shift, i.smooth_scroll_delta().y, i.key_pressed(Key::Escape))
+            (input, i.modifiers.shift, i.smooth_scroll_delta().y, i.key_pressed(Key::Escape), i.key_pressed(Key::F))
         });
         self.camera.fly(input, dt, fast);
+        if let State::Ready(scene) = &self.state {
+            let splash = std::mem::take(&mut self.splash) || splash_key;
+            self.water.update(scene, self.camera.position, self.camera.forward(), dt, splash, self.ambient_ripples);
+        }
         if esc {
             action = Some(ViewAction::Close);
         }
@@ -239,7 +270,7 @@ impl LevelView {
         let mut top = vec![(painter.layout_no_wrap(title, display(30.0), MIST), 4.0)];
         top.extend(lines.into_iter().map(|l| (painter.layout_no_wrap(l, body(14.0), LILAC), 2.0)));
         panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 8.0), top);
-        let hint = "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · Esc back";
+        let hint = "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · Esc back";
         let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
         let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
         panel(at, vec![(hint, 0.0)]);
@@ -265,7 +296,8 @@ fn load(dir: &std::path::Path, name: &str, archives: &[(String, Arc<CntArchive>)
         }
         None => TextureLookup { source: None, images: None },
     };
-    let mut data = LevelSceneData::build(&level, &geo, &mut resolve);
+    let modern = ModernMaterials::load(&assets.rework.materials_file());
+    let mut data = LevelSceneData::build(&level, &geo, &modern, &mut resolve);
     let sectors = Sector::read_all(&level.memory, &level.scene).map_err(|e| e.to_string())?;
     data.environment = Environment::new(&sectors);
     let camera = start_camera(&level, &data);

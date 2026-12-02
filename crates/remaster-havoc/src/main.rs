@@ -6,12 +6,14 @@ mod capture;
 mod data;
 mod fonts;
 mod gpu;
+mod modern;
 mod render;
 mod rework;
 mod settings;
 mod text;
 mod ui;
 mod viewer;
+mod water_activity;
 
 use std::sync::Arc;
 
@@ -109,6 +111,11 @@ impl App {
                     },
                     None => log::warn!("--camera wants x,y,z,yaw,pitch"),
                 },
+                // after `--view`: splash the water where the camera looks
+                "--splash" => match &mut view {
+                    Some(v) => v.request_splash(),
+                    None => log::warn!("--splash goes after --view"),
+                },
                 other => log::warn!("unknown option {other}"),
             }
         }
@@ -134,7 +141,7 @@ impl App {
             self.fonts_installed = Some(assets.fonts_version);
         }
         if let Some(view) = &mut self.view {
-            view.update(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &assets);
+            view.update(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &assets, &self.settings.display);
         }
         let raw_input = r.egui_input.take_egui_input(&r.window);
         let mut actions = Vec::new();
@@ -162,10 +169,11 @@ impl App {
             };
             let extra = r.egui_renderer.update_buffers(&r.gpu.device, &r.gpu.queue, &mut encoder, &primitives, &screen);
             let size = (r.gpu.config.width, r.gpu.config.height);
+            let water_input = self.view.as_mut().map(|v| v.water_input()).unwrap_or_default();
             let scene = self.view.as_ref().and_then(|v| Some((v, v.scene()?)));
             if let Some((view, scene)) = scene {
                 let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
-                r.renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &target, size, scene, &camera);
+                r.renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &target, size, scene, &camera, &water_input);
             }
             // the UI goes over the level, when one was drawn
             let load = if scene.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };

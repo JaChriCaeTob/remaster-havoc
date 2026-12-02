@@ -18,6 +18,7 @@ use r3_data::level::memory::Ptr;
 use r3_data::level::{Level, TextureInfo};
 
 use super::environment::{Environment, Fog};
+use crate::modern::{ModernLook, ModernMaterials, WaterLook};
 use super::texture::{AlphaUse, TextureData};
 use super::{Blend, Renderer};
 
@@ -66,6 +67,8 @@ pub struct MaterialData {
     /// Texture animation of layer 0: texture slots with how long each shows
     /// (seconds). Empty when the material doesn't animate.
     pub animation: Vec<(usize, f32)>,
+    /// A modern look from `materials.toml`, used when modern materials are on.
+    pub modern: Option<ModernLook>,
 }
 
 /// Layer operation of a reflection mask: the layer's alpha is how strongly
@@ -77,6 +80,13 @@ pub const REFLECTION_MASK: u32 = 9;
 impl MaterialData {
     pub fn reflective(&self) -> bool {
         self.layers.len() > 1 && self.operation == REFLECTION_MASK
+    }
+
+    pub fn water(&self) -> Option<WaterLook> {
+        match self.modern {
+            Some(ModernLook::Water(w)) => Some(w),
+            None => None,
+        }
     }
 }
 
@@ -119,7 +129,7 @@ const MAX_LAYERS: usize = 2;
 const WHITE: usize = 0;
 
 impl LevelSceneData {
-    pub fn build(level: &Level, geo: &StaticGeometry, resolve: &mut dyn FnMut(&str) -> TextureLookup) -> LevelSceneData {
+    pub fn build(level: &Level, geo: &StaticGeometry, modern: &ModernMaterials, resolve: &mut dyn FnMut(&str) -> TextureLookup) -> LevelSceneData {
         let mut out = LevelSceneData {
             vertices: Vec::new(),
             draws: Vec::new(),
@@ -144,7 +154,8 @@ impl LevelSceneData {
             for part in &mesh.parts {
                 let material = part.material.and_then(|p| geo.materials.get(&p));
                 let index = *material_slots.entry(part.material).or_insert_with(|| {
-                    let data = out.material(level, material, mesh, &mut texture_slots, resolve);
+                    let mut data = out.material(level, material, mesh, &mut texture_slots, resolve);
+                    data.modern = modern.get(&out.textures[data.layers[0].texture].path);
                     out.materials.push(data);
                     out.materials.len() - 1
                 });
@@ -180,7 +191,8 @@ impl LevelSceneData {
                     out.triangles += part.triangles.len();
                     let positions: Vec<Vec3> = out.vertices[start as usize..].iter().map(|v| Vec3::from(v.position)).collect();
                     let (lo, hi) = positions.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
-                    let plane = if out.materials[index].reflective() { horizontal_plane(&positions) } else { None };
+                    let m = &out.materials[index];
+                    let plane = if m.reflective() || m.water().is_some() { horizontal_plane(&positions) } else { None };
                     out.draws.push(DrawData {
                         vertices: start..end,
                         material: index,
@@ -211,6 +223,7 @@ impl LevelSceneData {
                 weighted: false,
                 cull: false,
                 animation: Vec::new(),
+                modern: None,
             };
         };
         let mut layers = Vec::new();
@@ -246,6 +259,7 @@ impl LevelSceneData {
             animation.clear();
         }
         MaterialData {
+            modern: None,
             animation,
             operation: m.layers.get(1).map_or(0, |l| l.operation as u32),
             layers,
@@ -311,6 +325,10 @@ fn horizontal_plane(positions: &[Vec3]) -> Option<(Vec3, f32)> {
 struct MaterialUniform {
     scroll: [f32; 4],
     params: [u32; 4],
+    /// Modern water: rgb colour, a clarity (units)
+    water: [f32; 4],
+    /// Modern water: x wave strength
+    water2: [f32; 4],
 }
 
 pub struct GpuMaterial {
@@ -372,6 +390,8 @@ pub struct LevelScene {
     data: LevelSceneData,
     textures: Vec<wgpu::TextureView>,
     uniforms: Vec<wgpu::Buffer>,
+    /// Modern looks from `materials.toml` are drawn.
+    modern: bool,
 }
 
 impl LevelScene {
@@ -401,7 +421,7 @@ impl LevelScene {
                 })
             })
             .collect();
-        let mut scene = LevelScene { vertex_buffer, draws: Vec::new(), materials: Vec::new(), data, textures, uniforms };
+        let mut scene = LevelScene { vertex_buffer, draws: Vec::new(), materials: Vec::new(), data, textures, uniforms, modern: true };
         scene.rebuild_materials(device, queue, renderer);
         scene
     }
@@ -426,11 +446,21 @@ impl LevelScene {
             .iter()
             .zip(&self.uniforms)
             .map(|(m, uniform)| {
-                let blend = blend_of(m, &self.data.textures);
+                let blend = blend_of(m, &self.data.textures, self.modern);
                 let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
+                let (water, water2) = match m.water() {
+                    Some(w) => {
+                        let texture = &self.data.textures[m.layers[0].texture].data;
+                        let c = w.color.or_else(|| texture.average_color()).unwrap_or([0.2, 0.3, 0.3]);
+                        ([c[0], c[1], c[2], w.clarity], [w.waves, 0.0, 0.0, 0.0])
+                    }
+                    None => ([0.0; 4], [0.0; 4]),
+                };
                 let u = MaterialUniform {
                     scroll: [m.layers[0].scroll[0], m.layers[0].scroll[1], scroll1[0], scroll1[1]],
                     params: [m.layers.len() as u32, m.operation, blend.shader_code(), 0],
+                    water,
+                    water2,
                 };
                 queue.write_buffer(uniform, 0, bytemuck::bytes_of(&u));
                 let layer1 = m.layers.get(1).unwrap_or(&m.layers[0]);
@@ -484,7 +514,7 @@ impl LevelScene {
     /// the blended geometry under them (mirrored lamps and windows) goes
     /// first, then the surfaces, then the remaining blended geometry.
     pub fn draw_order(&self, eye: Vec3) -> Vec<usize> {
-        let blended = |i: &usize| matches!(self.draws[*i].blend, Blend::Alpha | Blend::Additive);
+        let blended = |i: &usize| self.draws[*i].blend.is_blended();
         let (blend, mut solid): (Vec<usize>, Vec<usize>) = (0..self.draws.len()).partition(blended);
         solid.sort_by_key(|&i| {
             let d = &self.draws[i];
@@ -513,12 +543,36 @@ impl LevelScene {
         self.data.environment.fog_at(eye)
     }
 
+    /// Switches modern materials on or off.
+    pub fn set_modern(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, on: bool) {
+        if self.modern != on {
+            self.modern = on;
+            self.rebuild_materials(device, queue, renderer);
+        }
+    }
+
+    /// Flat modern water surfaces: plane (normal up, distance) and the XY
+    /// extent (min, max).
+    pub fn water_surfaces(&self) -> impl Iterator<Item = ((Vec3, f32), Vec3, Vec3)> + '_ {
+        self.draws.iter().filter(|d| d.blend == Blend::Water).filter_map(|d| d.plane.map(|p| (p, d.lo, d.hi)))
+    }
+
+    /// The water surface whose plane to render reflections for: the one
+    /// under the eye, else the nearest.
+    pub fn reflection_plane(&self, eye: Vec3) -> Option<(Vec3, f32)> {
+        let distance = |lo: Vec3, hi: Vec3| eye.clamp(lo, hi).distance(eye);
+        self.water_surfaces().min_by(|a, b| distance(a.1, a.2).total_cmp(&distance(b.1, b.2))).map(|s| s.0)
+    }
+
     pub fn missing(&self) -> &[String] {
         &self.data.missing
     }
 }
 
-fn blend_of(m: &MaterialData, textures: &[TextureSlot]) -> Blend {
+fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
+    if modern && m.water().is_some() {
+        return Blend::Water;
+    }
     let first = &textures[m.layers[0].texture];
     if m.additive || first.light {
         return Blend::Additive;

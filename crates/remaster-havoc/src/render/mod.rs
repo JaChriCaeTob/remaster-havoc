@@ -5,11 +5,17 @@
 //! reversed (near = 1, far = 0) for precision over large levels, with 4×
 //! multisampling; cut-out textures (leaves, fences) use alpha to coverage, so
 //! they need no sorting and get smooth edges.
+//!
+//! A frame: the ripple simulation (when there is modern water), the level
+//! mirrored in the nearest water surface (its reflection), the opaque
+//! geometry, then the blended geometry and the water, which reads the
+//! opaque pass's depth.
 
 pub mod camera;
 pub mod environment;
 pub mod level;
 pub mod texture;
+pub mod water;
 
 use std::collections::HashMap;
 
@@ -20,7 +26,7 @@ pub use camera::FlyCamera;
 pub use level::{LevelScene, LevelSceneData};
 
 pub const SAMPLES: u32 = 4;
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// How a draw blends with what is behind it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -30,15 +36,22 @@ pub enum Blend {
     /// Premultiplied alpha blending.
     Alpha,
     Additive,
+    /// Modern water (its own shader; premultiplied alpha blending).
+    Water,
 }
 
 impl Blend {
+    /// Drawn after the opaque geometry, sorted, without writing depth.
+    pub fn is_blended(self) -> bool {
+        matches!(self, Blend::Alpha | Blend::Additive | Blend::Water)
+    }
+
     /// The shader's code for the blending (`Material.params.z`).
     pub fn shader_code(self) -> u32 {
         match self {
             Blend::Opaque | Blend::Cutout => 0,
             Blend::Additive => 1,
-            Blend::Alpha => 2,
+            Blend::Alpha | Blend::Water => 2,
         }
     }
 }
@@ -56,6 +69,8 @@ pub struct CameraUniform {
     pub fog: [f32; 4],
     /// What the screen is cleared to (not used by the shader).
     pub background: [f32; 4],
+    /// Points with dot(xyz, p) < w are cut away; zero keeps everything.
+    pub clip: [f32; 4],
 }
 
 impl CameraUniform {
@@ -80,13 +95,41 @@ struct Targets {
     depth: wgpu::TextureView,
 }
 
+/// A camera's uniform buffer and its bind group.
+struct CameraSlot {
+    buffer: wgpu::Buffer,
+    group: wgpu::BindGroup,
+}
+
+impl CameraSlot {
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, label: &str) -> CameraSlot {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: std::mem::size_of::<CameraUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+        });
+        CameraSlot { buffer, group }
+    }
+}
+
+/// Pipeline key: blending, back-face culling, mirrored (the reflection pass
+/// sees geometry mirrored, so its front faces wind the other way).
+type PipelineKey = (Blend, bool, bool);
+
 pub struct Renderer {
     format: wgpu::TextureFormat,
     pub(crate) material_layout: wgpu::BindGroupLayout,
-    pipelines: HashMap<(Blend, bool), wgpu::RenderPipeline>,
+    pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     samplers: HashMap<Wrap, wgpu::Sampler>,
-    camera_buffer: wgpu::Buffer,
-    camera_group: wgpu::BindGroup,
+    camera: CameraSlot,
+    reflection_camera: CameraSlot,
+    water: water::Water,
     targets: Option<Targets>,
 }
 
@@ -135,21 +178,15 @@ impl Renderer {
         let mut pipelines = HashMap::new();
         for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
             for cull in [false, true] {
-                pipelines.insert((blend, cull), pipeline(device, &layout, &shader, format, blend, cull));
+                for mirrored in [false, true] {
+                    pipelines.insert((blend, cull, mirrored), pipeline(device, &layout, &shader, format, blend, cull, mirrored));
+                }
             }
         }
-        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("camera"),
-            size: std::mem::size_of::<CameraUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("camera"),
-            layout: &camera_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: camera_buffer.as_entire_binding() }],
-        });
-        Self { format, material_layout, pipelines, samplers: HashMap::new(), camera_buffer, camera_group, targets: None }
+        let camera = CameraSlot::new(device, &camera_layout, "camera");
+        let reflection_camera = CameraSlot::new(device, &camera_layout, "reflection camera");
+        let water = water::Water::new(device, format, &camera_layout, &material_layout);
+        Self { format, material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, water, targets: None }
     }
 
     /// The sampler for a texture layer's wrapping.
@@ -180,9 +217,9 @@ impl Renderer {
             .clone()
     }
 
-    fn targets(&mut self, device: &wgpu::Device, size: (u32, u32)) -> &Targets {
+    fn targets(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
-            let make = |format, label| {
+            let make = |format, usage, label| {
                 device
                     .create_texture(&wgpu::TextureDescriptor {
                         label: Some(label),
@@ -191,17 +228,23 @@ impl Renderer {
                         sample_count: SAMPLES,
                         dimension: wgpu::TextureDimension::D2,
                         format,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        usage,
                         view_formats: &[],
                     })
                     .create_view(&Default::default())
             };
-            self.targets = Some(Targets { size, color: make(self.format, "scene color"), depth: make(DEPTH_FORMAT, "scene depth") });
+            let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+            self.targets = Some(Targets {
+                size,
+                color: make(self.format, attachment, "scene color"),
+                // the water reads it to see how deep it is
+                depth: make(DEPTH_FORMAT, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "scene depth"),
+            });
         }
-        self.targets.as_ref().unwrap()
     }
 
     /// Draws a level into `target` (the window's frame).
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
@@ -211,43 +254,130 @@ impl Renderer {
         size: (u32, u32),
         scene: &LevelScene,
         camera: &CameraUniform,
+        water_input: &water::WaterInput,
     ) {
-        queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(camera));
+        queue.write_buffer(&self.camera.buffer, 0, bytemuck::bytes_of(camera));
         let eye = glam::Vec3::from_slice(&camera.eye[..3]);
-        let order = scene.draw_order(eye);
+        let time = camera.time[0];
         let [r, g, b, _] = camera.background.map(f64::from);
         let clear = wgpu::Color { r, g, b, a: 1.0 };
-        let targets = self.targets(device, size);
+        self.targets(device, size);
+
+        let has_water = scene.draws.iter().any(|d| d.blend == Blend::Water);
+        let plane = if has_water { scene.reflection_plane(eye) } else { None };
+        if has_water {
+            self.water.simulate(device, queue, encoder, water_input);
+        }
+
+        // what the water reflects: the level mirrored in its plane
+        match plane {
+            Some(plane) => {
+                let mirrored = water::mirrored_camera(camera, plane);
+                queue.write_buffer(&self.reflection_camera.buffer, 0, bytemuck::bytes_of(&mirrored));
+                let order: Vec<usize> = scene.draw_order(glam::Vec3::from_slice(&mirrored.eye[..3])).into_iter().filter(|&i| scene.draws[i].blend != Blend::Water).collect();
+                let (color, resolved, depth) = self.water.reflection_target(device, size);
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("reflection"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color,
+                        depth_slice: None,
+                        resolve_target: Some(resolved),
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Discard },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.reflection_camera.group, &[]);
+                pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
+                draw_list(&mut pass, &self.pipelines, scene, &order, true, time);
+            }
+            None => self.water.no_reflection(),
+        }
+
+        let order = scene.draw_order(eye);
+        let split = order.iter().position(|&i| scene.draws[i].blend.is_blended()).unwrap_or(order.len());
+        let targets = self.targets.as_ref().unwrap();
+
+        // opaque and cut-out geometry; the depth is kept for the water
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("level opaque"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.color,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.camera.group, &[]);
+            pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
+            draw_list(&mut pass, &self.pipelines, scene, &order[..split], false, time);
+        }
+
+        // blended geometry and water, over it; depth is only read
+        let water_group = has_water.then(|| self.water.bind_group(device, queue, camera, plane, size, &targets.depth));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("level"),
+            label: Some("level blended"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &targets.color,
                 depth_slice: None,
                 resolve_target: Some(target),
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Discard },
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard },
             })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &targets.depth,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
-                stencil_ops: None,
-            }),
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &targets.depth, depth_ops: None, stencil_ops: None }),
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_bind_group(0, &self.camera_group, &[]);
+        pass.set_bind_group(0, &self.camera.group, &[]);
         pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
         let mut current = None;
-        for i in order {
+        for &i in &order[split..] {
             let d = &scene.draws[i];
-            let key = (d.blend, d.cull);
-            if current != Some(key) {
-                pass.set_pipeline(&self.pipelines[&key]);
-                current = Some(key);
+            if d.blend == Blend::Water {
+                let Some(group) = &water_group else { continue };
+                pass.set_pipeline(self.water.pipeline(d.cull));
+                pass.set_bind_group(2, group, &[]);
+                current = None;
+            } else {
+                let key = (d.blend, d.cull, false);
+                if current != Some(key) {
+                    pass.set_pipeline(&self.pipelines[&key]);
+                    current = Some(key);
+                }
             }
-            pass.set_bind_group(1, scene.materials[d.material].bind_group(camera.time[0]), &[]);
+            pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
             pass.draw(d.vertices.clone(), 0..1);
         }
+    }
+}
+
+/// Draws the given draws (no water) with the level pipelines.
+fn draw_list(pass: &mut wgpu::RenderPass<'_>, pipelines: &HashMap<PipelineKey, wgpu::RenderPipeline>, scene: &LevelScene, order: &[usize], mirrored: bool, time: f32) {
+    let mut current = None;
+    for &i in order {
+        let d = &scene.draws[i];
+        let key = (d.blend, d.cull, mirrored);
+        if current != Some(key) {
+            pass.set_pipeline(&pipelines[&key]);
+            current = Some(key);
+        }
+        pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+        pass.draw(d.vertices.clone(), 0..1);
     }
 }
 
@@ -258,10 +388,11 @@ fn pipeline(
     format: wgpu::TextureFormat,
     blend: Blend,
     cull: bool,
+    mirrored: bool,
 ) -> wgpu::RenderPipeline {
     let (color_blend, depth_write) = match blend {
         Blend::Opaque | Blend::Cutout => (None, true),
-        Blend::Alpha => (Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), false),
+        Blend::Alpha | Blend::Water => (Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), false),
         Blend::Additive => (
             Some(wgpu::BlendState {
                 color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
@@ -270,9 +401,14 @@ fn pipeline(
             false,
         ),
     };
+    let front_face = match (mirrored, level::FRONT_FACE) {
+        (false, f) => f,
+        (true, wgpu::FrontFace::Ccw) => wgpu::FrontFace::Cw,
+        (true, wgpu::FrontFace::Cw) => wgpu::FrontFace::Ccw,
+    };
     let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2, 3 => Float32x2, 4 => Float32x2];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(&format!("level {blend:?}{}", if cull { " culled" } else { "" })),
+        label: Some(&format!("level {blend:?}{}{}", if cull { " culled" } else { "" }, if mirrored { " mirrored" } else { "" })),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -286,7 +422,7 @@ fn pipeline(
         },
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
-            front_face: level::FRONT_FACE,
+            front_face,
             cull_mode: cull.then_some(wgpu::Face::Back),
             ..Default::default()
         },

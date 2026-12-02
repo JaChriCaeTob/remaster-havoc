@@ -62,6 +62,22 @@ impl TextureData {
         TextureData { format: wgpu::TextureFormat::Rgba8Unorm, width: 1, height: 1, mips: vec![rgba.to_vec()], alpha: AlphaUse::None }
     }
 
+    /// The texture's average colour (over its full-size level), for RGBA data.
+    pub fn average_color(&self) -> Option<[f32; 3]> {
+        let first = self.mips.first()?;
+        if self.format != wgpu::TextureFormat::Rgba8Unorm || first.len() < 4 {
+            return None;
+        }
+        let mut sum = [0u64; 3];
+        for px in first.chunks_exact(4) {
+            for k in 0..3 {
+                sum[k] += px[k] as u64;
+            }
+        }
+        let n = (first.len() / 4) as f32 * 255.0;
+        Some(sum.map(|s| s as f32 / n))
+    }
+
     pub fn upload(&self, device: &wgpu::Device, queue: &wgpu::Queue, label: &str) -> wgpu::Texture {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),

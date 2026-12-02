@@ -11,6 +11,9 @@ struct Camera {
     // near, far, amount at near, amount from far on
     fog: vec4<f32>,
     background: vec4<f32>,
+    // xyz: normal, w: distance; points with dot(normal, p) < distance are
+    // cut away (reflection pass); a zero normal keeps everything
+    clip: vec4<f32>,
 };
 
 struct Material {
@@ -19,6 +22,9 @@ struct Material {
     // x: layer count, y: layer 1 operation,
     // z: blending (0 none or cut-out, 1 additive, 2 alpha)
     params: vec4<u32>,
+    // modern water (see water.wgsl)
+    water: vec4<f32>,
+    water2: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -106,6 +112,9 @@ fn fog_amount(world: vec3<f32>) -> f32 {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    if (dot(camera.clip.xyz, in.world) < camera.clip.w) {
+        discard;
+    }
     let s = shade(in);
     let c = s.color;
     let fog = fog_amount(in.world);

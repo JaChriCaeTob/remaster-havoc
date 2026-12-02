@@ -25,6 +25,11 @@ pub struct Display {
     pub vsync: bool,
     /// Size of menus and text relative to the default.
     pub ui_scale: f32,
+    /// Modern looks for the materials listed in `materials.toml` (water);
+    /// off draws every material as the original did.
+    pub modern_materials: bool,
+    /// Small ripples now and then on modern water, as from insects or drips.
+    pub ambient_ripples: bool,
 }
 
 impl Default for Settings {
@@ -35,7 +40,7 @@ impl Default for Settings {
 
 impl Default for Display {
     fn default() -> Self {
-        Self { fullscreen: false, vsync: true, ui_scale: 1.0 }
+        Self { fullscreen: false, vsync: true, ui_scale: 1.0, modern_materials: true, ambient_ripples: true }
     }
 }
 

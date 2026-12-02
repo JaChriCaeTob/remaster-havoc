@@ -62,6 +62,11 @@ impl Rework {
         self.root.join("text.toml")
     }
 
+    /// Modern material entries (see `crate::modern`).
+    pub fn materials_file(&self) -> PathBuf {
+        self.root.join("materials.toml")
+    }
+
     /// Where the reworked version of a texture lives (whether or not it exists).
     pub fn path_for(&self, archive: &str, entry_path: &str) -> PathBuf {
         let family = if archive.starts_with("vignette") { "vignettes" } else { "textures" };

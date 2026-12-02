@@ -1,0 +1,58 @@
+# Modern looks for the game's materials, chosen by the texture on a
+# material's first layer (its path in the texture archives).
+#
+# kind = "water": a physically based water surface instead of the original
+# texture: real reflections, depth (you see into shallow water, deep water
+# turns to the water's colour), waves that follow the original's flow
+# direction, foam at the shore and ripples where something touches it.
+#
+#   clarity   how far you see into the water, in game units (Rayman is
+#             about 2 units tall). Small for murky water.
+#   waves     wave strength, 0 to 1
+#   color     the water's colour; by default the average colour of the
+#             original texture
+#
+# Add or replace entries in rework/materials.toml (same `texture` replaces).
+# Switch the modern looks off in Options → Display.
+
+# Bégoniax's bayou (swamp_60, swamp_81–83)
+[[material]]
+texture = "maraisbego/mar_eau2.gf"
+kind = "water"
+clarity = 1.5
+waves = 0.35
+
+# ponds and the lake in the moor (moor_00, moor_19, moor_30)
+[[material]]
+texture = "lande/lan_water00.gf"
+kind = "water"
+clarity = 5.0
+waves = 0.5
+
+# moor_60
+[[material]]
+texture = "lande/lan_water60.gf"
+kind = "water"
+clarity = 4.0
+waves = 0.4
+
+# forest rivers (wood_10, commando, intro_15)
+[[material]]
+texture = "wood/wood_water04.gf"
+kind = "water"
+clarity = 3.0
+waves = 0.6
+
+# the river at night (intro_10, menumap)
+[[material]]
+texture = "wood/wood_water05_night.gf"
+kind = "water"
+clarity = 2.5
+waves = 0.5
+
+# the tower's pool (tower_30)
+[[material]]
+texture = "tower/tow_water04.gf"
+kind = "water"
+clarity = 3.0
+waves = 0.4
