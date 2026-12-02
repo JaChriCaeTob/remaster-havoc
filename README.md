@@ -473,6 +473,15 @@ switch away:
 | Game flow | 7 | Widescreen HUD that scales (not pushed down on 16:9), checkpoints and saving anywhere, level and chapter replay, a speedrun timer, photo mode (the free camera), accessibility: subtitles, colour-blind-friendly lums, assist options. |
 | Playable | 8 | Controller support with button prompts, full rebinding (several keys per action, mouse buttons), a modding guide for reworks and materials. |
 
+Planned for later, from the level lights (see Level lights):
+
+- Lights that flicker and switch on and off. Each light already carries an
+  intensity (0 or 1); the AI scripts of step 4 change it.
+- Cloth, plants and water in the lights' shadow maps (only the level's static
+  geometry and the characters cast now).
+- Characters and water lit by the same per-pixel lights. Characters keep their
+  per-vertex lighting from the sector lights, and water has none.
+
 Planned for later: a **compressed texture cache**. Reworked PNGs stay the
 format you edit; the engine converts each one once to a GPU-compressed format
 (BC7, with mipmaps) in a cache folder and converts it again only when the PNG
