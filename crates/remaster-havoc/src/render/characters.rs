@@ -5,7 +5,7 @@
 //! Characters are lit by the lights of the sector they stand in
 //! (`lighting.rs`), vertex by vertex.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use glam::{Mat4, Vec3};
@@ -44,6 +44,9 @@ pub struct CharacterSceneData {
     banks: Vec<AnimBank>,
     characters: Vec<CharacterModel>,
     meshes: HashMap<Ptr, CharacterMesh>,
+    /// The always pool's templates: never drawn themselves, only their
+    /// copies made during play.
+    templates: HashSet<NodeId>,
     lighting: Lighting,
 }
 
@@ -51,6 +54,10 @@ pub struct CharacterSceneData {
 /// where it stands once the simulation moves it.
 #[derive(Debug, Clone, Copy)]
 pub struct CharacterRuntime {
+    /// The scene node it stands for: copies of a template share its node.
+    node: NodeId,
+    /// Index into the models (none: nothing to draw).
+    model: Option<usize>,
     state: Option<Ptr>,
     frame: f32,
     /// Instead of where the level put it.
@@ -63,7 +70,12 @@ pub struct CharacterRuntime {
 impl CharacterRuntime {
     /// Takes over what the simulation says the character does.
     pub fn set(&mut self, state: Option<Ptr>, frame: f32, transform: Mat4, visible: bool, internal_light: Option<(Vec3, Vec3, Vec3)>) {
-        *self = CharacterRuntime { state, frame, transform: Some(transform), visible, internal_light };
+        *self = CharacterRuntime { node: self.node, model: self.model, state, frame, transform: Some(transform), visible, internal_light };
+    }
+
+    /// The scene node it stands for.
+    pub fn node(&self) -> NodeId {
+        self.node
     }
 }
 
@@ -117,7 +129,8 @@ impl CharacterSceneData {
             );
         }
         let characters_list = characters.characters.into_iter().filter(|c| c.objects.iter().any(|o| o.is_some())).collect();
-        CharacterSceneData { banks: characters.banks, characters: characters_list, meshes, lighting: Lighting::default() }
+        let templates = level.always.templates.iter().map(|&(_, node)| node).collect();
+        CharacterSceneData { banks: characters.banks, characters: characters_list, meshes, templates, lighting: Lighting::default() }
     }
 
     pub fn count(&self) -> usize {
@@ -134,9 +147,21 @@ impl CharacterSceneData {
         self.lighting = lighting;
     }
 
-    /// Every character in its current state, at the start of its animation.
+    /// Every character in its current state, at the start of its
+    /// animation (the templates hidden).
     pub fn start(&self) -> Vec<CharacterRuntime> {
-        self.characters.iter().map(|c| CharacterRuntime { state: c.state.or_else(|| c.states.keys().next().copied()), frame: 0.0, transform: None, visible: true, internal_light: None }).collect()
+        (0..self.characters.len()).map(|i| self.runtime(Some(i), self.characters[i].node, !self.templates.contains(&self.characters[i].node))).collect()
+    }
+
+    fn runtime(&self, model: Option<usize>, node: NodeId, visible: bool) -> CharacterRuntime {
+        let state = model.map(|m| &self.characters[m]).and_then(|c| c.state.or_else(|| c.states.keys().next().copied()));
+        CharacterRuntime { node, model, state, frame: 0.0, transform: None, visible, internal_light: None }
+    }
+
+    /// A character for a copy of the template at `node`, hidden until the
+    /// simulation places it (templates without a mesh draw nothing).
+    pub fn copy_of(&self, node: NodeId) -> CharacterRuntime {
+        self.runtime(self.characters.iter().position(|c| c.node == node), node, false)
     }
 
     /// The scene nodes the characters stand for, in the order of the runtimes.
@@ -146,7 +171,8 @@ impl CharacterSceneData {
 
     /// Advances the animations by `dt` seconds, for when no simulation does.
     pub fn advance(&self, runtime: &mut [CharacterRuntime], dt: f32) {
-        for (model, rt) in self.characters.iter().zip(runtime.iter_mut()) {
+        for rt in runtime.iter_mut() {
+            let Some(model) = rt.model.map(|m| &self.characters[m]) else { continue };
             let bank = &self.banks[model.bank];
             let Some(state) = rt.state.and_then(|s| model.states.get(&s)) else { continue };
             let Some(animation) = state.animation.map(|a| a as usize) else { continue };
@@ -169,10 +195,11 @@ impl CharacterSceneData {
     pub fn pose(&self, runtime: &[CharacterRuntime]) -> (Vec<Vertex>, Vec<PosedDraw>) {
         let mut vertices = Vec::new();
         let mut draws = Vec::new();
-        for (model, rt) in self.characters.iter().zip(runtime.iter()) {
+        for rt in runtime {
             if !rt.visible {
                 continue;
             }
+            let Some(model) = rt.model.map(|m| &self.characters[m]) else { continue };
             let bank = &self.banks[model.bank];
             let Some(state) = rt.state.and_then(|s| model.states.get(&s)) else { continue };
             let Some(animation) = state.animation.map(|a| a as usize) else { continue };

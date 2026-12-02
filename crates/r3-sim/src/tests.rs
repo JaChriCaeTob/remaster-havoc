@@ -8,7 +8,7 @@ use r3_data::level::ai::{Ai, AiModel, Behavior, DsgEntry, DsgLayout, DsgType, Ds
 use r3_data::level::ai_names as names;
 use r3_data::level::memory::{FileId, Ptr};
 
-use crate::world::{ActorInit, Parts, StateInfo};
+use crate::world::{ActorInit, GameInit, Parts, StateInfo};
 use crate::{Value, World};
 
 fn ptr(n: u32) -> Ptr {
@@ -124,6 +124,8 @@ fn world(model: AiModel, first: u32, count: usize, vars: &[DsgType], states: Has
             transform: Mat4::from_translation(Vec3::new(i as f32 * 10.0, 0.0, 0.0)),
             state: states.keys().min().copied(),
             active: true,
+            template: false,
+            game: GameInit::default(),
         })
         .collect();
     World::from_parts(Parts { ai, actors, states, waypoints: HashMap::new(), graphs: HashMap::new(), spos: vec![], texts: vec![], seed: 7 })
@@ -432,6 +434,55 @@ fn generated_objects_come_from_the_pool_of_their_kind() {
     w.actors[0].mind.as_mut().unwrap().vars[0] = Value::NOBODY;
     ticks(&mut w, 1);
     assert_eq!(v(&w, 0, 0), Value::NOBODY);
+}
+
+#[test]
+fn copies_of_an_always_template_take_the_pools_slots() {
+    // actor 0 generates copies of actor 1, a template of the always pool, every tick
+    let template = pointer(NodeKind::PersoRef, ptr(0x1100));
+    let body = vec![set(var(0), func("GenerateObject", vec![template, vec3(1.0, 2.0, 3.0)]))];
+    let vars = [DsgType::Perso];
+    let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 2, &vars, HashMap::new());
+    w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[1].template = true;
+    w.actors[1].active = false;
+    w.always_slots = vec![ptr(0x9000), ptr(0x9080)];
+    ticks(&mut w, 1);
+    // a copy in the first slot, named by the slot's character
+    assert_eq!(w.actors.len(), 3);
+    assert_eq!(v(&w, 0, 0), Value::Ptr(Some(ptr(0x9000))));
+    assert_eq!((w.actors[2].slot, w.actors[2].active, w.actors[2].position()), (Some(0), true, Vec3::new(1.0, 2.0, 3.0)));
+    assert!(!w.actors[1].active, "the template itself never plays");
+    ticks(&mut w, 2);
+    // the second slot, then none is free
+    assert_eq!(w.actors.len(), 4);
+    assert_eq!(v(&w, 0, 0), Value::NOBODY);
+    // a copy that ended gives its slot to the next
+    w.actors[2].active = false;
+    ticks(&mut w, 1);
+    assert_eq!(w.actors.len(), 4);
+    assert_eq!(v(&w, 0, 0), Value::Ptr(Some(ptr(0x9000))));
+    assert!(w.actors[2].active);
+}
+
+#[test]
+fn a_mind_sleeps_beyond_its_too_far_limit_unless_always_active() {
+    let body = vec![op("Operator_PlusPlusAffect", vec![var(0)])];
+    let vars = [DsgType::Int];
+    let mut w = world(model(vec![behavior(1, vec![body])], vec![], &vars), 1, 3, &vars, HashMap::new());
+    // actor 0 is the player; 1 stands 10 away with a limit of 5, 2 too but always active
+    w.main_actor = Some(0);
+    for a in [1, 2] {
+        w.actors[a].too_far = 5.0;
+        w.actors[a].set_position(Vec3::new(10.0, 0.0, 0.0));
+    }
+    w.actors[2].always_active = true;
+    ticks(&mut w, 2);
+    assert_eq!([v(&w, 0, 0), v(&w, 1, 0), v(&w, 2, 0)], [Value::Int(2), Value::Int(0), Value::Int(2)]);
+    // the player comes near
+    w.actors[0].set_position(Vec3::new(6.0, 0.0, 0.0));
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 1, 0), Value::Int(1));
 }
 
 fn vec3(x: f32, y: f32, z: f32) -> T {

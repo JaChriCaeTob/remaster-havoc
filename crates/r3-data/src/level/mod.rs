@@ -19,7 +19,8 @@
 //! 3 × object type name lists (family, model, instance): ptr first, ptr last, u32 count
 //! ptr light, ptr character launching sound events, 2 × ptr collision geometry
 //! without transit: u32
-//! list ?, list families, list always active characters
+//! list ?, list families, list always active characters (entries `ptr next,
+//! ptr previous, ptr header, ptr character, u32`)
 //! without transit: list main characters
 //! 4 × u32, ptr cinematics manager, u8, u8 IPO RLI table count, u16
 //! ptr tagged faces table, u32 count, 2 × ptr collision geometry
@@ -38,6 +39,12 @@
 //!
 //! A list is `ptr first, ptr last, u32 count`. Object type names are nodes of
 //! `ptr next, ptr previous, ptr header, ptr name, u8, u8 id, u16`.
+//!
+//! The always pool: the spawnable characters are a list of `ptr next, ptr
+//! previous, ptr header, u32 number, ptr character`; the first always block
+//! holds `always count` reusable super objects of 0x80 bytes, each of type
+//! character with character data of its own (measured: the pointer fields
+//! repeat every 0x80 bytes in every level).
 
 pub mod ai;
 pub mod ai_names;
@@ -56,7 +63,7 @@ use std::path::Path;
 
 use fix::Fix;
 use memory::{Cursor, FileId, ListHeader, Memory, Ptr, Transform};
-use scene::{Roots, Scene, SceneReader};
+use scene::{NodeId, NodeKind, Roots, Scene, SceneReader};
 
 use crate::Result;
 
@@ -183,12 +190,33 @@ pub struct LevelHeader {
     pub overlight: Option<TextureInfo>,
     pub spawnable: ListHeader,
     pub always_count: u32,
+    /// Where the always pool's reusable blocks start: `always_count` empty
+    /// super objects, then two blocks raymap doesn't name.
+    pub always_blocks: [Option<Ptr>; 3],
+    /// The characters whose minds run wherever the main character is
+    /// (Rayman, the camera, the global managers, some lums).
+    pub always_active: Vec<Ptr>,
     pub visual_materials: u32,
     pub cinematics: Option<Ptr>,
     /// Where the fix's characters stand in this level.
     pub fix_character_placements: Vec<(Ptr, Transform)>,
     pub animation_bank: Option<Ptr>,
 }
+
+/// The always pool: characters a level keeps ready for scripts to generate
+/// (`GenerateObject`) instead of placing them, such as the copy of a lum that
+/// flies to Rayman. An instance takes one of the slots while it exists.
+#[derive(Debug, Clone, Default)]
+pub struct Always {
+    /// The templates: their number in the pool and their scene node, a node
+    /// of its own outside the scene's hierarchy.
+    pub templates: Vec<(u32, NodeId)>,
+    /// The character data of each slot, which an instance in it takes as its own.
+    pub slots: Vec<Ptr>,
+}
+
+/// Bytes between the always pool's reusable super objects.
+const ALWAYS_SLOT_SIZE: u32 = 0x80;
 
 /// A loaded level.
 pub struct Level {
@@ -199,6 +227,7 @@ pub struct Level {
     pub object_types: ObjectTypes,
     pub families: Vec<Family>,
     pub scene: Scene,
+    pub always: Always,
 }
 
 impl Level {
@@ -241,9 +270,7 @@ impl Level {
         let _first_submap_position = c.ptr()?;
         let always_count = c.u32()?;
         let spawnable = c.list()?;
-        for _ in 0..3 {
-            c.ptr()?;
-        }
+        let always_blocks = [c.ptr()?, c.ptr()?, c.ptr()?];
 
         let mut object_types = ObjectTypes::default();
         for table in &mut object_types.tables {
@@ -260,7 +287,7 @@ impl Level {
         }
         c.list()?;
         let families_list = c.list()?;
-        c.list()?; // always active characters
+        let always_active_list = c.list()?;
         if !has_transit {
             c.list()?; // main characters
         }
@@ -309,6 +336,7 @@ impl Level {
         }
 
         let families = read_families(&memory, families_list, &object_types)?;
+        let always_active = read_always_active(&memory, always_active_list)?;
 
         let mut reader = SceneReader::new(&memory, &object_types);
         let roots = Roots {
@@ -319,6 +347,10 @@ impl Level {
             actual_world: reader.root(actual_world)?,
         };
         reader.set_roots(roots);
+        let mut always = Always { slots: read_always_slots(&memory, always_blocks[0], always_count)?, ..Always::default() };
+        for (number, character) in read_spawnable(&memory, spawnable)? {
+            always.templates.push((number, reader.template(character)?));
+        }
         let scene = reader.finish();
 
         let header = LevelHeader {
@@ -329,12 +361,14 @@ impl Level {
             overlight,
             spawnable,
             always_count,
+            always_blocks,
+            always_active,
             visual_materials,
             cinematics,
             fix_character_placements,
             animation_bank,
         };
-        Ok(Level { name: name.to_string(), memory, fix, header, object_types, families, scene })
+        Ok(Level { name: name.to_string(), memory, fix, header, object_types, families, scene, always })
     }
 
     /// The textures this level can use: the fix's, then its own.
@@ -365,6 +399,53 @@ fn read_object_types(mem: &Memory, list: ListHeader) -> Result<Vec<ObjectType>> 
         out.push(ObjectType { name, id });
     }
     Ok(out)
+}
+
+/// The always active characters: entries of `ptr next, ptr previous, ptr
+/// header, ptr character, u32`.
+fn read_always_active(mem: &Memory, list: ListHeader) -> Result<Vec<Ptr>> {
+    let mut out = Vec::with_capacity(list.count as usize);
+    let mut next = list.head;
+    for _ in 0..list.count {
+        let Some(at) = next else { break };
+        let mut c = mem.cursor(at);
+        next = c.ptr()?;
+        c.ptr()?;
+        c.ptr()?;
+        out.push(c.ptr_some("always active character")?);
+    }
+    Ok(out)
+}
+
+/// The spawnable characters: (number in the pool, character).
+fn read_spawnable(mem: &Memory, list: ListHeader) -> Result<Vec<(u32, Ptr)>> {
+    let mut out = Vec::with_capacity(list.count as usize);
+    let mut next = list.head;
+    for _ in 0..list.count {
+        let Some(at) = next else { break };
+        let mut c = mem.cursor(at);
+        next = c.ptr()?;
+        c.ptr()?;
+        c.ptr()?; // the list
+        let number = c.u32()?;
+        out.push((number, c.ptr_some("spawnable character")?));
+    }
+    Ok(out)
+}
+
+/// The character data of each of the always pool's reusable super objects.
+fn read_always_slots(mem: &Memory, first: Option<Ptr>, count: u32) -> Result<Vec<Ptr>> {
+    let Some(first) = first else { return Ok(Vec::new()) };
+    (0..count)
+        .map(|i| {
+            let at = first.add(i * ALWAYS_SLOT_SIZE);
+            let mut c = mem.cursor(at);
+            match NodeKind::from_code(c.u32()?) {
+                NodeKind::Character => c.ptr_some("always slot character"),
+                other => Err(crate::Error::Format(format!("always slot at {at} is a {}, not a character", other.label()))),
+            }
+        })
+        .collect()
 }
 
 fn read_families(mem: &Memory, list: ListHeader, types: &ObjectTypes) -> Result<Vec<Family>> {

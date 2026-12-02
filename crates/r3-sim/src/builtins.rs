@@ -126,8 +126,8 @@ impl World {
             "CheckActionEnd" | "CheckAnimEnd" => self.actors[me].action_ended,
             "IsCustomBitSet" => u32::try_from(arg(0).int()).ok().is_some_and(|b| b < 64 && (self.actors[me].custom_bits >> b) & 1 == 1),
             "IsCurrentStateCustomBitSet" => self.actors[me].state.and_then(|s| self.states.get(&s)).is_some_and(|s| s.custom_bits as i32 & arg(0).int() != 0),
-            // far from the player: every character stays active
-            "IsTooFar" => false,
+            // beyond the too-far limit from the main character
+            "IsTooFar" => self.too_far(me),
             "IsTimeElapsed" => (self.clock.time_ms as i64) - (arg(0).int() as i64) >= arg(1).int() as i64,
             "HasTheCapability" => {
                 let (v, m) = (arg(0).int(), arg(1).int());

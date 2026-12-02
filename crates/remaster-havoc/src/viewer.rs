@@ -87,6 +87,8 @@ pub struct LevelView {
     held_stick: Option<[f32; 2]>,
     /// Where to put Rayman once his scripts have started (Shift+P).
     teleport: Option<Vec3>,
+    /// Since when (simulation ms) Rayman has stood still, for the teleport.
+    still_since: Option<u32>,
     /// Why playing couldn't start, shown for a moment.
     play_note: Option<(String, Instant)>,
 }
@@ -126,6 +128,7 @@ impl LevelView {
             play_here_requested: false,
             held_stick: None,
             teleport: None,
+            still_since: None,
             play_note: None,
         }
     }
@@ -144,16 +147,25 @@ impl LevelView {
     }
 
     /// Puts Rayman on the ground under `from` (Shift+P, a debug teleport).
-    /// His scripts place him at the start of the level in their first
-    /// moments, so this waits until a second has passed.
+    /// His scripts place him at the start of the level and walk him in
+    /// first, so this waits until he has stood still on the ground for
+    /// half a second.
     fn bring_player_to(&mut self, from: Vec3) -> bool {
         let State::Ready(scene) = &mut self.state else { return false };
         let Some(world) = scene.world_mut() else { return false };
-        if world.clock.time_ms < 1000 {
+        let Some(a) = world.main_actor else { return false };
+        let actor = &world.actors[a];
+        let still = actor.motion.report.ground.is_some() && actor.speed.length() < 0.01;
+        let now = world.clock.time_ms;
+        let since = if still { *self.still_since.get_or_insert(now) } else { now };
+        if !still {
+            self.still_since = None;
+        }
+        if now < 1000 || now - since < 500 {
             self.teleport = Some(from);
             return true;
         }
-        let Some(a) = world.main_actor else { return false };
+        self.still_since = None;
         let Some(hit) = world.collision.ray(from, from - Vec3::Z * 200.0, true) else {
             self.play_note = Some(("No ground under the camera to put Rayman on".to_owned(), Instant::now()));
             return false;

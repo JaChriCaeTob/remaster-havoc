@@ -91,8 +91,9 @@ ripples modern water.
 
 `--view <level> --play` starts playing right away; `--play-here` (after
 `--camera …`) first puts Rayman on the ground under the camera, a debug
-teleport (his intro script places him at the start in its first second,
-so the teleport waits for it). `--stick x,y` holds the stick (right,
+teleport (his intro scripts place him at the start and walk him into the
+level, so the teleport waits until he has stood still on the ground for
+half a second). `--stick x,y` holds the stick (right,
 forward) while playing, for checking movement without input. Rebinding and
 controllers come later (step 8).
 
@@ -330,6 +331,29 @@ doesn't say is guessed from how its scripts use the calls: the modes of
 `ChangeTypeOfWP` (0 takes kinds away, 1 sets, 4 adds, 5 restores), which arcs a
 walker may take, and `CollisionWP` (inside the waypoint's radius).
 
+**Who thinks.** A character's mind runs while it is *always active* (the
+always-active flag of its game info, or the level's list of always-active
+characters: Rayman, the camera, the global character, directors, a few
+generators) or while the main character is within its *too-far limit* (most
+characters 70 units, Rayman 100; scripts change it with `ChangeTooFarLimit`,
+and `IsTooFar` asks it). Farther away the mind sleeps and the animation goes
+on. Some characters rely on this: a health lum (limit 5) has no distance test
+of its own and gives its health as soon as it thinks. Hit points come from
+the game info too (`GetHitPoints`, `SetHitPoints` and the maximum: 40 for
+Rayman and the global character, which keeps the health the HUD shows).
+
+**Characters made during play.** Every level has an *always* pool: templates
+(Rayman's fist, the flying lum of a picked-up score gem, dark lums,
+projectiles; 441 in all levels) and 40 slots, each with its own character data.
+`GenerateObject` with a template takes a free slot: the copy gets the
+template's mind, states and look, starts from its first rule where it is
+generated, and scripts name it by its slot. A copy that ends (`KillPerso`)
+frees its slot for the next; when none is free, an ended copy of another
+template is taken. The viewer draws the copies with their template's model.
+Picking up a score gem works this way: within reach of Rayman the gem makes
+a flying copy, which circles his head, adds the points (to the gratificator's
+variables) and rises away.
+
 **Internal lights.** The scripts never change the level's lights: no script of
 the game calls anything that switches or flickers a sector light (see Level
 lights). What they do call is `ActivateInternalLight` and
@@ -346,9 +370,14 @@ game's scripts make them (`run_level all` sums all levels), and the HUD of the
 viewer shows how many kinds there are. What doesn't work yet:
 
 - Hits between characters: the zones characters touch each other with
-  (`CollidePersoAllZDDWithPerso`, ZDD and ZDE; picking things up, as health,
-  goes through these) and the objects a character stands on or bumps into by
-  name (`GetSPO_GetCollidedSPO`). Step 5 continues with these.
+  (`CollidePersoAllZDDWithPerso`, ZDD and ZDE: punches, enemies, switches;
+  lums measure their distance themselves and work) and the objects a
+  character stands on or bumps into by name (`GetSPO_GetCollidedSPO`). Step 5
+  continues with these.
+- Lum trails: the generators that place rows of lums along a path keep them
+  as *cheap characters* (`CreateCheapCharacterList`, `TestCheapCharacterList`),
+  not done yet. The custom bits a character starts with aren't read yet
+  either (how the scripts number the bits isn't settled).
 - The game's camera calls `Cam_…` (the viewer's own camera follows Rayman),
   sound `SND_…` (step 6), and the
   HUD, text, cut scenes, score and effects (`LaunchAGO`, `JffTxt…`, `StartCine`,
@@ -366,10 +395,8 @@ viewer shows how many kinds there are. What doesn't work yet:
 - Functions whose use is still unclear: the unnamed ones, `GetTractionFactor`
   and the neighbouring `PS2_MagicBox…` calls.
 - Changing between actions is a cut, not a blend, and sub-animations don't play.
-- `SetBrainComputeFrequency` and the activation by distance (`IsTooFar`) are
-  ignored on purpose: every character thinks every tick (about 0.2 ms a tick
-  for the 224 characters of `wood_10`). The level-of-detail lists
-  (`SetCheapCharacter…`) are ignored too.
+- `SetBrainComputeFrequency` is ignored on purpose: an awake character thinks
+  every tick (about 0.2 ms a tick for all 224 characters of `wood_10`).
 
 ## Physics
 
@@ -675,6 +702,15 @@ the fog (colour, start and end distance, amount at both) and the background
 colour the screen is cleared to. The renderer uses the fog of the sector the
 camera is in (highest priority, then smallest), as raymap does.
 
+The always pool (`level/mod.rs`) hangs off the level header: a list of the
+templates (entries of next, previous, header, the template's number, its
+character), the always blocks, the first of which holds the 40 slots (super
+objects of 0x80 bytes, each a character with its own data), and the list of
+always-active characters (next, previous, header, character). A character's
+standard game info (`level/scene.rs`) has its custom bits at 0x20, flags at
+0x29 (0x40: always active), hit points and their maximum at 0x34 and 0x35,
+and the too-far limit at 0x37.
+
 ### Behaviour scripts (the AI)
 
 Each character with behaviour has a *brain*, which points to a *mind*: its model
@@ -718,7 +754,7 @@ way to check a reading against what a character is doing.
 2. Level geometry and a free camera to look around a level. **Done**: static geometry with its materials, baked light, reflective surfaces, animated textures, and sector fog with the background colour, for every level. (The PC levels have no lightmaps: no material uses the lightmap operation, and `lightmap/lm.tga` is a texture the engine fills at runtime.)
 3. Characters: meshes, skeletons and animation. **In progress**: every character with a model (3,256 in the 61 levels) is drawn in its current state with the game's skeletal animation (skinned on the CPU), looping and following each state's next state. Characters are lit by the lights of the sector they stand in (`render/lighting.rs`): its ambient light, its parallel lights (they shine along their Z axis), and the four strongest point lights at their place (spherical, hotspot and type 7 lights, full strength inside `near`, fading to nothing at `far`; the cone of spot lights is not read yet, so they act as point lights), shaded per vertex; light colours can exceed 1 or be negative, a dark light. Characters outside every sector with lights get a soft light from above. **Morph animation** (faces, mouths, wings that flap): an animation names, per channel and frame, up to ten *morph targets* with how far to go (0 to 1). A target is a *patch* in the character's object list (a visual set of kind 1: the mesh it applies to, and offsets for some of its vertices), so a morphed mesh is its vertices plus each target's offsets times its progress, applied before skinning; progress blends smoothly between frames. A test checks, for every morph in the 61 levels, that the target patches the mesh of the channel it morphs. **Shadows**: characters cast real-time shadows onto the level (`render/shadow.rs`, `shadow_map.rs`). The sun is the strongest parallel light of the sector the characters stand in (the sky light when there is none), and its share of the sector's light sets how dark a shadow is. Characters near the camera (within 90 units) are drawn into one 2048² depth map from the sun; the level shader looks it up with a nine-tap soft comparison and darkens what lies behind. The map is fitted to the characters in coarse steps and moved in whole texels, so edges don't crawl. Characters don't shadow themselves, and the level's own baked lighting casts nothing. Off with *Character shadows* in the options. The state changes come from the scripts (step 4); lip sync from the game's sound is still to do (step 6).
 4. The behaviour scripts (AI) as an interpreter. **Done** as far as scripts go (`r3-sim`, see Character scripts): all scripts of all 61 levels are read and run on a fixed 60 Hz clock, with suspending at waits, behaviour switches, loops, timers, characters generated from the pool of their kind, and the game's variables. Everything the scripts ask of the engine that belongs to a later step (collision, input, camera, sound, HUD, waypoint networks) does nothing and answers neutrally until then; the viewer counts those calls.
-5. Collision and physics; Rayman controls. **In progress**: the level's collision, bodies with gravity, the scripts' speeds and mechanics, the collision report, the game's input actions, colliders, animation events, movement taken from the animations, turning towards the stick, and playing Rayman in the viewer with a modern orbit camera (see Physics, Playing Rayman). Rayman walks into the level, then walks, runs, strafes, falls and jumps by his own scripts. Next: hits between characters (ZDD/ZDE zones: pickups such as health), the remaining movement (swimming, climbing, hanging, never-fall), the game's camera calls.
+5. Collision and physics; Rayman controls. **In progress**: the level's collision, bodies with gravity, the scripts' speeds and mechanics, the collision report, the game's input actions, colliders, animation events, movement taken from the animations, turning towards the stick, and playing Rayman in the viewer with a modern orbit camera (see Physics, Playing Rayman). Rayman walks into the level, then walks, runs, strafes, falls and jumps by his own scripts. Activation by distance, hit points and the always pool (characters made during play) are in: score gems and health lums are picked up. Next: hits between characters (ZDD/ZDE zones: punches, enemies), lum trails (cheap characters), the remaining movement (swimming, climbing, hanging, never-fall), the game's camera calls.
 6. Sound and music.
 7. Game flow: level transitions, saves, the HUD.
 8. Playable start to finish.

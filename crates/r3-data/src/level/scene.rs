@@ -26,7 +26,21 @@
 //! ```
 //!
 //! Its standard game info starts with three indices into the object type
-//! name tables (family, model, instance) and a pointer back to its node.
+//! name tables (family, model, instance) and a pointer back to its node:
+//!
+//! ```text
+//! 0x00 3 × u32 family, model, instance; 0x0C ptr node; 0x10 4 × u32
+//! 0x20 u32 custom bits, 0x24 u32 AI custom bits, 0x28 u8 platform type,
+//! 0x29 u8 flags (0x40 always active), 0x2A u8, u8 transparency zone,
+//! 0x2C u32 initial custom bits, 0x30 u32 initial AI custom bits,
+//! 0x34 u8 hit points, 0x35 u8 hit points max, 0x36 u8,
+//! 0x37 u8 too-far limit
+//! ```
+//!
+//! Up to 0x34 as raymap reads it. The hit points are 40 of 40 for Rayman
+//! and the global character (whose scripts refill them to 40), 3 of 3 for
+//! most others; the too-far limit is 5 for the health lums, whose scripts
+//! set 5 again, 70 for most characters and 100 for Rayman.
 //!
 //! Static geometry (IPO) data: `ptr physical object, ptr radiosity, u32,
 //! ptr portal camera, 3 × u32, 0x32 name`.
@@ -53,7 +67,7 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
-    fn from_code(code: u32) -> NodeKind {
+    pub(crate) fn from_code(code: u32) -> NodeKind {
         match code {
             0x1 => NodeKind::World,
             0x2 => NodeKind::Character,
@@ -93,6 +107,13 @@ pub struct CharacterInfo {
     pub data_3d: Option<Ptr>,
     pub dynamics: Option<Ptr>,
     pub collision: Option<Ptr>,
+    pub custom_bits: u32,
+    /// 0x40: always active, wherever the main character is.
+    pub flags: u8,
+    pub hit_points: u8,
+    pub hit_points_max: u8,
+    /// Its mind only runs within this distance of the main character.
+    pub too_far: u8,
 }
 
 pub type NodeId = usize;
@@ -246,6 +267,30 @@ impl<'a> SceneReader<'a> {
         Ok(id)
     }
 
+    /// A character of the always pool: a node of its own, outside the
+    /// hierarchy, whose `at` is the character itself (it has no super object).
+    pub fn template(&mut self, character: Ptr) -> Result<NodeId> {
+        if let Some(&id) = self.by_ptr.get(&character) {
+            return Ok(id);
+        }
+        let info = self.character(character)?;
+        let id = self.scene.nodes.len();
+        self.scene.nodes.push(Node {
+            at: character,
+            kind: NodeKind::Character,
+            data: Some(character),
+            transform: None,
+            flags: 0,
+            draw_flags: !0,
+            parent: None,
+            children: Vec::new(),
+            character: Some(info),
+            name: None,
+        });
+        self.by_ptr.insert(character, id);
+        Ok(id)
+    }
+
     fn character(&self, at: Ptr) -> Result<CharacterInfo> {
         let mut c = self.mem.cursor(at);
         let data_3d = c.ptr()?;
@@ -262,6 +307,16 @@ impl<'a> SceneReader<'a> {
             info.family = self.types.name(0, family);
             info.model = self.types.name(1, model);
             info.instance = self.types.name(2, instance);
+            s.skip(4 + 16)?;
+            info.custom_bits = s.u32()?;
+            s.u32()?;
+            s.u8()?;
+            info.flags = s.u8()?;
+            s.skip(2 + 4 + 4)?;
+            info.hit_points = s.u8()?;
+            info.hit_points_max = s.u8()?;
+            s.u8()?;
+            info.too_far = s.u8()?;
         }
         Ok(info)
     }

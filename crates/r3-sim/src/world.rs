@@ -43,6 +43,24 @@ pub struct Waypoint {
     pub radius: f32,
 }
 
+/// How a character plays, as its standard game info starts it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GameInit {
+    pub hit_points: i32,
+    pub hit_points_max: i32,
+    /// Its mind only runs within this distance of the main character (0:
+    /// anywhere).
+    pub too_far: f32,
+    /// Its mind runs wherever the main character is.
+    pub always_active: bool,
+}
+
+impl Default for GameInit {
+    fn default() -> GameInit {
+        GameInit { hit_points: 1, hit_points_max: 1, too_far: 0.0, always_active: false }
+    }
+}
+
 /// A character as the level places it.
 #[derive(Debug, Clone)]
 pub struct ActorInit {
@@ -56,6 +74,10 @@ pub struct ActorInit {
     pub state: Option<Ptr>,
     /// In the world that plays, not in the pool of characters waiting to be generated.
     pub active: bool,
+    /// A character of the always pool: it never plays itself, and
+    /// `GenerateObject` puts copies of it in the pool's slots.
+    pub template: bool,
+    pub game: GameInit,
 }
 
 /// What [`World::from_parts`] is made of.
@@ -146,6 +168,8 @@ pub struct MindState {
     /// The ones before them.
     pub prev_rule: Option<Ptr>,
     pub prev_reflex: Option<Ptr>,
+    /// The ones it starts with.
+    pub(crate) start: (Option<Ptr>, Option<Ptr>),
     pub vars: Vec<Value>,
     pub initial: Vec<Value>,
     /// Scripts that wait (`TIME_FrozenWait`...), by index in the behaviour.
@@ -192,8 +216,14 @@ pub struct Actor {
     pub range: (f32, f32),
     /// How far from the player it stays awake.
     pub too_far: f32,
+    /// Awake wherever the player is.
+    pub always_active: bool,
     /// Plays in the level; the others wait in the pool for `GenerateObject`.
     pub active: bool,
+    /// A template of the always pool (see [`ActorInit::template`]).
+    pub template: bool,
+    /// The always pool's slot a copy of a template is in.
+    pub slot: Option<usize>,
     pub mind: Option<MindState>,
     /// What of it touches the level, and how it moves.
     pub body: Option<Body>,
@@ -292,6 +322,9 @@ pub struct World {
     /// What the animations of states do at their frames (only states whose
     /// animation has events).
     pub(crate) state_events: HashMap<Ptr, Arc<[AnimEvent]>>,
+    /// The always pool's slots: the character data each copy of a template
+    /// takes as its own while it plays (see [`ActorInit::template`]).
+    pub(crate) always_slots: Vec<Ptr>,
     /// The animations, for where a channel is when an event happens.
     pub(crate) banks: Arc<Vec<AnimBank>>,
     pub waypoints: HashMap<Ptr, Waypoint>,
@@ -371,8 +404,16 @@ impl World {
                     }
                 }
             });
+            let game = GameInit {
+                hit_points: info.hit_points as i32,
+                hit_points_max: info.hit_points_max as i32,
+                too_far: info.too_far as f32,
+                always_active: info.flags & 0x40 != 0 || level.header.always_active.contains(&data),
+            };
             actors.push(ActorInit {
                 active: !inactive,
+                template: level.always.templates.iter().any(|&(_, t)| t == id),
+                game,
                 node: id,
                 data,
                 name: node.title(),
@@ -414,6 +455,7 @@ impl World {
         let mut world = World::from_parts(Parts { ai, actors, states, waypoints, graphs, spos, texts, seed });
         world.attach_physics(level);
         world.state_events = state_events;
+        world.always_slots = level.always.slots.clone();
         world.banks = Arc::new(characters.banks.clone());
         world
     }
@@ -466,12 +508,14 @@ impl World {
                 let convert = |values: &[DsgValue]| -> Vec<Value> { model.dsg.entries.iter().zip(values).map(|(e, v)| Value::from_dsg(e.ty, v, &texts)).collect() };
                 let vars = convert(&m.values);
                 let initial = if m.initial.is_empty() { vars.clone() } else { convert(&m.initial) };
+                let (rule, reflex) = (m.rule.or(m.default_rule), m.reflex.or(m.default_reflex));
                 Some(MindState {
                     model: m.model,
-                    rule: m.rule.or(m.default_rule),
-                    reflex: m.reflex.or(m.default_reflex),
+                    rule,
+                    reflex,
                     prev_rule: None,
                     prev_reflex: None,
+                    start: (rule, reflex),
                     vars,
                     initial,
                     rule_waits: Vec::new(),
@@ -497,16 +541,19 @@ impl World {
                 anim_rate: 1.0,
                 custom_bits: 0,
                 custom: HashMap::new(),
-                hit_points: 1,
-                hit_points_max: 1,
+                hit_points: init.game.hit_points,
+                hit_points_max: init.game.hit_points_max,
                 scale: Vec3::ONE,
                 spo_flags: 0,
                 internal_light: InternalLight::default(),
                 collider: None,
                 way: Way::default(),
                 range: (0.0, 0.0),
-                too_far: 0.0,
-                active: init.active,
+                too_far: init.game.too_far,
+                always_active: init.game.always_active,
+                active: init.active && !init.template,
+                template: init.template,
+                slot: None,
                 start: Start { state: init.state },
                 mind,
                 body: None,
@@ -533,6 +580,7 @@ impl World {
             main_actor,
             states,
             state_events: HashMap::new(),
+            always_slots: Vec::new(),
             banks: Arc::new(Vec::new()),
             waypoints,
             graphs,
@@ -588,15 +636,56 @@ impl World {
     /// Brings a character of the pool of `template`'s kind into the level at
     /// a place, as if it had just started. `None` when none is free.
     pub fn generate(&mut self, template: ActorId, at: Vec3) -> Option<ActorId> {
+        if self.actors[template].template {
+            return self.generate_copy(template, at);
+        }
         let (model, family) = {
             let t = &self.actors[template];
             (t.mind.as_ref().map(|m| m.model), t.family.clone())
         };
         let free = (0..self.actors.len()).find(|&i| {
             let a = &self.actors[i];
-            !a.active && a.family == family && a.mind.as_ref().map(|m| m.model) == model
+            !a.active && !a.template && a.family == family && a.mind.as_ref().map(|m| m.model) == model
         })?;
-        let a = &mut self.actors[free];
+        self.restart(free, at);
+        Some(free)
+    }
+
+    /// A copy of an always template in a slot of the pool: one of its
+    /// copies that ended, else a slot no copy has taken, else a copy of
+    /// another template that ended. `None` when all are playing.
+    fn generate_copy(&mut self, template: ActorId, at: Vec3) -> Option<ActorId> {
+        let node = self.actors[template].node;
+        let ended = |a: &Actor| !a.active && a.slot.is_some();
+        if let Some(i) = self.actors.iter().position(|a| ended(a) && a.node == node) {
+            self.restart(i, at);
+            return Some(i);
+        }
+        let taken: HashSet<usize> = self.actors.iter().filter_map(|a| a.slot).collect();
+        let (index, slot) = match (0..self.always_slots.len()).find(|s| !taken.contains(s)) {
+            Some(slot) => (self.actors.len(), slot),
+            None => {
+                let i = self.actors.iter().position(ended)?;
+                (i, self.actors[i].slot?)
+            }
+        };
+        let mut copy = self.actors[template].clone();
+        copy.template = false;
+        copy.slot = Some(slot);
+        copy.data = self.always_slots[slot];
+        if index == self.actors.len() {
+            self.actors.push(copy);
+        } else {
+            self.actors[index] = copy;
+        }
+        self.by_data.insert(self.always_slots[slot], index);
+        self.restart(index, at);
+        Some(index)
+    }
+
+    /// Puts a character back as it starts, playing at `at`.
+    fn restart(&mut self, i: ActorId, at: Vec3) {
+        let a = &mut self.actors[i];
         a.active = true;
         a.set_position(at);
         a.speed = Vec3::ZERO;
@@ -606,13 +695,33 @@ impl World {
         a.custom_bits = 0;
         a.custom.clear();
         a.collider = None;
+        a.prev_transform = a.transform;
         if let Some(m) = a.mind.as_mut() {
+            (m.rule, m.reflex) = m.start;
+            (m.prev_rule, m.prev_reflex) = (None, None);
             m.vars = m.initial.clone();
             m.rule_waits.clear();
             m.reflex_waits.clear();
             m.switches += 1;
         }
-        Some(free)
+    }
+
+    /// Farther from the main character than its too-far limit.
+    pub fn too_far(&self, a: ActorId) -> bool {
+        let actor = &self.actors[a];
+        match self.main_actor {
+            Some(m) if actor.too_far > 0.0 && m != a => actor.position().distance(self.actors[m].position()) > actor.too_far,
+            _ => false,
+        }
+    }
+
+    /// Whether a character's mind runs this tick: the always active ones
+    /// wherever the main character is, the others within their too-far
+    /// limit of it. The engine measures from the main character: the
+    /// health lums (limit 5) have no distance test of their own and give
+    /// health as soon as they think.
+    pub fn awake(&self, a: ActorId) -> bool {
+        self.actors[a].always_active || !self.too_far(a)
     }
 
     pub fn ai(&self) -> &Arc<Ai> {
@@ -634,7 +743,7 @@ impl World {
         }
         let ai = self.ai.clone();
         for a in 0..self.actors.len() {
-            if self.actors[a].mind.is_some() && self.actors[a].active {
+            if self.actors[a].mind.is_some() && self.actors[a].active && self.awake(a) {
                 self.run_mind(&ai, a);
             }
         }

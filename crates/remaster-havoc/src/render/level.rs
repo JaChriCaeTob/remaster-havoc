@@ -608,6 +608,11 @@ pub struct LevelScene {
     world: Option<World>,
     /// The actor of each character in `characters`.
     actor_of: Vec<Option<ActorId>>,
+    /// The characters the level places: after them come the copies the
+    /// simulation makes during play, one for each actor it adds.
+    level_characters: usize,
+    /// How many actors the simulation starts with.
+    level_actors: usize,
     /// Time not yet simulated, seconds.
     sim_time: f32,
     /// The characters follow their scripts (a setting).
@@ -718,6 +723,7 @@ impl LevelScene {
         let characters = data.characters.start();
         let world = data.world.take();
         let actor_of = data.characters.nodes().iter().map(|n| world.as_ref().and_then(|w| w.actor_for_node(*n))).collect();
+        let (level_characters, level_actors) = (characters.len(), world.as_ref().map_or(0, |w| w.actors.len()));
         let lights = SceneLights::new(device, queue, &renderer.lights, std::mem::take(&mut data.lights));
         let mut scene = LevelScene {
             vertex_buffer,
@@ -735,6 +741,8 @@ impl LevelScene {
             characters,
             world,
             actor_of,
+            level_characters,
+            level_actors,
             sim_time: 0.0,
             ai_on: true,
             static_draws: 0,
@@ -931,9 +939,18 @@ impl LevelScene {
             // too slow to catch up: drop the backlog
             self.sim_time = 0.0;
         }
+        // characters made during play (copies of the always templates)
+        for a in self.level_actors + self.characters.len() - self.level_characters..world.actors.len() {
+            self.characters.push(self.data.characters.copy_of(world.actors[a].node));
+            self.actor_of.push(Some(a));
+        }
         for (rt, actor) in self.characters.iter_mut().zip(&self.actor_of) {
             if let Some(a) = *actor {
                 let actor = &world.actors[a];
+                if rt.node() != actor.node {
+                    // its slot went to a copy of another template
+                    *rt = self.data.characters.copy_of(actor.node);
+                }
                 let light = &actor.internal_light;
                 let internal = (light.mode != 0).then_some((light.ambient, light.direction, light.color));
                 rt.set(actor.state, world.display_frame(a, self.sim_time), world.display_transform(a, self.sim_time, SIM_STEP), actor.visible(), internal);
@@ -945,6 +962,11 @@ impl LevelScene {
     /// Whether the characters follow their scripts or just play their animations.
     pub fn set_character_ai(&mut self, on: bool) {
         self.ai_on = on;
+        if !on {
+            // the copies made during play wait for the scripts to come back
+            self.characters.truncate(self.level_characters);
+            self.actor_of.truncate(self.level_characters);
+        }
     }
 
     /// The simulation, for looking at what the characters think.
