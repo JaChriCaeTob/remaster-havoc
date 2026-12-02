@@ -39,6 +39,9 @@
 //! A list is `ptr first, ptr last, u32 count`. Object type names are nodes of
 //! `ptr next, ptr previous, ptr header, ptr name, u8, u8 id, u16`.
 
+pub mod ai;
+pub mod ai_names;
+pub mod ai_text;
 pub mod anim;
 pub mod character;
 pub mod fix;
