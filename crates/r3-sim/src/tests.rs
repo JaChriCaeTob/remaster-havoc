@@ -1007,3 +1007,83 @@ fn cheap_character_list_picks_up_nearest_item_and_reactivates_on_timer() {
     ticks(&mut w, 1);
     assert_eq!(v(&w, 0, 1), Value::Int(0));
 }
+
+#[test]
+fn zdm_conditions_hands_point_and_climbing_stick_work() {
+    use crate::dynamics::{Body, BodySphere, Touch};
+    use r3_data::level::collision::flags as surface;
+
+    let me = || keyword("Me", vec![]);
+    let body = vec![
+        set(var(0), cond("ZDMCollideWithGround", vec![int(0x0008)])),
+        set(var(1), cond("IsZDMCollideWithWall", vec![int(0x0040)])),
+        set(var(2), cond("IsZDMCollideWithCeiling", vec![int(0x0020)])),
+        set(var(3), func("GetHandsCollidePoint", vec![])),
+        set(var(4), func("LitPositionZDM", vec![int(2)])),
+        set(var(5), func("LitDimensionZDM", vec![int(2)])),
+        proc("SetZDMSizeSphere", vec![int(2), real(0.75)]),
+        proc("FixePositionZDM", vec![me(), int(2), vec3(0.0, 0.0, 2.5)]),
+        set(var(6), func("LitPositionZDM", vec![int(2)])),
+        set(var(7), func("LitDimensionZDM", vec![int(2)])),
+        proc("ReadAnalogJoystick", vec![int(0), real(25.0), real(1.0), real(0.0), real(0.0), int(2), int(0), int(0)]),
+        set(var(8), field("PadGlobalVector")),
+        set(var(9), func("GetSPO_GetCollidedSPO", vec![])),
+    ];
+    let vars = [
+        DsgType::Boolean,
+        DsgType::Boolean,
+        DsgType::Boolean,
+        DsgType::Vector,
+        DsgType::Vector,
+        DsgType::Vector,
+        DsgType::Vector,
+        DsgType::Vector,
+        DsgType::Vector,
+        DsgType::SuperObject,
+    ];
+    let mut w = world(model(vec![behavior(1, vec![body])], vec![], &vars), 1, 1, &vars, HashMap::new());
+    w.main_actor = Some(0);
+    w.spos.push(crate::Spo { node: 9, at: ptr(0x900), world: Mat4::IDENTITY, rest: Mat4::IDENTITY, flags: 0, version: 0 });
+    w.actors[0].body = Some(Body {
+        spheres: vec![
+            BodySphere { centre: Vec3::new(0.0, 0.0, 0.8), radius: 0.8, flags: 0x4001 },
+            BodySphere { centre: Vec3::new(0.0, 0.0, 2.2), radius: 0.5, flags: 0x0000 },
+        ],
+    });
+    w.actors[0].motion.report.ground = Some(Touch {
+        point: Vec3::new(1.0, 2.0, 3.0),
+        normal: Vec3::Z,
+        flags: surface::GRABBABLE_LEDGE,
+        zdm_flags: 0x0008,
+        ai_type: 0,
+        mover: Some(0),
+    });
+    w.actors[0].motion.report.wall = Some(Touch {
+        point: Vec3::ZERO,
+        normal: -Vec3::X,
+        flags: surface::CLIMBABLE_WALL,
+        zdm_flags: 0,
+        ai_type: 0,
+        mover: None,
+    });
+    w.actors[0].motion.report.ceiling = Some(Touch {
+        point: Vec3::ZERO,
+        normal: -Vec3::Z,
+        flags: surface::HANGABLE_CEILING,
+        zdm_flags: 0,
+        ai_type: 0,
+        mover: None,
+    });
+    w.input.stick = [0.0, 1.0];
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), Value::Bool(true));
+    assert_eq!(v(&w, 0, 1), Value::Bool(true));
+    assert_eq!(v(&w, 0, 2), Value::Bool(true));
+    assert_eq!(v(&w, 0, 3), Value::Vector(Vec3::new(1.0, 2.0, 3.0)));
+    assert_eq!(v(&w, 0, 4), Value::Vector(Vec3::new(0.0, 0.0, 2.2)));
+    assert_eq!(v(&w, 0, 5), Value::Vector(Vec3::splat(0.5)));
+    assert_eq!(v(&w, 0, 6), Value::Vector(Vec3::new(0.0, 0.0, 2.5)));
+    assert_eq!(v(&w, 0, 7), Value::Vector(Vec3::splat(0.75)));
+    assert_eq!(v(&w, 0, 8), Value::Vector(Vec3::new(0.0, 0.0, 100.0)), "climbing mode maps stick up to +Z");
+    assert_eq!(v(&w, 0, 9), Value::Ptr(Some(ptr(0x900))));
+}

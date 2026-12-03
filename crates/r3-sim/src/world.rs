@@ -9,7 +9,7 @@ use r3_data::level::ai::{Ai, DsgValue, Tree};
 use r3_data::level::graph::Graph;
 use r3_data::level::anim::AnimBank;
 use r3_data::level::character::{AnimEvent, Characters, Mechanics, Transition};
-use r3_data::level::collision::{CollSet, Collision};
+use r3_data::level::collision::{CollSet, Collision, ZoneKind};
 use r3_data::level::memory::Ptr;
 use r3_data::level::scene::{NodeId, NodeKind};
 use r3_data::level::Level;
@@ -590,7 +590,8 @@ impl World {
                 .filter_map(|zone| {
                     let s = zone.spheres.first()?;
                     let c = zone.vertices.get(s.centre as usize)?;
-                    Some(BodySphere { centre: Vec3::from(*c), radius: s.radius })
+                    let flags = s.material.and_then(|p| materials.get(&p)).map_or(0, |m| m.flags());
+                    Some(BodySphere { centre: Vec3::from(*c), radius: s.radius, flags })
                 })
                 .collect();
             if !spheres.is_empty() {
@@ -929,8 +930,9 @@ impl World {
             return;
         };
         let mv = Move { collision: &self.collision, mechanics, dt };
+        let (active_zdm, primary_off) = actor.zones.as_ref().map_or((1, false), |z| (z.active_mask(ZoneKind::Zdm), z.is_forced_off(ZoneKind::Zdm, 0)));
         let mut motion = actor.motion.clone();
-        let (transform, speed) = mv.run(actor.transform, actor.scale, actor.speed, body, &mut motion);
+        let (transform, speed) = mv.run(actor.transform, actor.scale, actor.speed, body, active_zdm, primary_off, &mut motion);
         motion.clear_requests();
         let actor = &mut self.actors[a];
         actor.transform = transform;

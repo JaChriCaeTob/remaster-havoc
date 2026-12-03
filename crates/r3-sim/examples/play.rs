@@ -120,6 +120,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("health lowered to {health:?}");
             }
         }
+        if tick == near_at {
+            if let Ok(coords) = std::env::var("AT") {
+                let parts: Vec<f32> = coords.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if parts.len() >= 3 {
+                    let at = glam::Vec3::new(parts[0], parts[1], parts[2]);
+                    world.actors[me].set_position(at);
+                    world.actors[me].speed = glam::Vec3::ZERO;
+                    if parts.len() >= 5 {
+                        world.actors[me].face(glam::Vec3::new(parts[3], parts[4], 0.0));
+                    }
+                    println!("put main character at {at:.2}");
+                }
+            }
+        }
         let before = hit_points(&world);
         let health_before = health(&world);
         let count = world.actors.len();

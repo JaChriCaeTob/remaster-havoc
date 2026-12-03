@@ -56,8 +56,16 @@ impl Shape {
         mask == 0 || self.bits() & mask == mask
     }
 
+    /// Half-extents of a box, or `(r, r, r)` for a sphere (`LitDimensionZD*`).
+    pub fn dimension(&self) -> Vec3 {
+        match *self {
+            Shape::Sphere { radius, .. } => Vec3::splat(radius),
+            Shape::Box { min, max, .. } => (max - min) * 0.5,
+        }
+    }
+
     /// Where the shape's middle is, in its owner's frame (0x4d5080).
-    fn centre(&self) -> Vec3 {
+    pub fn centre(&self) -> Vec3 {
         match *self {
             Shape::Sphere { centre, .. } => centre,
             Shape::Box { min, max, .. } => (min + max) * 0.5,
@@ -203,6 +211,22 @@ impl Zones {
         let shift = 2 * z as u32;
         let f = &mut self.forced[kind as usize];
         *f = (*f & !(3 << shift)) | (status & 3) << shift;
+    }
+
+    /// Whether zone `z` (from 0) of a kind was explicitly forced off (`ForceDesactivationZD*`).
+    pub fn is_forced_off(&self, kind: ZoneKind, z: usize) -> bool {
+        z < 16 && (self.forced[kind as usize] >> (2 * z as u32)) & 3 == 2
+    }
+
+    /// Bitmask of active zones (indices 0..32) of a kind.
+    pub fn active_mask(&self, kind: ZoneKind) -> u32 {
+        let mut mask = 0u32;
+        for z in 0..self.set.zones[kind as usize].len().min(32) {
+            if self.is_on(kind, z) {
+                mask |= 1 << z;
+            }
+        }
+        mask
     }
 
     /// The zones a state switches on, its place in the family.

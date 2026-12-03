@@ -38,7 +38,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if only.is_some() {
             for (i, z) in set.zdm.iter().enumerate() {
                 for s in &z.spheres {
-                    println!("zdm {i}: sphere radius {} at {:?}", s.radius, z.vertices.get(s.centre as usize));
+                    let flags = s.material.and_then(|p| materials.get(&p)).map_or(0, |m| m.flags());
+                    println!("zdm {i}: sphere radius {} at {:?} flags {flags:#06x}", s.radius, z.vertices.get(s.centre as usize));
                 }
                 for t in &z.boxes {
                     println!("zdm {i}: box {:?} to {:?}", z.vertices.get(t.min as usize), z.vertices.get(t.max as usize));

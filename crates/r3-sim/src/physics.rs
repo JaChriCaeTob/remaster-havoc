@@ -2,8 +2,9 @@
 //! collision reports, rays into the level, buttons and the stick.
 
 use glam::Vec3;
+use r3_data::level::collision::{flags as surface, ZoneKind};
 
-use crate::dynamics::{jump_impulse, mech, turn_to, turn_toward, CollisionReport, Touch};
+use crate::dynamics::{jump_impulse, mech, turn_to, turn_toward, CollisionReport, MechanicsOverride, Touch};
 use crate::value::Value;
 use crate::world::{ActorId, World};
 
@@ -21,9 +22,10 @@ fn touch_of(report: &CollisionReport, kind: i32) -> Option<Touch> {
     }
 }
 
-/// Whether a zone mask includes the body (zone 0).
-fn zone_mask(args: &[Value]) -> bool {
-    args.first().is_some_and(|m| m.int() & 1 != 0)
+/// Tests `mask` against `flags`: all bits of `mask` must be set (exe 0x4f5730).
+fn has_mask(flags: u16, args: &[Value]) -> bool {
+    let mask = args.first().map_or(0, |v| v.int()) as u16;
+    flags & mask == mask
 }
 
 impl World {
@@ -67,10 +69,14 @@ impl World {
             "CollideWithCeiling" => r.ceiling.is_some(),
             "CollideWithWater" => r.water.is_some(),
             "CollideWithNothing" => r.nothing(),
-            // the mask picks movement zones by bit; only the first zone (the body) moves
-            "ZDMCollideWithGround" | "IsZDMCollideWithGround" => zone_mask(args) && r.ground.is_some(),
-            "IsZDMCollideWithWall" => zone_mask(args) && r.wall.is_some(),
-            "IsZDMCollideWithCeiling" => zone_mask(args) && r.ceiling.is_some(),
+            // ZDMCollideWith* (0x4f6600) tests the character's own ZDM sphere material bits;
+            // IsZDMCollideWith* (0x4f7440) tests the collided level surface's material bits
+            "ZDMCollideWithGround" => r.ground.is_some_and(|t| has_mask(t.zdm_flags, args)),
+            "ZDMCollideWithWall" => r.wall.is_some_and(|t| has_mask(t.zdm_flags, args)),
+            "ZDMCollideWithCeiling" => r.ceiling.is_some_and(|t| has_mask(t.zdm_flags, args)),
+            "IsZDMCollideWithGround" => r.ground.is_some_and(|t| has_mask(t.flags, args)),
+            "IsZDMCollideWithWall" => r.wall.is_some_and(|t| has_mask(t.flags, args)),
+            "IsZDMCollideWithCeiling" => r.ceiling.is_some_and(|t| has_mask(t.flags, args)),
             "CmtIdentifierContainsMask" => {
                 let (id, mask) = (args.first().map_or(0, |v| v.int()), args.get(1).map_or(0, |v| v.int()));
                 id & mask != 0
@@ -100,6 +106,33 @@ impl World {
             "GetCollidePoint2" => Value::Vector(touch_of(&r, arg(0).int()).map_or(Vec3::ZERO, |t| t.point)),
             "GetNormalCollideVector" => Value::Vector(r.any().map_or(Vec3::ZERO, |t| t.normal)),
             "GetNormalCollideVector2" => Value::Vector(touch_of(&r, arg(0).int()).map_or(Vec3::ZERO, |t| t.normal)),
+            // ground contact point when the surface is a grabbable ledge (exe 0x4d6e4d, bit 2)
+            "GetHandsCollidePoint" => Value::Vector(r.ground.filter(|t| t.flags & surface::GRABBABLE_LEDGE != 0).map_or(Vec3::ZERO, |t| t.point)),
+            // the moving SPO collided with (exe 0x4d8370)
+            "GetSPO_GetCollidedSPO" => Value::Ptr(r.ground.and_then(|t| t.mover).and_then(|i| self.spos.get(i)).map(|s| s.at)),
+            "GetSPO_GetCollidedWallSPO" => Value::Ptr(r.wall.and_then(|t| t.mover).and_then(|i| self.spos.get(i)).map(|s| s.at)),
+            "GetSPO_GetCollidedCeilingSPO" => Value::Ptr(r.ceiling.and_then(|t| t.mover).and_then(|i| self.spos.get(i)).map(|s| s.at)),
+            // local position and dimensions of a zone, 1-based (exe 0x4d1380, 0x4d0b30)
+            "LitPositionZDM" | "LitPositionZDE" | "LitPositionZDD" => {
+                let idx = usize::try_from(arg(0).int() - 1).ok();
+                let pos = match (name, idx) {
+                    ("LitPositionZDM", Some(i)) => self.actors[me].body.as_ref().and_then(|b| b.spheres.get(i)).map(|s| s.centre),
+                    ("LitPositionZDE", Some(i)) => self.actors[me].zones.as_ref().and_then(|z| z.set.zones[ZoneKind::Zde as usize].get(i)).and_then(|s| s.first()).map(|s| s.centre()),
+                    ("LitPositionZDD", Some(i)) => self.actors[me].zones.as_ref().and_then(|z| z.set.zones[ZoneKind::Zdd as usize].get(i)).and_then(|s| s.first()).map(|s| s.centre()),
+                    _ => None,
+                };
+                Value::Vector(pos.unwrap_or(Vec3::ZERO))
+            }
+            "LitDimensionZDM" | "LitDimensionZDE" | "LitDimensionZDD" => {
+                let idx = usize::try_from(arg(0).int() - 1).ok();
+                let dim = match (name, idx) {
+                    ("LitDimensionZDM", Some(i)) => self.actors[me].body.as_ref().and_then(|b| b.spheres.get(i)).map(|s| Vec3::splat(s.radius)),
+                    ("LitDimensionZDE", Some(i)) => self.actors[me].zones.as_ref().and_then(|z| z.set.zones[ZoneKind::Zde as usize].get(i)).and_then(|s| s.first()).map(|s| s.dimension()),
+                    ("LitDimensionZDD", Some(i)) => self.actors[me].zones.as_ref().and_then(|z| z.set.zones[ZoneKind::Zdd as usize].get(i)).and_then(|s| s.first()).map(|s| s.dimension()),
+                    _ => None,
+                };
+                Value::Vector(dim.unwrap_or(Vec3::ZERO))
+            }
             // a segment from a point along a vector: the first surface on it, or nothing (0, 0, 0)
             "GetCollisionPoint" | "GetCollisionVector" => {
                 let (from, along) = (arg(0).vector(), arg(1).vector());
@@ -130,9 +163,19 @@ impl World {
     fn read_analog_joystick(&mut self, args: &[Value]) {
         let f = |i: usize| args.get(i).map_or(0.0, |v| v.float());
         let flag = |i: usize| args.get(i).is_some_and(|v| v.truthy());
+        let mode = args.get(5).map_or(0, |v| v.int());
+        let Some(main) = self.main_actor else { return };
+        if mode == 2 {
+            // climbing wall mode (rule[48], rule[69]): stick up/down maps to +Z/-Z
+            // and stick left/right maps along Rayman's horizontal right axis
+            let [sx, sy] = self.input.stick;
+            let facing = self.actors[main].sighting();
+            let right = Vec3::new(facing.y, -facing.x, 0.0).normalize_or(Vec3::X);
+            self.pad.global = (right * sx + Vec3::Z * sy) * 100.0;
+            return;
+        }
         let direction = Vec3::new(self.pad.global.x, self.pad.global.y, 0.0);
-        let Some(main) = self.main_actor.filter(|_| flag(5) && flag(6)) else { return };
-        if self.pad.force <= f(1) || direction.length() < 1e-3 {
+        if mode == 0 || !flag(6) || self.pad.force <= f(1) || direction.length() < 1e-3 {
             return;
         }
         let left = f(4).clamp(0.0, 1.0).powf(self.clock.delta_ms as f32 / (1000.0 / 60.0));
@@ -145,6 +188,27 @@ impl World {
     pub(crate) fn physics_procedure(&mut self, name: &str, args: &[Value], me: ActorId) -> bool {
         if name == "ReadAnalogJoystick" {
             self.read_analog_joystick(args);
+            return true;
+        }
+        if name == "FixePositionZDM" {
+            let target = self.arg_actor(args, 0);
+            let idx = usize::try_from(args.get(1).map_or(0, |v| v.int()) - 1).ok();
+            let pos = args.get(2).map_or(Vec3::ZERO, |v| v.vector());
+            if let (Some(a), Some(i)) = (target, idx) {
+                if let Some(s) = self.actors[a].body.as_mut().and_then(|b| b.spheres.get_mut(i)) {
+                    s.centre = pos;
+                }
+            }
+            return true;
+        }
+        if name == "SetZDMSizeSphere" {
+            let idx = usize::try_from(args.first().map_or(0, |v| v.int()) - 1).ok();
+            let radius = args.get(1).map_or(0.0, |v| v.float());
+            if let Some(i) = idx {
+                if let Some(s) = self.actors[me].body.as_mut().and_then(|b| b.spheres.get_mut(i)) {
+                    s.radius = radius;
+                }
+            }
             return true;
         }
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
@@ -181,6 +245,10 @@ impl World {
             "SetMechanicGravity" => motion.overrides.set_flag(mech::GRAVITY, arg(0).truthy()),
             "SetMechanicCollide" => motion.overrides.set_flag(mech::COLLISION, arg(0).truthy()),
             "SetMechanicOnGround" => motion.overrides.set_flag(mech::ON_GROUND, arg(0).truthy()),
+            "SetMechanicClimb" => motion.overrides.set_flag(mech::CLIMBING, arg(0).truthy()),
+            "SetMechanicSpider" => motion.overrides.set_flag(mech::SPIDER, arg(0).truthy()),
+            "SetMechanicSwim" => motion.overrides.set_flag(mech::SWIM, arg(0).truthy()),
+            "SetMechanicNeverFall" => motion.overrides.set_flag(mech::NEVER_FALL, arg(0).truthy()),
             "SetMechanicCollisionControl" => motion.overrides.set_flag(mech::COLLISION_CONTROL, arg(0).truthy()),
             "SetMechanicKeepSpeedZ" => motion.overrides.set_flag(mech::KEEP_Z_SPEED, arg(0).truthy()),
             "SetMechanicSpeedLimit" => motion.overrides.set_flag(mech::SPEED_LIMIT, arg(0).truthy()),
@@ -193,9 +261,12 @@ impl World {
             "SetMechanicInertiaZ" => motion.overrides.inertia[2] = Some(f(0)),
             "SetMechanicInertiaXYZ" => motion.overrides.inertia = [Some(f(0)), Some(f(1)), Some(f(2))],
             "SetMechanicSpeedMax" => motion.overrides.speed_max = Some(arg(0).vector()),
+            "ResetDynamicsWithCard" => motion.overrides = MechanicsOverride::default(),
+            "MecSetScale" => actor.scale = Vec3::new(f(0), f(1), f(2)),
+            "MecSetHangingOff" | "MecSetHangingLimit" | "MecSetClimbSpeedLimit" | "MecSetSlideFactorXYZ" | "MecSetSlideFactorX" | "MecSetSlideFactorY" | "MecSetSlideFactorZ" | "MecSetBaseCoeff" | "MecSetWalkCoeff" | "SetMechanicSlide" | "SetMechanicRebound" => {}
             "ClearCollisionReport" => motion.report = CollisionReport::default(),
             // nothing remembered about the last character touched yet
-            "ResetLastCollisionActor" | "LibereActivationZDM" => {}
+            "ResetLastCollisionActor" => {}
             _ => return false,
         }
         true

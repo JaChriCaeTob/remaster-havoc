@@ -65,6 +65,9 @@ pub mod mech {
     pub const STICK_ON_PLATFORM: u32 = 1 << 14;
     pub const SCALE: u32 = 1 << 15;
     pub const SWIM: u32 = 1 << 17;
+    /// Extended dynamics flag (exe 0x4c045f, [dyn+0xc] bit 0x200000): stop at
+    /// ledges instead of walking off into air.
+    pub const NEVER_FALL: u32 = 1 << 21;
 }
 
 /// A sphere of a character's body, in its own axes.
@@ -72,6 +75,9 @@ pub mod mech {
 pub struct BodySphere {
     pub centre: Vec3,
     pub radius: f32,
+    /// Bits of the ZDM sphere's own collide material (e.g. 0x0008 on
+    /// Rayman's ledge-grab hand spheres, tested by `ZDMCollideWithGround`).
+    pub flags: u16,
 }
 
 /// The movement zones of a character: what touches the level.
@@ -86,14 +92,16 @@ pub struct Touch {
     pub point: Vec3,
     pub normal: Vec3,
     pub flags: u16,
+    /// Collide material bits of the character's own ZDM sphere that touched.
+    pub zdm_flags: u16,
     pub ai_type: u32,
     /// The object scripts move that the surface belongs to.
     pub mover: Option<usize>,
 }
 
 impl Touch {
-    fn of(c: &Contact) -> Touch {
-        Touch { point: c.point, normal: c.face, flags: c.flags, ai_type: c.ai_type, mover: c.mover }
+    fn of(c: &Contact, zdm_flags: u16) -> Touch {
+        Touch { point: c.point, normal: c.face, flags: c.flags, zdm_flags, ai_type: c.ai_type, mover: c.mover }
     }
 }
 
@@ -230,8 +238,10 @@ pub(crate) struct Move<'a> {
 }
 
 impl Move<'_> {
-    /// Returns the new transform and speed.
-    pub fn run(&self, transform: Mat4, scale: Vec3, speed: Vec3, body: &Body, motion: &mut Motion) -> (Mat4, Vec3) {
+    /// Returns the new transform and speed. `active_zdm` lists which ZDM
+    /// spheres are on this tick (from `actor.zones`); `primary_off` is true
+    /// when zone 0 was explicitly forced off (`ForceDesactivationZDM(1)`).
+    pub fn run(&self, transform: Mat4, scale: Vec3, speed: Vec3, body: &Body, active_zdm: u32, primary_off: bool, motion: &mut Motion) -> (Mat4, Vec3) {
         let m = &self.mechanics;
         let o = motion.overrides;
         let flags = (m.flags | o.on) & !o.off;
@@ -299,7 +309,7 @@ impl Move<'_> {
         }
 
         let position = transform.w_axis.truncate();
-        let Some(sphere) = body.spheres.first().filter(|_| !motion.ghost) else {
+        let Some(sphere) = body.spheres.first().filter(|_| !motion.ghost && !primary_off && (o.off & mech::COLLISION == 0)) else {
             motion.report = CollisionReport::default();
             motion.on_ground = false;
             motion.platform = None;
@@ -308,13 +318,14 @@ impl Move<'_> {
         };
         let radius = sphere.radius * scale.max_element().max(1e-3);
         let offset = transform.transform_vector3(sphere.centre * scale);
-        let mut centre = position + offset;
+        let prev_centre = position + offset;
+        let mut centre = prev_centre;
         let delta = v * self.dt;
         let steps = ((delta.length() / (radius * 0.5)).ceil() as usize).clamp(1, 32);
         let mut report = CollisionReport::default();
         for _ in 0..steps {
             centre += delta / steps as f32;
-            resolve(self.collision, &mut centre, radius, &mut v, &mut report);
+            resolve(self.collision, &mut centre, radius, sphere.flags, &mut v, &mut report);
         }
         // walking down a slope or off a small step: stay on the ground
         if motion.on_ground && report.ground.is_none() && v.z <= 0.0 {
@@ -322,25 +333,93 @@ impl Move<'_> {
             if let Some(hit) = self.collision.ray(centre, centre - Vec3::Z * (radius + reach), true) {
                 if Kind::of(hit.normal) == Kind::Ground && hit.flags & surface::NO_COLLISION == 0 && hit.flags & surface::WATER == 0 {
                     centre.z = hit.point.z + radius;
-                    report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, ai_type: hit.ai_type, mover: None });
-                    resolve(self.collision, &mut centre, radius, &mut v, &mut report);
+                    report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None });
+                    resolve(self.collision, &mut centre, radius, sphere.flags, &mut v, &mut report);
+                }
+            }
+        }
+        // NeverFall (exe 0x515a42): if the character was on the ground and this
+        // horizontal move puts its centre past the edge with no ground below,
+        // hold it back on the edge
+        if flag(mech::NEVER_FALL) && motion.on_ground && v.z <= 0.0 {
+            let reach = STEP_DOWN + Vec3::new(delta.x, delta.y, 0.0).length() * STEP_DOWN_SLOPE;
+            let ground_under = |p: Vec3| {
+                self.collision
+                    .ray(p, p - Vec3::Z * (radius + reach), true)
+                    .filter(|h| Kind::of(h.normal) == Kind::Ground && h.flags & surface::NO_COLLISION == 0 && h.flags & surface::WATER == 0)
+            };
+            if ground_under(centre).is_none() {
+                centre.x = prev_centre.x;
+                centre.y = prev_centre.y;
+                v.x = 0.0;
+                v.y = 0.0;
+                if let Some(hit) = ground_under(centre) {
+                    centre.z = hit.point.z + radius;
+                    report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None });
                 }
             }
         }
         if report.ground.is_some() && v.z < 0.0 {
             v.z = 0.0;
         }
-        motion.on_ground = report.ground.is_some();
-        motion.platform = report.ground.and_then(|g| g.mover).and_then(|spo| self.collision.mover_delta(spo).map(|d| (spo, d)));
+        let stood = report.ground.is_some();
+        let platform = report.ground.and_then(|g| g.mover).and_then(|spo| self.collision.mover_delta(spo).map(|d| (spo, d)));
+        let new_pos = centre - offset;
+        transform.w_axis = new_pos.extend(1.0);
+        // secondary active ZDM spheres (head/ceiling sensor, hand ledge-grab
+        // sensors, climbable wall sensor, swimming depth sensor): report
+        // contacts without pushing the body
+        if active_zdm & !1 != 0 && body.spheres.len() > 1 {
+            let mut contacts = Vec::new();
+            let s_scale = scale.max_element().max(1e-3);
+            for (i, s) in body.spheres.iter().enumerate().skip(1) {
+                if i >= 32 || active_zdm & (1 << i) == 0 || s.radius <= 0.0 {
+                    continue;
+                }
+                let sc = new_pos + transform.transform_vector3(s.centre * scale);
+                let sr = s.radius * s_scale;
+                contacts.clear();
+                self.collision.contacts(sc, sr, SKIN, &mut contacts);
+                for c in &contacts {
+                    if c.flags & surface::NO_COLLISION != 0 {
+                        continue;
+                    }
+                    if c.is_water() {
+                        if report.water.is_none() || (s.flags & surface::WATER != 0 && c.flags & 0x2000 != 0) {
+                            report.water = Some(Touch::of(c, s.flags));
+                        }
+                        continue;
+                    }
+                    match Kind::of(c.push) {
+                        Kind::Ground => {
+                            if report.ground.is_none() && (c.flags & (surface::GRABBABLE_LEDGE | surface::TRAMPOLINE) != 0 || s.flags & 0x0008 != 0) {
+                                report.ground = Some(Touch::of(c, s.flags));
+                            }
+                        }
+                        Kind::Wall => {
+                            if report.wall.is_none() || (c.flags & surface::CLIMBABLE_WALL != 0 && report.wall.is_some_and(|w| w.flags & surface::CLIMBABLE_WALL == 0)) {
+                                report.wall = Some(Touch::of(c, s.flags));
+                            }
+                        }
+                        Kind::Ceiling => {
+                            if report.ceiling.is_none() || (c.flags & surface::HANGABLE_CEILING != 0 && report.ceiling.is_some_and(|t| t.flags & surface::HANGABLE_CEILING == 0)) {
+                                report.ceiling = Some(Touch::of(c, s.flags));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        motion.on_ground = stood;
+        motion.platform = platform;
         motion.report = report;
-        transform.w_axis = (centre - offset).extend(1.0);
         (transform, v)
     }
 }
 
 /// Pushes a sphere out of what it is in, takes away the speed into those
 /// surfaces and notes what it touches.
-fn resolve(collision: &CollisionWorld, centre: &mut Vec3, radius: f32, v: &mut Vec3, report: &mut CollisionReport) {
+fn resolve(collision: &CollisionWorld, centre: &mut Vec3, radius: f32, zdm_flags: u16, v: &mut Vec3, report: &mut CollisionReport) {
     let mut contacts = Vec::new();
     for _ in 0..4 {
         contacts.clear();
@@ -351,7 +430,9 @@ fn resolve(collision: &CollisionWorld, centre: &mut Vec3, radius: f32, v: &mut V
                 continue;
             }
             if c.is_water() {
-                report.water.get_or_insert(Touch::of(c));
+                if report.water.is_none() || c.flags & 0x2000 != 0 {
+                    report.water = Some(Touch::of(c, zdm_flags));
+                }
                 continue;
             }
             let slot = match Kind::of(c.push) {
@@ -359,34 +440,46 @@ fn resolve(collision: &CollisionWorld, centre: &mut Vec3, radius: f32, v: &mut V
                 Kind::Wall => &mut report.wall,
                 Kind::Ceiling => &mut report.ceiling,
             };
-            slot.get_or_insert(Touch::of(c));
+            if slot.is_none() || (c.flags != 0 && slot.is_some_and(|t| t.flags == 0)) {
+                *slot = Some(Touch::of(c, zdm_flags));
+            }
             if c.depth > 0.0 && deepest.as_ref().is_none_or(|d| c.depth > d.depth) {
                 deepest = Some(*c);
             }
         }
         let Some(c) = deepest else { break };
-        if Kind::of(c.push) == Kind::Ground {
-            // ground holds the body up without letting it slide down a slope
-            centre.z += c.depth / c.push.z;
-            if v.z < 0.0 {
-                v.z = 0.0;
+        match Kind::of(c.push) {
+            Kind::Ground => {
+                // ground holds the body up without letting it slide down a slope
+                centre.z += c.depth / c.push.z;
+                if v.z < 0.0 {
+                    v.z = 0.0;
+                }
             }
-        } else {
-            // a wall (or a slope too steep to stand on) stops the body
-            // across, never lifts it: out along the level, and only the
-            // speed into it goes, so gravity slides it down a steep slope
-            // instead of the walk carrying it up
-            let across = Vec3::new(c.push.x, c.push.y, 0.0);
-            let out = across.length();
-            if out < 1e-4 {
+            Kind::Ceiling => {
                 *centre += c.push * c.depth;
-                continue;
+                let into = v.dot(c.push);
+                if into < 0.0 {
+                    *v -= c.push * into;
+                }
             }
-            let across = across / out;
-            *centre += across * (c.depth / out).min(c.depth * 4.0);
-            let into = v.dot(across);
-            if into < 0.0 {
-                *v -= across * into;
+            Kind::Wall => {
+                // a wall (or a slope too steep to stand on) stops the body
+                // across, never lifts it: out along the level, and only the
+                // speed into it goes, so gravity slides it down a steep slope
+                // instead of the walk carrying it up
+                let across = Vec3::new(c.push.x, c.push.y, 0.0);
+                let out = across.length();
+                if out < 1e-4 {
+                    *centre += c.push * c.depth;
+                    continue;
+                }
+                let across = across / out;
+                *centre += across * (c.depth / out).min(c.depth * 4.0);
+                let into = v.dot(across);
+                if into < 0.0 {
+                    *v -= across * into;
+                }
             }
         }
     }
@@ -457,7 +550,7 @@ mod tests {
     }
 
     fn rayman() -> Body {
-        Body { spheres: vec![BodySphere { centre: Vec3::new(0.0, 0.0, 0.8), radius: 0.8 }] }
+        Body { spheres: vec![BodySphere { centre: Vec3::new(0.0, 0.0, 0.8), radius: 0.8, flags: 0x4001 }] }
     }
 
     #[test]
@@ -467,7 +560,7 @@ mod tests {
         let mut motion = Motion::default();
         let (mut t, mut v) = (Mat4::from_translation(Vec3::new(0.0, 0.0, 3.0)), Vec3::ZERO);
         for _ in 0..120 {
-            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), 1, false, &mut motion);
             motion.clear_requests();
         }
         assert!(motion.on_ground);
@@ -476,7 +569,7 @@ mod tests {
         // walk along +X for two seconds: stops at the wall, still on the ground
         for _ in 0..120 {
             motion.proposed = Request::world(Vec3::new(6.0, 0.0, 0.0));
-            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), 1, false, &mut motion);
             motion.clear_requests();
         }
         assert!((t.w_axis.x - 4.2).abs() < 0.05, "stopped at {}", t.w_axis.x);
@@ -507,7 +600,7 @@ mod tests {
         let (mut t, mut v) = (Mat4::from_translation(from), Vec3::ZERO);
         for _ in 0..(seconds * 60.0) as usize {
             motion.proposed = Request::world(Vec3::new(6.0, 0.0, 0.0));
-            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), 1, false, &mut motion);
             motion.clear_requests();
         }
         (t, motion)
@@ -528,7 +621,7 @@ mod tests {
         let mv = Move { collision: &ramp(60.0), mechanics: card(mech::GRAVITY, 25.0, [0.0; 3]), dt: 1.0 / 60.0 };
         let (mut t, mut v, mut motion) = (t, Vec3::ZERO, Motion::default());
         for _ in 0..180 {
-            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), 1, false, &mut motion);
             motion.clear_requests();
         }
         assert!(t.w_axis.z < 0.3 && t.w_axis.x < 2.5, "still on the slope at {}", t.w_axis);
@@ -546,7 +639,7 @@ mod tests {
         for _ in 0..60 {
             // the run animation: 0.225 a frame at 60 frames a second
             motion.animated = Some(Vec3::new(0.0, -0.225 * 60.0, 0.0));
-            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), 1, false, &mut motion);
             motion.clear_requests();
         }
         // ran up to the wall at x = 5 (body radius 0.8), on the ground
@@ -555,12 +648,12 @@ mod tests {
         // a script's proposal wins over the animation
         motion.animated = Some(Vec3::new(0.0, -13.5, 0.0));
         motion.proposed = Request::world(Vec3::new(-3.0, 0.0, 0.0));
-        (_, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+        (_, v) = mv.run(t, Vec3::ONE, v, &rayman(), 1, false, &mut motion);
         assert!((v.x + 3.0).abs() < 1e-4);
         // without the flag the animation doesn't move it
         let still = Move { mechanics: card(mech::GRAVITY, 9.81, [0.0; 3]), ..mv };
         let mut motion = Motion { on_ground: true, animated: Some(Vec3::new(0.0, -13.5, 0.0)), ..Default::default() };
-        let (_, v) = still.run(Mat4::IDENTITY, Vec3::ONE, Vec3::ZERO, &rayman(), &mut motion);
+        let (_, v) = still.run(Mat4::IDENTITY, Vec3::ONE, Vec3::ZERO, &rayman(), 1, false, &mut motion);
         assert!(v.length() < 1e-4);
     }
 
@@ -571,12 +664,12 @@ mod tests {
         let mut motion = Motion { on_ground: true, ..Default::default() };
         let (mut t, mut v) = (Mat4::IDENTITY, Vec3::ZERO);
         motion.imposed = Request::world(Vec3::new(-3.0, 0.0, 10.0));
-        (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+        (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), 1, false, &mut motion);
         motion.clear_requests();
         let mut top: f32 = 0.0;
         for _ in 0..30 {
             motion.proposed = Request::world(Vec3::ZERO);
-            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), 1, false, &mut motion);
             motion.clear_requests();
             top = top.max(t.w_axis.z);
         }
@@ -607,5 +700,56 @@ mod tests {
         let look = -t.y_axis.truncate();
         // from −Y towards +X is a left turn (counter-clockwise)
         assert!(look.x > 0.0 && look.y < 0.0);
+    }
+
+    #[test]
+    fn never_fall_stops_at_the_edge_of_a_platform() {
+        let mut world = CollisionWorld::default();
+        // small platform: x in [-2, 2], y in [-2, 2], z = 0
+        let (a, b, c, d) = (Vec3::new(-2.0, -2.0, 0.0), Vec3::new(2.0, -2.0, 0.0), Vec3::new(2.0, 2.0, 0.0), Vec3::new(-2.0, 2.0, 0.0));
+        world.add(Surface { a, b, c, normal: Vec3::Z, flags: 0, ai_type: 0 });
+        world.add(Surface { a, b: c, c: d, normal: Vec3::Z, flags: 0, ai_type: 0 });
+        let mv = Move { collision: &world, mechanics: card(mech::GRAVITY | mech::NEVER_FALL, 25.0, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mut motion = Motion { on_ground: true, ..Default::default() };
+        let (mut t, mut v) = (Mat4::IDENTITY, Vec3::ZERO);
+        for _ in 0..90 {
+            motion.proposed = Request::world(Vec3::new(6.0, 0.0, 0.0));
+            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), 1, false, &mut motion);
+            motion.clear_requests();
+        }
+        assert!(motion.on_ground, "stayed on the platform");
+        assert!(t.w_axis.z.abs() < 0.05 && t.w_axis.x <= 2.9, "held at edge: {:?}", t.w_axis);
+    }
+
+    #[test]
+    fn secondary_zdm_spheres_report_climbable_wall_hangable_ceiling_and_grabbable_ledge() {
+        let mut world = CollisionWorld::default();
+        // climbable wall at x = 2 facing -X
+        let (e, f, g, h) = (Vec3::new(2.0, -5.0, 0.0), Vec3::new(2.0, 5.0, 0.0), Vec3::new(2.0, 5.0, 5.0), Vec3::new(2.0, -5.0, 5.0));
+        world.add(Surface { a: e, b: g, c: f, normal: -Vec3::X, flags: surface::CLIMBABLE_WALL, ai_type: 0 });
+        world.add(Surface { a: e, b: h, c: g, normal: -Vec3::X, flags: surface::CLIMBABLE_WALL, ai_type: 0 });
+        // hangable ceiling at z = 2.5 facing -Z
+        let (a, b, c, d) = (Vec3::new(-5.0, -5.0, 2.5), Vec3::new(5.0, -5.0, 2.5), Vec3::new(5.0, 5.0, 2.5), Vec3::new(-5.0, 5.0, 2.5));
+        world.add(Surface { a, b: c, c: b, normal: -Vec3::Z, flags: surface::HANGABLE_CEILING, ai_type: 0 });
+        world.add(Surface { a, b: d, c, normal: -Vec3::Z, flags: surface::HANGABLE_CEILING, ai_type: 0 });
+        // grabbable ledge in front (-Y = 2) at z = 1.9
+        let (la, lb, lc, ld) = (Vec3::new(-2.0, -3.0, 1.9), Vec3::new(2.0, -3.0, 1.9), Vec3::new(2.0, -1.5, 1.9), Vec3::new(-2.0, -1.5, 1.9));
+        world.add(Surface { a: la, b: lb, c: lc, normal: Vec3::Z, flags: surface::GRABBABLE_LEDGE, ai_type: 0 });
+        world.add(Surface { a: la, b: lc, c: ld, normal: Vec3::Z, flags: surface::GRABBABLE_LEDGE, ai_type: 0 });
+        let body = Body {
+            spheres: vec![
+                BodySphere { centre: Vec3::new(0.0, 0.0, 0.8), radius: 0.8, flags: 0x4001 },
+                BodySphere { centre: Vec3::new(0.0, 0.0, 2.2), radius: 0.5, flags: 0x0000 },
+                BodySphere { centre: Vec3::new(0.0, -2.0, 1.9), radius: 1.0, flags: 0x0008 },
+                BodySphere { centre: Vec3::new(0.0, 0.0, 1.6), radius: 2.2, flags: 0x0000 },
+            ],
+        };
+        let mv = Move { collision: &world, mechanics: card(0, 0.0, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mut motion = Motion::default();
+        mv.run(Mat4::IDENTITY, Vec3::ONE, Vec3::ZERO, &body, 0b1111, false, &mut motion);
+        assert!(motion.report.wall.is_some_and(|w| w.flags & surface::CLIMBABLE_WALL != 0));
+        assert!(motion.report.ceiling.is_some_and(|t| t.flags & surface::HANGABLE_CEILING != 0));
+        assert!(motion.report.ground.is_some_and(|g| g.flags & surface::GRABBABLE_LEDGE != 0 && g.zdm_flags == 0x0008));
+        assert!(!motion.on_ground, "ledge grab sensor does not count as standing on ground");
     }
 }
