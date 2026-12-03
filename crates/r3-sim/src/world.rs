@@ -8,13 +8,14 @@ use glam::{Mat3, Mat4, Vec3};
 use r3_data::level::ai::{Ai, DsgValue, Tree};
 use r3_data::level::graph::Graph;
 use r3_data::level::anim::AnimBank;
-use r3_data::level::character::{AnimEvent, Characters, Mechanics};
+use r3_data::level::character::{AnimEvent, Characters, Mechanics, Transition};
 use r3_data::level::collision::{CollSet, Collision};
 use r3_data::level::memory::Ptr;
 use r3_data::level::scene::{NodeId, NodeKind};
 use r3_data::level::Level;
 
 use crate::collide::CollisionWorld;
+use crate::controls::Controls;
 use crate::dynamics::{Body, BodySphere, Motion, Move};
 use crate::interp::Wait;
 use crate::value::Value;
@@ -177,6 +178,8 @@ pub struct MindState {
     pub(crate) reflex_waits: Vec<Option<Wait>>,
     /// How often the behaviours were changed.
     pub(crate) switches: u32,
+    /// How often the rule, and the reflex, were changed.
+    pub(crate) changes: [u32; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -277,9 +280,13 @@ pub struct Input {
     pub stick: [f32; 2],
     /// The stick in the world, as the camera sees it (length 0 to 1).
     pub world_stick: Vec3,
-    /// The game's input actions held, by name (`Action_Sauter`). An
-    /// `Action_` name also holds its `Key_` and `Pad_` versions.
-    pub held: HashSet<String>,
+    /// Keys held, by DirectInput scan code (the codes the game's bindings
+    /// name: 46 is C, the game's jump key; 57 space, its shooting key).
+    pub keys: HashSet<u16>,
+    /// Buttons of the first pad held, by the game's numbers (14 jumps, 15
+    /// shoots).
+    pub pad_buttons: HashSet<u16>,
+    pub mouse_buttons: HashSet<u16>,
 }
 
 /// The stick as scripts see it this tick (`PadGlobalVector`,
@@ -322,6 +329,11 @@ pub struct World {
     /// What the animations of states do at their frames (only states whose
     /// animation has events).
     pub(crate) state_events: HashMap<Ptr, Arc<[AnimEvent]>>,
+    /// The ways from a state to others through a third (only states that
+    /// have some).
+    pub(crate) transitions: HashMap<Ptr, Arc<[Transition]>>,
+    /// Whether the behaviour that runs now is a reflex (else a rule).
+    pub(crate) running_reflex: bool,
     /// The always pool's slots: the character data each copy of a template
     /// takes as its own while it plays (see [`ActorInit::template`]).
     pub(crate) always_slots: Vec<Ptr>,
@@ -341,9 +353,11 @@ pub struct World {
     pub pad: PadReading,
     /// What the level's surfaces are for bodies.
     pub collision: CollisionWorld,
-    /// The game's input actions by address, with their names.
-    pub(crate) actions: HashMap<Ptr, String>,
-    /// The actions held this tick and the tick before.
+    /// The game's input actions and what validates them.
+    pub controls: Controls,
+    /// The input of the tick before, for what was just pressed.
+    pub(crate) input_before: Input,
+    /// The actions validated this tick and the tick before.
     pub(crate) held_now: HashSet<Ptr>,
     pub(crate) held_before: HashSet<Ptr>,
     /// Black bars above and below the picture, as the cut scenes have them.
@@ -361,6 +375,7 @@ impl World {
         let mut actors = Vec::new();
         let mut states = HashMap::new();
         let mut state_events = HashMap::new();
+        let mut transitions = HashMap::new();
         let model_of: HashMap<NodeId, usize> = characters.characters.iter().enumerate().map(|(i, c)| (c.node, i)).collect();
         for c in &characters.characters {
             let bank = &characters.banks[c.bank];
@@ -376,6 +391,9 @@ impl World {
                 });
                 if !s.events.is_empty() {
                     state_events.entry(*at).or_insert_with(|| Arc::from(s.events.as_slice()));
+                }
+                if !s.transitions.is_empty() {
+                    transitions.entry(*at).or_insert_with(|| Arc::from(s.transitions.as_slice()));
                 }
             }
         }
@@ -455,6 +473,7 @@ impl World {
         let mut world = World::from_parts(Parts { ai, actors, states, waypoints, graphs, spos, texts, seed });
         world.attach_physics(level);
         world.state_events = state_events;
+        world.transitions = transitions;
         world.always_slots = level.always.slots.clone();
         world.banks = Arc::new(characters.banks.clone());
         world
@@ -490,12 +509,12 @@ impl World {
                 actor.body = Some(Body { spheres });
             }
         }
-        self.actions = level.fix.entry_actions.iter().map(|e| (e.at, e.name.clone())).collect();
+        self.controls = Controls::new(&level.fix.entry_actions);
     }
 
     /// The address of an input action by name.
     pub fn action(&self, name: &str) -> Option<Ptr> {
-        self.actions.iter().find(|(_, n)| n.as_str() == name).map(|(p, _)| *p)
+        self.controls.find(name)
     }
 
     pub fn from_parts(parts: Parts) -> World {
@@ -521,6 +540,7 @@ impl World {
                     rule_waits: Vec::new(),
                     reflex_waits: Vec::new(),
                     switches: 0,
+                    changes: [0; 2],
                 })
             });
             by_data.insert(init.data, actors.len());
@@ -580,6 +600,8 @@ impl World {
             main_actor,
             states,
             state_events: HashMap::new(),
+            transitions: HashMap::new(),
+            running_reflex: false,
             always_slots: Vec::new(),
             banks: Arc::new(Vec::new()),
             waypoints,
@@ -592,7 +614,8 @@ impl World {
             input: Input::default(),
             pad: PadReading::default(),
             collision: CollisionWorld::default(),
-            actions: HashMap::new(),
+            controls: Controls::default(),
+            input_before: Input::default(),
             held_now: HashSet::new(),
             held_before: HashSet::new(),
             cinemascope: false,
@@ -605,6 +628,11 @@ impl World {
 
     pub fn actor_of(&self, data: Ptr) -> Option<ActorId> {
         self.by_data.get(&data).copied()
+    }
+
+    /// What the engine knows of a state.
+    pub fn state_info(&self, state: Ptr) -> Option<&StateInfo> {
+        self.states.get(&state)
     }
 
     /// The actor with this name (a character's instance name).
@@ -753,7 +781,7 @@ impl World {
         }
     }
 
-    /// Which input actions are held, from the names the player holds, and
+    /// Which input actions are validated, from what the player holds, and
     /// where the stick is.
     fn read_input(&mut self) {
         let [x, y] = self.input.stick;
@@ -761,13 +789,8 @@ impl World {
         self.pad = PadReading { global: self.input.world_stick * 100.0, horizontal: x * 100.0, vertical: y * 100.0, force, true_force: force, rotation: 0.0 };
         self.pad.rotation = self.pad_rotation();
         self.held_before = std::mem::take(&mut self.held_now);
-        for (at, name) in &self.actions {
-            let held = self.input.held.contains(name)
-                || ["Key_", "Pad_"].iter().any(|p| name.strip_prefix(p).is_some_and(|rest| self.input.held.contains(&format!("Action_{rest}"))));
-            if held {
-                self.held_now.insert(*at);
-            }
-        }
+        self.held_now = self.controls.validated(&self.input, &self.input_before, &self.held_before);
+        self.input_before = self.input.clone();
     }
 
     /// [`PadReading::rotation`] for where the main character looks now.
@@ -813,7 +836,6 @@ impl World {
     }
 
     fn advance_animation(&mut self, a: ActorId, dt: f32) {
-        let has_mind = self.actors[a].mind.is_some();
         let actor = &mut self.actors[a];
         actor.action_ended = false;
         actor.user_events = 0;
@@ -832,7 +854,7 @@ impl World {
         if let Some(events) = self.state_events.get(&state) {
             let (from, to) = (before, actor.frame);
             // it comes round to its start unless the chain of states moves on
-            let wrapped = to >= info.frames && !(info.next.is_some() && !has_mind);
+            let wrapped = to >= info.frames && info.next.is_none();
             for e in events.iter() {
                 let f = e.frame as f32;
                 let passed = (from <= f && f < to.min(info.frames)) || (wrapped && f < to - info.frames);
@@ -845,12 +867,12 @@ impl World {
         if actor.frame >= info.frames {
             actor.action_ended = true;
             match info.next {
-                // characters without a mind of their own follow the chain of states
-                Some(next) if !has_mind => {
+                // the chain of states moves on by itself, whatever the scripts do
+                Some(next) => {
                     actor.state = Some(next);
                     actor.frame = 0.0;
                 }
-                _ => actor.frame %= info.frames,
+                None => actor.frame %= info.frames,
             }
         }
     }
@@ -866,13 +888,33 @@ impl World {
 
     /// Puts an actor in a state, at the start of its animation.
     pub fn change_action(&mut self, a: ActorId, state: Option<Ptr>) {
-        let Some(state) = state else { return };
-        if !self.states.contains_key(&state) {
+        self.change_action_from(a, state, false);
+    }
+
+    /// Puts an actor in a state, through the state the current one names
+    /// for the way there, if any (a transition: from falling to standing
+    /// goes through landing, whose next state is standing). The animation
+    /// starts as far through as the old one was when `proportional`, or
+    /// when the transition links the two (its linking 1, as between the
+    /// walking and running cycles, which keeps the feet in step), else at
+    /// its start.
+    pub(crate) fn change_action_from(&mut self, a: ActorId, state: Option<Ptr>, proportional: bool) {
+        let Some(target) = state else { return };
+        if !self.states.contains_key(&target) {
             return;
         }
+        let current = self.actors[a].state;
+        let way = current.and_then(|s| self.transitions.get(&s)).and_then(|ts| ts.iter().find(|t| t.target == target));
+        let to = way.map(|t| t.via).filter(|v| self.states.contains_key(v)).unwrap_or(target);
+        let linked = proportional || way.is_some_and(|t| t.linking == 1);
+        let progress = match current.and_then(|s| self.states.get(&s)) {
+            Some(info) if linked && info.frames > 0.0 => (self.actors[a].frame / info.frames).clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+        let frames = self.states[&to].frames;
         let actor = &mut self.actors[a];
-        actor.state = Some(state);
-        actor.frame = 0.0;
+        actor.state = Some(to);
+        actor.frame = if frames > 0.0 { (progress * frames).min(frames - 1e-3).max(0.0) } else { 0.0 };
         actor.action_ended = false;
         actor.motion.overrides = Default::default();
     }

@@ -6,6 +6,7 @@
 mod builtins;
 pub mod collide;
 mod collider;
+pub mod controls;
 pub mod dynamics;
 mod network;
 mod physics;
@@ -18,5 +19,6 @@ mod world;
 mod tests;
 
 pub use collider::Collider;
+pub use controls::Controls;
 pub use value::Value;
 pub use world::{Actor, ActorId, ActorInit, Clock, Input, InternalLight, MindState, PadReading, Parts, Spo, SpoInit, StateInfo, Waypoint, Way, World};

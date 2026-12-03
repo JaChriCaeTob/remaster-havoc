@@ -8,11 +8,15 @@
 //! character's own facing at the start.
 //!
 //! Environment: `EVERY=n` prints every n ticks (15), `MIND=1` adds the
-//! behaviours, `NEAR=<name>` puts the main character next to that
+//! behaviours, `STATES=1` prints every change of state, `NEAR=<name>` puts the main character next to that
 //! character once it stands (at 5 s, or `NEAR_AT` seconds) and traces
 //! that one too, and the
 //! characters it generates. `HURT=n` takes n from the health the
 //! global character keeps for the HUD (its `Int_60`) at that moment.
+//! `INPUT="2.5:stick=0,0 3:+Action_Sauter 3.4:-Action_Sauter"` changes
+//! the stick and presses (`+`) or lets go of (`-`) buttons at those
+//! seconds, after the ones given as arguments. A button is named by an
+//! input action and pressed with the key the game binds to it.
 use std::sync::Arc;
 
 use r3_data::level::ai::Ai;
@@ -43,13 +47,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     world.input.stick = stick;
     world.input.world_stick = (facing * stick[1] + right * stick[0]).clamp_length_max(1.0);
     println!("stick {stick:?} points along {:.3} in the world", world.input.world_stick);
-    let buttons: std::collections::HashSet<String> = args.iter().skip(3).cloned().collect();
+    // buttons by the name of an action: the key the game binds it to
+    let key = |w: &World, name: &str| w.controls.key_for(name).ok_or(format!("no key validates {name}"));
+    let buttons: std::collections::HashSet<u16> = args.iter().skip(3).map(|b| key(&world, b)).collect::<Result<_, _>>()?;
     let ticks = (seconds * 60.0) as usize;
     let every: usize = std::env::var("EVERY").ok().and_then(|s| s.parse().ok()).unwrap_or(15);
     let near = std::env::var("NEAR").ok().map(|n| world.actors.iter().position(|a| a.name == n).ok_or(format!("no character named {n}")));
     let near = near.transpose()?;
     let mut traced: Vec<usize> = near.into_iter().collect();
     let near_at = std::env::var("NEAR_AT").ok().and_then(|s| s.parse::<f32>().ok()).map_or(300, |s| (s * 60.0) as usize);
+    // (tick, stick or button change)
+    let schedule: Vec<(usize, String)> = std::env::var("INPUT")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|e| {
+            let (at, what) = e.split_once(':').ok_or(format!("{e}: expected seconds:change"))?;
+            Ok(((at.parse::<f32>().map_err(|_| format!("{e}: bad time"))? * 60.0) as usize, what.to_owned()))
+        })
+        .collect::<Result<_, String>>()?;
     let hit_points = |w: &World| (w.actors[me].hit_points, w.actors[me].hit_points_max);
     let global = world.actors.iter().position(|a| a.name == "global");
     let health = |w: &World| global.and_then(|g| w.actors[g].mind.as_ref()).and_then(|m| m.vars.get(60).cloned());
@@ -57,8 +72,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for tick in 0..ticks {
         // buttons go down half a second in, once the character has landed
         if tick == 30 {
-            world.input.held = buttons.clone();
+            world.input.keys = buttons.clone();
         }
+        for (_, what) in schedule.iter().filter(|(at, _)| *at == tick) {
+            if let Some(s) = what.strip_prefix("stick=") {
+                let (x, y) = s.split_once(',').ok_or("stick=x,y")?;
+                let stick = [x.parse::<f32>()?, y.parse::<f32>()?];
+                let facing = world.actors[me].sighting();
+                let right = glam::Vec3::new(facing.y, -facing.x, 0.0);
+                world.input.stick = stick;
+                world.input.world_stick = (facing * stick[1] + right * stick[0]).clamp_length_max(1.0);
+            } else if let Some(b) = what.strip_prefix('+') {
+                let k = key(&world, b)?;
+                world.input.keys.insert(k);
+            } else if let Some(b) = what.strip_prefix('-') {
+                let k = key(&world, b)?;
+                world.input.keys.remove(&k);
+            }
+            println!("{:5.2}s input {what}", tick as f32 / 60.0);
+        }
+        let state_before = world.actors[me].state;
         if let Some(n) = near.filter(|_| tick == near_at) {
             let at = world.actors[n].position() + glam::Vec3::new(1.5, 0.0, 0.0);
             world.actors[me].set_position(at);
@@ -74,6 +107,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let health_before = health(&world);
         let count = world.actors.len();
         world.step(1.0 / 60.0);
+        if std::env::var_os("STATES").is_some() && world.actors[me].state != state_before {
+            println!("{:5.2}s state {:?} -> {:?} (animation {:?}, frame {:.1})", (tick + 1) as f32 / 60.0, state_before, world.actors[me].state, world.actors[me].state.and_then(|s| world.state_info(s)).and_then(|i| i.animation), world.actors[me].frame);
+        }
         if hit_points(&world) != before {
             println!("{:5.2}s hit points {before:?} -> {:?}", (tick + 1) as f32 / 60.0, hit_points(&world));
         }

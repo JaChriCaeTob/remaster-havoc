@@ -68,9 +68,14 @@ Flying the camera through modern water leaves a wake.
 
 ### Playing Rayman
 
-With *Character scripts* on, **P** hands the keys to Rayman. His own scripts
-read them as the game's input actions and stick and move him; the engine
-does the physics underneath (see Physics). The camera is a modern orbit
+With *Character scripts* on, **P** hands the keys to Rayman. WASD is the
+stick, space jumps (press it again in the air for the helicopter, hold it to
+keep gliding), the left mouse button or K shoots, the right mouse button or
+Shift strafes, C or Ctrl crouches. These press the keys the game binds its
+actions to, as its own options menu would rebind them, and the game's
+bindings make its actions from those (see Physics, Input). His own scripts
+read the actions and the stick and move him; the engine does the physics
+underneath (see Physics). The camera is a modern orbit
 camera: the mouse turns it directly (raw motion, the cursor is captured
 while playing), it drifts back behind Rayman when the mouse has rested for
 a moment and he is moving, and it moves in front of walls instead of going
@@ -277,12 +282,31 @@ scripts (`r3-sim`), on a fixed clock of 60 ticks a second that is independent
 of the frame rate (the renderer blends between ticks). Each tick the animation
 clock advances first, then each active character's reflex and rule run. A
 behaviour is a list of scripts, all run from the top every tick; changing
-behaviour (`ChangeMyComport` and friends) takes effect on the next tick. A
-script can wait on a meta action (`Wait`, a timer, an animation ending): it
-suspends at that node and resumes from it, also inside blocks and macros.
-Scripts change a character's state and animation, so characters now pick their
-poses by themselves instead of looping their first one. Characters without a
-mind still follow each state's next state, as in step 3.
+behaviour (`ChangeMyComport` and friends) takes effect on the next tick, and
+a behaviour that changes itself stops there for this tick (a rule that calls
+`ChangeMyComport`, a reflex that calls `ChangeMyComportReflex`; changing the
+other one goes on). The game's scripts are written for this: Rayman's running
+rule sets his stopping animation when the stick is let go and goes on to a
+rule that waits for it to end, and its later scripts would put the running
+animation straight back. A script can wait on a meta action (`Wait`, a
+timer, an animation ending): it suspends at that node and resumes from it,
+also inside blocks and macros. Scripts change a character's state and
+animation, so characters now pick their poses by themselves instead of
+looping their first one.
+
+**States.** When a state's animation ends, the character goes on to the
+state's *next state* by itself, mind or not (Rayman's jump goes from rising
+to falling so); a state whose next state is itself, or that has none, loops.
+A state also lists *transitions*: asked for state B, a character in state A
+plays the state A names for B first, whose next state leads on to B
+(falling, then asked to stand, Rayman lands first). A transition whose
+linking is 1 starts the new animation as far through as the old one was:
+the walking, running and tiptoeing cycles are linked so, and keep the feet
+in step; `ChangeActionSmoothProportional` does the same. Of the 14,940
+transitions in the 61 levels, 13,235 go through a state whose next state is
+the target. States can also prohibit others, but no state of the game does.
+The smooth changes blend from the old animation in the game, which is not
+done yet.
 
 *Character scripts* in the options switches this off: every character then
 plays the animation of its starting state and follows the next states, as in
@@ -453,7 +477,16 @@ given height; an estimate, the original's formula isn't known).
 Input: the fix lists the game's input actions by name (`Action_Sauter`,
 `Action_Tirer`, `Action_Strafe`, with `Key_` and `Pad_` versions), and the
 scripts test them by address (`PressedBut`, `JustPressedBut`, `ReleasedBut`,
-`JustReleasedBut`). The stick is measured from −100 to 100 as the scripts
+`JustReleasedBut`). Each action has a binding in the data, a small formula in
+prefix order over keys, pad buttons, the stick, the mouse and other actions
+(`r3-data/src/level/input.rs`): `Action_Sauter` is `Key_Sauter` or
+`Pad_Sauter`, `Key_Sauter` is key C (keys are DirectInput scan codes),
+`Action_Helico` is `Action_Sauter` again, so a press of jump in the air is
+also the helicopter, and the text and menu actions test the shooting key
+(space) directly. Every tick all bindings are worked out from the keys and
+buttons held (`r3-sim/src/controls.rs`), the "just" ones against the tick
+before. The viewer presses the keys of the game's `Key_` actions for its own
+layout; typed sequences (cheat codes) and mouse axes are not played. The stick is measured from −100 to 100 as the scripts
 expect (`InputAnalogicValue2(0) < 5` is their dead zone). The pad fields are
 read once a tick and scripts may scale them for the rest of it (Rayman's
 landing does `PadGlobalVector *= 0.25`): `PadGlobalVector` is the stick
@@ -466,10 +499,16 @@ What the card's fields do is worked out from how the game's data uses them
 character from walking off a ledge), swimming, climbing and hanging
 (`CLIMBING`, `SWIM`, the hangable ceilings), slides and trampolines, the
 turns animations may carry (each frame has a quaternion too; none of
-Rayman's turns), `PadSector`, and bodies pushing each other. `cargo run
---release -p r3-sim --example play -- <level> [seconds] [x,y] [Action_…]`
-plays a level without a window with the stick and buttons held and traces
-the main character.
+Rayman's turns), `PadSector`, and bodies pushing each other. In moor_00 Rayman falls
+through the ground after arriving. `cargo run --release -p r3-sim
+--example play -- <level> [seconds] [x,y] [Action_…]` plays a level without
+a window with the stick and buttons held (pressed with the keys the game
+binds to them) and traces the main character; `INPUT="5:+Action_Sauter
+5.2:-Action_Sauter 6:stick=0,0"` presses, lets go and moves the stick at
+those seconds, and `STATES=1` prints every change of state. `cargo run
+--release -p r3-sim --example states -- <level> <character>` lists a
+character's states with their animations, next states, transitions and
+user events.
 
 ## The rework folder
 
@@ -754,7 +793,7 @@ way to check a reading against what a character is doing.
 2. Level geometry and a free camera to look around a level. **Done**: static geometry with its materials, baked light, reflective surfaces, animated textures, and sector fog with the background colour, for every level. (The PC levels have no lightmaps: no material uses the lightmap operation, and `lightmap/lm.tga` is a texture the engine fills at runtime.)
 3. Characters: meshes, skeletons and animation. **In progress**: every character with a model (3,256 in the 61 levels) is drawn in its current state with the game's skeletal animation (skinned on the CPU), looping and following each state's next state. Characters are lit by the lights of the sector they stand in (`render/lighting.rs`): its ambient light, its parallel lights (they shine along their Z axis), and the four strongest point lights at their place (spherical, hotspot and type 7 lights, full strength inside `near`, fading to nothing at `far`; the cone of spot lights is not read yet, so they act as point lights), shaded per vertex; light colours can exceed 1 or be negative, a dark light. Characters outside every sector with lights get a soft light from above. **Morph animation** (faces, mouths, wings that flap): an animation names, per channel and frame, up to ten *morph targets* with how far to go (0 to 1). A target is a *patch* in the character's object list (a visual set of kind 1: the mesh it applies to, and offsets for some of its vertices), so a morphed mesh is its vertices plus each target's offsets times its progress, applied before skinning; progress blends smoothly between frames. A test checks, for every morph in the 61 levels, that the target patches the mesh of the channel it morphs. **Shadows**: characters cast real-time shadows onto the level (`render/shadow.rs`, `shadow_map.rs`). The sun is the strongest parallel light of the sector the characters stand in (the sky light when there is none), and its share of the sector's light sets how dark a shadow is. Characters near the camera (within 90 units) are drawn into one 2048² depth map from the sun; the level shader looks it up with a nine-tap soft comparison and darkens what lies behind. The map is fitted to the characters in coarse steps and moved in whole texels, so edges don't crawl. Characters don't shadow themselves, and the level's own baked lighting casts nothing. Off with *Character shadows* in the options. The state changes come from the scripts (step 4); lip sync from the game's sound is still to do (step 6).
 4. The behaviour scripts (AI) as an interpreter. **Done** as far as scripts go (`r3-sim`, see Character scripts): all scripts of all 61 levels are read and run on a fixed 60 Hz clock, with suspending at waits, behaviour switches, loops, timers, characters generated from the pool of their kind, and the game's variables. Everything the scripts ask of the engine that belongs to a later step (collision, input, camera, sound, HUD, waypoint networks) does nothing and answers neutrally until then; the viewer counts those calls.
-5. Collision and physics; Rayman controls. **In progress**: the level's collision, bodies with gravity, the scripts' speeds and mechanics, the collision report, the game's input actions, colliders, animation events, movement taken from the animations, turning towards the stick, and playing Rayman in the viewer with a modern orbit camera (see Physics, Playing Rayman). Rayman walks into the level, then walks, runs, strafes, falls and jumps by his own scripts. Activation by distance, hit points and the always pool (characters made during play) are in: score gems and health lums are picked up. Next: hits between characters (ZDD/ZDE zones: punches, enemies), lum trails (cheap characters), the remaining movement (swimming, climbing, hanging, never-fall), the game's camera calls.
+5. Collision and physics; Rayman controls. **In progress**: the level's collision, bodies with gravity, the scripts' speeds and mechanics, the collision report, the game's input actions, colliders, animation events, movement taken from the animations, turning towards the stick, and playing Rayman in the viewer with a modern orbit camera (see Physics, Playing Rayman). Rayman walks into the level, then walks, runs, stops, strafes, falls, jumps and glides with the helicopter by his own scripts; states follow their next states and transitions, and the input actions come from the game's own bindings. Activation by distance, hit points and the always pool (characters made during play) are in: score gems and health lums are picked up. Next: hits between characters (ZDD/ZDE zones: punches, enemies), lum trails (cheap characters), the remaining movement (swimming, climbing, hanging, never-fall), the game's camera calls.
 6. Sound and music.
 7. Game flow: level transitions, saves, the HUD.
 8. Playable start to finish.

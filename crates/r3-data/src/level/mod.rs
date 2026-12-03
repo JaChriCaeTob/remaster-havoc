@@ -55,6 +55,7 @@ pub mod collision;
 pub mod fix;
 pub mod geometry;
 pub mod graph;
+pub mod input;
 pub mod memory;
 pub mod scene;
 pub mod sector;

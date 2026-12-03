@@ -30,7 +30,8 @@
 
 use super::memory::{Cursor, FileId, Memory, Ptr};
 use super::TextureInfo;
-use crate::Result;
+use super::input::Binding;
+use crate::{Error, Result};
 
 /// A text table: the game's strings in one language.
 #[derive(Debug, Clone, Default)]
@@ -76,17 +77,44 @@ pub struct EntryAction {
     pub at: Ptr,
     pub name: String,
     pub name2: String,
+    /// What makes it happen, in prefix order (see [`Keyword`]).
+    pub keywords: Vec<Keyword>,
+    /// The same, as a formula; `None` for the engine's debug actions,
+    /// which have no keywords.
+    pub binding: Option<Binding>,
+}
+
+/// An element of an input action's binding (12 bytes): u16 code (a
+/// function's index, or a key code, or a number), u16, u32, u32. The
+/// first word is also read whole, as a number or as the address of another
+/// action.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Keyword {
+    pub code: u16,
+    pub value: i32,
+    pub pointer: Option<Ptr>,
 }
 
 impl EntryAction {
     fn read(mem: &Memory, at: Ptr) -> Result<EntryAction> {
         let mut c = mem.cursor(at);
-        c.u32()?;
-        c.ptr()?;
+        let count = c.u32()?;
+        let words = c.ptr()?;
         let text = |p: Option<Ptr>| -> Result<String> { p.map_or(Ok(String::new()), |p| mem.cursor(p).c_str()) };
         let name = text(c.ptr()?)?;
         let name2 = text(c.ptr()?)?;
-        Ok(EntryAction { at, name, name2 })
+        let mut keywords = Vec::new();
+        if let Some(words) = words {
+            for i in 0..count.min(256) {
+                let at = words.add(i * 12);
+                let mut c = mem.cursor(at);
+                let code = c.u16()?;
+                let value = mem.cursor(at).u32()? as i32;
+                keywords.push(Keyword { code, value, pointer: mem.pointer_at(at) });
+            }
+        }
+        let binding = Binding::parse(&keywords).map_err(|e| Error::Format(format!("input action {name}: {e}")))?;
+        Ok(EntryAction { at, name, name2, keywords, binding })
     }
 }
 

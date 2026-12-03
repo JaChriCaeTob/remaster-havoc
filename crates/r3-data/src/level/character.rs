@@ -11,6 +11,9 @@
 //!                     list transitions, list prohibited states,
 //!                     0x20 ptr next state (automatic), 0x24 ptr mechanics, ptr, ptr,
 //!                     u8 custom bits, 0x31 u8 speed (frames a second), u8, u8
+//! transition (0x10):  ptr next, ptr target state, ptr state to go through,
+//!                     u8 linking, u8, u8, u8
+//! prohibited state:   ptr next, ptr state
 //! mechanics:          u32 type, u32 flags, f32 gravity, f32 maximum rebound, u32,
 //!                     f32 slope limit, 3 × f32 inertia (x, y, z up), f32 tilt
 //!                     intensity, inertia, origin, 3 × f32 maximum inertia
@@ -96,6 +99,19 @@ pub struct State {
     pub mechanics: Option<Mechanics>,
     /// What the animation does at its frames.
     pub events: Vec<AnimEvent>,
+    /// States that are reached from this one through another.
+    pub transitions: Vec<Transition>,
+    /// States this one can't change to unless forced.
+    pub prohibited: Vec<Ptr>,
+}
+
+/// A way from one state to another through a third: asked for `target`,
+/// the character plays `via` first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transition {
+    pub target: Ptr,
+    pub via: Ptr,
+    pub linking: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -230,10 +246,36 @@ fn read_states(mem: &Memory, family: Ptr) -> Result<HashMap<Ptr, State>> {
             Some(m) => Some(read_mechanics(mem, m)?),
             None => None,
         };
-        states.insert(s, State { at: s, animation, speed, next, custom_bits, mechanics, events });
+        let mut transitions = Vec::new();
+        for t in elements(mem, s.add(0x08))? {
+            let mut c = mem.cursor(t.add(4));
+            let (target, via) = (c.ptr()?, c.ptr()?);
+            let linking = c.u8()?;
+            if let (Some(target), Some(via)) = (target, via) {
+                transitions.push(Transition { target, via, linking });
+            }
+        }
+        let mut prohibited = Vec::new();
+        for p in elements(mem, s.add(0x14))? {
+            prohibited.extend(mem.cursor(p.add(4)).ptr()?);
+        }
+        states.insert(s, State { at: s, animation, speed, next, custom_bits, mechanics, events, transitions, prohibited });
         at = next_in_family;
     }
     Ok(states)
+}
+
+/// The elements of a doubly linked list whose header is at `at`.
+fn elements(mem: &Memory, at: Ptr) -> Result<Vec<Ptr>> {
+    let list = mem.cursor(at).list()?;
+    let mut out = Vec::new();
+    let mut e = list.head;
+    for _ in 0..list.count {
+        let Some(p) = e else { break };
+        out.push(p);
+        e = mem.cursor(p).ptr()?;
+    }
+    Ok(out)
 }
 
 fn read_events(mem: &Memory, anim_ref: Ptr) -> Result<Vec<AnimEvent>> {

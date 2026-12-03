@@ -1,5 +1,11 @@
-//! Playing Rayman in the viewer: the keys and mouse become the game's
-//! input actions and stick, and a modern orbit camera follows him.
+//! Playing Rayman in the viewer: the keys and mouse become the game's keys
+//! and stick, and a modern orbit camera follows him.
+//!
+//! The player's keys are laid out the modern way (WASD, space jumps, the
+//! mouse shoots and strafes) and press the keys the game binds its actions
+//! to (`Key_Sauter`, `Key_Tirer`...), as its own options menu would rebind
+//! them. The game's bindings then make its actions from those: jumping is
+//! also the helicopter, shooting also moves text on.
 //!
 //! The camera turns with raw mouse motion (the cursor is captured while
 //! playing), keeps walls out of the way by moving in front of them, and
@@ -10,7 +16,7 @@ use std::collections::HashSet;
 
 use glam::Vec3;
 use r3_sim::collide::CollisionWorld;
-use r3_sim::Input;
+use r3_sim::{Controls, Input};
 
 use crate::render::FlyCamera;
 
@@ -37,6 +43,10 @@ pub struct Keys {
     pub crouch: bool,
 }
 
+/// The game's actions whose keys the player's buttons press: jump,
+/// shoot, strafe, crouch.
+const GAME_KEYS: [&str; 4] = ["Key_Sauter", "Key_Tirer", "Key_Strafe", "Key_Baisser"];
+
 pub struct Play {
     /// Radians around Z (0 looks along +X) and up from the horizon (negative looks down).
     yaw: f32,
@@ -44,12 +54,22 @@ pub struct Play {
     distance: f32,
     idle: f32,
     target: Option<Vec3>,
+    /// The game's keys for [`GAME_KEYS`], as the level's bindings have them.
+    game_keys: [Option<u16>; 4],
 }
 
 impl Play {
-    /// Starts behind a character facing `facing`.
-    pub fn new(facing: Vec3) -> Play {
-        Play { yaw: facing.y.atan2(facing.x), pitch: -0.25, distance: DISTANCE.1, idle: 0.0, target: None }
+    /// Starts behind a character facing `facing`, with the game's keys
+    /// from `controls`.
+    pub fn new(facing: Vec3, controls: &Controls) -> Play {
+        let game_keys = GAME_KEYS.map(|name| {
+            let key = controls.key_for(name);
+            if key.is_none() {
+                log::warn!("the game binds no key to {name}");
+            }
+            key
+        });
+        Play { yaw: facing.y.atan2(facing.x), pitch: -0.25, distance: DISTANCE.1, idle: 0.0, target: None, game_keys }
     }
 
     /// Raw mouse motion in counts.
@@ -73,13 +93,9 @@ impl Play {
         let stick = if length > 1.0 { [x / length, y / length] } else { [x, y] };
         let forward = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
         let right = forward.cross(Vec3::Z);
-        let mut held = HashSet::new();
-        for (on, name) in [(keys.jump, "Action_Sauter"), (keys.shoot, "Action_Tirer"), (keys.strafe, "Action_Strafe"), (keys.crouch, "Action_Baisser")] {
-            if on {
-                held.insert(name.to_owned());
-            }
-        }
-        Input { stick, world_stick: right * stick[0] + forward * stick[1], held }
+        let held = [keys.jump, keys.shoot, keys.strafe, keys.crouch];
+        let keys: HashSet<u16> = held.iter().zip(&self.game_keys).filter(|(on, _)| **on).filter_map(|(_, k)| *k).collect();
+        Input { stick, world_stick: right * stick[0] + forward * stick[1], keys, ..Default::default() }
     }
 
     /// Follows the character at `position` (feet) facing `facing`; returns
@@ -114,10 +130,12 @@ mod tests {
 
     #[test]
     fn forward_on_the_stick_goes_where_the_camera_looks() {
-        let play = Play::new(Vec3::Y);
+        let mut play = Play::new(Vec3::Y, &Controls::default());
+        play.game_keys = [Some(46), Some(57), Some(157), Some(44)];
         let input = play.input(Keys { move_axis: [0.0, 1.0], jump: true, ..Default::default() });
         assert!((input.world_stick - Vec3::Y).length() < 1e-5);
-        assert!(input.held.contains("Action_Sauter"));
+        // jumping presses the game's jump key (C)
+        assert_eq!(input.keys, HashSet::from([46]));
         let input = play.input(Keys { move_axis: [1.0, 1.0], ..Default::default() });
         assert!((input.world_stick.length() - 1.0).abs() < 1e-5);
         // right of +Y is +X
@@ -126,7 +144,7 @@ mod tests {
 
     #[test]
     fn the_camera_stays_in_front_of_walls() {
-        let mut play = Play::new(Vec3::X);
+        let mut play = Play::new(Vec3::X, &Controls::default());
         let world = CollisionWorld::default();
         let cam = play.update(0.016, Vec3::ZERO, Vec3::X, false, &world);
         // behind (−X) and above the character, looking at it

@@ -11,6 +11,7 @@ use r3_data::level::character::Characters;
 use r3_data::level::memory::FileId;
 use r3_data::level::scene::NodeKind;
 use r3_data::level::geometry::StaticGeometry;
+use r3_data::level::input::{Binding, Edge};
 use r3_data::level::{self, Level, TextureInfo};
 
 fn data() -> Option<PathBuf> {
@@ -102,6 +103,25 @@ fn every_level_loads() {
 
 /// Every level's characters read, and each one's current state poses at
 /// frame 0 without error.
+#[test]
+fn the_helicopter_is_the_jump_action_again() {
+    let Some(dir) = data() else {
+        eprintln!("no installed game found, skipping");
+        return;
+    };
+    let level = Level::load(&dir, &level::level_names(&dir).unwrap()[0]).unwrap();
+    let action = |name: &str| level.fix.entry_actions.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("no {name}"));
+    let jump = action("Action_Sauter");
+    assert_eq!(action("Action_Helico").binding, Some(Binding::Action(jump.at, Edge::Pressed)));
+    // jumping is the jump key or the pad's jump button; the key is C
+    let key = action("Key_Sauter");
+    assert_eq!(key.binding, Some(Binding::Key(46, Edge::Pressed)));
+    match &jump.binding {
+        Some(Binding::Or(a, _)) => assert_eq!(**a, Binding::Action(key.at, Edge::Pressed)),
+        other => panic!("Action_Sauter is {other:?}"),
+    }
+}
+
 #[test]
 fn every_character_poses() {
     let Some(dir) = data().and_then(|d| install::data_dir(&d)) else {

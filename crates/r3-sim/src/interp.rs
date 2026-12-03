@@ -38,6 +38,15 @@ pub(crate) enum Flow {
     /// `Break`: leaves the loop, or the script.
     Break,
     Suspend(Wait),
+    /// The behaviour that runs was changed (`ChangeMyComport` in a rule,
+    /// `ChangeMyComportReflex` in a reflex): nothing more of it runs this
+    /// tick. Rayman's running rule sets the stopping animation when the
+    /// stick is let go and goes on to a rule that waits for it to end;
+    /// its scripts after that would put the running animation straight
+    /// back, and macros that change the rule in a branch change it to
+    /// another after the branch. Changing the other one goes on: Rayman's
+    /// first rule sets his reflex halfway through what it sets up.
+    End,
 }
 
 /// Whose a script's words are. `scope` is the character the script belongs to:
@@ -119,10 +128,13 @@ impl World {
             let mind = self.actors[a].mind.as_mut().unwrap();
             let mut waits = std::mem::take(if reflex { &mut mind.reflex_waits } else { &mut mind.rule_waits });
             waits.resize(program.len(), None);
+            self.running_reflex = reflex;
             for (i, trees) in program.iter().enumerate() {
                 let resume = waits[i].take();
-                if let Flow::Suspend(w) = self.exec_list(ai, trees, Cx::of(a), resume.as_ref().map(|w| (w, 0)), 0) {
-                    waits[i] = Some(w);
+                match self.exec_list(ai, trees, Cx::of(a), resume.as_ref().map(|w| (w, 0)), 0) {
+                    Flow::Suspend(w) => waits[i] = Some(w),
+                    Flow::End => break,
+                    Flow::Done | Flow::Break => {}
                 }
             }
             let mind = self.actors[a].mind.as_mut().unwrap();
@@ -147,6 +159,7 @@ impl World {
         while i < trees.len() {
             let t = &trees[i];
             let r = resume.take();
+            let changes = self.changes_of(cx.scope);
             match (t.node.kind, t.node.name()) {
                 (NodeKind::KeyWord, Some(k)) if k.starts_with("If") => {
                     let pass = self.if_holds(ai, k, t, cx);
@@ -157,6 +170,7 @@ impl World {
                         match self.exec_list(ai, &block.children, cx, None, depth) {
                             Flow::Done => {}
                             Flow::Break => return Flow::Break,
+                            Flow::End => return Flow::End,
                             Flow::Suspend(mut w) => {
                                 w.path.insert(0, block.index as u32);
                                 return Flow::Suspend(w);
@@ -172,6 +186,7 @@ impl World {
                         match self.exec_list(ai, &t.children, cx, Some((w, d + 1)), depth) {
                             Flow::Done => {}
                             Flow::Break => return Flow::Break,
+                            Flow::End => return Flow::End,
                             Flow::Suspend(mut w) => {
                                 w.path.insert(0, t.index as u32);
                                 return Flow::Suspend(w);
@@ -205,6 +220,7 @@ impl World {
                             Flow::Done => {}
                             Flow::Break => break,
                             Flow::Suspend(w) => return Flow::Suspend(w),
+                            Flow::End => return Flow::End,
                         }
                     }
                     i = j + 1;
@@ -235,12 +251,16 @@ impl World {
                                 w.path.insert(0, t.index as u32);
                                 return Flow::Suspend(w);
                             }
+                            Flow::End => return Flow::End,
                             Flow::Break | Flow::Done => {}
                         }
                     }
                 }
                 _ => {
                     self.eval(ai, t, cx);
+                    if self.changes_of(cx.scope) != changes {
+                        return Flow::End;
+                    }
                 }
             }
             i += 1;
@@ -261,6 +281,12 @@ impl World {
             Flow::Break => Flow::Done,
             other => other,
         }
+    }
+
+    /// How often a character has changed the kind of behaviour that runs
+    /// (its rule or its reflex).
+    fn changes_of(&self, a: ActorId) -> u32 {
+        self.actors[a].mind.as_ref().map_or(0, |m| m.changes[self.running_reflex as usize])
     }
 
     fn wait_over(&self, kind: &WaitKind, cx: Cx) -> bool {

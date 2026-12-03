@@ -192,12 +192,12 @@ impl LevelView {
 
     fn start_playing(&mut self) {
         let player = match &self.state {
-            State::Ready(scene) => scene.player(),
+            State::Ready(scene) => scene.player().and(scene.world()),
             _ => None,
         };
         match player {
             // keep looking the way the free camera looks
-            Some(_) => self.play = Some(Play::new(Vec3::new(self.camera.yaw.cos(), self.camera.yaw.sin(), 0.0))),
+            Some(world) => self.play = Some(Play::new(Vec3::new(self.camera.yaw.cos(), self.camera.yaw.sin(), 0.0), &world.controls)),
             None => self.play_note = Some(("Playing needs Character scripts on (Options) and a level with Rayman".to_owned(), Instant::now())),
         }
     }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3};
 use r3_data::level::ai::{Ai, AiModel, Behavior, DsgEntry, DsgLayout, DsgType, DsgValue, Macro, Mind, Node, NodeKind, Script};
 use r3_data::level::ai_names as names;
+use r3_data::level::character::Transition;
 use r3_data::level::memory::{FileId, Ptr};
 
 use crate::world::{ActorInit, GameInit, Parts, StateInfo};
@@ -562,4 +563,86 @@ fn the_cheapest_way_in_a_graph_is_found_and_walked_by_index() {
     assert_eq!(w.actors[0].way.path, wps);
     assert_eq!(v(&w, 0, 4), Value::Int(0b100));
     assert_eq!(v(&w, 0, 5), Value::Int(0b1100));
+}
+
+#[test]
+fn changing_its_rule_ends_the_rule_for_the_tick_but_changing_its_reflex_does_not() {
+    let reflex = vec![proc("ChangeMyComportReflex", vec![pointer(NodeKind::ComportRef, ptr(3))]), op("Operator_PlusPlusAffect", vec![var(0)])];
+    let rule = vec![proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))]), op("Operator_PlusPlusAffect", vec![var(1)])];
+    let after = vec![op("Operator_PlusPlusAffect", vec![var(2)])];
+    let vars = [DsgType::Int, DsgType::Int, DsgType::Int];
+    let mut w = simple(vec![behavior(1, vec![reflex, rule, after]), behavior(2, vec![vec![]])], &vars);
+    ticks(&mut w, 1);
+    let mind = w.actors[0].mind.as_ref().unwrap();
+    assert_eq!((mind.rule, mind.reflex), (Some(ptr(2)), Some(ptr(3))));
+    // the rule went on after the reflex changed, and stopped where it changed itself
+    assert_eq!((v(&w, 0, 0), v(&w, 0, 1), v(&w, 0, 2)), (Value::Int(1), Value::Int(0), Value::Int(0)));
+}
+
+fn state(frames: f32, next: Option<Ptr>) -> StateInfo {
+    StateInfo { frames, speed: 60.0, next, custom_bits: 0, mechanics: None, animation: None }
+}
+
+#[test]
+fn characters_with_a_mind_follow_the_chain_of_states_too() {
+    let (a, b) = (ptr(0x700), ptr(0x704));
+    let states: HashMap<_, _> = [(a, state(6.0, Some(b))), (b, state(100.0, None))].into();
+    let vars = [DsgType::Int];
+    let mut w = world(model(vec![behavior(1, vec![vec![]])], vec![], &vars), 1, 1, &vars, states);
+    ticks(&mut w, 5);
+    assert_eq!(w.actors[0].state, Some(a));
+    ticks(&mut w, 1);
+    assert_eq!(w.actors[0].state, Some(b), "the next state follows when the animation ends");
+    ticks(&mut w, 150);
+    assert_eq!(w.actors[0].state, Some(b), "a state without a next one loops");
+}
+
+#[test]
+fn a_transition_goes_through_its_state_and_linked_cycles_keep_their_place() {
+    let (walk, run, stop, idle) = (ptr(0x700), ptr(0x704), ptr(0x708), ptr(0x70c));
+    let states: HashMap<_, _> = [(walk, state(40.0, None)), (run, state(20.0, None)), (stop, state(10.0, Some(idle))), (idle, state(30.0, None))].into();
+    let vars = [DsgType::Int];
+    let mut w = world(model(vec![behavior(1, vec![vec![]])], vec![], &vars), 1, 1, &vars, states);
+    let way = |target, via, linking| Transition { target, via, linking };
+    w.transitions.insert(walk, Arc::from([way(run, run, 1), way(idle, stop, 0)].as_slice()));
+    // halfway through the walk, running starts halfway through the run
+    w.change_action(0, Some(walk));
+    w.actors[0].frame = 20.0;
+    w.change_action(0, Some(run));
+    assert_eq!((w.actors[0].state, w.actors[0].frame), (Some(run), 10.0));
+    // standing goes through stopping, which leads to standing by itself
+    w.change_action(0, Some(walk));
+    w.actors[0].frame = 20.0;
+    w.change_action(0, Some(idle));
+    assert_eq!((w.actors[0].state, w.actors[0].frame), (Some(stop), 0.0));
+    ticks(&mut w, 10);
+    assert_eq!(w.actors[0].state, Some(idle));
+    // from a state with no way named, straight there
+    w.change_action(0, Some(run));
+    assert_eq!(w.actors[0].state, Some(run));
+}
+
+#[test]
+fn the_helicopter_is_the_jump_action_again_and_presses_are_just_once() {
+    use r3_data::level::fix::EntryAction;
+    use r3_data::level::input::{Binding, Edge};
+    let action = |at: u32, name: &str, binding: Binding| EntryAction { at: ptr(at), name: name.into(), name2: String::new(), keywords: vec![], binding: Some(binding) };
+    let actions = [
+        action(0x10, "Key_Sauter", Binding::Key(46, Edge::Pressed)),
+        action(0x14, "Pad_Sauter", Binding::Pad { pad: 0, button: 14, edge: Edge::Pressed }),
+        action(0x18, "Action_Sauter", Binding::Or(Box::new(Binding::Action(ptr(0x10), Edge::Pressed)), Box::new(Binding::Action(ptr(0x14), Edge::Pressed)))),
+        action(0x1c, "Action_Helico", Binding::Action(ptr(0x18), Edge::Pressed)),
+        action(0x20, "Jump_Pressed", Binding::Action(ptr(0x18), Edge::JustPressed)),
+    ];
+    let controls = crate::Controls::new(&actions);
+    assert_eq!(controls.key_for("Action_Helico"), Some(46));
+    let (up, mut down) = (crate::Input::default(), crate::Input::default());
+    down.keys.insert(46);
+    let first = controls.validated(&down, &up, &Default::default());
+    assert_eq!(first, [ptr(0x10), ptr(0x18), ptr(0x1c), ptr(0x20)].into());
+    let held = controls.validated(&down, &down, &first);
+    assert_eq!(held, [ptr(0x10), ptr(0x18), ptr(0x1c)].into(), "just pressed holds for one tick");
+    down.keys.clear();
+    down.pad_buttons.insert(14);
+    assert!(controls.validated(&down, &up, &held).contains(&ptr(0x1c)), "the pad's button does it too");
 }

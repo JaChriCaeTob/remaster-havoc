@@ -355,8 +355,10 @@ impl World {
             }
             "ChangeAction" | "ChangeActionForce" | "ChangeActionSmooth" | "ChangeActionForceSmooth" | "ChangeActionSmoothNL" | "ChangeActionForceSmoothNL" | "ChangeActionWithEvents"
             | "ChangeActionWithEventsSmooth" | "ChangeActionWithEventsSmoothNL" | "ChangeActionSmoothProportional" | "ChangeActionSmoothSymetric" | "ChangeActionSmoothNoSpeed" => {
-                // the smooth ones blend from the old animation, which is not done yet
-                self.change_action(me, arg(0).ptr());
+                // the smooth ones blend from the old animation, which is not
+                // done yet; no state of the game prohibits another, so the
+                // forced ones are the same
+                self.change_action_from(me, arg(0).ptr(), name == "ChangeActionSmoothProportional");
             }
             "SetActionReturn" => self.actors[me].action_return = arg(0).int(),
             "ChangeOneCustomBit" => {
@@ -465,11 +467,13 @@ impl World {
             mind.prev_rule = mind.rule;
             mind.rule = rule;
             mind.rule_waits.clear();
+            mind.changes[0] += 1;
         }
         if let Some(reflex) = reflex {
             mind.prev_reflex = mind.reflex;
             mind.reflex = reflex;
             mind.reflex_waits.clear();
+            mind.changes[1] += 1;
         }
         mind.switches += 1;
     }
