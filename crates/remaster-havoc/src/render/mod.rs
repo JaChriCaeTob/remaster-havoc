@@ -13,6 +13,7 @@
 
 pub mod camera;
 pub mod characters;
+pub mod effects;
 pub mod environment;
 pub mod cloth;
 pub mod foliage;

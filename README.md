@@ -99,8 +99,9 @@ ripples modern water.
 teleport (his intro scripts place him at the start and walk him into the
 level, so the teleport waits until he has stood still on the ground for
 half a second). `--stick x,y` holds the stick (right,
-forward) while playing, and `--hold jump|shoot|strafe|crouch` a button, for
-checking movement and the charged shot without input. Rebinding and
+forward) while playing, `--hold jump|shoot|strafe|crouch` holds a button
+and `--tap …` presses one for a tenth of every second, for checking
+movement, the charged shot and throws without input. Rebinding and
 controllers come later (step 8).
 
 A level starts the way the game does: Rayman walks in along the level's
@@ -393,7 +394,24 @@ over a few frames for the smooth ones), so the fist winds up and throws while
 the legs run. A tap of the shoot button winds up and throws (sub-animations
 7, 8, 12 for the left fist); held, the fist charges in a loop (9, 10) and is
 thrown when let go. The fist itself (`ALW_Poing_I2`) is made, flies about 35
-units a second and ends.
+units a second and ends; with the normal power its character is hidden, and
+what shows is the trails it launches every tick (see Effects).
+
+**Effects.** `LaunchAGO(kind, position, direction, material, value)` starts
+the engine's particle effects. Two kinds are done, the two that draw the
+flying fist (`r3-sim/src/effects.rs`, read from the exe: kinds from 10000 go
+to a switch of particle classes at 0x4b1420). Each keeps two trails of up to
+64 points, picked by the sign of the value, and draws with the material given
+when a trail starts. A launch adds a point; each tick a new point starts at a
+life of 191 and loses one a millisecond; its size follows a table of the
+engine's (it swells, then shrinks: the half side is the table's value at
+`(255 − life) / 5.1` over 60 or 135) and its alpha is `life / 255`; three
+points are filled in line between the newest point and the one before. Kind
+10014 draws squares facing the camera (the glow), kind 10012 squares across
+the direction it was launched with (the ring round it). The value sets the
+trail's colour, a pale blue at 0 to an orange at 1. The squares are drawn
+with the characters, in the level's own materials (loaded with the level:
+every visual material a script names).
 
 **`PS2_MagicBox`.** Despite its name, on PC this is a switch of questions to
 the program (function 237; the exe's handler at 0x4d5820 shares it with
@@ -432,8 +450,8 @@ viewer shows how many kinds there are. What doesn't work yet:
   either (how the scripts number the bits isn't settled).
 - The game's camera calls `Cam_…` (the viewer's own camera follows Rayman),
   sound `SND_…` (step 6), and the
-  HUD, text, cut scenes, score and effects (`LaunchAGO`, `JffTxt…`, `StartCine`,
-  `R3SetScore`, step 7). The black bars of `ToggleCinemascopeOn` are recorded
+  HUD, text, cut scenes, score and the other effects (`LaunchAGO` but for the
+  fist's trails, `JffTxt…`, `StartCine`, `R3SetScore`, step 7). The black bars of `ToggleCinemascopeOn` are recorded
   (`World::cinemascope`) and not drawn.
 - What aims at things around the player: `NearerActorOfFamilyInFieldOfVision`
   (the bit mask isn't family numbers; it is matched against something not found
@@ -828,7 +846,7 @@ way to check a reading against what a character is doing.
 2. Level geometry and a free camera to look around a level. **Done**: static geometry with its materials, baked light, reflective surfaces, animated textures, and sector fog with the background colour, for every level. (The PC levels have no lightmaps: no material uses the lightmap operation, and `lightmap/lm.tga` is a texture the engine fills at runtime.)
 3. Characters: meshes, skeletons and animation. **In progress**: every character with a model (3,256 in the 61 levels) is drawn in its current state with the game's skeletal animation (skinned on the CPU), looping and following each state's next state. Characters are lit by the lights of the sector they stand in (`render/lighting.rs`): its ambient light, its parallel lights (they shine along their Z axis), and the four strongest point lights at their place (spherical, hotspot and type 7 lights, full strength inside `near`, fading to nothing at `far`; the cone of spot lights is not read yet, so they act as point lights), shaded per vertex; light colours can exceed 1 or be negative, a dark light. Characters outside every sector with lights get a soft light from above. **Morph animation** (faces, mouths, wings that flap): an animation names, per channel and frame, up to ten *morph targets* with how far to go (0 to 1). A target is a *patch* in the character's object list (a visual set of kind 1: the mesh it applies to, and offsets for some of its vertices), so a morphed mesh is its vertices plus each target's offsets times its progress, applied before skinning; progress blends smoothly between frames. A test checks, for every morph in the 61 levels, that the target patches the mesh of the channel it morphs. **Shadows**: characters cast real-time shadows onto the level (`render/shadow.rs`, `shadow_map.rs`). The sun is the strongest parallel light of the sector the characters stand in (the sky light when there is none), and its share of the sector's light sets how dark a shadow is. Characters near the camera (within 90 units) are drawn into one 2048² depth map from the sun; the level shader looks it up with a nine-tap soft comparison and darkens what lies behind. The map is fitted to the characters in coarse steps and moved in whole texels, so edges don't crawl. Characters don't shadow themselves, and the level's own baked lighting casts nothing. Off with *Character shadows* in the options. The state changes come from the scripts (step 4); lip sync from the game's sound is still to do (step 6).
 4. The behaviour scripts (AI) as an interpreter. **Done** as far as scripts go (`r3-sim`, see Character scripts): all scripts of all 61 levels are read and run on a fixed 60 Hz clock, with suspending at waits, behaviour switches, loops, timers, characters generated from the pool of their kind, and the game's variables. Everything the scripts ask of the engine that belongs to a later step (collision, input, camera, sound, HUD, waypoint networks) does nothing and answers neutrally until then; the viewer counts those calls.
-5. Collision and physics; Rayman controls. **In progress**: the level's collision, bodies with gravity, the scripts' speeds and mechanics, the collision report, the game's input actions, colliders, animation events, movement taken from the animations, turning towards the stick, and playing Rayman in the viewer with a modern orbit camera (see Physics, Playing Rayman). Rayman walks into the level, then walks, runs, stops, strafes, falls, jumps and glides with the helicopter, and winds up, charges and throws his fist (sub-animations), by his own scripts; steep slopes and walls stop him; states follow their next states and transitions, and the input actions come from the game's own bindings. Activation by distance, hit points and the always pool (characters made during play) are in: score gems and health lums are picked up. Next: the particles that draw the flying fist (`LaunchAGO`), hits between characters (ZDD/ZDE zones: punches, enemies), lum trails (cheap characters), the remaining movement (swimming, climbing, hanging, never-fall), the game's camera calls.
+5. Collision and physics; Rayman controls. **In progress**: the level's collision, bodies with gravity, the scripts' speeds and mechanics, the collision report, the game's input actions, colliders, animation events, movement taken from the animations, turning towards the stick, and playing Rayman in the viewer with a modern orbit camera (see Physics, Playing Rayman). Rayman walks into the level, then walks, runs, stops, strafes, falls, jumps and glides with the helicopter, and winds up, charges and throws his fist (sub-animations), by his own scripts; steep slopes and walls stop him; states follow their next states and transitions, and the input actions come from the game's own bindings. Activation by distance, hit points and the always pool (characters made during play) are in: score gems and health lums are picked up. The flying fist's trails are drawn (the first effects). Next: hits between characters (ZDD/ZDE zones: punches, enemies), lum trails (cheap characters), the remaining movement (swimming, climbing, hanging, never-fall), the game's camera calls.
 6. Sound and music.
 7. Game flow: level transitions, saves, the HUD.
 8. Playable start to finish.

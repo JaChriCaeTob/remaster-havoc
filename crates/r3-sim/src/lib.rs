@@ -8,6 +8,7 @@ pub mod collide;
 mod collider;
 pub mod controls;
 pub mod dynamics;
+pub mod effects;
 mod network;
 mod physics;
 mod spatial;
@@ -21,6 +22,7 @@ mod tests;
 
 pub use collider::Collider;
 pub use controls::Controls;
+pub use effects::Effects;
 pub use subanim::{SubAnim, SubAnimInfo};
 pub use value::Value;
 pub use world::{Actor, ActorId, ActorInit, Clock, Input, InternalLight, MindState, PadReading, Parts, Spo, SpoInit, StateInfo, Waypoint, Way, World};

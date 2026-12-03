@@ -139,16 +139,16 @@ impl App {
                     }
                 }
                 // after `--view`: hold a button while playing, `--hold shoot`
-                // (jump, shoot, strafe, crouch)
-                "--hold" => {
+                // (jump, shoot, strafe, crouch), or tap it once a second
+                "--hold" | "--tap" => {
                     let name = args.next().unwrap_or_default();
                     match &mut view {
                         Some(v) => {
-                            if !v.hold_button(&name) {
-                                log::warn!("--hold wants jump, shoot, strafe or crouch");
+                            if !v.hold_button(&name, arg == "--tap") {
+                                log::warn!("{arg} wants jump, shoot, strafe or crouch");
                             }
                         }
-                        None => log::warn!("--hold goes after --view"),
+                        None => log::warn!("{arg} goes after --view"),
                     }
                 }
                 // after `--view`: splash the water where the camera looks

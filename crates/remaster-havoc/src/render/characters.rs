@@ -107,7 +107,7 @@ impl CharacterSceneData {
             let mut parts = Vec::new();
             for part in &mesh.parts {
                 let material = part.material.and_then(|p| characters.materials.get(&p));
-                let index = *material_slots.entry(part.material).or_insert_with(|| scene.add_material(level, material, mesh, modern, resolve));
+                let index = *material_slots.entry(part.material).or_insert_with(|| scene.add_material(level, material, Some(mesh), modern, resolve));
                 let layers: Vec<_> = material.map(|m| m.layers.iter().take(2).collect()).unwrap_or_default();
                 let mut corners = Vec::with_capacity(part.triangles.len() * 3);
                 for (t, tri) in part.triangles.iter().enumerate() {

@@ -12,7 +12,7 @@
 //! sub-animations playing, `NEAR=<name>` puts the main character next to
 //! that character once it stands (at 5 s, or `NEAR_AT` seconds) and traces
 //! that one too and the characters it generates (`NEW=1` traces those
-//! without `NEAR`). `HURT=n` takes n from the health the global character
+//! without `NEAR`), with the effects' squares. `HURT=n` takes n from the health the global character
 //! keeps for the HUD (its `Int_60`) at that moment.
 //! `INPUT="2.5:stick=0,0 3:+Action_Sauter 3.4:-Action_Sauter"` changes
 //! the stick and presses (`+`) or lets go of (`-`) buttons at those
@@ -130,6 +130,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         for &n in traced.iter().filter(|_| tick + 10 >= near_at && tick % every == 0) {
             println!("       {}: {} active {} at {:.2} state {:?} spo {:#x} visible {}", world.actors[n].name, world.describe(n), world.actors[n].active, world.actors[n].position(), world.actors[n].state, world.actors[n].spo_flags, world.actors[n].visible());
+        }
+        if !traced.is_empty() && tick % every == 0 {
+            let sprites = world.effects.sprites();
+            if !sprites.is_empty() {
+                let materials: std::collections::BTreeSet<_> = sprites.iter().map(|s| s.material.map(|m| format!("{m:?}"))).collect();
+                println!("       effects: {} squares, materials {materials:?}", sprites.len());
+            }
         }
         if tick % every == 0 || tick == ticks - 1 {
             let a = &world.actors[me];

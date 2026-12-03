@@ -367,6 +367,8 @@ pub struct References {
     pub waypoints: std::collections::HashSet<Ptr>,
     pub graphs: std::collections::HashSet<Ptr>,
     pub super_objects: std::collections::HashSet<Ptr>,
+    /// Visual materials, which effects draw with (`LaunchAGO`).
+    pub visual_materials: std::collections::HashSet<Ptr>,
 }
 
 const MAX_NODES: usize = 1 << 16;
@@ -384,8 +386,8 @@ impl Ai {
         Ok(ai)
     }
 
-    /// Every waypoint, graph and super object a script or a variable of a
-    /// mind names (variables as they are and as they start).
+    /// Every waypoint, graph, super object and visual material a script or a
+    /// variable of a mind names (variables as they are and as they start).
     pub fn references(&self) -> References {
         let mut r = References::default();
         let add = |ty: DsgType, v: &DsgValue, r: &mut References| match (ty, v) {
@@ -398,12 +400,16 @@ impl Ai {
             (DsgType::SuperObject, DsgValue::Pointer(Some(p))) => {
                 r.super_objects.insert(*p);
             }
-            (DsgType::WayPointArray | DsgType::GraphArray | DsgType::SuperObjectArray, DsgValue::Array(items)) => {
+            (DsgType::VisualMaterial, DsgValue::Pointer(Some(p))) => {
+                r.visual_materials.insert(*p);
+            }
+            (DsgType::WayPointArray | DsgType::GraphArray | DsgType::SuperObjectArray | DsgType::VisualMatArray, DsgValue::Array(items)) => {
                 for i in items {
                     if let DsgValue::Pointer(Some(p)) = i {
                         match ty {
                             DsgType::WayPointArray => r.waypoints.insert(*p),
                             DsgType::GraphArray => r.graphs.insert(*p),
+                            DsgType::VisualMatArray => r.visual_materials.insert(*p),
                             _ => r.super_objects.insert(*p),
                         };
                     }
@@ -424,6 +430,7 @@ impl Ai {
                     NodeKind::WayPointRef => r.waypoints.insert(p),
                     NodeKind::GraphRef | NodeKind::Graph => r.graphs.insert(p),
                     NodeKind::SuperObjectRef => r.super_objects.insert(p),
+                    NodeKind::VisualMaterial => r.visual_materials.insert(p),
                     _ => false,
                 };
             }

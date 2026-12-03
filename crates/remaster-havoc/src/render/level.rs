@@ -20,6 +20,7 @@ use r3_data::level::{Level, TextureInfo};
 use r3_sim::collide::{CollisionWorld, Surface};
 use r3_sim::{ActorId, World};
 
+use super::camera::FlyCamera;
 use super::characters::{CharacterRuntime, CharacterSceneData};
 use super::cloth::{self, Cloth};
 use super::environment::{Environment, Fog};
@@ -187,6 +188,9 @@ pub struct LevelSceneData {
     pub lights: LevelLights,
     /// The characters' minds and what they do (`r3-sim`).
     pub world: Option<World>,
+    /// The materials the scripts' effects can draw with, by their visual
+    /// material.
+    pub effect_materials: HashMap<Ptr, usize>,
 }
 
 /// At most this many texture layers are drawn per material.
@@ -219,6 +223,7 @@ impl LevelSceneData {
             characters: CharacterSceneData::default(),
             lights: LevelLights::default(),
             world: None,
+            effect_materials: HashMap::new(),
         };
         let mut texture_slots = std::mem::take(&mut out.texture_slots);
         let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
@@ -230,7 +235,7 @@ impl LevelSceneData {
             for part in &mesh.parts {
                 let material = part.material.and_then(|p| geo.materials.get(&p));
                 let index = *material_slots.entry(part.material).or_insert_with(|| {
-                    let mut data = out.material(level, material, mesh, &mut texture_slots, resolve);
+                    let mut data = out.material(level, material, Some(mesh), &mut texture_slots, resolve);
                     data.modern = modern.get(&out.textures[data.layers[0].texture].path);
                     out.materials.push(data);
                     out.materials.len() - 1
@@ -375,12 +380,13 @@ impl LevelSceneData {
         }
     }
 
-    /// Adds a material of a character mesh; returns its index.
+    /// Adds a material of a character mesh, or of an effect (no mesh);
+    /// returns its index.
     pub fn add_material(
         &mut self,
         level: &Level,
         material: Option<&Material>,
-        mesh: &r3_data::level::geometry::Mesh,
+        mesh: Option<&r3_data::level::geometry::Mesh>,
         modern: &ModernMaterials,
         resolve: &mut dyn FnMut(&str) -> TextureLookup,
     ) -> usize {
@@ -398,7 +404,7 @@ impl LevelSceneData {
         &mut self,
         level: &Level,
         material: Option<&Material>,
-        mesh: &r3_data::level::geometry::Mesh,
+        mesh: Option<&r3_data::level::geometry::Mesh>,
         slots: &mut HashMap<String, usize>,
         resolve: &mut dyn FnMut(&str) -> TextureLookup,
     ) -> MaterialData {
@@ -431,7 +437,7 @@ impl LevelSceneData {
         let first = m.layers.first();
         let additive = first.is_some_and(|l| l.operation == 1)
             || m.layers.iter().any(|l| l.properties & 0x20 != 0 && (l.properties as u32) & 0x8000_0000 == 0);
-        let weighted = first.is_some_and(|l| mesh.blend_weights.get(l.blend_index as usize).is_some_and(|w| w.is_some()));
+        let weighted = first.zip(mesh).is_some_and(|(l, mesh)| mesh.blend_weights.get(l.blend_index as usize).is_some_and(|w| w.is_some()));
         let mut animation = Vec::new();
         if !m.animation_locked() {
             for &(texture, duration) in &m.animation {
@@ -999,10 +1005,17 @@ impl LevelScene {
         self.data.characters.count()
     }
 
-    /// Advances and poses the characters, and uploads them for this frame.
-    pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32, eye: Vec3) {
+    /// Advances and poses the characters, and uploads them for this frame
+    /// with the effects' squares, which face `camera`.
+    pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32, camera: &FlyCamera) {
         self.simulate(queue, dt);
-        let (vertices, posed) = self.data.characters.pose(&self.characters);
+        let eye = camera.position;
+        let (mut vertices, mut posed) = self.data.characters.pose(&self.characters);
+        if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
+            let right = camera.right();
+            let up = right.cross(camera.forward());
+            super::effects::squares(&world.effects.sprites(), &self.data.effect_materials, eye, right, up, &mut vertices, &mut posed);
+        }
         self.draws.truncate(self.static_draws);
         self.shadow = None;
         if vertices.is_empty() {

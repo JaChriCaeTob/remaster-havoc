@@ -367,6 +367,8 @@ pub struct World {
     pub(crate) held_before: HashSet<Ptr>,
     /// Black bars above and below the picture, as the cut scenes have them.
     pub cinemascope: bool,
+    /// The effects scripts launched (`LaunchAGO`).
+    pub effects: crate::Effects,
     pub(crate) rng: u64,
     /// What scripts called that the simulation does not do yet, and how often.
     pub unimplemented: HashMap<(&'static str, &'static str), u64>,
@@ -637,6 +639,7 @@ impl World {
             held_now: HashSet::new(),
             held_before: HashSet::new(),
             cinemascope: false,
+            effects: crate::Effects::default(),
             rng: seed | 1,
             unimplemented: HashMap::new(),
             behaviours: HashMap::new(),
@@ -776,7 +779,8 @@ impl World {
     }
 
     /// Advances the simulation by `dt` seconds: animations first, then every
-    /// mind runs its behaviours once.
+    /// mind runs its behaviours once, then the characters move and the
+    /// effects age.
     pub fn step(&mut self, dt: f32) {
         self.clock.seconds += dt as f64;
         let time = (self.clock.seconds * 1000.0).round() as u32;
@@ -798,6 +802,7 @@ impl World {
         for a in 0..self.actors.len() {
             self.move_actor(a, dt);
         }
+        self.effects.update(dt);
     }
 
     /// Which input actions are validated, from what the player holds, and

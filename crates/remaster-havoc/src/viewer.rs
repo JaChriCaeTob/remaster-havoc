@@ -14,7 +14,7 @@ use egui::Key;
 use egui_wgpu::wgpu;
 use glam::Vec3;
 use r3_data::cnt::CntArchive;
-use r3_data::level::geometry::StaticGeometry;
+use r3_data::level::geometry::{Material, StaticGeometry};
 use r3_data::level::ai::Ai;
 use r3_data::level::character::Characters;
 use r3_sim::World;
@@ -85,8 +85,9 @@ pub struct LevelView {
     play_here_requested: bool,
     /// A stick held while playing, whatever the keys (`--stick`).
     held_stick: Option<[f32; 2]>,
-    /// Buttons held while playing (`--hold`): jump, shoot, strafe, crouch.
-    held_buttons: [bool; 4],
+    /// Buttons held or tapped while playing (`--hold`, `--tap`): jump,
+    /// shoot, strafe, crouch.
+    held_buttons: [Press; 4],
     /// Where to put Rayman once his scripts have started (Shift+P).
     teleport: Option<Vec3>,
     /// Since when (simulation ms) Rayman has stood still, for the teleport.
@@ -129,7 +130,7 @@ impl LevelView {
             play_requested: false,
             play_here_requested: false,
             held_stick: None,
-            held_buttons: [false; 4],
+            held_buttons: [Press::Off; 4],
             teleport: None,
             still_since: None,
             play_note: None,
@@ -144,10 +145,11 @@ impl LevelView {
     }
 
     /// Holds a button while playing: `jump`, `shoot`, `strafe` or
-    /// `crouch` (developer option). `false` for another name.
-    pub fn hold_button(&mut self, name: &str) -> bool {
+    /// `crouch`; tapped, it is pressed for a tenth of every second
+    /// (developer options). `false` for another name.
+    pub fn hold_button(&mut self, name: &str, tapped: bool) -> bool {
         let Some(i) = ["jump", "shoot", "strafe", "crouch"].iter().position(|b| *b == name) else { return false };
-        self.held_buttons[i] = true;
+        self.held_buttons[i] = if tapped { Press::Tapped } else { Press::Held };
         true
     }
 
@@ -247,7 +249,7 @@ impl LevelView {
             scene.set_shadows(display.character_shadows);
             scene.set_lights(queue, display.dynamic_lights, display.light_shadows.slots());
             scene.set_character_ai(display.character_ai);
-            scene.update_characters(device, queue, dt, self.camera.position);
+            scene.update_characters(device, queue, dt, &self.camera);
             let wind = self.wind.as_ref().map_or(WindUniform::CALM, |w| w.uniform());
             scene.update_cloth(queue, dt, self.shown.elapsed().as_secs_f32(), &wind, self.camera.position);
         }
@@ -349,7 +351,8 @@ impl LevelView {
         if let Some(stick) = self.held_stick {
             keys.move_axis = stick;
         }
-        let [jump, shoot, strafe, crouch] = self.held_buttons;
+        let tap = self.shown.elapsed().as_secs_f32().fract() < 0.1;
+        let [jump, shoot, strafe, crouch] = self.held_buttons.map(|p| p == Press::Held || (p == Press::Tapped && tap));
         keys.jump |= jump;
         keys.shoot |= shoot;
         keys.strafe |= strafe;
@@ -546,6 +549,15 @@ impl LevelView {
     }
 }
 
+/// How a developer option presses a button while playing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Press {
+    Off,
+    Held,
+    /// For a tenth of every second.
+    Tapped,
+}
+
 /// Reads the level, builds its geometry and decodes its textures.
 fn load(dir: &std::path::Path, name: &str, archives: &[(String, Arc<CntArchive>)], assets: &Assets) -> Result<(LevelSceneData, FlyCamera), String> {
     let level = Level::load(dir, name).map_err(|e| e.to_string())?;
@@ -575,6 +587,18 @@ fn load(dir: &std::path::Path, name: &str, archives: &[(String, Arc<CntArchive>)
             None
         }
     };
+    // the materials the scripts' effects draw with (the trails of Rayman's fist)
+    let mut effect_materials: Vec<_> = data.world.as_ref().map(|w| w.ai().references().visual_materials.into_iter().collect()).unwrap_or_default();
+    effect_materials.sort();
+    for at in effect_materials {
+        match Material::read(&level.memory, at) {
+            Ok(m) => {
+                let index = data.add_material(&level, Some(&m), None, &modern, &mut resolve);
+                data.effect_materials.insert(at, index);
+            }
+            Err(e) => log::debug!("{}: visual material {at:?}: {e}", level.name),
+        }
+    }
     let characters = CharacterSceneData::build(&level, characters, &mut data, &modern, &mut resolve);
     data.characters = characters;
     let sectors = Sector::read_all(&level.memory, &level.scene).map_err(|e| e.to_string())?;

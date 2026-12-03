@@ -387,6 +387,11 @@ impl World {
                 self.change_action_from(me, arg(0).ptr(), name == "ChangeActionSmoothProportional");
             }
             "SetActionReturn" => self.actors[me].action_return = arg(0).int(),
+            "LaunchAGO" => {
+                if !self.effects.launch(arg(0).int(), arg(1).vector(), arg(2).vector(), arg(3).ptr(), arg(4).float()) {
+                    self.missing("Procedure", "LaunchAGO (other kinds)");
+                }
+            }
             "ChangeOneCustomBit" => {
                 if let Some(bit) = u32::try_from(arg(0).int()).ok().filter(|b| *b < 64) {
                     if arg(1).truthy() {
