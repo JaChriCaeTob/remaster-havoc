@@ -10,12 +10,15 @@
 //! Environment: `EVERY=n` prints every n ticks (15), `MIND=1` adds the
 //! behaviours, `STATES=1` prints every change of state and of the
 //! sub-animations playing, `NEAR=<name>` puts the main character next to
-//! that character once it stands (at 5 s, or `NEAR_AT` seconds) and traces
+//! that character (`NEAR_DIST` metres along +X, 1.5; facing it with
+//! `FACE=1`) once it stands (at 5 s, or `NEAR_AT` seconds) and traces
 //! that one too and the characters it generates (`NEW=1` traces those
-//! without `NEAR`), with the effects' squares; `VARS=3,17` adds those
+//! without `NEAR`), with the effects' squares; `TRACE=a,b` traces those
+//! characters too; `VARS=3,17` adds those
 //! variables of the traced characters (`MAIN_VARS` of the main
 //! character). `HURT=n` takes n from the health the global character
-//! keeps for the HUD (its `Int_60`) at that moment.
+//! keeps for the HUD (its `Int_60`) at that moment. `ZONES=1` prints the
+//! zone tests (ZDD, ZDE) that find a touch, once while it lasts.
 //! `INPUT="2.5:stick=0,0 3:+Action_Sauter 3.4:-Action_Sauter"` changes
 //! the stick and presses (`+`) or lets go of (`-`) buttons at those
 //! seconds, after the ones given as arguments. A button is named by an
@@ -58,6 +61,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let near = std::env::var("NEAR").ok().map(|n| world.actors.iter().position(|a| a.name == n).ok_or(format!("no character named {n}")));
     let near = near.transpose()?;
     let mut traced: Vec<usize> = near.into_iter().collect();
+    for name in std::env::var("TRACE").unwrap_or_default().split(',').filter(|n| !n.is_empty()) {
+        traced.push(world.actors.iter().position(|a| a.name == name).ok_or(format!("no character named {name}"))?);
+    }
     let near_at = std::env::var("NEAR_AT").ok().and_then(|s| s.parse::<f32>().ok()).map_or(300, |s| (s * 60.0) as usize);
     // (tick, stick or button change)
     let schedule: Vec<(usize, String)> = std::env::var("INPUT")
@@ -72,6 +78,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let global = world.actors.iter().position(|a| a.name == "global");
     let health = |w: &World| global.and_then(|g| w.actors[g].mind.as_ref()).and_then(|m| m.vars.get(60).cloned());
     println!("hit points {:?}", hit_points(&world));
+    if std::env::var_os("ZONES").is_some() {
+        world.touches = Some(Vec::new());
+    }
+    let mut last_touches: Vec<(usize, String, Option<usize>, Option<usize>)> = Vec::new();
     for tick in 0..ticks {
         // buttons go down half a second in, once the character has landed
         if tick == 30 {
@@ -96,8 +106,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let state_before = world.actors[me].state;
         if let Some(n) = near.filter(|_| tick == near_at) {
-            let at = world.actors[n].position() + glam::Vec3::new(1.5, 0.0, 0.0);
+            let away: f32 = std::env::var("NEAR_DIST").ok().and_then(|s| s.parse().ok()).unwrap_or(1.5);
+            let at = world.actors[n].position() + glam::Vec3::new(away, 0.0, 0.0);
             world.actors[me].set_position(at);
+            if std::env::var_os("FACE").is_some() {
+                world.actors[me].face(-glam::Vec3::X);
+            }
             println!("put next to {} at {at:.2}", world.actors[n].name);
             let hurt: i32 = std::env::var("HURT").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
             if let Some(g) = global.filter(|_| hurt > 0) {
@@ -112,6 +126,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let subs_before: Vec<u32> = world.actors[me].sub_anims.iter().map(|s| s.index).collect();
         world.step(1.0 / 60.0);
         let subs: Vec<u32> = world.actors[me].sub_anims.iter().map(|s| s.index).collect();
+        // each touch once while it lasts
+        if let Some(log) = world.touches.as_mut() {
+            let now: Vec<_> = std::mem::take(log);
+            for t in now.iter().filter(|t| !last_touches.contains(t)) {
+                let name = |a: Option<usize>| a.map_or("?".to_owned(), |a| world.actors[a].name.clone());
+                println!("{:5.2}s {} asks {}: {} touches {}", (tick + 1) as f32 / 60.0, world.actors[t.0].name, t.1, name(t.2), name(t.3));
+            }
+            last_touches = now;
+        }
         if std::env::var_os("STATES").is_some() && subs != subs_before {
             println!("{:5.2}s sub-animations {subs_before:?} -> {subs:?}", (tick + 1) as f32 / 60.0);
         }
@@ -134,7 +157,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         for &n in traced.iter().filter(|_| tick + 10 >= near_at && tick % every == 0) {
-            println!("       {}: {} active {} at {:.2} state {:?} spo {:#x} visible {}", world.actors[n].name, world.describe(n), world.actors[n].active, world.actors[n].position(), world.actors[n].state, world.actors[n].spo_flags, world.actors[n].visible());
+            println!("       {}: {} active {} at {:.2} state {:?} spo {:#x} visible {} hit points {}", world.actors[n].name, world.describe(n), world.actors[n].active, world.actors[n].position(), world.actors[n].state, world.actors[n].spo_flags, world.actors[n].visible(), world.actors[n].hit_points);
             if let (Some(mind), Ok(list)) = (world.actors[n].mind.as_ref(), std::env::var("VARS")) {
                 let shown: Vec<String> = list.split(',').filter_map(|i| i.trim().parse::<usize>().ok()).map(|i| format!("{i}={:?}", mind.vars.get(i))).collect();
                 println!("         sighting {:.2} speed {:.2} {}", world.actors[n].sighting(), world.actors[n].speed, shown.join(" "));

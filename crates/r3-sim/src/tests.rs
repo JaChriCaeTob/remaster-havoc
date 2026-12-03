@@ -214,7 +214,8 @@ fn ultra_acts_on_another_character_with_arguments_from_the_caller() {
     let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 2, &vars, HashMap::new());
     w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
     ticks(&mut w, 1);
-    assert_eq!(w.actors[1].custom_bits, 1 << 5);
+    // numbered from 1
+    assert_eq!(w.actors[1].custom_bits, 1 << 4);
     assert_eq!(w.actors[0].custom_bits, 0);
 }
 
@@ -400,7 +401,7 @@ fn time_functions_follow_the_clock() {
 
 #[test]
 fn many_custom_bits_change_only_the_bits_of_the_mask() {
-    let body = vec![proc("ChangeManyCustomBits", vec![int(0b1100), int(0b0100)]), proc("ChangeOneCustomBit", vec![int(0), int(1)])];
+    let body = vec![proc("ChangeManyCustomBits", vec![int(0b1100), int(0b0100)]), proc("ChangeOneCustomBit", vec![int(1), int(1)])];
     let mut w = simple(vec![behavior(1, vec![body])], &[]);
     w.actors[0].custom_bits = 0b1010;
     ticks(&mut w, 1);
@@ -792,4 +793,133 @@ fn a_smooth_change_of_state_blends_from_the_old_animation() {
     // a plain change doesn't blend
     w.change_action(0, Some(c));
     assert_eq!(w.actors[0].blend, None);
+}
+
+fn actor_ref(i: u32) -> T {
+    pointer(NodeKind::PersoRef, ptr(0x1000 + i * 0x100))
+}
+
+#[test]
+fn the_nearest_character_has_the_bits_lies_in_range_and_is_not_left_out() {
+    // actors stand at x = 0, 10, 20, 30; 2 and 3 carry custom bit 46 (bit 13
+    // of the upper half, 8192 to the Extended search), 1 carries bit 3
+    let body = vec![
+        set(var(0), func("PersoLePlusProcheExtended", vec![int(8192)])),
+        proc("SetCharacterNotResearched", vec![actor_ref(2)]),
+        set(var(1), func("PersoLePlusProcheExtended", vec![int(8192)])),
+        proc("ACTIndiquePlageValeur", vec![real(0.0), real(25.0)]),
+        set(var(2), func("PersoLePlusProcheExtended", vec![int(8192)])),
+        set(var(3), func("PersoLePlusProche", vec![int(4)])),
+    ];
+    let vars = [DsgType::Perso; 4];
+    let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 4, &vars, HashMap::new());
+    for a in 1..4 {
+        w.actors[a].mind.as_mut().unwrap().rule = Some(ptr(2));
+    }
+    w.actors[1].custom_bits = 1 << 2;
+    w.actors[2].custom_bits = 1 << 45;
+    w.actors[3].custom_bits = 1 << 45 | 1 << 2;
+    ticks(&mut w, 1);
+    let data = |i: u32| Value::Ptr(Some(ptr(0x1000 + i * 0x100)));
+    assert_eq!(v(&w, 0, 0), data(2), "the nearest with the bit");
+    assert_eq!(v(&w, 0, 1), data(3), "2 is left out");
+    assert_eq!(v(&w, 0, 2), Value::NOBODY, "3 is beyond the range");
+    assert_eq!(v(&w, 0, 3), data(1), "the lower bits, in range");
+    // the next turn of the mind starts without the range and the left-out one
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), data(2));
+}
+
+#[test]
+fn hit_points_stay_between_nothing_and_the_maximum() {
+    let me = || keyword("Me", vec![]);
+    let body = vec![
+        proc("AddHitPoints", vec![me(), int(5)]),
+        set(var(0), func("GetHitPoints", vec![me()])),
+        proc("SubHitPoints", vec![me(), int(20)]),
+        set(var(1), func("GetHitPoints", vec![me()])),
+        proc("SetHitPoints", vec![me(), int(7)]),
+        proc("AddHitPointsMax", vec![me(), int(50)]),
+        set(var(2), func("GetHitPointsMax", vec![me()])),
+        proc("SubHitPointsMax", vec![me(), int(15)]),
+        set(var(3), func("SubAndGetHitPoints", vec![me(), int(2)])),
+    ];
+    let vars = [DsgType::Int; 4];
+    let mut w = simple(vec![behavior(1, vec![body])], &vars);
+    let a = &mut w.actors[0];
+    (a.hit_points, a.hit_points_max, a.hit_points_limit) = (10, 12, 20);
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), Value::Int(12), "added up to the maximum");
+    assert_eq!(v(&w, 0, 1), Value::Int(0), "taken down to nothing");
+    assert_eq!(v(&w, 0, 2), Value::Int(20), "the maximum goes up to its limit");
+    // the maximum came down to 5 and took the hit points (7) with it
+    assert_eq!(v(&w, 0, 3), Value::Int(3));
+    assert_eq!(w.actors[0].hit_points_max, 5);
+}
+
+/// Zones for the tests: ZDD 1, a sphere of 3 round the middle; ZDE 1, a
+/// sphere of 1.5 and type 1 round the middle, and ZDE 2, a sphere of type 2 a metre
+/// up, off until a state or a script puts it on.
+fn test_zones() -> crate::zones::Zones {
+    use crate::zones::{Shape, ZoneSet, Zones};
+    let sphere = |z: f32, radius: f32, bits: u16| Shape::Sphere { centre: Vec3::new(0.0, 0.0, z), radius, bits };
+    let set = ZoneSet {
+        zones: [vec![vec![sphere(0.0, 3.0, 0)]], vec![vec![sphere(0.0, 1.5, 1)], vec![sphere(1.0, 1.0, 2)]], vec![], vec![]],
+        // two states: the first has ZDE 1 on, the second ZDE 2
+        activations: [vec![vec![0], vec![0]], vec![vec![0], vec![1]], vec![], vec![]],
+        initial: [vec![0], vec![0], vec![], vec![]],
+        forced: [0; 4],
+    };
+    Zones::new(Arc::new(set))
+}
+
+#[test]
+fn detection_and_exchange_zones_answer_the_conditions() {
+    let me = || keyword("Me", vec![]);
+    let body = vec![
+        set(var(0), cond("CollidePersoZDDNoWithPerso", vec![me(), int(1), actor_ref(1)])),
+        set(var(1), cond("CollidePersoAllZDEWithPersoTypeZDE", vec![me(), actor_ref(1), int(1)])),
+        set(var(2), cond("CollidePersoTypeZDEWithPersoTypeZDE", vec![me(), int(2), actor_ref(1), int(1)])),
+        proc("ForceActivationZDE", vec![int(2)]),
+        set(var(3), cond("CollidePersoTypeZDEWithPersoTypeZDE", vec![me(), int(2), actor_ref(1), int(1)])),
+        set(var(4), func("GetCenterZDEType", vec![me(), int(2)])),
+        proc("ForceDesactivationZDE", vec![int(1)]),
+        set(var(5), cond("CollidePersoAllZDEWithPersoTypeZDE", vec![me(), actor_ref(1), int(0)])),
+    ];
+    let vars = [DsgType::Boolean, DsgType::Boolean, DsgType::Boolean, DsgType::Boolean, DsgType::Vector, DsgType::Boolean];
+    let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 2, &vars, HashMap::new());
+    w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[1].set_position(Vec3::new(2.0, 0.0, 0.0));
+    w.actors[0].zones = Some(test_zones());
+    w.actors[1].zones = Some(test_zones());
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), Value::Bool(true), "1 stands 2 from 0, inside its detection zone");
+    assert_eq!(v(&w, 0, 1), Value::Bool(true), "the spheres of 1 touch");
+    assert_eq!(v(&w, 0, 2), Value::Bool(false), "the zone of type 2 is off");
+    assert_eq!(v(&w, 0, 3), Value::Bool(true), "forced on, it touches");
+    assert_eq!(v(&w, 0, 4), Value::Vector(Vec3::new(0.0, 0.0, 1.0)), "the middle of the zone of type 2");
+    // with ZDE 1 forced off only ZDE 2 is left, a metre up: still within reach
+    assert_eq!(v(&w, 0, 5), Value::Bool(true));
+    // farther away nothing touches and the detection zone is empty
+    w.actors[1].set_position(Vec3::new(5.0, 0.0, 0.0));
+    ticks(&mut w, 1);
+    assert_eq!([v(&w, 0, 0), v(&w, 0, 1), v(&w, 0, 3)], [Value::Bool(false), Value::Bool(false), Value::Bool(false)]);
+}
+
+#[test]
+fn a_change_of_state_switches_the_zones_its_family_lists() {
+    use r3_data::level::collision::ZoneKind;
+    let (a, b, c) = (ptr(0x700), ptr(0x704), ptr(0x708));
+    let states: HashMap<_, _> = [(a, state(100.0, None)), (b, state(100.0, None)), (c, state(100.0, None))].into();
+    let mut w = world(model(vec![behavior(1, vec![vec![]])], vec![], &[]), 1, 1, &[], states);
+    // a and b are the family's states 0 and 1; c leaves the zones as they are
+    w.state_places = [(a, (0, false)), (b, (1, false)), (c, (0, true))].into();
+    w.actors[0].zones = Some(test_zones());
+    let on = |w: &World, z: usize| w.actors[0].zones.as_ref().unwrap().is_on(ZoneKind::Zde, z);
+    w.change_action(0, Some(b));
+    assert_eq!((on(&w, 0), on(&w, 1)), (false, true));
+    w.change_action(0, Some(c));
+    assert_eq!((on(&w, 0), on(&w, 1)), (false, true), "c keeps them");
+    w.change_action(0, Some(a));
+    assert_eq!((on(&w, 0), on(&w, 1)), (true, false));
 }

@@ -120,6 +120,7 @@ impl World {
 
     /// One tick of a character's mind: the reflex, then the rule.
     pub(crate) fn run_mind(&mut self, ai: &Ai, a: ActorId) {
+        self.search = Default::default();
         for reflex in [true, false] {
             let Some(mind) = self.actors[a].mind.as_ref() else { return };
             let Some(b) = (if reflex { mind.reflex } else { mind.rule }) else { continue };

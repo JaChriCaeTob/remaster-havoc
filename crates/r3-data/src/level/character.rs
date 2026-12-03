@@ -90,6 +90,12 @@ impl AnimEvent {
 #[derive(Debug, Clone)]
 pub struct State {
     pub at: Ptr,
+    /// Its place in the family's list (which zones it switches on, see
+    /// [`CollSet`](super::collision::CollSet)).
+    pub index: u16,
+    /// Changing to it leaves the zones as they are (its animation
+    /// reference's byte 0x0F is 1; 0x45bb10).
+    pub keeps_zones: bool,
     /// Animation in the family's bank.
     pub animation: Option<u16>,
     /// Frames a second.
@@ -250,7 +256,7 @@ fn read_states(mem: &Memory, family: Ptr) -> Result<HashMap<Ptr, State>> {
     let list = f.list()?;
     let mut states = HashMap::new();
     let mut at = list.head;
-    for _ in 0..list.count {
+    for index in 0..list.count {
         let Some(s) = at else { break };
         let mut c = mem.cursor(s);
         let next_in_family = c.ptr()?;
@@ -261,6 +267,10 @@ fn read_states(mem: &Memory, family: Ptr) -> Result<HashMap<Ptr, State>> {
         let animation = match anim_ref {
             Some(r) => Some(mem.cursor(r.add(0x0C)).u16()?),
             None => None,
+        };
+        let keeps_zones = match anim_ref {
+            Some(r) => mem.cursor(r.add(0x0F)).u8()? == 1,
+            None => false,
         };
         let events = match anim_ref {
             Some(r) => read_events(mem, r)?,
@@ -283,7 +293,7 @@ fn read_states(mem: &Memory, family: Ptr) -> Result<HashMap<Ptr, State>> {
         for p in elements(mem, s.add(0x14))? {
             prohibited.extend(mem.cursor(p.add(4)).ptr()?);
         }
-        states.insert(s, State { at: s, animation, speed, next, custom_bits, mechanics, events, transitions, prohibited });
+        states.insert(s, State { at: s, index: index as u16, keeps_zones, animation, speed, next, custom_bits, mechanics, events, transitions, prohibited });
         at = next_in_family;
     }
     Ok(states)

@@ -274,8 +274,42 @@ fn read_material(mem: &Memory, at: Ptr, materials: &mut HashMap<Ptr, Material>) 
     Ok(())
 }
 
+/// The four kinds of zone a character carries, in the order the collision
+/// set stores their lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ZoneKind {
+    /// Detection zones: whether another character is inside.
+    Zdd = 0,
+    /// Exchange zones: hits between characters, zone against zone.
+    Zde = 1,
+    /// Movement zones: the body that moves through the level.
+    Zdm = 2,
+    /// Static zones: what other characters bump into.
+    Zdr = 3,
+}
+
+impl ZoneKind {
+    pub const ALL: [ZoneKind; 4] = [ZoneKind::Zdd, ZoneKind::Zde, ZoneKind::Zdm, ZoneKind::Zdr];
+}
+
 /// What a character carries to collide with: for each kind of zone, its
-/// meshes (see [`Mesh`]).
+/// meshes (see [`Mesh`]), and which of them are switched on in each state.
+///
+/// ```text
+/// collision set:  4 × ptr zone list (ZDD, ZDE, ZDM, ZDR),
+///                 4 × ptr activation list (same order),
+///                 4 × ptr zones on now (ZDD, ZDE, ZDR, ZDM),
+///                 4 × u32 forced zones (same order as the last)
+/// zone list:      list header; entry: ptr next, ptr mesh
+/// activation:     ptr next, ptr zone indices (a list header), u16, u16
+/// zone index:     ptr next, u16 index into the zone list
+/// ```
+///
+/// The activation list has one entry per state of the family, in the
+/// family's order: when a character changes state the engine (0x45bb10)
+/// switches on the zones of the entry at the state's place, for each kind.
+/// The forced zones hold two bits a zone (1 on whatever the state, 2 off)
+/// that scripts set with `ForceActivationZDE` and the like.
 #[derive(Debug, Clone, Default)]
 pub struct CollSet {
     /// Detection zones: what hurts others.
@@ -286,14 +320,35 @@ pub struct CollSet {
     pub zdm: Vec<Mesh>,
     /// Static zones.
     pub zdr: Vec<Mesh>,
+    /// For each kind ([`ZoneKind`] order), the zones switched on in each
+    /// state of the family, by the state's place.
+    pub activations: [Vec<Vec<u16>>; 4],
+    /// For each kind, the zones on as the level starts.
+    pub initial: [Vec<u16>; 4],
+    /// For each kind, the forced zones as the level starts.
+    pub forced: [u32; 4],
 }
 
 impl CollSet {
+    pub fn zones(&self, kind: ZoneKind) -> &[Mesh] {
+        match kind {
+            ZoneKind::Zdd => &self.zdd,
+            ZoneKind::Zde => &self.zde,
+            ZoneKind::Zdm => &self.zdm,
+            ZoneKind::Zdr => &self.zdr,
+        }
+    }
+
     /// Reads the collision set at `at` (the pointer at 0x14 of a character).
     /// Materials the meshes name are added to `materials`.
     pub fn read(mem: &Memory, at: Ptr, materials: &mut HashMap<Ptr, Material>) -> Result<CollSet> {
         let mut c = mem.cursor(at);
         let lists = [c.ptr()?, c.ptr()?, c.ptr()?, c.ptr()?];
+        let activation_lists = [c.ptr()?, c.ptr()?, c.ptr()?, c.ptr()?];
+        // these two go ZDD, ZDE, ZDR, ZDM (the engine's getters, 0x4627d0, 0x462820)
+        let now = [c.ptr()?, c.ptr()?, c.ptr()?, c.ptr()?];
+        let forced = [c.u32()?, c.u32()?, c.u32()?, c.u32()?];
+        let in_list_order = |v: [Option<Ptr>; 4]| [v[0], v[1], v[3], v[2]];
         let mut read_list = |list: Option<Ptr>| -> Result<Vec<Mesh>> {
             let Some(list) = list else { return Ok(Vec::new()) };
             let header = mem.cursor(list).list()?;
@@ -316,6 +371,53 @@ impl CollSet {
             Ok(meshes)
         };
         // the order the game stores them in: detection, exchange, movement, static
-        Ok(CollSet { zdd: read_list(lists[0])?, zde: read_list(lists[1])?, zdm: read_list(lists[2])?, zdr: read_list(lists[3])? })
+        let (zdd, zde, zdm, zdr) = (read_list(lists[0])?, read_list(lists[1])?, read_list(lists[2])?, read_list(lists[3])?);
+        let mut activations: [Vec<Vec<u16>>; 4] = Default::default();
+        for (k, list) in activation_lists.into_iter().enumerate() {
+            let Some(list) = list else { continue };
+            let header = mem.cursor(list).list()?;
+            if header.count > MAX_STATES {
+                return Err(Error::Format(format!("collision set at {at}: an activation list with {} entries", header.count)));
+            }
+            let mut next = header.head;
+            while let Some(entry) = next {
+                if activations[k].len() as u32 >= header.count {
+                    break;
+                }
+                let mut e = mem.cursor(entry);
+                next = e.ptr()?;
+                activations[k].push(read_zone_indices(mem, e.ptr()?)?);
+            }
+        }
+        let now = in_list_order(now);
+        let mut initial: [Vec<u16>; 4] = Default::default();
+        for (k, list) in now.into_iter().enumerate() {
+            initial[k] = read_zone_indices(mem, list)?;
+        }
+        let forced = [forced[0], forced[1], forced[3], forced[2]];
+        Ok(CollSet { zdd, zde, zdm, zdr, activations, initial, forced })
     }
+}
+
+/// Most states a family's activation list may have.
+const MAX_STATES: u32 = 1 << 12;
+
+/// A list of zone indices (an activation's zones).
+fn read_zone_indices(mem: &Memory, list: Option<Ptr>) -> Result<Vec<u16>> {
+    let Some(list) = list else { return Ok(Vec::new()) };
+    let header = mem.cursor(list).list()?;
+    if header.count > 64 {
+        return Err(Error::Format(format!("zone activation at {list}: {} zones", header.count)));
+    }
+    let mut out = Vec::new();
+    let mut next = header.head;
+    while let Some(entry) = next {
+        if out.len() as u32 >= header.count {
+            break;
+        }
+        let mut e = mem.cursor(entry);
+        next = e.ptr()?;
+        out.push(e.u16()?);
+    }
+    Ok(out)
 }

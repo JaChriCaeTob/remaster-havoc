@@ -16,6 +16,9 @@ pub mod subanim;
 mod interp;
 mod value;
 mod world;
+mod hit_points;
+mod search;
+pub mod zones;
 
 #[cfg(test)]
 mod tests;

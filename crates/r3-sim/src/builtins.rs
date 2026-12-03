@@ -43,6 +43,11 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
 /// - 1000 (a byte from the program), 2101 (opens a web page): no level
 ///   calls them; 0, and no page is opened.
 /// - Anything else, such as 1530: 0.
+/// Custom bit `n` of 64, as scripts number them: from 1.
+fn custom_bit(n: i32) -> Option<u64> {
+    (1..=64).contains(&n).then(|| 1u64 << (n - 1))
+}
+
 fn magic_box(what: i32) -> i32 {
     match what {
         1531 | 1532 | 1612 | 1615 | 4001 | 6000 => 1,
@@ -61,7 +66,6 @@ const IGNORED: &[&str] = &[
     "SetCheapCharacterOptions",
     "AddCheapCharacter",
     "DesactivateCheapCharacter",
-    "SetCharacterNotResearched",
     "SetDynamicAlwaysActive",
     "ActiveBrainDuringTransitions",
     "ReinitTableObjects",
@@ -149,7 +153,8 @@ impl World {
             }
             "IsInAction" => self.actors[me].state.is_some() && self.actors[me].state == arg(0).ptr(),
             "CheckActionEnd" | "CheckAnimEnd" => self.actors[me].action_ended,
-            "IsCustomBitSet" => u32::try_from(arg(0).int()).ok().is_some_and(|b| b < 64 && (self.actors[me].custom_bits >> b) & 1 == 1),
+            // numbered from 1 (0x4f7598)
+            "IsCustomBitSet" => custom_bit(arg(0).int()).is_some_and(|b| self.actors[me].custom_bits & b != 0),
             "IsCurrentStateCustomBitSet" => self.actors[me].state.and_then(|s| self.states.get(&s)).is_some_and(|s| s.custom_bits as i32 & arg(0).int() != 0),
             // beyond the too-far limit from the main character
             "IsTooFar" => self.too_far(me),
@@ -162,7 +167,7 @@ impl World {
             "HasTheCapabilityNumber" => u32::try_from(arg(1).int()).ok().is_some_and(|n| n < 32 && (arg(0).int() >> n) & 1 == 1),
             "IsNullVector" => arg(0).vector().length_squared() < 1e-12,
             "IsInModel" => self.actors[me].mind.as_ref().is_some_and(|m| Some(m.model) == arg(0).ptr()),
-            other => match self.network_condition(other, &args).or_else(|| self.physics_condition(other, &args, me)).or_else(|| self.collider_condition(other, me)).or_else(|| self.sub_anim_condition(other, &args, me)) {
+            other => match self.network_condition(other, &args).or_else(|| self.physics_condition(other, &args, me)).or_else(|| self.collider_condition(other, me)).or_else(|| self.zone_condition(other, &args, me)).or_else(|| self.sub_anim_condition(other, &args, me)) {
                 Some(b) => b,
                 None => {
                     // collisions, buttons, sound...
@@ -236,8 +241,6 @@ impl World {
             "GetWPAbsolutePosition" => arg(0).ptr().and_then(|p| self.waypoints.get(&p)).map_or(Value::Vector(Vec3::ZERO), |w| Value::Vector(w.position)),
             "GetRadiusWP" => arg(0).ptr().and_then(|p| self.waypoints.get(&p)).map_or(Value::Float(0.0), |w| Value::Float(w.radius)),
             "DistanceToWP" => arg(0).ptr().and_then(|p| self.waypoints.get(&p)).map_or(Value::Float(1.0e6), |w| Value::Float((w.position - self.actors[me].position()).length())),
-            "GetHitPoints" => Value::Int(self.arg_actor(&args, 0).map_or(0, |a| self.actors[a].hit_points)),
-            "GetHitPointsMax" => Value::Int(self.arg_actor(&args, 0).map_or(0, |a| self.actors[a].hit_points_max)),
             "GenerateObject" => match self.arg_actor(&args, 0) {
                 Some(template) => match self.generate(template, arg(1).vector()) {
                     Some(a) => Value::Ptr(Some(self.actors[a].data)),
@@ -316,13 +319,6 @@ impl World {
             "GetNbFrame" => Value::Int(self.actors[me].state.and_then(|s| self.states.get(&s)).map_or(0, |s| s.frames as i32)),
             "GetSpeedAnim" => Value::Float(self.actors[me].state.and_then(|s| self.states.get(&s)).map_or(0.0, |s| s.speed)),
             "GetTooFarLimit" => Value::Float(self.actors[me].too_far),
-            "SubAndGetHitPoints" => match self.arg_actor(&args, 0) {
-                Some(a) => {
-                    self.actors[a].hit_points -= arg(1).int();
-                    Value::Int(self.actors[a].hit_points)
-                }
-                None => Value::Int(0),
-            },
             // how many of the kind of this character are playing
             "CountGeneratedObjects" => match self.arg_actor(&args, 0) {
                 Some(of) => {
@@ -342,7 +338,7 @@ impl World {
             },
             "PS2_MagicBox" => Value::Int(magic_box(arg(0).int())),
             "CapabilityAtBitNumber" =>Value::Int(u32::try_from(arg(0).int()).ok().filter(|n| *n < 32).map_or(0, |n| 1i32.wrapping_shl(n))),
-            other => match self.spatial_function(other, &args, me).or_else(|| self.network_function(other, &args, me)).or_else(|| self.physics_function(other, &args, me)).or_else(|| self.collider_function(other, &args, me)) {
+            other => match self.spatial_function(other, &args, me).or_else(|| self.network_function(other, &args, me)).or_else(|| self.physics_function(other, &args, me)).or_else(|| self.collider_function(other, &args, me)).or_else(|| self.zone_function(other, &args, me)).or_else(|| self.search_function(other, &args, me)).or_else(|| self.hit_points_function(other, &args)) {
                 Some(v) => v,
                 None => {
                     self.missing("Function", other);
@@ -408,12 +404,13 @@ impl World {
                     self.missing("Procedure", "LaunchAGO (other kinds)");
                 }
             }
+            // numbered from 1 (0x4bc5e5)
             "ChangeOneCustomBit" => {
-                if let Some(bit) = u32::try_from(arg(0).int()).ok().filter(|b| *b < 64) {
+                if let Some(bit) = custom_bit(arg(0).int()) {
                     if arg(1).truthy() {
-                        self.actors[me].custom_bits |= 1 << bit;
+                        self.actors[me].custom_bits |= bit;
                     } else {
-                        self.actors[me].custom_bits &= !(1 << bit);
+                        self.actors[me].custom_bits &= !bit;
                     }
                 }
             }
@@ -430,12 +427,6 @@ impl World {
                     self.main_actor = Some(a);
                 }
             }
-            "SetHitPointsInit" => {
-                if let Some(a) = self.arg_actor(&args, 0) {
-                    self.actors[a].hit_points = arg(1).int();
-                    self.actors[a].hit_points_max = self.actors[a].hit_points_max.max(arg(1).int());
-                }
-            }
             // the top 32 custom bits, with the mask and values like the lower ones
             "ChangeManyCustomBitsExtended" => {
                 let (mask, values) = ((arg(0).int() as u32 as u64) << 32, (arg(1).int() as u32 as u64) << 32);
@@ -444,7 +435,8 @@ impl World {
             }
             "ChangeTooFarLimit" => self.actors[me].too_far = arg(0).float(),
             // how far it sees, for the calls that look for something
-            "ACTIndiquePlageValeur" => self.actors[me].range = (arg(0).float(), arg(1).float()),
+            "ACTIndiquePlageValeur" => self.search.range = (arg(0).float(), arg(1).float()),
+            "SetCharacterNotResearched" => self.search.skip = self.arg_actor(&args, 0),
             "ChangeRandomFrame" => {
                 let frames = self.actors[me].state.and_then(|s| self.states.get(&s)).map_or(0.0, |s| s.frames);
                 if frames > 0.0 {
@@ -478,16 +470,6 @@ impl World {
                     self.actors[a].speed = Vec3::ZERO;
                 }
             }
-            "SetHitPoints" => {
-                if let Some(a) = self.arg_actor(&args, 0) {
-                    self.actors[a].hit_points = arg(1).int();
-                }
-            }
-            "SetHitPointsMax" => {
-                if let Some(a) = self.arg_actor(&args, 0) {
-                    self.actors[a].hit_points_max = arg(1).int();
-                }
-            }
             "KillPerso" | "KillPersoAndClearVariable" => {
                 if let Some(a) = self.arg_actor(&args, 0) {
                     self.actors[a].active = false;
@@ -501,7 +483,7 @@ impl World {
                 }
             }
             other => {
-                if !self.spatial_procedure(other, &args, me) && !self.network_procedure(other, &args) && !self.physics_procedure(other, &args, me) && !self.collider_procedure(other, &args, me) && !self.sub_anim_procedure(other, &args, me) {
+                if !self.spatial_procedure(other, &args, me) && !self.network_procedure(other, &args) && !self.physics_procedure(other, &args, me) && !self.collider_procedure(other, &args, me) && !self.sub_anim_procedure(other, &args, me) && !self.zone_procedure(other, &args, me) && !self.hit_points_procedure(other, &args) {
                     // physics, camera, sound, text on screen...
                     self.missing("Procedure", other);
                 }

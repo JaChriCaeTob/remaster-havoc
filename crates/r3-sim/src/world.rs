@@ -19,6 +19,7 @@ use crate::controls::Controls;
 use crate::dynamics::{Body, BodySphere, Motion, Move};
 use crate::interp::Wait;
 use crate::subanim::{SubAnim, SubAnimInfo};
+use crate::zones::{ZoneSet, Zones};
 use crate::value::Value;
 
 pub type ActorId = usize;
@@ -73,16 +74,22 @@ pub struct Waypoint {
 pub struct GameInit {
     pub hit_points: i32,
     pub hit_points_max: i32,
+    /// The highest the maximum goes.
+    pub hit_points_limit: i32,
+    /// What the hit points and their maximum start as.
+    pub hit_points_init: (i32, i32),
     /// Its mind only runs within this distance of the main character (0:
     /// anywhere).
     pub too_far: f32,
     /// Its mind runs wherever the main character is.
     pub always_active: bool,
+    /// The custom bits it starts with.
+    pub custom_bits: u64,
 }
 
 impl Default for GameInit {
     fn default() -> GameInit {
-        GameInit { hit_points: 1, hit_points_max: 1, too_far: 0.0, always_active: false }
+        GameInit { hit_points: 1, hit_points_max: 1, hit_points_limit: 1, hit_points_init: (1, 1), too_far: 0.0, always_active: false, custom_bits: 0 }
     }
 }
 
@@ -235,6 +242,10 @@ pub struct Actor {
     pub custom: HashMap<(u8, i32), Value>,
     pub hit_points: i32,
     pub hit_points_max: i32,
+    /// The highest the maximum goes (`SetHitPointsMaxToMaxValue`).
+    pub hit_points_limit: i32,
+    /// What the hit points and their maximum go back to.
+    pub hit_points_init: (i32, i32),
     /// Size factors (`ZoomPerso`).
     pub scale: Vec3,
     /// The flags of its super object, like [`Spo::flags`].
@@ -243,12 +254,12 @@ pub struct Actor {
     /// The message another character left it (see [`crate::Collider`]).
     pub collider: Option<crate::Collider>,
     pub way: Way,
-    /// How far it looks for what it searches (`ACTIndiquePlageValeur`).
-    pub range: (f32, f32),
     /// How far from the player it stays awake.
     pub too_far: f32,
     /// Awake wherever the player is.
     pub always_active: bool,
+    /// Its zones and which are on (see [`crate::zones`]).
+    pub zones: Option<crate::zones::Zones>,
     /// Plays in the level; the others wait in the pool for `GenerateObject`.
     pub active: bool,
     /// A template of the always pool (see [`ActorInit::template`]).
@@ -268,6 +279,7 @@ pub struct Actor {
 #[derive(Debug, Clone)]
 struct Start {
     state: Option<Ptr>,
+    custom_bits: u64,
 }
 
 impl Actor {
@@ -287,6 +299,11 @@ impl Actor {
     /// Its super object isn't hidden.
     pub fn visible(&self) -> bool {
         self.active && self.spo_flags & Spo::INVISIBLE == 0
+    }
+
+    /// Turns it to look along `forward`, upright.
+    pub fn face(&mut self, forward: Vec3) {
+        self.transform = crate::spatial::facing(&self.transform, forward, true);
     }
 
     /// The way it looks, along its −Y axis: where it walks to when the speed
@@ -398,9 +415,19 @@ pub struct World {
     /// (`FixeDecalageTexture`): its first layer moved by u, v (texture
     /// widths). Rayman's ring of power slides in as he charges his fist.
     pub texture_offsets: HashMap<Ptr, [f32; 2]>,
+    /// For each state, its place in its family (which zones it switches on)
+    /// and whether it leaves the zones as they are.
+    pub(crate) state_places: HashMap<Ptr, (u16, bool)>,
     pub(crate) rng: u64,
     /// What scripts called that the simulation does not do yet, and how often.
     pub unimplemented: HashMap<(&'static str, &'static str), u64>,
+    /// What the mind thinking now searches: how near (`ACTIndiquePlageValeur`,
+    /// 0 for no limit) and who it leaves out (`SetCharacterNotResearched`).
+    /// Each mind starts its turn without either (0x45d6e0).
+    pub(crate) search: crate::search::Search,
+    /// When set, the zone tests that found a touch, for tracing: (asking
+    /// character, condition, first character, second character).
+    pub touches: Option<Vec<(ActorId, String, Option<ActorId>, Option<ActorId>)>>,
     pub(crate) behaviours: HashMap<Ptr, Arc<Vec<Vec<Tree>>>>,
     pub(crate) macros: HashMap<Ptr, Arc<Vec<Tree>>>,
 }
@@ -413,6 +440,7 @@ impl World {
         let mut state_events = HashMap::new();
         let mut transitions = HashMap::new();
         let mut sub_animations = HashMap::new();
+        let mut state_places = HashMap::new();
         let model_of: HashMap<NodeId, usize> = characters.characters.iter().enumerate().map(|(i, c)| (c.node, i)).collect();
         for c in &characters.characters {
             let bank = &characters.banks[c.bank];
@@ -426,6 +454,7 @@ impl World {
                 });
             }
             for (at, s) in &c.states {
+                state_places.insert(*at, (s.index, s.keeps_zones));
                 let frames = s.animation.and_then(|a| bank.frames(a as usize)).unwrap_or(0) as f32;
                 states.entry(*at).or_insert(StateInfo {
                     frames,
@@ -471,8 +500,11 @@ impl World {
             let game = GameInit {
                 hit_points: info.hit_points as i32,
                 hit_points_max: info.hit_points_max as i32,
+                hit_points_limit: info.hit_points_limit as i32,
+                hit_points_init: (info.hit_points_init as i32, info.hit_points_max_init as i32),
                 too_far: info.too_far as f32,
                 always_active: info.flags & 0x40 != 0 || level.header.always_active.contains(&data),
+                custom_bits: info.custom_bits,
             };
             actors.push(ActorInit {
                 active: !inactive,
@@ -517,6 +549,7 @@ impl World {
             .collect();
         let seed = level.name.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| (h ^ b as u64).wrapping_mul(0x1000_0000_01b3));
         let mut world = World::from_parts(Parts { ai, actors, states, waypoints, graphs, spos, texts, seed });
+        world.state_places = state_places;
         world.attach_physics(level);
         world.state_events = state_events;
         world.transitions = transitions;
@@ -534,9 +567,10 @@ impl World {
             Err(e) => log::warn!("{}: no collision: {e}", level.name),
         }
         let mut materials = HashMap::new();
+        let mut zone_sets: HashMap<Ptr, Arc<ZoneSet>> = HashMap::new();
         for actor in &mut self.actors {
-            let Ok(Some(set)) = level.memory.cursor(actor.data.add(0x14)).ptr() else { continue };
-            let set = match CollSet::read(&level.memory, set, &mut materials) {
+            let Ok(Some(at)) = level.memory.cursor(actor.data.add(0x14)).ptr() else { continue };
+            let set = match CollSet::read(&level.memory, at, &mut materials) {
                 Ok(s) => s,
                 Err(e) => {
                     log::warn!("{}: collision set of {}: {e}", level.name, actor.name);
@@ -555,6 +589,8 @@ impl World {
             if !spheres.is_empty() {
                 actor.body = Some(Body { spheres });
             }
+            let zones = zone_sets.entry(at).or_insert_with(|| Arc::new(ZoneSet::new(&set, &materials))).clone();
+            actor.zones = Some(Zones::new(zones));
         }
         self.controls = Controls::new(&level.fix.entry_actions);
     }
@@ -608,22 +644,24 @@ impl World {
                 user_event_channels: [0; 32],
                 action_return: 0,
                 anim_rate: 1.0,
-                custom_bits: 0,
+                custom_bits: init.game.custom_bits,
                 custom: HashMap::new(),
                 hit_points: init.game.hit_points,
                 hit_points_max: init.game.hit_points_max,
+                hit_points_limit: init.game.hit_points_limit,
+                hit_points_init: init.game.hit_points_init,
                 scale: Vec3::ONE,
                 spo_flags: 0,
                 internal_light: InternalLight::default(),
                 collider: None,
                 way: Way::default(),
-                range: (0.0, 0.0),
                 too_far: init.game.too_far,
                 always_active: init.game.always_active,
+                zones: None,
                 active: init.active && !init.template,
                 template: init.template,
                 slot: None,
-                start: Start { state: init.state },
+                start: Start { state: init.state, custom_bits: init.game.custom_bits },
                 mind,
                 body: None,
                 motion: Motion::default(),
@@ -671,8 +709,11 @@ impl World {
             cinemascope: false,
             effects: crate::Effects::default(),
             texture_offsets: HashMap::new(),
+            state_places: HashMap::new(),
             rng: seed | 1,
             unimplemented: HashMap::new(),
+            touches: None,
+            search: Default::default(),
             behaviours: HashMap::new(),
             macros: HashMap::new(),
         }
@@ -780,9 +821,14 @@ impl World {
         a.sub_anims.clear();
         a.blend = None;
         a.action_ended = false;
-        a.custom_bits = 0;
+        a.custom_bits = a.start.custom_bits;
+        // the engine's restart puts the hit points back (0x4634b5)
+        a.hit_points = a.hit_points_init.0;
         a.custom.clear();
         a.collider = None;
+        if let Some(z) = a.zones.as_mut() {
+            *z = crate::zones::Zones::new(z.set.clone());
+        }
         a.prev_transform = a.transform;
         if let Some(m) = a.mind.as_mut() {
             (m.rule, m.reflex) = m.start;
@@ -940,6 +986,7 @@ impl World {
                 Some(next) => {
                     actor.state = Some(next);
                     actor.frame = 0.0;
+                    self.enter_zones(a, next);
                 }
                 None => actor.frame %= info.frames,
             }
@@ -999,6 +1046,16 @@ impl World {
         actor.frame = if frames > 0.0 { (progress * frames).min(frames - 1e-3).max(0.0) } else { 0.0 };
         actor.action_ended = false;
         actor.motion.overrides = Default::default();
+        self.enter_zones(a, to);
+    }
+
+    /// Switches on the zones a state lists for each kind (0x45bb10), unless
+    /// the state leaves them as they are.
+    fn enter_zones(&mut self, a: ActorId, state: Ptr) {
+        let Some(&(place, keeps)) = self.state_places.get(&state) else { return };
+        if let (Some(zones), false) = (self.actors[a].zones.as_mut(), keeps) {
+            zones.enter_state(place);
+        }
     }
 
     pub(crate) fn random(&mut self) -> u32 {

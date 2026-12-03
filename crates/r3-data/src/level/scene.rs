@@ -107,11 +107,18 @@ pub struct CharacterInfo {
     pub data_3d: Option<Ptr>,
     pub dynamics: Option<Ptr>,
     pub collision: Option<Ptr>,
-    pub custom_bits: u32,
+    /// The custom bits it starts with (and gets back when it starts
+    /// again), the first 32 in the low half: scripts number them from 1.
+    pub custom_bits: u64,
     /// 0x40: always active, wherever the main character is.
     pub flags: u8,
+    /// Hit points now (0x1d), the maximum now (0x1e), the highest the
+    /// maximum goes (0x1f), and what the first two start as (0x34, 0x35).
     pub hit_points: u8,
     pub hit_points_max: u8,
+    pub hit_points_limit: u8,
+    pub hit_points_init: u8,
+    pub hit_points_max_init: u8,
     /// Its mind only runs within this distance of the main character.
     pub too_far: u8,
 }
@@ -307,14 +314,19 @@ impl<'a> SceneReader<'a> {
             info.family = self.types.name(0, family);
             info.model = self.types.name(1, model);
             info.instance = self.types.name(2, instance);
-            s.skip(4 + 16)?;
-            info.custom_bits = s.u32()?;
-            s.u32()?;
-            s.u8()?;
-            info.flags = s.u8()?;
-            s.skip(2 + 4 + 4)?;
+            s.skip(4 + 12 + 1)?;
             info.hit_points = s.u8()?;
             info.hit_points_max = s.u8()?;
+            info.hit_points_limit = s.u8()?;
+            // 0x20, 0x24: the custom bits now; 0x2c, 0x30: what they start
+            // as (a character started again gets them back, 0x46337c)
+            s.skip(8)?;
+            s.u8()?;
+            info.flags = s.u8()?;
+            s.skip(2)?;
+            info.custom_bits = s.u32()? as u64 | (s.u32()? as u64) << 32;
+            info.hit_points_init = s.u8()?;
+            info.hit_points_max_init = s.u8()?;
             s.u8()?;
             info.too_far = s.u8()?;
         }

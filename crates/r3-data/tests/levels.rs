@@ -228,3 +228,47 @@ fn every_levels_collision_geometry_reads_and_stays_inside_its_vertices() {
     eprintln!("{instances} placed meshes: {triangles} triangles ({with_material} with a material), {spheres} spheres, {boxes} boxes; material flags {kinds:?}");
     assert!(triangles > 0);
 }
+
+/// Every character's collision set has, for each kind of zone, one
+/// activation per state of its family (or none), naming zones that exist.
+#[test]
+fn zone_activations_follow_the_states_of_the_family() {
+    use r3_data::level::collision::{CollSet, ZoneKind};
+    let Some(dir) = data().and_then(|d| install::data_dir(&d)) else {
+        eprintln!("no installed game found, skipping");
+        return;
+    };
+    let (mut sets, mut switching, mut missing) = (0, 0, 0);
+    let mut shapes = std::collections::BTreeMap::new();
+    for name in r3_data::level::level_names(&dir).expect("level list") {
+        let level = Level::load(&dir, &name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let ch = Characters::read(&level).unwrap_or_else(|e| panic!("{name}: characters: {e}"));
+        let mut materials = std::collections::HashMap::new();
+        for c in &ch.characters {
+            let Some(data) = level.scene.nodes[c.node].data else { continue };
+            let Ok(Some(at)) = level.memory.cursor(data.add(0x14)).ptr() else { continue };
+            let set = CollSet::read(&level.memory, at, &mut materials).unwrap_or_else(|e| panic!("{name}: {}: {e}", level.scene.nodes[c.node].title()));
+            sets += 1;
+            for kind in ZoneKind::ALL {
+                for z in set.zones(kind) {
+                    *shapes.entry((kind as usize, "spheres")).or_insert(0) += z.spheres.len();
+                    *shapes.entry((kind as usize, "boxes")).or_insert(0) += z.boxes.len();
+                    *shapes.entry((kind as usize, "triangles")).or_insert(0) += z.triangle_count();
+                }
+                let zones = set.zones(kind).len();
+                let list = &set.activations[kind as usize];
+                assert!(list.is_empty() || list.len() == c.states.len(), "{name}: {}: {kind:?} has {} activations for {} states", level.scene.nodes[c.node].title(), list.len(), c.states.len());
+                // a few name zones that aren't there (the camera's detection
+                // zone, the third of Globox's bodies); the engine finds none
+                for on in list.iter().chain(std::iter::once(&set.initial[kind as usize])) {
+                    missing += on.iter().filter(|&&z| z as usize >= zones).count();
+                }
+                if list.iter().any(|on| on != &list[0]) {
+                    switching += 1;
+                }
+            }
+        }
+    }
+    eprintln!("{sets} collision sets, {switching} zone lists that change with the state, {missing} zones named that aren't there; shapes by kind {shapes:?}");
+    assert!(sets > 1000 && switching > 0 && missing < sets / 4);
+}
