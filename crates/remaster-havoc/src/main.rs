@@ -139,7 +139,8 @@ impl App {
                     }
                 }
                 // after `--view`: hold a button while playing, `--hold shoot`
-                // (jump, shoot, strafe, crouch), or tap it once a second
+                // (jump, shoot, strafe, crouch; `shoot@6` from 6 s on), or
+                // tap it once a second
                 "--hold" | "--tap" => {
                     let name = args.next().unwrap_or_default();
                     match &mut view {

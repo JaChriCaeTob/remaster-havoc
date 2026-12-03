@@ -100,7 +100,8 @@ teleport (his intro scripts place him at the start and walk him into the
 level, so the teleport waits until he has stood still on the ground for
 half a second). `--stick x,y` holds the stick (right,
 forward) while playing, `--hold jump|shoot|strafe|crouch` holds a button
-and `--tap …` presses one for a tenth of every second, for checking
+(`--hold shoot@6.5` from 6.5 s on) and `--tap …` presses one for a tenth of
+every second, for checking
 movement, the charged shot and throws without input. Rebinding and
 controllers come later (step 8).
 
@@ -419,6 +420,16 @@ the direction it was launched with (the ring round it). The value sets the
 trail's colour, a pale blue at 0 to an orange at 1. The squares are drawn
 with the characters, in the level's own materials (loaded with the level:
 every visual material a script names).
+
+The glow of a charging fist is no particle: it is part of Rayman's mesh, the
+ring of power (`sfx\ringofpower_slide.tga`) round the whirling fist, and his
+script slides its texture along as the charge builds,
+`FixeDecalageTexture(material, 0, Int_136 × 50 / 2000)` over two seconds. The
+exe (0x4c5a30, 0x485c30) takes hundredths and fixes the first layer's offset
+there; the sim keeps the offsets (`World::texture_offsets`) and the renderer
+moves the texture of every material made from that visual material. Kinds of
+`LaunchAGO` that aren't done are counted in `Effects::missed` (the play
+example prints them).
 
 **`PS2_MagicBox`.** Despite its name, on PC this is a switch of questions to
 the program (function 237; the exe's handler at 0x4d5820 shares it with

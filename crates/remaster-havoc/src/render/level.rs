@@ -83,6 +83,8 @@ pub struct MaterialData {
     pub modern: Option<ModernLook>,
     /// Characters' shadows fall on it (everything but characters).
     pub receives_shadow: bool,
+    /// The visual material it was made from, which scripts name.
+    pub source: Option<Ptr>,
 }
 
 /// Layer operation of a reflection mask: the layer's alpha is how strongly
@@ -418,6 +420,7 @@ impl LevelSceneData {
                 animation: Vec::new(),
                 modern: None,
                 receives_shadow: true,
+                source: None,
             };
         };
         let mut layers = Vec::new();
@@ -455,6 +458,7 @@ impl LevelSceneData {
         MaterialData {
             modern: None,
             receives_shadow: true,
+            source: Some(m.at),
             animation,
             operation: m.layers.get(1).map_or(0, |l| l.operation as u32),
             layers,
@@ -533,6 +537,9 @@ struct MaterialUniform {
     /// Plants: x how far they bend, y how much the leaves shake; zero when
     /// the material doesn't move
     wind: [f32; 4],
+    /// xy: where a script put layer 0's texture (`FixeDecalageTexture`), in
+    /// texture widths, V already turned the way the rows are
+    offset: [f32; 4],
 }
 
 pub struct GpuMaterial {
@@ -597,6 +604,10 @@ pub struct LevelScene {
     data: LevelSceneData,
     textures: Vec<wgpu::TextureView>,
     uniforms: Vec<wgpu::Buffer>,
+    /// Where scripts put each material's texture (`FixeDecalageTexture`).
+    offsets: Vec<[f32; 2]>,
+    /// The materials made from each visual material.
+    by_source: HashMap<Ptr, Vec<usize>>,
     /// Modern looks from `materials.toml` are drawn.
     modern: bool,
     /// Cloth in the wind, with the vertices it moves.
@@ -726,6 +737,13 @@ impl LevelScene {
                 })
             })
             .collect();
+        let offsets = vec![[0.0; 2]; data.materials.len()];
+        let mut by_source: HashMap<Ptr, Vec<usize>> = HashMap::new();
+        for (i, m) in data.materials.iter().enumerate() {
+            if let Some(at) = m.source {
+                by_source.entry(at).or_default().push(i);
+            }
+        }
         let characters = data.characters.start();
         let world = data.world.take();
         let actor_of = data.characters.nodes().iter().map(|n| world.as_ref().and_then(|w| w.actor_for_node(*n))).collect();
@@ -738,6 +756,8 @@ impl LevelScene {
             data,
             textures,
             uniforms,
+            offsets,
+            by_source,
             modern: true,
             cloths,
             movers,
@@ -808,7 +828,8 @@ impl LevelScene {
             .materials
             .iter()
             .zip(&self.uniforms)
-            .map(|(m, uniform)| {
+            .zip(&self.offsets)
+            .map(|((m, uniform), offset)| {
                 let blend = blend_of(m, &self.data.textures, self.modern);
                 let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
                 let (water, water2) = match m.water() {
@@ -829,6 +850,7 @@ impl LevelScene {
                     water,
                     water2,
                     wind,
+                    offset: [offset[0], -offset[1], 0.0, 0.0],
                 };
                 queue.write_buffer(uniform, 0, bytemuck::bytes_of(&u));
                 let layer1 = m.layers.get(1).unwrap_or(&m.layers[0]);
@@ -1007,8 +1029,23 @@ impl LevelScene {
 
     /// Advances and poses the characters, and uploads them for this frame
     /// with the effects' squares, which face `camera`.
+    /// Puts the textures where the scripts put them (`FixeDecalageTexture`).
+    fn move_textures(&mut self, queue: &wgpu::Queue) {
+        let Some(world) = self.world.as_ref() else { return };
+        for (at, &[u, v]) in &world.texture_offsets {
+            for &i in self.by_source.get(at).into_iter().flatten() {
+                if self.offsets[i] != [u, v] {
+                    self.offsets[i] = [u, v];
+                    // V runs the other way after the row flip
+                    queue.write_buffer(&self.uniforms[i], std::mem::offset_of!(MaterialUniform, offset) as u64, bytemuck::bytes_of(&[u, -v, 0.0f32, 0.0]));
+                }
+            }
+        }
+    }
+
     pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32, camera: &FlyCamera) {
         self.simulate(queue, dt);
+        self.move_textures(queue);
         let eye = camera.position;
         let (mut vertices, mut posed) = self.data.characters.pose(&self.characters);
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {

@@ -174,6 +174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut missing: Vec<_> = world.unimplemented.iter().collect();
     missing.sort_by(|a, b| b.1.cmp(a.1));
-    println!("most asked for and not simulated: {:?}", missing.iter().take(12).map(|((k, n), c)| format!("{k} {n} {c}")).collect::<Vec<_>>());
+    println!("most asked for and not simulated: {:?}", missing.iter().take(std::env::var("MISSING").ok().and_then(|n| n.parse().ok()).unwrap_or(12)).map(|((k, n), c)| format!("{k} {n} {c}")).collect::<Vec<_>>());
+    println!("effects launched and not done (kind: times): {:?}", world.effects.missed);
     Ok(())
 }

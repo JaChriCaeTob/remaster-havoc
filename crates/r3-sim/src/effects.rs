@@ -95,11 +95,13 @@ impl TrailClass {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effects {
     pub trail_classes: [TrailClass; 2],
+    /// Launches of kinds not done yet, by kind.
+    pub missed: std::collections::BTreeMap<i32, u32>,
 }
 
 impl Default for Effects {
     fn default() -> Effects {
-        Effects { trail_classes: [TrailClass::new(10012, TrailLook::Across, 1.0 / 60.0), TrailClass::new(10014, TrailLook::Facing, 1.0 / 135.0)] }
+        Effects { trail_classes: [TrailClass::new(10012, TrailLook::Across, 1.0 / 60.0), TrailClass::new(10014, TrailLook::Facing, 1.0 / 135.0)], missed: Default::default() }
     }
 }
 
@@ -133,7 +135,10 @@ fn across(d: Vec3) -> [Vec3; 2] {
 impl Effects {
     /// `LaunchAGO`; false for kinds not done.
     pub fn launch(&mut self, kind: i32, position: Vec3, direction: Vec3, material: Option<Ptr>, value: f32) -> bool {
-        let Some(class) = self.trail_classes.iter_mut().find(|c| c.kind == kind) else { return false };
+        let Some(class) = self.trail_classes.iter_mut().find(|c| c.kind == kind) else {
+            *self.missed.entry(kind).or_default() += 1;
+            return false;
+        };
         let (slot, value) = if value < 0.0 { (1, -value) } else { (0, value) };
         let look = class.look;
         if class.trails[slot].points.is_empty() {

@@ -148,8 +148,17 @@ impl LevelView {
     /// `crouch`; tapped, it is pressed for a tenth of every second
     /// (developer options). `false` for another name.
     pub fn hold_button(&mut self, name: &str, tapped: bool) -> bool {
+        // `shoot@6`: held from 6 s on
+        let (name, from) = match name.split_once('@') {
+            Some((name, at)) => (name, at.parse::<f32>().ok()),
+            None => (name, None),
+        };
         let Some(i) = ["jump", "shoot", "strafe", "crouch"].iter().position(|b| *b == name) else { return false };
-        self.held_buttons[i] = if tapped { Press::Tapped } else { Press::Held };
+        self.held_buttons[i] = match (tapped, from) {
+            (true, _) => Press::Tapped,
+            (false, Some(t)) => Press::HeldFrom(t),
+            (false, None) => Press::Held,
+        };
         true
     }
 
@@ -351,8 +360,14 @@ impl LevelView {
         if let Some(stick) = self.held_stick {
             keys.move_axis = stick;
         }
-        let tap = self.shown.elapsed().as_secs_f32().fract() < 0.1;
-        let [jump, shoot, strafe, crouch] = self.held_buttons.map(|p| p == Press::Held || (p == Press::Tapped && tap));
+        let shown = self.shown.elapsed().as_secs_f32();
+        let tap = shown.fract() < 0.1;
+        let [jump, shoot, strafe, crouch] = self.held_buttons.map(|p| match p {
+            Press::Off => false,
+            Press::Held => true,
+            Press::HeldFrom(t) => shown >= t,
+            Press::Tapped => tap,
+        });
         keys.jump |= jump;
         keys.shoot |= shoot;
         keys.strafe |= strafe;
@@ -550,10 +565,12 @@ impl LevelView {
 }
 
 /// How a developer option presses a button while playing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Press {
     Off,
     Held,
+    /// Held from this many seconds after the level shows.
+    HeldFrom(f32),
     /// For a tenth of every second.
     Tapped,
 }

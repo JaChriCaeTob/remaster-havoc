@@ -34,6 +34,8 @@ struct Material {
     water2: vec4<f32>,
     // plants: x how far they bend, y how much the leaves shake; 0 = still
     wind: vec4<f32>,
+    // xy: where a script put layer 0's texture (FixeDecalageTexture)
+    offset: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -219,7 +221,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.clip = camera.view_proj * vec4<f32>(position, 1.0);
     out.color = v.color;
     let t = camera.time.x;
-    out.uv0 = v.uv0 + material.scroll.xy * t;
+    out.uv0 = v.uv0 + material.scroll.xy * t + material.offset.xy;
     out.uv1 = v.uv1 + material.scroll.zw * t;
     out.weights = v.weights;
     out.world = position;

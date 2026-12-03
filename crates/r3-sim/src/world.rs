@@ -369,6 +369,10 @@ pub struct World {
     pub cinemascope: bool,
     /// The effects scripts launched (`LaunchAGO`).
     pub effects: crate::Effects,
+    /// Where scripts put the texture of a visual material
+    /// (`FixeDecalageTexture`): its first layer moved by u, v (texture
+    /// widths). Rayman's ring of power slides in as he charges his fist.
+    pub texture_offsets: HashMap<Ptr, [f32; 2]>,
     pub(crate) rng: u64,
     /// What scripts called that the simulation does not do yet, and how often.
     pub unimplemented: HashMap<(&'static str, &'static str), u64>,
@@ -640,6 +644,7 @@ impl World {
             held_before: HashSet::new(),
             cinemascope: false,
             effects: crate::Effects::default(),
+            texture_offsets: HashMap::new(),
             rng: seed | 1,
             unimplemented: HashMap::new(),
             behaviours: HashMap::new(),

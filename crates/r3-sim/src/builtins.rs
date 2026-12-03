@@ -395,6 +395,13 @@ impl World {
                 self.change_action_from(me, arg(0).ptr(), name == "ChangeActionSmoothProportional");
             }
             "SetActionReturn" => self.actors[me].action_return = arg(0).int(),
+            // the exe (0x4c5a30, 0x485c30) takes hundredths, and the first
+            // layer's offset is then fixed there instead of scrolling
+            "FixeDecalageTexture" => {
+                if let Some(material) = arg(0).ptr() {
+                    self.texture_offsets.insert(material, [arg(1).float() * 0.01, arg(2).float() * 0.01]);
+                }
+            }
             "LaunchAGO" => {
                 if !self.effects.launch(arg(0).int(), arg(1).vector(), arg(2).vector(), arg(3).ptr(), arg(4).float()) {
                     self.missing("Procedure", "LaunchAGO (other kinds)");
