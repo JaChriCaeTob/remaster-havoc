@@ -743,3 +743,30 @@ fn a_looping_sub_animation_keeps_its_bits_and_ends_at_the_end_of_a_round() {
     ticks(&mut w, 5);
     assert!(!v(&w, 0, 0).truthy());
 }
+
+#[test]
+fn a_smooth_change_of_state_blends_from_the_old_animation() {
+    let (a, b, c) = (ptr(0x700), ptr(0x704), ptr(0x708));
+    let info = |animation: u16| StateInfo { frames: 100.0, speed: 60.0, next: None, custom_bits: 0, mechanics: None, animation: Some((0, animation)) };
+    let states: HashMap<_, _> = [(a, info(3)), (b, info(5)), (c, info(7))].into();
+    // once: blend into b over 6 of its frames
+    let body = branch(
+        "If",
+        cond("Cond_Equal", vec![var(0), int(0)]),
+        vec![set(var(0), int(1)), proc("ChangeActionSmooth", vec![pointer(NodeKind::ActionRef, b), real(6.0)])],
+        None,
+    );
+    let vars = [DsgType::Int];
+    let mut w = world(model(vec![behavior(1, vec![body])], vec![], &vars), 1, 1, &vars, states);
+    ticks(&mut w, 2);
+    assert_eq!(w.actors[0].state, Some(b));
+    let blend = w.actors[0].blend.expect("it blends");
+    assert_eq!(blend.animation, 3, "from a's animation");
+    let (_, _, weight) = w.display_blend(0, 0.0).unwrap();
+    assert!(weight > 0.0 && weight < 1.0, "{weight}");
+    ticks(&mut w, 6);
+    assert_eq!(w.actors[0].blend, None, "b has taken over after 6 frames");
+    // a plain change doesn't blend
+    w.change_action(0, Some(c));
+    assert_eq!(w.actors[0].blend, None);
+}

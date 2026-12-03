@@ -23,6 +23,29 @@ use crate::value::Value;
 
 pub type ActorId = usize;
 
+/// What a smooth change of state (`ChangeActionSmooth(state, frames)`)
+/// blends from: the old animation, held where it was, giving way to the new
+/// one over that many of the new one's frames.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlendFrom {
+    /// The old animation, in the same bank.
+    pub animation: u16,
+    pub frame: f32,
+    /// Frames of the new animation it takes.
+    pub frames: f32,
+    /// The new animation's frames a second.
+    pub speed: f32,
+    /// Seconds since the change.
+    pub elapsed: f32,
+}
+
+impl BlendFrom {
+    /// How far the new animation has taken over, `extra` seconds on.
+    pub fn weight(&self, extra: f32) -> f32 {
+        ((self.elapsed + extra) * self.speed / self.frames).clamp(0.0, 1.0)
+    }
+}
+
 /// What the engine knows of a state (action) of a family, for the clock.
 #[derive(Debug, Clone, Copy)]
 pub struct StateInfo {
@@ -197,6 +220,8 @@ pub struct Actor {
     pub frame: f32,
     /// The sub-animations it plays over its state's (see [`crate::subanim`]).
     pub sub_anims: Vec<SubAnim>,
+    /// The animation a smooth change of state blends from.
+    pub blend: Option<BlendFrom>,
     /// Its animation ended (or came round) since the last tick.
     pub action_ended: bool,
     /// The user events (by bit) its animation passed this tick, for
@@ -577,6 +602,7 @@ impl World {
                 state: init.state,
                 frame: 0.0,
                 sub_anims: Vec::new(),
+                blend: None,
                 action_ended: false,
                 user_events: 0,
                 user_event_channels: [0; 32],
@@ -679,6 +705,12 @@ impl World {
 
     /// How far into its animation an actor is `extra` seconds from the last
     /// step, for showing steps smoothly. Stays inside the animation.
+    /// The animation a smooth change blends from, as drawn `extra` seconds
+    /// on: (animation, frame, how far the new one has taken over).
+    pub fn display_blend(&self, a: ActorId, extra: f32) -> Option<(u16, f32, f32)> {
+        self.actors[a].blend.map(|b| (b.animation, b.frame, b.weight(extra)))
+    }
+
     pub fn display_frame(&self, a: ActorId, extra: f32) -> f32 {
         let actor = &self.actors[a];
         match actor.state.and_then(|s| self.states.get(&s)) {
@@ -746,6 +778,7 @@ impl World {
         a.state = a.start.state;
         a.frame = 0.0;
         a.sub_anims.clear();
+        a.blend = None;
         a.action_ended = false;
         a.custom_bits = 0;
         a.custom.clear();
@@ -867,6 +900,12 @@ impl World {
     fn advance_animation(&mut self, a: ActorId, dt: f32) {
         self.advance_sub_animations(a, dt);
         let actor = &mut self.actors[a];
+        if let Some(b) = actor.blend.as_mut() {
+            b.elapsed += dt;
+            if b.weight(0.0) >= 1.0 {
+                actor.blend = None;
+            }
+        }
         actor.action_ended = false;
         actor.user_events = 0;
         let Some(state) = actor.state else { return };
@@ -912,14 +951,15 @@ impl World {
         let actor = &self.actors[a];
         let (bank, animation) = self.states.get(&actor.state?)?.animation?;
         let overlays: Vec<_> = self.display_sub_animations(a, 0.0).into_iter().map(|(n, f, w)| (n as usize, f, w)).collect();
-        let pose = self.banks.get(bank)?.pose_with(animation as usize, actor.frame, &overlays).ok()?;
+        let from = self.display_blend(a, 0.0).map(|(n, f, w)| (n as usize, f, w));
+        let pose = self.banks.get(bank)?.pose_with(animation as usize, actor.frame, &overlays, from).ok()?;
         let c = pose.channels.iter().find(|c| c.id == channel)?;
         Some(actor.render_transform() * Mat4::from_cols_array_2d(&c.world))
     }
 
     /// Puts an actor in a state, at the start of its animation.
     pub fn change_action(&mut self, a: ActorId, state: Option<Ptr>) {
-        self.change_action_from(a, state, false);
+        self.change_action_from(a, state, false, 0.0);
     }
 
     /// Puts an actor in a state, through the state the current one names
@@ -928,8 +968,11 @@ impl World {
     /// starts as far through as the old one was when `proportional`, or
     /// when the transition links the two (its linking 1, as between the
     /// walking and running cycles, which keeps the feet in step), else at
-    /// its start.
-    pub(crate) fn change_action_from(&mut self, a: ActorId, state: Option<Ptr>, proportional: bool) {
+    /// its start. With `smooth` frames (`ChangeActionSmooth`) the old
+    /// animation, held where it was, gives way to the new one over that many
+    /// of the new one's frames (the exe passes the count on only for the
+    /// smooth calls, 0x4c9f80).
+    pub(crate) fn change_action_from(&mut self, a: ActorId, state: Option<Ptr>, proportional: bool, smooth: f32) {
         let Some(target) = state else { return };
         if !self.states.contains_key(&target) {
             return;
@@ -942,8 +985,16 @@ impl World {
             Some(info) if linked && info.frames > 0.0 => (self.actors[a].frame / info.frames).clamp(0.0, 1.0),
             _ => 0.0,
         };
-        let frames = self.states[&to].frames;
+        let new = self.states[&to];
+        let frames = new.frames;
+        let old = current.and_then(|s| self.states.get(&s)).and_then(|i| i.animation);
         let actor = &mut self.actors[a];
+        actor.blend = match (old, new.animation) {
+            (Some((bank, animation)), Some((new_bank, _))) if smooth > 0.0 && bank == new_bank && current != Some(to) => {
+                Some(BlendFrom { animation, frame: actor.frame, frames: smooth, speed: new.speed * actor.anim_rate, elapsed: 0.0 })
+            }
+            _ => None,
+        };
         actor.state = Some(to);
         actor.frame = if frames > 0.0 { (progress * frames).min(frames - 1e-3).max(0.0) } else { 0.0 };
         actor.action_ended = false;

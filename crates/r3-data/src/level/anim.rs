@@ -326,7 +326,7 @@ impl AnimBank {
     /// The channels of animation `a3d` at `frame` (wrapped to its length);
     /// between whole frames the keyframes blend smoothly.
     pub fn pose(&self, a3d: usize, frame: f32) -> Result<Pose> {
-        self.pose_with(a3d, frame, &[])
+        self.pose_with(a3d, frame, &[], None)
     }
 
     /// Like [`AnimBank::pose`], with other animations played over it
@@ -334,8 +334,10 @@ impl AnimBank {
     /// the main animation's, and draws what it draws there; the rest, and
     /// how the channels hang together, stay the main animation's. An
     /// overlay is (animation, frame, weight): below 1 it is blended in that
-    /// far.
-    pub fn pose_with(&self, a3d: usize, frame: f32, overlays: &[(usize, f32, f32)]) -> Result<Pose> {
+    /// far. `from` is an animation the pose blends from (a smooth change of
+    /// state): (animation, frame, how far this one has taken over), for the
+    /// channels both have.
+    pub fn pose_with(&self, a3d: usize, frame: f32, overlays: &[(usize, f32, f32)], from: Option<(usize, f32, f32)>) -> Result<Pose> {
         let frame = frame.max(0.0);
         let at = self.at(a3d, frame)?;
         let (a, f, frames, of) = (at.a, at.f, at.frames, at.of);
@@ -346,6 +348,15 @@ impl AnimBank {
             let (id, local, object) = self.channel(&at, i)?;
             locals.push(local);
             out.push(ChannelPose { id, world: IDENTITY, object, morphs: Vec::new() });
+        }
+        if let Some((o, frame, weight)) = from.filter(|f| f.2 < 1.0) {
+            let old = self.at(o, frame)?;
+            for i in 0..old.a.num_channels as usize {
+                let (id, local, _) = self.channel(&old, i)?;
+                for (j, _) in out.iter().enumerate().filter(|(_, c)| c.id == id) {
+                    locals[j] = local.blend(&locals[j], weight.max(0.0));
+                }
+            }
         }
         for &(o, frame, weight) in overlays {
             let over = self.at(o, frame)?;

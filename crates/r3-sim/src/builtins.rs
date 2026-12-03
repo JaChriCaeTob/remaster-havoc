@@ -389,10 +389,11 @@ impl World {
             }
             "ChangeAction" | "ChangeActionForce" | "ChangeActionSmooth" | "ChangeActionForceSmooth" | "ChangeActionSmoothNL" | "ChangeActionForceSmoothNL" | "ChangeActionWithEvents"
             | "ChangeActionWithEventsSmooth" | "ChangeActionWithEventsSmoothNL" | "ChangeActionSmoothProportional" | "ChangeActionSmoothSymetric" | "ChangeActionSmoothNoSpeed" => {
-                // the smooth ones blend from the old animation, which is not
-                // done yet; no state of the game prohibits another, so the
+                // the smooth ones blend from the old animation over the frames
+                // they give; no state of the game prohibits another, so the
                 // forced ones are the same
-                self.change_action_from(me, arg(0).ptr(), name == "ChangeActionSmoothProportional");
+                let smooth = if name.contains("Smooth") { arg(1).float().max(0.0) } else { 0.0 };
+                self.change_action_from(me, arg(0).ptr(), name == "ChangeActionSmoothProportional", smooth);
             }
             "SetActionReturn" => self.actors[me].action_return = arg(0).int(),
             // the exe (0x4c5a30, 0x485c30) takes hundredths, and the first

@@ -25,4 +25,4 @@ pub use controls::Controls;
 pub use effects::Effects;
 pub use subanim::{SubAnim, SubAnimInfo};
 pub use value::Value;
-pub use world::{Actor, ActorId, ActorInit, Clock, Input, InternalLight, MindState, PadReading, Parts, Spo, SpoInit, StateInfo, Waypoint, Way, World};
+pub use world::{Actor, ActorId, ActorInit, BlendFrom, Clock, Input, InternalLight, MindState, PadReading, Parts, Spo, SpoInit, StateInfo, Waypoint, Way, World};

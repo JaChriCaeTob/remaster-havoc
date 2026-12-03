@@ -311,8 +311,12 @@ the walking, running and tiptoeing cycles are linked so, and keep the feet
 in step; `ChangeActionSmoothProportional` does the same. Of the 14,940
 transitions in the 61 levels, 13,235 go through a state whose next state is
 the target. States can also prohibit others, but no state of the game does.
-The smooth changes blend from the old animation in the game, which is not
-done yet.
+The smooth changes (`ChangeActionSmooth(state, frames)` and its kin, about
+4,600 calls in the 61 levels) blend from the old animation: it is held at
+the frame it had reached, and the new one takes over channel by channel over
+that many of its own frames (`BlendFrom` in `r3-sim`, `pose_with` in
+`r3-data`). The exe's handler (0x4c9f80) passes a frame count on only for
+the smooth calls; a plain `ChangeAction` cuts.
 
 *Character scripts* in the options switches this off: every character then
 plays the animation of its starting state and follows the next states, as in
@@ -488,11 +492,10 @@ viewer shows how many kinds there are. What doesn't work yet:
 - Modules (bones): `GetModuleSighting`, `SetModuleAbsolutePosition`,
   `RotateModule…`, `SetPersoAtModulePosition`: head turning, things carried in a
   hand. They need the skeleton's pose in the simulation and a way to override it.
-- Texture and mesh effects the scripts ask of the renderer (`FixeDecalageTexture`,
-  `SkinMaterial`, `SinEffect_…`, channels switched off).
+- Mesh and texture effects the scripts ask of the renderer (`SkinMaterial`,
+  `SinEffect_…`, channels switched off).
 - Functions whose use is still unclear: the unnamed ones and
   `GetTractionFactor`.
-- Changing between actions is a cut, not a blend.
 - `SetBrainComputeFrequency` is ignored on purpose: an awake character thinks
   every tick (about 0.2 ms a tick for all 224 characters of `wood_10`).
 
@@ -918,9 +921,8 @@ Planned for later, from the scripts (see Character scripts):
   (`NearerActorOfFamilyInFieldOfVision`, `NetworkCloserWPOfType`); with step 6:
   `SND_…` and the sound events of animations; with step 7: `LaunchAGO`, the
   HUD and text calls, cut scenes, score and magic points.
-- Modules and bones (head turning, carried things), smooth blending between
-  actions, sub-animations, `ChangeActionRandom`, texture and mesh effects
-  (`FixeDecalageTexture`, `SkinMaterial`).
+- Modules and bones (head turning, carried things), `ChangeActionRandom`,
+  mesh and texture effects (`SkinMaterial`).
 - The unnamed functions 82 to 86 and the uncertain region around 226 to 240.
 - A debug view of one character's mind (behaviour, script position, variables)
   in the debug menu.

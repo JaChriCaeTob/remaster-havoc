@@ -117,6 +117,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if std::env::var_os("STATES").is_some() && world.actors[me].state != state_before {
             println!("{:5.2}s state {:?} -> {:?} (animation {:?}, frame {:.1})", (tick + 1) as f32 / 60.0, state_before, world.actors[me].state, world.actors[me].state.and_then(|s| world.state_info(s)).and_then(|i| i.animation), world.actors[me].frame);
+            if let Some(b) = world.actors[me].blend {
+                println!("       blending from animation {} frame {:.1} over {} frames", b.animation, b.frame, b.frames);
+            }
         }
         if hit_points(&world) != before {
             println!("{:5.2}s hit points {before:?} -> {:?}", (tick + 1) as f32 / 60.0, hit_points(&world));
