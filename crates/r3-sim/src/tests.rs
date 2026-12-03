@@ -181,12 +181,13 @@ fn every_script_of_a_behaviour_runs() {
 }
 
 #[test]
-fn nth_tick_conditions_only_hold_on_every_nth_tick() {
-    let body = branch("If4", cond("Cond_Equal", vec![int(1), int(1)]), vec![op("Operator_PlusPlusAffect", vec![var(0)])], None);
-    let other = branch("IfNot4", cond("Cond_Equal", vec![int(1), int(1)]), vec![op("Operator_PlusPlusAffect", vec![var(1)])], None);
-    let mut w = simple(vec![behavior(1, vec![body, other])], &[DsgType::Int, DsgType::Int]);
+fn nth_turn_conditions_are_only_looked_at_on_every_nth_turn() {
+    let count = |keyword: &str, holds: bool, i: u32| branch(keyword, cond("Cond_Equal", vec![int(1), int(if holds { 1 } else { 2 })]), vec![op("Operator_PlusPlusAffect", vec![var(i)])], None);
+    let body = vec![count("If4", true, 0), count("IfNot4", false, 1), count("IfNot4", true, 2), count("If4", false, 3)];
+    let mut w = simple(vec![behavior(1, body)], &[DsgType::Int; 4]);
     ticks(&mut w, 16);
-    assert_eq!((v(&w, 0, 0), v(&w, 0, 1)), (Value::Int(4), Value::Int(12)));
+    let counts: Vec<Value> = (0..4).map(|i| v(&w, 0, i)).collect();
+    assert_eq!(counts, [Value::Int(4), Value::Int(4), Value::Int(0), Value::Int(0)], "IfNot4 holds on every 4th turn when the condition doesn't");
 }
 
 #[test]
@@ -828,6 +829,53 @@ fn the_nearest_character_has_the_bits_lies_in_range_and_is_not_left_out() {
     // the next turn of the mind starts without the range and the left-out one
     ticks(&mut w, 1);
     assert_eq!(v(&w, 0, 0), data(2));
+}
+
+#[test]
+fn the_best_target_lies_in_the_cone_and_scores_highest() {
+    // 0 looks along +X from the origin; 1 stands straight ahead at 10, 2 at
+    // (5, 4), 38.7° to the side, 3 at (4, 0, 4), 45° up; all carry bit 46
+    let aim = |weights: [f32; 3], direction: T, angles: Option<(f32, f32)>| {
+        let mut args = vec![int(8192), real(weights[0]), real(weights[1]), real(weights[2]), direction];
+        let name = match angles {
+            Some((side, up)) => {
+                args.extend([real(side), real(up)]);
+                "CibleLaPlusProcheAvecAnglesExtended"
+            }
+            None => "CibleLaPlusProcheExtended",
+        };
+        func(name, args)
+    };
+    let x = || vec3(1.0, 0.0, 0.0);
+    let body = vec![
+        set(var(0), aim([10.0, 0.0, 0.0], x(), Some((30.0, 30.0)))),
+        set(var(1), aim([0.0, 0.0, 10.0], x(), Some((60.0, 60.0)))),
+        set(var(2), aim([10.0, 0.0, 0.0], x(), Some((60.0, 60.0)))),
+        set(var(3), aim([0.0, 0.0, 10.0], x(), None)),
+        set(var(4), aim([0.0, 0.0, 10.0], x(), Some((60.0, 30.0)))),
+        set(var(5), aim([0.0, 0.0, 10.0], vec3(0.0, 0.0, 0.0), Some((60.0, 60.0)))),
+        set(var(6), aim([0.0, 0.0, 10.0], vec3(-1.0, 0.0, 0.0), Some((60.0, 60.0)))),
+        proc("ACTIndiquePlageValeur", vec![real(0.0), real(8.0)]),
+        set(var(7), aim([10.0, 0.0, 0.0], x(), Some((60.0, 60.0)))),
+    ];
+    let vars = [DsgType::Perso; 8];
+    let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 4, &vars, HashMap::new());
+    for (a, at) in [(1, Vec3::new(10.0, 0.0, 0.0)), (2, Vec3::new(5.0, 4.0, 0.0)), (3, Vec3::new(4.0, 0.0, 4.0))] {
+        w.actors[a].mind.as_mut().unwrap().rule = Some(ptr(2));
+        w.actors[a].set_position(at);
+        w.actors[a].custom_bits = 1 << 45;
+    }
+    w.actors[0].face(Vec3::X);
+    ticks(&mut w, 1);
+    let data = |i: u32| Value::Ptr(Some(ptr(0x1000 + i * 0x100)));
+    assert_eq!(v(&w, 0, 0), data(1), "2 and 3 lie outside 30°");
+    assert_eq!(v(&w, 0, 1), data(3), "the nearest within 60°");
+    assert_eq!(v(&w, 0, 2), data(1), "the nearest to the line wins over the nearer");
+    assert_eq!(v(&w, 0, 3), data(1), "without angles the cone is about 26.6°");
+    assert_eq!(v(&w, 0, 4), data(2), "3 lies too high for 30° up");
+    assert_eq!(v(&w, 0, 5), data(3), "no direction: where it looks");
+    assert_eq!(v(&w, 0, 6), Value::NOBODY, "nobody behind");
+    assert_eq!(v(&w, 0, 7), data(3), "1 lies beyond the range");
 }
 
 #[test]

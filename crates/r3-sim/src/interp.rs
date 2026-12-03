@@ -121,6 +121,10 @@ impl World {
     /// One tick of a character's mind: the reflex, then the rule.
     pub(crate) fn run_mind(&mut self, ai: &Ai, a: ActorId) {
         self.search = Default::default();
+        if let Some(mind) = self.actors[a].mind.as_mut() {
+            mind.turns = mind.turns.wrapping_add(1);
+            self.turn = mind.turns as u8;
+        }
         for reflex in [true, false] {
             let Some(mind) = self.actors[a].mind.as_ref() else { return };
             let Some(b) = (if reflex { mind.reflex } else { mind.rule }) else { continue };
@@ -321,8 +325,10 @@ impl World {
         }
     }
 
-    /// The condition of an `If` keyword. `IfN` only holds on every Nth tick
-    /// and `IfNotN` on the others.
+    /// The condition of an `If` keyword. `IfN` and `IfNotN` only look at it
+    /// on every Nth turn of the mind thinking (when the low bits of its turn
+    /// count are 0) and are false on the others, without evaluating it;
+    /// `IfNotN` then holds when the condition doesn't (0x4f4fa0).
     fn if_holds(&mut self, ai: &Ai, keyword: &str, t: &Tree, cx: Cx) -> bool {
         let rest = keyword.trim_start_matches("If");
         let (negated, rest) = match rest.strip_prefix("Not") {
@@ -334,16 +340,13 @@ impl World {
             "U64" => return negated,
             _ => {}
         }
-        let tick_ok = match rest.parse::<u64>() {
-            Ok(n) if n > 0 => (self.clock.frame % n == 0) != negated,
+        let turn_ok = match rest.parse::<u32>() {
+            Ok(n) if n > 0 => self.turn as u32 % n == 0,
             _ => true,
         };
-        let plain = rest.is_empty();
         match t.children.first() {
-            // the Nth-tick forms are the only ones that skip the condition
-            Some(c) if plain => self.eval(ai, c, cx).truthy() != negated,
-            Some(c) => tick_ok && self.eval(ai, c, cx).truthy(),
-            None => false,
+            Some(c) if turn_ok => self.eval(ai, c, cx).truthy() != negated,
+            _ => false,
         }
     }
 

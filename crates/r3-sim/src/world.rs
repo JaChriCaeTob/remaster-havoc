@@ -211,6 +211,9 @@ pub struct MindState {
     pub(crate) switches: u32,
     /// How often the rule, and the reflex, were changed.
     pub(crate) changes: [u32; 2],
+    /// How many turns it has thought (the exe counts them at 3dData+0x158,
+    /// before each turn); `IfN` tests the low byte.
+    pub(crate) turns: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -425,6 +428,8 @@ pub struct World {
     /// 0 for no limit) and who it leaves out (`SetCharacterNotResearched`).
     /// Each mind starts its turn without either (0x45d6e0).
     pub(crate) search: crate::search::Search,
+    /// The turn of the mind thinking now, for `IfN` (0x5e69dc).
+    pub(crate) turn: u8,
     /// When set, the zone tests that found a touch, for tracing: (asking
     /// character, condition, first character, second character).
     pub touches: Option<Vec<(ActorId, String, Option<ActorId>, Option<ActorId>)>>,
@@ -624,6 +629,7 @@ impl World {
                     reflex_waits: Vec::new(),
                     switches: 0,
                     changes: [0; 2],
+                    turns: 0,
                 })
             });
             by_data.insert(init.data, actors.len());
@@ -714,6 +720,7 @@ impl World {
             unimplemented: HashMap::new(),
             touches: None,
             search: Default::default(),
+            turn: 0,
             behaviours: HashMap::new(),
             macros: HashMap::new(),
         }

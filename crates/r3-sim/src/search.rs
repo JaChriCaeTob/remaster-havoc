@@ -1,10 +1,13 @@
 //! What scripts look for around a character: the nearest one with some
 //! custom bits set (`PersoLePlusProche`, and `…Extended` for the upper 32
-//! bits), within the range the mind gave (`ACTIndiquePlageValeur`) and
-//! leaving out the one it named (`SetCharacterNotResearched`). The exe
-//! searches the characters of the sector and its neighbours (0x4d2860,
-//! 0x4d22b0); here every character in the level is a candidate, which only
-//! differs past the neighbouring sectors.
+//! bits), and the best target in a cone (`CibleLaPlusProche…`), within the
+//! range the mind gave (`ACTIndiquePlageValeur`) and leaving out the one it
+//! named (`SetCharacterNotResearched`). The exe searches the characters of
+//! the sector and its neighbours (0x4d2860, 0x4d22b0); here every character
+//! in the level is a candidate, which only differs past the neighbouring
+//! sectors.
+use glam::Vec3;
+
 use crate::value::Value;
 use crate::world::{ActorId, World};
 
@@ -19,32 +22,119 @@ pub struct Search {
 
 impl World {
     pub(crate) fn search_function(&mut self, name: &str, args: &[Value], me: ActorId) -> Option<Value> {
-        let shift = match name {
-            "PersoLePlusProche" => 0,
-            "PersoLePlusProcheExtended" => 32,
+        let (aim, rest) = match name.strip_prefix("PersoLePlusProche") {
+            Some(rest) => (false, rest),
+            None => (true, name.strip_prefix("CibleLaPlusProche")?),
+        };
+        let (angles, rest) = rest.strip_prefix("AvecAngles").map_or((false, rest), |r| (true, r));
+        let shift = match rest {
+            "" => 0,
+            "Extended" => 32,
             _ => return None,
         };
         let mask = (args.first().map_or(0, |v| v.int()) as u32 as u64) << shift;
-        Some(Value::Ptr(self.nearest(me, mask).map(|a| self.actors[a].data)))
+        let found = if aim {
+            let float = |i: usize| args.get(i).map_or(0.0, Value::float);
+            let cone = |i: usize| if angles { float(i).to_radians().cos() } else { Aim::DEFAULT_CONE };
+            let aim = Aim { mask, weights: [float(1), float(2), float(3)], direction: args.get(4).map_or(Vec3::ZERO, Value::vector), cone: (cone(5), cone(6)) };
+            self.target(me, &aim)
+        } else {
+            self.nearest(me, mask)
+        };
+        Some(Value::Ptr(found.map(|a| self.actors[a].data)))
+    }
+
+    /// Whether a character can be found at all: not the searcher, not the
+    /// one left out, in the world and with the bits.
+    fn candidate(&self, me: ActorId, a: ActorId, mask: u64) -> bool {
+        let actor = &self.actors[a];
+        a != me && Some(a) != self.search.skip && actor.active && !actor.template && actor.custom_bits & mask == mask
+    }
+
+    /// Within the search range: a limit of about 0 is none (0x4d27ae).
+    fn in_range(&self, d: f32) -> bool {
+        let (near, far) = self.search.range;
+        (near.abs() < 1e-3 || d > near) && (far.abs() < 1e-3 || d < far)
+    }
+
+    /// The best target in a cone (`CibleLaPlusProche…`, 0x4d2588). The
+    /// cone's frame is the searcher's, turned to look along the direction
+    /// (its own way for a null one) as the exe turns it: forward is −Y, the
+    /// side X = Y × the old Z and up Z = X × Y, not made unit length again
+    /// (when the direction points nearly straight down, Z = old X × Y first).
+    /// A character in that frame at (x, y, z) must lie in front within the
+    /// cone's angle to the side (−y > cos · |(x, y)|) and up or down
+    /// (−y > cos · |(y, z)|); of those the highest score wins, the weights
+    /// over its distance to the side, over the ground and in all:
+    /// `w0 / max(|x|, 1) + w1 / max(|(x, y)|, 1) + w2 / max(|(x, y, z)|, 1)`.
+    pub fn target(&self, me: ActorId, aim: &Aim) -> Option<ActorId> {
+        let actor = &self.actors[me];
+        let from = actor.position();
+        let own = actor.rotation();
+        let (x, y, z) = if aim.direction == Vec3::ZERO {
+            (own.x_axis, own.y_axis, own.z_axis)
+        } else {
+            let y = -aim.direction.normalize();
+            if (own.z_axis.dot(y) - 1.0).abs() < 0.002 {
+                let z = own.x_axis.cross(y);
+                (y.cross(z), y, z)
+            } else {
+                let x = y.cross(own.z_axis);
+                (x, y, x.cross(y))
+            }
+        };
+        let mut best: Option<(ActorId, f32)> = None;
+        for a in 0..self.actors.len() {
+            if !self.candidate(me, a, aim.mask) {
+                continue;
+            }
+            let d = self.actors[a].position() - from;
+            let (lx, ly, lz) = (x.dot(d), y.dot(d), z.dot(d));
+            let flat = (lx * lx + ly * ly).sqrt();
+            if -ly <= aim.cone.0 * flat || -ly <= aim.cone.1 * (ly * ly + lz * lz).sqrt() {
+                continue;
+            }
+            let distance = (flat * flat + lz * lz).sqrt();
+            let [side_weight, flat_weight, weight] = aim.weights;
+            let score = side_weight / lx.abs().max(1.0) + flat_weight / flat.max(1.0) + weight / distance.max(1.0);
+            if best.is_none_or(|(_, b)| score > b) && self.in_range(distance) {
+                best = Some((a, score));
+            }
+        }
+        best.map(|(a, _)| a)
     }
 
     /// The character nearest to `me` with all the custom bits of `mask` set,
     /// within the search range.
     pub fn nearest(&self, me: ActorId, mask: u64) -> Option<ActorId> {
         let from = self.actors[me].position();
-        let (near, far) = self.search.range;
         let mut best: Option<(ActorId, f32)> = None;
-        for (i, a) in self.actors.iter().enumerate() {
-            if i == me || Some(i) == self.search.skip || !a.active || a.template || a.custom_bits & mask != mask {
+        for a in 0..self.actors.len() {
+            if !self.candidate(me, a, mask) {
                 continue;
             }
-            let d = a.position().distance(from);
-            // a limit of about 0 is none (0x4d27ae)
-            let inside = (near.abs() < 1e-3 || d > near) && (far.abs() < 1e-3 || d < far);
-            if inside && best.is_none_or(|(_, b)| d < b) {
-                best = Some((i, d));
+            let d = self.actors[a].position().distance(from);
+            if self.in_range(d) && best.is_none_or(|(_, b)| d < b) {
+                best = Some((a, d));
             }
         }
-        best.map(|(i, _)| i)
+        best.map(|(a, _)| a)
     }
+}
+
+/// What `CibleLaPlusProche…` aims with: the custom bits, the weights of the
+/// score (to the side, over the ground, in all), the way to look (null: the
+/// searcher's own) and the cosines of the cone's half angles, to the side
+/// and up or down.
+#[derive(Debug, Clone, Copy)]
+pub struct Aim {
+    pub mask: u64,
+    pub weights: [f32; 3],
+    pub direction: Vec3,
+    pub cone: (f32, f32),
+}
+
+impl Aim {
+    /// The cone of the versions without angles (0x4d2860): about 26.6°.
+    pub const DEFAULT_CONE: f32 = 0.8944;
 }

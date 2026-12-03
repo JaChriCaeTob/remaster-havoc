@@ -108,9 +108,10 @@ impl Printer<'_> {
                     "IfDebug" => format!("debug && {cond}"),
                     "IfNotU64" => "!u64".to_string(),
                     other => {
-                        // IfN: only on every Nth frame (the game's randomiser), IfNotN the others
+                        // IfN: looked at on every Nth turn of the mind only, false on
+                        // the others; IfNotN holds there when the condition doesn't
                         let (not, n) = other.strip_prefix("IfNot").map_or_else(|| (false, &other[2..]), |n| (true, n));
-                        format!("frame % {n} {} 0 && {cond}", if not { "!=" } else { "==" })
+                        if not { format!("turn % {n} == 0 && !({cond})") } else { format!("turn % {n} == 0 && {cond}") }
                     }
                 };
                 let _ = writeln!(out, "{pad}if ({cond})");
