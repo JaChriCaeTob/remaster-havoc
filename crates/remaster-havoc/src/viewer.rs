@@ -517,8 +517,17 @@ impl LevelView {
             return None;
         };
         let moving = Vec3::new(speed.x, speed.y, 0.0).length() > 1.0;
-        let camera = play.update(dt, position, facing, moving, scene.camera_collision());
-        self.camera = FlyCamera { speed: self.camera.speed, fov_y: self.camera.fov_y, ..camera };
+        let scripted = scene.world().filter(|w| w.cinemascope).and_then(|w| w.camera_view()).filter(|(p, t, _)| p.distance(*t) > 0.1);
+        if let Some((cam_pos, cam_target, _)) = scripted {
+            let cam = FlyCamera::looking_at(cam_pos, cam_target);
+            self.camera = FlyCamera { speed: self.camera.speed, fov_y: self.camera.fov_y, ..cam };
+        } else {
+            let camera = play.update(dt, position, facing, moving, scene.camera_collision());
+            self.camera = FlyCamera { speed: self.camera.speed, fov_y: self.camera.fov_y, ..camera };
+            if let Some(world) = scene.world_mut() {
+                world.sync_camera(self.camera.position, self.camera.forward());
+            }
+        }
         // Rayman wading leaves a wake; F splashes where the camera looks
         let splash = std::mem::take(&mut self.splash) || splash_key;
         self.water.update(scene, position + Vec3::Z * 0.4, self.camera.forward(), dt, splash, self.ambient_ripples);

@@ -1087,3 +1087,33 @@ fn zdm_conditions_hands_point_and_climbing_stick_work() {
     assert_eq!(v(&w, 0, 8), Value::Vector(Vec3::new(0.0, 0.0, 100.0)), "climbing mode maps stick up to +Z");
     assert_eq!(v(&w, 0, 9), Value::Ptr(Some(ptr(0x900))));
 }
+
+#[test]
+fn camera_calls_move_and_orient_camera_and_save_restore_constants() {
+    let body = vec![
+        proc("Cam_SaveConstants", vec![]),
+        proc("Cam_ChangeDistMin", vec![int(1), int(1), real(3.0)]),
+        proc("Cam_ChangeDistMax", vec![int(1), int(1), real(9.0)]),
+        proc("Cam_ForcePosition", vec![int(1), int(1), vec3(0.0, -10.0, 4.0)]),
+        proc("Cam_ForceTarget", vec![int(1), int(1), vec3(0.0, 0.0, 2.0)]),
+        proc("Cam_SetFlagNoLinearParsing", vec![int(1), int(1)]),
+        proc("Cam_SetFlagNoTargetParsing", vec![int(1), int(1)]),
+        proc("Cam_SetFlagNoObstacle", vec![int(1), int(1)]),
+        set(var(0), cond("Cam_IsFlagForcedPosition", vec![int(1)])),
+        set(var(1), func("Cam_GetDistMin", vec![int(1)])),
+        proc("Cam_UpdatePosition", vec![]),
+        set(var(2), func("Cam_GetCurrentTargetPosition", vec![])),
+        proc("Cam_RestoreConstants", vec![]),
+        set(var(3), cond("Cam_IsFlagForcedPosition", vec![int(1)])),
+    ];
+    let vars = [DsgType::Boolean, DsgType::Float, DsgType::Vector, DsgType::Boolean];
+    let mut w = world(model(vec![behavior(1, vec![body])], vec![], &vars), 1, 1, &vars, HashMap::new());
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), Value::Bool(true));
+    assert_eq!(v(&w, 0, 1), Value::Float(3.0));
+    assert_eq!(v(&w, 0, 2), Value::Vector(Vec3::new(0.0, 0.0, 2.0)));
+    assert_eq!(v(&w, 0, 3), Value::Bool(false), "restore clears forced position");
+    assert_eq!(w.actors[0].position(), Vec3::new(0.0, -10.0, 4.0));
+    let look = w.actors[0].sighting();
+    assert!(look.y > 0.9 && look.z < 0.0, "looking along +Y and slightly down: {look:?}");
+}

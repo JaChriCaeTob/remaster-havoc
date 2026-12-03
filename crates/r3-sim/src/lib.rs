@@ -4,6 +4,7 @@
 //! neutral answer until then (see [`World::unimplemented`]).
 
 mod builtins;
+pub mod camera;
 pub mod cheap;
 pub mod collide;
 mod collider;
@@ -24,6 +25,7 @@ pub mod zones;
 #[cfg(test)]
 mod tests;
 
+pub use camera::{CameraParams, CameraState};
 pub use cheap::{CheapAura, CheapCharacter, CheapList};
 pub use collider::Collider;
 pub use controls::Controls;

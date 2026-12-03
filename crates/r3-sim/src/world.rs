@@ -412,6 +412,8 @@ pub struct World {
     pub(crate) held_before: HashSet<Ptr>,
     /// Black bars above and below the picture, as the cut scenes have them.
     pub cinemascope: bool,
+    /// The game's camera controller (`StdCamer` and its `Cam_*` calls).
+    pub camera: crate::CameraState,
     /// The effects scripts launched (`LaunchAGO`).
     pub effects: crate::Effects,
     /// Lightweight prop/pickup lists (`CreateCheapCharacterList`).
@@ -716,6 +718,7 @@ impl World {
             held_now: HashSet::new(),
             held_before: HashSet::new(),
             cinemascope: false,
+            camera: crate::CameraState::default(),
             effects: crate::Effects::default(),
             cheap_lists: Vec::new(),
             texture_offsets: HashMap::new(),

@@ -159,7 +159,14 @@ impl World {
             "HasTheCapabilityNumber" => u32::try_from(arg(1).int()).ok().is_some_and(|n| n < 32 && (arg(0).int() >> n) & 1 == 1),
             "IsNullVector" => arg(0).vector().length_squared() < 1e-12,
             "IsInModel" => self.actors[me].mind.as_ref().is_some_and(|m| Some(m.model) == arg(0).ptr()),
-            other => match self.network_condition(other, &args).or_else(|| self.physics_condition(other, &args, me)).or_else(|| self.collider_condition(other, me)).or_else(|| self.zone_condition(other, &args, me)).or_else(|| self.sub_anim_condition(other, &args, me)) {
+            other => match self
+                .network_condition(other, &args)
+                .or_else(|| self.physics_condition(other, &args, me))
+                .or_else(|| self.collider_condition(other, me))
+                .or_else(|| self.zone_condition(other, &args, me))
+                .or_else(|| self.sub_anim_condition(other, &args, me))
+                .or_else(|| self.camera_condition(other, &args))
+            {
                 Some(b) => b,
                 None => {
                     // collisions, buttons, sound...
@@ -339,6 +346,7 @@ impl World {
                 .or_else(|| self.search_function(other, &args, me))
                 .or_else(|| self.hit_points_function(other, &args))
                 .or_else(|| self.cheap_function(other, &args, me))
+                .or_else(|| self.camera_function(other, &args))
             {
                 Some(v) => v,
                 None => {
@@ -485,7 +493,16 @@ impl World {
                 }
             }
             other => {
-                if !self.spatial_procedure(other, &args, me) && !self.network_procedure(other, &args) && !self.physics_procedure(other, &args, me) && !self.collider_procedure(other, &args, me) && !self.sub_anim_procedure(other, &args, me) && !self.zone_procedure(other, &args, me) && !self.hit_points_procedure(other, &args) && !self.cheap_procedure(other, &args) {
+                if !self.spatial_procedure(other, &args, me)
+                    && !self.network_procedure(other, &args)
+                    && !self.physics_procedure(other, &args, me)
+                    && !self.collider_procedure(other, &args, me)
+                    && !self.sub_anim_procedure(other, &args, me)
+                    && !self.zone_procedure(other, &args, me)
+                    && !self.hit_points_procedure(other, &args)
+                    && !self.cheap_procedure(other, &args)
+                    && !self.camera_procedure(other, &args, me)
+                {
                     // physics, camera, sound, text on screen...
                     self.missing("Procedure", other);
                 }
