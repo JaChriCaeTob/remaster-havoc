@@ -263,8 +263,10 @@ impl World {
                 let (lo, hi) = (f(0), f(1));
                 Value::Float(lo + (hi - lo) * (self.random() as f32 / u32::MAX as f32))
             }
-            "Sinus" => Value::Float(f(0).sin()),
-            "Cosinus" => Value::Float(f(0).cos()),
+            // of degrees (the exe multiplies by π/180 first): Rayman's entry
+            // through a door hops along Sinus(ms × 0.18), half a turn a second
+            "Sinus" => Value::Float(f(0).to_radians().sin()),
+            "Cosinus" => Value::Float(f(0).to_radians().cos()),
             "Square" => Value::Float(f(0) * f(0)),
             "SquareRoot" => Value::Float(f(0).max(0.0).sqrt()),
             "DegreeToRadian" => Value::Float(f(0).to_radians()),
@@ -460,9 +462,12 @@ impl World {
             "ChangeOneCustomVector" => {
                 self.actors[me].custom.insert((b'v', arg(0).int()), Value::Vector(arg(1).vector()));
             }
+            // the engine (0x50ab40) also stops the character: its speed is
+            // zeroed, so gravity doesn't build up under a scripted path
             "FixePositionPerso" | "FixePositionPersoWithInterpol" => {
                 if let Some(a) = self.arg_actor(&args, 0) {
                     self.actors[a].set_position(arg(1).vector());
+                    self.actors[a].speed = Vec3::ZERO;
                 }
             }
             "SetHitPoints" => {

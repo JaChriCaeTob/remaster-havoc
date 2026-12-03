@@ -13,7 +13,8 @@
 //! that character once it stands (at 5 s, or `NEAR_AT` seconds) and traces
 //! that one too and the characters it generates (`NEW=1` traces those
 //! without `NEAR`), with the effects' squares; `VARS=3,17` adds those
-//! variables of the traced characters. `HURT=n` takes n from the health the global character
+//! variables of the traced characters (`MAIN_VARS` of the main
+//! character). `HURT=n` takes n from the health the global character
 //! keeps for the HUD (its `Int_60`) at that moment.
 //! `INPUT="2.5:stick=0,0 3:+Action_Sauter 3.4:-Action_Sauter"` changes
 //! the stick and presses (`+`) or lets go of (`-`) buttons at those
@@ -134,6 +135,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let (Some(mind), Ok(list)) = (world.actors[n].mind.as_ref(), std::env::var("VARS")) {
                 let shown: Vec<String> = list.split(',').filter_map(|i| i.trim().parse::<usize>().ok()).map(|i| format!("{i}={:?}", mind.vars.get(i))).collect();
                 println!("         sighting {:.2} speed {:.2} {}", world.actors[n].sighting(), world.actors[n].speed, shown.join(" "));
+            }
+        }
+        if let (Some(mind), Ok(list)) = (world.actors[me].mind.as_ref(), std::env::var("MAIN_VARS")) {
+            if tick % every == 0 {
+                let shown: Vec<String> = list.split(',').filter_map(|i| i.trim().parse::<usize>().ok()).map(|i| format!("{i}={:?}", mind.vars.get(i))).collect();
+                println!("{:5.2}s main: sighting {:.2} {}", (tick + 1) as f32 / 60.0, world.actors[me].sighting(), shown.join(" "));
             }
         }
         if !traced.is_empty() && tick % every == 0 {

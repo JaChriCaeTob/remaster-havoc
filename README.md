@@ -162,7 +162,10 @@ past upright), is a few dozen units wide, and arrives at random intervals,
 more often in stronger wind. A plant that a gust passes bends in turn and
 springs back, so one can watch a gust cross a field, and nothing is stored per
 plant: where a gust is decides how a point moves. Leaves also **shake**
-faster and harder the harder it blows, each leaf in its own time. The same
+harder the harder it blows, each leaf in its own time, between a slow
+flutter and a quicker one at fixed rates. (A rate that followed the wind
+would race every time a gust went by, and the faster the longer the level
+had run, since the phase is time × rate.) The same
 level always has the same weather (seeded by its name); G sends a gust.
 
 Plants bend as a whole, from their base (a plant is what stands together
@@ -427,6 +430,16 @@ give 0 for now; everything else 0. It matters: Rayman's running jump and his
 shot ask 1531 at random (`if RandomInt(0, n) then if PS2_MagicBox(1531)
 …`), and answering 0 lost about two of three running jumps. (An older table
 of names, five entries off here, had put the name on the text box function.)
+
+**Small things the exe does differently from what one would guess.**
+`Sinus` and `Cosinus` take degrees (the handler at 0x4db840 multiplies by
+π/180 first); `FixePositionPerso` also stops the character (0x50ab40 zeroes
+its speed); `Operator_VectorMulScalar` takes the scalar on either side. All
+three show in Rayman's entry into a level: through a door he hops along
+`Vector_176 + Vector_21 × ms + up × 5 × Sinus(ms × 0.18)`, half a turn a
+second, with `Vector_21 = 0.001 × (Vector_23 − Vector_176)`, and his place is
+fixed every tick; in radians, with no speed and with gravity building up
+under him, the hop flickered up and down each tick in one place.
 
 **Internal lights.** The scripts never change the level's lights: no script of
 the game calls anything that switches or flickers a sector light (see Level

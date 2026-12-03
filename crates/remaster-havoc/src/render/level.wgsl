@@ -195,10 +195,16 @@ fn wind_offset(pos: vec3<f32>, wind: vec4<f32>) -> vec3<f32> {
     // and sways a little across, not in step with the push
     let across = abs(wind.y) * t * material.wind.x * 0.16 * (noise2(pos.xy * 0.03 + vec2<f32>(time * 0.45, 3.7)) - 0.5) * (0.3 + strength);
     var offset = vec3<f32>(lean * along + side * across, wind.y * (cos(theta) - 1.0));
-    // leaves shake faster and harder as the wind rises; each piece in its own time
+    // leaves flutter harder and quicker as the wind rises, each piece in its
+    // own time: the wind picks between a slow flutter and a quicker one, each
+    // at a fixed rate. (A rate that followed the wind, time × rate, would race
+    // whenever the wind changed, the faster the longer the level has run.)
     let k = wind.z * 91.7;
-    let tt = time * (2.2 + 3.2 * w.z) + k;
-    let shake = vec3<f32>(noise2(vec2<f32>(tt, k)), noise2(vec2<f32>(tt + 17.0, k)), noise2(vec2<f32>(tt + 41.0, k))) - 0.5;
+    let ts = time * 0.8 + k;
+    let tq = time * 1.9 + k;
+    let slow = vec3<f32>(noise2(vec2<f32>(ts, k)), noise2(vec2<f32>(ts + 17.0, k)), noise2(vec2<f32>(ts + 41.0, k)));
+    let quick = vec3<f32>(noise2(vec2<f32>(tq, k + 5.3)), noise2(vec2<f32>(tq + 17.0, k + 5.3)), noise2(vec2<f32>(tq + 41.0, k + 5.3)));
+    let shake = mix(slow, quick, smoothstep(0.4, 1.4, w.z)) - 0.5;
     offset += shake * 2.0 * material.wind.y * pow(w.z, 1.4) * wind.w * 0.2;
     return offset;
 }

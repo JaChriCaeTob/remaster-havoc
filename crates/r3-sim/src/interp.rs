@@ -454,10 +454,12 @@ impl World {
                 let (a, b) = (child(self, 0), child(self, 1));
                 arithmetic('%', &a, &b)
             }
-            "Operator_VectorMulScalar" => {
-                let (a, b) = (child(self, 0), child(self, 1));
-                Value::Vector(a.vector() * b.float())
-            }
+            // either way round: Rayman's entry through a door computes its
+            // speed as `0.001 * (Vector_23 - Vector_176)`
+            "Operator_VectorMulScalar" => match (child(self, 0), child(self, 1)) {
+                (Value::Vector(v), s) | (s, Value::Vector(v)) => Value::Vector(v * s.float()),
+                (a, b) => Value::Vector(a.vector() * b.float()),
+            },
             "Operator_VectorDivScalar" => {
                 let (a, b) = (child(self, 0), child(self, 1));
                 let d = b.float();

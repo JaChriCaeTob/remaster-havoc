@@ -657,6 +657,23 @@ fn the_magic_box_answers_as_the_pc_program_does() {
     assert!(w.unimplemented.is_empty(), "{:?}", w.unimplemented);
 }
 
+#[test]
+fn sinus_and_cosinus_take_degrees() {
+    let body = vec![set(var(0), func("Sinus", vec![real(90.0)])), set(var(1), func("Cosinus", vec![real(180.0)]))];
+    let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Float; 2]);
+    ticks(&mut w, 1);
+    assert!((v(&w, 0, 0).float() - 1.0).abs() < 1e-6 && (v(&w, 0, 1).float() + 1.0).abs() < 1e-6, "{:?} {:?}", v(&w, 0, 0), v(&w, 0, 1));
+}
+
+#[test]
+fn a_vector_times_a_scalar_either_way_round() {
+    let xyz = || node(NodeKind::Vector, 0, vec![real(1.0), real(2.0), real(3.0)]);
+    let body = vec![set(var(0), op("Operator_VectorMulScalar", vec![real(2.0), xyz()])), set(var(1), op("Operator_VectorMulScalar", vec![xyz(), real(0.5)]))];
+    let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Vector; 2]);
+    ticks(&mut w, 1);
+    assert_eq!([v(&w, 0, 0).vector(), v(&w, 0, 1).vector()], [glam::Vec3::new(2.0, 4.0, 6.0), glam::Vec3::new(0.5, 1.0, 1.5)]);
+}
+
 /// One character of a family with the sub-animations given (frames, frames a
 /// second), running `body` every tick.
 fn with_sub_animations(body: Vec<T>, vars: &[DsgType], subs: &[(f32, f32)]) -> World {
