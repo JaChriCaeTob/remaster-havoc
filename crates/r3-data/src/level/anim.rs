@@ -326,42 +326,41 @@ impl AnimBank {
     /// The channels of animation `a3d` at `frame` (wrapped to its length);
     /// between whole frames the keyframes blend smoothly.
     pub fn pose(&self, a3d: usize, frame: f32) -> Result<Pose> {
-        let a = *self.a3d.get(a3d).ok_or_else(|| Error::Format(format!("animation {a3d} past {}", self.a3d.len())))?;
-        let frames = a.num_only_frames.max(1) as u32;
+        self.pose_with(a3d, frame, &[])
+    }
+
+    /// Like [`AnimBank::pose`], with other animations played over it
+    /// (sub-animations): each moves the channels it has, by id, in place of
+    /// the main animation's, and draws what it draws there; the rest, and
+    /// how the channels hang together, stay the main animation's. An
+    /// overlay is (animation, frame, weight): below 1 it is blended in that
+    /// far.
+    pub fn pose_with(&self, a3d: usize, frame: f32, overlays: &[(usize, f32, f32)]) -> Result<Pose> {
         let frame = frame.max(0.0);
-        let f = frame as u32 % frames;
-        let ft = f as f32 + frame.fract();
-        let bad = |what: &str| Error::Format(format!("animation {a3d} frame {f}: {what} out of range"));
-        let of = *self.only_frames.get(a.start_only_frames as usize + f as usize).ok_or_else(|| bad("only frame"))?;
+        let at = self.at(a3d, frame)?;
+        let (a, f, frames, of) = (at.a, at.f, at.frames, at.of);
 
         let mut locals = Vec::with_capacity(a.num_channels as usize);
         let mut out = Vec::with_capacity(a.num_channels as usize);
         for i in 0..a.num_channels as usize {
-            let ch = *self.channels.get(a.start_channels as usize + i).ok_or_else(|| bad("channel"))?;
-            let kf_at = |frame: u32| -> Result<usize> { Ok(*self.frame_keyframes.get(ch.frame_keyframes as usize + frame as usize).ok_or_else(|| bad("frame keyframe"))? as usize) };
-            let ki = kf_at(f)?;
-            let kf = *self.keyframes.get(ki).ok_or_else(|| bad("keyframe"))?;
-            let (next, span) = if kf.flags & 0x80 != 0 {
-                // the last keyframe blends into the channel's first, across the loop
-                let nk = *self.keyframes.get(kf_at(0)?).ok_or_else(|| bad("keyframe"))?;
-                (nk, frames as f32 - 1.0 + nk.frame as f32 - kf.frame as f32)
-            } else {
-                let nk = *self.keyframes.get(ki + 1).ok_or_else(|| bad("next keyframe"))?;
-                (nk, nk.frame as f32 - kf.frame as f32)
-            };
-            let t = if span > 0.0 { ((ft - kf.frame as f32) / span).clamp(0.0, 1.0) } else { 0.0 };
-            let vec = |i: u16| self.vectors.get(i as usize).copied().ok_or_else(|| bad("vector"));
-            let quat = |i: u16| self.quaternions.get(i as usize).copied().ok_or_else(|| bad("quaternion"));
-            let lerp3 = |a: [f32; 3], b: [f32; 3]| [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t);
-            let position = lerp3(vec(kf.position)?, vec(next.position)?);
-            let scale = lerp3(vec(kf.scale)?, vec(next.scale)?);
-            let rotation = nlerp(quat(kf.quaternion)?, quat(next.quaternion)?, t);
-            locals.push(trs(position, rotation, scale));
-
-            let number = *self.ntto_numbers.get(ch.ntto_number as usize + of.ntto_number as usize).ok_or_else(|| bad("NTTO number"))?;
-            let (flags, object) = *self.ntto.get(number as usize).ok_or_else(|| bad("NTTO"))?;
-            out.push(ChannelPose { id: ch.id, world: IDENTITY, object: (flags & 0xFF == 0).then_some(object), morphs: Vec::new() });
+            let (id, local, object) = self.channel(&at, i)?;
+            locals.push(local);
+            out.push(ChannelPose { id, world: IDENTITY, object, morphs: Vec::new() });
         }
+        for &(o, frame, weight) in overlays {
+            let over = self.at(o, frame)?;
+            for i in 0..over.a.num_channels as usize {
+                let (id, local, object) = self.channel(&over, i)?;
+                for (j, c) in out.iter_mut().enumerate().filter(|(_, c)| c.id == id) {
+                    locals[j] = if weight >= 1.0 { local } else { locals[j].blend(&local, weight.max(0.0)) };
+                    if weight >= 0.5 {
+                        c.object = object;
+                    }
+                }
+            }
+        }
+        let locals: Vec<Mat4> = locals.iter().map(|l| trs(l.position, l.rotation, l.scale)).collect();
+        let bad = |what: &str| Error::Format(format!("animation {a3d} frame {f}: {what} out of range"));
 
         // morphing: where the animation has morph data for a channel at this
         // frame, its targets, blended with the next frame's
@@ -408,6 +407,71 @@ impl AnimBank {
             bone_links.push((mesh, d.bone as usize + 1, link));
         }
         Ok(Pose { channels: out, bone_links })
+    }
+}
+
+/// Where an animation is at a frame.
+struct At {
+    a3d: usize,
+    a: A3d,
+    /// The whole frame, the frame with its fraction, and the length.
+    f: u32,
+    ft: f32,
+    frames: u32,
+    of: OnlyFrame,
+}
+
+/// A channel's place relative to its parent.
+#[derive(Debug, Clone, Copy)]
+struct Local {
+    position: [f32; 3],
+    rotation: [f32; 4],
+    scale: [f32; 3],
+}
+
+impl Local {
+    fn blend(&self, to: &Local, t: f32) -> Local {
+        let lerp3 = |a: [f32; 3], b: [f32; 3]| [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t);
+        Local { position: lerp3(self.position, to.position), rotation: nlerp(self.rotation, to.rotation, t), scale: lerp3(self.scale, to.scale) }
+    }
+}
+
+impl AnimBank {
+    fn at(&self, a3d: usize, frame: f32) -> Result<At> {
+        let a = *self.a3d.get(a3d).ok_or_else(|| Error::Format(format!("animation {a3d} past {}", self.a3d.len())))?;
+        let frames = a.num_only_frames.max(1) as u32;
+        let frame = frame.max(0.0);
+        let f = frame as u32 % frames;
+        let ft = f as f32 + frame.fract();
+        let of = *self.only_frames.get(a.start_only_frames as usize + f as usize).ok_or_else(|| Error::Format(format!("animation {a3d} frame {f}: only frame out of range")))?;
+        Ok(At { a3d, a, f, ft, frames, of })
+    }
+
+    /// Channel `i` of an animation at a frame: its id, its place, and the
+    /// object list entry it draws.
+    fn channel(&self, at: &At, i: usize) -> Result<(i16, Local, Option<u16>)> {
+        let (a, f, ft, frames) = (&at.a, at.f, at.ft, at.frames);
+        let bad = |what: &str| Error::Format(format!("animation {} frame {f}: {what} out of range", at.a3d));
+        let ch = *self.channels.get(a.start_channels as usize + i).ok_or_else(|| bad("channel"))?;
+        let kf_at = |frame: u32| -> Result<usize> { Ok(*self.frame_keyframes.get(ch.frame_keyframes as usize + frame as usize).ok_or_else(|| bad("frame keyframe"))? as usize) };
+        let ki = kf_at(f)?;
+        let kf = *self.keyframes.get(ki).ok_or_else(|| bad("keyframe"))?;
+        let (next, span) = if kf.flags & 0x80 != 0 {
+            // the last keyframe blends into the channel's first, across the loop
+            let nk = *self.keyframes.get(kf_at(0)?).ok_or_else(|| bad("keyframe"))?;
+            (nk, frames as f32 - 1.0 + nk.frame as f32 - kf.frame as f32)
+        } else {
+            let nk = *self.keyframes.get(ki + 1).ok_or_else(|| bad("next keyframe"))?;
+            (nk, nk.frame as f32 - kf.frame as f32)
+        };
+        let t = if span > 0.0 { ((ft - kf.frame as f32) / span).clamp(0.0, 1.0) } else { 0.0 };
+        let vec = |i: u16| self.vectors.get(i as usize).copied().ok_or_else(|| bad("vector"));
+        let quat = |i: u16| self.quaternions.get(i as usize).copied().ok_or_else(|| bad("quaternion"));
+        let from = Local { position: vec(kf.position)?, rotation: quat(kf.quaternion)?, scale: vec(kf.scale)? };
+        let to = Local { position: vec(next.position)?, rotation: quat(next.quaternion)?, scale: vec(next.scale)? };
+        let number = *self.ntto_numbers.get(ch.ntto_number as usize + at.of.ntto_number as usize).ok_or_else(|| bad("NTTO number"))?;
+        let (flags, object) = *self.ntto.get(number as usize).ok_or_else(|| bad("NTTO"))?;
+        Ok((ch.id, from.blend(&to, t), (flags & 0xFF == 0).then_some(object)))
     }
 }
 

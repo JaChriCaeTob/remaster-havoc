@@ -65,12 +65,24 @@ pub struct CharacterRuntime {
     visible: bool,
     /// A light the character carries: ambient, the direction it shines along, colour.
     internal_light: Option<(Vec3, Vec3, Vec3)>,
+    /// Sub-animations played over the state's: (animation in the bank,
+    /// frame, how far blended in), the later over the earlier.
+    sub_animations: [Option<(u16, f32, f32)>; MAX_SUB_ANIMATIONS],
 }
+
+/// The most sub-animations drawn over a character's animation at once (the
+/// latest ones); Rayman plays at most two, one for each fist.
+const MAX_SUB_ANIMATIONS: usize = 4;
 
 impl CharacterRuntime {
     /// Takes over what the simulation says the character does.
-    pub fn set(&mut self, state: Option<Ptr>, frame: f32, transform: Mat4, visible: bool, internal_light: Option<(Vec3, Vec3, Vec3)>) {
-        *self = CharacterRuntime { node: self.node, model: self.model, state, frame, transform: Some(transform), visible, internal_light };
+    pub fn set(&mut self, state: Option<Ptr>, frame: f32, transform: Mat4, visible: bool, internal_light: Option<(Vec3, Vec3, Vec3)>, sub_animations: &[(u16, f32, f32)]) {
+        let mut subs = [None; MAX_SUB_ANIMATIONS];
+        let latest = &sub_animations[sub_animations.len().saturating_sub(MAX_SUB_ANIMATIONS)..];
+        for (slot, s) in subs.iter_mut().zip(latest) {
+            *slot = Some(*s);
+        }
+        *self = CharacterRuntime { node: self.node, model: self.model, state, frame, transform: Some(transform), visible, internal_light, sub_animations: subs };
     }
 
     /// The scene node it stands for.
@@ -155,7 +167,7 @@ impl CharacterSceneData {
 
     fn runtime(&self, model: Option<usize>, node: NodeId, visible: bool) -> CharacterRuntime {
         let state = model.map(|m| &self.characters[m]).and_then(|c| c.state.or_else(|| c.states.keys().next().copied()));
-        CharacterRuntime { node, model, state, frame: 0.0, transform: None, visible, internal_light: None }
+        CharacterRuntime { node, model, state, frame: 0.0, transform: None, visible, internal_light: None, sub_animations: [None; MAX_SUB_ANIMATIONS] }
     }
 
     /// A character for a copy of the template at `node`, hidden until the
@@ -203,7 +215,8 @@ impl CharacterSceneData {
             let bank = &self.banks[model.bank];
             let Some(state) = rt.state.and_then(|s| model.states.get(&s)) else { continue };
             let Some(animation) = state.animation.map(|a| a as usize) else { continue };
-            let Ok(pose) = bank.pose(animation, rt.frame) else { continue };
+            let overlays: Vec<(usize, f32, f32)> = rt.sub_animations.iter().flatten().map(|&(a, f, w)| (a as usize, f, w)).collect();
+            let Ok(pose) = bank.pose_with(animation, rt.frame, &overlays) else { continue };
             let character = rt.transform.unwrap_or_else(|| Mat4::from_cols_array_2d(&model.transform));
             let mut lit = self.lighting.at(character.w_axis.truncate());
             if let Some((ambient, direction, color)) = rt.internal_light {

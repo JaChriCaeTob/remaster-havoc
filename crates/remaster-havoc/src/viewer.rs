@@ -85,6 +85,8 @@ pub struct LevelView {
     play_here_requested: bool,
     /// A stick held while playing, whatever the keys (`--stick`).
     held_stick: Option<[f32; 2]>,
+    /// Buttons held while playing (`--hold`): jump, shoot, strafe, crouch.
+    held_buttons: [bool; 4],
     /// Where to put Rayman once his scripts have started (Shift+P).
     teleport: Option<Vec3>,
     /// Since when (simulation ms) Rayman has stood still, for the teleport.
@@ -127,6 +129,7 @@ impl LevelView {
             play_requested: false,
             play_here_requested: false,
             held_stick: None,
+            held_buttons: [false; 4],
             teleport: None,
             still_since: None,
             play_note: None,
@@ -138,6 +141,14 @@ impl LevelView {
     pub fn request_play(&mut self, here: bool) {
         self.play_requested = true;
         self.play_here_requested = here;
+    }
+
+    /// Holds a button while playing: `jump`, `shoot`, `strafe` or
+    /// `crouch` (developer option). `false` for another name.
+    pub fn hold_button(&mut self, name: &str) -> bool {
+        let Some(i) = ["jump", "shoot", "strafe", "crouch"].iter().position(|b| *b == name) else { return false };
+        self.held_buttons[i] = true;
+        true
     }
 
     /// Holds the stick (right, forward) while playing, for checking
@@ -338,6 +349,11 @@ impl LevelView {
         if let Some(stick) = self.held_stick {
             keys.move_axis = stick;
         }
+        let [jump, shoot, strafe, crouch] = self.held_buttons;
+        keys.jump |= jump;
+        keys.shoot |= shoot;
+        keys.strafe |= strafe;
+        keys.crouch |= crouch;
         let requested = matches!(self.state, State::Ready(_)) && std::mem::take(&mut self.play_requested);
         if (play_key || requested) && self.play.is_none() {
             let here = if requested { std::mem::take(&mut self.play_here_requested) } else { shift };

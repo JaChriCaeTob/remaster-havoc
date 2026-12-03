@@ -953,7 +953,8 @@ impl LevelScene {
                 }
                 let light = &actor.internal_light;
                 let internal = (light.mode != 0).then_some((light.ambient, light.direction, light.color));
-                rt.set(actor.state, world.display_frame(a, self.sim_time), world.display_transform(a, self.sim_time, SIM_STEP), actor.visible(), internal);
+                let subs = world.display_sub_animations(a, self.sim_time);
+                rt.set(actor.state, world.display_frame(a, self.sim_time), world.display_transform(a, self.sim_time, SIM_STEP), actor.visible(), internal, &subs);
             }
         }
         self.update_movers(queue);

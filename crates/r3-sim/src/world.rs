@@ -18,6 +18,7 @@ use crate::collide::CollisionWorld;
 use crate::controls::Controls;
 use crate::dynamics::{Body, BodySphere, Motion, Move};
 use crate::interp::Wait;
+use crate::subanim::{SubAnim, SubAnimInfo};
 use crate::value::Value;
 
 pub type ActorId = usize;
@@ -194,6 +195,8 @@ pub struct Actor {
     /// What it is doing and how far into its animation.
     pub state: Option<Ptr>,
     pub frame: f32,
+    /// The sub-animations it plays over its state's (see [`crate::subanim`]).
+    pub sub_anims: Vec<SubAnim>,
     /// Its animation ended (or came round) since the last tick.
     pub action_ended: bool,
     /// The user events (by bit) its animation passed this tick, for
@@ -332,6 +335,8 @@ pub struct World {
     /// The ways from a state to others through a third (only states that
     /// have some).
     pub(crate) transitions: HashMap<Ptr, Arc<[Transition]>>,
+    /// Each family's sub-animations, by family name.
+    pub(crate) sub_animations: HashMap<String, Arc<[SubAnimInfo]>>,
     /// Whether the behaviour that runs now is a reflex (else a rule).
     pub(crate) running_reflex: bool,
     /// The always pool's slots: the character data each copy of a template
@@ -376,9 +381,19 @@ impl World {
         let mut states = HashMap::new();
         let mut state_events = HashMap::new();
         let mut transitions = HashMap::new();
+        let mut sub_animations = HashMap::new();
         let model_of: HashMap<NodeId, usize> = characters.characters.iter().enumerate().map(|(i, c)| (c.node, i)).collect();
         for c in &characters.characters {
             let bank = &characters.banks[c.bank];
+            let family = level.scene.nodes[c.node].character.as_ref().and_then(|i| i.family.clone());
+            if let Some(family) = family.filter(|_| !c.sub_animations.is_empty()) {
+                sub_animations.entry(family).or_insert_with(|| {
+                    c.sub_animations
+                        .iter()
+                        .map(|s| SubAnimInfo { animation: (c.bank, s.animation), frames: s.frames.max(1) as f32, speed: s.speed as f32 })
+                        .collect::<Arc<[_]>>()
+                });
+            }
             for (at, s) in &c.states {
                 let frames = s.animation.and_then(|a| bank.frames(a as usize)).unwrap_or(0) as f32;
                 states.entry(*at).or_insert(StateInfo {
@@ -474,6 +489,7 @@ impl World {
         world.attach_physics(level);
         world.state_events = state_events;
         world.transitions = transitions;
+        world.sub_animations = sub_animations;
         world.always_slots = level.always.slots.clone();
         world.banks = Arc::new(characters.banks.clone());
         world
@@ -554,6 +570,7 @@ impl World {
                 speed: Vec3::ZERO,
                 state: init.state,
                 frame: 0.0,
+                sub_anims: Vec::new(),
                 action_ended: false,
                 user_events: 0,
                 user_event_channels: [0; 32],
@@ -601,6 +618,7 @@ impl World {
             states,
             state_events: HashMap::new(),
             transitions: HashMap::new(),
+            sub_animations: HashMap::new(),
             running_reflex: false,
             always_slots: Vec::new(),
             banks: Arc::new(Vec::new()),
@@ -719,6 +737,7 @@ impl World {
         a.speed = Vec3::ZERO;
         a.state = a.start.state;
         a.frame = 0.0;
+        a.sub_anims.clear();
         a.action_ended = false;
         a.custom_bits = 0;
         a.custom.clear();
@@ -836,6 +855,7 @@ impl World {
     }
 
     fn advance_animation(&mut self, a: ActorId, dt: f32) {
+        self.advance_sub_animations(a, dt);
         let actor = &mut self.actors[a];
         actor.action_ended = false;
         actor.user_events = 0;
@@ -881,7 +901,8 @@ impl World {
     pub fn channel_transform(&self, a: ActorId, channel: i16) -> Option<Mat4> {
         let actor = &self.actors[a];
         let (bank, animation) = self.states.get(&actor.state?)?.animation?;
-        let pose = self.banks.get(bank)?.pose(animation as usize, actor.frame).ok()?;
+        let overlays: Vec<_> = self.display_sub_animations(a, 0.0).into_iter().map(|(n, f, w)| (n as usize, f, w)).collect();
+        let pose = self.banks.get(bank)?.pose_with(animation as usize, actor.frame, &overlays).ok()?;
         let c = pose.channels.iter().find(|c| c.id == channel)?;
         Some(actor.render_transform() * Mat4::from_cols_array_2d(&c.world))
     }

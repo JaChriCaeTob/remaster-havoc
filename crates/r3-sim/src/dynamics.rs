@@ -25,7 +25,11 @@
 //! - with no proposal the character stops on the ground and keeps its speed
 //!   in the air (or slows by its inertia);
 //! - gravity pulls down by the card's value; the speed limit flag caps each
-//!   axis at the maximum inertia.
+//!   axis at the maximum inertia;
+//! - ground (surfaces flatter than [`crate::collide::GROUND_COS`]) holds
+//!   the body up; walls and slopes steeper than that push it out across,
+//!   never up, and take away only the speed into them, so a character
+//!   walking into a steep slope stops and one standing on it slides down.
 //!
 //! Characters don't turn by themselves to face where they go: scripts turn
 //! them, and Rayman turns towards the stick through `ReadAnalogJoystick`.
@@ -310,10 +314,21 @@ fn resolve(collision: &CollisionWorld, centre: &mut Vec3, radius: f32, v: &mut V
                 v.z = 0.0;
             }
         } else {
-            *centre += c.push * c.depth;
-            let into = v.dot(c.push);
+            // a wall (or a slope too steep to stand on) stops the body
+            // across, never lifts it: out along the level, and only the
+            // speed into it goes, so gravity slides it down a steep slope
+            // instead of the walk carrying it up
+            let across = Vec3::new(c.push.x, c.push.y, 0.0);
+            let out = across.length();
+            if out < 1e-4 {
+                *centre += c.push * c.depth;
+                continue;
+            }
+            let across = across / out;
+            *centre += across * (c.depth / out).min(c.depth * 4.0);
+            let into = v.dot(across);
             if into < 0.0 {
-                *v -= c.push * into;
+                *v -= across * into;
             }
         }
     }
@@ -410,6 +425,55 @@ mod tests {
         assert!(motion.report.wall.is_some() && motion.on_ground);
         // it didn't turn by itself
         assert!((-t.y_axis.truncate()).dot(-Vec3::Y) > 0.99);
+    }
+
+    /// The floor with a slope of `degrees` rising along +X from x = 2.
+    fn ramp(degrees: f32) -> CollisionWorld {
+        let mut w = CollisionWorld::default();
+        let (a, b, c, d) = (Vec3::new(-50.0, -50.0, 0.0), Vec3::new(2.0, -50.0, 0.0), Vec3::new(2.0, 50.0, 0.0), Vec3::new(-50.0, 50.0, 0.0));
+        w.add(Surface { a, b, c, normal: Vec3::Z, flags: 0, ai_type: 0 });
+        w.add(Surface { a, b: c, c: d, normal: Vec3::Z, flags: 0, ai_type: 0 });
+        let (t, rise) = (degrees.to_radians().tan(), 20.0);
+        let (e, f) = (Vec3::new(2.0 + rise / t, -50.0, rise), Vec3::new(2.0 + rise / t, 50.0, rise));
+        let normal = (f - c).cross(e - c).normalize();
+        let normal = if normal.z < 0.0 { -normal } else { normal };
+        w.add(Surface { a: b, b: e, c: f, normal, flags: 0, ai_type: 0 });
+        w.add(Surface { a: b, b: f, c, normal, flags: 0, ai_type: 0 });
+        w
+    }
+
+    /// Walks along +X for `seconds`; returns where it ended up.
+    fn walk_up(world: &CollisionWorld, from: Vec3, seconds: f32) -> (Mat4, Motion) {
+        let mv = Move { collision: world, mechanics: card(mech::GRAVITY, 25.0, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mut motion = Motion::default();
+        let (mut t, mut v) = (Mat4::from_translation(from), Vec3::ZERO);
+        for _ in 0..(seconds * 60.0) as usize {
+            motion.proposed = Some(Vec3::new(6.0, 0.0, 0.0));
+            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+            motion.clear_requests();
+        }
+        (t, motion)
+    }
+
+    #[test]
+    fn walking_goes_up_gentle_slopes_but_not_steep_ones() {
+        // 30°: walked up, standing on it
+        let (t, motion) = walk_up(&ramp(30.0), Vec3::ZERO, 2.0);
+        assert!(t.w_axis.z > 3.0, "climbed to {}", t.w_axis.z);
+        assert!(motion.on_ground);
+        // 60°: stopped at its foot, however long it walks into it
+        let (t, motion) = walk_up(&ramp(60.0), Vec3::ZERO, 3.0);
+        assert!(t.w_axis.z < 0.3, "glided up to {}", t.w_axis.z);
+        assert!(motion.report.wall.is_some());
+        // put on the steep slope, it slides down it
+        let (t, _) = walk_up(&ramp(60.0), Vec3::new(4.0, 0.0, 3.0), 0.0);
+        let mv = Move { collision: &ramp(60.0), mechanics: card(mech::GRAVITY, 25.0, [0.0; 3]), dt: 1.0 / 60.0 };
+        let (mut t, mut v, mut motion) = (t, Vec3::ZERO, Motion::default());
+        for _ in 0..180 {
+            (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
+            motion.clear_requests();
+        }
+        assert!(t.w_axis.z < 0.3 && t.w_axis.x < 2.5, "still on the slope at {}", t.w_axis);
     }
 
     #[test]

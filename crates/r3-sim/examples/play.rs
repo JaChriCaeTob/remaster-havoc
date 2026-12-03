@@ -8,11 +8,12 @@
 //! character's own facing at the start.
 //!
 //! Environment: `EVERY=n` prints every n ticks (15), `MIND=1` adds the
-//! behaviours, `STATES=1` prints every change of state, `NEAR=<name>` puts the main character next to that
-//! character once it stands (at 5 s, or `NEAR_AT` seconds) and traces
-//! that one too, and the
-//! characters it generates. `HURT=n` takes n from the health the
-//! global character keeps for the HUD (its `Int_60`) at that moment.
+//! behaviours, `STATES=1` prints every change of state and of the
+//! sub-animations playing, `NEAR=<name>` puts the main character next to
+//! that character once it stands (at 5 s, or `NEAR_AT` seconds) and traces
+//! that one too and the characters it generates (`NEW=1` traces those
+//! without `NEAR`). `HURT=n` takes n from the health the global character
+//! keeps for the HUD (its `Int_60`) at that moment.
 //! `INPUT="2.5:stick=0,0 3:+Action_Sauter 3.4:-Action_Sauter"` changes
 //! the stick and presses (`+`) or lets go of (`-`) buttons at those
 //! seconds, after the ones given as arguments. A button is named by an
@@ -106,7 +107,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let before = hit_points(&world);
         let health_before = health(&world);
         let count = world.actors.len();
+        let subs_before: Vec<u32> = world.actors[me].sub_anims.iter().map(|s| s.index).collect();
         world.step(1.0 / 60.0);
+        let subs: Vec<u32> = world.actors[me].sub_anims.iter().map(|s| s.index).collect();
+        if std::env::var_os("STATES").is_some() && subs != subs_before {
+            println!("{:5.2}s sub-animations {subs_before:?} -> {subs:?}", (tick + 1) as f32 / 60.0);
+        }
         if std::env::var_os("STATES").is_some() && world.actors[me].state != state_before {
             println!("{:5.2}s state {:?} -> {:?} (animation {:?}, frame {:.1})", (tick + 1) as f32 / 60.0, state_before, world.actors[me].state, world.actors[me].state.and_then(|s| world.state_info(s)).and_then(|i| i.animation), world.actors[me].frame);
         }
@@ -118,7 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if world.actors.len() != count {
             println!("{:5.2}s {} new characters: {:?}", (tick + 1) as f32 / 60.0, world.actors.len() - count, world.actors[count..].iter().map(|a| a.name.clone()).collect::<Vec<_>>());
-            if near.is_some() {
+            if near.is_some() || std::env::var_os("NEW").is_some() {
                 traced.extend(count..world.actors.len());
             }
         }

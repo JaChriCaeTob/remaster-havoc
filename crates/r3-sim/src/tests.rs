@@ -646,3 +646,83 @@ fn the_helicopter_is_the_jump_action_again_and_presses_are_just_once() {
     down.pad_buttons.insert(14);
     assert!(controls.validated(&down, &up, &held).contains(&ptr(0x1c)), "the pad's button does it too");
 }
+
+#[test]
+fn the_magic_box_answers_as_the_pc_program_does() {
+    let ask = |n: i32| func("PS2_MagicBox", vec![int(n), int(0), int(0)]);
+    let body = vec![set(var(0), ask(1531)), set(var(1), ask(1530)), set(var(2), ask(1615)), set(var(3), ask(6002))];
+    let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Int; 4]);
+    ticks(&mut w, 1);
+    assert_eq!([v(&w, 0, 0), v(&w, 0, 1), v(&w, 0, 2), v(&w, 0, 3)], [Value::Int(1), Value::Int(0), Value::Int(1), Value::Int(0)]);
+    assert!(w.unimplemented.is_empty(), "{:?}", w.unimplemented);
+}
+
+/// One character of a family with the sub-animations given (frames, frames a
+/// second), running `body` every tick.
+fn with_sub_animations(body: Vec<T>, vars: &[DsgType], subs: &[(f32, f32)]) -> World {
+    let mut w = simple(vec![behavior(1, vec![body])], vars);
+    w.actors[0].family = Some("family".into());
+    let infos: Vec<_> = subs.iter().enumerate().map(|(i, &(frames, speed))| crate::SubAnimInfo { animation: (0, 10 + i as u16), frames, speed }).collect();
+    w.sub_animations.insert("family".into(), infos.into());
+    w
+}
+
+#[test]
+fn a_sub_animation_played_once_comes_near_its_end_and_ends() {
+    // if (var1 == 0) { StartSubAnim(0, 0, 1); var1 = 1 } and what it is
+    let mut body = branch("If", cond("Cond_Equal", vec![var(1), int(0)]), vec![proc("StartSubAnim", vec![int(0), int(0), int(1)]), set(var(1), int(1))], None);
+    body.extend([set(var(0), cond("IsInSubAnim", vec![int(0)])), set(var(2), cond("IsSubAnimPlaying", vec![int(0)])), set(var(3), cond("IsSubAnimNearEnd", vec![int(0)]))]);
+    let vars = [DsgType::Boolean, DsgType::Int, DsgType::Boolean, DsgType::Boolean];
+    // 6 frames at 50 a second: 0.12 s, a little over 7 ticks
+    let mut w = with_sub_animations(body, &vars, &[(6.0, 50.0)]);
+    let seen = |w: &World| [v(w, 0, 0).truthy(), v(w, 0, 2).truthy(), v(w, 0, 3).truthy()];
+    ticks(&mut w, 1);
+    assert_eq!(seen(&w), [true, false, false], "it plays, so it is not \"playing\"");
+    ticks(&mut w, 2);
+    let shown = w.display_sub_animations(0, 0.0);
+    assert_eq!(shown.len(), 1);
+    assert_eq!((shown[0].0, shown[0].2), (10, 1.0));
+    assert!((shown[0].1 - 2.0 * 50.0 / 60.0).abs() < 1e-3, "frame {}", shown[0].1);
+    ticks(&mut w, 4);
+    assert_eq!(seen(&w), [true, false, false]);
+    ticks(&mut w, 1);
+    assert_eq!(seen(&w), [true, false, true], "the next tick takes it past its end");
+    ticks(&mut w, 1);
+    assert_eq!(seen(&w), [false, true, false]);
+    assert!(w.actors[0].sub_anims.is_empty());
+}
+
+#[test]
+fn a_looping_sub_animation_keeps_its_bits_and_ends_at_the_end_of_a_round() {
+    // if (var1 == 0) { StartSubAnim(0, 0, 0); WriteCBSubAnim(0, 3, 1); StartSubAnimSmooth(1, 0, 0, 6); var1 = 1 }
+    // var0 = IsInSubAnim(0); var2 = TestCBSubAnim(0, 3); var3 = IsInSubAnim(1)
+    // if (var1 == 2) { EndSubAnim(0); StopSubAnim(1); var1 = 3 }
+    let start = vec![
+        proc("StartSubAnim", vec![int(0), int(0), int(0)]),
+        proc("WriteCBSubAnim", vec![int(0), int(3), int(1)]),
+        proc("StartSubAnimSmooth", vec![int(1), int(0), int(0), int(6)]),
+        set(var(1), int(1)),
+    ];
+    let mut body = branch("If", cond("Cond_Equal", vec![var(1), int(0)]), start, None);
+    body.extend([set(var(0), cond("IsInSubAnim", vec![int(0)])), set(var(2), cond("TestCBSubAnim", vec![int(0), int(3)])), set(var(3), cond("IsInSubAnim", vec![int(1)]))]);
+    body.extend(branch("If", cond("Cond_Equal", vec![var(1), int(2)]), vec![proc("EndSubAnim", vec![int(0)]), proc("StopSubAnim", vec![int(1)]), set(var(1), int(3))], None));
+    let vars = [DsgType::Boolean, DsgType::Int, DsgType::Boolean, DsgType::Boolean];
+    let mut w = with_sub_animations(body, &vars, &[(6.0, 50.0), (100.0, 60.0)]);
+    ticks(&mut w, 4);
+    // the smooth one has played 3 of the 6 frames it blends in over
+    let shown = w.display_sub_animations(0, 0.0);
+    assert_eq!(shown.iter().map(|s| s.0).collect::<Vec<_>>(), [10, 11]);
+    assert!((shown[1].2 - 0.5).abs() < 1e-3, "weight {}", shown[1].2);
+    ticks(&mut w, 26);
+    assert!(v(&w, 0, 0).truthy() && v(&w, 0, 2).truthy() && v(&w, 0, 3).truthy(), "a loop goes on, with its bits");
+    // 29 ticks of 5/6 frames: a little into its fifth round
+    let frame = w.actors[0].sub_anims[0].frame;
+    assert!(frame < 1.0, "frame {frame}");
+    w.actors[0].mind.as_mut().unwrap().vars[1] = Value::Int(2);
+    ticks(&mut w, 2);
+    assert!(!v(&w, 0, 3).truthy(), "stopped at once");
+    ticks(&mut w, 2);
+    assert!(v(&w, 0, 0).truthy(), "ended, it still plays its round out");
+    ticks(&mut w, 5);
+    assert!(!v(&w, 0, 0).truthy());
+}

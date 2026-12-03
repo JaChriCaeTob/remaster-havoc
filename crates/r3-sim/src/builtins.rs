@@ -25,6 +25,31 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     }
 }
 
+/// `PS2_MagicBox(what, _, _)`: despite the name, on PC a switch of questions
+/// to the program (function 237; its handler, which it shares with
+/// `FormatMemCard` and `GetDefaultLanguage`, is at 0x4d5820 in the exe). What
+/// the exe answers:
+///
+/// - 1531, 1612, 1615, 4001, 6000: 1. Rayman's running jump and his shot ask
+///   1531 at random (`if RandomInt(0, n) then if PS2_MagicBox(1531) ...`), so
+///   anything else here loses jumps and shots.
+/// - 1532: 1 if checks on the installed game's files pass (one of them
+///   opens a file and compares its length): a check against tampering that
+///   a game installed as shipped passes.
+/// - 4000: a flag the program raises for one call; it is never raised here.
+/// - 6001 and 6003: 0, after telling the program to leave a level revisited
+///   from the menu and the credits (game flow comes with its own step);
+///   6002: what the program keeps of a level revisited, 0 when none is.
+/// - 1000 (a byte from the program), 2101 (opens a web page): no level
+///   calls them; 0, and no page is opened.
+/// - Anything else, such as 1530: 0.
+fn magic_box(what: i32) -> i32 {
+    match what {
+        1531 | 1532 | 1612 | 1615 | 4001 | 6000 => 1,
+        _ => 0,
+    }
+}
+
 /// What the original did to save time and memory (level of detail lists and the
 /// like) and has no meaning here: these calls are left out on purpose.
 const IGNORED: &[&str] = &[
@@ -137,10 +162,10 @@ impl World {
             "HasTheCapabilityNumber" => u32::try_from(arg(1).int()).ok().is_some_and(|n| n < 32 && (arg(0).int() >> n) & 1 == 1),
             "IsNullVector" => arg(0).vector().length_squared() < 1e-12,
             "IsInModel" => self.actors[me].mind.as_ref().is_some_and(|m| Some(m.model) == arg(0).ptr()),
-            other => match self.network_condition(other, &args).or_else(|| self.physics_condition(other, &args, me)).or_else(|| self.collider_condition(other, me)) {
+            other => match self.network_condition(other, &args).or_else(|| self.physics_condition(other, &args, me)).or_else(|| self.collider_condition(other, me)).or_else(|| self.sub_anim_condition(other, &args, me)) {
                 Some(b) => b,
                 None => {
-                    // collisions, buttons, sub-animations, sound...
+                    // collisions, buttons, sound...
                     self.missing("Condition", other);
                     false
                 }
@@ -307,7 +332,8 @@ impl World {
                 }),
                 _ => Value::Int(0),
             },
-            "CapabilityAtBitNumber" => Value::Int(u32::try_from(arg(0).int()).ok().filter(|n| *n < 32).map_or(0, |n| 1i32.wrapping_shl(n))),
+            "PS2_MagicBox" => Value::Int(magic_box(arg(0).int())),
+            "CapabilityAtBitNumber" =>Value::Int(u32::try_from(arg(0).int()).ok().filter(|n| *n < 32).map_or(0, |n| 1i32.wrapping_shl(n))),
             other => match self.spatial_function(other, &args, me).or_else(|| self.network_function(other, &args, me)).or_else(|| self.physics_function(other, &args, me)).or_else(|| self.collider_function(other, &args, me)) {
                 Some(v) => v,
                 None => {
@@ -451,7 +477,7 @@ impl World {
                 }
             }
             other => {
-                if !self.spatial_procedure(other, &args, me) && !self.network_procedure(other, &args) && !self.physics_procedure(other, &args, me) && !self.collider_procedure(other, &args, me) {
+                if !self.spatial_procedure(other, &args, me) && !self.network_procedure(other, &args) && !self.physics_procedure(other, &args, me) && !self.collider_procedure(other, &args, me) && !self.sub_anim_procedure(other, &args, me) {
                     // physics, camera, sound, text on screen...
                     self.missing("Procedure", other);
                 }

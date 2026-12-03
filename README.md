@@ -99,7 +99,8 @@ ripples modern water.
 teleport (his intro scripts place him at the start and walk him into the
 level, so the teleport waits until he has stood still on the ground for
 half a second). `--stick x,y` holds the stick (right,
-forward) while playing, for checking movement without input. Rebinding and
+forward) while playing, and `--hold jump|shoot|strafe|crouch` a button, for
+checking movement and the charged shot without input. Rebinding and
 controllers come later (step 8).
 
 A level starts the way the game does: Rayman walks in along the level's
@@ -378,6 +379,33 @@ Picking up a score gem works this way: within reach of Rayman the gem makes
 a flying copy, which circles his head, adds the points (to the gratificator's
 variables) and rises away.
 
+**Sub-animations.** A family lists animations its characters play over the
+state's own, on some of their channels: Rayman's shot is made of them. The
+scripts start one (`StartSubAnim(n, a, once)` and the `…WithFrame`,
+`…Smooth` versions), let it end at its end (`EndSubAnim`) or stop it
+(`StopSubAnim`), and ask about it: `IsInSubAnim` while it plays,
+`IsSubAnimNearEnd` when the next tick takes it past its end, and
+`IsSubAnimPlaying`, which despite its name is true when it does *not* play
+(the engine's condition is the opposite of `IsInSubAnim`, and Rayman's
+scripts read it so). One that doesn't end at its end loops, round by round.
+Its channels replace the same channels of the state's animation (blended in
+over a few frames for the smooth ones), so the fist winds up and throws while
+the legs run. A tap of the shoot button winds up and throws (sub-animations
+7, 8, 12 for the left fist); held, the fist charges in a loop (9, 10) and is
+thrown when let go. The fist itself (`ALW_Poing_I2`) is made, flies about 35
+units a second and ends.
+
+**`PS2_MagicBox`.** Despite its name, on PC this is a switch of questions to
+the program (function 237; the exe's handler at 0x4d5820 shares it with
+`FormatMemCard` and `GetDefaultLanguage`), and it answers what the exe
+answers: 1531, 1612, 1615, 4001 and 6000 give 1; 1532 gives 1 when checks on
+the installed game's files pass, as they do for a game installed as shipped;
+6001, 6002 and 6003 (leaving a level revisited from the menu, the credits)
+give 0 for now; everything else 0. It matters: Rayman's running jump and his
+shot ask 1531 at random (`if RandomInt(0, n) then if PS2_MagicBox(1531)
+…`), and answering 0 lost about two of three running jumps. (An older table
+of names, five entries off here, had put the name on the text box function.)
+
 **Internal lights.** The scripts never change the level's lights: no script of
 the game calls anything that switches or flickers a sector light (see Level
 lights). What they do call is `ActivateInternalLight` and
@@ -416,9 +444,9 @@ viewer shows how many kinds there are. What doesn't work yet:
   hand. They need the skeleton's pose in the simulation and a way to override it.
 - Texture and mesh effects the scripts ask of the renderer (`FixeDecalageTexture`,
   `SkinMaterial`, `SinEffect_…`, channels switched off).
-- Functions whose use is still unclear: the unnamed ones, `GetTractionFactor`
-  and the neighbouring `PS2_MagicBox…` calls.
-- Changing between actions is a cut, not a blend, and sub-animations don't play.
+- Functions whose use is still unclear: the unnamed ones and
+  `GetTractionFactor`.
+- Changing between actions is a cut, not a blend.
 - `SetBrainComputeFrequency` is ignored on purpose: an awake character thinks
   every tick (about 0.2 ms a tick for all 224 characters of `wood_10`).
 
@@ -452,10 +480,15 @@ scripts have run:
    scripts switch the card's flags on and off (`SetMechanicGravity(1)`,
    `SetMechanicInertiaXYZ`…) until the next state.
 4. The body moves in steps of half its radius and is pushed out of what it
-   touches: ground holds it up without sliding it down slopes, walls and
-   ceilings take away the speed into them. Walking down a slope or a small
-   step keeps it on the ground; walking off a ledge makes it fall. It is
-   carried by a moving object it stands on.
+   touches: ground (up to about 46°, a normal at least 0.7 up) holds it up
+   without sliding it down; walls, and slopes steeper than that, push it out
+   across and never up, and take away only the speed into them, so a
+   character walking into a steep slope stops instead of gliding up it, and
+   one standing on it slides down. Ceilings take away the speed into them.
+   Walking down a slope or a small step keeps it on the ground; walking off a
+   ledge makes it fall. It is carried by a moving object it stands on. (The
+   cards' own slope limit is 1 in every card of the game, so it can't be
+   what decides.)
 5. Characters don't turn by themselves: scripts turn them. Rayman turns
    towards the stick through `"StdCamer".(ReadAnalogJoystick(…))`, which
    each of his moving rules calls every tick: with its sixth and seventh
@@ -505,7 +538,9 @@ through the ground after arriving. `cargo run --release -p r3-sim
 a window with the stick and buttons held (pressed with the keys the game
 binds to them) and traces the main character; `INPUT="5:+Action_Sauter
 5.2:-Action_Sauter 6:stick=0,0"` presses, lets go and moves the stick at
-those seconds, and `STATES=1` prints every change of state. `cargo run
+those seconds, `STATES=1` prints every change of state and of the
+sub-animations playing, and `NEW=1` traces the characters made during play
+(Rayman's fist). `cargo run
 --release -p r3-sim --example states -- <level> <character>` lists a
 character's states with their animations, next states, transitions and
 user events.
@@ -793,7 +828,7 @@ way to check a reading against what a character is doing.
 2. Level geometry and a free camera to look around a level. **Done**: static geometry with its materials, baked light, reflective surfaces, animated textures, and sector fog with the background colour, for every level. (The PC levels have no lightmaps: no material uses the lightmap operation, and `lightmap/lm.tga` is a texture the engine fills at runtime.)
 3. Characters: meshes, skeletons and animation. **In progress**: every character with a model (3,256 in the 61 levels) is drawn in its current state with the game's skeletal animation (skinned on the CPU), looping and following each state's next state. Characters are lit by the lights of the sector they stand in (`render/lighting.rs`): its ambient light, its parallel lights (they shine along their Z axis), and the four strongest point lights at their place (spherical, hotspot and type 7 lights, full strength inside `near`, fading to nothing at `far`; the cone of spot lights is not read yet, so they act as point lights), shaded per vertex; light colours can exceed 1 or be negative, a dark light. Characters outside every sector with lights get a soft light from above. **Morph animation** (faces, mouths, wings that flap): an animation names, per channel and frame, up to ten *morph targets* with how far to go (0 to 1). A target is a *patch* in the character's object list (a visual set of kind 1: the mesh it applies to, and offsets for some of its vertices), so a morphed mesh is its vertices plus each target's offsets times its progress, applied before skinning; progress blends smoothly between frames. A test checks, for every morph in the 61 levels, that the target patches the mesh of the channel it morphs. **Shadows**: characters cast real-time shadows onto the level (`render/shadow.rs`, `shadow_map.rs`). The sun is the strongest parallel light of the sector the characters stand in (the sky light when there is none), and its share of the sector's light sets how dark a shadow is. Characters near the camera (within 90 units) are drawn into one 2048² depth map from the sun; the level shader looks it up with a nine-tap soft comparison and darkens what lies behind. The map is fitted to the characters in coarse steps and moved in whole texels, so edges don't crawl. Characters don't shadow themselves, and the level's own baked lighting casts nothing. Off with *Character shadows* in the options. The state changes come from the scripts (step 4); lip sync from the game's sound is still to do (step 6).
 4. The behaviour scripts (AI) as an interpreter. **Done** as far as scripts go (`r3-sim`, see Character scripts): all scripts of all 61 levels are read and run on a fixed 60 Hz clock, with suspending at waits, behaviour switches, loops, timers, characters generated from the pool of their kind, and the game's variables. Everything the scripts ask of the engine that belongs to a later step (collision, input, camera, sound, HUD, waypoint networks) does nothing and answers neutrally until then; the viewer counts those calls.
-5. Collision and physics; Rayman controls. **In progress**: the level's collision, bodies with gravity, the scripts' speeds and mechanics, the collision report, the game's input actions, colliders, animation events, movement taken from the animations, turning towards the stick, and playing Rayman in the viewer with a modern orbit camera (see Physics, Playing Rayman). Rayman walks into the level, then walks, runs, stops, strafes, falls, jumps and glides with the helicopter by his own scripts; states follow their next states and transitions, and the input actions come from the game's own bindings. Activation by distance, hit points and the always pool (characters made during play) are in: score gems and health lums are picked up. Next: hits between characters (ZDD/ZDE zones: punches, enemies), lum trails (cheap characters), the remaining movement (swimming, climbing, hanging, never-fall), the game's camera calls.
+5. Collision and physics; Rayman controls. **In progress**: the level's collision, bodies with gravity, the scripts' speeds and mechanics, the collision report, the game's input actions, colliders, animation events, movement taken from the animations, turning towards the stick, and playing Rayman in the viewer with a modern orbit camera (see Physics, Playing Rayman). Rayman walks into the level, then walks, runs, stops, strafes, falls, jumps and glides with the helicopter, and winds up, charges and throws his fist (sub-animations), by his own scripts; steep slopes and walls stop him; states follow their next states and transitions, and the input actions come from the game's own bindings. Activation by distance, hit points and the always pool (characters made during play) are in: score gems and health lums are picked up. Next: the particles that draw the flying fist (`LaunchAGO`), hits between characters (ZDD/ZDE zones: punches, enemies), lum trails (cheap characters), the remaining movement (swimming, climbing, hanging, never-fall), the game's camera calls.
 6. Sound and music.
 7. Game flow: level transitions, saves, the HUD.
 8. Playable start to finish.

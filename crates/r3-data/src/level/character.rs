@@ -5,8 +5,10 @@
 //!                     ptr current object list, ptr initial object list,
 //!                     ptr family
 //! family:             ptr next, ptr previous, ptr header, u32 index,
-//! (see `Family`)      0x10 list states, 0x1C list, 0x28 ptr default object
-//!                     list, 0x2C list object lists, ..., 0x4E u8 animation bank
+//! (see `Family`)      0x10 list states, 0x1C list sub-animations, 0x28 ptr
+//!                     default object list, 0x2C list object lists, ...,
+//!                     0x4E u8 animation bank
+//! sub-animation:      ptr next, ptr animation reference
 //! state (0x34):       ptr next in family, ptr animation reference,
 //!                     list transitions, list prohibited states,
 //!                     0x20 ptr next state (automatic), 0x24 ptr mechanics, ptr, ptr,
@@ -114,6 +116,19 @@ pub struct Transition {
     pub linking: u8,
 }
 
+/// An animation a character plays over its state's on some of its channels
+/// (the family's *sub-animations*): Rayman's fists winding up, charging and
+/// throwing while he stands, walks or jumps. Scripts name one by its place
+/// in the family's list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubAnimation {
+    /// Animation in the family's bank.
+    pub animation: u16,
+    pub frames: u16,
+    /// Frames a second.
+    pub speed: u8,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ObjectEntry {
     pub scale: [f32; 3],
@@ -139,6 +154,8 @@ pub struct CharacterModel {
     pub bank: usize,
     pub state: Option<Ptr>,
     pub states: HashMap<Ptr, State>,
+    /// The family's sub-animations, in its order.
+    pub sub_animations: Vec<SubAnimation>,
     /// The current object list's entries, by index.
     pub objects: Vec<Option<ObjectEntry>>,
     /// Morph targets in the object list, by entry index (animations morph
@@ -191,6 +208,13 @@ impl Characters {
             let bank = mem.cursor(family.add(0x4E)).u8()? as usize;
 
             let states = read_states(mem, family)?;
+            let mut sub_animations = Vec::new();
+            for e in elements(mem, family.add(0x1C))? {
+                let Some(r) = mem.pointer_at(e.add(4)) else { continue };
+                let mut c = mem.cursor(r);
+                let (frames, speed) = (c.u16()?, c.u8()?);
+                sub_animations.push(SubAnimation { animation: mem.cursor(r.add(0x0C)).u16()?, frames, speed });
+            }
             let mut objects = Vec::new();
             let mut morph_targets = HashMap::new();
             if let Some(list) = object_list {
@@ -215,7 +239,7 @@ impl Characters {
             let placement = level.header.fix_character_placements.iter().find(|(at, _)| *at == node.at).map(|(_, t)| t.columns);
             let transform = placement.unwrap_or_else(|| level.scene.world_transform(id));
             let state = state.filter(|s| states.contains_key(s));
-            out.characters.push(CharacterModel { node: id, transform, bank: bank.min(out.banks.len() - 1), state, states, objects, morph_targets });
+            out.characters.push(CharacterModel { node: id, transform, bank: bank.min(out.banks.len() - 1), state, states, sub_animations, objects, morph_targets });
         }
         Ok(out)
     }
