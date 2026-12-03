@@ -16,9 +16,6 @@ use r3_data::level::memory::Ptr;
 use crate::value::Value;
 use crate::world::{ActorId, World};
 
-/// The longest way a random walk builds.
-const MAX_WALK: usize = 64;
-
 fn node_of(graph: &Graph, wp: Ptr) -> Option<usize> {
     graph.nodes.iter().position(|n| n.waypoint == Some(wp))
 }
@@ -61,6 +58,42 @@ fn cheapest(graph: &Graph, from: usize, to: usize, walker: u32) -> Option<Vec<us
         }
     }
     None
+}
+
+/// The way the ordered and random paths take (exe 0x4ce970): from the start,
+/// over and over the cheapest arc to a node not yet on the way (ties to the
+/// first in the graph's order, counted on from the start), until no arc
+/// leads on. A random path weighs each arc by a roll of the dice instead,
+/// and may close at any step where an arc leads back to the start and wins
+/// the roll. A round way needs that arc back at its end, or there is none.
+/// The walker's capabilities play no part.
+fn ordered_walk(graph: &Graph, start: usize, circular: bool, mut roll: Option<&mut dyn FnMut() -> i32>) -> Option<Vec<usize>> {
+    let n = graph.nodes.len();
+    let arc = |from: usize, to: usize| graph.nodes[from].arcs.iter().find(|a| a.to == to);
+    let mut visited = vec![false; n];
+    visited[start] = true;
+    let mut path = vec![start];
+    let mut at = start;
+    loop {
+        let mut best: Option<(i32, usize)> = None;
+        for i in (1..n).map(|k| (start + k) % n).filter(|&i| i != at && !visited[i]) {
+            let Some(a) = arc(at, i) else { continue };
+            let weight = roll.as_mut().map_or(a.weight, |r| r());
+            if weight < best.map_or(i32::MAX, |b| b.0) {
+                best = Some((weight, i));
+            }
+        }
+        if let (Some(r), Some(_)) = (roll.as_mut(), arc(at, start)) {
+            if r() < best.map_or(i32::MAX, |b| b.0) {
+                break;
+            }
+        }
+        let Some((_, next)) = best else { break };
+        visited[next] = true;
+        path.push(next);
+        at = next;
+    }
+    (!circular || arc(at, start).is_some()).then_some(path)
 }
 
 impl World {
@@ -229,14 +262,15 @@ impl World {
                 }
                 None => Value::Int(0),
             },
-            // (graph, start): the graph's waypoints in order, from the start (round to it again)
+            // (graph, start): along the cheapest arcs from the start (round to it again)
             "NetworkBuildOrderedPath" | "NetworkBuildOrderedPathCircular" => {
                 let Some((p, g)) = self.graph_of(args.first()) else { return Some(Value::Int(0)) };
                 let Some(start) = arg(1).ptr().and_then(|w| node_of(g, w)) else { return Some(Value::Int(0)) };
                 let circular = name == "NetworkBuildOrderedPathCircular";
-                let n = g.nodes.len();
-                let nodes: Vec<usize> = if circular { (0..n).map(|i| (start + i) % n).collect() } else { (start..n).collect() };
-                self.set_way(me, p, &nodes, circular)
+                match ordered_walk(g, start, circular, None) {
+                    Some(nodes) => self.set_way(me, p, &nodes, circular),
+                    None => Value::Int(0),
+                }
             }
             // (graph, from, to): the cheapest way between two waypoints
             "ReseauCheminLePlusCourt" => {
@@ -248,22 +282,18 @@ impl World {
                     None => Value::Int(0),
                 }
             }
-            // (graph, start): a random walk along the arcs
-            "NetworkBuildRandomPath" => {
+            // (graph, start): a random walk along the arcs (round to the start again)
+            "NetworkBuildRandomPath" | "NetworkBuildRandomCircularPath" => {
                 let Some((p, g)) = self.graph_of(args.first()) else { return Some(Value::Int(0)) };
                 let Some(start) = arg(1).ptr().and_then(|w| node_of(g, w)) else { return Some(Value::Int(0)) };
-                let walker = self.actors[me].way.capabilities;
+                let circular = name == "NetworkBuildRandomCircularPath";
                 let g = g.clone();
-                let mut nodes = vec![start];
-                for _ in 0..MAX_WALK.min(8) {
-                    let at = *nodes.last().unwrap();
-                    let options: Vec<usize> = g.nodes[at].arcs.iter().filter(|a| passable(a.capabilities, walker)).map(|a| a.to).filter(|n| nodes.len() < 2 || *n != nodes[nodes.len() - 2]).collect();
-                    if options.is_empty() {
-                        break;
-                    }
-                    nodes.push(options[self.random() as usize % options.len()]);
+                // the C library's rand(): 0 to 32767
+                let mut roll = || (self.random() % 32768) as i32;
+                match ordered_walk(&g, start, circular, Some(&mut roll)) {
+                    Some(nodes) => self.set_way(me, p, &nodes, circular),
+                    None => Value::Int(0),
                 }
-                self.set_way(me, p, &nodes, false)
             }
             "ReseauLitIndexCourant" => Value::Int(self.actors[me].way.index),
             "ReseauForceIndexCourant" => {

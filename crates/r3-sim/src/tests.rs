@@ -566,6 +566,29 @@ fn the_cheapest_way_in_a_graph_is_found_and_walked_by_index() {
 }
 
 #[test]
+fn an_ordered_path_follows_the_cheapest_arcs_not_the_list() {
+    // a ring 0-1-2-3 whose arcs between 3 and 0 weigh 10, the others 1
+    let g = ptr(0x600);
+    let wp = |i: u32| pointer(NodeKind::WayPointRef, ptr(0x700 + i * 0x10));
+    let path = |from: u32, circular: bool| {
+        let name = if circular { "NetworkBuildOrderedPathCircular" } else { "NetworkBuildOrderedPath" };
+        let vars = [DsgType::Int];
+        let m = model(vec![behavior(1, vec![vec![set(var(0), func(name, vec![pointer(NodeKind::GraphRef, g), wp(from)]))]])], vec![], &vars);
+        let mut w = world(m, 1, 1, &vars, HashMap::new());
+        let wps = line_graph(&mut w, g);
+        ticks(&mut w, 1);
+        let order: Vec<usize> = w.actors[0].way.path.iter().map(|p| wps.iter().position(|w| w == p).unwrap()).collect();
+        (v(&w, 0, 0), order)
+    };
+    // from the last node in the list it goes on along the arcs, the cheap way round
+    assert_eq!(path(3, false), (Value::Int(4), vec![3, 2, 1, 0]));
+    // of two arcs as cheap, the first counted on from the start
+    assert_eq!(path(1, false), (Value::Int(4), vec![1, 2, 3, 0]));
+    // a round way needs an arc back to the start
+    assert_eq!(path(3, true), (Value::Int(4), vec![3, 2, 1, 0]));
+}
+
+#[test]
 fn changing_its_rule_ends_the_rule_for_the_tick_but_changing_its_reflex_does_not() {
     let reflex = vec![proc("ChangeMyComportReflex", vec![pointer(NodeKind::ComportRef, ptr(3))]), op("Operator_PlusPlusAffect", vec![var(0)])];
     let rule = vec![proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))]), op("Operator_PlusPlusAffect", vec![var(1)])];

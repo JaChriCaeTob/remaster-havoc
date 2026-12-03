@@ -358,9 +358,15 @@ way, to launch effects at his feet.
 **Waypoint graphs.** All 1,220 graphs scripts name are read (nodes, the kind of
 each waypoint, arcs with capabilities and weights). Scripts can ask for a
 waypoint's kind and change it, find the closest waypoint of a graph, and build
-ways: the cheapest way between two waypoints, or a random walk round and back,
-which a character then walks by index (`NetworkBuildOrderedPath`,
-`NetworkBuildRandomCircularPath`, `NetworkGetIndexOfWPInMSWay`…). What the game
+ways: the cheapest way between two waypoints, or a walk along the arcs from a
+waypoint, which a character then walks by index (`NetworkBuildOrderedPath`,
+`NetworkBuildRandomCircularPath`, `NetworkGetIndexOfWPInMSWay`…). The
+ordered and random walks are the exe's (0x4ce970): from the start, again and
+again the cheapest arc (a roll of the dice for the random one) to a node not
+yet on the way, until none leads on; a round way needs an arc back to the
+start. The order of the graph's list only breaks ties. Rayman's arrival in a
+level is such a walk: in moor_00 he appears in a swirl high up and glides
+down the arrival graph, whose start is the last node of its list. What the game
 doesn't say is guessed from how its scripts use the calls: the modes of
 `ChangeTypeOfWP` (0 takes kinds away, 1 sets, 4 adds, 5 restores), which arcs a
 walker may take, and `CollisionWP` (inside the waypoint's radius).
@@ -588,8 +594,7 @@ What the card's fields do is worked out from how the game's data uses them
 character from walking off a ledge), swimming, climbing and hanging
 (`CLIMBING`, `SWIM`, the hangable ceilings), slides and trampolines, the
 turns animations may carry (each frame has a quaternion too; none of
-Rayman's turns), `PadSector`, and bodies pushing each other. In moor_00 Rayman falls
-through the ground after arriving. `cargo run --release -p r3-sim
+Rayman's turns), `PadSector`, and bodies pushing each other. `cargo run --release -p r3-sim
 --example play -- <level> [seconds] [x,y] [Action_…]` plays a level without
 a window with the stick and buttons held (pressed with the keys the game
 binds to them) and traces the main character; `INPUT="5:+Action_Sauter
@@ -599,7 +604,10 @@ sub-animations playing, and `NEW=1` traces the characters made during play
 (Rayman's fist). `cargo run
 --release -p r3-sim --example states -- <level> <character>` lists a
 character's states with their animations, next states, transitions and
-user events.
+user events. `--example floor_under -- <level> x,y` lists the collision and
+drawn triangles straight above and below a point (with the objects nearest
+to it when there are none), and `--example graph -- <level> lvl:0x…` prints
+a waypoint graph's nodes, places, kinds and arcs.
 
 ## The rework folder
 
