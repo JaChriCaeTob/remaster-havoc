@@ -8,22 +8,28 @@
 //! with a mechanics card.
 //!
 //! What the card's fields do is read from how the game's data uses them
-//! (raymap names the flags); the exact formulas of the original are not
-//! known:
+//! (raymap names the flags) and, where noted, from the engine's code; not
+//! all of the original's formulas are known:
 //! - with the animation flag the animation moves the character: each frame
 //!   of it carries a step in the character's own axes (Rayman's walk 0.1
 //!   forward, his run 0.225, his climbing up and sideways), which becomes
 //!   its speed as if proposed. Gravity keeps the vertical speed unless the
-//!   step has one; without gravity the step's is the speed. A script's own
-//!   proposal wins over the animation (the strafing walk proposes the speed
-//!   it wants and plays its animation slower to match);
+//!   step has one; without gravity the step's is the speed;
+//! - scripts ask for speeds along some axes, the character's own
+//!   (`ProposeSpeedY`) or the world's (`ProposeAbsoluteSpeedZ`). As the
+//!   engine does it (0x5185a0 and 0x518150): the tick's own move (the
+//!   animation's step, or nothing) is turned into those axes, the asked
+//!   axes replace its own, and it is turned back; the other axes keep the
+//!   move's, not the speed left over from the tick before ([`Request`]);
 //! - a proposed speed is where the horizontal speed goes; with the inertia
 //!   flag the speed keeps `inertia` of its difference from it per 1/60 s
 //!   (1 ignores proposals, as in the air after a jump), without it the
 //!   speed is the proposal;
-//! - an imposed speed replaces the speed along its axes;
-//! - with no proposal the character stops on the ground and keeps its speed
-//!   in the air (or slows by its inertia);
+//! - with no proposal and no inertia nothing carries the speed over: the
+//!   character stops, on the ground or in the air, and without gravity
+//!   stops going up or down too;
+//! - an imposed speed replaces the speed along its axes, last of all (after
+//!   gravity);
 //! - gravity pulls down by the card's value; the speed limit flag caps each
 //!   axis at the maximum inertia;
 //! - ground (surfaces flatter than [`crate::collide::GROUND_COS`]) holds
@@ -34,7 +40,7 @@
 //! Characters don't turn by themselves to face where they go: scripts turn
 //! them, and Rayman turns towards the stick through `ReadAnalogJoystick`.
 
-use glam::{Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 use r3_data::level::character::Mechanics;
 use r3_data::level::collision::flags as surface;
 
@@ -138,12 +144,55 @@ impl MechanicsOverride {
     }
 }
 
+/// Speeds a script asks for this tick along some axes: the character's own
+/// (`ProposeSpeedY`, `ImposeSpeed`) or the world's (`…AbsoluteSpeed…`).
+/// As the engine keeps them: each call sets its axes, and the last call
+/// says whose axes they all are.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Request {
+    pub axes: [Option<f32>; 3],
+    /// Along the character's own axes.
+    pub own: bool,
+}
+
+impl Request {
+    /// All three world axes.
+    pub fn world(speed: Vec3) -> Request {
+        Request { axes: speed.to_array().map(Some), own: false }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.axes.iter().all(Option::is_none)
+    }
+
+    pub(crate) fn ask(&mut self, axes: [Option<f32>; 3], own: bool) {
+        for (mine, asked) in self.axes.iter_mut().zip(axes) {
+            if asked.is_some() {
+                *mine = asked;
+            }
+        }
+        self.own = own;
+    }
+
+    /// `base` (world axes) with the asked axes replaced; in the
+    /// character's own axes (`rotation`) the other axes keep what `base`
+    /// has along them.
+    pub fn apply(&self, base: Vec3, rotation: Mat3) -> Vec3 {
+        let set = |v: Vec3| Vec3::from_array(std::array::from_fn(|k| self.axes[k].unwrap_or(v[k])));
+        if self.own {
+            rotation * set(rotation.transpose() * base)
+        } else {
+            set(base)
+        }
+    }
+}
+
 /// A character's movement between ticks.
 #[derive(Debug, Clone, Default)]
 pub struct Motion {
-    /// Asked for this tick (world axes), cleared after each move.
-    pub proposed: Option<Vec3>,
-    pub imposed: [Option<f32>; 3],
+    /// Asked for this tick, cleared after each move.
+    pub proposed: Request,
+    pub imposed: Request,
     /// How fast its animation moves it this tick, in its own axes (units
     /// a second); used in states with the animation flag.
     pub animated: Option<Vec3>,
@@ -158,8 +207,8 @@ pub struct Motion {
 
 impl Motion {
     pub(crate) fn clear_requests(&mut self) {
-        self.proposed = None;
-        self.imposed = [None; 3];
+        self.proposed = Request::default();
+        self.imposed = Request::default();
         self.animated = None;
     }
 }
@@ -198,11 +247,17 @@ impl Move<'_> {
 
         let ticks = self.dt * 60.0;
         let inertia = |k: usize| o.inertia[k].unwrap_or(m.inertia[k]).clamp(0.0, 1.0);
+        let rotation = Mat3::from_cols(
+            transform.x_axis.truncate().normalize_or(Vec3::X),
+            transform.y_axis.truncate().normalize_or(Vec3::Y),
+            transform.z_axis.truncate().normalize_or(Vec3::Z),
+        );
         let mut v = speed;
-        // the animation's step, turned into the world, when no script proposes
-        let animated = motion.animated.filter(|_| flag(mech::ANIMATION) && motion.proposed.is_none());
-        let animated = animated.map(|a| transform.transform_vector3(a));
-        match motion.proposed.or(animated) {
+        // the move of its own this tick: the animation's step, turned into
+        // the world, with a script's proposal along the axes it gives
+        let animated = motion.animated.filter(|_| flag(mech::ANIMATION)).map(|a| transform.transform_vector3(a));
+        let proposal = if motion.proposed.is_empty() { animated } else { Some(motion.proposed.apply(animated.unwrap_or(Vec3::ZERO), rotation)) };
+        match proposal {
             Some(p) => {
                 for k in 0..2 {
                     v[k] = if flag(mech::INERTIA) { p[k] + (v[k] - p[k]) * inertia(k).powf(ticks) } else { p[k] };
@@ -217,19 +272,22 @@ impl Move<'_> {
                     v[k] *= inertia(k).powf(ticks);
                 }
             }
-            None if motion.on_ground => {
+            // nothing carries the speed over
+            None => {
                 v.x = 0.0;
                 v.y = 0.0;
             }
-            None => {}
         }
-        for k in 0..3 {
-            if let Some(i) = motion.imposed[k] {
-                v[k] = i;
-            }
+        // without gravity or inertia nothing carries the vertical speed either
+        if !flag(mech::GRAVITY) && !flag(mech::INERTIA) && !flag(mech::KEEP_Z_SPEED) {
+            v.z = proposal.map_or(0.0, |p| p.z);
         }
         if flag(mech::GRAVITY) {
             v.z -= o.gravity.unwrap_or(m.gravity) * self.dt;
+        }
+        // last, as the engine does: an imposed speed is the speed along its axes
+        if !motion.imposed.is_empty() {
+            v = motion.imposed.apply(v, rotation);
         }
         if flag(mech::SPEED_LIMIT) {
             for k in 0..3 {
@@ -417,7 +475,7 @@ mod tests {
         assert!(v.z.abs() < 1e-4);
         // walk along +X for two seconds: stops at the wall, still on the ground
         for _ in 0..120 {
-            motion.proposed = Some(Vec3::new(6.0, 0.0, 0.0));
+            motion.proposed = Request::world(Vec3::new(6.0, 0.0, 0.0));
             (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
             motion.clear_requests();
         }
@@ -448,7 +506,7 @@ mod tests {
         let mut motion = Motion::default();
         let (mut t, mut v) = (Mat4::from_translation(from), Vec3::ZERO);
         for _ in 0..(seconds * 60.0) as usize {
-            motion.proposed = Some(Vec3::new(6.0, 0.0, 0.0));
+            motion.proposed = Request::world(Vec3::new(6.0, 0.0, 0.0));
             (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
             motion.clear_requests();
         }
@@ -496,7 +554,7 @@ mod tests {
         assert!(t.w_axis.y.abs() < 1e-3 && motion.on_ground);
         // a script's proposal wins over the animation
         motion.animated = Some(Vec3::new(0.0, -13.5, 0.0));
-        motion.proposed = Some(Vec3::new(-3.0, 0.0, 0.0));
+        motion.proposed = Request::world(Vec3::new(-3.0, 0.0, 0.0));
         (_, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
         assert!((v.x + 3.0).abs() < 1e-4);
         // without the flag the animation doesn't move it
@@ -512,12 +570,12 @@ mod tests {
         let mv = Move { collision: &world, mechanics: card(mech::GRAVITY | mech::INERTIA, 25.0, [1.0, 1.0, 1.0]), dt: 1.0 / 60.0 };
         let mut motion = Motion { on_ground: true, ..Default::default() };
         let (mut t, mut v) = (Mat4::IDENTITY, Vec3::ZERO);
-        motion.imposed = [Some(-3.0), Some(0.0), Some(10.0)];
+        motion.imposed = Request::world(Vec3::new(-3.0, 0.0, 10.0));
         (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
         motion.clear_requests();
         let mut top: f32 = 0.0;
         for _ in 0..30 {
-            motion.proposed = Some(Vec3::ZERO);
+            motion.proposed = Request::world(Vec3::ZERO);
             (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), &mut motion);
             motion.clear_requests();
             top = top.max(t.w_axis.z);

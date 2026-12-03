@@ -393,9 +393,13 @@ Its channels replace the same channels of the state's animation (blended in
 over a few frames for the smooth ones), so the fist winds up and throws while
 the legs run. A tap of the shoot button winds up and throws (sub-animations
 7, 8, 12 for the left fist); held, the fist charges in a loop (9, 10) and is
-thrown when let go. The fist itself (`ALW_Poing_I2`) is made, flies about 35
-units a second and ends; with the normal power its character is hidden, and
-what shows is the trails it launches every tick (see Effects).
+thrown when let go. The fist itself (`ALW_Poing_I2`) is made and flies about
+35 units a second, straight or (strafing, with a target) on a curve, about
+20 units out; then it shows the glove and flies back to Rayman's hand
+(`GetModuleAbsolutePosition`: the channel of his animation with that id) and
+ends within 2 units of it, about 1.1 s after the throw (its script ends it
+after 2 s whatever happens). On the way out its character is hidden and what
+shows is the trails it launches every tick (see Effects).
 
 **Effects.** `LaunchAGO(kind, position, direction, material, value)` starts
 the engine's particle effects. Two kinds are done, the two that draw the
@@ -489,9 +493,16 @@ scripts have run:
    horizontal speed goes (with the card's inertia flag the speed keeps
    `inertia` of the difference per 1/60 s, so 1 ignores proposals, as in the
    air after a jump; without it the speed is the proposal), an *imposed*
-   speed replaces the speed along its axes, and with no proposal a character
-   stops on the ground and flies on in the air. Proposals in the character's
-   own axes (`ProposeSpeed`) are turned into the world's.
+   speed replaces the speed along its axes (last, after gravity), and with no
+   proposal and no inertia nothing carries the speed over: the character
+   stops, on the ground or in the air. Speeds asked along the character's own
+   axes (`ProposeSpeedY`, `ImposeSpeedY`) work as in the engine (read from
+   its code at 0x5185a0 and 0x518150): the tick's own move (the animation's
+   step, or nothing) is turned into the character's axes, the asked axes
+   replace its own and it is turned back, so the other axes keep the move's
+   and not the speed left from the tick before (otherwise the curving fist,
+   which turns towards its target every tick, keeps its sideways speed and
+   spirals around the target).
 3. Gravity pulls by the card's value, or by what `SetMechanicGravityFactor`
    sets in its place (the "factor" is the gravity itself: Rayman's fall sets
    40 where his card has 25), the speed limit flag caps each axis, and

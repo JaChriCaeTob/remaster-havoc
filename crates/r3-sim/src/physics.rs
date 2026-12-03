@@ -149,44 +149,35 @@ impl World {
         }
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
         let f = |i: usize| args.get(i).map_or(0.0, |v| v.float());
-        let rot = self.actors[me].rotation();
-        let speed = self.actors[me].speed;
         let actor = &mut self.actors[me];
         let motion = &mut actor.motion;
-        // speeds along the character's own axes become world speeds; per-axis
-        // requests keep the other axes as they are
-        let local = |axes: [Option<f32>; 3], base: Vec3| -> Vec3 {
-            let l = rot.transpose() * base;
-            rot * Vec3::new(axes[0].unwrap_or(l.x), axes[1].unwrap_or(l.y), axes[2].unwrap_or(l.z))
-        };
-        let current_proposal = motion.proposed.unwrap_or(speed);
-        match name {
-            "ProposeSpeed" => motion.proposed = Some(rot * arg(0).vector()),
-            "ProposeAbsoluteSpeed" => motion.proposed = Some(arg(0).vector()),
-            "ProposeSpeedX" => motion.proposed = Some(local([Some(f(0)), None, None], current_proposal)),
-            "ProposeSpeedY" => motion.proposed = Some(local([None, Some(f(0)), None], current_proposal)),
-            "ProposeSpeedZ" => motion.proposed = Some(local([None, None, Some(f(0))], current_proposal)),
-            "ProposeAbsoluteSpeedZ" => motion.proposed = Some(Vec3::new(current_proposal.x, current_proposal.y, f(0))),
-            "ProposeAbsoluteSpeedXY" => motion.proposed = Some(Vec3::new(f(0), f(1), current_proposal.z)),
-            "ImposeSpeed" => motion.imposed = (rot * arg(0).vector()).to_array().map(Some),
-            "ImposeSpeedXYZ" => motion.imposed = (rot * Vec3::new(f(0), f(1), f(2))).to_array().map(Some),
-            "ImposeSpeedX" | "ImposeSpeedY" | "ImposeSpeedZ" | "ImposeSpeedXY" => {
-                let axes = match name {
-                    "ImposeSpeedX" => [Some(f(0)), None, None],
-                    "ImposeSpeedY" => [None, Some(f(0)), None],
-                    "ImposeSpeedZ" => [None, None, Some(f(0))],
-                    _ => [Some(f(0)), Some(f(1)), None],
+        // `ProposeSpeed…` and `ImposeSpeed…`: along the character's own axes,
+        // or the world's with `Absolute`; the move works them out
+        let request = name
+            .strip_prefix("Propose")
+            .map(|rest| (false, rest))
+            .or_else(|| name.strip_prefix("Impose").map(|rest| (true, rest)))
+            .and_then(|(impose, rest)| {
+                let (own, axes) = match rest.strip_prefix("AbsoluteSpeed") {
+                    Some(axes) => (false, axes),
+                    None => (true, rest.strip_prefix("Speed")?),
                 };
-                motion.imposed = local(axes, speed).to_array().map(Some);
-            }
-            "ImposeAbsoluteSpeed" => motion.imposed = arg(0).vector().to_array().map(Some),
-            "ImposeAbsoluteSpeedX" => motion.imposed[0] = Some(f(0)),
-            "ImposeAbsoluteSpeedY" => motion.imposed[1] = Some(f(0)),
-            "ImposeAbsoluteSpeedZ" => motion.imposed[2] = Some(f(0)),
-            "ImposeAbsoluteSpeedXY" => {
-                motion.imposed[0] = Some(f(0));
-                motion.imposed[1] = Some(f(1));
-            }
+                let axes = match axes {
+                    "" => arg(0).vector().to_array().map(Some),
+                    "X" => [Some(f(0)), None, None],
+                    "Y" => [None, Some(f(0)), None],
+                    "Z" => [None, None, Some(f(0))],
+                    "XY" => [Some(f(0)), Some(f(1)), None],
+                    "XYZ" => [Some(f(0)), Some(f(1)), Some(f(2))],
+                    _ => return None,
+                };
+                Some((impose, own, axes))
+            });
+        if let Some((impose, own, axes)) = request {
+            if impose { &mut motion.imposed } else { &mut motion.proposed }.ask(axes, own);
+            return true;
+        }
+        match name {
             "SetMechanicGravity" => motion.overrides.set_flag(mech::GRAVITY, arg(0).truthy()),
             "SetMechanicCollide" => motion.overrides.set_flag(mech::COLLISION, arg(0).truthy()),
             "SetMechanicOnGround" => motion.overrides.set_flag(mech::ON_GROUND, arg(0).truthy()),

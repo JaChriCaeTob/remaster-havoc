@@ -196,6 +196,12 @@ impl World {
             "GetElapsedTime" => Value::Int(self.clock.time_ms as i32 - arg(0).int()),
             "GetDeltaT" | "GetFrameLength" => Value::Int(self.clock.delta_ms as i32),
             "GetPersoAbsolutePosition" | "GetMyAbsolutePosition" => Value::Vector(self.actors[me].position()),
+            // where a module (a channel of its animation, by id) is: Rayman's
+            // hands, which his flying fist comes back to
+            "GetModuleAbsolutePosition" => {
+                let channel = i16::try_from(arg(0).int()).ok().and_then(|c| self.channel_transform(me, c));
+                Value::Vector(channel.map_or(self.actors[me].position(), |m| m.w_axis.truncate()))
+            }
             "GetPersoSighting" => Value::Vector(self.actors[me].sighting()),
             "GetPersoHorizon" => Value::Vector(self.actors[me].rotation().x_axis),
             "GetPersoBanking" => Value::Vector(self.actors[me].rotation().z_axis),
