@@ -58,14 +58,6 @@ fn magic_box(what: i32) -> i32 {
 /// What the original did to save time and memory (level of detail lists and the
 /// like) and has no meaning here: these calls are left out on purpose.
 const IGNORED: &[&str] = &[
-    "SetCheapCharacterListMinDistance",
-    "SetCheapCharacterListMode",
-    "SetCheapCharacterListAura",
-    "SetCheapCharacterListTimer",
-    "SetCheapCharacterListRefObj",
-    "SetCheapCharacterOptions",
-    "AddCheapCharacter",
-    "DesactivateCheapCharacter",
     "SetDynamicAlwaysActive",
     "ActiveBrainDuringTransitions",
     "ReinitTableObjects",
@@ -84,7 +76,7 @@ impl World {
         t.children.iter().map(|c| self.eval(ai, c, scope)).collect()
     }
 
-    fn arg_actor(&self, args: &[Value], i: usize) -> Option<ActorId> {
+    pub(crate) fn arg_actor(&self, args: &[Value], i: usize) -> Option<ActorId> {
         args.get(i).and_then(|v| self.actor_of_value(v))
     }
 
@@ -338,7 +330,16 @@ impl World {
             },
             "PS2_MagicBox" => Value::Int(magic_box(arg(0).int())),
             "CapabilityAtBitNumber" =>Value::Int(u32::try_from(arg(0).int()).ok().filter(|n| *n < 32).map_or(0, |n| 1i32.wrapping_shl(n))),
-            other => match self.spatial_function(other, &args, me).or_else(|| self.network_function(other, &args, me)).or_else(|| self.physics_function(other, &args, me)).or_else(|| self.collider_function(other, &args, me)).or_else(|| self.zone_function(other, &args, me)).or_else(|| self.search_function(other, &args, me)).or_else(|| self.hit_points_function(other, &args)) {
+            other => match self
+                .spatial_function(other, &args, me)
+                .or_else(|| self.network_function(other, &args, me))
+                .or_else(|| self.physics_function(other, &args, me))
+                .or_else(|| self.collider_function(other, &args, me))
+                .or_else(|| self.zone_function(other, &args, me))
+                .or_else(|| self.search_function(other, &args, me))
+                .or_else(|| self.hit_points_function(other, &args))
+                .or_else(|| self.cheap_function(other, &args, me))
+            {
                 Some(v) => v,
                 None => {
                     self.missing("Function", other);
@@ -472,6 +473,7 @@ impl World {
             }
             "KillPerso" | "KillPersoAndClearVariable" => {
                 if let Some(a) = self.arg_actor(&args, 0) {
+                    self.reset_cheap_lists_of(a);
                     self.actors[a].active = false;
                 }
             }
@@ -483,7 +485,7 @@ impl World {
                 }
             }
             other => {
-                if !self.spatial_procedure(other, &args, me) && !self.network_procedure(other, &args) && !self.physics_procedure(other, &args, me) && !self.collider_procedure(other, &args, me) && !self.sub_anim_procedure(other, &args, me) && !self.zone_procedure(other, &args, me) && !self.hit_points_procedure(other, &args) {
+                if !self.spatial_procedure(other, &args, me) && !self.network_procedure(other, &args) && !self.physics_procedure(other, &args, me) && !self.collider_procedure(other, &args, me) && !self.sub_anim_procedure(other, &args, me) && !self.zone_procedure(other, &args, me) && !self.hit_points_procedure(other, &args) && !self.cheap_procedure(other, &args) {
                     // physics, camera, sound, text on screen...
                     self.missing("Procedure", other);
                 }

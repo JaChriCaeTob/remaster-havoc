@@ -414,6 +414,8 @@ pub struct World {
     pub cinemascope: bool,
     /// The effects scripts launched (`LaunchAGO`).
     pub effects: crate::Effects,
+    /// Lightweight prop/pickup lists (`CreateCheapCharacterList`).
+    pub cheap_lists: Vec<crate::CheapList>,
     /// Where scripts put the texture of a visual material
     /// (`FixeDecalageTexture`): its first layer moved by u, v (texture
     /// widths). Rayman's ring of power slides in as he charges his fist.
@@ -714,6 +716,7 @@ impl World {
             held_before: HashSet::new(),
             cinemascope: false,
             effects: crate::Effects::default(),
+            cheap_lists: Vec::new(),
             texture_offsets: HashMap::new(),
             state_places: HashMap::new(),
             rng: seed | 1,

@@ -971,3 +971,39 @@ fn a_change_of_state_switches_the_zones_its_family_lists() {
     w.change_action(0, Some(a));
     assert_eq!((on(&w, 0), on(&w, 1)), (true, false));
 }
+
+#[test]
+fn cheap_character_list_picks_up_nearest_item_and_reactivates_on_timer() {
+    let setup = vec![
+        set(var(0), func("CreateCheapCharacterList", vec![int(4)])),
+        proc("AddCheapCharacter", vec![var(0), vec3(10.0, 0.0, 0.0)]),
+        proc("AddCheapCharacter", vec![var(0), vec3(1.0, 0.0, 0.0)]),
+        proc("SetCheapCharacterListMinDistance", vec![var(0), real(2.0)]),
+        proc("SetCheapCharacterListTimer", vec![var(0), int(50)]),
+        proc("SetCheapCharacterListMode", vec![var(0), int(1)]),
+        proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))]),
+    ];
+    let poll = vec![
+        set(var(1), func("TestCheapCharacterList", vec![var(0), actor_ref(1)])),
+        set(var(2), func("GetClosestCheapCharacter", vec![var(0)])),
+        set(var(3), func("GetReactivateCheapCharacter", vec![var(0)])),
+    ];
+    let vars = [DsgType::Int; 4];
+    let mut w = world(model(vec![behavior(1, vec![setup]), behavior(2, vec![poll]), behavior(3, vec![vec![]])], vec![], &vars), 1, 2, &vars, HashMap::new());
+    w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(3));
+    w.actors[1].set_position(Vec3::ZERO);
+    // tick 1 creates the list, tick 2 tests: actor 1 at origin picks up item 1 (at x=1)
+    ticks(&mut w, 2);
+    assert_eq!(v(&w, 0, 1), Value::Int(2));
+    assert_eq!(v(&w, 0, 2), Value::Int(1));
+    assert!(!w.cheap_lists[0].items[1].active);
+    // move actor 1 away; after 50 ms (3 ticks at 60 Hz) item 1 reactivates and Test returns 1
+    w.actors[1].set_position(Vec3::new(0.0, 20.0, 0.0));
+    ticks(&mut w, 3);
+    assert_eq!(v(&w, 0, 1), Value::Int(1));
+    assert_eq!(v(&w, 0, 3), Value::Int(1));
+    assert!(w.cheap_lists[0].items[1].active);
+    // next tick nothing reactivates or hits
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 1), Value::Int(0));
+}

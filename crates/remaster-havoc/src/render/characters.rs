@@ -92,6 +92,12 @@ impl CharacterRuntime {
     pub fn node(&self) -> NodeId {
         self.node
     }
+
+    /// A copy of this character placed at `transform` and made visible, for
+    /// cheap character lists (`CreateCheapCharacterList`).
+    pub fn at(&self, transform: Mat4) -> CharacterRuntime {
+        CharacterRuntime { transform: Some(transform), visible: true, ..*self }
+    }
 }
 
 /// A posed character draw: material, vertex range, centre.
@@ -210,6 +216,12 @@ impl CharacterSceneData {
     pub fn pose(&self, runtime: &[CharacterRuntime]) -> (Vec<Vertex>, Vec<PosedDraw>) {
         let mut vertices = Vec::new();
         let mut draws = Vec::new();
+        self.pose_into(runtime, &mut vertices, &mut draws);
+        (vertices, draws)
+    }
+
+    /// Poses `runtime` into existing vertex and draw buffers.
+    pub fn pose_into(&self, runtime: &[CharacterRuntime], vertices: &mut Vec<Vertex>, draws: &mut Vec<PosedDraw>) {
         for rt in runtime {
             if !rt.visible {
                 continue;
@@ -286,7 +298,6 @@ impl CharacterSceneData {
                 }
             }
         }
-        (vertices, draws)
     }
 }
 

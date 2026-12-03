@@ -1049,9 +1049,37 @@ impl LevelScene {
         let eye = camera.position;
         let (mut vertices, mut posed) = self.data.characters.pose(&self.characters);
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
+            let mut cheap_rts = Vec::new();
+            let mut sprites = world.effects.sprites();
+            for list in &world.cheap_lists {
+                if let Some(rt_idx) = self.actor_of.iter().position(|&o| o == Some(list.owner)) {
+                    let owner_rt = self.characters[rt_idx];
+                    let owner_m = world.display_transform(list.owner, self.sim_time, SIM_STEP);
+                    for item in &list.items {
+                        if !item.active {
+                            continue;
+                        }
+                        cheap_rts.push(owner_rt.at(list.item_transform(item, owner_m)));
+                        if let Some(aura) = list.aura {
+                            let size = aura.size.x.max(aura.size.y) * 0.5;
+                            sprites.push(r3_sim::effects::Sprite {
+                                material: aura.material,
+                                look: r3_sim::effects::TrailLook::Facing,
+                                position: item.position + Vec3::Z * (aura.size.y * 0.35),
+                                size,
+                                axes: [Vec3::X, Vec3::Z],
+                                color: [1.0, 1.0, 1.0, aura.alpha.clamp(0.0, 1.0)],
+                            });
+                        }
+                    }
+                }
+            }
+            if !cheap_rts.is_empty() {
+                self.data.characters.pose_into(&cheap_rts, &mut vertices, &mut posed);
+            }
             let right = camera.right();
             let up = right.cross(camera.forward());
-            super::effects::squares(&world.effects.sprites(), &self.data.effect_materials, eye, right, up, &mut vertices, &mut posed);
+            super::effects::squares(&sprites, &self.data.effect_materials, eye, right, up, &mut vertices, &mut posed);
         }
         self.draws.truncate(self.static_draws);
         self.shadow = None;

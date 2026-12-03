@@ -4,6 +4,7 @@
 //! neutral answer until then (see [`World::unimplemented`]).
 
 mod builtins;
+pub mod cheap;
 pub mod collide;
 mod collider;
 pub mod controls;
@@ -23,6 +24,7 @@ pub mod zones;
 #[cfg(test)]
 mod tests;
 
+pub use cheap::{CheapAura, CheapCharacter, CheapList};
 pub use collider::Collider;
 pub use controls::Controls;
 pub use effects::Effects;
