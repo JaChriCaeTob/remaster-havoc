@@ -94,6 +94,8 @@ pub struct LevelView {
     still_since: Option<u32>,
     /// Why playing couldn't start, shown for a moment.
     play_note: Option<(String, Instant)>,
+    /// Whether the viewport was following the scripted `StdCamer` on the last frame.
+    scripted_camera: bool,
 }
 
 impl LevelView {
@@ -134,6 +136,7 @@ impl LevelView {
             teleport: None,
             still_since: None,
             play_note: None,
+            scripted_camera: false,
         }
     }
 
@@ -518,6 +521,15 @@ impl LevelView {
         };
         let moving = Vec3::new(speed.x, speed.y, 0.0).length() > 1.0;
         let scripted = scene.world().filter(|w| w.cinemascope).and_then(|w| w.camera_view()).filter(|(p, t, _)| p.distance(*t) > 0.1);
+        let now_scripted = scripted.is_some();
+        if now_scripted != self.scripted_camera {
+            if let Some((cam_pos, cam_target, _)) = scripted {
+                log::info!("camera: switched to scripted StdCamer at {cam_pos:.1} looking at {cam_target:.1}");
+            } else {
+                log::info!("camera: returned to orbit play camera around Rayman at {position:.1}");
+            }
+            self.scripted_camera = now_scripted;
+        }
         if let Some((cam_pos, cam_target, _)) = scripted {
             let cam = FlyCamera::looking_at(cam_pos, cam_target);
             self.camera = FlyCamera { speed: self.camera.speed, fov_y: self.camera.fov_y, ..cam };
@@ -547,6 +559,9 @@ impl LevelView {
                 let r = &world.actors[a].motion.report;
                 let touching: Vec<&str> = [(r.ground.is_some(), "ground"), (r.wall.is_some(), "wall"), (r.ceiling.is_some(), "ceiling"), (r.water.is_some(), "water")].iter().filter(|t| t.0).map(|t| t.1).collect();
                 lines.push(if touching.is_empty() { "In the air".to_owned() } else { format!("Touching {}", touching.join(", ")) });
+            }
+            if now_scripted {
+                lines.push("Cutscene camera (cinemascope)".to_owned());
             }
         }
         let backdrop = NIGHT.gamma_multiply(0.72);

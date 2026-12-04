@@ -417,18 +417,24 @@ doesn't say is guessed from how its scripts use the calls: the modes of
 `ChangeTypeOfWP` (0 takes kinds away, 1 sets, 4 adds, 5 restores), which arcs a
 walker may take, and `CollisionWP` (inside the waypoint's radius).
 
-**Who thinks.** A character's mind runs while it is *always active* (the
-always-active flag of its game info, or the level's list of always-active
-characters: Rayman, the camera, the global character, directors, a few
-generators) or while the main character is within its *too-far limit* (most
-characters 70 units, Rayman 100; scripts change it with `ChangeTooFarLimit`,
-and `IsTooFar` asks it). Farther away the mind sleeps and the animation goes
-on. Some characters rely on this: a health lum (limit 5) has no distance test
-of its own and gives its health as soon as it thinks (so the two always-active
-red lums of `wood_10` heal from anywhere; whether the game wakes them some
-other way isn't worked out). Hit points come from the game info too (see
-Zones and hits; the maximum is 40 for Rayman and the global character, which
-keeps the health the HUD shows in its `Int_60`).
+**Who thinks.** A character's mind, dynamics and animation are governed by its
+engine-read `stdGame` custom bits (`0x45d850` and `0x4517b0` in the exe,
+numbered from 1 by scripts): bit 17 (`0x10000`) stops its mind, bit 16
+(`0x8000`) stops its dynamics, bit 14 (`0x2000`) stops its animation, and bits
+19/20/23 (`0x40000`/`0x80000`/`0x400000`) stop animation, mind or dynamics
+beyond the character's *too-far limit* (most characters 70 units, Rayman 100;
+scripts change it with `ChangeTooFarLimit`, and `IsTooFar` asks it) even on
+always-active characters. Bit 21 (`0x100000`: `StdCamer`, `ODA_Director`,
+`global`) and the always-active flag/list otherwise keep a character thinking
+from anywhere until it sets bit 17 or bit 20. Health lums (`LAU_mLums`) rely
+on this: their first rule sets bit 20 and a limit of 5, so they sleep until
+Rayman walks within 5 units (including the two always-active red lums of
+`wood_10`), then clear bit 20 and fly to him. Arrival generators
+(`ODA_GenArrival`) shut themselves down with `ChangeManyCustomBits(106496,
+106496)` (bits 14, 16, 17) + `BreakAI` once Rayman finishes walking in. Hit
+points come from the game info too (see Zones and hits; the maximum is 40 for
+Rayman and the global character, which keeps the health the HUD shows in its
+`Int_60`).
 
 **Characters made during play.** Every level has an *always* pool: templates
 (Rayman's fist, the flying lum of a picked-up score gem, dark lums,

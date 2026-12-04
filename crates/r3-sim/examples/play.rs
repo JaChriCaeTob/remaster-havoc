@@ -171,11 +171,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         for &n in traced.iter().filter(|_| tick + 10 >= near_at && tick % every == 0) {
-            println!("       {}: {} active {} at {:.2} state {:?} spo {:#x} visible {} hit points {}", world.actors[n].name, world.describe(n), world.actors[n].active, world.actors[n].position(), world.actors[n].state, world.actors[n].spo_flags, world.actors[n].visible(), world.actors[n].hit_points);
+            println!("       {}: {} active {} awake {} (always {}, too_far {:.0}) bits {:#x} at {:.2} state {:?} spo {:#x} visible {} hit points {}", world.actors[n].name, world.describe(n), world.actors[n].active, world.awake(n), world.actors[n].always_active, world.actors[n].too_far, world.actors[n].custom_bits, world.actors[n].position(), world.actors[n].state, world.actors[n].spo_flags, world.actors[n].visible(), world.actors[n].hit_points);
             if let (Some(mind), Ok(list)) = (world.actors[n].mind.as_ref(), std::env::var("VARS")) {
                 let shown: Vec<String> = list.split(',').filter_map(|i| i.trim().parse::<usize>().ok()).map(|i| format!("{i}={:?}", mind.vars.get(i))).collect();
                 println!("         sighting {:.2} speed {:.2} {}", world.actors[n].sighting(), world.actors[n].speed, shown.join(" "));
             }
+        }
+        if std::env::var_os("CAM").is_some() && tick % every == 0 {
+            let l1 = &world.camera.layers[1];
+            println!(
+                "       cam: cinemascope={} updated={} pos={:.2} tgt={:.2} forced_pos={:?} forced_tgt={:?} flags={:#x}",
+                world.cinemascope, world.camera.updated, world.camera.position, world.camera.target, l1.forced_position, l1.forced_target, l1.flags
+            );
         }
         if let (Some(mind), Ok(list)) = (world.actors[me].mind.as_ref(), std::env::var("MAIN_VARS")) {
             if tick % every == 0 {

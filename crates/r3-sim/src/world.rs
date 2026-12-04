@@ -69,6 +69,28 @@ pub struct Waypoint {
     pub radius: f32,
 }
 
+/// Engine-read bits of `stdGame.customBits` (lower 32 bits, 0-based; scripts
+/// number them from 1 in `ChangeOneCustomBit`). Checked in `Rayman3.exe` at
+/// `0x45d850` (brain & dynamics) and `0x4517b0`/`0x451a73` (animation & update).
+pub mod custom_bits {
+    /// Both bits set: skip both AI and dynamics (`0x45d89a`).
+    pub const FROZEN_PAIR: u64 = 0x0000_1800;
+    /// Bit 14 (1-based): stop animation (`0x45181d`).
+    pub const NO_ANIM: u64 = 1 << 13;
+    /// Bit 16 (1-based): stop mechanics / dynamics (`0x45d8d7`).
+    pub const NO_MECHANICS: u64 = 1 << 15;
+    /// Bit 17 (1-based): stop AI / brain (`0x45d8aa`).
+    pub const NO_AI: u64 = 1 << 16;
+    /// Bit 19 (1-based): stop animation when beyond `too_far` (`0x451836`).
+    pub const NO_ANIM_TOO_FAR: u64 = 1 << 18;
+    /// Bit 20 (1-based): stop AI when beyond `too_far` (`0x45d8b2`).
+    pub const NO_AI_TOO_FAR: u64 = 1 << 19;
+    /// Bit 21 (1-based): keep updating (`StdCamer`, `ODA_Director`, `global`; `0x451a73`).
+    pub const ALWAYS_UPDATE: u64 = 1 << 20;
+    /// Bit 23 (1-based): stop mechanics when beyond `too_far` (`0x45d8df`).
+    pub const NO_MECHANICS_TOO_FAR: u64 = 1 << 22;
+}
+
 /// How a character plays, as its standard game info starts it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GameInit {
@@ -863,13 +885,50 @@ impl World {
         }
     }
 
-    /// Whether a character's mind runs this tick: the always active ones
-    /// wherever the main character is, the others within their too-far
-    /// limit of it. The engine measures from the main character: the
-    /// health lums (limit 5) have no distance test of their own and give
-    /// health as soon as they think.
+    /// Whether a character's mind runs this tick, matching `Rayman3.exe`
+    /// (`0x45d850` and `0x451a73`):
+    /// - bit 17 (`NO_AI`) or both bits 12+13 (`FROZEN_PAIR`) always stop the mind,
+    ///   even on `always_active` characters (e.g. `ODA_GenArrival` shuts itself
+    ///   down with `ChangeManyCustomBits(106496, 106496)` once Rayman arrives);
+    /// - bit 20 (`NO_AI_TOO_FAR`) puts the mind to sleep beyond `too_far`, even
+    ///   on `always_active` characters (such as `LAU_mLums` health lums with limit 5);
+    /// - otherwise `always_active` and bit 21 (`ALWAYS_UPDATE`: `StdCamer`,
+    ///   `ODA_Director`, `global`) run from anywhere, and other characters run
+    ///   within `too_far`.
     pub fn awake(&self, a: ActorId) -> bool {
-        self.actors[a].always_active || !self.too_far(a)
+        let actor = &self.actors[a];
+        let bits = actor.custom_bits;
+        if bits & custom_bits::NO_AI != 0 || (bits & custom_bits::FROZEN_PAIR) == custom_bits::FROZEN_PAIR {
+            return false;
+        }
+        if bits & custom_bits::NO_AI_TOO_FAR != 0 {
+            return !self.too_far(a);
+        }
+        actor.always_active || bits & custom_bits::ALWAYS_UPDATE != 0 || !self.too_far(a)
+    }
+
+    /// Whether a character's dynamics/mechanics run this tick (`0x45d8d7`).
+    fn dynamics_enabled(&self, a: ActorId) -> bool {
+        let bits = self.actors[a].custom_bits;
+        if bits & custom_bits::NO_MECHANICS != 0 || (bits & custom_bits::FROZEN_PAIR) == custom_bits::FROZEN_PAIR {
+            return false;
+        }
+        if bits & custom_bits::NO_MECHANICS_TOO_FAR != 0 && self.too_far(a) {
+            return false;
+        }
+        true
+    }
+
+    /// Whether a character's animation advances this tick (`0x45181d`).
+    fn anim_enabled(&self, a: ActorId) -> bool {
+        let bits = self.actors[a].custom_bits;
+        if bits & custom_bits::NO_ANIM != 0 {
+            return false;
+        }
+        if bits & custom_bits::NO_ANIM_TOO_FAR != 0 && self.too_far(a) {
+            return false;
+        }
+        true
     }
 
     pub fn ai(&self) -> &Arc<Ai> {
@@ -888,7 +947,9 @@ impl World {
         self.read_input();
         for a in 0..self.actors.len() {
             self.actors[a].prev_transform = self.actors[a].transform;
-            self.advance_animation(a, dt);
+            if self.anim_enabled(a) {
+                self.advance_animation(a, dt);
+            }
         }
         let ai = self.ai.clone();
         for a in 0..self.actors.len() {
@@ -926,6 +987,10 @@ impl World {
 
     /// Moves a character with a body by its state's mechanics.
     fn move_actor(&mut self, a: ActorId, dt: f32) {
+        if !self.dynamics_enabled(a) {
+            self.actors[a].motion.clear_requests();
+            return;
+        }
         let actor = &self.actors[a];
         let mechanics = actor.state.and_then(|s| self.states.get(&s)).and_then(|s| s.mechanics);
         let (Some(mechanics), Some(body), true) = (mechanics, actor.body.as_ref(), actor.active) else {

@@ -1117,3 +1117,41 @@ fn camera_calls_move_and_orient_camera_and_save_restore_constants() {
     let look = w.actors[0].sighting();
     assert!(look.y > 0.9 && look.z < 0.0, "looking along +Y and slightly down: {look:?}");
 }
+
+#[test]
+fn engine_custom_bits_gate_ai_and_too_far_as_in_exe() {
+    // Actor 1 runs once, increments var 0, then disables its own AI via
+    // ChangeManyCustomBits(106496, 106496) (NO_ANIM | NO_MECHANICS | NO_AI) + BreakAI.
+    // Even with always_active=true, it must not run a second tick.
+    let self_stop = vec![
+        op("Operator_PlusPlusAffect", vec![var(0)]),
+        proc("ChangeManyCustomBits", vec![int(106_496), int(106_496)]),
+        proc("BreakAI", vec![]),
+        op("Operator_PlusPlusAffect", vec![var(0)]),
+    ];
+    let tick_up = vec![op("Operator_PlusPlusAffect", vec![var(0)])];
+    let vars = [DsgType::Int];
+    let mut w = world(model(vec![behavior(1, vec![self_stop]), behavior(2, vec![tick_up])], vec![], &vars), 1, 4, &vars, HashMap::new());
+    w.main_actor = Some(0);
+    // Actor 1: always_active, runs rule 1 (stops itself on tick 1).
+    w.actors[1].always_active = true;
+    // Actor 2: always_active, far away (x=20, too_far=5) with NO_AI_TOO_FAR (bit 20 = 0x80000), like LAU_mLums.
+    w.actors[2].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[2].always_active = true;
+    w.actors[2].too_far = 5.0;
+    w.actors[2].custom_bits = crate::world::custom_bits::NO_AI_TOO_FAR;
+    // Actor 3: not always_active, far away (x=30, too_far=5) with ALWAYS_UPDATE (bit 21 = 0x100000), like StdCamer/ODA_Director.
+    w.actors[3].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[3].too_far = 5.0;
+    w.actors[3].custom_bits = crate::world::custom_bits::ALWAYS_UPDATE;
+
+    ticks(&mut w, 4);
+    assert_eq!(v(&w, 1, 0), Value::Int(1), "NO_AI + BreakAI stops actor 1 after tick 1");
+    assert_eq!(v(&w, 2, 0), Value::Int(0), "NO_AI_TOO_FAR sleeps actor 2 even when always_active");
+    assert_eq!(v(&w, 3, 0), Value::Int(4), "ALWAYS_UPDATE keeps actor 3 running beyond too_far");
+
+    // Moving main_actor close to actor 2 wakes it up.
+    w.actors[0].set_position(Vec3::new(18.0, 0.0, 0.0));
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 2, 0), Value::Int(1));
+}

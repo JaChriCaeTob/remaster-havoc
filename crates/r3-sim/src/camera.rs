@@ -177,8 +177,17 @@ impl World {
     }
 
     /// The camera position, target and focal multiplier computed by the game's
-    /// scripts (`StdCamer`), if `Cam_UpdatePosition` has run.
+    /// scripts (`StdCamer`), if `Cam_UpdatePosition` has run or a cutscene
+    /// script took direct control of `StdCamer` (`custom_bits::NO_AI`).
     pub fn camera_view(&self) -> Option<(Vec3, Vec3, f32)> {
+        if let Some(a) = self.find("StdCamer") {
+            let cam = &self.actors[a];
+            if cam.custom_bits & crate::world::custom_bits::NO_AI != 0 {
+                let pos = cam.position();
+                let forward = cam.sighting().normalize_or(Vec3::X);
+                return Some((pos, pos + forward * 5.0, self.camera.layers[1].focal));
+            }
+        }
         self.camera.updated.then_some((self.camera.position, self.camera.target, self.camera.layers[1].focal))
     }
 

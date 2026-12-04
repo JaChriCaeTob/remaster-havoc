@@ -231,7 +231,19 @@ impl World {
                     i = j + 1;
                     continue;
                 }
-                (NodeKind::Procedure, Some("Break")) | (NodeKind::Procedure, Some("BreakAI")) => return Flow::Break,
+                (NodeKind::Procedure, Some("Break")) => return Flow::Break,
+                // Exe 0x4ba69d: clears pending waits in the running intelligence
+                // and aborts the behaviour for this tick.
+                (NodeKind::Procedure, Some("BreakAI")) => {
+                    if let Some(m) = self.actors[cx.scope].mind.as_mut() {
+                        if self.running_reflex {
+                            m.reflex_waits.clear();
+                        } else {
+                            m.rule_waits.clear();
+                        }
+                    }
+                    return Flow::End;
+                }
                 (NodeKind::MetaAction, Some(name)) => {
                     let resumed = match r {
                         Some((w, d)) if d + 1 == w.path.len() => Some(w.kind.clone()),
