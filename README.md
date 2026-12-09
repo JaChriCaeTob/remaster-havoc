@@ -21,7 +21,13 @@ This is a long-term project. Levels can't be played yet. So far it has:
   and each sector's fog and background colour.
 - **Characters and their scripts**: every character is drawn with the game's
   skeletal and morph animation, and the behaviour scripts of the game run on
-  them (see Character scripts). Collision and physics are not in yet.
+  them (see Character scripts), with collision, physics, and Rayman controls
+  (see Physics, Playing Rayman).
+- **Sound and music**: native readers for the game's DARE sound banks (`.HXC`)
+  and audio archives (`Data.hos` 16-bit PCM, `Data.hst` 4-bit Ubisoft ADPCM v8),
+  driving 3D positional SFX, character voices, animation sound events, and
+  crossfading music/ambiance themes through `cpal`, with volume controls in
+  Options → Sound (see Sound and music).
 - **Modern water** (Options → Display → Modern materials, on by default):
   real reflections, depth and shore foam, waves that follow each river's
   flow, and ripples where something touches the surface (see Modern
@@ -952,14 +958,44 @@ a few anchors (`NetworkTestTheEnds` at 203, `NetworkGetTypeOfWP` at 213,
 The `ai_dump` example prints a level's scripts as pseudo-code, which is the quick
 way to check a reading against what a character is doing.
 
+## Sound and music
+
+Rayman 3's audio lives under `World/Sound/` in Ubisoft's DARE format, decoded
+natively at runtime without bundling any audio files:
+
+- **Sound banks (`FIXE.HXC` + `<level>.HXC`, `r3-data/src/sound.rs`)**: binary
+  containers holding `CEventResData` (events referenced directly by script
+  `SoundEventRef` IDs and `AnimEvent` `kind == 0` frame codes),
+  `CPCWavResData` (looping flags, per-language localization tables, gain in dB),
+  `CPCWaveFileIdObj` (RIFF headers with `datx` byte offsets into the archives),
+  `CRandomResData` (weighted random variations), `CSwitchResData`, and
+  `CProgramResData` (multi-segment music and ambiance themes). All 62 `.HXC`
+  banks parse to exact EOF.
+- **Audio archives (`Data.hos` and `Data.hst`)**: `Data.hos` holds 16-bit
+  little-endian PCM (mostly short SFX); `Data.hst` holds 5,696 streams in 4-bit
+  Ubisoft ADPCM v8 (music, ambiance, voices), decoded natively with embedded
+  sync-state reloads matching `Rayman3.exe` (`0x42bf90` / `0x42c4d0`).
+- **Simulation (`r3-sim/src/sound.rs`)**: all `SND_*` script procedures,
+  functions and conditions (sound/voice/music/ambiance/menu/jingle requests,
+  theme save/restore stack, stops, pauses, 0–127 volumes, rolloff distances,
+  `SND_IsVoicePlaying`, `SND_IsMusicPlaying`, `SND_IsEventValid`) and animation
+  sound events emit device-independent `SoundCommand`s.
+- **Playback (`remaster-havoc/src/audio.rs`)**: a stereo software mixer on
+  `cpal`'s default output device with linear-interpolation resampling, constant-power
+  3D panning and distance rolloff around the active camera, smooth music and
+  ambiance crossfades, jingle ducking, background decoding of `Data.hst`
+  streams, live playback status feedback into the simulation, and silent
+  fallback when no output device is available (or with `RH_NO_AUDIO=1`). Volume
+  sliders and mute live in Options → Sound.
+
 ## Roadmap
 
 1. Level files (`.lvl`/`.ptr`): loading with pointer relocation, the scene graph. **Done** for every level; meshes, materials and the rest of each object follow in the steps that need them.
 2. Level geometry and a free camera to look around a level. **Done**: static geometry with its materials, baked light, reflective surfaces, animated textures, and sector fog with the background colour, for every level. (The PC levels have no lightmaps: no material uses the lightmap operation, and `lightmap/lm.tga` is a texture the engine fills at runtime.)
-3. Characters: meshes, skeletons and animation. **In progress**: every character with a model (3,256 in the 61 levels) is drawn in its current state with the game's skeletal animation (skinned on the CPU), looping and following each state's next state. Characters are lit by the lights of the sector they stand in (`render/lighting.rs`): its ambient light, its parallel lights (they shine along their Z axis), and the four strongest point lights at their place (spherical, hotspot and type 7 lights, full strength inside `near`, fading to nothing at `far`; the cone of spot lights is not read yet, so they act as point lights), shaded per vertex; light colours can exceed 1 or be negative, a dark light. Characters outside every sector with lights get a soft light from above. **Morph animation** (faces, mouths, wings that flap): an animation names, per channel and frame, up to ten *morph targets* with how far to go (0 to 1). A target is a *patch* in the character's object list (a visual set of kind 1: the mesh it applies to, and offsets for some of its vertices), so a morphed mesh is its vertices plus each target's offsets times its progress, applied before skinning; progress blends smoothly between frames. A test checks, for every morph in the 61 levels, that the target patches the mesh of the channel it morphs. **Shadows**: characters cast real-time shadows onto the level (`render/shadow.rs`, `shadow_map.rs`). The sun is the strongest parallel light of the sector the characters stand in (the sky light when there is none), and its share of the sector's light sets how dark a shadow is. Characters near the camera (within 90 units) are drawn into one 2048² depth map from the sun; the level shader looks it up with a nine-tap soft comparison and darkens what lies behind. The map is fitted to the characters in coarse steps and moved in whole texels, so edges don't crawl. Characters don't shadow themselves, and the level's own baked lighting casts nothing. Off with *Character shadows* in the options. The state changes come from the scripts (step 4); lip sync from the game's sound is still to do (step 6).
+3. Characters: meshes, skeletons and animation. **In progress**: every character with a model (3,256 in the 61 levels) is drawn in its current state with the game's skeletal animation (skinned on the CPU), looping and following each state's next state. Characters are lit by the lights of the sector they stand in (`render/lighting.rs`): its ambient light, its parallel lights (they shine along their Z axis), and the four strongest point lights at their place (spherical, hotspot and type 7 lights, full strength inside `near`, fading to nothing at `far`; the cone of spot lights is not read yet, so they act as point lights), shaded per vertex; light colours can exceed 1 or be negative, a dark light. Characters outside every sector with lights get a soft light from above. **Morph animation** (faces, mouths, wings that flap): an animation names, per channel and frame, up to ten *morph targets* with how far to go (0 to 1). A target is a *patch* in the character's object list (a visual set of kind 1: the mesh it applies to, and offsets for some of its vertices), so a morphed mesh is its vertices plus each target's offsets times its progress, applied before skinning; progress blends smoothly between frames. A test checks, for every morph in the 61 levels, that the target patches the mesh of the channel it morphs. **Shadows**: characters cast real-time shadows onto the level (`render/shadow.rs`, `shadow_map.rs`). The sun is the strongest parallel light of the sector the characters stand in (the sky light when there is none), and its share of the sector's light sets how dark a shadow is. Characters near the camera (within 90 units) are drawn into one 2048² depth map from the sun; the level shader looks it up with a nine-tap soft comparison and darkens what lies behind. The map is fitted to the characters in coarse steps and moved in whole texels, so edges don't crawl. Characters don't shadow themselves, and the level's own baked lighting casts nothing. Off with *Character shadows* in the options. The state changes come from the scripts (step 4); lip sync from the game's sound is still to do.
 4. The behaviour scripts (AI) as an interpreter. **Done** as far as scripts go (`r3-sim`, see Character scripts): all scripts of all 61 levels are read and run on a fixed 60 Hz clock, with suspending at waits, behaviour switches, loops, timers, characters generated from the pool of their kind, and the game's variables. Everything the scripts ask of the engine that belongs to a later step (collision, input, camera, sound, HUD, waypoint networks) does nothing and answers neutrally until then; the viewer counts those calls.
-5. Collision and physics; Rayman controls. **Mostly done**: the level's collision, bodies with gravity, the scripts' speeds and mechanics, the collision report (including secondary ZDM sensors for swimming, climbing, hanging, ledge grabs, trampolines, `NeverFall` and collided SPOs), the game's input actions, colliders, animation events, movement taken from the animations, turning towards the stick, the game's `Cam_…` camera calls (synced with the viewer's modern orbit camera and followed during `cinemascope`), and playing Rayman in the viewer (see Physics, Playing Rayman). Rayman walks into the level, then walks, runs, stops, strafes, falls, jumps and glides with the helicopter, and winds up, charges and throws his fist (sub-animations, auto-aim homing while strafing), by his own scripts; steep slopes and walls stop him; states follow their next states and transitions, and the input actions come from the game's own bindings. Activation by distance, hit points, the always pool (characters made during play) and cheap character lists (gem and lum trails) are in: score gems, gem trails and health lums are picked up. The flying fist's trails are drawn (the first effects). Hits between characters are in (detection and exchange zones, nearest-character and auto-aim search, hit points): punches and the flying fist hit enemies, switches and crates. Remaining polish: slides, `PadSector`, body-to-body push, module positioning (`SetModuleAbsolutePosition`), more `LaunchAGO` effects (arrival swirl, lock-on crosshair), and sound (step 6).
-6. Sound and music.
+5. Collision and physics; Rayman controls. **Mostly done**: the level's collision, bodies with gravity, the scripts' speeds and mechanics, the collision report (including secondary ZDM sensors for swimming, climbing, hanging, ledge grabs, trampolines, `NeverFall` and collided SPOs), the game's input actions, colliders, animation events, movement taken from the animations, turning towards the stick, the game's `Cam_…` camera calls (synced with the viewer's modern orbit camera and followed during `cinemascope`), and playing Rayman in the viewer (see Physics, Playing Rayman). Rayman walks into the level, then walks, runs, stops, strafes, falls, jumps and glides with the helicopter, and winds up, charges and throws his fist (sub-animations, auto-aim homing while strafing), by his own scripts; steep slopes and walls stop him; states follow their next states and transitions, and the input actions come from the game's own bindings. Activation by distance, hit points, the always pool (characters made during play) and cheap character lists (gem and lum trails) are in: score gems, gem trails and health lums are picked up. The flying fist's trails are drawn (the first effects). Hits between characters are in (detection and exchange zones, nearest-character and auto-aim search, hit points): punches and the flying fist hit enemies, switches and crates. Remaining polish: slides, `PadSector`, body-to-body push, module positioning (`SetModuleAbsolutePosition`), more `LaunchAGO` effects (arrival swirl, lock-on crosshair).
+6. Sound and music. **Done** (see Sound and music): native DARE `.HXC` bank reader, `Data.hos` PCM and `Data.hst` 4-bit Ubisoft ADPCM v8 decoder, all `SND_*` script calls and animation sound events, real-time `cpal` 3D positional mixer with music/ambiance crossfades, and Options → Sound controls. Remaining polish: lip-sync mouth channel animation and sector reverb.
 7. Game flow: level transitions, saves, the HUD.
 8. Playable start to finish.
 
@@ -975,7 +1011,7 @@ switch away:
 | Characters | 3 | Real-time shadows for characters (**done**; the level's own shadows later). Character lighting from the sector lights (**done**), spot light cones, rim light. GPU particles for lum trails, sparkles and splashes. |
 | AI scripts | 4 | Effects tied to game events: hits, power-ups and suit transformations with modern particles and screen effects. |
 | Collision, physics, Rayman | 5 | **Reactivity** (plants already sway in the wind; this adds what bodies do to them): plants that bend away when Rayman or an enemy walks through them, water ripples and splash particles from every body, footprints in snow and mud, grass that springs back. They share one interaction field around Rayman, built like the water's ripple field, that bodies push into and plants and water read. Also: the modern orbit camera with raw mouse input, movement feel options (jump buffering, coyote time), a simulation step decoupled from the frame rate for smooth play above 60 fps. |
-| Sound | 6 | 3D positional sound, reverb by sector, music crossfades, higher-quality resampling. |
+| Sound | 6 | 3D positional sound (**done**), music crossfades (**done**), reverb by sector, higher-quality resampling. |
 | Game flow | 7 | Widescreen HUD that scales (not pushed down on 16:9), checkpoints and saving anywhere, level and chapter replay, a speedrun timer, photo mode (the free camera), accessibility: subtitles, colour-blind-friendly lums, assist options. |
 | Playable | 8 | Controller support with button prompts, full rebinding (several keys per action, mouse buttons), a modding guide for reworks and materials. |
 
