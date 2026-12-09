@@ -2,6 +2,7 @@
 //! installed copy of the game and reads its data files; no game data is bundled.
 
 mod assets;
+mod audio;
 mod capture;
 mod climate;
 mod data;
@@ -183,7 +184,7 @@ impl App {
             self.fonts_installed = Some(assets.fonts_version);
         }
         if let Some(view) = &mut self.view {
-            view.update(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &assets, &self.settings.display);
+            view.update(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &assets, &self.settings.display, self.settings.audio);
         }
         let raw_input = r.egui_input.take_egui_input(&r.window);
         let mut actions = Vec::new();

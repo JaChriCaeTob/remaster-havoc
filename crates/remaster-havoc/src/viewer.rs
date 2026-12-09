@@ -6,6 +6,7 @@
 //! and decoding its textures. Only the upload happens on the main thread.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,11 +18,13 @@ use r3_data::cnt::CntArchive;
 use r3_data::level::geometry::{Material, StaticGeometry};
 use r3_data::level::ai::Ai;
 use r3_data::level::character::Characters;
+use r3_data::sound::{AudioArchives, SoundBank};
 use r3_sim::World;
 use r3_data::level::sector::Sector;
 use r3_data::level::Level;
 
 use crate::assets::Assets;
+use crate::audio::AudioEngine;
 use crate::climate::Climates;
 use crate::data::GameData;
 use crate::modern::ModernMaterials;
@@ -29,7 +32,7 @@ use crate::render::water::WaterInput;
 use crate::render::lighting::Lighting;
 use crate::render::lights::LevelLights;
 use crate::render::wind::{self, Wind, WindUniform};
-use crate::settings::Display;
+use crate::settings::{AudioSettings, Display};
 use crate::play::{Keys, Play};
 use crate::water_activity::WaterActivity;
 use crate::render::characters::CharacterSceneData;
@@ -47,6 +50,7 @@ pub enum ViewAction {
 struct Loaded {
     data: LevelSceneData,
     camera: FlyCamera,
+    sound: Option<(SoundBank, AudioArchives)>,
     took: Duration,
 }
 
@@ -98,19 +102,24 @@ pub struct LevelView {
     scripted_camera: bool,
     /// Last logged player & camera positions in play mode (for detecting sudden jumps).
     last_play_pos: Option<(Vec3, Vec3)>,
+    /// Native audio playback engine for this level.
+    audio: Option<AudioEngine>,
+    data_dir: PathBuf,
 }
 
 impl LevelView {
     pub fn open(name: &str, data: &GameData, assets: Arc<Assets>) -> LevelView {
         let (tx, rx) = channel();
         let dir = data.dir.clone();
+        let data_dir = dir.clone();
         let archives: Vec<_> = data.archives.iter().filter(|(n, _)| n.starts_with("tex32")).cloned().collect();
         let level_name = name.to_owned();
         let worker_archives = archives.clone();
         let worker_assets = assets.clone();
         std::thread::spawn(move || {
             let start = Instant::now();
-            let result = load(&dir, &level_name, &worker_archives, &worker_assets).map(|(data, camera)| Loaded { data, camera, took: start.elapsed() });
+            let result = load(&dir, &level_name, &worker_archives, &worker_assets)
+                .map(|(data, camera, sound)| Loaded { data, camera, sound, took: start.elapsed() });
             let _ = tx.send(result);
         });
         LevelView {
@@ -140,6 +149,8 @@ impl LevelView {
             play_note: None,
             scripted_camera: false,
             last_play_pos: None,
+            audio: None,
+            data_dir,
         }
     }
 
@@ -271,7 +282,7 @@ impl LevelView {
     }
 
     /// Uploads a finished load, and reloads textures whose rework PNG changed.
-    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, assets: &Arc<Assets>, display: &Display) {
+    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, assets: &Arc<Assets>, display: &Display, audio_settings: AudioSettings) {
         self.ambient_ripples = display.ambient_ripples;
         let now = Instant::now();
         let dt = self.last_update.map_or(0.0, |t| (now - t).as_secs_f32()).min(0.1);
@@ -282,6 +293,10 @@ impl LevelView {
             scene.set_lights(queue, display.dynamic_lights, display.light_shadows.slots());
             scene.set_character_ai(display.character_ai);
             scene.update_characters(device, queue, dt, &self.camera);
+            if let (Some(audio), Some(world)) = (&mut self.audio, scene.world_mut()) {
+                audio.set_user_settings(audio_settings);
+                audio.update(world, self.camera.position, self.camera.right());
+            }
             let wind = self.wind.as_ref().map_or(WindUniform::CALM, |w| w.uniform());
             scene.update_cloth(queue, dt, self.shown.elapsed().as_secs_f32(), &wind, self.camera.position);
         }
@@ -307,6 +322,7 @@ impl LevelView {
                     let climate = Climates::load(&assets.rework.wind_file()).for_level(&self.name);
                     log::info!("{}: wind strength {:.2}, turbulence {:.2}", self.name, climate.strength, climate.turbulence);
                     self.wind = Some(Wind::new(wind::seed_of(&self.name), self.camera.position, climate));
+                    self.audio = loaded.sound.map(|(bank, archives)| AudioEngine::start(&self.data_dir, bank, archives, audio_settings));
                     self.took = loaded.took;
                     self.shown = Instant::now();
                     self.state = State::Ready(Box::new(scene));
@@ -644,7 +660,12 @@ enum Press {
 }
 
 /// Reads the level, builds its geometry and decodes its textures.
-fn load(dir: &std::path::Path, name: &str, archives: &[(String, Arc<CntArchive>)], assets: &Assets) -> Result<(LevelSceneData, FlyCamera), String> {
+fn load(
+    dir: &std::path::Path,
+    name: &str,
+    archives: &[(String, Arc<CntArchive>)],
+    assets: &Assets,
+) -> Result<(LevelSceneData, FlyCamera, Option<(SoundBank, AudioArchives)>), String> {
     let level = Level::load(dir, name).map_err(|e| e.to_string())?;
     let geo = StaticGeometry::read(&level).map_err(|e| e.to_string())?;
     let index = texture_index(archives);
@@ -691,7 +712,14 @@ fn load(dir: &std::path::Path, name: &str, archives: &[(String, Arc<CntArchive>)
     data.characters.set_lighting(Lighting::new(&sectors));
     data.lights = LevelLights::new(&sectors);
     let camera = start_camera(&level, &data);
-    Ok((data, camera))
+    let sound = match (SoundBank::load_for_level(dir, name), AudioArchives::open(dir)) {
+        (Ok(bank), Ok(archives)) => Some((bank, archives)),
+        (Err(e), _) | (_, Err(e)) => {
+            log::warn!("{}: audio unavailable ({e})", level.name);
+            None
+        }
+    };
+    Ok((data, camera, sound))
 }
 
 /// Texture paths (lower case) to archive and entry index.

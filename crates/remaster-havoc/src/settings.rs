@@ -16,6 +16,23 @@ pub struct Settings {
     /// (`~/.local/share/remaster-havoc/rework` on Linux).
     pub rework_dir: Option<PathBuf>,
     pub display: Display,
+    pub audio: AudioSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSettings {
+    pub master: f32,
+    pub music: f32,
+    pub sfx: f32,
+    pub voice: f32,
+    pub muted: bool,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self { master: 1.0, music: 0.8, sfx: 1.0, voice: 1.0, muted: false }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,7 +80,7 @@ impl LightShadows {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { game_dir: None, rework_dir: None, display: Display::default() }
+        Self { game_dir: None, rework_dir: None, display: Display::default(), audio: AudioSettings::default() }
     }
 }
 

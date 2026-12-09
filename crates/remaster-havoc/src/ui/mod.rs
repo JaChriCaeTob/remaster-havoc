@@ -303,7 +303,7 @@ impl Menu {
         let mut action = None;
         ui.add_space(100.0);
         ui.horizontal(|ui| {
-            for (i, name) in ["Display", "Game data"].iter().enumerate() {
+            for (i, name) in ["Display", "Sound", "Game data"].iter().enumerate() {
                 let sel = self.options_tab == i;
                 let text = egui::RichText::new(*name).font(display(32.0)).color(if sel { MIST } else { LILAC });
                 let resp = ui.add(egui::Button::new(text).frame(false));
@@ -361,6 +361,23 @@ impl Menu {
                 });
                 setting(ui, "Ambient ripples", "Small ripples now and then on modern water.", |ui| {
                     toggle(ui, &mut settings.display.ambient_ripples);
+                });
+            }
+            1 => {
+                setting(ui, "Mute all", "Silence music, voices and sound effects.", |ui| {
+                    toggle(ui, &mut settings.audio.muted);
+                });
+                setting(ui, "Master volume", "Overall loudness.", |ui| {
+                    ui.add(egui::Slider::new(&mut settings.audio.master, 0.0..=1.0).show_value(false));
+                });
+                setting(ui, "Music & ambiance", "Background music and level ambiance.", |ui| {
+                    ui.add(egui::Slider::new(&mut settings.audio.music, 0.0..=1.0).show_value(false));
+                });
+                setting(ui, "Sound effects", "Footsteps, punches, jumps and world sounds.", |ui| {
+                    ui.add(egui::Slider::new(&mut settings.audio.sfx, 0.0..=1.0).show_value(false));
+                });
+                setting(ui, "Voices", "Character dialogue and Murfy's tips.", |ui| {
+                    ui.add(egui::Slider::new(&mut settings.audio.voice, 0.0..=1.0).show_value(false));
                 });
             }
             _ => {
