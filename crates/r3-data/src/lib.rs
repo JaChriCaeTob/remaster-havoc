@@ -6,12 +6,14 @@
 //! - [`gf`]: the textures inside them
 //! - [`level`]: levels (`.lvl`/`.ptr`): the relocated memory image, the fix
 //!   and level headers, the scene graph
+//! - [`sound`]: Ubisoft DARE sound banks (`.HXC`) and audio archives (`Data.hos`, `Data.hst`)
 //! - [`install`]: locating the game's data folder
 
 pub mod cnt;
 pub mod gf;
 pub mod install;
 pub mod level;
+pub mod sound;
 
 use std::fmt;
 

@@ -85,6 +85,12 @@ impl AnimEvent {
     pub fn user_event(&self) -> Option<u8> {
         (self.kind == 3 && (6..6 + 32).contains(&self.code)).then(|| (self.code - 6) as u8)
     }
+
+    /// The DARE sound event ID (`CEventResData` `uuid_id`) triggered on this
+    /// animation frame (`kind == 0`).
+    pub fn sound_event(&self) -> Option<u32> {
+        (self.kind == 0 && self.code != 0 && self.code != u32::MAX).then_some(self.code)
+    }
 }
 
 #[derive(Debug, Clone)]
