@@ -96,6 +96,8 @@ pub struct LevelView {
     play_note: Option<(String, Instant)>,
     /// Whether the viewport was following the scripted `StdCamer` on the last frame.
     scripted_camera: bool,
+    /// Last logged player & camera positions in play mode (for detecting sudden jumps).
+    last_play_pos: Option<(Vec3, Vec3)>,
 }
 
 impl LevelView {
@@ -137,6 +139,7 @@ impl LevelView {
             still_since: None,
             play_note: None,
             scripted_camera: false,
+            last_play_pos: None,
         }
     }
 
@@ -216,14 +219,31 @@ impl LevelView {
     }
 
     fn start_playing(&mut self) {
-        let player = match &self.state {
-            State::Ready(scene) => scene.player().and(scene.world()),
+        let info = match &self.state {
+            State::Ready(scene) => scene.player().and_then(|(pos, _, _)| {
+                let w = scene.world()?;
+                let desc = w.main_actor.map(|a| w.describe(a)).unwrap_or_default();
+                Some((pos, desc, w.controls.clone()))
+            }),
             _ => None,
         };
-        match player {
+        match info {
             // keep looking the way the free camera looks
-            Some(world) => self.play = Some(Play::new(Vec3::new(self.camera.yaw.cos(), self.camera.yaw.sin(), 0.0), &world.controls)),
+            Some((pos, desc, controls)) => {
+                log::info!("{}: play mode started ({desc} at {pos:.1})", self.name);
+                self.play = Some(Play::new(Vec3::new(self.camera.yaw.cos(), self.camera.yaw.sin(), 0.0), &controls));
+                self.scripted_camera = false;
+                self.last_play_pos = None;
+            }
             None => self.play_note = Some(("Playing needs Character scripts on (Options) and a level with Rayman".to_owned(), Instant::now())),
+        }
+    }
+
+    fn stop_playing(&mut self, reason: &str) {
+        if self.play.take().is_some() {
+            log::info!("{}: play mode ended ({reason}) · camera at {:.1}", self.name, self.camera.position);
+            self.scripted_camera = false;
+            self.last_play_pos = None;
         }
     }
 
@@ -382,7 +402,7 @@ impl LevelView {
                 self.start_playing();
             }
         } else if play_key {
-            self.play = None;
+            self.stop_playing("pressed P");
         }
         if self.play.is_some() {
             return self.play_frame(ui, dt, keys);
@@ -523,10 +543,11 @@ impl LevelView {
         let scripted = scene.world().filter(|w| w.cinemascope).and_then(|w| w.camera_view()).filter(|(p, t, _)| p.distance(*t) > 0.1);
         let now_scripted = scripted.is_some();
         if now_scripted != self.scripted_camera {
+            let cam_desc = scene.world().and_then(|w| w.find("StdCamer").map(|a| w.describe(a))).unwrap_or_default();
             if let Some((cam_pos, cam_target, _)) = scripted {
-                log::info!("camera: switched to scripted StdCamer at {cam_pos:.1} looking at {cam_target:.1}");
+                log::info!("{}: camera switched to scripted StdCamer at {cam_pos:.1} -> {cam_target:.1} ({cam_desc}, Rayman at {position:.1})", self.name);
             } else {
-                log::info!("camera: returned to orbit play camera around Rayman at {position:.1}");
+                log::info!("{}: camera returned to orbit around Rayman at {position:.1} ({cam_desc})", self.name);
             }
             self.scripted_camera = now_scripted;
         }
@@ -540,14 +561,34 @@ impl LevelView {
                 world.sync_camera(self.camera.position, self.camera.forward());
             }
         }
+        if let Some((prev_player, prev_cam)) = self.last_play_pos {
+            let p_jump = prev_player.distance(position);
+            let c_jump = prev_cam.distance(self.camera.position);
+            if p_jump > 12.0 || c_jump > 12.0 {
+                let diag = scene
+                    .world()
+                    .map(|w| {
+                        let main = w.main_actor.map(|a| w.describe(a)).unwrap_or_default();
+                        let cam = w.find("StdCamer").map(|a| w.describe(a)).unwrap_or_default();
+                        format!("cinemascope={} · {main} · {cam}", w.cinemascope)
+                    })
+                    .unwrap_or_default();
+                log::warn!(
+                    "{}: large jump in play mode (player {:.1} -> {:.1} [{p_jump:.1}u], camera {:.1} -> {:.1} [{c_jump:.1}u]) · {diag}",
+                    self.name,
+                    prev_player,
+                    position,
+                    prev_cam,
+                    self.camera.position
+                );
+            }
+        }
+        self.last_play_pos = Some((position, self.camera.position));
         // Rayman wading leaves a wake; F splashes where the camera looks
         let splash = std::mem::take(&mut self.splash) || splash_key;
         self.water.update(scene, position + Vec3::Z * 0.4, self.camera.forward(), dt, splash, self.ambient_ripples);
         if let Some(wind) = &mut self.wind {
             wind.update(dt, self.camera.position);
-        }
-        if esc {
-            self.play = None;
         }
 
         let screen = ui.max_rect();
@@ -584,6 +625,9 @@ impl LevelView {
         let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
         let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
         panel(at, vec![(hint, 0.0)]);
+        if esc {
+            self.stop_playing("pressed Esc");
+        }
         None
     }
 }

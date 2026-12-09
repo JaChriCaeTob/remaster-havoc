@@ -43,7 +43,9 @@ It looks for the GOG version in the usual Lutris and Wine prefixes. If it
 isn't found, set the folder in Options → Game data (the game folder, or the
 `Gamedatabin` folder inside it).
 
-Settings are stored in `~/.config/remaster-havoc/settings.toml`.
+Settings are stored in `~/.config/remaster-havoc/settings.toml`. Session logs
+are written automatically to `~/.local/share/remaster-havoc/logs/latest.log`
+(with the prior run rotated to `previous.log`; override with `RH_LOG_FILE`).
 
 ## Looking around a level
 
