@@ -483,6 +483,8 @@ pub struct World {
     pub camera: crate::CameraState,
     /// Sound commands and state (`SND_*` calls and animation sound events).
     pub sound: crate::SoundState,
+    /// Game flow, persistent save state (`SAV2_*`, `R3*`), map transitions, and HUD texts (`JffTxt_*`).
+    pub game_flow: crate::GameFlow,
     /// The effects scripts launched (`LaunchAGO`).
     pub effects: crate::Effects,
     /// Lightweight prop/pickup lists (`CreateCheapCharacterList`).
@@ -791,6 +793,7 @@ impl World {
             cinemascope: false,
             camera: crate::CameraState::default(),
             sound: crate::SoundState::default(),
+            game_flow: crate::GameFlow::default(),
             effects: crate::Effects::default(),
             cheap_lists: Vec::new(),
             texture_offsets: HashMap::new(),
@@ -1014,6 +1017,7 @@ impl World {
         self.separate_bodies();
         self.effects.update(dt);
         self.sound.tick(dt);
+        self.game_flow.tick(dt);
     }
 
     /// Which input actions are validated, from what the player holds, and

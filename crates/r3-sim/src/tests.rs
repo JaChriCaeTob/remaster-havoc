@@ -1249,3 +1249,52 @@ fn step5_polish_pad_sector_body_push_modules_and_ago_handles() {
     w.effects.kill(handle);
     assert!(w.effects.particles.is_empty());
 }
+
+#[test]
+fn game_flow_saves_scores_hud_texts_and_map_transitions() {
+    use crate::TextAlign;
+    let txt = |i: u32| node(NodeKind::TextRef, i, vec![]);
+    let body = vec![
+        proc("SAV2_SetValue", vec![txt(0), int(35)]),
+        set(var(0), func("SAV2_GetValue", vec![txt(0)])),
+        proc("SAV2_SetValueIndex", vec![txt(1), int(12), int(1)]),
+        set(var(1), func("SAV2_GetValueIndex", vec![txt(1), int(12)])),
+        proc("R3SetScore", vec![int(2), int(1450)]),
+        proc("R3SetNbCage", vec![int(2), int(4)]),
+        proc("R3SetCurrentEnvNumber", vec![int(2)]),
+        set(var(2), func("R3GetScore", vec![int(2)])),
+        set(var(3), func("R3GetNbCage", vec![int(2)])),
+        proc("IntToText", vec![txt(2), var(2)]),
+        proc("FormateTexteTime", vec![txt(3), var(3), txt(4)]),
+        proc("JffTxt_SetColor", vec![int(7), int(255), int(200), int(80)]),
+        proc("JffTxt_Affiche", vec![int(7), vec3(500.0, 200.0, 12.0), txt(4), real(255.0)]),
+        proc("ChangeMap", vec![txt(5)]),
+    ];
+    let vars = [DsgType::Int; 4];
+    let mut w = simple(vec![behavior(1, vec![body])], &vars);
+    w.texts = vec![
+        Arc::from("save current life"),
+        Arc::from("global save"),
+        Arc::from(""),
+        Arc::from("\\jcCages: %ii °/."),
+        Arc::from(""),
+        Arc::from("wood_11"),
+    ];
+    ticks(&mut w, 1);
+
+    assert_eq!(v(&w, 0, 0), Value::Int(35));
+    assert_eq!(v(&w, 0, 1), Value::Int(1));
+    assert_eq!(v(&w, 0, 2), Value::Int(1450));
+    assert_eq!(v(&w, 0, 3), Value::Int(4));
+    assert_eq!(w.texts[2].as_ref(), "1450");
+    assert_eq!(w.game_flow.take_pending_map().as_deref(), Some("wood_11"));
+    assert!(w.game_flow.save.dirty);
+    let snap = w.hud_snapshot();
+    assert_eq!(snap.score_level, 1450);
+    assert_eq!(snap.cages_level, 4);
+    assert_eq!(snap.texts.len(), 1);
+    assert_eq!(snap.texts[0].text, "Cages: 4 %");
+    assert_eq!(snap.texts[0].align, TextAlign::Center);
+    assert_eq!(snap.texts[0].color, [255, 200, 80]);
+    assert!(w.unimplemented.is_empty(), "unexpected unimplemented calls: {:?}", w.unimplemented);
+}

@@ -1,0 +1,674 @@
+//! Game flow, persistent save state (`SAV2_*`, `R3*Score`/`R3*NbCage`),
+//! level transitions (`ChangeMap`, `Begin2DMenu*`), and on-screen HUD text
+//! (`JffTxt_*`, `IntToText`, `FloatToText`, `FormateTexte*`).
+
+use std::collections::BTreeMap;
+
+use r3_data::level::ai::{Ai, NodeKind, Tree};
+
+use crate::interp::Cx;
+use crate::value::Value;
+use crate::world::{ActorId, World};
+
+/// Text horizontal alignment parsed from Rayman 3's `\jl` / `\jc` / `\jr` markup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// An on-screen text entry displayed by `JffTxt_Affiche` / `JffTxt_AffichePadInitPause`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HudText {
+    pub slot: i32,
+    /// Position in Rayman 3's `0..1000` screen coordinate space (`x`, `y`).
+    pub pos: [f32; 2],
+    /// Font size hint (`pos.z`, typically `10.0`).
+    pub size: f32,
+    /// Cleaned display text (markup tags stripped, `°/.` converted to `%`).
+    pub text: String,
+    pub align: TextAlign,
+    /// Opacity (`0.0..=1.0`).
+    pub alpha: f32,
+    /// RGB colour (`0..=255`).
+    pub color: [u8; 3],
+    /// Remaining lifetime in seconds (refreshed each tick `JffTxt_Affiche` runs).
+    pub ttl: f32,
+}
+
+/// Menu transition requested by a level script (`Begin2DMenu*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuRequest {
+    Main,
+    Start,
+    Photo,
+    Bonus,
+    BonusExit,
+}
+
+/// Persistent campaign & progression state carried across levels and saved to
+/// disk (`~/.local/share/remaster-havoc/save.toml`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SaveState {
+    /// Named integer variables (`SAV2_SetValue` / `SAV2_GetValue`), e.g.
+    /// `"save current life"`, `"save max life"`.
+    pub scalars: BTreeMap<String, i32>,
+    /// Named integer arrays (`SAV2_SetValueIndex` / `SAV2_GetValueIndex`), e.g.
+    /// `"global save"`.
+    pub arrays: BTreeMap<String, Vec<i32>>,
+    /// Chapter scores (`R3SetScore(env, val)`): `0` = total, `1..=9` = worlds.
+    pub scores: [i32; 16],
+    /// Freed cages (`R3SetNbCage(env, val)`): `0` = total, `1..=9` = worlds.
+    pub cages: [i32; 16],
+    /// Current world / environment number (`R3SetCurrentEnvNumber`).
+    pub current_env: i32,
+    /// Unlocked cinematics & bonus games (`R3SetNbCineOpen`, `R3SetNbBonusOpen`).
+    pub cine_open: i32,
+    pub bonus_open: i32,
+    pub end_of_game: bool,
+    pub auto_save_enabled: bool,
+    /// Last active level name for Continue.
+    pub last_level: Option<String>,
+    /// Set whenever scripts mutate save state or call `SAV2_AutoSaveOnDisk`.
+    pub dirty: bool,
+}
+
+impl Default for SaveState {
+    fn default() -> Self {
+        Self {
+            scalars: BTreeMap::new(),
+            arrays: BTreeMap::new(),
+            scores: [0; 16],
+            cages: [0; 16],
+            current_env: 1,
+            cine_open: 0,
+            bonus_open: 0,
+            end_of_game: false,
+            auto_save_enabled: true,
+            last_level: None,
+            dirty: false,
+        }
+    }
+}
+
+impl SaveState {
+    pub fn total_score(&self) -> i32 {
+        let sum: i32 = self.scores[1..=9].iter().sum();
+        self.scores[0].max(sum)
+    }
+
+    pub fn total_cages(&self) -> i32 {
+        let sum: i32 = self.cages[1..=9].iter().sum();
+        self.cages[0].max(sum)
+    }
+
+    pub fn current_env_score(&self) -> i32 {
+        usize::try_from(self.current_env)
+            .ok()
+            .and_then(|i| self.scores.get(i).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn current_env_cages(&self) -> i32 {
+        usize::try_from(self.current_env)
+            .ok()
+            .and_then(|i| self.cages.get(i).copied())
+            .unwrap_or(0)
+    }
+}
+
+/// Live HUD snapshot extracted from [`World`] each frame for the viewer.
+#[derive(Debug, Clone, Default)]
+pub struct HudSnapshot {
+    pub hp: i32,
+    pub hp_max: i32,
+    pub score_total: i32,
+    pub score_level: i32,
+    pub combo_points: i32,
+    pub cages_total: i32,
+    pub cages_level: i32,
+    pub target_name: Option<String>,
+    pub target_hp: i32,
+    pub target_hp_max: i32,
+    pub texts: Vec<HudText>,
+    pub screen_fade: f32,
+}
+
+/// Per-level game flow & HUD text runtime stored inside [`World`].
+#[derive(Debug, Clone)]
+pub struct GameFlow {
+    pub save: SaveState,
+    /// Next level requested by `ChangeMap(name)`.
+    pub pending_map: Option<String>,
+    /// 2D menu transition requested by `Begin2DMenu*`.
+    pub menu_request: Option<MenuRequest>,
+    pub play_video_after_level: bool,
+    /// Active on-screen `JffTxt` slots.
+    pub texts: BTreeMap<i32, HudText>,
+    /// Per-slot text RGB colours (`JffTxt_SetColor`).
+    pub text_colors: BTreeMap<i32, [u8; 3]>,
+    pub default_text_color: [u8; 3],
+    /// Per-slot fade targets (`JffTxt_DoFadeIn` / `JffTxt_DoFadeOut`).
+    fade_targets: BTreeMap<i32, f32>,
+}
+
+impl Default for GameFlow {
+    fn default() -> Self {
+        Self {
+            save: SaveState::default(),
+            pending_map: None,
+            menu_request: None,
+            play_video_after_level: false,
+            texts: BTreeMap::new(),
+            text_colors: BTreeMap::new(),
+            default_text_color: [255, 255, 255],
+            fade_targets: BTreeMap::new(),
+        }
+    }
+}
+
+impl GameFlow {
+    pub(crate) fn tick(&mut self, dt: f32) {
+        for (&slot, text) in &mut self.texts {
+            text.ttl -= dt;
+            if let Some(&target) = self.fade_targets.get(&slot) {
+                let speed = 2.5 * dt;
+                if text.alpha < target {
+                    text.alpha = (text.alpha + speed).min(target);
+                } else if text.alpha > target {
+                    text.alpha = (text.alpha - speed).max(target);
+                }
+            }
+        }
+        self.texts.retain(|_, t| t.ttl > 0.0);
+    }
+
+    pub fn take_pending_map(&mut self) -> Option<String> {
+        self.pending_map.take()
+    }
+
+    pub fn take_menu_request(&mut self) -> Option<MenuRequest> {
+        self.menu_request.take()
+    }
+}
+
+/// Strip Rayman 3 `JffTxt` markup commands (`\jc`, `\jl`, `\jr`, `/o...`,
+/// `\c...`, etc.) and normalize French percent glyph `°/.` -> `%`.
+pub fn clean_game_text(raw: &str) -> (String, TextAlign) {
+    let mut align = TextAlign::Left;
+    let s = raw.replace("°/.", "%");
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            match next {
+                b'j' if i + 2 < bytes.len() => {
+                    match bytes[i + 2] {
+                        b'c' | b'C' => align = TextAlign::Center,
+                        b'r' | b'R' => align = TextAlign::Right,
+                        b'l' | b'L' => align = TextAlign::Left,
+                        _ => {}
+                    }
+                    i += 3;
+                    continue;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+                // Color / font / icon escape like `\c...` or `\o...`: skip tag + 1 arg char.
+                b'c' | b'C' | b'f' | b'F' | b'o' | b'O' => {
+                    i += 2;
+                    while i < bytes.len() && bytes[i].is_ascii_alphanumeric() && (i < bytes.len()) {
+                        // Most color escapes are 1–3 chars or `:`; stop at space or backslash.
+                        if bytes[i] == b' ' {
+                            break;
+                        }
+                        i += 1;
+                        if out.len() > s.len() {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if bytes[i] == b'/' && i + 2 < bytes.len() && matches!(bytes[i + 1], b'o' | b'O' | b'c' | b'C') && bytes[i + 2] == b':' {
+            // Skip `/o:...` or `/c:...` until next space or `/` or end.
+            i += 3;
+            while i < bytes.len() && !matches!(bytes[i], b' ' | b'/' | b'\\' | b'\n') {
+                i += 1;
+            }
+            continue;
+        }
+        // Copy UTF-8 character safely.
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out.trim().to_string(), align)
+}
+
+fn format_time_template(fmt: &str, value: i32) -> String {
+    if fmt.contains("%ii") {
+        fmt.replacen("%ii", &value.to_string(), 1)
+    } else if fmt.contains("%i") {
+        fmt.replacen("%i", &value.to_string(), 1)
+    } else if fmt.contains("%d") {
+        fmt.replacen("%d", &value.to_string(), 1)
+    } else if fmt.contains("%s") {
+        fmt.replacen("%s", &value.to_string(), 1)
+    } else {
+        format!("{fmt}{value}")
+    }
+}
+
+impl World {
+    /// Load persistent save state into the world (call before the first tick
+    /// when transitioning from another level or loading from disk).
+    pub fn load_save(&mut self, save: SaveState) {
+        self.game_flow.save = save;
+    }
+
+    /// Take a snapshot of persistent save state for disk persistence or carry-over.
+    pub fn save_state(&self) -> &SaveState {
+        &self.game_flow.save
+    }
+
+    /// Extract HUD state (health, score, cages, target enemy, on-screen texts,
+    /// screen fade) for the viewer.
+    pub fn hud_snapshot(&self) -> HudSnapshot {
+        // Rayman's HP is tracked on Rayman and mirrored into "global" for save carry-over.
+        let (mut hp, mut hp_max) = self
+            .main_actor
+            .map(|a| (self.actors[a].hit_points, self.actors[a].hit_points_max))
+            .unwrap_or((0, 0));
+        if hp_max <= 0 {
+            if let Some(g) = self.actors.iter().find(|a| a.name.eq_ignore_ascii_case("global")) {
+                if g.hit_points_max > 0 {
+                    hp = g.hit_points;
+                    hp_max = g.hit_points_max;
+                }
+            }
+        }
+
+        // Read live level score & combo from `YAM_GenGratificator` if present in the level.
+        let mut live_level_score = self.game_flow.save.current_env_score();
+        let mut combo_points = 0;
+        if let Some(grat) = self
+            .actors
+            .iter()
+            .find(|a| a.model.as_deref() == Some("YAM_GenGratificator") || a.name.starts_with("YAM_GenGratificator"))
+        {
+            if let Some(mind) = &grat.mind {
+                if let Some(v) = mind.vars.get(36) {
+                    let s = v.int();
+                    if s > 0 {
+                        live_level_score = s;
+                    }
+                }
+                if let Some(v) = mind.vars.get(42) {
+                    let c = v.int();
+                    if c > 0 {
+                        combo_points = c;
+                    }
+                }
+            }
+        }
+
+        // Find an active damaged/nearby enemy for the target health bar.
+        let mut target_name = None;
+        let mut target_hp = 0;
+        let mut target_hp_max = 0;
+        if let Some(main) = self.main_actor {
+            let main_pos = self.actors[main].position();
+            let mut best: Option<(f32, &crate::Actor)> = None;
+            for (idx, a) in self.actors.iter().enumerate() {
+                if idx == main || !a.active || a.hit_points_max <= 0 || a.hit_points <= 0 {
+                    continue;
+                }
+                if a.name.eq_ignore_ascii_case("global") || a.name.eq_ignore_ascii_case("stdcamer") {
+                    continue;
+                }
+                // Only show target bar for damaged enemies or nearby bosses/hoodlums (< 22u).
+                let damaged = a.hit_points < a.hit_points_max;
+                let dist = a.position().distance(main_pos);
+                if dist > 22.0 || (!damaged && dist > 12.0) {
+                    continue;
+                }
+                // Require the actor to actually have an exchange/combat presence.
+                if a.zones.is_none() {
+                    continue;
+                }
+                let score = if damaged { dist * 0.25 } else { dist };
+                if best.is_none_or(|(bd, _)| score < bd) {
+                    best = Some((score, a));
+                }
+            }
+            if let Some((_, enemy)) = best {
+                target_name = Some(enemy.family.clone().unwrap_or_else(|| enemy.name.clone()));
+                target_hp = enemy.hit_points;
+                target_hp_max = enemy.hit_points_max;
+            }
+        }
+
+        let texts = self.game_flow.texts.values().filter(|t| t.alpha > 0.01 && !t.text.is_empty()).cloned().collect();
+
+        HudSnapshot {
+            hp,
+            hp_max,
+            score_total: self.game_flow.save.total_score().max(live_level_score),
+            score_level: live_level_score,
+            combo_points,
+            cages_total: self.game_flow.save.total_cages(),
+            cages_level: self.game_flow.save.current_env_cages(),
+            target_name,
+            target_hp,
+            target_hp_max,
+            texts,
+            screen_fade: self.effects.screen_fade,
+        }
+    }
+
+    fn assign_text_target(&mut self, ai: &Ai, target: &Tree, text: String, cx: Cx) {
+        if target.node.kind == NodeKind::TextRef {
+            let idx = target.node.param as usize;
+            if idx >= self.texts.len() && idx < 65536 {
+                self.texts.resize_with(idx + 1, || std::sync::Arc::from(""));
+            }
+            if let Some(slot) = self.texts.get_mut(idx) {
+                *slot = std::sync::Arc::from(text);
+            }
+        } else {
+            self.assign(ai, target, Value::text(&text), cx);
+        }
+    }
+
+    /// Handle AST-writing game-flow / text / array procedures before generic
+    /// argument evaluation. Returns `true` if handled.
+    pub(crate) fn game_flow_ast_procedure(&mut self, name: &str, ai: &Ai, t: &Tree, cx: Cx) -> bool {
+        let scope = Cx::of(cx.scope);
+        match name {
+            "IntToText" => {
+                if let (Some(dst), Some(val_tree)) = (t.children.first(), t.children.get(1)) {
+                    let n = self.eval(ai, val_tree, scope).int();
+                    self.assign_text_target(ai, dst, n.to_string(), cx);
+                }
+                true
+            }
+            "FloatToText" => {
+                if let (Some(dst), Some(val_tree)) = (t.children.first(), t.children.get(1)) {
+                    let v = self.eval(ai, val_tree, scope).float();
+                    let dec = t.children.get(2).map_or(2, |c| self.eval(ai, c, scope).int().clamp(0, 6)) as usize;
+                    self.assign_text_target(ai, dst, format!("{v:.dec$}"), cx);
+                }
+                true
+            }
+            "FormateTexte" => {
+                if let (Some(a_t), Some(b_t), Some(dst)) = (t.children.first(), t.children.get(1), t.children.get(2)) {
+                    let a = text_of(&self.eval(ai, a_t, scope));
+                    let b = text_of(&self.eval(ai, b_t, scope));
+                    let combined = if a.contains("%s") { a.replacen("%s", &b, 1) } else { format!("{a}{b}") };
+                    self.assign_text_target(ai, dst, combined, cx);
+                }
+                true
+            }
+            "FormateTexteTime" => {
+                if let (Some(fmt_t), Some(val_t), Some(dst)) = (t.children.first(), t.children.get(1), t.children.get(2)) {
+                    let fmt = text_of(&self.eval(ai, fmt_t, scope));
+                    let val = self.eval(ai, val_t, scope).int();
+                    self.assign_text_target(ai, dst, format_time_template(&fmt, val), cx);
+                }
+                true
+            }
+            "CreateTextWithParamFormat" => {
+                if let (Some(dst), Some(fmt_t), Some(val_t)) = (t.children.first(), t.children.get(1), t.children.get(2)) {
+                    let fmt = text_of(&self.eval(ai, fmt_t, scope));
+                    let val = self.eval(ai, val_t, scope).int();
+                    self.assign_text_target(ai, dst, format_time_template(&fmt, val), cx);
+                }
+                true
+            }
+            "SetBooleanInArray" => {
+                // `SetBooleanInArray(array_target, index, bool_val)`
+                if let (Some(arr_t), Some(idx_t), Some(val_t)) = (t.children.first(), t.children.get(1), t.children.get(2)) {
+                    let idx = self.eval(ai, idx_t, scope).int();
+                    let val = Value::Bool(self.eval(ai, val_t, scope).truthy());
+                    self.assign_array_element(ai, arr_t, idx, val, cx);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn assign_array_element(&mut self, ai: &Ai, arr_target: &Tree, idx: i32, val: Value, cx: Cx) {
+        let Ok(i) = usize::try_from(idx) else { return };
+        let (owner, var_idx) = match arr_target.node.kind {
+            NodeKind::DsgVarRef | NodeKind::DsgVar => (cx.scope, arr_target.node.param as usize),
+            NodeKind::Operator if arr_target.node.name() == Some("Operator_Dot") => {
+                let Some(lhs) = arr_target.children.first() else { return };
+                let Some(rhs) = arr_target.children.get(1) else { return };
+                let lhs_val = self.eval(ai, lhs, Cx::of(cx.scope));
+                let Some(owner) = self.actor_of_value(&lhs_val) else { return };
+                (owner, rhs.node.param as usize)
+            }
+            _ => return,
+        };
+        if let Some(mind) = self.actors[owner].mind.as_mut() {
+            if let Some(Value::Array(items)) = mind.vars.get_mut(var_idx) {
+                if i < items.len() {
+                    items[i] = val;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn game_flow_function(&self, name: &str, args: &[Value]) -> Option<Value> {
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
+        Some(match name {
+            "SAV2_GetValue" => {
+                let key = text_of(&arg(0));
+                Value::Int(self.game_flow.save.scalars.get(&key).copied().unwrap_or(0))
+            }
+            "SAV2_GetValueIndex" => {
+                let key = text_of(&arg(0));
+                let idx = usize::try_from(arg(1).int()).ok();
+                let v = idx
+                    .and_then(|i| self.game_flow.save.arrays.get(&key)?.get(i).copied())
+                    .unwrap_or(0);
+                Value::Int(v)
+            }
+            "SAV2_DoVarsNeedToBeSet" => {
+                // True (1) when no saved state exists yet so init scripts populate defaults.
+                let empty = self.game_flow.save.scalars.is_empty() && self.game_flow.save.arrays.is_empty();
+                Value::Int(if empty { 1 } else { 0 })
+            }
+            "R3GetScore" => {
+                let idx = usize::try_from(arg(0).int()).ok();
+                Value::Int(idx.and_then(|i| self.game_flow.save.scores.get(i).copied()).unwrap_or(0))
+            }
+            "R3GetNbCage" => {
+                let idx = usize::try_from(arg(0).int()).ok();
+                Value::Int(idx.and_then(|i| self.game_flow.save.cages.get(i).copied()).unwrap_or(0))
+            }
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn game_flow_procedure(&mut self, name: &str, args: &[Value], _me: ActorId) -> bool {
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
+        match name {
+            // --- Level & menu transitions ---
+            "ChangeMap" => {
+                let target = text_of(&arg(0)).trim().to_string();
+                if !target.is_empty() {
+                    self.game_flow.pending_map = Some(target);
+                }
+            }
+            "PlayVideoAfterLevel" => self.game_flow.play_video_after_level = true,
+            "Begin2DMenu" => self.game_flow.menu_request = Some(MenuRequest::Main),
+            "Begin2DMenuStart" => self.game_flow.menu_request = Some(MenuRequest::Start),
+            "Begin2DMenuPhoto" => self.game_flow.menu_request = Some(MenuRequest::Photo),
+            "Begin2DMenuBonus" => self.game_flow.menu_request = Some(MenuRequest::Bonus),
+            "Begin2DMenuBonusExit" => self.game_flow.menu_request = Some(MenuRequest::BonusExit),
+
+            // --- Save variables (`SAV2_*`) ---
+            "SAV2_SetValue" | "SAV2_AddSingleValueForSave" => {
+                let key = text_of(&arg(0));
+                if !key.is_empty() {
+                    self.game_flow.save.scalars.insert(key, arg(1).int());
+                    self.game_flow.save.dirty = true;
+                }
+            }
+            "SAV2_SetValueIndex" => {
+                let key = text_of(&arg(0));
+                if !key.is_empty() {
+                    if let Ok(idx) = usize::try_from(arg(1).int()) {
+                        if idx < 4096 {
+                            let entry = self.game_flow.save.arrays.entry(key).or_default();
+                            if entry.len() <= idx {
+                                entry.resize(idx + 1, 0);
+                            }
+                            entry[idx] = arg(2).int();
+                            self.game_flow.save.dirty = true;
+                        }
+                    }
+                }
+            }
+            "SAV2_AddArrayForSave" => {
+                let key = text_of(&arg(0));
+                if !key.is_empty() {
+                    if let Value::Array(items) = arg(1) {
+                        let vals = items.into_iter().map(|v| v.int()).collect();
+                        self.game_flow.save.arrays.insert(key, vals);
+                        self.game_flow.save.dirty = true;
+                    }
+                }
+            }
+            "SAV2_AutoSaveOnDisk" => {
+                self.game_flow.save.dirty = true;
+            }
+
+            // --- Rayman 3 campaign progression (`R3Set*`) ---
+            "R3SetScore" => {
+                if let Ok(idx) = usize::try_from(arg(0).int()) {
+                    if let Some(slot) = self.game_flow.save.scores.get_mut(idx) {
+                        *slot = arg(1).int();
+                        self.game_flow.save.dirty = true;
+                    }
+                }
+            }
+            "R3SetNbCage" => {
+                if let Ok(idx) = usize::try_from(arg(0).int()) {
+                    if let Some(slot) = self.game_flow.save.cages.get_mut(idx) {
+                        *slot = arg(1).int();
+                        self.game_flow.save.dirty = true;
+                    }
+                }
+            }
+            "R3SetCurrentEnvNumber" => {
+                self.game_flow.save.current_env = arg(0).int();
+                self.game_flow.save.dirty = true;
+            }
+            "R3SetNbCineOpen" => {
+                self.game_flow.save.cine_open = arg(0).int();
+                self.game_flow.save.dirty = true;
+            }
+            "R3SetNbBonusOpen" => {
+                self.game_flow.save.bonus_open = arg(0).int();
+                self.game_flow.save.dirty = true;
+            }
+            "R3SetAutoSave" => {
+                self.game_flow.save.auto_save_enabled = arg(0).truthy();
+            }
+            "R3SetEndOfGame" => {
+                self.game_flow.save.end_of_game = arg(0).truthy();
+                self.game_flow.save.dirty = true;
+            }
+
+            // --- On-screen HUD text (`JffTxt_*`) ---
+            "JffTxt_Affiche" | "JffTxt_AffichePadInitPause" => {
+                let slot = arg(0).int();
+                let pos = arg(1).vector();
+                let raw = text_of(&arg(2));
+                let raw_alpha = arg(3).float();
+                let (text, align) = clean_game_text(&raw);
+                if text.is_empty() {
+                    self.game_flow.texts.remove(&slot);
+                } else {
+                    let alpha = (raw_alpha / 255.0).clamp(0.0, 1.0);
+                    let color = self
+                        .game_flow
+                        .text_colors
+                        .get(&slot)
+                        .copied()
+                        .unwrap_or(self.game_flow.default_text_color);
+                    self.game_flow.texts.insert(
+                        slot,
+                        HudText {
+                            slot,
+                            pos: [pos.x, pos.y],
+                            size: if pos.z > 0.5 { pos.z } else { 10.0 },
+                            text,
+                            align,
+                            alpha,
+                            color,
+                            ttl: 0.15,
+                        },
+                    );
+                }
+            }
+            "JffTxt_Extend" => {
+                // `JffTxt_Extend(slot, mode, val)`: mode 0 clears the slot.
+                let slot = arg(0).int();
+                if arg(1).int() == 0 {
+                    self.game_flow.texts.remove(&slot);
+                    self.game_flow.fade_targets.remove(&slot);
+                }
+            }
+            "JffTxt_SetColor" => {
+                let slot = arg(0).int();
+                let rgb = [
+                    arg(1).int().clamp(0, 255) as u8,
+                    arg(2).int().clamp(0, 255) as u8,
+                    arg(3).int().clamp(0, 255) as u8,
+                ];
+                self.game_flow.text_colors.insert(slot, rgb);
+                if let Some(t) = self.game_flow.texts.get_mut(&slot) {
+                    t.color = rgb;
+                }
+            }
+            "ChangeTextDefaultColor" => {
+                self.game_flow.default_text_color = [
+                    arg(0).int().clamp(0, 255) as u8,
+                    arg(1).int().clamp(0, 255) as u8,
+                    arg(2).int().clamp(0, 255) as u8,
+                ];
+            }
+            "JffTxt_DoFadeIn" => {
+                self.game_flow.fade_targets.insert(arg(0).int(), 1.0);
+            }
+            "JffTxt_DoFadeOut" => {
+                self.game_flow.fade_targets.insert(arg(0).int(), 0.0);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn text_of(v: &Value) -> String {
+    match v {
+        Value::Text(s) => s.to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) => format!("{f}"),
+        _ => String::new(),
+    }
+}

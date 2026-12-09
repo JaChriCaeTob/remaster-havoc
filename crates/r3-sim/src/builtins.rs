@@ -121,6 +121,9 @@ impl World {
             }
             return Value::Bool(true);
         }
+        if self.game_flow_ast_procedure(name, ai, t, cx) {
+            return Value::Void;
+        }
         let args = self.args(ai, t, cx);
         let me = cx.me;
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
@@ -190,6 +193,9 @@ impl World {
         if name == "TernOp" {
             let pick = if t.children.first().is_some_and(|c| self.eval(ai, c, scope).truthy()) { 1 } else { 2 };
             return t.children.get(pick).map_or(Value::Void, |c| self.eval(ai, c, scope));
+        }
+        if self.game_flow_ast_procedure(name, ai, t, cx) {
+            return Value::Void;
         }
         let args = self.args(ai, t, cx);
         let me = cx.me;
@@ -350,6 +356,7 @@ impl World {
                 .or_else(|| self.cheap_function(other, &args, me))
                 .or_else(|| self.camera_function(other, &args))
                 .or_else(|| self.sound_function(other, &args))
+                .or_else(|| self.game_flow_function(other, &args))
             {
                 Some(v) => v,
                 None => {
@@ -375,6 +382,9 @@ impl World {
                     }
                 }
             }
+            return Value::Void;
+        }
+        if self.game_flow_ast_procedure(name, ai, t, cx) {
             return Value::Void;
         }
         let args = self.args(ai, t, cx);
@@ -510,6 +520,7 @@ impl World {
                     && !self.cheap_procedure(other, &args)
                     && !self.camera_procedure(other, &args, me)
                     && !self.sound_procedure(other, &args, me)
+                    && !self.game_flow_procedure(other, &args, me)
                 {
                     // physics, camera, sound, text on screen...
                     self.missing("Procedure", other);
