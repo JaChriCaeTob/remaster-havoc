@@ -132,6 +132,7 @@ pub struct Effects {
     /// Screen fade amount (`0.0` clear .. `1.0` full black, driven by `LaunchAGO(262, ...)`).
     pub screen_fade: f32,
     pub screen_fade_target: f32,
+    pub screen_fade_speed: f32,
     pub last_handle: i32,
     next_handle: i32,
     /// Launches of kinds not done yet, by kind.
@@ -146,6 +147,7 @@ impl Default for Effects {
             hud_sprites: Vec::new(),
             screen_fade: 0.0,
             screen_fade_target: 0.0,
+            screen_fade_speed: 2.0,
             last_handle: 0,
             next_handle: 1,
             missed: Default::default(),
@@ -226,11 +228,22 @@ impl Effects {
             return true;
         }
 
-        // Screen fade (`LaunchAGO(262, vec(mode, ...), ..., val)`): fade to black
-        // before map transitions (`position.x > 0.5`) or fade back in (`0`).
+        // Screen fade (`LaunchAGO(262, vec(dir, ...), ..., duration_secs)`):
+        // `position.x == 0`: fade in from black to clear over `value` seconds;
+        // `position.x >= 0.5`: fade to black over `value` seconds.
         if kind == 262 {
             self.alloc_handle();
-            self.screen_fade_target = if position.x > 0.5 || value > 0.5 { 1.0 } else { 0.0 };
+            let to_black = position.x >= 0.5;
+            if value <= 0.001 {
+                self.screen_fade = if to_black { 1.0 } else { 0.0 };
+                self.screen_fade_target = self.screen_fade;
+            } else {
+                if !to_black && self.screen_fade <= 0.01 {
+                    self.screen_fade = 1.0;
+                }
+                self.screen_fade_target = if to_black { 1.0 } else { 0.0 };
+                self.screen_fade_speed = 1.0 / value.max(0.05);
+            }
             return true;
         }
 
@@ -309,7 +322,7 @@ impl Effects {
     /// Ages the trails and particles by `dt` seconds.
     pub fn update(&mut self, dt: f32) {
         // Screen fade ramp.
-        let fade_speed = 2.0;
+        let fade_speed = self.screen_fade_speed.max(0.1);
         if self.screen_fade < self.screen_fade_target {
             self.screen_fade = (self.screen_fade + fade_speed * dt).min(self.screen_fade_target);
         } else if self.screen_fade > self.screen_fade_target {

@@ -19,7 +19,7 @@ use r3_data::level::geometry::{Material, StaticGeometry};
 use r3_data::level::ai::Ai;
 use r3_data::level::character::Characters;
 use r3_data::sound::{AudioArchives, SoundBank};
-use r3_sim::World;
+use r3_sim::{MenuRequest, SaveState, World};
 use r3_data::level::sector::Sector;
 use r3_data::level::Level;
 
@@ -43,8 +43,10 @@ use crate::ui::theme::*;
 
 /// What the viewer asks the application to do.
 pub enum ViewAction {
-    /// Back to the menu.
-    Close,
+    /// Back to the menu, carrying the latest save state.
+    Close(Option<SaveState>),
+    /// Seamless level transition requested by `ChangeMap`.
+    ChangeLevel { name: String, play: bool, save: SaveState },
 }
 
 struct Loaded {
@@ -105,13 +107,27 @@ pub struct LevelView {
     /// Native audio playback engine for this level.
     audio: Option<AudioEngine>,
     data_dir: PathBuf,
+    /// Available level names (for validating `ChangeMap` targets).
+    available_levels: Vec<String>,
+    /// Persistent save state injected into `World` once loaded.
+    initial_save: Option<SaveState>,
+    /// Last time progress was saved to disk (for the brief HUD toast).
+    last_saved: Option<Instant>,
+    /// Pending level/menu transition detected in `update()`, returned from `ui()`.
+    pending_action: Option<ViewAction>,
+    /// Show the developer telemetry panel in play mode (toggled with F3).
+    show_debug_hud: bool,
 }
 
 impl LevelView {
-    pub fn open(name: &str, data: &GameData, assets: Arc<Assets>) -> LevelView {
+    pub fn open_with_save(name: &str, data: &GameData, assets: Arc<Assets>, mut save: SaveState) -> LevelView {
         let (tx, rx) = channel();
         let dir = data.dir.clone();
         let data_dir = dir.clone();
+        let available_levels: Vec<String> = data.levels.clone();
+        if !name.to_ascii_lowercase().starts_with("menu") {
+            save.last_level = Some(name.to_owned());
+        }
         let archives: Vec<_> = data.archives.iter().filter(|(n, _)| n.starts_with("tex32")).cloned().collect();
         let level_name = name.to_owned();
         let worker_archives = archives.clone();
@@ -151,6 +167,11 @@ impl LevelView {
             last_play_pos: None,
             audio: None,
             data_dir,
+            available_levels,
+            initial_save: Some(save),
+            last_saved: None,
+            pending_action: None,
+            show_debug_hud: false,
         }
     }
 
@@ -297,13 +318,58 @@ impl LevelView {
                 audio.set_user_settings(audio_settings);
                 audio.update(world, self.camera.position, self.camera.right());
             }
+            if let Some(world) = scene.world_mut() {
+                // Persist save state when scripts update progress or request autosave.
+                if world.game_flow.save.dirty {
+                    if !self.name.to_ascii_lowercase().starts_with("menu") {
+                        world.game_flow.save.last_level = Some(self.name.clone());
+                    }
+                    world.game_flow.save.dirty = false;
+                    if crate::save::save(&world.game_flow.save) {
+                        self.last_saved = Some(Instant::now());
+                    }
+                }
+                // Check for script-driven map transitions (`ChangeMap`) or 2D menu calls.
+                if self.pending_action.is_none() {
+                    if let Some(target) = world.game_flow.take_pending_map() {
+                        let save = world.save_state().clone();
+                        let matched = self
+                            .available_levels
+                            .iter()
+                            .find(|l| l.eq_ignore_ascii_case(&target))
+                            .cloned();
+                        let is_menu = target.to_ascii_lowercase().starts_with("menu");
+                        if is_menu {
+                            log::info!("{}: script requested menu map `{target}` -> returning to menu", self.name);
+                            self.pending_action = Some(ViewAction::Close(Some(save)));
+                        } else if let Some(next_name) = matched {
+                            log::info!("{}: script ChangeMap -> `{next_name}`", self.name);
+                            self.pending_action = Some(ViewAction::ChangeLevel {
+                                name: next_name,
+                                play: self.play.is_some(),
+                                save,
+                            });
+                        } else {
+                            log::warn!("{}: script ChangeMap target `{target}` not found in game data", self.name);
+                        }
+                    } else if let Some(req) = world.game_flow.take_menu_request() {
+                        if matches!(req, MenuRequest::Main | MenuRequest::BonusExit) {
+                            log::info!("{}: script requested {req:?} -> returning to menu", self.name);
+                            self.pending_action = Some(ViewAction::Close(Some(world.save_state().clone())));
+                        }
+                    }
+                }
+            }
             let wind = self.wind.as_ref().map_or(WindUniform::CALM, |w| w.uniform());
             scene.update_cloth(queue, dt, self.shown.elapsed().as_secs_f32(), &wind, self.camera.position);
         }
         if let State::Loading(rx) = &self.state {
             match rx.try_recv() {
                 Ok(Ok(loaded)) => {
-                    let scene = LevelScene::upload(device, queue, renderer, loaded.data);
+                    let mut scene = LevelScene::upload(device, queue, renderer, loaded.data);
+                    if let (Some(save), Some(world)) = (self.initial_save.take(), scene.world_mut()) {
+                        world.load_save(save);
+                    }
                     log::info!(
                         "{}: {} triangles ({} plants, {} pieces of cloth), {} draws ({} reflective surfaces), {} characters, loaded in {} ms",
                         self.name,
@@ -447,7 +513,8 @@ impl LevelView {
             }
         }
         if esc {
-            action = Some(ViewAction::Close);
+            let save = self.scene().and_then(|s| s.world()).map(|w| w.save_state().clone());
+            action = Some(ViewAction::Close(save));
         }
         if response.dragged() {
             let d = response.drag_delta();
@@ -528,7 +595,14 @@ impl LevelView {
         let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
         let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
         panel(at, vec![(hint, 0.0)]);
-        action
+        if let State::Ready(scene) = &self.state {
+            if let Some(world) = scene.world() {
+                let hud = world.hud_snapshot();
+                let toast = self.last_saved.map_or(0.0, |t| (1.0 - (t.elapsed().as_secs_f32() - 1.5).max(0.0) / 0.8).clamp(0.0, 1.0));
+                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast);
+            }
+        }
+        self.pending_action.take().or(action)
     }
 
     /// A frame of playing: the keys go to the game, the camera follows Rayman.
@@ -609,42 +683,63 @@ impl LevelView {
 
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
-        let pad = 18.0;
-        let mut lines = vec![format!("Playing Rayman · at {:.1}, {:.1}, {:.1} · speed {:.1}", position.x, position.y, position.z, Vec3::new(speed.x, speed.y, 0.0).length())];
-        if let Some(world) = scene.world() {
-            if let Some(a) = world.main_actor {
-                let r = &world.actors[a].motion.report;
-                let touching: Vec<&str> = [(r.ground.is_some(), "ground"), (r.wall.is_some(), "wall"), (r.ceiling.is_some(), "ceiling"), (r.water.is_some(), "water")].iter().filter(|t| t.0).map(|t| t.1).collect();
-                lines.push(if touching.is_empty() { "In the air".to_owned() } else { format!("Touching {}", touching.join(", ")) });
-            }
-            if now_scripted {
-                lines.push("Cutscene camera (cinemascope)".to_owned());
-            }
+        if ui.input(|i| i.key_pressed(Key::F3)) {
+            self.show_debug_hud = !self.show_debug_hud;
         }
-        let backdrop = NIGHT.gamma_multiply(0.72);
-        let panel = |pos: egui::Pos2, galleys: Vec<(std::sync::Arc<egui::Galley>, f32)>| {
-            let height: f32 = galleys.iter().map(|(g, gap)| g.size().y + gap).sum();
-            let width = galleys.iter().map(|(g, _)| g.size().x).fold(0.0, f32::max);
-            let rect = egui::Rect::from_min_size(pos, egui::vec2(width, height)).expand2(egui::vec2(12.0, 8.0));
-            painter.rect_filled(rect, 10.0, backdrop);
-            let mut y = pos.y;
-            for (g, gap) in galleys {
-                let h = g.size().y;
-                painter.galley(egui::pos2(pos.x, y), g, MIST);
-                y += h + gap;
+        let cinemascope = scene.world().is_some_and(|w| w.cinemascope);
+        if cinemascope {
+            let bar_h = screen.height() * 0.10;
+            painter.rect_filled(egui::Rect::from_min_max(screen.min, egui::pos2(screen.max.x, screen.min.y + bar_h)), 0.0, egui::Color32::BLACK);
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(screen.min.x, screen.max.y - bar_h), screen.max), 0.0, egui::Color32::BLACK);
+        }
+        if let Some(world) = scene.world() {
+            let hud = world.hud_snapshot();
+            let toast = self.last_saved.map_or(0.0, |t| (1.0 - (t.elapsed().as_secs_f32() - 1.5).max(0.0) / 0.8).clamp(0.0, 1.0));
+            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast);
+        }
+        if self.show_debug_hud {
+            let pad = 18.0;
+            let mut lines = vec![format!("Playing Rayman · at {:.1}, {:.1}, {:.1} · speed {:.1}", position.x, position.y, position.z, Vec3::new(speed.x, speed.y, 0.0).length())];
+            if let Some(world) = scene.world() {
+                if let Some(a) = world.main_actor {
+                    let r = &world.actors[a].motion.report;
+                    let touching: Vec<&str> = [(r.ground.is_some(), "ground"), (r.wall.is_some(), "wall"), (r.ceiling.is_some(), "ceiling"), (r.water.is_some(), "water")].iter().filter(|t| t.0).map(|t| t.1).collect();
+                    lines.push(if touching.is_empty() { "In the air".to_owned() } else { format!("Touching {}", touching.join(", ")) });
+                }
+                if now_scripted {
+                    lines.push("Cutscene camera (cinemascope)".to_owned());
+                }
             }
-        };
-        let mut top = vec![(painter.layout_no_wrap(self.name.clone(), display(30.0), MIST), 4.0)];
-        top.extend(lines.into_iter().map(|l| (painter.layout_no_wrap(l, body(14.0), LILAC), 2.0)));
-        panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 8.0), top);
-        let hint = "Mouse to look · WASD to move · Space jump · Left click shoot · Right click or Shift strafe · C crouch · wheel zooms · P or Esc free camera";
-        let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
-        let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
-        panel(at, vec![(hint, 0.0)]);
+            let backdrop = NIGHT.gamma_multiply(0.72);
+            let panel = |pos: egui::Pos2, galleys: Vec<(std::sync::Arc<egui::Galley>, f32)>| {
+                let height: f32 = galleys.iter().map(|(g, gap)| g.size().y + gap).sum();
+                let width = galleys.iter().map(|(g, _)| g.size().x).fold(0.0, f32::max);
+                let rect = egui::Rect::from_min_size(pos, egui::vec2(width, height)).expand2(egui::vec2(12.0, 8.0));
+                painter.rect_filled(rect, 10.0, backdrop);
+                let mut y = pos.y;
+                for (g, gap) in galleys {
+                    let h = g.size().y;
+                    painter.galley(egui::pos2(pos.x, y), g, MIST);
+                    y += h + gap;
+                }
+            };
+            let mut top = vec![(painter.layout_no_wrap(self.name.clone(), display(24.0), MIST), 4.0)];
+            top.extend(lines.into_iter().map(|l| (painter.layout_no_wrap(l, body(14.0), LILAC), 2.0)));
+            panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 64.0), top);
+        }
+        if !cinemascope {
+            let pad = 14.0;
+            let hint = "WASD move · Space jump · Click shoot · Shift/RMB strafe · C crouch · F3 debug · P/Esc free camera";
+            let hint = painter.layout_no_wrap(hint.to_owned(), body(13.0), LILAC.gamma_multiply(0.85));
+            let at = screen.left_bottom() + egui::vec2(pad + 10.0, -pad - 6.0 - hint.size().y);
+            let rect = egui::Rect::from_min_size(at, hint.size()).expand2(egui::vec2(10.0, 5.0));
+            painter.rect_filled(rect, 8.0, NIGHT.gamma_multiply(0.55));
+            painter.galley(at, hint, MIST);
+        }
         if esc {
             self.stop_playing("pressed Esc");
         }
-        None
+        self.pending_action.take()
     }
 }
 

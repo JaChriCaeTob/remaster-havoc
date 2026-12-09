@@ -8,11 +8,13 @@ mod climate;
 mod data;
 mod fonts;
 mod gpu;
+mod hud;
 mod logging;
 mod modern;
 mod play;
 mod render;
 mod rework;
+mod save;
 mod settings;
 mod text;
 mod ui;
@@ -63,6 +65,7 @@ struct App {
     /// Fonts version the menus were last given.
     fonts_installed: Option<u64>,
     data: Result<GameData, String>,
+    save: r3_sim::SaveState,
     menu: ui::Menu,
     /// A level shown in 3D, in front of the menu.
     view: Option<viewer::LevelView>,
@@ -79,6 +82,7 @@ impl App {
             settings.game_dir = r3_data::install::guess();
         }
         let data = open_data(&settings);
+        let save = save::load();
         let assets = assets::AssetHub::new(settings.rework());
         let mut menu = ui::Menu::new(&settings);
         let mut dev = DevOptions::default();
@@ -103,7 +107,7 @@ impl App {
                         Ok(d) if d.levels.iter().any(|l| l.eq_ignore_ascii_case(&name)) => {
                             menu.open("levels", &data, &assets.current());
                             menu.select(&name);
-                            view = Some(viewer::LevelView::open(&name, d, assets.current()));
+                            view = Some(viewer::LevelView::open_with_save(&name, d, assets.current(), save.clone()));
                         }
                         Ok(_) => log::warn!("no level named {name}"),
                         Err(e) => log::warn!("{e}"),
@@ -162,7 +166,7 @@ impl App {
                 other => log::warn!("unknown option {other}"),
             }
         }
-        Self { settings, assets, fonts_installed: None, data, menu, view, running: None, dev, mouse_locked: false }
+        Self { settings, assets, fonts_installed: None, data, save, menu, view, running: None, dev, mouse_locked: false }
     }
 
     fn apply_display(&mut self) {
@@ -190,10 +194,10 @@ impl App {
         let mut actions = Vec::new();
         let mut view_action = None;
         let gpu_name = r.gpu.adapter_name.clone();
-        let (settings, data, menu, view) = (&mut self.settings, &self.data, &mut self.menu, &mut self.view);
+        let (settings, data, save, menu, view) = (&mut self.settings, &self.data, &self.save, &mut self.menu, &mut self.view);
         let mut output = r.egui.run_ui(raw_input, |ui| match view {
             Some(view) => view_action = view.ui(ui),
-            None => actions = menu.show(ui, settings, data, &assets, &gpu_name),
+            None => actions = menu.show(ui, settings, data, &assets, save, &gpu_name),
         });
         r.egui_input.handle_platform_output(&r.window, output.platform_output);
         let primitives = r.egui.tessellate(output.shapes, output.pixels_per_point);
@@ -260,8 +264,26 @@ impl App {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::wait_duration(d));
         }
 
-        if let Some(viewer::ViewAction::Close) = view_action {
-            self.view = None;
+        match view_action {
+            Some(viewer::ViewAction::Close(latest_save)) => {
+                if let Some(s) = latest_save {
+                    save::save(&s);
+                    self.save = s;
+                }
+                self.view = None;
+            }
+            Some(viewer::ViewAction::ChangeLevel { name, play, save: next_save }) => {
+                save::save(&next_save);
+                self.save = next_save.clone();
+                if let Ok(d) = &self.data {
+                    let mut next = viewer::LevelView::open_with_save(&name, d, assets.clone(), next_save);
+                    if play {
+                        next.request_play(false);
+                    }
+                    self.view = Some(next);
+                }
+            }
+            None => {}
         }
         let lock = self.view.as_ref().is_some_and(|v| v.wants_mouse_lock());
         if lock != self.mouse_locked {
@@ -283,7 +305,44 @@ impl App {
                 ui::Action::Quit => event_loop.exit(),
                 ui::Action::ViewLevel(name) => {
                     if let Ok(d) = &self.data {
-                        self.view = Some(viewer::LevelView::open(&name, d, assets.clone()));
+                        self.view = Some(viewer::LevelView::open_with_save(&name, d, assets.clone(), self.save.clone()));
+                    }
+                }
+                ui::Action::NewGame => {
+                    if let Ok(d) = &self.data {
+                        self.save = r3_sim::SaveState::default();
+                        let start = if d.levels.iter().any(|l| l.eq_ignore_ascii_case("intro_10")) {
+                            "intro_10"
+                        } else {
+                            d.levels.first().map(String::as_str).unwrap_or("wood_10")
+                        };
+                        self.save.last_level = Some(start.to_owned());
+                        save::save(&self.save);
+                        let mut v = viewer::LevelView::open_with_save(start, d, assets.clone(), self.save.clone());
+                        v.request_play(false);
+                        self.view = Some(v);
+                    }
+                }
+                ui::Action::ContinueGame => {
+                    if let Ok(d) = &self.data {
+                        let target = self
+                            .save
+                            .last_level
+                            .clone()
+                            .filter(|n| d.levels.iter().any(|l| l.eq_ignore_ascii_case(n)))
+                            .unwrap_or_else(|| "intro_10".to_owned());
+                        let mut v = viewer::LevelView::open_with_save(&target, d, assets.clone(), self.save.clone());
+                        v.request_play(false);
+                        self.view = Some(v);
+                    }
+                }
+                ui::Action::PlayLevel(name) => {
+                    if let Ok(d) = &self.data {
+                        if let Some(real) = d.levels.iter().find(|l| l.eq_ignore_ascii_case(&name)).cloned() {
+                            let mut v = viewer::LevelView::open_with_save(&real, d, assets.clone(), self.save.clone());
+                            v.request_play(false);
+                            self.view = Some(v);
+                        }
                     }
                 }
                 ui::Action::SettingsChanged => {

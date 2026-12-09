@@ -322,31 +322,34 @@ impl World {
             }
         }
 
-        // Find an active damaged/nearby enemy for the target health bar.
+        // Find an active visible damaged enemy (or Rayman's strafe lock-on
+        // target) for the target health bar.
         let mut target_name = None;
         let mut target_hp = 0;
         let mut target_hp_max = 0;
         if let Some(main) = self.main_actor {
             let main_pos = self.actors[main].position();
+            // Rayman stores his current lock-on target perso in DSG var 152 (or 147).
+            let locked_actor = self.actors[main]
+                .mind
+                .as_ref()
+                .and_then(|m| m.vars.get(152).or_else(|| m.vars.get(147)))
+                .and_then(|v| self.actor_of_value(v));
             let mut best: Option<(f32, &crate::Actor)> = None;
             for (idx, a) in self.actors.iter().enumerate() {
-                if idx == main || !a.active || a.hit_points_max <= 0 || a.hit_points <= 0 {
+                if idx == main || !a.active || !a.visible() || a.hit_points_max <= 0 || a.hit_points <= 0 {
                     continue;
                 }
-                if a.name.eq_ignore_ascii_case("global") || a.name.eq_ignore_ascii_case("stdcamer") {
-                    continue;
-                }
-                // Only show target bar for damaged enemies or nearby bosses/hoodlums (< 22u).
+                let is_locked = locked_actor == Some(idx);
                 let damaged = a.hit_points < a.hit_points_max;
+                if !is_locked && !damaged {
+                    continue;
+                }
                 let dist = a.position().distance(main_pos);
-                if dist > 22.0 || (!damaged && dist > 12.0) {
+                if dist > 30.0 {
                     continue;
                 }
-                // Require the actor to actually have an exchange/combat presence.
-                if a.zones.is_none() {
-                    continue;
-                }
-                let score = if damaged { dist * 0.25 } else { dist };
+                let score = if is_locked { dist * 0.1 } else { dist };
                 if best.is_none_or(|(bd, _)| score < bd) {
                     best = Some((score, a));
                 }

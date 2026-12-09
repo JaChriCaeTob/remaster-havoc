@@ -1,7 +1,4 @@
-//! Menus. Everything is drawn with egui over the (future) game view.
-//!
-//! The main menu only offers what works: the engine does not run levels yet,
-//! so there is no "play" entry until it does.
+//! Menus. Everything is drawn with egui over the game view.
 
 mod levels;
 mod textures;
@@ -27,13 +24,20 @@ pub enum Action {
     SettingsChanged,
     /// The game folder changed: reopen the data.
     ReloadData,
-    /// Show a level in 3D.
+    /// Show a level in 3D (free camera).
     ViewLevel(String),
+    /// Start playing a new campaign from the beginning (resets save).
+    NewGame,
+    /// Continue from the saved level & progress.
+    ContinueGame,
+    /// Jump straight into a level in play mode.
+    PlayLevel(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Home,
+    Play,
     Levels,
     Textures,
     Fonts,
@@ -41,7 +45,8 @@ enum Page {
     Quit,
 }
 
-const ENTRIES: [(&str, Page); 5] = [
+const ENTRIES: [(&str, Page); 6] = [
+    ("Play", Page::Play),
     ("Levels", Page::Levels),
     ("Textures", Page::Textures),
     ("Fonts", Page::Fonts),
@@ -84,12 +89,13 @@ impl Menu {
     /// Opens a page by name (developer option `--page`).
     pub fn open(&mut self, page: &str, data: &Result<GameData, String>, assets: &Arc<Assets>) {
         self.page = match page {
+            "play" => Page::Play,
             "levels" => Page::Levels,
             "textures" => Page::Textures,
             "fonts" => Page::Fonts,
             "options" => Page::Options,
             "data" => {
-                self.options_tab = 1;
+                self.options_tab = 2;
                 Page::Options
             }
             _ => Page::Home,
@@ -135,6 +141,7 @@ impl Menu {
         settings: &mut Settings,
         data: &Result<GameData, String>,
         assets: &Arc<Assets>,
+        save: &r3_sim::SaveState,
         gpu_name: &str,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -265,7 +272,12 @@ impl Menu {
             Pos2::new(screen.max.x - screen.width() * 0.06, screen.max.y - 80.0),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| match self.page {
-            Page::Home => home(ui, data, gpu_name),
+            Page::Home => home(ui, data, save, gpu_name),
+            Page::Play => {
+                if let Some(a) = play_page(ui, data, save) {
+                    actions.push(a);
+                }
+            }
             Page::Fonts => fonts_page(ui, assets),
             Page::Options => {
                 if let Some(a) = self.options(ui, settings, data) {
@@ -524,7 +536,70 @@ fn fonts_page(ui: &mut egui::Ui, assets: &Assets) {
     });
 }
 
-fn home(ui: &mut egui::Ui, data: &Result<GameData, String>, gpu_name: &str) {
+fn play_page(ui: &mut egui::Ui, data: &Result<GameData, String>, save: &r3_sim::SaveState) -> Option<Action> {
+    let mut action = None;
+    ui.add_space(100.0);
+    ui.label(egui::RichText::new("Play Rayman 3").font(display(46.0)));
+    ui.add_space(12.0);
+    match data {
+        Ok(_) => {
+            if crate::save::has_progress(save) {
+                let lvl = save.last_level.as_deref().unwrap_or("intro_10");
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Saved progress · {lvl} · Score {} · Cages {}",
+                        save.total_score(),
+                        save.total_cages()
+                    ))
+                    .color(ACCENT)
+                    .font(semibold(16.0)),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, &format!("Continue ({lvl})")).clicked() {
+                        action = Some(Action::ContinueGame);
+                    }
+                    if ui.button("New game").clicked() {
+                        action = Some(Action::NewGame);
+                    }
+                });
+            } else {
+                ui.label(
+                    egui::RichText::new("Starts at the Fairy Council (intro_10). Progress saves automatically as you play.")
+                        .color(LILAC),
+                );
+                ui.add_space(12.0);
+                if primary_button(ui, "New game").clicked() {
+                    action = Some(Action::NewGame);
+                }
+            }
+            ui.add_space(26.0);
+            ui.label(egui::RichText::new("Quick start").font(semibold(18.0)));
+            ui.label(egui::RichText::new("Jump straight into a chapter in play mode.").color(LILAC).font(body(14.0)));
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                for &(label, level) in &[
+                    ("Fairy Council", "intro_10"),
+                    ("Clearleaf Forest", "wood_10"),
+                    ("Bog of Murk", "swamp_60"),
+                    ("Land of the Livid Dead", "moor_00"),
+                    ("Desert of the Knaaren", "knaar_10"),
+                ] {
+                    if ui.button(label).clicked() {
+                        action = Some(Action::PlayLevel(level.to_owned()));
+                    }
+                }
+            });
+        }
+        Err(e) => {
+            ui.colored_label(BERRY, e);
+            ui.label(egui::RichText::new("Set the folder of your installed copy in Options → Game data.").color(LILAC));
+        }
+    }
+    action
+}
+
+fn home(ui: &mut egui::Ui, data: &Result<GameData, String>, save: &r3_sim::SaveState, gpu_name: &str) {
     ui.add_space(110.0);
     match data {
         Ok(d) => {
@@ -532,14 +607,21 @@ fn home(ui: &mut egui::Ui, data: &Result<GameData, String>, gpu_name: &str) {
             ui.label(egui::RichText::new(format!("{} levels", d.levels.len())).font(display(56.0)));
             ui.label(egui::RichText::new(format!("{} textures in {} archives", d.texture_count(), d.archives.len())));
             ui.label(egui::RichText::new(d.dir.display().to_string()).color(LILAC).font(body(14.0)));
-            ui.add_space(24.0);
-            ui.label(
-                egui::RichText::new(
-                    "The engine loads every level's scene graph, characters and texture lists, \
-                     but cannot show or run levels yet. Next up: level geometry and a free camera.",
-                )
-                .color(LILAC),
-            );
+            ui.add_space(20.0);
+            if crate::save::has_progress(save) {
+                let lvl = save.last_level.as_deref().unwrap_or("intro_10");
+                ui.label(
+                    egui::RichText::new(format!("Last played: {lvl} · Score {} · Cages {}", save.total_score(), save.total_cages()))
+                        .color(ACCENT),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(
+                        "Pick Play to start Rayman 3, or browse any level in Levels (press P inside a level to play).",
+                    )
+                    .color(LILAC),
+                );
+            }
         }
         Err(e) => {
             ui.label(egui::RichText::new("Game data not found").font(display(46.0)));
