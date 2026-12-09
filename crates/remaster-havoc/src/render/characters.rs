@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
 use r3_data::level::anim::AnimBank;
@@ -14,6 +15,7 @@ use r3_data::level::character::{CharacterModel, Characters, MorphTarget};
 use r3_data::level::memory::Ptr;
 use r3_data::level::scene::NodeId;
 use r3_data::level::Level;
+use r3_sim::ChannelOverride;
 
 use super::level::{LevelSceneData, TextureLookup, Vertex};
 use super::lighting::{sun_of, Lighting};
@@ -52,7 +54,7 @@ pub struct CharacterSceneData {
 
 /// What a character is doing: its state and how far into its animation, and
 /// where it stands once the simulation moves it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CharacterRuntime {
     /// The scene node it stands for: copies of a template share its node.
     node: NodeId,
@@ -71,6 +73,10 @@ pub struct CharacterRuntime {
     /// The animation a smooth change of state blends from: (animation,
     /// frame, how far the state's has taken over).
     blend_from: Option<(u16, f32, f32)>,
+    /// Bitmask of channels hidden via `DeactivateChannel(0..64)`.
+    hidden_channels: u64,
+    /// Per-channel transform overrides (`SetModuleAbsolutePosition`, `RotateModule*`, `ZoomModule`).
+    channel_overrides: Option<Arc<HashMap<i16, ChannelOverride>>>,
 }
 
 /// The most sub-animations drawn over a character's animation at once (the
@@ -79,13 +85,36 @@ const MAX_SUB_ANIMATIONS: usize = 4;
 
 impl CharacterRuntime {
     /// Takes over what the simulation says the character does.
-    pub fn set(&mut self, state: Option<Ptr>, frame: f32, transform: Mat4, visible: bool, internal_light: Option<(Vec3, Vec3, Vec3)>, sub_animations: &[(u16, f32, f32)], blend_from: Option<(u16, f32, f32)>) {
+    pub fn set(
+        &mut self,
+        state: Option<Ptr>,
+        frame: f32,
+        transform: Mat4,
+        visible: bool,
+        internal_light: Option<(Vec3, Vec3, Vec3)>,
+        sub_animations: &[(u16, f32, f32)],
+        blend_from: Option<(u16, f32, f32)>,
+        hidden_channels: u64,
+        channel_overrides: Option<Arc<HashMap<i16, ChannelOverride>>>,
+    ) {
         let mut subs = [None; MAX_SUB_ANIMATIONS];
         let latest = &sub_animations[sub_animations.len().saturating_sub(MAX_SUB_ANIMATIONS)..];
         for (slot, s) in subs.iter_mut().zip(latest) {
             *slot = Some(*s);
         }
-        *self = CharacterRuntime { node: self.node, model: self.model, state, frame, transform: Some(transform), visible, internal_light, sub_animations: subs, blend_from };
+        *self = CharacterRuntime {
+            node: self.node,
+            model: self.model,
+            state,
+            frame,
+            transform: Some(transform),
+            visible,
+            internal_light,
+            sub_animations: subs,
+            blend_from,
+            hidden_channels,
+            channel_overrides,
+        };
     }
 
     /// The scene node it stands for.
@@ -96,7 +125,7 @@ impl CharacterRuntime {
     /// A copy of this character placed at `transform` and made visible, for
     /// cheap character lists (`CreateCheapCharacterList`).
     pub fn at(&self, transform: Mat4) -> CharacterRuntime {
-        CharacterRuntime { transform: Some(transform), visible: true, ..*self }
+        CharacterRuntime { transform: Some(transform), visible: true, ..self.clone() }
     }
 }
 
@@ -176,7 +205,7 @@ impl CharacterSceneData {
 
     fn runtime(&self, model: Option<usize>, node: NodeId, visible: bool) -> CharacterRuntime {
         let state = model.map(|m| &self.characters[m]).and_then(|c| c.state.or_else(|| c.states.keys().next().copied()));
-        CharacterRuntime { node, model, state, frame: 0.0, transform: None, visible, internal_light: None, sub_animations: [None; MAX_SUB_ANIMATIONS], blend_from: None }
+        CharacterRuntime { node, model, state, frame: 0.0, transform: None, visible, internal_light: None, sub_animations: [None; MAX_SUB_ANIMATIONS], blend_from: None, hidden_channels: 0, channel_overrides: None }
     }
 
     /// A character for a copy of the template at `node`, hidden until the
@@ -238,10 +267,20 @@ impl CharacterSceneData {
             if let Some((ambient, direction, color)) = rt.internal_light {
                 lit.add_own_light(ambient, direction, color);
             }
+            let channel_world = |ch: &r3_data::level::anim::ChannelPose| -> Mat4 {
+                let base = character * Mat4::from_cols_array_2d(&ch.world);
+                match rt.channel_overrides.as_deref().and_then(|m| m.get(&ch.id)) {
+                    Some(ov) => ov.apply(base),
+                    None => base,
+                }
+            };
             for (ci, channel) in pose.channels.iter().enumerate() {
+                if (0..64).contains(&channel.id) && (rt.hidden_channels & (1u64 << channel.id)) != 0 {
+                    continue;
+                }
                 let Some(entry) = channel.object.and_then(|o| model.objects.get(o as usize).copied().flatten()) else { continue };
                 let Some(mesh) = self.meshes.get(&entry.mesh) else { continue };
-                let object = character * Mat4::from_cols_array_2d(&channel.world) * Mat4::from_scale(Vec3::from(entry.scale));
+                let object = channel_world(channel) * Mat4::from_scale(Vec3::from(entry.scale));
                 // per bone: mesh space to world
                 let skin: Vec<Mat4> = if mesh.bones.is_empty() {
                     vec![object]
@@ -249,7 +288,7 @@ impl CharacterSceneData {
                     let mut skin = vec![object; mesh.bones.len()];
                     for &(mesh_channel, bone, link) in &pose.bone_links {
                         if mesh_channel == ci && bone < mesh.bones.len() {
-                            skin[bone] = character * Mat4::from_cols_array_2d(&pose.channels[link].world) * mesh.bones[bone];
+                            skin[bone] = channel_world(&pose.channels[link]) * mesh.bones[bone];
                         }
                     }
                     skin

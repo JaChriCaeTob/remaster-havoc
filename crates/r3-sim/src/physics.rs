@@ -98,7 +98,7 @@ impl World {
             "PAD2_GetAnalogForce" => Value::Float(self.pad.force),
             "PAD2_GetTrueAnalogForce" => Value::Float(self.pad.true_force),
             "PAD2_GetRotationAngle" => Value::Float(self.pad.rotation),
-            "PAD2_GetPadSector" => Value::Int(0),
+            "PAD2_GetPadSector" => Value::Int(self.pad.sector),
             "PAD_GetHorizontalInvertion" | "PAD_GetVerticalInvertion" => Value::Int(0),
             "GetCollideMaterialType" => Value::Int(r.any().map_or(0, |t| t.flags as i32)),
             "GetCollideMaterialType2" => Value::Int(touch_of(&r, arg(0).int()).map_or(0, |t| t.flags as i32)),
@@ -263,7 +263,12 @@ impl World {
             "SetMechanicSpeedMax" => motion.overrides.speed_max = Some(arg(0).vector()),
             "ResetDynamicsWithCard" => motion.overrides = MechanicsOverride::default(),
             "MecSetScale" => actor.scale = Vec3::new(f(0), f(1), f(2)),
-            "MecSetHangingOff" | "MecSetHangingLimit" | "MecSetClimbSpeedLimit" | "MecSetSlideFactorXYZ" | "MecSetSlideFactorX" | "MecSetSlideFactorY" | "MecSetSlideFactorZ" | "MecSetBaseCoeff" | "MecSetWalkCoeff" | "SetMechanicSlide" | "SetMechanicRebound" => {}
+            "SetMechanicSlide" => motion.overrides.slide = Some(f(0)),
+            "MecSetSlideFactorX" => motion.overrides.slide_factor[0] = Some(f(0)),
+            "MecSetSlideFactorY" => motion.overrides.slide_factor[1] = Some(f(0)),
+            "MecSetSlideFactorZ" => motion.overrides.slide_factor[2] = Some(f(0)),
+            "MecSetSlideFactorXYZ" => motion.overrides.slide_factor = [Some(f(0)), Some(f(1)), Some(f(2))],
+            "MecSetHangingOff" | "MecSetHangingLimit" | "MecSetClimbSpeedLimit" | "MecSetBaseCoeff" | "MecSetWalkCoeff" | "SetMechanicRebound" => {}
             "ClearCollisionReport" => motion.report = CollisionReport::default(),
             // nothing remembered about the last character touched yet
             "ResetLastCollisionActor" => {}

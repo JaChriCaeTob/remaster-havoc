@@ -138,6 +138,10 @@ pub struct MechanicsOverride {
     pub gravity: Option<f32>,
     pub inertia: [Option<f32>; 3],
     pub speed_max: Option<Vec3>,
+    /// Slippery slope slide strength (`SetMechanicSlide`).
+    pub slide: Option<f32>,
+    /// Per-axis slide damping (`MecSetSlideFactorXYZ`).
+    pub slide_factor: [Option<f32>; 3],
 }
 
 impl MechanicsOverride {
@@ -356,6 +360,25 @@ impl Move<'_> {
                 if let Some(hit) = ground_under(centre) {
                     centre.z = hit.point.z + radius;
                     report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None });
+                }
+            }
+        }
+        // Slippery surfaces (surface::SLIDE, steep slope past card.slope_limit,
+        // or script SetMechanicSlide): accelerate downhill along the slope.
+        if let Some(ground) = report.ground {
+            let is_slide_mat = ground.flags & surface::SLIDE != 0;
+            let past_limit = m.slope_limit > 0.0 && ground.normal.z < m.slope_limit;
+            let forced_slide = o.slide.is_some_and(|s| s > 0.0);
+            if (is_slide_mat || past_limit || forced_slide) && ground.normal.z < 0.999 {
+                let n = ground.normal.normalize_or(Vec3::Z);
+                let down = Vec3::NEG_Z - n * Vec3::NEG_Z.dot(n);
+                let strength = o.slide.unwrap_or(if is_slide_mat { 0.85 } else { 0.55 }).clamp(0.0, 2.0);
+                let g = o.gravity.unwrap_or(m.gravity);
+                v += down * (g * strength * self.dt);
+                for k in 0..3 {
+                    if let Some(sf) = o.slide_factor[k] {
+                        v[k] *= sf.clamp(0.0, 1.0).powf(ticks);
+                    }
                 }
             }
         }

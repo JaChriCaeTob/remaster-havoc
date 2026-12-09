@@ -91,17 +91,65 @@ impl TrailClass {
     }
 }
 
+/// A generic 3D billboard effect launched via `LaunchAGO` (arrival swirl,
+/// lock-on crosshair, sparks, glows, ripples) and optionally updated/killed by
+/// handle (`AGO_GetHandle`, `AGO_ReInit`, `AGO_Kill`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParticleEffect {
+    pub handle: i32,
+    pub kind: i32,
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub material: Option<Ptr>,
+    pub size: f32,
+    pub color: [f32; 4],
+    pub age: f32,
+    pub lifetime: f32,
+    pub persistent: bool,
+}
+
+/// A 2D HUD sprite launched via `LaunchAGO(125, min_pct, max_pct_alpha, mat, slot)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HudSprite {
+    pub handle: i32,
+    pub slot: i32,
+    pub min_pct: [f32; 2],
+    pub max_pct: [f32; 2],
+    pub alpha: f32,
+    pub material: Option<Ptr>,
+    pub ttl: f32,
+}
+
 /// The effects playing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effects {
     pub trail_classes: [TrailClass; 2],
+    /// Short-lived and handle-tracked 3D billboard effects (swirls, lock-on
+    /// crosshairs, sparks, impact puffs).
+    pub particles: Vec<ParticleEffect>,
+    /// 2D HUD icons/bars drawn by `LaunchAGO(125, ...)`.
+    pub hud_sprites: Vec<HudSprite>,
+    /// Screen fade amount (`0.0` clear .. `1.0` full black, driven by `LaunchAGO(262, ...)`).
+    pub screen_fade: f32,
+    pub screen_fade_target: f32,
+    pub last_handle: i32,
+    next_handle: i32,
     /// Launches of kinds not done yet, by kind.
     pub missed: std::collections::BTreeMap<i32, u32>,
 }
 
 impl Default for Effects {
     fn default() -> Effects {
-        Effects { trail_classes: [TrailClass::new(10012, TrailLook::Across, 1.0 / 60.0), TrailClass::new(10014, TrailLook::Facing, 1.0 / 135.0)], missed: Default::default() }
+        Effects {
+            trail_classes: [TrailClass::new(10012, TrailLook::Across, 1.0 / 60.0), TrailClass::new(10014, TrailLook::Facing, 1.0 / 135.0)],
+            particles: Vec::new(),
+            hud_sprites: Vec::new(),
+            screen_fade: 0.0,
+            screen_fade_target: 0.0,
+            last_handle: 0,
+            next_handle: 1,
+            missed: Default::default(),
+        }
     }
 }
 
@@ -133,30 +181,154 @@ fn across(d: Vec3) -> [Vec3; 2] {
 }
 
 impl Effects {
-    /// `LaunchAGO`; false for kinds not done.
-    pub fn launch(&mut self, kind: i32, position: Vec3, direction: Vec3, material: Option<Ptr>, value: f32) -> bool {
-        let Some(class) = self.trail_classes.iter_mut().find(|c| c.kind == kind) else {
-            *self.missed.entry(kind).or_default() += 1;
-            return false;
-        };
-        let (slot, value) = if value < 0.0 { (1, -value) } else { (0, value) };
-        let look = class.look;
-        if class.trails[slot].points.is_empty() {
-            class.material = material;
-        }
-        let trail = &mut class.trails[slot];
-        trail.head = position;
-        trail.color = trail_color(value);
-        if trail.points.len() == POINTS {
-            trail.points.pop_front();
-        }
-        let axes = if look == TrailLook::Across { across(direction) } else { [Vec3::X, Vec3::Y] };
-        trail.points.push_back(TrailPoint { position, life: NEW, size: 0.0, axes, between: Vec::new() });
-        true
+    fn alloc_handle(&mut self) -> i32 {
+        let h = self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1).max(1);
+        self.last_handle = h;
+        h
     }
 
-    /// Ages the trails by `dt` seconds.
+    /// `LaunchAGO`; false for kinds not done.
+    pub fn launch(&mut self, kind: i32, position: Vec3, direction: Vec3, material: Option<Ptr>, value: f32) -> bool {
+        if let Some(class) = self.trail_classes.iter_mut().find(|c| c.kind == kind) {
+            let (slot, value) = if value < 0.0 { (1, -value) } else { (0, value) };
+            let look = class.look;
+            if class.trails[slot].points.is_empty() {
+                class.material = material;
+            }
+            let trail = &mut class.trails[slot];
+            trail.head = position;
+            trail.color = trail_color(value);
+            if trail.points.len() == POINTS {
+                trail.points.pop_front();
+            }
+            let axes = if look == TrailLook::Across { across(direction) } else { [Vec3::X, Vec3::Y] };
+            trail.points.push_back(TrailPoint { position, life: NEW, size: 0.0, axes, between: Vec::new() });
+            self.alloc_handle();
+            return true;
+        }
+
+        // 2D HUD sprite (`LaunchAGO(125, vec(x0,y0,0), vec(x1,y1,alpha), mat, slot)`).
+        if kind == 125 {
+            let handle = self.alloc_handle();
+            let slot = value.round() as i32;
+            let alpha = if direction.z > 0.0 { (direction.z / 255.0).clamp(0.0, 1.0) } else { 1.0 };
+            self.hud_sprites.retain(|s| s.slot != slot);
+            self.hud_sprites.push(HudSprite {
+                handle,
+                slot,
+                min_pct: [position.x, position.y],
+                max_pct: [direction.x, direction.y],
+                alpha,
+                material,
+                ttl: 0.12,
+            });
+            return true;
+        }
+
+        // Screen fade (`LaunchAGO(262, vec(mode, ...), ..., val)`): fade to black
+        // before map transitions (`position.x > 0.5`) or fade back in (`0`).
+        if kind == 262 {
+            self.alloc_handle();
+            self.screen_fade_target = if position.x > 0.5 || value > 0.5 { 1.0 } else { 0.0 };
+            return true;
+        }
+
+        // 3D billboard particles: arrival swirls (55, 68, 105), sparkles/auras
+        // (0, 2, 7, 27, 50, 60, 69, 10024, 10025), and lock-on markers.
+        if let Some((size, lifetime, color)) = particle_spec(kind, value) {
+            let handle = self.alloc_handle();
+            if self.particles.len() >= 192 {
+                self.particles.remove(0);
+            }
+            let vel = if matches!(kind, 55 | 68 | 105) { Vec3::new(0.0, 0.0, 0.6) } else { Vec3::ZERO };
+            self.particles.push(ParticleEffect {
+                handle,
+                kind,
+                position,
+                velocity: vel,
+                material,
+                size,
+                color,
+                age: 0.0,
+                lifetime,
+                persistent: false,
+            });
+            return true;
+        }
+
+        *self.missed.entry(kind).or_default() += 1;
+        false
+    }
+
+    /// `AGO_ReInit(handle, kind, pos, dir, mat, val)`: moves/refreshes an
+    /// active handle-tracked effect (used for lock-on crosshairs and beams).
+    pub fn reinit(&mut self, handle: i32, kind: i32, position: Vec3, direction: Vec3, material: Option<Ptr>, value: f32) {
+        if let Some(p) = self.particles.iter_mut().find(|p| p.handle == handle) {
+            p.position = position;
+            p.velocity = Vec3::ZERO;
+            p.age = 0.0;
+            if material.is_some() {
+                p.material = material;
+            }
+            p.persistent = true;
+            return;
+        }
+        if let Some(s) = self.hud_sprites.iter_mut().find(|s| s.handle == handle) {
+            s.min_pct = [position.x, position.y];
+            s.max_pct = [direction.x, direction.y];
+            s.ttl = 0.12;
+            if material.is_some() {
+                s.material = material;
+            }
+            return;
+        }
+        // If the handle wasn't created yet (or was recycled), spawn a persistent
+        // particle under that handle so lock-on crosshairs appear cleanly.
+        let (size, lifetime, color) = particle_spec(kind, value).unwrap_or((0.45, 0.5, [1.0, 0.9, 0.4, 0.9]));
+        self.particles.push(ParticleEffect {
+            handle,
+            kind,
+            position,
+            velocity: Vec3::ZERO,
+            material,
+            size,
+            color,
+            age: 0.0,
+            lifetime,
+            persistent: true,
+        });
+    }
+
+    /// `AGO_Kill(handle)`: removes a tracked effect immediately.
+    pub fn kill(&mut self, handle: i32) {
+        self.particles.retain(|p| p.handle != handle);
+        self.hud_sprites.retain(|s| s.handle != handle);
+    }
+
+    /// Ages the trails and particles by `dt` seconds.
     pub fn update(&mut self, dt: f32) {
+        // Screen fade ramp.
+        let fade_speed = 2.0;
+        if self.screen_fade < self.screen_fade_target {
+            self.screen_fade = (self.screen_fade + fade_speed * dt).min(self.screen_fade_target);
+        } else if self.screen_fade > self.screen_fade_target {
+            self.screen_fade = (self.screen_fade - fade_speed * dt).max(self.screen_fade_target);
+        }
+
+        // Age 2D HUD sprites.
+        for s in &mut self.hud_sprites {
+            s.ttl -= dt;
+        }
+        self.hud_sprites.retain(|s| s.ttl > 0.0);
+
+        // Age 3D billboard particles.
+        for p in &mut self.particles {
+            p.age += dt;
+            p.position += p.velocity * dt;
+        }
+        self.particles.retain(|p| p.persistent || p.age < p.lifetime);
+
         // in line between ticks: 4 for a tick of 1/60 s, the newest point being one
         let between = ((4.0 * dt * 60.0 + 0.5) as i32 - 1).clamp(0, 10) as usize;
         for class in &mut self.trail_classes {
@@ -211,8 +383,42 @@ impl Effects {
                 }
             }
         }
+        for p in &self.particles {
+            let t = if p.persistent { 0.0 } else { (p.age / p.lifetime.max(1e-3)).clamp(0.0, 1.0) };
+            let alpha = p.color[3] * (1.0 - t);
+            let scale = if p.persistent { p.size } else { p.size * (0.75 + 0.5 * (1.0 - t)) };
+            if alpha > 0.01 && scale > 0.005 {
+                out.push(Sprite {
+                    material: p.material,
+                    look: TrailLook::Facing,
+                    position: p.position,
+                    size: scale,
+                    axes: [Vec3::X, Vec3::Y],
+                    color: [p.color[0], p.color[1], p.color[2], alpha],
+                });
+            }
+        }
         out
     }
+}
+
+/// Visual parameters `(half_size, lifetime_secs, rgba)` for supported 3D
+/// `LaunchAGO` particle kinds (arrival swirl, lock-on crosshair, sparks, glows).
+fn particle_spec(kind: i32, value: f32) -> Option<(f32, f32, [f32; 4])> {
+    Some(match kind {
+        // Sparks / charge glows / hand sparkles
+        0 | 2 | 27 | 60 | 69 | 10024 | 10025 => (0.28, 0.25, [0.95, 0.9, 1.0, 0.85]),
+        // Water ripple rings
+        7 => (0.45, 0.45, [0.7, 0.9, 1.0, 0.55]),
+        // Arrival swirl / energy rings / burst puffs
+        55 | 68 | 105 => {
+            let sz = (0.35 + value.abs().min(15.0) * 0.04).clamp(0.35, 1.1);
+            (sz, 0.55, [0.85, 0.95, 1.0, 0.85])
+        }
+        // Score/hud world glow
+        50 => (0.3, 0.35, [1.0, 0.9, 0.5, 0.75]),
+        _ => return None,
+    })
 }
 
 /// A square of an effect.

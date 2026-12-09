@@ -381,11 +381,11 @@ fn scripts_read_the_stick_from_where_the_character_looks_and_may_scale_it() {
 
 #[test]
 fn what_is_not_simulated_is_counted_and_scripts_go_on() {
-    let body = vec![proc("SetModuleAbsolutePosition", vec![int(1), int(2)]), set(var(0), int(9))];
+    let body = vec![proc("FFBStopAllEffectForAllPad", vec![]), set(var(0), int(9))];
     let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Int]);
     ticks(&mut w, 3);
     assert_eq!(v(&w, 0, 0), Value::Int(9));
-    assert_eq!(w.unimplemented[&("Procedure", "SetModuleAbsolutePosition")], 3);
+    assert_eq!(w.unimplemented[&("Procedure", "FFBStopAllEffectForAllPad")], 3);
 }
 
 #[test]
@@ -1194,4 +1194,58 @@ fn sound_commands_themes_volumes_and_queries() {
     assert!(cmds.iter().any(|c| matches!(c, SoundCommand::SetVolume { category: SoundCategory::Music, .. })));
     assert!(w.take_sound_commands().is_empty());
     assert!(w.unimplemented.is_empty(), "unexpected unimplemented calls: {:?}", w.unimplemented);
+}
+
+#[test]
+fn step5_polish_pad_sector_body_push_modules_and_ago_handles() {
+    use crate::dynamics::{mech, Body, BodySphere};
+    use r3_data::level::character::Mechanics;
+
+    let body = vec![
+        set(var(0), field("PadSector")),
+        proc("DeactivateChannel", vec![int(11)]),
+        proc("SetModuleAbsolutePosition", vec![vec3(3.0, 4.0, 5.0), int(10), int(1)]),
+        proc("LaunchAGO", vec![int(68), vec3(1.0, 2.0, 3.0), vec3(0.0, 0.0, 1.0), pointer(NodeKind::VisualMaterial, ptr(0x10)), real(1.0)]),
+        set(var(1), func("AGO_GetHandle", vec![])),
+        proc("AGO_ReInit", vec![var(1), int(68), vec3(9.0, 8.0, 7.0), vec3(0.0, 0.0, 1.0), pointer(NodeKind::VisualMaterial, ptr(0x10)), real(1.0)]),
+    ];
+    let vars = [DsgType::Int, DsgType::Int];
+    let st_ptr = ptr(0x900);
+    let mut st = state(100.0, None);
+    st.mechanics = Some(Mechanics {
+        kind: 0,
+        flags: mech::COLLISION | mech::GRAVITY,
+        gravity: 25.0,
+        max_rebound: 0.0,
+        slope_limit: 0.7,
+        inertia: [0.0; 3],
+        tilt_intensity: 0.0,
+        tilt_inertia: 0.0,
+        tilt_origin: 0.0,
+        max_inertia: [10.0; 3],
+    });
+    let states: HashMap<_, _> = [(st_ptr, st)].into();
+    let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 2, &vars, states);
+    w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    for a in 0..2 {
+        w.actors[a].state = Some(st_ptr);
+        w.actors[a].body = Some(Body { spheres: vec![BodySphere { centre: Vec3::new(0.0, 0.0, 0.8), radius: 0.8, flags: 0 }] });
+    }
+    // Place actors 0 and 1 overlapping horizontally by 1.2 units (rsum = 1.6, dist = 0.4).
+    w.actors[0].set_position(Vec3::new(0.0, 0.0, 0.0));
+    w.actors[1].set_position(Vec3::new(0.4, 0.0, 0.0));
+    w.input.stick = [1.0, 0.0];
+    w.input.world_stick = Vec3::X;
+    ticks(&mut w, 1);
+
+    assert_eq!(v(&w, 0, 0), Value::Int(1), "stick right maps to sector 1");
+    assert!(w.actors[0].hidden_channels.contains(&11), "DeactivateChannel hid channel 11");
+    assert_eq!(w.actors[0].channel_overrides.get(&10).and_then(|o| o.world_position), Some(Vec3::new(3.0, 4.0, 5.0)));
+    assert!(w.actors[0].position().x < 0.0 && w.actors[1].position().x > 0.4, "overlapping bodies pushed apart");
+    let handle = v(&w, 0, 1).int();
+    assert!(handle > 0);
+    assert_eq!(w.effects.particles.len(), 1);
+    assert_eq!(w.effects.particles[0].position, Vec3::new(9.0, 8.0, 7.0));
+    w.effects.kill(handle);
+    assert!(w.effects.particles.is_empty());
 }

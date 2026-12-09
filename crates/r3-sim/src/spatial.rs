@@ -141,6 +141,23 @@ impl World {
                 let (a, b) = (arg(0).vector().normalize_or_zero(), arg(1).vector().normalize_or_zero());
                 Value::Float(a.dot(b))
             }
+            "GetModuleRelativePosition" => {
+                let ch = i16::try_from(arg(0).int()).ok();
+                let pos = ch
+                    .and_then(|c| self.channel_transform(me, c))
+                    .map(|m| self.actors[me].render_transform().inverse().transform_point3(m.w_axis.truncate()));
+                Value::Vector(pos.unwrap_or(Vec3::ZERO))
+            }
+            "GetModuleSighting" => {
+                let ch = i16::try_from(arg(0).int()).ok();
+                let v = ch.and_then(|c| self.channel_transform(me, c)).map_or(self.actors[me].sighting(), |m| -rot_of(&m).y_axis);
+                Value::Vector(v)
+            }
+            "GetModuleBanking" => {
+                let ch = i16::try_from(arg(0).int()).ok();
+                let v = ch.and_then(|c| self.channel_transform(me, c)).map_or(self.actors[me].rotation().z_axis, |m| rot_of(&m).z_axis);
+                Value::Vector(v)
+            }
             _ => {
                 let _ = me;
                 return None;
@@ -271,6 +288,87 @@ impl World {
                     }
                 }
             }
+            // modules (animation channels / bones)
+            "ActivateChannel" => {
+                if let Ok(ch) = i16::try_from(arg(0).int()) {
+                    self.actors[me].hidden_channels.remove(&ch);
+                }
+            }
+            "DeactivateChannel" => {
+                if let Ok(ch) = i16::try_from(arg(0).int()) {
+                    self.actors[me].hidden_channels.insert(ch);
+                }
+            }
+            "SetModuleAbsolutePosition" => {
+                if let Ok(ch) = i16::try_from(arg(1).int()) {
+                    self.actors[me].channel_overrides.entry(ch).or_default().world_position = Some(arg(0).vector());
+                }
+            }
+            "RelativeMoveModule" => {
+                if let Ok(ch) = i16::try_from(arg(1).int()) {
+                    self.actors[me].channel_overrides.entry(ch).or_default().local_offset += arg(0).vector();
+                }
+            }
+            "RotateModuleAroundX" | "RotateModuleAroundY" | "RotateModuleAroundZ" => {
+                if let Ok(ch) = i16::try_from(arg(0).int()) {
+                    let axis = match name.as_bytes()[18] {
+                        b'X' => Vec3::X,
+                        b'Y' => Vec3::Y,
+                        _ => Vec3::Z,
+                    };
+                    let ang = arg(1).float().to_radians();
+                    let ov = self.actors[me].channel_overrides.entry(ch).or_default();
+                    ov.extra_rotation = ov.extra_rotation * Mat3::from_axis_angle(axis, ang);
+                }
+            }
+            "RotateModuleAroundVector" => {
+                if let Ok(ch) = i16::try_from(arg(0).int()) {
+                    let axis = arg(1).vector().normalize_or_zero();
+                    let ang = arg(2).float().to_radians();
+                    if axis != Vec3::ZERO {
+                        let ov = self.actors[me].channel_overrides.entry(ch).or_default();
+                        ov.extra_rotation = ov.extra_rotation * Mat3::from_axis_angle(axis, ang);
+                    }
+                }
+            }
+            "RotateModuleAroundXwithOffset" | "RotateModuleAroundYwithOffset" => {
+                if let Ok(ch) = i16::try_from(arg(0).int()) {
+                    let axis = if name.as_bytes()[18] == b'X' { Vec3::X } else { Vec3::Y };
+                    let ang = arg(1).float().to_radians();
+                    let ov = self.actors[me].channel_overrides.entry(ch).or_default();
+                    ov.extra_rotation = ov.extra_rotation * Mat3::from_axis_angle(axis, ang);
+                }
+            }
+            "ChangeModuleSighting" => {
+                if let Ok(ch) = i16::try_from(arg(1).int()) {
+                    let fwd = arg(0).vector();
+                    let base = self.channel_transform(me, ch).unwrap_or(self.actors[me].transform);
+                    let r = rot_of(&facing(&base, fwd, false));
+                    self.actors[me].channel_overrides.entry(ch).or_default().world_rotation = Some(r);
+                }
+            }
+            "SetFullModuleOrientation" => {
+                if let Ok(ch) = i16::try_from(arg(0).int()) {
+                    let (a, b, mode) = (arg(2).vector(), arg(3).vector(), arg(4).int());
+                    let (sighting, banking) = if mode == 2 { (b, a) } else { (a, b) };
+                    let base = self.channel_transform(me, ch).unwrap_or(self.actors[me].transform);
+                    let r = rot_of(&oriented(&base, sighting, banking));
+                    self.actors[me].channel_overrides.entry(ch).or_default().world_rotation = Some(r);
+                }
+            }
+            "ZoomModule" => {
+                if let Ok(ch) = i16::try_from(arg(0).int()) {
+                    self.actors[me].channel_overrides.entry(ch).or_default().scale = Some(arg(1).vector());
+                }
+            }
+            "SetPersoAtModulePosition" => {
+                if let (Some(target), Ok(ch)) = (self.arg_actor(args, 0), i16::try_from(arg(1).int())) {
+                    if let Some(m) = self.channel_transform(me, ch) {
+                        self.actors[target].set_position(m.w_axis.truncate());
+                    }
+                }
+            }
+            "ModuleTransparentDisplay" | "SetModuleTransparency" => {}
             // the light a character carries for itself
             "ActivateInternalLight" => self.actors[me].internal_light.mode = arg(0).int(),
             "SetInternalLightParams" => {

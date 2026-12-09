@@ -337,6 +337,7 @@ impl World {
                 _ => Value::Int(0),
             },
             "PS2_MagicBox" => Value::Int(magic_box(arg(0).int())),
+            "AGO_GetHandle" => Value::Int(self.effects.last_handle),
             "CapabilityAtBitNumber" =>Value::Int(u32::try_from(arg(0).int()).ok().filter(|n| *n < 32).map_or(0, |n| 1i32.wrapping_shl(n))),
             other => match self
                 .spatial_function(other, &args, me)
@@ -414,6 +415,10 @@ impl World {
                 if !self.effects.launch(arg(0).int(), arg(1).vector(), arg(2).vector(), arg(3).ptr(), arg(4).float()) {
                     self.missing("Procedure", "LaunchAGO (other kinds)");
                 }
+            }
+            "AGO_Kill" => self.effects.kill(arg(0).int()),
+            "AGO_ReInit" => {
+                self.effects.reinit(arg(0).int(), arg(1).int(), arg(2).vector(), arg(3).vector(), arg(4).ptr(), arg(5).float());
             }
             // numbered from 1 (0x4bc5e5)
             "ChangeOneCustomBit" => {
@@ -553,7 +558,8 @@ impl World {
             Some("PadAnalogForce") => Value::Float(self.pad.force),
             Some("PadTrueAnalogForce") => Value::Float(self.pad.true_force),
             Some("PadRotationAngle") => Value::Float(self.pad.rotation),
-            Some("PadSector") | Some("SystemDate") | Some("SystemTime") => Value::Int(0),
+            Some("PadSector") => Value::Int(self.pad.sector),
+            Some("SystemDate") | Some("SystemTime") => Value::Int(0),
             other => {
                 self.missing("Field", other.unwrap_or("?"));
                 Value::Void
@@ -571,6 +577,7 @@ impl World {
             Some("PadAnalogForce") => self.pad.force = value.float(),
             Some("PadTrueAnalogForce") => self.pad.true_force = value.float(),
             Some("PadRotationAngle") => self.pad.rotation = value.float(),
+            Some("PadSector") => self.pad.sector = value.int(),
             other => self.missing("Assignment to field", other.unwrap_or("?")),
         }
     }

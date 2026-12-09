@@ -238,6 +238,45 @@ pub struct MindState {
     pub(crate) turns: u16,
 }
 
+/// Per-channel (bone/module) transform override set by scripts
+/// (`SetModuleAbsolutePosition`, `RotateModuleAround*`, `ChangeModuleSighting`,
+/// `ZoomModule`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChannelOverride {
+    pub world_position: Option<Vec3>,
+    pub local_offset: Vec3,
+    pub world_rotation: Option<Mat3>,
+    pub extra_rotation: Mat3,
+    pub scale: Option<Vec3>,
+}
+
+impl Default for ChannelOverride {
+    fn default() -> Self {
+        Self {
+            world_position: None,
+            local_offset: Vec3::ZERO,
+            world_rotation: None,
+            extra_rotation: Mat3::IDENTITY,
+            scale: None,
+        }
+    }
+}
+
+impl ChannelOverride {
+    /// Apply this override on top of a channel's animated world matrix.
+    pub fn apply(&self, base: Mat4) -> Mat4 {
+        let mut rot = self.world_rotation.unwrap_or_else(|| crate::spatial::rot_of(&base)) * self.extra_rotation;
+        if let Some(s) = self.scale {
+            rot = Mat3::from_cols(rot.x_axis * s.x, rot.y_axis * s.y, rot.z_axis * s.z);
+        }
+        let mut pos = self.world_position.unwrap_or_else(|| base.w_axis.truncate());
+        if self.local_offset != Vec3::ZERO {
+            pos += rot * self.local_offset;
+        }
+        crate::spatial::compose(rot, pos)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Actor {
     pub node: NodeId,
@@ -273,6 +312,10 @@ pub struct Actor {
     pub hit_points_init: (i32, i32),
     /// Size factors (`ZoomPerso`).
     pub scale: Vec3,
+    /// Channels hidden by `DeactivateChannel(id)` (restored by `ActivateChannel`).
+    pub hidden_channels: HashSet<i16>,
+    /// Per-channel transform overrides (`SetModuleAbsolutePosition`, `RotateModule*`, `ZoomModule`).
+    pub channel_overrides: HashMap<i16, ChannelOverride>,
     /// The flags of its super object, like [`Spo::flags`].
     pub spo_flags: u32,
     pub internal_light: InternalLight,
@@ -377,6 +420,8 @@ pub struct PadReading {
     /// points, a turn to the left positive: a running rule turns Rayman by
     /// it once it passes 7.
     pub rotation: f32,
+    /// 8-way analog stick compass sector (`0` = neutral, `1..=8` = 45° sectors).
+    pub sector: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -686,6 +731,8 @@ impl World {
                 hit_points_limit: init.game.hit_points_limit,
                 hit_points_init: init.game.hit_points_init,
                 scale: Vec3::ONE,
+                hidden_channels: HashSet::new(),
+                channel_overrides: HashMap::new(),
                 spo_flags: 0,
                 internal_light: InternalLight::default(),
                 collider: None,
@@ -964,6 +1011,7 @@ impl World {
         for a in 0..self.actors.len() {
             self.move_actor(a, dt);
         }
+        self.separate_bodies();
         self.effects.update(dt);
         self.sound.tick(dt);
     }
@@ -973,11 +1021,81 @@ impl World {
     fn read_input(&mut self) {
         let [x, y] = self.input.stick;
         let force = (x * x + y * y).sqrt().min(1.0) * 100.0;
-        self.pad = PadReading { global: self.input.world_stick * 100.0, horizontal: x * 100.0, vertical: y * 100.0, force, true_force: force, rotation: 0.0 };
+        let sector = if force < 10.0 {
+            0
+        } else {
+            let ang = (y.atan2(x)).rem_euclid(std::f32::consts::TAU);
+            1 + (((ang + std::f32::consts::FRAC_PI_8) / std::f32::consts::FRAC_PI_4) as i32 % 8)
+        };
+        self.pad = PadReading { global: self.input.world_stick * 100.0, horizontal: x * 100.0, vertical: y * 100.0, force, true_force: force, rotation: 0.0, sector };
         self.pad.rotation = self.pad_rotation();
         self.held_before = std::mem::take(&mut self.held_now);
         self.held_now = self.controls.validated(&self.input, &self.input_before, &self.held_before);
         self.input_before = self.input.clone();
+    }
+
+    /// Horizontal body-to-body push between solid standing characters whose
+    /// primary ZDM spheres overlap (skips projectiles, triggers, ghosts, and
+    /// characters without collision + gravity).
+    fn separate_bodies(&mut self) {
+        use crate::dynamics::mech;
+        let mut solid: Vec<(ActorId, Vec3, f32)> = Vec::new();
+        for a in 0..self.actors.len() {
+            if !self.dynamics_enabled(a) {
+                continue;
+            }
+            let actor = &self.actors[a];
+            if !actor.active || actor.motion.ghost {
+                continue;
+            }
+            let Some(m) = actor.state.and_then(|s| self.states.get(&s)).and_then(|s| s.mechanics) else { continue };
+            let flags = (m.flags | actor.motion.overrides.on) & !actor.motion.overrides.off;
+            if flags & mech::COLLISION == 0 || flags & mech::GRAVITY == 0 {
+                continue;
+            }
+            if actor.zones.as_ref().is_some_and(|z| z.is_forced_off(ZoneKind::Zdm, 0)) {
+                continue;
+            }
+            let Some(sphere) = actor.body.as_ref().and_then(|b| b.spheres.first()) else { continue };
+            let r = sphere.radius * actor.scale.max_element().max(1e-3);
+            if r < 0.25 {
+                continue;
+            }
+            let centre = actor.position() + actor.transform.transform_vector3(sphere.centre * actor.scale);
+            solid.push((a, centre, r));
+        }
+
+        let n = solid.len();
+        if n < 2 {
+            return;
+        }
+        let mut push = vec![Vec3::ZERO; n];
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let d = solid[i].1 - solid[j].1;
+                let rsum = solid[i].2 + solid[j].2;
+                if d.z.abs() >= rsum {
+                    continue;
+                }
+                let h = Vec3::new(d.x, d.y, 0.0);
+                let dist_sq = h.length_squared();
+                if dist_sq >= rsum * rsum || dist_sq < 1e-8 {
+                    continue;
+                }
+                let dist = dist_sq.sqrt();
+                let overlap = (rsum - dist).min(0.25) * 0.5;
+                let dir = h / dist;
+                push[i] += dir * overlap;
+                push[j] -= dir * overlap;
+            }
+        }
+        for (idx, delta) in push.into_iter().enumerate() {
+            if delta.length_squared() > 1e-8 {
+                let a = solid[idx].0;
+                let p = self.actors[a].position() + delta;
+                self.actors[a].set_position(p);
+            }
+        }
     }
 
     /// [`PadReading::rotation`] for where the main character looks now.
@@ -1100,7 +1218,11 @@ impl World {
         let from = self.display_blend(a, 0.0).map(|(n, f, w)| (n as usize, f, w));
         let pose = self.banks.get(bank)?.pose_with(animation as usize, actor.frame, &overlays, from).ok()?;
         let c = pose.channels.iter().find(|c| c.id == channel)?;
-        Some(actor.render_transform() * Mat4::from_cols_array_2d(&c.world))
+        let base = actor.render_transform() * Mat4::from_cols_array_2d(&c.world);
+        Some(match actor.channel_overrides.get(&channel) {
+            Some(ov) => ov.apply(base),
+            None => base,
+        })
     }
 
     /// Puts an actor in a state, at the start of its animation.
@@ -1145,6 +1267,9 @@ impl World {
         actor.frame = if frames > 0.0 { (progress * frames).min(frames - 1e-3).max(0.0) } else { 0.0 };
         actor.action_ended = false;
         actor.motion.overrides = Default::default();
+        if current != Some(to) {
+            actor.channel_overrides.clear();
+        }
         self.enter_zones(a, to);
     }
 
