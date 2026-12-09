@@ -1155,3 +1155,43 @@ fn engine_custom_bits_gate_ai_and_too_far_as_in_exe() {
     ticks(&mut w, 1);
     assert_eq!(v(&w, 2, 0), Value::Int(1));
 }
+
+#[test]
+fn sound_commands_themes_volumes_and_queries() {
+    use crate::{SoundCategory, SoundCommand};
+    let sound_ev = |id: u32| node(NodeKind::SoundEventRef, id, vec![]);
+    let body = vec![
+        set(var(0), cond("SND_IsEventValid", vec![sound_ev(0x000b_0000)])),
+        set(var(1), cond("SND_IsEventValid", vec![keyword("NoSoundEvent", vec![])])),
+        proc("SND_SendMusicRequest", vec![sound_ev(0x004b_0001)]),
+        proc("SND_SendAmbianceRequest", vec![sound_ev(0x0000_00ec)]),
+        proc("SND_SaveCurrentTheme", vec![]),
+        proc("SND_SendMusicRequest", vec![sound_ev(0x0050_0001)]),
+        proc("SND_RestoreLastTheme", vec![]),
+        proc("SND_SendVoiceRequest", vec![sound_ev(0x0047_0002)]),
+        set(var(2), cond("SND_IsVoicePlaying", vec![])),
+        set(var(3), cond("SND_IsMusicPlaying", vec![])),
+        proc("SND_SetVolumeMusic", vec![int(80)]),
+        set(var(4), func("SND_GetMusicVolume", vec![])),
+        proc("SND_SendSoundRequest", vec![sound_ev(0x000b_0000)]),
+        proc("SND_StopVoice", vec![]),
+        set(var(5), cond("SND_IsVoicePlaying", vec![])),
+    ];
+    let vars = [DsgType::Boolean, DsgType::Boolean, DsgType::Boolean, DsgType::Boolean, DsgType::Int, DsgType::Boolean];
+    let mut w = world(model(vec![behavior(1, vec![body])], vec![], &vars), 1, 1, &vars, HashMap::new());
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), Value::Bool(true), "real event ID is valid");
+    assert_eq!(v(&w, 0, 1), Value::Bool(false), "NoSoundEvent is invalid");
+    assert_eq!(v(&w, 0, 2), Value::Bool(true), "voice playing right after SendVoiceRequest");
+    assert_eq!(v(&w, 0, 3), Value::Bool(true), "music playing after SendMusicRequest");
+    assert_eq!(v(&w, 0, 4), Value::Int(80), "music volume stored on 0..127 scale");
+    assert_eq!(v(&w, 0, 5), Value::Bool(false), "voice stopped by SND_StopVoice");
+    assert_eq!(w.sound.current_music, Some(0x004b_0001), "RestoreLastTheme restored earlier music");
+    assert_eq!(w.sound.current_ambiance, Some(0x0000_00ec));
+
+    let cmds = w.take_sound_commands();
+    assert!(cmds.iter().any(|c| matches!(c, SoundCommand::Play { category: SoundCategory::Sound, event_id: 0x000b_0000, .. })));
+    assert!(cmds.iter().any(|c| matches!(c, SoundCommand::SetVolume { category: SoundCategory::Music, .. })));
+    assert!(w.take_sound_commands().is_empty());
+    assert!(w.unimplemented.is_empty(), "unexpected unimplemented calls: {:?}", w.unimplemented);
+}

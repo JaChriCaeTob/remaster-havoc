@@ -166,6 +166,7 @@ impl World {
                 .or_else(|| self.zone_condition(other, &args, me))
                 .or_else(|| self.sub_anim_condition(other, &args, me))
                 .or_else(|| self.camera_condition(other, &args))
+                .or_else(|| self.sound_condition(other, &args))
             {
                 Some(b) => b,
                 None => {
@@ -347,6 +348,7 @@ impl World {
                 .or_else(|| self.hit_points_function(other, &args))
                 .or_else(|| self.cheap_function(other, &args, me))
                 .or_else(|| self.camera_function(other, &args))
+                .or_else(|| self.sound_function(other, &args))
             {
                 Some(v) => v,
                 None => {
@@ -502,6 +504,7 @@ impl World {
                     && !self.hit_points_procedure(other, &args)
                     && !self.cheap_procedure(other, &args)
                     && !self.camera_procedure(other, &args, me)
+                    && !self.sound_procedure(other, &args, me)
                 {
                     // physics, camera, sound, text on screen...
                     self.missing("Procedure", other);

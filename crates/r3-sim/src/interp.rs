@@ -417,6 +417,7 @@ impl World {
             Some("MainActor") => Value::Ptr(self.main_actor.map(|a| self.actors[a].data)),
             Some("EmptyText") => Value::text(""),
             Some("CapsNull") => Value::Int(0),
+            Some("NoSoundEvent") => Value::Int(-1),
             // Nobody, Nowhere, NoInput, NoAction...: nothing of that kind
             Some(k) if k.starts_with("No") => Value::Ptr(None),
             other => {

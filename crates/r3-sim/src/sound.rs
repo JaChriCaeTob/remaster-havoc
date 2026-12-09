@@ -1,0 +1,457 @@
+//! Script sound commands (`SND_*`) and animation sound events (`AnimEvent`
+//! with `kind == 0`).
+//!
+//! The simulation stays headless and device-independent: scripts and animation
+//! frames push [`SoundCommand`]s into [`SoundState`], which the host (the
+//! viewer's audio engine) drains each frame via [`World::take_sound_commands`]
+//! and feeds real playback status back via [`World::set_sound_playback_status`].
+
+use std::collections::HashMap;
+
+use glam::Vec3;
+
+use crate::value::Value;
+use crate::world::{ActorId, World};
+
+/// Audio bus / request kind matching Rayman 3's DARE categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SoundCategory {
+    Sound,
+    Voice,
+    Music,
+    Ambiance,
+    Menu,
+    Jingle,
+}
+
+impl SoundCategory {
+    fn vol_index(self) -> usize {
+        match self {
+            SoundCategory::Sound => 0,
+            SoundCategory::Voice => 1,
+            SoundCategory::Music | SoundCategory::Jingle => 2,
+            SoundCategory::Ambiance => 3,
+            SoundCategory::Menu => 4,
+        }
+    }
+}
+
+/// A command emitted by scripts or animation events for the host audio engine.
+#[derive(Debug, Clone)]
+pub enum SoundCommand {
+    /// Play a DARE sound event (`CEventResData` `uuid_id`). Note that some
+    /// events in `.HXC` have `EventAction::Stop` — the audio engine checks the
+    /// resolved event action and stops the target if so.
+    Play {
+        handle: i32,
+        category: SoundCategory,
+        event_id: u32,
+        actor: Option<ActorId>,
+        position: Option<Vec3>,
+        rolloff: Option<(f32, f32)>,
+    },
+    StopCategory(SoundCategory),
+    StopAll,
+    /// Set category volume (`0.0..=1.0`), optionally fading over `fade_secs`.
+    SetVolume {
+        category: SoundCategory,
+        volume: f32,
+        fade_secs: f32,
+    },
+    SetPaused {
+        category: Option<SoundCategory>,
+        paused: bool,
+    },
+    SetPrevMusicFadeOut(f32),
+    SetStereo(bool),
+    LoadBank(String),
+    UnloadBank(String),
+}
+
+/// Default 3D attenuation distances (near full-volume radius, far silence radius).
+pub const DEFAULT_ROLLOFF: (f32, f32) = (6.0, 50.0);
+
+/// Sound system state tracked inside [`World`].
+#[derive(Debug, Clone)]
+pub struct SoundState {
+    /// Per-category volumes on Rayman 3's `0..=127` scale:
+    /// `[Sound, Voice, Music, Ambiance, Menu]`.
+    pub volumes: [i32; 5],
+    pub paused: [bool; 5],
+    pub stereo: bool,
+    pub doppler: bool,
+    pub micro_active: bool,
+    pub rolloff: (f32, f32),
+    pub prev_music_fade_out: f32,
+    pub current_music: Option<u32>,
+    pub current_ambiance: Option<u32>,
+    pub saved_themes: Vec<(Option<u32>, Option<u32>)>,
+    pub event_slots: HashMap<i32, u32>,
+    pub music_markers: HashMap<i32, String>,
+    pub semaphores: HashMap<i32, i32>,
+    pub mecha_actor: Option<ActorId>,
+    pub last_handle: i32,
+    next_handle: i32,
+    external_driver: bool,
+    voice_playing: bool,
+    music_playing: bool,
+    voice_fallback_timer: f32,
+    pending: Vec<SoundCommand>,
+    /// Total play commands emitted (for diagnostics & tests).
+    pub events_emitted: u64,
+}
+
+impl Default for SoundState {
+    fn default() -> Self {
+        Self {
+            volumes: [127; 5],
+            paused: [false; 5],
+            stereo: true,
+            doppler: true,
+            micro_active: true,
+            rolloff: DEFAULT_ROLLOFF,
+            prev_music_fade_out: 1.0,
+            current_music: None,
+            current_ambiance: None,
+            saved_themes: Vec::new(),
+            event_slots: HashMap::new(),
+            music_markers: HashMap::new(),
+            semaphores: HashMap::new(),
+            mecha_actor: None,
+            last_handle: 0,
+            next_handle: 1,
+            external_driver: false,
+            voice_playing: false,
+            music_playing: false,
+            voice_fallback_timer: 0.0,
+            pending: Vec::new(),
+            events_emitted: 0,
+        }
+    }
+}
+
+impl SoundState {
+    /// Drain queued commands for the host audio engine.
+    pub fn take_commands(&mut self) -> Vec<SoundCommand> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Update playback status from a live audio backend so script queries
+    /// (`SND_IsVoicePlaying`, `SND_IsMusicPlaying`) match real playback.
+    pub fn set_playback_status(&mut self, voice_playing: bool, music_playing: bool) {
+        self.external_driver = true;
+        self.voice_playing = voice_playing;
+        self.music_playing = music_playing;
+    }
+
+    pub fn is_voice_playing(&self) -> bool {
+        self.voice_playing
+    }
+
+    pub fn is_music_playing(&self) -> bool {
+        self.music_playing
+    }
+
+    pub(crate) fn tick(&mut self, dt: f32) {
+        if !self.external_driver && self.voice_fallback_timer > 0.0 {
+            self.voice_fallback_timer = (self.voice_fallback_timer - dt).max(0.0);
+            if self.voice_fallback_timer == 0.0 {
+                self.voice_playing = false;
+            }
+        }
+    }
+
+    fn alloc_handle(&mut self) -> i32 {
+        let h = self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1).max(1);
+        self.last_handle = h;
+        h
+    }
+
+    pub(crate) fn emit_play(
+        &mut self,
+        category: SoundCategory,
+        event_id: u32,
+        actor: Option<ActorId>,
+        position: Option<Vec3>,
+    ) -> i32 {
+        if !is_valid_event_id(event_id) {
+            return 0;
+        }
+        let handle = self.alloc_handle();
+        match category {
+            SoundCategory::Music => {
+                self.current_music = Some(event_id);
+                self.music_playing = true;
+            }
+            SoundCategory::Ambiance => {
+                self.current_ambiance = Some(event_id);
+            }
+            SoundCategory::Voice => {
+                self.voice_playing = true;
+                if !self.external_driver {
+                    // Fallback duration for headless runs without an audio backend.
+                    self.voice_fallback_timer = 0.5;
+                }
+            }
+            _ => {}
+        }
+        let rolloff = matches!(category, SoundCategory::Sound | SoundCategory::Voice).then_some(self.rolloff);
+        self.pending.push(SoundCommand::Play {
+            handle,
+            category,
+            event_id,
+            actor,
+            position,
+            rolloff,
+        });
+        self.events_emitted += 1;
+        handle
+    }
+
+    fn set_volume(&mut self, category: SoundCategory, raw_vol: i32, fade_secs: f32) {
+        let clamped = raw_vol.clamp(0, 127);
+        self.volumes[category.vol_index()] = clamped;
+        self.pending.push(SoundCommand::SetVolume {
+            category,
+            volume: clamped as f32 / 127.0,
+            fade_secs: fade_secs.max(0.0),
+        });
+    }
+
+    fn set_paused(&mut self, category: Option<SoundCategory>, paused: bool) {
+        match category {
+            Some(c) => self.paused[c.vol_index()] = paused,
+            None => self.paused = [paused; 5],
+        }
+        self.pending.push(SoundCommand::SetPaused { category, paused });
+    }
+}
+
+fn is_valid_event_id(id: u32) -> bool {
+    id != 0 && id != u32::MAX
+}
+
+fn event_id_of(v: &Value) -> u32 {
+    match v {
+        Value::Int(i) => *i as u32,
+        Value::Float(f) => *f as i32 as u32,
+        _ => u32::MAX,
+    }
+}
+
+impl World {
+    /// Drain all sound commands queued since the last call.
+    pub fn take_sound_commands(&mut self) -> Vec<SoundCommand> {
+        self.sound.take_commands()
+    }
+
+    /// Inform the simulation whether voice or music streams are currently
+    /// playing in the host audio engine.
+    pub fn set_sound_playback_status(&mut self, voice_playing: bool, music_playing: bool) {
+        self.sound.set_playback_status(voice_playing, music_playing);
+    }
+
+    pub(crate) fn sound_condition(&self, name: &str, args: &[Value]) -> Option<bool> {
+        let b = match name {
+            "SND_IsInStereoMode" => self.sound.stereo,
+            "SND_IsMusicPlaying" => self.sound.music_playing,
+            "SND_IsVoicePlaying" => self.sound.voice_playing,
+            "SND_IsEventValid" => args.first().is_some_and(|v| is_valid_event_id(event_id_of(v))),
+            _ => return None,
+        };
+        Some(b)
+    }
+
+    pub(crate) fn sound_function(&self, name: &str, args: &[Value]) -> Option<Value> {
+        let v = match name {
+            "SND_GetSoundHandle" => Value::Int(self.sound.last_handle),
+            "SND_GetSendSoundRequestHandleState"
+            | "SND_GetSendVoiceRequestHandleState"
+            | "SND_GetSendMusicRequestHandleState"
+            | "SND_GetSendAmbianceRequestHandleState"
+            | "SND_GetSendMenuSndRequestHandleState" => {
+                // 0 = finished/idle; voice/music report 1 when active.
+                let active = match name {
+                    "SND_GetSendVoiceRequestHandleState" => self.sound.voice_playing,
+                    "SND_GetSendMusicRequestHandleState" => self.sound.music_playing,
+                    _ => false,
+                };
+                Value::Int(if active { 1 } else { 0 })
+            }
+            "SND_GetSoundVolume" => Value::Int(self.sound.volumes[0]),
+            "SND_GetVoiceVolume" => Value::Int(self.sound.volumes[1]),
+            "SND_GetMusicVolume" => Value::Int(self.sound.volumes[2]),
+            "SND_GetAmbianceVolume" => Value::Int(self.sound.volumes[3]),
+            "SND_GetMenuSndVolume" => Value::Int(self.sound.volumes[4]),
+            "SND_GetMusicMarker" => {
+                let slot = args.first().map_or(0, |v| v.int());
+                let s = self.sound.music_markers.get(&slot).map(String::as_str).unwrap_or("");
+                Value::text(s)
+            }
+            _ => return None,
+        };
+        Some(v)
+    }
+
+    pub(crate) fn sound_procedure(&mut self, name: &str, args: &[Value], me: ActorId) -> bool {
+        let arg_ev = |i: usize| args.get(i).map_or(u32::MAX, event_id_of);
+        let arg_i = |i: usize| args.get(i).map_or(0, |v| v.int());
+        let arg_f = |i: usize| args.get(i).map_or(0.0, |v| v.float());
+        let pos = self.actors.get(me).map(|a| a.position());
+
+        match name {
+            // --- Playback requests ---
+            "SND_SendSoundRequest" | "SND_SendSoundRequestSemaphore" => {
+                self.sound.emit_play(SoundCategory::Sound, arg_ev(0), Some(me), pos);
+            }
+            "SND_SendVoiceRequest"
+            | "SND_SendVoiceRequestWithLipsChannel"
+            | "SND_SendVoiceRequestWithLipsAuto"
+            | "SND_SendVoiceRequestSemaphore"
+            | "SND_SendVoiceRequestWithLipsChannelSemaphore" => {
+                self.sound.emit_play(SoundCategory::Voice, arg_ev(0), Some(me), pos);
+            }
+            "SND_SendMusicRequest"
+            | "SND_SendMusicRequestWithMarkers"
+            | "SND_SendMusicRequestSemaphore" => {
+                self.sound.emit_play(SoundCategory::Music, arg_ev(0), None, None);
+            }
+            "SND_SendAmbianceRequest" | "SND_SendAmbianceRequestSemaphore" => {
+                self.sound.emit_play(SoundCategory::Ambiance, arg_ev(0), None, None);
+            }
+            "SND_SendMenuSndRequest" | "SND_SendMenuSndRequestSemaphore" => {
+                self.sound.emit_play(SoundCategory::Menu, arg_ev(0), None, None);
+            }
+            "SND_SendJingleRequest" => {
+                self.sound.emit_play(SoundCategory::Jingle, arg_ev(0), None, None);
+            }
+
+            // --- Themes ---
+            "SND_SaveCurrentTheme" => {
+                self.sound.saved_themes.push((self.sound.current_music, self.sound.current_ambiance));
+            }
+            "SND_RestoreLastTheme" => {
+                if let Some((music, ambiance)) = self.sound.saved_themes.pop() {
+                    if let Some(m) = music {
+                        self.sound.emit_play(SoundCategory::Music, m, None, None);
+                    }
+                    if let Some(a) = ambiance {
+                        self.sound.emit_play(SoundCategory::Ambiance, a, None, None);
+                    }
+                }
+            }
+
+            // --- Stops ---
+            "SND_StopSound" => self.sound.pending.push(SoundCommand::StopCategory(SoundCategory::Sound)),
+            "SND_StopVoice" | "SND_StopLipsChannel" | "SND_StopLipsChannelAuto" => {
+                self.sound.voice_playing = false;
+                self.sound.voice_fallback_timer = 0.0;
+                self.sound.pending.push(SoundCommand::StopCategory(SoundCategory::Voice));
+            }
+            "SND_StopMusic" => {
+                self.sound.music_playing = false;
+                self.sound.current_music = None;
+                self.sound.pending.push(SoundCommand::StopCategory(SoundCategory::Music));
+            }
+            "SND_StopAmbiance" => {
+                self.sound.current_ambiance = None;
+                self.sound.pending.push(SoundCommand::StopCategory(SoundCategory::Ambiance));
+            }
+            "SND_StopMenuSnd" => self.sound.pending.push(SoundCommand::StopCategory(SoundCategory::Menu)),
+            "SND_StopAllRequests" => {
+                self.sound.voice_playing = false;
+                self.sound.music_playing = false;
+                self.sound.voice_fallback_timer = 0.0;
+                self.sound.current_music = None;
+                self.sound.current_ambiance = None;
+                self.sound.pending.push(SoundCommand::StopAll);
+            }
+
+            // --- Volumes ---
+            "SND_SetVolumeSound" => self.sound.set_volume(SoundCategory::Sound, arg_i(0), 0.0),
+            "SND_SetVolumeVoice" => self.sound.set_volume(SoundCategory::Voice, arg_i(0), 0.0),
+            "SND_SetVolumeMusic" => self.sound.set_volume(SoundCategory::Music, arg_i(0), 0.0),
+            "SND_SetVolumeAmbiance" => self.sound.set_volume(SoundCategory::Ambiance, arg_i(0), 0.0),
+            "SND_SetVolumeMenuSnd" => self.sound.set_volume(SoundCategory::Menu, arg_i(0), 0.0),
+            "SND_ChangeVolumeSound" => self.sound.set_volume(SoundCategory::Sound, arg_i(0), arg_f(1)),
+            "SND_ChangeVolumeVoice" | "SND_ChangeVolumeIdVoice" => {
+                self.sound.set_volume(SoundCategory::Voice, arg_i(0), arg_f(1));
+            }
+            "SND_ChangeVolumeMusic" | "SND_ChangeVolumeIdMusic" => {
+                self.sound.set_volume(SoundCategory::Music, arg_i(0), arg_f(1));
+            }
+            "SND_ChangeVolumeAmbiance" | "SND_ChangeVolumeIdAmbiance" => {
+                self.sound.set_volume(SoundCategory::Ambiance, arg_i(0), arg_f(1));
+            }
+            "SND_ChangeVolumeMenuSnd" => self.sound.set_volume(SoundCategory::Menu, arg_i(0), arg_f(1)),
+
+            // --- Pause / Resume ---
+            "SND_PauseSound" => self.sound.set_paused(Some(SoundCategory::Sound), true),
+            "SND_PauseVoice" => self.sound.set_paused(Some(SoundCategory::Voice), true),
+            "SND_PauseMusic" => self.sound.set_paused(Some(SoundCategory::Music), true),
+            "SND_PauseAmbiance" => self.sound.set_paused(Some(SoundCategory::Ambiance), true),
+            "SND_PauseMenuSound" => self.sound.set_paused(Some(SoundCategory::Menu), true),
+            "SND_PauseAllRequests" => self.sound.set_paused(None, true),
+            "SND_ResumeSound" => self.sound.set_paused(Some(SoundCategory::Sound), false),
+            "SND_ResumeVoice" => self.sound.set_paused(Some(SoundCategory::Voice), false),
+            "SND_ResumeMusic" => self.sound.set_paused(Some(SoundCategory::Music), false),
+            "SND_ResumeAmbiance" => self.sound.set_paused(Some(SoundCategory::Ambiance), false),
+            "SND_ResumeMenuSound" => self.sound.set_paused(Some(SoundCategory::Menu), false),
+            "SND_ResumeAllRequests" => self.sound.set_paused(None, false),
+
+            // --- Configuration & misc ---
+            "SND_SetRollOffDistances" => {
+                let near = arg_f(0).max(0.1);
+                let far = arg_f(1).max(near + 0.1);
+                self.sound.rolloff = (near, far);
+            }
+            "SND_SetDefaultRollOffDistances" => {
+                self.sound.rolloff = DEFAULT_ROLLOFF;
+            }
+            "SND_SetPrevMusicFadeOut" => {
+                let secs = arg_f(0).max(0.0);
+                self.sound.prev_music_fade_out = secs;
+                self.sound.pending.push(SoundCommand::SetPrevMusicFadeOut(secs));
+            }
+            "SND_SetDopplerEffect" => self.sound.doppler = arg_i(0) != 0,
+            "SND_SetInStereoMode" => {
+                let st = arg_i(0) != 0;
+                self.sound.stereo = st;
+                self.sound.pending.push(SoundCommand::SetStereo(st));
+            }
+            "SND_SetMicroActivation" => self.sound.micro_active = arg_i(0) != 0,
+            "SND_SetMechaSoundCharacter" => self.sound.mecha_actor = self.arg_actor(args, 0),
+            "SND_SetSemaphoreCapacity" => {
+                self.sound.semaphores.insert(arg_i(0), arg_i(1));
+            }
+            "SND_KillSemaphore" => {
+                self.sound.semaphores.remove(&arg_i(0));
+            }
+            "SND_LoadBank" => {
+                if let Some(Value::Text(name)) = args.first() {
+                    self.sound.pending.push(SoundCommand::LoadBank(name.to_string()));
+                }
+            }
+            "SND_UnloadBank" => {
+                if let Some(Value::Text(name)) = args.first() {
+                    self.sound.pending.push(SoundCommand::UnloadBank(name.to_string()));
+                }
+            }
+            "SND_SaveSoundEventInSlotMemory" => {
+                self.sound.event_slots.insert(arg_i(0), arg_ev(1));
+            }
+            "SND_RestoreSoundEventInSlotMemory" => {
+                if let Some(&ev) = self.sound.event_slots.get(&arg_i(0)) {
+                    self.sound.emit_play(SoundCategory::Sound, ev, Some(me), pos);
+                }
+            }
+            "SND_ResetMusicMarkerSlot" => {
+                self.sound.music_markers.remove(&arg_i(0));
+            }
+            "SND_PS2ChangeReverb" | "SND_PS2SetReverbOn" => {}
+            _ => return false,
+        }
+        true
+    }
+}

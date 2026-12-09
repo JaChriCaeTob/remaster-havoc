@@ -436,6 +436,8 @@ pub struct World {
     pub cinemascope: bool,
     /// The game's camera controller (`StdCamer` and its `Cam_*` calls).
     pub camera: crate::CameraState,
+    /// Sound commands and state (`SND_*` calls and animation sound events).
+    pub sound: crate::SoundState,
     /// The effects scripts launched (`LaunchAGO`).
     pub effects: crate::Effects,
     /// Lightweight prop/pickup lists (`CreateCheapCharacterList`).
@@ -741,6 +743,7 @@ impl World {
             held_before: HashSet::new(),
             cinemascope: false,
             camera: crate::CameraState::default(),
+            sound: crate::SoundState::default(),
             effects: crate::Effects::default(),
             cheap_lists: Vec::new(),
             texture_offsets: HashMap::new(),
@@ -962,6 +965,7 @@ impl World {
             self.move_actor(a, dt);
         }
         self.effects.update(dt);
+        self.sound.tick(dt);
     }
 
     /// Which input actions are validated, from what the player holds, and
@@ -1046,6 +1050,7 @@ impl World {
             actor.motion.animated = Some(animation_step(bank.0, bank.1 as usize, before, actor.frame) * actor.scale / dt);
         }
         // the events of the frames it passed: from where it was up to where it is
+        let mut anim_sounds: Vec<(u32, i16)> = Vec::new();
         if let Some(events) = self.state_events.get(&state) {
             let (from, to) = (before, actor.frame);
             // it comes round to its start unless the chain of states moves on
@@ -1053,9 +1058,14 @@ impl World {
             for e in events.iter() {
                 let f = e.frame as f32;
                 let passed = (from <= f && f < to.min(info.frames)) || (wrapped && f < to - info.frames);
-                if let (true, Some(n)) = (passed, e.user_event()) {
-                    actor.user_events |= 1 << n;
-                    actor.user_event_channels[n as usize] = e.channel;
+                if passed {
+                    if let Some(n) = e.user_event() {
+                        actor.user_events |= 1 << n;
+                        actor.user_event_channels[n as usize] = e.channel;
+                    }
+                    if let Some(code) = e.sound_event() {
+                        anim_sounds.push((code, e.channel));
+                    }
                 }
             }
         }
@@ -1070,6 +1080,15 @@ impl World {
                 }
                 None => actor.frame %= info.frames,
             }
+        }
+        for (event_id, channel) in anim_sounds {
+            let pos = if channel >= 0 {
+                self.channel_transform(a, channel).map(|m| m.w_axis.truncate())
+            } else {
+                None
+            }
+            .unwrap_or_else(|| self.actors[a].position());
+            self.sound.emit_play(crate::SoundCategory::Sound, event_id, Some(a), Some(pos));
         }
     }
 
