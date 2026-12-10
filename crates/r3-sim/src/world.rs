@@ -123,6 +123,8 @@ impl Default for GameInit {
 #[derive(Debug, Clone)]
 pub struct ActorInit {
     pub node: NodeId,
+    /// Where its super object is (what DSG `Perso` / `PersoArray` slots store).
+    pub spo_at: Option<Ptr>,
     /// Where its data is: how scripts name it.
     pub data: Ptr,
     pub name: String,
@@ -681,6 +683,7 @@ impl World {
                 template: level.always.templates.iter().any(|&(_, t)| t == id),
                 game,
                 node: id,
+                spo_at: Some(node.at),
                 data,
                 name: node.title(),
                 model: info.model.clone(),
@@ -796,10 +799,34 @@ impl World {
         let Parts { ai, actors: inits, states, waypoints, graphs, spos: spo_inits, texts, seed } = parts;
         let mut actors = Vec::with_capacity(inits.len());
         let mut by_data = HashMap::new();
+        // DSG `Perso` and `PersoArray` initializers in level files store each
+        // character's SuperObject address (`node.at`), while script `PersoRef`
+        // literals, `Me`, and `GenerateObject` use its `Perso` data address
+        // (`node.data`). Canonicalize DSG character pointers to `node.data`
+        // so both `IsValidObject(Perso_x)` and `Perso_x == Me` match the exe.
+        let spo_to_data: HashMap<Ptr, Ptr> = inits.iter().filter_map(|i| Some((i.spo_at?, i.data))).collect();
+        let canonicalize_perso = |ty: r3_data::level::ai::DsgType, v: Value| -> Value {
+            use r3_data::level::ai::DsgType;
+            match (ty, v) {
+                (DsgType::Perso, Value::Ptr(Some(p))) => Value::Ptr(Some(spo_to_data.get(&p).copied().unwrap_or(p))),
+                (DsgType::PersoArray, Value::Array(items)) => Value::Array(
+                    items
+                        .into_iter()
+                        .map(|it| match it {
+                            Value::Ptr(Some(p)) => Value::Ptr(Some(spo_to_data.get(&p).copied().unwrap_or(p))),
+                            other => other,
+                        })
+                        .collect(),
+                ),
+                (_, other) => other,
+            }
+        };
         for init in inits {
             let mind = ai.minds.iter().find(|m| m.node == init.node).and_then(|m| {
                 let model = ai.model(m.model)?;
-                let convert = |values: &[DsgValue]| -> Vec<Value> { model.dsg.entries.iter().zip(values).map(|(e, v)| Value::from_dsg(e.ty, v, &texts)).collect() };
+                let convert = |values: &[DsgValue]| -> Vec<Value> {
+                    model.dsg.entries.iter().zip(values).map(|(e, v)| canonicalize_perso(e.ty, Value::from_dsg(e.ty, v, &texts))).collect()
+                };
                 let vars = convert(&m.values);
                 let initial = if m.initial.is_empty() { vars.clone() } else { convert(&m.initial) };
                 let (rule, reflex) = (m.rule.or(m.default_rule), m.reflex.or(m.default_reflex));
@@ -819,7 +846,11 @@ impl World {
                     turns: 0,
                 })
             });
-            by_data.insert(init.data, actors.len());
+            let id = actors.len();
+            by_data.insert(init.data, id);
+            if let Some(spo) = init.spo_at {
+                by_data.entry(spo).or_insert(id);
+            }
             actors.push(Actor {
                 node: init.node,
                 data: init.data,
@@ -1139,6 +1170,15 @@ impl World {
         self.read_input();
         for a in 0..self.actors.len() {
             self.actors[a].prev_transform = self.actors[a].transform;
+            // Module/channel overrides (`SetModuleAbsolutePosition`,
+            // `RotateModuleAround*`, `SetFullModuleOrientation`, `ZoomModule`)
+            // modify the fresh animated channel matrices each frame in CPA;
+            // clearing them before minds run prevents runaway accumulation
+            // (such as Rayman's ledge-grab hand raycast feedback loop) and
+            // stale head rotations.
+            if self.actors[a].active {
+                self.actors[a].channel_overrides.clear();
+            }
             if self.actors[a].active && self.anim_enabled(a) {
                 self.advance_animation(a, dt);
             }

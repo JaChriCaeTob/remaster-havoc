@@ -363,7 +363,11 @@ impl World {
                 if let Some(Value::Ptr(p)) = args.first() {
                     self.change_action(cx.me, *p);
                 }
-                (true, WaitKind::ActionEnd)
+                let has_frames = self.actors[cx.me]
+                    .state
+                    .and_then(|s| self.states.get(&s))
+                    .is_some_and(|info| info.frames > 0.0);
+                (!has_frames, WaitKind::ActionEnd)
             }
             "ACTION_WaitEndOfAction" | "ACTION_WaitEndOfAnim" => (false, WaitKind::ActionEnd),
             other => {
@@ -541,7 +545,7 @@ impl World {
                     _ => '/',
                 };
                 let (a, b) = (child(self, 0), child(self, 1));
-                let v = if let (Value::Vector(x), '*') = (&a, op) { Value::Vector(*x * b.float()) } else { arithmetic(op, &a, &b) };
+                let v = arithmetic(op, &a, &b);
                 if let Some(target) = t.children.first() {
                     self.assign(ai, target, v, cx);
                 }

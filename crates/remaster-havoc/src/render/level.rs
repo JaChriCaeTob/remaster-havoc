@@ -1208,7 +1208,9 @@ impl LevelScene {
         self.simulate(queue, dt);
         self.move_textures(queue);
         let eye = camera.position;
-        let (mut vertices, mut posed) = self.data.characters.pose(&self.characters);
+        let right = camera.right();
+        let up = right.cross(camera.forward());
+        let (mut vertices, mut posed) = self.data.characters.pose(&self.characters, eye, up);
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
             let mut cheap_rts = Vec::new();
             let mut sprites = world.effects.sprites();
@@ -1243,10 +1245,8 @@ impl LevelScene {
                 }
             }
             if !cheap_rts.is_empty() {
-                self.data.characters.pose_into(&cheap_rts, &mut vertices, &mut posed);
+                self.data.characters.pose_into(&cheap_rts, eye, up, &mut vertices, &mut posed);
             }
-            let right = camera.right();
-            let up = right.cross(camera.forward());
             super::effects::squares(&sprites, &self.data.effect_materials, eye, right, up, &mut vertices, &mut posed);
         }
         self.draws.truncate(self.static_draws);

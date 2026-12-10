@@ -36,6 +36,9 @@ struct CharacterMesh {
     vertices: Vec<Vec3>,
     normals: Vec<Vec3>,
     parts: Vec<MeshPart>,
+    /// Billboard mode from the level's `GeometricObject` (`0` = normal 3D,
+    /// `1` = cylindrical around world +Z, `2` = full spherical toward camera).
+    look_at: u32,
     /// Skinned meshes: bone matrices (mesh to bone space) and per-vertex weights.
     bones: Vec<Mat4>,
     weights: Vec<Vec<(u8, f32)>>,
@@ -181,6 +184,7 @@ impl CharacterSceneData {
                     vertices: mesh.vertices.iter().map(|v| Vec3::from(*v)).collect(),
                     normals: mesh.normals.iter().map(|v| Vec3::from(*v)).collect(),
                     parts,
+                    look_at: mesh.look_at,
                     bones,
                     weights,
                 },
@@ -268,15 +272,17 @@ impl CharacterSceneData {
     }
 
     /// Poses every character: world-space vertices and their draws.
-    pub fn pose(&self, runtime: &[CharacterRuntime]) -> (Vec<Vertex>, Vec<PosedDraw>) {
+    pub fn pose(&self, runtime: &[CharacterRuntime], eye: Vec3, cam_up: Vec3) -> (Vec<Vertex>, Vec<PosedDraw>) {
         let mut vertices = Vec::new();
         let mut draws = Vec::new();
-        self.pose_into(runtime, &mut vertices, &mut draws);
+        self.pose_into(runtime, eye, cam_up, &mut vertices, &mut draws);
         (vertices, draws)
     }
 
-    /// Poses `runtime` into existing vertex and draw buffers.
-    pub fn pose_into(&self, runtime: &[CharacterRuntime], vertices: &mut Vec<Vertex>, draws: &mut Vec<PosedDraw>) {
+    /// Poses `runtime` into existing vertex and draw buffers, orienting
+    /// `look_at` billboard meshes (Red Lums, powerup glows, grapple rings,
+    /// projectiles) toward the camera at `eye` with up vector `cam_up`.
+    pub fn pose_into(&self, runtime: &[CharacterRuntime], eye: Vec3, cam_up: Vec3, vertices: &mut Vec<Vertex>, draws: &mut Vec<PosedDraw>) {
         for rt in runtime {
             if !rt.visible {
                 continue;
@@ -317,7 +323,12 @@ impl CharacterSceneData {
                 });
                 let Some(entry) = slot.and_then(|o| objects.get(o as usize).copied().flatten()) else { continue };
                 let Some(mesh) = self.meshes.get(&entry.mesh) else { continue };
-                let object = channel_worlds[ci] * Mat4::from_scale(Vec3::from(entry.scale));
+                let raw_object = channel_worlds[ci] * Mat4::from_scale(Vec3::from(entry.scale));
+                let object = if mesh.look_at != 0 {
+                    billboard_matrix(raw_object, mesh.look_at, eye, cam_up)
+                } else {
+                    raw_object
+                };
                 // per bone: mesh space to world
                 let skin: Vec<Mat4> = if mesh.bones.is_empty() {
                     vec![object]
@@ -377,6 +388,36 @@ impl CharacterSceneData {
     }
 }
 
+/// Orients a `look_at` billboard mesh (whose local YZ plane has front normal
+/// `+X`) to face `eye` while preserving its world translation and scale.
+fn billboard_matrix(object: Mat4, look_at: u32, eye: Vec3, cam_up: Vec3) -> Mat4 {
+    let pos = object.w_axis.truncate();
+    let sx = object.x_axis.truncate().length();
+    let sy = object.y_axis.truncate().length();
+    let sz = object.z_axis.truncate().length();
+    let (x, y, z) = match look_at {
+        // Cylindrical billboard around world +Z: local +X faces camera horizontally.
+        1 => {
+            let x = Vec3::new(eye.x - pos.x, eye.y - pos.y, 0.0).normalize_or(Vec3::X);
+            let z = Vec3::Z;
+            let y = z.cross(x);
+            (x, y, z)
+        }
+        // Full spherical billboard: local +X faces camera directly, +Z aligns with cam_up.
+        _ => {
+            let x = (eye - pos).normalize_or(Vec3::X);
+            let mut y = cam_up.cross(x);
+            if y.length_squared() < 1e-6 {
+                y = Vec3::Z.cross(x);
+            }
+            let y = y.normalize_or(Vec3::Y);
+            let z = x.cross(y);
+            (x, y, z)
+        }
+    };
+    Mat4::from_cols((x * sx).extend(0.0), (y * sy).extend(0.0), (z * sz).extend(0.0), pos.extend(1.0))
+}
+
 /// A mesh's vertices with morph targets applied: each target's offsets, times
 /// how far it is morphed, are added (targets add up; offsets for vertices the
 /// mesh doesn't have are ignored).
@@ -421,5 +462,26 @@ mod tests {
         // vertex 99 isn't in the mesh, target 7 isn't known: neither does harm
         assert_eq!(both[0], Vec3::new(1.0, 0.0, 1.0));
         assert_eq!(both.len(), 3);
+    }
+
+    #[test]
+    fn billboard_matrix_faces_camera_from_any_angle() {
+        let pos = Vec3::new(10.0, 20.0, 5.0);
+        let obj = Mat4::from_translation(pos) * Mat4::from_scale(Vec3::new(1.0, 2.0, 3.0));
+        for eye in [pos + Vec3::new(6.0, 0.0, 4.0), pos + Vec3::new(0.0, 6.0, -3.0)] {
+            let m = billboard_matrix(obj, 1, eye, Vec3::Z);
+            assert!((m.w_axis.truncate() - pos).length() < 1e-5);
+            assert!(m.determinant() > 0.0);
+            let want_x = Vec3::new(eye.x - pos.x, eye.y - pos.y, 0.0).normalize();
+            assert!(m.x_axis.truncate().normalize().dot(want_x) > 0.999);
+            assert!(m.z_axis.truncate().normalize().dot(Vec3::Z) > 0.999);
+            assert!((m.y_axis.truncate().length() - 2.0).abs() < 1e-5);
+            assert!((m.z_axis.truncate().length() - 3.0).abs() < 1e-5);
+        }
+        let eye = pos + Vec3::new(4.0, -4.0, 5.0);
+        let m = billboard_matrix(obj, 2, eye, Vec3::Z);
+        let want_x = (eye - pos).normalize();
+        assert!(m.x_axis.truncate().normalize().dot(want_x) > 0.999);
+        assert!(m.determinant() > 0.0);
     }
 }

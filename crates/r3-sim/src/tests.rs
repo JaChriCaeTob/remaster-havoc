@@ -118,6 +118,7 @@ fn world(model: AiModel, first: u32, count: usize, vars: &[DsgType], states: Has
     let actors = (0..count)
         .map(|i| ActorInit {
             node: i,
+            spo_at: None,
             data: ptr(0x1000 + i as u32 * 0x100),
             name: format!("actor{i}"),
             model: None,

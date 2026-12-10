@@ -323,3 +323,84 @@ fn wood_10_enemy_death_stops_audio_and_black_lum_despawns() {
     assert!(dark_lum.is_some(), "killing Hoodlum should spawn Black Lum");
     assert!(dark_lum_despawned, "Black Lum should fly off-screen and despawn after hovering");
 }
+
+#[test]
+fn wood_10_cutscene_head_alignment_and_strafe_gated_enemy_lock_on() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "wood_10").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+
+    let ray = world.find("Rayman").unwrap();
+    let gb = world.find("BEN_Globox").unwrap();
+    let dc = world.find("BEN_Gen_deathcheck_Recoba").unwrap();
+    let vb = world.find("BEN_Vanbuyten").unwrap();
+
+    // 1. Opening cutscene: BEN_Gen_deathcheck_Recoba resolves its DSG PersoArray
+    // entries (BEN_Owen, Recoba) instead of falsely triggering on tick 1, and
+    // BEN_Globox runs and jumps cleanly down the hill instead of jumping in place.
+    let gb_start = world.actors[gb].position();
+    for _ in 0..320 {
+        world.step(1.0 / 60.0);
+    }
+    let gb_end = world.actors[gb].position();
+    assert_eq!(world.actors[dc].custom_bits & (1u64 << 32), 0, "BEN_Gen_deathcheck_Recoba must not trigger while enemies are alive");
+    assert!(world.awake(gb), "BEN_Globox must stay awake after opening cutscene");
+    assert!(gb_end.distance(gb_start) > 15.0, "BEN_Globox should run and jump down the hill (start={gb_start:?}, end={gb_end:?})");
+    assert!(gb_end.z < gb_start.z - 5.0, "BEN_Globox should descend to the lower clearing (end.z={})", gb_end.z);
+
+    // 2. Rayman's head (channel 0xc) stays aligned with his body across all 4 facings.
+    for dir_v in [glam::Vec3::X, -glam::Vec3::X, glam::Vec3::Y, -glam::Vec3::Y] {
+        world.actors[ray].face(dir_v);
+        for _ in 0..10 {
+            world.step(1.0 / 60.0);
+        }
+        let body_fwd = world.actors[ray].sighting();
+        let head_m = world.channel_transform(ray, 0xc).expect("head channel");
+        let head_fwd = -head_m.y_axis.truncate().normalize();
+        assert!(body_fwd.dot(head_fwd) > 0.85, "head twisted sideways for dir {dir_v:?}: body={body_fwd:?}, head={head_fwd:?}");
+    }
+
+    // 3. Channel overrides clear each tick so hands (0xa/0xb) never drift away.
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+        for ch in [0xa_i16, 0xb_i16] {
+            if let Some(m) = world.channel_transform(ray, ch) {
+                let d = m.w_axis.truncate().distance(world.actors[ray].position());
+                assert!(d < 3.0, "hand channel {ch:#x} drifted {d:.2}m away from Rayman");
+            }
+        }
+    }
+
+    // 4. Lock-on reticle is gated to active strafe mode and targets enemies in front.
+    let vb_pos = world.actors[vb].position();
+    let approach = vb_pos + glam::Vec3::new(-8.0, 0.0, 0.0);
+    let to_vb = (vb_pos - approach).normalize();
+    world.actors[ray].set_position(approach);
+    world.actors[ray].face(to_vb);
+    world.input.keys.clear();
+    for _ in 0..30 {
+        world.sync_camera(approach - to_vb * 5.0 + glam::Vec3::Z * 2.0, to_vb);
+        world.step(1.0 / 60.0);
+    }
+    let reticles_no_strafe = world.effects.particles.iter().filter(|p| matches!(p.kind, 10005 | 10033)).count();
+    assert!(world.lock_target_position().is_none(), "must not lock on without strafe");
+    assert_eq!(reticles_no_strafe, 0, "must not show lock-on reticle without strafe");
+
+    let strafe_key = world.controls.key_for("Key_Strafe").expect("Key_Strafe binding");
+    world.input.keys.insert(strafe_key);
+    for _ in 0..30 {
+        world.sync_camera(approach - to_vb * 5.0 + glam::Vec3::Z * 2.0, to_vb);
+        world.step(1.0 / 60.0);
+    }
+    let locked_actor = world.actors[ray]
+        .mind
+        .as_ref()
+        .and_then(|m| m.vars.get(147))
+        .and_then(|v| v.ptr())
+        .and_then(|p| world.actor_of(p));
+    let reticles_strafe = world.effects.particles.iter().filter(|p| matches!(p.kind, 10005 | 10033)).count();
+    assert_eq!(locked_actor, Some(vb), "holding strafe facing BEN_Vanbuyten should lock onto BEN_Vanbuyten");
+    assert!(reticles_strafe > 0, "active lock-on should emit reticle particles");
+}

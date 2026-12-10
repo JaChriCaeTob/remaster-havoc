@@ -137,12 +137,16 @@ impl Value {
 
 /// Arithmetic of scripts: integers stay integers, a real anywhere makes a real.
 pub fn arithmetic(op: char, a: &Value, b: &Value) -> Value {
-    if let (Value::Vector(x), Value::Vector(y)) = (a, b) {
-        return match op {
-            '+' => Value::Vector(*x + *y),
-            '-' => Value::Vector(*x - *y),
-            _ => Value::Void,
-        };
+    match (op, a, b) {
+        ('+', Value::Vector(x), Value::Vector(y)) => return Value::Vector(*x + *y),
+        ('-', Value::Vector(x), Value::Vector(y)) => return Value::Vector(*x - *y),
+        (_, Value::Vector(_), Value::Vector(_)) => return Value::Void,
+        ('*', Value::Vector(x), s) | ('*', s, Value::Vector(x)) => return Value::Vector(*x * s.float()),
+        ('/', Value::Vector(x), s) => {
+            let d = s.float();
+            return Value::Vector(if d == 0.0 { Vec3::ZERO } else { *x / d });
+        }
+        _ => {}
     }
     let whole = |v: &Value| matches!(v, Value::Int(_) | Value::Bool(_));
     if whole(a) && whole(b) {

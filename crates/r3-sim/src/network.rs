@@ -131,7 +131,7 @@ impl World {
     /// `half_angle` degrees of `axis` (0 asks for none) and is none of the two
     /// to leave out.
     #[allow(clippy::too_many_arguments)]
-    fn closest_waypoint_to(&self, at: Vec3, axis: Vec3, graph: &Graph, kind: u32, exact: bool, half_angle: f32, leave_out: [Option<Ptr>; 2]) -> Value {
+    fn closest_waypoint_to(&self, at: Vec3, axis: Vec3, graph: &Graph, kind: u32, exact: bool, half_angle: f32, leave_out: [Option<Ptr>; 2], must_collide: bool) -> Value {
         let limit = half_angle.to_radians().cos();
         let axis = axis.normalize_or_zero();
         let mut best: Option<(f32, Ptr)> = None;
@@ -143,10 +143,13 @@ impl World {
             }
             let Some(w) = self.waypoints.get(&wp) else { continue };
             let to = w.position - at;
+            let d = to.length();
+            if must_collide && d > w.radius {
+                continue;
+            }
             if half_angle > 0.0 && axis != Vec3::ZERO && to.normalize_or_zero().dot(axis) < limit {
                 continue;
             }
-            let d = to.length();
             if best.is_none_or(|(b, _)| d < b) {
                 best = Some((d, wp));
             }
@@ -209,23 +212,27 @@ impl World {
             },
             // (graph, 0): the waypoint of the graph nearest to the character
             "ReseauWPLePlusProche" => match self.graph_of(args.first()) {
-                Some((_, g)) => self.closest_waypoint_to(at, facing, g, 0, false, 0.0, [None, None]),
+                Some((_, g)) => self.closest_waypoint_to(at, facing, g, 0, false, 0.0, [None, None], false),
                 None => Value::NOBODY,
             },
             // (graph, 0, kind, leave out, leave out)
             "NetworkCloserWPOfType" | "NetworkCloserCollisionWPOfType" | "NetworkCloserWPOfExactType" => {
                 let exact = name == "NetworkCloserWPOfExactType";
+                let must_collide = name == "NetworkCloserCollisionWPOfType";
                 // the exact variant is asked from a point (the first argument), the others from the character
                 let (from, graph) = match (exact, arg(0)) {
                     (true, Value::Vector(v)) => (v, self.actors[me].way.graph.and_then(|p| self.graphs.get(&p)).or_else(|| self.graphs.values().next())),
                     _ => (at, self.graph_of(args.first()).map(|(_, g)| g)),
                 };
                 match graph {
-                    Some(g) => self.closest_waypoint_to(from, facing, g, arg(2).int() as u32, exact, 0.0, [arg(3).ptr(), arg(4).ptr()]),
+                    Some(g) => self.closest_waypoint_to(from, facing, g, arg(2).int() as u32, exact, 0.0, [arg(3).ptr(), arg(4).ptr()], must_collide),
                     None => Value::NOBODY,
                 }
             }
-            "NetWorkCloserCollisionWP" => Value::NOBODY,
+            "NetWorkCloserCollisionWP" => match self.graph_of(args.first()) {
+                Some((_, g)) => self.closest_waypoint_to(at, facing, g, 0, false, 0.0, [arg(2).ptr(), arg(3).ptr()], true),
+                None => Value::NOBODY,
+            },
             // (graph, 0, leave out, leave out, axis) and (graph, 0, kind, leave out, leave out, axis)
             "ReseauWPLePlusDansLAxe" | "ReseauWPLePlusDansLAxe2" => match self.graph_of(args.first()) {
                 Some((_, g)) => {
@@ -236,7 +243,7 @@ impl World {
             },
             // (graph, from, axis, half angle, kind, leave out, leave out)
             "ReseauWPLePlusProcheAvecAngle" => match self.graph_of(args.first()) {
-                Some((_, g)) => self.closest_waypoint_to(arg(1).vector(), arg(2).vector(), g, arg(4).int() as u32, false, arg(3).float(), [arg(5).ptr(), arg(6).ptr()]),
+                Some((_, g)) => self.closest_waypoint_to(arg(1).vector(), arg(2).vector(), g, arg(4).int() as u32, false, arg(3).float(), [arg(5).ptr(), arg(6).ptr()], false),
                 None => Value::NOBODY,
             },
             "NetworkNextWPWithCapa" | "NetworkNextWPOfType" => match self.graph_of(args.first()) {

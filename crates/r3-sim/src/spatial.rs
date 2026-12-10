@@ -150,12 +150,16 @@ impl World {
             }
             "GetModuleSighting" => {
                 let ch = i16::try_from(arg(0).int()).ok();
-                let v = ch.and_then(|c| self.channel_transform(me, c)).map_or(self.actors[me].sighting(), |m| -rot_of(&m).y_axis);
+                let world_space = args.get(1).map_or(true, Value::truthy);
+                let world_v = ch.and_then(|c| self.channel_transform(me, c)).map_or(self.actors[me].sighting(), |m| -rot_of(&m).y_axis);
+                let v = if world_space { world_v } else { self.actors[me].rotation().transpose() * world_v };
                 Value::Vector(v)
             }
             "GetModuleBanking" => {
                 let ch = i16::try_from(arg(0).int()).ok();
-                let v = ch.and_then(|c| self.channel_transform(me, c)).map_or(self.actors[me].rotation().z_axis, |m| rot_of(&m).z_axis);
+                let world_space = args.get(1).map_or(true, Value::truthy);
+                let world_v = ch.and_then(|c| self.channel_transform(me, c)).map_or(self.actors[me].rotation().z_axis, |m| rot_of(&m).z_axis);
+                let v = if world_space { world_v } else { self.actors[me].rotation().transpose() * world_v };
                 Value::Vector(v)
             }
             _ => {
@@ -344,7 +348,9 @@ impl World {
             }
             "ChangeModuleSighting" => {
                 if let Ok(ch) = i16::try_from(arg(1).int()) {
-                    let fwd = arg(0).vector();
+                    let world_space = args.get(2).map_or(true, Value::truthy);
+                    let raw = arg(0).vector();
+                    let fwd = if world_space { raw } else { self.actors[me].rotation() * raw };
                     let base = self.channel_transform(me, ch).unwrap_or(self.actors[me].transform);
                     let r = rot_of(&facing(&base, fwd, false));
                     self.actors[me].channel_overrides.entry(ch).or_default().world_rotation = Some(r);
@@ -352,8 +358,14 @@ impl World {
             }
             "SetFullModuleOrientation" => {
                 if let Ok(ch) = i16::try_from(arg(0).int()) {
+                    let world_space = arg(1).truthy();
                     let (a, b, mode) = (arg(2).vector(), arg(3).vector(), arg(4).int());
-                    let (sighting, banking) = if mode == 2 { (b, a) } else { (a, b) };
+                    let (mut sighting, mut banking) = if mode == 2 { (b, a) } else { (a, b) };
+                    if !world_space {
+                        let actor_rot = self.actors[me].rotation();
+                        sighting = actor_rot * sighting;
+                        banking = actor_rot * banking;
+                    }
                     let base = self.channel_transform(me, ch).unwrap_or(self.actors[me].transform);
                     let r = rot_of(&oriented(&base, sighting, banking));
                     self.actors[me].channel_overrides.entry(ch).or_default().world_rotation = Some(r);

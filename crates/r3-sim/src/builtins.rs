@@ -248,18 +248,22 @@ impl World {
             | "DistanceYToPersoCenter" | "DistanceXYToPersoCenter" => match pos_of(self, self.arg_actor(&args, 0)) {
                 Some(other) => {
                     let d = other - self.actors[me].position();
-                    let d = if name.contains("XY") {
-                        d.truncate().extend(0.0)
+                    let rot = self.actors[me].rotation();
+                    let val = if name.contains("XY") {
+                        d.truncate().length()
                     } else if name.contains("DistanceX") {
-                        Vec3::new(d.x, 0.0, 0.0)
+                        // Signed lateral distance along the actor's horizon (+X).
+                        rot.x_axis.dot(d)
                     } else if name.contains("DistanceY") {
-                        Vec3::new(0.0, d.y, 0.0)
+                        // Signed forward distance along the actor's sighting (-Y).
+                        (-rot.y_axis).dot(d)
                     } else if name.contains("DistanceZ") {
-                        Vec3::new(0.0, 0.0, d.z)
+                        // Signed vertical distance along the actor's banking (+Z).
+                        rot.z_axis.dot(d)
                     } else {
-                        d
+                        d.length()
                     };
-                    Value::Float(d.length())
+                    Value::Float(val)
                 }
                 None => Value::Float(1.0e6),
             },
@@ -483,7 +487,15 @@ impl World {
                 }
             }
             "LaunchAGO" => {
-                if !self.effects.launch(arg(0).int(), arg(1).vector(), arg(2).vector(), arg(3).ptr(), arg(4).float()) {
+                let kind = arg(0).int();
+                // Lock-on reticle effects (`10005` outer ring, `10033` inner
+                // crosshair): Rayman's script also emits them for passive
+                // pre-targets (`Perso_152`), so gate rendering to active
+                // strafe lock-on (`Perso_147`).
+                if matches!(kind, 10005 | 10033) && self.lock_target_position().is_none() {
+                    return Value::Void;
+                }
+                if !self.effects.launch(kind, arg(1).vector(), arg(2).vector(), arg(3).ptr(), arg(4).float()) {
                     self.missing("Procedure", "LaunchAGO (other kinds)");
                 }
             }
