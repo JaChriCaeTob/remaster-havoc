@@ -79,6 +79,9 @@ pub struct MaterialData {
     /// Texture animation of layer 0: texture slots with how long each shows
     /// (seconds). Empty when the material doesn't animate.
     pub animation: Vec<(usize, f32)>,
+    /// All texture slots in the material's skin/animation list, including when
+    /// `animation_locked()` is set or durations are 0 (used by `SkinMaterial` + `SkinIndex`).
+    pub skin_textures: Vec<usize>,
     /// A modern look from `materials.toml`, used when modern materials are on.
     pub modern: Option<ModernLook>,
     /// Characters' shadows fall on it (everything but characters).
@@ -238,7 +241,7 @@ impl LevelSceneData {
                 let material = part.material.and_then(|p| geo.materials.get(&p));
                 let index = *material_slots.entry(part.material).or_insert_with(|| {
                     let mut data = out.material(level, material, Some(mesh), &mut texture_slots, resolve);
-                    data.modern = modern.get(&out.textures[data.layers[0].texture].path);
+                    data.modern = data.layers.iter().find_map(|l| modern.get(&out.textures[l.texture].path));
                     out.materials.push(data);
                     out.materials.len() - 1
                 });
@@ -255,7 +258,22 @@ impl LevelSceneData {
                         let vi = vi as usize;
                         let position = transform_point(&inst.transform, mesh.vertices[vi]);
                         center += Vec3::from(position);
-                        let light = inst.colors.as_ref().map_or([1.0; 4], |c| c[vi].map(|x| x.clamp(0.0, 1.0)));
+                        // Preserve Rayman 3's baked overbright vertex lighting (values > 1.0)
+                        // with a gentle shoulder so lit pools retain their depth and contrast.
+                        let light = inst.colors.as_ref().map_or([1.0; 4], |c| {
+                            let soft = |x: f32| {
+                                if x <= 0.0 {
+                                    0.0
+                                } else if x <= 1.0 {
+                                    x
+                                } else {
+                                    let over = x - 1.0;
+                                    1.0 + (over / (1.0 + over)) * 0.45
+                                }
+                            };
+                            let c = c[vi];
+                            [soft(c[0]), soft(c[1]), soft(c[2]), c[3].clamp(0.0, 1.0)]
+                        });
                         let color = std::array::from_fn(|k| light[k] * diffuse[k]);
                         let mut uv = [[0.0; 2]; MAX_LAYERS];
                         let mut weights = [1.0; MAX_LAYERS];
@@ -395,7 +413,7 @@ impl LevelSceneData {
         let mut slots = std::mem::take(&mut self.texture_slots);
         let mut data = self.material(level, material, mesh, &mut slots, resolve);
         self.texture_slots = slots;
-        data.modern = modern.get(&self.textures[data.layers[0].texture].path);
+        data.modern = data.layers.iter().find_map(|l| modern.get(&self.textures[l.texture].path));
         // characters don't shadow themselves (the map has no normals to bias by)
         data.receives_shadow = false;
         self.materials.push(data);
@@ -418,6 +436,7 @@ impl LevelSceneData {
                 weighted: false,
                 cull: false,
                 animation: Vec::new(),
+                skin_textures: Vec::new(),
                 modern: None,
                 receives_shadow: true,
                 source: None,
@@ -441,13 +460,15 @@ impl LevelSceneData {
         let additive = first.is_some_and(|l| l.operation == 1)
             || m.layers.iter().any(|l| l.properties & 0x20 != 0 && (l.properties as u32) & 0x8000_0000 == 0);
         let weighted = first.zip(mesh).is_some_and(|(l, mesh)| mesh.blend_weights.get(l.blend_index as usize).is_some_and(|w| w.is_some()));
+        let mut skin_textures = Vec::with_capacity(m.animation.len());
         let mut animation = Vec::new();
-        if !m.animation_locked() {
-            for &(texture, duration) in &m.animation {
-                let slot = match texture.map(|t| TextureInfo::read(&level.memory, t)) {
-                    Some(Ok(info)) if !info.name.is_empty() => self.texture(&info, slots, resolve),
-                    _ => WHITE,
-                };
+        for &(texture, duration) in &m.animation {
+            let slot = match texture.map(|t| TextureInfo::read(&level.memory, t)) {
+                Some(Ok(info)) if !info.name.is_empty() => self.texture(&info, slots, resolve),
+                _ => WHITE,
+            };
+            skin_textures.push(slot);
+            if !m.animation_locked() {
                 animation.push((slot, duration * ANIMATION_TIME_UNIT));
             }
         }
@@ -460,6 +481,7 @@ impl LevelSceneData {
             receives_shadow: true,
             source: Some(m.at),
             animation,
+            skin_textures,
             operation: m.layers.get(1).map_or(0, |l| l.operation as u32),
             layers,
             additive,
@@ -547,12 +569,21 @@ pub struct GpuMaterial {
     bind_groups: Vec<wgpu::BindGroup>,
     /// When each animation frame ends, in seconds into the cycle.
     frame_ends: Vec<f32>,
+    /// One per skin texture entry (`SkinMaterial` + `SkinIndex`).
+    skin_groups: Vec<wgpu::BindGroup>,
+    /// Active 0-based skin index when selected by script, overriding `animation`.
+    active_skin: Option<usize>,
     blend: Blend,
 }
 
 impl GpuMaterial {
-    /// The bind group for the animation frame shown `time` seconds in.
+    /// The bind group for the active skin or animation frame shown `time` seconds in.
     pub fn bind_group(&self, time: f32) -> &wgpu::BindGroup {
+        if let Some(idx) = self.active_skin {
+            if let Some(g) = self.skin_groups.get(idx).or_else(|| self.skin_groups.last()) {
+                return g;
+            }
+        }
         &self.bind_groups[animation_frame(&self.frame_ends, time)]
     }
 }
@@ -606,6 +637,10 @@ pub struct LevelScene {
     uniforms: Vec<wgpu::Buffer>,
     /// Where scripts put each material's texture (`FixeDecalageTexture`).
     offsets: Vec<[f32; 2]>,
+    /// Active 0-based skin index per material (`SkinMaterial` + `SkinIndex`).
+    skins: Vec<Option<usize>>,
+    /// Whether scrolling is enabled per material (`ScrollingOnOff`).
+    scroll_on: Vec<bool>,
     /// The materials made from each visual material.
     by_source: HashMap<Ptr, Vec<usize>>,
     /// Modern looks from `materials.toml` are drawn.
@@ -738,6 +773,8 @@ impl LevelScene {
             })
             .collect();
         let offsets = vec![[0.0; 2]; data.materials.len()];
+        let skins = vec![None; data.materials.len()];
+        let scroll_on = vec![true; data.materials.len()];
         let mut by_source: HashMap<Ptr, Vec<usize>> = HashMap::new();
         for (i, m) in data.materials.iter().enumerate() {
             if let Some(at) = m.source {
@@ -757,6 +794,8 @@ impl LevelScene {
             textures,
             uniforms,
             offsets,
+            skins,
+            scroll_on,
             by_source,
             modern: true,
             cloths,
@@ -827,9 +866,11 @@ impl LevelScene {
             .data
             .materials
             .iter()
-            .zip(&self.uniforms)
-            .zip(&self.offsets)
-            .map(|((m, uniform), offset)| {
+            .enumerate()
+            .map(|(i, m)| {
+                let uniform = &self.uniforms[i];
+                let offset = self.offsets[i];
+                let scroll_mul = if self.scroll_on[i] { 1.0 } else { 0.0 };
                 let blend = blend_of(m, &self.data.textures, self.modern);
                 let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
                 let (water, water2) = match m.water() {
@@ -845,7 +886,7 @@ impl LevelScene {
                     _ => [0.0; 4],
                 };
                 let u = MaterialUniform {
-                    scroll: [m.layers[0].scroll[0], m.layers[0].scroll[1], scroll1[0], scroll1[1]],
+                    scroll: [m.layers[0].scroll[0] * scroll_mul, m.layers[0].scroll[1] * scroll_mul, scroll1[0] * scroll_mul, scroll1[1] * scroll_mul],
                     params: [m.layers.len() as u32, m.operation, blend.shader_code(), !m.receives_shadow as u32],
                     water,
                     water2,
@@ -877,7 +918,8 @@ impl LevelScene {
                     });
                     (m.animation.iter().map(|a| group(a.0)).collect(), ends.collect())
                 };
-                GpuMaterial { bind_groups, frame_ends, blend }
+                let skin_groups = m.skin_textures.iter().map(|&slot| group(slot)).collect();
+                GpuMaterial { bind_groups, frame_ends, skin_groups, active_skin: self.skins[i], blend }
             })
             .collect();
         self.draws = self
@@ -989,6 +1031,7 @@ impl LevelScene {
                     }
                 }
                 let overrides = (!actor.channel_overrides.is_empty()).then(|| std::sync::Arc::new(actor.channel_overrides.clone()));
+                let swaps = (!actor.object_swaps.is_empty()).then(|| std::sync::Arc::new(actor.object_swaps.clone()));
                 rt.set(
                     actor.state,
                     world.display_frame(a, self.sim_time),
@@ -999,6 +1042,8 @@ impl LevelScene {
                     world.display_blend(a, self.sim_time),
                     hidden_mask,
                     overrides,
+                    actor.object_table,
+                    swaps,
                 );
             }
         }
@@ -1046,7 +1091,8 @@ impl LevelScene {
 
     /// Advances and poses the characters, and uploads them for this frame
     /// with the effects' squares, which face `camera`.
-    /// Puts the textures where the scripts put them (`FixeDecalageTexture`).
+    /// Puts the textures where the scripts put them (`FixeDecalageTexture`,
+    /// `SkinMaterial`/`SkinIndex`, `ScrollingOnOff`).
     fn move_textures(&mut self, queue: &wgpu::Queue) {
         let Some(world) = self.world.as_ref() else { return };
         for (at, &[u, v]) in &world.texture_offsets {
@@ -1055,6 +1101,26 @@ impl LevelScene {
                     self.offsets[i] = [u, v];
                     // V runs the other way after the row flip
                     queue.write_buffer(&self.uniforms[i], std::mem::offset_of!(MaterialUniform, offset) as u64, bytemuck::bytes_of(&[u, -v, 0.0f32, 0.0]));
+                }
+            }
+        }
+        for (at, &skin) in &world.material_skins {
+            for &i in self.by_source.get(at).into_iter().flatten() {
+                if self.skins[i] != Some(skin) {
+                    self.skins[i] = Some(skin);
+                    self.materials[i].active_skin = Some(skin);
+                }
+            }
+        }
+        for (at, &on) in &world.material_scrolling {
+            for &i in self.by_source.get(at).into_iter().flatten() {
+                if self.scroll_on[i] != on {
+                    self.scroll_on[i] = on;
+                    let m = &self.data.materials[i];
+                    let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
+                    let mul = if on { 1.0 } else { 0.0 };
+                    let s = [m.layers[0].scroll[0] * mul, m.layers[0].scroll[1] * mul, scroll1[0] * mul, scroll1[1] * mul];
+                    queue.write_buffer(&self.uniforms[i], std::mem::offset_of!(MaterialUniform, scroll) as u64, bytemuck::bytes_of(&s));
                 }
             }
         }
@@ -1072,20 +1138,27 @@ impl LevelScene {
                 if let Some(rt_idx) = self.actor_of.iter().position(|&o| o == Some(list.owner)) {
                     let owner_rt = &self.characters[rt_idx];
                     let owner_m = world.display_transform(list.owner, self.sim_time, SIM_STEP);
-                    for item in &list.items {
+                    for (idx, item) in list.items.iter().enumerate() {
                         if !item.active {
                             continue;
                         }
                         cheap_rts.push(owner_rt.at(list.item_transform(item, owner_m)));
                         if let Some(aura) = list.aura {
-                            let size = aura.size.x.max(aura.size.y) * 0.5;
+                            let phase = world.clock.time_ms as f32 * 0.0045 + idx as f32 * 0.9;
+                            let pulse = phase.sin();
+                            let base_size = aura.size.x.max(aura.size.y) * 0.48;
+                            let size = (base_size + aura.size.z * pulse).max(0.15);
+                            // `SetCheapCharacterListAura` passes alpha & wobble in 0..255 byte units
+                            // (e.g. `32f, 32f` on `NIK_mPickup`). Normalize to 0..1 with a visible glow floor.
+                            let norm = |v: f32| if aura.alpha > 1.0 || aura.alpha_wobble > 1.0 { v / 255.0 } else { v };
+                            let alpha = (norm(aura.alpha) + norm(aura.alpha_wobble) * 0.6 * pulse).clamp(0.22, 0.95);
                             sprites.push(r3_sim::effects::Sprite {
                                 material: aura.material,
                                 look: r3_sim::effects::TrailLook::Facing,
                                 position: item.position + Vec3::Z * (aura.size.y * 0.35),
                                 size,
                                 axes: [Vec3::X, Vec3::Z],
-                                color: [1.0, 1.0, 1.0, aura.alpha.clamp(0.0, 1.0)],
+                                color: [1.0, 0.98, 0.9, alpha],
                             });
                         }
                     }
@@ -1179,6 +1252,10 @@ impl LevelScene {
 
     pub fn fog_at(&self, eye: Vec3) -> Option<Fog> {
         self.data.environment.fog_at(eye)
+    }
+
+    pub fn modern(&self) -> bool {
+        self.modern
     }
 
     /// Switches modern materials on or off.
@@ -1278,5 +1355,38 @@ mod tests {
         let wall = vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 10.0)];
         assert!(horizontal_plane(&wall).is_none());
         assert!(horizontal_plane(&quad([0.0, 0.0, 3.0, 0.0])).is_none());
+    }
+
+    #[test]
+    fn intro_and_wood_have_water_and_shadows() {
+        let Some(dir) = r3_data::install::guess() else { return };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        for name in ["intro_10", "intro_15", "wood_10"] {
+            let level = Level::load(&dir, name).unwrap();
+            let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            let lighting = super::super::lighting::Lighting::new(&sectors);
+            let mut n_water = 0;
+            for inst in &geo.instances {
+                let mesh = &geo.meshes[&inst.mesh];
+                for part in &mesh.parts {
+                    if let Some(m) = part.material.and_then(|p| geo.materials.get(&p)) {
+                        let is_water = m.layers.iter().any(|l| {
+                            r3_data::level::TextureInfo::read(&level.memory, l.texture)
+                                .ok()
+                                .and_then(|t| modern.get(&t.archive_path().to_ascii_lowercase()))
+                                .is_some_and(|l| matches!(l, crate::modern::ModernLook::Water(_)))
+                        });
+                        if is_water {
+                            n_water += 1;
+                        }
+                    }
+                }
+            }
+            let spawn = level.header.fix_character_placements.first().map(|(_, m)| Vec3::from(m.position())).unwrap_or(Vec3::ZERO);
+            let sun = super::super::lighting::sun_of(&lighting.at(spawn));
+            assert!(n_water > 0, "{name} should have modern water draws");
+            assert!(sun.strength >= 0.4, "{name} should cast readable character shadows (got {})", sun.strength);
+        }
     }
 }

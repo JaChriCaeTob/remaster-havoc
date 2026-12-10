@@ -11,6 +11,7 @@
 //! geometry, then the blended geometry and the water, which reads the
 //! opaque pass's depth.
 
+pub mod ao;
 pub mod camera;
 pub mod characters;
 pub mod effects;
@@ -144,6 +145,7 @@ pub struct Renderer {
     shadow: shadow_map::ShadowMap,
     pub(crate) lights: light_pass::LightPass,
     water: water::Water,
+    ao: ao::AoPass,
     targets: Option<Targets>,
 }
 
@@ -202,7 +204,8 @@ impl Renderer {
         let camera = CameraSlot::new(device, &camera_layout, "camera");
         let reflection_camera = CameraSlot::new(device, &camera_layout, "reflection camera");
         let water = water::Water::new(device, format, &camera_layout, &material_layout);
-        Self { format, material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, shadow, lights, water, targets: None }
+        let ao = ao::AoPass::new(device, format);
+        Self { format, material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, shadow, lights, water, ao, targets: None }
     }
 
     /// The sampler for a texture layer's wrapping.
@@ -344,6 +347,11 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.camera.group, &[]);
             draw_list(&mut pass, &self.pipelines, &self.shadow.receive_group, scene, &order[..split], false, time);
+        }
+
+        // screen-space ambient occlusion over the opaque scene before blended/water/glows
+        if scene.modern() {
+            self.ao.render(device, queue, encoder, size, camera, &targets.depth, &targets.color);
         }
 
         // blended geometry and water, over it; depth is only read

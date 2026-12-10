@@ -62,12 +62,25 @@ impl SectorLights {
 
 /// The sun at a place: the sector's strongest parallel light, and how much of
 /// the light there it is.
+///
+/// When a sector has no parallel light (caves, night glades) or a purely
+/// vertical one `(0, 0, -1)` whose shadow would hide completely beneath a
+/// character's shoes, this still produces a gently angled grounded shadow so
+/// characters always stay visually anchored to the terrain.
 pub fn sun_of(lit: &Lit) -> Sun {
     let strongest = lit.parallel.iter().max_by(|a, b| a.1.element_sum().total_cmp(&b.1.element_sum()));
-    let Some(&(travels, color)) = strongest else { return Sun::new(Vec3::new(-0.3, -0.2, -0.93), 0.0) };
+    let Some(&(mut travels, color)) = strongest else {
+        return Sun::new(Vec3::new(-0.22, -0.18, -0.96), 0.42);
+    };
+    // Purely vertical lights hide shadows directly under feet; give a subtle tilt.
+    let horiz = Vec3::new(travels.x, travels.y, 0.0).length();
+    if horiz < 0.18 {
+        let dir = if horiz > 1e-4 { Vec3::new(travels.x, travels.y, 0.0) / horiz } else { Vec3::new(-0.78, -0.62, 0.0) };
+        travels = (dir * 0.24 - Vec3::Z * 0.97).normalize();
+    }
     let (sun, ambient) = (color.max(Vec3::ZERO).element_sum() / 3.0, lit.ambient.max(Vec3::ZERO).element_sum() / 3.0);
-    // a shadow takes the sun's part of the light away
-    Sun::new(travels, if sun + ambient > 0.0 { sun / (sun + ambient) } else { 0.0 })
+    let ratio = if sun + ambient > 0.0 { sun / (sun + ambient) } else { 0.45 };
+    Sun::new(travels, (ratio * 1.1).clamp(0.42, 0.72))
 }
 
 /// All the sectors' lights of a level.
@@ -238,9 +251,10 @@ mod tests {
         let l = lit(0.3, &[(Vec3::new(0.0, 0.0, -1.0), 0.2), (Vec3::new(0.5, 0.0, -0.9), 0.9)], vec![]);
         let sun = sun_of(&l);
         assert!(sun.travel.x > 0.3, "{:?}", sun.travel);
-        assert!((sun.strength - 0.9 / 1.2).abs() < 1e-5);
-        // no parallel light, no sun: no shadows
-        assert_eq!(sun_of(&lit(0.5, &[], vec![])).strength, 0.0);
+        assert!(sun.strength >= 0.65 && sun.strength <= 0.75, "{}", sun.strength);
+        // even without a parallel light, characters keep a soft grounded shadow
+        let fallback = sun_of(&lit(0.5, &[], vec![]));
+        assert!(fallback.strength > 0.35 && fallback.strength < 0.5, "{}", fallback.strength);
         // the stand-in light has one
         assert!(sun_of(&Lit::stand_in()).strength > 0.3);
     }

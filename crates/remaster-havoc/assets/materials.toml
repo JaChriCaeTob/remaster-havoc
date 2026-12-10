@@ -52,12 +52,93 @@ kind = "water"
 clarity = 3.0
 waves = 0.6
 
+[[material]]
+texture = "wood/wood_water02.gf"
+kind = "water"
+clarity = 3.0
+waves = 0.55
+
+[[material]]
+texture = "wood/wood_water05.gf"
+kind = "water"
+clarity = 3.0
+waves = 0.55
+
+[[material]]
+texture = "wood/wood_water07.gf"
+kind = "water"
+clarity = 3.0
+waves = 0.55
+
 # the river at night (intro_10, menumap)
 [[material]]
 texture = "wood/wood_water05_night.gf"
 kind = "water"
-clarity = 2.5
+clarity = 2.8
+waves = 0.55
+
+# Fairy Council water (intro_20)
+[[material]]
+texture = "concile/con_water02.gf"
+kind = "water"
+clarity = 4.5
+waves = 0.45
+
+# Bégoniax's bayou (extra water variants)
+[[material]]
+texture = "maraisbego/mar_eau.gf"
+kind = "water"
+clarity = 1.8
+waves = 0.35
+
+[[material]]
+texture = "maraisbego/mar_water.gf"
+kind = "water"
+clarity = 2.0
+waves = 0.4
+
+# Land of the Livid Dead / Sea of Lums / Desert / Summit / Bog
+[[material]]
+texture = "lumsea/lum_water.gf"
+kind = "water"
+clarity = 4.0
 waves = 0.5
+
+[[material]]
+texture = "mountain/mo_water.gf"
+kind = "water"
+clarity = 4.5
+waves = 0.45
+
+[[material]]
+texture = "mountain/mo_waterbis.gf"
+kind = "water"
+clarity = 4.5
+waves = 0.45
+
+[[material]]
+texture = "templeptz/ptz_eau.gf"
+kind = "water"
+clarity = 3.5
+waves = 0.45
+
+[[material]]
+texture = "templeptz/ptz_eau02.gf"
+kind = "water"
+clarity = 3.5
+waves = 0.45
+
+[[material]]
+texture = "templeptz/ptz_water02.gf"
+kind = "water"
+clarity = 3.5
+waves = 0.45
+
+[[material]]
+texture = "knagrott/kna_water01.gf"
+kind = "water"
+clarity = 2.5
+waves = 0.4
 
 # the tower's pool (tower_30)
 [[material]]

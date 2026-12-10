@@ -25,7 +25,7 @@ const REACH: f32 = 400.0;
 const LEAD: f32 = 4.0;
 /// A receiver this much (units) closer to the light than the stored depth
 /// still counts as lit, so surfaces don't shadow themselves.
-const BIAS: f32 = 0.12;
+const BIAS: f32 = 0.08;
 /// The sun never gets lower than this (the vertical part of its direction),
 /// so shadows don't stretch out beyond use.
 const LOWEST_SUN: f32 = 0.3;

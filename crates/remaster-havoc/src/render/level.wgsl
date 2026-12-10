@@ -358,10 +358,10 @@ fn dynamic_light(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         // a light shines inside its sector's box, fading out over the last units
         let e = min(world - l.lo_intensity.xyz, l.hi.xyz - world);
         let inside = clamp(min(e.x, min(e.y, e.z)) / 2.0, 0.0, 1.0);
-        // full strength near the light, nothing at its reach; a surface turned
-        // away gets a little (the light wraps around)
+        // full strength near the light, nothing at its reach; a gentle wrap
+        // avoids hard polygonal faceting on curved low-poly terrain
         let reach = 1.0 - smoothstep(near * 0.5, far, d);
-        let facing = clamp((dot(n, to / max(d, 1e-4)) + 0.3) / 1.3, 0.0, 1.0);
+        let facing = clamp((dot(n, to / max(d, 1e-4)) + 0.5) / 1.5, 0.0, 1.0);
         let strength = l.lo_intensity.w * reach * facing * inside;
         if (strength <= 0.002) {
             continue;
@@ -415,6 +415,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // additive things (glows) are light themselves; the rest is darkened in shadow
     if (material.params.z != 1u) {
         c = vec4<f32>(c.rgb * shadow_light(in.world), c.a);
+        // soft highlight shoulder preserves Rayman 3's baked overbright pools
+        // without harsh clipping
+        let over = max(c.rgb - vec3<f32>(0.9), vec3<f32>(0.0));
+        c = vec4<f32>(c.rgb / (vec3<f32>(1.0) + over * 0.25), c.a);
     }
     let fog = fog_amount(in.world);
     switch material.params.z {

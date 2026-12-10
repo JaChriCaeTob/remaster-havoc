@@ -45,9 +45,9 @@ const FOV: f32 = 92.0 * std::f32::consts::PI / 180.0;
 const SHADOW_REACH: f32 = 36.0;
 
 /// How strongly the lights shine on the level.
-pub const STRENGTH: f32 = 0.55;
+pub const STRENGTH: f32 = 0.52;
 /// The share of the baked light that stays: the lights add to it.
-pub const BAKED_SHARE: f32 = 0.82;
+pub const BAKED_SHARE: f32 = 0.86;
 
 /// A point light as the shader reads it.
 #[repr(C)]
