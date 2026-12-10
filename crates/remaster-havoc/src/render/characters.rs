@@ -293,13 +293,7 @@ impl CharacterSceneData {
             if let Some((ambient, direction, color)) = rt.internal_light {
                 lit.add_own_light(ambient, direction, color);
             }
-            let channel_world = |ch: &r3_data::level::anim::ChannelPose| -> Mat4 {
-                let base = character * Mat4::from_cols_array_2d(&ch.world);
-                match rt.channel_overrides.as_deref().and_then(|m| m.get(&ch.id)) {
-                    Some(ov) => ov.apply(base),
-                    None => base,
-                }
-            };
+            let channel_worlds = r3_sim::apply_channel_overrides(character, &pose, rt.channel_overrides.as_deref());
             let (objects, morph_targets) = rt
                 .object_table
                 .and_then(|p| model.object_tables.get(&p))
@@ -323,7 +317,7 @@ impl CharacterSceneData {
                 });
                 let Some(entry) = slot.and_then(|o| objects.get(o as usize).copied().flatten()) else { continue };
                 let Some(mesh) = self.meshes.get(&entry.mesh) else { continue };
-                let object = channel_world(channel) * Mat4::from_scale(Vec3::from(entry.scale));
+                let object = channel_worlds[ci] * Mat4::from_scale(Vec3::from(entry.scale));
                 // per bone: mesh space to world
                 let skin: Vec<Mat4> = if mesh.bones.is_empty() {
                     vec![object]
@@ -331,7 +325,7 @@ impl CharacterSceneData {
                     let mut skin = vec![object; mesh.bones.len()];
                     for &(mesh_channel, bone, link) in &pose.bone_links {
                         if mesh_channel == ci && bone < mesh.bones.len() {
-                            skin[bone] = channel_world(&pose.channels[link]) * mesh.bones[bone];
+                            skin[bone] = channel_worlds[link] * mesh.bones[bone];
                         }
                     }
                     skin

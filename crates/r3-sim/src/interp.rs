@@ -257,6 +257,43 @@ impl World {
                         return Flow::Suspend(Wait { path: vec![t.index as u32], kind });
                     }
                 }
+                (NodeKind::Procedure, Some("CallSubRoutine")) => {
+                    if let Some(p) = t.children.first().and_then(|c| self.eval(ai, c, cx).ptr()) {
+                        let inside = match r {
+                            Some((w, d)) if d + 1 < w.path.len() => Some((w, d + 1)),
+                            _ => None,
+                        };
+                        let flow = if ai.macro_at(p).is_some() {
+                            self.exec_macro(ai, p, cx, inside, depth + 1)
+                        } else if let Some(program) = self.program(ai, p) {
+                            let mut out = Flow::Done;
+                            for trees in program.iter() {
+                                match self.exec_list(ai, trees, cx, None, depth + 1) {
+                                    Flow::Done | Flow::Break => {}
+                                    Flow::End => {
+                                        out = Flow::End;
+                                        break;
+                                    }
+                                    Flow::Suspend(w) => {
+                                        out = Flow::Suspend(w);
+                                        break;
+                                    }
+                                }
+                            }
+                            out
+                        } else {
+                            Flow::Done
+                        };
+                        match flow {
+                            Flow::Suspend(mut w) => {
+                                w.path.insert(0, t.index as u32);
+                                return Flow::Suspend(w);
+                            }
+                            Flow::End => return Flow::End,
+                            Flow::Break | Flow::Done => {}
+                        }
+                    }
+                }
                 (NodeKind::SubRoutine, _) => {
                     if let Some(m) = t.node.ptr {
                         let inside = match r {
@@ -398,11 +435,10 @@ impl World {
             | NodeKind::GameMaterialRef
             | NodeKind::Button => Value::Ptr(n.ptr),
             NodeKind::SubRoutine => {
-                // a macro used as an expression: run it and give nothing
-                if let Some(m) = n.ptr {
-                    let _ = self.exec_macro(ai, m, cx, None, 1);
-                }
-                Value::Void
+                // Macro reference value in an expression (e.g. `Comport_61 = macro@...`,
+                // subsequently invoked by `CallSubRoutine(Comport_61)`). Statements are
+                // executed directly in `exec_list`.
+                Value::Ptr(n.ptr)
             }
             _ => {
                 self.missing("Node", kind_name(n.kind));

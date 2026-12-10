@@ -247,6 +247,43 @@ impl Effects {
             return true;
         }
 
+        // Lock-on target reticle (`LaunchAGO(10005)` outer ring, `LaunchAGO(10033)`
+        // inner crosshair/curve arrows): emitted every frame by Rayman while aiming
+        // at or locked onto a target; refresh in place with a short TTL so it tracks
+        // cleanly without leaving ghost trails.
+        if matches!(kind, 10005 | 10033) {
+            let size = (value.abs().max(0.5) * if kind == 10005 { 0.36 } else { 0.28 }).clamp(0.35, 1.4);
+            let color = if kind == 10005 { [1.0, 0.92, 0.35, 0.92] } else { [1.0, 0.5, 0.25, 0.95] };
+            if let Some(existing) = self.particles.iter_mut().find(|p| p.kind == kind) {
+                existing.position = position;
+                existing.age = 0.0;
+                existing.size = size;
+                existing.color = color;
+                if material.is_some() {
+                    existing.material = material;
+                }
+                self.last_handle = existing.handle;
+                return true;
+            }
+            let handle = self.alloc_handle();
+            if self.particles.len() >= 256 {
+                self.particles.remove(0);
+            }
+            self.particles.push(ParticleEffect {
+                handle,
+                kind,
+                position,
+                velocity: Vec3::ZERO,
+                material,
+                size,
+                color,
+                age: 0.0,
+                lifetime: 0.08,
+                persistent: false,
+            });
+            return true;
+        }
+
         // Pickup glow aura (`LaunchAGO(7008, pos, vec(w, h, wobble), mat, alpha)`):
         // called every frame by active `NIK_mPickup` actors; refresh any nearby
         // glow instead of stacking duplicates.
@@ -457,13 +494,15 @@ impl Effects {
 fn particle_spec(kind: i32, value: f32) -> Option<(f32, f32, [f32; 4])> {
     Some(match kind {
         // Sparks / charge glows / hand sparkles / muzzle flashes
-        0 | 2 | 27 | 60 | 69 | 10021 | 10024 | 10025 => (0.28, 0.25, [0.95, 0.9, 1.0, 0.85]),
+        0 | 2 | 27 | 60 | 69 | 10003 | 10021 | 10022 | 10024 | 10025 => (0.28, 0.25, [0.95, 0.9, 1.0, 0.85]),
+        // Smoke / dust / impact / sleep Zs
+        10013 | 10017 | 10018 => (0.35, 0.45, [0.95, 0.92, 0.85, 0.8]),
         // Ambient dust / sparkle puffs (`intro_15` etc.)
         7005 => (0.22, 0.35, [0.95, 0.95, 0.85, 0.55]),
         // Red lum / health collect burst
         30 => (0.55, 0.45, [1.0, 0.55, 0.45, 0.9]),
-        // Water ripple rings
-        7 => (0.45, 0.45, [0.7, 0.9, 1.0, 0.55]),
+        // Water ripple & splash rings
+        7 | 62 => (0.45, 0.45, [0.7, 0.9, 1.0, 0.55]),
         // Arrival swirl / energy rings / burst puffs
         55 | 68 | 105 => {
             let sz = (0.35 + value.abs().min(15.0) * 0.04).clamp(0.35, 1.1);
@@ -496,7 +535,7 @@ mod tests {
     fn a_trail_point_swells_shrinks_and_fades_in_191_ms() {
         let mut e = Effects::default();
         assert!(e.launch(10014, Vec3::ZERO, Vec3::ZERO, None, 0.0));
-        assert!(!e.launch(10003, Vec3::ZERO, Vec3::ZERO, None, 0.0), "another kind isn't done");
+        assert!(!e.launch(99999, Vec3::ZERO, Vec3::ZERO, None, 0.0), "another kind isn't done");
         e.update(1.0 / 60.0);
         let p = &e.trail_classes[1].trails[0].points[0];
         assert_eq!(p.life, 191.0);

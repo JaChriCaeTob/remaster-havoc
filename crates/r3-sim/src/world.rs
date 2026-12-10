@@ -73,6 +73,9 @@ pub struct Waypoint {
 /// number them from 1 in `ChangeOneCustomBit`). Checked in `Rayman3.exe` at
 /// `0x45d850` (brain & dynamics) and `0x4517b0`/`0x451a73` (animation & update).
 pub mod custom_bits {
+    /// Bit 12 (1-based): character is off-screen / out of camera frustum.
+    /// Checked by `ODA_mDarkLum` and `YAM_CagProjectile` to despawn cleanly.
+    pub const NOT_ON_SCREEN: u64 = 1 << 11;
     /// Both bits set: skip both AI and dynamics (`0x45d89a`).
     pub const FROZEN_PAIR: u64 = 0x0000_1800;
     /// Bit 14 (1-based): stop animation (`0x45181d`).
@@ -249,6 +252,9 @@ pub struct ChannelOverride {
     pub world_rotation: Option<Mat3>,
     pub extra_rotation: Mat3,
     pub scale: Option<Vec3>,
+    /// Whether this override propagates down to descendant animation channels
+    /// (e.g. `SetModuleAbsolutePosition`'s 3rd arg = 1 moves fingers with palms).
+    pub propagate: bool,
 }
 
 impl Default for ChannelOverride {
@@ -259,6 +265,7 @@ impl Default for ChannelOverride {
             world_rotation: None,
             extra_rotation: Mat3::IDENTITY,
             scale: None,
+            propagate: true,
         }
     }
 }
@@ -278,6 +285,62 @@ impl ChannelOverride {
     }
 }
 
+/// Computes effective world-space channel matrices for `pose`, propagating
+/// [`ChannelOverride`]s down the animation's channel hierarchy so moving or
+/// rotating a parent bone (such as Rayman's palm during ledge grab) carries
+/// its child bones (fingers) rigidly with it.
+pub fn apply_channel_overrides(character: Mat4, pose: &r3_data::level::anim::Pose, overrides: Option<&HashMap<i16, ChannelOverride>>) -> Vec<Mat4> {
+    let n = pose.channels.len();
+    let bases: Vec<Mat4> = pose.channels.iter().map(|c| character * Mat4::from_cols_array_2d(&c.world)).collect();
+    let Some(overrides) = overrides.filter(|m| !m.is_empty()) else {
+        return bases;
+    };
+    let mut eff = bases.clone();
+    let mut delta = vec![Mat4::IDENTITY; n];
+    let mut done = vec![false; n];
+
+    fn resolve_ch(
+        i: usize,
+        pose: &r3_data::level::anim::Pose,
+        bases: &[Mat4],
+        overrides: &HashMap<i16, ChannelOverride>,
+        eff: &mut [Mat4],
+        delta: &mut [Mat4],
+        done: &mut [bool],
+        depth: usize,
+    ) {
+        if done[i] {
+            return;
+        }
+        done[i] = true;
+        let parent_delta = match pose.channels[i].parent {
+            Some(p) if depth < 64 && p < pose.channels.len() => {
+                resolve_ch(p, pose, bases, overrides, eff, delta, done, depth + 1);
+                delta[p]
+            }
+            _ => Mat4::IDENTITY,
+        };
+        let inherited = parent_delta * bases[i];
+        let ov = overrides.get(&pose.channels[i].id);
+        eff[i] = match ov {
+            Some(o) => o.apply(inherited),
+            None => inherited,
+        };
+        let propagates = ov.map_or(true, |o| o.propagate);
+        if propagates && eff[i] != bases[i] {
+            let d = eff[i] * bases[i].inverse();
+            if d.is_finite() {
+                delta[i] = d;
+            }
+        }
+    }
+
+    for i in 0..n {
+        resolve_ch(i, pose, &bases, overrides, &mut eff, &mut delta, &mut done, 0);
+    }
+    eff
+}
+
 #[derive(Debug, Clone)]
 pub struct Actor {
     pub node: NodeId,
@@ -285,6 +348,8 @@ pub struct Actor {
     pub name: String,
     pub model: Option<String>,
     pub family: Option<String>,
+    /// Pointer to this character's `Family` record in level/fix memory (`IsInFamily`).
+    pub family_ptr: Option<Ptr>,
     pub transform: Mat4,
     pub speed: Vec3,
     /// What it is doing and how far into its animation.
@@ -335,6 +400,16 @@ pub struct Actor {
     pub always_active: bool,
     /// Its zones and which are on (see [`crate::zones`]).
     pub zones: Option<crate::zones::Zones>,
+    /// Script traction/target class factor (`SetTractionFactor` / `GetTractionFactor`).
+    pub traction_factor: i32,
+    /// Whether this actor casts/draws its ground shadow (`DisplayShadow`).
+    pub show_shadow: bool,
+    /// Skip projectile collision (`SetNoCollisionWithProjectile`).
+    pub no_collision_with_projectile: bool,
+    /// Skip secondary character collision (`SetNoCollisionWithSecondCharact`).
+    pub no_collision_with_second_charact: bool,
+    /// Last actor this character collided with (`CollideWithPerso` / `GetLastCollisionActor`).
+    pub last_collision_actor: Option<ActorId>,
     /// Plays in the level; the others wait in the pool for `GenerateObject`.
     pub active: bool,
     /// A template of the always pool (see [`ActorInit::template`]).
@@ -484,6 +559,8 @@ pub struct World {
     /// The actions validated this tick and the tick before.
     pub(crate) held_now: HashSet<Ptr>,
     pub(crate) held_before: HashSet<Ptr>,
+    /// Input actions disabled by `DeactivateBut` (re-enabled by `ActivateBut`).
+    pub(crate) disabled_buttons: HashSet<Ptr>,
     /// Black bars above and below the picture, as the cut scenes have them.
     pub cinemascope: bool,
     /// The game's camera controller (`StdCamer` and its `Cam_*` calls).
@@ -521,6 +598,8 @@ pub struct World {
     pub touches: Option<Vec<(ActorId, String, Option<ActorId>, Option<ActorId>)>>,
     pub(crate) behaviours: HashMap<Ptr, Arc<Vec<Vec<Tree>>>>,
     pub(crate) macros: HashMap<Ptr, Arc<Vec<Tree>>>,
+    /// Cutscene event counters queried by `CINEGetGenerateEvent`.
+    pub(crate) cine_events: HashMap<String, i32>,
 }
 
 impl World {
@@ -662,6 +741,12 @@ impl World {
         world.sub_animations = sub_animations;
         world.always_slots = level.always.slots.clone();
         world.banks = Arc::new(characters.banks.clone());
+        let fam_by_idx: HashMap<u32, Ptr> = level.families.iter().map(|f| (f.index, f.at)).collect();
+        for actor in &mut world.actors {
+            if let Some(info) = level.scene.nodes.get(actor.node).and_then(|n| n.character.as_ref()) {
+                actor.family_ptr = fam_by_idx.get(&info.family_index).copied();
+            }
+        }
         world
     }
 
@@ -741,6 +826,7 @@ impl World {
                 name: init.name,
                 model: init.model,
                 family: init.family,
+                family_ptr: None,
                 transform: init.transform,
                 speed: Vec3::ZERO,
                 state: init.state,
@@ -771,6 +857,11 @@ impl World {
                 too_far: init.game.too_far,
                 always_active: init.game.always_active,
                 zones: None,
+                traction_factor: 0,
+                show_shadow: true,
+                no_collision_with_projectile: false,
+                no_collision_with_second_charact: false,
+                last_collision_actor: None,
                 active: init.active && !init.template,
                 template: init.template,
                 slot: None,
@@ -819,6 +910,7 @@ impl World {
             input_before: Input::default(),
             held_now: HashSet::new(),
             held_before: HashSet::new(),
+            disabled_buttons: HashSet::new(),
             cinemascope: false,
             camera: crate::CameraState::default(),
             sound: crate::SoundState::default(),
@@ -836,6 +928,7 @@ impl World {
             turn: 0,
             behaviours: HashMap::new(),
             macros: HashMap::new(),
+            cine_events: HashMap::new(),
         }
     }
 
@@ -851,6 +944,16 @@ impl World {
     /// The actor with this name (a character's instance name).
     pub fn find(&self, name: &str) -> Option<ActorId> {
         self.actors.iter().position(|a| a.name.eq_ignore_ascii_case(name))
+    }
+
+    /// World position of Rayman's current lock-on target (`Perso_147`), if any.
+    pub fn lock_target_position(&self) -> Option<Vec3> {
+        let main = self.main_actor?;
+        let mind = self.actors[main].mind.as_ref()?;
+        let ptr = mind.vars.get(147)?.ptr()?;
+        let target = self.actor_of(ptr)?;
+        let actor = &self.actors[target];
+        (actor.active && !actor.template).then(|| actor.position())
     }
 
     /// Which object that scripts move a scene node belongs to: the node itself
@@ -946,6 +1049,7 @@ impl World {
         a.hit_points = a.hit_points_init.0;
         a.custom.clear();
         a.collider = None;
+        a.last_collision_actor = None;
         if let Some(z) = a.zones.as_mut() {
             *z = crate::zones::Zones::new(z.set.clone());
         }
@@ -957,6 +1061,12 @@ impl World {
             m.rule_waits.clear();
             m.reflex_waits.clear();
             m.switches += 1;
+        }
+        // Activate the starting state's collision zones (`ALW_Poing_I2`,
+        // `ALW_CagProjectile_I1`, etc. start with empty `initial` zones and rely
+        // on the initial state's zone activation list).
+        if let Some(st) = self.actors[i].state {
+            self.enter_zones(i, st);
         }
     }
 
@@ -1029,10 +1139,11 @@ impl World {
         self.read_input();
         for a in 0..self.actors.len() {
             self.actors[a].prev_transform = self.actors[a].transform;
-            if self.anim_enabled(a) {
+            if self.actors[a].active && self.anim_enabled(a) {
                 self.advance_animation(a, dt);
             }
         }
+        self.update_screen_visibility();
         let ai = self.ai.clone();
         // Run `fix` actors (global, Rayman, StdCamer, ODA_Director) before `lvl`
         // actors so level scripts can override them cleanly on tick 1 (e.g.
@@ -1129,6 +1240,9 @@ impl World {
                 let dir = h / dist;
                 push[i] += dir * overlap;
                 push[j] -= dir * overlap;
+                let (ai, aj) = (solid[i].0, solid[j].0);
+                self.actors[ai].last_collision_actor = Some(aj);
+                self.actors[aj].last_collision_actor = Some(ai);
             }
         }
         for (idx, delta) in push.into_iter().enumerate() {
@@ -1149,18 +1263,26 @@ impl World {
         }
     }
 
-    /// Moves a character with a body by its state's mechanics.
+    /// Moves an active character by its state's mechanics (or pure velocity integration
+    /// for body-less actors like projectiles, Black Lums, and cutscene demonstrators).
     fn move_actor(&mut self, a: ActorId, dt: f32) {
         if !self.dynamics_enabled(a) {
             self.actors[a].motion.clear_requests();
             return;
         }
         let actor = &self.actors[a];
+        if !actor.active {
+            self.actors[a].motion.clear_requests();
+            return;
+        }
         let mechanics = actor.state.and_then(|s| self.states.get(&s)).and_then(|s| s.mechanics);
-        let (Some(mechanics), Some(body), true) = (mechanics, actor.body.as_ref(), actor.active) else {
+        let has_motion_req = !actor.motion.imposed.is_empty() || !actor.motion.proposed.is_empty() || actor.speed.length_squared() > 1e-8;
+        let Some(mechanics) = mechanics.or_else(|| has_motion_req.then(r3_data::level::character::Mechanics::default)) else {
             self.actors[a].motion.clear_requests();
             return;
         };
+        let empty_body = Body::default();
+        let body = actor.body.as_ref().unwrap_or(&empty_body);
         let mv = Move { collision: &self.collision, mechanics, dt };
         let (active_zdm, primary_off) = actor.zones.as_ref().map_or((1, false), |z| (z.active_mask(ZoneKind::Zdm), z.is_forced_off(ZoneKind::Zdm, 0)));
         let mut motion = actor.motion.clone();
@@ -1170,6 +1292,86 @@ impl World {
         actor.transform = transform;
         actor.speed = speed;
         actor.motion = motion;
+    }
+
+    /// Updates custom bit 12 (`NOT_ON_SCREEN`, `1 << 11`) from the active camera
+    /// frustum so scripts like `ODA_mDarkLum` and `YAM_CagProjectile` detect when
+    /// they have flown off-screen and despawn. Never touches actors that have
+    /// bit 13 (`1 << 12`) set so `FROZEN_PAIR` (`0x1800`) is never accidentally formed.
+    fn update_screen_visibility(&mut self) {
+        let cam = self.find("StdCamer").map(|c| {
+            let a = &self.actors[c];
+            (a.position(), a.sighting().normalize_or(Vec3::Y))
+        }).or_else(|| {
+            self.camera.updated.then(|| {
+                let fwd = (self.camera.target - self.camera.position).normalize_or(Vec3::Y);
+                (self.camera.position, fwd)
+            })
+        });
+        let Some((cam_pos, cam_fwd)) = cam else { return };
+        for a in &mut self.actors {
+            if !a.active || a.template {
+                continue;
+            }
+            // Do not set bit 12 when bit 13 is already set (bit 12+13 = FROZEN_PAIR).
+            if a.custom_bits & (1u64 << 12) != 0 {
+                continue;
+            }
+            let d = a.position() - cam_pos;
+            let dist = d.length();
+            let off_screen = if dist < 0.25 {
+                true
+            } else if dist > 180.0 {
+                true
+            } else {
+                let cos = (d / dist).dot(cam_fwd);
+                cos < 0.30
+            };
+            if off_screen {
+                a.custom_bits |= custom_bits::NOT_ON_SCREEN;
+            } else {
+                a.custom_bits &= !custom_bits::NOT_ON_SCREEN;
+            }
+        }
+    }
+
+    /// Animation displacement velocity for `GetSpeedAnim()` in the character's
+    /// local axes (units/sec).
+    pub(crate) fn anim_speed(&self, a: ActorId) -> Vec3 {
+        let actor = &self.actors[a];
+        if let Some(v) = actor.motion.animated {
+            return v;
+        }
+        let Some(state) = actor.state else { return Vec3::ZERO };
+        let Some(info) = self.states.get(&state) else { return Vec3::ZERO };
+        let Some((bank_idx, anim_idx)) = info.animation else { return Vec3::ZERO };
+        let Some(bank) = self.banks.get(bank_idx) else { return Vec3::ZERO };
+        let Some(step) = bank.step(anim_idx as usize, actor.frame.max(0.0) as u32) else { return Vec3::ZERO };
+        Vec3::from(step) * actor.scale * (info.speed * actor.anim_rate)
+    }
+
+    /// Whether two active actors' ZDM bodies (or ZDE zones) currently overlap.
+    pub(crate) fn actors_touching(&self, a: ActorId, b: ActorId) -> bool {
+        if a == b || !self.actors[a].active || !self.actors[b].active {
+            return false;
+        }
+        if self.actors[a].last_collision_actor == Some(b) || self.actors[b].last_collision_actor == Some(a) {
+            return true;
+        }
+        let sphere_of = |id: ActorId| -> Option<(Vec3, f32)> {
+            let act = &self.actors[id];
+            let s = act.body.as_ref()?.spheres.first()?;
+            let r = s.radius * act.scale.max_element().max(1e-3);
+            let c = act.position() + act.transform.transform_vector3(s.centre * act.scale);
+            Some((c, r))
+        };
+        if let (Some((ca, ra)), Some((cb, rb))) = (sphere_of(a), sphere_of(b)) {
+            let sum = ra + rb + 0.12;
+            if ca.distance_squared(cb) <= sum * sum {
+                return true;
+            }
+        }
+        false
     }
 
     /// Where and how an actor is drawn `extra` seconds after the last tick,
@@ -1259,12 +1461,9 @@ impl World {
         let overlays: Vec<_> = self.display_sub_animations(a, 0.0).into_iter().map(|(n, f, w)| (n as usize, f, w)).collect();
         let from = self.display_blend(a, 0.0).map(|(n, f, w)| (n as usize, f, w));
         let pose = self.banks.get(bank)?.pose_with(animation as usize, actor.frame, &overlays, from).ok()?;
-        let c = pose.channels.iter().find(|c| c.id == channel)?;
-        let base = actor.render_transform() * Mat4::from_cols_array_2d(&c.world);
-        Some(match actor.channel_overrides.get(&channel) {
-            Some(ov) => ov.apply(base),
-            None => base,
-        })
+        let idx = pose.channels.iter().position(|c| c.id == channel)?;
+        let worlds = apply_channel_overrides(actor.render_transform(), &pose, Some(&actor.channel_overrides));
+        Some(worlds[idx])
     }
 
     /// Puts an actor in a state, at the start of its animation.

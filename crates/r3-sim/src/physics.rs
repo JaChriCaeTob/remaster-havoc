@@ -35,6 +35,9 @@ impl World {
 
     fn held(&self, args: &[Value]) -> (bool, bool) {
         let Some(at) = args.first().and_then(|v| v.ptr()) else { return (false, false) };
+        if self.disabled_buttons.contains(&at) {
+            return (false, false);
+        }
         (self.held_now.contains(&at), self.held_before.contains(&at))
     }
 
@@ -268,10 +271,9 @@ impl World {
             "MecSetSlideFactorY" => motion.overrides.slide_factor[1] = Some(f(0)),
             "MecSetSlideFactorZ" => motion.overrides.slide_factor[2] = Some(f(0)),
             "MecSetSlideFactorXYZ" => motion.overrides.slide_factor = [Some(f(0)), Some(f(1)), Some(f(2))],
-            "MecSetHangingOff" | "MecSetHangingLimit" | "MecSetClimbSpeedLimit" | "MecSetBaseCoeff" | "MecSetWalkCoeff" | "SetMechanicRebound" => {}
+            "MecSetHangingOff" | "MecSetHangingLimit" | "MecSetClimbSpeedLimit" | "MecSetBaseCoeff" | "MecSetWalkCoeff" | "SetMechanicRebound" | "SetGoThroughMechanicsHandling" | "StopMoveLimitXYZ" => {}
             "ClearCollisionReport" => motion.report = CollisionReport::default(),
-            // nothing remembered about the last character touched yet
-            "ResetLastCollisionActor" => {}
+            "ResetLastCollisionActor" => actor.last_collision_actor = None,
             _ => return false,
         }
         true

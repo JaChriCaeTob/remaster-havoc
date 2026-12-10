@@ -369,6 +369,25 @@ impl World {
                     _ => Value::Int(0),
                 }
             }
+            "ReseauChangePoidsLiaisonAIndex" => {
+                let index = arg(0).int();
+                let weight = arg(1).int();
+                let way = &self.actors[me].way;
+                let pair = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| Some((way.graph?, *way.path.get(i)?, *way.path.get(i + 1)?)));
+                if let Some((graph_ptr, a, b)) = pair {
+                    if let Some(g) = self.graphs.get_mut(&graph_ptr) {
+                        if let (Some(from), Some(to)) = (node_of(g, a), node_of(g, b)) {
+                            if let Some(arc) = g.nodes[from].arcs.iter_mut().find(|arc| arc.to == to) {
+                                arc.weight = weight;
+                                return Some(Value::Int(1));
+                            }
+                        }
+                    }
+                }
+                Value::Int(0)
+            }
             _ => return None,
         })
     }

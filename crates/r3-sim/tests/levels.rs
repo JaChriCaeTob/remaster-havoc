@@ -122,3 +122,204 @@ fn intro_10_exit_triggers_changemap_to_intro_15() {
         "expected intro_10 exit to request ChangeMap(\"intro_15\"), got {target:?}"
     );
 }
+
+#[test]
+fn wood_10_ledge_grab_moves_fingers_rigidly_with_palms() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "wood_10").unwrap();
+    let characters = Characters::read(&level).unwrap();
+    let rc = characters.characters.iter().find(|c| level.scene.nodes[c.node].title() == "Rayman").expect("Rayman");
+    let bank = &characters.banks[rc.bank];
+    let st = rc.states.values().find(|s| s.index == 16).expect("Rayman ledge state 16");
+    let pose = bank.pose(st.animation.unwrap() as usize, 0.0).unwrap();
+
+    let id_idx = |id: i16| pose.channels.iter().position(|c| c.id == id).unwrap();
+    let base = r3_sim::apply_channel_overrides(glam::Mat4::IDENTITY, &pose, None);
+    let palm_l = id_idx(10);
+    let finger_l1 = id_idx(4);
+    let finger_l2 = id_idx(19);
+    let palm_r = id_idx(11);
+    let finger_r1 = id_idx(5);
+    let finger_r2 = id_idx(20);
+
+    let orig_d_l1 = base[palm_l].w_axis.truncate().distance(base[finger_l1].w_axis.truncate());
+    let orig_d_l2 = base[palm_l].w_axis.truncate().distance(base[finger_l2].w_axis.truncate());
+    let orig_d_r1 = base[palm_r].w_axis.truncate().distance(base[finger_r1].w_axis.truncate());
+    let orig_d_r2 = base[palm_r].w_axis.truncate().distance(base[finger_r2].w_axis.truncate());
+
+    let mut ov = HashMap::new();
+    ov.insert(10i16, r3_sim::ChannelOverride { world_position: Some(glam::Vec3::new(3.0, -2.0, 5.0)), propagate: true, ..Default::default() });
+    ov.insert(11i16, r3_sim::ChannelOverride { world_position: Some(glam::Vec3::new(-3.0, -2.0, 5.0)), propagate: true, ..Default::default() });
+    let moved = r3_sim::apply_channel_overrides(glam::Mat4::IDENTITY, &pose, Some(&ov));
+
+    assert!((moved[palm_l].w_axis.truncate().distance(moved[finger_l1].w_axis.truncate()) - orig_d_l1).abs() < 1e-4);
+    assert!((moved[palm_l].w_axis.truncate().distance(moved[finger_l2].w_axis.truncate()) - orig_d_l2).abs() < 1e-4);
+    assert!((moved[palm_r].w_axis.truncate().distance(moved[finger_r1].w_axis.truncate()) - orig_d_r1).abs() < 1e-4);
+    assert!((moved[palm_r].w_axis.truncate().distance(moved[finger_r2].w_axis.truncate()) - orig_d_r2).abs() < 1e-4);
+}
+
+#[test]
+fn wood_10_enemies_move_aggro_shoot_and_take_fist_damage() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "wood_10").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let characters = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai, &characters);
+
+    let ray = world.find("Rayman").unwrap();
+    let vb = world.find("BEN_Vanbuyten").unwrap();
+    let vb_start = world.actors[vb].position();
+
+    // Wait past wood_10's 5s entry cutscene so Rayman is in playable control
+    for _ in 0..360 {
+        world.step(1.0 / 60.0);
+    }
+    let vb_moved = world.actors[vb].position().distance(vb_start);
+    eprintln!("BEN_Vanbuyten patrol displacement in 6s: {vb_moved:.2}u ({}) | Rayman: {}", world.describe(vb), world.describe(ray));
+    assert!(vb_moved > 0.5, "Hoodlum should walk along patrol path instead of walking in place (moved {vb_moved:.3}u)");
+
+    // Place Rayman in front of BEN_Vanbuyten and verify lock-on acquires target + reticle LaunchAGO(10005/10033)
+    let vb_pos = world.actors[vb].position();
+    let ray_pos = vb_pos + glam::Vec3::new(0.0, -8.0, 0.0);
+    world.actors[ray].set_position(ray_pos);
+    world.actors[ray].face(vb_pos - ray_pos);
+    world.sync_camera(ray_pos - (vb_pos - ray_pos).normalize() * 5.0 + glam::Vec3::Z * 2.0, vb_pos - ray_pos);
+
+    let strafe_key = world.controls.key_for("Key_Strafe").expect("Key_Strafe");
+    let shoot_key = world.controls.key_for("Key_Tirer").expect("Key_Tirer");
+    world.input.keys.insert(strafe_key);
+    let mut saw_reticle = false;
+    let mut locked = false;
+    for _ in 0..60 {
+        world.sync_camera(ray_pos - (vb_pos - ray_pos).normalize() * 5.0 + glam::Vec3::Z * 2.0, vb_pos - ray_pos);
+        world.step(1.0 / 60.0);
+        if world.effects.particles.iter().any(|p| p.kind == 10005 || p.kind == 10033) {
+            saw_reticle = true;
+        }
+        if let Some(m) = &world.actors[ray].mind {
+            if m.vars.get(147).and_then(|v| v.ptr()).is_some() {
+                locked = true;
+            }
+        }
+    }
+    eprintln!(
+        "Lock-on test: locked={locked} saw_reticle={saw_reticle} ray={} p147={:?} p152={:?}",
+        world.describe(ray),
+        world.actors[ray].mind.as_ref().and_then(|m| m.vars.get(147)),
+        world.actors[ray].mind.as_ref().and_then(|m| m.vars.get(152))
+    );
+    assert!(locked, "Holding Key_Strafe facing Hoodlum should lock Rayman onto target (Perso_147)");
+    assert!(saw_reticle, "Lock-on should emit reticle billboard effects (LaunchAGO 10005 / 10033)");
+
+    // Test enemy projectile flight directly via GenerateObject + YAM_CagProjectile
+    let proj_tmpl = world.find("ALW_CagProjectile_I1").unwrap();
+    let proj = world.generate(proj_tmpl, vb_pos + glam::Vec3::Z * 1.5).expect("generate projectile");
+    if let Some(m) = world.actors[proj].mind.as_mut() {
+        m.vars[0] = r3_sim::Value::Vector((ray_pos - vb_pos).normalize());
+        m.vars[2] = r3_sim::Value::Float(14.0);
+    }
+    let proj_start = world.actors[proj].position();
+    for _ in 0..20 {
+        world.step(1.0 / 60.0);
+    }
+    let proj_dist = world.actors[proj].position().distance(proj_start);
+    let proj_zde = world.actors[proj].zones.as_ref().map_or(0, |z| z.active_mask(r3_data::level::collision::ZoneKind::Zde));
+    eprintln!("Enemy projectile flight in 0.33s: {proj_dist:.2}u, zde={proj_zde:#x}");
+    assert!(proj_dist > 2.0, "Enemy projectile should fly instead of sitting still (moved {proj_dist:.3}u)");
+    assert!(proj_zde != 0, "Generated enemy projectile should have active ZDE zone");
+
+    // Test player fist (`ALW_Poing_I2`) spawned by Rayman shooting at BEN_Vanbuyten
+    let hp_before = world.actors[vb].hit_points;
+    let vb_now = world.actors[vb].position();
+    world.actors[ray].set_position(vb_now + glam::Vec3::new(0.0, -5.0, 0.0));
+    world.actors[ray].face(glam::Vec3::Y);
+    world.input.keys.insert(shoot_key);
+    for t in 0..60 {
+        if t == 8 {
+            world.input.keys.remove(&shoot_key);
+        }
+        world.sync_camera(vb_now + glam::Vec3::new(0.0, -10.0, 2.0), glam::Vec3::Y);
+        world.step(1.0 / 60.0);
+        if t % 15 == 0 {
+            if let Some(fi) = world.actors.iter().position(|a| a.active && !a.template && a.name.contains("Poing")) {
+                eprintln!("  t={t}: fist at {:?} (vb at {:?}) zde={:#x} {}", world.actors[fi].position(), world.actors[vb].position(), world.actors[fi].zones.as_ref().map_or(0, |z| z.active_mask(r3_data::level::collision::ZoneKind::Zde)), world.describe(fi));
+            }
+        }
+    }
+    let hp_after = world.actors[vb].hit_points;
+    eprintln!("Fist hit test: BEN_Vanbuyten HP {hp_before} -> {hp_after} ({})", world.describe(vb));
+    assert!(hp_after < hp_before, "Rayman's fist should damage BEN_Vanbuyten ({hp_before} -> {hp_after})");
+}
+
+#[test]
+fn wood_10_enemy_death_stops_audio_and_black_lum_despawns() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "wood_10").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let characters = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai, &characters);
+
+    let vb = world.find("BEN_Vanbuyten").unwrap();
+    let ray = world.find("Rayman").unwrap();
+    // Wait past wood_10's 5s entry cutscene so StdCamer is back in normal play mode
+    for _ in 0..360 {
+        world.step(1.0 / 60.0);
+    }
+    let vb_pos = world.actors[vb].position();
+    let cam_pos = vb_pos + glam::Vec3::new(0.0, -8.0, 2.5);
+    world.actors[ray].set_position(vb_pos + glam::Vec3::new(0.0, -4.0, 0.0));
+    world.sync_camera(cam_pos, vb_pos - cam_pos);
+    let _ = world.take_sound_commands();
+
+    // Kill BEN_Vanbuyten with lethal collider hit
+    world.actors[vb].collider = Some(r3_sim::Collider {
+        priority: 250,
+        kind: 0,
+        reals: [0.0, 20.0, 0.0, 0.0],
+        vectors: [glam::Vec3::X; 4],
+        actors: [Some(ray), None, None, None],
+    });
+
+    let mut death_scream_count = 0usize;
+    let mut death_pop_count = 0usize;
+    let mut dark_lum: Option<usize> = None;
+    let mut dark_lum_despawned = false;
+
+    // Run 8 seconds (480 ticks): death finishes in ~0.85s, Black Lum hovers 5s then flies past camera & despawns
+    for t in 0..480 {
+        world.sync_camera(cam_pos, vb_pos - cam_pos);
+        world.step(1.0 / 60.0);
+        for cmd in world.take_sound_commands() {
+            if let r3_sim::SoundCommand::Play { event_id, actor, .. } = cmd {
+                if actor == Some(vb) {
+                    if event_id == 0x140026 {
+                        death_scream_count += 1;
+                    }
+                    if event_id == 0xf0014 {
+                        death_pop_count += 1;
+                    }
+                }
+            }
+        }
+        if dark_lum.is_none() {
+            dark_lum = world.actors.iter().position(|a| a.active && !a.template && a.name.contains("DarkLum"));
+            if let Some(dl) = dark_lum {
+                eprintln!("tick {t}: Black Lum spawned at {:?} ({})", world.actors[dl].position(), world.describe(dl));
+            }
+        } else if let Some(dl) = dark_lum {
+            if t % 60 == 0 {
+                eprintln!("tick {t}: Black Lum active={} pos={:?} speed={:?} bits={:#x} {}", world.actors[dl].active, world.actors[dl].position(), world.actors[dl].speed, world.actors[dl].custom_bits, world.describe(dl));
+            }
+            if !world.actors[dl].active && !dark_lum_despawned {
+                eprintln!("tick {t}: Black Lum despawned cleanly at {:?}", world.actors[dl].position());
+                dark_lum_despawned = true;
+            }
+        }
+    }
+
+    assert!(!world.actors[vb].active, "killed Hoodlum should be inactive");
+    assert_eq!(death_scream_count, 1, "death scream 0x140026 must play once, not loop");
+    assert_eq!(death_pop_count, 1, "death pop 0xf0014 must play once, not loop");
+    assert!(dark_lum.is_some(), "killing Hoodlum should spawn Black Lum");
+    assert!(dark_lum_despawned, "Black Lum should fly off-screen and despawn after hovering");
+}

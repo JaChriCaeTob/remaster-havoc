@@ -552,6 +552,16 @@ impl AudioEngine {
                     m.refresh_status_flags();
                 }
             }
+            SoundCommand::StopActor(actor) => {
+                if let Ok(mut m) = self.mixer.lock() {
+                    for v in &mut m.voices {
+                        if v.actor == Some(actor) && (v.loop_playlist || v.playlist.iter().any(|s| s.looping)) {
+                            v.start_fade_out(0.06);
+                        }
+                    }
+                    m.refresh_status_flags();
+                }
+            }
             SoundCommand::StopAll => {
                 if let Ok(mut m) = self.mixer.lock() {
                     for v in &mut m.voices {

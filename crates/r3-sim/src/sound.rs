@@ -51,6 +51,8 @@ pub enum SoundCommand {
         rolloff: Option<(f32, f32)>,
     },
     StopCategory(SoundCategory),
+    /// Fade out looping sounds attached to an actor that was killed or deactivated.
+    StopActor(ActorId),
     StopAll,
     /// Set category volume (`0.0..=1.0`), optionally fading over `fade_secs`.
     SetVolume {
@@ -159,6 +161,10 @@ impl SoundState {
                 self.voice_playing = false;
             }
         }
+    }
+
+    pub(crate) fn stop_actor(&mut self, actor: ActorId) {
+        self.pending.push(SoundCommand::StopActor(actor));
     }
 
     fn alloc_handle(&mut self) -> i32 {

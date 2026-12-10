@@ -48,7 +48,7 @@ use crate::{Error, Result};
 
 /// What the physics does with a character in a state (the game's *mechanics
 /// ID card*). Vectors are in game axes (x, y, z up).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Mechanics {
     pub kind: u32,
     pub flags: u32,

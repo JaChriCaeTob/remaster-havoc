@@ -66,6 +66,18 @@ const IGNORED: &[&str] = &[
     "ChangeScreenPos",
     "SetDefaultFormatCharacter",
     "MonitoringSetVariable",
+    "SetAnalogJoystickAxes",
+    "SetAnalogJoystickAxes2",
+    "ActiveJoystickAnal",
+    "MultiPlayer_SetNumberOfPlayers",
+    "SetSuperimposed",
+    "SinEffect_SetState",
+    "SinEffect_SetAmplitude",
+    "SinEffect_SetSinusPreMultiplier",
+    "SinEffect_SetFreq3DMesh",
+    "SinEffect_SetFreq",
+    "SinEffect_SetRLIBase",
+    "SinEffect_SetRLIAmplitude",
 ];
 
 impl World {
@@ -161,6 +173,21 @@ impl World {
             "HasTheCapabilityNumber" => u32::try_from(arg(1).int()).ok().is_some_and(|n| n < 32 && (arg(0).int() >> n) & 1 == 1),
             "IsNullVector" => arg(0).vector().length_squared() < 1e-12,
             "IsInModel" => self.actors[me].mind.as_ref().is_some_and(|m| Some(m.model) == arg(0).ptr()),
+            "IsInFamily" => arg(0).ptr().is_some() && self.actors[me].family_ptr == arg(0).ptr(),
+            "CollideWithThisPerso" => self.arg_actor(&args, 0).is_some_and(|other| self.actors_touching(me, other)),
+            "CollideWithPerso" => {
+                if self.actors[me].last_collision_actor.is_some() {
+                    true
+                } else {
+                    let found = (0..self.actors.len()).find(|&other| other != me && self.actors_touching(me, other));
+                    if let Some(other) = found {
+                        self.actors[me].last_collision_actor = Some(other);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
             other => match self
                 .network_condition(other, &args)
                 .or_else(|| self.physics_condition(other, &args, me))
@@ -324,8 +351,28 @@ impl World {
                 }
             }
             "GetNbFrame" => Value::Int(self.actors[me].state.and_then(|s| self.states.get(&s)).map_or(0, |s| s.frames as i32)),
-            "GetSpeedAnim" => Value::Float(self.actors[me].state.and_then(|s| self.states.get(&s)).map_or(0.0, |s| s.speed)),
+            "GetCurrentFrame" => Value::Int(self.actors[me].frame.max(0.0) as i32),
+            "GetSpeedAnim" => Value::Vector(self.anim_speed(me)),
             "GetTooFarLimit" => Value::Float(self.actors[me].too_far),
+            "GetCapabilities" => {
+                let who = self.arg_actor(&args, 0).unwrap_or(me);
+                Value::Int(self.actors[who].way.capabilities as i32)
+            }
+            "GetTractionFactor" => Value::Int(self.actors[me].traction_factor),
+            "GetLastCollisionActor" => {
+                let who = self.arg_actor(&args, 0).unwrap_or(me);
+                Value::Ptr(self.actors[who].last_collision_actor.map(|a| self.actors[a].data))
+            }
+            "CINEGetGenerateEvent" => {
+                let v = arg(0);
+                let key = match v {
+                    Value::Text(ref s) => s.as_ref(),
+                    _ => "",
+                };
+                Value::Int(self.cine_events.get(key).copied().unwrap_or(0))
+            }
+            "GetScrollSpeed" => Value::Vector(Vec3::ZERO),
+            "MonitoringSetVariable" => Value::Int(0),
             // how many of the kind of this character are playing
             "CountGeneratedObjects" => match self.arg_actor(&args, 0) {
                 Some(of) => {
@@ -475,7 +522,7 @@ impl World {
             }
             "ChangeTooFarLimit" => self.actors[me].too_far = arg(0).float(),
             // how far it sees, for the calls that look for something
-            "ACTIndiquePlageValeur" => self.search.range = (arg(0).float(), arg(1).float()),
+            "ACTIndiquePlageValeur" | "WPIndiquePlageValeur" => self.search.range = (arg(0).float(), arg(1).float()),
             "SetCharacterNotResearched" => self.search.skip = self.arg_actor(&args, 0),
             "ChangeRandomFrame" => {
                 let frames = self.actors[me].state.and_then(|s| self.states.get(&s)).map_or(0.0, |s| s.frames);
@@ -514,8 +561,67 @@ impl World {
                 if let Some(a) = self.arg_actor(&args, 0) {
                     self.reset_cheap_lists_of(a);
                     self.actors[a].active = false;
+                    self.sound.stop_actor(a);
                 }
             }
+            "DesactivateObject" => {
+                if let Some(a) = self.arg_actor(&args, 0).or(Some(me)) {
+                    self.reset_cheap_lists_of(a);
+                    self.actors[a].active = false;
+                    self.sound.stop_actor(a);
+                }
+            }
+            "ActivateObject" => {
+                if let Some(a) = self.arg_actor(&args, 0) {
+                    self.actors[a].active = true;
+                }
+            }
+            "BatchSetPersoAtPerso" => {
+                if let Some(other) = self.arg_actor(&args, 0) {
+                    let tf = self.actors[other].transform;
+                    self.actors[me].transform = tf;
+                    self.actors[me].prev_transform = tf;
+                    self.actors[me].speed = Vec3::ZERO;
+                }
+            }
+            "SetCapabilities" => self.actors[me].way.capabilities = arg(0).int() as u32,
+            "AddCapabilities" => self.actors[me].way.capabilities |= arg(0).int() as u32,
+            "SubCapabilities" => self.actors[me].way.capabilities &= !(arg(0).int() as u32),
+            "SetTractionFactor" => self.actors[me].traction_factor = arg(0).int(),
+            "DisplayShadow" => self.actors[me].show_shadow = arg(0).truthy(),
+            "SetNoCollisionWithProjectile" | "SetNoCollisionZdeWithProjectile" => {
+                self.actors[me].no_collision_with_projectile = arg(0).truthy();
+            }
+            "SetNoCollisionWithSecondCharact" => self.actors[me].no_collision_with_second_charact = arg(0).truthy(),
+            "ActiveZDR" => {
+                if let Some(z) = self.actors[me].zones.as_mut() {
+                    z.force(r3_data::level::collision::ZoneKind::Zdr, 0, if arg(0).truthy() { 1 } else { 2 });
+                }
+            }
+            "EndTransition" => self.actors[me].blend = None,
+            "ActivateBut" => {
+                if let Some(p) = arg(0).ptr() {
+                    self.disabled_buttons.remove(&p);
+                }
+            }
+            "DeactivateBut" => {
+                if let Some(p) = arg(0).ptr() {
+                    self.disabled_buttons.insert(p);
+                }
+            }
+            "ForcePersoAveragePosition" => {
+                self.actors[me].prev_transform = self.actors[me].transform;
+            }
+            "ACT_SetDrawFlag" => {
+                if let Some(mask) = u32::try_from(arg(0).int()).ok().filter(|b| *b < 32).map(|b| 1u32 << b) {
+                    if arg(1).truthy() {
+                        self.actors[me].spo_flags |= mask;
+                    } else {
+                        self.actors[me].spo_flags &= !mask;
+                    }
+                }
+            }
+            "CallSubRoutine" => {}
             // in percent: 100 plays the animation at its own speed
             "FactorAnimationFrameRate" => self.actors[me].anim_rate = arg(0).float().max(0.0) / 100.0,
             "ChangeCurrentObjectTable" => {

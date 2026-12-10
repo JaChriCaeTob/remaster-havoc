@@ -289,6 +289,8 @@ impl AnimBank {
 #[derive(Debug, Clone)]
 pub struct ChannelPose {
     pub id: i16,
+    /// Index of the parent channel in [`Pose::channels`], if any.
+    pub parent: Option<usize>,
     /// Transformation relative to the character.
     pub world: Mat4,
     /// The object list entry it draws, `None` for bones and helpers.
@@ -347,7 +349,7 @@ impl AnimBank {
         for i in 0..a.num_channels as usize {
             let (id, local, object) = self.channel(&at, i)?;
             locals.push(local);
-            out.push(ChannelPose { id, world: IDENTITY, object, morphs: Vec::new() });
+            out.push(ChannelPose { id, parent: None, world: IDENTITY, object, morphs: Vec::new() });
         }
         if let Some((o, frame, weight)) = from.filter(|f| f.2 < 1.0) {
             let old = self.at(o, frame)?;
@@ -407,6 +409,7 @@ impl AnimBank {
         }
         let mut done = vec![false; out.len()];
         for i in 0..out.len() {
+            out[i].parent = parent[i];
             resolve(i, &parent, &locals, &mut out, &mut done, 0);
         }
 

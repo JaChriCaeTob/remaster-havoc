@@ -649,7 +649,8 @@ impl LevelView {
             let cam = FlyCamera::looking_at(cam_pos, cam_target);
             self.camera = FlyCamera { speed: self.camera.speed, fov_y: self.camera.fov_y, ..cam };
         } else {
-            let camera = play.update(dt, position, facing, moving, scene.camera_collision());
+            let lock_target = scene.world().and_then(|w| w.lock_target_position());
+            let camera = play.update(dt, position, facing, moving, lock_target, scene.camera_collision());
             self.camera = FlyCamera { speed: self.camera.speed, fov_y: self.camera.fov_y, ..camera };
             if let Some(world) = scene.world_mut() {
                 world.sync_camera(self.camera.position, self.camera.forward());

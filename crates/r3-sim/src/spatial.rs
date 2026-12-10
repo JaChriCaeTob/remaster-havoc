@@ -267,7 +267,7 @@ impl World {
                     self.spo_edit(i, |m| compose(Mat3::IDENTITY, m.w_axis.truncate()));
                 }
             }
-            "SPO_ChangeFlag" => {
+            "SPO_ChangeFlag" | "SPO_SetDrawFlag" => {
                 if let Some(i) = self.spo_arg(args, 0) {
                     self.spo_flag(i, arg(1).int(), arg(2).truthy());
                 }
@@ -301,7 +301,10 @@ impl World {
             }
             "SetModuleAbsolutePosition" => {
                 if let Ok(ch) = i16::try_from(arg(1).int()) {
-                    self.actors[me].channel_overrides.entry(ch).or_default().world_position = Some(arg(0).vector());
+                    let ov = self.actors[me].channel_overrides.entry(ch).or_default();
+                    ov.world_position = Some(arg(0).vector());
+                    // 3rd arg (default 1) tells whether child bones move with this module.
+                    ov.propagate = args.get(2).map_or(true, Value::truthy);
                 }
             }
             "RelativeMoveModule" => {

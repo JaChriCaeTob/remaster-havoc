@@ -286,14 +286,15 @@ impl Move<'_> {
                     v[k] *= inertia(k).powf(ticks);
                 }
             }
-            // nothing carries the speed over
+            // nothing carries the speed over (except ballistic SHOOT projectiles)
+            None if flag(mech::SHOOT) => {}
             None => {
                 v.x = 0.0;
                 v.y = 0.0;
             }
         }
-        // without gravity or inertia nothing carries the vertical speed either
-        if !flag(mech::GRAVITY) && !flag(mech::INERTIA) && !flag(mech::KEEP_Z_SPEED) {
+        // without gravity, inertia or ballistic SHOOT nothing carries vertical speed either
+        if !flag(mech::GRAVITY) && !flag(mech::INERTIA) && !flag(mech::KEEP_Z_SPEED) && !flag(mech::SHOOT) {
             v.z = proposal.map_or(0.0, |p| p.z);
         }
         if flag(mech::GRAVITY) {

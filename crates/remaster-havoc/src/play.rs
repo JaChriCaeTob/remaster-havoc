@@ -99,10 +99,21 @@ impl Play {
     }
 
     /// Follows the character at `position` (feet) facing `facing`; returns
-    /// where the camera is this frame.
-    pub fn update(&mut self, dt: f32, position: Vec3, facing: Vec3, moving: bool, collision: &CollisionWorld) -> FlyCamera {
+    /// where the camera is this frame. When `lock_target` is `Some`, gently
+    /// frames the locked-on enemy while strafing.
+    pub fn update(&mut self, dt: f32, position: Vec3, facing: Vec3, moving: bool, lock_target: Option<Vec3>, collision: &CollisionWorld) -> FlyCamera {
         self.idle += dt;
-        if self.idle > RECENTER_AFTER && moving {
+        if let Some(target_pos) = lock_target {
+            if self.idle > 0.15 {
+                let to = target_pos - position;
+                if Vec3::new(to.x, to.y, 0.0).length_squared() > 0.25 {
+                    let want_yaw = to.y.atan2(to.x);
+                    let mut d = want_yaw - self.yaw;
+                    d = (d + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                    self.yaw += d * (1.0 - (-5.5 * dt).exp());
+                }
+            }
+        } else if self.idle > RECENTER_AFTER && moving {
             let behind = facing.y.atan2(facing.x);
             let mut d = behind - self.yaw;
             d = (d + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
@@ -146,7 +157,7 @@ mod tests {
     fn the_camera_stays_in_front_of_walls() {
         let mut play = Play::new(Vec3::X, &Controls::default());
         let world = CollisionWorld::default();
-        let cam = play.update(0.016, Vec3::ZERO, Vec3::X, false, &world);
+        let cam = play.update(0.016, Vec3::ZERO, Vec3::X, false, None, &world);
         // behind (−X) and above the character, looking at it
         assert!(cam.position.x < -4.0 && cam.position.z > LOOK_HEIGHT);
     }
