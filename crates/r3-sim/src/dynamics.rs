@@ -142,6 +142,8 @@ pub struct MechanicsOverride {
     pub slide: Option<f32>,
     /// Per-axis slide damping (`MecSetSlideFactorXYZ`).
     pub slide_factor: [Option<f32>; 3],
+    /// Steepest walkable slope cosine override (`SetMechanicSlopeLimit`).
+    pub slope_limit: Option<f32>,
 }
 
 impl MechanicsOverride {

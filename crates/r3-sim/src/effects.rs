@@ -493,12 +493,14 @@ impl Effects {
 /// `LaunchAGO` particle kinds (arrival swirl, lock-on crosshair, sparks, glows).
 fn particle_spec(kind: i32, value: f32) -> Option<(f32, f32, [f32; 4])> {
     Some(match kind {
-        // Sparks / charge glows / hand sparkles / muzzle flashes
-        0 | 2 | 27 | 60 | 69 | 10003 | 10021 | 10022 | 10024 | 10025 => (0.28, 0.25, [0.95, 0.9, 1.0, 0.85]),
-        // Smoke / dust / impact / sleep Zs
+        // Sparks / charge glows / hand sparkles / muzzle flashes / powerup aura
+        0 | 2 | 27 | 45 | 60 | 69 | 10003 | 10021 | 10022 | 10023 | 10024 | 10025 => (0.28, 0.25, [0.95, 0.9, 1.0, 0.85]),
+        // Smoke / dust / impact / plum splash / sleep Zs
         10013 | 10017 | 10018 => (0.35, 0.45, [0.95, 0.92, 0.85, 0.8]),
-        // Ambient dust / sparkle puffs (`intro_15` etc.)
-        7005 => (0.22, 0.35, [0.95, 0.95, 0.85, 0.55]),
+        // Ambient dust / fireflies / powerup pickup bursts (`YAM_mPowerz`, `intro_15`, etc.)
+        7000 | 7001 | 7002 | 7004 | 7005 | 7006 | 7007 => (0.32, 0.40, [0.95, 0.95, 0.85, 0.7]),
+        // World glow halos / flames / torches
+        4012 | 4013 | 4014 => (0.45, 0.35, [1.0, 0.88, 0.65, 0.7]),
         // Red lum / health collect burst
         30 => (0.55, 0.45, [1.0, 0.55, 0.45, 0.9]),
         // Water ripple & splash rings
@@ -510,6 +512,8 @@ fn particle_spec(kind: i32, value: f32) -> Option<(f32, f32, [f32; 4])> {
         }
         // Score/hud world glow
         50 => (0.3, 0.35, [1.0, 0.9, 0.5, 0.75]),
+        // Other engine 3D particle classes (10000..10050)
+        10000..=10050 => (0.30, 0.35, [0.95, 0.92, 0.95, 0.75]),
         _ => return None,
     })
 }

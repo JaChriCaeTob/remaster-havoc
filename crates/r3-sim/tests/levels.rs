@@ -325,6 +325,145 @@ fn wood_10_enemy_death_stops_audio_and_black_lum_despawns() {
 }
 
 #[test]
+fn wood_10_powerup_suit_swap_and_globox_smooth_idle() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "wood_10").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+    let ray = world.find("Rayman").unwrap();
+    let gb = world.find("BEN_Globox").unwrap();
+    let rouade = world.find("BEN_pw_rouade").unwrap();
+
+    for _ in 0..340 {
+        world.step(1.0 / 60.0);
+    }
+
+    // 1. Globox's idle animation advances continuously past frame 25 without
+    // non-Force `ChangeActionSmooth` restarting it to frame 0 every ~1 second.
+    let mut gb_max_frame = 0.0f32;
+    for _ in 0..120 {
+        world.step(1.0 / 60.0);
+        gb_max_frame = gb_max_frame.max(world.actors[gb].frame);
+    }
+    assert!(gb_max_frame > 25.0, "Globox idle animation should advance past frame 25 without restarting early, max was {gb_max_frame}");
+
+    // 2. Walking into an unlocked `YAM_mPowerz` (green Vortex can) wakes it up
+    // (clearing `NOT_ON_SCREEN` even with bit 13 set) and transforms Rayman
+    // into his green Vortex suit (`raybody_tornado.tga`, `ray_haircoptertornado.tga`)
+    // with gear swap `(51, 36)`.
+    world.actors[rouade].custom_bits &= !0x1a000;
+    world.actors[rouade].spo_flags &= !3;
+    let pwr_pos = world.actors[rouade].position();
+    world.actors[ray].set_position(pwr_pos);
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+    }
+    let body_mat = r3_data::level::memory::Ptr::new(r3_data::level::memory::FileId::Fix, 0x546a4);
+    let hair_mat = r3_data::level::memory::Ptr::new(r3_data::level::memory::FileId::Fix, 0x88400);
+    assert_eq!(world.material_skins.get(&body_mat).copied(), Some(3), "Rayman body skin should switch to Vortex (3)");
+    assert_eq!(world.material_skins.get(&hair_mat).copied(), Some(4), "Rayman hair skin should switch to Vortex (4)");
+    assert!(world.actors[ray].object_swaps.contains(&(51, 36)), "Rayman should equip Vortex gear swap (51, 36)");
+}
+
+#[test]
+fn wood_10_plum_carry_and_platform_riding() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "wood_10").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+    let ray = world.find("Rayman").unwrap();
+    let plum = world
+        .actors
+        .iter()
+        .position(|a| a.model.as_deref() == Some("NIK_mPlum") && a.active)
+        .expect("wood_10 should have an active NIK_mPlum");
+
+    for _ in 0..340 {
+        world.step(1.0 / 60.0);
+    }
+
+    // Standing on a platform plum (`platform_type = 1`) supports Rayman,
+    // sets `actor.father = Some(plum)`, and carries Rayman as the plum moves.
+    // Disable the hanging plum's script so it remains a grounded platform for this check.
+    world.actors[plum].mind = None;
+    world.actors[plum].platform_type = 1;
+    let plum_pos = world.actors[plum].position();
+    let (p_center, p_r) = world.actors[plum]
+        .body
+        .as_ref()
+        .and_then(|b| b.spheres.first())
+        .map(|s| (world.actors[plum].transform.transform_point3(s.centre * world.actors[plum].scale), s.radius * world.actors[plum].scale.max_element()))
+        .unwrap_or((plum_pos + glam::Vec3::Z * 0.75, 0.85));
+    let top_z = p_center.z + p_r;
+    world.actors[ray].set_position(glam::Vec3::new(p_center.x, p_center.y, top_z + 0.08));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[ray].speed = glam::Vec3::new(0.0, 0.0, -1.0);
+    world.step(1.0 / 60.0);
+    assert_eq!(
+        world.actors[ray].father,
+        Some(plum),
+        "Rayman standing on platform plum should become its Hier son (ray_pos={:?}, ray_speed={:?}, on_ground={}, plum_pos={:?}, p_center={:?}, p_r={p_r}, top_z={top_z}, ray_state={:?})",
+        world.actors[ray].position(),
+        world.actors[ray].speed,
+        world.actors[ray].motion.on_ground,
+        world.actors[plum].position(),
+        p_center,
+        world.actors[ray].state,
+    );
+    assert!(world.actors[ray].motion.on_ground, "Rayman should be grounded on top of platform plum");
+    assert!((world.actors[ray].position().z - top_z).abs() < 0.05, "Rayman should rest on plum top cap");
+}
+
+#[test]
+fn intro_17_cutscenes_parse_and_play_to_completion() {
+    let Some(dir) = data() else { return };
+    let lvl17 = Level::load(&dir, "intro_17").unwrap();
+    let cines = r3_data::level::cine::Cinematics::read(&lvl17).unwrap();
+    assert_eq!(cines.entries.len(), 6, "intro_17 should parse all 6 in-engine cutscenes");
+
+    let ai17 = Arc::new(Ai::read(&lvl17).unwrap());
+    let chars17 = Characters::read(&lvl17).unwrap();
+    let mut world = World::new(&lvl17, ai17, &chars17);
+    let ray = world.find("Rayman").unwrap();
+    let murf = world.find("NIK_m_MurfyIntro17_I1").unwrap();
+    let cag = world.find("NIN_m_CagouCine_Intro17_I1").unwrap();
+
+    for _ in 0..350 {
+        world.step(1.0 / 60.0);
+    }
+    // Move Rayman to the cave entrance trigger (`graph lvl:0x1c5eb8`)
+    world.actors[ray].set_position(glam::Vec3::new(315.48, -322.13, -62.81));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+
+    let mut started = false;
+    let mut finished = false;
+    let mut murf_animated = false;
+    let mut cag_animated = false;
+    for _ in 0..1000 {
+        world.step(1.0 / 60.0);
+        if world.cine.is_playing("cine_intro17_01") {
+            started = true;
+            if world.actors[murf].cine_anim.is_some() {
+                murf_animated = true;
+            }
+            if world.actors[cag].cine_anim.is_some() {
+                cag_animated = true;
+            }
+        } else if started {
+            finished = true;
+            break;
+        }
+    }
+    assert!(started, "cine_intro17_01 must start when Rayman enters the cave trigger");
+    assert!(murf_animated && cag_animated, "both Murfy and Hoodlum tracks must animate during cine_intro17_01");
+    assert!(finished, "cine_intro17_01 must finish cleanly after its 241 frames");
+    assert!(world.actors[murf].cine_anim.is_none(), "cine_anim override must clear after cutscene completes");
+}
+
+#[test]
 fn wood_10_cutscene_head_alignment_and_strafe_gated_enemy_lock_on() {
     let Some(dir) = data() else { return };
     let level = Level::load(&dir, "wood_10").unwrap();

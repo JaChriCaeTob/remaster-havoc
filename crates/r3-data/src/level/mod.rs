@@ -51,6 +51,7 @@ pub mod ai_names;
 pub mod ai_text;
 pub mod anim;
 pub mod character;
+pub mod cine;
 pub mod collision;
 pub mod fix;
 pub mod geometry;

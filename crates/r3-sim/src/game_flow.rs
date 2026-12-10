@@ -542,7 +542,14 @@ impl World {
                 }
             }
             "PlayVideoAfterLevel" => self.game_flow.play_video_after_level = true,
-            "StartCine" => {}
+            "StartCine" => {
+                let name = text_of(&arg(0));
+                self.start_cine(&name);
+            }
+            "EndCine" => {
+                let name = text_of(&arg(0));
+                self.end_cine(&name);
+            }
             "Begin2DMenu" => self.game_flow.menu_request = Some(MenuRequest::Main),
             "Begin2DMenuStart" => self.game_flow.menu_request = Some(MenuRequest::Start),
             "Begin2DMenuPhoto" => self.game_flow.menu_request = Some(MenuRequest::Photo),

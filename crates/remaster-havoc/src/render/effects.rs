@@ -44,7 +44,7 @@ pub fn squares(sprites: &[Sprite], materials: &HashMap<Ptr, usize>, eye: Vec3, r
             b = -b;
         }
         (a, b) = (a * s.size, b * s.size);
-        let corner = |p: Vec3, uv: [f32; 2]| Vertex { position: p.into(), color: s.color, uv0: uv, uv1: uv, weights: [1.0; 2], wind: [0.0; 4] };
+        let corner = |p: Vec3, uv: [f32; 2]| Vertex { position: p.into(), color: s.color, uv0: uv, uv1: uv, weights: [1.0; 2], wind: [0.0; 4], normal: [0.0; 3] };
         let top_left = corner(s.position - a + b, [0.0, 0.0]);
         let top_right = corner(s.position + a + b, [1.0, 0.0]);
         let bottom_left = corner(s.position - a - b, [0.0, 1.0]);

@@ -84,6 +84,8 @@ pub struct CharacterRuntime {
     object_table: Option<Ptr>,
     /// Active object-table slot swaps (`SwapLinkTableObjects`).
     object_swaps: Option<Arc<Vec<(u16, u16)>>>,
+    /// Active cutscene animation override `(bank, a3d, frame)` when driven by `StartCine`.
+    cine_anim: Option<(usize, u16, f32)>,
 }
 
 /// The most sub-animations drawn over a character's animation at once (the
@@ -105,6 +107,7 @@ impl CharacterRuntime {
         channel_overrides: Option<Arc<HashMap<i16, ChannelOverride>>>,
         object_table: Option<Ptr>,
         object_swaps: Option<Arc<Vec<(u16, u16)>>>,
+        cine_anim: Option<(usize, u16, f32)>,
     ) {
         let mut subs = [None; MAX_SUB_ANIMATIONS];
         let latest = &sub_animations[sub_animations.len().saturating_sub(MAX_SUB_ANIMATIONS)..];
@@ -125,6 +128,7 @@ impl CharacterRuntime {
             channel_overrides,
             object_table,
             object_swaps,
+            cine_anim,
         };
     }
 
@@ -178,11 +182,30 @@ impl CharacterSceneData {
                 Some(d) => (d.bones.iter().map(Mat4::from_cols_array_2d).collect(), d.weights.clone()),
                 None => (Vec::new(), Vec::new()),
             };
+            let verts: Vec<Vec3> = mesh.vertices.iter().map(|v| Vec3::from(*v)).collect();
+            let normals: Vec<Vec3> = if mesh.normals.len() == verts.len() {
+                mesh.normals.iter().map(|v| Vec3::from(*v)).collect()
+            } else {
+                // Fallback: smooth area-weighted vertex normals from triangle faces.
+                let mut acc = vec![Vec3::ZERO; verts.len()];
+                for p in &mesh.parts {
+                    for &[a, b, c] in &p.triangles {
+                        let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+                        if let (Some(&va), Some(&vb), Some(&vc)) = (verts.get(ia), verts.get(ib), verts.get(ic)) {
+                            let fn_area = (vb - va).cross(vc - va);
+                            acc[ia] += fn_area;
+                            acc[ib] += fn_area;
+                            acc[ic] += fn_area;
+                        }
+                    }
+                }
+                acc.into_iter().map(|n| n.normalize_or(Vec3::Z)).collect()
+            };
             meshes.insert(
                 *at,
                 CharacterMesh {
-                    vertices: mesh.vertices.iter().map(|v| Vec3::from(*v)).collect(),
-                    normals: mesh.normals.iter().map(|v| Vec3::from(*v)).collect(),
+                    vertices: verts,
+                    normals,
                     parts,
                     look_at: mesh.look_at,
                     bones,
@@ -235,6 +258,7 @@ impl CharacterSceneData {
             channel_overrides: None,
             object_table: None,
             object_swaps: None,
+            cine_anim: None,
         }
     }
 
@@ -288,12 +312,19 @@ impl CharacterSceneData {
                 continue;
             }
             let Some(model) = rt.model.map(|m| &self.characters[m]) else { continue };
-            let bank = &self.banks[model.bank];
-            let Some(state) = rt.state.and_then(|s| model.states.get(&s)) else { continue };
-            let Some(animation) = state.animation.map(|a| a as usize) else { continue };
-            let overlays: Vec<(usize, f32, f32)> = rt.sub_animations.iter().flatten().map(|&(a, f, w)| (a as usize, f, w)).collect();
-            let from = rt.blend_from.map(|(a, f, w)| (a as usize, f, w));
-            let Ok(pose) = bank.pose_with(animation, rt.frame, &overlays, from) else { continue };
+            let pose = if let Some((bank_idx, a3d, frame)) = rt.cine_anim {
+                let Some(bank) = self.banks.get(bank_idx) else { continue };
+                let Ok(pose) = bank.pose(a3d as usize, frame) else { continue };
+                pose
+            } else {
+                let bank = &self.banks[model.bank];
+                let Some(state) = rt.state.and_then(|s| model.states.get(&s)) else { continue };
+                let Some(animation) = state.animation.map(|a| a as usize) else { continue };
+                let overlays: Vec<(usize, f32, f32)> = rt.sub_animations.iter().flatten().map(|&(a, f, w)| (a as usize, f, w)).collect();
+                let from = rt.blend_from.map(|(a, f, w)| (a as usize, f, w));
+                let Ok(pose) = bank.pose_with(animation, rt.frame, &overlays, from) else { continue };
+                pose
+            };
             let character = rt.transform.unwrap_or_else(|| Mat4::from_cols_array_2d(&model.transform));
             let mut lit = self.lighting.at(character.w_axis.truncate());
             if let Some((ambient, direction, color)) = rt.internal_light {
@@ -374,7 +405,15 @@ impl CharacterSceneData {
                             let Some(&(p, n)) = posed.get(vi as usize) else { continue };
                             let light = lit.shade(p, n);
                             let d = part.diffuse;
-                            vertices.push(Vertex { position: p.into(), color: [d[0] * light.x, d[1] * light.y, d[2] * light.z, d[3]], uv0, uv1, weights: [1.0; 2], wind: [0.0; 4] });
+                            vertices.push(Vertex {
+                                position: p.into(),
+                                color: [d[0] * light.x, d[1] * light.y, d[2] * light.z, d[3]],
+                                uv0,
+                                uv1,
+                                weights: [1.0; 2],
+                                wind: [0.0; 4],
+                                normal: n.into(),
+                            });
                             center += p;
                         }
                     }

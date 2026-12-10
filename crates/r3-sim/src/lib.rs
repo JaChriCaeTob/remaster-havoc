@@ -6,6 +6,7 @@
 mod builtins;
 pub mod camera;
 pub mod cheap;
+pub mod cine;
 pub mod collide;
 mod collider;
 pub mod controls;
@@ -29,6 +30,7 @@ mod tests;
 
 pub use camera::{CameraParams, CameraState};
 pub use cheap::{CheapAura, CheapCharacter, CheapList};
+pub use cine::CinePlayer;
 pub use collider::Collider;
 pub use controls::Controls;
 pub use effects::{Effects, HudSprite, ParticleEffect};
@@ -36,4 +38,4 @@ pub use game_flow::{GameFlow, HudSnapshot, HudText, MenuRequest, SaveState, Text
 pub use sound::{SoundCategory, SoundCommand, SoundState};
 pub use subanim::{SubAnim, SubAnimInfo};
 pub use value::Value;
-pub use world::{apply_channel_overrides, Actor, ActorId, ActorInit, BlendFrom, ChannelOverride, Clock, Input, InternalLight, MindState, PadReading, Parts, Spo, SpoInit, StateInfo, Waypoint, Way, World};
+pub use world::{apply_channel_overrides, Actor, ActorId, ActorInit, BlendFrom, ChannelOverride, CineAnimOverride, Clock, Input, InternalLight, MindState, PadReading, Parts, Spo, SpoInit, StateInfo, Waypoint, Way, World};

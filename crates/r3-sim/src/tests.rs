@@ -382,11 +382,11 @@ fn scripts_read_the_stick_from_where_the_character_looks_and_may_scale_it() {
 
 #[test]
 fn what_is_not_simulated_is_counted_and_scripts_go_on() {
-    let body = vec![proc("FFBStopAllEffectForAllPad", vec![]), set(var(0), int(9))];
+    let body = vec![proc("SetFogBlend", vec![]), set(var(0), int(9))];
     let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Int]);
     ticks(&mut w, 3);
     assert_eq!(v(&w, 0, 0), Value::Int(9));
-    assert_eq!(w.unimplemented[&("Procedure", "FFBStopAllEffectForAllPad")], 3);
+    assert_eq!(w.unimplemented[&("Procedure", "SetFogBlend")], 3);
 }
 
 #[test]
@@ -1342,4 +1342,35 @@ fn intro_10_flight_primitives_frame_length_bit_array_and_connected_wp_mode2() {
     assert_eq!(v(&w, 0, 2), Value::Bool(true), "bit 122 set in bit-packed IntegerArray");
     assert_eq!(v(&w, 0, 3), Value::Bool(false), "bit 123 remains unset");
     assert_eq!(v(&w, 0, 5), Value::Ptr(Some(wp2)), "mode 2 cleared wp1's bit 5 so wp2 is returned");
+}
+
+#[test]
+fn change_action_does_not_restart_same_state_and_hier_links_actors() {
+    let st0 = ptr(0x7100);
+    let body = vec![
+        // Calling ChangeAction on the same state must NOT reset frame to 0.
+        proc("ChangeAction", vec![pointer(NodeKind::ActionRef, st0)]),
+        proc("HierSetFather", vec![pointer(NodeKind::PersoRef, ptr(0x1100))]),
+        proc("HierSetPlatformType", vec![int(1)]),
+        set(var(0), cond("HierIsSonOfActor", vec![pointer(NodeKind::PersoRef, ptr(0x1100))])),
+        set(var(1), func("HierGetFather", vec![])),
+    ];
+    let vars = [DsgType::Boolean, DsgType::Perso];
+    let m = model(vec![behavior(1, vec![body])], vec![], &vars);
+    let mut states = HashMap::new();
+    states.insert(st0, StateInfo { frames: 60.0, speed: 30.0, next: None, custom_bits: 0, mechanics: None, animation: None });
+    let mut w = world(m, 1, 2, &vars, states);
+    w.actors[0].state = Some(st0);
+    w.actors[0].frame = 15.0;
+    ticks(&mut w, 1);
+
+    assert!(w.actors[0].frame > 15.0, "non-Force ChangeAction on same state must not reset frame (got {})", w.actors[0].frame);
+    assert_eq!(v(&w, 0, 0), Value::Bool(true));
+    assert_eq!(v(&w, 0, 1), Value::Ptr(Some(ptr(0x1100))));
+    assert_eq!(w.actors[0].platform_type, 1);
+    assert!(w.unimplemented.is_empty(), "unexpected unimplemented calls: {:?}", w.unimplemented);
+
+    // ChangeActionForce on the same state DOES restart from frame 0.
+    w.change_action_from(0, Some(st0), false, 0.0, true);
+    assert_eq!(w.actors[0].frame, 0.0);
 }

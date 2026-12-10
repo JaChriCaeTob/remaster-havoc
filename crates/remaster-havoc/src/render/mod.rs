@@ -479,7 +479,7 @@ fn pipeline(
         (true, wgpu::FrontFace::Ccw) => wgpu::FrontFace::Cw,
         (true, wgpu::FrontFace::Cw) => wgpu::FrontFace::Ccw,
     };
-    let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2, 3 => Float32x2, 4 => Float32x2, 5 => Float32x4];
+    let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2, 3 => Float32x2, 4 => Float32x2, 5 => Float32x4, 6 => Float32x3];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(&format!("level {blend:?}{}{}", if cull { " culled" } else { "" }, if mirrored { " mirrored" } else { "" })),
         layout: Some(layout),

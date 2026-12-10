@@ -267,6 +267,7 @@ impl World {
             "ResetDynamicsWithCard" => motion.overrides = MechanicsOverride::default(),
             "MecSetScale" => actor.scale = Vec3::new(f(0), f(1), f(2)),
             "SetMechanicSlide" => motion.overrides.slide = Some(f(0)),
+            "SetMechanicSlopeLimit" => motion.overrides.slope_limit = Some(f(0)),
             "MecSetSlideFactorX" => motion.overrides.slide_factor[0] = Some(f(0)),
             "MecSetSlideFactorY" => motion.overrides.slide_factor[1] = Some(f(0)),
             "MecSetSlideFactorZ" => motion.overrides.slide_factor[2] = Some(f(0)),

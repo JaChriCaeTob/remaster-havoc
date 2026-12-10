@@ -229,10 +229,18 @@ impl World {
                     None => Value::NOBODY,
                 }
             }
-            "NetWorkCloserCollisionWP" => match self.graph_of(args.first()) {
-                Some((_, g)) => self.closest_waypoint_to(at, facing, g, 0, false, 0.0, [arg(2).ptr(), arg(3).ptr()], true),
-                None => Value::NOBODY,
-            },
+            "NetWorkCloserCollisionWP" => {
+                // Accepts either `(Vector pos, Graph, ...)` (e.g. `NIN_m_CagouCine_Intro17`)
+                // or `(Graph, 0, exclude1, exclude2)`.
+                let (from, graph, out_start) = match arg(0) {
+                    Value::Vector(v) => (v, self.graph_of(args.get(1)).map(|(_, g)| g), 2),
+                    _ => (at, self.graph_of(args.first()).map(|(_, g)| g), 2),
+                };
+                match graph {
+                    Some(g) => self.closest_waypoint_to(from, facing, g, 0, false, 0.0, [arg(out_start).ptr(), arg(out_start + 1).ptr()], true),
+                    None => Value::NOBODY,
+                }
+            }
             // (graph, 0, leave out, leave out, axis) and (graph, 0, kind, leave out, leave out, axis)
             "ReseauWPLePlusDansLAxe" | "ReseauWPLePlusDansLAxe2" => match self.graph_of(args.first()) {
                 Some((_, g)) => {

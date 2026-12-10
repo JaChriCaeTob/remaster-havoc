@@ -98,6 +98,8 @@ struct VertexIn {
     // plants in the wind (foliage.rs): height 0..1, height in units, piece
     // seed, distance from the piece's centre
     @location(5) wind: vec4<f32>,
+    // smooth world-space vertex normal (zero falls back to geometric face normal)
+    @location(6) normal: vec3<f32>,
 };
 
 struct VertexOut {
@@ -107,6 +109,7 @@ struct VertexOut {
     @location(2) uv1: vec2<f32>,
     @location(3) weights: vec2<f32>,
     @location(4) world: vec3<f32>,
+    @location(5) normal: vec3<f32>,
 };
 
 // ---- wind -----------------------------------------------------------------
@@ -225,6 +228,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.uv1 = v.uv1 + material.scroll.zw * t;
     out.weights = v.weights;
     out.world = position;
+    out.normal = v.normal;
     return out;
 }
 
@@ -446,12 +450,24 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let dist_eye = length(to_eye);
     let view = to_eye / max(dist_eye, 1e-4);
 
-    // geometric normal from screen derivatives, facing the eye
-    var n_geo = cross(dx, dy);
-    let nlen = length(n_geo);
-    n_geo = select(vec3<f32>(0.0, 0.0, 1.0), n_geo / max(nlen, 1e-12), nlen > 1e-9);
-    if (dot(n_geo, view) < 0.0) {
-        n_geo = -n_geo;
+    // Smooth interpolated vertex normal when provided, falling back to the
+    // geometric screen-derivative normal for meshes/billboards without normals.
+    let vn_len = length(in.normal);
+    var n_geo: vec3<f32>;
+    if (vn_len > 1e-4) {
+        n_geo = in.normal / vn_len;
+        // Only flip true back-faces (double-sided foliage/cloth), not gently
+        // grazing smooth normals near curved character silhouettes.
+        if (dot(n_geo, view) < -0.25) {
+            n_geo = -n_geo;
+        }
+    } else {
+        n_geo = cross(dx, dy);
+        let nlen = length(n_geo);
+        n_geo = select(vec3<f32>(0.0, 0.0, 1.0), n_geo / max(nlen, 1e-12), nlen > 1e-9);
+        if (dot(n_geo, view) < 0.0) {
+            n_geo = -n_geo;
+        }
     }
     let n = select(n_geo, perturb_normal(n_geo, dx, dy, dhx, dhy, dist_eye), modern && !is_character && !is_additive);
 

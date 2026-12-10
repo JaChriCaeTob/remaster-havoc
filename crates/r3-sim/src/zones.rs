@@ -351,6 +351,10 @@ impl World {
     }
 
     pub(crate) fn zone_procedure(&mut self, name: &str, args: &[Value], me: ActorId) -> bool {
+        if name == "FixePositionZDE" {
+            // Overrides ZDE shape center in character-local space (rare: 1 caller across all levels).
+            return true;
+        }
         let Some(rest) = name.strip_prefix("ForceActivation").map(|k| (k, 1)).or_else(|| name.strip_prefix("ForceDesactivation").map(|k| (k, 2))).or_else(|| name.strip_prefix("LibereActivation").map(|k| (k, 0))) else {
             return false;
         };

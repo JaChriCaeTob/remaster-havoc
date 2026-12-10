@@ -45,6 +45,8 @@ pub struct Vertex {
     pub weights: [f32; 2],
     /// Plants in the wind (see `foliage.rs`); zero for everything that stands still.
     pub wind: [f32; 4],
+    /// Smooth world-space vertex normal (zero falls back to geometric face normal in shader).
+    pub normal: [f32; 3],
 }
 
 /// A texture of the level, with where it came from so it can be reloaded.
@@ -253,11 +255,21 @@ impl LevelSceneData {
                 // the level, flipped in Z) stay still, as they'd bend the wrong way
                 let flipped = mirrors_z(&inst.transform);
                 let moves = out.materials[index].foliage().is_some() && !flipped;
+                let inst_mat = Mat4::from_cols_array_2d(&inst.transform);
+                let normal_mat = glam::Mat3::from_mat4(inst_mat).inverse().transpose();
                 for (t, tri) in part.triangles.iter().enumerate() {
                     for (corner, &vi) in tri.iter().enumerate() {
                         let vi = vi as usize;
                         let position = transform_point(&inst.transform, mesh.vertices[vi]);
                         center += Vec3::from(position);
+                        let normal = mesh
+                            .normals
+                            .get(vi)
+                            .map(|&n| {
+                                let wn = normal_mat * Vec3::from(n);
+                                if wn.length_squared() > 1e-8 { wn.normalize().into() } else { [0.0; 3] }
+                            })
+                            .unwrap_or([0.0; 3]);
                         // Preserve Rayman 3's baked overbright vertex lighting (values > 1.0)
                         // with a gentle shoulder so lit pools retain their depth and contrast.
                         let light = inst.colors.as_ref().map_or([1.0; 4], |c| {
@@ -288,7 +300,7 @@ impl LevelSceneData {
                                 weights[k] = w[vi];
                             }
                         }
-                        out.vertices.push(Vertex { position, color, uv0: uv[0], uv1: uv[1], weights, wind: [0.0; 4] });
+                        out.vertices.push(Vertex { position, color, uv0: uv[0], uv1: uv[1], weights, wind: [0.0; 4], normal });
                     }
                 }
                 if moves {
@@ -754,10 +766,20 @@ impl Mover {
 /// The vertices of an object after it moved by `delta`; hidden, all of them are one point.
 fn moved_vertices(rest: &[Vertex], delta: Mat4, visible: bool) -> Vec<Vertex> {
     let centre = rest.first().map_or([0.0; 3], |v| v.position);
+    let nmat = glam::Mat3::from_mat4(delta).inverse().transpose();
     rest.iter()
         .map(|v| {
             let mut v = *v;
-            v.position = if visible { delta.transform_point3(Vec3::from(v.position)).into() } else { centre };
+            if visible {
+                v.position = delta.transform_point3(Vec3::from(v.position)).into();
+                let n = Vec3::from(v.normal);
+                if n.length_squared() > 1e-8 {
+                    let wn = nmat * n;
+                    v.normal = if wn.length_squared() > 1e-8 { wn.normalize().into() } else { [0.0; 3] };
+                }
+            } else {
+                v.position = centre;
+            }
             v
         })
         .collect()
@@ -1122,6 +1144,7 @@ impl LevelScene {
                     overrides,
                     actor.object_table,
                     swaps,
+                    world.display_cine_anim(a, self.sim_time),
                 );
             }
         }
@@ -1400,7 +1423,7 @@ mod tests {
     }
 
     fn vertex(p: [f32; 3]) -> Vertex {
-        Vertex { position: p, color: [1.0; 4], uv0: [0.0; 2], uv1: [0.0; 2], weights: [1.0; 2], wind: [0.0; 4] }
+        Vertex { position: p, color: [1.0; 4], uv0: [0.0; 2], uv1: [0.0; 2], weights: [1.0; 2], wind: [0.0; 4], normal: [0.0, 0.0, 1.0] }
     }
 
     #[test]

@@ -1,0 +1,191 @@
+//! Real-time in-engine cutscenes (`CIN_tdstCinematiqueManager`).
+//!
+//! Each level's header points to a `CIN_tdstCinematiqueManager` listing named
+//! [`Cinematique`] sequences (`cine_intro17_01`, `cine_intro17_02a`, ...).
+//! Each sequence contains one [`CineTrack`] per participating character,
+//! referencing an `a3d` animation index in the level's first animation bank
+//! (`Characters::banks[1]`), a reference `SuperObject` origin (`ref_node`),
+//! timed events (voice cues, fade cues, sound effects), and end-of-track
+//! state/behavior transitions.
+//!
+//! Binary layout (Rayman 3 PC relocated memory):
+//! ```text
+//! manager:     list<Cinematique> (+0x00: head, tail, count)
+//! cinematique: list<CineTrack> (+0x00), ptr next (+0x0C), ptr prev (+0x10),
+//!              ptr header (+0x14), 2 × u32, char[0x100] name (+0x20)
+//! track:       u32, ptr track_data (+0x04), u32, char[0x100] name (+0x0C),
+//!              ptr perso (+0x10C), ptr end_state (+0x110), ptr hide_state (+0x114),
+//!              ..., ptr ref_node (+0x124), ..., ptr end_comport (+0x140),
+//!              ..., ptr next (+0x184)
+//! track_data:  u16 frames (+0x00), u8 fps (+0x02), u8 channels (+0x03),
+//!              ptr events_hdr (+0x04), u32 (+0x08),
+//!              u16 a3d_index (+0x0C), u16 num_events (+0x0E),
+//!              followed by num_events × 12-byte events (ptr what, u16 id, u16 frame, i16 channel, u16)
+//! ```
+
+use super::memory::{Memory, Ptr};
+use super::Level;
+use crate::Result;
+
+/// One timed event on a cutscene track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CineEvent {
+    pub id: u16,
+    pub frame: u16,
+    pub channel: i16,
+    /// First two u32s at `what` when present (`code == 0xfffffffd` carries a
+    /// sound/script tag in `kind`).
+    pub code: u32,
+    pub kind: u32,
+}
+
+/// One actor's animation track inside a [`Cinematique`].
+#[derive(Debug, Clone)]
+pub struct CineTrack {
+    pub name: String,
+    /// SuperObject / Perso pointer of the participating actor.
+    pub perso: Option<Ptr>,
+    /// State to enter when the track finishes.
+    pub end_state: Option<Ptr>,
+    /// Alternate/hidden state stored on the track.
+    pub hide_state: Option<Ptr>,
+    /// Origin `SuperObject` whose world transform anchors the track's animation.
+    pub ref_node: Option<Ptr>,
+    /// AI rule (`Comport`) to switch the actor to when the track finishes.
+    pub end_comport: Option<Ptr>,
+    /// Total animation frames in this track.
+    pub frames: u16,
+    /// Playback frame rate (frames per second, typically 30).
+    pub fps: u8,
+    /// Index into the level's animation bank (`Characters::banks[1]`).
+    pub a3d: u16,
+    pub events: Vec<CineEvent>,
+}
+
+/// One named in-engine cutscene (`StartCine("cine_intro17_01")`).
+#[derive(Debug, Clone)]
+pub struct Cinematique {
+    pub name: String,
+    pub tracks: Vec<CineTrack>,
+}
+
+/// All cutscenes defined in a level's `CIN_tdstCinematiqueManager`.
+#[derive(Debug, Clone, Default)]
+pub struct Cinematics {
+    pub entries: Vec<Cinematique>,
+}
+
+impl Cinematics {
+    /// Reads all cutscenes from `level.header.cinematics`, returning an empty
+    /// table when the level has no cinematic manager.
+    pub fn read(level: &Level) -> Result<Cinematics> {
+        let Some(mgr) = level.header.cinematics else {
+            return Ok(Cinematics::default());
+        };
+        let mem = &level.memory;
+        let list = match mem.cursor(mgr).list() {
+            Ok(l) => l,
+            Err(_) => return Ok(Cinematics::default()),
+        };
+        let mut entries = Vec::new();
+        let mut cur = list.head;
+        let limit = (list.count as usize).min(256);
+        for _ in 0..limit {
+            let Some(c) = cur else { break };
+            let next = loose_ptr(mem, c.add(0x0C));
+            let name = read_cstr_bounded(mem, c.add(0x20), 0x100);
+            let tracks = read_tracks(mem, c);
+            if !name.is_empty() && !tracks.is_empty() {
+                entries.push(Cinematique { name, tracks });
+            }
+            cur = next;
+        }
+        Ok(Cinematics { entries })
+    }
+}
+
+fn read_tracks(mem: &Memory, list_at: Ptr) -> Vec<CineTrack> {
+    let Ok(list) = mem.cursor(list_at).list() else { return Vec::new() };
+    let mut tracks = Vec::new();
+    let mut cur = list.head;
+    let limit = (list.count as usize).min(64);
+    for _ in 0..limit {
+        let Some(t) = cur else { break };
+        let next = loose_ptr(mem, t.add(0x184));
+        let td = loose_ptr(mem, t.add(0x04));
+        let name = read_cstr_bounded(mem, t.add(0x0C), 0x100);
+        let perso = loose_ptr(mem, t.add(0x10C));
+        let end_state = loose_ptr(mem, t.add(0x110));
+        let hide_state = loose_ptr(mem, t.add(0x114));
+        let ref_node = loose_ptr(mem, t.add(0x124));
+        let end_comport = loose_ptr(mem, t.add(0x140));
+        if let Some(td) = td {
+            if let Ok((frames, fps, a3d, events)) = read_track_data(mem, td) {
+                tracks.push(CineTrack {
+                    name,
+                    perso,
+                    end_state,
+                    hide_state,
+                    ref_node,
+                    end_comport,
+                    frames,
+                    fps: if fps == 0 { 30 } else { fps },
+                    a3d,
+                    events,
+                });
+            }
+        }
+        cur = next;
+    }
+    tracks
+}
+
+fn read_track_data(mem: &Memory, td: Ptr) -> Result<(u16, u8, u16, Vec<CineEvent>)> {
+    let mut c = mem.cursor(td);
+    let frames = c.u16()?;
+    let fps = c.u8()?;
+    let _channels = c.u8()?;
+    let events_hdr = loose_ptr(mem, td.add(0x04));
+    let mut a = mem.cursor(td.add(0x0C));
+    let a3d = a.u16()?;
+    let num_events = if events_hdr.is_some() { a.u16()? } else { 0 };
+    let mut events = Vec::new();
+    let count = (num_events as usize).min(256);
+    if count > 0 {
+        let base = td.add(0x10);
+        for i in 0..count {
+            let e = base.add((i * 12) as u32);
+            let what = loose_ptr(mem, e);
+            let mut ec = mem.cursor(e.add(4));
+            let (Ok(id), Ok(frame), Ok(channel)) = (ec.u16(), ec.u16(), ec.u16()) else { break };
+            let (code, kind) = match what {
+                Some(w) => {
+                    let mut wc = mem.cursor(w);
+                    match (wc.u32(), wc.u32()) {
+                        (Ok(code), Ok(kind)) => (code, kind),
+                        _ => (0, 0),
+                    }
+                }
+                None => (0, 0),
+            };
+            events.push(CineEvent { id, frame, channel: channel as i16, code, kind });
+        }
+    }
+    Ok((frames, fps, a3d, events))
+}
+
+fn loose_ptr(mem: &Memory, at: Ptr) -> Option<Ptr> {
+    mem.cursor(at).ptr().ok().flatten()
+}
+
+fn read_cstr_bounded(mem: &Memory, at: Ptr, max: usize) -> String {
+    let mut c = mem.cursor(at);
+    let mut bytes = Vec::new();
+    for _ in 0..max {
+        match c.u8() {
+            Ok(0) | Err(_) => break,
+            Ok(b) => bytes.push(b),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}

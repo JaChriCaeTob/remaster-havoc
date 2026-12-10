@@ -78,6 +78,11 @@ const IGNORED: &[&str] = &[
     "SinEffect_SetFreq",
     "SinEffect_SetRLIBase",
     "SinEffect_SetRLIAmplitude",
+    "ActivePortal",
+    "FFBStopAllEffectForAllPad",
+    "FFBStopEffect",
+    "TransparentDisplay",
+    "SetTransparency",
 ];
 
 impl World {
@@ -174,6 +179,14 @@ impl World {
             "IsNullVector" => arg(0).vector().length_squared() < 1e-12,
             "IsInModel" => self.actors[me].mind.as_ref().is_some_and(|m| Some(m.model) == arg(0).ptr()),
             "IsInFamily" => arg(0).ptr().is_some() && self.actors[me].family_ptr == arg(0).ptr(),
+            "IsCinePlaying" => {
+                let name = match arg(0) {
+                    Value::Text(s) => s,
+                    _ => std::sync::Arc::from(""),
+                };
+                self.cine.is_playing(&name)
+            }
+            "HierIsSonOfActor" => self.arg_actor(&args, 0).is_some_and(|parent| self.actors[me].father == Some(parent)),
             "CollideWithThisPerso" => self.arg_actor(&args, 0).is_some_and(|other| self.actors_touching(me, other)),
             "CollideWithPerso" => {
                 if self.actors[me].last_collision_actor.is_some() {
@@ -362,21 +375,21 @@ impl World {
                 let who = self.arg_actor(&args, 0).unwrap_or(me);
                 Value::Int(self.actors[who].way.capabilities as i32)
             }
+            "HierGetFather" => Value::Ptr(self.actors[me].father.map(|p| self.actors[p].data)),
             "GetTractionFactor" => Value::Int(self.actors[me].traction_factor),
             "GetLastCollisionActor" => {
                 let who = self.arg_actor(&args, 0).unwrap_or(me);
                 Value::Ptr(self.actors[who].last_collision_actor.map(|a| self.actors[a].data))
             }
             "CINEGetGenerateEvent" => {
-                let v = arg(0);
-                let key = match v {
-                    Value::Text(ref s) => s.as_ref(),
-                    _ => "",
+                let key = match arg(0) {
+                    Value::Text(ref s) => s.trim().to_ascii_lowercase(),
+                    _ => String::new(),
                 };
-                Value::Int(self.cine_events.get(key).copied().unwrap_or(0))
+                Value::Int(self.cine_events.get(&key).copied().unwrap_or(0))
             }
             "GetScrollSpeed" => Value::Vector(Vec3::ZERO),
-            "MonitoringSetVariable" => Value::Int(0),
+            "MonitoringSetVariable" | "FFBCreateAndLaunchConstantEffect" => Value::Int(0),
             // how many of the kind of this character are playing
             "CountGeneratedObjects" => match self.arg_actor(&args, 0) {
                 Some(of) => {
@@ -472,11 +485,30 @@ impl World {
             }
             "ChangeAction" | "ChangeActionForce" | "ChangeActionSmooth" | "ChangeActionForceSmooth" | "ChangeActionSmoothNL" | "ChangeActionForceSmoothNL" | "ChangeActionWithEvents"
             | "ChangeActionWithEventsSmooth" | "ChangeActionWithEventsSmoothNL" | "ChangeActionSmoothProportional" | "ChangeActionSmoothSymetric" | "ChangeActionSmoothNoSpeed" => {
-                // the smooth ones blend from the old animation over the frames
-                // they give; no state of the game prohibits another, so the
-                // forced ones are the same
+                // Smooth variants blend from the old animation over the given frame count;
+                // Force variants restart from frame 0 even when already in the target state.
                 let smooth = if name.contains("Smooth") { arg(1).float().max(0.0) } else { 0.0 };
-                self.change_action_from(me, arg(0).ptr(), name == "ChangeActionSmoothProportional", smooth);
+                let force = name.contains("Force");
+                self.change_action_from(me, arg(0).ptr(), name == "ChangeActionSmoothProportional", smooth, force);
+            }
+            "ChangeActionRandom" => {
+                // Picks a random valid state pointer among args (or enters the
+                // given state at a random starting frame if only one is supplied).
+                let states: Vec<Ptr> = args.iter().filter_map(|v| v.ptr()).filter(|p| self.states.contains_key(p)).collect();
+                if let Some(&chosen) = states.get(if states.len() > 1 { self.random() as usize % states.len() } else { 0 }) {
+                    let was_same = self.actors[me].state == Some(chosen);
+                    self.change_action_from(me, Some(chosen), false, 0.0, false);
+                    if !was_same && states.len() == 1 {
+                        let frames = self.states.get(&chosen).map_or(0.0, |i| i.frames);
+                        if frames > 1.0 {
+                            let frac = (self.random() as f32 / u32::MAX as f32) * (frames - 1.0);
+                            self.actors[me].frame = frac;
+                        }
+                    }
+                }
+            }
+            "FogActivate" => {
+                self.fog_active = arg(0).truthy();
             }
             "SetActionReturn" => self.actors[me].action_return = arg(0).int(),
             // the exe (0x4c5a30, 0x485c30) takes hundredths, and the first
@@ -665,6 +697,19 @@ impl World {
                     self.material_scrolling.insert(mat, arg(1).truthy());
                 }
             }
+            "HierSetFather" => {
+                self.actors[me].father = self.arg_actor(&args, 0);
+            }
+            "HierFreeFather" => {
+                self.actors[me].father = None;
+            }
+            "HierSetPlatformType" => {
+                self.actors[me].platform_type = arg(0).int();
+            }
+            "HierControlLink" => {
+                self.actors[me].hier_control_link = arg(0).truthy();
+            }
+            "HierListOfSon" => {}
             "PrintInLogWindow" => {
                 if let Value::Text(s) = arg(0) {
                     log::debug!("{}: {s}", self.actors[cx.scope].name);

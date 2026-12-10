@@ -376,10 +376,14 @@ impl World {
                     self.actors[me].channel_overrides.entry(ch).or_default().scale = Some(arg(1).vector());
                 }
             }
-            "SetPersoAtModulePosition" => {
-                if let (Some(target), Ok(ch)) = (self.arg_actor(args, 0), i16::try_from(arg(1).int())) {
-                    if let Some(m) = self.channel_transform(me, ch) {
-                        self.actors[target].set_position(m.w_axis.truncate());
+            "SetPersoAtModulePosition" | "BatchSetPersoAtModulePosition" => {
+                // `target.(SetPersoAtModulePosition(source, module))`:
+                // places `me` (`target`) at `source`'s channel `module` in world space
+                // (e.g. `Perso_167.(SetPersoAtModulePosition(MainActor, Module(0x1c)))`
+                // attaches a carried plum to Rayman's overhead carry bone).
+                if let (Some(source), Ok(ch)) = (self.arg_actor(args, 0), i16::try_from(arg(1).int())) {
+                    if let Some(m) = self.channel_transform(source, ch) {
+                        self.actors[me].set_position(m.w_axis.truncate());
                     }
                 }
             }
