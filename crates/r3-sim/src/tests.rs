@@ -469,17 +469,18 @@ fn copies_of_an_always_template_take_the_pools_slots() {
 }
 
 #[test]
-fn a_mind_sleeps_beyond_its_too_far_limit_unless_always_active() {
+fn a_mind_sleeps_beyond_its_too_far_limit_when_bit_20_is_set() {
     let body = vec![op("Operator_PlusPlusAffect", vec![var(0)])];
     let vars = [DsgType::Int];
     let mut w = world(model(vec![behavior(1, vec![body])], vec![], &vars), 1, 3, &vars, HashMap::new());
-    // actor 0 is the player; 1 stands 10 away with a limit of 5, 2 too but always active
+    // actor 0 is the player; 1 stands 10 away with a limit of 5 and NO_AI_TOO_FAR (bit 20);
+    // 2 also stands 10 away with limit 5 but without bit 20 (so its init rule runs, matching exe 0x45d8b2).
     w.main_actor = Some(0);
     for a in [1, 2] {
         w.actors[a].too_far = 5.0;
         w.actors[a].set_position(Vec3::new(10.0, 0.0, 0.0));
     }
-    w.actors[2].always_active = true;
+    w.actors[1].custom_bits |= crate::world::custom_bits::NO_AI_TOO_FAR;
     ticks(&mut w, 2);
     assert_eq!([v(&w, 0, 0), v(&w, 1, 0), v(&w, 2, 0)], [Value::Int(2), Value::Int(0), Value::Int(2)]);
     // the player comes near

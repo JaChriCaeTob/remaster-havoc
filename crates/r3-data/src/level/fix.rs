@@ -33,6 +33,10 @@ use super::TextureInfo;
 use super::input::Binding;
 use crate::{Error, Result};
 
+/// Text handle offset where language-independent `misc_texts` begin
+/// (`FON_fn_szGetTextPointerForHandle`: handles `>= 20000` index `misc_texts[id - 20000]`).
+pub const MISC_TEXT_OFFSET: u32 = 20_000;
+
 /// A text table: the game's strings in one language.
 #[derive(Debug, Clone, Default)]
 pub struct TextTable {

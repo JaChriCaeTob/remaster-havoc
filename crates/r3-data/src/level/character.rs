@@ -157,6 +157,14 @@ pub struct MorphTarget {
     pub vertices: Vec<(u16, [f32; 3])>,
 }
 
+/// An object list (skin/mesh table) belonging to a character's family.
+/// Scripts switch between these via `ChangeCurrentObjectTable(ObjectTableRef)`.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectTable {
+    pub objects: Vec<Option<ObjectEntry>>,
+    pub morph_targets: HashMap<u16, MorphTarget>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CharacterModel {
     pub node: NodeId,
@@ -173,6 +181,9 @@ pub struct CharacterModel {
     /// Morph targets in the object list, by entry index (animations morph
     /// towards these).
     pub morph_targets: HashMap<u16, MorphTarget>,
+    /// All object tables of the character's family, keyed by `ObjectList` address
+    /// (for `ChangeCurrentObjectTable`).
+    pub object_tables: HashMap<Ptr, ObjectTable>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -203,6 +214,7 @@ impl Characters {
         };
         out.banks = fix_banks.into_iter().chain(level_banks).collect();
 
+        let mut table_cache: HashMap<Ptr, ObjectTable> = HashMap::new();
         for (id, node) in level.scene.nodes.iter().enumerate() {
             if node.kind != NodeKind::Character {
                 continue;
@@ -215,6 +227,7 @@ impl Characters {
             c.skip(4)?;
             let object_list = loose_ptr(mem, c.pos());
             c.skip(4)?;
+            let initial_object_list = loose_ptr(mem, c.pos());
             c.skip(4)?;
             let Some(family) = loose_ptr(mem, c.pos()) else { continue };
             let bank = mem.cursor(family.add(0x4E)).u8()? as usize;
@@ -227,34 +240,72 @@ impl Characters {
                 let (frames, speed) = (c.u16()?, c.u8()?);
                 sub_animations.push(SubAnimation { animation: mem.cursor(r.add(0x0C)).u16()?, frames, speed });
             }
-            let mut objects = Vec::new();
-            let mut morph_targets = HashMap::new();
-            if let Some(list) = object_list {
-                let mut l = mem.cursor(list);
-                l.ptr()?;
-                let entries = l.ptr()?;
-                l.ptr()?;
-                let count = l.u16()? as usize;
-                if let Some(entries) = entries {
-                    for i in 0..count {
-                        let at = entries.add((i * 0x14) as u32);
-                        let entry = read_entry(mem, at, &mut out)?;
-                        if entry.is_none() {
-                            if let Some(target) = read_morph_target(mem, at)? {
-                                morph_targets.insert(i as u16, target);
-                            }
-                        }
-                        objects.push(entry);
-                    }
+            let mut table_ptrs: Vec<Ptr> = Vec::new();
+            for p in [object_list, initial_object_list, loose_ptr(mem, family.add(0x28))].into_iter().flatten() {
+                if !table_ptrs.contains(&p) {
+                    table_ptrs.push(p);
                 }
             }
+            for e in elements(mem, family.add(0x2C))? {
+                if !table_ptrs.contains(&e) {
+                    table_ptrs.push(e);
+                }
+            }
+            let mut object_tables = HashMap::new();
+            for p in table_ptrs {
+                let table = match table_cache.get(&p) {
+                    Some(t) => t.clone(),
+                    None => {
+                        let t = read_object_list(mem, p, &mut out)?;
+                        table_cache.insert(p, t.clone());
+                        t
+                    }
+                };
+                object_tables.insert(p, table);
+            }
+            let (objects, morph_targets) = object_list
+                .and_then(|p| object_tables.get(&p))
+                .map(|t| (t.objects.clone(), t.morph_targets.clone()))
+                .unwrap_or_default();
             let placement = level.header.fix_character_placements.iter().find(|(at, _)| *at == node.at).map(|(_, t)| t.columns);
             let transform = placement.unwrap_or_else(|| level.scene.world_transform(id));
             let state = state.filter(|s| states.contains_key(s));
-            out.characters.push(CharacterModel { node: id, transform, bank: bank.min(out.banks.len() - 1), state, states, sub_animations, objects, morph_targets });
+            out.characters.push(CharacterModel {
+                node: id,
+                transform,
+                bank: bank.min(out.banks.len() - 1),
+                state,
+                states,
+                sub_animations,
+                objects,
+                morph_targets,
+                object_tables,
+            });
         }
         Ok(out)
     }
+}
+
+fn read_object_list(mem: &Memory, list: Ptr, out: &mut Characters) -> Result<ObjectTable> {
+    let mut table = ObjectTable::default();
+    let mut l = mem.cursor(list);
+    l.ptr()?;
+    let entries = l.ptr()?;
+    l.ptr()?;
+    let count = l.u16()? as usize;
+    if let Some(entries) = entries {
+        for i in 0..count {
+            let at = entries.add((i * 0x14) as u32);
+            let entry = read_entry(mem, at, out)?;
+            if entry.is_none() {
+                if let Some(target) = read_morph_target(mem, at)? {
+                    table.morph_targets.insert(i as u16, target);
+                }
+            }
+            table.objects.push(entry);
+        }
+    }
+    Ok(table)
 }
 
 fn read_states(mem: &Memory, family: Ptr) -> Result<HashMap<Ptr, State>> {

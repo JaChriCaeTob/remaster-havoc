@@ -77,6 +77,10 @@ pub struct CharacterRuntime {
     hidden_channels: u64,
     /// Per-channel transform overrides (`SetModuleAbsolutePosition`, `RotateModule*`, `ZoomModule`).
     channel_overrides: Option<Arc<HashMap<i16, ChannelOverride>>>,
+    /// Alternate object table (`ChangeCurrentObjectTable`), or `None` for initial.
+    object_table: Option<Ptr>,
+    /// Active object-table slot swaps (`SwapLinkTableObjects`).
+    object_swaps: Option<Arc<Vec<(u16, u16)>>>,
 }
 
 /// The most sub-animations drawn over a character's animation at once (the
@@ -96,6 +100,8 @@ impl CharacterRuntime {
         blend_from: Option<(u16, f32, f32)>,
         hidden_channels: u64,
         channel_overrides: Option<Arc<HashMap<i16, ChannelOverride>>>,
+        object_table: Option<Ptr>,
+        object_swaps: Option<Arc<Vec<(u16, u16)>>>,
     ) {
         let mut subs = [None; MAX_SUB_ANIMATIONS];
         let latest = &sub_animations[sub_animations.len().saturating_sub(MAX_SUB_ANIMATIONS)..];
@@ -114,6 +120,8 @@ impl CharacterRuntime {
             blend_from,
             hidden_channels,
             channel_overrides,
+            object_table,
+            object_swaps,
         };
     }
 
@@ -178,7 +186,11 @@ impl CharacterSceneData {
                 },
             );
         }
-        let characters_list = characters.characters.into_iter().filter(|c| c.objects.iter().any(|o| o.is_some())).collect();
+        let characters_list = characters
+            .characters
+            .into_iter()
+            .filter(|c| c.objects.iter().any(|o| o.is_some()) || c.object_tables.values().any(|t| t.objects.iter().any(|o| o.is_some())))
+            .collect();
         let templates = level.always.templates.iter().map(|&(_, node)| node).collect();
         CharacterSceneData { banks: characters.banks, characters: characters_list, meshes, templates, lighting: Lighting::default() }
     }
@@ -205,7 +217,21 @@ impl CharacterSceneData {
 
     fn runtime(&self, model: Option<usize>, node: NodeId, visible: bool) -> CharacterRuntime {
         let state = model.map(|m| &self.characters[m]).and_then(|c| c.state.or_else(|| c.states.keys().next().copied()));
-        CharacterRuntime { node, model, state, frame: 0.0, transform: None, visible, internal_light: None, sub_animations: [None; MAX_SUB_ANIMATIONS], blend_from: None, hidden_channels: 0, channel_overrides: None }
+        CharacterRuntime {
+            node,
+            model,
+            state,
+            frame: 0.0,
+            transform: None,
+            visible,
+            internal_light: None,
+            sub_animations: [None; MAX_SUB_ANIMATIONS],
+            blend_from: None,
+            hidden_channels: 0,
+            channel_overrides: None,
+            object_table: None,
+            object_swaps: None,
+        }
     }
 
     /// A character for a copy of the template at `node`, hidden until the
@@ -274,11 +300,28 @@ impl CharacterSceneData {
                     None => base,
                 }
             };
+            let (objects, morph_targets) = rt
+                .object_table
+                .and_then(|p| model.object_tables.get(&p))
+                .map(|t| (&t.objects, &t.morph_targets))
+                .unwrap_or((&model.objects, &model.morph_targets));
             for (ci, channel) in pose.channels.iter().enumerate() {
                 if (0..64).contains(&channel.id) && (rt.hidden_channels & (1u64 << channel.id)) != 0 {
                     continue;
                 }
-                let Some(entry) = channel.object.and_then(|o| model.objects.get(o as usize).copied().flatten()) else { continue };
+                let slot = channel.object.map(|mut o| {
+                    if let Some(swaps) = rt.object_swaps.as_deref() {
+                        for &(a, b) in swaps {
+                            if o == a {
+                                o = b;
+                            } else if o == b {
+                                o = a;
+                            }
+                        }
+                    }
+                    o
+                });
+                let Some(entry) = slot.and_then(|o| objects.get(o as usize).copied().flatten()) else { continue };
                 let Some(mesh) = self.meshes.get(&entry.mesh) else { continue };
                 let object = channel_world(channel) * Mat4::from_scale(Vec3::from(entry.scale));
                 // per bone: mesh space to world
@@ -294,7 +337,7 @@ impl CharacterSceneData {
                     skin
                 };
                 // morphing (faces, mouths): the targets' offsets, before skinning
-                let morphed = (!channel.morphs.is_empty()).then(|| morph(&mesh.vertices, &channel.morphs, &model.morph_targets));
+                let morphed = (!channel.morphs.is_empty()).then(|| morph(&mesh.vertices, &channel.morphs, morph_targets));
                 let source = morphed.as_deref().unwrap_or(&mesh.vertices);
                 let posed: Vec<(Vec3, Vec3)> = (0..mesh.vertices.len())
                     .map(|i| {

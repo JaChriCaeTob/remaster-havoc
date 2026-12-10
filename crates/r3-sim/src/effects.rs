@@ -247,11 +247,48 @@ impl Effects {
             return true;
         }
 
+        // Pickup glow aura (`LaunchAGO(7008, pos, vec(w, h, wobble), mat, alpha)`):
+        // called every frame by active `NIK_mPickup` actors; refresh any nearby
+        // glow instead of stacking duplicates.
+        if kind == 7008 {
+            let glow_pos = position + Vec3::Z * (direction.y.max(0.4) * 0.35);
+            let size = direction.x.max(direction.y).clamp(0.4, 2.5) * 0.45;
+            let alpha = if value > 1.0 { (value / 255.0).clamp(0.25, 0.9) } else { value.clamp(0.25, 0.9) };
+            if let Some(existing) = self.particles.iter_mut().find(|p| p.kind == 7008 && p.position.distance_squared(glow_pos) < 0.25) {
+                existing.position = glow_pos;
+                existing.age = 0.0;
+                existing.size = size;
+                existing.color[3] = alpha;
+                if material.is_some() {
+                    existing.material = material;
+                }
+                self.last_handle = existing.handle;
+                return true;
+            }
+            let handle = self.alloc_handle();
+            if self.particles.len() >= 256 {
+                self.particles.remove(0);
+            }
+            self.particles.push(ParticleEffect {
+                handle,
+                kind,
+                position: glow_pos,
+                velocity: Vec3::ZERO,
+                material,
+                size,
+                color: [1.0, 0.96, 0.85, alpha],
+                age: 0.0,
+                lifetime: 0.22,
+                persistent: false,
+            });
+            return true;
+        }
+
         // 3D billboard particles: arrival swirls (55, 68, 105), sparkles/auras
-        // (0, 2, 7, 27, 50, 60, 69, 10024, 10025), and lock-on markers.
+        // (0, 2, 7, 27, 30, 50, 60, 69, 7005, 10021, 10024, 10025), and lock-on markers.
         if let Some((size, lifetime, color)) = particle_spec(kind, value) {
             let handle = self.alloc_handle();
-            if self.particles.len() >= 192 {
+            if self.particles.len() >= 256 {
                 self.particles.remove(0);
             }
             let vel = if matches!(kind, 55 | 68 | 105) { Vec3::new(0.0, 0.0, 0.6) } else { Vec3::ZERO };
@@ -419,8 +456,12 @@ impl Effects {
 /// `LaunchAGO` particle kinds (arrival swirl, lock-on crosshair, sparks, glows).
 fn particle_spec(kind: i32, value: f32) -> Option<(f32, f32, [f32; 4])> {
     Some(match kind {
-        // Sparks / charge glows / hand sparkles
-        0 | 2 | 27 | 60 | 69 | 10024 | 10025 => (0.28, 0.25, [0.95, 0.9, 1.0, 0.85]),
+        // Sparks / charge glows / hand sparkles / muzzle flashes
+        0 | 2 | 27 | 60 | 69 | 10021 | 10024 | 10025 => (0.28, 0.25, [0.95, 0.9, 1.0, 0.85]),
+        // Ambient dust / sparkle puffs (`intro_15` etc.)
+        7005 => (0.22, 0.35, [0.95, 0.95, 0.85, 0.55]),
+        // Red lum / health collect burst
+        30 => (0.55, 0.45, [1.0, 0.55, 0.45, 0.9]),
         // Water ripple rings
         7 => (0.45, 0.45, [0.7, 0.9, 1.0, 0.55]),
         // Arrival swirl / energy rings / burst puffs

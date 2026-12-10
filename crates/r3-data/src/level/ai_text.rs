@@ -20,6 +20,8 @@ pub struct Names {
     pub models: HashMap<Ptr, String>,
     /// The first language's texts.
     pub texts: Vec<String>,
+    /// Language-independent misc texts (handles `>= MISC_TEXT_OFFSET`).
+    pub misc_texts: Vec<String>,
 }
 
 impl Names {
@@ -49,7 +51,16 @@ impl Names {
         if let Some(language) = level.fix.languages.first() {
             names.texts = language.texts.entries.clone();
         }
+        names.misc_texts = level.fix.misc_texts.entries.clone();
         names
+    }
+
+    pub fn text(&self, id: u32) -> Option<&str> {
+        if id >= super::fix::MISC_TEXT_OFFSET {
+            self.misc_texts.get((id - super::fix::MISC_TEXT_OFFSET) as usize).map(String::as_str)
+        } else {
+            self.texts.get(id as usize).map(String::as_str)
+        }
     }
 
     fn perso(&self, p: Option<Ptr>) -> String {
@@ -227,7 +238,7 @@ impl Printer<'_> {
                 Some(s) => format!("{s:?}"),
                 None => "string?".into(),
             },
-            NodeKind::TextRef => match self.names.texts.get(n.param as usize) {
+            NodeKind::TextRef => match self.names.text(n.param) {
                 Some(s) => format!("text({:?})", s),
                 None => format!("text#{}", n.param),
             },

@@ -86,6 +86,7 @@ pub mod custom_bits {
     /// Bit 20 (1-based): stop AI when beyond `too_far` (`0x45d8b2`).
     pub const NO_AI_TOO_FAR: u64 = 1 << 19;
     /// Bit 21 (1-based): keep updating (`StdCamer`, `ODA_Director`, `global`; `0x451a73`).
+    #[allow(dead_code)]
     pub const ALWAYS_UPDATE: u64 = 1 << 20;
     /// Bit 23 (1-based): stop mechanics when beyond `too_far` (`0x45d8df`).
     pub const NO_MECHANICS_TOO_FAR: u64 = 1 << 22;
@@ -316,6 +317,12 @@ pub struct Actor {
     pub hidden_channels: HashSet<i16>,
     /// Per-channel transform overrides (`SetModuleAbsolutePosition`, `RotateModule*`, `ZoomModule`).
     pub channel_overrides: HashMap<i16, ChannelOverride>,
+    /// Active alternate object table (`ChangeCurrentObjectTable`), or `None` for initial.
+    pub object_table: Option<Ptr>,
+    /// Active object-table slot swaps (`SwapLinkTableObjects(a, b)`), in order.
+    pub object_swaps: Vec<(u16, u16)>,
+    /// Material last selected by `SkinMaterial`, targeted by the next `SkinIndex`.
+    pub(crate) skin_material: Option<Ptr>,
     /// The flags of its super object, like [`Spo::flags`].
     pub spo_flags: u32,
     pub internal_light: InternalLight,
@@ -493,6 +500,10 @@ pub struct World {
     /// (`FixeDecalageTexture`): its first layer moved by u, v (texture
     /// widths). Rayman's ring of power slides in as he charges his fist.
     pub texture_offsets: HashMap<Ptr, [f32; 2]>,
+    /// Active 0-based skin texture index per visual material (`SkinMaterial` + `SkinIndex`).
+    pub material_skins: HashMap<Ptr, usize>,
+    /// Texture scroll enable/disable per visual material (`ScrollingOnOff`).
+    pub material_scrolling: HashMap<Ptr, bool>,
     /// For each state, its place in its family (which zones it switches on)
     /// and whether it leaves the zones as they are.
     pub(crate) state_places: HashMap<Ptr, (u16, bool)>,
@@ -599,7 +610,22 @@ impl World {
                 state: model.and_then(|m| m.state).or_else(|| model.and_then(|m| m.states.keys().min().copied())),
             });
         }
-        let texts = level.fix.languages.first().map(|l| l.texts.entries.iter().map(|t| Arc::from(t.as_str())).collect()).unwrap_or_default();
+        let mut texts: Vec<Arc<str>> = level.fix.languages.first().map(|l| l.texts.entries.iter().map(|t| Arc::from(t.as_str())).collect()).unwrap_or_default();
+        if !level.fix.misc_texts.entries.is_empty() {
+            let base = r3_data::level::fix::MISC_TEXT_OFFSET as usize;
+            let empty: Arc<str> = Arc::from("");
+            if texts.len() < base {
+                texts.resize(base, empty);
+            }
+            for (i, t) in level.fix.misc_texts.entries.iter().enumerate() {
+                let idx = base + i;
+                if idx < texts.len() {
+                    texts[idx] = Arc::from(t.as_str());
+                } else {
+                    texts.push(Arc::from(t.as_str()));
+                }
+            }
+        }
         let refs = ai.references();
         let graphs = match r3_data::level::graph::read_graphs(&level.memory, refs.graphs.iter().copied()) {
             Ok(g) => g,
@@ -735,6 +761,9 @@ impl World {
                 scale: Vec3::ONE,
                 hidden_channels: HashSet::new(),
                 channel_overrides: HashMap::new(),
+                object_table: None,
+                object_swaps: Vec::new(),
+                skin_material: None,
                 spo_flags: 0,
                 internal_light: InternalLight::default(),
                 collider: None,
@@ -797,6 +826,8 @@ impl World {
             effects: crate::Effects::default(),
             cheap_lists: Vec::new(),
             texture_offsets: HashMap::new(),
+            material_skins: HashMap::new(),
+            material_scrolling: HashMap::new(),
             state_places: HashMap::new(),
             rng: seed | 1,
             unimplemented: HashMap::new(),
@@ -939,15 +970,13 @@ impl World {
     }
 
     /// Whether a character's mind runs this tick, matching `Rayman3.exe`
-    /// (`0x45d850` and `0x451a73`):
-    /// - bit 17 (`NO_AI`) or both bits 12+13 (`FROZEN_PAIR`) always stop the mind,
-    ///   even on `always_active` characters (e.g. `ODA_GenArrival` shuts itself
-    ///   down with `ChangeManyCustomBits(106496, 106496)` once Rayman arrives);
-    /// - bit 20 (`NO_AI_TOO_FAR`) puts the mind to sleep beyond `too_far`, even
-    ///   on `always_active` characters (such as `LAU_mLums` health lums with limit 5);
-    /// - otherwise `always_active` and bit 21 (`ALWAYS_UPDATE`: `StdCamer`,
-    ///   `ODA_Director`, `global`) run from anywhere, and other characters run
-    ///   within `too_far`.
+    /// (`0x45d89a..0x45d8c2`):
+    /// - bit 17 (`NO_AI`) or both bits 12+13 (`FROZEN_PAIR`) always stop the mind;
+    /// - bit 20 (`NO_AI_TOO_FAR`) puts the mind to sleep beyond `too_far`
+    ///   (unless `always_active` / `ALWAYS_UPDATE`);
+    /// - otherwise the mind runs unconditionally (so actors like
+    ///   `YAM_GenGratificator_I1`, pickups, and enemies run their init `rule[0]`
+    ///   at level start before setting `NO_AI_TOO_FAR` themselves).
     pub fn awake(&self, a: ActorId) -> bool {
         let actor = &self.actors[a];
         let bits = actor.custom_bits;
@@ -957,7 +986,7 @@ impl World {
         if bits & custom_bits::NO_AI_TOO_FAR != 0 {
             return !self.too_far(a);
         }
-        actor.always_active || bits & custom_bits::ALWAYS_UPDATE != 0 || !self.too_far(a)
+        true
     }
 
     /// Whether a character's dynamics/mechanics run this tick (`0x45d8d7`).

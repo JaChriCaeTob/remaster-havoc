@@ -492,6 +492,9 @@ impl World {
             // Bink video cinematics are not played inline; report finished so
             // scripted cutscenes (e.g. intro_10 flight) advance cleanly.
             "IsCinePlaying" => Some(false),
+            // Level streaming is synchronous once a transition fires, so no
+            // background load is ever in progress during play.
+            "LoadInProgress" => Some(false),
             _ => None,
         }
     }

@@ -60,7 +60,6 @@ fn magic_box(what: i32) -> i32 {
 const IGNORED: &[&str] = &[
     "SetDynamicAlwaysActive",
     "ActiveBrainDuringTransitions",
-    "ReinitTableObjects",
     "HierFreezeEngine",
     "ChangeScreenClip",
     "ChangeScreenSize",
@@ -519,6 +518,35 @@ impl World {
             }
             // in percent: 100 plays the animation at its own speed
             "FactorAnimationFrameRate" => self.actors[me].anim_rate = arg(0).float().max(0.0) / 100.0,
+            "ChangeCurrentObjectTable" => {
+                self.actors[me].object_table = arg(0).ptr();
+                self.actors[me].object_swaps.clear();
+            }
+            "ReinitTableObjects" => {
+                self.actors[me].object_table = None;
+                self.actors[me].object_swaps.clear();
+            }
+            "SwapLinkTableObjects" => {
+                let (a, b) = (arg(0).int(), arg(1).int());
+                if a >= 0 && b >= 0 && a != b {
+                    self.actors[me].object_swaps.push((a as u16, b as u16));
+                }
+            }
+            "SkinMaterial" => {
+                self.actors[me].skin_material = arg(0).ptr();
+            }
+            "SkinIndex" => {
+                if let Some(mat) = self.actors[me].skin_material {
+                    // 1-based in scripts (`SkinIndex(1)` = frame 0, `SkinIndex(2)` = frame 1).
+                    let idx = arg(0).int().saturating_sub(1).max(0) as usize;
+                    self.material_skins.insert(mat, idx);
+                }
+            }
+            "ScrollingOnOff" => {
+                if let Some(mat) = arg(0).ptr() {
+                    self.material_scrolling.insert(mat, arg(1).truthy());
+                }
+            }
             "PrintInLogWindow" => {
                 if let Value::Text(s) = arg(0) {
                     log::debug!("{}: {s}", self.actors[cx.scope].name);
