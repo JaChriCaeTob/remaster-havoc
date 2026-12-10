@@ -140,7 +140,14 @@ fn fog_amount(world: vec3<f32>) -> f32 {
     if (f.y > f.x) {
         t = clamp((d - f.x) / (f.y - f.x), 0.0, 1.0);
     }
-    return mix(f.z, f.w, t);
+    var amount = mix(f.z, f.w, t);
+    if (camera.time.y > 0.5) {
+        let dist_mist = smoothstep(22.0, 150.0, d);
+        let below_eye = clamp((camera.eye.z - world.z + 6.0) / 36.0, 0.25, 1.15);
+        let height_mist = dist_mist * below_eye * 0.26;
+        amount = clamp(amount + height_mist * (1.0 - amount), 0.0, 0.96);
+    }
+    return amount;
 }
 
 @fragment

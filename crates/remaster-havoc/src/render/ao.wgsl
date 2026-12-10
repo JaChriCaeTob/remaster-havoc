@@ -116,19 +116,24 @@ fn fs_ao(in: VsOut) -> @location(0) f32 {
     let t = normalize(cross(up, n));
     let b = cross(n, t);
 
-    let radius = ao.params.x * clamp(0.55 + dist_eye * 0.03, 0.55, 2.2);
-    let bias = ao.params.y * clamp(0.6 + dist_eye * 0.025, 0.6, 2.5);
+    let base_radius = ao.params.x * clamp(0.55 + dist_eye * 0.03, 0.55, 2.2);
+    let base_bias = ao.params.y * clamp(0.6 + dist_eye * 0.025, 0.6, 2.5);
     let rot = ign(floor(in.clip.xy)) * 6.2831853;
 
-    // 12 stratified hemisphere samples (golden-angle spiral)
+    // Two-scale 12-tap hemisphere kernel:
+    // - Even taps: tight contact radius (under shoes, mushroom stems, wooden planks)
+    // - Odd taps: wide architectural radius (cliff overhangs, giant tree trunks, cave arches)
     var occ = 0.0;
     let count = 12u;
     for (var i = 0u; i < count; i++) {
-        let fi = (f32(i) + 0.5) / f32(count);
+        let wide = (i & 1u) != 0u;
+        let radius = select(base_radius * 0.65, base_radius * 2.25, wide);
+        let bias = select(base_bias, base_bias * 1.8, wide);
+        let fi = (f32(i >> 1u) + 0.5) / 6.0;
         let r = sqrt(fi) * radius;
         let theta = f32(i) * 2.3999632 + rot;
         // Hemisphere elevation: higher samples near centre, lower near rim
-        let z = mix(0.22, 0.85, 1.0 - fi);
+        let z = mix(0.20, 0.85, 1.0 - fi);
         let xy = sqrt(max(1.0 - z * z, 0.0));
         let dir = t * (cos(theta) * xy) + b * (sin(theta) * xy) + n * z;
         let sample_world = p + dir * r;
@@ -154,12 +159,13 @@ fn fs_ao(in: VsOut) -> @location(0) f32 {
             let vn = dot(v / vlen, n);
             if (vn > 0.14) {
                 let range = 1.0 - smoothstep(radius * 0.35, radius * 1.45, vlen);
-                occ += clamp((vn - 0.14) / 0.86, 0.0, 1.0) * range;
+                let scale_w = select(1.15, 0.85, wide);
+                occ += clamp((vn - 0.14) / 0.86, 0.0, 1.0) * range * scale_w;
             }
         }
     }
 
-    let raw = clamp(occ / f32(count) * 2.35, 0.0, 1.0);
+    let raw = clamp(occ / f32(count) * 2.45, 0.0, 1.0);
     return 1.0 - raw * dist_fade;
 }
 

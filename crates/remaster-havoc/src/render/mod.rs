@@ -24,6 +24,7 @@ pub mod lights;
 pub mod shadow;
 pub mod shadow_map;
 pub mod level;
+pub mod post;
 pub mod texture;
 pub mod water;
 pub mod wind;
@@ -38,6 +39,8 @@ pub use level::{LevelScene, LevelSceneData};
 
 pub const SAMPLES: u32 = 4;
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Off-screen HDR scene buffer format (resolved before bloom and tone mapping).
+pub(crate) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// How a draw blends with what is behind it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -105,6 +108,7 @@ impl CameraUniform {
 struct Targets {
     size: (u32, u32),
     color: wgpu::TextureView,
+    resolved: wgpu::TextureView,
     depth: wgpu::TextureView,
 }
 
@@ -136,7 +140,6 @@ impl CameraSlot {
 type PipelineKey = (Blend, bool, bool);
 
 pub struct Renderer {
-    format: wgpu::TextureFormat,
     pub(crate) material_layout: wgpu::BindGroupLayout,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     samplers: HashMap<Wrap, wgpu::Sampler>,
@@ -146,6 +149,7 @@ pub struct Renderer {
     pub(crate) lights: light_pass::LightPass,
     water: water::Water,
     ao: ao::AoPass,
+    post: post::PostPass,
     targets: Option<Targets>,
 }
 
@@ -197,15 +201,16 @@ impl Renderer {
         for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
             for cull in [false, true] {
                 for mirrored in [false, true] {
-                    pipelines.insert((blend, cull, mirrored), pipeline(device, &layout, &shader, format, blend, cull, mirrored));
+                    pipelines.insert((blend, cull, mirrored), pipeline(device, &layout, &shader, HDR_FORMAT, blend, cull, mirrored));
                 }
             }
         }
         let camera = CameraSlot::new(device, &camera_layout, "camera");
         let reflection_camera = CameraSlot::new(device, &camera_layout, "reflection camera");
-        let water = water::Water::new(device, format, &camera_layout, &material_layout);
-        let ao = ao::AoPass::new(device, format);
-        Self { format, material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, shadow, lights, water, ao, targets: None }
+        let water = water::Water::new(device, HDR_FORMAT, &camera_layout, &material_layout);
+        let ao = ao::AoPass::new(device, HDR_FORMAT);
+        let post = post::PostPass::new(device, format);
+        Self { material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, shadow, lights, water, ao, post, targets: None }
     }
 
     /// The sampler for a texture layer's wrapping.
@@ -238,13 +243,13 @@ impl Renderer {
 
     fn targets(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
-            let make = |format, usage, label| {
+            let make = |format, samples, usage, label| {
                 device
                     .create_texture(&wgpu::TextureDescriptor {
                         label: Some(label),
                         size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
                         mip_level_count: 1,
-                        sample_count: SAMPLES,
+                        sample_count: samples,
                         dimension: wgpu::TextureDimension::D2,
                         format,
                         usage,
@@ -255,9 +260,10 @@ impl Renderer {
             let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
             self.targets = Some(Targets {
                 size,
-                color: make(self.format, attachment, "scene color"),
-                // the water reads it to see how deep it is
-                depth: make(DEPTH_FORMAT, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "scene depth"),
+                color: make(HDR_FORMAT, SAMPLES, attachment, "scene hdr color"),
+                resolved: make(HDR_FORMAT, 1, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "scene hdr resolved"),
+                // the water and SSAO read it to see scene depth
+                depth: make(DEPTH_FORMAT, SAMPLES, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "scene depth"),
             });
         }
     }
@@ -275,10 +281,12 @@ impl Renderer {
         camera: &CameraUniform,
         water_input: &water::WaterInput,
     ) {
-        queue.write_buffer(&self.camera.buffer, 0, bytemuck::bytes_of(camera));
-        let eye = glam::Vec3::from_slice(&camera.eye[..3]);
-        let time = camera.time[0];
-        let [r, g, b, _] = camera.background.map(f64::from);
+        let mut cam = *camera;
+        cam.time[1] = if scene.modern() { 1.0 } else { 0.0 };
+        queue.write_buffer(&self.camera.buffer, 0, bytemuck::bytes_of(&cam));
+        let eye = glam::Vec3::from_slice(&cam.eye[..3]);
+        let time = cam.time[0];
+        let [r, g, b, _] = cam.background.map(f64::from);
         let clear = wgpu::Color { r, g, b, a: 1.0 };
         self.targets(device, size);
 
@@ -295,7 +303,7 @@ impl Renderer {
         // what the water reflects: the level mirrored in its plane
         match plane {
             Some(plane) => {
-                let mirrored = water::mirrored_camera(camera, plane);
+                let mirrored = water::mirrored_camera(&cam, plane);
                 queue.write_buffer(&self.reflection_camera.buffer, 0, bytemuck::bytes_of(&mirrored));
                 let order: Vec<usize> = scene.draw_order(glam::Vec3::from_slice(&mirrored.eye[..3])).into_iter().filter(|&i| scene.draws[i].blend != Blend::Water).collect();
                 let (color, resolved, depth) = self.water.reflection_target(device, size);
@@ -351,50 +359,56 @@ impl Renderer {
 
         // screen-space ambient occlusion over the opaque scene before blended/water/glows
         if scene.modern() {
-            self.ao.render(device, queue, encoder, size, camera, &targets.depth, &targets.color);
+            self.ao.render(device, queue, encoder, size, &cam, &targets.depth, &targets.color);
         }
 
-        // blended geometry and water, over it; depth is only read
-        let water_group = has_water.then(|| self.water.bind_group(device, queue, camera, plane, size, &targets.depth));
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("level blended"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &targets.color,
-                depth_slice: None,
-                resolve_target: Some(target),
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &targets.depth, depth_ops: None, stencil_ops: None }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_bind_group(0, &self.camera.group, &[]);
-        let mut current = None;
-        let mut buffer = None;
-        for &i in &order[split..] {
-            let d = &scene.draws[i];
-            if !set_buffer(&mut pass, scene, d, &mut buffer) {
-                continue;
-            }
-            if d.blend == Blend::Water {
-                let Some(group) = &water_group else { continue };
-                pass.set_pipeline(self.water.pipeline(d.cull));
-                pass.set_bind_group(2, group, &[]);
-                current = None;
-            } else {
-                let key = (d.blend, d.cull, false);
-                if current != Some(key) {
-                    pass.set_pipeline(&self.pipelines[&key]);
-                    // group 2 is the water's after a water draw: the shadow map again
-                    pass.set_bind_group(2, &self.shadow.receive_group, &[]);
-                    pass.set_bind_group(3, &scene.lights.bind_group, &[]);
-                    current = Some(key);
+        // blended geometry and water, over it; depth is only read; resolves into HDR buffer
+        let water_group = has_water.then(|| self.water.bind_group(device, queue, &cam, plane, size, &targets.depth));
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("level blended"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.color,
+                    depth_slice: None,
+                    resolve_target: Some(&targets.resolved),
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &targets.depth, depth_ops: None, stencil_ops: None }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.camera.group, &[]);
+            let mut current = None;
+            let mut buffer = None;
+            for &i in &order[split..] {
+                let d = &scene.draws[i];
+                if !set_buffer(&mut pass, scene, d, &mut buffer) {
+                    continue;
                 }
+                if d.blend == Blend::Water {
+                    let Some(group) = &water_group else { continue };
+                    pass.set_pipeline(self.water.pipeline(d.cull));
+                    pass.set_bind_group(2, group, &[]);
+                    current = None;
+                } else {
+                    let key = (d.blend, d.cull, false);
+                    if current != Some(key) {
+                        pass.set_pipeline(&self.pipelines[&key]);
+                        // group 2 is the water's after a water draw: the shadow map again
+                        pass.set_bind_group(2, &self.shadow.receive_group, &[]);
+                        pass.set_bind_group(3, &scene.lights.bind_group, &[]);
+                        current = Some(key);
+                    }
+                }
+                pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                pass.draw(d.vertices.clone(), 0..1);
             }
-            pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
-            pass.draw(d.vertices.clone(), 0..1);
         }
+
+        // HDR bloom + ACES filmic tone mapping into the window target
+        let resolved = &self.targets.as_ref().unwrap().resolved;
+        self.post.render(device, queue, encoder, size, resolved, target, scene.modern());
     }
 }
 

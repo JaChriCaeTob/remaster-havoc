@@ -236,8 +236,7 @@ struct Shaded {
     reflection: vec4<f32>,
 };
 
-fn shade(in: VertexOut, color: vec4<f32>) -> Shaded {
-    let t0 = textureSample(tex0, samp0, in.uv0);
+fn shade(in: VertexOut, t0: vec4<f32>, color: vec4<f32>) -> Shaded {
     let t1 = textureSample(tex1, samp1, in.uv1);
     var c = mix(vec4<f32>(0.0), color * t0, in.weights.x);
     var reflection = vec4<f32>(0.0);
@@ -259,7 +258,7 @@ fn shade(in: VertexOut, color: vec4<f32>) -> Shaded {
     return Shaded(c, reflection);
 }
 
-// How much of the sector's fog covers this point (0..1).
+// How much of the sector's fog + subtle height mist covers this point (0..1).
 fn fog_amount(world: vec3<f32>) -> f32 {
     if (camera.fog_color.a == 0.0) {
         return 0.0;
@@ -270,7 +269,16 @@ fn fog_amount(world: vec3<f32>) -> f32 {
     if (f.y > f.x) {
         t = clamp((d - f.x) / (f.y - f.x), 0.0, 1.0);
     }
-    return mix(f.z, f.w, t);
+    var amount = mix(f.z, f.w, t);
+    // Modern atmospheric height mist: softly separates foreground/midground/background
+    // and settles gently into lower valleys/gorges without washing out close detail.
+    if (camera.time.y > 0.5) {
+        let dist_mist = smoothstep(22.0, 150.0, d);
+        let below_eye = clamp((camera.eye.z - world.z + 6.0) / 36.0, 0.25, 1.15);
+        let height_mist = dist_mist * below_eye * 0.26;
+        amount = clamp(amount + height_mist * (1.0 - amount), 0.0, 0.96);
+    }
+    return amount;
 }
 
 // How much light reaches a point after the characters' shadows (0..1). Edges
@@ -336,15 +344,22 @@ fn point_shadow(slot: u32, light: PointLight, world: vec3<f32>, normal: vec3<f32
     return lit / 9.0;
 }
 
-// The light the level's point lights add at a point on a surface facing `n`.
-fn dynamic_light(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+struct DynamicLight {
+    diffuse: vec3<f32>,
+    specular: vec3<f32>,
+};
+
+// The diffuse and specular light the level's point lights add at a point on a
+// surface facing `n`.
+fn dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32) -> DynamicLight {
     let c = floor((world - light_grid.origin_cell.xyz) / light_grid.origin_cell.w);
     if (any(c < vec3<f32>(0.0)) || any(c >= vec3<f32>(light_grid.dims.xyz))) {
-        return vec3<f32>(0.0);
+        return DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
     }
     let ci = vec3<u32>(c);
     let cell = light_cells[(ci.z * light_grid.dims.y + ci.y) * light_grid.dims.x + ci.x];
-    var sum = vec3<f32>(0.0);
+    var diff_sum = vec3<f32>(0.0);
+    var spec_sum = vec3<f32>(0.0);
     for (var k = 0u; k < cell.y; k++) {
         let index = light_indices[cell.x + k];
         let l = point_lights[index];
@@ -361,7 +376,8 @@ fn dynamic_light(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         // full strength near the light, nothing at its reach; a gentle wrap
         // avoids hard polygonal faceting on curved low-poly terrain
         let reach = 1.0 - smoothstep(near * 0.5, far, d);
-        let facing = clamp((dot(n, to / max(d, 1e-4)) + 0.5) / 1.5, 0.0, 1.0);
+        let ldir = to / max(d, 1e-4);
+        let facing = clamp((dot(n, ldir) + 0.5) / 1.5, 0.0, 1.0);
         let strength = l.lo_intensity.w * reach * facing * inside;
         if (strength <= 0.002) {
             continue;
@@ -373,33 +389,41 @@ fn dynamic_light(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
                 visible = point_shadow(s, l, world, n);
             }
         }
-        sum += l.color_far.rgb * (strength * visible);
+        let contrib = l.color_far.rgb * (strength * visible);
+        diff_sum += contrib;
+        if (gloss > 0.01 && dot(n, ldir) > 0.0) {
+            let half_v = normalize(ldir + view);
+            let ndh = max(dot(n, half_v), 0.0);
+            let spec = pow(ndh, 20.0) * gloss * reach * inside * visible * l.lo_intensity.w;
+            spec_sum += max(l.color_far.rgb, vec3<f32>(0.0)) * spec;
+        }
     }
     // strong lights (some are four times brighter than white) bend over
     // instead of burning out to white
-    let s = sum * light_grid.look.x;
-    return s / (1.0 + 0.8 * max(s, vec3<f32>(0.0)));
+    let s = diff_sum * light_grid.look.x;
+    let diff = s / (1.0 + 0.75 * max(s, vec3<f32>(0.0)));
+    let sp = spec_sum * light_grid.look.x * 0.32;
+    let spec = sp / (1.0 + 0.5 * sp);
+    return DynamicLight(diff, spec);
 }
 
-// The colour of the vertex's light after the level's lights: what is baked,
-// slightly less (the lights are part of it), and what they add.
-fn lit_color(in: VertexOut, dx: vec3<f32>, dy: vec3<f32>) -> vec4<f32> {
-    // characters carry their own light, glows are light, and the lights may be off
-    if (material.params.w != 0u || material.params.z == 1u || light_grid.look.x <= 0.0 || light_grid.dims.x == 0u) {
-        return in.color;
+// Procedural screen-space bump perturbation from texture luminance derivatives
+// (Mikkelsen surface-gradient bump mapping, zero extra texture fetches).
+fn perturb_normal(n_geo: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, dhx: f32, dhy: f32, dist_eye: f32) -> vec3<f32> {
+    let fade = 1.0 - smoothstep(14.0, 58.0, dist_eye);
+    if (fade <= 0.005) {
+        return n_geo;
     }
-    // the surface's normal from its screen derivatives, turned to the eye
-    var n = cross(dx, dy);
-    let len = length(n);
-    n = select(vec3<f32>(0.0, 0.0, 1.0), n / max(len, 1e-12), len > 1e-9);
-    if (dot(n, camera.eye.xyz - in.world) < 0.0) {
-        n = -n;
+    let r1 = cross(dy, n_geo);
+    let r2 = cross(n_geo, dx);
+    let det = dot(dx, r1);
+    if (abs(det) < 1e-7) {
+        return n_geo;
     }
-    // what is already bright has little room left: the lights count most in the dark
-    let baked = in.color.rgb;
-    let room = 1.0 - 0.65 * clamp(dot(baked, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
-    let added = dynamic_light(in.world, n) * room;
-    return vec4<f32>(max(baked * light_grid.look.y + added, vec3<f32>(0.0)), in.color.a);
+    let grad = (r1 * dhx + r2 * dhy) / det;
+    let glen = length(grad);
+    let clamped = select(grad, grad * (1.15 / glen), glen > 1.15);
+    return normalize(n_geo - clamped * (0.15 * fade));
 }
 
 @fragment
@@ -407,23 +431,88 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // derivatives need every pixel of a quad: before anything is discarded
     let dx = dpdx(in.world);
     let dy = dpdy(in.world);
+    let t0_raw = textureSample(tex0, samp0, in.uv0);
+    let h0 = dot(t0_raw.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let dhx = dpdx(h0);
+    let dhy = dpdy(h0);
     if (dot(camera.clip.xyz, in.world) < camera.clip.w) {
         discard;
     }
-    let s = shade(in, lit_color(in, dx, dy));
-    var c = s.color;
-    // additive things (glows) are light themselves; the rest is darkened in shadow
-    if (material.params.z != 1u) {
-        c = vec4<f32>(c.rgb * shadow_light(in.world), c.a);
-        // soft highlight shoulder preserves Rayman 3's baked overbright pools
-        // without harsh clipping
-        let over = max(c.rgb - vec3<f32>(0.9), vec3<f32>(0.0));
-        c = vec4<f32>(c.rgb / (vec3<f32>(1.0) + over * 0.25), c.a);
+
+    let modern = camera.time.y > 0.5;
+    let is_character = material.params.w != 0u;
+    let is_additive = material.params.z == 1u;
+    let to_eye = camera.eye.xyz - in.world;
+    let dist_eye = length(to_eye);
+    let view = to_eye / max(dist_eye, 1e-4);
+
+    // geometric normal from screen derivatives, facing the eye
+    var n_geo = cross(dx, dy);
+    let nlen = length(n_geo);
+    n_geo = select(vec3<f32>(0.0, 0.0, 1.0), n_geo / max(nlen, 1e-12), nlen > 1e-9);
+    if (dot(n_geo, view) < 0.0) {
+        n_geo = -n_geo;
     }
+    let n = select(n_geo, perturb_normal(n_geo, dx, dy, dhx, dhy, dist_eye), modern && !is_character && !is_additive);
+
+    // surface gloss estimated gently from albedo brightness (wet rocks/mushrooms/shoes shine softly)
+    let gloss = select(0.0, clamp(0.16 + 0.34 * h0, 0.14, 0.48), modern && !is_additive);
+
+    let has_lights = light_grid.look.x > 0.0 && light_grid.dims.x > 0u;
+    var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
+    if (has_lights && !is_additive) {
+        dl = dynamic_light(in.world, n, view, gloss);
+    }
+
+    var vertex_light = in.color;
+    if (!is_character && !is_additive && has_lights) {
+        let baked = in.color.rgb;
+        let room = 1.0 - 0.65 * clamp(dot(baked, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+        vertex_light = vec4<f32>(max(baked * light_grid.look.y + dl.diffuse * room, vec3<f32>(0.0)), in.color.a);
+    } else if (modern && is_character && !is_additive && has_lights) {
+        // Characters pick up warm/cool glow from nearby dynamic point lights
+        vertex_light = vec4<f32>(in.color.rgb + dl.diffuse * 0.36, in.color.a);
+    }
+
+    let s = shade(in, t0_raw, vertex_light);
+    var c = s.color;
+
+    // additive things (glows) are light themselves; the rest receives shadows + modern surface response
+    if (!is_additive) {
+        let shadow_vis = shadow_light(in.world);
+        c = vec4<f32>(c.rgb * shadow_vis, c.a);
+
+        if (modern) {
+            let key_dir = normalize(vec3<f32>(0.26, 0.22, 0.94));
+            let sky_tint = max(camera.fog_color.rgb * 1.35, vec3<f32>(0.28, 0.38, 0.55));
+            let fresnel = pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 3.2);
+
+            if (is_character) {
+                // Crisp fairy-tale rim light + directional specular highlight on characters
+                let half_k = normalize(key_dir + view);
+                let key_spec = pow(max(dot(n_geo, half_k), 0.0), 22.0) * 0.16;
+                let rim = sky_tint * fresnel * 0.34;
+                c = vec4<f32>(c.rgb + rim + dl.specular * 0.55 + vec3<f32>(key_spec) * (0.45 + 0.55 * dot(in.color.rgb, vec3<f32>(0.333))), c.a);
+            } else {
+                // Tactile micro-relief from procedural bump + point-light specular + soft moonlight grazing
+                let relief = dot(n - n_geo, key_dir) * 0.30;
+                let relief_scale = clamp(1.0 + relief, 0.78, 1.24);
+                let grazing = sky_tint * fresnel * 0.085 * clamp(dot(in.color.rgb, vec3<f32>(0.333)) + 0.25, 0.0, 1.0);
+                c = vec4<f32>(c.rgb * relief_scale + dl.specular * shadow_vis + grazing, c.a);
+            }
+        } else {
+            let over = max(c.rgb - vec3<f32>(0.9), vec3<f32>(0.0));
+            c = vec4<f32>(c.rgb / (vec3<f32>(1.0) + over * 0.25), c.a);
+        }
+    }
+
     let fog = fog_amount(in.world);
     switch material.params.z {
-        // additive: the blend state adds rgb; alpha scales it; fog hides it
-        case 1u: { return vec4<f32>(c.rgb * c.a * (1.0 - fog), 1.0); }
+        // additive: the blend state adds rgb; alpha scales it; boost cleanly into HDR when modern is on
+        case 1u: {
+            let boost = select(1.0, 1.55, modern);
+            return vec4<f32>(c.rgb * c.a * boost * (1.0 - fog), 1.0);
+        }
         // alpha: premultiplied for the blend state
         case 2u: {
             let r = s.reflection;

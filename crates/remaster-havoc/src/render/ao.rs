@@ -16,7 +16,7 @@ const RADIUS: f32 = 1.65;
 /// Self-occlusion depth bias (world units).
 const BIAS: f32 = 0.09;
 /// Maximum darkening strength (0..1).
-const STRENGTH: f32 = 0.62;
+const STRENGTH: f32 = 0.68;
 /// Distance where AO fades completely out (world units).
 const FADE_END: f32 = 140.0;
 
