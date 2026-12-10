@@ -1298,3 +1298,46 @@ fn game_flow_saves_scores_hud_texts_and_map_transitions() {
     assert_eq!(snap.texts[0].color, [255, 200, 80]);
     assert!(w.unimplemented.is_empty(), "unexpected unimplemented calls: {:?}", w.unimplemented);
 }
+
+#[test]
+fn intro_10_flight_primitives_frame_length_bit_array_and_connected_wp_mode2() {
+    use r3_data::level::graph::{Arc as GraphArc, Graph, GraphNode};
+
+    let g = ptr(0x8000);
+    let (wp0, wp1, wp2) = (ptr(0x8001), ptr(0x8002), ptr(0x8003));
+    let body = vec![
+        set(var(0), func("GetFrameLength", vec![])),
+        proc("SetBooleanInArray", vec![var(1), int(122), int(1)]),
+        set(var(2), func("GetBooleanInArray", vec![var(1), int(122)])),
+        set(var(3), func("GetBooleanInArray", vec![var(1), int(123)])),
+        // Mark wp1 from wp0 (mode 2), then mark wp2 from wp1 (mode 2):
+        // bit 5 (32) must be cleared from wp1 so NetworkCloserWPOfType returns wp2.
+        set(var(4), func("NetworkAffectTypeOfConnectedWP", vec![pointer(NodeKind::GraphRef, g), int(32), pointer(NodeKind::WayPointRef, wp0), int(2)])),
+        set(var(4), func("NetworkAffectTypeOfConnectedWP", vec![pointer(NodeKind::GraphRef, g), int(32), pointer(NodeKind::WayPointRef, wp1), int(2)])),
+        set(var(5), func("NetworkCloserWPOfType", vec![pointer(NodeKind::GraphRef, g), int(0), int(32), keyword("Nowhere", vec![]), keyword("Nowhere", vec![])])),
+    ];
+    let vars = [DsgType::Float, DsgType::IntegerArray, DsgType::Boolean, DsgType::Boolean, DsgType::Int, DsgType::WayPoint];
+    let mut w = simple(vec![behavior(1, vec![body])], &vars);
+    w.actors[0].mind.as_mut().unwrap().vars[1] = Value::Array(vec![Value::Int(0); 8]);
+    w.actors[0].set_position(Vec3::new(10.0, 0.0, 0.0)); // right on top of wp1
+    w.waypoints.insert(wp0, crate::Waypoint { position: Vec3::new(0.0, 0.0, 0.0), radius: 1.0 });
+    w.waypoints.insert(wp1, crate::Waypoint { position: Vec3::new(10.0, 0.0, 0.0), radius: 1.0 });
+    w.waypoints.insert(wp2, crate::Waypoint { position: Vec3::new(25.0, 0.0, 0.0), radius: 1.0 });
+    w.graphs.insert(
+        g,
+        Graph {
+            at: Some(g),
+            nodes: vec![
+                GraphNode { at: ptr(0x9000), waypoint: Some(wp0), kind: 0, initial_kind: 0, arcs: vec![GraphArc { to: 1, capabilities: 0, weight: 1 }] },
+                GraphNode { at: ptr(0x9001), waypoint: Some(wp1), kind: 0, initial_kind: 0, arcs: vec![GraphArc { to: 2, capabilities: 0, weight: 1 }] },
+                GraphNode { at: ptr(0x9002), waypoint: Some(wp2), kind: 0, initial_kind: 0, arcs: vec![] },
+            ],
+        },
+    );
+    ticks(&mut w, 1);
+
+    assert!((v(&w, 0, 0).float() - 1.0 / 60.0).abs() < 1e-6, "GetFrameLength returns 1/60s");
+    assert_eq!(v(&w, 0, 2), Value::Bool(true), "bit 122 set in bit-packed IntegerArray");
+    assert_eq!(v(&w, 0, 3), Value::Bool(false), "bit 123 remains unset");
+    assert_eq!(v(&w, 0, 5), Value::Ptr(Some(wp2)), "mode 2 cleared wp1's bit 5 so wp2 is returned");
+}

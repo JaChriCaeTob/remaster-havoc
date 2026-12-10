@@ -466,10 +466,33 @@ impl World {
         };
         if let Some(mind) = self.actors[owner].mind.as_mut() {
             if let Some(Value::Array(items)) = mind.vars.get_mut(var_idx) {
-                if i < items.len() {
-                    items[i] = val;
+                if matches!(items.first(), Some(Value::Bool(_))) {
+                    if i < items.len() {
+                        items[i] = val;
+                    }
+                } else {
+                    // `IntegerArray` bit-packed boolean array (32 bits per i32, e.g. `"global".IntegerArray_46`).
+                    let (word, bit) = (i / 32, i % 32);
+                    if let Some(slot) = items.get_mut(word) {
+                        let mut bits = slot.int() as u32;
+                        if val.truthy() {
+                            bits |= 1u32 << bit;
+                        } else {
+                            bits &= !(1u32 << bit);
+                        }
+                        *slot = Value::Int(bits as i32);
+                    }
                 }
             }
+        }
+    }
+
+    pub(crate) fn game_flow_condition(&self, name: &str) -> Option<bool> {
+        match name {
+            // Bink video cinematics are not played inline; report finished so
+            // scripted cutscenes (e.g. intro_10 flight) advance cleanly.
+            "IsCinePlaying" => Some(false),
+            _ => None,
         }
     }
 
@@ -516,6 +539,7 @@ impl World {
                 }
             }
             "PlayVideoAfterLevel" => self.game_flow.play_video_after_level = true,
+            "StartCine" => {}
             "Begin2DMenu" => self.game_flow.menu_request = Some(MenuRequest::Main),
             "Begin2DMenuStart" => self.game_flow.menu_request = Some(MenuRequest::Start),
             "Begin2DMenuPhoto" => self.game_flow.menu_request = Some(MenuRequest::Photo),

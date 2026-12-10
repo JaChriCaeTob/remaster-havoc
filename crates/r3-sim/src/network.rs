@@ -243,14 +243,26 @@ impl World {
                 Some((_, g)) => Self::next_waypoint(g, arg(1).ptr(), arg(2).int() as u32, name == "NetworkNextWPWithCapa"),
                 None => Value::NOBODY,
             },
-            // (graph, kind, waypoint, mode): gives the kind to the waypoints next to one; how many
+            // (graph, kind, waypoint, mode): gives the kind to the waypoints next to one; how many.
+            // mode 2 clears `kinds` from the whole graph first so only the connected
+            // neighbours carry it for the immediately following `NetworkCloserWPOfType` /
+            // `ReseauWPLePlusDansLAxe2` search (used in intro_10 flight, Razoff, lums).
             "NetworkAffectTypeOfConnectedWP" => {
-                let (kinds, wp) = (arg(1).int() as u32, arg(2).ptr());
+                let (kinds, wp, mode) = (arg(1).int() as u32, arg(2).ptr(), arg(3).int());
                 let Some(g) = arg(0).ptr().and_then(|p| self.graphs.get_mut(&p)) else { return Some(Value::Int(0)) };
                 let Some(from) = wp.and_then(|w| node_of(g, w)) else { return Some(Value::Int(0)) };
                 let targets: Vec<usize> = g.nodes[from].arcs.iter().map(|a| a.to).collect();
+                if mode == 2 {
+                    for n in &mut g.nodes {
+                        n.kind &= !kinds;
+                    }
+                }
                 for &t in &targets {
-                    g.nodes[t].kind |= kinds;
+                    match mode {
+                        0 => g.nodes[t].kind &= !kinds,
+                        1 => g.nodes[t].kind = kinds,
+                        _ => g.nodes[t].kind |= kinds,
+                    }
                 }
                 Value::Int(targets.len() as i32)
             }

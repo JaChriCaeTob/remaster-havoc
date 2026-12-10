@@ -170,6 +170,7 @@ impl World {
                 .or_else(|| self.sub_anim_condition(other, &args, me))
                 .or_else(|| self.camera_condition(other, &args))
                 .or_else(|| self.sound_condition(other, &args))
+                .or_else(|| self.game_flow_condition(other))
             {
                 Some(b) => b,
                 None => {
@@ -205,7 +206,8 @@ impl World {
         match name {
             "GetTime" => Value::Int(self.clock.time_ms as i32),
             "GetElapsedTime" => Value::Int(self.clock.time_ms as i32 - arg(0).int()),
-            "GetDeltaT" | "GetFrameLength" => Value::Int(self.clock.delta_ms as i32),
+            "GetDeltaT" => Value::Int(self.clock.delta_ms as i32),
+            "GetFrameLength" => Value::Float(1.0 / 60.0),
             "GetPersoAbsolutePosition" | "GetMyAbsolutePosition" => Value::Vector(self.actors[me].position()),
             // where a module (a channel of its animation, by id) is: Rayman's
             // hands, which his flying fist comes back to
@@ -343,6 +345,19 @@ impl World {
                 _ => Value::Int(0),
             },
             "PS2_MagicBox" => Value::Int(magic_box(arg(0).int())),
+            "GetBooleanInArray" => {
+                let b = match (arg(0), usize::try_from(arg(1).int())) {
+                    (Value::Array(items), Ok(idx)) => match items.first() {
+                        Some(Value::Bool(_)) => items.get(idx).is_some_and(Value::truthy),
+                        _ => {
+                            let (word, bit) = (idx / 32, idx % 32);
+                            items.get(word).is_some_and(|w| ((w.int() as u32) >> bit) & 1 != 0)
+                        }
+                    },
+                    _ => false,
+                };
+                Value::Bool(b)
+            }
             "AGO_GetHandle" => Value::Int(self.effects.last_handle),
             "CapabilityAtBitNumber" =>Value::Int(u32::try_from(arg(0).int()).ok().filter(|n| *n < 32).map_or(0, |n| 1i32.wrapping_shl(n))),
             other => match self

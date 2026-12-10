@@ -1005,9 +1005,18 @@ impl World {
             }
         }
         let ai = self.ai.clone();
-        for a in 0..self.actors.len() {
-            if self.actors[a].mind.is_some() && self.actors[a].active && self.awake(a) {
-                self.run_mind(&ai, a);
+        // Run `fix` actors (global, Rayman, StdCamer, ODA_Director) before `lvl`
+        // actors so level scripts can override them cleanly on tick 1 (e.g.
+        // intro_10's Murfy flight hiding Rayman after Rayman.rule[0] unhides him).
+        for want_fix in [true, false] {
+            for a in 0..self.actors.len() {
+                if (self.actors[a].data.file == r3_data::level::memory::FileId::Fix) == want_fix
+                    && self.actors[a].mind.is_some()
+                    && self.actors[a].active
+                    && self.awake(a)
+                {
+                    self.run_mind(&ai, a);
+                }
             }
         }
         self.collision.follow(&self.spos);
