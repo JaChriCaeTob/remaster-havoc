@@ -321,9 +321,48 @@ impl LevelSceneData {
             }
         }
         out.texture_slots = texture_slots;
+        out.recess_coplanar_riverbeds();
         out.build_cloth(&mirrored);
         out.camera_collision = out.solid_surfaces();
         out
+    }
+
+    /// Some levels (such as `intro_10`'s twilight pond) author an opaque
+    /// riverbed and a water shimmer layer on identical coplanar triangles.
+    /// With modern water the shimmer becomes a translucent depth-reading
+    /// surface, which would Z-fight with the riverbed at zero depth; recessing
+    /// the coplanar riverbed below the water plane removes the Z-fighting and
+    /// gives real shallow-to-deep water depth inside the basin.
+    fn recess_coplanar_riverbeds(&mut self) {
+        const RECESS: f32 = 1.4;
+        let water_boxes: Vec<(usize, [f32; 3], [f32; 3])> = self
+            .draws
+            .iter()
+            .filter(|d| self.materials[d.material].water().is_some())
+            .map(|d| (d.vertices.len(), d.lo, d.hi))
+            .collect();
+        if water_boxes.is_empty() {
+            return;
+        }
+        for d in &mut self.draws {
+            let m = &self.materials[d.material];
+            if m.water().is_some() || m.additive || m.weighted {
+                continue;
+            }
+            let len = d.vertices.len();
+            let coplanar = water_boxes.iter().any(|&(wlen, wlo, whi)| {
+                wlen == len
+                    && (0..3).all(|k| (d.lo[k] - wlo[k]).abs() < 0.05 && (d.hi[k] - whi[k]).abs() < 0.05)
+            });
+            if coplanar {
+                for v in &mut self.vertices[d.vertices.start as usize..d.vertices.end as usize] {
+                    v.position[2] -= RECESS;
+                }
+                d.center[2] -= RECESS;
+                d.lo[2] -= RECESS;
+                d.hi[2] -= RECESS;
+            }
+        }
     }
 
     /// The level's solid surfaces as they are drawn, for keeping the playing
@@ -938,6 +977,45 @@ impl LevelScene {
                 plane: d.plane.map(|(n, dist)| (Vec3::from(n), dist)),
             })
             .collect();
+        if self.modern {
+            // Suppress redundant stacked horizontal water planes while keeping
+            // draw indices intact for movers:
+            // 1. A coarse sub-surface water quad 0.02–1.5 units beneath a
+            //    higher water surface (`wood_water04` under `wood_water05_night`
+            //    in `intro_10`, duplicate slab in `swamp_60`).
+            // 2. A small legacy ripple-FX patch (e.g. `cartoonwater_waterfx`)
+            //    floating 0.02–1.6 units directly above a much larger pond
+            //    plane whose ripples are already simulated by the GPU field.
+            let planes: Vec<(usize, f32, Vec3, Vec3)> = self
+                .draws
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.blend == Blend::Water && d.plane.is_some())
+                .map(|(i, d)| (i, d.center.z, d.lo, d.hi))
+                .collect();
+            for &(i, z_i, lo_i, hi_i) in &planes {
+                let area_i = ((hi_i.x - lo_i.x).max(0.0) * (hi_i.y - lo_i.y).max(0.0)).max(1e-4);
+                let redundant = planes.iter().any(|&(j, z_j, lo_j, hi_j)| {
+                    if i == j {
+                        return false;
+                    }
+                    let ox = (hi_i.x.min(hi_j.x) - lo_i.x.max(lo_j.x)).max(0.0);
+                    let oy = (hi_i.y.min(hi_j.y) - lo_i.y.max(lo_j.y)).max(0.0);
+                    if (ox * oy) / area_i < 0.75 {
+                        return false;
+                    }
+                    let dz = z_j - z_i;
+                    let sub_surface = (0.02..=1.5).contains(&dz);
+                    let area_j = ((hi_j.x - lo_j.x).max(0.0) * (hi_j.y - lo_j.y).max(0.0)).max(1e-4);
+                    let small_floating_overlay = (-2.0..=-0.02).contains(&dz) && area_i < area_j * 0.25;
+                    sub_surface || small_floating_overlay
+                });
+                if redundant {
+                    self.draws[i].vertices = 0..0;
+                    self.draws[i].plane = None;
+                }
+            }
+        }
         self.static_draws = self.draws.len();
         // the bounds of what moved are the level's again: place it once more
         for m in &mut self.movers {
@@ -1222,7 +1300,7 @@ impl LevelScene {
     /// first, then the surfaces, then the remaining blended geometry.
     pub fn draw_order(&self, eye: Vec3) -> Vec<usize> {
         let blended = |i: &usize| self.draws[*i].blend.is_blended();
-        let (blend, mut solid): (Vec<usize>, Vec<usize>) = (0..self.draws.len()).partition(blended);
+        let (blend, mut solid): (Vec<usize>, Vec<usize>) = (0..self.draws.len()).filter(|&i| !self.draws[i].vertices.is_empty()).partition(blended);
         solid.sort_by_key(|&i| {
             let d = &self.draws[i];
             (d.blend, d.cull, d.material)
@@ -1371,13 +1449,8 @@ mod tests {
                 let mesh = &geo.meshes[&inst.mesh];
                 for part in &mesh.parts {
                     if let Some(m) = part.material.and_then(|p| geo.materials.get(&p)) {
-                        let is_water = m.layers.iter().any(|l| {
-                            r3_data::level::TextureInfo::read(&level.memory, l.texture)
-                                .ok()
-                                .and_then(|t| modern.get(&t.archive_path().to_ascii_lowercase()))
-                                .is_some_and(|l| matches!(l, crate::modern::ModernLook::Water(_)))
-                        });
-                        if is_water {
+                        let names: Vec<String> = m.layers.iter().filter_map(|l| r3_data::level::TextureInfo::read(&level.memory, l.texture).ok().map(|t| t.archive_path().to_ascii_lowercase())).collect();
+                        if names.iter().any(|n| matches!(modern.get(n), Some(crate::modern::ModernLook::Water(_)))) {
                             n_water += 1;
                         }
                     }
@@ -1388,5 +1461,43 @@ mod tests {
             assert!(n_water > 0, "{name} should have modern water draws");
             assert!(sun.strength >= 0.4, "{name} should cast readable character shadows (got {})", sun.strength);
         }
+    }
+
+    #[test]
+    fn intro_10_coplanar_riverbed_is_recessed_below_water() {
+        let Some(dir) = r3_data::install::guess() else { return };
+        let level = Level::load(&dir, "intro_10").unwrap();
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+        let data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        let water_pond2 = data
+            .draws
+            .iter()
+            .find(|d| {
+                data.materials[d.material].water().is_some()
+                    && d.vertices.len() == 45 * 3
+                    && d.lo[0] > 350.0
+            })
+            .expect("intro_10 pond 2 water surface");
+        let riverbed_pond2 = data
+            .draws
+            .iter()
+            .find(|d| {
+                data.materials[d.material].water().is_none()
+                    && !data.materials[d.material].additive
+                    && d.vertices.len() == 45 * 3
+                    && d.lo[0] > 350.0
+            })
+            .expect("intro_10 pond 2 riverbed");
+        assert!(
+            water_pond2.lo[2] - riverbed_pond2.lo[2] > 1.0,
+            "coplanar riverbed should be recessed below water surface (water z={}, bed z={})",
+            water_pond2.lo[2],
+            riverbed_pond2.lo[2],
+        );
     }
 }

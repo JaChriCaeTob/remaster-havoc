@@ -61,21 +61,32 @@ waves = 0.55
 [[material]]
 texture = "wood/wood_water05.gf"
 kind = "water"
-clarity = 3.0
-waves = 0.55
+clarity = 3.2
+waves = 0.48
+color = "#2e6d7d"
 
 [[material]]
 texture = "wood/wood_water07.gf"
 kind = "water"
-clarity = 3.0
-waves = 0.55
+clarity = 3.2
+waves = 0.48
+color = "#2a6678"
 
 # the river at night (intro_10, menumap)
 [[material]]
 texture = "wood/wood_water05_night.gf"
 kind = "water"
-clarity = 2.8
-waves = 0.55
+clarity = 3.2
+waves = 0.45
+color = "#245278"
+
+# Fairy-forest cartoon water pools (intro_15; also interactive patches in intro_10)
+[[material]]
+texture = "sfx/cartoonwater_waterfx.gf"
+kind = "water"
+clarity = 3.5
+waves = 0.45
+color = "#1f5f72"
 
 # Fairy Council water (intro_20)
 [[material]]

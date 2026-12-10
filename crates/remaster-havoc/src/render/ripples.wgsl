@@ -42,25 +42,29 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = vec2<i32>(id.xy);
     let q = p + sim.shift;
     let c = load(q);
-    // 9-point isotropic Laplacian (reduces grid-aligned zebra dispersion)
-    let ortho = load(q + vec2<i32>(1, 0)).x + load(q - vec2<i32>(1, 0)).x + load(q + vec2<i32>(0, 1)).x + load(q - vec2<i32>(0, 1)).x;
-    let diag = load(q + vec2<i32>(1, 1)).x + load(q + vec2<i32>(-1, 1)).x + load(q + vec2<i32>(1, -1)).x + load(q + vec2<i32>(-1, -1)).x;
-    let lap = ortho * 0.6 + diag * 0.15 - 3.0 * c.x;
-    var h = c.x + (c.x - c.y) * sim.damping + sim.c2 * lap;
+    // 9-point isotropic Laplacian on both current (.x) and previous (.y) heights:
+    // adding Kelvin-Voigt velocity viscosity `nu * (lap.x - lap.y)` kills 2-texel
+    // Nyquist checkerboard and zebra ringing within ~10 steps while keeping long
+    // ripple rings crisp and smooth.
+    let ortho = load(q + vec2<i32>(1, 0)) + load(q - vec2<i32>(1, 0)) + load(q + vec2<i32>(0, 1)) + load(q - vec2<i32>(0, 1));
+    let diag = load(q + vec2<i32>(1, 1)) + load(q + vec2<i32>(-1, 1)) + load(q + vec2<i32>(1, -1)) + load(q + vec2<i32>(-1, -1));
+    let lap = ortho * 0.6 + diag * 0.15 - 3.0 * c;
+    let viscosity = 0.08;
+    var h = c.x + (c.x - c.y) * sim.damping + sim.c2 * lap.x + viscosity * (lap.x - lap.y);
     let world = sim.origin + (vec2<f32>(p) + 0.5) * sim.cell;
     for (var i = 0u; i < sim.drop_count; i++) {
         let d = sim.drops[i];
-        // Enforce >= 2.5 texel radius so drops never excite 2-texel Nyquist ringing
-        let rad = max(d.z, sim.cell * 2.5);
+        // Enforce >= 2.8 texel radius so drops stay smoothly resolved on the grid
+        let rad = max(d.z, sim.cell * 2.8);
         let r = distance(world, d.xy) / rad;
-        h -= d.w * exp(-r * r * 2.5);
+        h -= d.w * exp(-r * r * 2.2);
     }
     // Absorb cleanly at the border on BOTH current and previous height so scrolling
     // the ripple field with the camera never injects parallel shockwave stripes.
     let n = f32(sim.size);
     let edge = min(min(f32(p.x), n - 1.0 - f32(p.x)), min(f32(p.y), n - 1.0 - f32(p.y)));
     let fade = smoothstep(0.0, 20.0, edge);
-    h = clamp(h, -0.35, 0.35) * fade;
-    let prev = clamp(c.x, -0.35, 0.35) * fade;
+    h = clamp(h, -0.30, 0.30) * fade;
+    let prev = clamp(c.x, -0.30, 0.30) * fade;
     textureStore(next, p, vec4<f32>(h, prev, 0.0, 1.0));
 }

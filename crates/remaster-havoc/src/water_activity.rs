@@ -11,6 +11,8 @@ use crate::render::LevelScene;
 pub struct WaterActivity {
     input: WaterInput,
     last_eye: Option<Vec3>,
+    /// Cooldown between movement wake drops so walking produces smooth wakes.
+    wake_in: f32,
     /// Seconds until the next ambient ripple.
     ambient_in: f32,
     rng: u64,
@@ -48,11 +50,15 @@ impl WaterActivity {
             })
         };
 
-        // the camera moving through or just above the surface
-        if let Some(h) = height_at(eye.truncate()) {
-            let speed = velocity.length();
-            if (eye.z - h).abs() < 1.0 && speed > 0.5 {
-                self.push(Drop { position: eye.truncate(), radius: 0.5, depth: (speed * dt * 0.2).min(0.25) });
+        // the camera or Rayman moving through or just above the surface
+        self.wake_in = (self.wake_in - dt).max(0.0);
+        if self.wake_in <= 0.0 {
+            if let Some(h) = height_at(eye.truncate()) {
+                let speed = velocity.length();
+                if (eye.z - h).abs() < 1.0 && speed > 0.5 {
+                    self.wake_in = 0.09;
+                    self.push(Drop { position: eye.truncate(), radius: 0.80, depth: (speed * 0.012).min(0.11) });
+                }
             }
         }
 

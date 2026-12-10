@@ -390,8 +390,8 @@ impl Ripples {
                 drop_count: 0,
                 origin: [origin[0] as f32 * FIELD_CELL, origin[1] as f32 * FIELD_CELL],
                 cell: FIELD_CELL,
-                c2: 0.18,
-                damping: 0.968,
+                c2: 0.16,
+                damping: 0.972,
                 _pad: [0.0; 3],
                 drops: [[0.0; 4]; MAX_DROPS],
             };
