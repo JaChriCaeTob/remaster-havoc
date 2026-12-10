@@ -102,13 +102,13 @@ fn noised(p: vec2<f32>) -> vec3<f32> {
 // fade out instead of flickering.
 fn wave_slope(p: vec2<f32>, t: f32, footprint: f32) -> vec2<f32> {
     var slope = vec2<f32>(0.0);
-    // wavelengths from about 6 units down to 0.4, each drifting its own way
-    var freqs = array<f32, 4>(0.17, 0.43, 1.1, 2.6);
-    var amps = array<f32, 4>(0.12, 0.06, 0.03, 0.012);
-    var drift = array<vec2<f32>, 4>(vec2<f32>(0.31, 0.12), vec2<f32>(-0.22, 0.35), vec2<f32>(0.5, -0.41), vec2<f32>(-0.7, -0.6));
+    // Smooth natural wavelengths from ~7 units down to ~0.6, gently drifting
+    var freqs = array<f32, 4>(0.14, 0.34, 0.78, 1.65);
+    var amps = array<f32, 4>(0.09, 0.045, 0.022, 0.009);
+    var drift = array<vec2<f32>, 4>(vec2<f32>(0.28, 0.11), vec2<f32>(-0.20, 0.30), vec2<f32>(0.42, -0.35), vec2<f32>(-0.55, -0.45));
     for (var i = 0; i < 4; i++) {
-        let n = noised(p * freqs[i] + drift[i] * t * freqs[i] * 2.0 + f32(i) * 17.3);
-        let visible = 1.0 - smoothstep(0.15, 0.5, freqs[i] * footprint);
+        let n = noised(p * freqs[i] + drift[i] * t * freqs[i] * 1.6 + f32(i) * 17.3);
+        let visible = 1.0 - smoothstep(0.12, 0.42, freqs[i] * footprint);
         slope += n.yz * amps[i] * freqs[i] * visible;
     }
     return slope;
@@ -180,22 +180,21 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // waves and ripples tilt the normal
+    // waves and ripples gently tilt the surface normal (kept smooth so water looks liquid, not foil)
     let strength = material.water2.x;
     let footprint = max(length(dpx), length(dpy));
-    var slope = flowing_slope(in.world.xy, flow, t, footprint) * strength * 2.0;
+    var slope = flowing_slope(in.world.xy, flow, t, footprint) * strength * 0.85;
     let field_uv = (in.world.xy - water.ripples.xy) / water.ripples.z;
     var ripple = 0.0;
     if (all(field_uv > vec2<f32>(0.0)) && all(field_uv < vec2<f32>(1.0))) {
         let e = water.ripples.w;
         let texel_units = water.ripples.z * e;
         let edge = min(min(field_uv.x, 1.0 - field_uv.x), min(field_uv.y, 1.0 - field_uv.y));
-        let fade = smoothstep(0.0, 0.1, edge);
+        let fade = smoothstep(0.0, 0.22, edge);
         let hx = ripple_height(field_uv + vec2<f32>(e, 0.0)) - ripple_height(field_uv - vec2<f32>(e, 0.0));
         let hy = ripple_height(field_uv + vec2<f32>(0.0, e)) - ripple_height(field_uv - vec2<f32>(0.0, e));
-        // ripples are exaggerated a little: they are small next to the waves
-        slope += vec2<f32>(hx, hy) / (2.0 * texel_units) * fade * 2.0;
-        ripple = ripple_height(field_uv) * fade;
+        slope += vec2<f32>(hx, hy) / (2.0 * texel_units) * fade * 0.65;
+        ripple = abs(ripple_height(field_uv)) * fade;
     }
     let normal = normalize(n_geo + vec3<f32>(-slope, 0.0));
 
@@ -222,49 +221,52 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let clarity = material.water.a;
     let transmit = exp(-thickness / clarity);
 
-    // reflection: the mirrored render for the reflected plane, else a wave-perturbed
-    // sky/horizon gradient so sloped rivers and secondary pools never reflect black
-    let fresnel = 0.04 + 0.96 * pow(1.0 - clamp(dot(normal, view), 0.0, 1.0), 4.5);
+    // Physical water Fresnel (F0 = 0.02) and smooth reflection fallback
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+    let fresnel = clamp(0.02 + 0.86 * pow(1.0 - ndv, 5.0), 0.02, 0.88);
     let refl_dir = reflect(-view, normal);
-    let sky_base = max(mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.65), material.water.rgb * 0.35 + vec3<f32>(0.06, 0.09, 0.14));
-    let sky_zenith = sky_base * 0.75 + vec3<f32>(0.08, 0.12, 0.22);
-    var reflected = mix(sky_base * 1.15, sky_zenith, clamp(refl_dir.z * 0.8 + 0.2, 0.0, 1.0));
+    let env_dark = mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.4) * 0.55;
+    let sky_base = max(env_dark, material.water.rgb * 0.24 + vec3<f32>(0.02, 0.04, 0.07));
+    let sky_zenith = sky_base * 0.85 + vec3<f32>(0.04, 0.07, 0.12);
+    var reflected = mix(sky_base, sky_zenith, clamp(refl_dir.z * 0.7 + 0.2, 0.0, 1.0));
     let plane = water.reflect_plane;
-    if (water.screen.z > 0.0 && abs(dot(plane.xyz, in.world) - plane.w) < 1.2) {
-        let distortion = (normal.xy - n_geo.xy) * 0.06;
-        let ruv = clamp(screen_uv + distortion, vec2<f32>(0.001), vec2<f32>(0.999));
-        let sampled = textureSampleLevel(reflection, linear_clamp, ruv, 0.0).rgb;
-        // Blend planar reflection cleanly (fade near edge of plane tolerance)
-        let plane_w = 1.0 - smoothstep(0.5, 1.2, abs(dot(plane.xyz, in.world) - plane.w));
-        reflected = mix(reflected, max(sampled, sky_base * 0.25), plane_w);
+    if (water.screen.z > 0.0) {
+        let plane_dist = abs(dot(plane.xyz, in.world) - plane.w);
+        if (plane_dist < 2.6) {
+            let distortion = (normal.xy - n_geo.xy) * 0.045;
+            let ruv = clamp(screen_uv + distortion, vec2<f32>(0.001), vec2<f32>(0.999));
+            let sampled = textureSampleLevel(reflection, linear_clamp, ruv, 0.0).rgb;
+            let plane_w = 1.0 - smoothstep(0.35, 2.6, plane_dist);
+            reflected = mix(reflected, sampled, plane_w);
+        }
     }
 
-    // crisp sun/moon specular glint on wave crests so moving water reads clearly
-    let light_dir = normalize(vec3<f32>(0.32, 0.24, 0.91));
+    // Tight, crisp sun/moon specular sparkle on wave crests (no broad plastic foil wash)
+    let light_dir = normalize(vec3<f32>(0.28, 0.22, 0.93));
     let half_v = normalize(light_dir + view);
     let ndh = max(dot(normal, half_v), 0.0);
-    let spec = pow(ndh, 96.0) * 0.75 + pow(ndh, 18.0) * 0.14;
-    let spec_color = mix(vec3<f32>(0.78, 0.88, 1.0), vec3<f32>(1.0, 0.96, 0.86), clamp(dot(in.color.rgb, vec3<f32>(0.333)), 0.0, 1.0));
+    let spec = pow(ndh, 190.0) * 0.55;
+    let spec_color = mix(vec3<f32>(0.75, 0.86, 1.0), vec3<f32>(1.0, 0.95, 0.85), clamp(dot(in.color.rgb, vec3<f32>(0.333)), 0.0, 1.0));
 
-    // the water's own colour, lit like the level around it (with a soft night floor)
-    let light = max(in.color.rgb, vec3<f32>(0.24, 0.28, 0.36));
+    // Deep translucent water body colour + subtle animated shallow caustics shimmer
+    let light = max(in.color.rgb, vec3<f32>(0.12, 0.15, 0.22));
     let avg = max(dot(material.water.rgb, vec3<f32>(0.333)), 0.02);
-    let pattern = mix(1.0, clamp(dot(original, vec3<f32>(0.333)) / avg, 0.55, 1.45), 0.3);
-    // the original texture painted the whole look, reflections included; the
-    // water's own colour is a rich translucent tint of it
-    let body = material.water.rgb * 0.52 * light * pattern;
+    let pattern = mix(1.0, clamp(dot(original, vec3<f32>(0.333)) / avg, 0.65, 1.35), 0.22);
+    let caustic_n = noised(in.world.xy * 1.45 + flow * t * 0.7 + vec2<f32>(t * 0.22, -t * 0.17)).x;
+    let caustic = pow(clamp(1.0 - abs(caustic_n) * 2.2, 0.0, 1.0), 3.0) * transmit * (1.0 - fresnel) * 0.18;
+    let body = material.water.rgb * 0.40 * light * pattern + material.water.rgb * light * caustic;
 
-    // foam where the water gets shallow and on ripple crests
-    let shore = 1.0 - smoothstep(0.0, 0.55, below);
-    let foam_noise = noised(in.world.xy * 2.3 + flow * t + vec2<f32>(t * 0.15, 0.0)).x * 0.5 + 0.5;
-    var foam = shore * smoothstep(0.42, 0.72, foam_noise);
-    foam = max(foam, smoothstep(0.08, 0.2, ripple) * 0.65);
-    foam = clamp(foam, 0.0, 1.0) * 0.65;
-    let foam_color = light * 0.88 + 0.12;
+    // Soft foam along shallow shorelines and strong splashes only
+    let shore = 1.0 - smoothstep(0.0, 0.45, below);
+    let foam_noise = noised(in.world.xy * 2.1 + flow * t + vec2<f32>(t * 0.14, 0.0)).x * 0.5 + 0.5;
+    var foam = shore * smoothstep(0.46, 0.76, foam_noise);
+    foam = max(foam, smoothstep(0.14, 0.28, ripple) * 0.45);
+    foam = clamp(foam, 0.0, 1.0) * 0.55;
+    let foam_color = light * 0.85 + 0.10;
 
     let through = transmit * (1.0 - fresnel) * (1.0 - foam);
     var rgb = (body * (1.0 - transmit) * (1.0 - fresnel) + reflected * fresnel) * (1.0 - foam) + foam_color * foam + spec_color * spec * (1.0 - foam);
-    let alpha = clamp(1.0 - through + spec * 0.35, 0.0, 1.0);
+    let alpha = clamp(1.0 - through, 0.0, 1.0);
     rgb = mix(rgb, camera.fog_color.rgb * alpha, fog_amount(in.world));
     return vec4<f32>(rgb, alpha);
 }

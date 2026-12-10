@@ -42,17 +42,25 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = vec2<i32>(id.xy);
     let q = p + sim.shift;
     let c = load(q);
-    let around = load(q + vec2<i32>(1, 0)).x + load(q - vec2<i32>(1, 0)).x + load(q + vec2<i32>(0, 1)).x + load(q - vec2<i32>(0, 1)).x;
-    var h = c.x + (c.x - c.y) * sim.damping + sim.c2 * (around - 4.0 * c.x);
+    // 9-point isotropic Laplacian (reduces grid-aligned zebra dispersion)
+    let ortho = load(q + vec2<i32>(1, 0)).x + load(q - vec2<i32>(1, 0)).x + load(q + vec2<i32>(0, 1)).x + load(q - vec2<i32>(0, 1)).x;
+    let diag = load(q + vec2<i32>(1, 1)).x + load(q + vec2<i32>(-1, 1)).x + load(q + vec2<i32>(1, -1)).x + load(q + vec2<i32>(-1, -1)).x;
+    let lap = ortho * 0.6 + diag * 0.15 - 3.0 * c.x;
+    var h = c.x + (c.x - c.y) * sim.damping + sim.c2 * lap;
     let world = sim.origin + (vec2<f32>(p) + 0.5) * sim.cell;
     for (var i = 0u; i < sim.drop_count; i++) {
         let d = sim.drops[i];
-        let r = distance(world, d.xy) / max(d.z, sim.cell);
-        h -= d.w * exp(-r * r * 3.0);
+        // Enforce >= 2.5 texel radius so drops never excite 2-texel Nyquist ringing
+        let rad = max(d.z, sim.cell * 2.5);
+        let r = distance(world, d.xy) / rad;
+        h -= d.w * exp(-r * r * 2.5);
     }
-    // the border absorbs instead of reflecting waves
+    // Absorb cleanly at the border on BOTH current and previous height so scrolling
+    // the ripple field with the camera never injects parallel shockwave stripes.
     let n = f32(sim.size);
     let edge = min(min(f32(p.x), n - 1.0 - f32(p.x)), min(f32(p.y), n - 1.0 - f32(p.y)));
-    h *= smoothstep(0.0, 12.0, edge);
-    textureStore(next, p, vec4<f32>(h, c.x, 0.0, 1.0));
+    let fade = smoothstep(0.0, 20.0, edge);
+    h = clamp(h, -0.35, 0.35) * fade;
+    let prev = clamp(c.x, -0.35, 0.35) * fade;
+    textureStore(next, p, vec4<f32>(h, prev, 0.0, 1.0));
 }

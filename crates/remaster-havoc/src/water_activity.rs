@@ -79,9 +79,9 @@ impl WaterActivity {
             while self.ambient_in <= 0.0 {
                 self.ambient_in += 0.15 + self.random() * 0.5;
                 let p = eye.truncate() + Vec2::new(self.random() - 0.5, self.random() - 0.5) * 40.0;
-                let depth = 0.05 + self.random() * 0.08;
+                let depth = 0.025 + self.random() * 0.035;
                 if height_at(p).is_some() {
-                    self.push(Drop { position: p, radius: 0.25, depth });
+                    self.push(Drop { position: p, radius: 0.65, depth });
                 }
             }
         }
