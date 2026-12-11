@@ -84,9 +84,17 @@ color = "#245278"
 [[material]]
 texture = "sfx/cartoonwater_waterfx.gf"
 kind = "water"
-clarity = 3.5
-waves = 0.45
-color = "#1f5f72"
+clarity = 0.22
+waves = 0.50
+color = "#165272"
+
+# Moonlit island lake basin in the Fairy Forest (intro_15)
+[[material]]
+texture = "wood/wood_floor02_night.gf"
+kind = "water"
+clarity = 1.8
+waves = 0.38
+color = "#112f54"
 
 # Fairy Council water (intro_20)
 [[material]]

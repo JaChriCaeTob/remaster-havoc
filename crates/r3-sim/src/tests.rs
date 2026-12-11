@@ -1374,3 +1374,42 @@ fn change_action_does_not_restart_same_state_and_hier_links_actors() {
     w.change_action_from(0, Some(st0), false, 0.0, true);
     assert_eq!(w.actors[0].frame, 0.0);
 }
+
+#[test]
+fn set_module_absolute_position_relative_flag_and_smoke_burst_and_scripted_camera() {
+    let body = vec![
+        // Mode 0 (`is_absolute = 0`): local offset (e.g. `BEN_Glob_barrel` wiggle).
+        proc("SetModuleAbsolutePosition", vec![vec3(0.05, 0.0, 0.0), int(0), int(0)]),
+        // Mode 1 (`is_absolute = 1`): absolute world position (e.g. ledge grab).
+        proc("SetModuleAbsolutePosition", vec![vec3(10.0, 20.0, 30.0), int(10), int(1)]),
+        // Garden gnome / crate / door break smoke burst (`LaunchAGO(10026)`).
+        proc("LaunchAGO", vec![int(10026), vec3(1.0, 2.0, 3.0), vec3(0.0, 1.0, 0.0), pointer(NodeKind::VisualMaterial, ptr(0x5555)), real(2.0)]),
+    ];
+    let mut w = simple(vec![behavior(1, vec![body])], &[]);
+    w.actors[0].name = "Rayman".to_owned();
+    w.main_actor = Some(0);
+    ticks(&mut w, 1);
+
+    let ov0 = w.actors[0].channel_overrides.get(&0).expect("module 0 override");
+    assert_eq!(ov0.world_position, None, "mode 0 must NOT teleport bone to world origin");
+    assert_eq!(ov0.local_offset, Vec3::new(0.05, 0.0, 0.0));
+    assert!(ov0.propagate);
+
+    let ov10 = w.actors[0].channel_overrides.get(&10).expect("module 10 override");
+    assert_eq!(ov10.world_position, Some(Vec3::new(10.0, 20.0, 30.0)));
+    assert!(ov10.propagate);
+
+    let smoke_puffs: Vec<_> = w.effects.particles.iter().filter(|p| p.kind == 10026).collect();
+    assert!(smoke_puffs.len() >= 8, "LaunchAGO(10026) should spawn a multi-puff smoke burst, got {}", smoke_puffs.len());
+
+    // Normal gameplay forced_position on Rayman must NOT lock the player camera.
+    w.camera.layers[1].forced_position = Some(Vec3::new(10.0, 10.0, 10.0));
+    assert!(!w.is_camera_scripted(), "gameplay forced_position must not lock Rayman's orbit camera");
+
+    // Cinemascope or non-Rayman auto-flight (`intro_10` Murfy) DOES use scripted camera.
+    w.cinemascope = true;
+    assert!(w.is_camera_scripted());
+    w.cinemascope = false;
+    w.actors[0].name = "NIN_m_MurfyIntro10_I1".to_owned();
+    assert!(w.is_camera_scripted());
+}

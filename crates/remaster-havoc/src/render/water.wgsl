@@ -242,21 +242,21 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
     let clarity = material.water.a;
     let transmit = exp(-thickness / clarity);
-    let edge_soft = smoothstep(0.0, 0.16, below);
+    let edge_soft = smoothstep(0.0, 0.06, below);
 
-    // Physical water Fresnel (F0 = 0.025) and smooth reflection fallback
+    // Physical water Fresnel (F0 = 0.055 so steep-angle pools stay visibly liquid) and smooth reflection fallback
     let ndv = clamp(dot(normal, view), 0.0, 1.0);
-    let fresnel = clamp(0.025 + 0.875 * pow(1.0 - ndv, 4.5), 0.025, 0.90) * edge_soft;
+    let fresnel = clamp(0.055 + 0.865 * pow(1.0 - ndv, 4.0), 0.055, 0.92) * edge_soft;
     let refl_dir = reflect(-view, normal);
     let env_dark = mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5) * 0.65;
-    let sky_base = max(env_dark, material.water.rgb * 0.35 + vec3<f32>(0.03, 0.06, 0.11));
-    let sky_zenith = sky_base * 0.90 + vec3<f32>(0.06, 0.10, 0.18);
+    let sky_base = max(env_dark, material.water.rgb * 0.42 + vec3<f32>(0.04, 0.08, 0.14));
+    let sky_zenith = sky_base * 0.92 + vec3<f32>(0.08, 0.14, 0.24);
     var reflected = mix(sky_base, sky_zenith, clamp(refl_dir.z * 0.75 + 0.25, 0.0, 1.0));
     let plane = water.reflect_plane;
     if (water.screen.z > 0.0) {
         let plane_dist = abs(dot(plane.xyz, in.world) - plane.w);
         if (plane_dist < 2.6) {
-            let distortion = (normal.xy - n_geo.xy) * 0.05;
+            let distortion = (normal.xy - n_geo.xy) * 0.075;
             let ruv = clamp(screen_uv + distortion, vec2<f32>(0.001), vec2<f32>(0.999));
             let sampled = textureSampleLevel(reflection, linear_clamp, ruv, 0.0).rgb;
             let plane_w = 1.0 - smoothstep(0.35, 2.6, plane_dist);
@@ -268,36 +268,37 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let light_dir = normalize(vec3<f32>(0.28, 0.22, 0.93));
     let half_v = normalize(light_dir + view);
     let ndh = max(dot(normal, half_v), 0.0);
-    let spec = (pow(ndh, 160.0) * 0.72 + pow(ndh, 36.0) * 0.09) * edge_soft;
+    let spec = (pow(ndh, 180.0) * 0.85 + pow(ndh, 32.0) * 0.14) * edge_soft;
     let spec_color = mix(vec3<f32>(0.72, 0.88, 1.0), vec3<f32>(1.0, 0.96, 0.86), clamp(dot(in.color.rgb, vec3<f32>(0.333)), 0.0, 1.0));
 
-    // Depth-graded translucent water body + subtle wave-crest shading + dual-layer shallow caustics
-    let light = max(in.color.rgb, vec3<f32>(0.22, 0.26, 0.36));
+    // Depth-graded translucent water body + wave-crest shading + fine dual-layer caustics
+    let light = max(in.color.rgb, vec3<f32>(0.26, 0.32, 0.44));
     let orig_lum = dot(original, vec3<f32>(0.333));
     let avg = max(dot(material.water.rgb, vec3<f32>(0.333)), 0.02);
     // Only borrow subtle texture variation when the source texture isn't a near-black additive streak
-    let pattern_w = select(0.0, 0.08, orig_lum > 0.15);
-    let pattern = mix(1.0, clamp(orig_lum / avg, 0.80, 1.20), pattern_w);
-    let wave_shade = clamp(0.86 + dot(normal, light_dir) * 0.28 + dot(normal - n_geo, vec3<f32>(0.55, 0.45, 0.0)) * 0.95, 0.78, 1.24);
-    let shallow_tint = mix(material.water.rgb * 1.18 + vec3<f32>(0.04, 0.11, 0.13), material.water.rgb * 0.52, 1.0 - transmit);
-    let cp1 = in.world.xy * 0.85 + flow * t * 0.55 + vec2<f32>(t * 0.16, -t * 0.13);
-    let cp2 = vec2<f32>(0.8 * in.world.x - 0.6 * in.world.y, 0.6 * in.world.x + 0.8 * in.world.y) * 1.25 - flow * t * 0.35 + vec2<f32>(-t * 0.14, t * 0.19);
-    let c1 = pow(clamp(1.0 - abs(noised(cp1).x) * 2.4, 0.0, 1.0), 3.0);
-    let c2 = pow(clamp(1.0 - abs(noised(cp2).x) * 2.4, 0.0, 1.0), 3.0);
-    let caustic = (c1 * 0.6 + c2 * 0.4) * transmit * smoothstep(0.0, 0.32, below) * (1.0 - fresnel) * 0.34;
-    let body = shallow_tint * light * pattern * wave_shade + (material.water.rgb * 0.7 + vec3<f32>(0.20, 0.35, 0.42)) * light * caustic;
+    let pattern_w = select(0.0, 0.06, orig_lum > 0.15);
+    let pattern = mix(1.0, clamp(orig_lum / avg, 0.85, 1.15), pattern_w);
+    let wave_shade = clamp(0.84 + dot(normal, light_dir) * 0.32 + dot(normal - n_geo, vec3<f32>(0.65, 0.50, 0.0)) * 1.15, 0.74, 1.30);
+    let shallow_tint = mix(material.water.rgb * 1.25 + vec3<f32>(0.05, 0.14, 0.17), material.water.rgb * 0.56, 1.0 - transmit);
+    let cp1 = in.world.xy * 1.25 + flow * t * 0.55 + vec2<f32>(t * 0.18, -t * 0.14);
+    let cp2 = vec2<f32>(0.8 * in.world.x - 0.6 * in.world.y, 0.6 * in.world.x + 0.8 * in.world.y) * 1.85 - flow * t * 0.35 + vec2<f32>(-t * 0.16, t * 0.21);
+    let c1 = pow(clamp(1.0 - abs(noised(cp1).x) * 3.0, 0.0, 1.0), 3.2);
+    let c2 = pow(clamp(1.0 - abs(noised(cp2).x) * 3.0, 0.0, 1.0), 3.2);
+    let caustic = (c1 * 0.58 + c2 * 0.42) * smoothstep(0.0, 0.25, below) * (0.35 + 0.65 * transmit) * (1.0 - fresnel) * 0.30;
+    let body = shallow_tint * light * pattern * wave_shade + (material.water.rgb * 0.65 + vec3<f32>(0.24, 0.42, 0.50)) * light * caustic;
 
     // Soft organic foam along true shallow shorelines and strong splashes only
-    let shore = (1.0 - smoothstep(0.0, 0.38, below)) * smoothstep(0.0, 0.05, below);
-    let fp = vec2<f32>(0.8 * in.world.x - 0.6 * in.world.y, 0.6 * in.world.x + 0.8 * in.world.y) * 1.45;
+    let shore = (1.0 - smoothstep(0.0, 0.14, below)) * smoothstep(0.0, 0.02, below);
+    let fp = vec2<f32>(0.8 * in.world.x - 0.6 * in.world.y, 0.6 * in.world.x + 0.8 * in.world.y) * 1.6;
     let foam_noise = noised(fp + flow * t * 0.7 + vec2<f32>(t * 0.12, -t * 0.09)).x * 0.5 + 0.5;
     var foam = shore * smoothstep(0.42, 0.74, foam_noise);
     foam = max(foam, smoothstep(0.12, 0.26, ripple) * 0.42);
     foam = clamp(foam, 0.0, 1.0) * 0.52;
     let foam_color = light * 0.82 + vec3<f32>(0.12, 0.16, 0.22);
 
-    let through = transmit * (1.0 - fresnel) * (1.0 - foam);
-    var rgb = (body * (1.0 - transmit) * (1.0 - fresnel) + reflected * fresnel) * (1.0 - foam) + foam_color * foam + spec_color * spec * (1.0 - foam);
+    let body_opacity = clamp((1.0 - transmit) * edge_soft, 0.0, 1.0);
+    let through = (1.0 - body_opacity) * (1.0 - fresnel) * (1.0 - foam);
+    var rgb = (body * body_opacity * (1.0 - fresnel) + reflected * fresnel) * (1.0 - foam) + foam_color * foam + spec_color * spec * (1.0 - foam);
     let alpha = clamp(1.0 - through, 0.0, 1.0);
     rgb = mix(rgb, camera.fog_color.rgb * alpha, fog_amount(in.world));
     return vec4<f32>(rgb, alpha);

@@ -162,6 +162,8 @@ pub struct SpoInit {
     pub at: Ptr,
     /// Where the level puts it.
     pub world: Mat4,
+    /// Initial super-object flags (`bit 0` no collision, `bit 1` invisible).
+    pub flags: u32,
     /// The scene nodes that go with it (its children): they move as it does.
     pub followers: Vec<NodeId>,
 }
@@ -755,7 +757,8 @@ impl World {
                     }
                     stack.extend(level.scene.nodes[n].children.iter().copied());
                 }
-                Some(SpoInit { node, at, world: Mat4::from_cols_array_2d(&level.scene.world_transform(node)), followers })
+                let flags = level.scene.nodes[node].flags & 0x03;
+                Some(SpoInit { node, at, world: Mat4::from_cols_array_2d(&level.scene.world_transform(node)), flags, followers })
             })
             .collect();
         let seed = level.name.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| (h ^ b as u64).wrapping_mul(0x1000_0000_01b3));
@@ -941,7 +944,7 @@ impl World {
             for f in init.followers {
                 spo_of_node.entry(f).or_insert(spos.len());
             }
-            spos.push(Spo { node: init.node, at: init.at, world: init.world, rest: init.world, flags: 0, version: 0 });
+            spos.push(Spo { node: init.node, at: init.at, world: init.world, rest: init.world, flags: init.flags, version: 0 });
         }
         World {
             ai,

@@ -176,11 +176,24 @@ impl World {
         }
     }
 
-    /// True when the camera is under script or cutscene control (`cinemascope`,
-    /// an active `StartCine`, `StdCamer` `NO_AI`, or a scripted forced shot).
+    /// True when the camera is under cutscene or auto-flight control
+    /// (`cinemascope`, an active `StartCine`, `StdCamer` `NO_AI`, or a
+    /// non-Rayman main actor such as `intro_10`'s Murfy flight).
+    ///
+    /// Regular gameplay camera triggers (`ODA_GenCamera` setting
+    /// `forced_position` while playing Rayman) intentionally do NOT lock the
+    /// free orbit camera into fixed-angle tank controls.
     pub fn is_camera_scripted(&self) -> bool {
-        if self.cinemascope || !self.cine.active_names().is_empty() || self.camera.layer(1).forced_position.is_some() {
+        if self.cinemascope || !self.cine.active_names().is_empty() {
             return true;
+        }
+        if let Some(a) = self.main_actor {
+            let actor = &self.actors[a];
+            let is_rayman = actor.name.eq_ignore_ascii_case("Rayman")
+                || actor.family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("Rayman"));
+            if !is_rayman {
+                return true;
+            }
         }
         self.find("StdCamer")
             .is_some_and(|a| self.actors[a].custom_bits & crate::world::custom_bits::NO_AI != 0)

@@ -74,6 +74,8 @@ struct MixerState {
     stereo: bool,
     prev_music_fade_out: f32,
     user: AudioSettings,
+    /// Temporary mute while fast-forwarding a cutscene.
+    fast_forward_muted: bool,
     /// Live status flags read by the main thread to update `World`.
     voice_playing: Arc<AtomicBool>,
     music_playing: Arc<AtomicBool>,
@@ -91,6 +93,7 @@ impl MixerState {
             stereo: true,
             prev_music_fade_out: 1.0,
             user,
+            fast_forward_muted: false,
             voice_playing,
             music_playing,
         }
@@ -107,7 +110,7 @@ impl MixerState {
     }
 
     fn effective_bus_gain(&self, cat: SoundCategory) -> f32 {
-        if self.user.muted {
+        if self.user.muted || self.fast_forward_muted {
             return 0.0;
         }
         let user_cat = match cat {
@@ -449,10 +452,18 @@ impl AudioEngine {
 
     /// Update listener transform, moving 3D actor emitters, process queued
     /// script/animation sound commands, and feed playback status back into `world`.
-    pub fn update(&mut self, world: &mut World, listener_pos: Vec3, listener_right: Vec3) {
+    /// When `fast_forward` is true (cutscene skip), audio output is muted,
+    /// transient voices/SFX are dropped, and `world` sees voices as finished so
+    /// voice-gated cutscenes advance immediately without stalling.
+    pub fn update(&mut self, world: &mut World, listener_pos: Vec3, listener_right: Vec3, fast_forward: bool) {
         let commands = world.take_sound_commands();
 
         if let Ok(mut m) = self.mixer.lock() {
+            m.fast_forward_muted = fast_forward;
+            if fast_forward {
+                m.voices.retain(|v| matches!(v.category, SoundCategory::Music | SoundCategory::Ambiance));
+                m.refresh_status_flags();
+            }
             m.listener_pos = listener_pos;
             m.listener_right = listener_right.normalize_or(Vec3::X);
             for v in &mut m.voices {
@@ -467,13 +478,26 @@ impl AudioEngine {
         }
 
         for cmd in commands {
+            if fast_forward
+                && matches!(
+                    cmd,
+                    SoundCommand::Play {
+                        category: SoundCategory::Sound | SoundCategory::Voice | SoundCategory::Jingle | SoundCategory::Menu,
+                        ..
+                    }
+                )
+            {
+                continue;
+            }
             self.handle_command(cmd, listener_pos);
         }
 
-        // Only drive World's voice/music flags when we actually have a live
-        // audio stream (otherwise keep World's headless fallback timer so
-        // headless runs advance through voice-gated cutscenes!).
-        if self._stream.is_some() {
+        if fast_forward {
+            world.set_sound_playback_status(false, false);
+        } else if self._stream.is_some() {
+            // Only drive World's voice/music flags when we actually have a live
+            // audio stream (otherwise keep World's headless fallback timer so
+            // headless runs advance through voice-gated cutscenes!).
             let vp = self.voice_playing.load(Ordering::Relaxed) || self.pending_voice_decodes.load(Ordering::Relaxed) > 0;
             let mp = self.music_playing.load(Ordering::Relaxed);
             world.set_sound_playback_status(vp, mp);

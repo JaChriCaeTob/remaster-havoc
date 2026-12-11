@@ -161,6 +161,10 @@ pub struct DrawData {
     /// For reflective floors and water: their plane (normal pointing up,
     /// distance from the origin).
     pub plane: Option<([f32; 3], f32)>,
+    /// True when the IPO (or an ancestor super-object) starts with the
+    /// `INVISIBLE` flag (`flags & 0x02 != 0`), such as mirror planes and
+    /// cutscene reference triangles.
+    pub initially_hidden: bool,
 }
 
 /// What [`LevelSceneData::build`] needs for a texture: its archive entry and
@@ -239,6 +243,7 @@ impl LevelSceneData {
 
         for inst in &geo.instances {
             let mesh = &geo.meshes[&inst.mesh];
+            let initially_hidden = node_or_ancestor_hidden(&level.scene, inst.node);
             for part in &mesh.parts {
                 let material = part.material.and_then(|p| geo.materials.get(&p));
                 let index = *material_slots.entry(part.material).or_insert_with(|| {
@@ -328,6 +333,7 @@ impl LevelSceneData {
                         lo: lo.into(),
                         hi: hi.into(),
                         plane: plane.map(|(n, d)| (n.into(), d)),
+                        initially_hidden,
                     });
                 }
             }
@@ -384,6 +390,9 @@ impl LevelSceneData {
     fn solid_surfaces(&self) -> CollisionWorld {
         let mut world = CollisionWorld::default();
         for d in &self.draws {
+            if d.initially_hidden {
+                continue;
+            }
             let m = &self.materials[d.material];
             let texture = &self.textures[m.layers[0].texture];
             let see_through = m.additive
@@ -573,6 +582,19 @@ impl LevelSceneData {
 fn mirrors_z(m: &r3_data::level::geometry::Mat4) -> bool {
     let c = |i: usize| Vec3::new(m[i][0], m[i][1], m[i][2]);
     c(0).cross(c(1)).dot(c(2)) < 0.0
+}
+
+fn node_or_ancestor_hidden(scene: &r3_data::level::scene::Scene, mut id: NodeId) -> bool {
+    for _ in 0..64 {
+        if scene.nodes[id].is_hidden() {
+            return true;
+        }
+        match scene.nodes[id].parent {
+            Some(p) => id = p,
+            None => break,
+        }
+    }
+    false
 }
 
 fn repeat() -> Wrap {
@@ -797,6 +819,8 @@ struct ClothRuntime {
 const SIM_STEP: f32 = 1.0 / 60.0;
 /// Steps taken at most in one frame.
 const MAX_SIM_STEPS: usize = 6;
+/// Fixed simulation steps taken per frame while fast-forwarding a cutscene.
+const FAST_FORWARD_STEPS: usize = 48;
 
 /// Cloth farther from the eye than this (game units) isn't simulated.
 const CLOTH_RANGE: f32 = 350.0;
@@ -875,6 +899,7 @@ impl LevelScene {
             lights,
         };
         scene.rebuild_materials(device, queue, renderer);
+        scene.update_movers(queue);
         scene
     }
 
@@ -983,20 +1008,25 @@ impl LevelScene {
                 GpuMaterial { bind_groups, frame_ends, skin_groups, active_skin: self.skins[i], blend }
             })
             .collect();
+        let mover_draws: std::collections::HashSet<usize> = self.movers.iter().flat_map(|m| m.parts.iter().map(|p| p.draw)).collect();
         self.draws = self
             .data
             .draws
             .iter()
-            .map(|d| GpuDraw {
-                vertices: d.vertices.clone(),
-                material: d.material,
-                blend: self.materials[d.material].blend,
-                cull: self.data.materials[d.material].cull,
-                dynamic: false,
-                center: Vec3::from(d.center),
-                lo: Vec3::from(d.lo),
-                hi: Vec3::from(d.hi),
-                plane: d.plane.map(|(n, dist)| (Vec3::from(n), dist)),
+            .enumerate()
+            .map(|(idx, d)| {
+                let hidden_static = d.initially_hidden && !mover_draws.contains(&idx);
+                GpuDraw {
+                    vertices: if hidden_static { 0..0 } else { d.vertices.clone() },
+                    material: d.material,
+                    blend: self.materials[d.material].blend,
+                    cull: self.data.materials[d.material].cull,
+                    dynamic: false,
+                    center: Vec3::from(d.center),
+                    lo: Vec3::from(d.lo),
+                    hi: Vec3::from(d.hi),
+                    plane: if hidden_static { None } else { d.plane.map(|(n, dist)| (Vec3::from(n), dist)) },
+                }
             })
             .collect();
         if self.modern {
@@ -1093,21 +1123,37 @@ impl LevelScene {
 
     /// Steps the simulation (scripts and animation clocks) in fixed ticks and
     /// hands what it says to the characters.
-    fn simulate(&mut self, queue: &wgpu::Queue, dt: f32) {
+    fn simulate(&mut self, queue: &wgpu::Queue, dt: f32, fast_forward: bool) {
         let Some(world) = self.world.as_mut().filter(|_| self.ai_on) else {
             self.data.characters.advance(&mut self.characters, dt);
             return;
         };
-        self.sim_time += dt;
-        let mut steps = 0;
-        while self.sim_time >= SIM_STEP && steps < MAX_SIM_STEPS {
-            world.step(SIM_STEP);
-            self.sim_time -= SIM_STEP;
-            steps += 1;
-        }
-        if steps == MAX_SIM_STEPS {
-            // too slow to catch up: drop the backlog
+        if fast_forward {
+            for _ in 0..FAST_FORWARD_STEPS {
+                if !world.is_camera_scripted()
+                    || world.game_flow.pending_map.is_some()
+                    || world.game_flow.menu_request.is_some()
+                {
+                    break;
+                }
+                // Clear voice status before each step so voice-gated cutscenes
+                // advance immediately while fast-forwarding.
+                world.set_sound_playback_status(false, false);
+                world.step(SIM_STEP);
+            }
             self.sim_time = 0.0;
+        } else {
+            self.sim_time += dt;
+            let mut steps = 0;
+            while self.sim_time >= SIM_STEP && steps < MAX_SIM_STEPS {
+                world.step(SIM_STEP);
+                self.sim_time -= SIM_STEP;
+                steps += 1;
+            }
+            if steps == MAX_SIM_STEPS {
+                // too slow to catch up: drop the backlog
+                self.sim_time = 0.0;
+            }
         }
         // characters made during play (copies of the always templates)
         for a in self.level_actors + self.characters.len() - self.level_characters..world.actors.len() {
@@ -1222,8 +1268,8 @@ impl LevelScene {
         }
     }
 
-    pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32, camera: &FlyCamera) {
-        self.simulate(queue, dt);
+    pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32, camera: &FlyCamera, fast_forward: bool) {
+        self.simulate(queue, dt, fast_forward);
         self.move_textures(queue);
         let eye = camera.position;
         let right = camera.right();
@@ -1517,5 +1563,35 @@ mod tests {
             water_pond2.lo[2],
             riverbed_pond2.lo[2],
         );
+    }
+
+    #[test]
+    fn intro_15_excludes_reflection_proxy_and_hides_mirror_plane() {
+        let Some(dir) = r3_data::install::guess() else { return };
+        let level = Level::load(&dir, "intro_15").unwrap();
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("assets/materials.toml"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+        let data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+
+        // Reflection-only virtual Sector 269 (draw_flags bit 23) must not leak
+        // low-poly duplicate geometry into the main static scene.
+        assert!(
+            data.draws.iter().all(|d| level.scene.nodes[d.node].parent != Some(269)),
+            "reflection-only Sector 269 should be excluded from static draws"
+        );
+        // Mirror plane node 192 (flags = 0x16 -> INVISIBLE) must be flagged hidden.
+        let mirror_draw = data.draws.iter().find(|d| d.node == 192);
+        assert!(
+            mirror_draw.is_some_and(|d| d.initially_hidden),
+            "invisible mirror-plane IPO node 192 must start hidden"
+        );
+        // Lake surface node 191 (`wood/wood_floor02_night.gf`) must stay visible and use modern water.
+        let lake = data.draws.iter().find(|d| d.node == 191).expect("island lake draw");
+        assert!(!lake.initially_hidden, "island lake surface should be visible");
+        assert!(data.materials[lake.material].water().is_some(), "island lake should use modern water");
     }
 }

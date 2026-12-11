@@ -117,6 +117,8 @@ pub struct LevelView {
     pending_action: Option<ViewAction>,
     /// Show the developer telemetry panel in play mode (toggled with F3).
     show_debug_hud: bool,
+    /// Fast-forwarding an active cutscene or intro flight (`Enter` / `Tab`).
+    skipping_cutscene: bool,
 }
 
 impl LevelView {
@@ -172,6 +174,7 @@ impl LevelView {
             last_saved: None,
             pending_action: None,
             show_debug_hud: false,
+            skipping_cutscene: false,
         }
     }
 
@@ -275,6 +278,7 @@ impl LevelView {
         if self.play.take().is_some() {
             log::info!("{}: play mode ended ({reason}) · camera at {:.1}", self.name, self.camera.position);
             self.scripted_camera = false;
+            self.skipping_cutscene = false;
             self.last_play_pos = None;
         }
     }
@@ -313,10 +317,16 @@ impl LevelView {
             scene.set_shadows(display.character_shadows);
             scene.set_lights(queue, display.dynamic_lights, display.light_shadows.slots());
             scene.set_character_ai(display.character_ai);
-            scene.update_characters(device, queue, dt, &self.camera);
+            let fast_forward = self.skipping_cutscene
+                && scene.world().is_some_and(|w| w.is_camera_scripted());
+            scene.update_characters(device, queue, dt, &self.camera, fast_forward);
+            let still_scripted = scene.world().is_some_and(|w| w.is_camera_scripted());
+            if !still_scripted {
+                self.skipping_cutscene = false;
+            }
             if let (Some(audio), Some(world)) = (&mut self.audio, scene.world_mut()) {
                 audio.set_user_settings(audio_settings);
-                audio.update(world, self.camera.position, self.camera.right());
+                audio.update(world, self.camera.position, self.camera.right(), self.skipping_cutscene);
             }
             if let Some(world) = scene.world_mut() {
                 // Persist save state when scripts update progress or request autosave.
@@ -599,7 +609,7 @@ impl LevelView {
             if let Some(world) = scene.world() {
                 let hud = world.hud_snapshot();
                 let toast = self.last_saved.map_or(0.0, |t| (1.0 - (t.elapsed().as_secs_f32() - 1.5).max(0.0) / 0.8).clamp(0.0, 1.0));
-                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast);
+                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None);
             }
         }
         self.pending_action.take().or(action)
@@ -607,7 +617,14 @@ impl LevelView {
 
     /// A frame of playing: the keys go to the game, the camera follows Rayman.
     fn play_frame(&mut self, ui: &mut egui::Ui, dt: f32, keys: Keys) -> Option<ViewAction> {
-        let (esc, wheel, splash_key) = ui.input(|i| (i.key_pressed(Key::Escape), i.smooth_scroll_delta().y, i.key_pressed(Key::F)));
+        let (esc, wheel, splash_key, skip_key) = ui.input(|i| {
+            (
+                i.key_pressed(Key::Escape),
+                i.smooth_scroll_delta().y,
+                i.key_pressed(Key::F),
+                i.key_pressed(Key::Enter) || i.key_pressed(Key::Tab),
+            )
+        });
         if let Some(at) = self.teleport.take() {
             self.bring_player_to(at);
         }
@@ -630,6 +647,15 @@ impl LevelView {
             return None;
         };
         let moving = Vec3::new(speed.x, speed.y, 0.0).length() > 1.0;
+        let is_scripted = scene.world().is_some_and(|w| w.is_camera_scripted());
+        if is_scripted {
+            if skip_key {
+                self.skipping_cutscene = !self.skipping_cutscene;
+                log::info!("{}: cutscene skip {}", self.name, if self.skipping_cutscene { "started" } else { "paused" });
+            }
+        } else {
+            self.skipping_cutscene = false;
+        }
         let scripted = scene
             .world()
             .filter(|w| w.is_camera_scripted())
@@ -700,7 +726,8 @@ impl LevelView {
         if let Some(world) = scene.world() {
             let hud = world.hud_snapshot();
             let toast = self.last_saved.map_or(0.0, |t| (1.0 - (t.elapsed().as_secs_f32() - 1.5).max(0.0) / 0.8).clamp(0.0, 1.0));
-            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast);
+            let skip_hint = is_scripted.then_some(self.skipping_cutscene);
+            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint);
         }
         if self.show_debug_hud {
             let pad = 18.0;

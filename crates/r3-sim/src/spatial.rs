@@ -306,9 +306,15 @@ impl World {
             "SetModuleAbsolutePosition" => {
                 if let Ok(ch) = i16::try_from(arg(1).int()) {
                     let ov = self.actors[me].channel_overrides.entry(ch).or_default();
-                    ov.world_position = Some(arg(0).vector());
-                    // 3rd arg (default 1) tells whether child bones move with this module.
-                    ov.propagate = args.get(2).map_or(true, Value::truthy);
+                    // 3rd arg (default 1) chooses absolute world position (1) vs
+                    // local offset relative to the actor's animated bone pose (0,
+                    // e.g. `Mic_GlobBarrelIntro` wiggling `Module(0)` by `±0.05`).
+                    if args.get(2).map_or(true, Value::truthy) {
+                        ov.world_position = Some(arg(0).vector());
+                    } else {
+                        ov.local_offset = arg(0).vector();
+                    }
+                    ov.propagate = true;
                 }
             }
             "RelativeMoveModule" => {

@@ -14,7 +14,8 @@ use r3_sim::{CineComboHud, HudSnapshot, TextAlign};
 
 use crate::ui::theme::{ACCENT, BERRY, LILAC, MIST, NIGHT_DEEP, body, display, semibold};
 
-/// Draws gameplay HUD, script `JffTxt` overlays, save toast, and screen fade.
+/// Draws gameplay HUD, script `JffTxt` overlays, save toast, cutscene skip
+/// prompt, and screen fade.
 pub fn draw(
     painter: &egui::Painter,
     screen: Rect,
@@ -22,6 +23,7 @@ pub fn draw(
     playing: bool,
     cinemascope: bool,
     saved_toast_alpha: f32,
+    skip_hint: Option<bool>,
 ) {
     // 1. Gameplay status bars (only while playing and not in a letterboxed cutscene).
     if playing && !cinemascope {
@@ -88,13 +90,36 @@ pub fn draw(
     }
 
     // 3. Subtle save indicator toast in the bottom-right corner.
+    let mut bottom_right_y = screen.max.y - 46.0;
     if saved_toast_alpha > 0.01 {
         let a = (saved_toast_alpha.clamp(0.0, 1.0) * 235.0) as u8;
         let bg = Color32::from_rgba_unmultiplied(NIGHT_DEEP.r(), NIGHT_DEEP.g(), NIGHT_DEEP.b(), (a as f32 * 0.8) as u8);
         let fg = Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), a);
-        let pill = Rect::from_min_size(Pos2::new(screen.max.x - 168.0, screen.max.y - 46.0), Vec2::new(148.0, 28.0));
+        let pill = Rect::from_min_size(Pos2::new(screen.max.x - 168.0, bottom_right_y), Vec2::new(148.0, 28.0));
         painter.rect_filled(pill, CornerRadius::same(14), bg);
         painter.text(pill.center(), Align2::CENTER_CENTER, "Progress saved", body(13.0), fg);
+        bottom_right_y -= 36.0;
+    }
+
+    // 3b. Cutscene / intro flight skip prompt.
+    if let Some(skipping) = skip_hint {
+        let label = if skipping { "Skipping…" } else { "Enter / Tab · Skip" };
+        let width = if skipping { 112.0 } else { 154.0 };
+        let bg = if skipping {
+            Color32::from_rgba_unmultiplied(44, 28, 72, 225)
+        } else {
+            Color32::from_rgba_unmultiplied(NIGHT_DEEP.r(), NIGHT_DEEP.g(), NIGHT_DEEP.b(), 195)
+        };
+        let fg = if skipping { ACCENT } else { MIST };
+        let border = if skipping {
+            Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 180)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 50)
+        };
+        let pill = Rect::from_min_size(Pos2::new(screen.max.x - width - 20.0, bottom_right_y), Vec2::new(width, 28.0));
+        painter.rect_filled(pill, CornerRadius::same(14), bg);
+        painter.rect_stroke(pill, CornerRadius::same(14), Stroke::new(1.0, border), egui::StrokeKind::Inside);
+        painter.text(pill.center(), Align2::CENTER_CENTER, label, semibold(12.5), fg);
     }
 
     // 4. Full-screen fade veil (`LaunchAGO(262)`).

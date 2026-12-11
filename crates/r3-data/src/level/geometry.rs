@@ -467,14 +467,37 @@ pub struct StaticGeometry {
     pub skipped: usize,
 }
 
+/// Super-object draw flag bit 23 (`0x0080_0000`, stored inverted in the file
+/// and un-inverted in [`super::scene::Node::draw_flags`]): geometry built as a
+/// low-detail proxy solely for planar mirror reflections (such as `intro_15`'s
+/// virtual `Sector 269` overlapping `Sector 158`).
+const DRAW_FLAG_REFLECTION_ONLY: u32 = 0x0080_0000;
+
+fn is_reflection_only(scene: &Scene, mut id: NodeId) -> bool {
+    for _ in 0..64 {
+        let n = &scene.nodes[id];
+        if n.draw_flags != !0 && n.draw_flags & DRAW_FLAG_REFLECTION_ONLY != 0 {
+            return true;
+        }
+        match n.parent {
+            Some(p) => id = p,
+            None => break,
+        }
+    }
+    false
+}
+
 impl StaticGeometry {
     /// Reads every static object (IPO) in the level's scene graph, with the
-    /// most detailed LOD of each.
+    /// most detailed LOD of each, excluding reflection-only proxy sectors.
     pub fn read(level: &Level) -> Result<StaticGeometry> {
         let mem = &level.memory;
         let mut out = StaticGeometry::default();
         for (id, node) in level.scene.nodes.iter().enumerate() {
             if !matches!(node.kind, NodeKind::Ipo | NodeKind::Ipo2) {
+                continue;
+            }
+            if is_reflection_only(&level.scene, id) {
                 continue;
             }
             let Some(data) = node.data else { continue };

@@ -418,6 +418,46 @@ impl Effects {
             return true;
         }
 
+        // Smoke / dust burst (`LaunchAGO(10026, pos, dir, mat, scale)`): used
+        // when breaking garden gnomes (`Mic_mCrateToBreak`), crates, and doors
+        // (`NIN_m_SwapSpoDoor`). Spawn a lively cluster of rising, expanding
+        // smoke puffs around the impact point.
+        if kind == 10026 {
+            let handle = self.alloc_handle();
+            let scale = value.abs().clamp(0.8, 5.0);
+            let count = 9usize;
+            for i in 0..count {
+                if self.particles.len() >= 256 {
+                    self.particles.remove(0);
+                }
+                let angle = i as f32 * 2.399_963_2 + position.x * 0.7 + position.y * 0.5;
+                let ring = (i % 3) as f32;
+                let layer = (i / 3) as f32;
+                let r = (0.14 + 0.16 * ring) * (scale * 0.45);
+                let offset = Vec3::new(angle.cos() * r, angle.sin() * r, (layer - 0.6) * 0.22 * (scale * 0.45));
+                let out_speed = (0.75 + 0.35 * ring) * (scale * 0.45);
+                let up_speed = (0.65 + 0.30 * layer) * (scale * 0.45);
+                let vel = Vec3::new(angle.cos() * out_speed, angle.sin() * out_speed, up_speed);
+                let puff_size = (0.26 + 0.08 * ring) * scale;
+                let lifetime = 0.65 + 0.14 * layer + 0.05 * ring;
+                let h = if i == 0 { handle } else { self.alloc_handle() };
+                self.particles.push(ParticleEffect {
+                    handle: h,
+                    kind,
+                    position: position + offset,
+                    velocity: vel,
+                    material,
+                    size: puff_size,
+                    color: [0.95, 0.94, 0.90, 0.85],
+                    age: 0.0,
+                    lifetime,
+                    persistent: false,
+                });
+            }
+            self.last_handle = handle;
+            return true;
+        }
+
         // 3D billboard particles: arrival swirls (55, 68, 105), sparkles/auras
         // (0, 2, 7, 27, 30, 50, 60, 69, 7005, 10021, 10024, 10025), and lock-on markers.
         if let Some((size, lifetime, color)) = particle_spec(kind, value) {
@@ -579,7 +619,14 @@ impl Effects {
         for p in &self.particles {
             let t = if p.persistent { 0.0 } else { (p.age / p.lifetime.max(1e-3)).clamp(0.0, 1.0) };
             let alpha = p.color[3] * (1.0 - t);
-            let scale = if p.persistent { p.size } else { p.size * (0.75 + 0.5 * (1.0 - t)) };
+            let scale = if p.persistent {
+                p.size
+            } else if p.kind == 10026 {
+                // Smoke puffs billow outward as they rise and dissipate.
+                p.size * (0.65 + 0.95 * t)
+            } else {
+                p.size * (0.75 + 0.5 * (1.0 - t))
+            };
             if alpha > 0.01 && scale > 0.005 {
                 out.push(Sprite {
                     material: p.material,
