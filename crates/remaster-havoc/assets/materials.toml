@@ -609,194 +609,151 @@ dispersion = 0.45
 specular = 1.60
 
 # Antique glass & stained-glass church windows:
-# light hammered/wavy crown-glass bumps, optical refraction of the scene behind,
+# smooth hand-blown crown-glass swells, optical refraction of the scene behind,
 # tinted stained-glass transmission (preserving opaque lead cames), and Fresnel sheen.
+# Only pure glass / stained-glass pane textures belong here (opaque framed wall
+# windows stay on the standard diffuse shader so wooden/stone frames stay matte).
 
 [[material]]
 texture = 'concile/con_glass1.gf'
 kind = 'glass'
 ior = 1.52
 transparency = 0.48
-bump = 0.36
-specular = 1.30
-scale = 2.4
+bump = 0.20
+specular = 0.85
+scale = 1.6
 
 [[material]]
 texture = 'concile/con_vitrail04.gf'
 kind = 'glass'
 ior = 1.54
-transparency = 0.38
-bump = 0.42
-specular = 1.35
-scale = 2.6
+transparency = 0.36
+bump = 0.22
+specular = 0.85
+scale = 1.6
 
 [[material]]
 texture = 'maraisbego/mar_glass1.gf'
 kind = 'glass'
 ior = 1.52
 transparency = 0.46
-bump = 0.40
-specular = 1.25
-scale = 2.2
+bump = 0.22
+specular = 0.80
+scale = 1.5
 
 [[material]]
 texture = 'maraisbego/mar_glass2.gf'
 kind = 'glass'
 ior = 1.52
 transparency = 0.46
-bump = 0.40
-specular = 1.25
-scale = 2.2
+bump = 0.22
+specular = 0.80
+scale = 1.5
 
 [[material]]
 texture = 'maraisbego/raz_glass1.gf'
 kind = 'glass'
 ior = 1.53
 transparency = 0.45
-bump = 0.42
-specular = 1.30
-scale = 2.4
+bump = 0.22
+specular = 0.85
+scale = 1.6
 
 [[material]]
 texture = 'maraisbego/raz_vitrail01.gf'
 kind = 'glass'
 ior = 1.54
 transparency = 0.36
-bump = 0.44
-specular = 1.35
-scale = 2.6
+bump = 0.24
+specular = 0.85
+scale = 1.6
 
 [[material]]
 texture = 'maraisbego/raz_vitrail01_reflect2.gf'
 kind = 'glass'
 ior = 1.54
 transparency = 0.38
-bump = 0.42
-specular = 1.35
-scale = 2.6
-
-[[material]]
-texture = 'maraisbego/raz_window1.gf'
-kind = 'glass'
-ior = 1.52
-transparency = 0.40
-bump = 0.38
-specular = 1.25
-scale = 2.4
+bump = 0.22
+specular = 0.85
+scale = 1.6
 
 [[material]]
 texture = 'wood/wood_vitrail.gf'
 kind = 'glass'
 ior = 1.54
 transparency = 0.38
-bump = 0.42
-specular = 1.35
-scale = 2.5
-
-[[material]]
-texture = 'wood/wood_window.gf'
-kind = 'glass'
-ior = 1.52
-transparency = 0.36
-bump = 0.36
-specular = 1.20
-scale = 2.3
-
-[[material]]
-texture = 'wood/wood_window02.gf'
-kind = 'glass'
-ior = 1.52
-transparency = 0.36
-bump = 0.36
-specular = 1.20
-scale = 2.3
-
-[[material]]
-texture = 'wood/wood_window_night.gf'
-kind = 'glass'
-ior = 1.52
-transparency = 0.34
-bump = 0.36
-specular = 1.25
-scale = 2.3
+bump = 0.22
+specular = 0.85
+scale = 1.6
 
 [[material]]
 texture = 'templeptz/ptzbio_vitrail01.gf'
 kind = 'glass'
 ior = 1.54
 transparency = 0.38
-bump = 0.42
-specular = 1.35
-scale = 2.5
+bump = 0.22
+specular = 0.85
+scale = 1.6
 
 [[material]]
 texture = 'templeptz/ptz_vitrail01.gf'
 kind = 'glass'
 ior = 1.54
 transparency = 0.38
-bump = 0.42
-specular = 1.35
-scale = 2.5
+bump = 0.22
+specular = 0.85
+scale = 1.6
 
 [[material]]
 texture = 'templeptz/ptz_vitrail04.gf'
 kind = 'glass'
 ior = 1.54
 transparency = 0.38
-bump = 0.42
-specular = 1.35
-scale = 2.5
+bump = 0.22
+specular = 0.85
+scale = 1.6
 
 [[material]]
 texture = 'templeptz/ptz_vitrail05.gf'
 kind = 'glass'
 ior = 1.54
 transparency = 0.38
-bump = 0.42
-specular = 1.35
-scale = 2.5
+bump = 0.22
+specular = 0.85
+scale = 1.6
 
 [[material]]
 texture = 'templeptz/ptz_vitrail06.gf'
 kind = 'glass'
 ior = 1.54
 transparency = 0.38
-bump = 0.42
-specular = 1.35
-scale = 2.5
+bump = 0.22
+specular = 0.85
+scale = 1.6
 
 [[material]]
 texture = 'templeptz/ptz_vitrail07.gf'
 kind = 'glass'
 ior = 1.54
 transparency = 0.38
-bump = 0.42
-specular = 1.35
-scale = 2.5
+bump = 0.22
+specular = 0.85
+scale = 1.6
 
 [[material]]
 texture = 'templeptz/ptzblue_vitrail02.gf'
 kind = 'glass'
 ior = 1.54
 transparency = 0.38
-bump = 0.42
-specular = 1.35
-scale = 2.5
+bump = 0.22
+specular = 0.85
+scale = 1.6
 
 [[material]]
 texture = 'templeptz/ptzblue_vitrail03.gf'
 kind = 'glass'
 ior = 1.54
 transparency = 0.38
-bump = 0.42
-specular = 1.35
-scale = 2.5
-
-[[material]]
-texture = 'gc_bonus/astro_window1.gf'
-kind = 'glass'
-ior = 1.52
-transparency = 0.42
-bump = 0.38
-specular = 1.30
-scale = 2.4
+bump = 0.22
+specular = 0.85
+scale = 1.6

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use egui::epaint::{Mesh, Vertex as EguiVertex};
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
+use glam::Mat4;
 use r3_data::level::memory::Ptr;
 use r3_sim::{CineComboHud, HudSnapshot, TextAlign};
 
@@ -37,7 +38,15 @@ pub fn draw(
     saved_toast_alpha: f32,
     skip_hint: Option<bool>,
     sprite_textures: &HashMap<Ptr, egui::TextureHandle>,
+    view_proj: Option<Mat4>,
 ) {
+    // 0. Floating 3D world-space score popups (`LaunchAGO(10027)`) projected to screen.
+    if let Some(vp) = view_proj {
+        if !hud.score_popups.is_empty() {
+            draw_score_popups(painter, screen, hud, vp);
+        }
+    }
+
     // 1. Gameplay status bars (only while playing and not in a letterboxed cutscene).
     if playing && !cinemascope {
         draw_health_bar(painter, screen, hud);
@@ -306,13 +315,61 @@ fn draw_target_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
     }
 }
 
+fn draw_score_popups(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot, view_proj: Mat4) {
+    for popup in &hud.score_popups {
+        let clip = view_proj * popup.position.extend(1.0);
+        if clip.w <= 0.05 {
+            continue;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if ndc.x.abs() > 1.05 || ndc.y.abs() > 1.05 || ndc.z <= 0.0 || ndc.z >= 1.0 {
+            continue;
+        }
+        let sx = screen.min.x + (ndc.x * 0.5 + 0.5) * screen.width();
+        let sy = screen.min.y + (0.5 - ndc.y * 0.5) * screen.height();
+
+        let t = (popup.age / popup.lifetime.max(0.01)).clamp(0.0, 1.0);
+        // Smooth fade-in over first 8% and fade-out over final 35% of life.
+        let alpha = ((t / 0.08).min(1.0) * ((1.0 - t) / 0.35).min(1.0)).clamp(0.0, 1.0);
+        let a = (alpha * 255.0).round() as u8;
+        if a < 4 {
+            continue;
+        }
+        // Subtle elastic pop-in scale right when the gem is collected.
+        let pop = if t < 0.14 { 0.85 + (t / 0.14) * 0.30 } else { 1.15 - ((t - 0.14) / 0.20).min(1.0) * 0.15 };
+        let base_px = if popup.points >= 100 { 26.0 } else if popup.points >= 30 { 22.0 } else { 19.0 };
+        let font = display((base_px * pop).clamp(15.0, 34.0));
+        let label = if popup.points > 0 { format!("+{}", popup.points) } else { format!("{}", popup.points) };
+
+        let fg = if popup.points >= 100 {
+            Color32::from_rgba_unmultiplied(255, 168, 72, a)
+        } else if popup.points >= 30 {
+            Color32::from_rgba_unmultiplied(255, 224, 92, a)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 242, 136, a)
+        };
+        let outline = Color32::from_rgba_unmultiplied(18, 10, 28, ((alpha * 0.92) * 255.0) as u8);
+        let pos = Pos2::new(sx, sy);
+        for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5), (1.5, 2.0)] {
+            painter.text(Pos2::new(pos.x + dx, pos.y + dy), Align2::CENTER_CENTER, &label, font.clone(), outline);
+        }
+        painter.text(pos, Align2::CENTER_CENTER, &label, font, fg);
+    }
+}
+
 fn draw_score_and_cages(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
     let pad = 22.0;
-    let w = 186.0;
-    let h = if hud.combo_points > 0 { 68.0 } else { 48.0 };
+    let w = 196.0;
+    let show_combo = hud.combo_active || hud.combo_points > 0;
+    let h = if show_combo { 84.0 } else { 48.0 };
     let card = Rect::from_min_size(Pos2::new(screen.max.x - pad - w, screen.min.y + pad), Vec2::new(w, h));
-    painter.rect_filled(card, CornerRadius::same(12), Color32::from_rgba_unmultiplied(18, 14, 34, 195));
-    painter.rect_stroke(card, CornerRadius::same(12), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)), egui::StrokeKind::Inside);
+    painter.rect_filled(card, CornerRadius::same(12), Color32::from_rgba_unmultiplied(18, 14, 34, 198));
+    let border = if show_combo {
+        Color32::from_rgba_unmultiplied(255, 206, 72, 210)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+    };
+    painter.rect_stroke(card, CornerRadius::same(12), Stroke::new(if show_combo { 1.5 } else { 1.0 }, border), egui::StrokeKind::Inside);
 
     painter.text(
         Pos2::new(card.min.x + 12.0, card.min.y + 14.0),
@@ -344,13 +401,39 @@ fn draw_score_and_cages(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot
         MIST,
     );
 
-    if hud.combo_points > 0 {
+    if show_combo {
+        let gold = Color32::from_rgb(255, 214, 84);
         painter.text(
-            Pos2::new(card.center().x, card.min.y + 54.0),
-            Align2::CENTER_CENTER,
-            format!("COMBO +{}", hud.combo_points),
-            semibold(12.0),
-            Color32::from_rgb(255, 214, 96),
+            Pos2::new(card.min.x + 12.0, card.min.y + 55.0),
+            Align2::LEFT_CENTER,
+            "COMBO",
+            semibold(11.5),
+            gold,
         );
+        let right_text = if hud.combo_points > 0 {
+            format!("+{}", hud.combo_points)
+        } else {
+            "CHAIN!".to_owned()
+        };
+        painter.text(
+            Pos2::new(card.max.x - 12.0, card.min.y + 55.0),
+            Align2::RIGHT_CENTER,
+            right_text,
+            semibold(14.0),
+            Color32::from_rgb(255, 238, 132),
+        );
+
+        let bar_bg = Rect::from_min_max(Pos2::new(card.min.x + 12.0, card.min.y + 67.0), Pos2::new(card.max.x - 12.0, card.max.y - 8.0));
+        painter.rect_filled(bar_bg, CornerRadius::same(4), Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+        let fill_ratio = hud.combo_fill.clamp(0.0, 1.0);
+        if fill_ratio > 0.0 {
+            let fill = Rect::from_min_max(bar_bg.min, Pos2::new(bar_bg.min.x + bar_bg.width() * fill_ratio, bar_bg.max.y));
+            let col = if fill_ratio > 0.30 {
+                Color32::from_rgb(255, 196, 56)
+            } else {
+                Color32::from_rgb(255, 108, 64)
+            };
+            painter.rect_filled(fill, CornerRadius::same(4), col);
+        }
     }
 }

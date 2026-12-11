@@ -74,6 +74,59 @@ pub(crate) fn oriented(m: &Mat4, sighting: Vec3, banking: Vec3) -> Mat4 {
     looking(f, z.normalize_or(Vec3::Z), m.w_axis.truncate())
 }
 
+/// Faces along `sighting` with its horizon (local `+X`) towards `horizon`
+/// (`SetFullPersoOrientation(..., mode = 1)`, used by `YAM_Poing` while Rayman
+/// swings from a LockJaw hook). Right-handed: `y = -sighting`, `z = x × y`.
+pub(crate) fn oriented_by_horizon(m: &Mat4, sighting: Vec3, horizon: Vec3) -> Mat4 {
+    let f = sighting.normalize_or_zero();
+    if f == Vec3::ZERO {
+        return *m;
+    }
+    let y = -f;
+    let x_raw = horizon - y * horizon.dot(y);
+    let x = if x_raw.length_squared() > 1e-8 {
+        x_raw.normalize()
+    } else {
+        let cur_x = rot_of(m).x_axis;
+        (cur_x - y * cur_x.dot(y)).normalize_or(Vec3::X)
+    };
+    let z = x.cross(y).normalize_or(Vec3::Z);
+    compose(Mat3::from_cols(x, y, z), m.w_axis.truncate())
+}
+
+/// Applies `SetFullPersoOrientation` / `SetFullPersoOrientationWithOffset` /
+/// `SetFullModuleOrientation` according to CPA's axis-pair mode:
+/// - `mode == 0`: `(a = sighting, b = banking)`
+/// - `mode == 1`: `(a = sighting, b = horizon)`
+/// - `mode == 2`: `(a = banking, b = sighting)` (when `b` is zero, keeps current
+///   sighting projected perpendicular to `a`, e.g. leveling upright after a swing).
+pub(crate) fn oriented_mode(m: &Mat4, a: Vec3, b: Vec3, mode: i32) -> Mat4 {
+    match mode {
+        1 => oriented_by_horizon(m, a, b),
+        2 => {
+            let banking = a.normalize_or_zero();
+            if banking == Vec3::ZERO {
+                return *m;
+            }
+            let sighting = if b.length_squared() > 1e-10 {
+                b
+            } else {
+                let cur_fwd = -rot_of(m).y_axis;
+                let proj = cur_fwd - banking * cur_fwd.dot(banking);
+                if proj.length_squared() > 1e-8 {
+                    proj
+                } else {
+                    // Fallback horizontal direction perpendicular to `banking`.
+                    let alt = if banking.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+                    banking.cross(alt)
+                }
+            };
+            oriented(m, sighting, banking)
+        }
+        _ => oriented(m, a, b),
+    }
+}
+
 /// The angle from `a` to `b` in degrees, seen along an axis: 0 about Z (a turn
 /// to the left is positive), 1 about Y, 2 about X.
 fn vector_angle(a: Vec3, b: Vec3, mode: i32) -> f32 {
@@ -260,20 +313,18 @@ impl World {
                     self.edit_transform(me, |m| facing(m, mixed, true));
                 }
             }
-            // which way it faces (first vector), which way is up for it (second); the
-            // last number says which of the two comes first
+            // Axis-pair orientation: mode 0 = (sighting, banking),
+            // mode 1 = (sighting, horizon), mode 2 = (banking, sighting).
             "SetFullPersoOrientation" => {
                 let (a, b, mode) = (arg(0).vector(), arg(1).vector(), arg(2).int());
-                let (sighting, banking) = if mode == 2 { (b, a) } else { (a, b) };
-                self.edit_transform(me, |m| oriented(m, sighting, banking));
+                self.edit_transform(me, |m| oriented_mode(m, a, b, mode));
             }
             "SetFullPersoOrientationWithOffset" => {
                 let (a, b, mode, offset) = (arg(0).vector(), arg(1).vector(), arg(2).int(), arg(3).vector());
-                let (sighting, banking) = if mode == 2 { (b, a) } else { (a, b) };
                 self.edit_transform(me, |m| {
                     let old_rot = rot_of(m);
                     let pivot_world = m.w_axis.truncate() + old_rot * offset;
-                    let new_m = oriented(m, sighting, banking);
+                    let new_m = oriented_mode(m, a, b, mode);
                     let new_rot = rot_of(&new_m);
                     compose(new_rot, pivot_world - new_rot * offset)
                 });
@@ -409,15 +460,14 @@ impl World {
             "SetFullModuleOrientation" => {
                 if let Ok(ch) = i16::try_from(arg(0).int()) {
                     let world_space = arg(1).truthy();
-                    let (a, b, mode) = (arg(2).vector(), arg(3).vector(), arg(4).int());
-                    let (mut sighting, mut banking) = if mode == 2 { (b, a) } else { (a, b) };
+                    let (mut a, mut b, mode) = (arg(2).vector(), arg(3).vector(), arg(4).int());
                     if !world_space {
                         let actor_rot = self.actors[me].rotation();
-                        sighting = actor_rot * sighting;
-                        banking = actor_rot * banking;
+                        a = actor_rot * a;
+                        b = actor_rot * b;
                     }
                     let base = self.channel_transform(me, ch).unwrap_or(self.actors[me].transform);
-                    let r = rot_of(&oriented(&base, sighting, banking));
+                    let r = rot_of(&oriented_mode(&base, a, b, mode));
                     self.actors[me].channel_overrides.entry(ch).or_default().world_rotation = Some(r);
                 }
             }

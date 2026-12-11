@@ -201,6 +201,7 @@ fn a_dot_reads_and_writes_another_characters_variables() {
     let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 2, &vars, HashMap::new());
     // actor 1 does nothing, and has a value to be read
     w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[1].mind.as_mut().unwrap().start.0 = Some(ptr(2));
     w.actors[1].mind.as_mut().unwrap().vars[0] = Value::Int(42);
     ticks(&mut w, 1);
     assert_eq!(v(&w, 0, 1), Value::Int(42));
@@ -215,6 +216,7 @@ fn ultra_acts_on_another_character_with_arguments_from_the_caller() {
     let vars = [DsgType::Int];
     let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 2, &vars, HashMap::new());
     w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[1].mind.as_mut().unwrap().start.0 = Some(ptr(2));
     ticks(&mut w, 1);
     // numbered from 1
     assert_eq!(w.actors[1].custom_bits, 1 << 4);
@@ -244,6 +246,7 @@ fn a_collider_message_waits_for_its_reader_and_a_higher_priority_keeps_it() {
     let vars = [DsgType::Boolean, DsgType::Int, DsgType::Float, DsgType::Perso, DsgType::Boolean];
     let mut w = world(model(vec![behavior(1, vec![sender]), behavior(2, vec![reader])], vec![], &vars), 1, 2, &vars, HashMap::new());
     w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[1].mind.as_mut().unwrap().start.0 = Some(ptr(2));
     ticks(&mut w, 1);
     assert_eq!(v(&w, 1, 0), Value::Bool(true));
     assert_eq!(v(&w, 1, 1), Value::Int(3));
@@ -427,6 +430,7 @@ fn generated_objects_come_from_the_pool_of_their_kind() {
     let vars = [DsgType::Perso];
     let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 3, &vars, HashMap::new());
     w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[1].mind.as_mut().unwrap().start.0 = Some(ptr(2));
     w.actors[2].mind.as_mut().unwrap().rule = Some(ptr(2));
     // actor 2 waits in the pool (it has the same model as actor 1)
     w.actors[2].active = false;
@@ -448,6 +452,7 @@ fn copies_of_an_always_template_take_the_pools_slots() {
     let vars = [DsgType::Perso];
     let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 2, &vars, HashMap::new());
     w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[1].mind.as_mut().unwrap().start.0 = Some(ptr(2));
     w.actors[1].template = true;
     w.actors[1].active = false;
     w.always_slots = vec![ptr(0x9000), ptr(0x9080)];
@@ -939,6 +944,7 @@ fn detection_and_exchange_zones_answer_the_conditions() {
     let vars = [DsgType::Boolean, DsgType::Boolean, DsgType::Boolean, DsgType::Boolean, DsgType::Vector, DsgType::Boolean];
     let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 2, &vars, HashMap::new());
     w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[1].mind.as_mut().unwrap().start.0 = Some(ptr(2));
     w.actors[1].set_position(Vec3::new(2.0, 0.0, 0.0));
     w.actors[0].zones = Some(test_zones());
     w.actors[1].zones = Some(test_zones());
@@ -1229,6 +1235,7 @@ fn step5_polish_pad_sector_body_push_modules_and_ago_handles() {
     let states: HashMap<_, _> = [(st_ptr, st)].into();
     let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 2, &vars, states);
     w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[1].mind.as_mut().unwrap().start.0 = Some(ptr(2));
     for a in 0..2 {
         w.actors[a].state = Some(st_ptr);
         w.actors[a].body = Some(Body { spheres: vec![BodySphere { centre: Vec3::new(0.0, 0.0, 0.8), radius: 0.8, flags: 0 }] });
@@ -1505,4 +1512,99 @@ fn broad_logic_primitives_lists_math_freeze_and_recursive_spo_flags() {
     assert!(!w.actors[1].active, "DeletePersoFromGame must deactivate target actor");
     assert!(w.actors[0].anim_frozen, "FreezeAnim must pause animation");
     assert!(w.unimplemented.is_empty(), "unexpected unimplemented calls: {:?}", w.unimplemented);
+}
+
+#[test]
+fn lockjaw_orientation_modes_and_handling_order() {
+    // 1. Test `SetFullPersoOrientationWithOffset` mode 1 = (sighting, horizon)
+    //    used by `YAM_Poing.rule[2]` during LockJaw swinging, plus mode 2 with
+    //    zero sighting (`SetFullPersoOrientation(vec(0,0,1), vec(0,0,0), 2)`)
+    //    used when leveling upright on release.
+    let body_orient = vec![
+        // Mode 1: sighting = (0, -0.8, 0.6), horizon = (1, 0, 0) -> banking (+Z) must be (0, 0.6, 0.8) (up toward hook!)
+        proc("SetFullPersoOrientationWithOffset", vec![vec3(0.0, -0.8, 0.6), vec3(1.0, 0.0, 0.0), int(1), vec3(0.0, 0.0, 0.0)]),
+        set(var(0), func("GetPersoBanking", vec![])),
+        // Mode 2 with zero sighting: levels banking back to (0, 0, 1) without losing horizontal facing.
+        proc("SetFullPersoOrientation", vec![vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, 0.0), int(2)]),
+        set(var(1), func("GetPersoBanking", vec![])),
+        set(var(2), func("GetPersoSighting", vec![])),
+    ];
+    let mut w = simple(vec![behavior(1, vec![body_orient])], &[DsgType::Vector, DsgType::Vector, DsgType::Vector]);
+    ticks(&mut w, 1);
+    let swing_up = v(&w, 0, 0).vector();
+    assert!((swing_up - Vec3::new(0.0, 0.6, 0.8)).length() < 1e-4, "mode 1 must derive banking = horizon × (-sighting), got {swing_up:?}");
+    let level_up = v(&w, 0, 1).vector();
+    assert!((level_up - Vec3::Z).length() < 1e-4, "mode 2 with zero sighting must level upright, got {level_up:?}");
+    let level_fwd = v(&w, 0, 2).vector();
+    assert!((level_fwd - Vec3::new(0.0, -1.0, 0.0)).length() < 1e-4, "mode 2 with zero sighting must preserve horizontal sighting, got {level_fwd:?}");
+
+    // 2. Test `IsAlreadyHandled` + `ForcePersoHandling` deferral:
+    //    Actor 0 runs before non-always Actor 1. On Pass 1, IsAlreadyHandled(actor1)
+    //    is false -> actor0 calls ForcePersoHandling(Me) and breaks. After actor1 runs,
+    //    actor0 runs Pass 2 on the same frame and now sees IsAlreadyHandled(actor1) == true!
+    let mut defer_body = branch(
+        "If",
+        cond("Cond_Not", vec![cond("IsAlreadyHandled", vec![actor_ref(1)])]),
+        vec![
+            op("Operator_PlusPlusAffect", vec![var(0)]),
+            proc("ForcePersoHandling", vec![keyword("Me", vec![])]),
+            proc("BreakAI", vec![]),
+        ],
+        None,
+    );
+    defer_body.push(op("Operator_PlusPlusAffect", vec![var(1)]));
+    let vars = [DsgType::Int, DsgType::Int];
+    let m = model(vec![behavior(1, vec![defer_body]), behavior(2, vec![vec![op("Operator_PlusPlusAffect", vec![var(0)])]])], vec![], &vars);
+    let mut w2 = world(m, 1, 2, &vars, HashMap::new());
+    w2.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    ticks(&mut w2, 1);
+    assert_eq!(v(&w2, 0, 0), Value::Int(1), "pass 1 should see actor 1 not yet handled and defer");
+    assert_eq!(v(&w2, 0, 1), Value::Int(1), "pass 2 (deferred) should run after actor 1 and see IsAlreadyHandled == true");
+    assert_eq!(v(&w2, 1, 0), Value::Int(1), "actor 1 should run once");
+
+    // 3. Always-pool actors (`slot.is_some()`, like `YAM_Poing`) run BEFORE non-always
+    //    actors (like `Rayman`), matching `Rayman3.exe` (`0x451cf0` then `0x451a10`).
+    w2.actors[1].slot = Some(0);
+    ticks(&mut w2, 1);
+    assert_eq!(v(&w2, 0, 0), Value::Int(1), "with actor 1 in always pool, actor 0 must see IsAlreadyHandled == true immediately without deferring");
+    assert_eq!(v(&w2, 0, 1), Value::Int(2));
+}
+
+#[test]
+fn score_popup_10027_and_combo_hud_gratificator() {
+    let mat = || pointer(NodeKind::VisualMaterial, ptr(0x16b948));
+    let body = vec![
+        // LaunchAGO(10028) init + gameplay score add with pos.z == 0, dir.z == 1 (must NOT clear cine_combo_hud).
+        proc("LaunchAGO", vec![int(10028), vec3(7.0, 8.0, 20.0), vec3(0.0, 0.0, 0.0), mat(), real(0.0)]),
+        proc("LaunchAGO", vec![int(10028), vec3(7.0, 8.0, 0.0), vec3(0.0, 0.0, 1.0), mat(), real(60.0)]),
+        // LaunchAGO(10027) floating score popup (must NOT emit raw sprite-sheet billboard particle).
+        proc("LaunchAGO", vec![int(10027), vec3(1.0, 2.0, 3.0), vec3(1.0, 0.2, 3.0), mat(), real(60.0)]),
+    ];
+    let mut vars = vec![DsgType::Int; 45];
+    vars[24] = DsgType::Float;
+    vars[29] = DsgType::Boolean;
+    let m = model(vec![behavior(1, vec![body])], vec![], &vars);
+    let mut w = world(m, 1, 1, &vars, HashMap::new());
+    w.actors[0].name = "YAM_GenGratificator_I1".to_owned();
+    w.actors[0].model = Some("YAM_GenGratificator".to_owned());
+    {
+        let mv = &mut w.actors[0].mind.as_mut().unwrap().vars;
+        mv[36] = Value::Int(120);   // Int_36: live level score
+        mv[24] = Value::Float(40.0); // Float_24: live combo bonus
+        mv[25] = Value::Int(6000);  // Int_25: 6s combo window
+        mv[26] = Value::Int(0);     // Int_26: started at t=0
+        mv[29] = Value::Bool(true); // Boolean_29: combo active
+    }
+
+    ticks(&mut w, 1);
+    let snap = w.hud_snapshot();
+    assert_eq!(snap.score_level, 120);
+    assert_eq!(snap.combo_points, 40);
+    assert!(snap.combo_active, "combo HUD must be active while within Int_25 window");
+    assert!(snap.combo_fill > 0.95 && snap.combo_fill <= 1.0, "combo fill should start near 1.0, got {}", snap.combo_fill);
+    assert!(snap.cine_combo_hud.is_some(), "LaunchAGO(10028) with pos.z==0, dir.z==1 must preserve combo hud");
+    assert_eq!(snap.score_popups.len(), 1, "LaunchAGO(10027) must create a typed ScorePopup");
+    assert_eq!(snap.score_popups[0].points, 60);
+    assert!(snap.score_popups[0].position.z > 3.0, "ScorePopup must float upward");
+    assert!(w.effects.particles.is_empty(), "LaunchAGO(10027) must NOT spawn a raw sprite-sheet ParticleEffect");
 }

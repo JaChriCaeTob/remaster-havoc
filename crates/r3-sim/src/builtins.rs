@@ -99,7 +99,6 @@ const IGNORED: &[&str] = &[
     "MultiPlayer_LanceIcone",
     "MultiPlayer_SetPlayerForViewport",
     "IgnoreTraceFlagForNextPicking",
-    "ForcePersoHandling",
     "PlayerIsDead",
     "PlayerIsDeadWithPlacement",
 ];
@@ -178,7 +177,7 @@ impl World {
             "IsValidGraph" | "IsValidSPO" | "IsValidVMT" => arg(0).ptr().is_some(),
             "IsSameSPO" => arg(0).ptr().is_some() && arg(0).ptr() == arg(1).ptr(),
             "IsActivable" => self.actors[me].active && self.actors[me].custom_bits & crate::world::custom_bits::NO_AI == 0,
-            "IsAlreadyHandled" => false,
+            "IsAlreadyHandled" => self.arg_actor(&args, 0).is_some_and(|a| self.actors[a].last_handled_frame == self.clock.frame),
             "ListEmptyTest" => match args.first() {
                 Some(Value::Array(items)) => !items.iter().any(|v| self.actor_of_value(v).is_some_and(|a| self.actors[a].active)),
                 _ => true,
@@ -641,6 +640,19 @@ impl World {
                 let frames = self.actors[me].state.and_then(|s| self.states.get(&s)).map_or(0.0, |s| s.frames);
                 if frames > 0.0 {
                     self.actors[me].frame = (arg(0).float().max(0.0)).min(frames - 0.001);
+                }
+            }
+            "ForcePersoHandling" => {
+                // `Rayman3.exe` (`0x4ba95b`): if the target was already marked
+                // handled on this frame, roll back its handled frame and defer
+                // it to run again after the remaining actors this tick.
+                if let Some(a) = self.arg_actor(&args, 0) {
+                    if self.actors[a].last_handled_frame == self.clock.frame {
+                        self.actors[a].last_handled_frame = self.clock.frame.saturating_sub(1);
+                        if !self.deferred_minds.contains(&a) {
+                            self.deferred_minds.push(a);
+                        }
+                    }
                 }
             }
             "ToggleCinemascopeOn" => self.cinemascope = true,

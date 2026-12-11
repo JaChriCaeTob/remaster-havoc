@@ -142,41 +142,32 @@ fn studio_env(dir: vec3<f32>, sky_base: vec3<f32>) -> vec3<f32> {
     return col;
 }
 
-// Smooth organic church-window glass height & analytical gradient (crown glass
-// waves + subtle hammered dimples).
+// Smooth organic church-window glass height & analytical gradient (gentle
+// hand-blown crown-glass swells + broad hammered dimples, alias-free).
 fn glass_bump_grad(p: vec2<f32>) -> vec2<f32> {
-    // Layer 1: gentle hand-blown crown-glass swells
-    let a1 = p.x * 2.1 + sin(p.y * 1.4) * 0.65;
-    let b1 = p.y * 1.9 + cos(p.x * 1.3) * 0.65;
+    // Layer 1: broad hand-blown crown-glass swells
+    let a1 = p.x * 1.35 + sin(p.y * 0.95) * 0.55;
+    let b1 = p.y * 1.25 + cos(p.x * 0.90) * 0.55;
     let g1 = vec2<f32>(
-        cos(a1) * 2.1 - sin(b1) * sin(p.x * 1.3) * 0.85,
-        cos(b1) * 1.9 + cos(a1) * cos(p.y * 1.4) * 0.91,
-    ) * 0.24;
+        cos(a1) * 1.35 - sin(b1) * sin(p.x * 0.90) * 0.495,
+        cos(b1) * 1.25 + cos(a1) * cos(p.y * 0.95) * 0.5225,
+    ) * 0.22;
 
-    // Layer 2: diagonal antique hammered dimples
-    let d1 = (p.x * 0.82 + p.y * 0.57) * 5.3;
-    let d2 = (-p.x * 0.57 + p.y * 0.82) * 5.7;
+    // Layer 2: soft diagonal antique hammered dimples (low frequency so specular never aliases)
+    let d1 = (p.x * 0.82 + p.y * 0.57) * 2.4;
+    let d2 = (-p.x * 0.57 + p.y * 0.82) * 2.6;
     let s1 = sin(d1);
     let c1 = cos(d1);
     let s2 = sin(d2);
     let c2 = cos(d2);
-    // h2 = sin(d1) * cos(d2) -> dh2/d(d1) = c1*c2, dh2/d(d2) = -s1*s2
-    let dh_dd1 = c1 * c2 * 5.3;
-    let dh_dd2 = -s1 * s2 * 5.7;
+    let dh_dd1 = c1 * c2 * 2.4;
+    let dh_dd2 = -s1 * s2 * 2.6;
     let g2 = vec2<f32>(
         dh_dd1 * 0.82 - dh_dd2 * 0.57,
         dh_dd1 * 0.57 + dh_dd2 * 0.82,
-    ) * 0.065;
+    ) * 0.045;
 
-    // Layer 3: fine micro-undulation for sparkling specular breakup
-    let m1 = (p.x * 0.45 - p.y * 0.89) * 11.0;
-    let m2 = (p.x * 0.89 + p.y * 0.45) * 10.5;
-    let g3 = vec2<f32>(
-        cos(m1) * 0.45 * 11.0 + cos(m2) * 0.89 * 10.5,
-        -cos(m1) * 0.89 * 11.0 + cos(m2) * 0.45 * 10.5,
-    ) * 0.018;
-
-    return g1 + g2 + g3;
+    return g1 + g2;
 }
 
 fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_geo: vec3<f32>, n_smooth: vec3<f32>) -> vec4<f32> {
@@ -206,10 +197,13 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_geo: vec3<f32>, n_sm
     let chroma = max_c - min_c;
     let glass_mask = smoothstep(0.07, 0.22, luma + chroma * 0.65);
 
-    // Antique wavy + hammered church-window bump perturbation
-    let plane_uv = vec2<f32>(dot(in.world, tangent), dot(in.world, bitangent)) * ripple_scale + in.uv0 * 2.2;
+    // Antique wavy crown-glass bump perturbation (pure world-space coordinates so
+    // UV seams or stretched window trim never produce washboard banding).
+    let plane_uv = vec2<f32>(dot(in.world, tangent), dot(in.world, bitangent)) * ripple_scale * 0.55;
     let grad = glass_bump_grad(plane_uv);
-    let bump = bump_strength * glass_mask;
+    // Fade bump smoothly with distance so far windows stay completely alias-free.
+    let dist_fade = clamp(1.0 - smoothstep(14.0, 48.0, dist), 0.25, 1.0);
+    let bump = bump_strength * glass_mask * dist_fade;
     var normal = normalize(base_n + (tangent * grad.x + bitangent * grad.y) * bump);
     if (dot(normal, view) < 0.05) {
         normal = normalize(mix(base_n, normal, 0.35));
@@ -263,9 +257,9 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_geo: vec3<f32>, n_sm
     let rim_dir = normalize(vec3<f32>(-0.58, 0.46, 0.67));
     let h_key = normalize(key_dir + view);
     let h_rim = normalize(rim_dir + view);
-    let spec_val = pow(max(dot(normal, h_key), 0.0), 180.0) * 2.2
-        + pow(max(dot(normal, h_key), 0.0), 42.0) * 0.26
-        + pow(max(dot(normal, h_rim), 0.0), 110.0) * 0.85;
+    let spec_val = pow(max(dot(normal, h_key), 0.0), 38.0) * 0.58
+        + pow(max(dot(normal, h_key), 0.0), 12.0) * 0.14
+        + pow(max(dot(normal, h_rim), 0.0), 28.0) * 0.26;
     let spec = vec3<f32>(1.0, 0.99, 0.96) * spec_val * spec_strength * glass_mask;
 
     var rgb = mix(glass_body, env_refl, fresnel * 0.68) + spec;

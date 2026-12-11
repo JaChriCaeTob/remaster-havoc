@@ -626,7 +626,9 @@ impl LevelView {
             if let Some(world) = scene.world() {
                 let hud = world.hud_snapshot();
                 let toast = self.last_saved.map_or(0.0, |t| (1.0 - (t.elapsed().as_secs_f32() - 1.5).max(0.0) / 0.8).clamp(0.0, 1.0));
-                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, &self.hud_textures);
+                let aspect = screen.width() / screen.height().max(1.0);
+                let vp = self.camera.view_proj(aspect);
+                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, &self.hud_textures, Some(vp));
             }
         }
         self.pending_action.take().or(action)
@@ -752,7 +754,9 @@ impl LevelView {
             let hud = world.hud_snapshot();
             let toast = self.last_saved.map_or(0.0, |t| (1.0 - (t.elapsed().as_secs_f32() - 1.5).max(0.0) / 0.8).clamp(0.0, 1.0));
             let skip_hint = is_scripted.then_some(self.skipping_cutscene);
-            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, &self.hud_textures);
+            let aspect = screen.width() / screen.height().max(1.0);
+            let vp = self.camera.view_proj(aspect);
+            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, &self.hud_textures, Some(vp));
         }
         if self.show_debug_hud {
             let pad = 18.0;

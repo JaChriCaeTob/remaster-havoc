@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use r3_data::level::ai::{Ai, NodeKind, Tree};
 
-use crate::effects::{CineComboHud, HudSprite};
+use crate::effects::{CineComboHud, HudSprite, ScorePopup};
 use crate::interp::Cx;
 use crate::value::Value;
 use crate::world::{ActorId, World};
@@ -128,6 +128,8 @@ pub struct HudSnapshot {
     pub score_total: i32,
     pub score_level: i32,
     pub combo_points: i32,
+    pub combo_active: bool,
+    pub combo_fill: f32,
     pub cages_total: i32,
     pub cages_level: i32,
     pub target_name: Option<String>,
@@ -135,6 +137,7 @@ pub struct HudSnapshot {
     pub target_hp_max: i32,
     pub texts: Vec<HudText>,
     pub sprites: Vec<HudSprite>,
+    pub score_popups: Vec<ScorePopup>,
     pub cine_combo_hud: Option<CineComboHud>,
     pub screen_fade: f32,
 }
@@ -321,9 +324,16 @@ impl World {
             }
         }
 
-        // Read live level score & combo from `YAM_GenGratificator` if present in the level.
+        // Read live level score & combo state from `YAM_GenGratificator` if present:
+        //   vars[36] (Int_36):     live level score
+        //   vars[24] (Float_24):   accumulated pending combo bonus points
+        //   vars[25] (Int_25):     combo window duration in ms (6000 for gems, 2000 for combat)
+        //   vars[26] (Int_26):     combo window start timestamp (`GetTime()` in ms)
+        //   vars[29] (Boolean_29): whether a combo countdown window is currently active
         let mut live_level_score = self.game_flow.save.current_env_score();
         let mut combo_points = 0;
+        let mut combo_active = false;
+        let mut combo_fill = 0.0;
         if let Some(grat) = self
             .actors
             .iter()
@@ -336,11 +346,19 @@ impl World {
                         live_level_score = s;
                     }
                 }
-                if let Some(v) = mind.vars.get(42) {
-                    let c = v.int();
+                if let Some(v) = mind.vars.get(24) {
+                    let c = v.float().round() as i32;
                     if c > 0 {
                         combo_points = c;
                     }
+                }
+                let dur = mind.vars.get(25).map_or(0, Value::int);
+                let start = mind.vars.get(26).map_or(0, Value::int);
+                let active_flag = mind.vars.get(29).is_some_and(Value::truthy);
+                let elapsed = (self.clock.time_ms as i64) - (start as i64);
+                if (active_flag || combo_points > 0) && dur > 0 && elapsed >= 0 && elapsed < dur as i64 {
+                    combo_active = true;
+                    combo_fill = (1.0 - (elapsed as f32 / dur as f32)).clamp(0.0, 1.0);
                 }
             }
         }
@@ -392,6 +410,8 @@ impl World {
             score_total: self.game_flow.save.total_score().max(live_level_score),
             score_level: live_level_score,
             combo_points,
+            combo_active,
+            combo_fill,
             cages_total: self.game_flow.save.total_cages(),
             cages_level: self.game_flow.save.current_env_cages(),
             target_name,
@@ -399,6 +419,7 @@ impl World {
             target_hp_max,
             texts,
             sprites: self.effects.hud_sprites.clone(),
+            score_popups: self.effects.score_popups.clone(),
             cine_combo_hud: self.effects.cine_combo_hud,
             screen_fade: self.effects.screen_fade,
         }

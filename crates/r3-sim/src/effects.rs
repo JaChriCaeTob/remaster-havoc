@@ -144,6 +144,16 @@ pub struct CineComboHud {
     pub pulsing: bool,
 }
 
+/// A 3D floating score popup launched via `LaunchAGO(10027, pos, dir, mat, points)`
+/// when Rayman collects gems, breaks cages, or defeats enemies.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScorePopup {
+    pub position: Vec3,
+    pub points: i32,
+    pub age: f32,
+    pub lifetime: f32,
+}
+
 /// The effects playing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effects {
@@ -151,6 +161,8 @@ pub struct Effects {
     /// Short-lived and handle-tracked 3D billboard effects (swirls, lock-on
     /// crosshairs, sparks, impact puffs).
     pub particles: Vec<ParticleEffect>,
+    /// Floating 3D world-space score popups (`LaunchAGO(10027)`).
+    pub score_popups: Vec<ScorePopup>,
     /// 2D HUD icons/bars drawn by `LaunchAGO(125, ...)`.
     pub hud_sprites: Vec<HudSprite>,
     /// Active cutscene score & combo meter overlay (`LaunchAGO(10028/10029)`).
@@ -170,6 +182,7 @@ impl Default for Effects {
         Effects {
             trail_classes: [TrailClass::new(10012, TrailLook::Across, 1.0 / 60.0), TrailClass::new(10014, TrailLook::Facing, 1.0 / 135.0)],
             particles: Vec::new(),
+            score_popups: Vec::new(),
             hud_sprites: Vec::new(),
             cine_combo_hud: None,
             screen_fade: 0.0,
@@ -266,20 +279,40 @@ impl Effects {
             return true;
         }
 
+        // Floating 3D score popup (`LaunchAGO(10027, pos, dir, mat, points)`):
+        // in CPA `mat` is a digit-atlas sprite sheet and `value` is the exact
+        // numeric score awarded. Capture it as a typed `ScorePopup` instead of
+        // letting it fall through to a raw billboard of the whole sprite sheet.
+        if kind == 10027 {
+            self.alloc_handle();
+            let points = value.round() as i32;
+            if points != 0 {
+                if self.score_popups.len() >= 32 {
+                    self.score_popups.remove(0);
+                }
+                self.score_popups.push(ScorePopup { position, points, age: 0.0, lifetime: 1.15 });
+            }
+            return true;
+        }
+
         // Score & combo meter (`LaunchAGO(10028)` & `LaunchAGO(10029)`):
-        // `pos = (x_pct, y_pct, scale)`, `dir.x == 2` or `scale <= 0.5` hides it,
-        // `dir.x == 0` displays/updates the score by `value` points; `10029`
-        // drives the attached combo timer bar (`dir = (0, -1, 0)` starts/refills,
+        // `pos = (x_pct, y_pct, scale)`.
+        // `dir.x == 2` hides it; `dir.x == 5` sets the absolute displayed score;
+        // `dir.x == 0` with `pos.z > 0` shows/scales it and with `dir.z > 0`
+        // (and `pos.z == 0`) adds `value` points while keeping the existing scale.
+        // `10029` drives the attached combo timer bar (`dir = (0, -1, 0)` starts/refills,
         // `dir = (2, 6, 0)` pulses, `dir = (1, 0, 0)` banks/ends the combo).
         if kind == 10028 {
             self.alloc_handle();
-            if direction.x >= 1.5 || position.z <= 0.5 {
+            if direction.x >= 1.5 && direction.x < 4.5 {
+                self.cine_combo_hud = None;
+            } else if position.z <= 0.5 && direction.z <= 0.5 && direction.x < 4.5 && value.abs() <= 0.01 {
                 self.cine_combo_hud = None;
             } else {
                 let hud = self.cine_combo_hud.get_or_insert(CineComboHud {
                     x_pct: position.x,
                     y_pct: position.y,
-                    scale: position.z,
+                    scale: if position.z > 0.5 { position.z } else { 20.0 },
                     score: 0.0,
                     combo_points: 0.0,
                     combo_fill: 0.0,
@@ -289,8 +322,12 @@ impl Effects {
                 });
                 hud.x_pct = position.x;
                 hud.y_pct = position.y;
-                hud.scale = position.z;
-                if value.abs() > 0.01 {
+                if position.z > 0.5 {
+                    hud.scale = position.z;
+                }
+                if direction.x >= 4.5 {
+                    hud.score = value.max(0.0);
+                } else if value.abs() > 0.01 {
                     hud.score = (hud.score + value).max(0.0);
                     if value > 0.0 {
                         hud.combo_points += value;
@@ -554,6 +591,13 @@ impl Effects {
                 hud.combo_fill = (hud.combo_fill - dt * 0.12).max(0.15);
             }
         }
+
+        // Age 3D floating score popups (gently float upward as they fade).
+        for sp in &mut self.score_popups {
+            sp.age += dt;
+            sp.position.z += 1.35 * dt;
+        }
+        self.score_popups.retain(|sp| sp.age < sp.lifetime);
 
         // Age 3D billboard particles.
         for p in &mut self.particles {

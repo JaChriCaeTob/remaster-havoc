@@ -452,6 +452,10 @@ pub struct Actor {
     pub motion: Motion,
     /// Where it was before the last tick, for drawing between ticks.
     pub prev_transform: Mat4,
+    /// Simulation frame (`World::clock.frame`) in which this actor's mind was
+    /// last handled (`stdGame+0x14`, queried by `IsAlreadyHandled` and reset by
+    /// `ForcePersoHandling`).
+    pub(crate) last_handled_frame: u64,
     /// What it is put back to when generated.
     start: Start,
 }
@@ -634,6 +638,9 @@ pub struct World {
     pub cine: crate::CinePlayer,
     /// Distance fog enabled (`FogActivate`).
     pub fog_active: bool,
+    /// Actors rescheduled by `ForcePersoHandling` to run again after the main
+    /// mind pass on the current frame.
+    pub(crate) deferred_minds: Vec<ActorId>,
 }
 
 impl World {
@@ -955,6 +962,7 @@ impl World {
                 body: None,
                 motion: Motion::default(),
                 prev_transform: init.transform,
+                last_handled_frame: 0,
             });
         }
         let main_actor = actors.iter().position(|a| a.name.eq_ignore_ascii_case("rayman")).or_else(|| actors.iter().position(|a| a.family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("rayman"))));
@@ -1016,6 +1024,7 @@ impl World {
             cine_events: HashMap::new(),
             cine: crate::CinePlayer::default(),
             fog_active: true,
+            deferred_minds: Vec::new(),
         }
     }
 
@@ -1247,16 +1256,36 @@ impl World {
         }
         self.update_screen_visibility();
         let ai = self.ai.clone();
-        // Run `fix` actors (global, Rayman, StdCamer, ODA_Director) before `lvl`
-        // actors so level scripts can override them cleanly on tick 1 (e.g.
-        // intro_10's Murfy flight hiding Rayman after Rayman.rule[0] unhides him).
-        for want_fix in [true, false] {
+        self.deferred_minds.clear();
+        // Match `Rayman3.exe` (`0x451f8c` -> `0x451cf0`, then `0x451a10`):
+        // 1. Always-pool generated actors (`slot.is_some()`, e.g. `YAM_Poing`
+        //    grappling fist) run FIRST so `IsAlreadyHandled(Perso_90)` is true
+        //    when `Rayman` runs in `YLT_RaymanModel.rule[6]` (LockJaw swing).
+        // 2. Non-always `fix` actors (`global`, `Rayman`, `StdCamer`, `ODA_Director`).
+        // 3. Non-always `lvl` actors (so level scripts can override them on tick 1).
+        for pass in 0..3u8 {
             for a in 0..self.actors.len() {
-                if (self.actors[a].data.file == r3_data::level::memory::FileId::Fix) == want_fix
-                    && self.actors[a].mind.is_some()
-                    && self.actors[a].active
-                    && self.awake(a)
-                {
+                let in_pass = match pass {
+                    0 => self.actors[a].slot.is_some(),
+                    1 => self.actors[a].slot.is_none() && self.actors[a].data.file == r3_data::level::memory::FileId::Fix,
+                    _ => self.actors[a].slot.is_none() && self.actors[a].data.file != r3_data::level::memory::FileId::Fix,
+                };
+                if in_pass && self.actors[a].mind.is_some() && self.actors[a].active && self.awake(a) {
+                    self.actors[a].last_handled_frame = self.clock.frame;
+                    self.run_mind(&ai, a);
+                }
+            }
+        }
+        // Re-run any actor deferred via `ForcePersoHandling` (bounded to 2
+        // passes to prevent runaway self-deferral loops).
+        for _ in 0..2 {
+            if self.deferred_minds.is_empty() {
+                break;
+            }
+            let pending = std::mem::take(&mut self.deferred_minds);
+            for a in pending {
+                if self.actors[a].mind.is_some() && self.actors[a].active && self.awake(a) {
+                    self.actors[a].last_handled_frame = self.clock.frame;
                     self.run_mind(&ai, a);
                 }
             }
