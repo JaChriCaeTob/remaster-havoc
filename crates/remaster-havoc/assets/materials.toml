@@ -608,9 +608,10 @@ transparency = 0.32
 dispersion = 0.45
 specular = 1.60
 
-# Antique glass & stained-glass church windows:
-# smooth hand-blown crown-glass swells, optical refraction of the scene behind,
-# tinted stained-glass transmission (preserving opaque lead cames), and Fresnel sheen.
+# Stained-glass & architectural church windows:
+# smooth vertex normals, texture-derived leaded-glass bevels, optical refraction
+# of the scene behind, backlit stained-glass transmission (preserving matte lead
+# cames), and symmetric glare-free Fresnel sheen.
 # Only pure glass / stained-glass pane textures belong here (opaque framed wall
 # windows stay on the standard diffuse shader so wooden/stone frames stay matte).
 

@@ -257,6 +257,70 @@ fn a_collider_message_waits_for_its_reader_and_a_higher_priority_keeps_it() {
 }
 
 #[test]
+fn hit_by_collider_auto_consumes_without_reinit_collider() {
+    // Mirrors YAM_GenPasDeVis (screw-mushroom) when punched without the Vortex suit:
+    // the script checks HitByCollider() and never calls ReinitCollider().
+    // HitByCollider() must fire once, keep payload readable, clear priority so a
+    // later lower-priority hit is accepted, and return false on subsequent ticks.
+    let other = || pointer(NodeKind::PersoRef, ptr(0x1100));
+    let to_other = |p: T| op("Operator_Ultra", vec![other(), p]);
+    // Sender hits once on tick 1 (priority 100), does nothing on ticks 2..3,
+    // and hits again on tick 4 with a lower priority (50).
+    let sender_inc = vec![op("Operator_PlusPlusAffect", vec![var(0)])];
+    let sender_hit1 = branch(
+        "If",
+        cond("Cond_Equal", vec![var(0), int(1)]),
+        vec![
+            to_other(proc("SetColliderReal", vec![int(100), int(0), real(4.5)])),
+            to_other(proc("SetColliderType", vec![int(100), int(9)])),
+        ],
+        None,
+    );
+    let sender_hit2 = branch(
+        "If",
+        cond("Cond_Equal", vec![var(0), int(4)]),
+        vec![to_other(proc("SetColliderType", vec![int(50), int(2)]))],
+        None,
+    );
+    let reader = branch(
+        "If",
+        cond("HitByCollider", vec![]),
+        vec![
+            op("Operator_PlusPlusAffect", vec![var(0)]),
+            set(var(1), func("GetColliderType", vec![])),
+            set(var(2), func("GetColliderReal", vec![int(0)])),
+        ],
+        None,
+    );
+    let vars = [DsgType::Int, DsgType::Int, DsgType::Float];
+    let mut w = world(
+        model(
+            vec![behavior(1, vec![sender_inc, sender_hit1, sender_hit2]), behavior(2, vec![reader])],
+            vec![],
+            &vars,
+        ),
+        1,
+        2,
+        &vars,
+        HashMap::new(),
+    );
+    w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[1].mind.as_mut().unwrap().start.0 = Some(ptr(2));
+
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 1, 0), Value::Int(1), "first hit triggers once");
+    assert_eq!(v(&w, 1, 1), Value::Int(9), "GetColliderType stays readable after HitByCollider");
+    assert_eq!(v(&w, 1, 2), Value::Float(4.5), "SetColliderType does not wipe prior SetColliderReal");
+
+    ticks(&mut w, 2);
+    assert_eq!(v(&w, 1, 0), Value::Int(1), "must not re-trigger without ReinitCollider");
+
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 1, 0), Value::Int(2), "lower-priority hit accepted after previous hit was consumed");
+    assert_eq!(v(&w, 1, 1), Value::Int(2));
+}
+
+#[test]
 fn a_changed_behaviour_runs_from_the_next_tick() {
     let to_second = vec![proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))])];
     let second = vec![op("Operator_PlusAffect", vec![var(0), int(1)])];

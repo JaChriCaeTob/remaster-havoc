@@ -273,6 +273,7 @@ fn wood_10_enemy_death_stops_audio_and_black_lum_despawns() {
 
     // Kill BEN_Vanbuyten with lethal collider hit
     world.actors[vb].collider = Some(r3_sim::Collider {
+        hit: true,
         priority: 250,
         kind: 0,
         reals: [0.0, 20.0, 0.0, 0.0],
@@ -785,6 +786,7 @@ fn intro_17_piggy_bank_holes_open_at_start_and_close_when_broken() {
     // and attach a damage collider (`type = 0`, `real[1] > 5`).
     world.actors[pig1].custom_bits &= !(1u64 << 16);
     world.actors[pig1].collider = Some(r3_sim::Collider {
+        hit: true,
         priority: 250,
         kind: 0,
         reals: [32.0, 255.0, 0.0, 0.0],

@@ -21,6 +21,12 @@ const SLOTS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Collider {
+    /// True from the moment a `SetCollider*` write is accepted until
+    /// `HitByCollider()` consumes it (or `ReinitCollider()` clears it).
+    /// Matches `Rayman3.exe` (`0x4f6aa7` -> `0x4622a0` / `0x462370`), where
+    /// `HitByCollider()` resets the pending priority byte to 0 while leaving
+    /// `kind`, `reals`, `vectors`, and `actors` intact for subsequent reads.
+    pub hit: bool,
     pub priority: i32,
     pub kind: i32,
     pub reals: [f32; SLOTS],
@@ -30,7 +36,14 @@ pub struct Collider {
 
 impl Collider {
     fn new(priority: i32, kind: i32) -> Collider {
-        Collider { priority, kind, reals: [0.0; SLOTS], vectors: [Vec3::ZERO; SLOTS], actors: [None; SLOTS] }
+        Collider {
+            hit: true,
+            priority,
+            kind,
+            reals: [0.0; SLOTS],
+            vectors: [Vec3::ZERO; SLOTS],
+            actors: [None; SLOTS],
+        }
     }
 }
 
@@ -46,6 +59,7 @@ impl World {
         match c {
             Some(m) if m.priority > priority => None,
             Some(m) => {
+                m.hit = true;
                 m.priority = priority;
                 Some(m)
             }
@@ -58,7 +72,16 @@ impl World {
 
     pub(crate) fn collider_condition(&mut self, name: &str, me: ActorId) -> Option<bool> {
         Some(match name {
-            "HitByCollider" => self.actors[me].collider.is_some(),
+            "HitByCollider" => {
+                if let Some(c) = self.actors[me].collider.as_mut() {
+                    let was_hit = c.hit;
+                    c.hit = false;
+                    c.priority = 0;
+                    was_hit
+                } else {
+                    false
+                }
+            }
             _ => return None,
         })
     }
@@ -83,9 +106,9 @@ impl World {
         let priority = arg(0).int();
         match name {
             "SetColliderType" => {
-                let c = &mut self.actors[me].collider;
-                if c.is_none_or(|m| m.priority <= priority) {
-                    *c = Some(Collider::new(priority, arg(1).int()));
+                let kind = arg(1).int();
+                if let Some(m) = self.collider_to_fill(me, priority) {
+                    m.kind = kind;
                 }
             }
             "SetColliderReal" => {

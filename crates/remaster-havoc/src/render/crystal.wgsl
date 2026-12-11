@@ -8,11 +8,11 @@
 // - Screen-space optical refraction with prismatic RGB dispersion fire
 // - Geometric facet-ridge diamond edge highlights + razor-sharp HDR clear-coat specular
 //
-// Mode 1 (`material.water2.x >= 0.5`) — Antique Bumpy Church-Window Glass:
-// - Hand-blown crown/hammered multi-octave organic glass undulations
-// - Automatic lead-came / wooden-mullion detection (dark cames stay solid matte)
-// - Optical screen-space refraction warping geometry behind uneven glass panes
-// - Rich stained-glass light transmission + glossy Fresnel sky reflection ripples
+// Mode 1 (`material.water2.x >= 0.5`) — Smooth Leaded Stained & Architectural Glass:
+// - 100% smooth vertex normals (zero flat-triangle seams on curved domes/lanterns)
+// - Texture-derived leaded-glass bevel/pillow normals from the dark lead-came borders
+// - Optical screen-space refraction warping geometry behind the glass panes
+// - Symmetric, glare-free Fresnel sky sheen + rich backlit stained-glass transmittance
 
 struct Camera {
     view_proj: mat4x4<f32>,
@@ -142,35 +142,52 @@ fn studio_env(dir: vec3<f32>, sky_base: vec3<f32>) -> vec3<f32> {
     return col;
 }
 
-// Smooth organic church-window glass analytical gradient (broad hand-blown
-// crown-glass waves + gentle secondary swells — large wavelength so refraction
-// and specular glide smoothly with zero moire, hatching, or grain).
-fn glass_bump_grad(p: vec2<f32>) -> vec2<f32> {
-    // Layer 1: broad sweeping hand-blown crown-glass waves
-    let a1 = p.x * 1.10 + sin(p.y * 0.72) * 0.65;
-    let b1 = p.y * 0.98 + cos(p.x * 0.68) * 0.65;
-    let g1 = vec2<f32>(
-        cos(a1) * 1.10 - sin(b1) * sin(p.x * 0.68) * 0.442,
-        cos(b1) * 0.98 + cos(a1) * cos(p.y * 0.72) * 0.468,
-    ) * 0.50;
-
-    // Layer 2: gentle diagonal organic crown-glass ripples (non-grid, low frequency)
-    let u = p.x * 0.80 + p.y * 0.60;
-    let v = -p.x * 0.60 + p.y * 0.80;
-    let p2a = u * 1.95 + sin(v * 1.35) * 0.55;
-    let p2b = v * 1.85 + cos(u * 1.25) * 0.55;
-    let du = cos(p2a) * 1.95 - sin(p2b) * sin(u * 1.25) * 0.6875;
-    let dv = cos(p2b) * 1.85 + cos(p2a) * cos(v * 1.35) * 0.7425;
-    let g2 = vec2<f32>(
-        du * 0.80 - dv * 0.60,
-        du * 0.60 + dv * 0.80,
-    ) * 0.16;
-
-    return g1 + g2;
+// Smooth, azimuth-symmetric reflection dome for architectural & stained glass.
+// No directional point-light hotspots, so curved domes and lanterns look rich,
+// smooth, and glossy from all 360 degrees without one-sided white glare.
+fn glass_env(dir: vec3<f32>, sky_base: vec3<f32>) -> vec3<f32> {
+    let up = dir.z;
+    let ground = sky_base * 0.28 + vec3<f32>(0.04, 0.05, 0.08);
+    let horizon = mix(sky_base * 0.85 + vec3<f32>(0.18, 0.20, 0.24), vec3<f32>(0.76, 0.80, 0.86), 0.32);
+    let zenith = mix(sky_base * 0.65 + vec3<f32>(0.12, 0.16, 0.26), vec3<f32>(0.48, 0.62, 0.88), 0.38);
+    return select(
+        mix(ground, horizon, smoothstep(-0.65, 0.05, up)),
+        mix(horizon, zenith, smoothstep(0.0, 0.72, up)),
+        up > 0.0,
+    );
 }
 
-fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_geo: vec3<f32>, n_smooth: vec3<f32>) -> vec4<f32> {
+// Smooth mask separating colored/clear glass panes (1.0) from dark lead cames / mullions (0.0).
+fn glass_pane_height(rgb: vec3<f32>) -> f32 {
+    let luma = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let max_c = max(rgb.r, max(rgb.g, rgb.b));
+    let min_c = min(rgb.r, min(rgb.g, rgb.b));
+    let chroma = max_c - min_c;
+    return smoothstep(0.05, 0.24, luma + chroma * 0.72);
+}
+
+fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
+    // Perform all implicit-derivative texture samples and dpdx/dpdy in uniform
+    // control flow before any alpha discard.
     let tex_sample = textureSample(tex0, samp0, in.uv0);
+    let tex_dim = max(vec2<f32>(textureDimensions(tex0, 0)), vec2<f32>(64.0));
+    let eps = max(vec2<f32>(2.4) / tex_dim, vec2<f32>(0.012));
+    let s_r = textureSampleBias(tex0, samp0, in.uv0 + vec2<f32>( eps.x, 0.0), 1.25).rgb;
+    let s_l = textureSampleBias(tex0, samp0, in.uv0 + vec2<f32>(-eps.x, 0.0), 1.25).rgb;
+    let s_u = textureSampleBias(tex0, samp0, in.uv0 + vec2<f32>(0.0,  eps.y), 1.25).rgb;
+    let s_d = textureSampleBias(tex0, samp0, in.uv0 + vec2<f32>(0.0, -eps.y), 1.25).rgb;
+
+    let eps2 = eps * 2.2;
+    let w_r = textureSampleBias(tex0, samp0, in.uv0 + vec2<f32>( eps2.x, 0.0), 2.0).rgb;
+    let w_l = textureSampleBias(tex0, samp0, in.uv0 + vec2<f32>(-eps2.x, 0.0), 2.0).rgb;
+    let w_u = textureSampleBias(tex0, samp0, in.uv0 + vec2<f32>(0.0,  eps2.y), 2.0).rgb;
+    let w_d = textureSampleBias(tex0, samp0, in.uv0 + vec2<f32>(0.0, -eps2.y), 2.0).rgb;
+
+    let dpx = dpdx(in.world);
+    let dpy = dpdy(in.world);
+    let duvx = dpdx(in.uv0);
+    let duvy = dpdy(in.uv0);
+
     if (tex_sample.a < 0.04) {
         discard;
     }
@@ -179,40 +196,63 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_geo: vec3<f32>, n_sm
     let base_transparency = clamp(material.crystal.y, 0.0, 0.95);
     let bump_strength = material.crystal.z;
     let spec_strength = material.crystal.w;
-    let ripple_scale = max(material.water2.y, 0.5);
 
-    // Build orthonormal tangent frame on the glass plane
-    let base_n = normalize(mix(n_smooth, n_geo, 0.65));
-    let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(base_n.z) > 0.92);
-    let tangent = normalize(cross(up_ref, base_n));
-    let bitangent = normalize(cross(base_n, tangent));
+    // 100% smooth vertex normal so curved domes and lanterns never show triangle seams.
+    let base_n = n_smooth;
 
-    // Detect dark stained-glass lead cames / mullions so they stay crisp, matte
-    // & opaque while the colored glass panes ripple and refract cleanly.
+    // Smooth UV cotangent basis projected onto base_n's tangent plane.
+    let dp1 = dpx - base_n * dot(dpx, base_n);
+    let dp2 = dpy - base_n * dot(dpy, base_n);
+    let sign_w = select(1.0, -1.0, dot(cross(dp1, dp2), base_n) < 0.0);
+    let dp2_perp = cross(dp2, base_n);
+    let dp1_perp = cross(base_n, dp1);
+    let raw_t = (dp2_perp * duvx.x + dp1_perp * duvy.x) * sign_w;
+    let raw_b = (dp2_perp * duvx.y + dp1_perp * duvy.y) * sign_w;
+    let max_tb = max(dot(raw_t, raw_t), dot(raw_b, raw_b));
+    let inv_max = inverseSqrt(max(max_tb, 1e-8));
+    let uv_valid = smoothstep(1e-5, 1e-3, max_tb);
+    let t_uv = raw_t * inv_max;
+    let b_uv = raw_b * inv_max;
+
+    // Separate stained/clear glass panes from dark lead cames / mullions.
     let rgb_tex = tex_sample.rgb;
     let luma = dot(rgb_tex, vec3<f32>(0.299, 0.587, 0.114));
     let max_c = max(rgb_tex.r, max(rgb_tex.g, rgb_tex.b));
     let min_c = min(rgb_tex.r, min(rgb_tex.g, rgb_tex.b));
     let chroma = max_c - min_c;
-    let glass_mask = smoothstep(0.06, 0.20, luma + chroma * 0.65);
+    let glass_mask = glass_pane_height(rgb_tex);
 
-    // Sculpted wavy crown-glass bump perturbation (pure world-space coordinates)
-    let plane_uv = vec2<f32>(dot(in.world, tangent), dot(in.world, bitangent)) * ripple_scale * 0.52;
-    let grad = glass_bump_grad(plane_uv);
-    let dist_fade = clamp(1.0 - smoothstep(26.0, 90.0, dist), 0.35, 1.0);
-    let bump = bump_strength * glass_mask * dist_fade;
-    var normal = normalize(base_n + (tangent * grad.x + bitangent * grad.y) * bump);
-    if (dot(normal, view) < 0.06) {
+    // Texture-derived leaded-glass bevel/pillow gradient: each colored pane bulges
+    // gently out of its recessed dark lead frame with zero procedural polka dots.
+    let dh_du = (glass_pane_height(s_r) - glass_pane_height(s_l)) * 0.55
+              + (glass_pane_height(w_r) - glass_pane_height(w_l)) * 0.45;
+    let dh_dv = (glass_pane_height(s_u) - glass_pane_height(s_d)) * 0.55
+              + (glass_pane_height(w_u) - glass_pane_height(w_d)) * 0.45;
+
+    let dist_fade = clamp(1.0 - smoothstep(28.0, 95.0, dist), 0.25, 1.0);
+    let bevel_strength = clamp(bump_strength * 0.85, 0.15, 0.60) * glass_mask * uv_valid * dist_fade;
+    let bevel_vec = (-t_uv * dh_du - b_uv * dh_dv) * bevel_strength;
+
+    // Ultra-broad, low-amplitude crown-glass curvature for subtle optical refraction
+    // on plain unframed clear windows (invisible as bumps, no repeating spots).
+    let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(base_n.z) > 0.92);
+    let w_tan = normalize(cross(up_ref, base_n));
+    let w_bit = normalize(cross(base_n, w_tan));
+    let gentle_wave = (w_tan * cos(in.world.x * 0.45 + in.world.y * 0.30)
+                     + w_bit * sin(in.world.z * 0.42 - in.world.x * 0.28)) * (0.028 * glass_mask * dist_fade);
+
+    var normal = normalize(base_n + bevel_vec + gentle_wave);
+    if (dot(normal, view) < 0.08) {
         normal = normalize(mix(base_n, normal, 0.35));
     }
     let ndv = clamp(dot(normal, view), 0.0, 1.0);
 
-    // Physical Fresnel for glass (~4% at normal incidence, strong mirror sheen at grazing angles)
+    // Physical Fresnel for glass (~4.5% at normal incidence, silky sheen at grazing angles).
     let r0 = (ior - 1.0) / (ior + 1.0);
     let f0 = r0 * r0;
-    let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - ndv, 3.8), f0, 0.88) * glass_mask;
+    let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - ndv, 4.2), f0, 0.70) * glass_mask;
 
-    // Vivid optical screen-space refraction through the wavy church-window panes
+    // Smooth optical screen-space refraction through the leaded glass panes.
     let screen_uv = in.clip.xy * pass_data.screen.zw;
     let refr_dir = refract(-view, normal, 1.0 / ior);
     let bend = refr_dir + view;
@@ -220,9 +260,9 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_geo: vec3<f32>, n_sm
         dot(bend, pass_data.view_right.xyz),
         -dot(bend, pass_data.view_up.xyz),
     );
-    let dist_scale = clamp(0.16 / clamp(dist * 0.08, 0.45, 3.4), 0.015, 0.11);
+    let dist_scale = clamp(0.11 / clamp(dist * 0.08, 0.50, 3.5), 0.010, 0.075);
     let offset = bend_screen * dist_scale * glass_mask;
-    let disp = 0.10;
+    let disp = 0.06;
     let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
     let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
     let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
@@ -232,36 +272,37 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_geo: vec3<f32>, n_sm
         textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
     );
 
-    // Stained-glass optical colour filtering: light passing through colored church
-    // glass picks up rich saturated hue while clearly revealing the refracted scene behind.
+    // Rich stained-glass colour filtering & backlit glow.
+    // Over dark interior ceilings/walls, colored stained glass keeps its warm luminous
+    // body instead of turning muddy; over bright sky/rooms, refracted light pours through.
     let stained_hue = rgb_tex / max(max_c, 0.08);
-    let stained_tint = mix(vec3<f32>(1.0), stained_hue, clamp(chroma * 1.25 + 0.18, 0.15, 0.82));
-    // Add subtle wave-slope caustic brightening so the hammered dimples feel sculpted
-    // even over uniform walls.
-    let wave_relief = clamp(0.92 + dot(grad, vec2<f32>(0.18, 0.22)) * bump_strength * 0.55, 0.72, 1.28);
-    let transmitted = refracted_bg * stained_tint * wave_relief;
+    let stained_tint = mix(vec3<f32>(1.0), stained_hue, clamp(chroma * 1.25 + 0.16, 0.14, 0.84));
+    let bevel_slope = clamp(length(vec2<f32>(dh_du, dh_dv)) * 1.4, 0.0, 1.0);
+    let bevel_relief = clamp(1.0 + (dh_dv * 0.14 - abs(dh_du) * 0.05) * glass_mask, 0.88, 1.14);
 
-    // Authored stained-glass / backlit window surface (with lead cames preserved)
-    let lit_surface = rgb_tex * max(in.color.rgb, vec3<f32>(0.44)) * mix(1.0, wave_relief, glass_mask);
-    let backlit = rgb_tex * stained_tint * smoothstep(0.18, 0.85, luma) * 0.24 * glass_mask;
-    let trans_weight = clamp(base_transparency * (0.72 + 0.28 * ndv) * (1.0 - fresnel * 0.45), 0.0, 0.86) * glass_mask;
-    let glass_body = mix(lit_surface + backlit, transmitted + lit_surface * 0.30, trans_weight);
+    let bg_luma = dot(refracted_bg, vec3<f32>(0.299, 0.587, 0.114));
+    let is_stained = smoothstep(0.08, 0.28, chroma);
+    let bg_trans_factor = mix(1.0, smoothstep(0.03, 0.36, bg_luma) * 0.82 + 0.18, is_stained);
 
-    // Smooth glossy Fresnel reflection + liquid specular highlights across the sculpted waves
+    let transmitted = refracted_bg * stained_tint * bevel_relief;
+    let lit_surface = rgb_tex * max(in.color.rgb, vec3<f32>(0.54)) * bevel_relief;
+    let backlit = rgb_tex * stained_tint * smoothstep(0.14, 0.85, luma) * 0.32 * glass_mask;
+    let trans_weight = clamp(base_transparency * (0.68 + 0.32 * ndv) * (1.0 - fresnel * 0.45) * bg_trans_factor, 0.0, 0.84) * glass_mask;
+    let glass_body = mix(lit_surface + backlit, transmitted + lit_surface * 0.34, trans_weight);
+
+    // Azimuth-symmetric glossy Fresnel reflection + gentle view-aligned bevel sheen.
     let refl = reflect(-view, normal);
     let sky_base = mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5);
-    let env_refl = studio_env(refl, sky_base) * mix(vec3<f32>(1.0), stained_tint, 0.28);
+    let env_refl = glass_env(refl, sky_base) * mix(vec3<f32>(1.0), stained_tint, 0.30);
 
-    let key_dir = normalize(vec3<f32>(0.36, -0.26, 0.90));
-    let rim_dir = normalize(vec3<f32>(-0.58, 0.46, 0.67));
-    let h_key = normalize(key_dir + view);
-    let h_rim = normalize(rim_dir + view);
-    let spec_val = pow(max(dot(normal, h_key), 0.0), 46.0) * 0.95
-        + pow(max(dot(normal, h_key), 0.0), 14.0) * 0.18
-        + pow(max(dot(normal, h_rim), 0.0), 32.0) * 0.42;
-    let spec = vec3<f32>(1.0, 0.99, 0.96) * spec_val * spec_strength * glass_mask;
+    let top_light = normalize(vec3<f32>(view.x, view.y, max(view.z, 0.0) + 0.85));
+    let h_top = normalize(top_light + view);
+    let soft_sheen = pow(max(dot(normal, h_top), 0.0), 28.0) * (0.14 + 0.28 * bevel_slope)
+                   + pow(max(dot(normal, h_top), 0.0), 8.0) * 0.06;
+    let sheen_color = mix(vec3<f32>(0.94, 0.96, 1.0), stained_hue, 0.32);
+    let spec = sheen_color * soft_sheen * spec_strength * glass_mask;
 
-    var rgb = mix(glass_body, env_refl, clamp(fresnel * 0.72 + 0.06 * glass_mask, 0.0, 0.85)) + spec;
+    var rgb = mix(glass_body, env_refl, clamp(fresnel * 0.54 + 0.03 * glass_mask, 0.0, 0.62)) + spec;
     rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
     return vec4<f32>(rgb, 1.0);
 }
@@ -450,7 +491,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     if (material.water2.x >= 0.5) {
-        return shade_glass(in, view, dist, n_geo, n_smooth);
+        return shade_glass(in, view, dist, n_smooth);
     }
     return shade_crystal(in, view, dist, n_geo, n_smooth);
 }
