@@ -526,7 +526,12 @@ fn resolve(collision: &CollisionWorld, exclude_actor: Option<usize>, centre: &mu
 /// along a horizontal direction (radians, counter-clockwise positive).
 /// Characters look along their −Y axis.
 pub fn turn_to(m: &Mat4, direction: Vec3) -> f32 {
-    let look = -m.y_axis.truncate();
+    let raw_look = -m.y_axis.truncate();
+    let look = if raw_look.x * raw_look.x + raw_look.y * raw_look.y > 1e-6 {
+        raw_look
+    } else {
+        m.z_axis.truncate()
+    };
     let now = look.y.atan2(look.x);
     let want = direction.y.atan2(direction.x);
     let mut d = want - now;

@@ -1270,7 +1270,7 @@ impl LevelScene {
         };
         if fast_forward {
             for _ in 0..FAST_FORWARD_STEPS {
-                if !world.is_camera_scripted()
+                if !world.is_cutscene_skippable()
                     || world.game_flow.pending_map.is_some()
                     || world.game_flow.reload_requested
                     || world.game_flow.menu_request.is_some()

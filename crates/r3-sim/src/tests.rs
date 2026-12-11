@@ -1977,3 +1977,76 @@ fn player_is_dead_and_bonus_gauge_5606() {
     assert!(w.game_flow.take_reload_requested(), "PlayerIsDeadWithPlacement must request level reload");
     assert_eq!(w.hud_snapshot().bonus_gauge, None, "LaunchAGO(5606) with value 0 must clear bonus_gauge");
 }
+
+#[test]
+fn set_full_perso_orientation_mode_2_levels_pitched_swimmer_and_boss_cameras() {
+    // Mode 2 (`banking` primary, `sighting` projected perpendicular) must
+    // pitch a swimmer down when banking tilts forward AND level Rayman back
+    // to horizontal from a steep nose-down / loop-the-loop attitude.
+    let body = vec![
+        proc(
+            "SetFullPersoOrientation",
+            vec![
+                func("TemporalVectorCombination", vec![func("GetPersoBanking", vec![]), real(0.85), vec3(0.0, 0.0, 1.0)]),
+                func("GetPersoSighting", vec![]),
+                int(2),
+            ],
+        ),
+    ];
+    let mut w = simple(vec![behavior(1, vec![body])], &[]);
+    w.actors[0].name = "Rayman".to_owned();
+    w.main_actor = Some(0);
+    // Start pitched straight nose-down (-85 deg, like after repeated underwater
+    // loop-the-loops when mode 2 was broken).
+    let pitch = (-85.0_f32).to_radians();
+    let sighting = Vec3::new(pitch.cos(), 0.0, pitch.sin());
+    let y = -sighting;
+    let banking = Vec3::new(-pitch.sin(), 0.0, pitch.cos());
+    let x = y.cross(banking).normalize();
+    w.actors[0].transform = glam::Mat4::from_mat3(glam::Mat3::from_cols(x, y, x.cross(y)));
+
+    ticks(&mut w, 40);
+    let after_sight = w.actors[0].sighting();
+    let after_bank = w.actors[0].rotation().z_axis;
+    assert!(after_bank.z > 0.99, "mode 2 must level banking back to +Z (got {after_bank})");
+    assert!(after_sight.z.abs() < 0.05, "mode 2 must pitch sighting back to horizontal (got {after_sight})");
+    assert!(after_sight.x > 0.95, "horizontal facing direction must be preserved (got {after_sight})");
+
+    // Boss camera detection: bespoke `StdCam.rule[1]` (UByte_64 == 17) and
+    // `Boolean_29 && Boolean_30` override activate scripted camera without
+    // marking playable bossfights as cutscene-skippable.
+    let mut cam_actor = w.actors[0].clone();
+    cam_actor.name = "StdCamer".to_owned();
+    cam_actor.data = ptr(0x200);
+    let mut cam_vars = vec![Value::Int(0); 70];
+    cam_vars[64] = Value::Int(17);
+    cam_actor.mind.as_mut().unwrap().vars = cam_vars;
+    w.actors.push(cam_actor);
+    w.by_data.insert(ptr(0x200), 1);
+    w.camera.updated = true;
+    w.camera.forced_position_active = true;
+    w.camera.forced_target_active = true;
+    assert!(w.is_boss_camera_active(), "StdCam.rule[1] forced camera must be recognized as boss camera");
+    assert!(w.is_camera_scripted(), "boss camera must drive viewport");
+    assert!(!w.is_cutscene_skippable(), "playable bossfight must NOT show cutscene skip prompt");
+
+    // `swamp_51` / `knaar_60` style (`UByte_64 == 3`, `Boolean_29 = 1`, `Boolean_30 = 1`, `ref_axis` active).
+    let cv = &mut w.actors[1].mind.as_mut().unwrap().vars;
+    cv[64] = Value::Int(3);
+    cv[29] = Value::Int(1);
+    cv[30] = Value::Int(1);
+    w.camera.forced_position_active = false;
+    w.camera.forced_target_active = false;
+    w.camera.forced_ref_axis_active = true;
+    assert!(w.is_boss_camera_active(), "Boolean_29/30 + ref_axis boss camera must activate");
+    assert!(w.is_camera_scripted());
+    assert!(!w.is_cutscene_skippable());
+
+    // Clear overrides -> returns to normal free orbit camera.
+    let cv = &mut w.actors[1].mind.as_mut().unwrap().vars;
+    cv[29] = Value::Int(0);
+    cv[30] = Value::Int(0);
+    w.camera.forced_ref_axis_active = false;
+    assert!(!w.is_boss_camera_active());
+    assert!(!w.is_camera_scripted());
+}

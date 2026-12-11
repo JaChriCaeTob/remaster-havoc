@@ -695,7 +695,7 @@ impl LevelView {
         };
         let is_scripted = scene.world().is_some_and(|w| w.is_camera_scripted());
         let is_shock_rocket = scene.world().is_some_and(|w| w.shock_rocket_actor().is_some());
-        let is_skippable = is_scripted && !is_shock_rocket;
+        let is_skippable = scene.world().is_some_and(|w| w.is_cutscene_skippable());
         let was_fp = play.is_first_person();
         play.update_look_button(keys.look, dt, facing, !is_scripted);
         let now_fp = play.is_first_person();
@@ -832,7 +832,7 @@ impl LevelView {
                     lines.push(if touching.is_empty() { "In the air".to_owned() } else { format!("Touching {}", touching.join(", ")) });
                 }
                 if now_scripted {
-                    lines.push("Cutscene camera (cinemascope)".to_owned());
+                    lines.push(if is_skippable { "Cutscene camera (cinemascope)" } else { "Scripted gameplay camera" }.to_owned());
                 }
             }
             let backdrop = NIGHT.gamma_multiply(0.72);

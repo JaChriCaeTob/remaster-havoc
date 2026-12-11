@@ -104,9 +104,11 @@ pub struct CameraState {
     pub target: Vec3,
     pub mode: i32,
     pub constants_id: i32,
-    /// Whether `Cam_ForcePosition` or `Cam_ForceTarget` was active on the last update.
+    /// Whether `Cam_ForcePosition`, `Cam_ForceTarget`, or `Cam_ForceRefAxis`
+    /// was active on the last update.
     pub forced_position_active: bool,
     pub forced_target_active: bool,
+    pub forced_ref_axis_active: bool,
     /// True once `Cam_UpdatePosition` has run at least once.
     pub updated: bool,
 }
@@ -123,6 +125,7 @@ impl Default for CameraState {
             constants_id: 0,
             forced_position_active: false,
             forced_target_active: false,
+            forced_ref_axis_active: false,
             updated: false,
         }
     }
@@ -277,19 +280,123 @@ impl World {
         }
     }
 
-    /// True when the camera is under cutscene, cutaway, Shock Rocket, or
-    /// auto-flight control (`cinemascope`, an active `StartCine`, `StdCamer`
+    /// True when an active bossfight actor is present and awake in the level.
+    fn has_active_boss(&self) -> bool {
+        const BOSS_MODELS: &[&str] = &[
+            "SET_mCeloche",
+            "SET_mBego",
+            "NIN_m_Razoff",
+            "NIN_m_RazoffFinal",
+            "LAU_mMastercagSnipe",
+            "LAU_mRefluxPremier",
+            "YAM_mRefluxTow40",
+            "NIN_m_RefluxLept15",
+            "NIN_m_SpaceFight",
+            "NIN_m_Hrolk",
+        ];
+        self.actors.iter().any(|a| {
+            a.active
+                && !a.template
+                && a.model
+                    .as_deref()
+                    .is_some_and(|m| BOSS_MODELS.iter().any(|b| m.eq_ignore_ascii_case(b)))
+        })
+    }
+
+    /// True when a bossfight or arena combat camera is driving `StdCamer`:
+    /// - Bespoke boss camera controllers in `StdCam.rule[1]` (`UByte_64 == 17`,
+    ///   e.g. `swamp_60` Bégoniax `SET_mCamManagerSw60`, `swamp_50` Razoff,
+    ///   `lept_15` Final Reflux, `moor_60` RayKart) or forcing `StdCamer`
+    ///   overrides (`Boolean_29 && Boolean_30` or `Boolean_25` + forced pos &
+    ///   target, e.g. `swamp_51` Razoff Basement, `knaar_60` Reflux 1,
+    ///   `tower_40` Reflux 2);
+    /// - `ODA_Director`-driven forced boss/combat `ODA_GenCamera`s
+    ///   (`ODA_Director.Boolean_123 == true`) that either frame a live
+    ///   secondary combat actor (`Perso_4`, e.g. `moor_19` Céloche
+    ///   `SET_ODA_GenCamera_CamFight2`, `fact_55` `OLP_GenCam_Hrolk`,
+    ///   `moor_30` `YAM_CamFinalVague1`), carry a boss/fight/arena camera
+    ///   name, or run while a boss actor is active (`wood_50` Master Kaag,
+    ///   `tower_40` Reflux 2 phase cameras, `knaar_70`, etc.).
+    pub fn is_boss_camera_active(&self) -> bool {
+        if !self.camera.updated {
+            return false;
+        }
+        let cam_driven = self.camera.is_forced() || self.camera.forced_ref_axis_active;
+        if !cam_driven {
+            return false;
+        }
+        let oda_id = self.find("ODA_Director");
+        let oda_mind = oda_id.and_then(|id| self.actors[id].mind.as_ref());
+        let oda_forced = oda_mind.and_then(|m| m.vars.get(123)).is_some_and(Value::truthy);
+
+        if !oda_forced {
+            if let Some(cam_id) = self.find("StdCamer") {
+                if let Some(mind) = self.actors[cam_id].mind.as_ref() {
+                    let cam_mode = mind.vars.get(64).map_or(0, Value::int);
+                    let b25 = mind.vars.get(25).is_some_and(Value::truthy);
+                    let b29 = mind.vars.get(29).is_some_and(Value::truthy);
+                    let b30 = mind.vars.get(30).is_some_and(Value::truthy);
+                    if cam_mode == 17 && self.camera.is_forced() {
+                        return true;
+                    }
+                    if b29 && b30 {
+                        return true;
+                    }
+                    if b25 && self.camera.forced_position_active && self.camera.forced_target_active {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        // `ODA_Director` is actively driving a forced `ODA_GenCamera` (`Perso_13`).
+        let gen_cam = oda_mind
+            .and_then(|m| m.vars.get(13))
+            .and_then(Value::ptr)
+            .and_then(|p| self.by_data.get(&p).copied())
+            .and_then(|id| self.actors.get(id));
+        if let Some(cam) = gen_cam {
+            // Dual-target combat camera (`Perso_4` = boss/enemy actor).
+            let has_secondary_target = cam
+                .mind
+                .as_ref()
+                .and_then(|m| m.vars.get(4))
+                .and_then(Value::ptr)
+                .and_then(|p| self.by_data.get(&p).copied())
+                .and_then(|id| self.actors.get(id))
+                .is_some_and(|t| t.active);
+            if has_secondary_target {
+                return true;
+            }
+            let lower = cam.name.to_ascii_lowercase();
+            if ["fight", "boss", "phase", "arene", "hrolk", "celoche", "reflux", "bego", "razoff", "vague"]
+                .iter()
+                .any(|kw| lower.contains(kw))
+            {
+                return true;
+            }
+        }
+        self.has_active_boss()
+    }
+
+    /// True when the camera is under cutscene, cutaway, Shock Rocket, bossfight,
+    /// or auto-flight control (`cinemascope`, an active `StartCine`, `StdCamer`
     /// `NO_AI`, a non-Rayman main actor, a scripted cutaway targeting another
-    /// actor like Bégoniax's exit, or an active Shock Rocket).
+    /// actor like Bégoniax's exit, an active Shock Rocket, or a bossfight
+    /// camera).
     ///
-    /// Regular gameplay camera triggers (`ODA_GenCamera` setting
-    /// `forced_position` while freely controlling Rayman) intentionally do NOT
+    /// Regular platforming camera triggers (`ODA_GenCamera` setting
+    /// `forced_position` without a bossfight or secondary combat target) do NOT
     /// lock the free orbit camera into fixed-angle tank controls.
     pub fn is_camera_scripted(&self) -> bool {
-        if self.cinemascope || !self.cine.active_names().is_empty() {
+        if self.cinemascope || self.cine.active_camera.is_some() {
             return true;
         }
         if self.shock_rocket_actor().is_some() {
+            return true;
+        }
+        if self.is_boss_camera_active() {
             return true;
         }
         if let Some(a) = self.main_actor {
@@ -318,9 +425,40 @@ impl World {
     }
 
     /// True when the current scripted camera is a cutscene (not active gameplay
-    /// like Shock Rocket steering) and may offer the skip prompt.
+    /// like Shock Rocket steering or a playable bossfight) and may offer the
+    /// skip prompt.
     pub fn is_cutscene_skippable(&self) -> bool {
-        self.is_camera_scripted() && self.shock_rocket_actor().is_none()
+        if !self.is_camera_scripted() || self.shock_rocket_actor().is_some() {
+            return false;
+        }
+        if self.cinemascope || self.cine.active_camera.is_some() {
+            return true;
+        }
+        let mut rayman_playable = false;
+        if let Some(a) = self.main_actor {
+            let actor = &self.actors[a];
+            let is_rayman = actor.name.eq_ignore_ascii_case("Rayman")
+                || actor.family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("Rayman"));
+            if !is_rayman {
+                return true;
+            }
+            if let Some(tgt) = self.camera.layers[1].target_actor {
+                if tgt != a && self.actors.get(tgt).is_some_and(|t| t.active) {
+                    return true;
+                }
+            }
+            let locked = actor.mind.as_ref().and_then(|m| m.vars.get(4)).is_some_and(|v| v.int() > 0);
+            if locked && self.camera.is_forced() {
+                return true;
+            }
+            rayman_playable = !locked;
+        }
+        // `StdCamer` with `NO_AI` is a cutscene unless Rayman is freely
+        // playable in a bossfight (e.g. `lept_15` SpaceFight / `moor_19` arena).
+        if self.find("StdCamer").is_some_and(|a| self.actors[a].custom_bits & crate::world::custom_bits::NO_AI != 0) {
+            return !(rayman_playable && self.has_active_boss());
+        }
+        false
     }
 
     /// The camera position, target and focal multiplier computed by the game's
@@ -410,6 +548,7 @@ impl World {
         }
         self.camera.forced_position_active = p.forced_position.is_some();
         self.camera.forced_target_active = p.forced_target.is_some();
+        self.camera.forced_ref_axis_active = p.ref_axis.is_some();
         self.camera.updated = true;
 
         if p.flags & cam_flags::FIXED_ORIENTATION != 0 {

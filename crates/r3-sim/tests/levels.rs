@@ -979,6 +979,8 @@ fn swamp_60_begoniax_boss_fight() {
         world.step(1.0 / 60.0);
         if world.describe(cam_mgr).contains("rule[3]") {
             cam_entered_orbit = true;
+            assert!(world.is_camera_scripted(), "Bégoniax bossfight must use the game's scripted camera");
+            assert!(!world.is_cutscene_skippable(), "Bégoniax bossfight must not show cutscene skip prompt");
         }
     }
     let end_rel = world.actors[ray].position().truncate() - cauldron;
@@ -1169,5 +1171,113 @@ fn snipe_00_shock_rocket_minigame_starts_and_steers_with_mouse() {
         saw_reload,
         "ZHT_BonusInterface must trigger PlayerIsDead reload 5s after win (bonus={})",
         world.describe(bonus_ui)
+    );
+}
+
+#[test]
+fn moor_19_underwater_swimming_recovers_and_boss_camera_activates() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "moor_19").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai, &chars);
+
+    let ray = world.find("Rayman").expect("Rayman");
+    let celoche = world.find("XAP_Celoche").expect("XAP_Celoche");
+
+    // Step past intro cine until Rayman has playable control (note: `CINE_moor_19_00`
+    // is a looping ambient cine without a camera track, so wait on `!is_cutscene_skippable()`).
+    for t in 0..1800 {
+        world.step(1.0 / 60.0);
+        let locked = world.actors[ray]
+            .mind
+            .as_ref()
+            .and_then(|m| m.vars.get(4))
+            .is_some_and(|v| v.int() > 0);
+        if t > 100 && !world.is_cutscene_skippable() && !world.cinemascope && !locked && !world.describe(ray).contains("rule[71]") {
+            break;
+        }
+    }
+    // Drop Rayman onto the water surface at `XAP_GenDetecteRay_Plonge` and set
+    // the plunge detector bit 33 so `Levelmoor_19.rule[3]` sets `Rayman.Boolean_36 = 1`
+    // and transitions him into deep underwater swimming (`rule[55]` -> `rule[49]`/`rule[54]`).
+    let plonge_pos = world
+        .find("XAP_GenDetecteRay_Plonge")
+        .map(|a| {
+            world.actors[a].custom_bits |= 1u64 << 32; // custom bit 33 (1-based)
+            world.actors[a].position()
+        })
+        .unwrap_or(glam::Vec3::new(204.1, -180.0, -12.7));
+    world.actors[ray].set_position(plonge_pos + glam::Vec3::new(0.0, 0.0, 0.5));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    for _ in 0..90 {
+        world.step(1.0 / 60.0);
+    }
+
+    let cam_fight = world.find("SET_ODA_GenCamera_CamFight2").expect("SET_ODA_GenCamera_CamFight2");
+    world.actors[cam_fight].custom_bits |= 1u64 << 32; // custom bit 33 (1-based)
+    world.actors[celoche].custom_bits |= 1u64 << 32; // XAP_Celoche combat active bit 33 (Perso_4 of CamFight2)
+    // Position Rayman inside `SET_ODA_GenCamera_CamFight2`'s ZDD trigger box on the Céloche arena floor (`z = -29.42`).
+    let arena_pos = glam::Vec3::new(209.2, 79.3, -28.5);
+    world.actors[ray].set_position(arena_pos);
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+
+    // Let Rayman swim in the Céloche arena and verify `ODA_Director` engages
+    // `SET_ODA_GenCamera_CamFight2` as a non-skippable scripted bossfight camera.
+    let mut saw_boss_cam = false;
+    for _ in 0..240 {
+        world.input.stick = [0.0, 1.0];
+        world.input.world_stick = glam::Vec3::new(1.0, 0.0, 0.0);
+        world.step(1.0 / 60.0);
+        if world.is_camera_scripted() && !world.is_cutscene_skippable() {
+            saw_boss_cam = true;
+        }
+    }
+    assert!(world.actors[celoche].active, "XAP_Celoche should be active in moor_19");
+    let oda = world.find("ODA_Director").map(|a| world.describe(a)).unwrap_or_default();
+    let cam_desc = world.find("StdCamer").map(|a| world.describe(a)).unwrap_or_default();
+    assert!(
+        saw_boss_cam,
+        "moor_19 underwater Céloche arena must use the game's bossfight camera without cutscene skip (oda={oda}, cam={cam_desc}, ray={} at {:?}, scripted={}, boss={}, skippable={}, cine_scope={}, cines={:?}, tgt={:?}, forced=({}, {}, {}))",
+        world.describe(ray),
+        world.actors[ray].position(),
+        world.is_camera_scripted(),
+        world.is_boss_camera_active(),
+        world.is_cutscene_skippable(),
+        world.cinemascope,
+        world.cine.active_names(),
+        world.camera.layers[1].target_actor.map(|t| world.actors[t].name.as_str()),
+        world.camera.forced_position_active,
+        world.camera.forced_target_active,
+        world.camera.forced_ref_axis_active,
+    );
+
+    // Now pitch Rayman steeply nose-down (-80 deg, simulating exiting a
+    // loop-the-loop) and verify swimming recovers smoothly back to horizontal
+    // rather than staying stuck swimming downwards.
+    let pitch = (-80.0_f32).to_radians();
+    let sight = glam::Vec3::new(pitch.cos(), 0.0, pitch.sin());
+    let y = -sight;
+    let bank = glam::Vec3::new(-pitch.sin(), 0.0, pitch.cos());
+    let x = y.cross(bank).normalize();
+    let p = world.actors[ray].position();
+    let mut pitched = glam::Mat4::from_mat3(glam::Mat3::from_cols(x, y, x.cross(y)));
+    pitched.w_axis = p.extend(1.0);
+    world.actors[ray].transform = pitched;
+    world.actors[ray].prev_transform = pitched;
+
+    // Release stick so Rayman enters underwater idle (`rule[54]`) or swims on
+    // floor (`rule[49]`) and levels out cleanly.
+    world.input.stick = [0.0, 0.0];
+    world.input.world_stick = glam::Vec3::ZERO;
+    for _ in 0..120 {
+        world.step(1.0 / 60.0);
+    }
+    let after_bank = world.actors[ray].rotation().z_axis;
+    let after_sight = world.actors[ray].sighting();
+    assert!(
+        after_bank.z > 0.85 && after_sight.z.abs() < 0.45,
+        "Rayman must recover from nose-down underwater pitch instead of staying stuck (bank={after_bank}, sight={after_sight}, desc={})",
+        world.describe(ray)
     );
 }

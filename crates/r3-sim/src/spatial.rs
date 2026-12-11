@@ -94,35 +94,41 @@ pub(crate) fn oriented_by_horizon(m: &Mat4, sighting: Vec3, horizon: Vec3) -> Ma
     compose(Mat3::from_cols(x, y, z), m.w_axis.truncate())
 }
 
+/// Faces with its top (`+Z`, banking) along `banking` and its sighting (`-Y`)
+/// towards `sighting` projected perpendicular to `banking`
+/// (`SetFullPersoOrientation(..., mode = 2)`, used by underwater swimming
+/// `YLT_RaymanModel.rule[49]`/`rule[54]`, slope sliding `rule[29]`, and
+/// LockJaw leveling `rule[6]`).
+pub(crate) fn oriented_by_banking(m: &Mat4, banking: Vec3, sighting: Vec3) -> Mat4 {
+    let z = banking.normalize_or_zero();
+    if z == Vec3::ZERO {
+        return *m;
+    }
+    let cur = rot_of(m);
+    let proj = |v: Vec3| v - z * v.dot(z);
+    let f = [sighting, -cur.y_axis, cur.z_axis, cur.x_axis.cross(z)]
+        .into_iter()
+        .map(proj)
+        .find(|v| v.length_squared() > 1e-8)
+        .map(Vec3::normalize)
+        .unwrap_or_else(|| {
+            let alt = if z.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+            z.cross(alt).normalize()
+        });
+    looking(f, z, m.w_axis.truncate())
+}
+
 /// Applies `SetFullPersoOrientation` / `SetFullPersoOrientationWithOffset` /
 /// `SetFullModuleOrientation` according to CPA's axis-pair mode:
-/// - `mode == 0`: `(a = sighting, b = banking)`
-/// - `mode == 1`: `(a = sighting, b = horizon)`
-/// - `mode == 2`: `(a = banking, b = sighting)` (when `b` is zero, keeps current
-///   sighting projected perpendicular to `a`, e.g. leveling upright after a swing).
+/// - `mode == 0`: `(a = sighting, b = banking)` (`sighting` primary)
+/// - `mode == 1`: `(a = sighting, b = horizon)` (`sighting` primary)
+/// - `mode == 2`: `(a = banking, b = sighting)` (`banking` primary; when `b`
+///   is zero or parallel to `a`, keeps current sighting projected perpendicular
+///   to `a`, e.g. leveling upright after a swing or underwater loop-the-loop).
 pub(crate) fn oriented_mode(m: &Mat4, a: Vec3, b: Vec3, mode: i32) -> Mat4 {
     match mode {
         1 => oriented_by_horizon(m, a, b),
-        2 => {
-            let banking = a.normalize_or_zero();
-            if banking == Vec3::ZERO {
-                return *m;
-            }
-            let sighting = if b.length_squared() > 1e-10 {
-                b
-            } else {
-                let cur_fwd = -rot_of(m).y_axis;
-                let proj = cur_fwd - banking * cur_fwd.dot(banking);
-                if proj.length_squared() > 1e-8 {
-                    proj
-                } else {
-                    // Fallback horizontal direction perpendicular to `banking`.
-                    let alt = if banking.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
-                    banking.cross(alt)
-                }
-            };
-            oriented(m, sighting, banking)
-        }
+        2 => oriented_by_banking(m, a, b),
         _ => oriented(m, a, b),
     }
 }

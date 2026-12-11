@@ -100,10 +100,23 @@ impl Environment {
         for &g in &active.graphic_sectors {
             vis.insert(g);
         }
-        // Keep virtual sectors (sky domes / backdrop layers) visible.
-        for s in &self.sectors {
-            if s.is_virtual {
-                vis.insert(s.node);
+        // Respect each sector's authored `graphic_sectors` when the level
+        // explicitly links virtual sectors (so zone-specific backdrop domes
+        // like `moor_19`'s underwater Céloche dome `lvl:0x27f818` do not slice
+        // into unrelated areas). Fall back to keeping all virtual sectors
+        // visible only if no real sector in the level lists any virtual sector
+        // or the active sector has an empty `graphic_sectors` list.
+        let level_links_virtual = self.sectors.iter().any(|s| {
+            !s.is_virtual
+                && s.graphic_sectors
+                    .iter()
+                    .any(|g| self.sectors.iter().any(|v| v.is_virtual && v.node == *g))
+        });
+        if active.graphic_sectors.is_empty() || !level_links_virtual {
+            for s in &self.sectors {
+                if s.is_virtual {
+                    vis.insert(s.node);
+                }
             }
         }
         Some(vis)
@@ -117,5 +130,50 @@ impl Environment {
         let inside = |s: &&SectorFog| s.fog.is_some() && eye.cmpge(s.lo).all() && eye.cmple(s.hi).all();
         let best = self.sectors.iter().filter(inside).max_by(|a, b| a.priority.cmp(&b.priority).then(volume(b).total_cmp(&volume(a))));
         best.or_else(|| self.sectors.iter().filter(|s| s.fog.is_some()).max_by(|a, b| volume(a).total_cmp(&volume(b)))).and_then(|s| s.fog)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use r3_data::install;
+    use r3_data::level::Level;
+
+    #[test]
+    fn moor_19_virtual_underwater_dome_culled_at_entrance() {
+        let Some(root) = install::guess() else { return };
+        let Some(dir) = install::data_dir(&root) else { return };
+        let level = Level::load(&dir, "moor_19").unwrap();
+        let sectors = Sector::read_all(&level.memory, &level.scene).unwrap();
+        let env = Environment::new(&sectors);
+
+        // Find the virtual underwater arena backdrop (`lvl:0x27f818`) and
+        // entrance skybox (`lvl:0x25fcc4`) by their scene node addresses.
+        let find_node = |off: u32| {
+            level
+                .scene
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, n)| n.at.offset == off)
+                .map(|(i, _)| i)
+        };
+        let underwater_dome = find_node(0x27f818).expect("underwater virtual sector lvl:0x27f818");
+        let entrance_sky = find_node(0x25fcc4).expect("entrance sky virtual sector lvl:0x25fcc4");
+
+        // Near `XAP_Barrel` in the entrance area: underwater dome must NOT be
+        // visible (otherwise it slices across the grass as a cyan wall), while
+        // the entrance skybox stays visible.
+        let vis_entrance = env
+            .visible_sectors(Vec3::new(239.9, -191.0, -8.9), None)
+            .expect("entrance position should be inside a sector");
+        assert!(!vis_entrance.contains(&underwater_dome), "underwater backdrop dome must be culled at entrance");
+        assert!(vis_entrance.contains(&entrance_sky), "entrance skybox must remain visible at entrance");
+
+        // Inside the underwater Céloche arena: underwater dome MUST be visible.
+        let vis_underwater = env
+            .visible_sectors(Vec3::new(52.8, 54.0, -43.7), None)
+            .expect("underwater position should be inside a sector");
+        assert!(vis_underwater.contains(&underwater_dome), "underwater backdrop dome must stay visible underwater");
     }
 }
