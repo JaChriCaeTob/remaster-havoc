@@ -1577,15 +1577,26 @@ impl World {
             }
         }
         if actor.frame >= info.frames {
-            actor.action_ended = true;
             match info.next {
-                // the chain of states moves on by itself, whatever the scripts do
-                Some(next) => {
+                // Chaining into a different follow-up state starts that state
+                // at frame 0; only mark `action_ended` when a state loops onto
+                // itself or has no successor (so frame 0 of the next state
+                // doesn't spuriously fire `CheckAnimEnd()` / `CheckActionEnd()`).
+                Some(next) if next != state => {
                     actor.state = Some(next);
                     actor.frame = 0.0;
                     self.enter_zones(a, next);
                 }
-                None => actor.frame %= info.frames,
+                Some(next) => {
+                    actor.action_ended = true;
+                    actor.state = Some(next);
+                    actor.frame = 0.0;
+                    self.enter_zones(a, next);
+                }
+                None => {
+                    actor.action_ended = true;
+                    actor.frame %= info.frames;
+                }
             }
         }
         for (event_id, channel) in anim_sounds {

@@ -76,8 +76,9 @@ pub struct CharacterRuntime {
     /// The animation a smooth change of state blends from: (animation,
     /// frame, how far the state's has taken over).
     blend_from: Option<(u16, f32, f32)>,
-    /// Bitmask of channels hidden via `DeactivateChannel(0..64)`.
-    hidden_channels: u64,
+    /// Channels hidden via `DeactivateChannel(id)` (e.g. Rayman's hands on
+    /// channel `0x6f` = 111 during `intro_10` / `intro_15`).
+    hidden_channels: Option<Arc<HashSet<i16>>>,
     /// Per-channel transform overrides (`SetModuleAbsolutePosition`, `RotateModule*`, `ZoomModule`).
     channel_overrides: Option<Arc<HashMap<i16, ChannelOverride>>>,
     /// Alternate object table (`ChangeCurrentObjectTable`), or `None` for initial.
@@ -103,7 +104,7 @@ impl CharacterRuntime {
         internal_light: Option<(Vec3, Vec3, Vec3)>,
         sub_animations: &[(u16, f32, f32)],
         blend_from: Option<(u16, f32, f32)>,
-        hidden_channels: u64,
+        hidden_channels: Option<Arc<HashSet<i16>>>,
         channel_overrides: Option<Arc<HashMap<i16, ChannelOverride>>>,
         object_table: Option<Ptr>,
         object_swaps: Option<Arc<Vec<(u16, u16)>>>,
@@ -254,7 +255,7 @@ impl CharacterSceneData {
             internal_light: None,
             sub_animations: [None; MAX_SUB_ANIMATIONS],
             blend_from: None,
-            hidden_channels: 0,
+            hidden_channels: None,
             channel_overrides: None,
             object_table: None,
             object_swaps: None,
@@ -337,7 +338,7 @@ impl CharacterSceneData {
                 .map(|t| (&t.objects, &t.morph_targets))
                 .unwrap_or((&model.objects, &model.morph_targets));
             for (ci, channel) in pose.channels.iter().enumerate() {
-                if (0..64).contains(&channel.id) && (rt.hidden_channels & (1u64 << channel.id)) != 0 {
+                if rt.hidden_channels.as_deref().is_some_and(|h| h.contains(&channel.id)) {
                     continue;
                 }
                 let slot = channel.object.map(|mut o| {

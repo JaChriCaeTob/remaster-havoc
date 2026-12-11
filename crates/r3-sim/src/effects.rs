@@ -120,20 +120,25 @@ pub struct HudSprite {
     pub ttl: f32,
 }
 
-/// Script-driven cutscene health-bar tutorial widget (`LaunchAGO(10028)` /
-/// `LaunchAGO(10029)`, e.g. Murfy's HUD tutorial in `intro_15`).
+/// Script-driven cutscene score & combo meter widget (`LaunchAGO(10028)` /
+/// `LaunchAGO(10029)`, used by `YAM_GenGratificator` and Murfy's combo
+/// tutorial in `intro_15`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CineHealthBar {
+pub struct CineComboHud {
     /// Screen position in percent (`0..100`, `x` left-to-right, `y` top-to-bottom).
     pub x_pct: f32,
     pub y_pct: f32,
-    /// Scale percentage (`20` = normal HUD size, `40` = zoomed-in demo).
+    /// Scale percentage (`20` = normal HUD size, `40` = zoomed-in tutorial demo).
     pub scale: f32,
-    /// Animated current fill (`0..=max_hp`).
-    pub hp: f32,
-    /// Animated max capacity (`100` -> `150` during the tutorial refill).
-    pub max_hp: f32,
-    /// Remaining fill-flash highlight time in seconds.
+    /// Animated displayed score points (`0` -> `+50` -> `+50` -> `+50` -> reset).
+    pub score: f32,
+    /// Pending combo points accumulated during the active combo window.
+    pub combo_points: f32,
+    /// Combo timer gauge (`0.0..=1.0`, refills on each combo hit).
+    pub combo_fill: f32,
+    /// Whether the combo timer bar is currently active/visible.
+    pub combo_active: bool,
+    /// Remaining highlight flash time in seconds when points are awarded.
     pub flash: f32,
     /// Pulsing highlight active (`LaunchAGO(10029, ..., vec(2, 6, 0), ...)`).
     pub pulsing: bool,
@@ -148,8 +153,8 @@ pub struct Effects {
     pub particles: Vec<ParticleEffect>,
     /// 2D HUD icons/bars drawn by `LaunchAGO(125, ...)`.
     pub hud_sprites: Vec<HudSprite>,
-    /// Active cutscene tutorial health-bar overlay (`LaunchAGO(10028/10029)`).
-    pub cine_health_bar: Option<CineHealthBar>,
+    /// Active cutscene score & combo meter overlay (`LaunchAGO(10028/10029)`).
+    pub cine_combo_hud: Option<CineComboHud>,
     /// Screen fade amount (`0.0` clear .. `1.0` full black, driven by `LaunchAGO(262, ...)`).
     pub screen_fade: f32,
     pub screen_fade_target: f32,
@@ -166,7 +171,7 @@ impl Default for Effects {
             trail_classes: [TrailClass::new(10012, TrailLook::Across, 1.0 / 60.0), TrailClass::new(10014, TrailLook::Facing, 1.0 / 135.0)],
             particles: Vec::new(),
             hud_sprites: Vec::new(),
-            cine_health_bar: None,
+            cine_combo_hud: None,
             screen_fade: 0.0,
             screen_fade_target: 0.0,
             screen_fade_speed: 2.0,
@@ -261,46 +266,60 @@ impl Effects {
             return true;
         }
 
-        // Cutscene tutorial health bar (`LaunchAGO(10028)` & `LaunchAGO(10029)`):
+        // Score & combo meter (`LaunchAGO(10028)` & `LaunchAGO(10029)`):
         // `pos = (x_pct, y_pct, scale)`, `dir.x == 2` or `scale <= 0.5` hides it,
-        // `dir.x == 0` displays/updates it with `value` as HP fill delta.
+        // `dir.x == 0` displays/updates the score by `value` points; `10029`
+        // drives the attached combo timer bar (`dir = (0, -1, 0)` starts/refills,
+        // `dir = (2, 6, 0)` pulses, `dir = (1, 0, 0)` banks/ends the combo).
         if kind == 10028 {
             self.alloc_handle();
             if direction.x >= 1.5 || position.z <= 0.5 {
-                self.cine_health_bar = None;
+                self.cine_combo_hud = None;
             } else {
-                let bar = self.cine_health_bar.get_or_insert(CineHealthBar {
+                let hud = self.cine_combo_hud.get_or_insert(CineComboHud {
                     x_pct: position.x,
                     y_pct: position.y,
                     scale: position.z,
-                    hp: 50.0,
-                    max_hp: 100.0,
+                    score: 0.0,
+                    combo_points: 0.0,
+                    combo_fill: 0.0,
+                    combo_active: false,
                     flash: 0.0,
                     pulsing: false,
                 });
-                bar.x_pct = position.x;
-                bar.y_pct = position.y;
-                bar.scale = position.z;
+                hud.x_pct = position.x;
+                hud.y_pct = position.y;
+                hud.scale = position.z;
                 if value.abs() > 0.01 {
-                    let next = bar.hp + value;
-                    if next > bar.max_hp {
-                        bar.max_hp = next.min(200.0);
+                    hud.score = (hud.score + value).max(0.0);
+                    if value > 0.0 {
+                        hud.combo_points += value;
+                        hud.combo_fill = 1.0;
+                        hud.combo_active = true;
+                        hud.flash = 0.65;
+                    } else {
+                        hud.combo_points = 0.0;
+                        hud.combo_fill = 0.0;
+                        hud.combo_active = false;
                     }
-                    bar.hp = next.clamp(0.0, bar.max_hp);
-                    bar.flash = 0.65;
                 }
             }
             return true;
         }
         if kind == 10029 {
             self.alloc_handle();
-            if let Some(bar) = &mut self.cine_health_bar {
+            if let Some(hud) = &mut self.cine_combo_hud {
                 if direction.x >= 1.5 {
-                    bar.pulsing = true;
+                    hud.pulsing = true;
                 } else if direction.x >= 0.5 {
-                    bar.pulsing = false;
+                    hud.pulsing = false;
+                    hud.combo_active = false;
+                    hud.combo_points = 0.0;
+                    hud.combo_fill = 0.0;
                 } else if direction.y < 0.0 {
-                    bar.flash = 0.65;
+                    hud.combo_active = true;
+                    hud.combo_fill = 1.0;
+                    hud.flash = 0.65;
                 }
             }
             return true;
@@ -481,15 +500,19 @@ impl Effects {
             self.screen_fade = (self.screen_fade - fade_speed * dt).max(self.screen_fade_target);
         }
 
-        // Age finite-TTL 2D HUD sprites and decay tutorial health-bar flash.
+        // Age finite-TTL 2D HUD sprites and animate the cutscene combo meter.
         for s in &mut self.hud_sprites {
             if s.ttl.is_finite() {
                 s.ttl -= dt;
             }
         }
         self.hud_sprites.retain(|s| s.ttl > 0.0);
-        if let Some(bar) = &mut self.cine_health_bar {
-            bar.flash = (bar.flash - dt).max(0.0);
+        if let Some(hud) = &mut self.cine_combo_hud {
+            hud.flash = (hud.flash - dt).max(0.0);
+            if hud.combo_active && hud.combo_fill > 0.15 {
+                // Gentle visible countdown while the combo bar is active.
+                hud.combo_fill = (hud.combo_fill - dt * 0.12).max(0.15);
+            }
         }
 
         // Age 3D billboard particles.

@@ -33,7 +33,7 @@ pub use cheap::{CheapAura, CheapCharacter, CheapList};
 pub use cine::CinePlayer;
 pub use collider::Collider;
 pub use controls::Controls;
-pub use effects::{CineHealthBar, Effects, HudSprite, ParticleEffect};
+pub use effects::{CineComboHud, Effects, HudSprite, ParticleEffect};
 pub use game_flow::{GameFlow, HudSnapshot, HudText, MenuRequest, SaveState, TextAlign};
 pub use sound::{SoundCategory, SoundCommand, SoundState};
 pub use subanim::{SubAnim, SubAnimInfo};

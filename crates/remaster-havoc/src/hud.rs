@@ -10,7 +10,7 @@
 //! - full-screen fade veil (`LaunchAGO(262)`).
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
-use r3_sim::{CineHealthBar, HudSnapshot, TextAlign};
+use r3_sim::{CineComboHud, HudSnapshot, TextAlign};
 
 use crate::ui::theme::{ACCENT, BERRY, LILAC, MIST, NIGHT_DEEP, body, display, semibold};
 
@@ -30,12 +30,12 @@ pub fn draw(
         draw_score_and_cages(painter, screen, hud);
     }
 
-    // 1b. Cutscene tutorial health bar (`LaunchAGO(10028/10029)` — shown during
-    // cinemascope or when scaled up for Murfy's HUD tutorial; during normal
-    // gameplay `draw_health_bar` already renders the corner health bar).
-    if let Some(bar) = hud.cine_health_bar {
-        if cinemascope || bar.scale > 22.0 {
-            draw_cine_health_bar(painter, screen, bar);
+    // 1b. Cutscene score & combo meter tutorial (`LaunchAGO(10028/10029)` —
+    // shown during cinemascope or when scaled up for Murfy's combo tutorial in
+    // `intro_15`; during normal play `draw_score_and_cages` renders the HUD).
+    if let Some(combo) = hud.cine_combo_hud {
+        if cinemascope || combo.scale > 22.0 {
+            draw_cine_combo_hud(painter, screen, combo);
         }
     }
 
@@ -116,60 +116,75 @@ fn safe_16_9_rect(screen: Rect) -> Rect {
     }
 }
 
-fn draw_cine_health_bar(painter: &egui::Painter, screen: Rect, bar: CineHealthBar) {
+fn draw_cine_combo_hud(painter: &egui::Painter, screen: Rect, combo: CineComboHud) {
     let safe = safe_16_9_rect(screen);
-    let scale = (bar.scale / 20.0).clamp(0.6, 2.5);
-    let w = 236.0 * scale;
-    let h = 44.0 * scale;
-    let x = safe.min.x + (bar.x_pct / 100.0).clamp(0.02, 0.92) * safe.width();
-    let y = safe.min.y + (bar.y_pct / 100.0).clamp(0.04, 0.88) * safe.height();
+    let scale = (combo.scale / 20.0).clamp(0.65, 2.5);
+    let w = 248.0 * scale;
+    let h = if combo.combo_active { 62.0 * scale } else { 44.0 * scale };
+    let x = safe.min.x + (combo.x_pct / 100.0).clamp(0.02, 0.92) * safe.width();
+    let y = safe.min.y + (combo.y_pct / 100.0).clamp(0.04, 0.88) * safe.height();
     let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
-    let ratio = if bar.max_hp > 0.0 { (bar.hp / bar.max_hp).clamp(0.0, 1.0) } else { 0.0 };
 
-    let bg = Color32::from_rgba_unmultiplied(18, 14, 34, 215);
-    let border = if bar.flash > 0.05 || bar.pulsing {
-        Color32::from_rgba_unmultiplied(255, 224, 110, 210)
+    let bg = Color32::from_rgba_unmultiplied(20, 14, 38, 220);
+    let border = if combo.flash > 0.05 || combo.pulsing || combo.combo_active {
+        Color32::from_rgba_unmultiplied(255, 214, 96, 225)
     } else {
         Color32::from_rgba_unmultiplied(255, 255, 255, 55)
     };
     let rounding = CornerRadius::same((12.0 * scale).round().clamp(8.0, 24.0) as u8);
     painter.rect_filled(card, rounding, bg);
-    painter.rect_stroke(card, rounding, Stroke::new(if bar.pulsing { 2.5 } else { 1.5 }, border), egui::StrokeKind::Inside);
+    painter.rect_stroke(card, rounding, Stroke::new(if combo.pulsing { 2.5 } else { 1.5 }, border), egui::StrokeKind::Inside);
 
     let pad_x = 12.0 * scale;
     painter.text(
-        Pos2::new(card.min.x + pad_x, card.min.y + 11.0 * scale),
+        Pos2::new(card.min.x + pad_x, card.min.y + 13.0 * scale),
         Align2::LEFT_CENTER,
-        "HEALTH",
+        "SCORE",
         semibold((11.0 * scale).clamp(11.0, 22.0)),
         LILAC,
     );
+    let score_col = if combo.flash > 0.15 {
+        Color32::from_rgb(255, 240, 160)
+    } else {
+        ACCENT
+    };
     painter.text(
-        Pos2::new(card.max.x - pad_x, card.min.y + 11.0 * scale),
+        Pos2::new(card.max.x - pad_x, card.min.y + 13.0 * scale),
         Align2::RIGHT_CENTER,
-        format!("{}/{}", bar.hp.round() as i32, bar.max_hp.round() as i32),
-        semibold((12.0 * scale).clamp(12.0, 24.0)),
-        MIST,
+        format!("{}", combo.score.round() as i32),
+        semibold((15.0 * scale).clamp(15.0, 30.0)),
+        score_col,
     );
 
-    let bar_bg = Rect::from_min_max(
-        Pos2::new(card.min.x + pad_x, card.min.y + 24.0 * scale),
-        Pos2::new(card.max.x - pad_x, card.max.y - 9.0 * scale),
-    );
+    let bar_y0 = card.min.y + 27.0 * scale;
+    let bar_y1 = card.min.y + 38.0 * scale;
+    let bar_bg = Rect::from_min_max(Pos2::new(card.min.x + pad_x, bar_y0), Pos2::new(card.max.x - pad_x, bar_y1));
     let inner_r = CornerRadius::same((5.0 * scale).round().clamp(4.0, 12.0) as u8);
     painter.rect_filled(bar_bg, inner_r, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
-    if ratio > 0.0 {
-        let fill = Rect::from_min_max(bar_bg.min, Pos2::new(bar_bg.min.x + bar_bg.width() * ratio, bar_bg.max.y));
-        let col = if bar.flash > 0.2 {
-            Color32::from_rgb(138, 248, 186)
-        } else if ratio > 0.55 {
-            Color32::from_rgb(76, 214, 142)
-        } else if ratio > 0.25 {
-            Color32::from_rgb(245, 189, 66)
+    let fill_ratio = if combo.combo_active { combo.combo_fill.clamp(0.0, 1.0) } else { 0.0 };
+    if fill_ratio > 0.0 {
+        let fill = Rect::from_min_max(bar_bg.min, Pos2::new(bar_bg.min.x + bar_bg.width() * fill_ratio, bar_bg.max.y));
+        let col = if combo.flash > 0.2 {
+            Color32::from_rgb(255, 244, 150)
         } else {
-            BERRY
+            Color32::from_rgb(255, 186, 56)
         };
         painter.rect_filled(fill, inner_r, col);
+    }
+
+    if combo.combo_active {
+        let badge = if combo.combo_points > 0.5 {
+            format!("COMBO  +{}", combo.combo_points.round() as i32)
+        } else {
+            "COMBO".to_owned()
+        };
+        painter.text(
+            Pos2::new(card.center().x, card.max.y - 11.0 * scale),
+            Align2::CENTER_CENTER,
+            badge,
+            semibold((12.0 * scale).clamp(12.0, 24.0)),
+            Color32::from_rgb(255, 214, 96),
+        );
     }
 }
 

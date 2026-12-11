@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use r3_data::level::ai::{Ai, NodeKind, Tree};
 
-use crate::effects::{CineHealthBar, HudSprite};
+use crate::effects::{CineComboHud, HudSprite};
 use crate::interp::Cx;
 use crate::value::Value;
 use crate::world::{ActorId, World};
@@ -135,7 +135,7 @@ pub struct HudSnapshot {
     pub target_hp_max: i32,
     pub texts: Vec<HudText>,
     pub sprites: Vec<HudSprite>,
-    pub cine_health_bar: Option<CineHealthBar>,
+    pub cine_combo_hud: Option<CineComboHud>,
     pub screen_fade: f32,
 }
 
@@ -399,7 +399,7 @@ impl World {
             target_hp_max,
             texts,
             sprites: self.effects.hud_sprites.clone(),
-            cine_health_bar: self.effects.cine_health_bar,
+            cine_combo_hud: self.effects.cine_combo_hud,
             screen_fade: self.effects.screen_fade,
         }
     }

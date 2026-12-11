@@ -575,8 +575,8 @@ fn intro_15_cutscene_camera_audio_hud_and_gameplay_transition() {
             }
         }
         let hud = world.hud_snapshot();
-        if let Some(bar) = hud.cine_health_bar {
-            max_bar_scale = max_bar_scale.max(bar.scale);
+        if let Some(combo) = hud.cine_combo_hud {
+            max_bar_scale = max_bar_scale.max(combo.scale);
         }
         if !hud.texts.is_empty() {
             saw_texts = true;
@@ -632,7 +632,11 @@ fn intro_15_cutscene_camera_audio_hud_and_gameplay_transition() {
     );
     assert!(
         max_bar_scale >= 35.0,
-        "Murfy's health-bar tutorial HUD should appear and zoom in (max scale {max_bar_scale:.1})"
+        "Murfy's combo-meter tutorial HUD should appear and zoom in (max scale {max_bar_scale:.1})"
+    );
+    assert!(
+        world.actors[ray].hidden_channels.contains(&0x6f),
+        "Rayman's hands (channel 0x6f = 111) must stay hidden after intro_15 opening cutscene until Globox returns them"
     );
     assert!(saw_texts && saw_sprites, "intro_15 should display JffTxt and LaunchAGO(125) HUD panels");
     let exit_tick = exited_at.expect("intro_15 should exit cutscene cleanly into gameplay");
@@ -711,4 +715,65 @@ fn swamp_60_cutscene_camera_and_no_origin_teleport() {
     }
     let moved = world.actors[ray].position().distance(start_pos);
     assert!(moved > 1.0, "Rayman should respond to stick movement after swamp_60 cutscene (moved {moved:.2}u)");
+}
+
+#[test]
+fn rayman_bored_idle_plays_once_and_returns_to_standing_in_wood_10_and_intro_15() {
+    let Some(dir) = data() else { return };
+
+    // wood_10: Rayman triggers bored idle `state159` after ~20s, plays it once,
+    // and returns cleanly to `state0` (instead of looping `state159` forever).
+    let lvl = Level::load(&dir, "wood_10").expect("load wood_10");
+    let chars = Characters::read(&lvl).expect("read characters");
+    let ai = std::sync::Arc::new(Ai::read(&lvl).expect("read ai"));
+    let mut world = World::new(&lvl, ai, &chars);
+    let ray = world.main_actor.expect("Rayman actor");
+    let rc = chars.characters.iter().find(|c| c.node == world.actors[ray].node).expect("Rayman char");
+
+    let mut entered_159 = false;
+    let mut returned_to_0 = false;
+    for _ in 0..2400 {
+        world.step(1.0 / 60.0);
+        let idx = world.actors[ray].state.and_then(|p| rc.states.get(&p)).map(|s| s.index);
+        if idx == Some(159) {
+            entered_159 = true;
+        } else if entered_159 && idx == Some(0) {
+            returned_to_0 = true;
+            break;
+        }
+    }
+    assert!(entered_159, "Rayman should trigger bored idle state159 in wood_10");
+    assert!(returned_to_0, "Rayman must return from bored idle state159 to standing state0 instead of looping");
+
+    // intro_15: after the opening cutscene, Rayman triggers his multi-part
+    // bored idle (`197 -> 199 -> 196 -> 201 -> 200 -> 198`) and returns to `state0`,
+    // while keeping his hands hidden (channel `0x6f` = 111) until Globox is freed.
+    let lvl15 = Level::load(&dir, "intro_15").expect("load intro_15");
+    let ch15 = Characters::read(&lvl15).expect("read characters");
+    let ai15 = std::sync::Arc::new(Ai::read(&lvl15).expect("read ai"));
+    let mut w15 = World::new(&lvl15, ai15, &ch15);
+    let r15 = w15.main_actor.expect("Rayman actor");
+    let rc15 = ch15.characters.iter().find(|c| c.node == w15.actors[r15].node).expect("Rayman char");
+
+    let mut saw_197 = false;
+    let mut saw_198 = false;
+    let mut returned_15 = false;
+    for _ in 0..7200 {
+        w15.step(1.0 / 60.0);
+        let idx = w15.actors[r15].state.and_then(|p| rc15.states.get(&p)).map(|s| s.index);
+        if idx == Some(197) {
+            saw_197 = true;
+        } else if saw_197 && idx == Some(198) {
+            saw_198 = true;
+        } else if saw_198 && idx == Some(0) {
+            returned_15 = true;
+            break;
+        }
+    }
+    assert!(saw_197 && saw_198, "Rayman should play the full bored idle chain including final state198 in intro_15");
+    assert!(returned_15, "Rayman must return from state198 to standing state0 in intro_15");
+    assert!(
+        w15.actors[r15].hidden_channels.contains(&0x6f),
+        "Rayman's hands (channel 0x6f) must remain hidden in intro_15 before freeing Globox"
+    );
 }

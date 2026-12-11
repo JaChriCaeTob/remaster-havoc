@@ -1124,12 +1124,7 @@ impl LevelScene {
                 let light = &actor.internal_light;
                 let internal = (light.mode != 0).then_some((light.ambient, light.direction, light.color));
                 let subs = world.display_sub_animations(a, self.sim_time);
-                let mut hidden_mask = 0u64;
-                for &ch in &actor.hidden_channels {
-                    if (0..64).contains(&ch) {
-                        hidden_mask |= 1u64 << ch;
-                    }
-                }
+                let hidden = (!actor.hidden_channels.is_empty()).then(|| std::sync::Arc::new(actor.hidden_channels.clone()));
                 let overrides = (!actor.channel_overrides.is_empty()).then(|| std::sync::Arc::new(actor.channel_overrides.clone()));
                 let swaps = (!actor.object_swaps.is_empty()).then(|| std::sync::Arc::new(actor.object_swaps.clone()));
                 rt.set(
@@ -1140,7 +1135,7 @@ impl LevelScene {
                     internal,
                     &subs,
                     world.display_blend(a, self.sim_time),
-                    hidden_mask,
+                    hidden,
                     overrides,
                     actor.object_table,
                     swaps,

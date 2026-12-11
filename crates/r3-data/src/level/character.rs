@@ -319,8 +319,8 @@ fn read_states(mem: &Memory, family: Ptr) -> Result<HashMap<Ptr, State>> {
         let next_in_family = c.ptr()?;
         let anim_ref = c.ptr()?;
         let next = loose_ptr(mem, s.add(0x20));
-        let custom_bits = mem.cursor(s.add(0x30)).u8()?;
         let speed = mem.cursor(s.add(0x31)).u8()?;
+        let custom_bits = mem.cursor(s.add(0x33)).u8()?;
         let animation = match anim_ref {
             Some(r) => Some(mem.cursor(r.add(0x0C)).u16()?),
             None => None,
