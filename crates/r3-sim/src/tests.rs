@@ -1608,3 +1608,37 @@ fn score_popup_10027_and_combo_hud_gratificator() {
     assert!(snap.score_popups[0].position.z > 3.0, "ScorePopup must float upward");
     assert!(w.effects.particles.is_empty(), "LaunchAGO(10027) must NOT spawn a raw sprite-sheet ParticleEffect");
 }
+
+#[test]
+fn is_sound_playing_tracks_active_voices_and_prevents_dialogue_spam() {
+    let ev = || T(Node { param: 0x0047_006e, ptr: None, kind: NodeKind::SoundEventRef, indent: 0 }, vec![]);
+    // Same pattern as `NIN_m_CagouCine_Intro17` and `NIK_m_MurfyIntro17`:
+    // only emit the voice line if `!IsSoundPlaying(ev)`.
+    let mut body = branch(
+        "If",
+        cond("Cond_Not", vec![func("IsSoundPlaying", vec![ev()])]),
+        vec![
+            proc("SND_SendVoiceRequest", vec![ev()]),
+            op("Operator_PlusPlusAffect", vec![var(0)]),
+        ],
+        None,
+    );
+    body.push(set(var(1), func("IsSoundPlaying", vec![ev()])));
+    let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Int, DsgType::Boolean]);
+
+    // Tick 1: voice starts once; same-tick IsSoundPlaying(ev) is immediately true.
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), Value::Int(1));
+    assert_eq!(v(&w, 0, 1), Value::Bool(true));
+
+    // Host reports the voice is still playing -> subsequent ticks MUST NOT re-trigger it!
+    w.set_sound_playback_state(true, false, &[0x0047_006e], &[1]);
+    ticks(&mut w, 5);
+    assert_eq!(v(&w, 0, 0), Value::Int(1), "IsSoundPlaying must stay true while voice plays");
+    assert_eq!(v(&w, 0, 1), Value::Bool(true));
+
+    // Host reports voice finished -> next tick can trigger again.
+    w.set_sound_playback_state(false, false, &[], &[]);
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), Value::Int(2));
+}

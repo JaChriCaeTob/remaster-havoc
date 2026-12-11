@@ -290,7 +290,7 @@ impl Effects {
                 if self.score_popups.len() >= 32 {
                     self.score_popups.remove(0);
                 }
-                self.score_popups.push(ScorePopup { position, points, age: 0.0, lifetime: 1.15 });
+                self.score_popups.push(ScorePopup { position, points, age: 0.0, lifetime: 1.45 });
             }
             return true;
         }
@@ -595,7 +595,7 @@ impl Effects {
         // Age 3D floating score popups (gently float upward as they fade).
         for sp in &mut self.score_popups {
             sp.age += dt;
-            sp.position.z += 1.35 * dt;
+            sp.position.z += 1.15 * dt;
         }
         self.score_popups.retain(|sp| sp.age < sp.lifetime);
 

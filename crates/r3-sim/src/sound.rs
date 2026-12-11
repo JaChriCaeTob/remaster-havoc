@@ -98,6 +98,14 @@ pub struct SoundState {
     voice_playing: bool,
     music_playing: bool,
     voice_fallback_timer: f32,
+    /// Currently playing event IDs -> remaining headless fallback timer (secs).
+    /// When `external_driver` is true, synced from the live audio mixer + pending
+    /// decode queue each frame so `IsSoundPlaying(ev)` is accurate for voices & SFX.
+    active_events: HashMap<u32, f32>,
+    /// Currently playing request handles -> remaining headless fallback timer.
+    active_handles: HashMap<i32, f32>,
+    /// Most recently started voice event ID (cleared on `SND_StopVoice`).
+    last_voice_event: Option<u32>,
     pending: Vec<SoundCommand>,
     /// Total play commands emitted (for diagnostics & tests).
     pub events_emitted: u64,
@@ -126,6 +134,9 @@ impl Default for SoundState {
             voice_playing: false,
             music_playing: false,
             voice_fallback_timer: 0.0,
+            active_events: HashMap::new(),
+            active_handles: HashMap::new(),
+            last_voice_event: None,
             pending: Vec::new(),
             events_emitted: 0,
         }
@@ -139,11 +150,38 @@ impl SoundState {
     }
 
     /// Update playback status from a live audio backend so script queries
-    /// (`SND_IsVoicePlaying`, `SND_IsMusicPlaying`) match real playback.
+    /// (`SND_IsVoicePlaying`, `SND_IsMusicPlaying`, `IsSoundPlaying`,
+    /// `SND_GetSend*RequestHandleState`) match real playback.
     pub fn set_playback_status(&mut self, voice_playing: bool, music_playing: bool) {
         self.external_driver = true;
         self.voice_playing = voice_playing;
         self.music_playing = music_playing;
+    }
+
+    /// Full playback sync including all active DARE event IDs and request handles
+    /// from the live mixer and pending decode queue.
+    pub fn set_playback_state(
+        &mut self,
+        voice_playing: bool,
+        music_playing: bool,
+        active_events: &[u32],
+        active_handles: &[i32],
+    ) {
+        self.external_driver = true;
+        self.voice_playing = voice_playing;
+        self.music_playing = music_playing;
+        self.active_events.clear();
+        for &ev in active_events {
+            if is_valid_event_id(ev) {
+                self.active_events.insert(ev, 1.0);
+            }
+        }
+        self.active_handles.clear();
+        for &h in active_handles {
+            if h > 0 {
+                self.active_handles.insert(h, 1.0);
+            }
+        }
     }
 
     pub fn is_voice_playing(&self) -> bool {
@@ -154,12 +192,29 @@ impl SoundState {
         self.music_playing
     }
 
+    pub fn is_event_playing(&self, event_id: u32) -> bool {
+        is_valid_event_id(event_id)
+            && (self.active_events.contains_key(&event_id)
+                || self.current_music == Some(event_id)
+                || self.current_ambiance == Some(event_id))
+    }
+
     pub(crate) fn tick(&mut self, dt: f32) {
-        if !self.external_driver && self.voice_fallback_timer > 0.0 {
-            self.voice_fallback_timer = (self.voice_fallback_timer - dt).max(0.0);
-            if self.voice_fallback_timer == 0.0 {
-                self.voice_playing = false;
+        if !self.external_driver {
+            if self.voice_fallback_timer > 0.0 {
+                self.voice_fallback_timer = (self.voice_fallback_timer - dt).max(0.0);
+                if self.voice_fallback_timer == 0.0 {
+                    self.voice_playing = false;
+                }
             }
+            self.active_events.retain(|_, ttl| {
+                *ttl -= dt;
+                *ttl > 0.0
+            });
+            self.active_handles.retain(|_, ttl| {
+                *ttl -= dt;
+                *ttl > 0.0
+            });
         }
     }
 
@@ -194,6 +249,11 @@ impl SoundState {
                 self.current_ambiance = Some(event_id);
             }
             SoundCategory::Voice => {
+                if let Some(prev) = self.last_voice_event.replace(event_id) {
+                    if prev != event_id {
+                        self.active_events.remove(&prev);
+                    }
+                }
                 self.voice_playing = true;
                 if !self.external_driver {
                     // Fallback duration for headless runs without an audio backend.
@@ -202,6 +262,15 @@ impl SoundState {
             }
             _ => {}
         }
+        // Record immediately so same-tick `IsSoundPlaying(ev)` / handle queries
+        // observe the newly launched sound before the host audio tick runs.
+        let fallback_ttl = match category {
+            SoundCategory::Voice => 0.5,
+            SoundCategory::Music | SoundCategory::Ambiance => 3600.0,
+            _ => 0.25,
+        };
+        self.active_events.insert(event_id, fallback_ttl);
+        self.active_handles.insert(handle, fallback_ttl);
         let rolloff = matches!(category, SoundCategory::Sound | SoundCategory::Voice).then_some(self.rolloff);
         self.pending.push(SoundCommand::Play {
             handle,
@@ -258,6 +327,18 @@ impl World {
         self.sound.set_playback_status(voice_playing, music_playing);
     }
 
+    /// Sync full live audio playback state (active buses, playing DARE event
+    /// IDs, and active request handles) from the host audio engine.
+    pub fn set_sound_playback_state(
+        &mut self,
+        voice_playing: bool,
+        music_playing: bool,
+        active_events: &[u32],
+        active_handles: &[i32],
+    ) {
+        self.sound.set_playback_state(voice_playing, music_playing, active_events, active_handles);
+    }
+
     pub(crate) fn sound_condition(&self, name: &str, args: &[Value]) -> Option<bool> {
         let b = match name {
             "SND_IsInStereoMode" => self.sound.stereo,
@@ -274,20 +355,22 @@ impl World {
             "SND_GetSoundHandle" => Value::Int(self.sound.last_handle),
             "IsSoundPlaying" => {
                 let ev = args.first().map_or(u32::MAX, event_id_of);
-                let playing = is_valid_event_id(ev)
-                    && (self.sound.current_music == Some(ev) || self.sound.current_ambiance == Some(ev));
-                Value::Bool(playing)
+                Value::Bool(self.sound.is_event_playing(ev))
             }
             "SND_GetSendSoundRequestHandleState"
             | "SND_GetSendVoiceRequestHandleState"
             | "SND_GetSendMusicRequestHandleState"
             | "SND_GetSendAmbianceRequestHandleState"
             | "SND_GetSendMenuSndRequestHandleState" => {
-                // 0 = finished/idle; voice/music report 1 when active.
-                let active = match name {
-                    "SND_GetSendVoiceRequestHandleState" => self.sound.voice_playing,
-                    "SND_GetSendMusicRequestHandleState" => self.sound.music_playing,
-                    _ => false,
+                let handle = args.first().map_or(0, |v| v.int());
+                let active = if handle > 0 {
+                    self.sound.active_handles.contains_key(&handle)
+                } else {
+                    match name {
+                        "SND_GetSendVoiceRequestHandleState" => self.sound.voice_playing,
+                        "SND_GetSendMusicRequestHandleState" => self.sound.music_playing,
+                        _ => false,
+                    }
                 };
                 Value::Int(if active { 1 } else { 0 })
             }
@@ -359,15 +442,22 @@ impl World {
             "SND_StopVoice" | "SND_StopLipsChannel" | "SND_StopLipsChannelAuto" => {
                 self.sound.voice_playing = false;
                 self.sound.voice_fallback_timer = 0.0;
+                if let Some(ev) = self.sound.last_voice_event.take() {
+                    self.sound.active_events.remove(&ev);
+                }
                 self.sound.pending.push(SoundCommand::StopCategory(SoundCategory::Voice));
             }
             "SND_StopMusic" => {
                 self.sound.music_playing = false;
-                self.sound.current_music = None;
+                if let Some(ev) = self.sound.current_music.take() {
+                    self.sound.active_events.remove(&ev);
+                }
                 self.sound.pending.push(SoundCommand::StopCategory(SoundCategory::Music));
             }
             "SND_StopAmbiance" => {
-                self.sound.current_ambiance = None;
+                if let Some(ev) = self.sound.current_ambiance.take() {
+                    self.sound.active_events.remove(&ev);
+                }
                 self.sound.pending.push(SoundCommand::StopCategory(SoundCategory::Ambiance));
             }
             "SND_StopMenuSnd" => self.sound.pending.push(SoundCommand::StopCategory(SoundCategory::Menu)),
@@ -377,6 +467,9 @@ impl World {
                 self.sound.voice_fallback_timer = 0.0;
                 self.sound.current_music = None;
                 self.sound.current_ambiance = None;
+                self.sound.last_voice_event = None;
+                self.sound.active_events.clear();
+                self.sound.active_handles.clear();
                 self.sound.pending.push(SoundCommand::StopAll);
             }
 

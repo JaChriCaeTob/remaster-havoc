@@ -335,10 +335,10 @@ fn draw_score_popups(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot, v
         if a < 4 {
             continue;
         }
-        // Subtle elastic pop-in scale right when the gem is collected.
-        let pop = if t < 0.14 { 0.85 + (t / 0.14) * 0.30 } else { 1.15 - ((t - 0.14) / 0.20).min(1.0) * 0.15 };
-        let base_px = if popup.points >= 100 { 26.0 } else if popup.points >= 30 { 22.0 } else { 19.0 };
-        let font = display((base_px * pop).clamp(15.0, 34.0));
+        // Bold elastic pop-in scale so floating gem scores are immediately legible.
+        let pop = if t < 0.14 { 0.88 + (t / 0.14) * 0.28 } else { 1.16 - ((t - 0.14) / 0.22).min(1.0) * 0.14 };
+        let base_px = if popup.points >= 100 { 46.0 } else if popup.points >= 30 { 40.0 } else { 34.0 };
+        let font = display((base_px * pop).clamp(28.0, 56.0));
         let label = if popup.points > 0 { format!("+{}", popup.points) } else { format!("{}", popup.points) };
 
         let fg = if popup.points >= 100 {
@@ -348,9 +348,19 @@ fn draw_score_popups(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot, v
         } else {
             Color32::from_rgba_unmultiplied(255, 242, 136, a)
         };
-        let outline = Color32::from_rgba_unmultiplied(18, 10, 28, ((alpha * 0.92) * 255.0) as u8);
+        let outline = Color32::from_rgba_unmultiplied(16, 8, 26, ((alpha * 0.95) * 255.0) as u8);
         let pos = Pos2::new(sx, sy);
-        for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5), (1.5, 2.0)] {
+        for (dx, dy) in [
+            (-2.5, 0.0),
+            (2.5, 0.0),
+            (0.0, -2.5),
+            (0.0, 2.5),
+            (-1.8, -1.8),
+            (1.8, -1.8),
+            (-1.8, 1.8),
+            (1.8, 1.8),
+            (2.5, 3.5),
+        ] {
             painter.text(Pos2::new(pos.x + dx, pos.y + dy), Align2::CENTER_CENTER, &label, font.clone(), outline);
         }
         painter.text(pos, Align2::CENTER_CENTER, &label, font, fg);

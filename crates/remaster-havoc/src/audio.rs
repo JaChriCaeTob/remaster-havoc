@@ -1,10 +1,15 @@
 //! Native audio playback for Rayman 3's DARE sound banks and archives.
 //!
 //! Runs a stereo software mixer on `cpal`'s default output device with:
+//! - lock-free command delivery to the realtime audio callback (the callback
+//!   exclusively owns [`MixerState`], eliminating `try_lock` buffer dropouts),
 //! - linear-interpolation resampling to the device sample rate,
 //! - 3D positional panning and distance rolloff for SFX and voices,
 //! - smooth crossfades for music and ambiance themes (including multi-part
 //!   `CProgramResData` playlists),
+//! - duplicate voice/looping-SFX suppression and stale-decode cancellation,
+//! - live playback status sync (`SND_IsVoicePlaying`, `SND_IsMusicPlaying`,
+//!   `IsSoundPlaying`, and handle states) back into `r3_sim::World`,
 //! - background decoding of `Data.hst` ADPCM streams so the render loop never
 //!   stutters, and
 //! - graceful silent fallback when no audio device is available (e.g. headless
@@ -13,8 +18,8 @@
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_4;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -29,12 +34,14 @@ const MAX_VOICES: usize = 48;
 
 #[derive(Clone)]
 struct PlaylistSegment {
+    wav_uuid: Uuid,
     audio: Arc<DecodedAudio>,
     gain_linear: f32,
     looping: bool,
 }
 
 struct Voice {
+    handle: i32,
     event_id: u32,
     target_uuid: Uuid,
     category: SoundCategory,
@@ -62,6 +69,37 @@ impl Voice {
     }
 }
 
+/// Snapshot of active mixer state published by the audio callback for the main
+/// thread to sync back into `r3_sim::World`.
+#[derive(Clone, Default)]
+struct AudioSnapshot {
+    voice_playing: bool,
+    music_playing: bool,
+    /// Non-fading active `(event_id, handle, category)` entries.
+    active: Vec<(u32, i32, SoundCategory)>,
+}
+
+/// Lock-free commands sent from the main thread and decode worker to the
+/// realtime audio callback that exclusively owns [`MixerState`].
+enum MixerOp {
+    AddVoice(Voice),
+    StopTarget { target: Uuid, actor: Option<ActorId> },
+    StopCategory(SoundCategory),
+    StopActor(ActorId),
+    StopAll,
+    SetVolume { category: SoundCategory, volume: f32 },
+    SetPaused { category: Option<SoundCategory>, paused: bool },
+    SetPrevMusicFadeOut(f32),
+    SetStereo(bool),
+    SetUserSettings(AudioSettings),
+    UpdateFrame {
+        listener_pos: Vec3,
+        listener_right: Vec3,
+        fast_forward: bool,
+        actor_positions: Vec<(ActorId, Vec3)>,
+    },
+}
+
 struct MixerState {
     sample_rate: f32,
     voices: Vec<Voice>,
@@ -76,13 +114,12 @@ struct MixerState {
     user: AudioSettings,
     /// Temporary mute while fast-forwarding a cutscene.
     fast_forward_muted: bool,
-    /// Live status flags read by the main thread to update `World`.
-    voice_playing: Arc<AtomicBool>,
-    music_playing: Arc<AtomicBool>,
+    /// Shared status snapshot updated via non-blocking `try_lock`.
+    snapshot: Arc<Mutex<AudioSnapshot>>,
 }
 
 impl MixerState {
-    fn new(sample_rate: f32, user: AudioSettings, voice_playing: Arc<AtomicBool>, music_playing: Arc<AtomicBool>) -> Self {
+    fn new(sample_rate: f32, user: AudioSettings, snapshot: Arc<Mutex<AudioSnapshot>>) -> Self {
         Self {
             sample_rate,
             voices: Vec::with_capacity(MAX_VOICES),
@@ -94,8 +131,7 @@ impl MixerState {
             prev_music_fade_out: 1.0,
             user,
             fast_forward_muted: false,
-            voice_playing,
-            music_playing,
+            snapshot,
         }
     }
 
@@ -122,9 +158,89 @@ impl MixerState {
         (self.user.master * user_cat * self.script_volumes[Self::cat_index(cat)]).clamp(0.0, 2.0)
     }
 
+    fn apply_op(&mut self, op: MixerOp) {
+        match op {
+            MixerOp::AddVoice(voice) => self.add_voice(voice),
+            MixerOp::StopTarget { target, actor } => {
+                for v in &mut self.voices {
+                    let target_matches = v.target_uuid == target || v.playlist.iter().any(|s| s.wav_uuid == target);
+                    if target_matches && (actor.is_none() || v.actor == actor || v.actor.is_none()) {
+                        v.start_fade_out(0.06);
+                    }
+                }
+            }
+            MixerOp::StopCategory(cat) => {
+                let fade = if matches!(cat, SoundCategory::Music | SoundCategory::Ambiance) {
+                    self.prev_music_fade_out.clamp(0.1, 2.0)
+                } else {
+                    0.05
+                };
+                for v in &mut self.voices {
+                    if v.category == cat {
+                        v.start_fade_out(fade);
+                    }
+                }
+            }
+            MixerOp::StopActor(actor) => {
+                for v in &mut self.voices {
+                    if v.actor == Some(actor) && (v.loop_playlist || v.playlist.iter().any(|s| s.looping)) {
+                        v.start_fade_out(0.06);
+                    }
+                }
+            }
+            MixerOp::StopAll => {
+                for v in &mut self.voices {
+                    v.start_fade_out(0.05);
+                }
+            }
+            MixerOp::SetVolume { category, volume } => {
+                self.script_volumes[Self::cat_index(category)] = volume.clamp(0.0, 1.0);
+            }
+            MixerOp::SetPaused { category, paused } => match category {
+                Some(c) => self.paused[Self::cat_index(c)] = paused,
+                None => self.paused = [paused; 5],
+            },
+            MixerOp::SetPrevMusicFadeOut(secs) => {
+                self.prev_music_fade_out = secs.clamp(0.05, 5.0);
+            }
+            MixerOp::SetStereo(stereo) => {
+                self.stereo = stereo;
+            }
+            MixerOp::SetUserSettings(user) => {
+                self.user = user;
+            }
+            MixerOp::UpdateFrame {
+                listener_pos,
+                listener_right,
+                fast_forward,
+                actor_positions,
+            } => {
+                self.fast_forward_muted = fast_forward;
+                if fast_forward {
+                    self.voices.retain(|v| matches!(v.category, SoundCategory::Music | SoundCategory::Ambiance));
+                }
+                self.listener_pos = listener_pos;
+                self.listener_right = listener_right.normalize_or(Vec3::X);
+                for v in &mut self.voices {
+                    if v.position.is_some() {
+                        if let Some(a) = v.actor {
+                            if let Some(&(_, pos)) = actor_positions.iter().find(|&&(id, _)| id == a) {
+                                v.position = Some(pos);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn add_voice(&mut self, voice: Voice) {
-        // Music and ambiance crossfade out previous tracks of the same bus.
+        // Music and ambiance: ignore if the exact same track is already playing,
+        // otherwise smoothly crossfade out previous tracks on the same bus.
         if matches!(voice.category, SoundCategory::Music | SoundCategory::Ambiance) {
+            if self.voices.iter().any(|v| v.category == voice.category && v.event_id == voice.event_id && !v.is_fading_out()) {
+                return;
+            }
             let fade = self.prev_music_fade_out.clamp(0.15, 3.0);
             for existing in &mut self.voices {
                 if existing.category == voice.category && !existing.is_fading_out() {
@@ -132,14 +248,34 @@ impl MixerState {
                 }
             }
         }
-        // Voice dialogue replaces any previous voice line cleanly.
+
+        // Voice dialogue: ignore duplicate re-triggers of the exact same active
+        // line (prevents stutter loops), otherwise replace any previous line cleanly.
         if voice.category == SoundCategory::Voice {
+            if self.voices.iter().any(|v| v.category == SoundCategory::Voice && v.event_id == voice.event_id && !v.is_fading_out()) {
+                return;
+            }
             for existing in &mut self.voices {
                 if existing.category == SoundCategory::Voice && !existing.is_fading_out() {
-                    existing.start_fade_out(0.05);
+                    existing.start_fade_out(0.04);
                 }
             }
         }
+
+        // Looping SFX: never stack duplicate copies of the same looping sound on
+        // the same actor (prevents loud phasing/buzzing on wing/motor/aura loops).
+        if voice.category == SoundCategory::Sound && voice.loop_playlist {
+            if self.voices.iter().any(|v| {
+                v.category == SoundCategory::Sound
+                    && v.loop_playlist
+                    && !v.is_fading_out()
+                    && v.actor == voice.actor
+                    && (v.event_id == voice.event_id || v.target_uuid == voice.target_uuid)
+            }) {
+                return;
+            }
+        }
+
         if self.voices.len() >= MAX_VOICES {
             // Drop the oldest non-music SFX voice.
             if let Some(idx) = self
@@ -154,14 +290,20 @@ impl MixerState {
             }
         }
         self.voices.push(voice);
-        self.refresh_status_flags();
+        self.publish_snapshot();
     }
 
-    fn refresh_status_flags(&self) {
-        let vp = self.voices.iter().any(|v| v.category == SoundCategory::Voice && !v.is_fading_out());
-        let mp = self.voices.iter().any(|v| v.category == SoundCategory::Music && !v.is_fading_out());
-        self.voice_playing.store(vp, Ordering::Relaxed);
-        self.music_playing.store(mp, Ordering::Relaxed);
+    fn publish_snapshot(&self) {
+        if let Ok(mut snap) = self.snapshot.try_lock() {
+            snap.voice_playing = self.voices.iter().any(|v| v.category == SoundCategory::Voice && !v.is_fading_out());
+            snap.music_playing = self.voices.iter().any(|v| v.category == SoundCategory::Music && !v.is_fading_out());
+            snap.active.clear();
+            for v in &self.voices {
+                if !v.is_fading_out() {
+                    snap.active.push((v.event_id, v.handle, v.category));
+                }
+            }
+        }
     }
 
     fn mix_into(&mut self, out: &mut [f32], channels: usize) {
@@ -240,7 +382,7 @@ impl MixerState {
                 let idx0 = v.cursor as usize;
                 if idx0 >= src_frames {
                     // Advance to next segment or loop.
-                    if seg.looping && v.playlist.len() == 1 {
+                    if seg.looping && v.playlist.len() == 1 && v.loop_playlist {
                         v.cursor -= src_frames as f64;
                     } else if v.segment_idx + 1 < v.playlist.len() {
                         v.segment_idx += 1;
@@ -259,7 +401,7 @@ impl MixerState {
                 let frac = (v.cursor - idx0 as f64) as f32;
                 let idx1 = if idx0 + 1 < src_frames {
                     idx0 + 1
-                } else if seg.looping && v.playlist.len() == 1 {
+                } else if seg.looping && v.playlist.len() == 1 && v.loop_playlist {
                     0
                 } else {
                     idx0
@@ -296,7 +438,7 @@ impl MixerState {
 
                 v.cursor += seg.audio.sample_rate as f64 / self.sample_rate as f64;
                 if (v.cursor as usize) >= src_frames {
-                    if seg.looping && v.playlist.len() == 1 {
+                    if seg.looping && v.playlist.len() == 1 && v.loop_playlist {
                         v.cursor -= src_frames as f64;
                     } else if v.segment_idx + 1 < v.playlist.len() {
                         v.segment_idx += 1;
@@ -328,7 +470,7 @@ impl MixerState {
             }
         }
 
-        self.refresh_status_flags();
+        self.publish_snapshot();
     }
 }
 
@@ -342,11 +484,15 @@ fn soft_clip(x: f32) -> f32 {
 }
 
 struct DecodeRequest {
+    handle: i32,
     category: SoundCategory,
     resolved: ResolvedSound,
     actor: Option<ActorId>,
     position: Option<Vec3>,
     rolloff: (f32, f32),
+    /// Generation counter for `SoundCategory::Voice` so superseded lines are
+    /// dropped before reaching the mixer.
+    voice_gen: u64,
 }
 
 /// Level-scoped native audio engine driven by `r3_sim::SoundCommand`s.
@@ -354,10 +500,13 @@ pub struct AudioEngine {
     bank: SoundBank,
     archives: Arc<AudioArchives>,
     cache: Arc<Mutex<HashMap<WaveKey, Arc<DecodedAudio>>>>,
-    mixer: Arc<Mutex<MixerState>>,
-    voice_playing: Arc<AtomicBool>,
-    pending_voice_decodes: Arc<AtomicUsize>,
-    music_playing: Arc<AtomicBool>,
+    op_tx: Option<Sender<MixerOp>>,
+    snapshot: Arc<Mutex<AudioSnapshot>>,
+    /// Sounds currently queued/decoding on the background thread:
+    /// `handle -> (event_id, category, voice_gen)`.
+    in_flight: Arc<Mutex<HashMap<i32, (u32, SoundCategory, u64)>>>,
+    /// Monotonic generation for `SoundCategory::Voice` to cancel stale decodes.
+    voice_gen: Arc<AtomicU64>,
     decode_tx: Option<Sender<DecodeRequest>>,
     /// Keeps the `cpal` stream alive until `AudioEngine` is dropped.
     _stream: Option<cpal::Stream>,
@@ -369,56 +518,63 @@ impl AudioEngine {
     /// Open audio playback for a level. Always succeeds (degrades to a silent
     /// no-op stream if no output device is available or `RH_NO_AUDIO=1`).
     pub fn start(data_dir: &Path, bank: SoundBank, archives: AudioArchives, user: AudioSettings) -> Self {
-        let voice_playing = Arc::new(AtomicBool::new(false));
-        let pending_voice_decodes = Arc::new(AtomicUsize::new(0));
-        let music_playing = Arc::new(AtomicBool::new(false));
+        let snapshot = Arc::new(Mutex::new(AudioSnapshot::default()));
+        let in_flight = Arc::new(Mutex::new(HashMap::<i32, (u32, SoundCategory, u64)>::new()));
+        let voice_gen = Arc::new(AtomicU64::new(0));
 
+        let (op_tx, op_rx) = mpsc::channel::<MixerOp>();
         let (stream, sample_rate) = if std::env::var_os("RH_NO_AUDIO").is_some() {
             log::info!("audio: disabled via RH_NO_AUDIO");
             (None, 44100.0f32)
         } else {
-            open_output_stream(user, voice_playing.clone(), music_playing.clone())
+            open_output_stream(user, snapshot.clone(), op_rx)
         };
 
-        let mixer = match stream {
-            Some((_, ref m)) => m.clone(),
-            None => Arc::new(Mutex::new(MixerState::new(
-                sample_rate,
-                user,
-                voice_playing.clone(),
-                music_playing.clone(),
-            ))),
-        };
-        let stream_handle = stream.map(|(s, _)| s);
-
+        let op_tx = stream.as_ref().map(|_| op_tx);
         let archives = Arc::new(archives);
         let cache = Arc::new(Mutex::new(HashMap::<WaveKey, Arc<DecodedAudio>>::new()));
 
         // Background worker for decoding longer ADPCM streams without blocking
         // the frame loop.
-        let (tx, rx) = mpsc::channel::<DecodeRequest>();
-        {
+        let decode_tx = if let Some(mixer_tx) = op_tx.clone() {
+            let (tx, rx) = mpsc::channel::<DecodeRequest>();
             let archives = archives.clone();
             let cache = cache.clone();
-            let mixer = mixer.clone();
-            let pending_voice = pending_voice_decodes.clone();
+            let in_flight_bg = in_flight.clone();
+            let voice_gen_bg = voice_gen.clone();
             std::thread::Builder::new()
                 .name("r3-audio-decode".into())
                 .spawn(move || {
                     while let Ok(req) = rx.recv() {
-                        let is_voice = req.category == SoundCategory::Voice;
-                        if let Some(voice) = build_voice(&archives, &cache, req) {
-                            if let Ok(mut m) = mixer.lock() {
-                                m.add_voice(voice);
+                        let handle = req.handle;
+                        let stale_voice = req.category == SoundCategory::Voice
+                            && req.voice_gen != voice_gen_bg.load(Ordering::Acquire);
+                        if !stale_voice {
+                            if let Some(voice) = build_voice(&archives, &cache, req) {
+                                let still_stale = voice.category == SoundCategory::Voice
+                                    && voice_gen_bg.load(Ordering::Acquire) != {
+                                        // Re-read after decode in case a newer voice arrived while decoding.
+                                        in_flight_bg
+                                            .lock()
+                                            .ok()
+                                            .and_then(|m| m.get(&handle).map(|&(_, _, g)| g))
+                                            .unwrap_or(0)
+                                    };
+                                if !still_stale {
+                                    let _ = mixer_tx.send(MixerOp::AddVoice(voice));
+                                }
                             }
                         }
-                        if is_voice {
-                            pending_voice.fetch_sub(1, Ordering::Relaxed);
+                        if let Ok(mut map) = in_flight_bg.lock() {
+                            map.remove(&handle);
                         }
                     }
                 })
                 .ok();
-        }
+            Some(tx)
+        } else {
+            None
+        };
 
         log::info!(
             "audio: {} bank(s) ({:?}), {} events, {} waves, output {}",
@@ -426,28 +582,32 @@ impl AudioEngine {
             bank.loaded_files,
             bank.events.len(),
             bank.waves.len(),
-            if stream_handle.is_some() { format!("active @ {} Hz", sample_rate as u32) } else { "silent fallback".into() }
+            if stream.is_some() { format!("active @ {} Hz", sample_rate as u32) } else { "silent fallback".into() }
         );
 
         Self {
             bank,
             archives,
             cache,
-            mixer,
-            voice_playing,
-            pending_voice_decodes,
-            music_playing,
-            decode_tx: Some(tx),
-            _stream: stream_handle,
+            op_tx,
+            snapshot,
+            in_flight,
+            voice_gen,
+            decode_tx,
+            _stream: stream,
             rng: 0x517c_c1b7_2722_0a95,
             data_dir: data_dir.to_path_buf(),
         }
     }
 
-    pub fn set_user_settings(&mut self, user: AudioSettings) {
-        if let Ok(mut m) = self.mixer.lock() {
-            m.user = user;
+    fn send_op(&self, op: MixerOp) {
+        if let Some(tx) = &self.op_tx {
+            let _ = tx.send(op);
         }
+    }
+
+    pub fn set_user_settings(&mut self, user: AudioSettings) {
+        self.send_op(MixerOp::SetUserSettings(user));
     }
 
     /// Update listener transform, moving 3D actor emitters, process queued
@@ -458,24 +618,27 @@ impl AudioEngine {
     pub fn update(&mut self, world: &mut World, listener_pos: Vec3, listener_right: Vec3, fast_forward: bool) {
         let commands = world.take_sound_commands();
 
-        if let Ok(mut m) = self.mixer.lock() {
-            m.fast_forward_muted = fast_forward;
-            if fast_forward {
-                m.voices.retain(|v| matches!(v.category, SoundCategory::Music | SoundCategory::Ambiance));
-                m.refresh_status_flags();
-            }
-            m.listener_pos = listener_pos;
-            m.listener_right = listener_right.normalize_or(Vec3::X);
-            for v in &mut m.voices {
-                if v.position.is_some() {
-                    if let Some(a) = v.actor {
-                        if let Some(actor) = world.actors.get(a) {
-                            v.position = Some(actor.position());
-                        }
-                    }
-                }
+        if fast_forward {
+            self.voice_gen.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut map) = self.in_flight.lock() {
+                map.retain(|_, &mut (_, cat, _)| matches!(cat, SoundCategory::Music | SoundCategory::Ambiance));
             }
         }
+
+        let actor_positions: Vec<(ActorId, Vec3)> = world
+            .actors
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.active)
+            .map(|(i, a)| (i, a.position()))
+            .collect();
+
+        self.send_op(MixerOp::UpdateFrame {
+            listener_pos,
+            listener_right,
+            fast_forward,
+            actor_positions,
+        });
 
         for cmd in commands {
             if fast_forward
@@ -493,43 +656,70 @@ impl AudioEngine {
         }
 
         if fast_forward {
-            world.set_sound_playback_status(false, false);
+            world.set_sound_playback_state(false, false, &[], &[]);
         } else if self._stream.is_some() {
-            // Only drive World's voice/music flags when we actually have a live
-            // audio stream (otherwise keep World's headless fallback timer so
+            // Only drive World's live playback state when we actually have a live
+            // audio stream (otherwise keep World's headless fallback timers so
             // headless runs advance through voice-gated cutscenes!).
-            let vp = self.voice_playing.load(Ordering::Relaxed) || self.pending_voice_decodes.load(Ordering::Relaxed) > 0;
-            let mp = self.music_playing.load(Ordering::Relaxed);
-            world.set_sound_playback_status(vp, mp);
+            let (mut vp, mp, mut events, mut handles) = match self.snapshot.lock() {
+                Ok(s) => {
+                    let evs: Vec<u32> = s.active.iter().map(|&(e, _, _)| e).collect();
+                    let hs: Vec<i32> = s.active.iter().map(|&(_, h, _)| h).collect();
+                    (s.voice_playing, s.music_playing, evs, hs)
+                }
+                Err(_) => (false, false, Vec::new(), Vec::new()),
+            };
+            if let Ok(map) = self.in_flight.lock() {
+                let cur_gen = self.voice_gen.load(Ordering::Acquire);
+                for (&h, &(ev, cat, g)) in map.iter() {
+                    if cat == SoundCategory::Voice && g != cur_gen {
+                        continue;
+                    }
+                    if cat == SoundCategory::Voice {
+                        vp = true;
+                    }
+                    events.push(ev);
+                    handles.push(h);
+                }
+            }
+            world.set_sound_playback_state(vp, mp, &events, &handles);
         }
+    }
+
+    fn is_event_active_on_bus(&self, category: SoundCategory, event_id: u32) -> bool {
+        if let Ok(s) = self.snapshot.lock() {
+            if s.active.iter().any(|&(ev, _, cat)| cat == category && ev == event_id) {
+                return true;
+            }
+        }
+        if let Ok(map) = self.in_flight.lock() {
+            let cur_gen = self.voice_gen.load(Ordering::Acquire);
+            if map.values().any(|&(ev, cat, g)| {
+                cat == category && ev == event_id && (cat != SoundCategory::Voice || g == cur_gen)
+            }) {
+                return true;
+            }
+        }
+        false
     }
 
     fn handle_command(&mut self, cmd: SoundCommand, listener_pos: Vec3) {
         match cmd {
-            SoundCommand::Play { category, event_id, actor, position, rolloff, .. } => {
+            SoundCommand::Play { handle, category, event_id, actor, position, rolloff } => {
                 // Check if this event is a Stop_* event in the DARE bank.
                 if let Some(ev) = self.bank.event(event_id) {
                     if ev.action == EventAction::Stop {
-                        let target = ev.target;
-                        if let Ok(mut m) = self.mixer.lock() {
-                            for v in &mut m.voices {
-                                if v.target_uuid == target && (actor.is_none() || v.actor == actor || v.actor.is_none()) {
-                                    v.start_fade_out(0.06);
-                                }
-                            }
-                        }
+                        self.send_op(MixerOp::StopTarget { target: ev.target, actor });
                         return;
                     }
                 }
 
-                // Avoid restarting music or ambiance if the exact same event is
-                // already actively playing.
-                if matches!(category, SoundCategory::Music | SoundCategory::Ambiance) {
-                    if let Ok(m) = self.mixer.lock() {
-                        if m.voices.iter().any(|v| v.category == category && v.event_id == event_id && !v.is_fading_out()) {
-                            return;
-                        }
-                    }
+                // Avoid restarting music, ambiance, or an identical voice line
+                // that is already actively playing or decoding.
+                if matches!(category, SoundCategory::Music | SoundCategory::Ambiance | SoundCategory::Voice)
+                    && self.is_event_active_on_bus(category, event_id)
+                {
+                    return;
                 }
 
                 // Skip faraway 3D one-shot SFX before even decoding.
@@ -547,12 +737,20 @@ impl AudioEngine {
                     return;
                 };
 
+                let voice_gen = if category == SoundCategory::Voice {
+                    self.voice_gen.fetch_add(1, Ordering::AcqRel) + 1
+                } else {
+                    0
+                };
+
                 let req = DecodeRequest {
+                    handle,
                     category,
                     resolved,
                     actor,
                     position: matches!(category, SoundCategory::Sound).then_some(position).flatten(),
                     rolloff,
+                    voice_gen,
                 };
 
                 // Decode small cached/PCM SFX inline for zero latency; offload
@@ -563,75 +761,72 @@ impl AudioEngine {
 
                 if is_small_pcm {
                     if let Some(voice) = build_voice(&self.archives, &self.cache, req) {
-                        if let Ok(mut m) = self.mixer.lock() {
-                            m.add_voice(voice);
+                        // Also record immediately in the snapshot so the current
+                        // frame sees it active even before the next callback.
+                        if let Ok(mut snap) = self.snapshot.lock() {
+                            if voice.category == SoundCategory::Voice {
+                                snap.voice_playing = true;
+                            } else if voice.category == SoundCategory::Music {
+                                snap.music_playing = true;
+                            }
+                            snap.active.push((voice.event_id, voice.handle, voice.category));
                         }
+                        self.send_op(MixerOp::AddVoice(voice));
                     }
                 } else if let Some(tx) = &self.decode_tx {
-                    let is_voice = req.category == SoundCategory::Voice;
-                    if is_voice {
-                        self.pending_voice_decodes.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut map) = self.in_flight.lock() {
+                        map.insert(handle, (event_id, category, voice_gen));
                     }
-                    if tx.send(req).is_err() && is_voice {
-                        self.pending_voice_decodes.fetch_sub(1, Ordering::Relaxed);
+                    if tx.send(req).is_err() {
+                        if let Ok(mut map) = self.in_flight.lock() {
+                            map.remove(&handle);
+                        }
                     }
                 }
             }
             SoundCommand::StopCategory(cat) => {
-                if let Ok(mut m) = self.mixer.lock() {
-                    let fade = if matches!(cat, SoundCategory::Music | SoundCategory::Ambiance) {
-                        m.prev_music_fade_out.clamp(0.1, 2.0)
-                    } else {
-                        0.05
-                    };
-                    for v in &mut m.voices {
-                        if v.category == cat {
-                            v.start_fade_out(fade);
-                        }
-                    }
-                    m.refresh_status_flags();
+                if cat == SoundCategory::Voice {
+                    self.voice_gen.fetch_add(1, Ordering::AcqRel);
                 }
+                if let Ok(mut map) = self.in_flight.lock() {
+                    map.retain(|_, &mut (_, c, _)| c != cat);
+                }
+                if let Ok(mut snap) = self.snapshot.lock() {
+                    snap.active.retain(|&(_, _, c)| c != cat);
+                    if cat == SoundCategory::Voice {
+                        snap.voice_playing = false;
+                    } else if cat == SoundCategory::Music {
+                        snap.music_playing = false;
+                    }
+                }
+                self.send_op(MixerOp::StopCategory(cat));
             }
             SoundCommand::StopActor(actor) => {
-                if let Ok(mut m) = self.mixer.lock() {
-                    for v in &mut m.voices {
-                        if v.actor == Some(actor) && (v.loop_playlist || v.playlist.iter().any(|s| s.looping)) {
-                            v.start_fade_out(0.06);
-                        }
-                    }
-                    m.refresh_status_flags();
-                }
+                self.send_op(MixerOp::StopActor(actor));
             }
             SoundCommand::StopAll => {
-                if let Ok(mut m) = self.mixer.lock() {
-                    for v in &mut m.voices {
-                        v.start_fade_out(0.05);
-                    }
-                    m.refresh_status_flags();
+                self.voice_gen.fetch_add(1, Ordering::AcqRel);
+                if let Ok(mut map) = self.in_flight.lock() {
+                    map.clear();
                 }
+                if let Ok(mut snap) = self.snapshot.lock() {
+                    snap.voice_playing = false;
+                    snap.music_playing = false;
+                    snap.active.clear();
+                }
+                self.send_op(MixerOp::StopAll);
             }
             SoundCommand::SetVolume { category, volume, .. } => {
-                if let Ok(mut m) = self.mixer.lock() {
-                    m.script_volumes[MixerState::cat_index(category)] = volume.clamp(0.0, 1.0);
-                }
+                self.send_op(MixerOp::SetVolume { category, volume });
             }
             SoundCommand::SetPaused { category, paused } => {
-                if let Ok(mut m) = self.mixer.lock() {
-                    match category {
-                        Some(c) => m.paused[MixerState::cat_index(c)] = paused,
-                        None => m.paused = [paused; 5],
-                    }
-                }
+                self.send_op(MixerOp::SetPaused { category, paused });
             }
             SoundCommand::SetPrevMusicFadeOut(secs) => {
-                if let Ok(mut m) = self.mixer.lock() {
-                    m.prev_music_fade_out = secs.clamp(0.05, 5.0);
-                }
+                self.send_op(MixerOp::SetPrevMusicFadeOut(secs));
             }
             SoundCommand::SetStereo(stereo) => {
-                if let Ok(mut m) = self.mixer.lock() {
-                    m.stereo = stereo;
-                }
+                self.send_op(MixerOp::SetStereo(stereo));
             }
             SoundCommand::LoadBank(name) => {
                 if let Ok(extra) = SoundBank::load_for_level(&self.data_dir, &name) {
@@ -677,9 +872,10 @@ fn build_voice(
             },
         };
         playlist.push(PlaylistSegment {
+            wav_uuid: seg.wav_uuid,
             audio,
             gain_linear: seg.gain_linear,
-            looping: seg.looping,
+            looping: seg.looping && req.category != SoundCategory::Voice,
         });
     }
     if playlist.is_empty() {
@@ -688,11 +884,13 @@ fn build_voice(
 
     let is_jingle = req.category == SoundCategory::Jingle || req.resolved.event_name.starts_with("Play_MJ");
     let loop_playlist = !is_jingle
+        && req.category != SoundCategory::Voice
         && (matches!(req.category, SoundCategory::Music | SoundCategory::Ambiance)
             || playlist.iter().any(|s| s.looping));
     let fade_in = matches!(req.category, SoundCategory::Music | SoundCategory::Ambiance);
 
     Some(Voice {
+        handle: req.handle,
         event_id: req.resolved.event_id,
         target_uuid: req.resolved.target_uuid,
         category: req.category,
@@ -703,17 +901,18 @@ fn build_voice(
         segment_idx: 0,
         loop_playlist,
         cursor: 0.0,
-        fade_gain: if fade_in { 0.0 } else { 1.0 },
+        // Gentle 3ms anti-click ramp on SFX/voice starts; 250ms fade-in on music/ambiance.
+        fade_gain: 0.0,
         fade_target: 1.0,
-        fade_rate: if fade_in { 4.0 } else { 100.0 },
+        fade_rate: if fade_in { 4.0 } else { 300.0 },
     })
 }
 
 fn open_output_stream(
     user: AudioSettings,
-    voice_playing: Arc<AtomicBool>,
-    music_playing: Arc<AtomicBool>,
-) -> (Option<(cpal::Stream, Arc<Mutex<MixerState>>)>, f32) {
+    snapshot: Arc<Mutex<AudioSnapshot>>,
+    op_rx: Receiver<MixerOp>,
+) -> (Option<cpal::Stream>, f32) {
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else {
         log::warn!("audio: no default output device; continuing silently");
@@ -728,37 +927,31 @@ fn open_output_stream(
     };
     let sample_rate = config.sample_rate() as f32;
     let channels = config.channels() as usize;
-    let mixer = Arc::new(Mutex::new(MixerState::new(sample_rate, user, voice_playing, music_playing)));
+    let mut mixer = MixerState::new(sample_rate, user, snapshot);
     let err_fn = |err| log::warn!("audio stream error: {err}");
 
     let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => {
-            let m = mixer.clone();
-            device.build_output_stream(
-                config.into(),
-                move |data: &mut [f32], _| {
-                    if let Ok(mut guard) = m.try_lock() {
-                        guard.mix_into(data, channels);
-                    } else {
-                        data.fill(0.0);
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
+        cpal::SampleFormat::F32 => device.build_output_stream(
+            config.into(),
+            move |data: &mut [f32], _| {
+                while let Ok(op) = op_rx.try_recv() {
+                    mixer.apply_op(op);
+                }
+                mixer.mix_into(data, channels);
+            },
+            err_fn,
+            None,
+        ),
         cpal::SampleFormat::I16 => {
-            let m = mixer.clone();
             let mut scratch = Vec::new();
             device.build_output_stream(
                 config.into(),
                 move |data: &mut [i16], _| {
-                    scratch.resize(data.len(), 0.0f32);
-                    if let Ok(mut guard) = m.try_lock() {
-                        guard.mix_into(&mut scratch, channels);
-                    } else {
-                        scratch.fill(0.0);
+                    while let Ok(op) = op_rx.try_recv() {
+                        mixer.apply_op(op);
                     }
+                    scratch.resize(data.len(), 0.0f32);
+                    mixer.mix_into(&mut scratch, channels);
                     for (dst, &src) in data.iter_mut().zip(scratch.iter()) {
                         *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
                     }
@@ -768,17 +961,15 @@ fn open_output_stream(
             )
         }
         cpal::SampleFormat::U16 => {
-            let m = mixer.clone();
             let mut scratch = Vec::new();
             device.build_output_stream(
                 config.into(),
                 move |data: &mut [u16], _| {
-                    scratch.resize(data.len(), 0.0f32);
-                    if let Ok(mut guard) = m.try_lock() {
-                        guard.mix_into(&mut scratch, channels);
-                    } else {
-                        scratch.fill(0.0);
+                    while let Ok(op) = op_rx.try_recv() {
+                        mixer.apply_op(op);
                     }
+                    scratch.resize(data.len(), 0.0f32);
+                    mixer.mix_into(&mut scratch, channels);
                     for (dst, &src) in data.iter_mut().zip(scratch.iter()) {
                         *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
                     }
@@ -799,7 +990,7 @@ fn open_output_stream(
                 log::warn!("audio: stream.play() failed ({e}); continuing silently");
                 return (None, sample_rate);
             }
-            (Some((s, mixer)), sample_rate)
+            (Some(s), sample_rate)
         }
         Err(e) => {
             log::warn!("audio: build_output_stream failed ({e}); continuing silently");
@@ -822,21 +1013,21 @@ mod tests {
 
     #[test]
     fn spatial_panning_and_rolloff() {
-        let vp = Arc::new(AtomicBool::new(false));
-        let mp = Arc::new(AtomicBool::new(false));
-        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), vp, mp);
+        let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
+        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap);
         mixer.listener_pos = Vec3::ZERO;
         mixer.listener_right = Vec3::X;
 
         // Place a mono sound to the right of the listener within near radius.
         mixer.add_voice(Voice {
+            handle: 1,
             event_id: 1,
             target_uuid: (3, 1),
             category: SoundCategory::Sound,
             actor: None,
             position: Some(Vec3::new(3.0, 0.0, 0.0)),
             rolloff: (6.0, 50.0),
-            playlist: vec![PlaylistSegment { audio: test_tone(48000, 256, 16384), gain_linear: 1.0, looping: false }],
+            playlist: vec![PlaylistSegment { wav_uuid: (3, 1), audio: test_tone(48000, 256, 16384), gain_linear: 1.0, looping: false }],
             segment_idx: 0,
             loop_playlist: false,
             cursor: 0.0,
@@ -862,19 +1053,19 @@ mod tests {
 
     #[test]
     fn music_crossfade_and_status_flags() {
-        let vp = Arc::new(AtomicBool::new(false));
-        let mp = Arc::new(AtomicBool::new(false));
-        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), vp.clone(), mp.clone());
+        let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
+        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap.clone());
         mixer.prev_music_fade_out = 0.2;
 
         let make_music = |id: u32| Voice {
+            handle: id as i32,
             event_id: id,
             target_uuid: (3, id),
             category: SoundCategory::Music,
             actor: None,
             position: None,
             rolloff: DEFAULT_ROLLOFF,
-            playlist: vec![PlaylistSegment { audio: test_tone(48000, 48000, 12000), gain_linear: 1.0, looping: true }],
+            playlist: vec![PlaylistSegment { wav_uuid: (3, id), audio: test_tone(48000, 48000, 12000), gain_linear: 1.0, looping: true }],
             segment_idx: 0,
             loop_playlist: true,
             cursor: 0.0,
@@ -884,7 +1075,7 @@ mod tests {
         };
 
         mixer.add_voice(make_music(10));
-        assert!(mp.load(Ordering::Relaxed));
+        assert!(snap.lock().unwrap().music_playing);
         mixer.add_voice(make_music(20));
         assert_eq!(mixer.voices.len(), 2);
         assert!(mixer.voices[0].is_fading_out(), "previous music should fade out");
@@ -895,6 +1086,60 @@ mod tests {
         mixer.mix_into(&mut buf, 2);
         assert_eq!(mixer.voices.len(), 1);
         assert_eq!(mixer.voices[0].event_id, 20);
-        assert!(mp.load(Ordering::Relaxed));
+        assert!(snap.lock().unwrap().music_playing);
+    }
+
+    #[test]
+    fn duplicate_voice_and_looping_sfx_do_not_stutter_or_stack() {
+        let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
+        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap.clone());
+
+        let make_voice = |handle: i32, ev: u32| Voice {
+            handle,
+            event_id: ev,
+            target_uuid: (3, ev),
+            category: SoundCategory::Voice,
+            actor: Some(5),
+            position: None,
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment { wav_uuid: (3, ev), audio: test_tone(48000, 48000, 12000), gain_linear: 1.0, looping: false }],
+            segment_idx: 0,
+            loop_playlist: false,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 300.0,
+        };
+
+        mixer.add_voice(make_voice(1, 0x470051));
+        let mut buf = vec![0.0f32; 1024 * 2];
+        mixer.mix_into(&mut buf, 2);
+        let cursor_after = mixer.voices[0].cursor;
+        // Re-triggering the exact same active voice event must NOT restart or stack it.
+        mixer.add_voice(make_voice(2, 0x470051));
+        assert_eq!(mixer.voices.len(), 1);
+        assert_eq!(mixer.voices[0].cursor, cursor_after);
+        assert!(snap.lock().unwrap().active.iter().any(|&(ev, _, _)| ev == 0x470051));
+
+        // Looping SFX on the same actor must not stack duplicate copies.
+        let make_loop = |handle: i32| Voice {
+            handle,
+            event_id: 0x460002,
+            target_uuid: (3, 0x460000),
+            category: SoundCategory::Sound,
+            actor: Some(7),
+            position: None,
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment { wav_uuid: (3, 0x460000), audio: test_tone(48000, 4800, 8000), gain_linear: 1.0, looping: true }],
+            segment_idx: 0,
+            loop_playlist: true,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 300.0,
+        };
+        mixer.add_voice(make_loop(10));
+        mixer.add_voice(make_loop(11));
+        assert_eq!(mixer.voices.iter().filter(|v| v.event_id == 0x460002).count(), 1);
     }
 }

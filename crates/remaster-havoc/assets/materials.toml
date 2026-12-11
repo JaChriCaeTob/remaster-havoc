@@ -618,142 +618,151 @@ specular = 1.60
 texture = 'concile/con_glass1.gf'
 kind = 'glass'
 ior = 1.52
-transparency = 0.48
-bump = 0.20
-specular = 0.85
-scale = 1.6
+transparency = 0.76
+bump = 0.50
+specular = 1.15
+scale = 2.0
 
 [[material]]
 texture = 'concile/con_vitrail04.gf'
 kind = 'glass'
 ior = 1.54
-transparency = 0.36
-bump = 0.22
-specular = 0.85
-scale = 1.6
+transparency = 0.66
+bump = 0.56
+specular = 1.10
+scale = 2.1
+
+[[material]]
+texture = 'concile/con_fairylumdrad.gf'
+kind = 'glass'
+ior = 1.54
+transparency = 0.64
+bump = 0.56
+specular = 1.10
+scale = 2.1
 
 [[material]]
 texture = 'maraisbego/mar_glass1.gf'
 kind = 'glass'
 ior = 1.52
-transparency = 0.46
-bump = 0.22
-specular = 0.80
-scale = 1.5
+transparency = 0.74
+bump = 0.50
+specular = 1.10
+scale = 2.0
 
 [[material]]
 texture = 'maraisbego/mar_glass2.gf'
 kind = 'glass'
 ior = 1.52
-transparency = 0.46
-bump = 0.22
-specular = 0.80
-scale = 1.5
+transparency = 0.74
+bump = 0.50
+specular = 1.10
+scale = 2.0
 
 [[material]]
 texture = 'maraisbego/raz_glass1.gf'
 kind = 'glass'
 ior = 1.53
-transparency = 0.45
-bump = 0.22
-specular = 0.85
-scale = 1.6
+transparency = 0.74
+bump = 0.52
+specular = 1.15
+scale = 2.0
 
 [[material]]
 texture = 'maraisbego/raz_vitrail01.gf'
 kind = 'glass'
 ior = 1.54
-transparency = 0.36
-bump = 0.24
-specular = 0.85
-scale = 1.6
+transparency = 0.64
+bump = 0.56
+specular = 1.10
+scale = 2.1
 
 [[material]]
 texture = 'maraisbego/raz_vitrail01_reflect2.gf'
 kind = 'glass'
 ior = 1.54
-transparency = 0.38
-bump = 0.22
-specular = 0.85
-scale = 1.6
+transparency = 0.66
+bump = 0.56
+specular = 1.10
+scale = 2.1
 
 [[material]]
 texture = 'wood/wood_vitrail.gf'
 kind = 'glass'
 ior = 1.54
-transparency = 0.38
-bump = 0.22
-specular = 0.85
-scale = 1.6
+transparency = 0.66
+bump = 0.56
+specular = 1.10
+scale = 2.1
 
 [[material]]
 texture = 'templeptz/ptzbio_vitrail01.gf'
 kind = 'glass'
 ior = 1.54
-transparency = 0.38
-bump = 0.22
-specular = 0.85
-scale = 1.6
+transparency = 0.66
+bump = 0.56
+specular = 1.10
+scale = 2.1
 
 [[material]]
 texture = 'templeptz/ptz_vitrail01.gf'
 kind = 'glass'
 ior = 1.54
-transparency = 0.38
-bump = 0.22
-specular = 0.85
-scale = 1.6
+transparency = 0.66
+bump = 0.56
+specular = 1.10
+scale = 2.1
 
 [[material]]
 texture = 'templeptz/ptz_vitrail04.gf'
 kind = 'glass'
 ior = 1.54
-transparency = 0.38
-bump = 0.22
-specular = 0.85
-scale = 1.6
+transparency = 0.66
+bump = 0.56
+specular = 1.10
+scale = 2.1
 
 [[material]]
 texture = 'templeptz/ptz_vitrail05.gf'
 kind = 'glass'
 ior = 1.54
-transparency = 0.38
-bump = 0.22
-specular = 0.85
-scale = 1.6
+transparency = 0.66
+bump = 0.56
+specular = 1.10
+scale = 2.1
 
 [[material]]
 texture = 'templeptz/ptz_vitrail06.gf'
 kind = 'glass'
 ior = 1.54
-transparency = 0.38
-bump = 0.22
-specular = 0.85
-scale = 1.6
+transparency = 0.66
+bump = 0.56
+specular = 1.10
+scale = 2.1
 
 [[material]]
 texture = 'templeptz/ptz_vitrail07.gf'
 kind = 'glass'
 ior = 1.54
-transparency = 0.38
-bump = 0.22
-specular = 0.85
-scale = 1.6
+transparency = 0.66
+bump = 0.56
+specular = 1.10
+scale = 2.1
 
 [[material]]
 texture = 'templeptz/ptzblue_vitrail02.gf'
 kind = 'glass'
 ior = 1.54
-transparency = 0.38
-bump = 0.22
-specular = 0.85
-scale = 1.6
+transparency = 0.66
+bump = 0.56
+specular = 1.10
+scale = 2.1
 
 [[material]]
 texture = 'templeptz/ptzblue_vitrail03.gf'
 kind = 'glass'
 ior = 1.54
-transparency = 0.38
-bump = 0.22
-specular = 0.85
-scale = 1.6
+transparency = 0.66
+bump = 0.56
+specular = 1.10
+scale = 2.1
