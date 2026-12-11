@@ -337,6 +337,20 @@ impl Menu {
         let before = settings.clone();
         match self.options_tab {
             0 => {
+                let lang_note = format!("Subtitles, texts and spoken voices ({}).", settings.language.label());
+                setting(ui, "Language", &lang_note, |ui| {
+                    segmented(
+                        ui,
+                        &mut settings.language,
+                        &[
+                            ("EN", crate::settings::Language::English),
+                            ("FR", crate::settings::Language::French),
+                            ("ES", crate::settings::Language::Spanish),
+                            ("IT", crate::settings::Language::Italian),
+                            ("DE", crate::settings::Language::German),
+                        ],
+                    );
+                });
                 setting(ui, "Fullscreen", "Borderless, at the desktop resolution.", |ui| {
                     toggle(ui, &mut settings.display.fullscreen);
                 });

@@ -107,7 +107,7 @@ impl App {
                         Ok(d) if d.levels.iter().any(|l| l.eq_ignore_ascii_case(&name)) => {
                             menu.open("levels", &data, &assets.current());
                             menu.select(&name);
-                            view = Some(viewer::LevelView::open_with_save(&name, d, assets.current(), save.clone()));
+                            view = Some(viewer::LevelView::open_with_save(&name, d, assets.current(), save.clone(), settings.language));
                         }
                         Ok(_) => log::warn!("no level named {name}"),
                         Err(e) => log::warn!("{e}"),
@@ -188,7 +188,7 @@ impl App {
             self.fonts_installed = Some(assets.fonts_version);
         }
         if let Some(view) = &mut self.view {
-            view.update(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &assets, &self.settings.display, self.settings.audio);
+            view.update(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &assets, &self.settings.display, self.settings.audio, self.settings.language);
         }
         let raw_input = r.egui_input.take_egui_input(&r.window);
         let mut actions = Vec::new();
@@ -276,7 +276,7 @@ impl App {
                 save::save(&next_save);
                 self.save = next_save.clone();
                 if let Ok(d) = &self.data {
-                    let mut next = viewer::LevelView::open_with_save(&name, d, assets.clone(), next_save);
+                    let mut next = viewer::LevelView::open_with_save(&name, d, assets.clone(), next_save, self.settings.language);
                     if play {
                         next.request_play(false);
                     }
@@ -305,7 +305,7 @@ impl App {
                 ui::Action::Quit => event_loop.exit(),
                 ui::Action::ViewLevel(name) => {
                     if let Ok(d) = &self.data {
-                        self.view = Some(viewer::LevelView::open_with_save(&name, d, assets.clone(), self.save.clone()));
+                        self.view = Some(viewer::LevelView::open_with_save(&name, d, assets.clone(), self.save.clone(), self.settings.language));
                     }
                 }
                 ui::Action::NewGame => {
@@ -318,7 +318,7 @@ impl App {
                         };
                         self.save.last_level = Some(start.to_owned());
                         save::save(&self.save);
-                        let mut v = viewer::LevelView::open_with_save(start, d, assets.clone(), self.save.clone());
+                        let mut v = viewer::LevelView::open_with_save(start, d, assets.clone(), self.save.clone(), self.settings.language);
                         v.request_play(false);
                         self.view = Some(v);
                     }
@@ -331,7 +331,7 @@ impl App {
                             .clone()
                             .filter(|n| d.levels.iter().any(|l| l.eq_ignore_ascii_case(n)))
                             .unwrap_or_else(|| "intro_10".to_owned());
-                        let mut v = viewer::LevelView::open_with_save(&target, d, assets.clone(), self.save.clone());
+                        let mut v = viewer::LevelView::open_with_save(&target, d, assets.clone(), self.save.clone(), self.settings.language);
                         v.request_play(false);
                         self.view = Some(v);
                     }
@@ -339,7 +339,7 @@ impl App {
                 ui::Action::PlayLevel(name) => {
                     if let Ok(d) = &self.data {
                         if let Some(real) = d.levels.iter().find(|l| l.eq_ignore_ascii_case(&name)).cloned() {
-                            let mut v = viewer::LevelView::open_with_save(&real, d, assets.clone(), self.save.clone());
+                            let mut v = viewer::LevelView::open_with_save(&real, d, assets.clone(), self.save.clone(), self.settings.language);
                             v.request_play(false);
                             self.view = Some(v);
                         }

@@ -349,17 +349,27 @@ impl World {
     /// Extract HUD state (health, score, cages, target enemy, on-screen texts,
     /// screen fade) for the viewer.
     pub fn hud_snapshot(&self) -> HudSnapshot {
-        // Rayman's HP is tracked on Rayman and mirrored into "global" for save carry-over.
-        let (mut hp, mut hp_max) = self
-            .main_actor
-            .map(|a| (self.actors[a].hit_points, self.actors[a].hit_points_max))
-            .unwrap_or((0, 0));
-        if hp_max <= 0 {
-            if let Some(g) = self.actors.iter().find(|a| a.name.eq_ignore_ascii_case("global")) {
-                if g.hit_points_max > 0 {
-                    hp = g.hit_points;
-                    hp_max = g.hit_points_max;
+        // Rayman's live HP and max HP are tracked in `"global"` (`GlobalActorModel`)
+        // DSG variables: `vars[60]` (`Int_60` = current HP) and `vars[61]` (`Int_61`
+        // = max HP, e.g. 40 in wood_10, 60 in knaar_10, up to 80 after cage upgrades).
+        // `Rayman.hit_points` in StdGame is never modified when Rayman takes damage!
+        let mut hp = 0;
+        let mut hp_max = 0;
+        if let Some(g) = self.actors.iter().find(|a| {
+            a.name.eq_ignore_ascii_case("global") || a.model.as_deref() == Some("GlobalActorModel")
+        }) {
+            if let Some(mind) = &g.mind {
+                let g_max = mind.vars.get(61).map_or(0, Value::int);
+                if g_max > 0 {
+                    hp = mind.vars.get(60).map_or(g_max, Value::int).max(0);
+                    hp_max = g_max;
                 }
+            }
+        }
+        if hp_max <= 0 {
+            if let Some((a_hp, a_max)) = self.main_actor.map(|a| (self.actors[a].hit_points, self.actors[a].hit_points_max)) {
+                hp = a_hp;
+                hp_max = a_max;
             }
         }
 

@@ -395,6 +395,10 @@ pub struct Actor {
     pub anim_rate: f32,
     /// Animation paused by `FreezeAnim` / resumed by `UnFreezeAnim`.
     pub anim_frozen: bool,
+    /// Root state requested by the last explicit `ChangeAction*` call (preserved
+    /// across automatic `State.next` chains so non-force calls like `Mic_mGlobox`
+    /// `ChangeActionSmooth(globox.state0, 5)` do not restart an 8-state idle chain).
+    pub(crate) action_root: Option<Ptr>,
     /// Completed loop cycles in the current animation state (for periodic `AnimEvent`s).
     pub(crate) anim_cycle: u32,
     pub custom_bits: u64,
@@ -587,6 +591,11 @@ pub struct World {
     /// attached to it), which of `spos` moves it.
     pub(crate) spo_of_node: HashMap<NodeId, usize>,
     pub(crate) texts: Vec<Arc<str>>,
+    /// All full language tables from `fix.lvl` (`(name, entries)`) for runtime
+    /// language switching.
+    pub(crate) language_tables: Vec<(String, Vec<Arc<str>>)>,
+    /// Active index into `language_tables`.
+    pub(crate) language_index: usize,
     pub clock: Clock,
     pub input: Input,
     pub pad: PadReading,
@@ -658,8 +667,15 @@ pub struct World {
 }
 
 impl World {
-    /// The level's characters with their minds, as the level starts.
+    /// The level's characters with their minds, as the level starts (English).
     pub fn new(level: &Level, ai: Arc<Ai>, characters: &Characters) -> World {
+        Self::new_with_language(level, ai, characters, "English")
+    }
+
+    /// The level's characters with their minds, using the requested `fix.lvl`
+    /// language name (e.g. `"English"`, `"French"`, `"Spanish"`, `"Italian"`,
+    /// `"German"`).
+    pub fn new_with_language(level: &Level, ai: Arc<Ai>, characters: &Characters, language: &str) -> World {
         let mut actors = Vec::new();
         let mut states = HashMap::new();
         let mut state_events = HashMap::new();
@@ -684,7 +700,10 @@ impl World {
                 states.entry(*at).or_insert(StateInfo {
                     frames,
                     speed: s.speed as f32,
-                    next: s.next.filter(|n| n != at && c.states.contains_key(n)),
+                    // Preserve self-loops (`Some(*at)`) distinct from one-shot
+                    // terminal states (`None`, e.g. `Teensy.state1` cage break
+                    // and `rayman.state49` death animation).
+                    next: s.next.filter(|n| c.states.contains_key(n)),
                     custom_bits: s.custom_bits,
                     mechanics: s.mechanics,
                     animation: s.animation.map(|a| (c.bank, a)),
@@ -745,7 +764,22 @@ impl World {
                 state: model.and_then(|m| m.state).or_else(|| model.and_then(|m| m.states.keys().min().copied())),
             });
         }
-        let mut texts: Vec<Arc<str>> = level.fix.languages.first().map(|l| l.texts.entries.iter().map(|t| Arc::from(t.as_str())).collect()).unwrap_or_default();
+        let language_tables: Vec<(String, Vec<Arc<str>>)> = level
+            .fix
+            .languages
+            .iter()
+            .filter(|l| l.texts.entries.len() >= 100)
+            .map(|l| (l.name.clone(), l.texts.entries.iter().map(|t| Arc::from(t.as_str())).collect()))
+            .collect();
+        let language_index = language_tables
+            .iter()
+            .position(|(n, _)| n.eq_ignore_ascii_case(language))
+            .unwrap_or(0);
+        let mut texts: Vec<Arc<str>> = language_tables
+            .get(language_index)
+            .map(|(_, entries)| entries.clone())
+            .or_else(|| level.fix.languages.first().map(|l| l.texts.entries.iter().map(|t| Arc::from(t.as_str())).collect()))
+            .unwrap_or_default();
         if !level.fix.misc_texts.entries.is_empty() {
             let base = r3_data::level::fix::MISC_TEXT_OFFSET as usize;
             let empty: Arc<str> = Arc::from("");
@@ -791,6 +825,8 @@ impl World {
             .collect();
         let seed = level.name.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| (h ^ b as u64).wrapping_mul(0x1000_0000_01b3));
         let mut world = World::from_parts(Parts { ai, actors, states, waypoints, graphs, spos, texts, seed });
+        world.language_tables = language_tables;
+        world.language_index = language_index;
         // Record scene-tree descendant `Spo` indices for `SPO_ChangeFlagRecursively`.
         for i in 0..world.spos.len() {
             let root = world.spos[i].node;
@@ -830,7 +866,18 @@ impl World {
     /// characters' bodies and the names of the input actions.
     fn attach_physics(&mut self, level: &Level) {
         match Collision::read(level) {
-            Ok(c) => self.collision = CollisionWorld::new(&c, &self.spo_of_node),
+            Ok(c) => {
+                self.collision = CollisionWorld::new(&c, &self.spo_of_node);
+                let actor_of_node: HashMap<NodeId, usize> = self
+                    .actors
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| !a.template)
+                    .map(|(i, a)| (a.node, i))
+                    .collect();
+                self.collision.attach_actor_zdr(&c, &actor_of_node);
+                self.collision.follow_actors(&self.actors);
+            }
             Err(e) => log::warn!("{}: no collision: {e}", level.name),
         }
         let mut materials = HashMap::new();
@@ -866,6 +913,68 @@ impl World {
     /// The address of an input action by name.
     pub fn action(&self, name: &str) -> Option<Ptr> {
         self.controls.find(name)
+    }
+
+    /// Switches the active in-game text table by `fix.lvl` language name
+    /// (case-insensitive, e.g. `"German"`, `"French"`). Preserves `misc_texts`
+    /// (`>= MISC_TEXT_OFFSET`) and updates any cached DSG `TextRef` variables
+    /// whose string matches the previous language table.
+    pub fn set_language(&mut self, language: &str) -> bool {
+        let Some(idx) = self.language_tables.iter().position(|(n, _)| n.eq_ignore_ascii_case(language)) else {
+            return false;
+        };
+        self.set_language_index(idx)
+    }
+
+    /// Switches the active in-game text table by 0-based language index.
+    pub fn set_language_index(&mut self, idx: usize) -> bool {
+        if idx >= self.language_tables.len() {
+            return false;
+        }
+        if idx == self.language_index {
+            return true;
+        }
+        let prev_table = self.language_tables.get(self.language_index).map(|(_, t)| t.clone());
+        let new_table = self.language_tables[idx].1.clone();
+        if self.texts.len() < new_table.len() {
+            self.texts.resize(new_table.len(), Arc::from(""));
+        }
+        for (i, s) in new_table.iter().enumerate() {
+            self.texts[i] = s.clone();
+        }
+        // Refresh cached DSG TextRef variables that still hold a string from the previous table.
+        if let Some(prev) = prev_table {
+            let mut remap: HashMap<&str, &Arc<str>> = HashMap::new();
+            for (old_s, new_s) in prev.iter().zip(new_table.iter()) {
+                if !old_s.is_empty() && old_s != new_s {
+                    remap.entry(old_s.as_ref()).or_insert(new_s);
+                }
+            }
+            if !remap.is_empty() {
+                for actor in &mut self.actors {
+                    let Some(mind) = actor.mind.as_mut() else { continue };
+                    for v in mind.vars.iter_mut().chain(mind.initial.iter_mut()) {
+                        if let Value::Text(cur) = v {
+                            if let Some(next) = remap.get(cur.as_ref()) {
+                                *cur = (*next).clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.language_index = idx;
+        true
+    }
+
+    /// Active 0-based index into `fix.lvl`'s language table.
+    pub fn language_index(&self) -> usize {
+        self.language_index
+    }
+
+    /// Name of the active `fix.lvl` language (if any language tables were loaded).
+    pub fn language_name(&self) -> Option<&str> {
+        self.language_tables.get(self.language_index).map(|(n, _)| n.as_str())
     }
 
     pub fn from_parts(parts: Parts) -> World {
@@ -944,6 +1053,7 @@ impl World {
                 action_return: 0,
                 anim_rate: 1.0,
                 anim_frozen: false,
+                action_root: init.state,
                 anim_cycle: 0,
                 custom_bits: init.game.custom_bits,
                 custom: HashMap::new(),
@@ -1013,6 +1123,8 @@ impl World {
             spo_by_at,
             spo_of_node,
             texts,
+            language_tables: Vec::new(),
+            language_index: 0,
             clock: Clock { time_ms: 0, delta_ms: 0, frame: 0, seconds: 0.0 },
             input: Input::default(),
             pad: PadReading::default(),
@@ -1334,6 +1446,7 @@ impl World {
         }
         if frozen_by.is_none() {
             self.collision.follow(&self.spos);
+            self.collision.follow_actors(&self.actors);
             for a in 0..self.actors.len() {
                 self.move_actor(a, dt);
             }
@@ -1469,7 +1582,7 @@ impl World {
                 start_transform.w_axis += delta.extend(0.0);
             }
         }
-        let mv = Move { collision: &self.collision, mechanics, dt };
+        let mv = Move { collision: &self.collision, mechanics, dt, exclude_actor: Some(a) };
         let (active_zdm, primary_off) = actor.zones.as_ref().map_or((1, false), |z| (z.active_mask(ZoneKind::Zdm), z.is_forced_off(ZoneKind::Zdm, 0)));
         let mut motion = actor.motion.clone();
         let (mut transform, mut speed) = mv.run(start_transform, actor.scale, actor.speed, body, active_zdm, primary_off, &mut motion);
@@ -1648,26 +1761,41 @@ impl World {
                 actor.blend = None;
             }
         }
-        actor.action_ended = false;
         actor.user_events = 0;
-        let Some(state) = actor.state else { return };
-        let Some(info) = self.states.get(&state).copied() else { return };
+        let Some(state) = actor.state else {
+            actor.action_ended = false;
+            return;
+        };
+        let Some(info) = self.states.get(&state).copied() else {
+            actor.action_ended = false;
+            return;
+        };
         if info.frames <= 0.0 || actor.anim_frozen {
             return;
         }
+        // One-shot terminal state (`info.next == None`, e.g. `Teensy.state1`
+        // cage shatter or `rayman.state49` death): once completed, hold at the
+        // final frame with persistent `action_ended = true` without wrapping or
+        // re-firing frame-0 sound events.
+        if info.next.is_none() && actor.action_ended {
+            return;
+        }
+        actor.action_ended = false;
         let before = actor.frame;
         actor.frame += dt * info.speed * actor.anim_rate;
         // how fast the frames it passed move it (states with the animation flag)
         if let Some(bank) = info.animation.filter(|_| dt > 0.0).and_then(|(b, n)| Some((self.banks.get(b)?, n))) {
-            actor.motion.animated = Some(animation_step(bank.0, bank.1 as usize, before, actor.frame) * actor.scale / dt);
+            let step_to = if info.next.is_none() { actor.frame.min(info.frames) } else { actor.frame };
+            actor.motion.animated = Some(animation_step(bank.0, bank.1 as usize, before, step_to) * actor.scale / dt);
         }
         // the events of the frames it passed: from where it was up to where it is
         let mut anim_sounds: Vec<(u32, i16)> = Vec::new();
         let cycle = actor.anim_cycle;
         if let Some(events) = self.state_events.get(&state) {
             let (from, to) = (before, actor.frame);
-            // it comes round to its start unless the chain of states moves on
-            let wrapped = to >= info.frames && info.next.is_none();
+            // Only true self-looping states (`next == Some(state)`) wrap around
+            // to frame 0 and re-fire events on wrap.
+            let wrapped = to >= info.frames && info.next == Some(state);
             for e in events.iter() {
                 let f = e.frame as f32;
                 let passed = (from <= f && f < to.min(info.frames)) || (wrapped && f < to - info.frames);
@@ -1693,9 +1821,9 @@ impl World {
         if actor.frame >= info.frames {
             match info.next {
                 // Chaining into a different follow-up state starts that state
-                // at frame 0; only mark `action_ended` when a state loops onto
-                // itself or has no successor (so frame 0 of the next state
-                // doesn't spuriously fire `CheckAnimEnd()` / `CheckActionEnd()`).
+                // at frame 0 (preserving `actor.action_root` for multi-state idle
+                // chains like `Mic_mGlobox`); only mark `action_ended` on loops
+                // or terminal one-shots.
                 Some(next) if next != state => {
                     actor.state = Some(next);
                     actor.frame = 0.0;
@@ -1706,14 +1834,13 @@ impl World {
                 Some(next) => {
                     actor.action_ended = true;
                     actor.state = Some(next);
-                    actor.frame = 0.0;
+                    actor.frame %= info.frames;
                     actor.anim_cycle = actor.anim_cycle.wrapping_add(1);
                     self.enter_zones(a, next);
                 }
                 None => {
                     actor.action_ended = true;
-                    actor.frame %= info.frames;
-                    actor.anim_cycle = actor.anim_cycle.wrapping_add(1);
+                    actor.frame = (info.frames - 1e-3).max(0.0);
                 }
             }
         }
@@ -1848,7 +1975,7 @@ impl World {
         let current = self.actors[a].state;
         let way = current.and_then(|s| self.transitions.get(&s)).and_then(|ts| ts.iter().find(|t| t.target == target));
         let to = way.map(|t| t.via).filter(|v| self.states.contains_key(v)).unwrap_or(target);
-        if !force && current == Some(to) {
+        if !force && (current == Some(to) || (self.actors[a].action_root == Some(to) && current.is_some_and(|c| self.state_chains_back_to(c, to)))) {
             return;
         }
         let linked = proportional || way.is_some_and(|t| t.linking == 1);
@@ -1867,6 +1994,7 @@ impl World {
             _ => None,
         };
         actor.state = Some(to);
+        actor.action_root = Some(to);
         actor.frame = if frames > 0.0 { (progress * frames).min(frames - 1e-3).max(0.0) } else { 0.0 };
         actor.action_ended = false;
         actor.motion.overrides = Default::default();
@@ -1881,6 +2009,26 @@ impl World {
             }
             self.emit_state_enter_sounds(a, to);
         }
+    }
+
+    /// True if following automatic `StateInfo::next` links from `from` cycles
+    /// back to `target` (e.g. `Mic_mGlobox`'s 8-state idle loop `state0..state7 -> state0`),
+    /// distinguishing cyclic idle chains from one-shot chains like `attack -> idle`.
+    fn state_chains_back_to(&self, from: Ptr, target: Ptr) -> bool {
+        let mut cur = from;
+        for _ in 0..16 {
+            let Some(next) = self.states.get(&cur).and_then(|s| s.next) else {
+                return false;
+            };
+            if next == target {
+                return true;
+            }
+            if next == cur {
+                return false;
+            }
+            cur = next;
+        }
+        false
     }
 
     /// Switches on the zones a state lists for each kind (0x45bb10), unless

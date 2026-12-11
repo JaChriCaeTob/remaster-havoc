@@ -17,6 +17,8 @@ pub struct WaterLook {
     pub waves: f32,
     /// The water's colour (gamma space); `None` takes the original texture's.
     pub color: Option<[f32; 3]>,
+    /// Opaque bubbling toxic acid (e.g. Desert of the Knaaren acid pools).
+    pub acid: bool,
 }
 
 /// A plant that moves in the wind.
@@ -105,6 +107,7 @@ struct Entry {
     clarity: Option<f32>,
     waves: Option<f32>,
     color: Option<String>,
+    acid: Option<bool>,
     sway: Option<f32>,
     flutter: Option<f32>,
     hanging: Option<bool>,
@@ -152,6 +155,7 @@ impl ModernMaterials {
                     clarity: e.clarity.unwrap_or(3.0).max(0.05),
                     waves: e.waves.unwrap_or(0.5).clamp(0.0, 1.0),
                     color: e.color.as_deref().and_then(parse_color),
+                    acid: e.acid.unwrap_or(false),
                 }),
                 "foliage" => ModernLook::Foliage(FoliageLook {
                     sway: e.sway.unwrap_or(0.6).clamp(0.0, 2.0),
@@ -290,6 +294,9 @@ mod tests {
             "templeptz/ptz_vitrail01.gf",
         ] {
             assert!(matches!(builtin.get(tex), Some(ModernLook::Glass(_))), "{tex} should be glass");
+        }
+        for tex in ["knagrott/kna_water01.gf", "knagrott/kna_waterfx.gf", "sfx/greenblob_waterfx.gf"] {
+            assert!(matches!(builtin.get(tex), Some(ModernLook::Water(w)) if w.acid), "{tex} should be acid water");
         }
     }
 }

@@ -71,6 +71,9 @@ pub struct LayerData {
 
 pub struct MaterialData {
     pub layers: Vec<LayerData>,
+    /// Layer 0 blend operation from the level file (`2` is opaque even when the
+    /// texture carries an alpha mask, e.g. chrome/envmap pipes in `Tower_10`).
+    pub layer0_op: u8,
     /// How layer 1 combines with layer 0.
     pub operation: u32,
     /// Additive because of the material's own settings.
@@ -183,6 +186,18 @@ pub struct DrawData {
     pub initially_hidden: bool,
     /// True when the IPO super-object clears backface culling bit 10 (`draw_flags & 0x400 != 0`).
     pub double_sided: bool,
+    /// True when this static draw is a torch/brazier flame replaced by 3D volumetric flames in modern mode.
+    pub is_flame: bool,
+}
+
+/// A static IPO with `mesh.look_at != 0` whose quad must face the camera each frame.
+pub struct StaticBillboard {
+    pub local_vertices: Vec<Vertex>,
+    pub transform: Mat4,
+    pub look_at: u32,
+    pub material: usize,
+    pub sector: Option<NodeId>,
+    pub is_flame: bool,
 }
 
 /// What [`LevelSceneData::build`] needs for a texture: its archive entry and
@@ -220,6 +235,10 @@ pub struct LevelSceneData {
     /// The materials the scripts' effects can draw with, by their visual
     /// material.
     pub effect_materials: HashMap<Ptr, usize>,
+    /// Volumetric 3D torch/brazier flames extracted from level fire IPOs.
+    pub flames: Vec<super::flame::FlameInstance>,
+    /// Static `look_at != 0` billboard IPOs oriented toward the camera per frame.
+    pub static_billboards: Vec<StaticBillboard>,
 }
 
 /// At most this many texture layers are drawn per material.
@@ -253,6 +272,8 @@ impl LevelSceneData {
             lights: LevelLights::default(),
             world: None,
             effect_materials: HashMap::new(),
+            flames: Vec::new(),
+            static_billboards: Vec::new(),
         };
         let mut texture_slots = std::mem::take(&mut out.texture_slots);
         let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
@@ -341,9 +362,49 @@ impl LevelSceneData {
                 }
                 let end = out.vertices.len() as u32;
                 if end > start {
-                    out.triangles += part.triangles.len();
                     let positions: Vec<Vec3> = out.vertices[start as usize..].iter().map(|v| Vec3::from(v.position)).collect();
                     let (lo, hi) = positions.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+                    let box_w = (hi.x - lo.x).max(hi.y - lo.y);
+                    let box_h = hi.z - lo.z;
+                    let layer0_path = out.textures[out.materials[index].layers[0].texture].path.as_str();
+                    let flame_pal = super::flame::flame_palette(layer0_path);
+                    let is_torch_flame = !initially_hidden && !flipped && flame_pal.is_some() && box_w < 6.0 && box_h > 0.12 && box_h < 8.0;
+                    if let (true, Some(palette)) = (is_torch_flame, flame_pal) {
+                        let c = (lo + hi) * 0.5;
+                        let half_height = (box_h * 0.56).max(0.45);
+                        let radius = (box_w * 0.48).clamp(half_height * 0.44, half_height * 0.85);
+                        let seed = (c.x * 1.37 + c.y * 2.13 + c.z * 0.79).sin() * 100.0;
+                        out.flames.push(super::flame::FlameInstance {
+                            center: c,
+                            radius,
+                            half_height,
+                            palette,
+                            seed,
+                            sector,
+                        });
+                    }
+                    if mesh.look_at != 0 && !initially_hidden && !flipped {
+                        // Keep local-space vertices so we can billboard around the IPO origin each frame.
+                        let inv = inst_mat.inverse();
+                        let local_vertices: Vec<Vertex> = out.vertices[start as usize..]
+                            .iter()
+                            .map(|v| {
+                                let lp = inv.transform_point3(Vec3::from(v.position));
+                                Vertex { position: lp.into(), normal: [0.0; 3], ..*v }
+                            })
+                            .collect();
+                        out.vertices.truncate(start as usize);
+                        out.static_billboards.push(StaticBillboard {
+                            local_vertices,
+                            transform: inst_mat,
+                            look_at: mesh.look_at,
+                            material: index,
+                            sector,
+                            is_flame: is_torch_flame,
+                        });
+                        continue;
+                    }
+                    out.triangles += part.triangles.len();
                     let m = &out.materials[index];
                     let plane = if m.reflective() || m.water().is_some() { horizontal_plane(&positions) } else { None };
                     mirrored.push(flipped);
@@ -358,6 +419,7 @@ impl LevelSceneData {
                         plane: plane.map(|(n, d)| (n.into(), d)),
                         initially_hidden,
                         double_sided,
+                        is_flame: is_torch_flame,
                     });
                 }
             }
@@ -515,6 +577,7 @@ impl LevelSceneData {
         let Some(m) = material else {
             return MaterialData {
                 layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+                layer0_op: 2,
                 operation: 0,
                 additive: false,
                 weighted: false,
@@ -541,9 +604,19 @@ impl LevelSceneData {
             layers.push(LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] });
         }
         let first = m.layers.first();
+        let layer0_op = first.map_or(2, |l| l.operation);
         let additive = first.is_some_and(|l| l.operation == 1)
             || m.layers.iter().any(|l| l.properties & 0x20 != 0 && (l.properties as u32) & 0x8000_0000 == 0);
-        let weighted = first.zip(mesh).is_some_and(|(l, mesh)| mesh.blend_weights.get(l.blend_index as usize).is_some_and(|w| w.is_some()));
+        // Only treat per-vertex layer-0 weights as alpha-blended when they
+        // contain actual fractional fade values; binary `{0.0, 1.0}` weight
+        // arrays (e.g. `Knaar_10`'s `dead_background.gf` cactus ring) must stay
+        // in their opaque/cutout depth pass so closer mist draws in front.
+        let weighted = first.zip(mesh).is_some_and(|(l, mesh)| {
+            mesh.blend_weights
+                .get(l.blend_index as usize)
+                .and_then(|w| w.as_ref())
+                .is_some_and(|ws| ws.iter().any(|&w| w > 0.01 && w < 0.99))
+        });
         let mut skin_textures = Vec::with_capacity(m.animation.len());
         let mut animation = Vec::new();
         for &(texture, duration) in &m.animation {
@@ -572,6 +645,7 @@ impl LevelSceneData {
             source: Some(m.at),
             animation,
             skin_textures,
+            layer0_op,
             operation: m.layers.get(1).map_or(0, |l| l.operation as u32),
             layers,
             additive,
@@ -1026,7 +1100,7 @@ impl LevelScene {
                     (Some(w), _, _) => {
                         let texture = &self.data.textures[m.layers[0].texture].data;
                         let c = w.color.or_else(|| texture.average_color()).unwrap_or([0.2, 0.3, 0.3]);
-                        ([c[0], c[1], c[2], w.clarity], [w.waves, 0.0, 0.0, 0.0])
+                        ([c[0], c[1], c[2], w.clarity], [w.waves, if w.acid { 1.0 } else { 0.0 }, 0.0, 0.0])
                     }
                     (None, Some(c), _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4]),
                     (None, None, Some(g)) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, 0.0, 0.0]),
@@ -1080,7 +1154,7 @@ impl LevelScene {
             .iter()
             .enumerate()
             .map(|(idx, d)| {
-                let hidden_static = d.initially_hidden && !mover_draws.contains(&idx);
+                let hidden_static = (d.initially_hidden && !mover_draws.contains(&idx)) || (d.is_flame && self.modern);
                 GpuDraw {
                     vertices: if hidden_static { 0..0 } else { d.vertices.clone() },
                     material: d.material,
@@ -1234,7 +1308,15 @@ impl LevelScene {
                     *rt = self.data.characters.copy_of(actor.node);
                 }
                 let light = &actor.internal_light;
-                let internal = (light.mode != 0).then_some((light.ambient, light.direction, light.color));
+                // `ActivateInternalLight(4)` is Rayman's 3-second damage
+                // invincibility blink (`YLT_RaymanModel` `macro@fix:0x1113bc`).
+                let invuln_blink = light.mode == 4;
+                let blink_visible = !invuln_blink || (world.clock.time_ms / 65) % 2 == 0;
+                let internal = if invuln_blink && light.ambient == Vec3::ZERO && light.color == Vec3::ZERO {
+                    Some((Vec3::splat(0.45), Vec3::ZERO, Vec3::ZERO))
+                } else {
+                    (light.mode != 0).then_some((light.ambient, light.direction, light.color))
+                };
                 let subs = world.display_sub_animations(a, self.sim_time);
                 let hidden = (!actor.hidden_channels.is_empty()).then(|| std::sync::Arc::new(actor.hidden_channels.clone()));
                 let overrides = (!actor.channel_overrides.is_empty()).then(|| std::sync::Arc::new(actor.channel_overrides.clone()));
@@ -1244,7 +1326,7 @@ impl LevelScene {
                     actor.state,
                     world.display_frame(a, self.sim_time),
                     world.display_transform(a, self.sim_time, SIM_STEP),
-                    actor.visible() && !hide_in_fp,
+                    actor.visible() && !hide_in_fp && blink_visible,
                     internal,
                     &subs,
                     world.display_blend(a, self.sim_time),
@@ -1380,6 +1462,38 @@ impl LevelScene {
             }
             super::effects::squares(&sprites, &self.data.effect_materials, eye, right, up, &mut vertices, &mut posed);
         }
+        // Orient static `look_at != 0` billboard IPOs toward the camera every frame
+        // (skipping torch flames in modern mode where 3D volumetric flames replace them).
+        let sb_vis = (!self.data.static_billboards.is_empty()).then(|| {
+            let player_pos = self.player().map(|(p, _, _)| p);
+            self.data.environment.visible_sectors(eye, player_pos)
+        });
+        for sb in &self.data.static_billboards {
+            if sb.is_flame && self.modern {
+                continue;
+            }
+            if let (Some(Some(vis)), Some(sec)) = (&sb_vis, sb.sector) {
+                if !vis.contains(&sec) {
+                    continue;
+                }
+            }
+            let m = super::characters::billboard_matrix(sb.transform, sb.look_at, eye, up);
+            let start = vertices.len() as u32;
+            let mut center = Vec3::ZERO;
+            for v in &sb.local_vertices {
+                let p = m.transform_point3(Vec3::from(v.position));
+                center += p;
+                vertices.push(Vertex { position: p.into(), ..*v });
+            }
+            let end = vertices.len() as u32;
+            if end > start {
+                posed.push(super::characters::PosedDraw {
+                    material: sb.material,
+                    vertices: start..end,
+                    center: center / (end - start) as f32,
+                });
+            }
+        }
         self.draws.truncate(self.static_draws);
         self.shadow = None;
         if vertices.is_empty() {
@@ -1496,15 +1610,43 @@ impl LevelScene {
         self.draws.iter().filter(|d| d.blend == Blend::Water).filter_map(|d| d.plane.map(|p| (p, d.lo, d.hi)))
     }
 
-    /// The water surface whose plane to render reflections for: the one
-    /// under the eye, else the nearest.
+    /// The water surface whose plane to render reflections for: the nearest
+    /// non-acid water surface (opaque bubbling acid uses procedural toxic sheen
+    /// instead of a mirror reflection pass).
     pub fn reflection_plane(&self, eye: Vec3) -> Option<(Vec3, f32)> {
         let distance = |lo: Vec3, hi: Vec3| eye.clamp(lo, hi).distance(eye);
-        self.water_surfaces().min_by(|a, b| distance(a.1, a.2).total_cmp(&distance(b.1, b.2))).map(|s| s.0)
+        self.draws
+            .iter()
+            .filter(|d| d.blend == Blend::Water && !self.data.materials[d.material].water().is_some_and(|w| w.acid))
+            .filter_map(|d| d.plane.map(|p| (p, d.lo, d.hi)))
+            .min_by(|a, b| distance(a.1, a.2).total_cmp(&distance(b.1, b.2)))
+            .map(|s| s.0)
     }
 
     pub fn missing(&self) -> &[String] {
         &self.data.missing
+    }
+
+    /// Visible 3D volumetric torch flames for the current camera (empty when
+    /// modern materials are disabled).
+    pub fn visible_flames(&self, eye: Vec3) -> Vec<super::flame::FlameInstance> {
+        if !self.modern || self.data.flames.is_empty() {
+            return Vec::new();
+        }
+        let player_pos = self.player().map(|(p, _, _)| p);
+        let vis = self.data.environment.visible_sectors(eye, player_pos);
+        self.data
+            .flames
+            .iter()
+            .copied()
+            .filter(|f| {
+                f.center.distance_squared(eye) < 180.0 * 180.0
+                    && match (&vis, f.sector) {
+                        (Some(set), Some(sec)) => set.contains(&sec),
+                        _ => true,
+                    }
+            })
+            .collect()
     }
 }
 
@@ -1521,6 +1663,17 @@ fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
     }
     if m.weighted || m.reflective() {
         return Blend::Alpha;
+    }
+    // In `Rayman3.exe` (`0x47eb24`), layer 0 `operation == 2` is an opaque
+    // base pass — textures with an alpha channel (such as `Tower_10`'s
+    // `tower/tow_machine_chrome.gf`) use alpha as a chrome/envmap mask rather
+    // than screen transparency.
+    if m.layer0_op == 2 {
+        return if first.transparent && first.data.alpha == AlphaUse::Cutout {
+            Blend::Cutout
+        } else {
+            Blend::Opaque
+        };
     }
     match (first.transparent, first.data.alpha) {
         (false, _) | (true, AlphaUse::None) => Blend::Opaque,
@@ -1582,6 +1735,33 @@ mod tests {
         let wall = vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 10.0)];
         assert!(horizontal_plane(&wall).is_none());
         assert!(horizontal_plane(&quad([0.0, 0.0, 3.0, 0.0])).is_none());
+    }
+
+    #[test]
+    fn layer0_op2_with_alpha_mask_stays_opaque() {
+        let mut data = TextureData::solid([200, 100, 50, 140]);
+        data.alpha = AlphaUse::Blend;
+        let tex = TextureSlot {
+            path: "tower/tow_machine_chrome.gf".to_owned(),
+            source: None,
+            data,
+            transparent: true,
+            light: false,
+        };
+        let mat = MaterialData {
+            layers: vec![LayerData { texture: 0, wrap: repeat(), scroll: [0.0; 2] }],
+            layer0_op: 2,
+            operation: 1,
+            additive: false,
+            weighted: false,
+            cull: true,
+            animation: Vec::new(),
+            skin_textures: Vec::new(),
+            modern: None,
+            receives_shadow: true,
+            source: None,
+        };
+        assert_eq!(blend_of(&mat, &[tex], true), Blend::Opaque);
     }
 
     #[test]

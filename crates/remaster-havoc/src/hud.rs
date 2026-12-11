@@ -37,6 +37,7 @@ pub fn draw(
     cinemascope: bool,
     saved_toast_alpha: f32,
     skip_hint: Option<bool>,
+    fp_zoom: Option<f32>,
     sprite_textures: &HashMap<Ptr, egui::TextureHandle>,
     view_proj: Option<Mat4>,
 ) {
@@ -69,6 +70,11 @@ pub fn draw(
     let safe = safe_16_9_rect(screen);
     for s in &hud.sprites {
         if s.alpha <= 0.01 {
+            continue;
+        }
+        // When our crisp widescreen first-person zoom meter is active, suppress
+        // `StdCamer`'s legacy 4:3 blue slider bar (slot -110).
+        if fp_zoom.is_some() && s.slot == -110 {
             continue;
         }
         // Do not clamp percentage coords: scripts slide sprites in/out from off-screen
@@ -104,6 +110,11 @@ pub fn draw(
 
     if !hud.texts.is_empty() {
         for t in &hud.texts {
+            // Suppress `StdCamer`'s legacy 4:3 `-`, `+`, and `xN.N` zoom labels
+            // (slots 3, 4, 5) while our centered zoom meter is shown.
+            if fp_zoom.is_some() && matches!(t.slot, 3 | 4 | 5) {
+                continue;
+            }
             let x = safe.min.x + (t.pos[0] / 1000.0).clamp(0.03, 0.97) * safe.width();
             let y = safe.min.y + (t.pos[1] / 1000.0).clamp(0.05, 0.95) * safe.height();
             let align = match t.align {
@@ -122,6 +133,10 @@ pub fn draw(
             painter.text(Pos2::new(x + 2.0, y + 2.0), align, &t.text, font.clone(), shadow);
             painter.text(Pos2::new(x, y), align, &t.text, font, color);
         }
+    }
+
+    if let Some(zoom) = fp_zoom {
+        draw_fp_zoom_meter(painter, screen, zoom);
     }
 
     // 3. Subtle save indicator toast in the bottom-right corner.
@@ -489,4 +504,65 @@ fn draw_score_and_cages(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot
             painter.rect_filled(fill, CornerRadius::same(4), col);
         }
     }
+}
+
+/// Crisp, widescreen-aligned first-person telephoto zoom meter (1.0x .. 10.0x).
+fn draw_fp_zoom_meter(painter: &egui::Painter, screen: Rect, zoom: f32) {
+    let frac = ((zoom - 1.0) / 9.0).clamp(0.0, 1.0);
+    let w = 290.0;
+    let h = 44.0;
+    let cx = screen.center().x;
+    let y0 = screen.min.y + 22.0;
+    let card = Rect::from_min_size(Pos2::new(cx - w * 0.5, y0), Vec2::new(w, h));
+
+    painter.rect_filled(card, CornerRadius::same(12), Color32::from_rgba_unmultiplied(16, 14, 34, 205));
+    painter.rect_stroke(
+        card,
+        CornerRadius::same(12),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(110, 175, 255, 115)),
+        egui::StrokeKind::Inside,
+    );
+
+    let bar_y = card.min.y + 28.0;
+    let bar_x0 = card.min.x + 30.0;
+    let bar_x1 = card.max.x - 30.0;
+    let bar_rect = Rect::from_min_max(Pos2::new(bar_x0, bar_y - 4.0), Pos2::new(bar_x1, bar_y + 4.0));
+
+    // Top row: label on left, live zoom readout on right.
+    painter.text(
+        Pos2::new(bar_x0, card.min.y + 12.0),
+        Align2::LEFT_CENTER,
+        "ZOOM",
+        semibold(10.5),
+        LILAC,
+    );
+    painter.text(
+        Pos2::new(bar_x1, card.min.y + 12.0),
+        Align2::RIGHT_CENTER,
+        format!("x{:.1}", zoom.clamp(1.0, 10.0)),
+        semibold(13.0),
+        Color32::from_rgb(142, 224, 255),
+    );
+
+    // Track, tick marks, active fill, and thumb indicator.
+    painter.text(Pos2::new(card.min.x + 15.0, bar_y), Align2::CENTER_CENTER, "-", semibold(17.0), MIST);
+    painter.text(Pos2::new(card.max.x - 15.0, bar_y), Align2::CENTER_CENTER, "+", semibold(16.0), MIST);
+    painter.rect_filled(bar_rect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(255, 255, 255, 34));
+
+    // Subtle ticks at 2x..9x.
+    for step in 1..9 {
+        let tx = bar_x0 + (bar_x1 - bar_x0) * (step as f32 / 9.0);
+        painter.line_segment(
+            [Pos2::new(tx, bar_y - 3.0), Pos2::new(tx, bar_y + 3.0)],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+        );
+    }
+
+    let thumb_x = bar_x0 + (bar_x1 - bar_x0) * frac;
+    if frac > 0.002 {
+        let fill = Rect::from_min_max(bar_rect.min, Pos2::new(thumb_x, bar_rect.max.y));
+        painter.rect_filled(fill, CornerRadius::same(4), Color32::from_rgb(76, 178, 255));
+    }
+    painter.circle_filled(Pos2::new(thumb_x, bar_y), 6.0, Color32::from_rgb(225, 246, 255));
+    painter.circle_stroke(Pos2::new(thumb_x, bar_y), 6.0, Stroke::new(1.5, Color32::from_rgb(42, 132, 232)));
 }

@@ -18,6 +18,7 @@ pub mod effects;
 pub mod environment;
 pub mod cloth;
 pub mod crystal;
+pub mod flame;
 pub mod foliage;
 pub mod light_pass;
 pub mod lighting;
@@ -159,6 +160,7 @@ pub struct Renderer {
     pub(crate) lights: light_pass::LightPass,
     water: water::Water,
     crystal: crystal::Crystal,
+    flame: flame::FlamePass,
     ao: ao::AoPass,
     post: post::PostPass,
     targets: Option<Targets>,
@@ -220,9 +222,10 @@ impl Renderer {
         let reflection_camera = CameraSlot::new(device, &camera_layout, "reflection camera");
         let water = water::Water::new(device, HDR_FORMAT, &camera_layout, &material_layout);
         let crystal = crystal::Crystal::new(device, HDR_FORMAT, &camera_layout, &material_layout);
+        let flame = flame::FlamePass::new(device, HDR_FORMAT, &camera_layout);
         let ao = ao::AoPass::new(device, HDR_FORMAT);
         let post = post::PostPass::new(device, format);
-        Self { material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, shadow, lights, water, crystal, ao, post, targets: None }
+        Self { material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, shadow, lights, water, crystal, flame, ao, post, targets: None }
     }
 
     /// The sampler for a texture layer's wrapping.
@@ -420,8 +423,10 @@ impl Renderer {
             }
         }
 
-        // blended geometry and water, over it; depth is only read; resolves into HDR buffer
+        // blended geometry, water, and 3D volumetric flames over opaque; depth is read-only; resolves into HDR buffer
         let water_group = has_water.then(|| self.water.bind_group(device, queue, &cam, plane, size, &targets.depth));
+        let visible_flames = scene.visible_flames(eye);
+        let flame_draw = self.flame.prepare(device, queue, &cam, size, &targets.depth, &visible_flames);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("level blended"),
@@ -464,6 +469,9 @@ impl Renderer {
                 }
                 pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
                 pass.draw(d.vertices.clone(), 0..1);
+            }
+            if let Some((ref flame_group, flame_count)) = flame_draw {
+                self.flame.draw(&mut pass, &self.camera.group, flame_group, flame_count);
             }
         }
 

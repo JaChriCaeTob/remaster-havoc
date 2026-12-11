@@ -1873,3 +1873,80 @@ fn powerup_hud_zoom_slider_anim_exit_sounds_and_shock_rocket_steering() {
     assert!(s.x > 0.1, "mouse right (dx > 0) must steer right (+X from +Y): {s}");
     assert!(s.z > 0.1, "mouse up (dy < 0) must steer up (+Z): {s}");
 }
+
+#[test]
+fn one_shot_animation_holds_end_and_cyclic_idle_chain_does_not_restart() {
+    use r3_data::level::character::AnimEvent;
+    use crate::SoundCommand;
+
+    // 1. One-shot state (`next: None`, e.g. Teensie cage break or Rayman death):
+    // plays frame-0 sound once, reaches end with persistent `action_ended = true`,
+    // and never wraps or re-fires frame-0 sound.
+    let st_break = ptr(0xa001);
+    let states: HashMap<_, _> = [
+        (st_break, StateInfo { frames: 4.0, speed: 60.0, next: None, custom_bits: 0, mechanics: None, animation: None }),
+    ]
+    .into();
+    let mut w = world(model(vec![behavior(1, vec![vec![]])], vec![], &[]), 1, 1, &[], states);
+    w.actors[0].state = Some(st_break);
+    w.actors[0].action_root = Some(st_break);
+    w.state_events.insert(
+        st_break,
+        Arc::from([AnimEvent { frame: 0, channel: -1, id: 0, what: None, kind: 0x0000_0000, code: 0x0007_1234 }]),
+    );
+    ticks(&mut w, 12);
+    let plays = w
+        .take_sound_commands()
+        .into_iter()
+        .filter(|c| matches!(c, SoundCommand::Play { event_id: 0x0007_1234, .. }))
+        .count();
+    assert_eq!(plays, 1, "one-shot state must only fire frame-0 sound once, never loop");
+    assert!(w.actors[0].action_ended, "one-shot terminal state must keep action_ended = true");
+
+    // 2. Cyclic idle chain (`st0 -> st1 -> st0`, like Globox) ignores non-force
+    // `ChangeAction(st0)` while in `st1`, whereas non-cyclic `atk -> idle` allows re-triggering `atk`.
+    let (st0, st1, atk, idle) = (ptr(0xa100), ptr(0xa101), ptr(0xa102), ptr(0xa103));
+    let states2: HashMap<_, _> = [
+        (st0, StateInfo { frames: 2.0, speed: 60.0, next: Some(st1), custom_bits: 0, mechanics: None, animation: None }),
+        (st1, StateInfo { frames: 20.0, speed: 60.0, next: Some(st0), custom_bits: 0, mechanics: None, animation: None }),
+        (atk, StateInfo { frames: 2.0, speed: 60.0, next: Some(idle), custom_bits: 0, mechanics: None, animation: None }),
+        (idle, StateInfo { frames: 20.0, speed: 60.0, next: Some(idle), custom_bits: 0, mechanics: None, animation: None }),
+    ]
+    .into();
+    let mut w2 = world(model(vec![behavior(1, vec![vec![]])], vec![], &[]), 1, 1, &[], states2);
+    w2.change_action(0, Some(st0));
+    ticks(&mut w2, 3);
+    assert_eq!(w2.actors[0].state, Some(st1), "should have chained from st0 into st1");
+    w2.change_action(0, Some(st0));
+    assert_eq!(w2.actors[0].state, Some(st1), "non-force ChangeAction(st0) must not restart cyclic idle chain");
+
+    w2.change_action(0, Some(atk));
+    ticks(&mut w2, 3);
+    assert_eq!(w2.actors[0].state, Some(idle), "atk should chain into idle");
+    w2.change_action(0, Some(atk));
+    assert_eq!(w2.actors[0].state, Some(atk), "non-cyclic atk -> idle must allow re-triggering atk");
+}
+
+#[test]
+fn global_hp_hud_and_runtime_language_switch() {
+    let mut w = simple(vec![behavior(1, vec![vec![]])], &[]);
+    w.actors[0].name = "global".to_owned();
+    let mut vars = vec![Value::Int(0); 62];
+    vars[60] = Value::Int(24);
+    vars[61] = Value::Int(40);
+    w.actors[0].mind.as_mut().unwrap().vars = vars;
+    let snap = w.hud_snapshot();
+    assert_eq!((snap.hp, snap.hp_max), (24, 40), "HUD HP must reflect live global.vars[60]/vars[61]");
+
+    // Runtime language switching preserves misc_texts and updates GetCurrentLanguageId.
+    w.language_tables = vec![
+        ("English".to_owned(), vec![Arc::from("Jump"), Arc::from("Pause")]),
+        ("German".to_owned(), vec![Arc::from("Springen"), Arc::from("Pause DE")]),
+    ];
+    w.texts = vec![Arc::from("Jump"), Arc::from("Pause"), Arc::from("MiscKeep")];
+    w.language_index = 0;
+    assert!(w.set_language("German"));
+    assert_eq!(w.language_index(), 1);
+    assert_eq!(w.texts[0].as_ref(), "Springen");
+    assert_eq!(w.texts[2].as_ref(), "MiscKeep");
+}

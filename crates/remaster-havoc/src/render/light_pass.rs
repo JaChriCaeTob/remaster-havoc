@@ -254,7 +254,7 @@ impl LightPass {
             .collect();
         for (f, m) in faces.iter().enumerate() {
             let face = &self.faces[i * 6 + f];
-            queue.write_buffer(&face.buffer, 0, bytemuck::bytes_of(&ShadowUniform { view_proj: m.to_cols_array_2d(), params: [0.0; 4] }));
+            queue.write_buffer(&face.buffer, 0, bytemuck::bytes_of(&ShadowUniform { view_proj: m.to_cols_array_2d(), params: [0.0; 4], sun: [0.0, 0.0, -1.0, 1.0] }));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("light shadow level"),
                 color_attachments: &[],

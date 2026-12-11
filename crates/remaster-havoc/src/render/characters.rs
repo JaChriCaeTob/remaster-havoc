@@ -430,7 +430,7 @@ impl CharacterSceneData {
 
 /// Orients a `look_at` billboard mesh (whose local YZ plane has front normal
 /// `+X`) to face `eye` while preserving its world translation and scale.
-fn billboard_matrix(object: Mat4, look_at: u32, eye: Vec3, cam_up: Vec3) -> Mat4 {
+pub(crate) fn billboard_matrix(object: Mat4, look_at: u32, eye: Vec3, cam_up: Vec3) -> Mat4 {
     let pos = object.w_axis.truncate();
     let sx = object.x_axis.truncate().length();
     let sy = object.y_axis.truncate().length();

@@ -50,6 +50,8 @@ struct Shadow {
     view_proj: mat4x4<f32>,
     // x: how much light a shadow takes away (0: none), y: one texel, z: bias
     params: vec4<f32>,
+    // xyz: sun travel direction, w: depth span (far - near) in world units
+    sun: vec4<f32>,
 };
 @group(2) @binding(0) var<uniform> shadow: Shadow;
 @group(2) @binding(1) var shadow_map: texture_depth_2d;
@@ -301,15 +303,26 @@ fn fog_tint(world: vec3<f32>) -> vec3<f32> {
         let bg_luma = dot(camera.background.rgb, vec3<f32>(0.299, 0.587, 0.114));
         if (bg_luma > 0.02) {
             return mix(camera.fog_color.rgb, camera.background.rgb, smoothstep(50.0, 140.0, d));
+        } else {
+            // In enclosed underground/cave sectors (black background), fade far
+            // virtual skybox geometry (> 260u) to dark cave shadow so tiny mesh
+            // cracks never glow bright slate-blue.
+            return mix(camera.fog_color.rgb, camera.fog_color.rgb * 0.12, smoothstep(260.0, 480.0, d));
         }
     }
     return camera.fog_color.rgb;
 }
 
 // How much light reaches a point after the characters' shadows (0..1). Edges
-// are soft (nine taps), and fade out towards the map's border.
-fn shadow_light(world: vec3<f32>) -> f32 {
+// are soft (nine taps), fade out towards the map's border, and attenuate by
+// caster-to-receiver distance and surface facing so character shadows never
+// punch through solid floors onto lower walls or double up on undersides.
+fn shadow_light(world: vec3<f32>, n_geo: vec3<f32>, dynamic_luma: f32) -> f32 {
     if (shadow.params.x <= 0.0 || material.params.w != 0u) {
+        return 1.0;
+    }
+    let sun_facing = smoothstep(0.05, 0.35, dot(n_geo, -shadow.sun.xyz));
+    if (sun_facing <= 0.001) {
         return 1.0;
     }
     let p = shadow.view_proj * vec4<f32>(world, 1.0);
@@ -319,16 +332,30 @@ fn shadow_light(world: vec3<f32>) -> f32 {
     if (edge <= 0.0 || p.z >= 1.0) {
         return 1.0;
     }
-    var lit = 0.0;
+    let dims = vec2<i32>(textureDimensions(shadow_map));
+    let max_coord = dims - vec2<i32>(1);
+    let depth_span = max(shadow.sun.w, 1.0);
+    var occl = 0.0;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
             let at = uv + vec2<f32>(f32(dx), f32(dy)) * shadow.params.y * 1.5;
-            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, at, p.z - shadow.params.z);
+            let sample_lit = textureSampleCompareLevel(shadow_map, shadow_sampler, at, p.z - shadow.params.z);
+            let coord = clamp(vec2<i32>(at * vec2<f32>(dims)), vec2<i32>(0), max_coord);
+            let caster_z = textureLoad(shadow_map, coord, 0);
+            let drop_dist = max((p.z - caster_z) * depth_span, 0.0);
+            // Character sun shadows ground the character on nearby surfaces
+            // (0..3m) and fade smoothly to zero beyond 4.6m so they never
+            // project straight through solid ledges onto cliff faces below.
+            let drop_fade = 1.0 - smoothstep(2.6, 4.6, drop_dist);
+            occl += (1.0 - sample_lit) * drop_fade;
         }
     }
-    lit = lit / 9.0;
+    occl = occl / 9.0;
     let fade = clamp(edge / 0.05, 0.0, 1.0);
-    return 1.0 - shadow.params.x * (1.0 - lit) * fade;
+    // Soften sun shadow where strong local point lights already illuminate the
+    // surface (and cast their own point-light shadows), avoiding harsh double shadows.
+    let local_soften = 1.0 - 0.55 * smoothstep(0.18, 0.85, dynamic_luma);
+    return 1.0 - shadow.params.x * occl * fade * sun_facing * local_soften;
 }
 
 // How much of a point light's light reaches a point (0..1): the shadow map
@@ -516,7 +543,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     // additive things (glows) are light themselves; the rest receives shadows + modern surface response
     if (!is_additive) {
-        let shadow_vis = shadow_light(in.world);
+        let dl_luma = dot(dl.diffuse, vec3<f32>(0.299, 0.587, 0.114));
+        let shadow_vis = shadow_light(in.world, n_geo, dl_luma);
         c = vec4<f32>(c.rgb * shadow_vis, c.a);
 
         if (modern) {

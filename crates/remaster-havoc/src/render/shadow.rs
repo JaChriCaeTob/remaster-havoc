@@ -60,10 +60,12 @@ pub struct ShadowUniform {
     /// x: how much light a shadow takes away (0: no shadows),
     /// y: one texel in texture coordinates, z: depth bias
     pub params: [f32; 4],
+    /// xyz: sun travel direction (unit), w: orthographic depth span (`far - near`) in world units.
+    pub sun: [f32; 4],
 }
 
 impl ShadowUniform {
-    pub const OFF: ShadowUniform = ShadowUniform { view_proj: [[0.0; 4]; 4], params: [0.0; 4] };
+    pub const OFF: ShadowUniform = ShadowUniform { view_proj: [[0.0; 4]; 4], params: [0.0; 4], sun: [0.0, 0.0, -1.0, 1.0] };
 }
 
 /// A fitted shadow map: what the shaders read.
@@ -100,7 +102,12 @@ pub fn fit(casters: &[Vec3], sun: Sun) -> Option<ShadowFit> {
     let far = -lo.z + REACH;
     let proj = directx::orthographic(cx - size * 0.5, cx + size * 0.5, cy - size * 0.5, cy + size * 0.5, near, far);
     let view_proj = proj * view;
-    let uniform = ShadowUniform { view_proj: view_proj.to_cols_array_2d(), params: [sun.strength, 1.0 / MAP_SIZE as f32, BIAS / (far - near), 0.0] };
+    let span = (far - near).max(1.0);
+    let uniform = ShadowUniform {
+        view_proj: view_proj.to_cols_array_2d(),
+        params: [sun.strength, 1.0 / MAP_SIZE as f32, BIAS / span, 0.0],
+        sun: [sun.travel.x, sun.travel.y, sun.travel.z, span],
+    };
     Some(ShadowFit { uniform })
 }
 
@@ -178,6 +185,6 @@ mod tests {
 
     #[test]
     fn the_uniform_matches_the_shader() {
-        assert_eq!(std::mem::size_of::<ShadowUniform>(), 80);
+        assert_eq!(std::mem::size_of::<ShadowUniform>(), 96);
     }
 }

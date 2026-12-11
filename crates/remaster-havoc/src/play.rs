@@ -43,6 +43,9 @@ pub struct Keys {
     pub crouch: bool,
     /// Middle mouse button (mouse wheel click) for first-person look mode.
     pub look: bool,
+    /// Enter / Backspace for minigame & in-engine menu confirmations (`EngineMenu_Enter` / `EngineMenu_CloseSubMenu`).
+    pub confirm: bool,
+    pub back: bool,
 }
 
 /// The game's actions whose keys the player's buttons press: jump,
@@ -198,8 +201,23 @@ impl Play {
         let forward = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
         let right = forward.cross(Vec3::Z);
         let held = [keys.jump, keys.shoot, keys.strafe, keys.crouch, false];
-        let keys: HashSet<u16> = held.iter().zip(&self.game_keys).filter(|(on, _)| **on).filter_map(|(_, k)| *k).collect();
-        Input { stick, world_stick: right * stick[0] + forward * stick[1], keys, ..Default::default() }
+        let mut key_set: HashSet<u16> = held.iter().zip(&self.game_keys).filter(|(on, _)| **on).filter_map(|(_, k)| *k).collect();
+        // Minigame menus (`ZHT_BonusInterface`) check `EngineMenu_Enter` (DIK_RETURN = 28 or
+        // pad 0 btn 14 = Jump) and `EngineMenu_CloseSubMenu` (DIK_BACK = 14 or pad 0 btn 12 = Look).
+        let mut pad_buttons = HashSet::new();
+        if keys.jump {
+            pad_buttons.insert(14);
+        }
+        if keys.look {
+            pad_buttons.insert(12);
+        }
+        if keys.confirm {
+            key_set.insert(28);
+        }
+        if keys.back {
+            key_set.insert(14);
+        }
+        Input { stick, world_stick: right * stick[0] + forward * stick[1], keys: key_set, pad_buttons, ..Default::default() }
     }
 
     /// Follows the character at `position` (feet) facing `facing`; returns

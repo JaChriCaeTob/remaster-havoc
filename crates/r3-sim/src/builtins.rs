@@ -7,6 +7,7 @@
 //! zero, false), so scripts run on.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use glam::Vec3;
 use r3_data::level::ai::{Ai, Tree};
@@ -418,6 +419,16 @@ impl World {
                 };
                 Value::Int(self.cine_events.get(&key).copied().unwrap_or(0))
             }
+            "GetCurrentLanguageId" | "GetDefaultLanguage" => Value::Int(self.language_index as i32),
+            "GetNbLanguages" => Value::Int(self.language_tables.len().max(1) as i32),
+            "GetLanguageText" => {
+                let idx = arg(0).int();
+                let name = (idx >= 0)
+                    .then(|| self.language_tables.get(idx as usize).map(|(n, _)| Arc::from(n.as_str())))
+                    .flatten()
+                    .unwrap_or_else(|| Arc::from("English"));
+                Value::Text(name)
+            }
             "GetScrollSpeed" => Value::Vector(Vec3::ZERO),
             "MonitoringSetVariable" | "FFBCreateAndLaunchConstantEffect" => Value::Int(0),
             // how many of the kind of this character are playing
@@ -579,6 +590,12 @@ impl World {
             }
             "HierFreezeEngine" => {
                 self.engine_frozen_by = if arg(0).truthy() { Some(me) } else { None };
+            }
+            "ChangeLanguage" | "SetCurrentLanguage" => {
+                let idx = arg(0).int();
+                if idx >= 0 {
+                    self.set_language_index(idx as usize);
+                }
             }
             "SetActionReturn" => self.actors[me].action_return = arg(0).int(),
             // the exe (0x4c5a30, 0x485c30) takes hundredths, and the first

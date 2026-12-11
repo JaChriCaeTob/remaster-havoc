@@ -153,11 +153,37 @@ kind = "water"
 clarity = 3.5
 waves = 0.45
 
+# Desert of the Knaaren: bubbling opaque toxic green acid
 [[material]]
 texture = "knagrott/kna_water01.gf"
 kind = "water"
-clarity = 2.5
-waves = 0.4
+acid = true
+clarity = 0.40
+waves = 0.42
+color = "#22c414"
+
+[[material]]
+texture = "knagrott/kna_waterfx.gf"
+kind = "water"
+acid = true
+clarity = 0.40
+waves = 0.46
+color = "#28dc18"
+
+[[material]]
+texture = "sfx/greenblob_waterfx.gf"
+kind = "water"
+acid = true
+clarity = 0.40
+waves = 0.46
+color = "#2ee420"
+
+# Land of the Livid Dead surface shimmer (moor_00, moor_30)
+[[material]]
+texture = "lande/lan_waterfx.gf"
+kind = "water"
+clarity = 2.6
+waves = 0.45
 
 # the tower's pool (tower_30)
 [[material]]

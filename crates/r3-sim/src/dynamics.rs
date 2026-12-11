@@ -241,6 +241,7 @@ pub(crate) struct Move<'a> {
     pub collision: &'a CollisionWorld,
     pub mechanics: Mechanics,
     pub dt: f32,
+    pub exclude_actor: Option<usize>,
 }
 
 impl Move<'_> {
@@ -333,7 +334,7 @@ impl Move<'_> {
         let mut report = CollisionReport::default();
         for _ in 0..steps {
             centre += delta / steps as f32;
-            resolve(self.collision, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
+            resolve(self.collision, self.exclude_actor, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
         }
         // walking down a slope or off a small step: stay on the ground
         if motion.on_ground && report.ground.is_none() && v.z <= 0.0 {
@@ -342,7 +343,7 @@ impl Move<'_> {
                 if Kind::of(hit.normal) == Kind::Ground && !ignored_surface(hit.flags, pass_grate) && hit.flags & surface::WATER == 0 {
                     centre.z = hit.point.z + radius;
                     report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None });
-                    resolve(self.collision, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
+                    resolve(self.collision, self.exclude_actor, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
                 }
             }
         }
@@ -406,7 +407,7 @@ impl Move<'_> {
                 let sc = new_pos + transform.transform_vector3(s.centre * scale);
                 let sr = s.radius * s_scale;
                 contacts.clear();
-                self.collision.contacts(sc, sr, SKIN, &mut contacts);
+                self.collision.contacts_excluding(self.exclude_actor, sc, sr, SKIN, &mut contacts);
                 for c in &contacts {
                     if ignored_surface(c.flags, pass_grate) {
                         continue;
@@ -455,11 +456,11 @@ fn ignored_surface(flags: u16, pass_grate: bool) -> bool {
 
 /// Pushes a sphere out of what it is in, takes away the speed into those
 /// surfaces and notes what it touches.
-fn resolve(collision: &CollisionWorld, centre: &mut Vec3, radius: f32, zdm_flags: u16, pass_grate: bool, v: &mut Vec3, report: &mut CollisionReport) {
+fn resolve(collision: &CollisionWorld, exclude_actor: Option<usize>, centre: &mut Vec3, radius: f32, zdm_flags: u16, pass_grate: bool, v: &mut Vec3, report: &mut CollisionReport) {
     let mut contacts = Vec::new();
     for _ in 0..4 {
         contacts.clear();
-        collision.contacts(*centre, radius, SKIN, &mut contacts);
+        collision.contacts_excluding(exclude_actor, *centre, radius, SKIN, &mut contacts);
         let mut deepest: Option<Contact> = None;
         for c in &contacts {
             if ignored_surface(c.flags, pass_grate) {
@@ -592,7 +593,7 @@ mod tests {
     #[test]
     fn a_body_falls_lands_and_walks_into_a_wall() {
         let world = floor();
-        let mv = Move { collision: &world, mechanics: card(mech::GRAVITY, 25.0, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mv = Move { collision: &world, mechanics: card(mech::GRAVITY, 25.0, [0.0; 3]), dt: 1.0 / 60.0, exclude_actor: None };
         let mut motion = Motion::default();
         let (mut t, mut v) = (Mat4::from_translation(Vec3::new(0.0, 0.0, 3.0)), Vec3::ZERO);
         for _ in 0..120 {
@@ -631,7 +632,7 @@ mod tests {
 
     /// Walks along +X for `seconds`; returns where it ended up.
     fn walk_up(world: &CollisionWorld, from: Vec3, seconds: f32) -> (Mat4, Motion) {
-        let mv = Move { collision: world, mechanics: card(mech::GRAVITY, 25.0, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mv = Move { collision: world, mechanics: card(mech::GRAVITY, 25.0, [0.0; 3]), dt: 1.0 / 60.0, exclude_actor: None };
         let mut motion = Motion::default();
         let (mut t, mut v) = (Mat4::from_translation(from), Vec3::ZERO);
         for _ in 0..(seconds * 60.0) as usize {
@@ -654,7 +655,7 @@ mod tests {
         assert!(motion.report.wall.is_some());
         // put on the steep slope, it slides down it
         let (t, _) = walk_up(&ramp(60.0), Vec3::new(4.0, 0.0, 3.0), 0.0);
-        let mv = Move { collision: &ramp(60.0), mechanics: card(mech::GRAVITY, 25.0, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mv = Move { collision: &ramp(60.0), mechanics: card(mech::GRAVITY, 25.0, [0.0; 3]), dt: 1.0 / 60.0, exclude_actor: None };
         let (mut t, mut v, mut motion) = (t, Vec3::ZERO, Motion::default());
         for _ in 0..180 {
             (t, v) = mv.run(t, Vec3::ONE, v, &rayman(), 1, false, &mut motion);
@@ -667,7 +668,7 @@ mod tests {
     fn an_animation_moves_its_character_along_where_it_looks() {
         let world = floor();
         // Rayman's walking card: animation, gravity, on ground...
-        let mv = Move { collision: &world, mechanics: card(0x2825, 9.81, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mv = Move { collision: &world, mechanics: card(0x2825, 9.81, [0.0; 3]), dt: 1.0 / 60.0, exclude_actor: None };
         let mut motion = Motion { on_ground: true, ..Default::default() };
         // looking along +X (its −Y axis turned there)
         let mut t = turn_toward(Mat4::IDENTITY, Vec3::X, 4.0);
@@ -696,7 +697,7 @@ mod tests {
     #[test]
     fn inertia_one_keeps_an_imposed_jump() {
         let world = floor();
-        let mv = Move { collision: &world, mechanics: card(mech::GRAVITY | mech::INERTIA, 25.0, [1.0, 1.0, 1.0]), dt: 1.0 / 60.0 };
+        let mv = Move { collision: &world, mechanics: card(mech::GRAVITY | mech::INERTIA, 25.0, [1.0, 1.0, 1.0]), dt: 1.0 / 60.0, exclude_actor: None };
         let mut motion = Motion { on_ground: true, ..Default::default() };
         let (mut t, mut v) = (Mat4::IDENTITY, Vec3::ZERO);
         motion.imposed = Request::world(Vec3::new(-3.0, 0.0, 10.0));
@@ -745,7 +746,7 @@ mod tests {
         let (a, b, c, d) = (Vec3::new(-2.0, -2.0, 0.0), Vec3::new(2.0, -2.0, 0.0), Vec3::new(2.0, 2.0, 0.0), Vec3::new(-2.0, 2.0, 0.0));
         world.add(Surface { a, b, c, normal: Vec3::Z, flags: 0, ai_type: 0 });
         world.add(Surface { a, b: c, c: d, normal: Vec3::Z, flags: 0, ai_type: 0 });
-        let mv = Move { collision: &world, mechanics: card(mech::GRAVITY | mech::NEVER_FALL, 25.0, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mv = Move { collision: &world, mechanics: card(mech::GRAVITY | mech::NEVER_FALL, 25.0, [0.0; 3]), dt: 1.0 / 60.0, exclude_actor: None };
         let mut motion = Motion { on_ground: true, ..Default::default() };
         let (mut t, mut v) = (Mat4::IDENTITY, Vec3::ZERO);
         for _ in 0..90 {
@@ -780,7 +781,7 @@ mod tests {
                 BodySphere { centre: Vec3::new(0.0, 0.0, 1.6), radius: 2.2, flags: 0x0000 },
             ],
         };
-        let mv = Move { collision: &world, mechanics: card(0, 0.0, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mv = Move { collision: &world, mechanics: card(0, 0.0, [0.0; 3]), dt: 1.0 / 60.0, exclude_actor: None };
         let mut motion = Motion::default();
         mv.run(Mat4::IDENTITY, Vec3::ONE, Vec3::ZERO, &body, 0b1111, false, &mut motion);
         assert!(motion.report.wall.is_some_and(|w| w.flags & surface::CLIMBABLE_WALL != 0));
@@ -799,7 +800,7 @@ mod tests {
         world.add(Surface { a: e, b: h, c: g, normal: -Vec3::X, flags, ai_type: 0 });
 
         // Regular character (without SPIDER/SHOOT) is stopped at the barrier
-        let mv_char = Move { collision: &world, mechanics: card(0, 0.0, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mv_char = Move { collision: &world, mechanics: card(0, 0.0, [0.0; 3]), dt: 1.0 / 60.0, exclude_actor: None };
         let mut m_char = Motion::default();
         let (mut t_char, mut v_char) = (Mat4::IDENTITY, Vec3::ZERO);
         for _ in 0..40 {
@@ -811,7 +812,7 @@ mod tests {
         assert!(m_char.report.wall.is_some(), "character should report wall contact");
 
         // Projectile/fist (with SPIDER enabled, as YAM_Poing does via SetMechanicSpider) flies straight through
-        let mv_proj = Move { collision: &world, mechanics: card(mech::SPIDER, 0.0, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mv_proj = Move { collision: &world, mechanics: card(mech::SPIDER, 0.0, [0.0; 3]), dt: 1.0 / 60.0, exclude_actor: None };
         let mut m_proj = Motion::default();
         let (mut t_proj, mut v_proj) = (Mat4::IDENTITY, Vec3::ZERO);
         for _ in 0..40 {

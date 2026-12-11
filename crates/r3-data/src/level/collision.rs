@@ -121,10 +121,14 @@ pub struct Instance {
     pub mesh: Ptr,
 }
 
-/// All the collision geometry of a level's static objects.
+/// All the collision geometry of a level's static objects and prop characters.
 #[derive(Debug, Default)]
 pub struct Collision {
     pub instances: Vec<Instance>,
+    /// Solid `ZDR` meshes carried by character actors (`ObjectList -> PhysicalObject -> collide_set -> ZDR`),
+    /// such as piggy banks (`Mic_mCrateToBreak`), plum barrels (`Mic_mBarrel`), crates, and prop blocks.
+    /// Stored in local character space (with optional entry scale baked in); placed by the actor's transform.
+    pub actor_instances: Vec<Instance>,
     pub meshes: HashMap<Ptr, Mesh>,
     pub materials: HashMap<Ptr, Material>,
 }
@@ -141,22 +145,62 @@ impl Collision {
         let mem = &level.memory;
         let mut out = Collision::default();
         for (id, node) in level.scene.nodes.iter().enumerate() {
-            if !matches!(node.kind, NodeKind::Ipo | NodeKind::Ipo2) {
-                continue;
+            if matches!(node.kind, NodeKind::Ipo | NodeKind::Ipo2) {
+                let Some(data) = node.data else { continue };
+                let Some(physical) = mem.cursor(data).ptr()? else { continue };
+                let mut po = mem.cursor(physical);
+                po.ptr()?; // visual set
+                let Some(collide_set) = po.ptr()? else { continue };
+                let mut set = mem.cursor(collide_set);
+                set.skip(12)?; // zdm, zdd, zde
+                let Some(zdr) = set.ptr()? else { continue };
+                if !out.meshes.contains_key(&zdr) {
+                    let mesh = read_mesh(mem, zdr, &mut out.materials)?;
+                    out.meshes.insert(zdr, mesh);
+                }
+                out.instances.push(Instance { node: id, transform: level.scene.world_transform(id), mesh: zdr });
+            } else if node.kind == NodeKind::Character {
+                // Prop characters (`Mic_mCrateToBreak`, `Mic_mBarrel`, etc.) carry solid `ZDR`
+                // triangle meshes inside `3dData -> ObjectList -> PhysicalObject -> collide_set -> ZDR`.
+                let Some(data_3d) = node.character.as_ref().and_then(|c| c.data_3d) else { continue };
+                let Some(obj_list) = mem.pointer_at(data_3d.add(0x0C)).or_else(|| mem.pointer_at(data_3d.add(0x10))) else { continue };
+                let Ok(lc) = mem.cursor(obj_list).ptr() else { continue };
+                let _ = lc;
+                let mut ol = mem.cursor(obj_list);
+                let _ = ol.ptr();
+                let Ok(Some(entries)) = ol.ptr() else { continue };
+                let _ = ol.ptr();
+                let Ok(count) = ol.u16() else { continue };
+                for i in 0..(count as usize).min(32) {
+                    let entry = entries.add((i * 0x14) as u32);
+                    let scale_at = mem.pointer_at(entry);
+                    let Some(physical) = mem.pointer_at(entry.add(4)) else { continue };
+                    let Some(collide_set) = mem.pointer_at(physical.add(4)) else { continue };
+                    let Some(zdr) = mem.pointer_at(collide_set.add(12)) else { continue };
+                    if !out.meshes.contains_key(&zdr) {
+                        if let Ok(mesh) = read_mesh(mem, zdr, &mut out.materials) {
+                            out.meshes.insert(zdr, mesh);
+                        } else {
+                            continue;
+                        }
+                    }
+                    if out.meshes.get(&zdr).is_some_and(|m| m.triangle_count() > 0) {
+                        let s = scale_at
+                            .and_then(|p| {
+                                let mut sc = mem.cursor(p);
+                                Some([sc.f32().ok()?, sc.f32().ok()?, sc.f32().ok()?])
+                            })
+                            .unwrap_or([1.0, 1.0, 1.0]);
+                        let local_mat: Mat4 = [
+                            [s[0], 0.0, 0.0, 0.0],
+                            [0.0, s[1], 0.0, 0.0],
+                            [0.0, 0.0, s[2], 0.0],
+                            [0.0, 0.0, 0.0, 1.0],
+                        ];
+                        out.actor_instances.push(Instance { node: id, transform: local_mat, mesh: zdr });
+                    }
+                }
             }
-            let Some(data) = node.data else { continue };
-            let Some(physical) = mem.cursor(data).ptr()? else { continue };
-            let mut po = mem.cursor(physical);
-            po.ptr()?; // visual set
-            let Some(collide_set) = po.ptr()? else { continue };
-            let mut set = mem.cursor(collide_set);
-            set.skip(12)?; // zdm, zdd, zde
-            let Some(zdr) = set.ptr()? else { continue };
-            if !out.meshes.contains_key(&zdr) {
-                let mesh = read_mesh(mem, zdr, &mut out.materials)?;
-                out.meshes.insert(zdr, mesh);
-            }
-            out.instances.push(Instance { node: id, transform: level.scene.world_transform(id), mesh: zdr });
         }
         Ok(out)
     }

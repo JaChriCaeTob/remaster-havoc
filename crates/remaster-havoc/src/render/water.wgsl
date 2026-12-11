@@ -21,7 +21,7 @@ struct Material {
     params: vec4<u32>,
     // rgb: the water's colour, a: clarity (units seen into the water)
     water: vec4<f32>,
-    // x: wave strength
+    // x: wave strength, y: 1.0 when bubbling opaque toxic acid
     water2: vec4<f32>,
 };
 
@@ -152,6 +152,142 @@ fn ripple_height(uv: vec2<f32>) -> f32 {
     return textureSampleLevel(ripple_field, linear_clamp, uv, 0.0).x;
 }
 
+// Single Voronoi layer of animated boiling acid bubbles: each cell swells a
+// glossy dome, then bursts into a glowing expanding ring.
+// Returns (dome_height, ring_glow, dome_grad.x, dome_grad.y).
+fn bubble_layer(p: vec2<f32>, t: f32, cell_scale: f32, speed: f32, seed_offset: u32) -> vec4<f32> {
+    let q = p * cell_scale;
+    let base = vec2<i32>(floor(q));
+    var dome = 0.0;
+    var ring = 0.0;
+    var grad = vec2<f32>(0.0);
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let cell = base + vec2<i32>(dx, dy);
+            let h0 = pcg(bitcast<u32>(cell.x) ^ pcg(bitcast<u32>(cell.y) + seed_offset));
+            let h1 = pcg(h0 ^ 0x517cc1b7u);
+            let h2 = pcg(h1 ^ 0x9e3779b9u);
+            let h3 = pcg(h2 ^ 0x85ebca6bu);
+            // ~58% of cells actively bubble so clusters feel organic, not grid-like.
+            if ((h0 & 0xffu) > 148u) {
+                continue;
+            }
+            let ox = 0.16 + 0.68 * (f32(h1 & 0xffffu) / 65535.0);
+            let oy = 0.16 + 0.68 * (f32(h1 >> 16u) / 65535.0);
+            let cycle = 1.9 + 1.8 * (f32(h2 & 0xffffu) / 65535.0);
+            let phase0 = f32(h2 >> 16u) / 65535.0;
+            let phase = fract(t * speed / cycle + phase0);
+            let max_r = 0.17 + 0.16 * (f32(h3 & 0xffffu) / 65535.0);
+            let center = vec2<f32>(cell) + vec2<f32>(ox, oy);
+            let delta = q - center;
+            let dist = length(delta);
+
+            if (phase < 0.72) {
+                // Swelling glossy bubble dome.
+                let grow = phase / 0.72;
+                let r = max_r * sin(grow * 1.5707963);
+                if (dist < r && r > 0.005) {
+                    let u = dist / r;
+                    let h = sqrt(max(1.0 - u * u, 0.0)) * smoothstep(0.0, 0.18, grow);
+                    if (h > dome) {
+                        dome = h;
+                        grad = (delta / max(dist, 1e-4)) * (u / max(h, 0.28)) * smoothstep(0.0, 0.18, grow);
+                    }
+                    // Bright glowing rim just before popping.
+                    ring = max(ring, smoothstep(0.62, 0.96, u) * smoothstep(0.35, 0.72, grow) * 0.75);
+                }
+            } else if (phase < 0.96) {
+                // Pop! Expanding toxic foam ring that fades cleanly.
+                let pop = (phase - 0.72) / 0.24;
+                let r_ring = max_r * (0.95 + 0.65 * pop);
+                let width = 0.045 + 0.035 * (1.0 - pop);
+                let band = 1.0 - smoothstep(0.0, width, abs(dist - r_ring));
+                ring = max(ring, band * (1.0 - pop) * (1.0 - pop) * 1.25);
+            }
+        }
+    }
+    return vec4<f32>(dome, ring, grad.x, grad.y);
+}
+
+fn shade_acid(
+    in: VertexOut,
+    t: f32,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    flow: vec2<f32>,
+    slope: vec2<f32>,
+    ripple: f32,
+    footprint: f32,
+    below: f32,
+    thickness: f32,
+) -> vec4<f32> {
+    let base_col = material.water.rgb;
+    let drift = flow * 0.45 + vec2<f32>(0.22, -0.15);
+
+    // Domain-warped swirling toxic convection currents (thick viscous magma/acid look).
+    let warp_uv = in.world.xy * 0.24 + drift * t * 0.18;
+    let w1 = noised(warp_uv).yz;
+    let w2 = noised(in.world.xy * 0.48 - drift * t * 0.24 + w1 * 0.85).yz;
+    let swirl_p = in.world.xy * 0.34 + w1 * 0.65 + w2 * 0.35 + drift * t * 0.12;
+    let swirl = noised(swirl_p).x * 0.5 + 0.5;
+    let veins = pow(clamp(1.0 - abs(noised(swirl_p * 1.75 + vec2<f32>(t * 0.14, -t * 0.11)).x) * 2.4, 0.0, 1.0), 2.4);
+
+    // Two rotated Voronoi scales of animated boiling & popping bubbles (distance-faded against aliasing).
+    let b_vis_big = 1.0 - smoothstep(0.18, 0.55, footprint);
+    let b_vis_small = 1.0 - smoothstep(0.07, 0.26, footprint);
+    let p_rot = vec2<f32>(0.8 * in.world.x - 0.6 * in.world.y, 0.6 * in.world.x + 0.8 * in.world.y);
+    let b_big = bubble_layer(in.world.xy - drift * t * 0.22, t, 0.52, 1.0, 0x13579bdfu) * b_vis_big;
+    let b_small = bubble_layer(p_rot + drift * t * 0.16, t, 1.15, 1.35, 0x2468ace1u) * b_vis_small;
+
+    let dome = max(b_big.x, b_small.x * 0.85);
+    let pop_ring = clamp(b_big.y + b_small.y * 0.85, 0.0, 1.4);
+    let bubble_grad = b_big.zw * 0.42 + vec2<f32>(0.8 * b_small.z + 0.6 * b_small.w, -0.6 * b_small.z + 0.8 * b_small.w) * 0.32;
+
+    // Perturbed viscous acid normal combining GPU ripples, flowing waves, and bubble domes.
+    let normal = normalize(n_geo + vec3<f32>(-(slope * 0.85 + bubble_grad), 0.0));
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+    let fresnel = clamp(0.08 + 0.72 * pow(1.0 - ndv, 3.2), 0.08, 0.80);
+
+    // Glossy toxic highlight on ripples, waves, and bubble domes.
+    let light_dir = normalize(vec3<f32>(0.24, 0.18, 0.95));
+    let half_v = normalize(light_dir + view);
+    let ndh = max(dot(normal, half_v), 0.0);
+    let spec = pow(ndh, 96.0) * (0.75 + dome * 1.4) + pow(ndh, 22.0) * 0.18;
+
+    // Rich dark-jade depths -> vivid radioactive emerald -> incandescent chartreuse veins.
+    let deep_col = base_col * vec3<f32>(0.10, 0.24, 0.12);
+    let mid_col = base_col * vec3<f32>(0.65, 1.05, 0.45);
+    let glow_col = vec3<f32>(0.76, 1.45, 0.18);
+    let foam_col = vec3<f32>(0.92, 1.55, 0.38);
+
+    // Rapid opaque extinction: completely hides canyon floors & submerged platform legs!
+    let depth_fade = 1.0 - exp(-thickness / 0.24);
+    let shore_edge = (1.0 - smoothstep(0.0, 0.65, below)) * smoothstep(0.0, 0.03, below);
+    let shore_froth = shore_edge * smoothstep(0.28, 0.72, swirl + veins * 0.45);
+
+    var rgb = mix(deep_col, mid_col, smoothstep(0.18, 0.82, swirl));
+    rgb = mix(rgb, glow_col, clamp(veins * 0.68 + shore_edge * 0.55, 0.0, 0.92));
+
+    // Subsurface glow inside raised bubble domes + popping acid rings + GPU ripple wakes!
+    let dome_glow = dome * (0.55 + 0.45 * (1.0 - ndv));
+    let ripple_glow = smoothstep(0.03, 0.22, ripple) * 0.95;
+    rgb += glow_col * (dome_glow * 0.58 + ripple_glow * 0.65);
+    rgb = mix(rgb, foam_col, clamp(pop_ring * 0.65 + shore_froth * 0.72, 0.0, 0.90));
+
+    // Subtle green-tinted Fresnel sheen + specular highlights on bubbles and waves.
+    let refl_tint = max(camera.fog_color.rgb * 0.45, vec3<f32>(0.08, 0.20, 0.08)) + vec3<f32>(0.08, 0.28, 0.06);
+    rgb = mix(rgb, refl_tint, fresnel * 0.38) + vec3<f32>(0.88, 1.35, 0.48) * spec;
+
+    // Fully opaque almost immediately away from the 2cm shoreline feather so nothing
+    // underneath (canyon floors, submerged geometry) ever peeks through!
+    let alpha = clamp(max(smoothstep(0.0, 0.05, below), depth_fade), 0.0, 1.0);
+    // For deep open pools where `below` is huge, force 100% solid alpha.
+    let solid_alpha = select(alpha, 1.0, below > 0.14);
+    var out_rgb = rgb * solid_alpha;
+    out_rgb = mix(out_rgb, fog_tint(in.world) * solid_alpha, fog_amount(in.world));
+    return vec4<f32>(out_rgb, solid_alpha);
+}
+
 fn fog_amount(world: vec3<f32>) -> f32 {
     if (camera.fog_color.a == 0.0) {
         return 0.0;
@@ -258,6 +394,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
     let clarity = material.water.a;
+    if (material.water2.y > 0.5) {
+        return shade_acid(in, t, n_geo, view, flow, slope, ripple, footprint, below, thickness);
+    }
     let transmit = exp(-thickness / clarity);
     let edge_soft = smoothstep(0.0, 0.06, below);
 

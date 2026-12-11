@@ -3,9 +3,66 @@
 
 use std::path::PathBuf;
 
+use r3_data::sound::{LANG_DE, LANG_EN, LANG_ES, LANG_FR, LANG_IT, LangTag};
 use serde::{Deserialize, Serialize};
 
 use crate::rework::Rework;
+
+/// Game language for menus, subtitles, in-game texts, and spoken voice lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    English,
+    French,
+    Spanish,
+    Italian,
+    German,
+}
+
+impl Language {
+    #[allow(dead_code)]
+    pub const ALL: [Language; 5] = [
+        Language::English,
+        Language::French,
+        Language::Spanish,
+        Language::Italian,
+        Language::German,
+    ];
+
+    /// Native display name shown in Options.
+    pub fn label(self) -> &'static str {
+        match self {
+            Language::English => "English",
+            Language::French => "Français",
+            Language::Spanish => "Español",
+            Language::Italian => "Italiano",
+            Language::German => "Deutsch",
+        }
+    }
+
+    /// Name as stored in `fix.lvl`'s language table (`Fix::languages`).
+    pub fn fix_name(self) -> &'static str {
+        match self {
+            Language::English => "English",
+            Language::French => "French",
+            Language::Spanish => "Spanish",
+            Language::Italian => "Italian",
+            Language::German => "German",
+        }
+    }
+
+    /// 4-byte DARE `.HXC` localization tag for spoken voice streams.
+    pub fn lang_tag(self) -> LangTag {
+        match self {
+            Language::English => LANG_EN,
+            Language::French => LANG_FR,
+            Language::Spanish => LANG_ES,
+            Language::Italian => LANG_IT,
+            Language::German => LANG_DE,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,6 +72,7 @@ pub struct Settings {
     /// Folder with reworked textures; unset means the default
     /// (`~/.local/share/remaster-havoc/rework` on Linux).
     pub rework_dir: Option<PathBuf>,
+    pub language: Language,
     pub display: Display,
     pub audio: AudioSettings,
 }
@@ -80,7 +138,13 @@ impl LightShadows {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { game_dir: None, rework_dir: None, display: Display::default(), audio: AudioSettings::default() }
+        Self {
+            game_dir: None,
+            rework_dir: None,
+            language: Language::default(),
+            display: Display::default(),
+            audio: AudioSettings::default(),
+        }
     }
 }
 
@@ -119,5 +183,23 @@ impl Settings {
         if let Err(e) = result {
             log::warn!("could not save {}: {e}", path.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_five_languages_map_to_distinct_fix_names_and_hxc_tags() {
+        let mut names = std::collections::HashSet::new();
+        let mut tags = std::collections::HashSet::new();
+        for lang in Language::ALL {
+            assert!(!lang.label().is_empty());
+            assert!(names.insert(lang.fix_name()));
+            assert!(tags.insert(lang.lang_tag()));
+        }
+        assert_eq!(names.len(), 5);
+        assert_eq!(tags.len(), 5);
     }
 }

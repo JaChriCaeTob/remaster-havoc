@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use glam::Vec3;
-use r3_data::sound::{ArchiveKind, AudioArchives, DecodedAudio, EventAction, LANG_EN, ResolvedSound, SoundBank, Uuid, WaveKey};
+use r3_data::sound::{ArchiveKind, AudioArchives, DecodedAudio, EventAction, LangTag, ResolvedSound, SoundBank, Uuid, WaveKey};
 use r3_sim::sound::DEFAULT_ROLLOFF;
 use r3_sim::{ActorId, SoundCategory, SoundCommand, World};
 
@@ -578,12 +578,13 @@ pub struct AudioEngine {
     _stream: Option<cpal::Stream>,
     rng: u64,
     data_dir: std::path::PathBuf,
+    lang: LangTag,
 }
 
 impl AudioEngine {
     /// Open audio playback for a level. Always succeeds (degrades to a silent
     /// no-op stream if no output device is available or `RH_NO_AUDIO=1`).
-    pub fn start(data_dir: &Path, bank: SoundBank, archives: AudioArchives, user: AudioSettings) -> Self {
+    pub fn start(data_dir: &Path, bank: SoundBank, archives: AudioArchives, user: AudioSettings, lang: LangTag) -> Self {
         let snapshot = Arc::new(Mutex::new(AudioSnapshot::default()));
         let in_flight = Arc::new(Mutex::new(HashMap::<i32, InFlightEntry>::new()));
         let voice_gen = Arc::new(AtomicU64::new(0));
@@ -669,7 +670,12 @@ impl AudioEngine {
             _stream: stream,
             rng: 0x517c_c1b7_2722_0a95,
             data_dir: data_dir.to_path_buf(),
+            lang,
         }
+    }
+
+    pub fn set_language(&mut self, lang: LangTag) {
+        self.lang = lang;
     }
 
     fn send_op(&self, op: MixerOp) {
@@ -823,7 +829,7 @@ impl AudioEngine {
                 }
 
                 self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let Some(resolved) = self.bank.resolve(event_id, LANG_EN, self.rng) else {
+                let Some(resolved) = self.bank.resolve(event_id, self.lang, self.rng) else {
                     return;
                 };
 

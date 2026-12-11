@@ -32,7 +32,7 @@ use crate::render::water::WaterInput;
 use crate::render::lighting::Lighting;
 use crate::render::lights::LevelLights;
 use crate::render::wind::{self, Wind, WindUniform};
-use crate::settings::{AudioSettings, Display};
+use crate::settings::{AudioSettings, Display, Language};
 use crate::play::{Keys, Play};
 use crate::water_activity::WaterActivity;
 use crate::render::characters::CharacterSceneData;
@@ -124,10 +124,12 @@ pub struct LevelView {
     pending_hud_images: HashMap<r3_data::level::memory::Ptr, crate::hud::HudSpriteImage>,
     /// Uploaded `egui` textures for script-driven 2D HUD sprites (`LaunchAGO(125)`).
     hud_textures: HashMap<r3_data::level::memory::Ptr, egui::TextureHandle>,
+    /// Active text & voice language.
+    language: Language,
 }
 
 impl LevelView {
-    pub fn open_with_save(name: &str, data: &GameData, assets: Arc<Assets>, mut save: SaveState) -> LevelView {
+    pub fn open_with_save(name: &str, data: &GameData, assets: Arc<Assets>, mut save: SaveState, language: Language) -> LevelView {
         let (tx, rx) = channel();
         let dir = data.dir.clone();
         let data_dir = dir.clone();
@@ -141,7 +143,7 @@ impl LevelView {
         let worker_assets = assets.clone();
         std::thread::spawn(move || {
             let start = Instant::now();
-            let result = load(&dir, &level_name, &worker_archives, &worker_assets)
+            let result = load(&dir, &level_name, &worker_archives, &worker_assets, language)
                 .map(|(data, hud_images, camera, sound)| Loaded { data, hud_images, camera, sound, took: start.elapsed() });
             let _ = tx.send(result);
         });
@@ -182,6 +184,7 @@ impl LevelView {
             skipping_cutscene: false,
             pending_hud_images: HashMap::new(),
             hud_textures: HashMap::new(),
+            language,
         }
     }
 
@@ -319,12 +322,22 @@ impl LevelView {
     }
 
     /// Uploads a finished load, and reloads textures whose rework PNG changed.
-    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, assets: &Arc<Assets>, display: &Display, audio_settings: AudioSettings) {
+    pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, assets: &Arc<Assets>, display: &Display, audio_settings: AudioSettings, language: Language) {
         self.ambient_ripples = display.ambient_ripples;
+        let lang_changed = self.language != language;
+        self.language = language;
         let now = Instant::now();
         let dt = self.last_update.map_or(0.0, |t| (now - t).as_secs_f32()).min(0.1);
         self.last_update = Some(now);
         if let State::Ready(scene) = &mut self.state {
+            if lang_changed {
+                if let Some(world) = scene.world_mut() {
+                    world.set_language(language.fix_name());
+                }
+                if let Some(audio) = &mut self.audio {
+                    audio.set_language(language.lang_tag());
+                }
+            }
             scene.set_modern(device, queue, renderer, display.modern_materials);
             scene.set_shadows(display.character_shadows);
             scene.set_lights(queue, display.dynamic_lights, display.light_shadows.slots());
@@ -410,9 +423,10 @@ impl LevelView {
                     let climate = Climates::load(&assets.rework.wind_file()).for_level(&self.name);
                     log::info!("{}: wind strength {:.2}, turbulence {:.2}", self.name, climate.strength, climate.turbulence);
                     self.wind = Some(Wind::new(wind::seed_of(&self.name), self.camera.position, climate));
-                    self.audio = loaded.sound.map(|(bank, archives)| AudioEngine::start(&self.data_dir, bank, archives, audio_settings));
+                    self.audio = loaded.sound.map(|(bank, archives)| AudioEngine::start(&self.data_dir, bank, archives, audio_settings, self.language.lang_tag()));
                     if let (Some(audio), Some(world)) = (&self.audio, scene.world_mut()) {
                         audio.sync_bank_info(world);
+                        world.set_language(self.language.fix_name());
                     }
                     self.pending_hud_images = loaded.hud_images;
                     self.hud_textures.clear();
@@ -488,6 +502,8 @@ impl LevelView {
                 strafe: i.pointer.secondary_down() || i.modifiers.shift,
                 crouch: i.key_down(Key::C) || i.modifiers.ctrl,
                 look: i.pointer.middle_down(),
+                confirm: i.key_down(Key::Enter),
+                back: i.key_down(Key::Backspace),
             };
             (keys, i.key_pressed(Key::P), i.modifiers.shift)
         });
@@ -639,7 +655,7 @@ impl LevelView {
                 let toast = self.last_saved.map_or(0.0, |t| (1.0 - (t.elapsed().as_secs_f32() - 1.5).max(0.0) / 0.8).clamp(0.0, 1.0));
                 let aspect = screen.width() / screen.height().max(1.0);
                 let vp = self.camera.view_proj(aspect);
-                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, &self.hud_textures, Some(vp));
+                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, None, &self.hud_textures, Some(vp));
             }
         }
         self.pending_action.take().or(action)
@@ -796,7 +812,7 @@ impl LevelView {
             let skip_hint = is_skippable.then_some(self.skipping_cutscene);
             let aspect = screen.width() / screen.height().max(1.0);
             let vp = self.camera.view_proj(aspect);
-            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, &self.hud_textures, Some(vp));
+            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, now_fp.then_some(fp_zoom), &self.hud_textures, Some(vp));
         }
         if self.show_debug_hud {
             let pad = 18.0;
@@ -867,6 +883,7 @@ fn load(
     name: &str,
     archives: &[(String, Arc<CntArchive>)],
     assets: &Assets,
+    language: Language,
 ) -> Result<(LevelSceneData, HashMap<r3_data::level::memory::Ptr, crate::hud::HudSpriteImage>, FlyCamera, Option<(SoundBank, AudioArchives)>), String> {
     let level = Level::load(dir, name).map_err(|e| e.to_string())?;
     let geo = StaticGeometry::read(&level).map_err(|e| e.to_string())?;
@@ -889,7 +906,7 @@ fn load(
     let characters = Characters::read(&level).map_err(|e| e.to_string())?;
     // the scripts that drive the characters; without them the characters just play their animations
     data.world = match Ai::read(&level) {
-        Ok(ai) => Some(World::new(&level, Arc::new(ai), &characters)),
+        Ok(ai) => Some(World::new_with_language(&level, Arc::new(ai), &characters, language.fix_name())),
         Err(e) => {
             log::warn!("{}: the characters' scripts can't be read: {e}", level.name);
             None

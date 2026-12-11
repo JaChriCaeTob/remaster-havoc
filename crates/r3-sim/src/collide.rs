@@ -114,12 +114,24 @@ struct Mover {
     solid: bool,
 }
 
+#[derive(Debug)]
+struct ActorMover {
+    actor: usize,
+    surfaces: Vec<Surface>,
+    min: Vec3,
+    max: Vec3,
+    delta: Mat4,
+    inverse: Mat4,
+    solid: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct CollisionWorld {
     surfaces: Vec<Surface>,
     grid: HashMap<[i32; 3], Vec<u32>>,
     big: Vec<u32>,
     movers: Vec<Mover>,
+    actor_movers: Vec<ActorMover>,
 }
 
 fn cell_of(p: Vec3) -> [i32; 3] {
@@ -194,6 +206,62 @@ impl CollisionWorld {
         self.surfaces.len() + self.movers.iter().map(|m| m.surfaces.len()).sum::<usize>()
     }
 
+    /// Attaches solid character `ZDR` meshes (`Mic_mCrateToBreak`, `Mic_mBarrel`, etc.)
+    /// mapped by scene `NodeId -> ActorId`.
+    pub fn attach_actor_zdr(&mut self, collision: &Collision, actor_of_node: &HashMap<NodeId, usize>) {
+        let mut by_actor: HashMap<usize, Vec<Surface>> = HashMap::new();
+        for instance in &collision.actor_instances {
+            let Some(&actor) = actor_of_node.get(&instance.node) else { continue };
+            let Some(mesh) = collision.meshes.get(&instance.mesh) else { continue };
+            let m = Mat4::from_cols_array_2d(&instance.transform);
+            let vertices: Vec<Vec3> = mesh.vertices.iter().map(|v| m.transform_point3(Vec3::from(*v))).collect();
+            let list = by_actor.entry(actor).or_default();
+            for group in &mesh.triangles {
+                let material = group.material.and_then(|p| collision.materials.get(&p));
+                let (surface_flags, ai_type) = material.and_then(|m| m.collide).map_or((0, 0), |c| (c.flags, c.ai_type));
+                for (i, t) in group.triangles.iter().enumerate() {
+                    let (Some(&a), Some(&b), Some(&c)) = (vertices.get(t[0] as usize), vertices.get(t[1] as usize), vertices.get(t[2] as usize)) else { continue };
+                    let Some(normal) = face_normal(a, b, c, group.normals.get(i).map(|n| m.transform_vector3(Vec3::from(*n)))) else { continue };
+                    list.push(Surface { a, b, c, normal, flags: surface_flags, ai_type });
+                }
+            }
+        }
+        let mut entries: Vec<_> = by_actor.into_iter().collect();
+        entries.sort_by_key(|(a, _)| *a);
+        for (actor, surfaces) in entries {
+            if surfaces.is_empty() {
+                continue;
+            }
+            let (min, max) = surfaces.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), s| (lo.min(s.min()), hi.max(s.max())));
+            self.actor_movers.push(ActorMover {
+                actor,
+                surfaces,
+                min,
+                max,
+                delta: Mat4::IDENTITY,
+                inverse: Mat4::IDENTITY,
+                solid: false,
+            });
+        }
+    }
+
+    /// Updates actor-backed `ZDR` collision volumes from live actor transforms
+    /// and `NO_COLLISION` (`spo_flags & 1`) state.
+    pub fn follow_actors(&mut self, actors: &[crate::world::Actor]) {
+        for m in &mut self.actor_movers {
+            let Some(a) = actors.get(m.actor) else {
+                m.solid = false;
+                continue;
+            };
+            let zdr_off = a.zones.as_ref().is_some_and(|z| z.is_forced_off(r3_data::level::collision::ZoneKind::Zdr, 0));
+            m.solid = a.active && !a.template && (a.spo_flags & 1 == 0) && !zdr_off;
+            if m.solid {
+                m.delta = a.render_transform();
+                m.inverse = m.delta.inverse();
+            }
+        }
+    }
+
     /// Follows the objects that scripts move.
     pub fn follow(&mut self, spos: &[Spo]) {
         for m in &mut self.movers {
@@ -227,6 +295,11 @@ impl CollisionWorld {
 
     /// Everything a sphere touches, or comes within `skin` of.
     pub fn contacts(&self, centre: Vec3, radius: f32, skin: f32, out: &mut Vec<Contact>) {
+        self.contacts_excluding(None, centre, radius, skin, out);
+    }
+
+    /// Like [`Self::contacts`], skipping any actor-backed `ZDR` belonging to `exclude_actor`.
+    pub fn contacts_excluding(&self, exclude_actor: Option<usize>, centre: Vec3, radius: f32, skin: f32, out: &mut Vec<Contact>) {
         let reach = Vec3::splat(radius + skin);
         let mut near = Vec::new();
         self.candidates(centre - reach, centre + reach, &mut near);
@@ -251,6 +324,26 @@ impl CollisionWorld {
                         push: m.delta.transform_vector3(c.push).normalize_or_zero(),
                         face: m.delta.transform_vector3(c.face).normalize_or_zero(),
                         mover: Some(m.spo),
+                        ..c
+                    });
+                }
+            }
+        }
+        for m in &self.actor_movers {
+            if !m.solid || exclude_actor == Some(m.actor) {
+                continue;
+            }
+            let local = m.inverse.transform_point3(centre);
+            if local.cmplt(m.min - reach).any() || local.cmpgt(m.max + reach).any() {
+                continue;
+            }
+            for s in &m.surfaces {
+                if let Some(c) = touch(s, local, radius, skin) {
+                    out.push(Contact {
+                        point: m.delta.transform_point3(c.point),
+                        push: m.delta.transform_vector3(c.push).normalize_or_zero(),
+                        face: m.delta.transform_vector3(c.face).normalize_or_zero(),
+                        mover: None,
                         ..c
                     });
                 }
@@ -297,6 +390,25 @@ impl CollisionWorld {
             let local_dir = (e - o).normalize_or_zero();
             let scale = (e - o).length() / length;
             // a rigid motion keeps lengths; a scaled one would need the distance rescaled
+            if (scale - 1.0).abs() > 1e-3 || local_dir == Vec3::ZERO {
+                continue;
+            }
+            let (lo, hi) = (o.min(e), o.max(e));
+            if hi.cmplt(m.min).any() || lo.cmpgt(m.max).any() {
+                continue;
+            }
+            let delta = m.delta;
+            for s in &m.surfaces {
+                consider(s, o, local_dir, &|n| delta.transform_vector3(n).normalize_or_zero(), &mut best);
+            }
+        }
+        for m in &self.actor_movers {
+            if !m.solid {
+                continue;
+            }
+            let (o, e) = (m.inverse.transform_point3(from), m.inverse.transform_point3(to));
+            let local_dir = (e - o).normalize_or_zero();
+            let scale = (e - o).length() / length;
             if (scale - 1.0).abs() > 1e-3 || local_dir == Vec3::ZERO {
                 continue;
             }
