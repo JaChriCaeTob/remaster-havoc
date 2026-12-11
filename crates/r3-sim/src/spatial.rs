@@ -116,6 +116,14 @@ impl World {
         }
     }
 
+    fn spo_flag_recursive(&mut self, i: usize, bit: i32, on: bool) {
+        self.spo_flag(i, bit, on);
+        let children = self.spos[i].children.clone();
+        for c in children {
+            self.spo_flag(c, bit, on);
+        }
+    }
+
     fn edit_transform(&mut self, a: ActorId, f: impl FnOnce(&Mat4) -> Mat4) {
         let actor = &mut self.actors[a];
         actor.transform = f(&actor.transform);
@@ -140,6 +148,31 @@ impl World {
             "VectorCos" => {
                 let (a, b) = (arg(0).vector().normalize_or_zero(), arg(1).vector().normalize_or_zero());
                 Value::Float(a.dot(b))
+            }
+            // Rebound velocity off a surface normal with restitution factor `k`:
+            // `v - (1 + k) * dot(v, n) * n` (k=0 slides, k=1 reflects).
+            "ComputeRebondVector" => {
+                let (v, n, k) = (arg(0).vector(), arg(1).vector().normalize_or_zero(), arg(2).float());
+                Value::Vector(if n == Vec3::ZERO { v } else { v - (1.0 + k) * v.dot(n) * n })
+            }
+            // Vector from point `p` to the closest point on segment `[a, b]`.
+            "VecteurPointSegment" => {
+                let (p, a, b) = (arg(0).vector(), arg(1).vector(), arg(2).vector());
+                let ab = b - a;
+                let len2 = ab.length_squared();
+                let closest = if len2 < 1e-12 { a } else { a + ab * ((p - a).dot(ab) / len2).clamp(0.0, 1.0) };
+                Value::Vector(closest - p)
+            }
+            // Turn horizontally toward `target` by up to `max_deg` degrees; returns remaining angle.
+            "TurnToPosition" => {
+                let target = arg(0).vector();
+                let max_deg = arg(1).float().abs();
+                let to = target - self.actors[me].position();
+                let cur = self.actors[me].sighting();
+                let angle_deg = vector_angle(cur, to, 2);
+                let step = angle_deg.clamp(-max_deg, max_deg);
+                self.edit_transform(me, |m| turned(m, Vec3::Z, step.to_radians()));
+                Value::Float(angle_deg - step)
             }
             "GetModuleRelativePosition" => {
                 let ch = i16::try_from(arg(0).int()).ok();
@@ -179,7 +212,7 @@ impl World {
             // characters
             "RotatePersoAroundX" => self.edit_transform(me, |m| turned(m, Vec3::X, angle)),
             "RotatePersoAroundY" => self.edit_transform(me, |m| turned(m, Vec3::Y, angle)),
-            "RotatePersoAroundZ" => self.edit_transform(me, |m| turned(m, Vec3::Z, angle)),
+            "RotatePersoAroundZ" | "Turn2" => self.edit_transform(me, |m| turned(m, Vec3::Z, angle)),
             "RotatePersoAroundVector" => {
                 let (axis, angle) = (arg(0).vector(), arg(1).float().to_radians());
                 self.edit_transform(me, |m| turned(m, axis, angle));
@@ -234,6 +267,17 @@ impl World {
                 let (sighting, banking) = if mode == 2 { (b, a) } else { (a, b) };
                 self.edit_transform(me, |m| oriented(m, sighting, banking));
             }
+            "SetFullPersoOrientationWithOffset" => {
+                let (a, b, mode, offset) = (arg(0).vector(), arg(1).vector(), arg(2).int(), arg(3).vector());
+                let (sighting, banking) = if mode == 2 { (b, a) } else { (a, b) };
+                self.edit_transform(me, |m| {
+                    let old_rot = rot_of(m);
+                    let pivot_world = m.w_axis.truncate() + old_rot * offset;
+                    let new_m = oriented(m, sighting, banking);
+                    let new_rot = rot_of(&new_m);
+                    compose(new_rot, pivot_world - new_rot * offset)
+                });
+            }
             // objects of the level
             "SetSPOCoordinates" | "SetSPOCoordinatesAndMoveType1" | "SetSPOCoordinatesAndMoveType2" | "SetSPOCoordsAndMoveType1NoInt" => {
                 if let Some(i) = self.spo_arg(args, 0) {
@@ -278,7 +322,7 @@ impl World {
             }
             "SPO_ChangeFlagRecursively" => {
                 if let Some(i) = self.spo_arg(args, 0) {
-                    self.spo_flag(i, arg(1).int(), arg(2).truthy());
+                    self.spo_flag_recursive(i, arg(1).int(), arg(2).truthy());
                 }
             }
             // the same for the character's own super object

@@ -110,7 +110,7 @@ impl Value {
                 let element = ty.element().unwrap_or(ty);
                 Value::Array(items.iter().map(|i| Value::from_dsg(element, i, texts)).collect())
             }
-            (_, DsgValue::List { .. }) => Value::Void,
+            (_, DsgValue::List { .. }) => Value::Array(Vec::new()),
         }
     }
 

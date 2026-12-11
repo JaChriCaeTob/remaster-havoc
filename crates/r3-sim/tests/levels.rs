@@ -707,14 +707,112 @@ fn swamp_60_cutscene_camera_and_no_origin_teleport() {
     assert!(exited_at.is_some(), "swamp_60 should exit cutscene cleanly into gameplay");
     assert!(world.actors[ray].visible(), "Rayman must be visible after swamp_60 cutscene");
 
-    // Verify Rayman is controllable in gameplay after the cutscene.
+    // Verify Rayman exits OUTSIDE the lavatory door (`node 192` is at x ≈ -428.4),
+    // not trapped inside the lavatory behind the closed door, and is controllable.
     let start_pos = world.actors[ray].position();
+    assert!(
+        start_pos.x > -427.0,
+        "Rayman must exit outside the lavatory door (x > -427.0), got {start_pos:.2?}"
+    );
     world.input.stick = [0.0, 1.0];
     for _ in 0..45 {
         world.step(1.0 / 60.0);
     }
     let moved = world.actors[ray].position().distance(start_pos);
     assert!(moved > 1.0, "Rayman should respond to stick movement after swamp_60 cutscene (moved {moved:.2}u)");
+}
+
+#[test]
+fn intro_17_piggy_bank_holes_open_at_start_and_close_when_broken() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "intro_17").expect("load intro_17");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("read ai"));
+    let chars = Characters::read(&level).expect("read characters");
+    let mut world = World::new(&level, ai, &chars);
+
+    // Step past `LevelIntro_17.RULE[0]`'s `TIME_FrozenWait(1)` so the loop
+    // hiding all 5 pairs of hole covers (`SuperObjectArray_1` & `_2`) completes.
+    for _ in 0..10 {
+        world.step(1.0 / 60.0);
+    }
+
+    let wid = world.find("World").expect("World actor");
+    let hole_spos: Vec<usize> = {
+        let m = world.actors[wid].mind.as_ref().unwrap();
+        [1usize, 2]
+            .into_iter()
+            .flat_map(|vi| match &m.vars[vi] {
+                r3_sim::Value::Array(items) => items.iter().filter_map(|v| v.ptr()).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .map(|p| world.spos.iter().position(|s| s.at == p).expect("hole SPO tracked"))
+            .collect()
+    };
+    assert_eq!(hole_spos.len(), 10, "intro_17 should have 5×2 hole cover SPOs");
+    for &idx in &hole_spos {
+        assert!(!world.spos[idx].visible(), "hole cover SPO[{idx}] must start hidden (hole open)");
+    }
+
+    // Wait for `intro_17`'s opening cutscene to finish so `YAM_mRay_Cine` is no
+    // longer teleporting Rayman back to the cutscene origin.
+    let ray = world.main_actor.expect("Rayman actor");
+    for _ in 0..1800 {
+        world.step(1.0 / 60.0);
+        if !world.cinemascope && !world.is_camera_scripted() && world.actors[ray].visible() {
+            break;
+        }
+    }
+
+    // Walk Rayman past the piggy-bank room entry waypoint (`lvl:0x1d8c08`) so
+    // `LevelIntro_17` transitions from RULE[1] -> RULE[2], then move beside
+    // `OLP_Tirelire1` and break it via collider hit (type 0, force > 5).
+    let entry_wp = r3_data::level::memory::Ptr::new(r3_data::level::memory::FileId::Lvl, 0x1d8c08);
+    if let Some(wp) = world.waypoints.get(&entry_wp) {
+        let p = wp.position;
+        world.actors[ray].set_position(p);
+        world.actors[ray].prev_transform = world.actors[ray].transform;
+        world.actors[ray].speed = glam::Vec3::ZERO;
+    }
+    for _ in 0..24 {
+        world.step(1.0 / 60.0);
+    }
+    let pig1 = world.find("OLP_Tirelire1").expect("OLP_Tirelire1");
+    let pig_pos = world.actors[pig1].position();
+    world.actors[ray].set_position(pig_pos + glam::Vec3::new(0.0, -2.0, 0.5));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[ray].speed = glam::Vec3::ZERO;
+    // Deliver a fist hit exactly as `YAM_Poing` does: wake target (`NO_AI` = 0)
+    // and attach a damage collider (`type = 0`, `real[1] > 5`).
+    world.actors[pig1].custom_bits &= !(1u64 << 16);
+    world.actors[pig1].collider = Some(r3_sim::Collider {
+        priority: 250,
+        kind: 0,
+        reals: [32.0, 255.0, 0.0, 0.0],
+        vectors: [glam::Vec3::ZERO; 4],
+        actors: [Some(ray), None, None, None],
+    });
+    for _ in 0..40 {
+        world.step(1.0 / 60.0);
+    }
+    assert!(
+        world.actors[pig1].custom_bits & (1u64 << 32) != 0,
+        "hitting OLP_Tirelire1 should set custom bit 33 (active={} bits={:#x} too_far={} dist={:.1} rule={:?} collider={:?} ray_pos={:.1?} pig_pos={:.1?})",
+        world.actors[pig1].active,
+        world.actors[pig1].custom_bits,
+        world.actors[pig1].too_far,
+        world.actors[pig1].position().distance(world.actors[ray].position()),
+        world.actors[pig1].mind.as_ref().and_then(|m| m.rule),
+        world.actors[pig1].collider,
+        world.actors[ray].position(),
+        world.actors[pig1].position(),
+    );
+    assert!(
+        world.spos[hole_spos[0]].visible() && world.spos[hole_spos[5]].visible(),
+        "breaking OLP_Tirelire1 must close hole 0 (SPOs {} and {} visible)",
+        hole_spos[0],
+        hole_spos[5],
+    );
+    assert!(!world.spos[hole_spos[1]].visible(), "unbroken piggy bank hole 1 must remain open");
 }
 
 #[test]

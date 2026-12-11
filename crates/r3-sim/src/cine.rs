@@ -30,6 +30,12 @@ pub struct CinePlayer {
     /// Latest world-space camera transform `(mat, pos, fwd)` sampled from an
     /// active cutscene track's embedded camera channel (`NTTO.flags & 0xff == 6`).
     pub(crate) active_camera: Option<(Mat4, glam::Vec3, glam::Vec3)>,
+    /// Per-actor `(ref_transform, final_pos)` from the last finished cutscene
+    /// track, so chained cutscenes whose subsequent tracks omit `ref_node`
+    /// (`cine_swamp60_01_03` `Ray_Cine`, `cine_kna10teensy_01..07`,
+    /// `cine_flash10_01_02`) stay anchored at the same reference frame instead
+    /// of double-applying root channel displacement.
+    pub(crate) last_ref: HashMap<ActorId, (Mat4, glam::Vec3)>,
 }
 
 #[derive(Debug, Clone)]
@@ -75,7 +81,7 @@ impl CinePlayer {
             }
             catalog.insert(c.name.to_ascii_lowercase(), c);
         }
-        CinePlayer { catalog, ref_transforms, active: Vec::new(), active_camera: None }
+        CinePlayer { catalog, ref_transforms, active: Vec::new(), active_camera: None, last_ref: HashMap::new() }
     }
 
     pub fn is_playing(&self, name: &str) -> bool {
@@ -130,6 +136,10 @@ impl World {
         let ref_transform = t
             .ref_node
             .and_then(|rn| self.cine.ref_transforms.get(&rn).copied())
+            .or_else(|| {
+                let &(prev_ref, prev_end) = self.cine.last_ref.get(&actor_id)?;
+                ((self.actors[actor_id].position() - prev_end).length() < 0.1).then_some(prev_ref)
+            })
             .unwrap_or_else(|| self.actors[actor_id].transform);
         let frames = t
             .frames
@@ -344,6 +354,7 @@ impl World {
                     if pos.is_finite() {
                         a.set_position(pos);
                         a.prev_transform = a.transform;
+                        self.cine.last_ref.insert(tr.actor, (tr.ref_transform, pos));
                     }
                 }
             }

@@ -131,21 +131,28 @@ impl World {
             let switches = mind.switches;
             let Some(program) = self.program(ai, b) else { continue };
             let mind = self.actors[a].mind.as_mut().unwrap();
-            let mut waits = std::mem::take(if reflex { &mut mind.reflex_waits } else { &mut mind.rule_waits });
-            waits.resize(program.len(), None);
+            let pending = if reflex { mind.reflex_wait.take() } else { mind.rule_wait.take() };
+            let (start_idx, mut resume_wait) = match pending {
+                Some((idx, w)) if idx < program.len() => (idx, Some(w)),
+                _ => (0, None),
+            };
+            let mut next_wait = None;
             self.running_reflex = reflex;
-            for (i, trees) in program.iter().enumerate() {
-                let resume = waits[i].take();
+            for (i, trees) in program.iter().enumerate().skip(start_idx) {
+                let resume = resume_wait.take();
                 match self.exec_list(ai, trees, Cx::of(a), resume.as_ref().map(|w| (w, 0)), 0) {
-                    Flow::Suspend(w) => waits[i] = Some(w),
+                    Flow::Suspend(w) => {
+                        next_wait = Some((i, w));
+                        break;
+                    }
                     Flow::End => break,
                     Flow::Done | Flow::Break => {}
                 }
             }
             let mind = self.actors[a].mind.as_mut().unwrap();
-            // a script that switched behaviours leaves the old one's waits behind
+            // a script that switched behaviours leaves the old one's wait behind
             if mind.switches == switches {
-                *(if reflex { &mut mind.reflex_waits } else { &mut mind.rule_waits }) = waits;
+                *(if reflex { &mut mind.reflex_wait } else { &mut mind.rule_wait }) = next_wait;
             }
         }
     }
@@ -237,9 +244,9 @@ impl World {
                 (NodeKind::Procedure, Some("BreakAI")) => {
                     if let Some(m) = self.actors[cx.scope].mind.as_mut() {
                         if self.running_reflex {
-                            m.reflex_waits.clear();
+                            m.reflex_wait = None;
                         } else {
-                            m.rule_waits.clear();
+                            m.rule_wait = None;
                         }
                     }
                     return Flow::End;

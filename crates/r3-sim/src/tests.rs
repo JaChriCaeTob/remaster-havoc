@@ -507,7 +507,7 @@ fn a_script_moves_turns_and_hides_an_object_of_the_level() {
     ];
     let m = model(vec![behavior(1, vec![body])], vec![], &[DsgType::Vector, DsgType::Vector]);
     let mut w = world(m, 1, 1, &[DsgType::Vector, DsgType::Vector], HashMap::new());
-    w.spos.push(crate::Spo { node: 9, at: object, world: Mat4::IDENTITY, rest: Mat4::IDENTITY, flags: 0, version: 0 });
+    w.spos.push(crate::Spo { node: 9, at: object, world: Mat4::IDENTITY, rest: Mat4::IDENTITY, flags: 0, version: 0, children: Vec::new() });
     w.spo_by_at.insert(object, 0);
     ticks(&mut w, 1);
     assert_eq!(w.spos[0].world.w_axis.truncate(), Vec3::new(1.0, 2.0, 3.0));
@@ -1045,7 +1045,7 @@ fn zdm_conditions_hands_point_and_climbing_stick_work() {
     ];
     let mut w = world(model(vec![behavior(1, vec![body])], vec![], &vars), 1, 1, &vars, HashMap::new());
     w.main_actor = Some(0);
-    w.spos.push(crate::Spo { node: 9, at: ptr(0x900), world: Mat4::IDENTITY, rest: Mat4::IDENTITY, flags: 0, version: 0 });
+    w.spos.push(crate::Spo { node: 9, at: ptr(0x900), world: Mat4::IDENTITY, rest: Mat4::IDENTITY, flags: 0, version: 0, children: Vec::new() });
     w.actors[0].body = Some(Body {
         spheres: vec![
             BodySphere { centre: Vec3::new(0.0, 0.0, 0.8), radius: 0.8, flags: 0x4001 },
@@ -1412,4 +1412,97 @@ fn set_module_absolute_position_relative_flag_and_smoke_burst_and_scripted_camer
     w.cinemascope = false;
     w.actors[0].name = "NIN_m_MurfyIntro10_I1".to_owned();
     assert!(w.is_camera_scripted());
+}
+
+#[test]
+fn multi_script_wait_pauses_subsequent_scripts_until_done() {
+    // Regression test for multi-script behaviours like `LevelIntro_17.RULE[0]`:
+    // when script[1] suspends on `TIME_FrozenWait`, script[2] must NOT run on
+    // the same tick (otherwise `ChangeMyComport` in script[2] cancels everything
+    // after the wait in script[1]).
+    let s0 = vec![set(var(0), int(1))];
+    let s1 = vec![
+        node(NodeKind::MetaAction, 0, vec![int(50)]), // TIME_FrozenWait(50ms)
+        set(var(1), int(42)),
+    ];
+    let s2 = vec![
+        set(var(2), int(99)),
+        proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))]),
+    ];
+    let mut w = simple(
+        vec![behavior(1, vec![s0, s1, s2]), behavior(2, vec![vec![]])],
+        &[DsgType::Int, DsgType::Int, DsgType::Int],
+    );
+    // Tick 1 (16ms): s0 runs, s1 suspends at TIME_FrozenWait(50); s2 MUST NOT run yet.
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), Value::Int(1));
+    assert_eq!(v(&w, 0, 1), Value::Int(0), "statement after wait must not run early");
+    assert_eq!(v(&w, 0, 2), Value::Int(0), "script[2] must not run while script[1] is suspended");
+    assert_eq!(w.actors[0].mind.as_ref().unwrap().rule, Some(ptr(1)));
+
+    // After 50ms elapses, s1 finishes (var[1]=42) and then s2 runs (var[2]=99, switches to rule 2).
+    ticks(&mut w, 4);
+    assert_eq!(v(&w, 0, 1), Value::Int(42));
+    assert_eq!(v(&w, 0, 2), Value::Int(99));
+    assert_eq!(w.actors[0].mind.as_ref().unwrap().rule, Some(ptr(2)));
+}
+
+#[test]
+fn broad_logic_primitives_lists_math_freeze_and_recursive_spo_flags() {
+    let parent_spo = ptr(0x910);
+    let child_spo = ptr(0x911);
+    let body = vec![
+        set(var(0), func("ComputeRebondVector", vec![vec3(1.0, 0.0, -1.0), vec3(0.0, 0.0, 1.0), real(1.0)])),
+        set(var(1), func("VecteurPointSegment", vec![vec3(1.0, 2.0, 0.0), vec3(0.0, 0.0, 0.0), vec3(4.0, 0.0, 0.0)])),
+        set(var(2), func("And", vec![int(13), int(7)])),
+        set(var(3), func("TernEq", vec![int(5), int(5), real(2.5), real(-1.0)])),
+        proc("SetBooleanInArray", vec![var(4), int(1), int(1)]),
+        proc("SetBooleanInArray", vec![var(4), int(3), int(1)]),
+        proc("SetBooleanInArray", vec![var(4), int(35), int(1)]),
+        set(var(5), func("GetNumberOfBooleanInArray", vec![var(4), int(0), int(40)])),
+        set(var(6), cond("IsSameSPO", vec![pointer(NodeKind::SuperObjectRef, parent_spo), pointer(NodeKind::SuperObjectRef, parent_spo)])),
+        proc("SPO_ChangeFlagRecursively", vec![pointer(NodeKind::SuperObjectRef, parent_spo), int(1), int(1)]),
+        proc("SortArray", vec![var(7), int(3), int(0)]),
+        proc("DeletePersoAtInList", vec![var(8), int(0)]),
+        set(var(9), func("GivePersoInList", vec![var(8), int(0)])),
+        proc("DeletePersoFromGame", vec![actor_ref(1)]),
+        proc("FreezeAnim", vec![]),
+    ];
+    let vars = [
+        DsgType::Vector,
+        DsgType::Vector,
+        DsgType::Int,
+        DsgType::Float,
+        DsgType::IntegerArray,
+        DsgType::Int,
+        DsgType::Boolean,
+        DsgType::FloatArray,
+        DsgType::List,
+        DsgType::Perso,
+    ];
+    let m = model(vec![behavior(1, vec![body])], vec![], &vars);
+    let mut w = world(m, 1, 2, &vars, HashMap::new());
+    w.actors[0].mind.as_mut().unwrap().vars[4] = Value::Array(vec![Value::Int(0); 2]);
+    w.actors[0].mind.as_mut().unwrap().vars[7] = Value::Array(vec![Value::Float(9.0), Value::Float(2.0), Value::Float(5.0)]);
+    let a0 = w.actors[0].data;
+    let a1 = w.actors[1].data;
+    w.actors[0].mind.as_mut().unwrap().vars[8] = Value::Array(vec![Value::Ptr(Some(a0)), Value::Ptr(Some(a1))]);
+    w.spo_by_at.insert(parent_spo, 0);
+    w.spo_by_at.insert(child_spo, 1);
+    w.spos.push(crate::Spo { node: 10, at: parent_spo, world: Mat4::IDENTITY, rest: Mat4::IDENTITY, flags: 0, version: 0, children: vec![1] });
+    w.spos.push(crate::Spo { node: 11, at: child_spo, world: Mat4::IDENTITY, rest: Mat4::IDENTITY, flags: 0, version: 0, children: Vec::new() });
+
+    ticks(&mut w, 1);
+    assert_eq!(v(&w, 0, 0), Value::Vector(Vec3::new(1.0, 0.0, 1.0)));
+    assert_eq!(v(&w, 0, 1), Value::Vector(Vec3::new(0.0, -2.0, 0.0)));
+    assert_eq!(v(&w, 0, 2), Value::Int(5));
+    assert_eq!(v(&w, 0, 3), Value::Float(2.5));
+    assert_eq!(v(&w, 0, 5), Value::Int(3));
+    assert_eq!(v(&w, 0, 6), Value::Bool(true));
+    assert!(!w.spos[0].visible() && !w.spos[1].visible(), "SPO_ChangeFlagRecursively must hide child SPOs too");
+    assert_eq!(v(&w, 0, 7), Value::Array(vec![Value::Float(2.0), Value::Float(5.0), Value::Float(9.0)]));
+    assert_eq!(v(&w, 0, 9), Value::Ptr(Some(a1)));
+    assert!(!w.actors[1].active, "DeletePersoFromGame must deactivate target actor");
+    assert!(w.actors[0].anim_frozen, "FreezeAnim must pause animation");
+    assert!(w.unimplemented.is_empty(), "unexpected unimplemented calls: {:?}", w.unimplemented);
 }

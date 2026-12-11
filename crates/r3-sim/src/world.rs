@@ -180,6 +180,8 @@ pub struct Spo {
     pub flags: u32,
     /// Changes by one whenever it moves, turns or changes its flags.
     pub version: u32,
+    /// Descendant tracked `Spo` indices in the scene tree (`SPO_ChangeFlagRecursively`).
+    pub children: Vec<usize>,
 }
 
 impl Spo {
@@ -234,9 +236,12 @@ pub struct MindState {
     pub(crate) start: (Option<Ptr>, Option<Ptr>),
     pub vars: Vec<Value>,
     pub initial: Vec<Value>,
-    /// Scripts that wait (`TIME_FrozenWait`...), by index in the behaviour.
-    pub(crate) rule_waits: Vec<Option<Wait>>,
-    pub(crate) reflex_waits: Vec<Option<Wait>>,
+    /// Suspended meta-action (`TIME_FrozenWait`…) in this behaviour: the script
+    /// index it paused in and its resume path. A suspended script pauses the
+    /// whole behaviour until the wait finishes (subsequent scripts in the same
+    /// behaviour do not run early).
+    pub(crate) rule_wait: Option<(usize, Wait)>,
+    pub(crate) reflex_wait: Option<(usize, Wait)>,
     /// How often the behaviours were changed.
     pub(crate) switches: u32,
     /// How often the rule, and the reflex, were changed.
@@ -384,6 +389,8 @@ pub struct Actor {
     pub action_return: i32,
     /// Factor on the animation's speed.
     pub anim_rate: f32,
+    /// Animation paused by `FreezeAnim` / resumed by `UnFreezeAnim`.
+    pub anim_frozen: bool,
     pub custom_bits: u64,
     pub custom: HashMap<(u8, i32), Value>,
     pub hit_points: i32,
@@ -763,6 +770,21 @@ impl World {
             .collect();
         let seed = level.name.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| (h ^ b as u64).wrapping_mul(0x1000_0000_01b3));
         let mut world = World::from_parts(Parts { ai, actors, states, waypoints, graphs, spos, texts, seed });
+        // Record scene-tree descendant `Spo` indices for `SPO_ChangeFlagRecursively`.
+        for i in 0..world.spos.len() {
+            let root = world.spos[i].node;
+            let mut kids = Vec::new();
+            let mut stack: Vec<NodeId> = level.scene.nodes[root].children.clone();
+            while let Some(n) = stack.pop() {
+                if let Some(&child_spo) = world.spo_by_at.get(&level.scene.nodes[n].at) {
+                    if child_spo != i {
+                        kids.push(child_spo);
+                    }
+                }
+                stack.extend(level.scene.nodes[n].children.iter().copied());
+            }
+            world.spos[i].children = kids;
+        }
         world.state_places = state_places;
         world.attach_physics(level);
         world.state_events = state_events;
@@ -866,8 +888,8 @@ impl World {
                     start: (rule, reflex),
                     vars,
                     initial,
-                    rule_waits: Vec::new(),
-                    reflex_waits: Vec::new(),
+                    rule_wait: None,
+                    reflex_wait: None,
                     switches: 0,
                     changes: [0; 2],
                     turns: 0,
@@ -897,6 +919,7 @@ impl World {
                 user_event_channels: [0; 32],
                 action_return: 0,
                 anim_rate: 1.0,
+                anim_frozen: false,
                 custom_bits: init.game.custom_bits,
                 custom: HashMap::new(),
                 hit_points: init.game.hit_points,
@@ -944,7 +967,7 @@ impl World {
             for f in init.followers {
                 spo_of_node.entry(f).or_insert(spos.len());
             }
-            spos.push(Spo { node: init.node, at: init.at, world: init.world, rest: init.world, flags: init.flags, version: 0 });
+            spos.push(Spo { node: init.node, at: init.at, world: init.world, rest: init.world, flags: init.flags, version: 0, children: Vec::new() });
         }
         World {
             ai,
@@ -1041,6 +1064,9 @@ impl World {
 
     pub fn display_frame(&self, a: ActorId, extra: f32) -> f32 {
         let actor = &self.actors[a];
+        if actor.anim_frozen {
+            return actor.frame;
+        }
         match actor.state.and_then(|s| self.states.get(&s)) {
             Some(info) if info.frames > 0.0 => (actor.frame + extra * info.speed * actor.anim_rate).min(info.frames - 0.001).max(0.0),
             _ => actor.frame,
@@ -1108,6 +1134,7 @@ impl World {
         a.sub_anims.clear();
         a.blend = None;
         a.action_ended = false;
+        a.anim_frozen = false;
         a.custom_bits = a.start.custom_bits;
         // the engine's restart puts the hit points back (0x4634b5)
         a.hit_points = a.hit_points_init.0;
@@ -1122,10 +1149,11 @@ impl World {
             (m.rule, m.reflex) = m.start;
             (m.prev_rule, m.prev_reflex) = (None, None);
             m.vars = m.initial.clone();
-            m.rule_waits.clear();
-            m.reflex_waits.clear();
+            m.rule_wait = None;
+            m.reflex_wait = None;
             m.switches += 1;
         }
+        self.cine.last_ref.remove(&i);
         // Activate the starting state's collision zones (`ALW_Poing_I2`,
         // `ALW_CagProjectile_I1`, etc. start with empty `initial` zones and rely
         // on the initial state's zone activation list).
@@ -1550,7 +1578,7 @@ impl World {
         actor.user_events = 0;
         let Some(state) = actor.state else { return };
         let Some(info) = self.states.get(&state).copied() else { return };
-        if info.frames <= 0.0 {
+        if info.frames <= 0.0 || actor.anim_frozen {
             return;
         }
         let before = actor.frame;

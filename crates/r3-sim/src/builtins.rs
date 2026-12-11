@@ -79,10 +79,29 @@ const IGNORED: &[&str] = &[
     "SinEffect_SetRLIBase",
     "SinEffect_SetRLIAmplitude",
     "ActivePortal",
+    "DeactivePortal",
     "FFBStopAllEffectForAllPad",
     "FFBStopEffect",
+    "FFBPauseAllEffectForAllPad",
+    "FFBResumeAllEffectForAllPad",
     "TransparentDisplay",
     "SetTransparency",
+    "SetFogColor",
+    "SetFogNearFarInf",
+    "DrawSegment",
+    "EnqueueVideo",
+    "PlayAutoDemo",
+    "InitKeyBoardDirections",
+    "PadSetCenterposition",
+    "SetPadCalibration",
+    "ExitFromDemo",
+    "TakePicture",
+    "MultiPlayer_LanceIcone",
+    "MultiPlayer_SetPlayerForViewport",
+    "IgnoreTraceFlagForNextPicking",
+    "ForcePersoHandling",
+    "PlayerIsDead",
+    "PlayerIsDeadWithPlacement",
 ];
 
 impl World {
@@ -157,6 +176,13 @@ impl World {
             "IsValidAction" => arg(0).ptr().is_some_and(|p| self.states.contains_key(&p)),
             "IsValidText" => matches!(arg(0), Value::Text(ref s) if !s.is_empty()),
             "IsValidGraph" | "IsValidSPO" | "IsValidVMT" => arg(0).ptr().is_some(),
+            "IsSameSPO" => arg(0).ptr().is_some() && arg(0).ptr() == arg(1).ptr(),
+            "IsActivable" => self.actors[me].active && self.actors[me].custom_bits & crate::world::custom_bits::NO_AI == 0,
+            "IsAlreadyHandled" => false,
+            "ListEmptyTest" => match args.first() {
+                Some(Value::Array(items)) => !items.iter().any(|v| self.actor_of_value(v).is_some_and(|a| self.actors[a].active)),
+                _ => true,
+            },
             "IsInComport" | "IsInReflexComport" => {
                 let reflex = name == "IsInReflexComport";
                 let (who, comport) = if args.len() >= 2 { (self.arg_actor(&args, 0), arg(1).ptr()) } else { (Some(me), arg(0).ptr()) };
@@ -421,6 +447,43 @@ impl World {
                 };
                 Value::Bool(b)
             }
+            "GetNumberOfBooleanInArray" => {
+                let count = match arg(0) {
+                    Value::Array(items) => {
+                        let start = arg(1).int().max(0) as usize;
+                        let end = arg(2).int().max(0) as usize;
+                        let mut n = 0i32;
+                        let is_bool = matches!(items.first(), Some(Value::Bool(_)));
+                        for idx in start..end {
+                            let set = if is_bool {
+                                items.get(idx).is_some_and(Value::truthy)
+                            } else {
+                                let (word, bit) = (idx / 32, idx % 32);
+                                items.get(word).is_some_and(|w| ((w.int() as u32) >> bit) & 1 != 0)
+                            };
+                            if set {
+                                n += 1;
+                            }
+                        }
+                        n
+                    }
+                    _ => 0,
+                };
+                Value::Int(count)
+            }
+            "GivePersoInList" => match (args.first(), usize::try_from(arg(1).int()).ok()) {
+                (Some(Value::Array(items)), Some(i)) => items.get(i).cloned().unwrap_or(Value::NOBODY),
+                _ => Value::NOBODY,
+            },
+            "And" => Value::Int(arg(0).int() & arg(1).int()),
+            "TernEq" => if arg(0).same(&arg(1)) { arg(2) } else { arg(3) },
+            "ColorRedGreenBlue" => {
+                let (r, g, b) = (arg(0).int() & 0xff, arg(1).int() & 0xff, arg(2).int() & 0xff);
+                Value::Int(r | (g << 8) | (b << 16))
+            }
+            "GetTransitionSectorID" => Value::Int(0),
+            "InputRealAnalogicValueX" => Value::Float(self.input.stick[0]),
+            "SinEffect_GetSinusPosition" => Value::Float(0.0),
             "AGO_GetHandle" => Value::Int(self.effects.last_handle),
             "CapabilityAtBitNumber" =>Value::Int(u32::try_from(arg(0).int()).ok().filter(|n| *n < 32).map_or(0, |n| 1i32.wrapping_shl(n))),
             other => match self
@@ -601,7 +664,7 @@ impl World {
                     self.actors[a].speed = Vec3::ZERO;
                 }
             }
-            "KillPerso" | "KillPersoAndClearVariable" => {
+            "KillPerso" | "KillPersoAndClearVariable" | "DeletePersoFromGame" => {
                 if let Some(a) = self.arg_actor(&args, 0) {
                     self.reset_cheap_lists_of(a);
                     self.actors[a].active = false;
@@ -668,6 +731,8 @@ impl World {
             "CallSubRoutine" => {}
             // in percent: 100 plays the animation at its own speed
             "FactorAnimationFrameRate" => self.actors[me].anim_rate = arg(0).float().max(0.0) / 100.0,
+            "FreezeAnim" => self.actors[me].anim_frozen = true,
+            "UnFreezeAnim" => self.actors[me].anim_frozen = false,
             "ChangeCurrentObjectTable" => {
                 self.actors[me].object_table = arg(0).ptr();
                 self.actors[me].object_swaps.clear();
@@ -742,13 +807,13 @@ impl World {
         if let Some(rule) = rule {
             mind.prev_rule = mind.rule;
             mind.rule = rule;
-            mind.rule_waits.clear();
+            mind.rule_wait = None;
             mind.changes[0] += 1;
         }
         if let Some(reflex) = reflex {
             mind.prev_reflex = mind.reflex;
             mind.reflex = reflex;
-            mind.reflex_waits.clear();
+            mind.reflex_wait = None;
             mind.changes[1] += 1;
         }
         mind.switches += 1;

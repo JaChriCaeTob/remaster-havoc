@@ -272,6 +272,12 @@ impl World {
     pub(crate) fn sound_function(&self, name: &str, args: &[Value]) -> Option<Value> {
         let v = match name {
             "SND_GetSoundHandle" => Value::Int(self.sound.last_handle),
+            "IsSoundPlaying" => {
+                let ev = args.first().map_or(u32::MAX, event_id_of);
+                let playing = is_valid_event_id(ev)
+                    && (self.sound.current_music == Some(ev) || self.sound.current_ambiance == Some(ev));
+                Value::Bool(playing)
+            }
             "SND_GetSendSoundRequestHandleState"
             | "SND_GetSendVoiceRequestHandleState"
             | "SND_GetSendMusicRequestHandleState"

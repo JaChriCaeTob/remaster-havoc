@@ -472,23 +472,89 @@ impl World {
                 }
                 true
             }
+            "DeletePersoAtInList" => {
+                if let (Some(list_t), Some(idx_t)) = (t.children.first(), t.children.get(1)) {
+                    let idx = self.eval(ai, idx_t, scope).int();
+                    if let (Some((owner, var_idx)), Ok(i)) = (self.resolve_var_target(ai, list_t, cx), usize::try_from(idx)) {
+                        if let Some(Value::Array(items)) = self.actors[owner].mind.as_mut().and_then(|m| m.vars.get_mut(var_idx)) {
+                            if i < items.len() {
+                                items.remove(i);
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            "FindPersoAndDeleteInList" => {
+                if let (Some(list_t), Some(perso_t)) = (t.children.first(), t.children.get(1)) {
+                    let target_ptr = self.eval(ai, perso_t, scope).ptr();
+                    if let (Some((owner, var_idx)), Some(p)) = (self.resolve_var_target(ai, list_t, cx), target_ptr) {
+                        if let Some(Value::Array(items)) = self.actors[owner].mind.as_mut().and_then(|m| m.vars.get_mut(var_idx)) {
+                            if let Some(pos) = items.iter().position(|v| v.ptr() == Some(p)) {
+                                items.remove(pos);
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            "ListAffectPersoTypeZDE" => {
+                if let (Some(list_t), Some(zone_t), Some(mask_t)) = (t.children.first(), t.children.get(1), t.children.get(2)) {
+                    let zone_no = self.eval(ai, zone_t, scope).int();
+                    let mask = self.eval(ai, mask_t, scope).int() as u16;
+                    if let Some((owner, var_idx)) = self.resolve_var_target(ai, list_t, cx) {
+                        let found: Vec<Value> = if zone_no >= 1 {
+                            self.actors_touching_zde_type(cx.me, (zone_no - 1) as usize, mask)
+                                .into_iter()
+                                .map(|p| Value::Ptr(Some(p)))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if let Some(slot) = self.actors[owner].mind.as_mut().and_then(|m| m.vars.get_mut(var_idx)) {
+                            *slot = Value::Array(found);
+                        }
+                    }
+                }
+                true
+            }
+            "SortArray" => {
+                if let (Some(arr_t), Some(cnt_t), Some(ord_t)) = (t.children.first(), t.children.get(1), t.children.get(2)) {
+                    let count = self.eval(ai, cnt_t, scope).int().max(0) as usize;
+                    let desc = self.eval(ai, ord_t, scope).int() != 0;
+                    if let Some((owner, var_idx)) = self.resolve_var_target(ai, arr_t, cx) {
+                        if let Some(Value::Array(items)) = self.actors[owner].mind.as_mut().and_then(|m| m.vars.get_mut(var_idx)) {
+                            let n = count.min(items.len());
+                            items[..n].sort_by(|a, b| {
+                                let ord = a.float().total_cmp(&b.float());
+                                if desc { ord.reverse() } else { ord }
+                            });
+                        }
+                    }
+                }
+                true
+            }
             _ => false,
+        }
+    }
+
+    fn resolve_var_target(&mut self, ai: &Ai, target: &Tree, cx: Cx) -> Option<(ActorId, usize)> {
+        match target.node.kind {
+            NodeKind::DsgVarRef | NodeKind::DsgVar => Some((cx.scope, target.node.param as usize)),
+            NodeKind::Operator if target.node.name() == Some("Operator_Dot") => {
+                let lhs = target.children.first()?;
+                let rhs = target.children.get(1)?;
+                let lhs_val = self.eval(ai, lhs, Cx::of(cx.scope));
+                let owner = self.actor_of_value(&lhs_val)?;
+                Some((owner, rhs.node.param as usize))
+            }
+            _ => None,
         }
     }
 
     fn assign_array_element(&mut self, ai: &Ai, arr_target: &Tree, idx: i32, val: Value, cx: Cx) {
         let Ok(i) = usize::try_from(idx) else { return };
-        let (owner, var_idx) = match arr_target.node.kind {
-            NodeKind::DsgVarRef | NodeKind::DsgVar => (cx.scope, arr_target.node.param as usize),
-            NodeKind::Operator if arr_target.node.name() == Some("Operator_Dot") => {
-                let Some(lhs) = arr_target.children.first() else { return };
-                let Some(rhs) = arr_target.children.get(1) else { return };
-                let lhs_val = self.eval(ai, lhs, Cx::of(cx.scope));
-                let Some(owner) = self.actor_of_value(&lhs_val) else { return };
-                (owner, rhs.node.param as usize)
-            }
-            _ => return,
-        };
+        let Some((owner, var_idx)) = self.resolve_var_target(ai, arr_target, cx) else { return };
         if let Some(mind) = self.actors[owner].mind.as_mut() {
             if let Some(Value::Array(items)) = mind.vars.get_mut(var_idx) {
                 if matches!(items.first(), Some(Value::Bool(_))) {

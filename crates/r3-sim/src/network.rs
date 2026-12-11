@@ -403,6 +403,26 @@ impl World {
                 }
                 Value::Int(0)
             }
+            "ReseauChangeCapaciteLiaisonDansGraph" => {
+                let (Some(graph_ptr), Some(a), Some(b)) = (arg(0).ptr(), arg(1).ptr(), arg(2).ptr()) else {
+                    return Some(Value::Int(0));
+                };
+                let (caps, mode) = (arg(3).int() as u32, arg(4).int());
+                if let Some(g) = self.graphs.get_mut(&graph_ptr) {
+                    if let (Some(from), Some(to)) = (node_of(g, a), node_of(g, b)) {
+                        if let Some(arc) = g.nodes[from].arcs.iter_mut().find(|arc| arc.to == to) {
+                            arc.capabilities = match mode {
+                                0 => arc.capabilities & !caps,
+                                1 => caps,
+                                4 => arc.capabilities | caps,
+                                _ => arc.capabilities,
+                            };
+                            return Some(Value::Int(1));
+                        }
+                    }
+                }
+                Value::Int(0)
+            }
             _ => return None,
         })
     }

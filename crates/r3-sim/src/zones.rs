@@ -286,6 +286,15 @@ impl World {
         (0..self.actors.len()).filter(|&i| self.actors[i].active && !self.actors[i].template && self.actors[i].zones.is_some())
     }
 
+    /// All active characters whose exchange zone matching `mask` overlaps `a`'s
+    /// 0-based exchange zone `zone_no` (`ListAffectPersoTypeZDE`).
+    pub(crate) fn actors_touching_zde_type(&self, a: ActorId, zone_no: usize, mask: u16) -> Vec<r3_data::level::memory::Ptr> {
+        self.zoned()
+            .filter(|&b| self.exchange(a, Which::Number(zone_no), b, Which::Type(mask)))
+            .map(|b| self.actors[b].data)
+            .collect()
+    }
+
     pub(crate) fn zone_condition(&mut self, name: &str, args: &[Value], me: ActorId) -> Option<bool> {
         let actor = |i: usize| self.actor_of_value(args.get(i)?);
         // scripts count zones from 1
