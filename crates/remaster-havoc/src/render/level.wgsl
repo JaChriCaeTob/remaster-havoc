@@ -262,27 +262,48 @@ fn shade(in: VertexOut, t0: vec4<f32>, color: vec4<f32>) -> Shaded {
     return Shaded(c, reflection);
 }
 
-// How much of the sector's fog + subtle height mist covers this point (0..1).
+// How much of the sector's fog + atmospheric horizon/height mist covers this point (0..1).
 fn fog_amount(world: vec3<f32>) -> f32 {
     if (camera.fog_color.a == 0.0) {
         return 0.0;
     }
-    let d = distance(world, camera.eye.xyz);
+    let to_pt = world - camera.eye.xyz;
+    let d = length(to_pt);
     let f = camera.fog;
     var t = select(0.0, 1.0, d >= f.x);
     if (f.y > f.x) {
         t = clamp((d - f.x) / (f.y - f.x), 0.0, 1.0);
     }
     var amount = mix(f.z, f.w, t);
-    // Modern atmospheric height mist: softly separates foreground/midground/background
-    // and settles gently into lower valleys/gorges without washing out close detail.
+    // Modern atmospheric fog:
+    // 1. Subtle low-altitude height mist separating foreground/midground/valleys.
+    // 2. Smooth distant horizon fog that hides small-level edges while tapering off
+    //    above the horizon so overhead sky domes stay crisp and vivid.
     if (camera.time.y > 0.5) {
-        let dist_mist = smoothstep(22.0, 150.0, d);
+        let ray_up = to_pt.z / max(d, 0.001);
+        let sky_clear = 1.0 - smoothstep(0.16, 0.48, ray_up);
+        let dist_mist = smoothstep(22.0, 110.0, d);
         let below_eye = clamp((camera.eye.z - world.z + 6.0) / 36.0, 0.25, 1.15);
-        let height_mist = dist_mist * below_eye * 0.26;
-        amount = clamp(amount + height_mist * (1.0 - amount), 0.0, 0.96);
+        let height_mist = dist_mist * below_eye * 0.30 * sky_clear;
+        let far_t = smoothstep(38.0, 145.0, d);
+        let horizon_veil = (1.0 - exp(-3.4 * far_t * far_t)) * 0.96 * sky_clear;
+        let extra = clamp(height_mist + horizon_veil * (1.0 - height_mist), 0.0, 0.96);
+        amount = clamp(amount + extra * (1.0 - amount), 0.0, 0.98);
     }
     return amount;
+}
+
+// Blend fog colour smoothly into the sky/background horizon at long range so
+// distant edges of small levels dissolve seamlessly instead of leaving dark cutouts.
+fn fog_tint(world: vec3<f32>) -> vec3<f32> {
+    if (camera.time.y > 0.5 && camera.background.a > 0.5) {
+        let d = distance(world, camera.eye.xyz);
+        let bg_luma = dot(camera.background.rgb, vec3<f32>(0.299, 0.587, 0.114));
+        if (bg_luma > 0.02) {
+            return mix(camera.fog_color.rgb, camera.background.rgb, smoothstep(50.0, 140.0, d));
+        }
+    }
+    return camera.fog_color.rgb;
 }
 
 // How much light reaches a point after the characters' shadows (0..1). Edges
@@ -523,6 +544,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     let fog = fog_amount(in.world);
+    let fog_rgb = fog_tint(in.world);
     switch material.params.z {
         // additive: the blend state adds rgb; alpha scales it; boost cleanly into HDR when modern is on
         case 1u: {
@@ -532,9 +554,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         // alpha: premultiplied for the blend state
         case 2u: {
             let r = s.reflection;
-            let rgb = mix(mix(c.rgb, r.rgb, r.a), camera.fog_color.rgb, fog);
+            let rgb = mix(mix(c.rgb, r.rgb, r.a), fog_rgb, fog);
             return vec4<f32>(rgb * c.a, c.a * (1.0 - r.a));
         }
-        default: { return vec4<f32>(mix(c.rgb, camera.fog_color.rgb, fog), c.a); }
+        default: { return vec4<f32>(mix(c.rgb, fog_rgb, fog), c.a); }
     }
 }

@@ -33,9 +33,9 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
 /// - 1531, 1612, 1615, 4001, 6000: 1. Rayman's running jump and his shot ask
 ///   1531 at random (`if RandomInt(0, n) then if PS2_MagicBox(1531) ...`), so
 ///   anything else here loses jumps and shots.
-/// - 1532: 1 if checks on the installed game's files pass (one of them
-///   opens a file and compares its length): a check against tampering that
-///   a game installed as shipped passes.
+/// - 1532: 0 on a genuine install; returning 1 triggers Rayman 3's anti-piracy
+///   check in `GlobalActorModel`, which stacks blinding full-screen cloud
+///   overlays (`LaunchAGO(125, ..., 0x140ad0, 50+i)`) from world 3 onwards.
 /// - 4000: a flag the program raises for one call; it is never raised here.
 /// - 6001 and 6003: 0, after telling the program to leave a level revisited
 ///   from the menu and the credits (game flow comes with its own step);
@@ -50,7 +50,7 @@ fn custom_bit(n: i32) -> Option<u64> {
 
 fn magic_box(what: i32) -> i32 {
     match what {
-        1531 | 1532 | 1612 | 1615 | 4001 | 6000 => 1,
+        1531 | 1612 | 1615 | 4001 | 6000 => 1,
         _ => 0,
     }
 }

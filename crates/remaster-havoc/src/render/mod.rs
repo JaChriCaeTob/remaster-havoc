@@ -102,8 +102,11 @@ impl CameraUniform {
                 self.background = [f.background[0], f.background[1], f.background[2], 1.0];
             }
             None => {
-                self.fog_color = [0.0; 4];
-                self.background = [0.0, 0.0, 0.0, 1.0];
+                // Gentle atmospheric fallback haze for sectors without authored fog
+                // so distant level boundaries dissolve softly instead of popping into void.
+                self.fog_color = [0.07, 0.10, 0.16, 1.0];
+                self.fog = [70.0, 230.0, 0.0, 0.88];
+                self.background = [0.05, 0.07, 0.12, 1.0];
             }
         }
     }

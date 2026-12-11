@@ -156,7 +156,8 @@ fn fog_amount(world: vec3<f32>) -> f32 {
     if (camera.fog_color.a == 0.0) {
         return 0.0;
     }
-    let d = distance(world, camera.eye.xyz);
+    let to_pt = world - camera.eye.xyz;
+    let d = length(to_pt);
     let f = camera.fog;
     var t = select(0.0, 1.0, d >= f.x);
     if (f.y > f.x) {
@@ -164,12 +165,28 @@ fn fog_amount(world: vec3<f32>) -> f32 {
     }
     var amount = mix(f.z, f.w, t);
     if (camera.time.y > 0.5) {
-        let dist_mist = smoothstep(22.0, 150.0, d);
+        let ray_up = to_pt.z / max(d, 0.001);
+        let sky_clear = 1.0 - smoothstep(0.16, 0.48, ray_up);
+        let dist_mist = smoothstep(22.0, 110.0, d);
         let below_eye = clamp((camera.eye.z - world.z + 6.0) / 36.0, 0.25, 1.15);
-        let height_mist = dist_mist * below_eye * 0.26;
-        amount = clamp(amount + height_mist * (1.0 - amount), 0.0, 0.96);
+        let height_mist = dist_mist * below_eye * 0.30 * sky_clear;
+        let far_t = smoothstep(38.0, 145.0, d);
+        let horizon_veil = (1.0 - exp(-3.4 * far_t * far_t)) * 0.96 * sky_clear;
+        let extra = clamp(height_mist + horizon_veil * (1.0 - height_mist), 0.0, 0.96);
+        amount = clamp(amount + extra * (1.0 - amount), 0.0, 0.98);
     }
     return amount;
+}
+
+fn fog_tint(world: vec3<f32>) -> vec3<f32> {
+    if (camera.time.y > 0.5 && camera.background.a > 0.5) {
+        let d = distance(world, camera.eye.xyz);
+        let bg_luma = dot(camera.background.rgb, vec3<f32>(0.299, 0.587, 0.114));
+        if (bg_luma > 0.02) {
+            return mix(camera.fog_color.rgb, camera.background.rgb, smoothstep(50.0, 140.0, d));
+        }
+    }
+    return camera.fog_color.rgb;
 }
 
 @fragment
@@ -300,6 +317,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let through = (1.0 - body_opacity) * (1.0 - fresnel) * (1.0 - foam);
     var rgb = (body * body_opacity * (1.0 - fresnel) + reflected * fresnel) * (1.0 - foam) + foam_color * foam + spec_color * spec * (1.0 - foam);
     let alpha = clamp(1.0 - through, 0.0, 1.0);
-    rgb = mix(rgb, camera.fog_color.rgb * alpha, fog_amount(in.world));
+    rgb = mix(rgb, fog_tint(in.world) * alpha, fog_amount(in.world));
     return vec4<f32>(rgb, alpha);
 }

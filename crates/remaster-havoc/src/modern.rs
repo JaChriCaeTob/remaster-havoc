@@ -70,11 +70,26 @@ pub struct CrystalLook {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassLook {
+    /// Index of refraction (e.g. 1.48..1.60 for antique crown glass).
+    pub ior: f32,
+    /// Transparency of glass panes (0 = opaque stained glass, 1 = clear wavy glass).
+    pub transparency: f32,
+    /// Strength of antique bumpy / rippled church-window normal distortion (0..1.5).
+    pub bump: f32,
+    /// Specular highlight intensity multiplier across glass ripples.
+    pub specular: f32,
+    /// Spatial frequency of the glass ripples (higher = tighter hammered dimples).
+    pub scale: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModernLook {
     Water(WaterLook),
     Foliage(FoliageLook),
     Cloth(ClothLook),
     Crystal(CrystalLook),
+    Glass(GlassLook),
 }
 
 #[derive(Deserialize)]
@@ -102,6 +117,8 @@ struct Entry {
     transparency: Option<f32>,
     dispersion: Option<f32>,
     specular: Option<f32>,
+    bump: Option<f32>,
+    scale: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -159,10 +176,17 @@ impl ModernMaterials {
                     })
                 }
                 "crystal" => ModernLook::Crystal(CrystalLook {
-                    ior: e.ior.unwrap_or(1.65).clamp(1.05, 2.6),
+                    ior: e.ior.unwrap_or(1.75).clamp(1.05, 2.6),
                     transparency: e.transparency.unwrap_or(0.32).clamp(0.0, 0.95),
-                    dispersion: e.dispersion.unwrap_or(0.25).clamp(0.0, 1.0),
-                    specular: e.specular.unwrap_or(1.35).clamp(0.0, 4.0),
+                    dispersion: e.dispersion.unwrap_or(0.35).clamp(0.0, 1.0),
+                    specular: e.specular.unwrap_or(1.5).clamp(0.0, 4.0),
+                }),
+                "glass" => ModernLook::Glass(GlassLook {
+                    ior: e.ior.unwrap_or(1.52).clamp(1.05, 2.2),
+                    transparency: e.transparency.unwrap_or(0.42).clamp(0.0, 0.95),
+                    bump: e.bump.unwrap_or(0.38).clamp(0.0, 1.5),
+                    specular: e.specular.unwrap_or(1.25).clamp(0.0, 4.0),
+                    scale: e.scale.unwrap_or(2.2).clamp(0.25, 16.0),
                 }),
                 other => {
                     log::warn!("{source}: {}: unknown kind {other:?}", e.texture);
@@ -248,14 +272,24 @@ mod tests {
     }
 
     #[test]
-    fn crystal_entries_parse() {
+    fn crystal_and_glass_entries_parse() {
         let mut m = ModernMaterials::default();
         m.add("[[material]]\ntexture = 'sfx\\gold_txy_reflect.gf'\nkind = 'crystal'\nior = 1.7\ntransparency = 0.35\n", "test");
         let Some(ModernLook::Crystal(c)) = m.get("sfx/gold_txy_reflect.gf") else { panic!() };
-        assert_eq!((c.ior, c.transparency, c.dispersion, c.specular), (1.7, 0.35, 0.25, 1.35));
+        assert_eq!((c.ior, c.transparency, c.dispersion, c.specular), (1.7, 0.35, 0.35, 1.5));
         let builtin = ModernMaterials::load(Path::new("/nonexistent"));
-        assert!(matches!(builtin.get("sfx/gold_txy_reflect.gf"), Some(ModernLook::Crystal(_))));
-        assert!(matches!(builtin.get("sfx/gold_txy_reflect02.gf"), Some(ModernLook::Crystal(_))));
-        assert!(matches!(builtin.get("sfx/gold_txy_reflect03.gf"), Some(ModernLook::Crystal(_))));
+        for tex in ["sfx/gold_txy_reflect.gf", "sfx/gold_txy_reflect02.gf", "sfx/gold_txy_reflect03.gf"] {
+            assert!(matches!(builtin.get(tex), Some(ModernLook::Crystal(_))), "{tex} should be crystal");
+        }
+        for tex in [
+            "concile/con_glass1.gf",
+            "concile/con_vitrail04.gf",
+            "maraisbego/mar_glass1.gf",
+            "maraisbego/raz_vitrail01.gf",
+            "wood/wood_vitrail.gf",
+            "templeptz/ptz_vitrail01.gf",
+        ] {
+            assert!(matches!(builtin.get(tex), Some(ModernLook::Glass(_))), "{tex} should be glass");
+        }
     }
 }

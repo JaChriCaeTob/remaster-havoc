@@ -9,13 +9,25 @@
 //! - subtle "Progress saved" toast when `SAV2_AutoSaveOnDisk` fires, and
 //! - full-screen fade veil (`LaunchAGO(262)`).
 
+use std::collections::HashMap;
+
+use egui::epaint::{Mesh, Vertex as EguiVertex};
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
+use r3_data::level::memory::Ptr;
 use r3_sim::{CineComboHud, HudSnapshot, TextAlign};
 
 use crate::ui::theme::{ACCENT, BERRY, LILAC, MIST, NIGHT_DEEP, body, display, semibold};
 
+/// Decoded RGBA texture for a script-driven 2D HUD sprite (`LaunchAGO(125)`).
+pub struct HudSpriteImage {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
 /// Draws gameplay HUD, script `JffTxt` overlays, save toast, cutscene skip
 /// prompt, and screen fade.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     painter: &egui::Painter,
     screen: Rect,
@@ -24,6 +36,7 @@ pub fn draw(
     cinemascope: bool,
     saved_toast_alpha: f32,
     skip_hint: Option<bool>,
+    sprite_textures: &HashMap<Ptr, egui::TextureHandle>,
 ) {
     // 1. Gameplay status bars (only while playing and not in a letterboxed cutscene).
     if playing && !cinemascope {
@@ -41,30 +54,42 @@ pub fn draw(
         }
     }
 
-    // 2. Script-driven 2D HUD panels (`LaunchAGO(125)`) and `JffTxt_Affiche`
+    // 2. Script-driven 2D HUD sprites (`LaunchAGO(125)`) and `JffTxt_Affiche`
     // text overlays (mapped onto a centered 16:9 safe frame).
     let safe = safe_16_9_rect(screen);
     for s in &hud.sprites {
         if s.alpha <= 0.01 {
             continue;
         }
-        let x0 = safe.min.x + (s.min_pct[0] / 100.0).clamp(0.0, 1.0) * safe.width();
-        let y0 = safe.min.y + (s.min_pct[1] / 100.0).clamp(0.0, 1.0) * safe.height();
-        let x1 = safe.min.x + (s.max_pct[0] / 100.0).clamp(0.0, 1.0) * safe.width();
-        let y1 = safe.min.y + (s.max_pct[1] / 100.0).clamp(0.0, 1.0) * safe.height();
+        // Do not clamp percentage coords: scripts slide sprites in/out from off-screen
+        // (e.g. `GlobalActorModel.rule[6..7]` cage medallion) and swap min/max to
+        // mirror UV quadrants (`x0 > x1` or `y0 > y1`).
+        let full_screen = s.min_pct[0] <= 0.5 && s.min_pct[1] <= 0.5 && s.max_pct[0] >= 99.5 && s.max_pct[1] >= 99.5;
+        let frame = if full_screen { screen } else { safe };
+        let x0 = frame.min.x + (s.min_pct[0] / 100.0) * frame.width();
+        let y0 = frame.min.y + (s.min_pct[1] / 100.0) * frame.height();
+        let x1 = frame.min.x + (s.max_pct[0] / 100.0) * frame.width();
+        let y1 = frame.min.y + (s.max_pct[1] / 100.0) * frame.height();
         let rect = Rect::from_two_pos(Pos2::new(x0, y0), Pos2::new(x1, y1));
-        if rect.width() < 4.0 || rect.height() < 4.0 {
+        if rect.width() < 1.5 || rect.height() < 1.5 || !rect.intersects(screen) {
             continue;
         }
-        let a = (s.alpha * 195.0).round().clamp(0.0, 220.0) as u8;
-        let stroke_a = (s.alpha * 70.0).round().clamp(0.0, 120.0) as u8;
-        painter.rect_filled(rect, CornerRadius::same(14), Color32::from_rgba_unmultiplied(16, 12, 32, a));
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(14),
-            Stroke::new(1.5, Color32::from_rgba_unmultiplied(210, 195, 255, stroke_a)),
-            egui::StrokeKind::Inside,
-        );
+        if let Some(tex) = s.material.and_then(|p| sprite_textures.get(&p)) {
+            let (u0, u1) = if x0 <= x1 { (0.0, 1.0) } else { (1.0, 0.0) };
+            let (v0, v1) = if y0 <= y1 { (0.0, 1.0) } else { (1.0, 0.0) };
+            let a = (s.alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            let color = Color32::from_rgba_unmultiplied(255, 255, 255, a);
+            let mut mesh = Mesh::with_texture(tex.id());
+            mesh.vertices.push(EguiVertex { pos: rect.left_top(), uv: Pos2::new(u0, v0), color });
+            mesh.vertices.push(EguiVertex { pos: rect.right_top(), uv: Pos2::new(u1, v0), color });
+            mesh.vertices.push(EguiVertex { pos: rect.right_bottom(), uv: Pos2::new(u1, v1), color });
+            mesh.vertices.push(EguiVertex { pos: rect.left_bottom(), uv: Pos2::new(u0, v1), color });
+            mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+            painter.add(egui::Shape::mesh(mesh));
+        } else if s.material.is_none() {
+            let a = (s.alpha * 185.0).round().clamp(0.0, 220.0) as u8;
+            painter.rect_filled(rect, CornerRadius::same(12), Color32::from_rgba_unmultiplied(16, 12, 32, a));
+        }
     }
 
     if !hud.texts.is_empty() {

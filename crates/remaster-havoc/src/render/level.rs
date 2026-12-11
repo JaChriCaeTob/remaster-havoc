@@ -26,7 +26,7 @@ use super::cloth::{self, Cloth};
 use super::environment::{Environment, Fog};
 use super::light_pass::SceneLights;
 use super::lights::LevelLights;
-use crate::modern::{ClothLook, CrystalLook, FoliageLook, ModernLook, ModernMaterials, WaterLook};
+use crate::modern::{ClothLook, CrystalLook, FoliageLook, GlassLook, ModernLook, ModernMaterials, WaterLook};
 use super::texture::{AlphaUse, TextureData};
 use super::shadow::{self, ShadowFit};
 use super::wind::WindUniform;
@@ -131,10 +131,17 @@ impl MaterialData {
         }
     }
 
+    pub fn glass(&self) -> Option<GlassLook> {
+        match self.modern {
+            Some(ModernLook::Glass(g)) => Some(g),
+            _ => None,
+        }
+    }
+
     /// Whether other things can be fixed to a surface with this material
-    /// (cloth, water, crystal, glows and fading cards can't hold anything).
+    /// (cloth, water, crystal, glass, glows and fading cards can't hold anything).
     fn solid(&self) -> bool {
-        self.cloth().is_none() && self.water().is_none() && self.crystal().is_none() && !self.reflective() && !self.additive && !self.weighted
+        self.cloth().is_none() && self.water().is_none() && self.crystal().is_none() && self.glass().is_none() && !self.reflective() && !self.additive && !self.weighted
     }
 }
 
@@ -966,14 +973,15 @@ impl LevelScene {
                 let scroll_mul = if self.scroll_on[i] { 1.0 } else { 0.0 };
                 let blend = blend_of(m, &self.data.textures, self.modern);
                 let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
-                let (water, water2) = match (m.water(), m.crystal()) {
-                    (Some(w), _) => {
+                let (water, water2) = match (m.water(), m.crystal(), m.glass()) {
+                    (Some(w), _, _) => {
                         let texture = &self.data.textures[m.layers[0].texture].data;
                         let c = w.color.or_else(|| texture.average_color()).unwrap_or([0.2, 0.3, 0.3]);
                         ([c[0], c[1], c[2], w.clarity], [w.waves, 0.0, 0.0, 0.0])
                     }
-                    (None, Some(c)) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4]),
-                    (None, None) => ([0.0; 4], [0.0; 4]),
+                    (None, Some(c), _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4]),
+                    (None, None, Some(g)) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, 0.0, 0.0]),
+                    (None, None, None) => ([0.0; 4], [0.0; 4]),
                 };
                 let wind = match m.foliage() {
                     Some(f) if self.modern => [f.sway, f.flutter, 0.0, 0.0],
@@ -1438,7 +1446,7 @@ fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
     if modern && m.water().is_some() {
         return Blend::Water;
     }
-    if modern && m.crystal().is_some() {
+    if modern && (m.crystal().is_some() || m.glass().is_some()) {
         return Blend::Crystal;
     }
     let first = &textures[m.layers[0].texture];

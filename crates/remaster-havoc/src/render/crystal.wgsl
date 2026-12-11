@@ -1,11 +1,18 @@
-// Modern faceted crystal / gem shader:
-// - Crisp per-facet normals (geometric facet normal blended with smooth vertex normal)
-// - Screen-space optical refraction of the resolved opaque scene behind the gem
-//   with subtle RGB chromatic dispersion along tilted facets
-// - Glassy Beer-Lambert crystal transmission (clearer through facet centers,
-//   richer jewel absorption toward grazing edges)
-// - Internal back-facet bounce ("inner fire") + Fresnel edge reflections
-// - Multi-lobe HDR specular glints that sparkle naturally through ACES + bloom
+// Modern refractive crystal & antique church-window glass shader:
+//
+// Mode 0 (`material.water2.x < 0.5`) — Cut Gemstones (yellow, red, green gems):
+// - Analytical 3D internal pavilion facets (total internal reflection inside the gem)
+//   creating sharp dark-next-to-brilliant internal crystal shards on every face
+// - Deep Beer-Lambert jewel absorption (rich blood-ruby / emerald / honey-amber,
+//   never washed-out pastel or chalky milky-white)
+// - Screen-space optical refraction with prismatic RGB dispersion fire
+// - Geometric facet-ridge diamond edge highlights + razor-sharp HDR clear-coat specular
+//
+// Mode 1 (`material.water2.x >= 0.5`) — Antique Bumpy Church-Window Glass:
+// - Hand-blown crown/hammered multi-octave organic glass undulations
+// - Automatic lead-came / wooden-mullion detection (dark cames stay solid matte)
+// - Optical screen-space refraction warping geometry behind uneven glass panes
+// - Rich stained-glass light transmission + glossy Fresnel sky reflection ripples
 
 struct Camera {
     view_proj: mat4x4<f32>,
@@ -20,9 +27,12 @@ struct Camera {
 struct Material {
     scroll: vec4<f32>,
     params: vec4<u32>,
-    // Crystal parameters packed into `water`:
-    // x: IOR (1.55..2.2), y: transparency (0..0.95), z: dispersion (0..1), w: specular multiplier
+    // Packed refractive parameters:
+    // Crystal: x=IOR, y=transparency, z=dispersion, w=specular
+    // Glass:   x=IOR, y=transparency, z=bump,       w=specular
     crystal: vec4<f32>,
+    // x: 0.0 = cut crystal gem, 1.0 = antique bumpy church-window glass
+    // y: spatial ripple frequency for glass mode
     water2: vec4<f32>,
 };
 
@@ -76,7 +86,8 @@ fn fog_amount(world: vec3<f32>) -> f32 {
     if (camera.fog_color.a == 0.0) {
         return 0.0;
     }
-    let d = distance(world, camera.eye.xyz);
+    let to_pt = world - camera.eye.xyz;
+    let d = length(to_pt);
     let f = camera.fog;
     var t = select(0.0, 1.0, d >= f.x);
     if (f.y > f.x) {
@@ -84,12 +95,345 @@ fn fog_amount(world: vec3<f32>) -> f32 {
     }
     var amount = mix(f.z, f.w, t);
     if (camera.time.y > 0.5) {
-        let dist_mist = smoothstep(22.0, 150.0, d);
+        let ray_up = to_pt.z / max(d, 0.001);
+        let sky_clear = 1.0 - smoothstep(0.16, 0.48, ray_up);
+        let dist_mist = smoothstep(22.0, 110.0, d);
         let below_eye = clamp((camera.eye.z - world.z + 6.0) / 36.0, 0.25, 1.15);
-        let height_mist = dist_mist * below_eye * 0.26;
-        amount = clamp(amount + height_mist * (1.0 - amount), 0.0, 0.96);
+        let height_mist = dist_mist * below_eye * 0.30 * sky_clear;
+        let far_t = smoothstep(38.0, 145.0, d);
+        let horizon_veil = (1.0 - exp(-3.4 * far_t * far_t)) * 0.96 * sky_clear;
+        let extra = clamp(height_mist + horizon_veil * (1.0 - height_mist), 0.0, 0.96);
+        amount = clamp(amount + extra * (1.0 - amount), 0.0, 0.98);
     }
     return amount;
+}
+
+fn fog_tint(world: vec3<f32>) -> vec3<f32> {
+    if (camera.time.y > 0.5 && camera.background.a > 0.5) {
+        let d = distance(world, camera.eye.xyz);
+        let bg_luma = dot(camera.background.rgb, vec3<f32>(0.299, 0.587, 0.114));
+        if (bg_luma > 0.02) {
+            return mix(camera.fog_color.rgb, camera.background.rgb, smoothstep(50.0, 140.0, d));
+        }
+    }
+    return camera.fog_color.rgb;
+}
+
+// High-contrast studio/sky environment probe so polished glass & gems show
+// deep dark contrasts right next to crisp sky highlights (never milky grey).
+fn studio_env(dir: vec3<f32>, sky_base: vec3<f32>) -> vec3<f32> {
+    let up = dir.z;
+    // Deep shadow band below horizon, sharp bright horizon rim, crisp sky dome above
+    let ground = sky_base * 0.14;
+    let horizon = mix(sky_base * 0.9 + vec3<f32>(0.22, 0.25, 0.30), vec3<f32>(1.05, 1.02, 0.98), 0.45);
+    let zenith = mix(sky_base * 0.55, vec3<f32>(0.42, 0.56, 0.85), 0.50);
+    var col = select(
+        mix(ground, horizon, smoothstep(-0.55, 0.02, up)),
+        mix(horizon, zenith, smoothstep(0.0, 0.65, up)),
+        up > 0.0,
+    );
+    // Two crisp overhead key windows + warm side bounce for jewel scintillation
+    let k1 = normalize(vec3<f32>(0.38, -0.28, 0.88));
+    let k2 = normalize(vec3<f32>(-0.66, 0.44, 0.61));
+    let k3 = normalize(vec3<f32>(0.18, 0.78, 0.60));
+    col += vec3<f32>(1.65, 1.58, 1.45) * pow(max(dot(dir, k1), 0.0), 48.0);
+    col += vec3<f32>(0.95, 1.08, 1.35) * pow(max(dot(dir, k2), 0.0), 32.0);
+    col += vec3<f32>(1.10, 0.95, 0.82) * pow(max(dot(dir, k3), 0.0), 28.0);
+    return col;
+}
+
+// Smooth organic church-window glass height & analytical gradient (crown glass
+// waves + subtle hammered dimples).
+fn glass_bump_grad(p: vec2<f32>) -> vec2<f32> {
+    // Layer 1: gentle hand-blown crown-glass swells
+    let a1 = p.x * 2.1 + sin(p.y * 1.4) * 0.65;
+    let b1 = p.y * 1.9 + cos(p.x * 1.3) * 0.65;
+    let g1 = vec2<f32>(
+        cos(a1) * 2.1 - sin(b1) * sin(p.x * 1.3) * 0.85,
+        cos(b1) * 1.9 + cos(a1) * cos(p.y * 1.4) * 0.91,
+    ) * 0.24;
+
+    // Layer 2: diagonal antique hammered dimples
+    let d1 = (p.x * 0.82 + p.y * 0.57) * 5.3;
+    let d2 = (-p.x * 0.57 + p.y * 0.82) * 5.7;
+    let s1 = sin(d1);
+    let c1 = cos(d1);
+    let s2 = sin(d2);
+    let c2 = cos(d2);
+    // h2 = sin(d1) * cos(d2) -> dh2/d(d1) = c1*c2, dh2/d(d2) = -s1*s2
+    let dh_dd1 = c1 * c2 * 5.3;
+    let dh_dd2 = -s1 * s2 * 5.7;
+    let g2 = vec2<f32>(
+        dh_dd1 * 0.82 - dh_dd2 * 0.57,
+        dh_dd1 * 0.57 + dh_dd2 * 0.82,
+    ) * 0.065;
+
+    // Layer 3: fine micro-undulation for sparkling specular breakup
+    let m1 = (p.x * 0.45 - p.y * 0.89) * 11.0;
+    let m2 = (p.x * 0.89 + p.y * 0.45) * 10.5;
+    let g3 = vec2<f32>(
+        cos(m1) * 0.45 * 11.0 + cos(m2) * 0.89 * 10.5,
+        -cos(m1) * 0.89 * 11.0 + cos(m2) * 0.45 * 10.5,
+    ) * 0.018;
+
+    return g1 + g2 + g3;
+}
+
+fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_geo: vec3<f32>, n_smooth: vec3<f32>) -> vec4<f32> {
+    let tex_sample = textureSample(tex0, samp0, in.uv0);
+    if (tex_sample.a < 0.04) {
+        discard;
+    }
+
+    let ior = max(material.crystal.x, 1.05);
+    let base_transparency = clamp(material.crystal.y, 0.0, 0.95);
+    let bump_strength = material.crystal.z;
+    let spec_strength = material.crystal.w;
+    let ripple_scale = max(material.water2.y, 0.5);
+
+    // Build orthonormal tangent frame on the glass plane
+    let base_n = normalize(mix(n_smooth, n_geo, 0.65));
+    let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(base_n.z) > 0.92);
+    let tangent = normalize(cross(up_ref, base_n));
+    let bitangent = normalize(cross(base_n, tangent));
+
+    // Detect dark stained-glass lead cames / wooden mullions so they stay matte
+    // & opaque while the colored glass panes ripple and refract cleanly.
+    let rgb_tex = tex_sample.rgb;
+    let luma = dot(rgb_tex, vec3<f32>(0.299, 0.587, 0.114));
+    let max_c = max(rgb_tex.r, max(rgb_tex.g, rgb_tex.b));
+    let min_c = min(rgb_tex.r, min(rgb_tex.g, rgb_tex.b));
+    let chroma = max_c - min_c;
+    let glass_mask = smoothstep(0.07, 0.22, luma + chroma * 0.65);
+
+    // Antique wavy + hammered church-window bump perturbation
+    let plane_uv = vec2<f32>(dot(in.world, tangent), dot(in.world, bitangent)) * ripple_scale + in.uv0 * 2.2;
+    let grad = glass_bump_grad(plane_uv);
+    let bump = bump_strength * glass_mask;
+    var normal = normalize(base_n + (tangent * grad.x + bitangent * grad.y) * bump);
+    if (dot(normal, view) < 0.05) {
+        normal = normalize(mix(base_n, normal, 0.35));
+    }
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+
+    // Physical Fresnel for glass (~4% at normal incidence, strong mirror sheen at grazing angles)
+    let r0 = (ior - 1.0) / (ior + 1.0);
+    let f0 = r0 * r0;
+    let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - ndv, 4.2), f0, 0.88) * glass_mask;
+
+    // Optical screen-space refraction through the wavy church-window panes
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let refr_dir = refract(-view, normal, 1.0 / ior);
+    let bend = refr_dir + view;
+    let bend_screen = vec2<f32>(
+        dot(bend, pass_data.view_right.xyz),
+        -dot(bend, pass_data.view_up.xyz),
+    );
+    let dist_scale = clamp(0.068 / clamp(dist * 0.10, 0.5, 4.5), 0.005, 0.045);
+    let offset = bend_screen * dist_scale * glass_mask;
+    let disp = 0.14;
+    let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let refracted_bg = vec3<f32>(
+        textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0).r,
+        textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0).g,
+        textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
+    );
+
+    // Stained-glass colour filtering: light passing through colored church glass
+    // picks up rich saturated hue; clear glass stays clean & crisp.
+    let stained_hue = rgb_tex / max(max_c, 0.08);
+    let stained_tint = mix(vec3<f32>(1.0), stained_hue, clamp(chroma * 1.45 + 0.25, 0.20, 0.90));
+    let transmitted = refracted_bg * stained_tint;
+
+    // Authored stained-glass / backlit window surface (with lead cames preserved)
+    let lit_surface = rgb_tex * max(in.color.rgb, vec3<f32>(0.42));
+    // Subtle backlit radiance on bright stained-glass panes
+    let backlit = rgb_tex * stained_tint * smoothstep(0.25, 0.85, luma) * 0.28 * glass_mask;
+    let trans_weight = clamp(base_transparency * (0.55 + 0.45 * ndv) * (1.0 - fresnel * 0.7), 0.0, 0.82) * glass_mask;
+    let glass_body = mix(lit_surface + backlit, transmitted + lit_surface * 0.22, trans_weight);
+
+    // Crisp Fresnel sky reflection + undulating specular glints across the glass bumps
+    let refl = reflect(-view, normal);
+    let sky_base = mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5);
+    let env_refl = studio_env(refl, sky_base) * mix(vec3<f32>(1.0), stained_tint, 0.22);
+
+    let key_dir = normalize(vec3<f32>(0.36, -0.26, 0.90));
+    let rim_dir = normalize(vec3<f32>(-0.58, 0.46, 0.67));
+    let h_key = normalize(key_dir + view);
+    let h_rim = normalize(rim_dir + view);
+    let spec_val = pow(max(dot(normal, h_key), 0.0), 180.0) * 2.2
+        + pow(max(dot(normal, h_key), 0.0), 42.0) * 0.26
+        + pow(max(dot(normal, h_rim), 0.0), 110.0) * 0.85;
+    let spec = vec3<f32>(1.0, 0.99, 0.96) * spec_val * spec_strength * glass_mask;
+
+    var rgb = mix(glass_body, env_refl, fresnel * 0.68) + spec;
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
+    return vec4<f32>(rgb, 1.0);
+}
+
+fn shade_crystal(in: VertexOut, view: vec3<f32>, dist: f32, n_geo: vec3<f32>, n_smooth: vec3<f32>) -> vec4<f32> {
+    // Crisp flat facet normal (92% geometric facet normal so cut planes stay sharp)
+    let normal = normalize(mix(n_smooth, n_geo, 0.92));
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+
+    let ior = max(material.crystal.x, 1.05);
+    let base_transparency = clamp(material.crystal.y, 0.0, 0.95);
+    let dispersion = clamp(material.crystal.z, 0.0, 1.0);
+    let spec_strength = material.crystal.w;
+
+    // Extract luminous, pure gemstone colour from the reflection map + authored texture
+    // (citrine gold, ruby crimson, emerald green) without any noisy UV stretching.
+    let refl = reflect(-view, normal);
+    let env_uv = vec2<f32>(
+        dot(refl, pass_data.view_right.xyz) * 0.38 + 0.5,
+        -dot(refl, pass_data.view_up.xyz) * 0.38 + 0.5,
+    );
+    let tex_base = textureSample(tex0, samp0, in.uv0).rgb;
+    let tex_env = textureSample(tex0, samp0, clamp(env_uv, vec2<f32>(0.04), vec2<f32>(0.96))).rgb;
+    let raw_jewel = mix(tex_env, tex_base, 0.45);
+    let raw_luma = dot(raw_jewel, vec3<f32>(0.299, 0.587, 0.114));
+    let vivid = clamp(mix(vec3<f32>(raw_luma), raw_jewel, 1.45), vec3<f32>(0.02), vec3<f32>(1.6));
+    let max_v = max(vivid.r, max(vivid.g, vivid.b));
+    let jewel_hue = clamp(vivid / max(max_v, 0.08), vec3<f32>(0.04), vec3<f32>(1.0));
+    // Moderate Beer-Lambert absorption: rich saturated jewel depth, never muddy brown/black
+    let sigma = (vec3<f32>(1.0) - jewel_hue) * 1.55 + vec3<f32>(0.04);
+
+    // Physical Fresnel from IOR (tight power 4.5 keeps facing facets clear & deep)
+    let r0 = (ior - 1.0) / (ior + 1.0);
+    let f0 = r0 * r0;
+    let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - ndv, 4.5), f0, 0.78);
+
+    // Refract view ray into the crystal body
+    let refr_dir = refract(-view, normal, 1.0 / ior);
+
+    // Analytical 3D internal pavilion (9 clean virtual back-facets inside the cut gem):
+    // Driven purely by smooth refracted ray + subtle tangent parallax across the facet
+    // (no sine distortion, no 2x2 derivative noise!) so every face reveals razor-sharp,
+    // contrasting internal crystal facets that shimmer as you move around the gem.
+    let ref_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_geo.z) > 0.92);
+    let t_axis = normalize(cross(ref_up, n_geo));
+    let b_axis = normalize(cross(n_geo, t_axis));
+    let facet_pos = vec2<f32>(dot(in.world, t_axis), dot(in.world, b_axis));
+    let parallax = (fract(facet_pos * 0.45) - 0.5) * 0.0;
+    let r_local = normalize(vec3<f32>(
+        dot(refr_dir, t_axis) + (in.uv0.x - 0.5) * 0.55 + parallax.x,
+        dot(refr_dir, b_axis) + (in.uv0.y - 0.5) * 0.55 + parallax.y,
+        dot(refr_dir, n_geo) - 0.25,
+    ));
+
+    var best_dot = -2.0;
+    var second_dot = -2.0;
+    var best_n = vec3<f32>(0.0, 0.0, -1.0);
+    var best_id = 0.0;
+
+    // 8 octagonal pavilion planes (alternating steep/shallow star & main pavilion cuts)
+    for (var i = 0; i < 8; i = i + 1) {
+        let ang = f32(i) * 0.78539816 + 0.38;
+        let tilt = select(0.74, 0.52, (i & 1) == 0);
+        let z_comp = -sqrt(max(1.0 - tilt * tilt, 0.05));
+        let pn = vec3<f32>(cos(ang) * tilt, sin(ang) * tilt, z_comp);
+        let d_val = dot(r_local, pn);
+        if (d_val > best_dot) {
+            second_dot = best_dot;
+            best_dot = d_val;
+            best_n = pn;
+            best_id = f32(i);
+        } else if (d_val > second_dot) {
+            second_dot = d_val;
+        }
+    }
+    // Culet base plane
+    let culet_d = dot(r_local, vec3<f32>(0.0, 0.0, -1.0)) * 0.92;
+    if (culet_d > best_dot) {
+        second_dot = best_dot;
+        best_dot = culet_d;
+        best_n = vec3<f32>(0.0, 0.0, -1.0);
+        best_id = 8.0;
+    } else if (culet_d > second_dot) {
+        second_dot = culet_d;
+    }
+
+    // Internal back-facet world normal, total internal reflection ray, and sharp crease line
+    let n_back_world = normalize(t_axis * best_n.x + b_axis * best_n.y + n_geo * best_n.z);
+    let r_tir = reflect(refr_dir, -n_back_world);
+    let inner_crease = 1.0 - smoothstep(0.0, 0.032, best_dot - second_dot);
+
+    // Distinct internal brightness per cut facet: alternating deep rich jewel shadow
+    // facets right next to blazing fiery bright facets (classic cut-gemstone scintillation!)
+    let facet_step = select(0.55, 1.25, (i32(best_id) & 1) == 0);
+    let path_depth = mix(0.22, 1.05, clamp(1.0 - best_dot * 0.85, 0.0, 1.0));
+    let beer = exp(-sigma * path_depth);
+
+    // Screen-space refraction of the real opaque background, faceted across the internal planes
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let bend = (refr_dir + view) + n_back_world * 0.18;
+    let bend_screen = vec2<f32>(
+        dot(bend, pass_data.view_right.xyz),
+        -dot(bend, pass_data.view_up.xyz),
+    );
+    let dist_scale = clamp(0.058 / clamp(dist * 0.13, 0.42, 4.2), 0.005, 0.048);
+    let offset = bend_screen * dist_scale * (1.0 + 0.42 * (1.0 - ndv));
+    let disp = dispersion * 0.34;
+    let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let refracted_bg = vec3<f32>(
+        textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0).r,
+        textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0).g,
+        textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
+    );
+
+    // Prismatic internal total reflection + sparkling spectral fire
+    let sky_base = mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5);
+    let d_shift = cross(r_tir, normal) * (dispersion * 0.26);
+    let fire_r = studio_env(normalize(r_tir - d_shift), sky_base).r;
+    let fire_g = studio_env(r_tir, sky_base).g;
+    let fire_b = studio_env(normalize(r_tir + d_shift), sky_base).b;
+    let internal_env = vec3<f32>(fire_r, fire_g, fire_b);
+
+    let key_dir = normalize(vec3<f32>(0.36, -0.26, 0.90));
+    let rim_dir = normalize(vec3<f32>(-0.58, 0.46, 0.67));
+    let ndl_key = max(dot(normal, key_dir), 0.0);
+    let tir_flash = pow(max(dot(r_tir, key_dir), 0.0), 10.0) * 1.85
+        + pow(max(dot(r_tir, rim_dir), 0.0), 8.0) * 1.15;
+
+    // Luminous jewel body: deep rich colour in shadowed facets, glowing fiery core in lit facets
+    let vertex_light = max(in.color.rgb, vec3<f32>(0.68));
+    let deep_core = jewel_hue * vertex_light * (0.42 + 0.58 * ndl_key) * facet_step;
+    let inner_fire = (internal_env * 0.85 + vec3<f32>(tir_flash)) * beer * mix(jewel_hue, vec3<f32>(1.0), 0.35);
+    let crease_flash = mix(jewel_hue, vec3<f32>(1.0, 0.98, 0.92), 0.55) * inner_crease * 0.55;
+    let internal_crystal = deep_core * 0.55 + inner_fire * 0.85 + crease_flash;
+
+    // Blend glassy refracted background through Beer-Lambert tint with internal jewel facets
+    let transmitted = refracted_bg * mix(beer, jewel_hue, 0.30);
+    let trans_weight = clamp(base_transparency * (0.38 + 0.62 * pow(ndv, 0.7)) * (1.0 - fresnel), 0.05, 0.52);
+    let interior = mix(internal_crystal, transmitted + inner_fire * 0.65 + crease_flash, trans_weight);
+
+    // Glossy clear-coat outer Fresnel reflection (high-contrast sky reflection, tinted with jewel hue)
+    let outer_refl = studio_env(refl, sky_base) * mix(vec3<f32>(1.0), jewel_hue, 0.20);
+
+    // Pinpoint HDR diamond specular glints + clean bevel edge sparkle via smooth-vs-flat normal diff
+    let cam_sparkle_dir = normalize(view + pass_data.view_up.xyz * 0.46 + pass_data.view_right.xyz * 0.28);
+    let cam_sparkle_dir2 = normalize(view + pass_data.view_up.xyz * 0.32 - pass_data.view_right.xyz * 0.40);
+    let h_key = normalize(key_dir + view);
+    let h_cam = normalize(cam_sparkle_dir + view);
+    let h_cam2 = normalize(cam_sparkle_dir2 + view);
+    let h_rim = normalize(rim_dir + view);
+    let spec_pinpoint = pow(max(dot(normal, h_key), 0.0), 260.0) * 3.8
+        + pow(max(dot(normal, h_cam), 0.0), 180.0) * 2.2
+        + pow(max(dot(normal, h_cam2), 0.0), 160.0) * 1.25
+        + pow(max(dot(normal, h_rim), 0.0), 130.0) * 1.2;
+    // Smooth bevel highlight where curved vertex normal diverges from flat facet plane (artifact-free!)
+    let bevel = smoothstep(0.06, 0.38, 1.0 - clamp(dot(n_geo, n_smooth), 0.0, 1.0));
+    let bevel_glint = bevel * (0.18 + 0.55 * pow(max(dot(n_smooth, h_cam), 0.0), 8.0));
+    let spec_color = mix(vec3<f32>(1.0, 0.99, 0.96), jewel_hue, 0.12);
+    let specular = spec_color * (spec_pinpoint + bevel_glint) * spec_strength;
+
+    var rgb = mix(interior, outer_refl, fresnel * 0.56) + specular;
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
+    return vec4<f32>(rgb, 1.0);
 }
 
 @fragment
@@ -98,8 +442,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let dist = max(length(to_eye), 0.001);
     let view = to_eye / dist;
 
-    // Flat geometric facet normal blended slightly with vertex normal so every cut
-    // crystal plane catches crisp, distinct specular and refractive shifts.
     let dpx = dpdx(in.world);
     let dpy = dpdy(in.world);
     var n_geo = normalize(cross(dpx, dpy));
@@ -113,95 +455,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             n_smooth = -n_smooth;
         }
     }
-    let normal = normalize(mix(n_smooth, n_geo, 0.88));
-    let ndv = clamp(dot(normal, view), 0.0, 1.0);
 
-    let ior = max(material.crystal.x, 1.05);
-    let base_transparency = clamp(material.crystal.y, 0.0, 0.95);
-    let dispersion = clamp(material.crystal.z, 0.0, 1.0);
-    let spec_strength = material.crystal.w;
-
-    // Preserve the gem's authored jewel colour (yellow, red, green) while letting
-    // the reflection map shimmer across spinning facets.
-    let refl = reflect(-view, normal);
-    let env_uv = vec2<f32>(
-        dot(refl, pass_data.view_right.xyz) * 0.42 + 0.5,
-        -dot(refl, pass_data.view_up.xyz) * 0.42 + 0.5,
-    );
-    let tex_base = textureSample(tex0, samp0, in.uv0).rgb;
-    let tex_env = textureSample(tex0, samp0, clamp(env_uv, vec2<f32>(0.02), vec2<f32>(0.98))).rgb;
-    let raw_jewel = mix(tex_base, tex_env, 0.40);
-    // Boost chromatic richness slightly so translucent gems stay vivid and jewel-like
-    let jewel_luma = dot(raw_jewel, vec3<f32>(0.299, 0.587, 0.114));
-    let jewel_vivid = clamp(mix(vec3<f32>(jewel_luma), raw_jewel, 1.25), vec3<f32>(0.02), vec3<f32>(1.5));
-    let vertex_light = max(in.color.rgb, vec3<f32>(0.55));
-    let jewel_tint = jewel_vivid / max(max(jewel_vivid.r, max(jewel_vivid.g, jewel_vivid.b)), 0.05);
-
-    // Physical Fresnel from index of refraction (F0 ~ 0.06 at IOR 1.65)
-    let r0 = (ior - 1.0) / (ior + 1.0);
-    let f0 = r0 * r0;
-    let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - ndv, 3.6), f0, 0.92);
-
-    // Screen-space optical refraction of the opaque scene directly behind the crystal
-    // with subtle RGB chromatic dispersion across tilted facets.
-    let screen_uv = in.clip.xy * pass_data.screen.zw;
-    let refr_dir = refract(-view, normal, 1.0 / ior);
-    let bend = refr_dir + view;
-    let bend_screen = vec2<f32>(
-        dot(bend, pass_data.view_right.xyz),
-        -dot(bend, pass_data.view_up.xyz),
-    );
-    let dist_scale = clamp(0.055 / clamp(dist * 0.13, 0.45, 4.2), 0.004, 0.048);
-    let offset = bend_screen * dist_scale * (1.0 + 0.45 * (1.0 - ndv));
-    let disp = dispersion * 0.28;
-    let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
-    let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
-    let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
-    let bg_r = textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0).r;
-    let bg_g = textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0).g;
-    let bg_b = textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b;
-    let refracted_bg = vec3<f32>(bg_r, bg_g, bg_b);
-
-    // Tinted glass transmission: clearer through the centre of facets, deeper colour
-    // along grazing crystal thickness.
-    let absorption_tint = mix(vec3<f32>(1.0), jewel_tint, 0.58 + 0.28 * (1.0 - ndv));
-    let transmitted = refracted_bg * absorption_tint;
-    let trans_weight = clamp(base_transparency * (0.45 + 0.65 * pow(ndv, 0.65)) * (1.0 - fresnel), 0.05, 0.72);
-
-    // Faceted crystal body + internal back-facet bounce ("inner fire")
-    let key_dir = normalize(vec3<f32>(0.36, -0.26, 0.90));
-    let rim_dir = normalize(vec3<f32>(-0.58, 0.46, 0.67));
-    let cam_sparkle_dir = normalize(view + pass_data.view_up.xyz * 0.52 + pass_data.view_right.xyz * 0.34);
-
-    let ndl_key = max(dot(normal, key_dir), 0.0);
-    let ndl_rim = max(dot(normal, rim_dir), 0.0);
-    // Internal bounce: simulate light entering the opposite facet and bouncing back out
-    let back_bounce = pow(clamp(dot(refr_dir, -key_dir) * 0.5 + 0.5, 0.0, 1.0), 3.0) * 0.42
-        + pow(clamp(dot(refr_dir, -rim_dir) * 0.5 + 0.5, 0.0, 1.0), 2.5) * 0.24;
-    let facet_shade = 0.56 + 0.48 * ndl_key + 0.20 * ndl_rim + back_bounce;
-    let crystal_body = jewel_vivid * vertex_light * facet_shade;
-
-    // Glossy Fresnel sky/environment reflection along oblique facet edges
-    let sky_tint = mix(camera.background.rgb, vec3<f32>(0.85, 0.92, 1.0), 0.65);
-    let env_refl = mix(jewel_tint * 0.65 + sky_tint * 0.45, vec3<f32>(1.0, 0.98, 0.94), clamp(refl.z * 0.6 + 0.4, 0.0, 1.0));
-
-    // Multi-lobe razor-sharp crystal specular glints (HDR values > 1.0 trigger subtle bloom)
-    let h_key = normalize(key_dir + view);
-    let h_cam = normalize(cam_sparkle_dir + view);
-    let h_rim = normalize(rim_dir + view);
-    let cam_sparkle_dir2 = normalize(view + pass_data.view_up.xyz * 0.42 - pass_data.view_right.xyz * 0.46);
-    let h_cam2 = normalize(cam_sparkle_dir2 + view);
-    let spec_key = pow(max(dot(normal, h_key), 0.0), 220.0) * 3.4 + pow(max(dot(normal, h_key), 0.0), 38.0) * 0.58;
-    let spec_cam = pow(max(dot(normal, h_cam), 0.0), 160.0) * 2.15 + pow(max(dot(normal, h_cam), 0.0), 28.0) * 0.36;
-    let spec_cam2 = pow(max(dot(normal, h_cam2), 0.0), 140.0) * 1.35 + pow(max(dot(normal, h_cam2), 0.0), 26.0) * 0.22;
-    let spec_rim = pow(max(dot(normal, h_rim), 0.0), 110.0) * 1.25;
-    let facet_edge_glint = pow(1.0 - ndv, 3.0) * 0.48;
-    let spec_color = mix(vec3<f32>(1.0, 0.99, 0.96), jewel_tint, 0.18);
-    let specular = spec_color * (spec_key + spec_cam + spec_cam2 + spec_rim + facet_edge_glint) * spec_strength;
-
-    // Combine glassy refraction, saturated crystal body, Fresnel edge reflection, and specular fire
-    let interior = mix(crystal_body, transmitted, trans_weight);
-    var rgb = mix(interior, env_refl, fresnel * 0.82) + specular;
-    rgb = mix(rgb, camera.fog_color.rgb, fog_amount(in.world));
-    return vec4<f32>(rgb, 1.0);
+    if (material.water2.x >= 0.5) {
+        return shade_glass(in, view, dist, n_geo, n_smooth);
+    }
+    return shade_crystal(in, view, dist, n_geo, n_smooth);
 }

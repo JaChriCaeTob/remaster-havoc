@@ -677,7 +677,7 @@ fn the_helicopter_is_the_jump_action_again_and_presses_are_just_once() {
 #[test]
 fn the_magic_box_answers_as_the_pc_program_does() {
     let ask = |n: i32| func("PS2_MagicBox", vec![int(n), int(0), int(0)]);
-    let body = vec![set(var(0), ask(1531)), set(var(1), ask(1530)), set(var(2), ask(1615)), set(var(3), ask(6002))];
+    let body = vec![set(var(0), ask(1531)), set(var(1), ask(1532)), set(var(2), ask(1615)), set(var(3), ask(6002))];
     let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Int; 4]);
     ticks(&mut w, 1);
     assert_eq!([v(&w, 0, 0), v(&w, 0, 1), v(&w, 0, 2), v(&w, 0, 3)], [Value::Int(1), Value::Int(0), Value::Int(1), Value::Int(0)]);

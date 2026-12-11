@@ -51,6 +51,7 @@ pub enum ViewAction {
 
 struct Loaded {
     data: LevelSceneData,
+    hud_images: HashMap<r3_data::level::memory::Ptr, crate::hud::HudSpriteImage>,
     camera: FlyCamera,
     sound: Option<(SoundBank, AudioArchives)>,
     took: Duration,
@@ -119,6 +120,10 @@ pub struct LevelView {
     show_debug_hud: bool,
     /// Fast-forwarding an active cutscene or intro flight (`Enter` / `Tab`).
     skipping_cutscene: bool,
+    /// Decoded `LaunchAGO(125)` HUD sprite images waiting to be uploaded to `egui`.
+    pending_hud_images: HashMap<r3_data::level::memory::Ptr, crate::hud::HudSpriteImage>,
+    /// Uploaded `egui` textures for script-driven 2D HUD sprites (`LaunchAGO(125)`).
+    hud_textures: HashMap<r3_data::level::memory::Ptr, egui::TextureHandle>,
 }
 
 impl LevelView {
@@ -137,7 +142,7 @@ impl LevelView {
         std::thread::spawn(move || {
             let start = Instant::now();
             let result = load(&dir, &level_name, &worker_archives, &worker_assets)
-                .map(|(data, camera, sound)| Loaded { data, camera, sound, took: start.elapsed() });
+                .map(|(data, hud_images, camera, sound)| Loaded { data, hud_images, camera, sound, took: start.elapsed() });
             let _ = tx.send(result);
         });
         LevelView {
@@ -175,6 +180,8 @@ impl LevelView {
             pending_action: None,
             show_debug_hud: false,
             skipping_cutscene: false,
+            pending_hud_images: HashMap::new(),
+            hud_textures: HashMap::new(),
         }
     }
 
@@ -399,6 +406,8 @@ impl LevelView {
                     log::info!("{}: wind strength {:.2}, turbulence {:.2}", self.name, climate.strength, climate.turbulence);
                     self.wind = Some(Wind::new(wind::seed_of(&self.name), self.camera.position, climate));
                     self.audio = loaded.sound.map(|(bank, archives)| AudioEngine::start(&self.data_dir, bank, archives, audio_settings));
+                    self.pending_hud_images = loaded.hud_images;
+                    self.hud_textures.clear();
                     self.took = loaded.took;
                     self.shown = Instant::now();
                     self.state = State::Ready(Box::new(scene));
@@ -605,11 +614,19 @@ impl LevelView {
         let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
         let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
         panel(at, vec![(hint, 0.0)]);
+        if !self.pending_hud_images.is_empty() {
+            let ctx = ui.ctx();
+            for (ptr, img) in self.pending_hud_images.drain() {
+                let color = egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
+                let handle = ctx.load_texture(format!("hud_ago_{ptr}"), color, egui::TextureOptions::LINEAR);
+                self.hud_textures.insert(ptr, handle);
+            }
+        }
         if let State::Ready(scene) = &self.state {
             if let Some(world) = scene.world() {
                 let hud = world.hud_snapshot();
                 let toast = self.last_saved.map_or(0.0, |t| (1.0 - (t.elapsed().as_secs_f32() - 1.5).max(0.0) / 0.8).clamp(0.0, 1.0));
-                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None);
+                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, &self.hud_textures);
             }
         }
         self.pending_action.take().or(action)
@@ -723,11 +740,19 @@ impl LevelView {
             painter.rect_filled(egui::Rect::from_min_max(screen.min, egui::pos2(screen.max.x, screen.min.y + bar_h)), 0.0, egui::Color32::BLACK);
             painter.rect_filled(egui::Rect::from_min_max(egui::pos2(screen.min.x, screen.max.y - bar_h), screen.max), 0.0, egui::Color32::BLACK);
         }
+        if !self.pending_hud_images.is_empty() {
+            let ctx = ui.ctx();
+            for (ptr, img) in self.pending_hud_images.drain() {
+                let color = egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
+                let handle = ctx.load_texture(format!("hud_ago_{ptr}"), color, egui::TextureOptions::LINEAR);
+                self.hud_textures.insert(ptr, handle);
+            }
+        }
         if let Some(world) = scene.world() {
             let hud = world.hud_snapshot();
             let toast = self.last_saved.map_or(0.0, |t| (1.0 - (t.elapsed().as_secs_f32() - 1.5).max(0.0) / 0.8).clamp(0.0, 1.0));
             let skip_hint = is_scripted.then_some(self.skipping_cutscene);
-            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint);
+            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, &self.hud_textures);
         }
         if self.show_debug_hud {
             let pad = 18.0;
@@ -792,7 +817,7 @@ fn load(
     name: &str,
     archives: &[(String, Arc<CntArchive>)],
     assets: &Assets,
-) -> Result<(LevelSceneData, FlyCamera, Option<(SoundBank, AudioArchives)>), String> {
+) -> Result<(LevelSceneData, HashMap<r3_data::level::memory::Ptr, crate::hud::HudSpriteImage>, FlyCamera, Option<(SoundBank, AudioArchives)>), String> {
     let level = Level::load(dir, name).map_err(|e| e.to_string())?;
     let geo = StaticGeometry::read(&level).map_err(|e| e.to_string())?;
     let index = texture_index(archives);
@@ -832,6 +857,30 @@ fn load(
             Err(e) => log::debug!("{}: visual material {at:?}: {e}", level.name),
         }
     }
+    let mut hud_images = HashMap::new();
+    for (&at, &mat_idx) in &data.effect_materials {
+        let mat = &data.materials[mat_idx];
+        let Some(layer) = mat.layers.first() else { continue };
+        let tex = &data.textures[layer.texture];
+        let Some(mip0) = tex.data.mips.first() else { continue };
+        if tex.data.width == 0 || tex.data.height == 0 || mip0.len() != (tex.data.width * tex.data.height * 4) as usize {
+            continue;
+        }
+        let mut rgba = mip0.clone();
+        // Additive / light UI sprites often carry an opaque black background with
+        // alpha = 255; derive smooth alpha from luminance so black edges stay transparent.
+        if (mat.additive || tex.light) && tex.data.alpha == crate::render::texture::AlphaUse::None {
+            for px in rgba.chunks_exact_mut(4) {
+                let luma = px[0].max(px[1]).max(px[2]);
+                px[3] = luma;
+            }
+        }
+        hud_images.insert(at, crate::hud::HudSpriteImage {
+            width: tex.data.width as usize,
+            height: tex.data.height as usize,
+            rgba,
+        });
+    }
     let characters = CharacterSceneData::build(&level, characters, &mut data, &modern, &mut resolve);
     data.characters = characters;
     let sectors = Sector::read_all(&level.memory, &level.scene).map_err(|e| e.to_string())?;
@@ -846,7 +895,7 @@ fn load(
             None
         }
     };
-    Ok((data, camera, sound))
+    Ok((data, hud_images, camera, sound))
 }
 
 /// Texture paths (lower case) to archive and entry index.
