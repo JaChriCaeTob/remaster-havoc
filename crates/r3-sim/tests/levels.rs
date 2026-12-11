@@ -1129,4 +1129,45 @@ fn snipe_00_shock_rocket_minigame_starts_and_steers_with_mouse() {
     assert!(world.steer_shock_rocket(-150.0, 50.0), "rocket should still be steerable mid-flight (desc={})", world.describe(rocket));
     let after_steer = world.actors[rocket].sighting();
     assert!(before_steer.angle_between(after_steer) > 0.15, "mouse must steer rocket mid-flight in snipe_00");
+
+    // 1. WIN end condition: flying the rocket toward `BEN_Gen_cible` from 6u in front
+    // must hit `BEN_Gen_cible`'s ZDE (setting `ZHT_BonusInterface` win bit 29, NOT lose
+    // bit 30!) and after 5s call `PlayerIsDead()` (`reload_requested == true`).
+    let target = world.find("BEN_Gen_cible").expect("BEN_Gen_cible");
+    let bonus_ui = world.find("NIN_ZHT_BonusInterface_I1").expect("NIN_ZHT_BonusInterface_I1");
+    let target_pos = world.actors[target].position();
+    let approach_dir = (target_pos - world.actors[rocket].position()).normalize_or(glam::Vec3::Y);
+    world.actors[rocket].set_position(target_pos - approach_dir * 6.0);
+    world.actors[rocket].prev_transform = world.actors[rocket].transform;
+    world.actors[rocket].face(approach_dir);
+    let mut saw_win = false;
+    let mut saw_lose = false;
+    let mut saw_reload = false;
+    for _ in 0..420 {
+        world.step(1.0 / 60.0);
+        if world.actors[bonus_ui].custom_bits & (1u64 << 28) != 0 {
+            saw_win = true;
+        }
+        if world.actors[bonus_ui].custom_bits & (1u64 << 29) != 0 {
+            saw_lose = true;
+        }
+        if world.game_flow.take_reload_requested() {
+            saw_reload = true;
+            break;
+        }
+    }
+    assert!(
+        saw_win && !saw_lose,
+        "flying into BEN_Gen_cible must set win bit 29 (saw_win={saw_win}, saw_lose={saw_lose}, bonus={}, world={}, rocket={} at {:?}, target at {:?})",
+        world.describe(bonus_ui),
+        world.find("World").map(|w| world.describe(w)).unwrap_or_default(),
+        world.describe(rocket),
+        world.actors[rocket].position(),
+        target_pos,
+    );
+    assert!(
+        saw_reload,
+        "ZHT_BonusInterface must trigger PlayerIsDead reload 5s after win (bonus={})",
+        world.describe(bonus_ui)
+    );
 }

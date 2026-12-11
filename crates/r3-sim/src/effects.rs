@@ -167,6 +167,8 @@ pub struct Effects {
     pub hud_sprites: Vec<HudSprite>,
     /// Active cutscene score & combo meter overlay (`LaunchAGO(10028/10029)`).
     pub cine_combo_hud: Option<CineComboHud>,
+    /// Minigame timer/progress gauge (`LaunchAGO(5606)` from `ZHT_BonusInterface`).
+    pub bonus_gauge: Option<f32>,
     /// Screen fade amount (`0.0` clear .. `1.0` full black, driven by `LaunchAGO(262, ...)`).
     pub screen_fade: f32,
     pub screen_fade_target: f32,
@@ -185,6 +187,7 @@ impl Default for Effects {
             score_popups: Vec::new(),
             hud_sprites: Vec::new(),
             cine_combo_hud: None,
+            bonus_gauge: None,
             screen_fade: 0.0,
             screen_fade_target: 0.0,
             screen_fade_speed: 2.0,
@@ -293,10 +296,19 @@ impl Effects {
             return true;
         }
 
-        // Gameplay HUD status widget (`LaunchAGO(4606)`): handled natively by
-        // the viewer's HUD snapshot.
+        // Gameplay HUD status widgets (`LaunchAGO(4606)` health/powerup ring,
+        // `LaunchAGO(5606)` minigame timer/progress gauge from `ZHT_BonusInterface`).
         if kind == 4606 {
             self.alloc_handle();
+            return true;
+        }
+        if kind == 5606 {
+            self.alloc_handle();
+            if value > 0.5 && direction.y > 0.0 {
+                self.bonus_gauge = Some((direction.x / direction.y).clamp(0.0, 1.0));
+            } else {
+                self.bonus_gauge = None;
+            }
             return true;
         }
 

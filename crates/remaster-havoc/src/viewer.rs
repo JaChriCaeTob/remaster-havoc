@@ -387,6 +387,14 @@ impl LevelView {
                         } else {
                             log::warn!("{}: script ChangeMap target `{target}` not found in game data", self.name);
                         }
+                    } else if world.game_flow.take_reload_requested() {
+                        let save = world.save_state().clone();
+                        log::info!("{}: script PlayerIsDead -> reloading `{}`", self.name, self.name);
+                        self.pending_action = Some(ViewAction::ChangeLevel {
+                            name: self.name.clone(),
+                            play: self.play.is_some(),
+                            save,
+                        });
                     } else if let Some(req) = world.game_flow.take_menu_request() {
                         if matches!(req, MenuRequest::Main | MenuRequest::BonusExit) {
                             log::info!("{}: script requested {req:?} -> returning to menu", self.name);

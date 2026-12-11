@@ -1272,6 +1272,7 @@ impl LevelScene {
             for _ in 0..FAST_FORWARD_STEPS {
                 if !world.is_camera_scripted()
                     || world.game_flow.pending_map.is_some()
+                    || world.game_flow.reload_requested
                     || world.game_flow.menu_request.is_some()
                 {
                     break;

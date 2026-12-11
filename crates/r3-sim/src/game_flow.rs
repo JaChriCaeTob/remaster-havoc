@@ -146,6 +146,9 @@ pub struct HudSnapshot {
     pub sprites: Vec<HudSprite>,
     pub score_popups: Vec<ScorePopup>,
     pub cine_combo_hud: Option<CineComboHud>,
+    /// Minigame timer/progress gauge (`LaunchAGO(5606)` from `ZHT_BonusInterface`),
+    /// normalized fill `0.0..=1.0` when active.
+    pub bonus_gauge: Option<f32>,
     pub screen_fade: f32,
 }
 
@@ -155,6 +158,9 @@ pub struct GameFlow {
     pub save: SaveState,
     /// Next level requested by `ChangeMap(name)`.
     pub pending_map: Option<String>,
+    /// Reload of the current level requested by `PlayerIsDead` / `PlayerIsDeadWithPlacement`
+    /// (both campaign Rayman death respawn and minigame win/lose reset).
+    pub reload_requested: bool,
     /// 2D menu transition requested by `Begin2DMenu*`.
     pub menu_request: Option<MenuRequest>,
     pub play_video_after_level: bool,
@@ -172,6 +178,7 @@ impl Default for GameFlow {
         Self {
             save: SaveState::default(),
             pending_map: None,
+            reload_requested: false,
             menu_request: None,
             play_video_after_level: false,
             texts: BTreeMap::new(),
@@ -209,6 +216,10 @@ impl GameFlow {
 
     pub fn take_pending_map(&mut self) -> Option<String> {
         self.pending_map.take()
+    }
+
+    pub fn take_reload_requested(&mut self) -> bool {
+        std::mem::take(&mut self.reload_requested)
     }
 
     pub fn take_menu_request(&mut self) -> Option<MenuRequest> {
@@ -499,6 +510,7 @@ impl World {
             sprites: self.effects.hud_sprites.clone(),
             score_popups: self.effects.score_popups.clone(),
             cine_combo_hud: self.effects.cine_combo_hud,
+            bonus_gauge: self.effects.bonus_gauge,
             screen_fade: self.effects.screen_fade,
         }
     }
@@ -725,11 +737,14 @@ impl World {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
         match name {
             // --- Level & menu transitions ---
-            "ChangeMap" => {
+            "ChangeMap" | "ChangeMapWithTransition" | "ChangeMapNoAutosave" => {
                 let target = text_of(&arg(0)).trim().to_string();
                 if !target.is_empty() {
                     self.game_flow.pending_map = Some(target);
                 }
+            }
+            "PlayerIsDead" | "PlayerIsDeadWithPlacement" => {
+                self.game_flow.reload_requested = true;
             }
             "PlayVideoAfterLevel" => self.game_flow.play_video_after_level = true,
             "StartCine" => {

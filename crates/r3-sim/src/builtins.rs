@@ -99,8 +99,6 @@ const IGNORED: &[&str] = &[
     "MultiPlayer_LanceIcone",
     "MultiPlayer_SetPlayerForViewport",
     "IgnoreTraceFlagForNextPicking",
-    "PlayerIsDead",
-    "PlayerIsDeadWithPlacement",
 ];
 
 impl World {

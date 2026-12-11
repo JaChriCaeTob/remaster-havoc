@@ -52,6 +52,7 @@ pub fn draw(
     if playing && !cinemascope {
         draw_health_bar(painter, screen, hud);
         draw_powerup_bar(painter, screen, hud);
+        draw_bonus_gauge(painter, screen, hud);
         draw_target_bar(painter, screen, hud);
         draw_score_and_cages(painter, screen, hud);
     }
@@ -565,4 +566,31 @@ fn draw_fp_zoom_meter(painter: &egui::Painter, screen: Rect, zoom: f32) {
     }
     painter.circle_filled(Pos2::new(thumb_x, bar_y), 6.0, Color32::from_rgb(225, 246, 255));
     painter.circle_stroke(Pos2::new(thumb_x, bar_y), 6.0, Stroke::new(1.5, Color32::from_rgb(42, 132, 232)));
+}
+
+/// Minigame timer/progress bar driven by `ZHT_BonusInterface`'s `LaunchAGO(5606)`.
+fn draw_bonus_gauge(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
+    let Some(fill_ratio) = hud.bonus_gauge else { return };
+    let ratio = fill_ratio.clamp(0.0, 1.0);
+    let w = 240.0;
+    let h = 34.0;
+    let card = Rect::from_min_size(Pos2::new(screen.center().x - w * 0.5, screen.min.y + 22.0), Vec2::new(w, h));
+    painter.rect_filled(card, CornerRadius::same(10), Color32::from_rgba_unmultiplied(18, 14, 34, 198));
+    let accent = if ratio > 0.30 {
+        Color32::from_rgb(255, 196, 56)
+    } else {
+        BERRY
+    };
+    painter.rect_stroke(
+        card,
+        CornerRadius::same(10),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140)),
+        egui::StrokeKind::Inside,
+    );
+    let bar_bg = Rect::from_min_max(Pos2::new(card.min.x + 12.0, card.min.y + 12.0), Pos2::new(card.max.x - 12.0, card.max.y - 12.0));
+    painter.rect_filled(bar_bg, CornerRadius::same(5), Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+    if ratio > 0.002 {
+        let fill = Rect::from_min_max(bar_bg.min, Pos2::new(bar_bg.min.x + bar_bg.width() * ratio, bar_bg.max.y));
+        painter.rect_filled(fill, CornerRadius::same(5), accent);
+    }
 }

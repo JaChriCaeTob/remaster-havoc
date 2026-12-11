@@ -1950,3 +1950,30 @@ fn global_hp_hud_and_runtime_language_switch() {
     assert_eq!(w.texts[0].as_ref(), "Springen");
     assert_eq!(w.texts[2].as_ref(), "MiscKeep");
 }
+
+#[test]
+fn player_is_dead_and_bonus_gauge_5606() {
+    let r1 = behavior(
+        1,
+        vec![vec![
+            proc("LaunchAGO", vec![int(5606), vec3(92.0, 83.0, 0.0), vec3(47500.0, 95000.0, 0.0), pointer(NodeKind::VisualMaterial, ptr(0x109300)), real(1.0)]),
+            proc("PlayerIsDead", vec![]),
+            proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))]),
+        ]],
+    );
+    let r2 = behavior(
+        2,
+        vec![vec![
+            proc("LaunchAGO", vec![int(5606), vec3(92.0, 83.0, 0.0), vec3(0.0, 95000.0, 0.0), pointer(NodeKind::VisualMaterial, ptr(0x109300)), real(0.0)]),
+            proc("PlayerIsDeadWithPlacement", vec![]),
+        ]],
+    );
+    let mut w = simple(vec![r1, r2], &[]);
+    ticks(&mut w, 1);
+    assert!(w.game_flow.take_reload_requested(), "PlayerIsDead must request level reload");
+    let snap = w.hud_snapshot();
+    assert!((snap.bonus_gauge.unwrap_or(-1.0) - 0.5).abs() < 1e-4, "LaunchAGO(5606) must populate bonus_gauge");
+    ticks(&mut w, 1);
+    assert!(w.game_flow.take_reload_requested(), "PlayerIsDeadWithPlacement must request level reload");
+    assert_eq!(w.hud_snapshot().bonus_gauge, None, "LaunchAGO(5606) with value 0 must clear bonus_gauge");
+}
