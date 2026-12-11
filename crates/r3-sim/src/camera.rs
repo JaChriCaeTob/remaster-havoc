@@ -176,28 +176,25 @@ impl World {
         }
     }
 
-    /// Active Shock Rocket actor (`ALW_Poing_I2` / `YAM_Poing` with `UByte_3 == 1`
-    /// while Rayman has `Boolean_132 == 1`), if currently aiming or flying one.
+    /// Active Shock Rocket actor (`ALW_Poing_I2` / `YAM_Poing` with `Boolean_3 == true`
+    /// while active, visible, and awake), covering both the campaign Shock Rocket
+    /// powerup (`YLT_RaymanModel` sets `Boolean_132 = 1`) and the `snipe_00` Rocket
+    /// minigame (`Levelsnipe_00` spawns `ALW_Poing_I2` directly with `Boolean_3 = 1`).
     pub fn shock_rocket_actor(&self) -> Option<ActorId> {
-        let main = self.main_actor?;
-        let aiming_or_flying = self.actors[main]
-            .mind
-            .as_ref()
-            .and_then(|m| m.vars.get(132))
-            .is_some_and(Value::truthy);
-        if !aiming_or_flying {
-            return None;
-        }
+        let is_active_rocket = |a: &crate::world::Actor| {
+            a.active
+                && !a.template
+                && a.visible()
+                && (a.custom_bits & crate::world::custom_bits::NO_AI == 0)
+                && a.model.as_deref() == Some("YAM_Poing")
+                && a.mind.as_ref().and_then(|m| m.vars.get(3)).is_some_and(Value::truthy)
+        };
         if let Some(t) = self.camera.layers[1].target_actor {
-            if t != main && self.actors.get(t).is_some_and(|a| a.active && a.model.as_deref() == Some("YAM_Poing")) {
+            if self.actors.get(t).is_some_and(is_active_rocket) {
                 return Some(t);
             }
         }
-        self.actors.iter().position(|a| {
-            a.active
-                && a.model.as_deref() == Some("YAM_Poing")
-                && a.mind.as_ref().and_then(|m| m.vars.get(3)).is_some_and(Value::truthy)
-        })
+        self.actors.iter().position(is_active_rocket)
     }
 
     /// Steers an active Shock Rocket directly from raw mouse motion (`dx` right,
@@ -207,6 +204,16 @@ impl World {
         let Some(rocket_id) = self.shock_rocket_actor() else {
             return false;
         };
+        // In `snipe_00`, `Levelsnipe_00` locks player input via `Rayman.Int_4 = 1`
+        // during the pre-game title/instructions screen before gameplay starts.
+        if let Some(main) = self.main_actor {
+            let mind = self.actors[main].mind.as_ref();
+            let input_locked = mind.and_then(|m| m.vars.get(4)).is_some_and(|v| v.int() > 0);
+            let campaign_rocket = mind.and_then(|m| m.vars.get(132)).is_some_and(Value::truthy);
+            if input_locked && !campaign_rocket {
+                return true;
+            }
+        }
         if dx == 0.0 && dy == 0.0 {
             return true;
         }

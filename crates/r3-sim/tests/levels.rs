@@ -1063,3 +1063,70 @@ fn swamp_60_begoniax_boss_fight() {
         world.cine.active_names(),
     );
 }
+
+#[test]
+fn snipe_00_shock_rocket_minigame_starts_and_steers_with_mouse() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "snipe_00").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let characters = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai, &characters);
+
+    // Let Levelsnipe_00 initialize and spawn the Shock Rocket (`ALW_Poing_I2`).
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+    }
+
+    // Press Jump twice (`pad_buttons(14)` = `EngineMenu_Enter` + `Key_Sauter`):
+    // 1st press opens the minigame instructions screen, 2nd press starts gameplay.
+    let jump_key = world.controls.key_for("Key_Sauter").expect("Key_Sauter");
+    let shoot_key = world.controls.key_for("Key_Tirer").expect("Key_Tirer");
+    for _ in 0..2 {
+        world.input.keys.insert(jump_key);
+        world.input.pad_buttons.insert(14);
+        for _ in 0..4 {
+            world.step(1.0 / 60.0);
+        }
+        world.input.keys.clear();
+        world.input.pad_buttons.clear();
+        for _ in 0..15 {
+            world.step(1.0 / 60.0);
+        }
+    }
+
+    let rocket = world.shock_rocket_actor().expect("snipe_00 must detect active Shock Rocket without Rayman.Boolean_132");
+    assert!(world.is_camera_scripted(), "camera must follow the Shock Rocket in snipe_00");
+    assert!(!world.is_cutscene_skippable(), "Shock Rocket minigame must not offer cutscene skip");
+
+    // Mouse aiming in rule[6] must steer the rocket smoothly and persist across sim ticks.
+    let before_aim = world.actors[rocket].sighting();
+    assert!(world.steer_shock_rocket(80.0, -40.0));
+    let after_aim = world.actors[rocket].sighting();
+    assert!(before_aim.angle_between(after_aim) > 0.15, "mouse aim must rotate rocket in snipe_00 ({before_aim} -> {after_aim})");
+    // Re-center down the tunnel before firing so the rocket doesn't immediately hit the side wall.
+    assert!(world.steer_shock_rocket(-80.0, 40.0));
+    for _ in 0..5 {
+        world.step(1.0 / 60.0);
+    }
+
+    // Fire the rocket with Key_Tirer and verify it launches into flight (rule[4]) and steers mid-flight.
+    let start_pos = world.actors[rocket].position();
+    world.input.keys.insert(shoot_key);
+    for _ in 0..3 {
+        world.step(1.0 / 60.0);
+    }
+    world.input.keys.clear();
+    for _ in 0..10 {
+        world.step(1.0 / 60.0);
+    }
+    let flying_pos = world.actors[rocket].position();
+    assert!(
+        flying_pos.distance(start_pos) > 1.0,
+        "pressing shoot in snipe_00 must launch the rocket forward ({start_pos} -> {flying_pos}, desc={})",
+        world.describe(rocket)
+    );
+    let before_steer = world.actors[rocket].sighting();
+    assert!(world.steer_shock_rocket(-150.0, 50.0), "rocket should still be steerable mid-flight (desc={})", world.describe(rocket));
+    let after_steer = world.actors[rocket].sighting();
+    assert!(before_steer.angle_between(after_steer) > 0.15, "mouse must steer rocket mid-flight in snipe_00");
+}
