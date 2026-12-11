@@ -331,6 +331,26 @@ impl AnimBank {
         self.pose_with(a3d, frame, &[], None)
     }
 
+    /// If animation `a3d` carries an embedded cutscene camera channel
+    /// (`NTTO.flags & 0xff == 6`), returns its resolved transform at `frame`
+    /// (camera position in column 3, look direction `+Y`, up `+Z`).
+    pub fn camera_channel(&self, a3d: usize, frame: f32) -> Option<Mat4> {
+        let at = self.at(a3d, frame).ok()?;
+        let mut cam_idx = None;
+        for i in 0..at.a.num_channels as usize {
+            let ch = self.channels.get(at.a.start_channels as usize + i)?;
+            let number = *self.ntto_numbers.get(ch.ntto_number as usize + at.of.ntto_number as usize)?;
+            let &(flags, _) = self.ntto.get(number as usize)?;
+            if flags & 0xFF == 6 {
+                cam_idx = Some(i);
+                break;
+            }
+        }
+        let idx = cam_idx?;
+        let pose = self.pose(a3d, frame).ok()?;
+        pose.channels.get(idx).map(|c| c.world)
+    }
+
     /// Like [`AnimBank::pose`], with other animations played over it
     /// (sub-animations): each moves the channels it has, by id, in place of
     /// the main animation's, and draws what it draws there; the rest, and

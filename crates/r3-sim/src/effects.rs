@@ -120,6 +120,25 @@ pub struct HudSprite {
     pub ttl: f32,
 }
 
+/// Script-driven cutscene health-bar tutorial widget (`LaunchAGO(10028)` /
+/// `LaunchAGO(10029)`, e.g. Murfy's HUD tutorial in `intro_15`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CineHealthBar {
+    /// Screen position in percent (`0..100`, `x` left-to-right, `y` top-to-bottom).
+    pub x_pct: f32,
+    pub y_pct: f32,
+    /// Scale percentage (`20` = normal HUD size, `40` = zoomed-in demo).
+    pub scale: f32,
+    /// Animated current fill (`0..=max_hp`).
+    pub hp: f32,
+    /// Animated max capacity (`100` -> `150` during the tutorial refill).
+    pub max_hp: f32,
+    /// Remaining fill-flash highlight time in seconds.
+    pub flash: f32,
+    /// Pulsing highlight active (`LaunchAGO(10029, ..., vec(2, 6, 0), ...)`).
+    pub pulsing: bool,
+}
+
 /// The effects playing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effects {
@@ -129,6 +148,8 @@ pub struct Effects {
     pub particles: Vec<ParticleEffect>,
     /// 2D HUD icons/bars drawn by `LaunchAGO(125, ...)`.
     pub hud_sprites: Vec<HudSprite>,
+    /// Active cutscene tutorial health-bar overlay (`LaunchAGO(10028/10029)`).
+    pub cine_health_bar: Option<CineHealthBar>,
     /// Screen fade amount (`0.0` clear .. `1.0` full black, driven by `LaunchAGO(262, ...)`).
     pub screen_fade: f32,
     pub screen_fade_target: f32,
@@ -145,6 +166,7 @@ impl Default for Effects {
             trail_classes: [TrailClass::new(10012, TrailLook::Across, 1.0 / 60.0), TrailClass::new(10014, TrailLook::Facing, 1.0 / 135.0)],
             particles: Vec::new(),
             hud_sprites: Vec::new(),
+            cine_health_bar: None,
             screen_fade: 0.0,
             screen_fade_target: 0.0,
             screen_fade_speed: 2.0,
@@ -211,20 +233,76 @@ impl Effects {
         }
 
         // 2D HUD sprite (`LaunchAGO(125, vec(x0,y0,0), vec(x1,y1,alpha), mat, slot)`).
+        // Scripts call this once to show (`alpha > 0`) and once with `alpha == 0`
+        // to hide, so active sprites persist until explicitly hidden or killed.
         if kind == 125 {
             let handle = self.alloc_handle();
             let slot = value.round() as i32;
-            let alpha = if direction.z > 0.0 { (direction.z / 255.0).clamp(0.0, 1.0) } else { 1.0 };
             self.hud_sprites.retain(|s| s.slot != slot);
-            self.hud_sprites.push(HudSprite {
-                handle,
-                slot,
-                min_pct: [position.x, position.y],
-                max_pct: [direction.x, direction.y],
-                alpha,
-                material,
-                ttl: 0.12,
-            });
+            if direction.z > 0.5 {
+                let alpha = (direction.z / 255.0).clamp(0.0, 1.0);
+                self.hud_sprites.push(HudSprite {
+                    handle,
+                    slot,
+                    min_pct: [position.x, position.y],
+                    max_pct: [direction.x, direction.y],
+                    alpha,
+                    material,
+                    ttl: f32::INFINITY,
+                });
+            }
+            return true;
+        }
+
+        // Gameplay HUD status widget (`LaunchAGO(4606)`): handled natively by
+        // the viewer's HUD snapshot.
+        if kind == 4606 {
+            self.alloc_handle();
+            return true;
+        }
+
+        // Cutscene tutorial health bar (`LaunchAGO(10028)` & `LaunchAGO(10029)`):
+        // `pos = (x_pct, y_pct, scale)`, `dir.x == 2` or `scale <= 0.5` hides it,
+        // `dir.x == 0` displays/updates it with `value` as HP fill delta.
+        if kind == 10028 {
+            self.alloc_handle();
+            if direction.x >= 1.5 || position.z <= 0.5 {
+                self.cine_health_bar = None;
+            } else {
+                let bar = self.cine_health_bar.get_or_insert(CineHealthBar {
+                    x_pct: position.x,
+                    y_pct: position.y,
+                    scale: position.z,
+                    hp: 50.0,
+                    max_hp: 100.0,
+                    flash: 0.0,
+                    pulsing: false,
+                });
+                bar.x_pct = position.x;
+                bar.y_pct = position.y;
+                bar.scale = position.z;
+                if value.abs() > 0.01 {
+                    let next = bar.hp + value;
+                    if next > bar.max_hp {
+                        bar.max_hp = next.min(200.0);
+                    }
+                    bar.hp = next.clamp(0.0, bar.max_hp);
+                    bar.flash = 0.65;
+                }
+            }
+            return true;
+        }
+        if kind == 10029 {
+            self.alloc_handle();
+            if let Some(bar) = &mut self.cine_health_bar {
+                if direction.x >= 1.5 {
+                    bar.pulsing = true;
+                } else if direction.x >= 0.5 {
+                    bar.pulsing = false;
+                } else if direction.y < 0.0 {
+                    bar.flash = 0.65;
+                }
+            }
             return true;
         }
 
@@ -403,11 +481,16 @@ impl Effects {
             self.screen_fade = (self.screen_fade - fade_speed * dt).max(self.screen_fade_target);
         }
 
-        // Age 2D HUD sprites.
+        // Age finite-TTL 2D HUD sprites and decay tutorial health-bar flash.
         for s in &mut self.hud_sprites {
-            s.ttl -= dt;
+            if s.ttl.is_finite() {
+                s.ttl -= dt;
+            }
         }
         self.hud_sprites.retain(|s| s.ttl > 0.0);
+        if let Some(bar) = &mut self.cine_health_bar {
+            bar.flash = (bar.flash - dt).max(0.0);
+        }
 
         // Age 3D billboard particles.
         for p in &mut self.particles {

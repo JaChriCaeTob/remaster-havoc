@@ -543,3 +543,172 @@ fn wood_10_cutscene_head_alignment_and_strafe_gated_enemy_lock_on() {
     assert_eq!(locked_actor, Some(vb), "holding strafe facing BEN_Vanbuyten should lock onto BEN_Vanbuyten");
     assert!(reticles_strafe > 0, "active lock-on should emit reticle particles");
 }
+
+#[test]
+fn intro_15_cutscene_camera_audio_hud_and_gameplay_transition() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "intro_15").expect("load intro_15");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("read ai"));
+    let chars = Characters::read(&level).expect("read characters");
+    let mut world = World::new(&level, ai, &chars);
+    let ray = world.main_actor.expect("Rayman actor");
+    let ray_cine = world.find("NIN_m_RayCine_Intro15_I2").expect("Ray_Cine actor");
+
+    let mut voices = 0usize;
+    let mut sfx = 0usize;
+    let mut cam_shots: Vec<glam::Vec3> = Vec::new();
+    let mut max_bar_scale = 0.0f32;
+    let mut saw_texts = false;
+    let mut saw_sprites = false;
+    let mut cam_aimed_at_subject = false;
+    let mut exited_at: Option<usize> = None;
+
+    for tick in 0..4600 {
+        world.step(1.0 / 60.0);
+        for cmd in world.take_sound_commands() {
+            if let r3_sim::SoundCommand::Play { category, .. } = cmd {
+                match category {
+                    r3_sim::SoundCategory::Voice => voices += 1,
+                    r3_sim::SoundCategory::Sound => sfx += 1,
+                    _ => {}
+                }
+            }
+        }
+        let hud = world.hud_snapshot();
+        if let Some(bar) = hud.cine_health_bar {
+            max_bar_scale = max_bar_scale.max(bar.scale);
+        }
+        if !hud.texts.is_empty() {
+            saw_texts = true;
+        }
+        if !hud.sprites.is_empty() {
+            saw_sprites = true;
+        }
+        if tick == 40 {
+            if let Some((pos, target, _)) = world.camera_view() {
+                let fwd = (target - pos).normalize_or_zero();
+                let subject = world
+                    .channel_transform(ray_cine, 0)
+                    .map(|m| m.w_axis.truncate())
+                    .unwrap_or_else(|| world.actors[ray_cine].position());
+                let to_subject = (subject - pos).normalize_or_zero();
+                cam_aimed_at_subject = fwd.dot(to_subject) > 0.5;
+            }
+        }
+        if tick % 30 == 0 {
+            if let Some((p, _, _)) = world.camera_view() {
+                if cam_shots.last().is_none_or(|prev| prev.distance(p) > 0.5) {
+                    cam_shots.push(p);
+                }
+            }
+        }
+        if tick > 100 && !world.cinemascope && !world.is_camera_scripted() && world.actors[ray].visible() {
+            exited_at = Some(tick);
+            break;
+        }
+    }
+
+    // Let Murfy's immediate post-cutscene tutorial prompt (`NIN_m_MurfyIntro15.rule[5]`)
+    // display its `LaunchAGO(125)` card and `JffTxt_Affiche` text.
+    for _ in 0..240 {
+        world.step(1.0 / 60.0);
+        let hud = world.hud_snapshot();
+        if !hud.texts.is_empty() {
+            saw_texts = true;
+        }
+        if !hud.sprites.is_empty() {
+            saw_sprites = true;
+        }
+    }
+
+    assert!(cam_aimed_at_subject, "intro_15 cutscene camera must face Ray_Cine (not 180 degrees away)");
+
+    assert!(voices >= 15, "intro_15 opening cutscene should trigger voice lines (got {voices})");
+    assert!(sfx > 0, "intro_15 opening cutscene should trigger SFX (got {sfx})");
+    assert!(
+        cam_shots.len() >= 8,
+        "intro_15 cutscene camera should move across shots (got {} distinct positions)",
+        cam_shots.len()
+    );
+    assert!(
+        max_bar_scale >= 35.0,
+        "Murfy's health-bar tutorial HUD should appear and zoom in (max scale {max_bar_scale:.1})"
+    );
+    assert!(saw_texts && saw_sprites, "intro_15 should display JffTxt and LaunchAGO(125) HUD panels");
+    let exit_tick = exited_at.expect("intro_15 should exit cutscene cleanly into gameplay");
+    assert!(exit_tick < 4500, "intro_15 exited unexpectedly late at tick {exit_tick}");
+    assert!(world.actors[ray].visible(), "Rayman must be visible after cutscene");
+
+    // Verify player movement works right after transitioning out of the cutscene.
+    let start_pos = world.actors[ray].position();
+    world.input.stick = [0.0, 1.0];
+    for _ in 0..45 {
+        world.step(1.0 / 60.0);
+    }
+    let moved = world.actors[ray].position().distance(start_pos);
+    assert!(moved > 1.0, "Rayman should respond to stick movement after cutscene (moved {moved:.2}u)");
+}
+
+#[test]
+fn swamp_60_cutscene_camera_and_no_origin_teleport() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "swamp_60").expect("load swamp_60");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("read ai"));
+    let chars = Characters::read(&level).expect("read characters");
+    let mut world = World::new(&level, ai, &chars);
+    let ray = world.main_actor.expect("Rayman actor");
+
+    let mut voices = 0usize;
+    let mut sfx = 0usize;
+    let mut cam_shots: Vec<glam::Vec3> = Vec::new();
+    let mut min_origin_dist = f32::MAX;
+    let mut exited_at: Option<usize> = None;
+
+    for tick in 0..2200 {
+        world.step(1.0 / 60.0);
+        for cmd in world.take_sound_commands() {
+            if let r3_sim::SoundCommand::Play { category, .. } = cmd {
+                match category {
+                    r3_sim::SoundCategory::Voice => voices += 1,
+                    r3_sim::SoundCategory::Sound => sfx += 1,
+                    _ => {}
+                }
+            }
+        }
+        min_origin_dist = min_origin_dist.min(world.actors[ray].position().length());
+        if tick % 30 == 0 {
+            if let Some((p, _, _)) = world.camera_view() {
+                if cam_shots.last().is_none_or(|prev| prev.distance(p) > 0.5) {
+                    cam_shots.push(p);
+                }
+            }
+        }
+        if tick > 100 && !world.cinemascope && !world.is_camera_scripted() && world.actors[ray].visible() {
+            exited_at = Some(tick);
+            break;
+        }
+    }
+
+    assert!(voices >= 3, "swamp_60 opening cutscene should trigger Begoniax/Rayman voices (got {voices})");
+    assert!(sfx > 0, "swamp_60 opening cutscene should trigger SFX (got {sfx})");
+    assert!(
+        cam_shots.len() >= 8,
+        "swamp_60 cutscene camera should move across shots (got {} distinct positions)",
+        cam_shots.len()
+    );
+    assert!(
+        min_origin_dist > 100.0,
+        "swamp_60 cutscene must not teleport Rayman to origin [0,0,0] (min dist {min_origin_dist:.1})"
+    );
+    assert!(exited_at.is_some(), "swamp_60 should exit cutscene cleanly into gameplay");
+    assert!(world.actors[ray].visible(), "Rayman must be visible after swamp_60 cutscene");
+
+    // Verify Rayman is controllable in gameplay after the cutscene.
+    let start_pos = world.actors[ray].position();
+    world.input.stick = [0.0, 1.0];
+    for _ in 0..45 {
+        world.step(1.0 / 60.0);
+    }
+    let moved = world.actors[ray].position().distance(start_pos);
+    assert!(moved > 1.0, "Rayman should respond to stick movement after swamp_60 cutscene (moved {moved:.2}u)");
+}

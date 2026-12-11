@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use r3_data::level::ai::{Ai, NodeKind, Tree};
 
+use crate::effects::{CineHealthBar, HudSprite};
 use crate::interp::Cx;
 use crate::value::Value;
 use crate::world::{ActorId, World};
@@ -133,6 +134,8 @@ pub struct HudSnapshot {
     pub target_hp: i32,
     pub target_hp_max: i32,
     pub texts: Vec<HudText>,
+    pub sprites: Vec<HudSprite>,
+    pub cine_health_bar: Option<CineHealthBar>,
     pub screen_fade: f32,
 }
 
@@ -171,8 +174,11 @@ impl Default for GameFlow {
 
 impl GameFlow {
     pub(crate) fn tick(&mut self, dt: f32) {
+        let mut remove = Vec::new();
         for (&slot, text) in &mut self.texts {
-            text.ttl -= dt;
+            if text.ttl.is_finite() {
+                text.ttl -= dt;
+            }
             if let Some(&target) = self.fade_targets.get(&slot) {
                 let speed = 2.5 * dt;
                 if text.alpha < target {
@@ -180,9 +186,15 @@ impl GameFlow {
                 } else if text.alpha > target {
                     text.alpha = (text.alpha - speed).max(target);
                 }
+                if target <= 0.0 && text.alpha <= 0.01 {
+                    remove.push(slot);
+                }
             }
         }
-        self.texts.retain(|_, t| t.ttl > 0.0);
+        self.texts.retain(|slot, t| t.ttl > 0.0 && !remove.contains(slot));
+        for slot in remove {
+            self.fade_targets.remove(&slot);
+        }
     }
 
     pub fn take_pending_map(&mut self) -> Option<String> {
@@ -216,9 +228,20 @@ pub fn clean_game_text(raw: &str) -> (String, TextAlign) {
                     i += 3;
                     continue;
                 }
-                b'n' => {
+                b'n' | b'l' => {
                     out.push('\n');
                     i += 2;
+                    continue;
+                }
+                // Button/icon glyph escape like `\z306:` -> skip until `:`.
+                b'z' | b'Z' => {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b':' && bytes[i] != b' ' {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b':' {
+                        i += 1;
+                    }
                     continue;
                 }
                 // Color / font / icon escape like `\c...` or `\o...`: skip tag + 1 arg char.
@@ -375,6 +398,8 @@ impl World {
             target_hp,
             target_hp_max,
             texts,
+            sprites: self.effects.hud_sprites.clone(),
+            cine_health_bar: self.effects.cine_health_bar,
             screen_fade: self.effects.screen_fade,
         }
     }
@@ -631,14 +656,18 @@ impl World {
             }
 
             // --- On-screen HUD text (`JffTxt_*`) ---
-            "JffTxt_Affiche" | "JffTxt_AffichePadInitPause" => {
+            // `JffTxt_Affiche*InitPause` only registers console disconnect/VMS
+            // pause message templates at level startup; it does not display text.
+            "JffTxt_AffichePadInitPause" | "JffTxt_AfficheVmsInitPause" | "JffTxt_AfficheMultitapInitPause" => {}
+            "JffTxt_Affiche" => {
                 let slot = arg(0).int();
                 let pos = arg(1).vector();
                 let raw = text_of(&arg(2));
                 let raw_alpha = arg(3).float();
                 let (text, align) = clean_game_text(&raw);
-                if text.is_empty() {
+                if text.is_empty() || raw_alpha <= 0.5 {
                     self.game_flow.texts.remove(&slot);
+                    self.game_flow.fade_targets.remove(&slot);
                 } else {
                     let alpha = (raw_alpha / 255.0).clamp(0.0, 1.0);
                     let color = self
@@ -647,6 +676,7 @@ impl World {
                         .get(&slot)
                         .copied()
                         .unwrap_or(self.game_flow.default_text_color);
+                    self.game_flow.fade_targets.remove(&slot);
                     self.game_flow.texts.insert(
                         slot,
                         HudText {
@@ -657,7 +687,7 @@ impl World {
                             align,
                             alpha,
                             color,
-                            ttl: 0.15,
+                            ttl: f32::INFINITY,
                         },
                     );
                 }

@@ -1234,6 +1234,7 @@ impl World {
         for a in 0..self.actors.len() {
             self.move_actor(a, dt);
         }
+        self.apply_cine_camera();
         self.separate_bodies();
         self.effects.update(dt);
         self.sound.tick(dt);

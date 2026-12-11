@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_4;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -353,6 +353,7 @@ pub struct AudioEngine {
     cache: Arc<Mutex<HashMap<WaveKey, Arc<DecodedAudio>>>>,
     mixer: Arc<Mutex<MixerState>>,
     voice_playing: Arc<AtomicBool>,
+    pending_voice_decodes: Arc<AtomicUsize>,
     music_playing: Arc<AtomicBool>,
     decode_tx: Option<Sender<DecodeRequest>>,
     /// Keeps the `cpal` stream alive until `AudioEngine` is dropped.
@@ -366,6 +367,7 @@ impl AudioEngine {
     /// no-op stream if no output device is available or `RH_NO_AUDIO=1`).
     pub fn start(data_dir: &Path, bank: SoundBank, archives: AudioArchives, user: AudioSettings) -> Self {
         let voice_playing = Arc::new(AtomicBool::new(false));
+        let pending_voice_decodes = Arc::new(AtomicUsize::new(0));
         let music_playing = Arc::new(AtomicBool::new(false));
 
         let (stream, sample_rate) = if std::env::var_os("RH_NO_AUDIO").is_some() {
@@ -396,14 +398,19 @@ impl AudioEngine {
             let archives = archives.clone();
             let cache = cache.clone();
             let mixer = mixer.clone();
+            let pending_voice = pending_voice_decodes.clone();
             std::thread::Builder::new()
                 .name("r3-audio-decode".into())
                 .spawn(move || {
                     while let Ok(req) = rx.recv() {
+                        let is_voice = req.category == SoundCategory::Voice;
                         if let Some(voice) = build_voice(&archives, &cache, req) {
                             if let Ok(mut m) = mixer.lock() {
                                 m.add_voice(voice);
                             }
+                        }
+                        if is_voice {
+                            pending_voice.fetch_sub(1, Ordering::Relaxed);
                         }
                     }
                 })
@@ -425,6 +432,7 @@ impl AudioEngine {
             cache,
             mixer,
             voice_playing,
+            pending_voice_decodes,
             music_playing,
             decode_tx: Some(tx),
             _stream: stream_handle,
@@ -448,9 +456,11 @@ impl AudioEngine {
             m.listener_pos = listener_pos;
             m.listener_right = listener_right.normalize_or(Vec3::X);
             for v in &mut m.voices {
-                if let Some(a) = v.actor {
-                    if let Some(actor) = world.actors.get(a) {
-                        v.position = Some(actor.position());
+                if v.position.is_some() {
+                    if let Some(a) = v.actor {
+                        if let Some(actor) = world.actors.get(a) {
+                            v.position = Some(actor.position());
+                        }
                     }
                 }
             }
@@ -464,7 +474,7 @@ impl AudioEngine {
         // audio stream (otherwise keep World's headless fallback timer so
         // headless runs advance through voice-gated cutscenes!).
         if self._stream.is_some() {
-            let vp = self.voice_playing.load(Ordering::Relaxed);
+            let vp = self.voice_playing.load(Ordering::Relaxed) || self.pending_voice_decodes.load(Ordering::Relaxed) > 0;
             let mp = self.music_playing.load(Ordering::Relaxed);
             world.set_sound_playback_status(vp, mp);
         }
@@ -534,7 +544,13 @@ impl AudioEngine {
                         }
                     }
                 } else if let Some(tx) = &self.decode_tx {
-                    let _ = tx.send(req);
+                    let is_voice = req.category == SoundCategory::Voice;
+                    if is_voice {
+                        self.pending_voice_decodes.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if tx.send(req).is_err() && is_voice {
+                        self.pending_voice_decodes.fetch_sub(1, Ordering::Relaxed);
+                    }
                 }
             }
             SoundCommand::StopCategory(cat) => {

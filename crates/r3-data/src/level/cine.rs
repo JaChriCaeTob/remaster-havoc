@@ -51,7 +51,9 @@ pub struct CineTrack {
     pub hide_state: Option<Ptr>,
     /// Origin `SuperObject` whose world transform anchors the track's animation.
     pub ref_node: Option<Ptr>,
-    /// AI rule (`Comport`) to switch the actor to when the track finishes.
+    /// AI rule (`Comport`) to switch the actor to when the track starts (`+0x12C != 0`).
+    pub start_comport: Option<Ptr>,
+    /// AI rule (`Comport`) to switch the actor to when the track finishes (`+0x13C != 0`).
     pub end_comport: Option<Ptr>,
     /// Total animation frames in this track.
     pub frames: u16,
@@ -118,7 +120,10 @@ fn read_tracks(mem: &Memory, list_at: Ptr) -> Vec<CineTrack> {
         let end_state = loose_ptr(mem, t.add(0x110));
         let hide_state = loose_ptr(mem, t.add(0x114));
         let ref_node = loose_ptr(mem, t.add(0x124));
-        let end_comport = loose_ptr(mem, t.add(0x140));
+        let has_start_comport = mem.cursor(t.add(0x12C)).u32().unwrap_or(0) != 0;
+        let start_comport = if has_start_comport { loose_ptr(mem, t.add(0x130)) } else { None };
+        let has_end_comport = mem.cursor(t.add(0x13C)).u32().unwrap_or(0) != 0;
+        let end_comport = if has_end_comport { loose_ptr(mem, t.add(0x140)) } else { None };
         if let Some(td) = td {
             if let Ok((frames, fps, a3d, events)) = read_track_data(mem, td) {
                 tracks.push(CineTrack {
@@ -127,6 +132,7 @@ fn read_tracks(mem: &Memory, list_at: Ptr) -> Vec<CineTrack> {
                     end_state,
                     hide_state,
                     ref_node,
+                    start_comport,
                     end_comport,
                     frames,
                     fps: if fps == 0 { 30 } else { fps },

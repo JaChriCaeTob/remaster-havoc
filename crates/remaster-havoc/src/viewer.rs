@@ -632,7 +632,7 @@ impl LevelView {
         let moving = Vec3::new(speed.x, speed.y, 0.0).length() > 1.0;
         let scripted = scene
             .world()
-            .filter(|w| w.cinemascope || w.camera.layer(1).forced_position.is_some())
+            .filter(|w| w.is_camera_scripted())
             .and_then(|w| w.camera_view())
             .filter(|(p, t, _)| p.distance(*t) > 0.1);
         let now_scripted = scripted.is_some();

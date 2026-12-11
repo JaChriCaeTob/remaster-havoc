@@ -10,7 +10,7 @@
 //! - full-screen fade veil (`LaunchAGO(262)`).
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
-use r3_sim::{HudSnapshot, TextAlign};
+use r3_sim::{CineHealthBar, HudSnapshot, TextAlign};
 
 use crate::ui::theme::{ACCENT, BERRY, LILAC, MIST, NIGHT_DEEP, body, display, semibold};
 
@@ -30,9 +30,42 @@ pub fn draw(
         draw_score_and_cages(painter, screen, hud);
     }
 
-    // 2. Script-driven `JffTxt_Affiche` text overlays (mapped onto a centered 16:9 safe frame).
+    // 1b. Cutscene tutorial health bar (`LaunchAGO(10028/10029)` — shown during
+    // cinemascope or when scaled up for Murfy's HUD tutorial; during normal
+    // gameplay `draw_health_bar` already renders the corner health bar).
+    if let Some(bar) = hud.cine_health_bar {
+        if cinemascope || bar.scale > 22.0 {
+            draw_cine_health_bar(painter, screen, bar);
+        }
+    }
+
+    // 2. Script-driven 2D HUD panels (`LaunchAGO(125)`) and `JffTxt_Affiche`
+    // text overlays (mapped onto a centered 16:9 safe frame).
+    let safe = safe_16_9_rect(screen);
+    for s in &hud.sprites {
+        if s.alpha <= 0.01 {
+            continue;
+        }
+        let x0 = safe.min.x + (s.min_pct[0] / 100.0).clamp(0.0, 1.0) * safe.width();
+        let y0 = safe.min.y + (s.min_pct[1] / 100.0).clamp(0.0, 1.0) * safe.height();
+        let x1 = safe.min.x + (s.max_pct[0] / 100.0).clamp(0.0, 1.0) * safe.width();
+        let y1 = safe.min.y + (s.max_pct[1] / 100.0).clamp(0.0, 1.0) * safe.height();
+        let rect = Rect::from_two_pos(Pos2::new(x0, y0), Pos2::new(x1, y1));
+        if rect.width() < 4.0 || rect.height() < 4.0 {
+            continue;
+        }
+        let a = (s.alpha * 195.0).round().clamp(0.0, 220.0) as u8;
+        let stroke_a = (s.alpha * 70.0).round().clamp(0.0, 120.0) as u8;
+        painter.rect_filled(rect, CornerRadius::same(14), Color32::from_rgba_unmultiplied(16, 12, 32, a));
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(14),
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(210, 195, 255, stroke_a)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
     if !hud.texts.is_empty() {
-        let safe = safe_16_9_rect(screen);
         for t in &hud.texts {
             let x = safe.min.x + (t.pos[0] / 1000.0).clamp(0.03, 0.97) * safe.width();
             let y = safe.min.y + (t.pos[1] / 1000.0).clamp(0.05, 0.95) * safe.height();
@@ -41,11 +74,14 @@ pub fn draw(
                 TextAlign::Center => Align2::CENTER_CENTER,
                 TextAlign::Right => Align2::RIGHT_CENTER,
             };
-            let px = (t.size * (safe.height() / 420.0)).clamp(15.0, 44.0);
+            // Rayman 3 passes sizes around 10..40 in `pos.z`; scale gently so
+            // both 10pt menu labels and 38pt subtitles stay crisp.
+            let norm_size = if t.size > 20.0 { t.size * 0.55 } else { t.size * 1.4 };
+            let px = (norm_size * (safe.height() / 540.0)).clamp(15.0, 34.0);
             let a = (t.alpha * 255.0).round().clamp(0.0, 255.0) as u8;
             let color = Color32::from_rgba_unmultiplied(t.color[0], t.color[1], t.color[2], a);
-            let shadow = Color32::from_rgba_unmultiplied(8, 6, 16, (a as f32 * 0.8) as u8);
-            let font = if px >= 26.0 { display(px) } else { semibold(px) };
+            let shadow = Color32::from_rgba_unmultiplied(8, 6, 16, (a as f32 * 0.85) as u8);
+            let font = if px >= 25.0 { display(px) } else { semibold(px) };
             painter.text(Pos2::new(x + 2.0, y + 2.0), align, &t.text, font.clone(), shadow);
             painter.text(Pos2::new(x, y), align, &t.text, font, color);
         }
@@ -77,6 +113,63 @@ fn safe_16_9_rect(screen: Rect) -> Rect {
         Rect::from_min_size(Pos2::new(x0, screen.min.y), Vec2::new(w, screen.height()))
     } else {
         screen
+    }
+}
+
+fn draw_cine_health_bar(painter: &egui::Painter, screen: Rect, bar: CineHealthBar) {
+    let safe = safe_16_9_rect(screen);
+    let scale = (bar.scale / 20.0).clamp(0.6, 2.5);
+    let w = 236.0 * scale;
+    let h = 44.0 * scale;
+    let x = safe.min.x + (bar.x_pct / 100.0).clamp(0.02, 0.92) * safe.width();
+    let y = safe.min.y + (bar.y_pct / 100.0).clamp(0.04, 0.88) * safe.height();
+    let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+    let ratio = if bar.max_hp > 0.0 { (bar.hp / bar.max_hp).clamp(0.0, 1.0) } else { 0.0 };
+
+    let bg = Color32::from_rgba_unmultiplied(18, 14, 34, 215);
+    let border = if bar.flash > 0.05 || bar.pulsing {
+        Color32::from_rgba_unmultiplied(255, 224, 110, 210)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 55)
+    };
+    let rounding = CornerRadius::same((12.0 * scale).round().clamp(8.0, 24.0) as u8);
+    painter.rect_filled(card, rounding, bg);
+    painter.rect_stroke(card, rounding, Stroke::new(if bar.pulsing { 2.5 } else { 1.5 }, border), egui::StrokeKind::Inside);
+
+    let pad_x = 12.0 * scale;
+    painter.text(
+        Pos2::new(card.min.x + pad_x, card.min.y + 11.0 * scale),
+        Align2::LEFT_CENTER,
+        "HEALTH",
+        semibold((11.0 * scale).clamp(11.0, 22.0)),
+        LILAC,
+    );
+    painter.text(
+        Pos2::new(card.max.x - pad_x, card.min.y + 11.0 * scale),
+        Align2::RIGHT_CENTER,
+        format!("{}/{}", bar.hp.round() as i32, bar.max_hp.round() as i32),
+        semibold((12.0 * scale).clamp(12.0, 24.0)),
+        MIST,
+    );
+
+    let bar_bg = Rect::from_min_max(
+        Pos2::new(card.min.x + pad_x, card.min.y + 24.0 * scale),
+        Pos2::new(card.max.x - pad_x, card.max.y - 9.0 * scale),
+    );
+    let inner_r = CornerRadius::same((5.0 * scale).round().clamp(4.0, 12.0) as u8);
+    painter.rect_filled(bar_bg, inner_r, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+    if ratio > 0.0 {
+        let fill = Rect::from_min_max(bar_bg.min, Pos2::new(bar_bg.min.x + bar_bg.width() * ratio, bar_bg.max.y));
+        let col = if bar.flash > 0.2 {
+            Color32::from_rgb(138, 248, 186)
+        } else if ratio > 0.55 {
+            Color32::from_rgb(76, 214, 142)
+        } else if ratio > 0.25 {
+            Color32::from_rgb(245, 189, 66)
+        } else {
+            BERRY
+        };
+        painter.rect_filled(fill, inner_r, col);
     }
 }
 

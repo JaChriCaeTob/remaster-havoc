@@ -27,6 +27,9 @@ pub struct CinePlayer {
     pub(crate) ref_transforms: HashMap<Ptr, Mat4>,
     /// Currently playing cutscenes.
     pub(crate) active: Vec<ActiveCine>,
+    /// Latest world-space camera transform `(mat, pos, fwd)` sampled from an
+    /// active cutscene track's embedded camera channel (`NTTO.flags & 0xff == 6`).
+    pub(crate) active_camera: Option<(Mat4, glam::Vec3, glam::Vec3)>,
 }
 
 #[derive(Debug, Clone)]
@@ -72,7 +75,7 @@ impl CinePlayer {
             }
             catalog.insert(c.name.to_ascii_lowercase(), c);
         }
-        CinePlayer { catalog, ref_transforms, active: Vec::new() }
+        CinePlayer { catalog, ref_transforms, active: Vec::new(), active_camera: None }
     }
 
     pub fn is_playing(&self, name: &str) -> bool {
@@ -124,7 +127,10 @@ impl World {
         } else {
             return None;
         };
-        let ref_transform = t.ref_node.and_then(|rn| self.cine.ref_transforms.get(&rn).copied()).unwrap_or(Mat4::IDENTITY);
+        let ref_transform = t
+            .ref_node
+            .and_then(|rn| self.cine.ref_transforms.get(&rn).copied())
+            .unwrap_or_else(|| self.actors[actor_id].transform);
         let frames = t
             .frames
             .max(self.banks[bank].frames(t.a3d as usize).unwrap_or(1) as u16)
@@ -140,6 +146,9 @@ impl World {
         actor.blend = None;
         actor.sub_anims.clear();
         actor.cine_anim = Some(CineAnimOverride { bank, a3d: t.a3d, frame: 0.0, fps });
+        if let Some(cp) = t.start_comport {
+            self.change_comport(actor_id, Some(Some(cp)), None);
+        }
         Some(ActiveTrack {
             actor: actor_id,
             bank,
@@ -173,16 +182,29 @@ impl World {
         }
     }
 
-    /// Advances all playing cutscenes by `dt` seconds and emits their timed
-    /// voice/fade/sound events.
+    /// Advances all playing cutscenes by `dt` seconds, emits timed voice /
+    /// fade / user / sound events, and drives `StdCamer` when a track carries
+    /// an embedded cutscene camera channel (`NTTO.flags & 0xff == 6`).
     pub(crate) fn step_cines(&mut self, dt: f32) {
         self.cine_events.clear();
+        self.cine.active_camera = None;
         if self.cine.active.is_empty() {
             return;
         }
         let mut active = std::mem::take(&mut self.cine.active);
         let mut completed = Vec::new();
         let mut sounds_to_emit: Vec<(u32, ActorId)> = Vec::new();
+        let mut cine_cam: Option<(Mat4, glam::Vec3, glam::Vec3)> = None;
+
+        // Clear per-tick actor user events for tracks whose normal animation
+        // advance is suspended during cutscene playback.
+        for cine in &active {
+            for tr in &cine.tracks {
+                if let Some(a) = self.actors.get_mut(tr.actor) {
+                    a.user_events = 0;
+                }
+            }
+        }
 
         for cine in &mut active {
             let mut all_done = true;
@@ -200,21 +222,31 @@ impl World {
                     if !crossed {
                         continue;
                     }
-                    match ev.id {
-                        // Voice cue (`ODA_MultiCineTextLcher` checks `CINEGetGenerateEvent > 0`).
-                        200 => {
-                            self.cine_events.insert(cine.key.clone(), 1);
+                    match ev.kind {
+                        // Cutscene generate event queried by `CINEGetGenerateEvent`:
+                        // positive values (e.g. +11) cue voice/subtitle lines,
+                        // negative values (-1 fast, -2 slow) cue screen fades.
+                        2 => {
+                            let val = ev.code as i32;
+                            if val > 0 {
+                                self.cine_events.insert(cine.key.clone(), val);
+                            } else if val < 0 {
+                                self.cine_events.entry(cine.key.clone()).or_insert(val);
+                            }
                         }
-                        // Cutscene fade / bar cues (`CINEGetGenerateEvent < 0`).
-                        201 => {
-                            self.cine_events.entry(cine.key.clone()).or_insert(-1);
+                        // Actor user event queried by `UserEvent_IsSet(n)` (`code = 6 + n`).
+                        3 => {
+                            if (6..38).contains(&ev.code) {
+                                let bit = (ev.code - 6) as u8;
+                                if let Some(a) = self.actors.get_mut(tr.actor) {
+                                    a.user_events |= 1u32 << bit;
+                                    a.user_event_channels[bit as usize] = ev.channel;
+                                }
+                            }
                         }
-                        202 => {
-                            self.cine_events.entry(cine.key.clone()).or_insert(-2);
-                        }
-                        // Embedded sound effect (`code == 0xfffffffd`, DARE event ID in `kind`).
-                        _ if ev.code == 0xffff_fffd && ev.id < 200 && ev.kind != 0 && ev.kind != u32::MAX => {
-                            sounds_to_emit.push((ev.kind, tr.actor));
+                        // Embedded DARE sound effect (`code` is the sound event ID).
+                        _ if ev.code >= 0x10000 && ev.code != u32::MAX => {
+                            sounds_to_emit.push((ev.code, tr.actor));
                         }
                         _ => {}
                     }
@@ -225,6 +257,23 @@ impl World {
                     a.transform = tr.ref_transform;
                     a.prev_transform = tr.ref_transform;
                     a.cine_anim = Some(CineAnimOverride { bank: tr.bank, a3d: tr.a3d, frame: clamped, fps: tr.fps });
+                }
+                if cine_cam.is_none() {
+                    if let Some(local_cam) = self.banks.get(tr.bank).and_then(|b| b.camera_channel(tr.a3d as usize, clamped)) {
+                        let raw = tr.ref_transform * Mat4::from_cols_array_2d(&local_cam);
+                        let pos = raw.w_axis.truncate();
+                        // Cutscene camera channels (`NTTO.flags & 0xff == 6`) aim along `+Y`.
+                        let fwd = raw.y_axis.truncate().normalize_or_zero();
+                        if pos.is_finite() && fwd.length_squared() > 0.25 {
+                            let y = -fwd;
+                            let up = raw.z_axis.truncate().normalize_or(glam::Vec3::Z);
+                            let x = y.cross(up).normalize_or(glam::Vec3::X);
+                            let z = x.cross(y).normalize_or(glam::Vec3::Z);
+                            let mut ortho = Mat4::from_mat3(glam::Mat3::from_cols(x, y, z));
+                            ortho.w_axis = pos.extend(1.0);
+                            cine_cam = Some((ortho, pos, fwd));
+                        }
+                    }
                 }
                 if after >= tr.frames {
                     tr.finished = true;
@@ -237,6 +286,9 @@ impl World {
             }
         }
 
+        self.cine.active_camera = cine_cam;
+        self.apply_cine_camera();
+
         let mut remaining = Vec::new();
         let mut to_finish = Vec::new();
         for c in active {
@@ -247,12 +299,31 @@ impl World {
             }
         }
         self.cine.active = remaining;
+        if self.cine.active.is_empty() {
+            self.cine.active_camera = None;
+        }
         for c in to_finish {
             self.finish_cine(c);
         }
         for (event_id, actor_id) in sounds_to_emit {
-            let pos = self.actors[actor_id].position();
-            self.sound.emit_play(SoundCategory::Sound, event_id, Some(actor_id), Some(pos));
+            // Cutscene SFX play full-volume (2D) so wide camera cuts never
+            // attenuate scripted footsteps, hits, or gags to silence.
+            self.sound.emit_play(SoundCategory::Sound, event_id, Some(actor_id), None);
+        }
+    }
+
+    /// Re-applies the active cutscene camera channel onto `StdCamer` and
+    /// `self.camera` so `StdCamer.rule[1]`'s `Cam_UpdatePosition` does not
+    /// clobber embedded cutscene camera cuts.
+    pub(crate) fn apply_cine_camera(&mut self) {
+        if let Some((cam_mat, cam_pos, cam_fwd)) = self.cine.active_camera {
+            if let Some(cam_id) = self.find("StdCamer") {
+                self.actors[cam_id].transform = cam_mat;
+                self.actors[cam_id].prev_transform = cam_mat;
+            }
+            self.camera.position = cam_pos;
+            self.camera.target = cam_pos + cam_fwd * 5.0;
+            self.camera.updated = true;
         }
     }
 
