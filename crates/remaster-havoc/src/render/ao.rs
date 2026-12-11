@@ -163,6 +163,7 @@ impl AoPass {
         camera: &CameraUniform,
         scene_depth: &wgpu::TextureView,
         scene_color: &wgpu::TextureView,
+        resolve_target: Option<&wgpu::TextureView>,
     ) {
         let half = ((size.0 / 2).max(1), (size.1 / 2).max(1));
         if self.target.as_ref().is_none_or(|t| t.size != half) {
@@ -235,7 +236,7 @@ impl AoPass {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: scene_color,
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,

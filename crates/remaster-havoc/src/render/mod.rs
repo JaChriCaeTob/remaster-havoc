@@ -17,6 +17,7 @@ pub mod characters;
 pub mod effects;
 pub mod environment;
 pub mod cloth;
+pub mod crystal;
 pub mod foliage;
 pub mod light_pass;
 pub mod lighting;
@@ -52,18 +53,21 @@ pub enum Blend {
     Additive,
     /// Modern water (its own shader; premultiplied alpha blending).
     Water,
+    /// Modern faceted crystal / gem (its own shader; reads resolved opaque scene
+    /// for screen-space refraction and writes front-facet depth).
+    Crystal,
 }
 
 impl Blend {
     /// Drawn after the opaque geometry, sorted, without writing depth.
     pub fn is_blended(self) -> bool {
-        matches!(self, Blend::Alpha | Blend::Additive | Blend::Water)
+        matches!(self, Blend::Alpha | Blend::Additive | Blend::Water | Blend::Crystal)
     }
 
     /// The shader's code for the blending (`Material.params.z`).
     pub fn shader_code(self) -> u32 {
         match self {
-            Blend::Opaque | Blend::Cutout => 0,
+            Blend::Opaque | Blend::Cutout | Blend::Crystal => 0,
             Blend::Additive => 1,
             Blend::Alpha | Blend::Water => 2,
         }
@@ -108,6 +112,9 @@ impl CameraUniform {
 struct Targets {
     size: (u32, u32),
     color: wgpu::TextureView,
+    /// Opaque + AO scene resolved before crystals/blended passes, sampled by
+    /// `crystal.wgsl` for screen-space refraction.
+    opaque_resolved: wgpu::TextureView,
     resolved: wgpu::TextureView,
     depth: wgpu::TextureView,
 }
@@ -148,6 +155,7 @@ pub struct Renderer {
     shadow: shadow_map::ShadowMap,
     pub(crate) lights: light_pass::LightPass,
     water: water::Water,
+    crystal: crystal::Crystal,
     ao: ao::AoPass,
     post: post::PostPass,
     targets: Option<Targets>,
@@ -208,9 +216,10 @@ impl Renderer {
         let camera = CameraSlot::new(device, &camera_layout, "camera");
         let reflection_camera = CameraSlot::new(device, &camera_layout, "reflection camera");
         let water = water::Water::new(device, HDR_FORMAT, &camera_layout, &material_layout);
+        let crystal = crystal::Crystal::new(device, HDR_FORMAT, &camera_layout, &material_layout);
         let ao = ao::AoPass::new(device, HDR_FORMAT);
         let post = post::PostPass::new(device, format);
-        Self { material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, shadow, lights, water, ao, post, targets: None }
+        Self { material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, shadow, lights, water, crystal, ao, post, targets: None }
     }
 
     /// The sampler for a texture layer's wrapping.
@@ -261,6 +270,7 @@ impl Renderer {
             self.targets = Some(Targets {
                 size,
                 color: make(HDR_FORMAT, SAMPLES, attachment, "scene hdr color"),
+                opaque_resolved: make(HDR_FORMAT, 1, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "scene hdr opaque resolved"),
                 resolved: make(HDR_FORMAT, 1, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "scene hdr resolved"),
                 // the water and SSAO read it to see scene depth
                 depth: make(DEPTH_FORMAT, SAMPLES, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "scene depth"),
@@ -295,6 +305,7 @@ impl Renderer {
         self.lights.render(queue, encoder, scene, eye, time);
 
         let has_water = scene.draws.iter().any(|d| d.blend == Blend::Water);
+        let has_crystal = scene.draws.iter().any(|d| d.blend == Blend::Crystal && !d.vertices.is_empty());
         let plane = if has_water { scene.reflection_plane(eye) } else { None };
         if has_water {
             self.water.simulate(device, queue, encoder, water_input);
@@ -357,9 +368,53 @@ impl Renderer {
             draw_list(&mut pass, &self.pipelines, &self.shadow.receive_group, scene, &order[..split], false, time);
         }
 
-        // screen-space ambient occlusion over the opaque scene before blended/water/glows
+        // screen-space ambient occlusion over the opaque scene before crystals/blended/water/glows;
+        // also resolves `targets.color` into `targets.opaque_resolved` when crystals need refraction.
         if scene.modern() {
-            self.ao.render(device, queue, encoder, size, &cam, &targets.depth, &targets.color);
+            let resolve = has_crystal.then_some(&targets.opaque_resolved);
+            self.ao.render(device, queue, encoder, size, &cam, &targets.depth, &targets.color, resolve);
+        }
+
+        // faceted crystals / gems: sample `targets.opaque_resolved` for screen-space
+        // refraction and write front-facet depth so additive glow auras frame them cleanly.
+        if has_crystal {
+            let crystal_group = self.crystal.bind_group(device, queue, &cam, size, &targets.opaque_resolved);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("level crystal"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.color,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.camera.group, &[]);
+            pass.set_bind_group(2, &crystal_group, &[]);
+            let mut current_cull = None;
+            let mut buffer = None;
+            for &i in &order[split..] {
+                let d = &scene.draws[i];
+                if d.blend != Blend::Crystal {
+                    continue;
+                }
+                if !set_buffer(&mut pass, scene, d, &mut buffer) {
+                    continue;
+                }
+                if current_cull != Some(d.cull) {
+                    pass.set_pipeline(self.crystal.pipeline(d.cull));
+                    current_cull = Some(d.cull);
+                }
+                pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                pass.draw(d.vertices.clone(), 0..1);
+            }
         }
 
         // blended geometry and water, over it; depth is only read; resolves into HDR buffer
@@ -383,6 +438,9 @@ impl Renderer {
             let mut buffer = None;
             for &i in &order[split..] {
                 let d = &scene.draws[i];
+                if d.blend == Blend::Crystal {
+                    continue;
+                }
                 if !set_buffer(&mut pass, scene, d, &mut buffer) {
                     continue;
                 }
@@ -444,7 +502,8 @@ fn draw_list(
         if !set_buffer(pass, scene, d, &mut buffer) {
             continue;
         }
-        let key = (d.blend, d.cull, mirrored);
+        let blend = if d.blend == Blend::Crystal { Blend::Opaque } else { d.blend };
+        let key = (blend, d.cull, mirrored);
         if current != Some(key) {
             pass.set_pipeline(&pipelines[&key]);
             current = Some(key);
@@ -464,7 +523,7 @@ fn pipeline(
     mirrored: bool,
 ) -> wgpu::RenderPipeline {
     let (color_blend, depth_write) = match blend {
-        Blend::Opaque | Blend::Cutout => (None, true),
+        Blend::Opaque | Blend::Cutout | Blend::Crystal => (None, true),
         Blend::Alpha | Blend::Water => (Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), false),
         Blend::Additive => (
             Some(wgpu::BlendState {

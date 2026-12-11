@@ -55,11 +55,26 @@ pub struct ClothLook {
     pub reach: f32,
 }
 
+/// Glassy faceted crystal/gem with sharp specular, Fresnel reflections,
+/// internal facet fire, and screen-space refraction with dispersion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrystalLook {
+    /// Index of refraction (e.g. 1.55..2.4; controls Fresnel and refraction bend).
+    pub ior: f32,
+    /// Glassy transparency in facet centers (0 = opaque, 1 = clear glass).
+    pub transparency: f32,
+    /// Chromatic dispersion across refracted RGB channels (0..1).
+    pub dispersion: f32,
+    /// Specular highlight intensity multiplier.
+    pub specular: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModernLook {
     Water(WaterLook),
     Foliage(FoliageLook),
     Cloth(ClothLook),
+    Crystal(CrystalLook),
 }
 
 #[derive(Deserialize)]
@@ -83,6 +98,10 @@ struct Entry {
     wind: Option<f32>,
     pin: Option<String>,
     reach: Option<f32>,
+    ior: Option<f32>,
+    transparency: Option<f32>,
+    dispersion: Option<f32>,
+    specular: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -139,6 +158,12 @@ impl ModernMaterials {
                         reach: e.reach.unwrap_or(0.4).clamp(0.0, 5.0),
                     })
                 }
+                "crystal" => ModernLook::Crystal(CrystalLook {
+                    ior: e.ior.unwrap_or(1.65).clamp(1.05, 2.6),
+                    transparency: e.transparency.unwrap_or(0.32).clamp(0.0, 0.95),
+                    dispersion: e.dispersion.unwrap_or(0.25).clamp(0.0, 1.0),
+                    specular: e.specular.unwrap_or(1.35).clamp(0.0, 4.0),
+                }),
                 other => {
                     log::warn!("{source}: {}: unknown kind {other:?}", e.texture);
                     continue;
@@ -220,5 +245,17 @@ mod tests {
         let Some(ModernLook::Water(w)) = m.get("maraisbego/mar_eau2.gf") else { panic!() };
         assert_eq!(w.clarity, 9.0);
         assert_eq!(w.color, Some([1.0, 128.0 / 255.0, 0.0]));
+    }
+
+    #[test]
+    fn crystal_entries_parse() {
+        let mut m = ModernMaterials::default();
+        m.add("[[material]]\ntexture = 'sfx\\gold_txy_reflect.gf'\nkind = 'crystal'\nior = 1.7\ntransparency = 0.35\n", "test");
+        let Some(ModernLook::Crystal(c)) = m.get("sfx/gold_txy_reflect.gf") else { panic!() };
+        assert_eq!((c.ior, c.transparency, c.dispersion, c.specular), (1.7, 0.35, 0.25, 1.35));
+        let builtin = ModernMaterials::load(Path::new("/nonexistent"));
+        assert!(matches!(builtin.get("sfx/gold_txy_reflect.gf"), Some(ModernLook::Crystal(_))));
+        assert!(matches!(builtin.get("sfx/gold_txy_reflect02.gf"), Some(ModernLook::Crystal(_))));
+        assert!(matches!(builtin.get("sfx/gold_txy_reflect03.gf"), Some(ModernLook::Crystal(_))));
     }
 }

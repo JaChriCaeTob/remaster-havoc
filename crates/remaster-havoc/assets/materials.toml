@@ -579,3 +579,30 @@ pin = 'top'
 stiffness = 0.4
 hold = 0.25
 wind = 1.0
+
+# Collectible gems / jewels (yellow, red, green across all levels):
+# faceted glassy transparency, chromatic refraction, internal fire, and crisp specular.
+
+[[material]]
+texture = 'sfx/gold_txy_reflect.gf'
+kind = 'crystal'
+ior = 1.65
+transparency = 0.34
+dispersion = 0.28
+specular = 1.40
+
+[[material]]
+texture = 'sfx/gold_txy_reflect02.gf'
+kind = 'crystal'
+ior = 1.72
+transparency = 0.30
+dispersion = 0.30
+specular = 1.50
+
+[[material]]
+texture = 'sfx/gold_txy_reflect03.gf'
+kind = 'crystal'
+ior = 1.68
+transparency = 0.32
+dispersion = 0.28
+specular = 1.45
