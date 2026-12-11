@@ -55,6 +55,9 @@ struct Voice {
     fade_gain: f32,
     fade_target: f32,
     fade_rate: f32,
+    /// Paused by `SND_PauseAllRequests` / `SND_Pause*` (per-instance, matching
+    /// `Rayman3.exe` `0x40a780`, so sounds launched *after* pause play normally).
+    paused: bool,
 }
 
 impl Voice {
@@ -79,6 +82,15 @@ struct AudioSnapshot {
     active: Vec<(u32, i32, SoundCategory)>,
 }
 
+struct InFlightEntry {
+    event_id: u32,
+    target_uuid: Uuid,
+    wav_uuids: Vec<Uuid>,
+    category: SoundCategory,
+    actor: Option<ActorId>,
+    voice_gen: u64,
+}
+
 /// Lock-free commands sent from the main thread and decode worker to the
 /// realtime audio callback that exclusively owns [`MixerState`].
 enum MixerOp {
@@ -87,7 +99,7 @@ enum MixerOp {
     StopCategory(SoundCategory),
     StopActor(ActorId),
     StopAll,
-    SetVolume { category: SoundCategory, volume: f32 },
+    SetVolume { category: SoundCategory, volume: f32, fade_secs: f32 },
     SetPaused { category: Option<SoundCategory>, paused: bool },
     SetPrevMusicFadeOut(f32),
     SetStereo(bool),
@@ -107,8 +119,8 @@ struct MixerState {
     listener_right: Vec3,
     /// Per-category script volumes (`0.0..=1.0`): `[Sound, Voice, Music, Ambiance, Menu]`.
     script_volumes: [f32; 5],
-    /// Per-category script pause flags.
-    paused: [bool; 5],
+    script_volume_targets: [f32; 5],
+    script_volume_rates: [f32; 5],
     stereo: bool,
     prev_music_fade_out: f32,
     user: AudioSettings,
@@ -116,22 +128,32 @@ struct MixerState {
     fast_forward_muted: bool,
     /// Shared status snapshot updated via non-blocking `try_lock`.
     snapshot: Arc<Mutex<AudioSnapshot>>,
+    /// Shared in-flight decode map; handles are removed only once the voice is
+    /// accepted into `self.voices` and published, preventing a 1-frame drop.
+    in_flight: Arc<Mutex<HashMap<i32, InFlightEntry>>>,
 }
 
 impl MixerState {
-    fn new(sample_rate: f32, user: AudioSettings, snapshot: Arc<Mutex<AudioSnapshot>>) -> Self {
+    fn new(
+        sample_rate: f32,
+        user: AudioSettings,
+        snapshot: Arc<Mutex<AudioSnapshot>>,
+        in_flight: Arc<Mutex<HashMap<i32, InFlightEntry>>>,
+    ) -> Self {
         Self {
             sample_rate,
             voices: Vec::with_capacity(MAX_VOICES),
             listener_pos: Vec3::ZERO,
             listener_right: Vec3::X,
             script_volumes: [1.0; 5],
-            paused: [false; 5],
+            script_volume_targets: [1.0; 5],
+            script_volume_rates: [0.0; 5],
             stereo: true,
             prev_music_fade_out: 1.0,
             user,
             fast_forward_muted: false,
             snapshot,
+            in_flight,
         }
     }
 
@@ -193,13 +215,28 @@ impl MixerState {
                     v.start_fade_out(0.05);
                 }
             }
-            MixerOp::SetVolume { category, volume } => {
-                self.script_volumes[Self::cat_index(category)] = volume.clamp(0.0, 1.0);
+            MixerOp::SetVolume { category, volume, fade_secs } => {
+                let idx = Self::cat_index(category);
+                let target = volume.clamp(0.0, 1.0);
+                self.script_volume_targets[idx] = target;
+                if fade_secs <= 0.01 {
+                    self.script_volumes[idx] = target;
+                    self.script_volume_rates[idx] = 0.0;
+                } else {
+                    self.script_volume_rates[idx] = (target - self.script_volumes[idx]).abs().max(0.01) / fade_secs;
+                }
             }
-            MixerOp::SetPaused { category, paused } => match category {
-                Some(c) => self.paused[Self::cat_index(c)] = paused,
-                None => self.paused = [paused; 5],
-            },
+            MixerOp::SetPaused { category, paused } => {
+                // Only pause/resume currently active voice instances (`Rayman3.exe`
+                // `0x40a780`): sounds launched *after* `SND_PauseAllRequests()`
+                // (e.g. Teensie locket SFX & jingles) start unpaused and play normally.
+                for v in &mut self.voices {
+                    if category.is_none_or(|c| Self::cat_index(v.category) == Self::cat_index(c)) {
+                        v.paused = paused;
+                    }
+                }
+                self.publish_snapshot();
+            }
             MixerOp::SetPrevMusicFadeOut(secs) => {
                 self.prev_music_fade_out = secs.clamp(0.05, 5.0);
             }
@@ -235,10 +272,14 @@ impl MixerState {
     }
 
     fn add_voice(&mut self, voice: Voice) {
+        let handle = voice.handle;
         // Music and ambiance: ignore if the exact same track is already playing,
         // otherwise smoothly crossfade out previous tracks on the same bus.
         if matches!(voice.category, SoundCategory::Music | SoundCategory::Ambiance) {
             if self.voices.iter().any(|v| v.category == voice.category && v.event_id == voice.event_id && !v.is_fading_out()) {
+                if let Ok(mut map) = self.in_flight.try_lock() {
+                    map.remove(&handle);
+                }
                 return;
             }
             let fade = self.prev_music_fade_out.clamp(0.15, 3.0);
@@ -252,11 +293,14 @@ impl MixerState {
         // Voice dialogue: ignore duplicate re-triggers of the exact same active
         // line (prevents stutter loops), otherwise replace any previous line cleanly.
         if voice.category == SoundCategory::Voice {
-            if self.voices.iter().any(|v| v.category == SoundCategory::Voice && v.event_id == voice.event_id && !v.is_fading_out()) {
+            if self.voices.iter().any(|v| v.category == SoundCategory::Voice && v.event_id == voice.event_id && !v.is_fading_out() && !v.paused) {
+                if let Ok(mut map) = self.in_flight.try_lock() {
+                    map.remove(&handle);
+                }
                 return;
             }
             for existing in &mut self.voices {
-                if existing.category == SoundCategory::Voice && !existing.is_fading_out() {
+                if existing.category == SoundCategory::Voice && !existing.is_fading_out() && !existing.paused {
                     existing.start_fade_out(0.04);
                 }
             }
@@ -272,6 +316,9 @@ impl MixerState {
                     && v.actor == voice.actor
                     && (v.event_id == voice.event_id || v.target_uuid == voice.target_uuid)
             }) {
+                if let Ok(mut map) = self.in_flight.try_lock() {
+                    map.remove(&handle);
+                }
                 return;
             }
         }
@@ -291,15 +338,18 @@ impl MixerState {
         }
         self.voices.push(voice);
         self.publish_snapshot();
+        if let Ok(mut map) = self.in_flight.try_lock() {
+            map.remove(&handle);
+        }
     }
 
     fn publish_snapshot(&self) {
         if let Ok(mut snap) = self.snapshot.try_lock() {
-            snap.voice_playing = self.voices.iter().any(|v| v.category == SoundCategory::Voice && !v.is_fading_out());
-            snap.music_playing = self.voices.iter().any(|v| v.category == SoundCategory::Music && !v.is_fading_out());
+            snap.voice_playing = self.voices.iter().any(|v| v.category == SoundCategory::Voice && !v.is_fading_out() && !v.paused);
+            snap.music_playing = self.voices.iter().any(|v| v.category == SoundCategory::Music && !v.is_fading_out() && !v.paused);
             snap.active.clear();
             for v in &self.voices {
-                if !v.is_fading_out() {
+                if !v.is_fading_out() && !v.paused {
                     snap.active.push((v.event_id, v.handle, v.category));
                 }
             }
@@ -312,16 +362,32 @@ impl MixerState {
         }
         let frames = out.len() / channels;
         let dt = 1.0 / self.sample_rate;
-        let jingle_active = self.voices.iter().any(|v| v.category == SoundCategory::Jingle && !v.is_fading_out());
+        let jingle_active = self.voices.iter().any(|v| v.category == SoundCategory::Jingle && !v.is_fading_out() && !v.paused);
 
         for f in 0..frames {
+            for idx in 0..5 {
+                let rate = self.script_volume_rates[idx];
+                if rate > 0.0 {
+                    let cur = self.script_volumes[idx];
+                    let target = self.script_volume_targets[idx];
+                    if cur < target {
+                        self.script_volumes[idx] = (cur + rate * dt).min(target);
+                    } else if cur > target {
+                        self.script_volumes[idx] = (cur - rate * dt).max(target);
+                    }
+                    if (self.script_volumes[idx] - target).abs() <= 1e-4 {
+                        self.script_volumes[idx] = target;
+                        self.script_volume_rates[idx] = 0.0;
+                    }
+                }
+            }
+
             let mut sum_l = 0.0f32;
             let mut sum_r = 0.0f32;
 
             let mut i = 0;
             while i < self.voices.len() {
-                let cat_idx = Self::cat_index(self.voices[i].category);
-                if self.paused[cat_idx] {
+                if self.voices[i].paused {
                     i += 1;
                     continue;
                 }
@@ -502,9 +568,9 @@ pub struct AudioEngine {
     cache: Arc<Mutex<HashMap<WaveKey, Arc<DecodedAudio>>>>,
     op_tx: Option<Sender<MixerOp>>,
     snapshot: Arc<Mutex<AudioSnapshot>>,
-    /// Sounds currently queued/decoding on the background thread:
-    /// `handle -> (event_id, category, voice_gen)`.
-    in_flight: Arc<Mutex<HashMap<i32, (u32, SoundCategory, u64)>>>,
+    /// Sounds currently queued/decoding on the background thread or awaiting
+    /// mixer pickup.
+    in_flight: Arc<Mutex<HashMap<i32, InFlightEntry>>>,
     /// Monotonic generation for `SoundCategory::Voice` to cancel stale decodes.
     voice_gen: Arc<AtomicU64>,
     decode_tx: Option<Sender<DecodeRequest>>,
@@ -519,7 +585,7 @@ impl AudioEngine {
     /// no-op stream if no output device is available or `RH_NO_AUDIO=1`).
     pub fn start(data_dir: &Path, bank: SoundBank, archives: AudioArchives, user: AudioSettings) -> Self {
         let snapshot = Arc::new(Mutex::new(AudioSnapshot::default()));
-        let in_flight = Arc::new(Mutex::new(HashMap::<i32, (u32, SoundCategory, u64)>::new()));
+        let in_flight = Arc::new(Mutex::new(HashMap::<i32, InFlightEntry>::new()));
         let voice_gen = Arc::new(AtomicU64::new(0));
 
         let (op_tx, op_rx) = mpsc::channel::<MixerOp>();
@@ -527,7 +593,7 @@ impl AudioEngine {
             log::info!("audio: disabled via RH_NO_AUDIO");
             (None, 44100.0f32)
         } else {
-            open_output_stream(user, snapshot.clone(), op_rx)
+            open_output_stream(user, snapshot.clone(), in_flight.clone(), op_rx)
         };
 
         let op_tx = stream.as_ref().map(|_| op_tx);
@@ -547,26 +613,32 @@ impl AudioEngine {
                 .spawn(move || {
                     while let Ok(req) = rx.recv() {
                         let handle = req.handle;
+                        let cancelled_before = in_flight_bg
+                            .lock()
+                            .ok()
+                            .is_some_and(|m| !m.contains_key(&handle));
                         let stale_voice = req.category == SoundCategory::Voice
                             && req.voice_gen != voice_gen_bg.load(Ordering::Acquire);
-                        if !stale_voice {
+                        let mut handed_to_mixer = false;
+                        if !cancelled_before && !stale_voice {
                             if let Some(voice) = build_voice(&archives, &cache, req) {
-                                let still_stale = voice.category == SoundCategory::Voice
-                                    && voice_gen_bg.load(Ordering::Acquire) != {
-                                        // Re-read after decode in case a newer voice arrived while decoding.
-                                        in_flight_bg
-                                            .lock()
-                                            .ok()
-                                            .and_then(|m| m.get(&handle).map(|&(_, _, g)| g))
-                                            .unwrap_or(0)
-                                    };
-                                if !still_stale {
-                                    let _ = mixer_tx.send(MixerOp::AddVoice(voice));
+                                let still_valid = in_flight_bg.lock().ok().is_some_and(|m| {
+                                    m.get(&handle).is_some_and(|e| {
+                                        voice.category != SoundCategory::Voice
+                                            || e.voice_gen == voice_gen_bg.load(Ordering::Acquire)
+                                    })
+                                });
+                                if still_valid && mixer_tx.send(MixerOp::AddVoice(voice)).is_ok() {
+                                    // Mixer will remove `handle` from `in_flight` once
+                                    // the voice is added and published to `snapshot`.
+                                    handed_to_mixer = true;
                                 }
                             }
                         }
-                        if let Ok(mut map) = in_flight_bg.lock() {
-                            map.remove(&handle);
+                        if !handed_to_mixer {
+                            if let Ok(mut map) = in_flight_bg.lock() {
+                                map.remove(&handle);
+                            }
                         }
                     }
                 })
@@ -610,6 +682,15 @@ impl AudioEngine {
         self.send_op(MixerOp::SetUserSettings(user));
     }
 
+    /// Sync DARE event metadata (`Stop_*`, ambiance, and jingle IDs) into `world`.
+    pub fn sync_bank_info(&self, world: &mut World) {
+        world.set_sound_bank_info(
+            self.bank.stop_event_ids(),
+            self.bank.ambiance_event_ids(),
+            self.bank.jingle_event_ids(),
+        );
+    }
+
     /// Update listener transform, moving 3D actor emitters, process queued
     /// script/animation sound commands, and feed playback status back into `world`.
     /// When `fast_forward` is true (cutscene skip), audio output is muted,
@@ -621,7 +702,7 @@ impl AudioEngine {
         if fast_forward {
             self.voice_gen.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut map) = self.in_flight.lock() {
-                map.retain(|_, &mut (_, cat, _)| matches!(cat, SoundCategory::Music | SoundCategory::Ambiance));
+                map.retain(|_, e| matches!(e.category, SoundCategory::Music | SoundCategory::Ambiance));
             }
         }
 
@@ -671,14 +752,14 @@ impl AudioEngine {
             };
             if let Ok(map) = self.in_flight.lock() {
                 let cur_gen = self.voice_gen.load(Ordering::Acquire);
-                for (&h, &(ev, cat, g)) in map.iter() {
-                    if cat == SoundCategory::Voice && g != cur_gen {
+                for (&h, e) in map.iter() {
+                    if e.category == SoundCategory::Voice && e.voice_gen != cur_gen {
                         continue;
                     }
-                    if cat == SoundCategory::Voice {
+                    if e.category == SoundCategory::Voice {
                         vp = true;
                     }
-                    events.push(ev);
+                    events.push(e.event_id);
                     handles.push(h);
                 }
             }
@@ -694,8 +775,8 @@ impl AudioEngine {
         }
         if let Ok(map) = self.in_flight.lock() {
             let cur_gen = self.voice_gen.load(Ordering::Acquire);
-            if map.values().any(|&(ev, cat, g)| {
-                cat == category && ev == event_id && (cat != SoundCategory::Voice || g == cur_gen)
+            if map.values().any(|e| {
+                e.category == category && e.event_id == event_id && (e.category != SoundCategory::Voice || e.voice_gen == cur_gen)
             }) {
                 return true;
             }
@@ -709,7 +790,16 @@ impl AudioEngine {
                 // Check if this event is a Stop_* event in the DARE bank.
                 if let Some(ev) = self.bank.event(event_id) {
                     if ev.action == EventAction::Stop {
-                        self.send_op(MixerOp::StopTarget { target: ev.target, actor });
+                        let target = ev.target;
+                        // Also cancel any still-decoding in-flight request matching this target.
+                        if let Ok(mut map) = self.in_flight.lock() {
+                            map.retain(|_, e| {
+                                let matches_target = e.target_uuid == target || e.wav_uuids.contains(&target);
+                                let matches_actor = actor.is_none() || e.actor == actor || e.actor.is_none();
+                                !(matches_target && matches_actor)
+                            });
+                        }
+                        self.send_op(MixerOp::StopTarget { target, actor });
                         return;
                     }
                 }
@@ -774,8 +864,20 @@ impl AudioEngine {
                         self.send_op(MixerOp::AddVoice(voice));
                     }
                 } else if let Some(tx) = &self.decode_tx {
+                    let target_uuid = req.resolved.target_uuid;
+                    let wav_uuids: Vec<Uuid> = req.resolved.segments.iter().map(|s| s.wav_uuid).collect();
                     if let Ok(mut map) = self.in_flight.lock() {
-                        map.insert(handle, (event_id, category, voice_gen));
+                        map.insert(
+                            handle,
+                            InFlightEntry {
+                                event_id,
+                                target_uuid,
+                                wav_uuids,
+                                category,
+                                actor,
+                                voice_gen,
+                            },
+                        );
                     }
                     if tx.send(req).is_err() {
                         if let Ok(mut map) = self.in_flight.lock() {
@@ -789,7 +891,7 @@ impl AudioEngine {
                     self.voice_gen.fetch_add(1, Ordering::AcqRel);
                 }
                 if let Ok(mut map) = self.in_flight.lock() {
-                    map.retain(|_, &mut (_, c, _)| c != cat);
+                    map.retain(|_, e| e.category != cat);
                 }
                 if let Ok(mut snap) = self.snapshot.lock() {
                     snap.active.retain(|&(_, _, c)| c != cat);
@@ -802,6 +904,9 @@ impl AudioEngine {
                 self.send_op(MixerOp::StopCategory(cat));
             }
             SoundCommand::StopActor(actor) => {
+                if let Ok(mut map) = self.in_flight.lock() {
+                    map.retain(|_, e| e.actor != Some(actor));
+                }
                 self.send_op(MixerOp::StopActor(actor));
             }
             SoundCommand::StopAll => {
@@ -816,8 +921,8 @@ impl AudioEngine {
                 }
                 self.send_op(MixerOp::StopAll);
             }
-            SoundCommand::SetVolume { category, volume, .. } => {
-                self.send_op(MixerOp::SetVolume { category, volume });
+            SoundCommand::SetVolume { category, volume, fade_secs } => {
+                self.send_op(MixerOp::SetVolume { category, volume, fade_secs });
             }
             SoundCommand::SetPaused { category, paused } => {
                 self.send_op(MixerOp::SetPaused { category, paused });
@@ -829,14 +934,7 @@ impl AudioEngine {
                 self.send_op(MixerOp::SetStereo(stereo));
             }
             SoundCommand::LoadBank(name) => {
-                if let Ok(extra) = SoundBank::load_for_level(&self.data_dir, &name) {
-                    self.bank.events.extend(extra.events);
-                    self.bank.wavs.extend(extra.wavs);
-                    self.bank.waves.extend(extra.waves);
-                    self.bank.randoms.extend(extra.randoms);
-                    self.bank.switches.extend(extra.switches);
-                    self.bank.programs.extend(extra.programs);
-                }
+                let _ = self.bank.merge_named_bank(&self.data_dir, &name);
             }
             SoundCommand::UnloadBank(_) => {}
         }
@@ -905,12 +1003,14 @@ fn build_voice(
         fade_gain: 0.0,
         fade_target: 1.0,
         fade_rate: if fade_in { 4.0 } else { 300.0 },
+        paused: false,
     })
 }
 
 fn open_output_stream(
     user: AudioSettings,
     snapshot: Arc<Mutex<AudioSnapshot>>,
+    in_flight: Arc<Mutex<HashMap<i32, InFlightEntry>>>,
     op_rx: Receiver<MixerOp>,
 ) -> (Option<cpal::Stream>, f32) {
     let host = cpal::default_host();
@@ -927,7 +1027,7 @@ fn open_output_stream(
     };
     let sample_rate = config.sample_rate() as f32;
     let channels = config.channels() as usize;
-    let mut mixer = MixerState::new(sample_rate, user, snapshot);
+    let mut mixer = MixerState::new(sample_rate, user, snapshot, in_flight);
     let err_fn = |err| log::warn!("audio stream error: {err}");
 
     let stream = match config.sample_format() {
@@ -1014,7 +1114,8 @@ mod tests {
     #[test]
     fn spatial_panning_and_rolloff() {
         let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
-        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap);
+        let inflight = Arc::new(Mutex::new(HashMap::new()));
+        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap, inflight);
         mixer.listener_pos = Vec3::ZERO;
         mixer.listener_right = Vec3::X;
 
@@ -1034,6 +1135,7 @@ mod tests {
             fade_gain: 1.0,
             fade_target: 1.0,
             fade_rate: 100.0,
+            paused: false,
         });
 
         let mut buf = vec![0.0f32; 64 * 2];
@@ -1054,7 +1156,8 @@ mod tests {
     #[test]
     fn music_crossfade_and_status_flags() {
         let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
-        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap.clone());
+        let inflight = Arc::new(Mutex::new(HashMap::new()));
+        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap.clone(), inflight);
         mixer.prev_music_fade_out = 0.2;
 
         let make_music = |id: u32| Voice {
@@ -1072,6 +1175,7 @@ mod tests {
             fade_gain: 1.0,
             fade_target: 1.0,
             fade_rate: 4.0,
+            paused: false,
         };
 
         mixer.add_voice(make_music(10));
@@ -1092,7 +1196,8 @@ mod tests {
     #[test]
     fn duplicate_voice_and_looping_sfx_do_not_stutter_or_stack() {
         let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
-        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap.clone());
+        let inflight = Arc::new(Mutex::new(HashMap::new()));
+        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap.clone(), inflight);
 
         let make_voice = |handle: i32, ev: u32| Voice {
             handle,
@@ -1109,6 +1214,7 @@ mod tests {
             fade_gain: 1.0,
             fade_target: 1.0,
             fade_rate: 300.0,
+            paused: false,
         };
 
         mixer.add_voice(make_voice(1, 0x470051));
@@ -1137,9 +1243,36 @@ mod tests {
             fade_gain: 1.0,
             fade_target: 1.0,
             fade_rate: 300.0,
+            paused: false,
         };
         mixer.add_voice(make_loop(10));
         mixer.add_voice(make_loop(11));
         assert_eq!(mixer.voices.iter().filter(|v| v.event_id == 0x460002).count(), 1);
+
+        // Pausing all requests must pause existing voices while letting newly
+        // started sounds (like Teensie locket SFX/jingles) play normally.
+        mixer.apply_op(MixerOp::SetPaused { category: None, paused: true });
+        assert!(mixer.voices.iter().all(|v| v.paused));
+        assert!(!snap.lock().unwrap().voice_playing, "paused voices must not block new voice checks");
+        mixer.add_voice(Voice {
+            handle: 20,
+            event_id: 0x550014,
+            target_uuid: (3, 0x550014),
+            category: SoundCategory::Sound,
+            actor: None,
+            position: None,
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment { wav_uuid: (3, 0x550014), audio: test_tone(48000, 256, 16000), gain_linear: 1.0, looping: false }],
+            segment_idx: 0,
+            loop_playlist: false,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 300.0,
+            paused: false,
+        });
+        let mut locket_buf = vec![0.0f32; 64 * 2];
+        mixer.mix_into(&mut locket_buf, 2);
+        assert!(locket_buf.iter().any(|&s| s.abs() > 0.1), "sounds started after SND_PauseAllRequests must play");
     }
 }

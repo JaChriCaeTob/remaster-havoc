@@ -411,10 +411,12 @@ impl World {
                 if let Some(g) = self.graphs.get_mut(&graph_ptr) {
                     if let (Some(from), Some(to)) = (node_of(g, a), node_of(g, b)) {
                         if let Some(arc) = g.nodes[from].arcs.iter_mut().find(|arc| arc.to == to) {
+                            // Matches `Rayman3.exe` (`0x4c6360`): 0 adds bits, 1 sets, 4 clears, 5 zeroes.
                             arc.capabilities = match mode {
-                                0 => arc.capabilities & !caps,
+                                0 => arc.capabilities | caps,
                                 1 => caps,
-                                4 => arc.capabilities | caps,
+                                4 => arc.capabilities & !caps,
+                                5 => 0,
                                 _ => arc.capabilities,
                             };
                             return Some(Value::Int(1));
@@ -432,20 +434,33 @@ impl World {
     pub(crate) fn network_procedure(&mut self, name: &str, args: &[Value]) -> bool {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
         match name {
-            // what a waypoint is: 0 takes the kinds away, 1 sets them, 4 adds them, 5 puts it back as it began
+            // Matches `Rayman3.exe` (`0x4c6360`, jump table `0x4c6454`):
+            // 0 = add bits, 1 = set bits, 2 = clear `kinds` across all graph nodes then add on `wp`,
+            // 3 = zero all graph nodes then set on `wp`, 4 = clear bits, 5 = clear all bits.
             "ChangeTypeOfWP" => {
                 let (Some(graph), Some(wp)) = (arg(0).ptr(), arg(1).ptr()) else { return true };
                 let (kinds, mode) = (arg(2).int() as u32, arg(3).int());
                 if let Some(g) = self.graphs.get_mut(&graph) {
                     if let Some(n) = node_of(g, wp) {
-                        let node = &mut g.nodes[n];
-                        node.kind = match mode {
-                            0 => node.kind & !kinds,
-                            1 => kinds,
-                            4 => node.kind | kinds,
-                            5 => node.initial_kind,
-                            _ => node.kind,
-                        };
+                        match mode {
+                            0 => g.nodes[n].kind |= kinds,
+                            1 => g.nodes[n].kind = kinds,
+                            2 => {
+                                for other in &mut g.nodes {
+                                    other.kind &= !kinds;
+                                }
+                                g.nodes[n].kind |= kinds;
+                            }
+                            3 => {
+                                for other in &mut g.nodes {
+                                    other.kind = 0;
+                                }
+                                g.nodes[n].kind = kinds;
+                            }
+                            4 => g.nodes[n].kind &= !kinds,
+                            5 => g.nodes[n].kind = 0,
+                            _ => {}
+                        }
                     }
                 }
             }

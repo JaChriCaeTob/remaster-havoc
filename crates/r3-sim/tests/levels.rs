@@ -987,4 +987,79 @@ fn swamp_60_begoniax_boss_fight() {
     assert!(cam_entered_orbit, "SET_mCamManagerSw60 must enter orbiting rule[3] when player runs sideways");
     assert!(swept > 60.0 && swept < 180.0, "holding Right should sweep cleanly around the cauldron, swept={swept:.1} deg");
     assert!((end_rel.length() - 11.2).abs() < 2.0, "player should stay on the arena ring while orbiting, r={:.1}", end_rel.length());
+
+    // Defeating Bégoniax on the arena ring must trigger her fleeing sequence
+    // (rule[7] -> rule[8]), wake the exit gate (`SET_NIK_mSpoLift_I1`), and
+    // activate `SET_GenCamera_Exit0` via `ODA_Director`'s self-ZDD check.
+    let exit_cam = world.find("SET_GenCamera_Exit0").expect("SET_GenCamera_Exit0");
+    let gate_spo_idx = world
+        .spos
+        .iter()
+        .position(|s| s.at.offset == 0x2220d0)
+        .expect("arena exit gate SPO");
+    let gate_z0 = world.spos[gate_spo_idx].world.w_axis.z;
+    world.input.stick = [0.0, 0.0];
+    world.input.world_stick = glam::Vec3::ZERO;
+    world.actors[bego].set_position(glam::Vec3::new(-0.48, 10.28, 0.0));
+    world.actors[bego].prev_transform = world.actors[bego].transform;
+    world.actors[bego].hit_points = 1;
+    // Deliver a fatal fist punch collider (`kind = 0`, `reals[1] = 10.0` damage) to Bégoniax.
+    world.actors[bego].collider = Some(r3_sim::Collider {
+        hit: true,
+        priority: 10,
+        kind: 0,
+        reals: [0.0, 10.0, 0.0, 0.0],
+        vectors: [glam::Vec3::ZERO; 4],
+        actors: [Some(ray), None, None, None],
+    });
+    let bego_before = world.describe(bego);
+    let mut saw_exit_cutaway = false;
+    let mut bego_fled = false;
+    for _ in 0..420 {
+        world.step(1.0 / 60.0);
+        if world.actors[exit_cam].custom_bits & (1u64 << 32) != 0 && world.is_camera_scripted() {
+            saw_exit_cutaway = true;
+        }
+        if world.describe(bego).contains("rule[8]") || !world.actors[bego].active {
+            bego_fled = true;
+        }
+    }
+    assert!(bego_fled, "defeating Bégoniax must transition her into fleeing rule[8] (before={bego_before}, after={}, hp={})", world.describe(bego), world.actors[bego].hit_points);
+    assert!(saw_exit_cutaway, "SET_GenCamera_Exit0 cutaway must trigger when Bégoniax flees");
+    let gate_z1 = world.spos[gate_spo_idx].world.w_axis.z;
+    assert!(gate_z1 > gate_z0 + 1.0, "arena exit gate SPO must rise after defeating Bégoniax (z0={gate_z0:.2}, z1={gate_z1:.2})");
+
+    // Walking into the mirror-room trigger (`JEJ_YAM_detectRay_Cine`'s ZDD box) must launch `CineFin_Swamp60`.
+    let cine_trigger = world.find("JEJ_YAM_detectRay_Cine").expect("JEJ_YAM_detectRay_Cine");
+    let launcher = world.find("SET_BasicCineLauncher_CineFin").expect("SET_BasicCineLauncher_CineFin");
+    let box_center_local = world.actors[cine_trigger]
+        .zones
+        .as_ref()
+        .and_then(|z| z.set.zones[0].first())
+        .and_then(|s| s.first())
+        .map(|s| s.centre())
+        .unwrap_or(glam::Vec3::ZERO);
+    let trig_pos = world.actors[cine_trigger].render_transform().transform_point3(box_center_local);
+    world.actors[ray].set_position(trig_pos);
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    let mut saw_cine_fin = false;
+    for _ in 0..60 {
+        world.step(1.0 / 60.0);
+        if world.cine.is_playing("CineFin_Swamp60") {
+            saw_cine_fin = true;
+            break;
+        }
+    }
+    assert!(
+        saw_cine_fin,
+        "entering JEJ_YAM_detectRay_Cine must launch CineFin_Swamp60 (trig={} cb={:#x} detects={} zones={:?}, launcher={} active={} text0={:?}, active_cines={:?})",
+        world.describe(cine_trigger),
+        world.actors[cine_trigger].custom_bits,
+        world.detects(cine_trigger, Some(0), ray),
+        world.actors[cine_trigger].zones.as_ref().map(|z| (&z.set.zones[0], &z.on[0], z.forced[0])),
+        world.describe(launcher),
+        world.actors[launcher].active,
+        world.actors[launcher].mind.as_ref().and_then(|m| m.vars.first()),
+        world.cine.active_names(),
+    );
 }

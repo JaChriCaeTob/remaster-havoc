@@ -162,6 +162,9 @@ impl World {
         if let Some(cp) = t.start_comport {
             self.change_comport(actor_id, Some(Some(cp)), None);
         }
+        if let Some(music_ev) = t.music_event {
+            self.sound.emit_theme_event(music_ev);
+        }
         Some(ActiveTrack {
             actor: actor_id,
             bank,
@@ -260,8 +263,12 @@ impl World {
                             }
                         }
                         // Embedded DARE sound effect (`code` is the sound event ID).
-                        _ if ev.code >= 0x10000 && ev.code != u32::MAX => {
-                            sounds_to_emit.push((ev.code, tr.actor));
+                        // Skip state-exit `Stop_*` events (`byte 2 == 0xFF`) during normal
+                        // playback — those fire in `finish_cine` when the track ends.
+                        _ if (ev.kind & 0xFF) == 0 && ev.code >= 0x10000 && ev.code != u32::MAX => {
+                            if ((ev.kind >> 16) & 0xFF) != 0xFF {
+                                sounds_to_emit.push((ev.code, tr.actor));
+                            }
                         }
                         _ => {}
                     }
@@ -345,6 +352,12 @@ impl World {
     fn finish_cine(&mut self, cine: ActiveCine) {
         log::info!("EndCine({:?})", cine.name);
         for tr in cine.tracks {
+            // Fire any state-exit `Stop_*` sound events attached to this track.
+            for ev in &tr.events {
+                if (ev.kind & 0xFF) == 0 && ((ev.kind >> 16) & 0xFF) == 0xFF && ev.code >= 0x10000 && ev.code != u32::MAX {
+                    self.sound.emit_play(SoundCategory::Sound, ev.code, Some(tr.actor), None);
+                }
+            }
             // Copy final world position from the track's designated end channel
             // (`+0x128 != 0`, channel `+0x12A`; `Rayman3.exe` `0x45ea17..0x45ea6b`).
             // Tracks with `end_channel == None` leave the actor at its current

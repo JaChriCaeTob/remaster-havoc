@@ -395,6 +395,8 @@ pub struct Actor {
     pub anim_rate: f32,
     /// Animation paused by `FreezeAnim` / resumed by `UnFreezeAnim`.
     pub anim_frozen: bool,
+    /// Completed loop cycles in the current animation state (for periodic `AnimEvent`s).
+    pub(crate) anim_cycle: u32,
     pub custom_bits: u64,
     pub custom: HashMap<(u8, i32), Value>,
     pub hit_points: i32,
@@ -642,6 +644,14 @@ pub struct World {
     pub cine: crate::CinePlayer,
     /// Distance fog enabled (`FogActivate`).
     pub fog_active: bool,
+    /// Actor that froze the simulation via `HierFreezeEngine(1)` (e.g.
+    /// `GlobalActorModel` during the Teensie cage medallion popup). While set,
+    /// only the freezer (`global` / `ODA_Director`) continues ticking.
+    pub engine_frozen_by: Option<ActorId>,
+    /// Level sectors (for sector-entry music/ambiance transitions & visibility).
+    pub(crate) sectors: Vec<r3_data::level::sector::Sector>,
+    /// Current non-virtual sector containing `main_actor`.
+    pub(crate) current_sector: Option<NodeId>,
     /// Actors rescheduled by `ForcePersoHandling` to run again after the main
     /// mind pass on the current frame.
     pub(crate) deferred_minds: Vec<ActorId>,
@@ -804,6 +814,9 @@ impl World {
         world.always_slots = level.always.slots.clone();
         world.banks = Arc::new(characters.banks.clone());
         world.cine = crate::CinePlayer::from_level(level);
+        world.sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap_or_default();
+        world.current_sector = world.main_actor.and_then(|m| world.sector_at(world.actors[m].position()));
+        world.sound.pending_initial_sound = level.header.initial_sound_event;
         let fam_by_idx: HashMap<u32, Ptr> = level.families.iter().map(|f| (f.index, f.at)).collect();
         for actor in &mut world.actors {
             if let Some(info) = level.scene.nodes.get(actor.node).and_then(|n| n.character.as_ref()) {
@@ -931,6 +944,7 @@ impl World {
                 action_return: 0,
                 anim_rate: 1.0,
                 anim_frozen: false,
+                anim_cycle: 0,
                 custom_bits: init.game.custom_bits,
                 custom: HashMap::new(),
                 hit_points: init.game.hit_points,
@@ -1028,6 +1042,9 @@ impl World {
             cine_events: HashMap::new(),
             cine: crate::CinePlayer::default(),
             fog_active: true,
+            engine_frozen_by: None,
+            sectors: Vec::new(),
+            current_sector: None,
             deferred_minds: Vec::new(),
         }
     }
@@ -1241,10 +1258,25 @@ impl World {
         self.clock.delta_ms = time.saturating_sub(self.clock.time_ms);
         self.clock.time_ms = time;
         self.clock.frame += 1;
+        if let Some(initial_ev) = self.sound.pending_initial_sound.take() {
+            self.sound.emit_theme_event(initial_ev);
+        }
         self.read_input();
-        self.step_cines(dt);
+        let frozen_by = self.engine_frozen_by;
+        let runs_while_frozen = |actors: &[Actor], a: ActorId| -> bool {
+            let Some(owner) = frozen_by else { return true };
+            a == owner
+                || actors[a].name.eq_ignore_ascii_case("global")
+                || actors[a].name.eq_ignore_ascii_case("ODA_Director")
+        };
+        if frozen_by.is_none() {
+            self.step_cines(dt);
+        }
         for a in 0..self.actors.len() {
             self.actors[a].prev_transform = self.actors[a].transform;
+            if !runs_while_frozen(&self.actors, a) {
+                continue;
+            }
             // Module/channel overrides (`SetModuleAbsolutePosition`,
             // `RotateModuleAround*`, `SetFullModuleOrientation`, `ZoomModule`)
             // modify the fresh animated channel matrices each frame in CPA;
@@ -1269,6 +1301,9 @@ impl World {
         // 3. Non-always `lvl` actors (so level scripts can override them on tick 1).
         for pass in 0..3u8 {
             for a in 0..self.actors.len() {
+                if !runs_while_frozen(&self.actors, a) {
+                    continue;
+                }
                 let in_pass = match pass {
                     0 => self.actors[a].slot.is_some(),
                     1 => self.actors[a].slot.is_none() && self.actors[a].data.file == r3_data::level::memory::FileId::Fix,
@@ -1288,18 +1323,24 @@ impl World {
             }
             let pending = std::mem::take(&mut self.deferred_minds);
             for a in pending {
+                if !runs_while_frozen(&self.actors, a) {
+                    continue;
+                }
                 if self.actors[a].mind.is_some() && self.actors[a].active && self.awake(a) {
                     self.actors[a].last_handled_frame = self.clock.frame;
                     self.run_mind(&ai, a);
                 }
             }
         }
-        self.collision.follow(&self.spos);
-        for a in 0..self.actors.len() {
-            self.move_actor(a, dt);
+        if frozen_by.is_none() {
+            self.collision.follow(&self.spos);
+            for a in 0..self.actors.len() {
+                self.move_actor(a, dt);
+            }
+            self.update_sector_audio();
+            self.apply_cine_camera();
+            self.separate_bodies();
         }
-        self.apply_cine_camera();
-        self.separate_bodies();
         self.effects.update(dt);
         self.sound.tick(dt);
         self.game_flow.tick(dt);
@@ -1622,6 +1663,7 @@ impl World {
         }
         // the events of the frames it passed: from where it was up to where it is
         let mut anim_sounds: Vec<(u32, i16)> = Vec::new();
+        let cycle = actor.anim_cycle;
         if let Some(events) = self.state_events.get(&state) {
             let (from, to) = (before, actor.frame);
             // it comes round to its start unless the chain of states moves on
@@ -1634,12 +1676,20 @@ impl World {
                         actor.user_events |= 1 << n;
                         actor.user_event_channels[n as usize] = e.channel;
                     }
-                    if let Some(code) = e.sound_event() {
-                        anim_sounds.push((code, e.channel));
+                    // State-enter (`0xFF......`) and state-exit (`0x..FF....`) sound
+                    // events fire on state transitions, not per-frame / on wrap.
+                    if !e.is_on_exit() && !e.is_on_enter() {
+                        if let Some(code) = e.sound_event() {
+                            let interval = e.repeat_interval();
+                            if interval <= 1 || cycle % interval == 0 {
+                                anim_sounds.push((code, e.channel));
+                            }
+                        }
                     }
                 }
             }
         }
+        let mut chained_to: Option<Ptr> = None;
         if actor.frame >= info.frames {
             match info.next {
                 // Chaining into a different follow-up state starts that state
@@ -1649,28 +1699,104 @@ impl World {
                 Some(next) if next != state => {
                     actor.state = Some(next);
                     actor.frame = 0.0;
+                    actor.anim_cycle = 0;
                     self.enter_zones(a, next);
+                    chained_to = Some(next);
                 }
                 Some(next) => {
                     actor.action_ended = true;
                     actor.state = Some(next);
                     actor.frame = 0.0;
+                    actor.anim_cycle = actor.anim_cycle.wrapping_add(1);
                     self.enter_zones(a, next);
                 }
                 None => {
                     actor.action_ended = true;
                     actor.frame %= info.frames;
+                    actor.anim_cycle = actor.anim_cycle.wrapping_add(1);
                 }
             }
         }
         for (event_id, channel) in anim_sounds {
-            let pos = if channel >= 0 {
-                self.channel_transform(a, channel).map(|m| m.w_axis.truncate())
-            } else {
-                None
-            }
-            .unwrap_or_else(|| self.actors[a].position());
-            self.sound.emit_play(crate::SoundCategory::Sound, event_id, Some(a), Some(pos));
+            self.emit_anim_sound(a, event_id, channel);
+        }
+        if let Some(next) = chained_to {
+            self.emit_state_exit_sounds(a, state);
+            self.emit_state_enter_sounds(a, next);
+        }
+    }
+
+    /// Non-virtual sector containing `p` (highest priority, smallest volume tie-break).
+    pub fn sector_at(&self, p: Vec3) -> Option<NodeId> {
+        let pt = [p.x, p.y, p.z];
+        self.sectors
+            .iter()
+            .filter(|s| !s.is_virtual && s.contains(pt))
+            .max_by(|a, b| {
+                a.priority
+                    .cmp(&b.priority)
+                    .then_with(|| b.volume().total_cmp(&a.volume()))
+            })
+            .map(|s| s.node)
+    }
+
+    fn update_sector_audio(&mut self) {
+        let Some(main) = self.main_actor else { return };
+        let Some(cur) = self.sector_at(self.actors[main].position()) else { return };
+        let prev = self.current_sector;
+        if prev == Some(cur) {
+            return;
+        }
+        self.current_sector = Some(cur);
+        let Some(prev_node) = prev else { return };
+        let events: Vec<u32> = self
+            .sectors
+            .iter()
+            .find(|s| s.node == cur)
+            .map(|s| {
+                s.sound_transitions
+                    .iter()
+                    .filter(|&&(from, _)| from == Some(prev_node) || from.is_none())
+                    .map(|&(_, ev)| ev)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for ev in events {
+            self.sound.emit_theme_event(ev);
+        }
+    }
+
+    fn emit_anim_sound(&mut self, a: ActorId, event_id: u32, channel: i16) {
+        let pos = if channel >= 0 {
+            self.channel_transform(a, channel).map(|m| m.w_axis.truncate())
+        } else {
+            None
+        }
+        .unwrap_or_else(|| self.actors[a].position());
+        self.sound.emit_play(crate::SoundCategory::Sound, event_id, Some(a), Some(pos));
+    }
+
+    fn emit_state_exit_sounds(&mut self, a: ActorId, state: Ptr) {
+        let Some(events) = self.state_events.get(&state) else { return };
+        let sounds: Vec<(u32, i16)> = events
+            .iter()
+            .filter(|e| e.is_on_exit())
+            .filter_map(|e| Some((e.sound_event()?, e.channel)))
+            .collect();
+        for (ev, ch) in sounds {
+            self.emit_anim_sound(a, ev, ch);
+        }
+    }
+
+    fn emit_state_enter_sounds(&mut self, a: ActorId, state: Ptr) {
+        let Some(events) = self.state_events.get(&state) else { return };
+        let sounds: Vec<(u32, i16)> = events
+            .iter()
+            .filter(|e| e.is_on_enter())
+            .filter_map(|e| Some((e.sound_event()?, e.channel)))
+            .collect();
+        for (ev, ch) in sounds {
+            self.emit_anim_sound(a, ev, ch);
         }
     }
 
@@ -1746,8 +1872,15 @@ impl World {
         actor.motion.overrides = Default::default();
         if current != Some(to) {
             actor.channel_overrides.clear();
+            actor.anim_cycle = 0;
         }
         self.enter_zones(a, to);
+        if current != Some(to) {
+            if let Some(old_state) = current {
+                self.emit_state_exit_sounds(a, old_state);
+            }
+            self.emit_state_enter_sounds(a, to);
+        }
     }
 
     /// Switches on the zones a state lists for each kind (0x45bb10), unless

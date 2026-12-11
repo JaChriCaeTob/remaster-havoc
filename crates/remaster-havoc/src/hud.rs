@@ -50,6 +50,7 @@ pub fn draw(
     // 1. Gameplay status bars (only while playing and not in a letterboxed cutscene).
     if playing && !cinemascope {
         draw_health_bar(painter, screen, hud);
+        draw_powerup_bar(painter, screen, hud);
         draw_target_bar(painter, screen, hud);
         draw_score_and_cages(painter, screen, hud);
     }
@@ -286,6 +287,48 @@ fn draw_health_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
         };
         painter.rect_filled(fill, CornerRadius::same(5), col);
     }
+}
+
+fn draw_powerup_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
+    let Some(kind) = hud.powerup_kind else { return };
+    if hud.powerup_fill <= 0.001 {
+        return;
+    }
+    let (label, accent) = match kind {
+        0 => ("HEAVY METAL FIST", Color32::from_rgb(236, 78, 82)),
+        1 => ("THROTTLE COPTER", Color32::from_rgb(252, 174, 48)),
+        2 => ("LOCKJAW", Color32::from_rgb(76, 172, 255)),
+        3 => ("SHOCK ROCKET", Color32::from_rgb(255, 118, 44)),
+        4 => ("VORTEX", Color32::from_rgb(76, 224, 132)),
+        _ => ("POWERUP", ACCENT),
+    };
+    let ratio = hud.powerup_fill.clamp(0.0, 1.0);
+    let pad = 22.0;
+    let y = if hud.hp_max > 0 { screen.min.y + pad + 52.0 } else { screen.min.y + pad };
+    let card = Rect::from_min_size(Pos2::new(screen.min.x + pad, y), Vec2::new(236.0, 44.0));
+    painter.rect_filled(card, CornerRadius::same(12), Color32::from_rgba_unmultiplied(18, 14, 34, 200));
+    let border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if ratio < 0.25 { 225 } else { 135 });
+    painter.rect_stroke(card, CornerRadius::same(12), Stroke::new(1.25, border), egui::StrokeKind::Inside);
+
+    painter.text(
+        Pos2::new(card.min.x + 12.0, card.min.y + 11.0),
+        Align2::LEFT_CENTER,
+        label,
+        semibold(10.5),
+        accent,
+    );
+    painter.text(
+        Pos2::new(card.max.x - 12.0, card.min.y + 11.0),
+        Align2::RIGHT_CENTER,
+        format!("{:.1}s", hud.powerup_remaining_secs.max(0.0)),
+        semibold(12.0),
+        if ratio < 0.25 { Color32::from_rgb(255, 136, 112) } else { MIST },
+    );
+
+    let bar_bg = Rect::from_min_max(Pos2::new(card.min.x + 12.0, card.min.y + 24.0), Pos2::new(card.max.x - 12.0, card.max.y - 9.0));
+    painter.rect_filled(bar_bg, CornerRadius::same(5), Color32::from_rgba_unmultiplied(255, 255, 255, 24));
+    let fill = Rect::from_min_max(bar_bg.min, Pos2::new(bar_bg.min.x + bar_bg.width() * ratio, bar_bg.max.y));
+    painter.rect_filled(fill, CornerRadius::same(5), accent);
 }
 
 fn draw_target_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {

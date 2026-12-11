@@ -215,6 +215,58 @@ impl SoundBank {
         Ok(bank)
     }
 
+    /// Merge a single named `.HXC` bank (without re-parsing `FIXE.HXC`).
+    pub fn merge_named_bank(&mut self, data_dir: &Path, bank_name: &str) -> Result<usize> {
+        let sound_dir = find_sound_dir(data_dir)
+            .ok_or_else(|| Error::Format(format!("World/Sound directory not found under {}", data_dir.display())))?;
+        let Some(path) = find_hxc(&sound_dir, bank_name) else {
+            return Ok(0);
+        };
+        if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+            if self.loaded_files.iter().any(|f| f.eq_ignore_ascii_case(fname)) {
+                return Ok(0);
+            }
+        }
+        self.merge_hxc_file(&path)
+    }
+
+    /// All `Stop_*` event IDs in this bank.
+    pub fn stop_event_ids(&self) -> std::collections::HashSet<u32> {
+        self.events
+            .iter()
+            .filter_map(|(&id, ev)| (ev.action == EventAction::Stop).then_some(id))
+            .collect()
+    }
+
+    /// All `Play_A*` ambiance event IDs in this bank (`Play_ALt_*`, `Play_AWb_*`, `Play_ABb_*`).
+    pub fn ambiance_event_ids(&self) -> std::collections::HashSet<u32> {
+        self.events
+            .iter()
+            .filter_map(|(&id, ev)| {
+                let n = ev.name.as_bytes();
+                let is_amb = ev.action == EventAction::Play
+                    && n.len() >= 6
+                    && n[..5].eq_ignore_ascii_case(b"play_")
+                    && n[5].eq_ignore_ascii_case(&b'a');
+                is_amb.then_some(id)
+            })
+            .collect()
+    }
+
+    /// All `Play_MJ_*` jingle event IDs in this bank.
+    pub fn jingle_event_ids(&self) -> std::collections::HashSet<u32> {
+        self.events
+            .iter()
+            .filter_map(|(&id, ev)| {
+                let n = ev.name.as_bytes();
+                let is_jingle = ev.action == EventAction::Play
+                    && n.len() >= 8
+                    && n[..8].eq_ignore_ascii_case(b"play_mj_");
+                is_jingle.then_some(id)
+            })
+            .collect()
+    }
+
     /// Parse and merge an `.HXC` file into this bank. Returns the number of
     /// directory records parsed.
     pub fn merge_hxc_file(&mut self, path: &Path) -> Result<usize> {
@@ -400,11 +452,33 @@ impl SoundBank {
             return;
         }
         if let Some(prog) = self.programs.get(&target) {
+            let start = out.len();
             for (i, &dep) in prog.deps.iter().enumerate() {
                 self.collect_target(dep, lang, rng_seed.wrapping_add(i as u64 + 1), depth + 1, out);
             }
+            // DARE music programs list outro segments (`*_Ou`, `*_Outro`) alongside
+            // loop segments in directory order; drop outros from continuous playback
+            // whenever non-outro segments are present so loops don't abruptly end mid-cycle.
+            if out.len() > start + 1 {
+                let has_non_outro = out[start..].iter().any(|s| !is_outro_segment(&s.wav_name));
+                if has_non_outro {
+                    let mut idx = start;
+                    while idx < out.len() {
+                        if is_outro_segment(&out[idx].wav_name) {
+                            out.remove(idx);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+fn is_outro_segment(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with("_ou") || lower.ends_with("_outro") || lower.contains("_ou_")
 }
 
 fn db_to_linear(db: f32) -> f32 {

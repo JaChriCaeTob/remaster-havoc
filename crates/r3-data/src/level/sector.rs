@@ -31,6 +31,8 @@
 //! A fog light also sets the colour the screen is cleared to, so levels
 //! without sky geometry (swamp_60) show that colour behind everything.
 
+use std::collections::HashMap;
+
 use super::memory::{Memory, Ptr, Transform};
 use super::scene::{NodeId, NodeKind, Scene};
 use crate::{Error, Result};
@@ -107,6 +109,11 @@ impl Light {
 pub struct Sector {
     pub node: NodeId,
     pub lights: Vec<Light>,
+    /// Other sectors visible when the viewer/player is inside this sector (`list@0x24`).
+    pub graphic_sectors: Vec<NodeId>,
+    /// DARE sound/music transition events fired on entering this sector (`list@0x54`):
+    /// `(from_sector, event_id)` where `from_sector == None` matches any previous sector.
+    pub sound_transitions: Vec<(Option<NodeId>, u32)>,
     /// Bounding box (min, max).
     pub border: ([f32; 3], [f32; 3]),
     pub priority: u8,
@@ -115,13 +122,19 @@ pub struct Sector {
 
 impl Sector {
     pub fn read(mem: &Memory, node: NodeId, at: Ptr) -> Result<Sector> {
+        Self::read_with_map(mem, node, at, &HashMap::new())
+    }
+
+    fn read_with_map(mem: &Memory, node: NodeId, at: Ptr, by_spo: &HashMap<Ptr, NodeId>) -> Result<Sector> {
         let mut c = mem.cursor(at);
-        c.list()?; // characters
-        let lights_list = c.list()?;
-        // dynamic lights, graphic, collision, activity and sound sectors, one more
-        for _ in 0..6 {
-            c.list()?;
-        }
+        c.list()?; // 0x00 characters
+        let lights_list = c.list()?; // 0x0C static lights
+        c.list()?; // 0x18 dynamic lights
+        let graphic_list = c.list()?; // 0x24 graphic sectors
+        c.list()?; // 0x30 collision sectors
+        c.list()?; // 0x3C activity sectors
+        c.list()?; // 0x48 sound sectors
+        let sound_trans_list = c.list()?; // 0x54 sound/music transition events
         let border = ([c.f32()?, c.f32()?, c.f32()?], [c.f32()?, c.f32()?, c.f32()?]);
         c.u32()?;
         let is_virtual = c.u8()? != 0;
@@ -140,20 +153,71 @@ impl Sector {
         if lights.len() != lights_list.count as usize {
             return Err(Error::Format(format!("sector {at}: {} of {} lights linked", lights.len(), lights_list.count)));
         }
-        Ok(Sector { node, lights, border, priority, is_virtual })
+
+        // Graphic visibility sectors (`list@0x24`): entries `[u32 flags, ptr sector_spo, ptr next]`.
+        let mut graphic_sectors = Vec::new();
+        let mut g_entry = graphic_list.head;
+        for _ in 0..graphic_list.count.min(256) {
+            let Some(e) = g_entry else { break };
+            let mut ec = mem.cursor(e);
+            let Ok(_flags) = ec.u32() else { break };
+            let Ok(target_spo) = ec.ptr() else { break };
+            let Ok(next) = ec.ptr() else { break };
+            if let Some(spo) = target_spo {
+                if let Some(&target_node) = by_spo.get(&spo) {
+                    if !graphic_sectors.contains(&target_node) {
+                        graphic_sectors.push(target_node);
+                    }
+                }
+            }
+            g_entry = next;
+        }
+
+        // Sound/music transition events (`list@0x54`): entries `[ptr from_sector_spo, u32 event_id, ptr next]`.
+        let mut sound_transitions = Vec::new();
+        let mut s_entry = sound_trans_list.head;
+        for _ in 0..sound_trans_list.count.min(256) {
+            let Some(e) = s_entry else { break };
+            let mut ec = mem.cursor(e);
+            let Ok(from_spo) = ec.ptr() else { break };
+            let Ok(event_id) = ec.u32() else { break };
+            let Ok(next) = ec.ptr() else { break };
+            if event_id != 0 && event_id != u32::MAX {
+                let from_node = from_spo.and_then(|spo| by_spo.get(&spo).copied());
+                if from_spo.is_none() || from_node.is_some() {
+                    sound_transitions.push((from_node, event_id));
+                }
+            }
+            s_entry = next;
+        }
+
+        Ok(Sector { node, lights, graphic_sectors, sound_transitions, border, priority, is_virtual })
     }
 
     /// Every sector in the scene graph.
     pub fn read_all(mem: &Memory, scene: &Scene) -> Result<Vec<Sector>> {
+        let mut by_spo = HashMap::new();
+        for (id, node) in scene.nodes.iter().enumerate() {
+            if node.kind == NodeKind::Sector {
+                by_spo.insert(node.at, id);
+            }
+        }
         let mut out = Vec::new();
         for (id, node) in scene.nodes.iter().enumerate() {
             if node.kind == NodeKind::Sector {
                 if let Some(data) = node.data {
-                    out.push(Sector::read(mem, id, data)?);
+                    out.push(Sector::read_with_map(mem, id, data, &by_spo)?);
                 }
             }
         }
         Ok(out)
+    }
+
+    /// Volume of this sector's bounding box (used to break equal-priority ties).
+    pub fn volume(&self) -> f32 {
+        (self.border.1[0] - self.border.0[0]).max(0.0)
+            * (self.border.1[1] - self.border.0[1]).max(0.0)
+            * (self.border.1[2] - self.border.0[2]).max(0.0)
     }
 
     pub fn contains(&self, p: [f32; 3]) -> bool {

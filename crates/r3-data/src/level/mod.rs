@@ -200,6 +200,8 @@ pub struct LevelHeader {
     pub always_active: Vec<Ptr>,
     pub visual_materials: u32,
     pub cinematics: Option<Ptr>,
+    /// Initial music / ambiance DARE sound event fired on level start (offset before sound relocation table).
+    pub initial_sound_event: Option<u32>,
     /// Where the fix's characters stand in this level.
     pub fix_character_placements: Vec<(Ptr, Transform)>,
     pub animation_bank: Option<Ptr>,
@@ -300,7 +302,8 @@ impl Level {
         c.u32()?;
         c.ptr()?;
         c.ptr()?;
-        c.u32()?;
+        let raw_initial_sound = c.u32()?;
+        let initial_sound_event = (raw_initial_sound != 0 && raw_initial_sound != u32::MAX).then_some(raw_initial_sound);
         c.u32()?;
         c.u32()?;
         c.ptr()?;
@@ -367,6 +370,7 @@ impl Level {
             always_active,
             visual_materials,
             cinematics,
+            initial_sound_event,
             fix_character_placements,
             animation_bank,
         };

@@ -61,6 +61,8 @@ pub struct CineTrack {
     pub end_comport: Option<Ptr>,
     /// AI reflex (`Comport`) to switch the actor to when the track finishes (`+0x144 != 0`).
     pub end_reflex: Option<Ptr>,
+    /// DARE music/ambiance event attached to this cutscene track (`+0x158`).
+    pub music_event: Option<u32>,
     /// Total animation frames in this track.
     pub frames: u16,
     /// Playback frame rate (frames per second, typically 30).
@@ -135,6 +137,8 @@ fn read_tracks(mem: &Memory, list_at: Ptr) -> Vec<CineTrack> {
         let has_end_reflex = mem.cursor(t.add(0x144)).u8().unwrap_or(0) != 0
             && loose_ptr(mem, t.add(0x138)).is_some();
         let end_reflex = if has_end_reflex { loose_ptr(mem, t.add(0x148)) } else { None };
+        let raw_music = mem.cursor(t.add(0x158)).u32().unwrap_or(0);
+        let music_event = (raw_music != 0 && raw_music != u32::MAX && raw_music >= 0x100).then_some(raw_music);
         if let Some(td) = td {
             if let Ok((frames, fps, a3d, events)) = read_track_data(mem, td) {
                 tracks.push(CineTrack {
@@ -147,6 +151,7 @@ fn read_tracks(mem: &Memory, list_at: Ptr) -> Vec<CineTrack> {
                     start_comport,
                     end_comport,
                     end_reflex,
+                    music_event,
                     frames,
                     fps: if fps == 0 { 30 } else { fps },
                     a3d,

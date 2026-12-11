@@ -621,10 +621,13 @@ fn the_cheapest_way_in_a_graph_is_found_and_walked_by_index() {
         set(var(2), func("ReseauLitDernierIndex", vec![])),
         set(var(3), func("ReseauLitWPAIndex", vec![int(2)])),
         set(var(4), func("NetworkGetTypeOfWP", vec![pointer(NodeKind::GraphRef, g), wp(2)])),
-        proc("ChangeTypeOfWP", vec![pointer(NodeKind::GraphRef, g), wp(2), int(0b1000), int(4)]),
+        // mode 0 adds capability bits (`Rayman3.exe` `0x4c6360`); mode 4 clears them
+        proc("ChangeTypeOfWP", vec![pointer(NodeKind::GraphRef, g), wp(2), int(0b1000), int(0)]),
         set(var(5), func("NetworkGetTypeOfWP", vec![pointer(NodeKind::GraphRef, g), wp(2)])),
+        proc("ChangeTypeOfWP", vec![pointer(NodeKind::GraphRef, g), wp(2), int(0b1000), int(4)]),
+        set(var(6), func("NetworkGetTypeOfWP", vec![pointer(NodeKind::GraphRef, g), wp(2)])),
     ];
-    let vars = [DsgType::Int, DsgType::Int, DsgType::Int, DsgType::WayPoint, DsgType::Int, DsgType::Int];
+    let vars = [DsgType::Int, DsgType::Int, DsgType::Int, DsgType::WayPoint, DsgType::Int, DsgType::Int, DsgType::Int];
     let m = model(vec![behavior(1, vec![body])], vec![], &vars);
     let mut w = world(m, 1, 1, &vars, HashMap::new());
     let wps = line_graph(&mut w, g);
@@ -636,6 +639,7 @@ fn the_cheapest_way_in_a_graph_is_found_and_walked_by_index() {
     assert_eq!(w.actors[0].way.path, wps);
     assert_eq!(v(&w, 0, 4), Value::Int(0b100));
     assert_eq!(v(&w, 0, 5), Value::Int(0b1100));
+    assert_eq!(v(&w, 0, 6), Value::Int(0b100));
 }
 
 #[test]
@@ -1780,4 +1784,92 @@ fn distance_xyz_to_perso_uses_target_local_frame() {
     assert!((v(&w, 0, 3).float() - 3.0_f32.hypot(11.5)).abs() < 1e-4);
     assert!((v(&w, 0, 4).float() - 3.0_f32.hypot(14.0)).abs() < 1e-4);
     assert!((v(&w, 0, 5).float() - 11.5_f32.hypot(14.0)).abs() < 1e-4);
+}
+
+#[test]
+fn powerup_hud_zoom_slider_anim_exit_sounds_and_shock_rocket_steering() {
+    use r3_data::level::character::AnimEvent;
+    use crate::SoundCommand;
+
+    let txt = |i: u32| node(NodeKind::TextRef, i, vec![]);
+    let st_helico = ptr(0x9001);
+    let st_idle = ptr(0x9002);
+    let states: HashMap<_, _> = [
+        (st_helico, StateInfo { frames: 10.0, speed: 60.0, next: None, custom_bits: 0, mechanics: None, animation: None }),
+        (st_idle, StateInfo { frames: 10.0, speed: 60.0, next: None, custom_bits: 0, mechanics: None, animation: None }),
+    ]
+    .into();
+    // Script sets up `FormateTexteTime("x%s", 1000, txt1)` and `LaunchAGO(110)` zoom slider,
+    // enters helico state on tick 1, and exits to idle state on tick 2.
+    let r1 = behavior(
+        1,
+        vec![vec![
+            proc("FormateTexteTime", vec![txt(0), int(1000), txt(1)]),
+            proc("JffTxt_Affiche", vec![int(5), vec3(371.0, 130.0, 6.0), txt(1), real(255.0)]),
+            proc("LaunchAGO", vec![int(110), vec3(37.0, 8.6, 0.0), vec3(60.0, 14.2, 255.0), pointer(NodeKind::VisualMaterial, ptr(0x125004)), real(150.0)]),
+            proc("ChangeAction", vec![pointer(NodeKind::ActionRef, st_helico)]),
+            proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))]),
+        ]],
+    );
+    let r2 = behavior(
+        2,
+        vec![vec![
+            proc("ChangeAction", vec![pointer(NodeKind::ActionRef, st_idle)]),
+            proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(3))]),
+        ]],
+    );
+    let r3 = behavior(3, vec![vec![]]);
+    let vars = [DsgType::Int, DsgType::Int, DsgType::Int];
+    let mut w = world(model(vec![r1, r2, r3], vec![], &vars), 1, 1, &vars, states);
+    w.actors[0].name = "global".to_owned();
+    w.actors[0].state = Some(st_idle);
+    w.actors[0].mind.as_mut().unwrap().vars = vec![Value::Int(1), Value::Int(0), Value::Int(3000)];
+    w.texts = vec![Arc::from("x%s"), Arc::from("")];
+    w.state_events.insert(
+        st_helico,
+        Arc::from([
+            AnimEvent { frame: 0, channel: 32, id: 0, what: None, kind: 0xff00_0000, code: 0x000b_0000 },
+            AnimEvent { frame: 0, channel: 110, id: 1, what: None, kind: 0x00ff_0000, code: 0x000b_0001 },
+        ]),
+    );
+
+    ticks(&mut w, 1);
+    let snap = w.hud_snapshot();
+    assert_eq!(snap.powerup_kind, Some(1), "Throttle Copter powerup timer must appear in HUD");
+    assert!(snap.powerup_fill > 0.9 && snap.powerup_remaining_secs > 2.8);
+    assert_eq!(w.texts[1].as_ref(), "x1", "FormateTexteTime(\"x%s\", 1000) must format seconds as x1, not x1000");
+    assert!(snap.sprites.iter().any(|s| s.slot == -110), "LaunchAGO(110) zoom slider bar must register");
+    w.sync_first_person_zoom(5.0);
+    assert_eq!(w.game_flow.texts[&5].text, "x5");
+    assert!(w.game_flow.texts[&5].pos[0] > 420.0, "zoom slider indicator should move right when zoomed");
+
+    // Tick 1 entered helico state: Play_RSb_Helico01 (0xb0000) fired, Stop_RSb_Helico01 (0xb0001) did NOT.
+    let cmds1 = w.take_sound_commands();
+    assert!(cmds1.iter().any(|c| matches!(c, SoundCommand::Play { event_id: 0x000b_0000, .. })));
+    assert!(!cmds1.iter().any(|c| matches!(c, SoundCommand::Play { event_id: 0x000b_0001, .. })));
+
+    // Tick 2 exited helico state to idle: Stop_RSb_Helico01 (0xb0001) MUST fire!
+    ticks(&mut w, 1);
+    let cmds2 = w.take_sound_commands();
+    assert!(cmds2.iter().any(|c| matches!(c, SoundCommand::Play { event_id: 0x000b_0001, .. })), "exiting helico state must fire Stop_RSb_Helico01");
+
+    // Direct non-inverted Shock Rocket mouse steering: mouse right -> turn right (-X yaw), mouse up (dy < 0) -> pitch up (+Z).
+    let mut rw = simple(vec![behavior(1, vec![vec![]])], &[]);
+    rw.actors.push(rw.actors[0].clone());
+    rw.main_actor = Some(0);
+    rw.actors[0].mind.as_mut().unwrap().vars.resize(133, Value::Int(0));
+    rw.actors[0].mind.as_mut().unwrap().vars[132] = Value::Bool(true);
+    rw.actors[1].model = Some("YAM_Poing".to_owned());
+    rw.actors[1].active = true;
+    rw.actors[1].mind.as_mut().unwrap().vars.resize(4, Value::Int(0));
+    rw.actors[1].mind.as_mut().unwrap().vars[3] = Value::Int(1);
+    // Rocket initially faces +Y (rotated 180 deg around Z).
+    rw.actors[1].transform = Mat4::from_rotation_z(std::f32::consts::PI);
+    assert_eq!(rw.shock_rocket_actor(), Some(1));
+    assert!(rw.is_camera_scripted());
+    assert!(!rw.is_cutscene_skippable(), "Shock Rocket must not offer cutscene skip");
+    assert!(rw.steer_shock_rocket(100.0, -80.0));
+    let s = rw.actors[1].sighting();
+    assert!(s.x > 0.1, "mouse right (dx > 0) must steer right (+X from +Y): {s}");
+    assert!(s.z > 0.1, "mouse up (dy < 0) must steer up (+Z): {s}");
 }

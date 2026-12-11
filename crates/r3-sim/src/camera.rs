@@ -176,15 +176,113 @@ impl World {
         }
     }
 
-    /// True when the camera is under cutscene or auto-flight control
-    /// (`cinemascope`, an active `StartCine`, `StdCamer` `NO_AI`, or a
-    /// non-Rayman main actor such as `intro_10`'s Murfy flight).
+    /// Active Shock Rocket actor (`ALW_Poing_I2` / `YAM_Poing` with `UByte_3 == 1`
+    /// while Rayman has `Boolean_132 == 1`), if currently aiming or flying one.
+    pub fn shock_rocket_actor(&self) -> Option<ActorId> {
+        let main = self.main_actor?;
+        let aiming_or_flying = self.actors[main]
+            .mind
+            .as_ref()
+            .and_then(|m| m.vars.get(132))
+            .is_some_and(Value::truthy);
+        if !aiming_or_flying {
+            return None;
+        }
+        if let Some(t) = self.camera.layers[1].target_actor {
+            if t != main && self.actors.get(t).is_some_and(|a| a.active && a.model.as_deref() == Some("YAM_Poing")) {
+                return Some(t);
+            }
+        }
+        self.actors.iter().position(|a| {
+            a.active
+                && a.model.as_deref() == Some("YAM_Poing")
+                && a.mind.as_ref().and_then(|m| m.vars.get(3)).is_some_and(Value::truthy)
+        })
+    }
+
+    /// Steers an active Shock Rocket directly from raw mouse motion (`dx` right,
+    /// `dy` down — non-inverted: left steers left, right steers right, up steers up,
+    /// down steers down) while keeping the rocket upright (zero roll).
+    pub fn steer_shock_rocket(&mut self, dx: f32, dy: f32) -> bool {
+        let Some(rocket_id) = self.shock_rocket_actor() else {
+            return false;
+        };
+        if dx == 0.0 && dy == 0.0 {
+            return true;
+        }
+        const ROCKET_MOUSE_SENS: f32 = 0.0024;
+        let actor = &mut self.actors[rocket_id];
+        let sighting = actor.sighting().normalize_or(Vec3::Y);
+        let yaw = sighting.y.atan2(sighting.x) - dx * ROCKET_MOUSE_SENS;
+        let pitch = (sighting.z.clamp(-0.98, 0.98).asin() - dy * ROCKET_MOUSE_SENS).clamp(-1.25, 1.25);
+        let new_sight = Vec3::new(pitch.cos() * yaw.cos(), pitch.cos() * yaw.sin(), pitch.sin());
+        let y = -new_sight;
+        let x = y.cross(Vec3::Z).normalize_or(Vec3::X);
+        let z = x.cross(y).normalize_or(Vec3::Z);
+        let mut m = Mat4::from_mat3(Mat3::from_cols(x, y, z));
+        m.w_axis = actor.position().extend(1.0);
+        actor.transform = m;
+        true
+    }
+
+    /// Orients the player character toward horizontal direction `dir` (used when
+    /// holding right-click so Rayman immediately faces where the camera looks).
+    pub fn orient_player_to(&mut self, dir: Vec3, dt: f32) {
+        let Some(main) = self.main_actor else { return };
+        let actor = &self.actors[main];
+        if !actor.active || !self.awake(main) {
+            return;
+        }
+        let locked = actor.mind.as_ref().and_then(|m| m.vars.get(4)).is_some_and(|v| v.int() > 0);
+        if locked {
+            return;
+        }
+        let flat = Vec3::new(dir.x, dir.y, 0.0);
+        if flat.length_squared() < 1e-4 {
+            return;
+        }
+        let step = (24.0 * dt).max(0.45);
+        let m = &mut self.actors[main].transform;
+        *m = crate::dynamics::turn_toward(*m, flat, step);
+    }
+
+    /// Syncs the viewer's mouse-wheel first-person zoom (`1.0..=10.0`) into
+    /// `StdCamer`'s focal variable (`Float_122`) and `JffTxt` zoom indicator
+    /// (slot 5) so the zoom bar and `x1..x10` slider move smoothly with the wheel.
+    pub fn sync_first_person_zoom(&mut self, zoom: f32) {
+        let zoom = zoom.clamp(1.0, 10.0);
+        let t = (zoom - 1.0) / 9.0;
+        let focal = 1.3 - t * 1.1;
+        if let Some(cam_id) = self.find("StdCamer") {
+            if let Some(mind) = self.actors[cam_id].mind.as_mut() {
+                if let Some(slot) = mind.vars.get_mut(122) {
+                    *slot = Value::Float(focal);
+                }
+            }
+        }
+        if let Some(txt) = self.game_flow.texts.get_mut(&5) {
+            txt.pos[0] = 371.0 + (1.3 - focal) * 160.0;
+            txt.text = if (zoom - zoom.round()).abs() < 0.05 {
+                format!("x{}", zoom.round() as i32)
+            } else {
+                format!("x{zoom:.1}")
+            };
+        }
+    }
+
+    /// True when the camera is under cutscene, cutaway, Shock Rocket, or
+    /// auto-flight control (`cinemascope`, an active `StartCine`, `StdCamer`
+    /// `NO_AI`, a non-Rayman main actor, a scripted cutaway targeting another
+    /// actor like Bégoniax's exit, or an active Shock Rocket).
     ///
     /// Regular gameplay camera triggers (`ODA_GenCamera` setting
-    /// `forced_position` while playing Rayman) intentionally do NOT lock the
-    /// free orbit camera into fixed-angle tank controls.
+    /// `forced_position` while freely controlling Rayman) intentionally do NOT
+    /// lock the free orbit camera into fixed-angle tank controls.
     pub fn is_camera_scripted(&self) -> bool {
         if self.cinemascope || !self.cine.active_names().is_empty() {
+            return true;
+        }
+        if self.shock_rocket_actor().is_some() {
             return true;
         }
         if let Some(a) = self.main_actor {
@@ -194,9 +292,28 @@ impl World {
             if !is_rayman {
                 return true;
             }
+            // Non-cinemascope scripted cutaway targeting another actor (e.g.
+            // `SET_GenCamera_Exit0` following Bégoniax fleeing out the arena gate).
+            if let Some(tgt) = self.camera.layers[1].target_actor {
+                if tgt != a && self.actors.get(tgt).is_some_and(|t| t.active) {
+                    return true;
+                }
+            }
+            // Scripted cutaway where Rayman's input is locked (`UByte_4 > 0`)
+            // while a camera script forces position/target.
+            let locked = actor.mind.as_ref().and_then(|m| m.vars.get(4)).is_some_and(|v| v.int() > 0);
+            if locked && self.camera.is_forced() {
+                return true;
+            }
         }
         self.find("StdCamer")
             .is_some_and(|a| self.actors[a].custom_bits & crate::world::custom_bits::NO_AI != 0)
+    }
+
+    /// True when the current scripted camera is a cutscene (not active gameplay
+    /// like Shock Rocket steering) and may offer the skip prompt.
+    pub fn is_cutscene_skippable(&self) -> bool {
+        self.is_camera_scripted() && self.shock_rocket_actor().is_none()
     }
 
     /// The camera position, target and focal multiplier computed by the game's

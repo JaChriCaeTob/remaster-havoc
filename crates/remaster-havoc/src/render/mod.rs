@@ -319,7 +319,7 @@ impl Renderer {
             Some(plane) => {
                 let mirrored = water::mirrored_camera(&cam, plane);
                 queue.write_buffer(&self.reflection_camera.buffer, 0, bytemuck::bytes_of(&mirrored));
-                let order: Vec<usize> = scene.draw_order(glam::Vec3::from_slice(&mirrored.eye[..3])).into_iter().filter(|&i| scene.draws[i].blend != Blend::Water).collect();
+                let order: Vec<usize> = scene.draw_order_with_vis(glam::Vec3::from_slice(&mirrored.eye[..3]), eye).into_iter().filter(|&i| scene.draws[i].blend != Blend::Water).collect();
                 let (color, resolved, depth) = self.water.reflection_target(device, size);
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("reflection"),

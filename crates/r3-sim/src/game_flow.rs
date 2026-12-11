@@ -132,6 +132,13 @@ pub struct HudSnapshot {
     pub combo_fill: f32,
     pub cages_total: i32,
     pub cages_level: i32,
+    /// Active Laser-Washing Powder powerup (`0` Heavy Metal Fist, `1` Throttle Copter,
+    /// `2` LockJaw, `3` Shock Rocket, `4` Vortex), or `None` when inactive.
+    pub powerup_kind: Option<u8>,
+    /// Remaining powerup duration in seconds.
+    pub powerup_remaining_secs: f32,
+    /// Fill fraction (`0.0..=1.0`) for the powerup timer bar.
+    pub powerup_fill: f32,
     pub target_name: Option<String>,
     pub target_hp: i32,
     pub target_hp_max: i32,
@@ -281,7 +288,39 @@ pub fn clean_game_text(raw: &str) -> (String, TextAlign) {
     (out.trim().to_string(), align)
 }
 
-fn format_time_template(fmt: &str, value: i32) -> String {
+/// Format a millisecond duration (`FormateTexteTime`) using CPA placeholders:
+/// when `%m` or `%s` is present, `ms` is treated as milliseconds (`%m` minutes,
+/// `%s` seconds, `%ii` 2-digit centiseconds); when only `%ii`/`%i`/`%d` is
+/// present, `ms` is formatted directly as an integer.
+fn format_time_template(fmt: &str, ms: i32) -> String {
+    let has_min = fmt.contains("%m");
+    let has_sec = fmt.contains("%s");
+    if !has_min && !has_sec {
+        return format_int_template(fmt, ms);
+    }
+    let abs = ms.unsigned_abs();
+    let total_secs = abs / 1000;
+    let mins = total_secs / 60;
+    let secs = if has_min { total_secs % 60 } else { total_secs };
+    let centis = (abs % 1000) / 10;
+    let mut out = fmt.to_owned();
+    if has_min {
+        out = out.replacen("%m", &mins.to_string(), 1);
+    }
+    if has_sec {
+        let s = if has_min { format!("{secs:02}") } else { secs.to_string() };
+        out = out.replacen("%s", &s, 1);
+    }
+    if out.contains("%ii") {
+        out = out.replacen("%ii", &format!("{centis:02}"), 1);
+    } else if out.contains("%i") {
+        out = out.replacen("%i", &(centis / 10).to_string(), 1);
+    }
+    out
+}
+
+/// Format an integer parameter (`CreateTextWithParamFormat`).
+fn format_int_template(fmt: &str, value: i32) -> String {
     if fmt.contains("%ii") {
         fmt.replacen("%ii", &value.to_string(), 1)
     } else if fmt.contains("%i") {
@@ -363,6 +402,32 @@ impl World {
             }
         }
 
+        // Read active Laser-Washing Powder powerup timer from `"global"` (`GlobalActorModel`):
+        //   vars[0] (Int_0): active powerup ID (0..=4; 5 = none)
+        //   vars[1] (Int_1): start timestamp in ms (paused during cutscenes by GlobalActorModel)
+        //   vars[2] (Int_2): max duration in ms (-1 when expired)
+        let mut powerup_kind = None;
+        let mut powerup_remaining_secs = 0.0f32;
+        let mut powerup_fill = 0.0f32;
+        if let Some(g) = self.actors.iter().find(|a| {
+            a.name.eq_ignore_ascii_case("global") || a.model.as_deref() == Some("GlobalActorModel")
+        }) {
+            if let Some(mind) = &g.mind {
+                let kind = mind.vars.get(0).map_or(5, Value::int);
+                let start_ms = mind.vars.get(1).map_or(0, Value::int);
+                let dur_ms = mind.vars.get(2).map_or(-1, Value::int);
+                if (0..=4).contains(&kind) && dur_ms > 0 {
+                    let elapsed_ms = (self.clock.time_ms as i64 - start_ms as i64).clamp(0, dur_ms as i64);
+                    let rem_ms = (dur_ms as i64 - elapsed_ms).max(0);
+                    if rem_ms > 0 {
+                        powerup_kind = Some(kind as u8);
+                        powerup_remaining_secs = rem_ms as f32 / 1000.0;
+                        powerup_fill = (rem_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
+
         // Find an active visible damaged enemy (or Rayman's strafe lock-on
         // target) for the target health bar.
         let mut target_name = None;
@@ -414,6 +479,9 @@ impl World {
             combo_fill,
             cages_total: self.game_flow.save.total_cages(),
             cages_level: self.game_flow.save.current_env_cages(),
+            powerup_kind,
+            powerup_remaining_secs,
+            powerup_fill,
             target_name,
             target_hp,
             target_hp_max,
@@ -480,7 +548,7 @@ impl World {
                 if let (Some(dst), Some(fmt_t), Some(val_t)) = (t.children.first(), t.children.get(1), t.children.get(2)) {
                     let fmt = text_of(&self.eval(ai, fmt_t, scope));
                     let val = self.eval(ai, val_t, scope).int();
-                    self.assign_text_target(ai, dst, format_time_template(&fmt, val), cx);
+                    self.assign_text_target(ai, dst, format_int_template(&fmt, val), cx);
                 }
                 true
             }

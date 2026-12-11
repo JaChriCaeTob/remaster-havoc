@@ -60,7 +60,6 @@ fn magic_box(what: i32) -> i32 {
 const IGNORED: &[&str] = &[
     "SetDynamicAlwaysActive",
     "ActiveBrainDuringTransitions",
-    "HierFreezeEngine",
     "ChangeScreenClip",
     "ChangeScreenSize",
     "ChangeScreenPos",
@@ -577,6 +576,9 @@ impl World {
             }
             "FogActivate" => {
                 self.fog_active = arg(0).truthy();
+            }
+            "HierFreezeEngine" => {
+                self.engine_frozen_by = if arg(0).truthy() { Some(me) } else { None };
             }
             "SetActionReturn" => self.actors[me].action_return = arg(0).int(),
             // the exe (0x4c5a30, 0x485c30) takes hundredths, and the first

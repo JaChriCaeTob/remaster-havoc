@@ -167,6 +167,8 @@ pub struct DrawData {
     pub vertices: Range<u32>,
     /// The scene node of the static object it belongs to.
     pub node: NodeId,
+    /// Owning `NodeKind::Sector` ancestor for graphic-sector visibility culling.
+    pub sector: Option<NodeId>,
     pub material: usize,
     pub center: [f32; 3],
     /// Bounding box.
@@ -179,6 +181,8 @@ pub struct DrawData {
     /// `INVISIBLE` flag (`flags & 0x02 != 0`), such as mirror planes and
     /// cutscene reference triangles.
     pub initially_hidden: bool,
+    /// True when the IPO super-object clears backface culling bit 10 (`draw_flags & 0x400 != 0`).
+    pub double_sided: bool,
 }
 
 /// What [`LevelSceneData::build`] needs for a texture: its archive entry and
@@ -258,6 +262,8 @@ impl LevelSceneData {
         for inst in &geo.instances {
             let mesh = &geo.meshes[&inst.mesh];
             let initially_hidden = node_or_ancestor_hidden(&level.scene, inst.node);
+            let sector = owning_sector(&level.scene, inst.node);
+            let double_sided = node_disables_cull(&level.scene, inst.node);
             for part in &mesh.parts {
                 let material = part.material.and_then(|p| geo.materials.get(&p));
                 let index = *material_slots.entry(part.material).or_insert_with(|| {
@@ -275,10 +281,12 @@ impl LevelSceneData {
                 let flipped = mirrors_z(&inst.transform);
                 let moves = out.materials[index].foliage().is_some() && !flipped;
                 let inst_mat = Mat4::from_cols_array_2d(&inst.transform);
+                let mirror_winding = inst_mat.determinant() < 0.0;
+                let corner_order = if mirror_winding { [0usize, 2, 1] } else { [0, 1, 2] };
                 let normal_mat = glam::Mat3::from_mat4(inst_mat).inverse().transpose();
                 for (t, tri) in part.triangles.iter().enumerate() {
-                    for (corner, &vi) in tri.iter().enumerate() {
-                        let vi = vi as usize;
+                    for corner in corner_order {
+                        let vi = tri[corner] as usize;
                         let position = transform_point(&inst.transform, mesh.vertices[vi]);
                         center += Vec3::from(position);
                         let normal = mesh
@@ -342,12 +350,14 @@ impl LevelSceneData {
                     out.draws.push(DrawData {
                         vertices: start..end,
                         node: inst.node,
+                        sector,
                         material: index,
                         center: (center / (end - start) as f32).into(),
                         lo: lo.into(),
                         hi: hi.into(),
                         plane: plane.map(|(n, d)| (n.into(), d)),
                         initially_hidden,
+                        double_sided,
                     });
                 }
             }
@@ -550,6 +560,12 @@ impl LevelSceneData {
         if animation.iter().map(|a| a.1).sum::<f32>() <= 0.0 {
             animation.clear();
         }
+        // `Rayman3.exe` (`0x47fe48` / `0x47eb24`): blended operations `{0, 1, 3, 5}`
+        // unconditionally disable backface culling (`D3DCULL_NONE`). Also keep
+        // single-sided portal frame meshes (`knagrott/kna_door*`) double-sided so
+        // walking through archways doesn't expose missing back faces.
+        let blended_op = first.is_some_and(|l| matches!(l.operation, 0 | 1 | 3 | 5));
+        let double_sided_portal = layers.iter().any(|l| self.textures[l.texture].path.contains("kna_door"));
         MaterialData {
             modern: None,
             receives_shadow: true,
@@ -560,7 +576,7 @@ impl LevelSceneData {
             layers,
             additive,
             weighted,
-            cull: m.culls_back_faces(),
+            cull: m.culls_back_faces() && !blended_op && !additive && !double_sided_portal,
         }
     }
 
@@ -604,6 +620,37 @@ fn node_or_ancestor_hidden(scene: &r3_data::level::scene::Scene, mut id: NodeId)
             return true;
         }
         match scene.nodes[id].parent {
+            Some(p) => id = p,
+            None => break,
+        }
+    }
+    false
+}
+
+/// Nearest `NodeKind::Sector` ancestor of `id` (used for `Sector::graphic_sectors` visibility culling).
+fn owning_sector(scene: &r3_data::level::scene::Scene, mut id: NodeId) -> Option<NodeId> {
+    for _ in 0..64 {
+        if scene.nodes[id].kind == r3_data::level::scene::NodeKind::Sector {
+            return Some(id);
+        }
+        match scene.nodes[id].parent {
+            Some(p) => id = p,
+            None => break,
+        }
+    }
+    None
+}
+
+/// Matches `Rayman3.exe` (`0x494fe3`): `effective_flags = material.flags & raw_draw_flags`.
+/// `Node::draw_flags` stores `!raw_draw_flags` (sentinel `!0` on synthetic roots), so
+/// bit 10 (`0x400`) set in `node.draw_flags` means the super-object disabled backface culling.
+fn node_disables_cull(scene: &r3_data::level::scene::Scene, mut id: NodeId) -> bool {
+    for _ in 0..64 {
+        let n = &scene.nodes[id];
+        if n.draw_flags != !0 && (n.draw_flags & (1 << 10)) != 0 {
+            return true;
+        }
+        match n.parent {
             Some(p) => id = p,
             None => break,
         }
@@ -693,6 +740,8 @@ pub struct GpuDraw {
     pub cull: bool,
     /// In the per-frame buffer (posed characters) instead of the level's.
     pub dynamic: bool,
+    /// Owning static sector (for `Sector::graphic_sectors` visibility culling).
+    pub sector: Option<NodeId>,
     pub center: Vec3,
     /// Bounding box (characters: just their centre).
     pub lo: Vec3,
@@ -1036,8 +1085,9 @@ impl LevelScene {
                     vertices: if hidden_static { 0..0 } else { d.vertices.clone() },
                     material: d.material,
                     blend: self.materials[d.material].blend,
-                    cull: self.data.materials[d.material].cull,
+                    cull: self.data.materials[d.material].cull && !d.double_sided,
                     dynamic: false,
+                    sector: d.sector,
                     center: Vec3::from(d.center),
                     lo: Vec3::from(d.lo),
                     hi: Vec3::from(d.hi),
@@ -1360,6 +1410,7 @@ impl LevelScene {
                 blend: self.materials[d.material].blend,
                 cull: self.data.materials[d.material].cull,
                 dynamic: true,
+                sector: None,
                 center: d.center,
                 lo: d.center,
                 hi: d.center,
@@ -1374,14 +1425,28 @@ impl LevelScene {
     }
 
     /// Draw order: opaque and cut-out geometry by material, then blended
-    /// geometry from far to near.
-    ///
-    /// Reflective surfaces are drawn over the mirrored scene beneath them, so
-    /// the blended geometry under them (mirrored lamps and windows) goes
-    /// first, then the surfaces, then the remaining blended geometry.
+    /// geometry from far to near, filtered by `Sector::graphic_sectors`
+    /// visibility from `vis_eye` (so overlapping outdoor/indoor sectors such as
+    /// `Swamp_60` Sector 164 never slice through interior cellars like Sector 117).
     pub fn draw_order(&self, eye: Vec3) -> Vec<usize> {
+        self.draw_order_with_vis(eye, eye)
+    }
+
+    pub fn draw_order_with_vis(&self, eye: Vec3, vis_eye: Vec3) -> Vec<usize> {
+        let player_pos = self.player().map(|(p, _, _)| p);
+        let vis = self.data.environment.visible_sectors(vis_eye, player_pos);
+        let visible = |i: usize| {
+            let d = &self.draws[i];
+            if d.vertices.is_empty() {
+                return false;
+            }
+            match (&vis, d.sector) {
+                (Some(set), Some(sec)) => set.contains(&sec),
+                _ => true,
+            }
+        };
         let blended = |i: &usize| self.draws[*i].blend.is_blended();
-        let (blend, mut solid): (Vec<usize>, Vec<usize>) = (0..self.draws.len()).filter(|&i| !self.draws[i].vertices.is_empty()).partition(blended);
+        let (blend, mut solid): (Vec<usize>, Vec<usize>) = (0..self.draws.len()).filter(|&i| visible(i)).partition(blended);
         solid.sort_by_key(|&i| {
             let d = &self.draws[i];
             (d.blend, d.cull, d.material)

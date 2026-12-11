@@ -54,7 +54,7 @@ const GAME_KEYS: [&str; 5] = ["Key_Sauter", "Key_Tirer", "Key_Strafe", "Key_Bais
 const LOOK_HOLD_THRESHOLD: f32 = 0.35;
 /// Eye height above Rayman's feet in first-person look mode.
 const FIRST_PERSON_HEIGHT: f32 = 1.85;
-const FIRST_PERSON_ZOOM_RANGE: (f32, f32) = (1.0, 4.0);
+const FIRST_PERSON_ZOOM_RANGE: (f32, f32) = (1.0, 10.0);
 
 pub struct Play {
     /// Radians around Z (0 looks along +X) and up from the horizon (negative looks down).
@@ -65,11 +65,14 @@ pub struct Play {
     target: Option<Vec3>,
     /// True while first-person look mode (middle mouse click) is active.
     first_person: bool,
-    /// Telephoto zoom multiplier in first-person look mode (`1.0..=4.0`).
+    /// Telephoto zoom multiplier in first-person look mode (`1.0..=10.0`).
     fp_zoom: f32,
     /// Previous frame's `keys.look` state and hold duration for click-toggle + hold-release.
     look_was_down: bool,
     look_hold_secs: f32,
+    /// Raw mouse motion accumulated since the last `play_frame` (consumed by
+    /// direct Shock Rocket steering when active).
+    pending_mouse: [f32; 2],
     /// The game's keys for [`GAME_KEYS`], as the level's bindings have them.
     game_keys: [Option<u16>; 5],
 }
@@ -95,8 +98,14 @@ impl Play {
             fp_zoom: 1.0,
             look_was_down: false,
             look_hold_secs: 0.0,
+            pending_mouse: [0.0, 0.0],
             game_keys,
         }
+    }
+
+    /// Takes raw mouse motion accumulated since the last frame.
+    pub fn take_mouse_delta(&mut self) -> [f32; 2] {
+        std::mem::take(&mut self.pending_mouse)
     }
 
     pub fn is_first_person(&self) -> bool {
@@ -151,7 +160,9 @@ impl Play {
 
     /// Raw mouse motion in counts.
     pub fn mouse(&mut self, dx: f32, dy: f32) {
-        let sens = if self.first_person { MOUSE_SENSITIVITY / self.fp_zoom } else { MOUSE_SENSITIVITY };
+        self.pending_mouse[0] += dx;
+        self.pending_mouse[1] += dy;
+        let sens = if self.first_person { MOUSE_SENSITIVITY / self.fp_zoom.sqrt() } else { MOUSE_SENSITIVITY };
         let pitch_lim = if self.first_person { (-1.2, 1.2) } else { (-1.2, 0.9) };
         self.yaw -= dx * sens;
         self.pitch = (self.pitch - dy * sens).clamp(pitch_lim.0, pitch_lim.1);
@@ -163,7 +174,7 @@ impl Play {
     /// The mouse wheel moves the orbit camera in and out, or zooms in first-person look mode.
     pub fn zoom(&mut self, wheel: f32) {
         if self.first_person {
-            self.fp_zoom = (self.fp_zoom * (1.0 + wheel * 0.0025)).clamp(FIRST_PERSON_ZOOM_RANGE.0, FIRST_PERSON_ZOOM_RANGE.1);
+            self.fp_zoom = (self.fp_zoom * (1.0 + wheel * 0.004)).clamp(FIRST_PERSON_ZOOM_RANGE.0, FIRST_PERSON_ZOOM_RANGE.1);
         } else {
             self.distance = (self.distance * (1.0 - wheel * 0.002)).clamp(DISTANCE.0, DISTANCE.2);
         }

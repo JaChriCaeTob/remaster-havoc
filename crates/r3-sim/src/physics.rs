@@ -181,10 +181,37 @@ impl World {
         if mode == 0 || !flag(6) || self.pad.force <= f(1) || direction.length() < 1e-3 {
             return;
         }
-        let left = f(4).clamp(0.0, 1.0).powf(self.clock.delta_ms as f32 / (1000.0 / 60.0));
+        let raw_smooth = f(4).clamp(0.0, 1.0);
+        // Rayman's walk/run rules pass `smoothing = 0.8..0.9`, producing a wide
+        // turning radius ("Wendekreis") because full forward run speed plays
+        // while turning at only 10%/tick. Tighten ground walk/run turning while
+        // preserving exact explicit smoothing (<= 0.55) and sluggish slide/swim (> 0.92).
+        let tightened = raw_smooth > 0.55 && raw_smooth <= 0.92;
+        let eff_smooth = if tightened { (raw_smooth * 0.58).min(0.52) } else { raw_smooth };
+        let dt_ticks = (self.clock.delta_ms as f32 / (1000.0 / 60.0)).max(0.0);
+        let left = eff_smooth.powf(dt_ticks);
         let m = &mut self.actors[main].transform;
-        let angle = turn_to(m, direction) * (1.0 - left);
-        *m = turn_toward(*m, direction, angle.abs());
+        let to_target = turn_to(m, direction);
+        let mut step = (to_target * (1.0 - left)).abs();
+        if tightened {
+            // Floor angular rate so pivots finish crisply instead of trailing asymptotically.
+            let min_turn = 18.0 * (self.clock.delta_ms as f32 / 1000.0).max(1.0 / 60.0);
+            step = step.max(min_turn).min(to_target.abs());
+        }
+        *m = turn_toward(*m, direction, step);
+        // On sharp ground reversals/turns (> ~20 deg), attenuate forward animated
+        // horizontal step by `cos(remaining_angle)` so Rayman pivots in place
+        // instead of carving a wide U-turn arc.
+        if tightened && self.actors[main].motion.report.ground.is_some() {
+            let rem = turn_to(&self.actors[main].transform, direction).abs();
+            if rem > 0.35 {
+                let scale = rem.cos().clamp(0.0, 1.0);
+                if let Some(anim) = &mut self.actors[main].motion.animated {
+                    anim.x *= scale;
+                    anim.y *= scale;
+                }
+            }
+        }
         self.pad.rotation = self.pad_rotation();
     }
 

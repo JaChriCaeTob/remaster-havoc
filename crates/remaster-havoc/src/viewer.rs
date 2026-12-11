@@ -330,10 +330,10 @@ impl LevelView {
             scene.set_lights(queue, display.dynamic_lights, display.light_shadows.slots());
             scene.set_character_ai(display.character_ai);
             let fast_forward = self.skipping_cutscene
-                && scene.world().is_some_and(|w| w.is_camera_scripted());
+                && scene.world().is_some_and(|w| w.is_cutscene_skippable());
             scene.update_characters(device, queue, dt, &self.camera, fast_forward);
-            let still_scripted = scene.world().is_some_and(|w| w.is_camera_scripted());
-            if !still_scripted {
+            let still_skippable = scene.world().is_some_and(|w| w.is_cutscene_skippable());
+            if !still_skippable {
                 self.skipping_cutscene = false;
             }
             if let (Some(audio), Some(world)) = (&mut self.audio, scene.world_mut()) {
@@ -411,6 +411,9 @@ impl LevelView {
                     log::info!("{}: wind strength {:.2}, turbulence {:.2}", self.name, climate.strength, climate.turbulence);
                     self.wind = Some(Wind::new(wind::seed_of(&self.name), self.camera.position, climate));
                     self.audio = loaded.sound.map(|(bank, archives)| AudioEngine::start(&self.data_dir, bank, archives, audio_settings));
+                    if let (Some(audio), Some(world)) = (&self.audio, scene.world_mut()) {
+                        audio.sync_bank_info(world);
+                    }
                     self.pending_hud_images = loaded.hud_images;
                     self.hud_textures.clear();
                     self.took = loaded.took;
@@ -644,18 +647,20 @@ impl LevelView {
 
     /// A frame of playing: the keys go to the game, the camera follows Rayman.
     fn play_frame(&mut self, ui: &mut egui::Ui, dt: f32, keys: Keys) -> Option<ViewAction> {
-        let (esc, wheel, splash_key, skip_key) = ui.input(|i| {
+        let (esc, wheel, splash_key, skip_key, rmb_down) = ui.input(|i| {
             (
                 i.key_pressed(Key::Escape),
                 i.smooth_scroll_delta().y,
                 i.key_pressed(Key::F),
                 i.key_pressed(Key::Enter) || i.key_pressed(Key::Tab),
+                i.pointer.secondary_down(),
             )
         });
         if let Some(at) = self.teleport.take() {
             self.bring_player_to(at);
         }
         let Some(play) = self.play.as_mut() else { return None };
+        let [mouse_dx, mouse_dy] = play.take_mouse_delta();
         let State::Ready(scene) = &mut self.state else {
             self.play = None;
             return None;
@@ -665,12 +670,15 @@ impl LevelView {
             return None;
         };
         let is_scripted = scene.world().is_some_and(|w| w.is_camera_scripted());
+        let is_shock_rocket = scene.world().is_some_and(|w| w.shock_rocket_actor().is_some());
+        let is_skippable = is_scripted && !is_shock_rocket;
         let was_fp = play.is_first_person();
         play.update_look_button(keys.look, dt, facing, !is_scripted);
         let now_fp = play.is_first_person();
         if wheel != 0.0 {
             play.zoom(wheel);
         }
+        let fp_zoom = play.fp_zoom();
         // When a scripted camera (such as Bégoniax's cauldron camera for Frog
         // Rayman) drives the view, orient WASD relative to the live scripted
         // camera yaw so Left/Right smoothly orbits the arena.
@@ -681,13 +689,24 @@ impl LevelView {
             return None;
         };
         world.input = input;
+        if is_shock_rocket {
+            // Direct non-inverted mouse steering for Shock Rocket (left = left,
+            // right = right, up = up, down = down).
+            world.steer_shock_rocket(mouse_dx, mouse_dy);
+        } else if rmb_down && !now_fp && !is_scripted && world.lock_target_position().is_none() {
+            // Holding right-click orients Rayman along the camera's horizontal aim
+            // so navigating narrow ledges and tight spaces is effortless.
+            let cam_fwd = Vec3::new(self.camera.yaw.cos(), self.camera.yaw.sin(), 0.0);
+            world.orient_player_to(cam_fwd, dt);
+        }
         if now_fp {
             world.camera.mode = 1;
+            world.sync_first_person_zoom(fp_zoom);
         } else if was_fp && world.camera.mode == 1 {
             world.camera.mode = 0;
         }
         let moving = Vec3::new(speed.x, speed.y, 0.0).length() > 1.0;
-        if is_scripted {
+        if is_skippable {
             if skip_key {
                 self.skipping_cutscene = !self.skipping_cutscene;
                 log::info!("{}: cutscene skip {}", self.name, if self.skipping_cutscene { "started" } else { "paused" });
@@ -774,7 +793,7 @@ impl LevelView {
         if let Some(world) = scene.world() {
             let hud = world.hud_snapshot();
             let toast = self.last_saved.map_or(0.0, |t| (1.0 - (t.elapsed().as_secs_f32() - 1.5).max(0.0) / 0.8).clamp(0.0, 1.0));
-            let skip_hint = is_scripted.then_some(self.skipping_cutscene);
+            let skip_hint = is_skippable.then_some(self.skipping_cutscene);
             let aspect = screen.width() / screen.height().max(1.0);
             let vp = self.camera.view_proj(aspect);
             crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, &self.hud_textures, Some(vp));
@@ -811,10 +830,12 @@ impl LevelView {
         }
         if !cinemascope {
             let pad = 14.0;
-            let hint = if now_fp {
+            let hint = if is_shock_rocket {
+                "Shock Rocket · Mouse aim & steer · LMB fire · Esc free camera"
+            } else if now_fp {
                 "First-person look · Mouse look · Scroll zoom · MClick exit · Esc free camera"
             } else {
-                "WASD move · Space jump · Click shoot · Shift/RMB strafe · MClick look · C crouch · F3 debug · P/Esc free camera"
+                "WASD move · Space jump · Click shoot · RMB align & strafe · MClick look · C crouch · F3 debug · P/Esc free camera"
             };
             let hint = painter.layout_no_wrap(hint.to_owned(), body(13.0), LILAC.gamma_multiply(0.85));
             let at = screen.left_bottom() + egui::vec2(pad + 10.0, -pad - 6.0 - hint.size().y);

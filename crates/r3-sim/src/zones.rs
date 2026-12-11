@@ -260,11 +260,14 @@ impl World {
 
     /// Whether `b` stands inside a detection zone of `a` that is on (zone `n`
     /// from 0, or any).
+    ///
+    /// Matches `Rayman3.exe` (`0x45ba80`): allows `a == b` (used by `ODA_Director`
+    /// for bit-33 cutaway cameras whose `Perso_2` references themselves, e.g.
+    /// `SET_GenCamera_Exit0`) and checks sector presence (`other.active`) rather
+    /// than `awake(b)` (since `ODA_GenCamera` actors carry `NO_AI`).
     pub fn detects(&self, a: ActorId, zone: Option<usize>, b: ActorId) -> bool {
         let (actor, other) = (&self.actors[a], &self.actors[b]);
-        // the engine notices characters in the world (std game 0x29 bit 2,
-        // set when one is put in its sector's list, 0x45283c)
-        if a == b || !other.active || !self.awake(b) {
+        if !other.active {
             return false;
         }
         let Some(zones) = actor.zones.as_ref() else { return false };
@@ -308,7 +311,7 @@ impl World {
             },
             "CollidePersoAllZDDWithPerso" => both(&|a, b| self.detects(a, None, b), actor(0), actor(1)),
             "CollidePersoZDDWithAnyPerso" => match (actor(0), number(1)) {
-                (Some(a), Some(n)) => self.zoned().any(|b| self.detects(a, Some(n), b)),
+                (Some(a), Some(n)) => self.zoned().any(|b| b != a && self.detects(a, Some(n), b)),
                 _ => false,
             },
             "CollidePersoZDENoWithPersoZDENo" => match (number(1), number(3)) {

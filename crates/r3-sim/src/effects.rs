@@ -250,6 +250,27 @@ impl Effects {
             return true;
         }
 
+        // 2D HUD zoom bar (`LaunchAGO(110, vec(x0,y0,0), vec(x1,y1,alpha), mat, size)`):
+        // used by `StdCam.rule[9]` for the first-person look zoom slider bar.
+        if kind == 110 {
+            let handle = self.alloc_handle();
+            const ZOOM_BAR_SLOT: i32 = -110;
+            self.hud_sprites.retain(|s| s.slot != ZOOM_BAR_SLOT);
+            if direction.z > 0.5 && value > 0.5 {
+                let alpha = (direction.z / 255.0).clamp(0.0, 1.0);
+                self.hud_sprites.push(HudSprite {
+                    handle,
+                    slot: ZOOM_BAR_SLOT,
+                    min_pct: [position.x, position.y],
+                    max_pct: [direction.x, direction.y],
+                    alpha,
+                    material,
+                    ttl: f32::INFINITY,
+                });
+            }
+            return true;
+        }
+
         // 2D HUD sprite (`LaunchAGO(125, vec(x0,y0,0), vec(x1,y1,alpha), mat, slot)`).
         // Scripts call this once to show (`alpha > 0`) and once with `alpha == 0`
         // to hide, so active sprites persist until explicitly hidden or killed.
