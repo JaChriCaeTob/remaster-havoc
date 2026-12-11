@@ -323,6 +323,7 @@ impl Move<'_> {
             transform.w_axis = (position + v * self.dt).extend(1.0);
             return (transform, v);
         };
+        let pass_grate = flag(mech::SPIDER) || flag(mech::SHOOT);
         let radius = sphere.radius * scale.max_element().max(1e-3);
         let offset = transform.transform_vector3(sphere.centre * scale);
         let prev_centre = position + offset;
@@ -332,16 +333,16 @@ impl Move<'_> {
         let mut report = CollisionReport::default();
         for _ in 0..steps {
             centre += delta / steps as f32;
-            resolve(self.collision, &mut centre, radius, sphere.flags, &mut v, &mut report);
+            resolve(self.collision, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
         }
         // walking down a slope or off a small step: stay on the ground
         if motion.on_ground && report.ground.is_none() && v.z <= 0.0 {
             let reach = STEP_DOWN + Vec3::new(delta.x, delta.y, 0.0).length() * STEP_DOWN_SLOPE;
             if let Some(hit) = self.collision.ray(centre, centre - Vec3::Z * (radius + reach), true) {
-                if Kind::of(hit.normal) == Kind::Ground && hit.flags & surface::NO_COLLISION == 0 && hit.flags & surface::WATER == 0 {
+                if Kind::of(hit.normal) == Kind::Ground && !ignored_surface(hit.flags, pass_grate) && hit.flags & surface::WATER == 0 {
                     centre.z = hit.point.z + radius;
                     report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None });
-                    resolve(self.collision, &mut centre, radius, sphere.flags, &mut v, &mut report);
+                    resolve(self.collision, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
                 }
             }
         }
@@ -407,7 +408,7 @@ impl Move<'_> {
                 contacts.clear();
                 self.collision.contacts(sc, sr, SKIN, &mut contacts);
                 for c in &contacts {
-                    if c.flags & surface::NO_COLLISION != 0 {
+                    if ignored_surface(c.flags, pass_grate) {
                         continue;
                     }
                     if c.is_water() {
@@ -443,16 +444,25 @@ impl Move<'_> {
     }
 }
 
+/// Invisible barriers/grates (0x0018 = WALL | PASS_PROJECTILE) block characters
+/// but let projectiles/fists (which enable `mech::SPIDER` / `mech::SHOOT`) pass
+/// straight through (exe `0x50f53e..0x50f57a`).
+const GRATE_WALL: u16 = surface::WALL | surface::PASS_PROJECTILE;
+
+fn ignored_surface(flags: u16, pass_grate: bool) -> bool {
+    flags & surface::NO_COLLISION != 0 || (pass_grate && flags & GRATE_WALL == GRATE_WALL)
+}
+
 /// Pushes a sphere out of what it is in, takes away the speed into those
 /// surfaces and notes what it touches.
-fn resolve(collision: &CollisionWorld, centre: &mut Vec3, radius: f32, zdm_flags: u16, v: &mut Vec3, report: &mut CollisionReport) {
+fn resolve(collision: &CollisionWorld, centre: &mut Vec3, radius: f32, zdm_flags: u16, pass_grate: bool, v: &mut Vec3, report: &mut CollisionReport) {
     let mut contacts = Vec::new();
     for _ in 0..4 {
         contacts.clear();
         collision.contacts(*centre, radius, SKIN, &mut contacts);
         let mut deepest: Option<Contact> = None;
         for c in &contacts {
-            if c.flags & surface::NO_COLLISION != 0 {
+            if ignored_surface(c.flags, pass_grate) {
                 continue;
             }
             if c.is_water() {
@@ -777,5 +787,39 @@ mod tests {
         assert!(motion.report.ceiling.is_some_and(|t| t.flags & surface::HANGABLE_CEILING != 0));
         assert!(motion.report.ground.is_some_and(|g| g.flags & surface::GRABBABLE_LEDGE != 0 && g.zdm_flags == 0x0008));
         assert!(!motion.on_ground, "ledge grab sensor does not count as standing on ground");
+    }
+
+    #[test]
+    fn projectile_passes_through_grate_wall_that_blocks_characters() {
+        let mut world = CollisionWorld::default();
+        // Grate wall at x = 2 facing -X with flags = 0x0018 (WALL | PASS_PROJECTILE)
+        let flags = surface::WALL | surface::PASS_PROJECTILE;
+        let (e, f, g, h) = (Vec3::new(2.0, -5.0, 0.0), Vec3::new(2.0, 5.0, 0.0), Vec3::new(2.0, 5.0, 5.0), Vec3::new(2.0, -5.0, 5.0));
+        world.add(Surface { a: e, b: g, c: f, normal: -Vec3::X, flags, ai_type: 0 });
+        world.add(Surface { a: e, b: h, c: g, normal: -Vec3::X, flags, ai_type: 0 });
+
+        // Regular character (without SPIDER/SHOOT) is stopped at the barrier
+        let mv_char = Move { collision: &world, mechanics: card(0, 0.0, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mut m_char = Motion::default();
+        let (mut t_char, mut v_char) = (Mat4::IDENTITY, Vec3::ZERO);
+        for _ in 0..40 {
+            m_char.proposed = Request::world(Vec3::new(10.0, 0.0, 0.0));
+            (t_char, v_char) = mv_char.run(t_char, Vec3::ONE, v_char, &rayman(), 1, false, &mut m_char);
+            m_char.clear_requests();
+        }
+        assert!(t_char.w_axis.x < 1.3, "character should be blocked by 0x0018 barrier: x={}", t_char.w_axis.x);
+        assert!(m_char.report.wall.is_some(), "character should report wall contact");
+
+        // Projectile/fist (with SPIDER enabled, as YAM_Poing does via SetMechanicSpider) flies straight through
+        let mv_proj = Move { collision: &world, mechanics: card(mech::SPIDER, 0.0, [0.0; 3]), dt: 1.0 / 60.0 };
+        let mut m_proj = Motion::default();
+        let (mut t_proj, mut v_proj) = (Mat4::IDENTITY, Vec3::ZERO);
+        for _ in 0..40 {
+            m_proj.proposed = Request::world(Vec3::new(10.0, 0.0, 0.0));
+            (t_proj, v_proj) = mv_proj.run(t_proj, Vec3::ONE, v_proj, &rayman(), 1, false, &mut m_proj);
+            m_proj.clear_requests();
+        }
+        assert!(t_proj.w_axis.x > 5.0, "projectile should pass through 0x0018 barrier: x={}", t_proj.w_axis.x);
+        assert!(m_proj.report.wall.is_none(), "projectile should not report wall contact on 0x0018 grate");
     }
 }

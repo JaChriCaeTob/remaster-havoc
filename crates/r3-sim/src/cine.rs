@@ -54,8 +54,10 @@ pub(crate) struct ActiveTrack {
     pub frames: f32,
     pub frame: f32,
     pub ref_transform: Mat4,
+    pub end_channel: Option<u16>,
     pub end_state: Option<Ptr>,
     pub end_comport: Option<Ptr>,
+    pub end_reflex: Option<Ptr>,
     pub events: Vec<r3_data::level::cine::CineEvent>,
     pub finished: bool,
 }
@@ -150,6 +152,7 @@ impl World {
         actor.active = true;
         actor.spo_flags &= !2; // visible
         actor.custom_bits &= !(custom_bits::NO_ANIM | custom_bits::NOT_ON_SCREEN);
+        actor.custom_bits |= custom_bits::IN_CINE;
         actor.transform = ref_transform;
         actor.prev_transform = ref_transform;
         actor.speed = glam::Vec3::ZERO;
@@ -167,8 +170,10 @@ impl World {
             frames,
             frame: 0.0,
             ref_transform,
+            end_channel: t.end_channel,
             end_state: t.end_state,
             end_comport: t.end_comport,
+            end_reflex: t.end_reflex,
             events: t.events.clone(),
             finished: false,
         })
@@ -340,17 +345,24 @@ impl World {
     fn finish_cine(&mut self, cine: ActiveCine) {
         log::info!("EndCine({:?})", cine.name);
         for tr in cine.tracks {
-            // Leave actor at the final world position of its root channel (channel 0)
-            // if available so it transitions cleanly into gameplay / next cine.
-            let final_pos = self
-                .banks
-                .get(tr.bank)
-                .and_then(|b| b.pose(tr.a3d as usize, (tr.frames - 1.0).max(0.0)).ok())
-                .and_then(|p| p.channels.first().map(|c| glam::Mat4::from_cols_array_2d(&c.world)))
-                .map(|m| (tr.ref_transform * m).w_axis.truncate());
+            // Copy final world position from the track's designated end channel
+            // (`+0x128 != 0`, channel `+0x12A`; `Rayman3.exe` `0x45ea17..0x45ea6b`).
+            // Tracks with `end_channel == None` leave the actor at its current
+            // transform (never misplacing feet at the pelvis channel).
+            let final_mat = tr.end_channel.and_then(|ch_id| {
+                let pose = self
+                    .banks
+                    .get(tr.bank)?
+                    .pose(tr.a3d as usize, (tr.frames - 1.0).max(0.0))
+                    .ok()?;
+                let ch = pose.channels.iter().find(|c| c.id == ch_id as i16)?;
+                Some(tr.ref_transform * glam::Mat4::from_cols_array_2d(&ch.world))
+            });
             if let Some(a) = self.actors.get_mut(tr.actor) {
                 a.cine_anim = None;
-                if let Some(pos) = final_pos {
+                a.custom_bits &= !custom_bits::IN_CINE;
+                if let Some(mat) = final_mat {
+                    let pos = mat.w_axis.truncate();
                     if pos.is_finite() {
                         a.set_position(pos);
                         a.prev_transform = a.transform;
@@ -363,8 +375,8 @@ impl World {
                     self.change_action_from(tr.actor, Some(st), false, 0.0, true);
                 }
             }
-            if let Some(cp) = tr.end_comport {
-                self.change_comport(tr.actor, Some(Some(cp)), None);
+            if tr.end_comport.is_some() || tr.end_reflex.is_some() {
+                self.change_comport(tr.actor, tr.end_comport.map(Some), tr.end_reflex.map(Some));
             }
         }
     }

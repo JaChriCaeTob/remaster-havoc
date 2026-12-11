@@ -41,11 +41,20 @@ pub struct Keys {
     pub shoot: bool,
     pub strafe: bool,
     pub crouch: bool,
+    /// Middle mouse button (mouse wheel click) for first-person look mode.
+    pub look: bool,
 }
 
 /// The game's actions whose keys the player's buttons press: jump,
-/// shoot, strafe, crouch.
-const GAME_KEYS: [&str; 4] = ["Key_Sauter", "Key_Tirer", "Key_Strafe", "Key_Baisser"];
+/// shoot, strafe, crouch, first-person look.
+const GAME_KEYS: [&str; 5] = ["Key_Sauter", "Key_Tirer", "Key_Strafe", "Key_Baisser", "Key_Camera_Look"];
+
+/// Holding middle mouse at least this long exits look mode on release; a quick
+/// click toggles look mode on/off hands-free.
+const LOOK_HOLD_THRESHOLD: f32 = 0.35;
+/// Eye height above Rayman's feet in first-person look mode.
+const FIRST_PERSON_HEIGHT: f32 = 1.85;
+const FIRST_PERSON_ZOOM_RANGE: (f32, f32) = (1.0, 4.0);
 
 pub struct Play {
     /// Radians around Z (0 looks along +X) and up from the horizon (negative looks down).
@@ -54,8 +63,15 @@ pub struct Play {
     distance: f32,
     idle: f32,
     target: Option<Vec3>,
+    /// True while first-person look mode (middle mouse click) is active.
+    first_person: bool,
+    /// Telephoto zoom multiplier in first-person look mode (`1.0..=4.0`).
+    fp_zoom: f32,
+    /// Previous frame's `keys.look` state and hold duration for click-toggle + hold-release.
+    look_was_down: bool,
+    look_hold_secs: f32,
     /// The game's keys for [`GAME_KEYS`], as the level's bindings have them.
-    game_keys: [Option<u16>; 4],
+    game_keys: [Option<u16>; 5],
 }
 
 impl Play {
@@ -69,31 +85,108 @@ impl Play {
             }
             key
         });
-        Play { yaw: facing.y.atan2(facing.x), pitch: -0.25, distance: DISTANCE.1, idle: 0.0, target: None, game_keys }
+        Play {
+            yaw: facing.y.atan2(facing.x),
+            pitch: -0.25,
+            distance: DISTANCE.1,
+            idle: 0.0,
+            target: None,
+            first_person: false,
+            fp_zoom: 1.0,
+            look_was_down: false,
+            look_hold_secs: 0.0,
+            game_keys,
+        }
+    }
+
+    pub fn is_first_person(&self) -> bool {
+        self.first_person
+    }
+
+    pub fn fp_zoom(&self) -> f32 {
+        if self.first_person { self.fp_zoom } else { 1.0 }
+    }
+
+    /// Cancels first-person look mode (e.g. when a cutscene takes over).
+    pub fn exit_first_person(&mut self) {
+        self.first_person = false;
+        self.fp_zoom = 1.0;
+    }
+
+    /// Updates first-person look mode from the middle mouse button:
+    /// a quick click toggles it on/off, while holding >= 0.35s exits on release.
+    pub fn update_look_button(&mut self, down: bool, dt: f32, facing: Vec3, allow: bool) {
+        if !allow {
+            self.exit_first_person();
+            self.look_was_down = down;
+            self.look_hold_secs = 0.0;
+            return;
+        }
+        if down && !self.look_was_down {
+            if self.first_person {
+                self.exit_first_person();
+            } else {
+                self.first_person = true;
+                self.fp_zoom = 1.0;
+                self.yaw = facing.y.atan2(facing.x);
+                self.pitch = 0.0;
+                self.idle = 0.0;
+            }
+            self.look_hold_secs = 0.0;
+        } else if down {
+            self.look_hold_secs += dt;
+        } else if self.look_was_down && self.first_person && self.look_hold_secs >= LOOK_HOLD_THRESHOLD {
+            self.exit_first_person();
+        }
+        self.look_was_down = down;
+    }
+
+    /// Keeps the orbit yaw aligned with a scripted camera so returning to orbit
+    /// play (e.g. after Frog Rayman or a boss cutscene) doesn't snap back.
+    pub fn sync_yaw(&mut self, yaw: f32) {
+        if !self.first_person {
+            self.yaw = yaw;
+        }
     }
 
     /// Raw mouse motion in counts.
     pub fn mouse(&mut self, dx: f32, dy: f32) {
-        self.yaw -= dx * MOUSE_SENSITIVITY;
-        self.pitch = (self.pitch - dy * MOUSE_SENSITIVITY).clamp(-1.2, 0.9);
+        let sens = if self.first_person { MOUSE_SENSITIVITY / self.fp_zoom } else { MOUSE_SENSITIVITY };
+        let pitch_lim = if self.first_person { (-1.2, 1.2) } else { (-1.2, 0.9) };
+        self.yaw -= dx * sens;
+        self.pitch = (self.pitch - dy * sens).clamp(pitch_lim.0, pitch_lim.1);
         if dx != 0.0 || dy != 0.0 {
             self.idle = 0.0;
         }
     }
 
-    /// The mouse wheel moves the camera in and out.
+    /// The mouse wheel moves the orbit camera in and out, or zooms in first-person look mode.
     pub fn zoom(&mut self, wheel: f32) {
-        self.distance = (self.distance * (1.0 - wheel * 0.002)).clamp(DISTANCE.0, DISTANCE.2);
+        if self.first_person {
+            self.fp_zoom = (self.fp_zoom * (1.0 + wheel * 0.0025)).clamp(FIRST_PERSON_ZOOM_RANGE.0, FIRST_PERSON_ZOOM_RANGE.1);
+        } else {
+            self.distance = (self.distance * (1.0 - wheel * 0.002)).clamp(DISTANCE.0, DISTANCE.2);
+        }
     }
 
-    /// The game's input for these keys, the stick turned by the camera.
-    pub fn input(&self, keys: Keys) -> Input {
+    /// The game's input for these keys, the stick turned by the active camera
+    /// yaw (`camera_yaw` overrides the orbit yaw while a scripted camera like
+    /// Bégoniax's cauldron camera is active).
+    pub fn input(&self, keys: Keys, camera_yaw: Option<f32>) -> Input {
+        if self.first_person {
+            let mut key_set = HashSet::new();
+            if let Some(k) = self.game_keys[4] {
+                key_set.insert(k);
+            }
+            return Input { keys: key_set, ..Default::default() };
+        }
         let [x, y] = keys.move_axis;
         let length = (x * x + y * y).sqrt();
         let stick = if length > 1.0 { [x / length, y / length] } else { [x, y] };
-        let forward = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
+        let yaw = camera_yaw.unwrap_or(self.yaw);
+        let forward = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
         let right = forward.cross(Vec3::Z);
-        let held = [keys.jump, keys.shoot, keys.strafe, keys.crouch];
+        let held = [keys.jump, keys.shoot, keys.strafe, keys.crouch, false];
         let keys: HashSet<u16> = held.iter().zip(&self.game_keys).filter(|(on, _)| **on).filter_map(|(_, k)| *k).collect();
         Input { stick, world_stick: right * stick[0] + forward * stick[1], keys, ..Default::default() }
     }
@@ -102,6 +195,15 @@ impl Play {
     /// where the camera is this frame. When `lock_target` is `Some`, gently
     /// frames the locked-on enemy while strafing.
     pub fn update(&mut self, dt: f32, position: Vec3, facing: Vec3, moving: bool, lock_target: Option<Vec3>, collision: &CollisionWorld) -> FlyCamera {
+        if self.first_person {
+            let look = Vec3::new(self.pitch.cos() * self.yaw.cos(), self.pitch.cos() * self.yaw.sin(), self.pitch.sin());
+            let head = position + Vec3::Z * FIRST_PERSON_HEIGHT;
+            let mut eye = head + look * 0.25;
+            if let Some(hit) = collision.ray(head, eye, false) {
+                eye = head + look * (hit.distance - 0.1).max(0.0);
+            }
+            return FlyCamera::new(eye, self.yaw, self.pitch);
+        }
         self.idle += dt;
         if let Some(target_pos) = lock_target {
             if self.idle > 0.15 {
@@ -142,15 +244,42 @@ mod tests {
     #[test]
     fn forward_on_the_stick_goes_where_the_camera_looks() {
         let mut play = Play::new(Vec3::Y, &Controls::default());
-        play.game_keys = [Some(46), Some(57), Some(157), Some(44)];
-        let input = play.input(Keys { move_axis: [0.0, 1.0], jump: true, ..Default::default() });
+        play.game_keys = [Some(46), Some(57), Some(157), Some(44), Some(45)];
+        let input = play.input(Keys { move_axis: [0.0, 1.0], jump: true, ..Default::default() }, None);
         assert!((input.world_stick - Vec3::Y).length() < 1e-5);
         // jumping presses the game's jump key (C)
         assert_eq!(input.keys, HashSet::from([46]));
-        let input = play.input(Keys { move_axis: [1.0, 1.0], ..Default::default() });
+        let input = play.input(Keys { move_axis: [1.0, 1.0], ..Default::default() }, None);
         assert!((input.world_stick.length() - 1.0).abs() < 1e-5);
         // right of +Y is +X
         assert!(input.world_stick.x > 0.0);
+        // scripted camera yaw overrides orbit yaw so A/D orbits around boss arenas
+        let scripted = play.input(Keys { move_axis: [1.0, 0.0], ..Default::default() }, Some(0.0));
+        assert!((scripted.world_stick - Vec3::NEG_Y).length() < 1e-5);
+    }
+
+    #[test]
+    fn middle_click_toggles_and_hold_releases_first_person_look() {
+        let mut play = Play::new(Vec3::X, &Controls::default());
+        play.game_keys = [Some(46), Some(57), Some(157), Some(44), Some(45)];
+        // Quick click toggles on
+        play.update_look_button(true, 0.016, Vec3::X, true);
+        assert!(play.is_first_person());
+        play.update_look_button(false, 0.016, Vec3::X, true);
+        assert!(play.is_first_person(), "quick click keeps look mode active");
+        let inp = play.input(Keys { move_axis: [1.0, 0.0], jump: true, ..Default::default() }, None);
+        assert_eq!(inp.stick, [0.0, 0.0]);
+        assert_eq!(inp.keys, HashSet::from([45]));
+        // Second click toggles off
+        play.update_look_button(true, 0.016, Vec3::X, true);
+        assert!(!play.is_first_person());
+        play.update_look_button(false, 0.016, Vec3::X, true);
+        // Long hold enters on press and exits on release
+        play.update_look_button(true, 0.016, Vec3::X, true);
+        play.update_look_button(true, 0.4, Vec3::X, true);
+        assert!(play.is_first_person());
+        play.update_look_button(false, 0.016, Vec3::X, true);
+        assert!(!play.is_first_person());
     }
 
     #[test]

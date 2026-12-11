@@ -222,7 +222,7 @@ impl World {
                 let max_deg = arg(1).float().abs();
                 let to = target - self.actors[me].position();
                 let cur = self.actors[me].sighting();
-                let angle_deg = vector_angle(cur, to, 2);
+                let angle_deg = vector_angle(cur, to, 0);
                 let step = angle_deg.clamp(-max_deg, max_deg);
                 self.edit_transform(me, |m| turned(m, Vec3::Z, step.to_radians()));
                 Value::Float(angle_deg - step)

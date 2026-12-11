@@ -1189,11 +1189,12 @@ impl LevelScene {
                 let hidden = (!actor.hidden_channels.is_empty()).then(|| std::sync::Arc::new(actor.hidden_channels.clone()));
                 let overrides = (!actor.channel_overrides.is_empty()).then(|| std::sync::Arc::new(actor.channel_overrides.clone()));
                 let swaps = (!actor.object_swaps.is_empty()).then(|| std::sync::Arc::new(actor.object_swaps.clone()));
+                let hide_in_fp = world.camera.mode == 1 && world.main_actor == Some(a);
                 rt.set(
                     actor.state,
                     world.display_frame(a, self.sim_time),
                     world.display_transform(a, self.sim_time, SIM_STEP),
-                    actor.visible(),
+                    actor.visible() && !hide_in_fp,
                     internal,
                     &subs,
                     world.display_blend(a, self.sim_time),

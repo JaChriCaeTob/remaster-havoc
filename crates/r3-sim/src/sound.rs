@@ -428,11 +428,28 @@ impl World {
             }
             "SND_RestoreLastTheme" => {
                 if let Some((music, ambiance)) = self.sound.saved_themes.pop() {
-                    if let Some(m) = music {
-                        self.sound.emit_play(SoundCategory::Music, m, None, None);
+                    match music {
+                        Some(m) => {
+                            self.sound.emit_play(SoundCategory::Music, m, None, None);
+                        }
+                        None => {
+                            self.sound.music_playing = false;
+                            if let Some(ev) = self.sound.current_music.take() {
+                                self.sound.active_events.remove(&ev);
+                            }
+                            self.sound.pending.push(SoundCommand::StopCategory(SoundCategory::Music));
+                        }
                     }
-                    if let Some(a) = ambiance {
-                        self.sound.emit_play(SoundCategory::Ambiance, a, None, None);
+                    match ambiance {
+                        Some(a) => {
+                            self.sound.emit_play(SoundCategory::Ambiance, a, None, None);
+                        }
+                        None => {
+                            if let Some(ev) = self.sound.current_ambiance.take() {
+                                self.sound.active_events.remove(&ev);
+                            }
+                            self.sound.pending.push(SoundCommand::StopCategory(SoundCategory::Ambiance));
+                        }
                     }
                 }
             }

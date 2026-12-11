@@ -282,29 +282,35 @@ impl World {
             "GetPersoSighting" => Value::Vector(self.actors[me].sighting()),
             "GetPersoHorizon" => Value::Vector(self.actors[me].rotation().x_axis),
             "GetPersoBanking" => Value::Vector(self.actors[me].rotation().z_axis),
-            "DistanceToPerso" | "DistanceToPersoCenter" | "DistanceXToPerso" | "DistanceYToPerso" | "DistanceZToPerso" | "DistanceXYToPerso" | "DistanceXToPersoCenter"
-            | "DistanceYToPersoCenter" | "DistanceXYToPersoCenter" => match pos_of(self, self.arg_actor(&args, 0)) {
-                Some(other) => {
-                    let d = other - self.actors[me].position();
-                    let rot = self.actors[me].rotation();
-                    let val = if name.contains("XY") {
-                        d.truncate().length()
-                    } else if name.contains("DistanceX") {
-                        // Signed lateral distance along the actor's horizon (+X).
-                        rot.x_axis.dot(d)
-                    } else if name.contains("DistanceY") {
-                        // Signed forward distance along the actor's sighting (-Y).
-                        (-rot.y_axis).dot(d)
-                    } else if name.contains("DistanceZ") {
-                        // Signed vertical distance along the actor's banking (+Z).
-                        rot.z_axis.dot(d)
-                    } else {
-                        d.length()
-                    };
-                    Value::Float(val)
+            "DistanceToPerso" | "DistanceToPersoCenter" | "DistanceXToPerso" | "DistanceYToPerso" | "DistanceZToPerso" | "DistanceXYToPerso" | "DistanceXZToPerso" | "DistanceYZToPerso"
+            | "DistanceXToPersoCenter" | "DistanceYToPersoCenter" | "DistanceZToPersoCenter" | "DistanceXYToPersoCenter" | "DistanceXZToPersoCenter" | "DistanceYZToPersoCenter" => {
+                match self.arg_actor(&args, 0) {
+                    Some(other) => {
+                        // Exe 0x4de100 + 0x4de010: transforms `(me.pos - other.pos)` into
+                        // `other`'s local coordinate frame (so e.g. `MainActor.(DistanceXToPerso(cam))`
+                        // measures how far left/right the player is relative to the camera).
+                        let d = self.actors[me].position() - self.actors[other].position();
+                        let local = self.actors[other].rotation().transpose() * d;
+                        let val = if name.contains("XY") {
+                            local.x.hypot(local.y)
+                        } else if name.contains("XZ") {
+                            local.x.hypot(local.z)
+                        } else if name.contains("YZ") {
+                            local.y.hypot(local.z)
+                        } else if name.contains("DistanceX") {
+                            local.x
+                        } else if name.contains("DistanceY") {
+                            local.y
+                        } else if name.contains("DistanceZ") {
+                            local.z
+                        } else {
+                            d.length()
+                        };
+                        Value::Float(val)
+                    }
+                    None => Value::Float(1.0e6),
                 }
-                None => Value::Float(1.0e6),
-            },
+            }
             "GetAngleAroundZToPerso" => match pos_of(self, self.arg_actor(&args, 0)) {
                 Some(other) => {
                     let d = other - self.actors[me].position();

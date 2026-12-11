@@ -37,6 +37,10 @@ pub mod flags {
     pub const TRAMPOLINE: u16 = 1 << 1;
     pub const GRABBABLE_LEDGE: u16 = 1 << 2;
     pub const WALL: u16 = 1 << 3;
+    /// Combined with `WALL` (`0x0018`), marks barriers such as Bégoniax's
+    /// cauldron rim fence or grates that block characters while letting
+    /// projectiles / Rayman's fist pass through (`Rayman3.exe` `0x50f53e..0x50f57a`).
+    pub const PASS_PROJECTILE: u16 = 1 << 4;
     pub const HANGABLE_CEILING: u16 = 1 << 5;
     pub const CLIMBABLE_WALL: u16 = 1 << 6;
     pub const ELECTRIC: u16 = 1 << 7;

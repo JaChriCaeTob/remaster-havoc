@@ -287,6 +287,11 @@ impl LevelView {
             self.scripted_camera = false;
             self.skipping_cutscene = false;
             self.last_play_pos = None;
+            if let State::Ready(scene) = &mut self.state {
+                if let Some(world) = scene.world_mut() {
+                    world.camera.mode = 0;
+                }
+            }
         }
     }
 
@@ -438,8 +443,10 @@ impl LevelView {
 
     pub fn camera_uniform(&self, aspect: f32) -> CameraUniform {
         let p = self.camera.position;
+        let zoom = self.play.as_ref().map_or(1.0, |pl| pl.fp_zoom());
+        let cam = FlyCamera { fov_y: (self.camera.fov_y / zoom).clamp(0.18, 1.5), ..self.camera };
         let mut u = CameraUniform {
-            view_proj: self.camera.view_proj(aspect).to_cols_array_2d(),
+            view_proj: cam.view_proj(aspect).to_cols_array_2d(),
             eye: [p.x, p.y, p.z, 1.0],
             time: [self.shown.elapsed().as_secs_f32(), 0.0, 0.0, 0.0],
             fog_color: [0.0; 4],
@@ -477,6 +484,7 @@ impl LevelView {
                 shoot: i.pointer.primary_down() || i.key_down(Key::K),
                 strafe: i.pointer.secondary_down() || i.modifiers.shift,
                 crouch: i.key_down(Key::C) || i.modifiers.ctrl,
+                look: i.pointer.middle_down(),
             };
             (keys, i.key_pressed(Key::P), i.modifiers.shift)
         });
@@ -648,25 +656,37 @@ impl LevelView {
             self.bring_player_to(at);
         }
         let Some(play) = self.play.as_mut() else { return None };
-        if wheel != 0.0 {
-            play.zoom(wheel);
-        }
         let State::Ready(scene) = &mut self.state else {
             self.play = None;
             return None;
         };
-        let input = play.input(keys);
+        let Some((position, facing, speed)) = scene.player() else {
+            self.play = None;
+            return None;
+        };
+        let is_scripted = scene.world().is_some_and(|w| w.is_camera_scripted());
+        let was_fp = play.is_first_person();
+        play.update_look_button(keys.look, dt, facing, !is_scripted);
+        let now_fp = play.is_first_person();
+        if wheel != 0.0 {
+            play.zoom(wheel);
+        }
+        // When a scripted camera (such as Bégoniax's cauldron camera for Frog
+        // Rayman) drives the view, orient WASD relative to the live scripted
+        // camera yaw so Left/Right smoothly orbits the arena.
+        let scripted_yaw = (is_scripted && !now_fp).then_some(self.camera.yaw);
+        let input = play.input(keys, scripted_yaw);
         let Some(world) = scene.world_mut() else {
             self.play = None;
             return None;
         };
         world.input = input;
-        let Some((position, facing, speed)) = scene.player() else {
-            self.play = None;
-            return None;
-        };
+        if now_fp {
+            world.camera.mode = 1;
+        } else if was_fp && world.camera.mode == 1 {
+            world.camera.mode = 0;
+        }
         let moving = Vec3::new(speed.x, speed.y, 0.0).length() > 1.0;
-        let is_scripted = scene.world().is_some_and(|w| w.is_camera_scripted());
         if is_scripted {
             if skip_key {
                 self.skipping_cutscene = !self.skipping_cutscene;
@@ -693,6 +713,7 @@ impl LevelView {
         if let Some((cam_pos, cam_target, _)) = scripted {
             let cam = FlyCamera::looking_at(cam_pos, cam_target);
             self.camera = FlyCamera { speed: self.camera.speed, fov_y: self.camera.fov_y, ..cam };
+            play.sync_yaw(self.camera.yaw);
         } else {
             let lock_target = scene.world().and_then(|w| w.lock_target_position());
             let camera = play.update(dt, position, facing, moving, lock_target, scene.camera_collision());
@@ -790,7 +811,11 @@ impl LevelView {
         }
         if !cinemascope {
             let pad = 14.0;
-            let hint = "WASD move · Space jump · Click shoot · Shift/RMB strafe · C crouch · F3 debug · P/Esc free camera";
+            let hint = if now_fp {
+                "First-person look · Mouse look · Scroll zoom · MClick exit · Esc free camera"
+            } else {
+                "WASD move · Space jump · Click shoot · Shift/RMB strafe · MClick look · C crouch · F3 debug · P/Esc free camera"
+            };
             let hint = painter.layout_no_wrap(hint.to_owned(), body(13.0), LILAC.gamma_multiply(0.85));
             let at = screen.left_bottom() + egui::vec2(pad + 10.0, -pad - 6.0 - hint.size().y);
             let rect = egui::Rect::from_min_size(at, hint.size()).expand2(egui::vec2(10.0, 5.0));

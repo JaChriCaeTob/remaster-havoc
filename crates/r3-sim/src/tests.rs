@@ -1706,3 +1706,78 @@ fn is_sound_playing_tracks_active_voices_and_prevents_dialogue_spam() {
     ticks(&mut w, 1);
     assert_eq!(v(&w, 0, 0), Value::Int(2));
 }
+
+#[test]
+fn restore_last_theme_stops_powerup_music_when_no_music_played_before() {
+    use crate::sound::{SoundCategory, SoundCommand};
+    let ev = |id: u32| T(Node { param: id, ptr: None, kind: NodeKind::SoundEventRef, indent: 0 }, vec![]);
+    // Simulates `swamp_60` grabbing the orange Throttle Copter powerup when
+    // only ambiance (no music) was active beforehand:
+    // tick 1: save theme (music=None, ambiance=0x70010), stop music, start powerup theme 0x3b0038
+    // tick 2: restore theme -> must emit StopCategory(Music) and clear current_music!
+    let r1 = behavior(
+        1,
+        vec![vec![
+            proc("SND_SendAmbianceRequest", vec![ev(0x0007_0010)]),
+            proc("SND_SaveCurrentTheme", vec![]),
+            proc("SND_StopMusic", vec![]),
+            proc("SND_SendMusicRequest", vec![ev(0x003b_0038)]),
+            proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))]),
+        ]],
+    );
+    let r2 = behavior(
+        2,
+        vec![vec![
+            proc("SND_RestoreLastTheme", vec![]),
+            proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(3))]),
+        ]],
+    );
+    let r3 = behavior(3, vec![vec![]]);
+    let mut w = simple(vec![r1, r2, r3], &[]);
+
+    ticks(&mut w, 1);
+    let _ = w.take_sound_commands();
+    assert_eq!(w.sound.current_music, Some(0x003b_0038));
+
+    ticks(&mut w, 1);
+    let cmds = w.take_sound_commands();
+    assert_eq!(w.sound.current_music, None, "powerup music should clear when previous music was None");
+    assert!(
+        cmds.iter().any(|c| matches!(c, SoundCommand::StopCategory(SoundCategory::Music))),
+        "expected StopCategory(Music) in {cmds:?}"
+    );
+}
+
+#[test]
+fn distance_xyz_to_perso_uses_target_local_frame() {
+    // Matches Rayman3.exe 0x4de100 + 0x4de010:
+    // `a.(DistanceXToPerso(b))` transforms `(a.pos - b.pos)` into `b`'s local frame.
+    let target_arg = || pointer(NodeKind::PersoRef, ptr(0x1100));
+    let body = vec![
+        set(var(0), func("DistanceXToPerso", vec![target_arg()])),
+        set(var(1), func("DistanceYToPerso", vec![target_arg()])),
+        set(var(2), func("DistanceZToPerso", vec![target_arg()])),
+        set(var(3), func("DistanceXYToPerso", vec![target_arg()])),
+        set(var(4), func("DistanceXZToPerso", vec![target_arg()])),
+        set(var(5), func("DistanceYZToPerso", vec![target_arg()])),
+    ];
+    let vars = [DsgType::Float; 6];
+    let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 2, &vars, HashMap::new());
+    w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    // Actor 1 (`b`, e.g. boss camera) at (0, -20, 14) facing +Y (rotated 180 deg around Z:
+    // sighting = -y_axis = +Y, x_axis = -X [left], y_axis = -Y [back], z_axis = +Z [up]).
+    w.actors[1].transform = Mat4::from_translation(Vec3::new(0.0, -20.0, 14.0)) * Mat4::from_rotation_z(std::f32::consts::PI);
+    // Actor 0 (`a`, me) 3 units to the LEFT of `b` (-3, -8.5, 0) and rotated 90 deg;
+    // `a`'s own rotation MUST NOT affect `a.(DistanceXToPerso(b))`!
+    w.actors[0].transform = Mat4::from_translation(Vec3::new(-3.0, -8.5, 0.0)) * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    ticks(&mut w, 1);
+
+    // diff = a.pos - b.pos = (-3, +11.5, -14).
+    // In `b`'s frame (x = -X, y = -Y, z = +Z): local = (+3, -11.5, -14).
+    assert!((v(&w, 0, 0).float() - 3.0).abs() < 1e-4, "DistanceX = {}", v(&w, 0, 0).float());
+    assert!((v(&w, 0, 1).float() - (-11.5)).abs() < 1e-4, "DistanceY = {}", v(&w, 0, 1).float());
+    assert!((v(&w, 0, 2).float() - (-14.0)).abs() < 1e-4, "DistanceZ = {}", v(&w, 0, 2).float());
+    assert!((v(&w, 0, 3).float() - 3.0_f32.hypot(11.5)).abs() < 1e-4);
+    assert!((v(&w, 0, 4).float() - 3.0_f32.hypot(14.0)).abs() < 1e-4);
+    assert!((v(&w, 0, 5).float() - 11.5_f32.hypot(14.0)).abs() < 1e-4);
+}

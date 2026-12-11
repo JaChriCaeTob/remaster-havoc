@@ -877,3 +877,114 @@ fn rayman_bored_idle_plays_once_and_returns_to_standing_in_wood_10_and_intro_15(
         "Rayman's hands (channel 0x6f) must remain hidden in intro_15 before freeing Globox"
     );
 }
+
+#[test]
+fn swamp_60_begoniax_boss_fight() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "swamp_60").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai, &chars);
+
+    let ray = world.find("Rayman").unwrap();
+    let bego = world.find("SET_mBego_I2").unwrap();
+    let cam_mgr = world.find("SET_mCamManagerSw60_I1").unwrap();
+
+    // First-person look key exists in fix.lvl controls.
+    assert!(world.controls.key_for("Key_Camera_Look").is_some(), "Key_Camera_Look must resolve in controls");
+
+    // Finish opening lavatory cutscene.
+    for t in 0..1800 {
+        world.step(1.0 / 60.0);
+        if t > 100 && !world.cinemascope && !world.is_camera_scripted() && world.actors[ray].visible() {
+            break;
+        }
+    }
+
+    // Enter Bégoniax's hut to trigger CineIntro_Swamp60 and run until it finishes.
+    world.actors[ray].set_position(glam::Vec3::new(-0.2, -38.0, 0.0));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    let mut saw_intro_cine = false;
+    for _ in 0..320 {
+        world.step(1.0 / 60.0);
+        if world.cine.active_names().iter().any(|n| n.eq_ignore_ascii_case("CineIntro_Swamp60")) {
+            saw_intro_cine = true;
+        }
+    }
+    assert!(saw_intro_cine, "entering Bégoniax's hut should start CineIntro_Swamp60");
+    assert!(world.cine.active_names().is_empty(), "CineIntro_Swamp60 should finish within 320 ticks");
+    // Bégoniax must land on the arena floor via end_channel=5 (NOT floating at pelvis height z=1.98).
+    let bego_z = world.actors[bego].position().z;
+    assert!(bego_z.abs() < 0.5, "Bégoniax should stand on the arena floor after intro cine, got z={bego_z:.2}");
+
+    // Stand on the arena ring facing the cauldron, jump and punch over the solid
+    // iron rim through the 0x0018 (WALL | PASS_PROJECTILE) upper cauldron barrier.
+    world.actors[bego].set_position(glam::Vec3::new(-0.5, 6.2, 4.43));
+    world.actors[bego].prev_transform = world.actors[bego].transform;
+    world.actors[ray].set_position(glam::Vec3::new(-0.5, -8.5, 0.0));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.input.world_stick = glam::Vec3::Y;
+    for _ in 0..10 {
+        world.step(1.0 / 60.0);
+    }
+    world.input.world_stick = glam::Vec3::ZERO;
+
+    let shoot_key = world.controls.key_for("Key_Tirer").unwrap();
+    let jump_key = world.controls.key_for("Key_Sauter").unwrap();
+    world.input.keys.insert(jump_key);
+    for t in 0..18 {
+        if t == 12 {
+            world.input.keys.remove(&jump_key);
+        }
+        if t == 11 {
+            world.input.keys.insert(shoot_key);
+        }
+        if t == 14 {
+            world.input.keys.remove(&shoot_key);
+        }
+        world.step(1.0 / 60.0);
+    }
+    let mut potion_max_y = f32::NEG_INFINITY;
+    let mut potion_spawned = false;
+    for _ in 0..90 {
+        world.step(1.0 / 60.0);
+        for a in &world.actors {
+            if a.active && !a.template && a.model.as_deref() == Some("SET_mPotion") {
+                potion_spawned = true;
+                potion_max_y = potion_max_y.max(a.position().y);
+            }
+        }
+    }
+    assert!(potion_spawned, "jumping and punching cauldron must pass 0x0018 barrier and spawn ALW_mPotion_I5");
+    assert!(potion_max_y > 8.0, "cauldron potion should spill out the far side of the cauldron, max_y={potion_max_y:.2}");
+
+    // Holding Right relative to the scripted cauldron camera must smoothly orbit
+    // the player AND SET_mCamManagerSw60 in a circle around the cauldron.
+    world.actors[ray].set_position(glam::Vec3::new(-0.5, -10.5, 0.0));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    let cauldron = glam::Vec2::new(-0.48, 0.78);
+    let start_ang = (world.actors[ray].position().truncate() - cauldron).y.atan2((world.actors[ray].position().truncate() - cauldron).x);
+    let mut cam_entered_orbit = false;
+    for _ in 0..120 {
+        let cam_yaw = world
+            .camera_view()
+            .and_then(|(p, tgt, _)| {
+                let f = (tgt - p).truncate();
+                (f.length_squared() > 1e-4).then(|| f.y.atan2(f.x))
+            })
+            .unwrap_or(std::f32::consts::FRAC_PI_2);
+        let right = glam::Vec3::new(cam_yaw.sin(), -cam_yaw.cos(), 0.0);
+        world.input.stick = [1.0, 0.0];
+        world.input.world_stick = right;
+        world.step(1.0 / 60.0);
+        if world.describe(cam_mgr).contains("rule[3]") {
+            cam_entered_orbit = true;
+        }
+    }
+    let end_rel = world.actors[ray].position().truncate() - cauldron;
+    let end_ang = end_rel.y.atan2(end_rel.x);
+    let swept = (end_ang - start_ang).rem_euclid(std::f32::consts::TAU).to_degrees();
+    assert!(cam_entered_orbit, "SET_mCamManagerSw60 must enter orbiting rule[3] when player runs sideways");
+    assert!(swept > 60.0 && swept < 180.0, "holding Right should sweep cleanly around the cauldron, swept={swept:.1} deg");
+    assert!((end_rel.length() - 11.2).abs() < 2.0, "player should stay on the arena ring while orbiting, r={:.1}", end_rel.length());
+}

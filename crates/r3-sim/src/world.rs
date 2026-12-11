@@ -93,6 +93,10 @@ pub mod custom_bits {
     pub const ALWAYS_UPDATE: u64 = 1 << 20;
     /// Bit 23 (1-based): stop mechanics when beyond `too_far` (`0x45d8df`).
     pub const NO_MECHANICS_TOO_FAR: u64 = 1 << 22;
+    /// Bit 55 (1-based, extended bit 22 = `0x0040_0000`): actor is currently
+    /// driven by an active cutscene track (`Rayman3.exe` `0x45ea08` clears it
+    /// when the track ends; e.g. `SET_mBego.rule[19]` waits on `!IsCustomBitSet(55)`).
+    pub const IN_CINE: u64 = 1 << 54;
 }
 
 /// How a character plays, as its standard game info starts it.
