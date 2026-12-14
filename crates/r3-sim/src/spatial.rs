@@ -192,9 +192,16 @@ impl World {
     /// isn't one of them.
     pub(crate) fn spatial_function(&mut self, name: &str, args: &[Value], me: ActorId) -> Option<Value> {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
-        let spo_axis = |this: &World, axis: fn(Mat3) -> Vec3| this.spo_arg(args, 0).map_or(Value::Vector(Vec3::ZERO), |i| Value::Vector(axis(rot_of(&this.spos[i].world))));
+        let spo_world = |this: &World| -> Option<Mat4> {
+            let p = args.first().and_then(|v| v.ptr())?;
+            this.spo_by_at
+                .get(&p)
+                .map(|&i| this.spos[i].world)
+                .or_else(|| this.static_spos.get(&p).copied())
+        };
+        let spo_axis = |this: &World, axis: fn(Mat3) -> Vec3| spo_world(this).map_or(Value::Vector(Vec3::ZERO), |w| Value::Vector(axis(rot_of(&w))));
         Some(match name {
-            "GetSPOCoordinates" => self.spo_arg(args, 0).map_or(Value::Vector(Vec3::ZERO), |i| Value::Vector(self.spos[i].world.w_axis.truncate())),
+            "GetSPOCoordinates" => spo_world(self).map_or(Value::Vector(Vec3::ZERO), |w| Value::Vector(w.w_axis.truncate())),
             "GetSPOSighting" => spo_axis(self, |r| -r.y_axis),
             "GetSPOHorizon" => spo_axis(self, |r| r.x_axis),
             "GetSPOBanking" => spo_axis(self, |r| r.z_axis),

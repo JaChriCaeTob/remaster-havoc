@@ -1281,3 +1281,124 @@ fn moor_19_underwater_swimming_recovers_and_boss_camera_activates() {
         world.describe(ray)
     );
 }
+
+#[test]
+fn moor_00_globox_bubbles_courtyard_enemies_and_powerup_audio() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "moor_00").expect("load moor_00");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("read ai"));
+    let chars = Characters::read(&level).expect("read characters");
+    let mut world = World::new(&level, ai, &chars);
+    let ray = world.main_actor.expect("Rayman");
+
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+    }
+
+    // 1. Props with `perso->dynam == NULL` (`XAP_GlobAccessoire_Alcool`, `Prune`)
+    // must NOT fall through the floor under their state's gravity.
+    let globox = world.find("Globox").expect("Globox");
+    let alcool = world.find("XAP_GlobAccessoire_Alcool").expect("XAP_GlobAccessoire_Alcool");
+    let prune = world.find("XAP_GlobAccessoire_Prune").expect("XAP_GlobAccessoire_Prune");
+    let barrel = world.find("XAP_Barrel").expect("XAP_Barrel");
+    let bulles = world.find("XAP_GlobAccessoire_Bulles").expect("XAP_GlobAccessoire_Bulles");
+    assert!(
+        world.actors[alcool].position().z > -10.5,
+        "XAP_GlobAccessoire_Alcool (dynam=NULL) must stay on ground, got {:?}",
+        world.actors[alcool].position()
+    );
+    assert!(
+        world.actors[prune].position().z > -12.0,
+        "XAP_GlobAccessoire_Prune (dynam=NULL) must stay on ground, got {:?}",
+        world.actors[prune].position()
+    );
+
+    // 2. Place Globox on the Graph_0 waypoint beside XAP_GlobAccessoire_Alcool:
+    // he must drink & destroy XAP_Barrel, emit rising drunk bubbles (`LaunchAGO(9)`),
+    // and spawn his giant bouncy bubble into `XAP_GlobAccessoire_Bulles`'s cheap list.
+    let glob_graph_ptr = world.actors[globox].mind.as_ref().and_then(|m| m.vars[0].ptr()).expect("Globox Graph_0");
+    let alcool_pos = world.actors[alcool].position();
+    let alcool_wp = world
+        .graphs
+        .get(&glob_graph_ptr)
+        .expect("Globox graph")
+        .nodes
+        .iter()
+        .filter_map(|n| n.waypoint)
+        .min_by(|a, b| {
+            let da = world.waypoints.get(a).map_or(f32::MAX, |w| w.position.distance(alcool_pos));
+            let db = world.waypoints.get(b).map_or(f32::MAX, |w| w.position.distance(alcool_pos));
+            da.total_cmp(&db)
+        })
+        .expect("nearest wp to alcool");
+    let wp_pos = world.waypoints[&alcool_wp].position;
+    world.actors[globox].set_position(wp_pos);
+    world.actors[globox].prev_transform = world.actors[globox].transform;
+    if let Some(m) = world.actors[globox].mind.as_mut() {
+        m.vars[5] = r3_sim::Value::Ptr(Some(alcool_wp));
+    }
+    world.actors[ray].set_position(wp_pos + glam::Vec3::new(-4.0, 0.0, 0.5));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+
+    let mut saw_bubble_ago9 = 0usize;
+    for _ in 0..900 {
+        world.step(1.0 / 60.0);
+        saw_bubble_ago9 += world
+            .effects
+            .sprites()
+            .iter()
+            .filter(|s| s.material.map(|p| p.offset) == Some(0x2e6634))
+            .count();
+    }
+    assert!(!world.actors[barrel].active, "Globox must drink and destroy XAP_Barrel");
+    let bulles_items: usize = world
+        .cheap_lists
+        .iter()
+        .filter(|l| l.owner == bulles)
+        .map(|l| l.items.iter().filter(|i| i.active).count())
+        .sum();
+    assert!(bulles_items >= 1, "Globox must spawn bouncy plum-juice bubble(s) into XAP_GlobAccessoire_Bulles");
+    assert!(saw_bubble_ago9 > 0, "Drunk Globox must emit rising LaunchAGO(9) bubbles");
+
+    // 3. Once LevelMoor_00 reaches rule[1] and XAP_Barrel is destroyed, all 4
+    // courtyard snipers must wake up and become visible.
+    let w_id = world.find("World").expect("World");
+    let rule1_ptr = {
+        let model = world.actors[w_id].mind.as_ref().unwrap().model;
+        world.ai().models[&model].rules[1].at
+    };
+    if let Some(m) = world.actors[w_id].mind.as_mut() {
+        m.rule = Some(rule1_ptr);
+    }
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+    }
+    for name in ["PSY_CagouSnipeBase003", "PSY_CagouSnipeBase_02", "PSY_CagouSnipeBase_01", "XAP_CagouSnipeBase_01"] {
+        let a = world.find(name).expect(name);
+        assert!(world.actors[a].visible(), "{name} must become visible once XAP_Barrel is destroyed");
+        assert!(world.actors[a].custom_bits & (1u64 << 16) == 0, "{name} must have NO_AI cleared");
+    }
+
+    // 4. Suit powerup expiry must emit the 2s alert (`0x000b0046`), stop alert
+    // (`0x000b0047`), and power-down jingle (`0x003b0027`).
+    let global = world.find("global").expect("global");
+    let now_ms = world.clock.time_ms as i32;
+    if let Some(m) = world.actors[global].mind.as_mut() {
+        m.vars[0] = r3_sim::Value::Int(2); // LockJaw suit
+        m.vars[1] = r3_sim::Value::Int(now_ms);
+        m.vars[2] = r3_sim::Value::Int(3500);
+    }
+    let _ = world.take_sound_commands();
+    let mut emitted = Vec::new();
+    for _ in 0..300 {
+        world.step(1.0 / 60.0);
+        for cmd in world.take_sound_commands() {
+            if let r3_sim::SoundCommand::Play { event_id, .. } = cmd {
+                emitted.push(event_id);
+            }
+        }
+    }
+    assert!(emitted.contains(&0x000b_0046), "must emit Play_RSb_TimerOffAlert01 (0x000b0046)");
+    assert!(emitted.contains(&0x000b_0047), "must emit Stop_RSb_TimerOffAlert01 (0x000b0047)");
+    assert!(emitted.contains(&0x003b_0027), "must emit Play_MJ_Rm_01PowerDown (0x003b0027)");
+}

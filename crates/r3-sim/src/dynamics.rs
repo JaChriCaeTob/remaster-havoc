@@ -43,6 +43,7 @@
 use glam::{Mat3, Mat4, Vec3};
 use r3_data::level::character::Mechanics;
 use r3_data::level::collision::flags as surface;
+use r3_data::level::memory::Ptr;
 
 use crate::collide::{CollisionWorld, Contact, Kind};
 
@@ -97,11 +98,13 @@ pub struct Touch {
     pub ai_type: u32,
     /// The object scripts move that the surface belongs to.
     pub mover: Option<usize>,
+    /// Scene SuperObject pointer of the surface's owner (static or moving).
+    pub spo: Option<Ptr>,
 }
 
 impl Touch {
     fn of(c: &Contact, zdm_flags: u16) -> Touch {
-        Touch { point: c.point, normal: c.face, flags: c.flags, zdm_flags, ai_type: c.ai_type, mover: c.mover }
+        Touch { point: c.point, normal: c.face, flags: c.flags, zdm_flags, ai_type: c.ai_type, mover: c.mover, spo: c.spo }
     }
 }
 
@@ -342,7 +345,7 @@ impl Move<'_> {
             if let Some(hit) = self.collision.ray(centre, centre - Vec3::Z * (radius + reach), true) {
                 if Kind::of(hit.normal) == Kind::Ground && !ignored_surface(hit.flags, pass_grate) && hit.flags & surface::WATER == 0 {
                     centre.z = hit.point.z + radius;
-                    report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None });
+                    report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None, spo: hit.spo });
                     resolve(self.collision, self.exclude_actor, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
                 }
             }
@@ -364,7 +367,7 @@ impl Move<'_> {
                 v.y = 0.0;
                 if let Some(hit) = ground_under(centre) {
                     centre.z = hit.point.z + radius;
-                    report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None });
+                    report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None, spo: hit.spo });
                 }
             }
         }
@@ -582,12 +585,12 @@ mod tests {
     fn floor() -> CollisionWorld {
         let mut w = CollisionWorld::default();
         let (a, b, c, d) = (Vec3::new(-50.0, -50.0, 0.0), Vec3::new(50.0, -50.0, 0.0), Vec3::new(50.0, 50.0, 0.0), Vec3::new(-50.0, 50.0, 0.0));
-        w.add(Surface { a, b, c, normal: Vec3::Z, flags: 0, ai_type: 0 });
-        w.add(Surface { a, b: c, c: d, normal: Vec3::Z, flags: 0, ai_type: 0 });
+        w.add(Surface { a, b, c, normal: Vec3::Z, flags: 0, ai_type: 0, spo: None });
+        w.add(Surface { a, b: c, c: d, normal: Vec3::Z, flags: 0, ai_type: 0, spo: None });
         // a wall at x = 5 facing −X
         let (e, f, g, h) = (Vec3::new(5.0, -50.0, 0.0), Vec3::new(5.0, 50.0, 0.0), Vec3::new(5.0, 50.0, 10.0), Vec3::new(5.0, -50.0, 10.0));
-        w.add(Surface { a: e, b: g, c: f, normal: -Vec3::X, flags: 0, ai_type: 0 });
-        w.add(Surface { a: e, b: h, c: g, normal: -Vec3::X, flags: 0, ai_type: 0 });
+        w.add(Surface { a: e, b: g, c: f, normal: -Vec3::X, flags: 0, ai_type: 0, spo: None });
+        w.add(Surface { a: e, b: h, c: g, normal: -Vec3::X, flags: 0, ai_type: 0, spo: None });
         w
     }
 
@@ -624,14 +627,14 @@ mod tests {
     fn ramp(degrees: f32) -> CollisionWorld {
         let mut w = CollisionWorld::default();
         let (a, b, c, d) = (Vec3::new(-50.0, -50.0, 0.0), Vec3::new(2.0, -50.0, 0.0), Vec3::new(2.0, 50.0, 0.0), Vec3::new(-50.0, 50.0, 0.0));
-        w.add(Surface { a, b, c, normal: Vec3::Z, flags: 0, ai_type: 0 });
-        w.add(Surface { a, b: c, c: d, normal: Vec3::Z, flags: 0, ai_type: 0 });
+        w.add(Surface { a, b, c, normal: Vec3::Z, flags: 0, ai_type: 0, spo: None });
+        w.add(Surface { a, b: c, c: d, normal: Vec3::Z, flags: 0, ai_type: 0, spo: None });
         let (t, rise) = (degrees.to_radians().tan(), 20.0);
         let (e, f) = (Vec3::new(2.0 + rise / t, -50.0, rise), Vec3::new(2.0 + rise / t, 50.0, rise));
         let normal = (f - c).cross(e - c).normalize();
         let normal = if normal.z < 0.0 { -normal } else { normal };
-        w.add(Surface { a: b, b: e, c: f, normal, flags: 0, ai_type: 0 });
-        w.add(Surface { a: b, b: f, c, normal, flags: 0, ai_type: 0 });
+        w.add(Surface { a: b, b: e, c: f, normal, flags: 0, ai_type: 0, spo: None });
+        w.add(Surface { a: b, b: f, c, normal, flags: 0, ai_type: 0, spo: None });
         w
     }
 
@@ -749,8 +752,8 @@ mod tests {
         let mut world = CollisionWorld::default();
         // small platform: x in [-2, 2], y in [-2, 2], z = 0
         let (a, b, c, d) = (Vec3::new(-2.0, -2.0, 0.0), Vec3::new(2.0, -2.0, 0.0), Vec3::new(2.0, 2.0, 0.0), Vec3::new(-2.0, 2.0, 0.0));
-        world.add(Surface { a, b, c, normal: Vec3::Z, flags: 0, ai_type: 0 });
-        world.add(Surface { a, b: c, c: d, normal: Vec3::Z, flags: 0, ai_type: 0 });
+        world.add(Surface { a, b, c, normal: Vec3::Z, flags: 0, ai_type: 0, spo: None });
+        world.add(Surface { a, b: c, c: d, normal: Vec3::Z, flags: 0, ai_type: 0, spo: None });
         let mv = Move { collision: &world, mechanics: card(mech::GRAVITY | mech::NEVER_FALL, 25.0, [0.0; 3]), dt: 1.0 / 60.0, exclude_actor: None };
         let mut motion = Motion { on_ground: true, ..Default::default() };
         let (mut t, mut v) = (Mat4::IDENTITY, Vec3::ZERO);
@@ -768,16 +771,16 @@ mod tests {
         let mut world = CollisionWorld::default();
         // climbable wall at x = 2 facing -X
         let (e, f, g, h) = (Vec3::new(2.0, -5.0, 0.0), Vec3::new(2.0, 5.0, 0.0), Vec3::new(2.0, 5.0, 5.0), Vec3::new(2.0, -5.0, 5.0));
-        world.add(Surface { a: e, b: g, c: f, normal: -Vec3::X, flags: surface::CLIMBABLE_WALL, ai_type: 0 });
-        world.add(Surface { a: e, b: h, c: g, normal: -Vec3::X, flags: surface::CLIMBABLE_WALL, ai_type: 0 });
+        world.add(Surface { a: e, b: g, c: f, normal: -Vec3::X, flags: surface::CLIMBABLE_WALL, ai_type: 0, spo: None });
+        world.add(Surface { a: e, b: h, c: g, normal: -Vec3::X, flags: surface::CLIMBABLE_WALL, ai_type: 0, spo: None });
         // hangable ceiling at z = 2.5 facing -Z
         let (a, b, c, d) = (Vec3::new(-5.0, -5.0, 2.5), Vec3::new(5.0, -5.0, 2.5), Vec3::new(5.0, 5.0, 2.5), Vec3::new(-5.0, 5.0, 2.5));
-        world.add(Surface { a, b: c, c: b, normal: -Vec3::Z, flags: surface::HANGABLE_CEILING, ai_type: 0 });
-        world.add(Surface { a, b: d, c, normal: -Vec3::Z, flags: surface::HANGABLE_CEILING, ai_type: 0 });
+        world.add(Surface { a, b: c, c: b, normal: -Vec3::Z, flags: surface::HANGABLE_CEILING, ai_type: 0, spo: None });
+        world.add(Surface { a, b: d, c, normal: -Vec3::Z, flags: surface::HANGABLE_CEILING, ai_type: 0, spo: None });
         // grabbable ledge in front (-Y = 2) at z = 1.9
         let (la, lb, lc, ld) = (Vec3::new(-2.0, -3.0, 1.9), Vec3::new(2.0, -3.0, 1.9), Vec3::new(2.0, -1.5, 1.9), Vec3::new(-2.0, -1.5, 1.9));
-        world.add(Surface { a: la, b: lb, c: lc, normal: Vec3::Z, flags: surface::GRABBABLE_LEDGE, ai_type: 0 });
-        world.add(Surface { a: la, b: lc, c: ld, normal: Vec3::Z, flags: surface::GRABBABLE_LEDGE, ai_type: 0 });
+        world.add(Surface { a: la, b: lb, c: lc, normal: Vec3::Z, flags: surface::GRABBABLE_LEDGE, ai_type: 0, spo: None });
+        world.add(Surface { a: la, b: lc, c: ld, normal: Vec3::Z, flags: surface::GRABBABLE_LEDGE, ai_type: 0, spo: None });
         let body = Body {
             spheres: vec![
                 BodySphere { centre: Vec3::new(0.0, 0.0, 0.8), radius: 0.8, flags: 0x4001 },
@@ -801,8 +804,8 @@ mod tests {
         // Grate wall at x = 2 facing -X with flags = 0x0018 (WALL | PASS_PROJECTILE)
         let flags = surface::WALL | surface::PASS_PROJECTILE;
         let (e, f, g, h) = (Vec3::new(2.0, -5.0, 0.0), Vec3::new(2.0, 5.0, 0.0), Vec3::new(2.0, 5.0, 5.0), Vec3::new(2.0, -5.0, 5.0));
-        world.add(Surface { a: e, b: g, c: f, normal: -Vec3::X, flags, ai_type: 0 });
-        world.add(Surface { a: e, b: h, c: g, normal: -Vec3::X, flags, ai_type: 0 });
+        world.add(Surface { a: e, b: g, c: f, normal: -Vec3::X, flags, ai_type: 0, spo: None });
+        world.add(Surface { a: e, b: h, c: g, normal: -Vec3::X, flags, ai_type: 0, spo: None });
 
         // Regular character (without SPIDER/SHOOT) is stopped at the barrier
         let mv_char = Move { collision: &world, mechanics: card(0, 0.0, [0.0; 3]), dt: 1.0 / 60.0, exclude_actor: None };

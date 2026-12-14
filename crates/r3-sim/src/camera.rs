@@ -380,6 +380,37 @@ impl World {
         self.has_active_boss()
     }
 
+    /// Clears any camera target actor reference pointing to `actor` (e.g. when
+    /// `KillPerso` ends an always-pool Shock Rocket fist so the next normal
+    /// punch reusing that slot does not hijack the camera).
+    pub(crate) fn clear_camera_target_if(&mut self, actor: ActorId) {
+        if self.camera.layers[0].target_actor == Some(actor) {
+            self.camera.layers[0].target_actor = None;
+        }
+        if self.camera.layers[1].target_actor == Some(actor) {
+            self.camera.layers[1].target_actor = None;
+        }
+        if self.camera.saved.target_actor == Some(actor) {
+            self.camera.saved.target_actor = None;
+        }
+    }
+
+    /// True when `actor` is a `YAM_Poing` fist that is NOT currently flying as
+    /// a player-guided Shock Rocket (`Boolean_3 == false`). Normal thrown fists
+    /// must never hijack the camera even if a stale `Cam_ChangeTgtPerso` from a
+    /// previous Shock Rocket left the fist's always-pool slot targeted.
+    fn is_non_rocket_fist(&self, actor: ActorId) -> bool {
+        let Some(a) = self.actors.get(actor) else {
+            return false;
+        };
+        let is_poing = a.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("YAM_Poing"));
+        if !is_poing {
+            return false;
+        }
+        let is_rocket = a.mind.as_ref().and_then(|m| m.vars.get(3)).is_some_and(Value::truthy);
+        !is_rocket
+    }
+
     /// True when the camera is under cutscene, cutaway, Shock Rocket, bossfight,
     /// or auto-flight control (`cinemascope`, an active `StartCine`, `StdCamer`
     /// `NO_AI`, a non-Rayman main actor, a scripted cutaway targeting another
@@ -409,7 +440,7 @@ impl World {
             // Non-cinemascope scripted cutaway targeting another actor (e.g.
             // `SET_GenCamera_Exit0` following Bégoniax fleeing out the arena gate).
             if let Some(tgt) = self.camera.layers[1].target_actor {
-                if tgt != a && self.actors.get(tgt).is_some_and(|t| t.active) {
+                if tgt != a && self.actors.get(tgt).is_some_and(|t| t.active) && !self.is_non_rocket_fist(tgt) {
                     return true;
                 }
             }
@@ -443,7 +474,7 @@ impl World {
                 return true;
             }
             if let Some(tgt) = self.camera.layers[1].target_actor {
-                if tgt != a && self.actors.get(tgt).is_some_and(|t| t.active) {
+                if tgt != a && self.actors.get(tgt).is_some_and(|t| t.active) && !self.is_non_rocket_fist(tgt) {
                     return true;
                 }
             }
@@ -482,7 +513,10 @@ impl World {
     /// Target point computed from the camera's target actor and `shift_target`.
     fn compute_cam_target(&self) -> Vec3 {
         let p = &self.camera.layers[1];
-        let who = p.target_actor.or(self.main_actor);
+        let who = p
+            .target_actor
+            .filter(|&t| self.actors.get(t).is_some_and(|a| a.active) && !self.is_non_rocket_fist(t))
+            .or(self.main_actor);
         match who {
             Some(a) => {
                 let actor = &self.actors[a];
@@ -500,7 +534,11 @@ impl World {
         let dist = ((p.dist_min + p.dist_max) * 0.5).clamp(p.bound_dist_min.max(0.5), p.bound_dist_max.max(1.0));
         let behind = if let Some((axis, _)) = p.ref_axis {
             Vec3::new(axis.x, axis.y, 0.0).normalize_or(Vec3::Y)
-        } else if let Some(a) = p.target_actor.or(self.main_actor) {
+        } else if let Some(a) = p
+            .target_actor
+            .filter(|&t| self.actors.get(t).is_some_and(|a| a.active) && !self.is_non_rocket_fist(t))
+            .or(self.main_actor)
+        {
             let f = self.actors[a].sighting();
             -Vec3::new(f.x, f.y, 0.0).normalize_or(Vec3::Y)
         } else {

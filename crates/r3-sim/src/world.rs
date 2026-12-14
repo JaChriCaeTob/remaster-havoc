@@ -115,11 +115,24 @@ pub struct GameInit {
     pub always_active: bool,
     /// The custom bits it starts with.
     pub custom_bits: u64,
+    /// Whether the character has a `perso->dynam` dynamics block (`0x45d78d`).
+    /// Actors without one (e.g. `MIC_mGlobAccessoire` markers/bubbles) never run
+    /// gravity or collision mechanics even if their animation state carries gravity.
+    pub has_dynamics: bool,
 }
 
 impl Default for GameInit {
     fn default() -> GameInit {
-        GameInit { hit_points: 1, hit_points_max: 1, hit_points_limit: 1, hit_points_init: (1, 1), too_far: 0.0, always_active: false, custom_bits: 0 }
+        GameInit {
+            hit_points: 1,
+            hit_points_max: 1,
+            hit_points_limit: 1,
+            hit_points_init: (1, 1),
+            too_far: 0.0,
+            always_active: false,
+            custom_bits: 0,
+            has_dynamics: true,
+        }
     }
 }
 
@@ -459,6 +472,9 @@ pub struct Actor {
     pub mind: Option<MindState>,
     /// What of it touches the level, and how it moves.
     pub body: Option<Body>,
+    /// Whether `perso->dynam != NULL` (`0x45d78d`); actors without a dynamics
+    /// component skip gravity/mechanics in `move_actor`.
+    pub has_dynamics: bool,
     pub motion: Motion,
     /// Where it was before the last tick, for drawing between ticks.
     pub prev_transform: Mat4,
@@ -466,6 +482,10 @@ pub struct Actor {
     /// last handled (`stdGame+0x14`, queried by `IsAlreadyHandled` and reset by
     /// `ForcePersoHandling`).
     pub(crate) last_handled_frame: u64,
+    /// Think cadence set by `SetBrainComputeFrequency(n)` (1 = every frame,
+    /// `n > 1` = every `n`-th frame so sound emitters/turtles run at authored pace).
+    pub(crate) brain_freq: u16,
+    pub(crate) brain_tick: u16,
     /// What it is put back to when generated.
     start: Start,
 }
@@ -661,6 +681,10 @@ pub struct World {
     pub(crate) sectors: Vec<r3_data::level::sector::Sector>,
     /// Current non-virtual sector containing `main_actor`.
     pub(crate) current_sector: Option<NodeId>,
+    /// World transforms of all scene-graph SuperObjects (including static IPOs
+    /// not in `spos`), so `GetSPOCoordinates` / `GetSPOSighting` resolve
+    /// `GetSPO_GetCollidedSPO` for static level ledges as well as moving SPOs.
+    pub(crate) static_spos: HashMap<Ptr, Mat4>,
     /// Actors rescheduled by `ForcePersoHandling` to run again after the main
     /// mind pass on the current frame.
     pub(crate) deferred_minds: Vec<ActorId>,
@@ -749,6 +773,7 @@ impl World {
                 too_far: info.too_far as f32,
                 always_active: info.flags & 0x40 != 0 || level.header.always_active.contains(&data),
                 custom_bits: info.custom_bits,
+                has_dynamics: info.dynamics.is_some(),
             };
             actors.push(ActorInit {
                 active: !inactive,
@@ -865,9 +890,15 @@ impl World {
     /// Reads what the physics needs: the level's collision meshes, the
     /// characters' bodies and the names of the input actions.
     fn attach_physics(&mut self, level: &Level) {
+        let mut node_spo: HashMap<NodeId, Ptr> = HashMap::with_capacity(level.scene.nodes.len());
+        self.static_spos.clear();
+        for (idx, n) in level.scene.nodes.iter().enumerate() {
+            node_spo.insert(idx, n.at);
+            self.static_spos.insert(n.at, Mat4::from_cols_array_2d(&level.scene.world_transform(idx)));
+        }
         match Collision::read(level) {
             Ok(c) => {
-                self.collision = CollisionWorld::new(&c, &self.spo_of_node);
+                self.collision = CollisionWorld::new(&c, &self.spo_of_node, &node_spo);
                 let actor_of_node: HashMap<NodeId, usize> = self
                     .actors
                     .iter()
@@ -1088,9 +1119,12 @@ impl World {
                 start: Start { state: init.state, custom_bits: init.game.custom_bits },
                 mind,
                 body: None,
+                has_dynamics: init.game.has_dynamics,
                 motion: Motion::default(),
                 prev_transform: init.transform,
                 last_handled_frame: 0,
+                brain_freq: 1,
+                brain_tick: 0,
             });
         }
         let main_actor = actors.iter().position(|a| a.name.eq_ignore_ascii_case("rayman")).or_else(|| actors.iter().position(|a| a.family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("rayman"))));
@@ -1157,6 +1191,7 @@ impl World {
             engine_frozen_by: None,
             sectors: Vec::new(),
             current_sector: None,
+            static_spos: HashMap::new(),
             deferred_minds: Vec::new(),
         }
     }
@@ -1271,6 +1306,10 @@ impl World {
         a.active = true;
         a.set_position(at);
         a.speed = Vec3::ZERO;
+        a.scale = Vec3::ONE;
+        a.spo_flags = 0;
+        a.brain_freq = 1;
+        a.brain_tick = 0;
         a.state = a.start.state;
         a.frame = 0.0;
         a.sub_anims.clear();
@@ -1333,8 +1372,11 @@ impl World {
         true
     }
 
-    /// Whether a character's dynamics/mechanics run this tick (`0x45d8d7`).
+    /// Whether a character's dynamics/mechanics run this tick (`0x45d8d7`, `0x45d78d`).
     fn dynamics_enabled(&self, a: ActorId) -> bool {
+        if !self.actors[a].has_dynamics {
+            return false;
+        }
         let bits = self.actors[a].custom_bits;
         if bits & custom_bits::NO_MECHANICS != 0 || (bits & custom_bits::FROZEN_PAIR) == custom_bits::FROZEN_PAIR {
             return false;
@@ -1422,8 +1464,21 @@ impl World {
                     _ => self.actors[a].slot.is_none() && self.actors[a].data.file != r3_data::level::memory::FileId::Fix,
                 };
                 if in_pass && self.actors[a].mind.is_some() && self.actors[a].active && self.awake(a) {
-                    self.actors[a].last_handled_frame = self.clock.frame;
-                    self.run_mind(&ai, a);
+                    let freq = self.actors[a].brain_freq;
+                    let run_now = if freq <= 1
+                        || self.actors[a].collider.as_ref().is_some_and(|c| c.hit)
+                        || self.actors[a].mind.as_ref().is_some_and(|m| m.turns == 0)
+                    {
+                        true
+                    } else {
+                        let tick = self.actors[a].brain_tick;
+                        self.actors[a].brain_tick = tick.wrapping_add(1) % freq;
+                        tick == 0
+                    };
+                    if run_now {
+                        self.actors[a].last_handled_frame = self.clock.frame;
+                        self.run_mind(&ai, a);
+                    }
                 }
             }
         }
@@ -1637,6 +1692,7 @@ impl World {
                     zdm_flags: body.spheres.first().map_or(0, |s| s.flags),
                     ai_type: 0,
                     mover: None,
+                    spo: None,
                 });
             }
         }

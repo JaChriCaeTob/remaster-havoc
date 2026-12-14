@@ -1133,6 +1133,7 @@ fn zdm_conditions_hands_point_and_climbing_stick_work() {
         zdm_flags: 0x0008,
         ai_type: 0,
         mover: Some(0),
+        spo: None,
     });
     w.actors[0].motion.report.wall = Some(Touch {
         point: Vec3::ZERO,
@@ -1141,6 +1142,7 @@ fn zdm_conditions_hands_point_and_climbing_stick_work() {
         zdm_flags: 0,
         ai_type: 0,
         mover: None,
+        spo: None,
     });
     w.actors[0].motion.report.ceiling = Some(Touch {
         point: Vec3::ZERO,
@@ -1149,6 +1151,7 @@ fn zdm_conditions_hands_point_and_climbing_stick_work() {
         zdm_flags: 0,
         ai_type: 0,
         mover: None,
+        spo: None,
     });
     w.input.stick = [0.0, 1.0];
     ticks(&mut w, 1);
@@ -2048,5 +2051,41 @@ fn set_full_perso_orientation_mode_2_levels_pitched_swimmer_and_boss_cameras() {
     cv[30] = Value::Int(0);
     w.camera.forced_ref_axis_active = false;
     assert!(!w.is_boss_camera_active());
+    assert!(!w.is_camera_scripted());
+}
+
+#[test]
+fn non_rocket_fist_never_hijacks_camera_and_brain_freq_throttles() {
+    let body = vec![
+        proc("SetBrainComputeFrequency", vec![int(4)]),
+        op("Operator_PlusAffect", vec![var(0), int(1)]),
+    ];
+    let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Int]);
+    ticks(&mut w, 12);
+    // Turn 1 runs immediately; then once every 4 ticks -> 3 thoughts in 12 ticks.
+    let thoughts = w.actors[0].mind.as_ref().unwrap().vars[0].int();
+    assert!((3..=4).contains(&thoughts), "SetBrainComputeFrequency(4) should throttle 12 ticks to ~3 thoughts (got {thoughts})");
+
+    // Non-rocket `YAM_Poing` (Boolean_3 == false) as leftover camera target must NOT
+    // count as scripted camera, and killing the fist clears `target_actor`.
+    w.actors[0].name = "Rayman".to_owned();
+    w.main_actor = Some(0);
+    let mut fist = w.actors[0].clone();
+    fist.name = "Alw_Poing_I1".to_owned();
+    fist.model = Some("YAM_Poing".to_owned());
+    fist.data = ptr(0x300);
+    fist.mind.as_mut().unwrap().vars = vec![Value::Int(0); 8];
+    w.actors.push(fist);
+    w.by_data.insert(ptr(0x300), 1);
+    w.camera.updated = true;
+    w.camera.layers[1].target_actor = Some(1);
+    assert!(!w.is_camera_scripted(), "normal non-rocket YAM_Poing fist must not hijack camera");
+    // When Shock Rocket is active (`Boolean_3 == true`), camera DOES follow the rocket!
+    w.actors[1].mind.as_mut().unwrap().vars[3] = Value::Int(1);
+    assert!(w.is_camera_scripted(), "active Shock Rocket fist (Boolean_3=1) must drive camera");
+    // Killing the rocket fist clears the camera target and releases camera control.
+    w.actors[1].active = false;
+    w.clear_camera_target_if(1);
+    assert_eq!(w.camera.layers[1].target_actor, None, "killing fist must clear camera target");
     assert!(!w.is_camera_scripted());
 }

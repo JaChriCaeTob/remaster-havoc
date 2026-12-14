@@ -178,12 +178,13 @@ clarity = 0.40
 waves = 0.46
 color = "#2ee420"
 
-# Land of the Livid Dead surface shimmer (moor_00, moor_30)
+# Land of the Livid Dead shallow waterfall pools & surface shimmer (moor_00, moor_30)
 [[material]]
 texture = "lande/lan_waterfx.gf"
 kind = "water"
-clarity = 2.6
-waves = 0.45
+clarity = 0.80
+waves = 0.58
+color = "#3294c6"
 
 # the tower's pool (tower_30)
 [[material]]
@@ -793,3 +794,12 @@ transparency = 0.66
 bump = 0.56
 specular = 1.10
 scale = 2.1
+
+# Globox plum-juice bouncy bubbles: iridescent oil-film soap-bubble glass with dispersion
+[[material]]
+texture = 'sfx/bullealcool_ad.gf'
+kind = 'bubble'
+ior = 1.36
+iridescence = 1.25
+dispersion = 0.68
+specular = 1.65

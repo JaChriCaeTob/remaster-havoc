@@ -171,11 +171,17 @@ impl MixerState {
         if self.user.muted || self.fast_forward_muted {
             return 0.0;
         }
+        if cat == SoundCategory::Jingle {
+            // Gameplay jingles (powerup pickup/run-out `Play_MJ_Rm_01PowerDown`,
+            // cage fanfares) must remain audible even when scripts fade the
+            // Music bus or the player lowers music relative to SFX.
+            return (self.user.master * self.user.sfx.max(self.user.music)).clamp(0.0, 2.0);
+        }
         let user_cat = match cat {
-            SoundCategory::Music | SoundCategory::Jingle => self.user.music,
+            SoundCategory::Music => self.user.music,
             SoundCategory::Ambiance => self.user.music * 0.85,
             SoundCategory::Voice => self.user.voice,
-            SoundCategory::Sound | SoundCategory::Menu => self.user.sfx,
+            SoundCategory::Sound | SoundCategory::Menu | SoundCategory::Jingle => self.user.sfx,
         };
         (self.user.master * user_cat * self.script_volumes[Self::cat_index(cat)]).clamp(0.0, 2.0)
     }
@@ -839,12 +845,18 @@ impl AudioEngine {
                     0
                 };
 
+                // `Play_RSb_TimerOffAlert01` (0x000b0046) is Rayman's 2-second
+                // suit-powerup run-out alert: play it as a 2D HUD alert so camera
+                // distance never attenuates it into silence.
+                let is_timer_alert = event_id == 0x000b_0046;
                 let req = DecodeRequest {
                     handle,
                     category,
                     resolved,
                     actor,
-                    position: matches!(category, SoundCategory::Sound).then_some(position).flatten(),
+                    position: (matches!(category, SoundCategory::Sound) && !is_timer_alert)
+                        .then_some(position)
+                        .flatten(),
                     rolloff,
                     voice_gen,
                 };
@@ -975,11 +987,17 @@ fn build_voice(
                 }
             },
         };
+        let is_timer_alert = req.resolved.event_id == 0x000b_0046;
+        // `RSb_TimerOffAlert01` is recorded at -31 dB RMS with flags=0x14 (non-looping)
+        // even though it is stopped by `Stop_RSb_TimerOffAlert01` (0x000b0047) after 2s.
+        // Boost to match normal SFX level and loop cleanly until stopped.
+        let gain_linear = if is_timer_alert { seg.gain_linear * 3.0 } else { seg.gain_linear };
+        let seg_looping = (seg.looping || is_timer_alert) && req.category != SoundCategory::Voice;
         playlist.push(PlaylistSegment {
             wav_uuid: seg.wav_uuid,
             audio,
-            gain_linear: seg.gain_linear,
-            looping: seg.looping && req.category != SoundCategory::Voice,
+            gain_linear,
+            looping: seg_looping,
         });
     }
     if playlist.is_empty() {

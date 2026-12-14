@@ -636,8 +636,15 @@ impl World {
                 let a = &mut self.actors[me];
                 a.custom_bits = (a.custom_bits & !mask) | (values & mask);
             }
-            // how often a mind thinks is a saving the original needed; every mind thinks every tick here
-            "SetBrainComputeFrequency" | "SetLightComputeFrequency" => {}
+            "SetBrainComputeFrequency" => {
+                let freq = arg(0).int().clamp(1, u16::MAX as i32) as u16;
+                self.actors[me].brain_freq = freq;
+                // We are already thinking this frame, so schedule the next
+                // thought `freq` frames from now (a subsequent `ChangeMyComport`
+                // still resets `brain_tick = 0` so the new rule runs right away).
+                self.actors[me].brain_tick = if freq > 1 { 1 } else { 0 };
+            }
+            "SetLightComputeFrequency" => {}
             "SetMainActor" => {
                 if let Some(a) = self.arg_actor(&args, 0) {
                     self.main_actor = Some(a);
@@ -702,6 +709,7 @@ impl World {
             "KillPerso" | "KillPersoAndClearVariable" | "DeletePersoFromGame" => {
                 if let Some(a) = self.arg_actor(&args, 0) {
                     self.reset_cheap_lists_of(a);
+                    self.clear_camera_target_if(a);
                     self.actors[a].active = false;
                     self.sound.stop_actor(a);
                 }
@@ -709,6 +717,7 @@ impl World {
             "DesactivateObject" => {
                 if let Some(a) = self.arg_actor(&args, 0).or(Some(me)) {
                     self.reset_cheap_lists_of(a);
+                    self.clear_camera_target_if(a);
                     self.actors[a].active = false;
                     self.sound.stop_actor(a);
                 }
@@ -839,6 +848,7 @@ impl World {
     /// Puts a character in other behaviours. `None` leaves one as it is.
     pub fn change_comport(&mut self, a: ActorId, rule: Option<Option<Ptr>>, reflex: Option<Option<Ptr>>) {
         let Some(mind) = self.actors[a].mind.as_mut() else { return };
+        let reset_tick = rule.is_some();
         if let Some(rule) = rule {
             mind.prev_rule = mind.rule;
             mind.rule = rule;
@@ -852,6 +862,9 @@ impl World {
             mind.changes[1] += 1;
         }
         mind.switches += 1;
+        if reset_tick {
+            self.actors[a].brain_tick = 0;
+        }
     }
 
     // ---- fields

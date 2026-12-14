@@ -52,6 +52,8 @@ struct VertexIn {
     @location(2) uv0: vec2<f32>,
     @location(3) uv1: vec2<f32>,
     @location(4) weights: vec2<f32>,
+    @location(5) wind: vec4<f32>,
+    @location(6) normal: vec3<f32>,
 };
 
 struct VertexOut {
@@ -59,6 +61,7 @@ struct VertexOut {
     @location(0) color: vec4<f32>,
     @location(1) uv0: vec2<f32>,
     @location(2) world: vec3<f32>,
+    @location(3) normal: vec3<f32>,
 };
 
 @vertex
@@ -68,6 +71,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.color = v.color;
     out.uv0 = v.uv0;
     out.world = v.position;
+    out.normal = v.normal;
     return out;
 }
 
@@ -288,6 +292,95 @@ fn shade_acid(
     return vec4<f32>(out_rgb, solid_alpha);
 }
 
+// Triplanar vertical-falling gradient noise sampled purely from continuous world
+// coordinates (X,Z) and (Y,Z) blended by the smooth normal so curved waterfall
+// quads NEVER exhibit diagonal triangle seams.
+fn fall_noised(world: vec3<f32>, wx: f32, wy: f32, fx: f32, fz: f32, z_off: f32, warp: vec2<f32>) -> vec3<f32> {
+    let a = noised(vec2<f32>(world.x * fx + warp.x, world.z * fz + z_off + warp.y));
+    let b = noised(vec2<f32>(world.y * fx + warp.x + 17.3, world.z * fz + z_off + warp.y));
+    return a * wx + b * wy;
+}
+
+// Swirling, aerated waterfall curtain for steep/vertical water surfaces
+// (`abs(n_smooth.z) < 0.68`), avoiding the flat horizontal-plane stretching and
+// harsh triangle-facet seams of pond water.
+fn shade_waterfall(
+    in: VertexOut,
+    t: f32,
+    n_smooth: vec3<f32>,
+    view: vec3<f32>,
+    original: vec3<f32>,
+    footprint: f32,
+    below: f32,
+    thickness: f32,
+) -> vec4<f32> {
+    // Smooth horizontal normal & tangent from interpolated vertex normal (zero
+    // per-triangle discontinuity across non-planar waterfall quads).
+    let horiz_n = normalize(vec3<f32>(n_smooth.x, n_smooth.y, 0.0) + vec3<f32>(1e-4, 0.0, 0.0));
+    let across = vec3<f32>(-horiz_n.y, horiz_n.x, 0.0);
+    let ax = abs(horiz_n.y);
+    let ay = abs(horiz_n.x);
+    let w_sum = max(ax * ax + ay * ay, 1e-4);
+    let wx = (ax * ax) / w_sum;
+    let wy = (ay * ay) / w_sum;
+    let fall_speed = 6.2;
+
+    // Multi-layered domain-warped vertical falling streams (stretched vertically
+    // to read as fast rushing water sheets rather than static clouds).
+    let warp_n = fall_noised(in.world, wx, wy, 0.36, 0.14, t * 1.65, vec2<f32>(0.0));
+    let vis2 = 1.0 - smoothstep(0.14, 0.45, footprint);
+    let vis3 = 1.0 - smoothstep(0.06, 0.24, footprint);
+    let n1 = fall_noised(in.world, wx, wy, 0.72, 0.20, t * fall_speed * 0.24, vec2<f32>(warp_n.x * 0.55, 0.0));
+    let n2 = fall_noised(in.world, wx, wy, 1.55, 0.38, t * fall_speed * 0.42 + 13.7, vec2<f32>(-warp_n.y * 0.35, 0.0)) * vis2;
+    let n3 = fall_noised(in.world, wx, wy, 3.10, 0.72, t * fall_speed * 0.64 - 5.3, vec2<f32>(warp_n.z * 0.22, 0.0)) * vis3;
+
+    // Aerated white-water streaks & mist ribbons flowing straight down.
+    let stream_base = n1.x * 0.5 + 0.5;
+    let fine_streaks = (n2.x * 0.6 + n3.x * 0.4) * 0.5 + 0.5;
+    let ridge1 = pow(clamp(1.0 - abs(n1.x) * 2.0, 0.0, 1.0), 2.1);
+    let ridge2 = pow(clamp(1.0 - abs(n2.x) * 2.3, 0.0, 1.0), 2.5) * vis2;
+    let streak_foam = clamp(ridge1 * 0.52 + ridge2 * 0.48 + smoothstep(0.56, 0.86, stream_base * 0.62 + fine_streaks * 0.38) * 0.52, 0.0, 1.0);
+
+    // Extra billowing churn where the curtain meets rock ledges or the splash pool below.
+    let impact_foam = (1.0 - smoothstep(0.0, 1.45, below)) * smoothstep(0.0, 0.04, below);
+    let splash_churn = impact_foam * (0.58 + 0.42 * fine_streaks);
+    let foam = clamp(streak_foam * 0.68 + splash_churn * 0.85, 0.0, 0.96);
+
+    // Smooth curved normal perturbation along the curtain tangent & vertical axis.
+    let du = (n1.y * 0.30 + n2.y * 0.18 + n3.y * 0.11);
+    let dv = (n1.z * 0.14 + n2.z * 0.09);
+    let normal = normalize(horiz_n + across * (-du * 0.60) + vec3<f32>(0.0, 0.0, -dv * 0.40));
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+    let fresnel = clamp(0.10 + 0.72 * pow(1.0 - ndv, 3.2), 0.10, 0.82);
+
+    // Sparkling specular glints dancing down the aerated water ridges.
+    let light_dir = normalize(vec3<f32>(0.32, 0.24, 0.91));
+    let half_v = normalize(light_dir + view);
+    let ndh = max(dot(normal, half_v), 0.0);
+    let sparkle = (pow(ndh, 96.0) * 0.95 + pow(ndh, 24.0) * 0.24) * (0.45 + 0.55 * streak_foam);
+
+    // Luminous turquoise/cerulean falling water body -> airy sunlit cyan-white foam.
+    let light = max(in.color.rgb, vec3<f32>(0.42, 0.50, 0.62));
+    let deep_aqua = mix(material.water.rgb * 0.68, vec3<f32>(0.10, 0.44, 0.68), 0.55);
+    let bright_aqua = mix(material.water.rgb * 1.25, vec3<f32>(0.34, 0.76, 0.92), 0.55);
+    let orig_lum = dot(original, vec3<f32>(0.333));
+    let tex_hint = mix(0.92, 1.12, clamp(orig_lum, 0.0, 1.0));
+    let water_body = mix(deep_aqua, bright_aqua, clamp(stream_base * 0.7 + fine_streaks * 0.3, 0.0, 1.0)) * light * tex_hint;
+
+    let sky_tint = max(mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5), vec3<f32>(0.36, 0.54, 0.74));
+    let foam_col = mix(vec3<f32>(0.78, 0.92, 0.98), vec3<f32>(0.97, 0.99, 1.0), streak_foam) * (0.55 + 0.55 * light);
+
+    let depth_body = clamp(1.0 - exp(-thickness / 2.2), 0.42, 0.88);
+    let body_rgb = mix(water_body, sky_tint * 0.95, fresnel * 0.44);
+    var rgb = mix(body_rgb, foam_col, foam) + vec3<f32>(0.88, 0.97, 1.0) * sparkle;
+
+    // Translucent in clear troughs so rocks behind peek through, opaque on white foam crests.
+    let alpha = clamp(mix(depth_body, 0.96, foam) + fresnel * 0.14, 0.48, 0.98);
+    var out_rgb = rgb * alpha;
+    out_rgb = mix(out_rgb, fog_tint(in.world) * alpha, fog_amount(in.world));
+    return vec4<f32>(out_rgb, alpha);
+}
+
 fn fog_amount(world: vec3<f32>) -> f32 {
     if (camera.fog_color.a == 0.0) {
         return 0.0;
@@ -397,6 +490,19 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (material.water2.y > 0.5) {
         return shade_acid(in, t, n_geo, view, flow, slope, ripple, footprint, below, thickness);
     }
+    var n_smooth = n_geo;
+    if (dot(in.normal, in.normal) > 0.001) {
+        n_smooth = normalize(in.normal);
+        if (dot(n_smooth, view) < 0.0) {
+            n_smooth = -n_smooth;
+        }
+    }
+    // Steep/vertical water meshes (waterfalls, cascades): use rushing vertical
+    // curtain shader blended cleanly into horizontal pond water on curved lips.
+    let fall_blend = 1.0 - smoothstep(0.32, 0.68, abs(n_smooth.z));
+    if (fall_blend > 0.98) {
+        return shade_waterfall(in, t, n_smooth, view, original, footprint, below, thickness);
+    }
     let transmit = exp(-thickness / clarity);
     let edge_soft = smoothstep(0.0, 0.06, below);
 
@@ -457,5 +563,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var rgb = (body * body_opacity * (1.0 - fresnel) + reflected * fresnel) * (1.0 - foam) + foam_color * foam + spec_color * spec * (1.0 - foam);
     let alpha = clamp(1.0 - through, 0.0, 1.0);
     rgb = mix(rgb, fog_tint(in.world) * alpha, fog_amount(in.world));
-    return vec4<f32>(rgb, alpha);
+    let flat_out = vec4<f32>(rgb, alpha);
+    if (fall_blend > 0.01) {
+        let fall_out = shade_waterfall(in, t, n_smooth, view, original, footprint, below, thickness);
+        return mix(flat_out, fall_out, fall_blend);
+    }
+    return flat_out;
 }

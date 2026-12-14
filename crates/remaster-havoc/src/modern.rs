@@ -85,6 +85,20 @@ pub struct GlassLook {
     pub scale: f32,
 }
 
+/// Iridescent soap/oil-film glassy bubble with chromatic RGB dispersion,
+/// swirling thin-film rainbow interference, and crisp Fresnel highlights.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BubbleLook {
+    /// Index of refraction for screen-space lensing (e.g. 1.33..1.45).
+    pub ior: f32,
+    /// Iridescent oil-film rainbow intensity (0..2).
+    pub iridescence: f32,
+    /// Chromatic RGB dispersion strength across refracted background (0..1).
+    pub dispersion: f32,
+    /// Specular highlight intensity multiplier.
+    pub specular: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModernLook {
     Water(WaterLook),
@@ -92,6 +106,7 @@ pub enum ModernLook {
     Cloth(ClothLook),
     Crystal(CrystalLook),
     Glass(GlassLook),
+    Bubble(BubbleLook),
 }
 
 #[derive(Deserialize)]
@@ -122,6 +137,7 @@ struct Entry {
     specular: Option<f32>,
     bump: Option<f32>,
     scale: Option<f32>,
+    iridescence: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -191,6 +207,12 @@ impl ModernMaterials {
                     bump: e.bump.unwrap_or(0.38).clamp(0.0, 1.5),
                     specular: e.specular.unwrap_or(1.25).clamp(0.0, 4.0),
                     scale: e.scale.unwrap_or(2.2).clamp(0.25, 16.0),
+                }),
+                "bubble" => ModernLook::Bubble(BubbleLook {
+                    ior: e.ior.unwrap_or(1.36).clamp(1.05, 2.0),
+                    iridescence: e.iridescence.unwrap_or(1.15).clamp(0.0, 2.0),
+                    dispersion: e.dispersion.unwrap_or(0.65).clamp(0.0, 1.0),
+                    specular: e.specular.unwrap_or(1.65).clamp(0.0, 4.0),
                 }),
                 other => {
                     log::warn!("{source}: {}: unknown kind {other:?}", e.texture);
@@ -298,5 +320,7 @@ mod tests {
         for tex in ["knagrott/kna_water01.gf", "knagrott/kna_waterfx.gf", "sfx/greenblob_waterfx.gf"] {
             assert!(matches!(builtin.get(tex), Some(ModernLook::Water(w)) if w.acid), "{tex} should be acid water");
         }
+        assert!(matches!(builtin.get("sfx/bullealcool_ad.gf"), Some(ModernLook::Bubble(_))), "Globox bubble should use bubble shader");
+        assert!(matches!(builtin.get("lande/lan_waterfx.gf"), Some(ModernLook::Water(_))), "moor waterfall pool should use water shader");
     }
 }

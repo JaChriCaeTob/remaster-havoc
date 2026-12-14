@@ -470,6 +470,100 @@ fn shade_crystal(in: VertexOut, view: vec3<f32>, dist: f32, n_geo: vec3<f32>, n_
     return vec4<f32>(rgb, 1.0);
 }
 
+// Mode 2 (`material.water2.x >= 1.5`) — Iridescent Oil-Film Soap Bubbles:
+// - Physical thin-film spectral interference (rainbow cyan/magenta/gold/emerald
+//   oil-slick bands swirling across the curved bubble surface with view angle)
+// - Curved screen-space lensing with strong chromatic RGB dispersion fringing
+// - Ultra-clear glassy center transitioning to a luminous iridescent Fresnel rim
+// - Dual crisp sky/studio window specular glints
+fn bubble_iridescence(opd_nm: f32) -> vec3<f32> {
+    // Physical RGB wavelengths in nanometers (650nm red, 532nm green, 460nm blue)
+    let phase = 6.2831853 * opd_nm / vec3<f32>(650.0, 532.0, 460.0);
+    let raw = 0.5 + 0.5 * cos(phase);
+    // Boost spectral purity so rainbow bands pop like a real soap/oil film
+    let luma = dot(raw, vec3<f32>(0.299, 0.587, 0.114));
+    return clamp(mix(vec3<f32>(luma), raw, 1.48), vec3<f32>(0.04), vec3<f32>(1.15));
+}
+
+fn shade_bubble(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
+    let t = camera.time.x;
+    let normal = n_smooth;
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+
+    let ior = max(material.crystal.x, 1.05);
+    let irid_strength = clamp(material.crystal.y, 0.0, 2.0);
+    let dispersion = clamp(material.crystal.z, 0.0, 1.0);
+    let spec_strength = material.crystal.w;
+
+    // Subtle organic swirling soap-film thickness across the sphere surface
+    let swirl_a = sin(normal.x * 4.2 + normal.z * 3.1 + t * 1.15) * cos(normal.y * 3.7 - t * 0.85);
+    let swirl_b = sin((normal.x - normal.y) * 6.5 - normal.z * 4.8 + t * 1.65) * 0.55;
+    let swirl_c = cos(in.world.x * 1.3 + in.world.y * 1.1 - in.world.z * 1.7 + t * 0.95) * 0.45;
+    let film_nm = 420.0 + (swirl_a * 165.0 + swirl_b * 95.0 + swirl_c * 75.0);
+
+    // Real thin-film optical path difference: 2 * n_film * d * cos(theta_t)
+    let n_film = 1.38;
+    let sin2_t = max(1.0 - ndv * ndv, 0.0) / (n_film * n_film);
+    let cos_t = sqrt(max(1.0 - sin2_t, 0.04));
+    let opd = 2.0 * n_film * film_nm * cos_t;
+    let irid = bubble_iridescence(opd);
+    // Secondary higher-order interference shimmer for rich oil-slick bands
+    let irid2 = bubble_iridescence(opd * 1.37 + 140.0);
+    let oil_film = mix(irid, irid2, 0.35);
+
+    // Physical Fresnel: ultra-clear center, bright glossy iridescent rim
+    let r0 = (ior - 1.0) / (ior + 1.0);
+    let f0 = r0 * r0;
+    let rim = pow(1.0 - ndv, 2.75);
+    let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - ndv, 3.6), f0, 0.92);
+
+    // Curved spherical screen-space lensing with strong chromatic RGB dispersion
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let refr_dir = refract(-view, normal, 1.0 / ior);
+    let bend = refr_dir + view;
+    let bend_screen = vec2<f32>(
+        dot(bend, pass_data.view_right.xyz),
+        -dot(bend, pass_data.view_up.xyz),
+    );
+    let dist_scale = clamp(0.14 / clamp(dist * 0.09, 0.45, 3.6), 0.012, 0.095);
+    let lens_offset = bend_screen * dist_scale * (0.65 + 1.15 * rim);
+    let disp = dispersion * 0.48;
+    let uv_r = clamp(screen_uv + lens_offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen_uv + lens_offset, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen_uv + lens_offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let refracted_bg = vec3<f32>(
+        textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0).r,
+        textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0).g,
+        textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
+    );
+
+    // Subtle plum-juice lavender/cyan tint inside the transmitted bubble
+    let sky_base = mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5);
+    let refl_dir = reflect(-view, normal);
+    let env_refl = studio_env(refl_dir, sky_base);
+
+    // Transmitted background gets faint oil-film tint in the center and richer
+    // chromatic oil-slick sheen near the curved silhouette rim
+    let center_tint = mix(vec3<f32>(1.0), mix(vec3<f32>(0.90, 0.95, 1.0), oil_film, 0.45), 0.22 + 0.30 * rim);
+    let transmitted = refracted_bg * center_tint;
+    let film_refl = env_refl * mix(vec3<f32>(0.85, 0.92, 1.0), oil_film * 1.45, clamp(irid_strength * 0.72, 0.0, 1.0));
+    let rim_glow = oil_film * rim * (0.48 * irid_strength);
+
+    // Dual crisp studio/sky specular glints (upper-right key + cool lower-left bounce)
+    let key_dir = normalize(view + pass_data.view_up.xyz * 0.58 + pass_data.view_right.xyz * 0.42);
+    let fill_dir = normalize(view - pass_data.view_up.xyz * 0.36 - pass_data.view_right.xyz * 0.52);
+    let h_key = normalize(key_dir + view);
+    let h_fill = normalize(fill_dir + view);
+    let spec_sharp = pow(max(dot(normal, h_key), 0.0), 220.0) * 2.8 + pow(max(dot(normal, h_key), 0.0), 38.0) * 0.38;
+    let spec_fill = pow(max(dot(normal, h_fill), 0.0), 110.0) * 1.15;
+    let spec_col = mix(vec3<f32>(1.0), oil_film, 0.25);
+    let specular = spec_col * (spec_sharp + spec_fill) * spec_strength;
+
+    var rgb = mix(transmitted, film_refl, clamp(fresnel * 0.72 + 0.06, 0.0, 0.86)) + rim_glow + specular;
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
+    return vec4<f32>(rgb, 1.0);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let to_eye = camera.eye.xyz - in.world;
@@ -490,6 +584,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
+    if (material.water2.x >= 1.5) {
+        return shade_bubble(in, view, dist, n_smooth);
+    }
     if (material.water2.x >= 0.5) {
         return shade_glass(in, view, dist, n_smooth);
     }

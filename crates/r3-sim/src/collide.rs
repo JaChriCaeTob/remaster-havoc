@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use glam::{Mat4, Vec3};
 use r3_data::level::collision::{flags, Collision};
+use r3_data::level::memory::Ptr;
 use r3_data::level::scene::NodeId;
 
 use crate::world::Spo;
@@ -31,6 +32,8 @@ pub struct Surface {
     pub flags: u16,
     /// What scripts see of the surface.
     pub ai_type: u32,
+    /// Scene SuperObject pointer of the static/moving object owning this surface.
+    pub spo: Option<Ptr>,
 }
 
 impl Surface {
@@ -80,6 +83,8 @@ pub struct Contact {
     pub ai_type: u32,
     /// The object that scripts move which the surface belongs to.
     pub mover: Option<usize>,
+    /// Scene SuperObject pointer of the surface's owner (`GetSPO_GetCollidedSPO`).
+    pub spo: Option<Ptr>,
 }
 
 impl Contact {
@@ -100,6 +105,7 @@ pub struct RayHit {
     pub distance: f32,
     pub flags: u16,
     pub ai_type: u32,
+    pub spo: Option<Ptr>,
 }
 
 #[derive(Debug)]
@@ -140,14 +146,17 @@ fn cell_of(p: Vec3) -> [i32; 3] {
 
 impl CollisionWorld {
     /// Places the level's collision meshes. `mover_of_node` says which
-    /// objects scripts move.
-    pub fn new(collision: &Collision, mover_of_node: &HashMap<NodeId, usize>) -> CollisionWorld {
+    /// objects scripts move; `spo_of_node` maps every scene node to its
+    /// SuperObject pointer so `GetSPO_GetCollidedSPO` resolves static ledges
+    /// as well as moving platforms.
+    pub fn new(collision: &Collision, mover_of_node: &HashMap<NodeId, usize>, spo_of_node: &HashMap<NodeId, Ptr>) -> CollisionWorld {
         let mut world = CollisionWorld::default();
         let mut movers: HashMap<usize, Vec<Surface>> = HashMap::new();
         for instance in &collision.instances {
             let Some(mesh) = collision.meshes.get(&instance.mesh) else { continue };
             let m = Mat4::from_cols_array_2d(&instance.transform);
             let vertices: Vec<Vec3> = mesh.vertices.iter().map(|v| m.transform_point3(Vec3::from(*v))).collect();
+            let spo_ptr = spo_of_node.get(&instance.node).copied();
             let into = match mover_of_node.get(&instance.node) {
                 Some(&spo) => Some(movers.entry(spo).or_default()),
                 None => None,
@@ -159,7 +168,7 @@ impl CollisionWorld {
                 for (i, t) in group.triangles.iter().enumerate() {
                     let (Some(&a), Some(&b), Some(&c)) = (vertices.get(t[0] as usize), vertices.get(t[1] as usize), vertices.get(t[2] as usize)) else { continue };
                     let Some(normal) = face_normal(a, b, c, group.normals.get(i).map(|n| m.transform_vector3(Vec3::from(*n)))) else { continue };
-                    placed.push(Surface { a, b, c, normal, flags: surface_flags, ai_type });
+                    placed.push(Surface { a, b, c, normal, flags: surface_flags, ai_type, spo: spo_ptr });
                 }
             }
             match into {
@@ -222,7 +231,7 @@ impl CollisionWorld {
                 for (i, t) in group.triangles.iter().enumerate() {
                     let (Some(&a), Some(&b), Some(&c)) = (vertices.get(t[0] as usize), vertices.get(t[1] as usize), vertices.get(t[2] as usize)) else { continue };
                     let Some(normal) = face_normal(a, b, c, group.normals.get(i).map(|n| m.transform_vector3(Vec3::from(*n)))) else { continue };
-                    list.push(Surface { a, b, c, normal, flags: surface_flags, ai_type });
+                    list.push(Surface { a, b, c, normal, flags: surface_flags, ai_type, spo: None });
                 }
             }
         }
@@ -373,7 +382,7 @@ impl CollisionWorld {
             if let Some(t) = hit_triangle(s, origin, dir, length, front_only) {
                 if best.as_ref().is_none_or(|b| t < b.distance) {
                     let normal = back(s.normal);
-                    *best = Some(RayHit { point: from + dir * t, normal, distance: t, flags: s.flags, ai_type: s.ai_type });
+                    *best = Some(RayHit { point: from + dir * t, normal, distance: t, flags: s.flags, ai_type: s.ai_type, spo: s.spo });
                 }
             }
         };
@@ -529,7 +538,7 @@ fn touch(s: &Surface, centre: Vec3, radius: f32, skin: f32) -> Option<Contact> {
         return None;
     }
     let push = if distance > 1e-5 && side >= 0.0 { to / distance } else { s.normal };
-    Some(Contact { point: closest, push, face: s.normal, depth: radius - distance, flags: s.flags, ai_type: s.ai_type, mover: None })
+    Some(Contact { point: closest, push, face: s.normal, depth: radius - distance, flags: s.flags, ai_type: s.ai_type, mover: None, spo: s.spo })
 }
 
 /// Distance along the ray to the triangle (Möller–Trumbore).
@@ -567,7 +576,7 @@ mod tests {
         let mut w = CollisionWorld::default();
         let (a, b, c, d) = (Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(-10.0, 10.0, 0.0));
         for (p, q, r) in [(a, b, c), (a, c, d)] {
-            w.surfaces.push(Surface { a: p, b: q, c: r, normal: Vec3::Z, flags: 0, ai_type: 0 });
+            w.surfaces.push(Surface { a: p, b: q, c: r, normal: Vec3::Z, flags: 0, ai_type: 0, spo: None });
         }
         for i in 0..2 {
             w.index(i);
@@ -621,7 +630,7 @@ mod tests {
     #[test]
     fn a_moved_object_is_touched_where_it_is_now() {
         let mut w = CollisionWorld::default();
-        let wall = vec![Surface { a: Vec3::new(0.0, -5.0, 0.0), b: Vec3::new(0.0, 5.0, 0.0), c: Vec3::new(0.0, 0.0, 5.0), normal: Vec3::X, flags: 0, ai_type: 0 }];
+        let wall = vec![Surface { a: Vec3::new(0.0, -5.0, 0.0), b: Vec3::new(0.0, 5.0, 0.0), c: Vec3::new(0.0, 0.0, 5.0), normal: Vec3::X, flags: 0, ai_type: 0, spo: None }];
         w.movers.push(Mover { spo: 0, surfaces: wall, min: Vec3::new(0.0, -5.0, 0.0), max: Vec3::new(0.0, 5.0, 5.0), delta: Mat4::IDENTITY, inverse: Mat4::IDENTITY, solid: true });
         let mut hits = Vec::new();
         w.contacts(Vec3::new(0.5, 0.0, 1.0), 0.8, 0.0, &mut hits);

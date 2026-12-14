@@ -528,6 +528,61 @@ impl Effects {
             return true;
         }
 
+        // Globox drunk rising bubbles (`LaunchAGO(9, pos, dir, mat, val)` from
+        // `Mic_mGlobox` `macro@lvl:0x2e4d30` after drinking plum juice).
+        if kind == 9 {
+            let handle = self.alloc_handle();
+            if self.particles.len() >= 256 {
+                self.particles.remove(0);
+            }
+            let phase = position.x * 1.7 + position.y * 2.3 + self.next_handle as f32 * 1.13;
+            let drift = Vec3::new(phase.cos() * 0.28, phase.sin() * 0.28, 0.95 + (phase * 0.7).sin().abs() * 0.45);
+            let sz = (0.18 + (phase * 1.3).sin().abs() * 0.14) * value.abs().clamp(0.6, 1.6);
+            self.particles.push(ParticleEffect {
+                handle,
+                kind,
+                position: position + Vec3::new(phase.sin() * 0.25, phase.cos() * 0.25, 0.0),
+                velocity: drift,
+                material,
+                size: sz,
+                color: [0.88, 0.96, 1.0, 0.78],
+                age: 0.0,
+                lifetime: 1.55,
+                persistent: false,
+            });
+            return true;
+        }
+
+        // Waterfall splash & expanding water surface ripple rings
+        // (`LaunchAGO(7005, wp, dir, mat, val)` called from `LevelMoor_00.reflex[0]`
+        // at every waterfall foot): throttle per emitter so rings expand smoothly
+        // flat across the water surface instead of stacking into bright white blobs.
+        if kind == 7005 {
+            let too_soon = self.particles.iter().any(|p| {
+                p.kind == 7005 && p.age < 0.38 && p.position.distance_squared(position) < 2.25
+            });
+            if too_soon {
+                return true;
+            }
+            let handle = self.alloc_handle();
+            if self.particles.len() >= 256 {
+                self.particles.remove(0);
+            }
+            self.particles.push(ParticleEffect {
+                handle,
+                kind,
+                position: position + Vec3::new(0.0, 0.0, 0.06),
+                velocity: Vec3::ZERO,
+                material,
+                size: 0.45,
+                color: [0.78, 0.93, 1.0, 0.36],
+                age: 0.0,
+                lifetime: 1.15,
+                persistent: false,
+            });
+            return true;
+        }
+
         // 3D billboard particles: arrival swirls (55, 68, 105), sparkles/auras
         // (0, 2, 7, 27, 30, 50, 60, 69, 7005, 10021, 10024, 10025), and lock-on markers.
         if let Some((size, lifetime, color)) = particle_spec(kind, value) {
@@ -695,19 +750,34 @@ impl Effects {
         }
         for p in &self.particles {
             let t = if p.persistent { 0.0 } else { (p.age / p.lifetime.max(1e-3)).clamp(0.0, 1.0) };
-            let alpha = p.color[3] * (1.0 - t);
+            let alpha = if p.kind == 7005 {
+                // Smooth fade-in then long gentle fade-out as the ripple ring expands.
+                p.color[3] * (t * 4.0).min(1.0) * (1.0 - t) * (1.0 - t)
+            } else if p.kind == 9 {
+                // Rising bubbles stay luminous then pop cleanly near the end.
+                p.color[3] * (t * 6.0).min(1.0) * (1.0 - t * t)
+            } else {
+                p.color[3] * (1.0 - t)
+            };
             let scale = if p.persistent {
                 p.size
+            } else if p.kind == 7005 {
+                // Expanding horizontal ripple ring at the foot of a waterfall.
+                p.size * (0.85 + 4.4 * t)
+            } else if p.kind == 9 {
+                // Drunk bubbles gently swell as they rise.
+                p.size * (0.70 + 0.55 * t)
             } else if p.kind == 10026 {
                 // Smoke puffs billow outward as they rise and dissipate.
                 p.size * (0.65 + 0.95 * t)
             } else {
                 p.size * (0.75 + 0.5 * (1.0 - t))
             };
+            let look = if p.kind == 7005 { TrailLook::Across } else { TrailLook::Facing };
             if alpha > 0.01 && scale > 0.005 {
                 out.push(Sprite {
                     material: p.material,
-                    look: TrailLook::Facing,
+                    look,
                     position: p.position,
                     size: scale,
                     axes: [Vec3::X, Vec3::Y],
@@ -728,7 +798,7 @@ fn particle_spec(kind: i32, value: f32) -> Option<(f32, f32, [f32; 4])> {
         // Smoke / dust / impact / plum splash / sleep Zs
         10013 | 10017 | 10018 => (0.35, 0.45, [0.95, 0.92, 0.85, 0.8]),
         // Ambient dust / fireflies / powerup pickup bursts (`YAM_mPowerz`, `intro_15`, etc.)
-        7000 | 7001 | 7002 | 7004 | 7005 | 7006 | 7007 => (0.32, 0.40, [0.95, 0.95, 0.85, 0.7]),
+        7000 | 7001 | 7002 | 7004 | 7006 | 7007 => (0.32, 0.40, [0.95, 0.95, 0.85, 0.7]),
         // World glow halos / flames / torches
         4012 | 4013 | 4014 => (0.45, 0.35, [1.0, 0.88, 0.65, 0.7]),
         // Red lum / health collect burst

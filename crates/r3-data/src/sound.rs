@@ -141,10 +141,15 @@ pub struct SoundEvent {
 }
 
 /// Weighted random selector (`CRandomResData`).
+///
+/// `empty_weight` is Ubisoft DARE's "play nothing / silence" weight (e.g.
+/// `0.85` on `Play_VOr_PWoHelp01` cage cries and `0.60` on `Play_PVr_Turtle01`,
+/// so those lines only trigger 15% and 40% of the time respectively).
 #[derive(Debug, Clone)]
 pub struct RandomRes {
     pub uuid: Uuid,
     pub flags: u32,
+    pub empty_weight: f32,
     pub entries: Vec<(f32, Uuid)>,
 }
 
@@ -425,15 +430,22 @@ impl SoundBank {
             if rnd.entries.is_empty() {
                 return;
             }
-            let total: f32 = rnd.entries.iter().map(|(w, _)| w.max(0.0)).sum();
+            let empty = rnd.empty_weight.max(0.0);
+            let entries_total: f32 = rnd.entries.iter().map(|(w, _)| w.max(0.0)).sum();
+            let total = empty + entries_total;
             let chosen = if total > 0.0 {
                 let u = ((rng_seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) >> 33) as f32)
                     / ((1u64 << 31) as f32);
-                let mut acc = 0.0;
+                let pick_val = u * total;
+                if pick_val < empty {
+                    // DARE silence slot: intentionally play nothing on this trigger.
+                    return;
+                }
+                let mut acc = empty;
                 let mut pick = rnd.entries.last().unwrap().1;
                 for &(w, child) in &rnd.entries {
-                    acc += w.max(0.0) / total;
-                    if u <= acc {
+                    acc += w.max(0.0);
+                    if pick_val <= acc {
                         pick = child;
                         break;
                     }
@@ -645,7 +657,7 @@ fn parse_random_res(rec: &[u8]) -> Result<RandomRes> {
     let uuid = (r.u32()?, r.u32()?);
     let _ver = r.u32()?;
     let flags = r.u32()?;
-    let _f0 = read_f32(&mut r)?;
+    let empty_weight = read_f32(&mut r)?;
     let count = r.u32()? as usize;
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
@@ -653,7 +665,7 @@ fn parse_random_res(rec: &[u8]) -> Result<RandomRes> {
         let target = (r.u32()?, r.u32()?);
         entries.push((weight, target));
     }
-    Ok(RandomRes { uuid, flags, entries })
+    Ok(RandomRes { uuid, flags, empty_weight, entries })
 }
 
 fn parse_switch_res(rec: &[u8]) -> Result<SwitchRes> {
@@ -1164,5 +1176,27 @@ mod tests {
         }
         assert!(total_kind0 > 0);
         assert_eq!(matched_direct, total_kind0);
+    }
+
+    #[test]
+    fn random_res_honors_empty_weight_silence() {
+        let Some(data_dir) = crate::install::guess() else { return };
+        let bank = SoundBank::load_for_level(&data_dir, "moor_00").expect("load moor_00 sound bank");
+        // Cage "Help!" (`Play_VOr_PWoHelp01`, 0x0043_0005) has empty_weight = 0.85
+        // (15% play probability) and Turtle (`Play_PVr_Turtle01`, 0x004e_0004) has
+        // empty_weight = 0.60 (40% play probability).
+        for (ev, min_pct, max_pct) in [(0x0043_0005u32, 8, 25), (0x004e_0004u32, 30, 52)] {
+            if !bank.events.contains_key(&ev) {
+                continue;
+            }
+            let plays = (0..1000u64)
+                .filter(|&i| bank.resolve(ev, *b"ENGL", i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).is_some())
+                .count();
+            let pct = plays / 10;
+            assert!(
+                (min_pct..=max_pct).contains(&pct),
+                "event {ev:#x} played {pct}% of 1000 rolls (expected {min_pct}..={max_pct}%)"
+            );
+        }
     }
 }

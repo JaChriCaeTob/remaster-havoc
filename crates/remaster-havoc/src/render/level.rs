@@ -26,7 +26,7 @@ use super::cloth::{self, Cloth};
 use super::environment::{Environment, Fog};
 use super::light_pass::SceneLights;
 use super::lights::LevelLights;
-use crate::modern::{ClothLook, CrystalLook, FoliageLook, GlassLook, ModernLook, ModernMaterials, WaterLook};
+use crate::modern::{BubbleLook, ClothLook, CrystalLook, FoliageLook, GlassLook, ModernLook, ModernMaterials, WaterLook};
 use super::texture::{AlphaUse, TextureData};
 use super::shadow::{self, ShadowFit};
 use super::wind::WindUniform;
@@ -141,10 +141,24 @@ impl MaterialData {
         }
     }
 
+    pub fn bubble(&self) -> Option<BubbleLook> {
+        match self.modern {
+            Some(ModernLook::Bubble(b)) => Some(b),
+            _ => None,
+        }
+    }
+
     /// Whether other things can be fixed to a surface with this material
-    /// (cloth, water, crystal, glass, glows and fading cards can't hold anything).
+    /// (cloth, water, crystal, glass, bubble, glows and fading cards can't hold anything).
     fn solid(&self) -> bool {
-        self.cloth().is_none() && self.water().is_none() && self.crystal().is_none() && self.glass().is_none() && !self.reflective() && !self.additive && !self.weighted
+        self.cloth().is_none()
+            && self.water().is_none()
+            && self.crystal().is_none()
+            && self.glass().is_none()
+            && self.bubble().is_none()
+            && !self.reflective()
+            && !self.additive
+            && !self.weighted
     }
 }
 
@@ -497,7 +511,7 @@ impl LevelSceneData {
                 let [a, b, c] = [t[0], t[1], t[2]].map(|v| Vec3::from(v.position));
                 let normal = (b - a).cross(c - a).normalize_or_zero();
                 if normal != Vec3::ZERO {
-                    world.add(Surface { a, b, c, normal, flags: 0, ai_type: 0 });
+                    world.add(Surface { a, b, c, normal, flags: 0, ai_type: 0, spo: None });
                 }
             }
         }
@@ -1096,15 +1110,16 @@ impl LevelScene {
                 let scroll_mul = if self.scroll_on[i] { 1.0 } else { 0.0 };
                 let blend = blend_of(m, &self.data.textures, self.modern);
                 let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
-                let (water, water2) = match (m.water(), m.crystal(), m.glass()) {
-                    (Some(w), _, _) => {
+                let (water, water2) = match (m.water(), m.crystal(), m.glass(), m.bubble()) {
+                    (Some(w), _, _, _) => {
                         let texture = &self.data.textures[m.layers[0].texture].data;
                         let c = w.color.or_else(|| texture.average_color()).unwrap_or([0.2, 0.3, 0.3]);
                         ([c[0], c[1], c[2], w.clarity], [w.waves, if w.acid { 1.0 } else { 0.0 }, 0.0, 0.0])
                     }
-                    (None, Some(c), _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4]),
-                    (None, None, Some(g)) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, 0.0, 0.0]),
-                    (None, None, None) => ([0.0; 4], [0.0; 4]),
+                    (None, Some(c), _, _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4]),
+                    (None, None, Some(g), _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, 0.0, 0.0]),
+                    (None, None, None, Some(b)) => ([b.ior, b.iridescence, b.dispersion, b.specular], [2.0, 0.0, 0.0, 0.0]),
+                    (None, None, None, None) => ([0.0; 4], [0.0; 4]),
                 };
                 let wind = match m.foliage() {
                     Some(f) if self.modern => [f.sway, f.flutter, 0.0, 0.0],
@@ -1187,6 +1202,10 @@ impl LevelScene {
                 .collect();
             for &(i, z_i, lo_i, hi_i) in &planes {
                 let area_i = ((hi_i.x - lo_i.x).max(0.0) * (hi_i.y - lo_i.y).max(0.0)).max(1e-4);
+                let is_cartoon_fx = self.data.materials[self.draws[i].material]
+                    .layers
+                    .iter()
+                    .any(|l| self.data.textures[l.texture].path.contains("cartoonwater_waterfx"));
                 let redundant = planes.iter().any(|&(j, z_j, lo_j, hi_j)| {
                     if i == j {
                         return false;
@@ -1199,7 +1218,11 @@ impl LevelScene {
                     let dz = z_j - z_i;
                     let sub_surface = (0.02..=1.5).contains(&dz);
                     let area_j = ((hi_j.x - lo_j.x).max(0.0) * (hi_j.y - lo_j.y).max(0.0)).max(1e-4);
-                    let small_floating_overlay = (-2.0..=-0.02).contains(&dz) && area_i < area_j * 0.25;
+                    // Only suppress legacy `cartoonwater_waterfx` ripple decals
+                    // floating directly above a larger pond — never suppress
+                    // genuine elevated pools (e.g. `moor_00`'s waterfall basin
+                    // sitting above the outer moor ocean).
+                    let small_floating_overlay = is_cartoon_fx && (-2.0..=-0.02).contains(&dz) && area_i < area_j * 0.25;
                     sub_surface || small_floating_overlay
                 });
                 if redundant {
@@ -1655,7 +1678,7 @@ fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
     if modern && m.water().is_some() {
         return Blend::Water;
     }
-    if modern && (m.crystal().is_some() || m.glass().is_some()) {
+    if modern && (m.crystal().is_some() || m.glass().is_some() || m.bubble().is_some()) {
         return Blend::Crystal;
     }
     let first = &textures[m.layers[0].texture];
@@ -1859,5 +1882,27 @@ mod tests {
         let lake = data.draws.iter().find(|d| d.node == 191).expect("island lake draw");
         assert!(!lake.initially_hidden, "island lake surface should be visible");
         assert!(data.materials[lake.material].water().is_some(), "island lake should use modern water");
+    }
+
+    #[test]
+    fn moor_00_waterfall_pool_uses_modern_water() {
+        let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from).or_else(r3_data::install::guess).and_then(|d| r3_data::install::data_dir(&d)) else { return };
+        let level = Level::load(&dir, "moor_00").unwrap();
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+        let data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        let has_pool = data.draws.iter().any(|d| {
+            data.materials[d.material].water().is_some()
+                && d.lo[0] <= -70.0
+                && d.hi[0] >= -50.0
+                && d.lo[1] <= -160.0
+                && d.hi[1] >= -140.0
+                && (d.hi[2] - d.lo[2]).abs() < 0.05
+        });
+        assert!(has_pool, "moor_00 waterfall base pool (`lande/lan_waterfx.gf`) must render as modern water");
     }
 }
