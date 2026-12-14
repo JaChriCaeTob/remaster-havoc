@@ -320,7 +320,7 @@ mod tests {
         for tex in ["knagrott/kna_water01.gf", "knagrott/kna_waterfx.gf", "sfx/greenblob_waterfx.gf"] {
             assert!(matches!(builtin.get(tex), Some(ModernLook::Water(w)) if w.acid), "{tex} should be acid water");
         }
-        assert!(matches!(builtin.get("sfx/bullealcool_ad.gf"), Some(ModernLook::Bubble(_))), "Globox bubble should use bubble shader");
+        assert!(matches!(builtin.get("sfx/pink_txy_reflect.gf"), Some(ModernLook::Bubble(_))), "Globox 3D bubble should use bubble shader");
         assert!(matches!(builtin.get("lande/lan_waterfx.gf"), Some(ModernLook::Water(_))), "moor waterfall pool should use water shader");
     }
 }

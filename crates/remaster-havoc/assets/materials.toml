@@ -795,11 +795,12 @@ bump = 0.56
 specular = 1.10
 scale = 2.1
 
-# Globox plum-juice bouncy bubbles: iridescent oil-film soap-bubble glass with dispersion
+# Globox 3D bouncy plum-juice bubbles (`globox.state41` / `state57`): iridescent
+# oil-film soap-bubble glass with curved chromatic dispersion
 [[material]]
-texture = 'sfx/bullealcool_ad.gf'
+texture = 'sfx/pink_txy_reflect.gf'
 kind = 'bubble'
-ior = 1.36
-iridescence = 1.25
-dispersion = 0.68
-specular = 1.65
+ior = 1.38
+iridescence = 1.45
+dispersion = 0.78
+specular = 1.75

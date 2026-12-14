@@ -177,7 +177,14 @@ impl CharacterSceneData {
                         corners.push((vi, uv[0], uv[1]));
                     }
                 }
-                parts.push(MeshPart { material: index, diffuse: material.map_or([1.0; 4], |m| m.diffuse), corners });
+                let diffuse = material.map_or([1.0; 4], |m| {
+                    let d = m.diffuse;
+                    // Environment-mapped / chrome spheres (e.g. Globox's plum-juice
+                    // bubble `sfx/pink_txy_reflect.gf`) author diffuse = [0,0,0,0]
+                    // in CPA so only their reflection layer drew; keep them visible.
+                    if d[0] + d[1] + d[2] < 1e-4 { [1.0; 4] } else { d }
+                });
+                parts.push(MeshPart { material: index, diffuse, corners });
             }
             let (bones, weights) = match &mesh.deform {
                 Some(d) => (d.bones.iter().map(Mat4::from_cols_array_2d).collect(), d.weights.clone()),

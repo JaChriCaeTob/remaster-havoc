@@ -104,6 +104,9 @@ pub struct ParticleEffect {
     pub size: f32,
     pub color: [f32; 4],
     pub age: f32,
+    /// Total elapsed seconds since creation (keeps advancing across `AGO_ReInit`
+    /// refreshes for continuous spin/growth animation).
+    pub total_age: f32,
     pub lifetime: f32,
     pub persistent: bool,
 }
@@ -445,6 +448,7 @@ impl Effects {
                 size,
                 color,
                 age: 0.0,
+                total_age: 0.0,
                 lifetime: 0.08,
                 persistent: false,
             });
@@ -482,6 +486,7 @@ impl Effects {
                 size,
                 color: [1.0, 0.96, 0.85, alpha],
                 age: 0.0,
+                total_age: 0.0,
                 lifetime: 0.22,
                 persistent: false,
             });
@@ -520,6 +525,7 @@ impl Effects {
                     size: puff_size,
                     color: [0.95, 0.94, 0.90, 0.85],
                     age: 0.0,
+                    total_age: 0.0,
                     lifetime,
                     persistent: false,
                 });
@@ -547,6 +553,7 @@ impl Effects {
                 size: sz,
                 color: [0.88, 0.96, 1.0, 0.78],
                 age: 0.0,
+                total_age: 0.0,
                 lifetime: 1.55,
                 persistent: false,
             });
@@ -577,14 +584,41 @@ impl Effects {
                 size: 0.45,
                 color: [0.78, 0.93, 1.0, 0.36],
                 age: 0.0,
+                total_age: 0.0,
                 lifetime: 1.15,
                 persistent: false,
             });
             return true;
         }
 
+        // Green Vortex suit tornado projectile (`LaunchAGO(10022, pos, dir, mat, val)`
+        // from `YAM_Poing` when `global.Int_0 == 0`): tracked by handle and refreshed
+        // every frame via `AGO_ReInit`, then automatically fades out and despawns
+        // once `YAM_Poing` finishes its flight (without calling `AGO_Kill`).
+        if kind == 10022 {
+            let handle = self.alloc_handle();
+            if self.particles.len() >= 256 {
+                self.particles.remove(0);
+            }
+            let scale = 1.0 + value.abs().clamp(0.0, 1.0) * 0.35;
+            self.particles.push(ParticleEffect {
+                handle,
+                kind,
+                position,
+                velocity: Vec3::ZERO,
+                material,
+                size: scale,
+                color: [0.42, 1.0, 0.56, 0.92],
+                age: 0.0,
+                total_age: 0.0,
+                lifetime: 0.16,
+                persistent: false,
+            });
+            return true;
+        }
+
         // 3D billboard particles: arrival swirls (55, 68, 105), sparkles/auras
-        // (0, 2, 7, 27, 30, 50, 60, 69, 7005, 10021, 10024, 10025), and lock-on markers.
+        // (0, 2, 7, 27, 30, 50, 60, 69, 10021, 10024, 10025), and lock-on markers.
         if let Some((size, lifetime, color)) = particle_spec(kind, value) {
             let handle = self.alloc_handle();
             if self.particles.len() >= 256 {
@@ -600,6 +634,7 @@ impl Effects {
                 size,
                 color,
                 age: 0.0,
+                total_age: 0.0,
                 lifetime,
                 persistent: false,
             });
@@ -611,30 +646,43 @@ impl Effects {
     }
 
     /// `AGO_ReInit(handle, kind, pos, dir, mat, val)`: moves/refreshes an
-    /// active handle-tracked effect (used for lock-on crosshairs and beams).
-    pub fn reinit(&mut self, handle: i32, kind: i32, position: Vec3, direction: Vec3, material: Option<Ptr>, value: f32) {
+    /// active handle-tracked effect (Vortex tornadoes, lock-on crosshairs, beams).
+    /// Refreshes a short TTL rather than marking permanent so projectiles that
+    /// die without calling `AGO_Kill` (like `YAM_Poing`'s Vortex tornado 10022)
+    /// dissolve and despawn cleanly instead of getting stuck in mid-air.
+    pub fn reinit(&mut self, handle: i32, kind: i32, position: Vec3, _direction: Vec3, material: Option<Ptr>, value: f32) {
+        let refresh_ttl = if kind == 10022 { 0.14 } else { 0.18 };
         if let Some(p) = self.particles.iter_mut().find(|p| p.handle == handle) {
             p.position = position;
             p.velocity = Vec3::ZERO;
             p.age = 0.0;
+            p.lifetime = refresh_ttl;
+            if kind == 10022 {
+                p.size = 1.0 + value.abs().clamp(0.0, 1.0) * 0.35;
+            }
             if material.is_some() {
                 p.material = material;
             }
-            p.persistent = true;
+            p.persistent = false;
             return;
         }
         if let Some(s) = self.hud_sprites.iter_mut().find(|s| s.handle == handle) {
             s.min_pct = [position.x, position.y];
-            s.max_pct = [direction.x, direction.y];
+            s.max_pct = [_direction.x, _direction.y];
             s.ttl = 0.12;
             if material.is_some() {
                 s.material = material;
             }
             return;
         }
-        // If the handle wasn't created yet (or was recycled), spawn a persistent
-        // particle under that handle so lock-on crosshairs appear cleanly.
-        let (size, lifetime, color) = particle_spec(kind, value).unwrap_or((0.45, 0.5, [1.0, 0.9, 0.4, 0.9]));
+        // If the handle wasn't created yet (or was recycled), spawn a short-TTL
+        // particle under that handle so it tracks cleanly while refreshed and
+        // despawns once refreshes stop.
+        let (size, lifetime, color) = if kind == 10022 {
+            (1.0 + value.abs().clamp(0.0, 1.0) * 0.35, refresh_ttl, [0.42, 1.0, 0.56, 0.92])
+        } else {
+            particle_spec(kind, value).unwrap_or((0.45, refresh_ttl, [1.0, 0.9, 0.4, 0.9]))
+        };
         self.particles.push(ParticleEffect {
             handle,
             kind,
@@ -644,8 +692,9 @@ impl Effects {
             size,
             color,
             age: 0.0,
-            lifetime,
-            persistent: true,
+            total_age: 0.0,
+            lifetime: lifetime.min(refresh_ttl),
+            persistent: false,
         });
     }
 
@@ -690,6 +739,7 @@ impl Effects {
         // Age 3D billboard particles.
         for p in &mut self.particles {
             p.age += dt;
+            p.total_age += dt;
             p.position += p.velocity * dt;
         }
         self.particles.retain(|p| p.persistent || p.age < p.lifetime);
@@ -749,6 +799,61 @@ impl Effects {
             }
         }
         for p in &self.particles {
+            if p.kind == 10022 {
+                // Green Vortex suit conical tornado: 7 stacked swirling rings
+                // expanding from a narrow base tip to a wide luminous top funnel
+                // (~2.1u tall), plus a central vertical glow core so it reads
+                // boldly from every viewing angle and dissolves smoothly once
+                // `AGO_ReInit` stops.
+                let grow = (p.total_age / 0.11).clamp(0.25, 1.0);
+                // Active refreshes keep `age <= 0.03s`; once refreshes stop,
+                // fade and shrink smoothly over the remaining TTL.
+                let fade_t = ((p.age - 0.035).max(0.0) / (p.lifetime - 0.035).max(0.02)).clamp(0.0, 1.0);
+                let alive = 1.0 - fade_t;
+                let base_scale = p.size * grow * (0.35 + 0.65 * alive);
+                if alive <= 0.02 || base_scale <= 0.05 {
+                    continue;
+                }
+                const RINGS: usize = 7;
+                for r in 0..RINGS {
+                    let frac = r as f32 / (RINGS - 1) as f32; // 0 = bottom tip, 1 = wide top funnel
+                    let z_off = (-0.55 + frac * 2.15) * base_scale;
+                    let radius = (0.42 + frac.powf(1.25) * 1.10) * base_scale;
+                    let spin = p.total_age * (15.0 - frac * 4.5) + frac * 4.2 + p.handle as f32 * 1.7;
+                    let wobble_r = (0.06 + 0.12 * frac) * base_scale;
+                    let wobble = Vec3::new(spin.cos() * wobble_r, spin.sin() * wobble_r, 0.0);
+                    let (s, c) = spin.sin_cos();
+                    // Slightly tilted swirling disk axes around world Z.
+                    let tilt = 0.16 * (0.4 + 0.6 * frac);
+                    let ax = Vec3::new(c, s, tilt * s).normalize();
+                    let ay = Vec3::new(-s, c, tilt * c).normalize();
+                    let ring_alpha = p.color[3] * alive * (0.62 + 0.32 * (1.0 - (frac - 0.55).abs()));
+                    let tint = [
+                        0.30 + 0.35 * frac,
+                        0.92 + 0.08 * frac,
+                        0.58 - 0.12 * frac,
+                        ring_alpha,
+                    ];
+                    out.push(Sprite {
+                        material: p.material,
+                        look: TrailLook::Across,
+                        position: p.position + Vec3::new(0.0, 0.0, z_off) + wobble,
+                        size: radius,
+                        axes: [ax, ay],
+                        color: tint,
+                    });
+                }
+                // Central camera-facing vortex core so the funnel reads solid even edge-on.
+                out.push(Sprite {
+                    material: p.material,
+                    look: TrailLook::Facing,
+                    position: p.position + Vec3::new(0.0, 0.0, 0.55 * base_scale),
+                    size: 1.05 * base_scale,
+                    axes: [Vec3::X, Vec3::Z],
+                    color: [0.46, 1.0, 0.56, p.color[3] * alive * 0.58],
+                });
+                continue;
+            }
             let t = if p.persistent { 0.0 } else { (p.age / p.lifetime.max(1e-3)).clamp(0.0, 1.0) };
             let alpha = if p.kind == 7005 {
                 // Smooth fade-in then long gentle fade-out as the ripple ring expands.
@@ -878,5 +983,28 @@ mod tests {
         let to_bytes = |c: [f32; 3]| c.map(|x| (x * 255.0).round() as u8);
         assert_eq!(to_bytes(trail_color(0.0)), [129, 125, 150]);
         assert_eq!(to_bytes(trail_color(1.0)), [150, 91, 58]);
+    }
+
+    #[test]
+    fn vortex_tornado_10022_renders_full_funnel_and_despawns_when_reinit_stops() {
+        let mut e = Effects::default();
+        assert!(e.launch(10022, Vec3::ZERO, Vec3::X, None, 0.8));
+        let h = e.last_handle;
+        // Refresh via `AGO_ReInit` while flying for 12 ticks (0.2s): grows to full multi-ring funnel.
+        for i in 1..=12 {
+            e.reinit(h, 10022, Vec3::X * i as f32, Vec3::X, None, 0.8);
+            e.update(1.0 / 60.0);
+        }
+        let sprites = e.sprites();
+        assert!(sprites.len() >= 8, "Vortex tornado should emit multi-ring funnel + core (got {})", sprites.len());
+        let max_radius = sprites.iter().map(|s| s.size).fold(0.0f32, f32::max);
+        assert!(max_radius > 1.2, "Vortex tornado top funnel must be full-sized (got {max_radius})");
+        // Stop calling `AGO_ReInit` (simulating `YAM_Poing` returning/dying without `AGO_Kill`):
+        // tornado must dissolve and despawn cleanly within ~0.25s instead of getting stuck forever.
+        for _ in 0..16 {
+            e.update(1.0 / 60.0);
+        }
+        assert!(e.particles.is_empty(), "Vortex tornado must despawn once AGO_ReInit stops");
+        assert!(e.sprites().is_empty());
     }
 }

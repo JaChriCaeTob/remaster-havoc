@@ -1546,7 +1546,7 @@ impl LevelScene {
                 vertices: d.vertices,
                 material: d.material,
                 blend: self.materials[d.material].blend,
-                cull: self.data.materials[d.material].cull,
+                cull: self.data.materials[d.material].cull || (self.modern && self.data.materials[d.material].bubble().is_some()),
                 dynamic: true,
                 sector: None,
                 center: d.center,
@@ -1904,5 +1904,38 @@ mod tests {
                 && (d.hi[2] - d.lo[2]).abs() < 0.05
         });
         assert!(has_pool, "moor_00 waterfall base pool (`lande/lan_waterfx.gf`) must render as modern water");
+    }
+
+    #[test]
+    fn moor_00_globox_bubble_renders_with_bubble_shader_and_nonzero_color() {
+        let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from).or_else(r3_data::install::guess).and_then(|d| r3_data::install::data_dir(&d)) else { return };
+        let level = Level::load(&dir, "moor_00").unwrap();
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        let char_data = super::super::characters::CharacterSceneData::build(&level, chars.clone(), &mut data, &modern, &mut |_| dummy());
+        let mut world = r3_sim::World::new(&level, ai, &chars);
+        for _ in 0..10 {
+            world.step(1.0 / 60.0);
+        }
+        let bulles = world.find("XAP_GlobAccessoire_Bulles").expect("XAP_GlobAccessoire_Bulles");
+        let mut rt = char_data.copy_of(world.actors[bulles].node);
+        let state57 = r3_data::level::memory::Ptr::new(r3_data::level::memory::FileId::Lvl, 0x290dc4);
+        rt.set(Some(state57), 10.0, Mat4::from_translation(Vec3::new(35.0, -54.0, -6.3)), true, None, &[], None, None, None, None, None, None);
+        let mut verts = Vec::new();
+        let mut draws = Vec::new();
+        char_data.pose_into(&[rt], Vec3::new(46.0, -50.6, -3.7), Vec3::Z, &mut verts, &mut draws);
+        assert!(!verts.is_empty() && !draws.is_empty(), "Globox bouncy bubble state57 must emit mesh draws");
+        let c0 = verts[0].color;
+        assert!(c0[0] > 0.1 && c0[3] > 0.5, "bubble vertex color must not multiply to zero (got {c0:?})");
+        let mat = &data.materials[draws[0].material];
+        assert!(mat.bubble().is_some(), "sfx/pink_txy_reflect.gf must use ModernLook::Bubble");
+        assert_eq!(blend_of(mat, &data.textures, true), Blend::Crystal);
     }
 }

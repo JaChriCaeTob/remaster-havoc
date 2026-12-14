@@ -542,24 +542,25 @@ fn shade_bubble(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) 
     let refl_dir = reflect(-view, normal);
     let env_refl = studio_env(refl_dir, sky_base);
 
-    // Transmitted background gets faint oil-film tint in the center and richer
-    // chromatic oil-slick sheen near the curved silhouette rim
-    let center_tint = mix(vec3<f32>(1.0), mix(vec3<f32>(0.90, 0.95, 1.0), oil_film, 0.45), 0.22 + 0.30 * rim);
+    // Transmitted background gets a dreamy lavender/oil-film tint in the center
+    // and vivid iridescent rainbow bands near the curved silhouette rim
+    let plum_tint = mix(vec3<f32>(0.92, 0.88, 1.0), oil_film, 0.58);
+    let center_tint = mix(vec3<f32>(1.0), plum_tint, 0.24 + 0.42 * rim);
     let transmitted = refracted_bg * center_tint;
-    let film_refl = env_refl * mix(vec3<f32>(0.85, 0.92, 1.0), oil_film * 1.45, clamp(irid_strength * 0.72, 0.0, 1.0));
-    let rim_glow = oil_film * rim * (0.48 * irid_strength);
+    let film_refl = (env_refl * 0.85 + vec3<f32>(0.18, 0.22, 0.28)) * mix(vec3<f32>(0.90, 0.94, 1.0), oil_film * 1.55, clamp(irid_strength * 0.78, 0.0, 1.0));
+    let rim_glow = oil_film * pow(1.0 - ndv, 2.2) * (0.68 * irid_strength) + vec3<f32>(0.32, 0.18, 0.44) * rim * 0.28;
 
     // Dual crisp studio/sky specular glints (upper-right key + cool lower-left bounce)
     let key_dir = normalize(view + pass_data.view_up.xyz * 0.58 + pass_data.view_right.xyz * 0.42);
     let fill_dir = normalize(view - pass_data.view_up.xyz * 0.36 - pass_data.view_right.xyz * 0.52);
     let h_key = normalize(key_dir + view);
     let h_fill = normalize(fill_dir + view);
-    let spec_sharp = pow(max(dot(normal, h_key), 0.0), 220.0) * 2.8 + pow(max(dot(normal, h_key), 0.0), 38.0) * 0.38;
-    let spec_fill = pow(max(dot(normal, h_fill), 0.0), 110.0) * 1.15;
-    let spec_col = mix(vec3<f32>(1.0), oil_film, 0.25);
+    let spec_sharp = pow(max(dot(normal, h_key), 0.0), 210.0) * 3.1 + pow(max(dot(normal, h_key), 0.0), 34.0) * 0.42;
+    let spec_fill = pow(max(dot(normal, h_fill), 0.0), 100.0) * 1.25;
+    let spec_col = mix(vec3<f32>(1.0), oil_film, 0.30);
     let specular = spec_col * (spec_sharp + spec_fill) * spec_strength;
 
-    var rgb = mix(transmitted, film_refl, clamp(fresnel * 0.72 + 0.06, 0.0, 0.86)) + rim_glow + specular;
+    var rgb = mix(transmitted, film_refl, clamp(fresnel * 0.74 + 0.09, 0.0, 0.88)) + rim_glow + specular;
     rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
     return vec4<f32>(rgb, 1.0);
 }
