@@ -1223,14 +1223,25 @@ fn moor_19_underwater_swimming_recovers_and_boss_camera_activates() {
     world.actors[ray].prev_transform = world.actors[ray].transform;
 
     // Let Rayman swim in the Céloche arena and verify `ODA_Director` engages
-    // `SET_ODA_GenCamera_CamFight2` as a non-skippable scripted bossfight camera.
+    // `SET_ODA_GenCamera_CamFight2` as a non-skippable scripted bossfight camera
+    // that stays wide and unobstructed (never slammed into Rayman's head by
+    // the z = -29.4 one-way ceiling backface) and frames Céloche cleanly.
     let mut saw_boss_cam = false;
+    let mut max_cam_dist = 0.0f32;
+    let mut best_celoche_dot = -1.0f32;
     for _ in 0..240 {
         world.input.stick = [0.0, 1.0];
         world.input.world_stick = glam::Vec3::new(1.0, 0.0, 0.0);
         world.step(1.0 / 60.0);
         if world.is_camera_scripted() && !world.is_cutscene_skippable() {
             saw_boss_cam = true;
+            if let Some((cam_pos, cam_tgt, _)) = world.camera_view() {
+                let d = cam_pos.distance(world.actors[ray].position());
+                max_cam_dist = max_cam_dist.max(d);
+                let look = (cam_tgt - cam_pos).normalize_or_zero();
+                let to_cel = (world.actors[celoche].position() - cam_pos).normalize_or_zero();
+                best_celoche_dot = best_celoche_dot.max(look.dot(to_cel));
+            }
         }
     }
     assert!(world.actors[celoche].active, "XAP_Celoche should be active in moor_19");
@@ -1250,6 +1261,24 @@ fn moor_19_underwater_swimming_recovers_and_boss_camera_activates() {
         world.camera.forced_position_active,
         world.camera.forced_target_active,
         world.camera.forced_ref_axis_active,
+    );
+    assert!(
+        max_cam_dist > 8.0,
+        "moor_19 CamFight2 must not collapse onto Rayman's head against the z=-29.4 ceiling backface (max_cam_dist={max_cam_dist:.2})"
+    );
+    assert!(
+        best_celoche_dot > 0.70,
+        "moor_19 CamFight2 must frame Céloche across Rayman instead of turning away (best_celoche_dot={best_celoche_dot:.2})"
+    );
+
+    // If `StdCamer` drops to normal follow-cam (`StdCam.rule[2]`, only `forced_ref_axis_active`),
+    // `is_boss_camera_active()` must NOT hijack free swimming.
+    world.camera.forced_position_active = false;
+    world.camera.forced_target_active = false;
+    world.camera.forced_ref_axis_active = true;
+    assert!(
+        !world.is_boss_camera_active(),
+        "normal follow-cam ref_axis without forced pos/target must not hijack free swimming in moor_19"
     );
 
     // Now pitch Rayman steeply nose-down (-80 deg, simulating exiting a
@@ -1401,4 +1430,199 @@ fn moor_00_globox_bubbles_courtyard_enemies_and_powerup_audio() {
     assert!(emitted.contains(&0x000b_0046), "must emit Play_RSb_TimerOffAlert01 (0x000b0046)");
     assert!(emitted.contains(&0x000b_0047), "must emit Stop_RSb_TimerOffAlert01 (0x000b0047)");
     assert!(emitted.contains(&0x003b_0027), "must emit Play_MJ_Rm_01PowerDown (0x003b0027)");
+}
+
+#[test]
+fn wood_10_matuvu_first_person_look_targeting_awards_points() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "wood_10").expect("load wood_10");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("read ai"));
+    let chars = Characters::read(&level).expect("read characters");
+    let mut world = World::new(&level, ai, &chars);
+    let ray = world.main_actor.expect("Rayman");
+    let frog = world.find("BEN_cameleon").expect("BEN_cameleon");
+
+    for _ in 0..20 {
+        world.step(1.0 / 60.0);
+    }
+
+    // Stand 8 units away along the Matuvu's banking normal (unobstructed LOS),
+    // enter viewer first-person look mode aimed directly at the Matuvu, and hold
+    // aim for > 1.5s.
+    let frog_pos = world.actors[frog].position();
+    let frog_up = world.actors[frog].rotation().z_axis.normalize_or(glam::Vec3::Z);
+    let eye = frog_pos + frog_up * 8.0;
+    world.actors[ray].set_position(eye - glam::Vec3::new(0.0, 0.0, 1.5));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    let forward = (frog_pos - eye).normalize();
+
+    let mut saw_reticle = false;
+    let mut saw_points = false;
+    let grat = world.find("YAM_GenGratificator_I1");
+    for _ in 0..160 {
+        world.set_first_person_look(Some((eye, forward, 2.0)));
+        world.step(1.0 / 60.0);
+        if !world.effects.hud_sprites.is_empty() {
+            saw_reticle = true;
+        }
+        if let Some(g) = grat {
+            if world.actors[g]
+                .mind
+                .as_ref()
+                .and_then(|m| m.vars.get(16))
+                .is_some_and(|v| v.int() >= 250)
+            {
+                saw_points = true;
+            }
+        }
+    }
+    assert!(saw_reticle, "aiming at Matuvu in first-person look mode must display the lock-on reticle");
+    assert!(
+        saw_points || !world.actors[frog].active,
+        "holding first-person aim on BEN_cameleon for 1.5s must award +250 points and trigger Matuvu capture (frog={}, active={})",
+        world.describe(frog),
+        world.actors[frog].active,
+    );
+}
+
+#[test]
+fn moor_00_red_powerup_progression_shoe_kart_and_plum() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "moor_00").expect("load moor_00");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("read ai"));
+    let chars = Characters::read(&level).expect("read characters");
+    let mut world = World::new(&level, ai, &chars);
+    let ray = world.main_actor.expect("Rayman");
+
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+    }
+
+    // 1. Check XAP_PasDeVis_01 (Vortex mushroom): hitting it with Green Vortex
+    // (`global.Int_0 = 0`, `ALW_GenLock_I4` sets `CustomFloat(0) = 2.0`) must
+    // screw it down and set bit 33, which makes `LevelMoor_00.rule[4]` wake
+    // `XAP_TeensyGhost_02`.
+    let pas = world.find("XAP_PasDeVis_01").expect("XAP_PasDeVis_01");
+    let ghost2 = world.find("XAP_TeensyGhost_02").expect("XAP_TeensyGhost_02");
+    let w_id = world.find("World").expect("World");
+    let rule4_ptr = {
+        let model = world.actors[w_id].mind.as_ref().unwrap().model;
+        world.ai().models[&model].rules[4].at
+    };
+    if let Some(m) = world.actors[w_id].mind.as_mut() {
+        m.rule = Some(rule4_ptr);
+    }
+    // Simulate Green Vortex hit waking XAP_PasDeVis_01 with CustomFloat(0) = 2.0
+    world.actors[pas].custom_bits &= !(1u64 << 16);
+    world.actors[pas].custom.insert((b'f', 0), r3_sim::Value::Float(2.0));
+    for _ in 0..120 {
+        world.step(1.0 / 60.0);
+    }
+    assert!(world.actors[pas].custom_bits & (1u64 << 32) != 0, "XAP_PasDeVis_01 must finish screwing and set bit 33");
+    assert!(world.actors[ghost2].visible(), "LevelMoor_00.rule[4] must wake XAP_TeensyGhost_02");
+
+    // 2. Check XAP_TeensyGhost_02: hitting it with collider type 0 (Rayman's punch)
+    // must make it fly down its graph and wake `XAP_Mic_mRayKart_I1`!
+    let kart = world.find("XAP_Mic_mRayKart_I1").expect("XAP_Mic_mRayKart_I1");
+    let powerz = world.find("XAP_Powerz_Force").expect("XAP_Powerz_Force");
+    assert!(!world.actors[kart].visible(), "XAP_Mic_mRayKart_I1 starts hidden until TeensyGhost_02 wakes it");
+    assert!(!world.actors[powerz].visible(), "XAP_Powerz_Force starts hidden until Shoe Kart duel is won");
+
+    // End the opening intro cutscene so Rayman stays where we place him.
+    for _ in 0..300 {
+        world.step(1.0 / 60.0);
+        if !world.cinemascope && world.cine.active_names().is_empty() {
+            break;
+        }
+    }
+
+    // Place Rayman right next to XAP_TeensyGhost_02 and deliver a punch collider (`type 0`).
+    let g2_pos = world.actors[ghost2].position();
+    world.actors[ray].set_position(g2_pos + glam::Vec3::new(0.0, -2.0, 0.0));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[ghost2].custom_bits &= !(1u64 << 16);
+    world.actors[ghost2].collider = Some(r3_sim::Collider {
+        hit: true,
+        priority: 250,
+        kind: 0,
+        reals: [0.0; 4],
+        vectors: [glam::Vec3::ZERO; 4],
+        actors: [None; 4],
+    });
+    for _ in 0..900 {
+        // Keep Rayman following nearby so `NO_ANIM_TOO_FAR` doesn't pause the ghost while flying down.
+        let gp = world.actors[ghost2].position();
+        world.actors[ray].set_position(gp + glam::Vec3::new(0.0, -3.0, 0.0));
+        world.actors[ray].prev_transform = world.actors[ray].transform;
+        world.step(1.0 / 60.0);
+        if world.actors[kart].visible() {
+            break;
+        }
+    }
+    assert!(world.actors[kart].visible(), "Punching XAP_TeensyGhost_02 must wake XAP_Mic_mRayKart_I1 (ghost2={})", world.describe(ghost2));
+
+    // 3. Board XAP_Mic_mRayKart_I1 -> must finish boarding anim (`kart.state5`) and spawn `ALW_BadKart`.
+    let kart_pos = world.actors[kart].position();
+    world.actors[ray].set_position(kart_pos + glam::Vec3::new(0.5, 0.0, 0.0));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    for _ in 0..360 {
+        world.step(1.0 / 60.0);
+        if world.actors[kart].mind.as_ref().and_then(|m| m.vars.get(17)).and_then(|v| v.ptr()).is_some() {
+            break;
+        }
+    }
+    let bad_ptr = world.actors[kart].mind.as_ref().and_then(|m| m.vars.get(17)).and_then(|v| v.ptr());
+    let bad = bad_ptr.and_then(|p| world.actors.iter().position(|a| a.data == p)).expect("kart must spawn ALW_BadKart");
+
+    // 4. Drive straight into ALW_BadKart with boost active (`Int_11 > 0` for >400ms)
+    // and verify `separate_bodies()` does NOT prevent closing < 0.70u, damaging it,
+    // and spawning `XAP_Powerz_Force`!
+    let mut min_dist = f32::MAX;
+    let mut hits = 0;
+    let mut prev_hp = world.actors[bad].hit_points;
+    for step in 0..780 {
+        let kp = world.actors[kart].position();
+        let bp = world.actors[bad].position();
+        let d = kp.distance(bp);
+        min_dist = min_dist.min(d);
+        if step % 90 == 0 && world.actors[bad].active {
+            let fwd = world.actors[bad].sighting().with_z(0.0).normalize_or(glam::Vec3::X);
+            let start = bp - fwd * 1.8;
+            world.actors[kart].set_position(start);
+            world.actors[kart].prev_transform = world.actors[kart].transform;
+            world.actors[kart].face(fwd);
+            // Trigger boost with `Int_11` already 500ms elapsed so ramming deals full damage.
+            if let Some(m) = world.actors[kart].mind.as_mut() {
+                m.vars[11] = r3_sim::Value::Int((world.clock.time_ms as i32).saturating_sub(500).max(1));
+            }
+        }
+        let to_bad = glam::Vec3::new(bp.x - kp.x, bp.y - kp.y, 0.0).normalize_or(glam::Vec3::X);
+        world.input.stick = [0.0, 1.0];
+        world.input.world_stick = to_bad;
+        world.step(1.0 / 60.0);
+        if world.actors[bad].hit_points < prev_hp {
+            hits += 1;
+            prev_hp = world.actors[bad].hit_points;
+        }
+        if world.actors[powerz].visible() {
+            break;
+        }
+    }
+    assert!(min_dist < 0.70, "Shoe Kart must close within 0.70u of ALW_BadKart (min_dist={min_dist:.3})");
+    assert!(hits > 0, "Boost-ramming ALW_BadKart must deal damage (bad_hp={})", world.actors[bad].hit_points);
+    // Keep stepping after defeat so `Mic_mRayKart.rule[5]` finishes its 2s reveal countdown.
+    for _ in 0..180 {
+        world.step(1.0 / 60.0);
+        if world.actors[powerz].visible() {
+            break;
+        }
+    }
+    assert!(
+        world.actors[powerz].visible(),
+        "Defeating ALW_BadKart must wake and reveal XAP_Powerz_Force (kart={}, bad_hp={}, bad_active={}, powerz={})",
+        world.describe(kart),
+        world.actors[bad].hit_points,
+        world.actors[bad].active,
+        world.describe(powerz),
+    );
 }

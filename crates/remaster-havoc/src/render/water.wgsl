@@ -62,6 +62,7 @@ struct VertexOut {
     @location(1) uv0: vec2<f32>,
     @location(2) world: vec3<f32>,
     @location(3) normal: vec3<f32>,
+    @location(4) weight: f32,
 };
 
 @vertex
@@ -72,6 +73,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.uv0 = v.uv0;
     out.world = v.position;
     out.normal = v.normal;
+    out.weight = v.weights.x;
     return out;
 }
 
@@ -486,9 +488,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             below = max(dot(n_geo, in.world - behind), 0.0);
         }
     }
+    let edge_mask = smoothstep(0.02, 0.35, in.weight);
+    if (edge_mask <= 0.002) {
+        discard;
+    }
     let clarity = material.water.a;
     if (material.water2.y > 0.5) {
-        return shade_acid(in, t, n_geo, view, flow, slope, ripple, footprint, below, thickness);
+        return shade_acid(in, t, n_geo, view, flow, slope, ripple, footprint, below, thickness) * edge_mask;
     }
     var n_smooth = n_geo;
     if (dot(in.normal, in.normal) > 0.001) {
@@ -501,7 +507,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // curtain shader blended cleanly into horizontal pond water on curved lips.
     let fall_blend = 1.0 - smoothstep(0.32, 0.68, abs(n_smooth.z));
     if (fall_blend > 0.98) {
-        return shade_waterfall(in, t, n_smooth, view, original, footprint, below, thickness);
+        return shade_waterfall(in, t, n_smooth, view, original, footprint, below, thickness) * edge_mask;
     }
     let transmit = exp(-thickness / clarity);
     let edge_soft = smoothstep(0.0, 0.06, below);
@@ -566,7 +572,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let flat_out = vec4<f32>(rgb, alpha);
     if (fall_blend > 0.01) {
         let fall_out = shade_waterfall(in, t, n_smooth, view, original, footprint, below, thickness);
-        return mix(flat_out, fall_out, fall_blend);
+        return mix(flat_out, fall_out, fall_blend) * edge_mask;
     }
-    return flat_out;
+    return flat_out * edge_mask;
 }

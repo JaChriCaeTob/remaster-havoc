@@ -1546,6 +1546,14 @@ impl World {
             if !actor.active || actor.motion.ghost {
                 continue;
             }
+            // Shoe Karts handle bumper collisions & rebound in their own AI
+            // scripts at `DistanceToPersoCenter < 0.7f`; generic body separation
+            // keeps their ZDM spheres ~0.77u apart and prevents ram hits.
+            if actor.model.as_deref().is_some_and(|m| {
+                m.eq_ignore_ascii_case("Mic_mRayKart") || m.eq_ignore_ascii_case("Mic_mBadKart")
+            }) {
+                continue;
+            }
             let Some(m) = actor.state.and_then(|s| self.states.get(&s)).and_then(|s| s.mechanics) else { continue };
             let flags = (m.flags | actor.motion.overrides.on) & !actor.motion.overrides.off;
             if flags & mech::COLLISION == 0 || flags & mech::GRAVITY == 0 {
@@ -1878,9 +1886,15 @@ impl World {
             match info.next {
                 // Chaining into a different follow-up state starts that state
                 // at frame 0 (preserving `actor.action_root` for multi-state idle
-                // chains like `Mic_mGlobox`); only mark `action_ended` on loops
-                // or terminal one-shots.
+                // chains like `Mic_mGlobox` and Rayman's `197->199->196->201->200->198`).
+                // Flag `action_ended` when the follow-up state is a self-looping
+                // rest/idle state (`next.next == Some(next)`), signaling that a
+                // one-shot action chain finished (`kart.state5 -> state7`,
+                // `TeensyGhost.state12 -> state2`, `rayman.state198 -> state0`),
+                // while leaving mid-chain transitions unflagged.
                 Some(next) if next != state => {
+                    let lands_on_loop = self.states.get(&next).is_none_or(|ni| ni.next == Some(next));
+                    actor.action_ended = lands_on_loop;
                     actor.state = Some(next);
                     actor.frame = 0.0;
                     actor.anim_cycle = 0;

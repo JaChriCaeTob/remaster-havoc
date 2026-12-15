@@ -617,8 +617,72 @@ impl Effects {
             return true;
         }
 
+        // Underwater swimming bubbles (`LaunchAGO(10024)` / `LaunchAGO(27)` called
+        // every frame by `YLT_RaymanModel.rule[49]` and `Levelmoor_19.rule[4]`):
+        // throttle per emitter and release small clusters of buoyant, varied-size
+        // rising bubbles instead of a stationary high-frequency stream of clones.
+        if kind == 10024 || kind == 27 {
+            let min_interval = if kind == 10024 { 0.11 } else { 0.16 };
+            let too_soon = self.particles.iter().any(|p| {
+                p.kind == kind && p.age < min_interval && p.position.distance_squared(position) < 9.0
+            });
+            if too_soon {
+                return true;
+            }
+            let first_handle = self.alloc_handle();
+            let seed = (first_handle as u32)
+                .wrapping_mul(2654435761)
+                ^ (position.x.to_bits().wrapping_mul(2246822519))
+                ^ (position.y.to_bits().wrapping_mul(3266489917));
+            let count = if kind == 10024 {
+                1 + ((seed >> 3) % 3) as usize // 1..=3 organic bubbles per burst
+            } else {
+                1 + ((seed >> 5) % 2) as usize // 1..=2 ambient body bubbles
+            };
+            for i in 0..count {
+                if self.particles.len() >= 256 {
+                    self.particles.remove(0);
+                }
+                let h = if i == 0 { first_handle } else { self.alloc_handle() };
+                let s = seed.wrapping_add((i as u32).wrapping_mul(0x9e3779b9));
+                let f0 = ((s & 0xffff) as f32) / 65535.0;
+                let f1 = (((s >> 16) & 0xffff) as f32) / 65535.0;
+                let f2 = ((s.rotate_left(7) & 0xffff) as f32) / 65535.0;
+                let angle = f0 * std::f32::consts::TAU;
+                let scatter_r = 0.06 + f1 * 0.22;
+                let offset = Vec3::new(angle.cos() * scatter_r, angle.sin() * scatter_r, (f2 - 0.45) * 0.20);
+                let drift = Vec3::new(
+                    (angle + 1.1).cos() * (0.10 + f2 * 0.22),
+                    (angle + 1.1).sin() * (0.10 + f2 * 0.22),
+                    0.90 + f1 * 0.85,
+                );
+                let sz = if kind == 10024 {
+                    0.055 + f2 * 0.11
+                } else {
+                    0.045 + f2 * 0.085
+                };
+                let lifetime = 0.85 + f0 * 0.65;
+                let alpha = 0.54 + f1 * 0.22;
+                self.particles.push(ParticleEffect {
+                    handle: h,
+                    kind,
+                    position: position + offset,
+                    velocity: drift,
+                    material,
+                    size: sz,
+                    color: [0.84, 0.96, 1.0, alpha],
+                    age: 0.0,
+                    total_age: 0.0,
+                    lifetime,
+                    persistent: false,
+                });
+            }
+            self.last_handle = first_handle;
+            return true;
+        }
+
         // 3D billboard particles: arrival swirls (55, 68, 105), sparkles/auras
-        // (0, 2, 7, 27, 30, 50, 60, 69, 10021, 10024, 10025), and lock-on markers.
+        // (0, 2, 7, 30, 50, 60, 69, 10021, 10025), and lock-on markers.
         if let Some((size, lifetime, color)) = particle_spec(kind, value) {
             let handle = self.alloc_handle();
             if self.particles.len() >= 256 {
@@ -861,6 +925,9 @@ impl Effects {
             } else if p.kind == 9 {
                 // Rising bubbles stay luminous then pop cleanly near the end.
                 p.color[3] * (t * 6.0).min(1.0) * (1.0 - t * t)
+            } else if p.kind == 10024 || p.kind == 27 {
+                // Underwater bubbles pop in softly, stay crisp while rising, then pop cleanly.
+                p.color[3] * (t * 8.0).min(1.0) * (1.0 - t * t * t)
             } else {
                 p.color[3] * (1.0 - t)
             };
@@ -872,18 +939,28 @@ impl Effects {
             } else if p.kind == 9 {
                 // Drunk bubbles gently swell as they rise.
                 p.size * (0.70 + 0.55 * t)
+            } else if p.kind == 10024 || p.kind == 27 {
+                // Underwater air bubbles gently expand as they ascend.
+                p.size * (0.78 + 0.42 * t)
             } else if p.kind == 10026 {
                 // Smoke puffs billow outward as they rise and dissipate.
                 p.size * (0.65 + 0.95 * t)
             } else {
                 p.size * (0.75 + 0.5 * (1.0 - t))
             };
+            let pos = if p.kind == 10024 || p.kind == 27 {
+                let phase = p.handle as f32 * 2.17 + p.age * 5.2;
+                let wobble_amp = (0.04 + 0.08 * t).min(0.11);
+                p.position + Vec3::new(phase.cos() * wobble_amp, phase.sin() * wobble_amp, 0.0)
+            } else {
+                p.position
+            };
             let look = if p.kind == 7005 { TrailLook::Across } else { TrailLook::Facing };
             if alpha > 0.01 && scale > 0.005 {
                 out.push(Sprite {
                     material: p.material,
                     look,
-                    position: p.position,
+                    position: pos,
                     size: scale,
                     axes: [Vec3::X, Vec3::Y],
                     color: [p.color[0], p.color[1], p.color[2], alpha],
@@ -898,8 +975,10 @@ impl Effects {
 /// `LaunchAGO` particle kinds (arrival swirl, lock-on crosshair, sparks, glows).
 fn particle_spec(kind: i32, value: f32) -> Option<(f32, f32, [f32; 4])> {
     Some(match kind {
+        // Underwater air bubbles (fallback if refreshed via `reinit`)
+        27 | 10024 => (0.11, 1.0, [0.84, 0.96, 1.0, 0.65]),
         // Sparks / charge glows / hand sparkles / muzzle flashes / powerup aura
-        0 | 2 | 27 | 45 | 60 | 69 | 10003 | 10021 | 10022 | 10023 | 10024 | 10025 => (0.28, 0.25, [0.95, 0.9, 1.0, 0.85]),
+        0 | 2 | 45 | 60 | 69 | 10003 | 10021 | 10022 | 10023 | 10025 => (0.28, 0.25, [0.95, 0.9, 1.0, 0.85]),
         // Smoke / dust / impact / plum splash / sleep Zs
         10013 | 10017 | 10018 => (0.35, 0.45, [0.95, 0.92, 0.85, 0.8]),
         // Ambient dust / fireflies / powerup pickup bursts (`YAM_mPowerz`, `intro_15`, etc.)
@@ -1006,5 +1085,26 @@ mod tests {
         }
         assert!(e.particles.is_empty(), "Vortex tornado must despawn once AGO_ReInit stops");
         assert!(e.sprites().is_empty());
+    }
+
+    #[test]
+    fn underwater_swim_bubbles_throttle_rise_and_vary() {
+        let mut e = Effects::default();
+        // Calling `LaunchAGO(10024)` every frame for 18 frames (0.3s) at the same
+        // emitter must throttle instead of stacking 18 identical stationary sprites.
+        for _ in 0..18 {
+            assert!(e.launch(10024, Vec3::ZERO, Vec3::X, None, 0.0));
+            e.update(1.0 / 60.0);
+        }
+        assert!(!e.particles.is_empty() && e.particles.len() <= 12, "expected throttled burst (got {})", e.particles.len());
+        let max_z = e.particles.iter().map(|p| p.position.z).fold(0.0f32, f32::max);
+        assert!(max_z > 0.18, "underwater bubbles must rise buoyantly (max_z={max_z})");
+        let max_sz = e.particles.iter().map(|p| p.size).fold(0.0f32, f32::max);
+        assert!(max_sz < 0.22, "underwater bubbles should be delicate varied sizes (max_sz={max_sz})");
+        // After 2.0s with no further emissions, all bubbles pop cleanly.
+        for _ in 0..120 {
+            e.update(1.0 / 60.0);
+        }
+        assert!(e.particles.is_empty(), "underwater bubbles must pop cleanly");
     }
 }

@@ -183,7 +183,15 @@ impl World {
             "IsInComport" | "IsInReflexComport" => {
                 let reflex = name == "IsInReflexComport";
                 let (who, comport) = if args.len() >= 2 { (self.arg_actor(&args, 0), arg(1).ptr()) } else { (Some(me), arg(0).ptr()) };
-                who.and_then(|a| self.actors[a].mind.as_ref()).is_some_and(|m| (if reflex { m.reflex } else { m.rule }) == comport && comport.is_some())
+                let direct = who
+                    .and_then(|a| self.actors[a].mind.as_ref())
+                    .is_some_and(|m| (if reflex { m.reflex } else { m.rule }) == comport && comport.is_some());
+                direct
+                    || (!reflex
+                        && self.camera.mode == 1
+                        && self.camera.fp_view.is_some()
+                        && who.is_some_and(|a| self.actors[a].name.eq_ignore_ascii_case("StdCamer"))
+                        && comport.and_then(|p| self.ai.behavior_ref(p)).is_some_and(|r| !r.reflex && r.index == 9))
             }
             "IsInAction" => self.actors[me].state.is_some() && self.actors[me].state == arg(0).ptr(),
             "CheckActionEnd" | "CheckAnimEnd" => self.actors[me].action_ended,

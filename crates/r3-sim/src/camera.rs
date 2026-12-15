@@ -109,6 +109,10 @@ pub struct CameraState {
     pub forced_position_active: bool,
     pub forced_target_active: bool,
     pub forced_ref_axis_active: bool,
+    /// Active viewer first-person look `(eye, forward)` preserved across
+    /// `Cam_UpdatePosition` so look-mode targets (`NIK_mChameleon` Matuvus)
+    /// always test against the player's actual mouse-aimed ray.
+    pub fp_view: Option<(Vec3, Vec3)>,
     /// True once `Cam_UpdatePosition` has run at least once.
     pub updated: bool,
 }
@@ -126,6 +130,7 @@ impl Default for CameraState {
             forced_position_active: false,
             forced_target_active: false,
             forced_ref_axis_active: false,
+            fp_view: None,
             updated: false,
         }
     }
@@ -176,6 +181,34 @@ impl World {
             let m = look_transform(position, position + forward);
             self.actors[a].transform = m;
             self.actors[a].prev_transform = m;
+        }
+    }
+
+    /// Activates or clears viewer first-person look mode (`StdCamer` mode 1)
+    /// while preserving the player's actual mouse-aimed `(eye, forward)` and
+    /// zoom across `Cam_UpdatePosition` so Matuvus (`NIK_mChameleon`) and other
+    /// look-mode targets see the exact camera ray.
+    pub fn set_first_person_look(&mut self, view: Option<(Vec3, Vec3, f32)>) {
+        match view {
+            Some((eye, forward, zoom)) => {
+                let forward = forward.normalize_or(Vec3::X);
+                self.camera.mode = 1;
+                self.camera.fp_view = Some((eye, forward));
+                self.camera.position = eye;
+                self.camera.target = eye + forward * 5.0;
+                if let Some(a) = self.find("StdCamer") {
+                    let m = look_transform(eye, eye + forward);
+                    self.actors[a].transform = m;
+                    self.actors[a].prev_transform = m;
+                }
+                self.sync_first_person_zoom(zoom);
+            }
+            None => {
+                let was_fp = self.camera.fp_view.take().is_some();
+                if was_fp && self.camera.mode == 1 {
+                    self.camera.mode = 0;
+                }
+            }
         }
     }
 
@@ -351,6 +384,23 @@ impl World {
         }
 
         // `ODA_Director` is actively driving a forced `ODA_GenCamera` (`Perso_13`).
+        // Require an actual forced position or target (never `StdCam.rule[2]`'s
+        // normal follow-cam `Cam_ForceRefAxis`, which otherwise hijacks free
+        // swimming in `moor_19` and turns the camera toward arena walls).
+        if !self.camera.is_forced() {
+            return false;
+        }
+        if let Some(cam_id) = self.find("StdCamer") {
+            let in_normal_follow = self.actors[cam_id]
+                .mind
+                .as_ref()
+                .and_then(|m| m.rule)
+                .and_then(|r| self.ai.behavior_ref(r))
+                .is_some_and(|r| !r.reflex && r.index == 2);
+            if in_normal_follow {
+                return false;
+            }
+        }
         let gen_cam = oda_mind
             .and_then(|m| m.vars.get(13))
             .and_then(Value::ptr)
@@ -549,14 +599,31 @@ impl World {
     }
 
     fn update_camera_position(&mut self, me: ActorId) {
+        if self.camera.mode == 1 {
+            if let Some((eye, forward)) = self.camera.fp_view {
+                let forward = forward.normalize_or(Vec3::X);
+                self.camera.position = eye;
+                self.camera.target = eye + forward * 5.0;
+                self.camera.forced_position_active = false;
+                self.camera.forced_target_active = false;
+                self.camera.forced_ref_axis_active = false;
+                self.camera.updated = true;
+                let m = look_transform(eye, eye + forward);
+                self.actors[me].transform = m;
+                self.actors[me].prev_transform = m;
+                return;
+            }
+        }
         let dt = (self.clock.delta_ms as f32 * 0.001).clamp(1.0 / 240.0, 0.1);
         let p = self.camera.layers[1].clone();
         let desired_target = p.forced_target.unwrap_or_else(|| self.compute_cam_target());
         let mut desired_pos = p.forced_position.unwrap_or_else(|| self.compute_best_pos());
 
-        // Keep out of solid walls unless NoObstacle is set.
+        // Keep out of solid front-facing walls unless NoObstacle is set (front_only
+        // avoids slamming into one-way ceilings/water-caps from underneath, such as
+        // `moor_19`'s z = -29.4 cap during the Céloche bossfight).
         if p.flags & cam_flags::NO_OBSTACLE == 0 {
-            if let Some(hit) = self.collision.ray(desired_target, desired_pos, false) {
+            if let Some(hit) = self.collision.ray(desired_target, desired_pos, true) {
                 let dir = (desired_pos - desired_target).normalize_or_zero();
                 desired_pos = desired_target + dir * (hit.distance - 0.35).max(0.4);
             }

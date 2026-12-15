@@ -1931,7 +1931,7 @@ mod tests {
         let mut verts = Vec::new();
         let mut draws = Vec::new();
         char_data.pose_into(&[rt], Vec3::new(46.0, -50.6, -3.7), Vec3::Z, &mut verts, &mut draws);
-        assert!(!verts.is_empty() && !draws.is_empty(), "Globox bouncy bubble state57 must emit mesh draws");
+        assert!(verts.len() >= 1280 * 3 && !draws.is_empty(), "Globox bouncy bubble must be subdivided into a smooth round sphere (got {} tris)", verts.len() / 3);
         let c0 = verts[0].color;
         assert!(c0[0] > 0.1 && c0[3] > 0.5, "bubble vertex color must not multiply to zero (got {c0:?})");
         let mat = &data.materials[draws[0].material];

@@ -292,7 +292,7 @@ impl LevelView {
             self.last_play_pos = None;
             if let State::Ready(scene) = &mut self.state {
                 if let Some(world) = scene.world_mut() {
-                    world.camera.mode = 0;
+                    world.set_first_person_look(None);
                 }
             }
         }
@@ -724,10 +724,9 @@ impl LevelView {
             world.orient_player_to(cam_fwd, dt);
         }
         if now_fp {
-            world.camera.mode = 1;
-            world.sync_first_person_zoom(fp_zoom);
-        } else if was_fp && world.camera.mode == 1 {
-            world.camera.mode = 0;
+            world.set_first_person_look(Some((self.camera.position, self.camera.forward(), fp_zoom)));
+        } else if was_fp || world.camera.fp_view.is_some() {
+            world.set_first_person_look(None);
         }
         let moving = Vec3::new(speed.x, speed.y, 0.0).length() > 1.0;
         if is_skippable {
@@ -762,7 +761,11 @@ impl LevelView {
             let camera = play.update(dt, position, facing, moving, lock_target, scene.camera_collision());
             self.camera = FlyCamera { speed: self.camera.speed, fov_y: self.camera.fov_y, ..camera };
             if let Some(world) = scene.world_mut() {
-                world.sync_camera(self.camera.position, self.camera.forward());
+                if now_fp {
+                    world.set_first_person_look(Some((self.camera.position, self.camera.forward(), fp_zoom)));
+                } else {
+                    world.sync_camera(self.camera.position, self.camera.forward());
+                }
             }
         }
         if let Some((prev_player, prev_cam)) = self.last_play_pos {

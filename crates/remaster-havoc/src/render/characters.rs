@@ -190,25 +190,55 @@ impl CharacterSceneData {
                 Some(d) => (d.bones.iter().map(Mat4::from_cols_array_2d).collect(), d.weights.clone()),
                 None => (Vec::new(), Vec::new()),
             };
-            let verts: Vec<Vec3> = mesh.vertices.iter().map(|v| Vec3::from(*v)).collect();
-            let normals: Vec<Vec3> = if mesh.normals.len() == verts.len() {
-                mesh.normals.iter().map(|v| Vec3::from(*v)).collect()
-            } else {
-                // Fallback: smooth area-weighted vertex normals from triangle faces.
-                let mut acc = vec![Vec3::ZERO; verts.len()];
-                for p in &mesh.parts {
-                    for &[a, b, c] in &p.triangles {
-                        let (ia, ib, ic) = (a as usize, b as usize, c as usize);
-                        if let (Some(&va), Some(&vb), Some(&vc)) = (verts.get(ia), verts.get(ib), verts.get(ic)) {
-                            let fn_area = (vb - va).cross(vc - va);
-                            acc[ia] += fn_area;
-                            acc[ib] += fn_area;
-                            acc[ic] += fn_area;
+            let (mut verts, mut normals) = {
+                let v: Vec<Vec3> = mesh.vertices.iter().map(|v| Vec3::from(*v)).collect();
+                let n: Vec<Vec3> = if mesh.normals.len() == v.len() {
+                    mesh.normals.iter().map(|v| Vec3::from(*v)).collect()
+                } else {
+                    // Fallback: smooth area-weighted vertex normals from triangle faces.
+                    let mut acc = vec![Vec3::ZERO; v.len()];
+                    for p in &mesh.parts {
+                        for &[a, b, c] in &p.triangles {
+                            let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+                            if let (Some(&va), Some(&vb), Some(&vc)) = (v.get(ia), v.get(ib), v.get(ic)) {
+                                let fn_area = (vb - va).cross(vc - va);
+                                acc[ia] += fn_area;
+                                acc[ib] += fn_area;
+                                acc[ic] += fn_area;
+                            }
                         }
                     }
-                }
-                acc.into_iter().map(|n| n.normalize_or(Vec3::Z)).collect()
+                    acc.into_iter().map(|n| n.normalize_or(Vec3::Z)).collect()
+                };
+                (v, n)
             };
+            // Replace low-poly rigid bubble spheres (e.g. Globox's 168-triangle
+            // plum-juice bubble `sfx/pink_txy_reflect.gf`) with a smooth 1280-tri
+            // subdivided ellipsoid matched to the exact authored center & radii
+            // so its silhouette is genuinely round instead of polygonal.
+            if bones.is_empty()
+                && parts.len() == 1
+                && scene.materials[parts[0].material].bubble().is_some()
+                && verts.len() >= 12
+                && parts[0].corners.len() / 3 < 600
+            {
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                for &p in &verts {
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+                let center = (lo + hi) * 0.5;
+                let radii = (hi - lo) * 0.5;
+                let min_r = radii.min_element();
+                let max_r = radii.max_element();
+                if min_r > 0.05 && max_r / min_r < 3.0 {
+                    let (sv, sn, sc) = smooth_ellipsoid(center, radii, 3);
+                    verts = sv;
+                    normals = sn;
+                    parts[0].corners = sc;
+                }
+            }
             meshes.insert(
                 *at,
                 CharacterMesh {
@@ -479,6 +509,81 @@ fn morph(vertices: &[Vec3], morphs: &[(u16, f32)], targets: &HashMap<u16, MorphT
         }
     }
     out
+}
+
+/// Builds an outward-wound, uniformly subdivided icosphere fitted to
+/// `(center, radii)` with analytical smooth ellipsoid normals. Used to upgrade
+/// low-poly bubble spheres (168 triangles) into silky-round bubbles (1280 tris).
+fn smooth_ellipsoid(center: Vec3, radii: Vec3, subdivisions: u32) -> (Vec<Vec3>, Vec<Vec3>, Vec<(u16, [f32; 2], [f32; 2])>) {
+    let phi = (1.0 + 5.0_f32.sqrt()) * 0.5;
+    let mut dirs: Vec<Vec3> = vec![
+        Vec3::new(-1.0, phi, 0.0),
+        Vec3::new(1.0, phi, 0.0),
+        Vec3::new(-1.0, -phi, 0.0),
+        Vec3::new(1.0, -phi, 0.0),
+        Vec3::new(0.0, -1.0, phi),
+        Vec3::new(0.0, 1.0, phi),
+        Vec3::new(0.0, -1.0, -phi),
+        Vec3::new(0.0, 1.0, -phi),
+        Vec3::new(phi, 0.0, -1.0),
+        Vec3::new(phi, 0.0, 1.0),
+        Vec3::new(-phi, 0.0, -1.0),
+        Vec3::new(-phi, 0.0, 1.0),
+    ]
+    .into_iter()
+    .map(Vec3::normalize)
+    .collect();
+    let mut tris: Vec<[u16; 3]> = vec![
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+    ];
+    for _ in 0..subdivisions {
+        let mut mid_cache: HashMap<(u16, u16), u16> = HashMap::new();
+        let mut next = Vec::with_capacity(tris.len() * 4);
+        let mut midpoint = |a: u16, b: u16, dirs: &mut Vec<Vec3>| -> u16 {
+            let key = if a < b { (a, b) } else { (b, a) };
+            *mid_cache.entry(key).or_insert_with(|| {
+                let idx = dirs.len() as u16;
+                dirs.push((dirs[a as usize] + dirs[b as usize]).normalize());
+                idx
+            })
+        };
+        for [a, b, c] in tris {
+            let ab = midpoint(a, b, &mut dirs);
+            let bc = midpoint(b, c, &mut dirs);
+            let ca = midpoint(c, a, &mut dirs);
+            next.push([a, ab, ca]);
+            next.push([b, bc, ab]);
+            next.push([c, ca, bc]);
+            next.push([ab, bc, ca]);
+        }
+        tris = next;
+    }
+    let inv_r = Vec3::new(1.0 / radii.x.max(1e-4), 1.0 / radii.y.max(1e-4), 1.0 / radii.z.max(1e-4));
+    let verts: Vec<Vec3> = dirs.iter().map(|&d| center + d * radii).collect();
+    let normals: Vec<Vec3> = dirs.iter().map(|&d| (d * inv_r).normalize_or(Vec3::Z)).collect();
+    let uvs: Vec<[f32; 2]> = dirs
+        .iter()
+        .map(|&d| {
+            let u = d.y.atan2(d.x) / std::f32::consts::TAU + 0.5;
+            let v = d.z.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
+            [u, v]
+        })
+        .collect();
+    let mut corners = Vec::with_capacity(tris.len() * 3);
+    for [a, mut b, mut c] in tris {
+        let (va, vb, vc) = (verts[a as usize], verts[b as usize], verts[c as usize]);
+        if (vb - va).cross(vc - va).dot((va + vb + vc) / 3.0 - center) < 0.0 {
+            std::mem::swap(&mut b, &mut c);
+        }
+        for vi in [a, b, c] {
+            let uv = uvs[vi as usize];
+            corners.push((vi, uv, uv));
+        }
+    }
+    (verts, normals, corners)
 }
 
 #[cfg(test)]
