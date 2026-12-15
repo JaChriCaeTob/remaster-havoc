@@ -20,6 +20,7 @@ use r3_sim::ChannelOverride;
 use super::level::{LevelSceneData, TextureLookup, Vertex};
 use super::lighting::{sun_of, Lighting};
 use super::shadow::Sun;
+use super::tessellate::TessInputTri;
 use crate::modern::ModernMaterials;
 
 /// A triangle list of a character mesh with one material.
@@ -53,11 +54,15 @@ struct CharacterMesh {
     /// Skinned meshes: bone matrices (mesh to bone space) and per-vertex weights.
     bones: Vec<Mat4>,
     weights: Vec<Vec<(u8, f32)>>,
-    /// Curved PN-Triangle subdivision factor (`3` = 9× smoother triangles for
-    /// Rayman in modern mode; `0` = draw as authored).
-    smooth_subdiv: u8,
-    /// True for meshes belonging to Rayman (receives dynamic water wetness &
-    /// warm skin/fabric SSS hints in `Vertex::wind`).
+    /// True when this mesh has opaque 3D organic parts eligible for GPU
+    /// adaptive Curved PN-Triangle tessellation (`subdiv = 2` or `3`).
+    can_tessellate: bool,
+    /// Precomputed rest-pose vertex-weld group index per vertex (eliminates
+    /// per-frame HashMaps while guaranteeing bit-identical normals across UV seams).
+    weld_of: Vec<u16>,
+    weld_count: usize,
+    /// True for meshes belonging to Rayman (receives dynamic water wetness,
+    /// warm skin/fabric SSS hints, and extended high-LOD tessellation range).
     is_rayman: bool,
     /// Volumetric 3D Red Lum upgrade `(half_radius, hot_core_uv)` for legacy
     /// cylindrical `look_at == 1` Lum quads (`charact/newredlum.gf`, `lum_red.gf`).
@@ -211,7 +216,11 @@ impl CharacterSceneData {
         let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
         let mut meshes = HashMap::new();
         for (at, mesh) in &characters.meshes {
-            let is_rayman_mesh = rayman_meshes.contains(at) && mesh.look_at == 0 && mesh.vertices.len() >= 12;
+            let is_rayman_mesh = rayman_meshes.contains(at);
+            let total_tris: usize = mesh.parts.iter().map(|p| p.triangles.len()).sum();
+            let eligible_tess = mesh.look_at == 0
+                && mesh.vertices.len() >= 20
+                && (is_rayman_mesh || (24..=2600).contains(&total_tris));
             let mut parts = Vec::new();
             for part in &mesh.parts {
                 let material = part.material.and_then(|p| characters.materials.get(&p));
@@ -239,7 +248,13 @@ impl CharacterSceneData {
                     if d[0] + d[1] + d[2] < 1e-4 { [1.0; 4] } else { d }
                 });
                 let mat_data = &scene.materials[index];
-                let smoothable = is_rayman_mesh && !mat_data.additive && mat_data.layer0_op == 2 && !part.triangles.is_empty();
+                let smoothable = eligible_tess
+                    && !mat_data.additive
+                    && !mat_data.weighted
+                    && !mat_data.reflective()
+                    && mat_data.bubble().is_none()
+                    && mat_data.layer0_op == 2
+                    && !part.triangles.is_empty();
                 parts.push(MeshPart { material: index, diffuse, corners, smoothable });
             }
             let (bones, weights) = match &mesh.deform {
@@ -327,7 +342,12 @@ impl CharacterSceneData {
             } else {
                 None
             };
-            let smooth_subdiv = if parts.iter().any(|p| p.smoothable) { 3 } else { 0 };
+            let can_tessellate = parts.iter().any(|p| p.smoothable);
+            let (weld_of, weld_count) = if can_tessellate {
+                precompute_weld_groups(&verts)
+            } else {
+                (Vec::new(), 0)
+            };
             meshes.insert(
                 *at,
                 CharacterMesh {
@@ -337,8 +357,10 @@ impl CharacterSceneData {
                     look_at: mesh.look_at,
                     bones,
                     weights,
-                    smooth_subdiv,
-                    is_rayman: rayman_meshes.contains(at),
+                    can_tessellate,
+                    weld_of,
+                    weld_count,
+                    is_rayman: is_rayman_mesh,
                     volumetric_lum,
                 },
             );
@@ -433,7 +455,9 @@ impl CharacterSceneData {
         }
     }
 
-    /// Poses every character: world-space vertices and their draws.
+    /// Poses every character on CPU (expanding any tessellated draws on CPU for
+    /// tests and offline callers that don't run the GPU compute pass).
+    #[cfg(test)]
     pub fn pose(&self, runtime: &[CharacterRuntime], eye: Vec3, cam_up: Vec3, modern: bool, rayman_wetness: f32) -> (Vec<Vertex>, Vec<PosedDraw>) {
         let mut vertices = Vec::new();
         let mut draws = Vec::new();
@@ -441,10 +465,57 @@ impl CharacterSceneData {
         (vertices, draws)
     }
 
-    /// Poses `runtime` into existing vertex and draw buffers, orienting
-    /// `look_at` billboard meshes (Red Lums, powerup glows, grapple rings,
-    /// projectiles) toward the camera at `eye` with up vector `cam_up`.
+    /// Poses `runtime` into existing vertex and draw buffers, expanding
+    /// tessellated draws on CPU when no GPU compute pass is attached.
+    #[cfg(test)]
     pub fn pose_into(&self, runtime: &[CharacterRuntime], eye: Vec3, cam_up: Vec3, modern: bool, rayman_wetness: f32, vertices: &mut Vec<Vertex>, draws: &mut Vec<PosedDraw>) {
+        let mut tess_tris = Vec::new();
+        let mut tess_draws = Vec::new();
+        let mut tess_out_verts = 0u32;
+        self.pose_into_gpu(runtime, eye, cam_up, modern, rayman_wetness, vertices, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
+        if tess_out_verts > 0 {
+            let base = vertices.len() as u32;
+            vertices.resize(
+                (base + tess_out_verts) as usize,
+                Vertex {
+                    position: [0.0; 3],
+                    color: [1.0; 4],
+                    uv0: [0.0; 2],
+                    uv1: [0.0; 2],
+                    weights: [1.0; 2],
+                    wind: [0.0; 4],
+                    normal: [0.0, 0.0, 1.0],
+                },
+            );
+            for tri in &tess_tris {
+                expand_tess_tri_cpu(tri, base, vertices);
+            }
+            for mut d in tess_draws {
+                d.vertices = (d.vertices.start + base)..(d.vertices.end + base);
+                draws.push(d);
+            }
+        }
+    }
+
+    /// Poses `runtime` for the live GPU renderer: plain/billboard/distant draws
+    /// emit straight into `(vertices, draws)`, while smoothable characters within
+    /// LOD range (`< 42u`) emit compact base triangles into `(tess_tris, tess_draws)`
+    /// for parallel Curved PN-Triangle expansion in `tessellate.wgsl`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pose_into_gpu(
+        &self,
+        runtime: &[CharacterRuntime],
+        eye: Vec3,
+        cam_up: Vec3,
+        modern: bool,
+        rayman_wetness: f32,
+        vertices: &mut Vec<Vertex>,
+        draws: &mut Vec<PosedDraw>,
+        tess_tris: &mut Vec<TessInputTri>,
+        tess_draws: &mut Vec<PosedDraw>,
+        tess_out_verts: &mut u32,
+    ) {
+        let mut weld_scratch: Vec<(Vec3, f32)> = Vec::new();
         for rt in runtime {
             if !rt.visible {
                 continue;
@@ -464,7 +535,9 @@ impl CharacterSceneData {
                 pose
             };
             let character = rt.transform.unwrap_or_else(|| Mat4::from_cols_array_2d(&model.transform));
-            let mut lit = self.lighting.at(character.w_axis.truncate());
+            let char_pos = character.w_axis.truncate();
+            let char_dist = char_pos.distance(eye);
+            let mut lit = self.lighting.at(char_pos);
             if let Some((ambient, direction, color)) = rt.internal_light {
                 lit.add_own_light(ambient, direction, color);
             }
@@ -548,36 +621,74 @@ impl CharacterSceneData {
                 } else {
                     [0.0; 4]
                 };
-                let welded = (modern && mesh.smooth_subdiv > 1).then(|| welded_smooth_normals(&posed, &mesh.parts, mirrored));
+                // Distance-adaptive tessellation LOD:
+                //   - subdiv 3 (9× tris): Rayman within 26u, any character within 18u
+                //   - subdiv 2 (4× tris): mid-range 18..42u
+                //   - subdiv 1 (pass-through): far characters >= 42u (zero GPU tessellation cost)
+                let subdiv = tessellation_lod(modern && mesh.can_tessellate, mesh.is_rayman, char_dist);
+                if subdiv > 1 {
+                    compute_welded_normals_fast(&posed, &mesh.parts, &mesh.weld_of, mesh.weld_count, mirrored, &mut weld_scratch);
+                }
                 for part in &mesh.parts {
+                    if subdiv > 1 && part.smoothable {
+                        let start = *tess_out_verts;
+                        let mut center = Vec3::ZERO;
+                        let mut count = 0u32;
+                        let mut lo = Vec3::splat(f32::INFINITY);
+                        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                        queue_tess_part(
+                            part,
+                            &posed,
+                            &mesh.weld_of,
+                            &weld_scratch,
+                            mirrored,
+                            subdiv,
+                            &lit,
+                            char_extra,
+                            tess_tris,
+                            tess_out_verts,
+                            &mut center,
+                            &mut count,
+                            &mut lo,
+                            &mut hi,
+                        );
+                        let end = *tess_out_verts;
+                        if end > start && count > 0 {
+                            tess_draws.push(PosedDraw {
+                                material: part.material,
+                                vertices: start..end,
+                                center: center / count as f32,
+                                lo,
+                                hi,
+                                force_double_sided: false,
+                            });
+                        }
+                        continue;
+                    }
                     let start = vertices.len() as u32;
                     let mut center = Vec3::ZERO;
                     let mut lo = Vec3::splat(f32::INFINITY);
                     let mut hi = Vec3::splat(f32::NEG_INFINITY);
-                    if let (true, Some(welded)) = (part.smoothable, welded.as_deref()) {
-                        emit_pn_subdivided_part(part, &posed, welded, mirrored, &lit, char_extra, vertices, &mut center, &mut lo, &mut hi);
-                    } else {
-                        let dim = if modern && mesh.volumetric_lum.is_some() { 0.55 } else { 1.0 };
-                        for tri in part.corners.chunks_exact(3) {
-                            let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
-                            for k in order {
-                                let (vi, uv0, uv1) = tri[k];
-                                let Some(&(p, n)) = posed.get(vi as usize) else { continue };
-                                let light = lit.shade(p, n);
-                                let d = part.diffuse;
-                                vertices.push(Vertex {
-                                    position: p.into(),
-                                    color: [d[0] * light.x * dim, d[1] * light.y * dim, d[2] * light.z * dim, d[3]],
-                                    uv0,
-                                    uv1,
-                                    weights: [1.0; 2],
-                                    wind: char_extra,
-                                    normal: n.into(),
-                                });
-                                center += p;
-                                lo = lo.min(p);
-                                hi = hi.max(p);
-                            }
+                    let dim = if modern && mesh.volumetric_lum.is_some() { 0.55 } else { 1.0 };
+                    for tri in part.corners.chunks_exact(3) {
+                        let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
+                        for k in order {
+                            let (vi, uv0, uv1) = tri[k];
+                            let Some(&(p, n)) = posed.get(vi as usize) else { continue };
+                            let light = lit.shade(p, n);
+                            let d = part.diffuse;
+                            vertices.push(Vertex {
+                                position: p.into(),
+                                color: [d[0] * light.x * dim, d[1] * light.y * dim, d[2] * light.z * dim, d[3]],
+                                uv0,
+                                uv1,
+                                weights: [1.0; 2],
+                                wind: char_extra,
+                                normal: n.into(),
+                            });
+                            center += p;
+                            lo = lo.min(p);
+                            hi = hi.max(p);
                         }
                     }
                     if let (true, Some((half_r, core_uv))) = (modern, mesh.volumetric_lum) {
@@ -676,94 +787,108 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Computes position-welded smooth vertex normals and local surface coherence
-/// (`|sum(area * n)| / sum(area)`) across all smoothable parts of a posed mesh.
-/// Because duplicate vertices along UV seams share the exact quantized 3D key,
-/// they receive identical welded normals and coherence, guaranteeing watertight
-/// crack-free Curved PN-Triangle boundaries.
-fn welded_smooth_normals(posed: &[(Vec3, Vec3)], parts: &[MeshPart], mirrored: bool) -> Vec<(Vec3, f32)> {
-    let quant = |p: Vec3| -> [i32; 3] { [(p.x * 1000.0).round() as i32, (p.y * 1000.0).round() as i32, (p.z * 1000.0).round() as i32] };
-    let mut accum: HashMap<[i32; 3], (Vec3, f32)> = HashMap::with_capacity(posed.len());
+/// Distance-adaptive PN-Triangle subdivision factor:
+/// `3` (9×) up close, `2` (4×) at mid-range, `1` (pass-through) beyond 42 units.
+pub(crate) fn tessellation_lod(eligible: bool, is_rayman: bool, distance: f32) -> u32 {
+    if !eligible {
+        return 1;
+    }
+    if (is_rayman && distance < 26.0) || distance < 18.0 {
+        3
+    } else if distance < 42.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Groups vertices that share the exact quantized 3D rest-pose position so UV
+/// seam duplicates always receive bit-identical welded normals without any
+/// per-frame HashMap allocations.
+fn precompute_weld_groups(verts: &[Vec3]) -> (Vec<u16>, usize) {
+    let mut map: HashMap<[i32; 3], u16> = HashMap::with_capacity(verts.len());
+    let mut weld_of = Vec::with_capacity(verts.len());
+    for &p in verts {
+        let key = [(p.x * 1000.0).round() as i32, (p.y * 1000.0).round() as i32, (p.z * 1000.0).round() as i32];
+        let next = map.len() as u16;
+        let g = *map.entry(key).or_insert(next);
+        weld_of.push(g);
+    }
+    (weld_of, map.len())
+}
+
+/// Fast zero-HashMap per-frame welded normal + coherence accumulator using the
+/// precomputed `weld_of` map.
+fn compute_welded_normals_fast(
+    posed: &[(Vec3, Vec3)],
+    parts: &[MeshPart],
+    weld_of: &[u16],
+    weld_count: usize,
+    mirrored: bool,
+    out: &mut Vec<(Vec3, f32)>,
+) {
+    out.clear();
+    out.resize(weld_count, (Vec3::ZERO, 0.0));
     let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
     for part in parts {
         if !part.smoothable {
             continue;
         }
         for tri in part.corners.chunks_exact(3) {
-            let Some(&(p0, _)) = posed.get(tri[order[0]].0 as usize) else { continue };
-            let Some(&(p1, _)) = posed.get(tri[order[1]].0 as usize) else { continue };
-            let Some(&(p2, _)) = posed.get(tri[order[2]].0 as usize) else { continue };
+            let (i0, i1, i2) = (tri[order[0]].0 as usize, tri[order[1]].0 as usize, tri[order[2]].0 as usize);
+            let (Some(&(p0, _)), Some(&(p1, _)), Some(&(p2, _))) = (posed.get(i0), posed.get(i1), posed.get(i2)) else { continue };
             let fn_area = (p1 - p0).cross(p2 - p0);
             let area = fn_area.length();
             if area <= 1e-10 {
                 continue;
             }
-            for p in [p0, p1, p2] {
-                let entry = accum.entry(quant(p)).or_insert((Vec3::ZERO, 0.0));
-                entry.0 += fn_area;
-                entry.1 += area;
+            for vi in [i0, i1, i2] {
+                if let Some(&g) = weld_of.get(vi) {
+                    let e = &mut out[g as usize];
+                    e.0 += fn_area;
+                    e.1 += area;
+                }
             }
         }
     }
-    posed
-        .iter()
-        .map(|&(p, fallback_n)| {
-            if let Some(&(sum_n, sum_area)) = accum.get(&quant(p)) {
-                let len = sum_n.length();
-                if len > 1e-7 && sum_area > 1e-7 {
-                    return (sum_n / len, (len / sum_area).clamp(0.0, 1.0));
-                }
-            }
-            (fallback_n, 0.0)
-        })
-        .collect()
+    for e in out.iter_mut() {
+        let len = e.0.length();
+        if len > 1e-7 && e.1 > 1e-7 {
+            e.0 /= len;
+            e.1 = (len / e.1).clamp(0.0, 1.0);
+        } else {
+            *e = (Vec3::Z, 0.0);
+        }
+    }
 }
 
-/// Evaluates a 3×3 Curved PN-Triangle subdivision (9 sub-triangles per authored
-/// triangle) for Rayman's solid body/hands/shoes/suit meshes. Edge Bezier
-/// curvature uses welded normals and symmetric coherence damping so shared UV
-/// seam edges stay 100% crack-free while flat shoe soles and hard creases stay
-/// crisp and rounded domes/nose/fingers become silky smooth.
+/// Queues compact base triangles (`TessInputTri`) for parallel Curved PN-Triangle
+/// expansion on the GPU in `tessellate.wgsl`.
 #[allow(clippy::too_many_arguments)]
-fn emit_pn_subdivided_part(
+fn queue_tess_part(
     part: &MeshPart,
     posed: &[(Vec3, Vec3)],
-    welded: &[(Vec3, f32)],
+    weld_of: &[u16],
+    welded_groups: &[(Vec3, f32)],
     mirrored: bool,
+    subdiv: u32,
     lit: &super::lighting::Lit,
     char_extra: [f32; 4],
-    vertices: &mut Vec<Vertex>,
+    tess_tris: &mut Vec<TessInputTri>,
+    tess_out_verts: &mut u32,
     center: &mut Vec3,
+    count: &mut u32,
     lo: &mut Vec3,
     hi: &mut Vec3,
 ) {
-    const T: f32 = 1.0 / 3.0;
-    const BARY: [[f32; 3]; 10] = [
-        [1.0, 0.0, 0.0],
-        [2.0 * T, T, 0.0],
-        [T, 2.0 * T, 0.0],
-        [0.0, 1.0, 0.0],
-        [2.0 * T, 0.0, T],
-        [T, T, T],
-        [0.0, 2.0 * T, T],
-        [T, 0.0, 2.0 * T],
-        [0.0, T, 2.0 * T],
-        [0.0, 0.0, 1.0],
-    ];
-    const SUB_TRIS: [[usize; 3]; 9] = [
-        [0, 1, 4],
-        [1, 5, 4],
-        [1, 2, 5],
-        [2, 6, 5],
-        [2, 3, 6],
-        [4, 5, 7],
-        [5, 8, 7],
-        [5, 6, 8],
-        [7, 8, 9],
-    ];
     let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
     let d = part.diffuse;
-    vertices.reserve(part.corners.len() * 9);
+    let out_per_tri = subdiv * subdiv * 3;
+    let shade_n = |an: Vec3, wn: Vec3| -> Vec3 {
+        let blend = smoothstep(0.45, 0.72, an.dot(wn));
+        an.lerp(wn, blend).normalize_or(an)
+    };
+    tess_tris.reserve(part.corners.len() / 3);
     for tri in part.corners.chunks_exact(3) {
         let (i0, uv0_0, uv1_0) = tri[order[0]];
         let (i1, uv0_1, uv1_1) = tri[order[1]];
@@ -771,80 +896,129 @@ fn emit_pn_subdivided_part(
         let (Some(&(p0, an0)), Some(&(p1, an1)), Some(&(p2, an2))) = (posed.get(i0 as usize), posed.get(i1 as usize), posed.get(i2 as usize)) else {
             continue;
         };
-        let (wn0, c0) = welded[i0 as usize];
-        let (wn1, c1) = welded[i1 as usize];
-        let (wn2, c2) = welded[i2 as usize];
-
-        let edge_curve = |na: Vec3, ca: f32, nb: Vec3, cb: f32| -> f32 {
-            smoothstep(0.60, 0.86, ca.min(cb)) * smoothstep(0.18, 0.62, na.dot(nb))
+        let welded_at = |vi: u16, fallback: Vec3| -> (Vec3, f32) {
+            weld_of
+                .get(vi as usize)
+                .and_then(|&g| welded_groups.get(g as usize))
+                .copied()
+                .filter(|&(_, c)| c > 0.0)
+                .unwrap_or((fallback, 0.0))
         };
-        let k01 = edge_curve(wn0, c0, wn1, c1);
-        let k12 = edge_curve(wn1, c1, wn2, c2);
-        let k20 = edge_curve(wn2, c2, wn0, c0);
-
-        let proj = |pa: Vec3, na: Vec3, pb: Vec3, k: f32| -> Vec3 { (2.0 * pa + pb - k * (pb - pa).dot(na) * na) * T };
-        let b210 = proj(p0, wn0, p1, k01);
-        let b120 = proj(p1, wn1, p0, k01);
-        let b021 = proj(p1, wn1, p2, k12);
-        let b012 = proj(p2, wn2, p1, k12);
-        let b102 = proj(p2, wn2, p0, k20);
-        let b201 = proj(p0, wn0, p2, k20);
-        let e = (b210 + b120 + b021 + b012 + b102 + b201) * (1.0 / 6.0);
-        let v_mid = (p0 + p1 + p2) * T;
-        let b111 = e + (e - v_mid) * 0.5;
-
-        // Blend authored normal toward smooth welded normal except on sharp artistic creases.
-        let shade_n = |an: Vec3, wn: Vec3| -> Vec3 {
-            let blend = smoothstep(0.45, 0.72, an.dot(wn));
-            an.lerp(wn, blend).normalize_or(an)
-        };
+        let (wn0, c0) = welded_at(i0, an0);
+        let (wn1, c1) = welded_at(i1, an1);
+        let (wn2, c2) = welded_at(i2, an2);
         let sn0 = shade_n(an0, wn0);
         let sn1 = shade_n(an1, wn1);
         let sn2 = shade_n(an2, wn2);
-
-        let mut grid = [Vertex {
-            position: [0.0; 3],
-            color: [1.0; 4],
-            uv0: [0.0; 2],
-            uv1: [0.0; 2],
-            weights: [1.0; 2],
-            wind: [0.0; 4],
-            normal: [0.0, 0.0, 1.0],
-        }; 10];
-        for (idx, &[w, u, v]) in BARY.iter().enumerate() {
-            let p = p0 * (w * w * w)
-                + p1 * (u * u * u)
-                + p2 * (v * v * v)
-                + b210 * (3.0 * w * w * u)
-                + b120 * (3.0 * w * u * u)
-                + b201 * (3.0 * w * w * v)
-                + b102 * (3.0 * w * v * v)
-                + b021 * (3.0 * u * u * v)
-                + b012 * (3.0 * u * v * v)
-                + b111 * (6.0 * w * u * v);
-            let n = (sn0 * w + sn1 * u + sn2 * v).normalize_or(sn0);
-            let light = lit.shade(p, n);
-            let uv0 = [uv0_0[0] * w + uv0_1[0] * u + uv0_2[0] * v, uv0_0[1] * w + uv0_1[1] * u + uv0_2[1] * v];
-            let uv1 = [uv1_0[0] * w + uv1_1[0] * u + uv1_2[0] * v, uv1_0[1] * w + uv1_1[1] * u + uv1_2[1] * v];
-            grid[idx] = Vertex {
-                position: p.into(),
-                color: [d[0] * light.x, d[1] * light.y, d[2] * light.z, d[3]],
-                uv0,
-                uv1,
-                weights: [1.0; 2],
-                wind: char_extra,
-                normal: n.into(),
-            };
+        let l0 = lit.shade(p0, sn0);
+        let l1 = lit.shade(p1, sn1);
+        let l2 = lit.shade(p2, sn2);
+        let out_base = *tess_out_verts;
+        *tess_out_verts += out_per_tri;
+        tess_tris.push(TessInputTri {
+            p0_c0: [p0.x, p0.y, p0.z, c0],
+            p1_c1: [p1.x, p1.y, p1.z, c1],
+            p2_c2: [p2.x, p2.y, p2.z, c2],
+            wn0: [wn0.x, wn0.y, wn0.z, 0.0],
+            wn1: [wn1.x, wn1.y, wn1.z, 0.0],
+            wn2: [wn2.x, wn2.y, wn2.z, 0.0],
+            sn0: [sn0.x, sn0.y, sn0.z, 0.0],
+            sn1: [sn1.x, sn1.y, sn1.z, 0.0],
+            sn2: [sn2.x, sn2.y, sn2.z, 0.0],
+            col0: [d[0] * l0.x, d[1] * l0.y, d[2] * l0.z, d[3]],
+            col1: [d[0] * l1.x, d[1] * l1.y, d[2] * l1.z, d[3]],
+            col2: [d[0] * l2.x, d[1] * l2.y, d[2] * l2.z, d[3]],
+            uv01_0: [uv0_0[0], uv0_0[1], uv1_0[0], uv1_0[1]],
+            uv01_1: [uv0_1[0], uv0_1[1], uv1_1[0], uv1_1[1]],
+            uv01_2: [uv0_2[0], uv0_2[1], uv1_2[0], uv1_2[1]],
+            extra: char_extra,
+            meta: [out_base, subdiv, 0, 0],
+        });
+        for p in [p0, p1, p2] {
+            *center += p;
+            *lo = lo.min(p);
+            *hi = hi.max(p);
+            *count += 1;
         }
-        for [a, b, c] in SUB_TRIS {
-            for idx in [a, b, c] {
-                let vtx = grid[idx];
-                let p = Vec3::from(vtx.position);
-                vertices.push(vtx);
-                *center += p;
-                *lo = lo.min(p);
-                *hi = hi.max(p);
-            }
+    }
+}
+
+/// CPU mirror of `tessellate.wgsl` used only by offline CPU unit tests that
+/// invoke `CharacterSceneData::pose()` without a Vulkan device.
+#[cfg(test)]
+fn expand_tess_tri_cpu(tri: &TessInputTri, base_offset: u32, out: &mut [Vertex]) {
+    let p0 = Vec3::new(tri.p0_c0[0], tri.p0_c0[1], tri.p0_c0[2]);
+    let p1 = Vec3::new(tri.p1_c1[0], tri.p1_c1[1], tri.p1_c1[2]);
+    let p2 = Vec3::new(tri.p2_c2[0], tri.p2_c2[1], tri.p2_c2[2]);
+    let wn0 = Vec3::new(tri.wn0[0], tri.wn0[1], tri.wn0[2]);
+    let wn1 = Vec3::new(tri.wn1[0], tri.wn1[1], tri.wn1[2]);
+    let wn2 = Vec3::new(tri.wn2[0], tri.wn2[1], tri.wn2[2]);
+    let sn0 = Vec3::new(tri.sn0[0], tri.sn0[1], tri.sn0[2]);
+    let sn1 = Vec3::new(tri.sn1[0], tri.sn1[1], tri.sn1[2]);
+    let sn2 = Vec3::new(tri.sn2[0], tri.sn2[1], tri.sn2[2]);
+    let edge_curve = |na: Vec3, ca: f32, nb: Vec3, cb: f32| smoothstep(0.60, 0.86, ca.min(cb)) * smoothstep(0.18, 0.62, na.dot(nb));
+    let k01 = edge_curve(wn0, tri.p0_c0[3], wn1, tri.p1_c1[3]);
+    let k12 = edge_curve(wn1, tri.p1_c1[3], wn2, tri.p2_c2[3]);
+    let k20 = edge_curve(wn2, tri.p2_c2[3], wn0, tri.p0_c0[3]);
+    let proj = |pa: Vec3, na: Vec3, pb: Vec3, k: f32| (2.0 * pa + pb - k * (pb - pa).dot(na) * na) * (1.0 / 3.0);
+    let b210 = proj(p0, wn0, p1, k01);
+    let b120 = proj(p1, wn1, p0, k01);
+    let b021 = proj(p1, wn1, p2, k12);
+    let b012 = proj(p2, wn2, p1, k12);
+    let b102 = proj(p2, wn2, p0, k20);
+    let b201 = proj(p0, wn0, p2, k20);
+    let e = (b210 + b120 + b021 + b012 + b102 + b201) * (1.0 / 6.0);
+    let v_mid = (p0 + p1 + p2) * (1.0 / 3.0);
+    let b111 = e + (e - v_mid) * 0.5;
+
+    let sample = |w: f32, u: f32, v: f32| -> Vertex {
+        let p = p0 * (w * w * w)
+            + p1 * (u * u * u)
+            + p2 * (v * v * v)
+            + b210 * (3.0 * w * w * u)
+            + b120 * (3.0 * w * u * u)
+            + b201 * (3.0 * w * w * v)
+            + b102 * (3.0 * w * v * v)
+            + b021 * (3.0 * u * u * v)
+            + b012 * (3.0 * u * v * v)
+            + b111 * (6.0 * w * u * v);
+        let n = (sn0 * w + sn1 * u + sn2 * v).normalize_or(sn0);
+        let lerp4 = |a: [f32; 4], b: [f32; 4], c: [f32; 4]| [a[0] * w + b[0] * u + c[0] * v, a[1] * w + b[1] * u + c[1] * v, a[2] * w + b[2] * u + c[2] * v, a[3] * w + b[3] * u + c[3] * v];
+        let uv01 = lerp4(tri.uv01_0, tri.uv01_1, tri.uv01_2);
+        Vertex {
+            position: p.into(),
+            color: lerp4(tri.col0, tri.col1, tri.col2),
+            uv0: [uv01[0], uv01[1]],
+            uv1: [uv01[2], uv01[3]],
+            weights: [1.0; 2],
+            wind: tri.extra,
+            normal: n.into(),
+        }
+    };
+
+    let dst = (base_offset + tri.meta[0]) as usize;
+    if tri.meta[1] == 2 {
+        const B2: [[f32; 3]; 6] = [[1.0, 0.0, 0.0], [0.5, 0.5, 0.0], [0.0, 1.0, 0.0], [0.5, 0.0, 0.5], [0.0, 0.5, 0.5], [0.0, 0.0, 1.0]];
+        const T2: [[usize; 3]; 4] = [[0, 1, 3], [1, 4, 3], [1, 2, 4], [3, 4, 5]];
+        let g = B2.map(|[w, u, v]| sample(w, u, v));
+        for (ti, [a, b, c]) in T2.into_iter().enumerate() {
+            out[dst + ti * 3] = g[a];
+            out[dst + ti * 3 + 1] = g[b];
+            out[dst + ti * 3 + 2] = g[c];
+        }
+    } else {
+        const T: f32 = 1.0 / 3.0;
+        const B3: [[f32; 3]; 10] = [
+            [1.0, 0.0, 0.0], [2.0 * T, T, 0.0], [T, 2.0 * T, 0.0], [0.0, 1.0, 0.0],
+            [2.0 * T, 0.0, T], [T, T, T], [0.0, 2.0 * T, T],
+            [T, 0.0, 2.0 * T], [0.0, T, 2.0 * T], [0.0, 0.0, 1.0],
+        ];
+        const T3: [[usize; 3]; 9] = [[0, 1, 4], [1, 5, 4], [1, 2, 5], [2, 6, 5], [2, 3, 6], [4, 5, 7], [5, 8, 7], [5, 6, 8], [7, 8, 9]];
+        let g = B3.map(|[w, u, v]| sample(w, u, v));
+        for (ti, [a, b, c]) in T3.into_iter().enumerate() {
+            out[dst + ti * 3] = g[a];
+            out[dst + ti * 3 + 1] = g[b];
+            out[dst + ti * 3 + 2] = g[c];
         }
     }
 }
@@ -1115,20 +1289,32 @@ mod tests {
             ],
             smoothable: true,
         };
-        let welded = welded_smooth_normals(&posed, &[part.clone()], false);
-        assert!((welded[0].0 - welded[3].0).length() < 1e-6, "seam duplicates must share welded normal");
-        assert!((welded[2].0 - welded[4].0).length() < 1e-6, "seam duplicates must share welded normal");
+        let positions: Vec<Vec3> = posed.iter().map(|&(p, _)| p).collect();
+        let (weld_of, weld_count) = precompute_weld_groups(&positions);
+        assert_eq!(weld_of[0], weld_of[3], "seam duplicates must share weld group");
+        assert_eq!(weld_of[2], weld_of[4], "seam duplicates must share weld group");
+        let mut welded = Vec::new();
+        compute_welded_normals_fast(&posed, &[part.clone()], &weld_of, weld_count, false, &mut welded);
 
         let lit = Lighting::default().at(Vec3::ZERO);
-        let mut verts = Vec::new();
+        let mut tess_tris = Vec::new();
+        let mut out_verts = 0u32;
         let mut center = Vec3::ZERO;
+        let mut count = 0u32;
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
-        emit_pn_subdivided_part(&part, &posed, &welded, false, &lit, [0.0; 4], &mut verts, &mut center, &mut lo, &mut hi);
-        assert_eq!(verts.len(), 2 * 9 * 3, "2 triangles × 9 sub-tris × 3 verts");
+        queue_tess_part(&part, &posed, &weld_of, &welded, false, 3, &lit, [0.0; 4], &mut tess_tris, &mut out_verts, &mut center, &mut count, &mut lo, &mut hi);
+        assert_eq!(out_verts, 2 * 9 * 3, "2 triangles × 9 sub-tris × 3 verts");
+        let mut verts = vec![Vertex { position: [0.0; 3], color: [1.0; 4], uv0: [0.0; 2], uv1: [0.0; 2], weights: [1.0; 2], wind: [0.0; 4], normal: [0.0, 0.0, 1.0] }; out_verts as usize];
+        for t in &tess_tris {
+            expand_tess_tri_cpu(t, 0, &mut verts);
+        }
         assert!(verts.iter().all(|v| v.position.iter().all(|c| c.is_finite()) && v.normal.iter().all(|c| c.is_finite())));
         let max_sum = verts[..9 * 3].iter().map(|v| v.position[0] + v.position[1] + v.position[2]).fold(0.0f32, f32::max);
         assert!(max_sum > 1.08, "curved PN-triangle should bulge outward smoothly, got max x+y+z={max_sum}");
+        assert_eq!(tessellation_lod(true, false, 10.0), 3);
+        assert_eq!(tessellation_lod(true, false, 28.0), 2);
+        assert_eq!(tessellation_lod(true, false, 50.0), 1);
     }
 
     #[test]

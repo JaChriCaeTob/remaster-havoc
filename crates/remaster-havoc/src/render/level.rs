@@ -1305,8 +1305,12 @@ pub struct LevelScene {
     prev_boiling_time: f32,
     /// Objects of the level that scripts move.
     movers: Vec<Mover>,
-    /// Posed characters, rebuilt every frame.
+    /// Posed characters, rebuilt every frame (plain vertices first, GPU-tessellated tail after).
     pub dynamic_buffer: Option<wgpu::Buffer>,
+    /// Compact base triangles uploaded for GPU PN-Triangle character tessellation.
+    tess_input_buffer: Option<wgpu::Buffer>,
+    /// Number of base triangles to expand on the GPU this frame (`0` skips compute pass).
+    tess_tri_count: u32,
     /// What the characters near the eye shadow this frame.
     pub shadow: Option<ShadowView>,
     /// Characters cast shadows (a setting).
@@ -1933,6 +1937,8 @@ impl LevelScene {
             prev_boiling_time: 0.0,
             movers,
             dynamic_buffer: None,
+            tess_input_buffer: None,
+            tess_tri_count: 0,
             shadow: None,
             shadows_on: true,
             characters,
@@ -2458,7 +2464,23 @@ impl LevelScene {
         let eye = camera.position;
         let right = camera.right();
         let up = right.cross(camera.forward());
-        let (mut vertices, mut posed) = self.data.characters.pose(&self.characters, eye, up, self.modern, self.rayman_wetness);
+        let mut vertices = Vec::new();
+        let mut posed = Vec::new();
+        let mut tess_tris = Vec::new();
+        let mut tess_draws = Vec::new();
+        let mut tess_out_verts = 0u32;
+        self.data.characters.pose_into_gpu(
+            &self.characters,
+            eye,
+            up,
+            self.modern,
+            self.rayman_wetness,
+            &mut vertices,
+            &mut posed,
+            &mut tess_tris,
+            &mut tess_draws,
+            &mut tess_out_verts,
+        );
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
             let mut cheap_rts = Vec::new();
             let mut sprites = world.effects.sprites_with_options(self.modern);
@@ -2494,7 +2516,18 @@ impl LevelScene {
                 }
             }
             if !cheap_rts.is_empty() {
-                self.data.characters.pose_into(&cheap_rts, eye, up, self.modern, 0.0, &mut vertices, &mut posed);
+                self.data.characters.pose_into_gpu(
+                    &cheap_rts,
+                    eye,
+                    up,
+                    self.modern,
+                    0.0,
+                    &mut vertices,
+                    &mut posed,
+                    &mut tess_tris,
+                    &mut tess_draws,
+                    &mut tess_out_verts,
+                );
             }
             super::effects::squares(&sprites, &self.data.effect_materials, eye, right, up, &mut vertices, &mut posed);
             if self.modern && !world.effects.beams.is_empty() {
@@ -2583,19 +2616,44 @@ impl LevelScene {
         }
         self.draws.truncate(self.static_draws);
         self.shadow = None;
-        if vertices.is_empty() {
+        self.tess_tri_count = 0;
+        let plain_verts = vertices.len() as u32;
+        let total_verts = plain_verts + tess_out_verts;
+        if total_verts == 0 {
             return;
         }
-        let bytes: &[u8] = bytemuck::cast_slice(&vertices);
-        if self.dynamic_buffer.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
+        let total_bytes = (total_verts as u64) * std::mem::size_of::<Vertex>() as u64;
+        if self.dynamic_buffer.as_ref().is_none_or(|b| b.size() < total_bytes) {
             self.dynamic_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("characters"),
-                size: (bytes.len() as u64 * 3 / 2).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                size: (total_bytes * 3 / 2).max(256).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
         }
-        queue.write_buffer(self.dynamic_buffer.as_ref().unwrap(), 0, bytes);
+        if !vertices.is_empty() {
+            queue.write_buffer(self.dynamic_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&vertices));
+        }
+        if !tess_tris.is_empty() {
+            for tri in &mut tess_tris {
+                tri.meta[0] += plain_verts;
+            }
+            for mut d in tess_draws {
+                d.vertices = (d.vertices.start + plain_verts)..(d.vertices.end + plain_verts);
+                posed.push(d);
+            }
+            let tess_bytes: &[u8] = bytemuck::cast_slice(&tess_tris);
+            if self.tess_input_buffer.as_ref().is_none_or(|b| b.size() < tess_bytes.len() as u64) {
+                self.tess_input_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("character tess input"),
+                    size: (tess_bytes.len() as u64 * 3 / 2).max(256).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+            queue.write_buffer(self.tess_input_buffer.as_ref().unwrap(), 0, tess_bytes);
+            self.tess_tri_count = tess_tris.len() as u32;
+        }
         // the characters near the eye cast shadows (opaque and cut-out parts)
         let mut casters = Vec::new();
         let mut points = Vec::new();
@@ -2605,7 +2663,15 @@ impl LevelScene {
                 && d.center.distance(eye) < SHADOW_RANGE
             {
                 casters.push(self.draws.len());
-                points.extend(vertices[d.vertices.start as usize..d.vertices.end as usize].iter().map(|v| Vec3::from(v.position)));
+                // Fit the shadow frustum from the draw's world AABB corners (8 points vs
+                // thousands of vertices — faster and works seamlessly for GPU-tessellated draws).
+                for &x in &[d.lo.x, d.hi.x] {
+                    for &y in &[d.lo.y, d.hi.y] {
+                        for &z in &[d.lo.z, d.hi.z] {
+                            points.push(Vec3::new(x, y, z));
+                        }
+                    }
+                }
             }
             self.draws.push(GpuDraw {
                 vertices: d.vertices,
@@ -2778,6 +2844,14 @@ impl LevelScene {
 
     pub fn missing(&self) -> &[String] {
         &self.data.missing
+    }
+
+    /// Buffers for the GPU PN-Triangle character tessellation compute pass.
+    pub fn tess_buffers(&self) -> Option<(&wgpu::Buffer, &wgpu::Buffer, u32)> {
+        if self.tess_tri_count == 0 {
+            return None;
+        }
+        Some((self.tess_input_buffer.as_ref()?, self.dynamic_buffer.as_ref()?, self.tess_tri_count))
     }
 
     /// Visible 3D volumetric torch flames for the current camera (empty when
@@ -3409,13 +3483,20 @@ mod tests {
             .iter()
             .position(|&n| k10.scene.nodes[n].title().eq_ignore_ascii_case("rayman"))
             .expect("Rayman in Knaar_10");
-        let (v_classic, _) = char_data.pose(&[rts[ray_idx].clone()], Vec3::new(0.0, -5.0, 2.0), Vec3::Z, false, 0.0);
-        let (v_modern, _) = char_data.pose(&[rts[ray_idx].clone()], Vec3::new(0.0, -5.0, 2.0), Vec3::Z, true, 0.75);
+        let ray_rt = rts[ray_idx].clone().at(glam::Mat4::IDENTITY);
+        let (v_classic, _) = char_data.pose(&[ray_rt.clone()], Vec3::new(0.0, -5.0, 2.0), Vec3::Z, false, 0.0);
+        let (v_modern, _) = char_data.pose(&[ray_rt.clone()], Vec3::new(0.0, -5.0, 2.0), Vec3::Z, true, 0.75);
+        let (v_far, _) = char_data.pose(&[ray_rt], Vec3::new(0.0, -80.0, 2.0), Vec3::Z, true, 0.75);
         assert!(
             v_modern.len() >= v_classic.len() * 5,
-            "Rayman modern mesh must be smoothly subdivided (classic={}, modern={})",
+            "Rayman modern mesh must be smoothly subdivided up close (classic={}, modern={})",
             v_classic.len(),
             v_modern.len()
+        );
+        assert_eq!(
+            v_far.len(),
+            v_classic.len(),
+            "distant characters (> 42u) must bypass tessellation to save GPU/CPU work"
         );
         assert!(
             v_modern.iter().any(|v| (v.wind[0] - 0.75).abs() < 1e-4 && v.wind[1] > 0.2),

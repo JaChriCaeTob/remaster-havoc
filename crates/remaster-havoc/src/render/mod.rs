@@ -27,6 +27,7 @@ pub mod shadow;
 pub mod shadow_map;
 pub mod level;
 pub mod post;
+pub mod tessellate;
 pub mod texture;
 pub mod water;
 pub mod wind;
@@ -162,6 +163,7 @@ pub struct Renderer {
     crystal: crystal::Crystal,
     flame: flame::FlamePass,
     ao: ao::AoPass,
+    tessellator: tessellate::Tessellator,
     post: post::PostPass,
     targets: Option<Targets>,
 }
@@ -224,8 +226,9 @@ impl Renderer {
         let crystal = crystal::Crystal::new(device, HDR_FORMAT, &camera_layout, &material_layout);
         let flame = flame::FlamePass::new(device, HDR_FORMAT, &camera_layout);
         let ao = ao::AoPass::new(device, HDR_FORMAT);
+        let tessellator = tessellate::Tessellator::new(device);
         let post = post::PostPass::new(device, format);
-        Self { material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, shadow, lights, water, crystal, flame, ao, post, targets: None }
+        Self { material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, shadow, lights, water, crystal, flame, ao, tessellator, post, targets: None }
     }
 
     /// The sampler for a texture layer's wrapping.
@@ -314,6 +317,12 @@ impl Renderer {
         let [r, g, b, _] = cam.background.map(f64::from);
         let clear = wgpu::Color { r, g, b, a: 1.0 };
         self.targets(device, size);
+
+        // GPU adaptive character PN-Triangle tessellation runs first so shadow,
+        // point-light shadow, reflection, and main passes all read smooth vertices.
+        if let Some((tess_in, tess_out, tri_count)) = scene.tess_buffers() {
+            self.tessellator.dispatch(device, queue, encoder, tess_in, tess_out, tri_count);
+        }
 
         // characters' shadows first: every pass below reads the map
         self.shadow.render(queue, encoder, scene, time);
