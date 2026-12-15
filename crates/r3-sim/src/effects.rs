@@ -971,6 +971,12 @@ impl Effects {
 
     /// The squares to draw, trail by trail, oldest first.
     pub fn sprites(&self) -> Vec<Sprite> {
+        self.sprites_with_options(false)
+    }
+
+    /// The squares to draw, optionally skipping flat 2021 Hoodsorcerer beam/shield
+    /// billboards when the modern renderer replaces them with 3D refractive bubbles.
+    pub fn sprites_with_options(&self, modern_sorcerer_3d: bool) -> Vec<Sprite> {
         const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
         let mut out = Vec::new();
         for class in &self.trail_classes {
@@ -997,6 +1003,9 @@ impl Effects {
         // 3D energy beams (`LaunchAGO(2021)` Hoodsorcerer protection beam + target shield,
         // `LaunchAGO(2026)` Teensy Ghost beam, `LaunchAGO(10020)` LockJaw lightning tether).
         for b in &self.beams {
+            if modern_sorcerer_3d && b.kind == 2021 {
+                continue;
+            }
             let delta = b.end - b.start;
             let dist = delta.length();
             if dist < 0.05 {

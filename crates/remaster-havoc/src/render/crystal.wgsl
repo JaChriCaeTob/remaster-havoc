@@ -489,6 +489,7 @@ fn shade_bubble(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) 
     let t = camera.time.x;
     let normal = n_smooth;
     let ndv = clamp(dot(normal, view), 0.0, 1.0);
+    let is_arcane = material.water2.y > 0.5;
 
     let ior = max(material.crystal.x, 1.05);
     let irid_strength = clamp(material.crystal.y, 0.0, 2.0);
@@ -496,10 +497,13 @@ fn shade_bubble(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) 
     let spec_strength = material.crystal.w;
 
     // Subtle organic swirling soap-film thickness across the sphere surface
-    let swirl_a = sin(normal.x * 4.2 + normal.z * 3.1 + t * 1.15) * cos(normal.y * 3.7 - t * 0.85);
-    let swirl_b = sin((normal.x - normal.y) * 6.5 - normal.z * 4.8 + t * 1.65) * 0.55;
-    let swirl_c = cos(in.world.x * 1.3 + in.world.y * 1.1 - in.world.z * 1.7 + t * 0.95) * 0.45;
-    let film_nm = 420.0 + (swirl_a * 165.0 + swirl_b * 95.0 + swirl_c * 75.0);
+    let swirl_speed = select(1.0, 1.65, is_arcane);
+    let swirl_a = sin(normal.x * 4.2 + normal.z * 3.1 + t * 1.15 * swirl_speed) * cos(normal.y * 3.7 - t * 0.85 * swirl_speed);
+    let swirl_b = sin((normal.x - normal.y) * 6.5 - normal.z * 4.8 + t * 1.65 * swirl_speed) * 0.55;
+    let swirl_c = cos(in.world.x * 1.3 + in.world.y * 1.1 - in.world.z * 1.7 + t * 0.95 * swirl_speed) * 0.45;
+    // Arcane shields add flowing vertical energy waves across the thin-film thickness
+    let arcane_wave = select(0.0, sin(in.world.z * 4.6 - t * 4.2 + swirl_a * 2.2) * 70.0, is_arcane);
+    let film_nm = 420.0 + (swirl_a * 165.0 + swirl_b * 95.0 + swirl_c * 75.0) + arcane_wave;
 
     // Real thin-film optical path difference: 2 * n_film * d * cos(theta_t)
     let n_film = 1.38;
@@ -537,19 +541,23 @@ fn shade_bubble(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) 
         textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
     );
 
-    // Subtle plum-juice lavender/cyan tint inside the transmitted bubble
+    // Subtle tint inside the transmitted bubble (lavender-cyan for soap bubbles,
+    // luminous mystic violet-rainbow shimmer for Hoodsorcerer arcane shields)
     let sky_base = mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5);
     let refl_dir = reflect(-view, normal);
     let env_refl = studio_env(refl_dir, sky_base);
 
     // Transmitted background stays crystal-clear glassy in the middle so the
-    // lensed world shows through cleanly, building into rich iridescent oil-film
-    // rainbow bands toward the smooth round silhouette rim
-    let plum_tint = mix(vec3<f32>(0.94, 0.90, 1.0), oil_film, 0.52);
+    // lensed world/protected enemy shows through cleanly, building into rich
+    // iridescent oil-film rainbow bands toward the smooth round silhouette rim
+    let base_tint = select(vec3<f32>(0.94, 0.90, 1.0), vec3<f32>(0.92, 0.84, 1.08), is_arcane);
+    let plum_tint = mix(base_tint, oil_film, 0.52);
     let center_tint = mix(vec3<f32>(1.0), plum_tint, 0.14 + 0.40 * rim);
     let transmitted = refracted_bg * center_tint;
     let film_refl = (env_refl * 0.78 + vec3<f32>(0.10, 0.13, 0.18)) * mix(vec3<f32>(0.92, 0.96, 1.0), oil_film * 1.48, clamp(irid_strength * 0.76, 0.0, 1.0));
-    let rim_glow = oil_film * pow(1.0 - ndv, 2.55) * (0.62 * irid_strength) + vec3<f32>(0.26, 0.14, 0.38) * rim * 0.22;
+    let arcane_pulse = select(0.0, (0.5 + 0.5 * sin(in.world.z * 6.0 - t * 5.0)) * 0.28, is_arcane);
+    let rim_accent = select(vec3<f32>(0.26, 0.14, 0.38) * 0.22, vec3<f32>(0.55, 0.24, 0.92) * (0.42 + arcane_pulse), is_arcane);
+    let rim_glow = oil_film * pow(1.0 - ndv, 2.55) * (0.62 * irid_strength) + rim_accent * rim;
 
     // Dual crisp wet-glass specular glints (tight upper-right key + cool lower-left bounce)
     let key_dir = normalize(view + pass_data.view_up.xyz * 0.62 + pass_data.view_right.xyz * 0.44);

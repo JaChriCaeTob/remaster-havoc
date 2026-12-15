@@ -514,7 +514,7 @@ fn morph(vertices: &[Vec3], morphs: &[(u16, f32)], targets: &HashMap<u16, MorphT
 /// Builds an outward-wound, uniformly subdivided icosphere fitted to
 /// `(center, radii)` with analytical smooth ellipsoid normals. Used to upgrade
 /// low-poly bubble spheres (168 triangles) into silky-round bubbles (1280 tris).
-fn smooth_ellipsoid(center: Vec3, radii: Vec3, subdivisions: u32) -> (Vec<Vec3>, Vec<Vec3>, Vec<(u16, [f32; 2], [f32; 2])>) {
+pub(crate) fn smooth_ellipsoid(center: Vec3, radii: Vec3, subdivisions: u32) -> (Vec<Vec3>, Vec<Vec3>, Vec<(u16, [f32; 2], [f32; 2])>) {
     let phi = (1.0 + 5.0_f32.sqrt()) * 0.5;
     let mut dirs: Vec<Vec3> = vec![
         Vec3::new(-1.0, phi, 0.0),

@@ -249,6 +249,9 @@ pub struct LevelSceneData {
     /// The materials the scripts' effects can draw with, by their visual
     /// material.
     pub effect_materials: HashMap<Ptr, usize>,
+    /// Synthetic iridescent refractive bubble material for Hoodsorcerer
+    /// protection domes, cast orbs, and conduits (`LaunchAGO(2021)`).
+    pub sorcerer_shield_material: usize,
     /// Volumetric 3D torch/brazier flames extracted from level fire IPOs.
     pub flames: Vec<super::flame::FlameInstance>,
     /// Static `look_at != 0` billboard IPOs oriented toward the camera per frame.
@@ -286,6 +289,7 @@ impl LevelSceneData {
             lights: LevelLights::default(),
             world: None,
             effect_materials: HashMap::new(),
+            sorcerer_shield_material: 0,
             flames: Vec::new(),
             static_billboards: Vec::new(),
         };
@@ -439,6 +443,26 @@ impl LevelSceneData {
             }
         }
         out.texture_slots = texture_slots;
+        out.sorcerer_shield_material = out.materials.len();
+        out.materials.push(MaterialData {
+            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+            layer0_op: 2,
+            operation: 0,
+            additive: false,
+            weighted: false,
+            cull: true,
+            animation: Vec::new(),
+            skin_textures: Vec::new(),
+            modern: Some(ModernLook::Bubble(crate::modern::BubbleLook {
+                ior: 1.36,
+                iridescence: 1.65,
+                dispersion: 0.88,
+                specular: 1.85,
+                arcane: true,
+            })),
+            receives_shadow: false,
+            source: None,
+        });
         out.recess_coplanar_riverbeds();
         out.build_cloth(&mirrored);
         out.camera_collision = out.solid_surfaces();
@@ -1118,7 +1142,7 @@ impl LevelScene {
                     }
                     (None, Some(c), _, _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4]),
                     (None, None, Some(g), _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, 0.0, 0.0]),
-                    (None, None, None, Some(b)) => ([b.ior, b.iridescence, b.dispersion, b.specular], [2.0, 0.0, 0.0, 0.0]),
+                    (None, None, None, Some(b)) => ([b.ior, b.iridescence, b.dispersion, b.specular], [2.0, if b.arcane { 1.0 } else { 0.0 }, 0.0, 0.0]),
                     (None, None, None, None) => ([0.0; 4], [0.0; 4]),
                 };
                 let wind = match m.foliage() {
@@ -1450,7 +1474,7 @@ impl LevelScene {
         let (mut vertices, mut posed) = self.data.characters.pose(&self.characters, eye, up);
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
             let mut cheap_rts = Vec::new();
-            let mut sprites = world.effects.sprites();
+            let mut sprites = world.effects.sprites_with_options(self.modern);
             for list in &world.cheap_lists {
                 if let Some(rt_idx) = self.actor_of.iter().position(|&o| o == Some(list.owner)) {
                     let owner_rt = &self.characters[rt_idx];
@@ -1486,6 +1510,15 @@ impl LevelScene {
                 self.data.characters.pose_into(&cheap_rts, eye, up, &mut vertices, &mut posed);
             }
             super::effects::squares(&sprites, &self.data.effect_materials, eye, right, up, &mut vertices, &mut posed);
+            if self.modern && !world.effects.beams.is_empty() {
+                super::effects::sorcerer_bubbles(
+                    &world.effects.beams,
+                    world.effects.elapsed,
+                    self.data.sorcerer_shield_material,
+                    &mut vertices,
+                    &mut posed,
+                );
+            }
         }
         // Orient static `look_at != 0` billboard IPOs toward the camera every frame
         // (skipping torch flames in modern mode where 3D volumetric flames replace them).

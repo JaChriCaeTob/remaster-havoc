@@ -97,6 +97,8 @@ pub struct BubbleLook {
     pub dispersion: f32,
     /// Specular highlight intensity multiplier.
     pub specular: f32,
+    /// Hoodsorcerer arcane shield mode: faster iridescence swirl + vertical energy ripples.
+    pub arcane: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -138,6 +140,7 @@ struct Entry {
     bump: Option<f32>,
     scale: Option<f32>,
     iridescence: Option<f32>,
+    arcane: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -213,6 +216,7 @@ impl ModernMaterials {
                     iridescence: e.iridescence.unwrap_or(1.15).clamp(0.0, 2.0),
                     dispersion: e.dispersion.unwrap_or(0.65).clamp(0.0, 1.0),
                     specular: e.specular.unwrap_or(1.65).clamp(0.0, 4.0),
+                    arcane: e.arcane.unwrap_or(false),
                 }),
                 other => {
                     log::warn!("{source}: {}: unknown kind {other:?}", e.texture);
@@ -320,7 +324,8 @@ mod tests {
         for tex in ["knagrott/kna_water01.gf", "knagrott/kna_waterfx.gf", "sfx/greenblob_waterfx.gf"] {
             assert!(matches!(builtin.get(tex), Some(ModernLook::Water(w)) if w.acid), "{tex} should be acid water");
         }
-        assert!(matches!(builtin.get("sfx/pink_txy_reflect.gf"), Some(ModernLook::Bubble(_))), "Globox 3D bubble should use bubble shader");
+        assert!(matches!(builtin.get("sfx/pink_txy_reflect.gf"), Some(ModernLook::Bubble(b)) if !b.arcane), "Globox 3D bubble should use bubble shader");
+        assert!(matches!(builtin.get("sfx/shockwave.gf"), Some(ModernLook::Bubble(b)) if b.arcane), "Hoodsorcerer shield sphere should use arcane bubble shader");
         assert!(matches!(builtin.get("lande/lan_waterfx.gf"), Some(ModernLook::Water(_))), "moor waterfall pool should use water shader");
     }
 }

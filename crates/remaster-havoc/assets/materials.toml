@@ -804,3 +804,14 @@ ior = 1.38
 iridescence = 1.45
 dispersion = 0.78
 specular = 1.75
+
+# Hoodsorcerer protective magic dome (`ALW_mSphereSorcier_I1` / `sfx/shockwave.gf`):
+# refractive iridescent rainbow arcane barrier with chromatic dispersion
+[[material]]
+texture = 'sfx/shockwave.gf'
+kind = 'bubble'
+ior = 1.36
+iridescence = 1.65
+dispersion = 0.88
+specular = 1.85
+arcane = true
