@@ -116,6 +116,16 @@ pub struct GoldLook {
     pub specular: f32,
 }
 
+/// Procedural translucent cave cobwebs replacing legacy broken multiply banners
+/// (e.g. `knagrott/kna_spider_mul_effect.gf` in Desert of the Knaaren).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CobwebLook {
+    /// Overall thread & gossamer veil density multiplier (0..2).
+    pub density: f32,
+    /// Gentle cave-draft sway amplitude (0..2).
+    pub sway: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModernLook {
     Water(WaterLook),
@@ -125,6 +135,7 @@ pub enum ModernLook {
     Glass(GlassLook),
     Bubble(BubbleLook),
     Gold(GoldLook),
+    Cobweb(CobwebLook),
 }
 
 #[derive(Deserialize)]
@@ -160,6 +171,7 @@ struct Entry {
     iridescence: Option<f32>,
     arcane: Option<bool>,
     polish: Option<f32>,
+    density: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -243,6 +255,10 @@ impl ModernMaterials {
                     color: e.color.as_deref().and_then(parse_color).unwrap_or([1.0, 0.82, 0.28]),
                     polish: e.polish.unwrap_or(0.88).clamp(0.0, 1.0),
                     specular: e.specular.unwrap_or(1.65).clamp(0.0, 4.0),
+                }),
+                "cobweb" => ModernLook::Cobweb(CobwebLook {
+                    density: e.density.unwrap_or(1.0).clamp(0.1, 2.5),
+                    sway: e.sway.unwrap_or(1.0).clamp(0.0, 2.5),
                 }),
                 other => {
                     log::warn!("{source}: {}: unknown kind {other:?}", e.texture);
@@ -358,6 +374,7 @@ mod tests {
         }
         assert!(matches!(builtin.get("sfx/pink_txy_reflect.gf"), Some(ModernLook::Bubble(b)) if !b.arcane), "Globox 3D bubble should use bubble shader");
         assert!(matches!(builtin.get("sfx/shockwave.gf"), Some(ModernLook::Bubble(b)) if b.arcane), "Hoodsorcerer shield sphere should use arcane bubble shader");
+        assert!(matches!(builtin.get("knagrott/kna_spider_mul_effect.gf"), Some(ModernLook::Cobweb(_))), "Knaaren cobweb sheets should use procedural cobweb shader");
         assert!(matches!(builtin.get("lande/lan_waterfx.gf"), Some(ModernLook::Water(_))), "moor waterfall pool should use water shader");
     }
 }

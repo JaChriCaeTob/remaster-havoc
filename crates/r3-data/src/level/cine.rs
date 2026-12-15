@@ -70,6 +70,11 @@ pub struct CineTrack {
     /// Index into the level's animation bank (`Characters::banks[1]`).
     pub a3d: u16,
     pub events: Vec<CineEvent>,
+    /// Level `SuperObject` IPOs animated by channels of this track (`+0x178`
+    /// doubly-linked list of `(spo_ptr, channel_id)`, e.g. `Knaar_10`
+    /// `cine_kna10_03`'s 10 breakable stone wall chunks `nodes 163..172` on
+    /// channels `50..=59`).
+    pub spo_links: Vec<(Ptr, i16)>,
 }
 
 /// One named in-engine cutscene (`StartCine("cine_intro17_01")`).
@@ -139,6 +144,7 @@ fn read_tracks(mem: &Memory, list_at: Ptr) -> Vec<CineTrack> {
         let end_reflex = if has_end_reflex { loose_ptr(mem, t.add(0x148)) } else { None };
         let raw_music = mem.cursor(t.add(0x158)).u32().unwrap_or(0);
         let music_event = (raw_music != 0 && raw_music != u32::MAX && raw_music >= 0x100).then_some(raw_music);
+        let spo_links = read_spo_links(mem, t.add(0x178));
         if let Some(td) = td {
             if let Ok((frames, fps, a3d, events)) = read_track_data(mem, td) {
                 tracks.push(CineTrack {
@@ -156,6 +162,7 @@ fn read_tracks(mem: &Memory, list_at: Ptr) -> Vec<CineTrack> {
                     fps: if fps == 0 { 30 } else { fps },
                     a3d,
                     events,
+                    spo_links,
                 });
             }
         }
@@ -196,6 +203,23 @@ fn read_track_data(mem: &Memory, td: Ptr) -> Result<(u16, u8, u16, Vec<CineEvent
         }
     }
     Ok((frames, fps, a3d, events))
+}
+
+fn read_spo_links(mem: &Memory, list_at: Ptr) -> Vec<(Ptr, i16)> {
+    let Ok(list) = mem.cursor(list_at).list() else { return Vec::new() };
+    let mut links = Vec::new();
+    let mut cur = list.head;
+    let limit = (list.count as usize).min(128);
+    for _ in 0..limit {
+        let Some(n) = cur else { break };
+        let spo = loose_ptr(mem, n);
+        let ch = mem.cursor(n.add(4)).u32().ok().and_then(|v| i16::try_from(v).ok());
+        if let (Some(spo), Some(ch)) = (spo, ch) {
+            links.push((spo, ch));
+        }
+        cur = loose_ptr(mem, n.add(8));
+    }
+    links
 }
 
 fn loose_ptr(mem: &Memory, at: Ptr) -> Option<Ptr> {

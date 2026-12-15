@@ -211,6 +211,12 @@ impl CollisionWorld {
         self.index(self.surfaces.len() as u32 - 1);
     }
 
+    #[cfg(test)]
+    pub(crate) fn add_mover(&mut self, spo: usize, surfaces: Vec<Surface>, delta: Mat4) {
+        let (min, max) = surfaces.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), s| (lo.min(s.min()), hi.max(s.max())));
+        self.movers.push(Mover { spo, surfaces, min, max, delta, inverse: delta.inverse(), solid: true });
+    }
+
     pub fn triangle_count(&self) -> usize {
         self.surfaces.len() + self.movers.iter().map(|m| m.surfaces.len()).sum::<usize>()
     }

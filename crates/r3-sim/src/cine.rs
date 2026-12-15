@@ -59,6 +59,9 @@ pub(crate) struct ActiveTrack {
     pub end_comport: Option<Ptr>,
     pub end_reflex: Option<Ptr>,
     pub events: Vec<r3_data::level::cine::CineEvent>,
+    /// Linked level SPOs driven by channels of this track:
+    /// `(spo_index, channel_id, frame0_channel_world_inv)`.
+    pub spo_links: Vec<(usize, i16, Option<Mat4>)>,
     pub finished: bool,
 }
 
@@ -165,6 +168,24 @@ impl World {
         if let Some(music_ev) = t.music_event {
             self.sound.emit_theme_event(music_ev);
         }
+        let pose0 = if t.spo_links.is_empty() {
+            None
+        } else {
+            self.banks[bank].pose(t.a3d as usize, 0.0).ok()
+        };
+        let spo_links: Vec<(usize, i16, Option<Mat4>)> = t
+            .spo_links
+            .iter()
+            .filter_map(|&(spo_ptr, ch_id)| {
+                let spo_idx = *self.spo_by_at.get(&spo_ptr)?;
+                let inv0 = pose0.as_ref().and_then(|p| {
+                    let ch = p.channels.iter().find(|c| c.id == ch_id)?;
+                    let w0 = ref_transform * Mat4::from_cols_array_2d(&ch.world);
+                    (w0.determinant().abs() > 1e-6).then(|| w0.inverse())
+                });
+                Some((spo_idx, ch_id, inv0))
+            })
+            .collect();
         Some(ActiveTrack {
             actor: actor_id,
             bank,
@@ -178,6 +199,7 @@ impl World {
             end_comport: t.end_comport,
             end_reflex: t.end_reflex,
             events: t.events.clone(),
+            spo_links,
             finished: false,
         })
     }
@@ -280,6 +302,23 @@ impl World {
                     a.prev_transform = tr.ref_transform;
                     a.cine_anim = Some(CineAnimOverride { bank: tr.bank, a3d: tr.a3d, frame: clamped, fps: tr.fps });
                 }
+                if !tr.spo_links.is_empty() {
+                    if let Some(pose) = self.banks.get(tr.bank).and_then(|b| b.pose(tr.a3d as usize, clamped).ok()) {
+                        for &(spo_idx, ch_id, inv0) in &tr.spo_links {
+                            if let Some(ch) = pose.channels.iter().find(|c| c.id == ch_id) {
+                                let wf = tr.ref_transform * Mat4::from_cols_array_2d(&ch.world);
+                                if wf.w_axis.is_finite() {
+                                    let spo = &mut self.spos[spo_idx];
+                                    spo.world = match inv0 {
+                                        Some(i0) => wf * i0 * spo.rest,
+                                        None => wf,
+                                    };
+                                    spo.version = spo.version.wrapping_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
                 if cine_cam.is_none() {
                     if let Some(local_cam) = self.banks.get(tr.bank).and_then(|b| b.camera_channel(tr.a3d as usize, clamped)) {
                         let raw = tr.ref_transform * Mat4::from_cols_array_2d(&local_cam);
@@ -352,6 +391,27 @@ impl World {
     fn finish_cine(&mut self, cine: ActiveCine) {
         log::info!("EndCine({:?})", cine.name);
         for tr in cine.tracks {
+            // Snap any cutscene-animated SPOs (`track + 0x178`, e.g. `Knaar_10`
+            // `cine_kna10_03` breakable stone wall chunks) to their final pose
+            // even when the cutscene ends early via `EndCine`.
+            if !tr.spo_links.is_empty() {
+                let end_f = (tr.frames - 1.0).max(0.0);
+                if let Some(pose) = self.banks.get(tr.bank).and_then(|b| b.pose(tr.a3d as usize, end_f).ok()) {
+                    for &(spo_idx, ch_id, inv0) in &tr.spo_links {
+                        if let Some(ch) = pose.channels.iter().find(|c| c.id == ch_id) {
+                            let wf = tr.ref_transform * Mat4::from_cols_array_2d(&ch.world);
+                            if wf.w_axis.is_finite() {
+                                let spo = &mut self.spos[spo_idx];
+                                spo.world = match inv0 {
+                                    Some(i0) => wf * i0 * spo.rest,
+                                    None => wf,
+                                };
+                                spo.version = spo.version.wrapping_add(1);
+                            }
+                        }
+                    }
+                }
+            }
             // Fire any state-exit `Stop_*` sound events attached to this track.
             for ev in &tr.events {
                 if (ev.kind & 0xFF) == 0 && ((ev.kind >> 16) & 0xFF) == 0xFF && ev.code >= 0x10000 && ev.code != u32::MAX {

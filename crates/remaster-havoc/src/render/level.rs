@@ -26,7 +26,7 @@ use super::cloth::{self, Cloth};
 use super::environment::{Environment, Fog};
 use super::light_pass::SceneLights;
 use super::lights::LevelLights;
-use crate::modern::{BubbleLook, ClothLook, CrystalLook, FoliageLook, GlassLook, GoldLook, ModernLook, ModernMaterials, WaterLook};
+use crate::modern::{BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, GlassLook, GoldLook, ModernLook, ModernMaterials, WaterLook};
 use super::texture::{AlphaUse, TextureData};
 use super::shadow::{self, ShadowFit};
 use super::wind::WindUniform;
@@ -155,8 +155,15 @@ impl MaterialData {
         }
     }
 
+    pub fn cobweb(&self) -> Option<CobwebLook> {
+        match self.modern {
+            Some(ModernLook::Cobweb(c)) => Some(c),
+            _ => None,
+        }
+    }
+
     /// Whether other things can be fixed to a surface with this material
-    /// (cloth, water, crystal, glass, bubble, gold, glows and fading cards can't hold anything).
+    /// (cloth, water, crystal, glass, bubble, gold, cobweb, glows and fading cards can't hold anything).
     fn solid(&self) -> bool {
         self.cloth().is_none()
             && self.water().is_none()
@@ -164,6 +171,7 @@ impl MaterialData {
             && self.glass().is_none()
             && self.bubble().is_none()
             && self.gold().is_none()
+            && self.cobweb().is_none()
             && !self.reflective()
             && !self.additive
             && !self.weighted
@@ -822,6 +830,7 @@ impl LevelSceneData {
                 || m.crystal().is_some()
                 || m.bubble().is_some()
                 || m.gold().is_some()
+                || m.cobweb().is_some()
                 || m.modern.is_some_and(|l| matches!(l, ModernLook::Cloth(_)))
                 || texture.light
                 || (texture.transparent && texture.data.alpha == AlphaUse::Blend);
@@ -1963,8 +1972,8 @@ impl LevelScene {
                 let scroll_mul = if self.scroll_on[i] { 1.0 } else { 0.0 };
                 let blend = blend_of(m, &self.data.textures, self.modern);
                 let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
-                let (water, water2) = match (m.water(), m.crystal(), m.glass(), m.bubble(), m.gold()) {
-                    (Some(w), _, _, _, _) => {
+                let (water, water2) = match (m.water(), m.crystal(), m.glass(), m.bubble(), m.gold(), m.cobweb()) {
+                    (Some(w), _, _, _, _, _) => {
                         let texture = &self.data.textures[m.layers[0].texture].data;
                         let c = w.color.or_else(|| texture.average_color()).unwrap_or([0.2, 0.3, 0.3]);
                         (
@@ -1972,11 +1981,12 @@ impl LevelScene {
                             [w.waves, if w.acid { 1.0 } else { 0.0 }, if w.portal { 1.0 } else { 0.0 }, if w.lava { 1.0 } else { 0.0 }],
                         )
                     }
-                    (None, Some(c), _, _, _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4]),
-                    (None, None, Some(g), _, _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, 0.0, 0.0]),
-                    (None, None, None, Some(b), _) => ([b.ior, b.iridescence, b.dispersion, b.specular], [2.0, if b.arcane { 1.0 } else { 0.0 }, 0.0, 0.0]),
-                    (None, None, None, None, Some(g)) => ([g.color[0], g.color[1], g.color[2], g.specular], [3.0, g.polish, 0.0, 0.0]),
-                    (None, None, None, None, None) => ([0.0; 4], [0.0; 4]),
+                    (None, Some(c), _, _, _, _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4]),
+                    (None, None, Some(g), _, _, _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, 0.0, 0.0]),
+                    (None, None, None, Some(b), _, _) => ([b.ior, b.iridescence, b.dispersion, b.specular], [2.0, if b.arcane { 1.0 } else { 0.0 }, 0.0, 0.0]),
+                    (None, None, None, None, Some(g), _) => ([g.color[0], g.color[1], g.color[2], g.specular], [3.0, g.polish, 0.0, 0.0]),
+                    (None, None, None, None, None, Some(cw)) => ([cw.density, if self.modern { cw.sway } else { 0.0 }, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0]),
+                    (None, None, None, None, None, None) => ([0.0; 4], [0.0; 4]),
                 };
                 let wind = match m.foliage() {
                     Some(f) if self.modern => [f.sway, f.flutter, 0.0, 0.0],
@@ -2034,7 +2044,7 @@ impl LevelScene {
                     vertices: if hidden_static { 0..0 } else { d.vertices.clone() },
                     material: d.material,
                     blend: self.materials[d.material].blend,
-                    cull: self.data.materials[d.material].cull && !d.double_sided,
+                    cull: self.data.materials[d.material].cull && !d.double_sided && self.data.materials[d.material].cobweb().is_none(),
                     dynamic: false,
                     sector: d.sector,
                     center: Vec3::from(d.center),
@@ -2365,7 +2375,7 @@ impl LevelScene {
         let eye = camera.position;
         let right = camera.right();
         let up = right.cross(camera.forward());
-        let (mut vertices, mut posed) = self.data.characters.pose(&self.characters, eye, up);
+        let (mut vertices, mut posed) = self.data.characters.pose(&self.characters, eye, up, self.modern);
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
             let mut cheap_rts = Vec::new();
             let mut sprites = world.effects.sprites_with_options(self.modern);
@@ -2401,7 +2411,7 @@ impl LevelScene {
                 }
             }
             if !cheap_rts.is_empty() {
-                self.data.characters.pose_into(&cheap_rts, eye, up, &mut vertices, &mut posed);
+                self.data.characters.pose_into(&cheap_rts, eye, up, self.modern, &mut vertices, &mut posed);
             }
             super::effects::squares(&sprites, &self.data.effect_materials, eye, right, up, &mut vertices, &mut posed);
             if self.modern && !world.effects.beams.is_empty() {
@@ -2677,6 +2687,9 @@ impl LevelScene {
 }
 
 fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
+    if m.cobweb().is_some() {
+        return Blend::Alpha;
+    }
     if modern && m.water().is_some() {
         return Blend::Water;
     }
@@ -2932,7 +2945,7 @@ mod tests {
         rt.set(Some(state57), 10.0, Mat4::from_translation(Vec3::new(35.0, -54.0, -6.3)), true, None, &[], None, None, None, None, None, None);
         let mut verts = Vec::new();
         let mut draws = Vec::new();
-        char_data.pose_into(&[rt], Vec3::new(46.0, -50.6, -3.7), Vec3::Z, &mut verts, &mut draws);
+        char_data.pose_into(&[rt], Vec3::new(46.0, -50.6, -3.7), Vec3::Z, true, &mut verts, &mut draws);
         assert!(verts.len() >= 1280 * 3 && !draws.is_empty(), "Globox bouncy bubble must be subdivided into a smooth round sphere (got {} tris)", verts.len() / 3);
         let c0 = verts[0].color;
         assert!(c0[0] > 0.1 && c0[3] > 0.5, "bubble vertex color must not multiply to zero (got {c0:?})");
@@ -3187,5 +3200,75 @@ mod tests {
             data.camera_collision.ray(focus, cam, false).is_none(),
             "script-moved gondola cart and rotating switch must not block the camera ray in flash_10"
         );
+    }
+
+    #[test]
+    fn knaar_30_cobwebs_and_knaar_10_smooth_rayman_and_volumetric_lums() {
+        let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from).or_else(r3_data::install::guess).and_then(|d| r3_data::install::data_dir(&d)) else { return };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+
+        // 1. Knaar_30 cobweb sheets (`knagrott/kna_spider_mul_effect.gf`) must resolve
+        //    to ModernLook::Cobweb + Blend::Alpha and never block camera collision.
+        let k30 = Level::load(&dir, "Knaar_30").unwrap();
+        let geo30 = r3_data::level::geometry::StaticGeometry::read(&k30).unwrap();
+        let data30 = LevelSceneData::build(&k30, &geo30, &modern, &mut |_| dummy());
+        let cobweb_mats: Vec<_> = data30
+            .materials
+            .iter()
+            .filter(|m| m.layers.iter().any(|l| data30.textures[l.texture].path == "knagrott/kna_spider_mul_effect.gf"))
+            .collect();
+        assert!(!cobweb_mats.is_empty(), "Knaar_30 must contain cobweb materials");
+        for m in cobweb_mats {
+            assert!(m.cobweb().is_some(), "cobweb sheet must use ModernLook::Cobweb");
+            assert_eq!(blend_of(m, &data30.textures, true), Blend::Alpha, "cobweb must render via Blend::Alpha");
+            assert!(!m.solid(), "cobweb must not count as solid geometry");
+        }
+
+        // 2. Knaar_10 Rayman mesh receives 9× PN-Triangle subdivision in modern mode,
+        //    and Red Lums emit genuine 3D volumetric spheres visible from straight above.
+        let k10 = Level::load(&dir, "Knaar_10").unwrap();
+        let geo10 = r3_data::level::geometry::StaticGeometry::read(&k10).unwrap();
+        let chars10 = r3_data::level::character::Characters::read(&k10).unwrap();
+        let mut data10 = LevelSceneData::build(&k10, &geo10, &modern, &mut |_| dummy());
+        let char_data = super::super::characters::CharacterSceneData::build(&k10, chars10, &mut data10, &modern, &mut |_| dummy());
+        let rts = char_data.start();
+        let ray_idx = char_data
+            .nodes()
+            .iter()
+            .position(|&n| k10.scene.nodes[n].title().eq_ignore_ascii_case("rayman"))
+            .expect("Rayman in Knaar_10");
+        let (v_classic, _) = char_data.pose(&[rts[ray_idx].clone()], Vec3::new(0.0, -5.0, 2.0), Vec3::Z, false);
+        let (v_modern, _) = char_data.pose(&[rts[ray_idx].clone()], Vec3::new(0.0, -5.0, 2.0), Vec3::Z, true);
+        assert!(
+            v_modern.len() >= v_classic.len() * 5,
+            "Rayman modern mesh must be smoothly subdivided (classic={}, modern={})",
+            v_classic.len(),
+            v_modern.len()
+        );
+
+        let lum_idx = char_data
+            .nodes()
+            .iter()
+            .position(|&n| k10.scene.nodes[n].character.as_ref().and_then(|c| c.model.as_deref()) == Some("LAU_mLums"))
+            .expect("Red Lum in Knaar_10");
+        let mut lum_rt = rts[lum_idx].clone();
+        let lum_origin = Vec3::ZERO;
+        lum_rt = lum_rt.at(glam::Mat4::from_translation(lum_origin));
+        let (lum_v, lum_draws) = char_data.pose(&[lum_rt], lum_origin + Vec3::new(0.0, 0.0, 5.0), Vec3::Y, true);
+        assert!(!lum_v.is_empty());
+        let lum_core = lum_draws
+            .iter()
+            .find(|d| {
+                data10.materials[d.material]
+                    .layers
+                    .iter()
+                    .any(|l| data10.textures[l.texture].path == "charact/newredlum.gf")
+                    && (d.hi - d.lo).min_element() > 0.4
+            });
+        assert!(lum_core.is_some(), "Red Lum must emit a 3D volumetric orb with real thickness along X, Y, and Z from overhead");
     }
 }

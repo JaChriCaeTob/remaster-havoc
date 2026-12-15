@@ -325,6 +325,16 @@ impl AnimBank {
         self.vectors.get(of.vector as usize).copied()
     }
 
+    /// How much the character turns during `frame` (wrapped to the length)
+    /// of animation `a3d`, stored in CPA's conjugate quaternion convention
+    /// (same as [`trs`]); `None` when the frame has no root rotation.
+    pub fn rotation(&self, a3d: usize, frame: u32) -> Option<[f32; 4]> {
+        let a = self.a3d.get(a3d)?;
+        let f = frame % a.num_only_frames.max(1) as u32;
+        let of = self.only_frames.get(a.start_only_frames as usize + f as usize)?;
+        self.quaternions.get(of.quaternion as usize).copied()
+    }
+
     /// The channels of animation `a3d` at `frame` (wrapped to its length);
     /// between whole frames the keyframes blend smoothly.
     pub fn pose(&self, a3d: usize, frame: f32) -> Result<Pose> {

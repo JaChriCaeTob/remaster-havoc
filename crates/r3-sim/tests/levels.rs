@@ -170,8 +170,8 @@ fn wood_10_enemies_move_aggro_shoot_and_take_fist_damage() {
     let vb = world.find("BEN_Vanbuyten").unwrap();
     let vb_start = world.actors[vb].position();
 
-    // Wait past wood_10's 5s entry cutscene so Rayman is in playable control
-    for _ in 0..360 {
+    // Wait past wood_10's entry arrival walk so Rayman is in playable control
+    for _ in 0..500 {
         world.step(1.0 / 60.0);
     }
     let vb_moved = world.actors[vb].position().distance(vb_start);
@@ -432,7 +432,7 @@ fn intro_17_cutscenes_parse_and_play_to_completion() {
     let murf = world.find("NIK_m_MurfyIntro17_I1").unwrap();
     let cag = world.find("NIN_m_CagouCine_Intro17_I1").unwrap();
 
-    for _ in 0..350 {
+    for _ in 0..560 {
         world.step(1.0 / 60.0);
     }
     // Move Rayman to the cave entrance trigger (`graph lvl:0x1c5eb8`)
@@ -1794,5 +1794,264 @@ fn moor_30_hoodsorcerer_beams_and_flying_hoodstormer_flipbook_flames() {
         saw_beam,
         "Hoodsorcerer must emit LaunchAGO(2021) protection beam ribbons & shield aura (sorc={})",
         world.describe(sorc)
+    );
+}
+
+#[test]
+fn swamp_50_arrival_completes_and_restores_player_control() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Swamp_50").expect("load Swamp_50");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut world = World::new(&level, ai, &chars);
+    let ray = world.main_actor.expect("Rayman");
+    let start_pos = world.actors[ray].position();
+
+    for _ in 0..1200 {
+        world.step(1.0 / 60.0);
+        if !world.cinemascope && (world.actors[ray].custom_bits & (1u64 << 28)) == 0 && world.clock.time_ms > 500 {
+            break;
+        }
+    }
+    let end_pos = world.actors[ray].position();
+    assert!(
+        !world.cinemascope,
+        "Swamp_50 arrival cutscene must finish and clear cinemascope (ray={} pos={end_pos:.2}, cines={:?}, de={:?}, oda={:?})",
+        world.describe(ray),
+        world.cine.active_names(),
+        world.find("DeSwamp_30").map(|i| (world.describe(i), world.actors[i].custom_bits)),
+        world.find("ODA_Director").map(|i| (world.describe(i), world.actors[i].mind.as_ref().and_then(|m| m.vars.get(190)).cloned())),
+    );
+    assert!(
+        (world.actors[ray].custom_bits & (1u64 << 28)) == 0,
+        "Swamp_50 Rayman must release arrival lock bit 29 (bits={:#x})",
+        world.actors[ray].custom_bits
+    );
+    assert!(
+        end_pos.distance(start_pos) > 2.5,
+        "Rayman must walk cleanly out of the Swamp_50 entrance doorway (start={start_pos:.2}, end={end_pos:.2})"
+    );
+}
+
+#[test]
+fn swamp_51_razoff_swings_continuously_with_shadow_hidden() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Swamp_51").expect("load Swamp_51");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut world = World::new(&level, ai, &chars);
+
+    let shadow = world
+        .actors
+        .iter()
+        .position(|a| a.model.as_deref() == Some("NIN_m_BouletShadow") || a.name.contains("BouletShadow"))
+        .expect("NIN_m_BouletShadow");
+    assert!(!world.actors[shadow].visible(), "BouletShadow template/shadow SPO (flags=0x2) must start hidden");
+
+    let raz = world
+        .actors
+        .iter()
+        .position(|a| a.model.as_deref() == Some("NIN_m_GenBoulet"))
+        .expect("NIN_m_GenBoulet");
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut yaw_span_seen = false;
+    let mut saw_return_swing = false;
+    let mut saw_turn_state = false;
+    for _ in 0..1400 {
+        world.step(1.0 / 60.0);
+        let p = world.actors[raz].position();
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+        let desc = world.describe(raz);
+        if desc.contains("rule[6]") {
+            saw_turn_state = true;
+        }
+        if saw_turn_state && desc.contains("rule[1]") {
+            saw_return_swing = true;
+            yaw_span_seen = true;
+            break;
+        }
+    }
+    assert!(!world.actors[shadow].visible(), "NIN_m_BouletShadow must remain hidden so no duplicate Razoff renders");
+    let travel = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).sqrt();
+    assert!(travel > 8.0, "Razoff must swing across the Swamp_51 arena (travel={travel:.2}u)");
+    assert!(
+        saw_turn_state && saw_return_swing && yaw_span_seen,
+        "Razoff must complete his 180° root-rotation turn (rule[6] -> rule[1]) instead of getting stuck (desc={})",
+        world.describe(raz)
+    );
+}
+
+#[test]
+fn knaar_10_shock_rocket_triggers_gong_and_cutscene_smashes_wall() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Knaar_10").expect("load Knaar_10");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut world = World::new(&level, ai, &chars);
+    let ray = world.main_actor.expect("Rayman");
+
+    // Wait for Knaar_10's arrival/opening cutscene to release player control.
+    for _ in 0..900 {
+        world.step(1.0 / 60.0);
+        if !world.cinemascope && (world.actors[ray].custom_bits & (1u64 << 28)) == 0 && world.clock.time_ms > 500 {
+            break;
+        }
+    }
+
+    // 1. Pick up the Shock Rocket powerup near GST_Gong_01, then fire a real Shock Rocket
+    //    from in front of the gong archway: it must fly past node[281]'s one-way backface,
+    //    detonate on GST_Gong_01, and ring it (`ODA_mGong.rule[2]`, cb33 = 1).
+    let gong = world.find("GST_Gong_01").expect("GST_Gong_01");
+    let gong_pos = world.actors[gong].position();
+    let rocket_can = world
+        .actors
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            !a.template
+                && a.model.as_deref().is_some_and(|m| m.contains("Powerz"))
+                && (a.name.to_ascii_lowercase().contains("missile")
+                    || a.name.to_ascii_lowercase().contains("snipe")
+                    || a.name.to_ascii_lowercase().contains("roq")
+                    || a.name.to_ascii_lowercase().contains("rock")
+                    || a.mind.as_ref().and_then(|m| m.vars.first()).is_some_and(|v| v.int() == 3))
+        })
+        .min_by(|(_, a), (_, b)| a.position().distance_squared(gong_pos).total_cmp(&b.position().distance_squared(gong_pos)))
+        .map(|(i, _)| i)
+        .unwrap_or_else(|| {
+            let names: Vec<_> = world
+                .actors
+                .iter()
+                .filter(|a| !a.template && (a.model.as_deref().is_some_and(|m| m.contains("Power")) || a.name.contains("Power")))
+                .map(|a| format!("{}({:?}, v0={:?})", a.name, a.model, a.mind.as_ref().and_then(|m| m.vars.first())))
+                .collect();
+            panic!("Shock Rocket powerup not found in Knaar_10; candidates={names:?}");
+        });
+    world.actors[rocket_can].custom_bits &= !((1u64 << 16) | (1u64 << 19));
+    world.actors[rocket_can].spo_flags &= !r3_sim::Spo::INVISIBLE;
+    let can_pos = world.actors[rocket_can].position();
+    world.actors[ray].set_position(can_pos);
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    for _ in 0..90 {
+        world.step(1.0 / 60.0);
+        if world.hud_snapshot().powerup_kind == Some(3) {
+            break;
+        }
+    }
+    assert_eq!(
+        world.hud_snapshot().powerup_kind,
+        Some(3),
+        "touching {} must equip Shock Rocket powerup (kind=3)",
+        world.actors[rocket_can].name
+    );
+
+    let launch_pos = glam::Vec3::new(-188.0, 103.5, -196.4);
+    let aim = (gong_pos - (launch_pos + glam::Vec3::Z * 1.2)).normalize();
+    world.actors[ray].set_position(launch_pos);
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[ray].face(glam::Vec3::new(aim.x, aim.y, 0.0).normalize());
+    let shoot_key = world.controls.key_for("Key_Tirer").expect("Key_Tirer");
+    let mut gong_rung = false;
+    let mut rocket_seen = false;
+    let mut min_dist = f32::INFINITY;
+    let mut last_rocket_desc = String::new();
+    for t in 0..240 {
+        if t == 4 || t == 40 {
+            world.input.keys.insert(shoot_key);
+        }
+        if t == 10 || t == 46 {
+            world.input.keys.remove(&shoot_key);
+        }
+        world.sync_camera(launch_pos - glam::Vec3::new(aim.x, aim.y, 0.0).normalize() * 4.0 + glam::Vec3::Z * 2.0, aim);
+        world.step(1.0 / 60.0);
+        if let Some(r) = world.shock_rocket_actor() {
+            rocket_seen = true;
+            let pos = world.actors[r].position();
+            min_dist = min_dist.min(pos.distance(gong_pos));
+            last_rocket_desc = format!("{} at {pos:.2}", world.describe(r));
+            // Right-handed CPA basis where local -Y points along `dir` toward the gong.
+            let dir = (gong_pos - pos).normalize_or(aim);
+            let y = -dir;
+            let x = glam::Vec3::Z.cross(dir).normalize_or(glam::Vec3::X);
+            let z = x.cross(y).normalize_or(glam::Vec3::Z);
+            world.actors[r].transform = glam::Mat4::from_cols(
+                x.extend(0.0),
+                y.extend(0.0),
+                z.extend(0.0),
+                pos.extend(1.0),
+            );
+        }
+        if (world.actors[gong].custom_bits & (1u64 << 32)) != 0 || world.describe(gong).contains("rule[2]") {
+            gong_rung = true;
+            break;
+        }
+    }
+    world.input.keys.remove(&shoot_key);
+    assert!(
+        gong_rung,
+        "Shock Rocket must fly past the archway backface and ring GST_Gong_01 (rocket_seen={rocket_seen}, min_dist={min_dist:.2}, last_rocket={last_rocket_desc}, gong={}, ray={})",
+        world.describe(gong),
+        world.describe(ray),
+    );
+
+    // 2. Knaaren wall-smash cutscene (`OLP_MultiCineKnaar_1` -> `cine_kna10_01..03`)
+    //    must animate cutscene-linked wall SPOs (`nodes 163..172`) out of the archway.
+    let wall_nodes: Vec<usize> = (163..=172).collect();
+    let initial_pos: Vec<glam::Vec3> = wall_nodes
+        .iter()
+        .map(|&n| {
+            let sid = world.spo_for_node(n).expect("cutscene wall block must be registered as SPO");
+            world.spos[sid].world.w_axis.truncate()
+        })
+        .collect();
+    let multicine = world.find("OLP_MultiCineKnaar_1").expect("OLP_MultiCineKnaar_1");
+    // Wake the wall-smash cutscene trigger referenced by OLP_MultiCineKnaar_1 (e.g. GenDetecteRay)
+    // and walk Rayman onto it so cine_kna10_01 -> cine_kna10_02 -> cine_kna10_03 plays end-to-end.
+    let trigger_actor = world.actors[multicine]
+        .mind
+        .as_ref()
+        .and_then(|m| {
+            m.vars.iter().find_map(|v| {
+                let p = v.ptr()?;
+                world.actors.iter().position(|a| a.data == p && a.name.contains("Detect"))
+            })
+        })
+        .unwrap_or(multicine);
+    let trigger_pos = world.actors[trigger_actor].position();
+    world.actors[ray].set_position(trigger_pos);
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    if let Some(globox) = world.actors.iter().position(|a| !a.template && a.name.to_ascii_lowercase().contains("globox")) {
+        world.actors[globox].set_position(trigger_pos);
+        world.actors[globox].prev_transform = world.actors[globox].transform;
+    }
+    world.actors[trigger_actor].custom_bits |= 1u64 << 32; // cb33: detector triggered
+    let mut moved_blocks = 0;
+    for _ in 0..1800 {
+        world.step(1.0 / 60.0);
+        moved_blocks = wall_nodes
+            .iter()
+            .zip(&initial_pos)
+            .filter(|&(&n, &p0)| {
+                let sid = world.spo_for_node(n).unwrap();
+                world.spos[sid].world.w_axis.truncate().distance(p0) > 1.0
+            })
+            .count();
+        if moved_blocks == wall_nodes.len() && !world.cinemascope {
+            break;
+        }
+    }
+    assert_eq!(
+        moved_blocks,
+        wall_nodes.len(),
+        "Knaaren wall-smash cutscene must smash all 10 wall blocks 163..172 out of the archway (moved={moved_blocks}/10, mc={}, trig={} at {trigger_pos:.1}, cines={:?})",
+        world.describe(multicine),
+        world.actors[trigger_actor].name,
+        world.cine.active_names()
     );
 }

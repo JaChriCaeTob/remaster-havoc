@@ -222,6 +222,16 @@ fn vs_main(v: VertexIn) -> VertexOut {
     var position = v.position;
     if (material.wind.x > 0.0 && camera.wind_steady.w > 0.0) {
         position += wind_offset(position, v.wind);
+    } else if (material.water2.x > 3.5 && material.water.y > 0.0) {
+        // Gentle cave-draft billow on hanging cobweb curtains: top edge (uv0.y == 0)
+        // stays anchored to the rock vault while lower tattered drapes drift softly.
+        let t = camera.time.x;
+        let hang = clamp(v.uv0.y, 0.0, 1.0);
+        let sway_w = hang * hang * material.water.y;
+        let gust = sin(t * 0.95 + position.x * 0.19 + position.y * 0.13) * 0.65
+            + sin(t * 1.75 + position.y * 0.27 - position.x * 0.11) * 0.35;
+        let cross_w = cos(t * 0.72 + position.x * 0.15 - position.z * 0.18);
+        position += vec3<f32>(gust * 0.18 * sway_w, cross_w * 0.14 * sway_w, sin(t * 1.3 + position.x * 0.2) * 0.05 * sway_w);
     }
     out.clip = camera.view_proj * vec4<f32>(position, 1.0);
     out.color = v.color;
@@ -481,6 +491,139 @@ fn perturb_normal(n_geo: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, dhx: f32, dhy:
     return normalize(n_geo - clamped * (0.15 * fade));
 }
 
+// ---- procedural cave cobwebs (Knaar_30 / Knaar_69) ------------------------
+// Completely replaces legacy broken multiply sheets (`kna_spider_mul_effect.gf`)
+// with multi-layered backlit silk orb-webs, draped catenary festoons, and
+// tattered translucent gossamer curtains with zero straight box edges.
+
+fn fbm2(p: vec2<f32>) -> f32 {
+    var sum = 0.0;
+    var amp = 0.5;
+    var freq = 1.0;
+    for (var i = 0u; i < 4u; i++) {
+        sum += amp * noise2(p * freq);
+        freq = freq * 2.07 + 0.13;
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+fn orb_web_layer(p: vec2<f32>, center: vec2<f32>, radius: f32, spokes: f32, rings: f32, seed: f32) -> f32 {
+    let d = p - center;
+    let r = length(d);
+    if (r > radius * 1.15) {
+        return 0.0;
+    }
+    let ang = atan2(d.y, d.x);
+    let wob = (noise2(d * 8.5 + vec2<f32>(seed, seed * 1.7)) - 0.5) * 0.055;
+    let rw = max(r + wob * r, 0.001);
+
+    // Radial anchor spokes from the hub outward
+    let sp_raw = fract((ang / 6.2831853) * spokes + 0.5 + wob * 0.35) - 0.5;
+    let spoke_dist = abs(sp_raw) * 6.2831853 * max(r, 0.035) / spokes;
+    let spoke_w = 0.0022 + 0.0012 * (1.0 - clamp(r / radius, 0.0, 1.0));
+    let spoke = (1.0 - smoothstep(spoke_w, spoke_w * 2.7, spoke_dist))
+        * (1.0 - smoothstep(radius * 0.72, radius * 1.06, r));
+
+    // Concentric silk capture spirals with authentic catenary sag between spokes
+    let sag = (0.5 - abs(sp_raw)) * 0.36;
+    let ring_coord = (rw / radius) * rings + sag;
+    let ring_dist = abs(fract(ring_coord) - 0.5) * (radius / rings);
+    let ring = (1.0 - smoothstep(0.0018, 0.0056, ring_dist))
+        * smoothstep(0.025, 0.075, r)
+        * (1.0 - smoothstep(radius * 0.78, radius, r));
+
+    // Organic ancient tears so webs feel weathered rather than stamped circles
+    let tear = smoothstep(0.24, 0.54, fbm2(p * 5.2 + vec2<f32>(seed * 3.1, 2.3)));
+    return clamp(max(spoke * 0.95, ring * 0.88) * tear, 0.0, 1.0);
+}
+
+fn catenary_strand(u: f32, v: f32, span_freq: f32, phase: f32, top_y: f32, sag: f32, thickness: f32, wobble: f32) -> f32 {
+    let x = fract(u * span_freq + phase);
+    let arch = 4.0 * x * (1.0 - x);
+    let curve_y = top_y + sag * arch + wobble;
+    let d = abs(v - curve_y);
+    let main_thread = 1.0 - smoothstep(thickness, thickness * 2.6, d);
+    // Delicate secondary cobweb filament clinging slightly beneath the main cord
+    let sub_d = abs(v - (curve_y + 0.024 + 0.014 * arch));
+    let sub_thread = (1.0 - smoothstep(thickness * 0.7, thickness * 2.1, sub_d)) * 0.62;
+    return max(main_thread, sub_thread);
+}
+
+fn shade_cobweb(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dl: DynamicLight, modern: bool) -> vec4<f32> {
+    let t = camera.time.x;
+    let u = clamp(in.uv0.x, 0.0, 1.0);
+    let v = clamp(in.uv0.y, 0.0, 1.0);
+
+    // Seamless per-location variation so every corridor web looks unique
+    let wseed = vec2<f32>(in.world.x * 0.065 + in.world.y * 0.045, in.world.z * 0.05);
+    let draft = (noise2(vec2<f32>(u * 3.8 + wseed.x, t * 0.42 + wseed.y)) - 0.5) * 0.032 * v * material.water.y;
+    let uw = clamp(u + draft, 0.0, 1.0);
+
+    // Ragged scalloped hanging silhouette: deeper near walls/corners, arched higher
+    // over the corridor center, and ALWAYS zero before v = 0.95 (no rectangular box!).
+    let edge_hang = 0.24 * pow(abs(uw * 2.0 - 1.0), 1.55);
+    let scallop_a = 0.13 * abs(sin(uw * 6.2831853 + 0.4));
+    let scallop_b = 0.08 * abs(sin(uw * 9.424778 + 1.3));
+    let tatter = 0.20 * fbm2(vec2<f32>(uw * 6.5 + wseed.x * 1.4, wseed.y * 1.4 + 2.1));
+    let max_v = clamp(0.42 + edge_hang + scallop_a + scallop_b + tatter, 0.24, 0.88);
+    let bottom_guard = 1.0 - smoothstep(0.84, 0.96, v);
+    let curtain_mask = (1.0 - smoothstep(max_v - 0.20, max_v, v)) * bottom_guard;
+
+    // 1. Radial spider orb-web clusters anchored near the cave ceiling & upper corners
+    let p = vec2<f32>(uw * 1.55, v);
+    let orb_l = orb_web_layer(p, vec2<f32>(0.22, 0.17), 0.54, 13.0, 10.0, 1.7 + wseed.x);
+    let orb_r = orb_web_layer(p, vec2<f32>(1.33, 0.19), 0.52, 12.0, 9.5, 4.3 + wseed.y);
+    let orb_m = orb_web_layer(p, vec2<f32>(0.78, 0.11), 0.42, 11.0, 8.0, 7.9 + wseed.x);
+    let orbs = max(max(orb_l, orb_r), orb_m);
+
+    // 2. Sweeping catenary silk festoons & dangling vertical tendrils
+    let wob1 = (noise2(vec2<f32>(uw * 11.0 + wseed.x, v * 7.0 + 3.1)) - 0.5) * 0.028;
+    let wob2 = (noise2(vec2<f32>(uw * 17.0 - wseed.y, v * 10.0 + 9.4)) - 0.5) * 0.020;
+    var festoons = 0.0;
+    festoons = max(festoons, catenary_strand(uw, v, 1.0, 0.0, 0.05, 0.34, 0.0038, wob1));
+    festoons = max(festoons, catenary_strand(uw, v, 2.0, 0.12, 0.04, 0.40, 0.0034, wob2));
+    festoons = max(festoons, catenary_strand(uw, v, 3.0, 0.55, 0.08, 0.30, 0.0028, wob1 * 0.8));
+    festoons = max(festoons, catenary_strand(uw, v, 1.5, 0.72, 0.12, 0.44, 0.0032, wob2));
+    // Trailing fine vertical cobweb wisps dripping below the draped arch
+    let wisp_col = noise2(vec2<f32>(uw * 44.0 + wseed.x * 2.0, 1.9));
+    let wisp_line = smoothstep(0.76, 0.94, wisp_col)
+        * smoothstep(max_v - 0.28, max_v - 0.04, v)
+        * (1.0 - smoothstep(max_v - 0.02, min(max_v + 0.13, 0.94), v))
+        * (0.55 + 0.45 * noise2(vec2<f32>(uw * 14.0, v * 18.0)));
+    festoons = max(festoons, wisp_line * 0.78);
+
+    // 3. Torn dusty gossamer silk membrane concentrated near ceiling anchor & corners
+    let veil_n = fbm2(vec2<f32>(uw * 5.2 + wseed.x, v * 6.0 + wseed.y));
+    let holes = fbm2(vec2<f32>(uw * 12.5 - wseed.y, v * 11.0 + 4.7));
+    let top_drape = 1.0 - smoothstep(0.08, 0.62, v);
+    let corner_drape = pow(abs(uw * 2.0 - 1.0), 1.9) * (1.0 - smoothstep(0.25, 0.80, v));
+    let tattered = smoothstep(0.34, 0.68, veil_n) * smoothstep(0.32, 0.62, holes);
+    let gossamer = tattered * clamp(top_drape * 0.85 + corner_drape * 0.70 + 0.18, 0.0, 1.0) * curtain_mask;
+
+    // Fine dusty micro-filaments inside the veil
+    let micro_s = smoothstep(0.66, 0.92, noise2(vec2<f32>(uw * 26.0 + wob1 * 12.0, v * 22.0 + wseed.x)));
+    let threads = clamp(max(orbs, festoons) * (0.35 + 0.65 * curtain_mask) + micro_s * gossamer * 0.55, 0.0, 1.0) * bottom_guard;
+
+    let alpha = clamp((threads * 0.82 + gossamer * 0.34) * material.water.x, 0.0, 0.86);
+    if (alpha < 0.015) {
+        discard;
+    }
+
+    // Backlit dusty-ivory silk shading: picks up cave ambient + nearby warm torch lights
+    let rim = pow(1.0 - abs(dot(n_geo, view)), 2.0);
+    let silk_base = mix(vec3<f32>(0.76, 0.74, 0.70), vec3<f32>(0.96, 0.94, 0.90), threads);
+    let ambient = max(in.color.rgb, vec3<f32>(0.36, 0.34, 0.32));
+    let torch_scatter = dl.diffuse * 0.95;
+    let backlight = select(vec3<f32>(0.0), vec3<f32>(0.26, 0.25, 0.24) * rim + torch_scatter * (0.38 + 0.45 * rim), modern);
+    var rgb = silk_base * (ambient * 0.86 + torch_scatter * 0.58) + backlight * (0.45 + 0.55 * threads);
+
+    let fog = fog_amount(in.world);
+    let fog_rgb = fog_tint(in.world);
+    rgb = mix(rgb, fog_rgb, fog);
+    return vec4<f32>(rgb * alpha, alpha);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // derivatives need every pixel of a quad: before anything is discarded
@@ -529,6 +672,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
     if (has_lights && !is_additive) {
         dl = dynamic_light(in.world, n, view, gloss);
+    }
+
+    if (material.water2.x > 3.5) {
+        return shade_cobweb(in, n_geo, view, dl, modern);
     }
 
     var vertex_light = in.color;

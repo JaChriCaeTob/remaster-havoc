@@ -882,3 +882,11 @@ kind = 'gold'
 color = '#f8ca42'
 polish = 0.82
 specular = 1.55
+
+# Desert of the Knaaren hanging cave cobwebs (`Knaar_30`, `Knaar_69`): replaces
+# legacy broken multiply sheet with procedural backlit silk cobwebs
+[[material]]
+texture = 'knagrott/kna_spider_mul_effect.gf'
+kind = 'cobweb'
+density = 1.0
+sway = 1.0

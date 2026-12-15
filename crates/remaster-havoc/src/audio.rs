@@ -613,6 +613,12 @@ struct DecodeRequest {
     voice_gen: u64,
 }
 
+/// Ambient Knaaren patrol/taunt voicelines (`Play_VD_KN30_Kna2_07_01..10`)
+/// emitted by `EbK_Knaaren_Simple` and `ODA_BotKnaaren` across the Knaaren levels.
+fn is_knaaren_banter_voice(event_id: u32) -> bool {
+    matches!(event_id, 0x0063_0028..=0x0063_002d | 0x0063_0043..=0x0063_0046)
+}
+
 /// Level-scoped native audio engine driven by `r3_sim::SoundCommand`s.
 pub struct AudioEngine {
     bank: SoundBank,
@@ -631,6 +637,10 @@ pub struct AudioEngine {
     rng: u64,
     data_dir: std::path::PathBuf,
     lang: LangTag,
+    /// Shared cooldown timestamp for ambient Knaaren patrol/taunt voicelines
+    /// (`Play_VD_KN30_Kna2_07_01..10`) so multiple Knaaren never chain taunts
+    /// back-to-back across rooms with zero silence.
+    last_knaaren_banter: Option<std::time::Instant>,
 }
 
 impl AudioEngine {
@@ -723,6 +733,7 @@ impl AudioEngine {
             rng: 0x517c_c1b7_2722_0a95,
             data_dir: data_dir.to_path_buf(),
             lang,
+            last_knaaren_banter: None,
         }
     }
 
@@ -888,9 +899,27 @@ impl AudioEngine {
                     | 0x0052_0025 // LAU_mLums red lum heal chime
                 );
 
-                // Skip faraway 3D one-shot SFX before even decoding.
-                let rolloff = rolloff.unwrap_or(DEFAULT_ROLLOFF);
-                if category == SoundCategory::Sound && !is_hud_2d_sfx {
+                // Ambient Knaaren patrol/taunt voicelines (`Play_VD_KN30_Kna2_07_01..10`)
+                // are triggered independently every 8s by every `EbK_Knaaren_Simple`
+                // and `ODA_BotKnaaren` in `Knaar_10`/`Knaar_20`/`Knaar_30`. Spatialize
+                // and distance-cull them in 3D and enforce a shared banter cooldown
+                // while keeping story/cutscene/companion dialogue crisp 2D.
+                let is_knaaren_banter = category == SoundCategory::Voice && is_knaaren_banter_voice(event_id);
+                if is_knaaren_banter {
+                    if let Some(prev) = self.last_knaaren_banter {
+                        if prev.elapsed() < std::time::Duration::from_secs(16) {
+                            return;
+                        }
+                    }
+                }
+
+                // Skip faraway 3D one-shot SFX (and distant Knaaren banter) before decoding.
+                let rolloff = if is_knaaren_banter {
+                    (7.0, 36.0)
+                } else {
+                    rolloff.unwrap_or(DEFAULT_ROLLOFF)
+                };
+                if (category == SoundCategory::Sound && !is_hud_2d_sfx) || is_knaaren_banter {
                     if let Some(pos) = position {
                         if pos.distance(listener_pos) > rolloff.1 * 1.15 {
                             return;
@@ -902,6 +931,9 @@ impl AudioEngine {
                 let Some(resolved) = self.bank.resolve(event_id, self.lang, self.rng) else {
                     return;
                 };
+                if is_knaaren_banter {
+                    self.last_knaaren_banter = Some(std::time::Instant::now());
+                }
 
                 let voice_gen = if category == SoundCategory::Voice {
                     self.voice_gen.fetch_add(1, Ordering::AcqRel) + 1
@@ -914,7 +946,7 @@ impl AudioEngine {
                     category,
                     resolved,
                     actor: if is_hud_2d_sfx { None } else { actor },
-                    position: (matches!(category, SoundCategory::Sound) && !is_hud_2d_sfx)
+                    position: ((matches!(category, SoundCategory::Sound) && !is_hud_2d_sfx) || is_knaaren_banter)
                         .then_some(position)
                         .flatten(),
                     rolloff,
@@ -1387,5 +1419,16 @@ mod tests {
         let mut locket_buf = vec![0.0f32; 64 * 2];
         mixer.mix_into(&mut locket_buf, 2);
         assert!(locket_buf.iter().any(|&s| s.abs() > 0.1), "sounds started after SND_PauseAllRequests must play");
+    }
+
+    #[test]
+    fn knaaren_banter_voice_ids_are_classified_separately_from_story_voices() {
+        for id in (0x0063_0028..=0x0063_002d).chain(0x0063_0043..=0x0063_0046) {
+            assert!(is_knaaren_banter_voice(id), "expected Knaaren taunt {id:#x} to be rate-limited & 3D-culled");
+        }
+        // Story/cutscene/Globox/Murfy voices must never be classified as Knaaren patrol banter.
+        for id in [0x0047_0051, 0x0063_0001, 0x0063_0027, 0x0063_002e, 0x0063_0042, 0x0063_0047] {
+            assert!(!is_knaaren_banter_voice(id), "story voice {id:#x} must stay 2D and unthrottled");
+        }
     }
 }

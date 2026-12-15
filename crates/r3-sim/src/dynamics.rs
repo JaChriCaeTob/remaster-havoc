@@ -323,7 +323,15 @@ impl Move<'_> {
         let Some(sphere) = body.spheres.first().filter(|_| !motion.ghost && !primary_off && (o.off & mech::COLLISION == 0)) else {
             motion.report = CollisionReport::default();
             motion.on_ground = false;
-            motion.platform = None;
+            // Keep carrying an actor hanging on a moving SPO ledge while
+            // `SetMechanicCollide(0)` and zero-gravity hang/climb are active
+            // (`YLT_RaymanModel.rule[28]` -> `rule[23]`), refreshing the SPO
+            // snapshot each tick until gravity resumes or `HierFreeFather`.
+            motion.platform = if !motion.ghost && !flag(mech::GRAVITY) {
+                motion.platform.and_then(|(spo, _)| self.collision.mover_delta(spo).map(|d| (spo, d)))
+            } else {
+                None
+            };
             transform.w_axis = (position + v * self.dt).extend(1.0);
             return (transform, v);
         };
@@ -336,8 +344,9 @@ impl Move<'_> {
         let steps = ((delta.length() / (radius * 0.5)).ceil() as usize).clamp(1, 32);
         let mut report = CollisionReport::default();
         for _ in 0..steps {
+            let step_prev = centre;
             centre += delta / steps as f32;
-            resolve(self.collision, self.exclude_actor, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
+            resolve(self.collision, self.exclude_actor, step_prev, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
         }
         // walking down a slope or off a small step: stay on the ground
         if motion.on_ground && report.ground.is_none() && v.z <= 0.0 {
@@ -346,7 +355,7 @@ impl Move<'_> {
                 if Kind::of(hit.normal) == Kind::Ground && !ignored_surface(hit.flags, pass_grate) && hit.flags & surface::WATER == 0 {
                     centre.z = hit.point.z + radius;
                     report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None, spo: hit.spo });
-                    resolve(self.collision, self.exclude_actor, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
+                    resolve(self.collision, self.exclude_actor, centre, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
                 }
             }
         }
@@ -394,7 +403,6 @@ impl Move<'_> {
             v.z = 0.0;
         }
         let stood = report.ground.is_some();
-        let platform = report.ground.and_then(|g| g.mover).and_then(|spo| self.collision.mover_delta(spo).map(|d| (spo, d)));
         let new_pos = centre - offset;
         transform.w_axis = new_pos.extend(1.0);
         // secondary active ZDM spheres (head/ceiling sensor, hand ledge-grab
@@ -441,6 +449,16 @@ impl Move<'_> {
                 }
             }
         }
+        // Track moving SPO platforms from standing ground, hand ledge-grab
+        // spheres, climbable walls, and hangable ceilings (preserving carry
+        // through zero-gravity hang/climb frames like `rayman.state12`/`state16`).
+        let platform_spo = report
+            .ground
+            .and_then(|g| g.mover)
+            .or_else(|| report.wall.filter(|w| w.flags & surface::CLIMBABLE_WALL != 0).and_then(|w| w.mover))
+            .or_else(|| report.ceiling.filter(|c| c.flags & surface::HANGABLE_CEILING != 0).and_then(|c| c.mover))
+            .or_else(|| (!flag(mech::GRAVITY) && report.water.is_none()).then(|| motion.platform.map(|(spo, _)| spo)).flatten());
+        let platform = platform_spo.and_then(|spo| self.collision.mover_delta(spo).map(|d| (spo, d)));
         motion.on_ground = stood;
         motion.platform = platform;
         motion.report = report;
@@ -459,7 +477,7 @@ fn ignored_surface(flags: u16, pass_grate: bool) -> bool {
 
 /// Pushes a sphere out of what it is in, takes away the speed into those
 /// surfaces and notes what it touches.
-fn resolve(collision: &CollisionWorld, exclude_actor: Option<usize>, centre: &mut Vec3, radius: f32, zdm_flags: u16, pass_grate: bool, v: &mut Vec3, report: &mut CollisionReport) {
+fn resolve(collision: &CollisionWorld, exclude_actor: Option<usize>, prev_centre: Vec3, centre: &mut Vec3, radius: f32, zdm_flags: u16, pass_grate: bool, v: &mut Vec3, report: &mut CollisionReport) {
     let mut contacts = Vec::new();
     for _ in 0..4 {
         contacts.clear();
@@ -473,6 +491,16 @@ fn resolve(collision: &CollisionWorld, exclude_actor: Option<usize>, centre: &mu
                 if report.water.is_none() || c.flags & 0x2000 != 0 {
                     report.water = Some(Touch::of(c, zdm_flags));
                 }
+                continue;
+            }
+            // One-way collision surfaces only block bodies approaching from
+            // their front side. When a sphere starts behind the triangle plane
+            // or is emerging straight out the front face after passing through
+            // from behind (e.g. a Shock Rocket entering `Knaar_10`'s gong
+            // alcove past `node[281]`'s `-X`-facing backface), let it pass.
+            let prev_side = (prev_centre - c.point).dot(c.face);
+            let moving_out = (*centre - prev_centre).dot(c.face) > 1e-4;
+            if prev_side < -0.02 || (prev_side < radius * 0.75 && moving_out) {
                 continue;
             }
             let slot = match Kind::of(c.push) {
@@ -830,5 +858,54 @@ mod tests {
         }
         assert!(t_proj.w_axis.x > 5.0, "projectile should pass through 0x0018 barrier: x={}", t_proj.w_axis.x);
         assert!(m_proj.report.wall.is_none(), "projectile should not report wall contact on 0x0018 grate");
+    }
+
+    #[test]
+    fn hanging_on_moving_ledge_carries_character_with_platform() {
+        let spo_id = 7usize;
+        let spo_ptr = r3_data::level::memory::Ptr::new(r3_data::level::memory::FileId::Lvl, 0x1234);
+        let make_world = |offset: Vec3| {
+            let mut world = CollisionWorld::default();
+            let (la, lb, lc, ld) = (
+                Vec3::new(-2.0, -3.0, 1.9),
+                Vec3::new(2.0, -3.0, 1.9),
+                Vec3::new(2.0, -1.5, 1.9),
+                Vec3::new(-2.0, -1.5, 1.9),
+            );
+            world.add_mover(
+                spo_id,
+                vec![
+                    Surface { a: la, b: lb, c: lc, normal: Vec3::Z, flags: surface::GRABBABLE_LEDGE, ai_type: 0, spo: Some(spo_ptr) },
+                    Surface { a: la, b: lc, c: ld, normal: Vec3::Z, flags: surface::GRABBABLE_LEDGE, ai_type: 0, spo: Some(spo_ptr) },
+                ],
+                Mat4::from_translation(offset),
+            );
+            world
+        };
+        let body = Body {
+            spheres: vec![
+                BodySphere { centre: Vec3::new(0.0, 0.0, 0.8), radius: 0.8, flags: 0x4001 },
+                BodySphere { centre: Vec3::new(0.0, -2.0, 1.9), radius: 1.0, flags: 0x0008 },
+            ],
+        };
+        // Step 1: grab the moving ledge with secondary ledge sensor while gravity is off.
+        let w0 = make_world(Vec3::ZERO);
+        let mv0 = Move { collision: &w0, mechanics: card(0, 0.0, [0.0; 3]), dt: 1.0 / 60.0, exclude_actor: None };
+        let mut motion = Motion::default();
+        let (mut t, mut v) = mv0.run(Mat4::IDENTITY, Vec3::ONE, Vec3::ZERO, &body, 0b11, false, &mut motion);
+        assert!(motion.platform.is_some_and(|(p, _)| p == spo_id), "grabbing a moving ledge must latch platform carry");
+
+        // Step 2: move the ledge SPO vertically and horizontally while Rayman hangs
+        // (`SetMechanicCollide(0)` -> `collide = false`, `mech::GRAVITY = 0`).
+        let shift = Vec3::new(0.4, 0.0, 0.6);
+        let w1 = make_world(shift);
+        let mv1 = Move { collision: &w1, mechanics: card(0, 0.0, [0.0; 3]), dt: 1.0 / 60.0, exclude_actor: None };
+        (t, v) = mv1.run(t, Vec3::ONE, v, &body, 0b11, false, &mut motion);
+        let _ = v;
+        assert!(
+            (t.w_axis.truncate() - shift).length() < 1e-4,
+            "hanging character must move rigidly with the moving ledge SPO instead of floating (got {:?}, want {shift:?})",
+            t.w_axis.truncate()
+        );
     }
 }

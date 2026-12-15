@@ -29,6 +29,17 @@ struct MeshPart {
     diffuse: [f32; 4],
     /// Per triangle corner: vertex index, texture coordinates of both layers.
     corners: Vec<(u16, [f32; 2], [f32; 2])>,
+    /// True for Rayman's opaque 3D body/suit/fist parts that receive Curved
+    /// PN-Triangle smoothing in modern mode.
+    smoothable: bool,
+}
+
+/// Precomputed unit geodesic icosphere (`dirs` + outward CCW `tris`) shared by
+/// volumetric 3D Lum shells so posing emits zero heap allocations per shell.
+#[derive(Debug, Clone)]
+struct UnitSphere {
+    dirs: Vec<Vec3>,
+    tris: Vec<[u16; 3]>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +53,12 @@ struct CharacterMesh {
     /// Skinned meshes: bone matrices (mesh to bone space) and per-vertex weights.
     bones: Vec<Mat4>,
     weights: Vec<Vec<(u8, f32)>>,
+    /// Curved PN-Triangle subdivision factor (`3` = 9× smoother triangles for
+    /// Rayman in modern mode; `0` = draw as authored).
+    smooth_subdiv: u8,
+    /// Volumetric 3D Red Lum upgrade `(half_radius, hot_core_uv)` for legacy
+    /// cylindrical `look_at == 1` Lum quads (`charact/newredlum.gf`, `lum_red.gf`).
+    volumetric_lum: Option<(f32, [f32; 2])>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -53,6 +70,8 @@ pub struct CharacterSceneData {
     /// copies made during play.
     templates: HashSet<NodeId>,
     lighting: Lighting,
+    lum_sphere_inner: Option<UnitSphere>,
+    lum_sphere_outer: Option<UnitSphere>,
 }
 
 /// What a character is doing: its state and how far into its animation, and
@@ -159,9 +178,37 @@ pub struct PosedDraw {
 impl CharacterSceneData {
     /// Prepares the characters' meshes, adding their materials to `scene`.
     pub fn build(level: &Level, characters: Characters, scene: &mut LevelSceneData, modern: &ModernMaterials, resolve: &mut dyn FnMut(&str) -> TextureLookup) -> CharacterSceneData {
+        // Identify all meshes belonging to Rayman (playable body, cutscene model,
+        // Laser-Washing Powder suits, and thrown fists) so modern mode can apply
+        // crack-free Curved PN-Triangle smoothing to his low-poly silhouette.
+        let mut rayman_meshes: HashSet<Ptr> = HashSet::new();
+        for ch in &characters.characters {
+            let fam = level
+                .scene
+                .nodes
+                .get(ch.node)
+                .and_then(|n| n.character.as_ref())
+                .and_then(|c| c.family.as_deref())
+                .unwrap_or("");
+            if fam.eq_ignore_ascii_case("rayman")
+                || fam.eq_ignore_ascii_case("ray_cine")
+                || fam.eq_ignore_ascii_case("poing")
+            {
+                for entry in ch.objects.iter().flatten() {
+                    rayman_meshes.insert(entry.mesh);
+                }
+                for table in ch.object_tables.values() {
+                    for entry in table.objects.iter().flatten() {
+                        rayman_meshes.insert(entry.mesh);
+                    }
+                }
+            }
+        }
+
         let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
         let mut meshes = HashMap::new();
         for (at, mesh) in &characters.meshes {
+            let is_rayman_mesh = rayman_meshes.contains(at) && mesh.look_at == 0 && mesh.vertices.len() >= 12;
             let mut parts = Vec::new();
             for part in &mesh.parts {
                 let material = part.material.and_then(|p| characters.materials.get(&p));
@@ -188,7 +235,9 @@ impl CharacterSceneData {
                     // in CPA so only their reflection layer drew; keep them visible.
                     if d[0] + d[1] + d[2] < 1e-4 { [1.0; 4] } else { d }
                 });
-                parts.push(MeshPart { material: index, diffuse, corners });
+                let mat_data = &scene.materials[index];
+                let smoothable = is_rayman_mesh && !mat_data.additive && mat_data.layer0_op == 2 && !part.triangles.is_empty();
+                parts.push(MeshPart { material: index, diffuse, corners, smoothable });
             }
             let (bones, weights) = match &mesh.deform {
                 Some(d) => (d.bones.iter().map(Mat4::from_cols_array_2d).collect(), d.weights.clone()),
@@ -243,6 +292,39 @@ impl CharacterSceneData {
                     parts[0].corners = sc;
                 }
             }
+            // Detect legacy cylindrical Red Lum billboard cores (`charact/newredlum.gf`
+            // and `charact/lum_red.gf`) which collapse into a flat vertical sliver
+            // when viewed from above, so modern mode renders them as true 3D glowing
+            // volumetric multi-shell plasma orbs.
+            let volumetric_lum = if mesh.look_at == 1 && parts.len() == 1 && parts[0].corners.len() <= 12 {
+                let tex_path = scene
+                    .materials
+                    .get(parts[0].material)
+                    .and_then(|m| m.layers.first())
+                    .and_then(|l| scene.textures.get(l.texture))
+                    .map(|t| t.path.as_str())
+                    .unwrap_or("");
+                let core_uv = if tex_path == "charact/newredlum.gf" {
+                    Some([0.75, 0.25])
+                } else if tex_path == "charact/lum_red.gf" {
+                    Some([0.50, 0.50])
+                } else {
+                    None
+                };
+                core_uv.map(|uv| {
+                    let mut lo = Vec3::splat(f32::INFINITY);
+                    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                    for &p in &verts {
+                        lo = lo.min(p);
+                        hi = hi.max(p);
+                    }
+                    let half_r = ((hi.y - lo.y).max(hi.z - lo.z) * 0.5).max(0.25);
+                    (half_r, uv)
+                })
+            } else {
+                None
+            };
+            let smooth_subdiv = if parts.iter().any(|p| p.smoothable) { 3 } else { 0 };
             meshes.insert(
                 *at,
                 CharacterMesh {
@@ -252,6 +334,8 @@ impl CharacterSceneData {
                     look_at: mesh.look_at,
                     bones,
                     weights,
+                    smooth_subdiv,
+                    volumetric_lum,
                 },
             );
         }
@@ -261,7 +345,15 @@ impl CharacterSceneData {
             .filter(|c| c.objects.iter().any(|o| o.is_some()) || c.object_tables.values().any(|t| t.objects.iter().any(|o| o.is_some())))
             .collect();
         let templates = level.always.templates.iter().map(|&(_, node)| node).collect();
-        CharacterSceneData { banks: characters.banks, characters: characters_list, meshes, templates, lighting: Lighting::default() }
+        CharacterSceneData {
+            banks: characters.banks,
+            characters: characters_list,
+            meshes,
+            templates,
+            lighting: Lighting::default(),
+            lum_sphere_inner: Some(UnitSphere::icosphere(1)),
+            lum_sphere_outer: Some(UnitSphere::icosphere(2)),
+        }
     }
 
     pub fn count(&self) -> usize {
@@ -338,17 +430,17 @@ impl CharacterSceneData {
     }
 
     /// Poses every character: world-space vertices and their draws.
-    pub fn pose(&self, runtime: &[CharacterRuntime], eye: Vec3, cam_up: Vec3) -> (Vec<Vertex>, Vec<PosedDraw>) {
+    pub fn pose(&self, runtime: &[CharacterRuntime], eye: Vec3, cam_up: Vec3, modern: bool) -> (Vec<Vertex>, Vec<PosedDraw>) {
         let mut vertices = Vec::new();
         let mut draws = Vec::new();
-        self.pose_into(runtime, eye, cam_up, &mut vertices, &mut draws);
+        self.pose_into(runtime, eye, cam_up, modern, &mut vertices, &mut draws);
         (vertices, draws)
     }
 
     /// Poses `runtime` into existing vertex and draw buffers, orienting
     /// `look_at` billboard meshes (Red Lums, powerup glows, grapple rings,
     /// projectiles) toward the camera at `eye` with up vector `cam_up`.
-    pub fn pose_into(&self, runtime: &[CharacterRuntime], eye: Vec3, cam_up: Vec3, vertices: &mut Vec<Vertex>, draws: &mut Vec<PosedDraw>) {
+    pub fn pose_into(&self, runtime: &[CharacterRuntime], eye: Vec3, cam_up: Vec3, modern: bool, vertices: &mut Vec<Vertex>, draws: &mut Vec<PosedDraw>) {
         for rt in runtime {
             if !rt.visible {
                 continue;
@@ -397,8 +489,12 @@ impl CharacterSceneData {
                 let Some(entry) = slot.and_then(|o| objects.get(o as usize).copied().flatten()) else { continue };
                 let Some(mesh) = self.meshes.get(&entry.mesh) else { continue };
                 let raw_object = channel_worlds[ci] * Mat4::from_scale(Vec3::from(entry.scale));
-                let object = if mesh.look_at != 0 {
-                    billboard_matrix(raw_object, mesh.look_at, eye, cam_up)
+                // In modern mode, upgrade cylindrical Red Lum billboards (`look_at = 1`)
+                // to full spherical orientation (`2`) AND layer a 3D multi-shell
+                // volumetric glowing orb so they never flatten to a thin line from above.
+                let effective_look_at = if modern && mesh.volumetric_lum.is_some() { 2 } else { mesh.look_at };
+                let object = if effective_look_at != 0 {
+                    billboard_matrix(raw_object, effective_look_at, eye, cam_up)
                 } else {
                     raw_object
                 };
@@ -439,30 +535,60 @@ impl CharacterSceneData {
                     .collect();
                 // a mirrored object (negative scale) winds the other way
                 let mirrored = object.determinant() < 0.0;
+                let welded = (modern && mesh.smooth_subdiv > 1).then(|| welded_smooth_normals(&posed, &mesh.parts, mirrored));
                 for part in &mesh.parts {
                     let start = vertices.len() as u32;
                     let mut center = Vec3::ZERO;
                     let mut lo = Vec3::splat(f32::INFINITY);
                     let mut hi = Vec3::splat(f32::NEG_INFINITY);
-                    for tri in part.corners.chunks_exact(3) {
-                        let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
-                        for k in order {
-                            let (vi, uv0, uv1) = tri[k];
-                            let Some(&(p, n)) = posed.get(vi as usize) else { continue };
-                            let light = lit.shade(p, n);
-                            let d = part.diffuse;
-                            vertices.push(Vertex {
-                                position: p.into(),
-                                color: [d[0] * light.x, d[1] * light.y, d[2] * light.z, d[3]],
-                                uv0,
-                                uv1,
-                                weights: [1.0; 2],
-                                wind: [0.0; 4],
-                                normal: n.into(),
-                            });
-                            center += p;
-                            lo = lo.min(p);
-                            hi = hi.max(p);
+                    if let (true, Some(welded)) = (part.smoothable, welded.as_deref()) {
+                        emit_pn_subdivided_part(part, &posed, welded, mirrored, &lit, vertices, &mut center, &mut lo, &mut hi);
+                    } else {
+                        let dim = if modern && mesh.volumetric_lum.is_some() { 0.55 } else { 1.0 };
+                        for tri in part.corners.chunks_exact(3) {
+                            let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
+                            for k in order {
+                                let (vi, uv0, uv1) = tri[k];
+                                let Some(&(p, n)) = posed.get(vi as usize) else { continue };
+                                let light = lit.shade(p, n);
+                                let d = part.diffuse;
+                                vertices.push(Vertex {
+                                    position: p.into(),
+                                    color: [d[0] * light.x * dim, d[1] * light.y * dim, d[2] * light.z * dim, d[3]],
+                                    uv0,
+                                    uv1,
+                                    weights: [1.0; 2],
+                                    wind: [0.0; 4],
+                                    normal: n.into(),
+                                });
+                                center += p;
+                                lo = lo.min(p);
+                                hi = hi.max(p);
+                            }
+                        }
+                    }
+                    if let (true, Some((half_r, core_uv))) = (modern, mesh.volumetric_lum) {
+                        let scale = (raw_object.x_axis.truncate().length()
+                            + raw_object.y_axis.truncate().length()
+                            + raw_object.z_axis.truncate().length())
+                            * (1.0 / 3.0);
+                        let lum_center = raw_object.w_axis.truncate();
+                        let r_base = half_r * scale;
+                        if r_base > 0.01 {
+                            if let (Some(inner), Some(outer)) = (self.lum_sphere_inner.as_ref(), self.lum_sphere_outer.as_ref()) {
+                                emit_volumetric_lum_shells(
+                                    lum_center,
+                                    r_base,
+                                    core_uv,
+                                    eye,
+                                    inner,
+                                    outer,
+                                    vertices,
+                                    &mut center,
+                                    &mut lo,
+                                    &mut hi,
+                                );
+                            }
                         }
                     }
                     let end = vertices.len() as u32;
@@ -530,6 +656,289 @@ fn morph(mesh: Ptr, vertices: &[Vec3], morphs: &[(u16, f32)], targets: &HashMap<
         }
     }
     out
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Computes position-welded smooth vertex normals and local surface coherence
+/// (`|sum(area * n)| / sum(area)`) across all smoothable parts of a posed mesh.
+/// Because duplicate vertices along UV seams share the exact quantized 3D key,
+/// they receive identical welded normals and coherence, guaranteeing watertight
+/// crack-free Curved PN-Triangle boundaries.
+fn welded_smooth_normals(posed: &[(Vec3, Vec3)], parts: &[MeshPart], mirrored: bool) -> Vec<(Vec3, f32)> {
+    let quant = |p: Vec3| -> [i32; 3] { [(p.x * 1000.0).round() as i32, (p.y * 1000.0).round() as i32, (p.z * 1000.0).round() as i32] };
+    let mut accum: HashMap<[i32; 3], (Vec3, f32)> = HashMap::with_capacity(posed.len());
+    let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
+    for part in parts {
+        if !part.smoothable {
+            continue;
+        }
+        for tri in part.corners.chunks_exact(3) {
+            let Some(&(p0, _)) = posed.get(tri[order[0]].0 as usize) else { continue };
+            let Some(&(p1, _)) = posed.get(tri[order[1]].0 as usize) else { continue };
+            let Some(&(p2, _)) = posed.get(tri[order[2]].0 as usize) else { continue };
+            let fn_area = (p1 - p0).cross(p2 - p0);
+            let area = fn_area.length();
+            if area <= 1e-10 {
+                continue;
+            }
+            for p in [p0, p1, p2] {
+                let entry = accum.entry(quant(p)).or_insert((Vec3::ZERO, 0.0));
+                entry.0 += fn_area;
+                entry.1 += area;
+            }
+        }
+    }
+    posed
+        .iter()
+        .map(|&(p, fallback_n)| {
+            if let Some(&(sum_n, sum_area)) = accum.get(&quant(p)) {
+                let len = sum_n.length();
+                if len > 1e-7 && sum_area > 1e-7 {
+                    return (sum_n / len, (len / sum_area).clamp(0.0, 1.0));
+                }
+            }
+            (fallback_n, 0.0)
+        })
+        .collect()
+}
+
+/// Evaluates a 3×3 Curved PN-Triangle subdivision (9 sub-triangles per authored
+/// triangle) for Rayman's solid body/hands/shoes/suit meshes. Edge Bezier
+/// curvature uses welded normals and symmetric coherence damping so shared UV
+/// seam edges stay 100% crack-free while flat shoe soles and hard creases stay
+/// crisp and rounded domes/nose/fingers become silky smooth.
+#[allow(clippy::too_many_arguments)]
+fn emit_pn_subdivided_part(
+    part: &MeshPart,
+    posed: &[(Vec3, Vec3)],
+    welded: &[(Vec3, f32)],
+    mirrored: bool,
+    lit: &super::lighting::Lit,
+    vertices: &mut Vec<Vertex>,
+    center: &mut Vec3,
+    lo: &mut Vec3,
+    hi: &mut Vec3,
+) {
+    const T: f32 = 1.0 / 3.0;
+    const BARY: [[f32; 3]; 10] = [
+        [1.0, 0.0, 0.0],
+        [2.0 * T, T, 0.0],
+        [T, 2.0 * T, 0.0],
+        [0.0, 1.0, 0.0],
+        [2.0 * T, 0.0, T],
+        [T, T, T],
+        [0.0, 2.0 * T, T],
+        [T, 0.0, 2.0 * T],
+        [0.0, T, 2.0 * T],
+        [0.0, 0.0, 1.0],
+    ];
+    const SUB_TRIS: [[usize; 3]; 9] = [
+        [0, 1, 4],
+        [1, 5, 4],
+        [1, 2, 5],
+        [2, 6, 5],
+        [2, 3, 6],
+        [4, 5, 7],
+        [5, 8, 7],
+        [5, 6, 8],
+        [7, 8, 9],
+    ];
+    let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
+    let d = part.diffuse;
+    vertices.reserve(part.corners.len() * 9);
+    for tri in part.corners.chunks_exact(3) {
+        let (i0, uv0_0, uv1_0) = tri[order[0]];
+        let (i1, uv0_1, uv1_1) = tri[order[1]];
+        let (i2, uv0_2, uv1_2) = tri[order[2]];
+        let (Some(&(p0, an0)), Some(&(p1, an1)), Some(&(p2, an2))) = (posed.get(i0 as usize), posed.get(i1 as usize), posed.get(i2 as usize)) else {
+            continue;
+        };
+        let (wn0, c0) = welded[i0 as usize];
+        let (wn1, c1) = welded[i1 as usize];
+        let (wn2, c2) = welded[i2 as usize];
+
+        let edge_curve = |na: Vec3, ca: f32, nb: Vec3, cb: f32| -> f32 {
+            smoothstep(0.60, 0.86, ca.min(cb)) * smoothstep(0.18, 0.62, na.dot(nb))
+        };
+        let k01 = edge_curve(wn0, c0, wn1, c1);
+        let k12 = edge_curve(wn1, c1, wn2, c2);
+        let k20 = edge_curve(wn2, c2, wn0, c0);
+
+        let proj = |pa: Vec3, na: Vec3, pb: Vec3, k: f32| -> Vec3 { (2.0 * pa + pb - k * (pb - pa).dot(na) * na) * T };
+        let b210 = proj(p0, wn0, p1, k01);
+        let b120 = proj(p1, wn1, p0, k01);
+        let b021 = proj(p1, wn1, p2, k12);
+        let b012 = proj(p2, wn2, p1, k12);
+        let b102 = proj(p2, wn2, p0, k20);
+        let b201 = proj(p0, wn0, p2, k20);
+        let e = (b210 + b120 + b021 + b012 + b102 + b201) * (1.0 / 6.0);
+        let v_mid = (p0 + p1 + p2) * T;
+        let b111 = e + (e - v_mid) * 0.5;
+
+        // Blend authored normal toward smooth welded normal except on sharp artistic creases.
+        let shade_n = |an: Vec3, wn: Vec3| -> Vec3 {
+            let blend = smoothstep(0.45, 0.72, an.dot(wn));
+            an.lerp(wn, blend).normalize_or(an)
+        };
+        let sn0 = shade_n(an0, wn0);
+        let sn1 = shade_n(an1, wn1);
+        let sn2 = shade_n(an2, wn2);
+
+        let mut grid = [Vertex {
+            position: [0.0; 3],
+            color: [1.0; 4],
+            uv0: [0.0; 2],
+            uv1: [0.0; 2],
+            weights: [1.0; 2],
+            wind: [0.0; 4],
+            normal: [0.0, 0.0, 1.0],
+        }; 10];
+        for (idx, &[w, u, v]) in BARY.iter().enumerate() {
+            let p = p0 * (w * w * w)
+                + p1 * (u * u * u)
+                + p2 * (v * v * v)
+                + b210 * (3.0 * w * w * u)
+                + b120 * (3.0 * w * u * u)
+                + b201 * (3.0 * w * w * v)
+                + b102 * (3.0 * w * v * v)
+                + b021 * (3.0 * u * u * v)
+                + b012 * (3.0 * u * v * v)
+                + b111 * (6.0 * w * u * v);
+            let n = (sn0 * w + sn1 * u + sn2 * v).normalize_or(sn0);
+            let light = lit.shade(p, n);
+            let uv0 = [uv0_0[0] * w + uv0_1[0] * u + uv0_2[0] * v, uv0_0[1] * w + uv0_1[1] * u + uv0_2[1] * v];
+            let uv1 = [uv1_0[0] * w + uv1_1[0] * u + uv1_2[0] * v, uv1_0[1] * w + uv1_1[1] * u + uv1_2[1] * v];
+            grid[idx] = Vertex {
+                position: p.into(),
+                color: [d[0] * light.x, d[1] * light.y, d[2] * light.z, d[3]],
+                uv0,
+                uv1,
+                weights: [1.0; 2],
+                wind: [0.0; 4],
+                normal: n.into(),
+            };
+        }
+        for [a, b, c] in SUB_TRIS {
+            for idx in [a, b, c] {
+                let vtx = grid[idx];
+                let p = Vec3::from(vtx.position);
+                vertices.push(vtx);
+                *center += p;
+                *lo = lo.min(p);
+                *hi = hi.max(p);
+            }
+        }
+    }
+}
+
+/// Emits three nested 3D additive plasma shells for a Red Lum (`charact/newredlum.gf`
+/// or `charact/lum_red.gf`), with view-angle `pow(max(N·V, 0), p)` falloff so
+/// edges feather seamlessly into open air and the Lum reads as a glowing 3D
+/// volumetric orb from straight overhead as well as side views.
+#[allow(clippy::too_many_arguments)]
+fn emit_volumetric_lum_shells(
+    lum_center: Vec3,
+    r_base: f32,
+    core_uv: [f32; 2],
+    eye: Vec3,
+    inner: &UnitSphere,
+    outer: &UnitSphere,
+    vertices: &mut Vec<Vertex>,
+    center: &mut Vec3,
+    lo: &mut Vec3,
+    hi: &mut Vec3,
+) {
+    let shells: [(&UnitSphere, f32, f32, [f32; 3]); 3] = [
+        (inner, 0.16 * r_base, 0.65, [1.20, 0.96, 0.72]),
+        (outer, 0.30 * r_base, 1.35, [1.10, 0.28, 0.18]),
+        (outer, 0.48 * r_base, 2.30, [0.64, 0.08, 0.05]),
+    ];
+    for (sphere, radius, power, rgb) in shells {
+        vertices.reserve(sphere.tris.len() * 3);
+        for &[a, b, c] in &sphere.tris {
+            for vi in [a, b, c] {
+                let n = sphere.dirs[vi as usize];
+                let p = lum_center + n * radius;
+                let view = (eye - p).normalize_or(Vec3::Z);
+                let ndv = n.dot(view).max(0.0);
+                let glow = if ndv > 0.0 { ndv.powf(power) } else { 0.0 };
+                vertices.push(Vertex {
+                    position: p.into(),
+                    color: [rgb[0] * glow, rgb[1] * glow, rgb[2] * glow, 1.0],
+                    uv0: core_uv,
+                    uv1: core_uv,
+                    weights: [1.0; 2],
+                    wind: [0.0; 4],
+                    normal: n.into(),
+                });
+                *center += p;
+                *lo = lo.min(p);
+                *hi = hi.max(p);
+            }
+        }
+    }
+}
+
+impl UnitSphere {
+    fn icosphere(subdivisions: u32) -> Self {
+        let phi = (1.0 + 5.0_f32.sqrt()) * 0.5;
+        let mut dirs: Vec<Vec3> = vec![
+            Vec3::new(-1.0, phi, 0.0),
+            Vec3::new(1.0, phi, 0.0),
+            Vec3::new(-1.0, -phi, 0.0),
+            Vec3::new(1.0, -phi, 0.0),
+            Vec3::new(0.0, -1.0, phi),
+            Vec3::new(0.0, 1.0, phi),
+            Vec3::new(0.0, -1.0, -phi),
+            Vec3::new(0.0, 1.0, -phi),
+            Vec3::new(phi, 0.0, -1.0),
+            Vec3::new(phi, 0.0, 1.0),
+            Vec3::new(-phi, 0.0, -1.0),
+            Vec3::new(-phi, 0.0, 1.0),
+        ]
+        .into_iter()
+        .map(Vec3::normalize)
+        .collect();
+        let mut tris: Vec<[u16; 3]> = vec![
+            [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+            [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+            [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+            [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+        ];
+        for _ in 0..subdivisions {
+            let mut mid_cache: HashMap<(u16, u16), u16> = HashMap::new();
+            let mut next = Vec::with_capacity(tris.len() * 4);
+            let mut midpoint = |a: u16, b: u16, dirs: &mut Vec<Vec3>| -> u16 {
+                let key = if a < b { (a, b) } else { (b, a) };
+                *mid_cache.entry(key).or_insert_with(|| {
+                    let idx = dirs.len() as u16;
+                    dirs.push((dirs[a as usize] + dirs[b as usize]).normalize());
+                    idx
+                })
+            };
+            for [a, b, c] in tris {
+                let ab = midpoint(a, b, &mut dirs);
+                let bc = midpoint(b, c, &mut dirs);
+                let ca = midpoint(c, a, &mut dirs);
+                next.push([a, ab, ca]);
+                next.push([b, bc, ab]);
+                next.push([c, ca, bc]);
+                next.push([ab, bc, ca]);
+            }
+            tris = next;
+        }
+        for tri in &mut tris {
+            let (va, vb, vc) = (dirs[tri[0] as usize], dirs[tri[1] as usize], dirs[tri[2] as usize]);
+            if (vb - va).cross(vc - va).dot(va + vb + vc) < 0.0 {
+                tri.swap(1, 2);
+            }
+        }
+        Self { dirs, tris }
+    }
 }
 
 /// Builds an outward-wound, uniformly subdivided icosphere fitted to
@@ -666,5 +1075,63 @@ mod tests {
         let want_x = (eye - pos).normalize();
         assert!(m.x_axis.truncate().normalize().dot(want_x) > 0.999);
         assert!(m.determinant() > 0.0);
+    }
+
+    #[test]
+    fn pn_subdivision_curves_smooth_mesh_without_uv_seam_cracks() {
+        let posed = vec![
+            (Vec3::new(1.0, 0.0, 0.0), Vec3::X),
+            (Vec3::new(0.0, 1.0, 0.0), Vec3::Y),
+            (Vec3::new(0.0, 0.0, 1.0), Vec3::Z),
+            // Duplicate UV-seam vertices sharing the (1,0,0)-(0,0,1) edge:
+            (Vec3::new(1.0, 0.0, 0.0), Vec3::X),
+            (Vec3::new(0.0, 0.0, 1.0), Vec3::Z),
+            (Vec3::new(0.0, -1.0, 0.0), -Vec3::Y),
+        ];
+        let part = MeshPart {
+            material: 0,
+            diffuse: [1.0; 4],
+            corners: vec![
+                (0, [0.0, 0.0], [0.0, 0.0]),
+                (1, [1.0, 0.0], [0.0, 0.0]),
+                (2, [0.0, 1.0], [0.0, 0.0]),
+                (3, [0.0, 0.0], [0.0, 0.0]),
+                (4, [0.0, 1.0], [0.0, 0.0]),
+                (5, [1.0, 0.0], [0.0, 0.0]),
+            ],
+            smoothable: true,
+        };
+        let welded = welded_smooth_normals(&posed, &[part.clone()], false);
+        assert!((welded[0].0 - welded[3].0).length() < 1e-6, "seam duplicates must share welded normal");
+        assert!((welded[2].0 - welded[4].0).length() < 1e-6, "seam duplicates must share welded normal");
+
+        let lit = Lighting::default().at(Vec3::ZERO);
+        let mut verts = Vec::new();
+        let mut center = Vec3::ZERO;
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        emit_pn_subdivided_part(&part, &posed, &welded, false, &lit, &mut verts, &mut center, &mut lo, &mut hi);
+        assert_eq!(verts.len(), 2 * 9 * 3, "2 triangles × 9 sub-tris × 3 verts");
+        assert!(verts.iter().all(|v| v.position.iter().all(|c| c.is_finite()) && v.normal.iter().all(|c| c.is_finite())));
+        let max_sum = verts[..9 * 3].iter().map(|v| v.position[0] + v.position[1] + v.position[2]).fold(0.0f32, f32::max);
+        assert!(max_sum > 1.08, "curved PN-triangle should bulge outward smoothly, got max x+y+z={max_sum}");
+    }
+
+    #[test]
+    fn volumetric_lum_shells_have_full_3d_thickness_from_above() {
+        let inner = UnitSphere::icosphere(1);
+        let outer = UnitSphere::icosphere(2);
+        let center_pt = Vec3::new(5.0, -3.0, 2.0);
+        let eye_above = center_pt + Vec3::new(0.0, 0.0, 6.0);
+        let mut verts = Vec::new();
+        let mut c = Vec3::ZERO;
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        emit_volumetric_lum_shells(center_pt, 0.70, [0.75, 0.25], eye_above, &inner, &outer, &mut verts, &mut c, &mut lo, &mut hi);
+        assert!(!verts.is_empty());
+        let size = hi - lo;
+        assert!(size.x > 0.6 && size.y > 0.6 && size.z > 0.6, "Lum shells must span all 3 axes, got {size:?}");
+        let top_lit = verts.iter().any(|v| v.position[2] > center_pt.z + 0.1 && v.color[0] > 0.8);
+        assert!(top_lit, "top hemisphere facing overhead camera must glow brightly");
     }
 }

@@ -112,8 +112,8 @@ impl World {
             // ground contact point when the surface is a grabbable ledge (exe 0x4d6e4d, bit 2)
             "GetHandsCollidePoint" => Value::Vector(r.ground.filter(|t| t.flags & surface::GRABBABLE_LEDGE != 0).map_or(Vec3::ZERO, |t| t.point)),
             // the static or moving SPO collided with (exe 0x4d8370)
-            "GetSPO_GetCollidedSPO" => Value::Ptr(r.ground.and_then(|t| t.spo.or_else(|| t.mover.and_then(|i| self.spos.get(i)).map(|s| s.at)))),
-            "GetSPO_GetCollidedWallSPO" => Value::Ptr(r.wall.and_then(|t| t.spo.or_else(|| t.mover.and_then(|i| self.spos.get(i)).map(|s| s.at)))),
+            "GetSPO_GetCollidedSPO" => Value::Ptr(r.ground.and_then(|t| t.mover.and_then(|i| self.spos.get(i)).map(|s| s.at).or(t.spo))),
+            "GetSPO_GetCollidedWallSPO" => Value::Ptr(r.wall.and_then(|t| t.mover.and_then(|i| self.spos.get(i)).map(|s| s.at).or(t.spo))),
             "GetSPO_GetCollidedCeilingSPO" => Value::Ptr(r.ceiling.and_then(|t| t.spo.or_else(|| t.mover.and_then(|i| self.spos.get(i)).map(|s| s.at)))),
             // local position and dimensions of a zone, 1-based (exe 0x4d1380, 0x4d0b30)
             "LitPositionZDM" | "LitPositionZDE" | "LitPositionZDD" => {

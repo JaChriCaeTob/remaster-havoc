@@ -711,11 +711,13 @@ impl World {
                 self.actors[me].custom.insert((b'v', arg(0).int()), Value::Vector(arg(1).vector()));
             }
             // the engine (0x50ab40) also stops the character: its speed is
-            // zeroed, so gravity doesn't build up under a scripted path
+            // zeroed and dynamics are suppressed for the tick so gravity or
+            // collision push-back doesn't fight a scripted path
             "FixePositionPerso" | "FixePositionPersoWithInterpol" => {
                 if let Some(a) = self.arg_actor(&args, 0) {
                     self.actors[a].set_position(arg(1).vector());
                     self.actors[a].speed = Vec3::ZERO;
+                    self.actors[a].position_fixed = true;
                 }
             }
             "KillPerso" | "KillPersoAndClearVariable" | "DeletePersoFromGame" => {
@@ -817,6 +819,7 @@ impl World {
             }
             "HierFreeFather" => {
                 self.actors[me].father = None;
+                self.actors[me].motion.platform = None;
             }
             "HierSetPlatformType" => {
                 self.actors[me].platform_type = arg(0).int();

@@ -124,6 +124,10 @@ pub struct GameInit {
     /// Actors without one (e.g. `MIC_mGlobAccessoire` markers/bubbles) never run
     /// gravity or collision mechanics even if their animation state carries gravity.
     pub has_dynamics: bool,
+    /// Initial SuperObject flags (`bit 0` no collision, `bit 1` invisible) from
+    /// the character's scene node (e.g. `NIN_m_BouletShadow` in `Swamp_51` starts
+    /// with `0x2` = invisible so only its shadow renders, not a duplicate Razoff).
+    pub spo_flags: u32,
 }
 
 impl Default for GameInit {
@@ -137,6 +141,7 @@ impl Default for GameInit {
             always_active: false,
             custom_bits: 0,
             has_dynamics: true,
+            spo_flags: 0,
         }
     }
 }
@@ -488,6 +493,11 @@ pub struct Actor {
     pub motion: Motion,
     /// Where it was before the last tick, for drawing between ticks.
     pub prev_transform: Mat4,
+    /// Set for the current tick when `FixePositionPerso` or
+    /// `FixePositionPersoWithInterpol` explicitly places the actor, suppressing
+    /// post-mind dynamics/collision push-back on that tick (`Rayman3.exe`
+    /// `0x50ab40`, e.g. `Swamp_50` `ODA_GenArrival` walking through the doorway).
+    pub(crate) position_fixed: bool,
     /// Simulation frame (`World::clock.frame`) in which this actor's mind was
     /// last handled (`stdGame+0x14`, queried by `IsAlreadyHandled` and reset by
     /// `ForcePersoHandling`).
@@ -784,6 +794,7 @@ impl World {
                 always_active: info.flags & 0x40 != 0 || level.header.always_active.contains(&data),
                 custom_bits: info.custom_bits,
                 has_dynamics: info.dynamics.is_some(),
+                spo_flags: node.flags & 0x03,
             };
             actors.push(ActorInit {
                 active: !inactive,
@@ -841,15 +852,24 @@ impl World {
         let mut places = refs.waypoints.clone();
         places.extend(graphs.values().flat_map(|g| g.nodes.iter().filter_map(|n| n.waypoint)));
         let waypoints = read_waypoints(level, places);
-        let spos = refs
-            .super_objects
+        let mut spo_ptrs = refs.super_objects.clone();
+        if let Ok(cines) = r3_data::level::cine::Cinematics::read(level) {
+            for c in &cines.entries {
+                for t in &c.tracks {
+                    for &(spo, _) in &t.spo_links {
+                        spo_ptrs.insert(spo);
+                    }
+                }
+            }
+        }
+        let spos = spo_ptrs
             .iter()
             .filter_map(|&at| {
                 let node = level.scene.nodes.iter().position(|n| n.at == at)?;
                 let mut followers = Vec::new();
                 let mut stack: Vec<NodeId> = level.scene.nodes[node].children.clone();
                 while let Some(n) = stack.pop() {
-                    if matches!(level.scene.nodes[n].kind, NodeKind::Ipo | NodeKind::Ipo2) && !refs.super_objects.contains(&level.scene.nodes[n].at) {
+                    if matches!(level.scene.nodes[n].kind, NodeKind::Ipo | NodeKind::Ipo2) && !spo_ptrs.contains(&level.scene.nodes[n].at) {
                         followers.push(n);
                     }
                     stack.extend(level.scene.nodes[n].children.iter().copied());
@@ -1108,7 +1128,7 @@ impl World {
                 object_table: None,
                 object_swaps: Vec::new(),
                 skin_material: None,
-                spo_flags: 0,
+                spo_flags: init.game.spo_flags,
                 internal_light: InternalLight::default(),
                 collider: None,
                 way: Way::default(),
@@ -1132,6 +1152,7 @@ impl World {
                 has_dynamics: init.game.has_dynamics,
                 motion: Motion::default(),
                 prev_transform: init.transform,
+                position_fixed: false,
                 last_handled_frame: 0,
                 brain_freq: 1,
                 brain_tick: 0,
@@ -1456,6 +1477,7 @@ impl World {
         }
         for a in 0..self.actors.len() {
             self.actors[a].prev_transform = self.actors[a].transform;
+            self.actors[a].position_fixed = false;
             if !runs_while_frozen(&self.actors, a) {
                 continue;
             }
@@ -1717,6 +1739,19 @@ impl World {
     /// Moves an active character by its state's mechanics (or pure velocity integration
     /// for body-less actors like projectiles, Black Lums, and cutscene demonstrators).
     fn move_actor(&mut self, a: ActorId, dt: f32) {
+        if self.actors[a].position_fixed {
+            // Keep any active moving-ledge platform snapshot synced to the
+            // current tick so a script's `FixePositionPerso` adjustment (like
+            // `YLT_RaymanModel.rule[28]` catching up after 3 wait frames) is
+            // not double-applied on the next frame.
+            if let Some((spo, then)) = &mut self.actors[a].motion.platform {
+                if let Some(now) = self.collision.mover_delta(*spo) {
+                    *then = now;
+                }
+            }
+            self.actors[a].motion.clear_requests();
+            return;
+        }
         if self.actors[a].cine_anim.is_some() || !self.dynamics_enabled(a) {
             self.actors[a].motion.clear_requests();
             return;
@@ -1945,10 +1980,17 @@ impl World {
         actor.action_ended = false;
         let before = actor.frame;
         actor.frame += dt * info.speed * actor.anim_rate;
-        // how fast the frames it passed move it (states with the animation flag)
+        // how fast the frames it passed move and turn it (states with the animation flag)
         if let Some(bank) = info.animation.filter(|_| dt > 0.0).and_then(|(b, n)| Some((self.banks.get(b)?, n))) {
             let step_to = if info.next.is_none() { actor.frame.min(info.frames) } else { actor.frame };
             actor.motion.animated = Some(animation_step(bank.0, bank.1 as usize, before, step_to) * actor.scale / dt);
+            if info.mechanics.is_none_or(|m| m.flags & crate::dynamics::mech::ANIMATION != 0) {
+                let rot_q = animation_rotation(bank.0, bank.1 as usize, before, step_to);
+                if rot_q.w.abs() < 0.999_999 {
+                    let cur = crate::spatial::rot_of(&actor.transform);
+                    actor.transform = crate::spatial::compose(cur * Mat3::from_quat(rot_q), actor.position());
+                }
+            }
         }
         // the events of the frames it passed: from where it was up to where it is
         let mut anim_sounds: Vec<(u32, i16)> = Vec::new();
@@ -2267,4 +2309,33 @@ fn animation_step(bank: &AnimBank, animation: usize, from: f32, to: f32) -> Vec3
         f = end;
     }
     step
+}
+
+/// Cumulative root rotation delta of an animation from frame `from` to `to`
+/// (applying CPA's conjugate quaternion convention per `OnlyFrame`, e.g.
+/// `Razoff.state35`'s 360° turn on the wrecking ball in `Swamp_51`).
+fn animation_rotation(bank: &AnimBank, animation: usize, from: f32, to: f32) -> glam::Quat {
+    let mut total = glam::Quat::IDENTITY;
+    let mut f = from.max(0.0);
+    for _ in 0..256 {
+        if f >= to {
+            break;
+        }
+        let whole = f.floor();
+        let end = (whole + 1.0).min(to);
+        if let Some(q) = bank.rotation(animation, whole as u32) {
+            let dq = glam::Quat::from_xyzw(-q[0], -q[1], -q[2], q[3]).normalize();
+            if dq.w.abs() < 0.999_999 {
+                let frac = (end - f).clamp(0.0, 1.0);
+                let partial = if (frac - 1.0).abs() < 1e-5 {
+                    dq
+                } else {
+                    glam::Quat::IDENTITY.slerp(dq, frac)
+                };
+                total = (total * partial).normalize();
+            }
+        }
+        f = end;
+    }
+    total
 }
