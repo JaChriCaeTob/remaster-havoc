@@ -298,14 +298,19 @@ impl Default for ChannelOverride {
 
 impl ChannelOverride {
     /// Apply this override on top of a channel's animated world matrix.
+    /// Applies `local_offset` (`RelativeMoveModule`) in the bone's pre-`extra_rotation`
+    /// frame so combined spin+hop overrides (like `Mic_mRayKart.rule[4]`'s
+    /// `RotateModuleAroundX` + upward `+Z` `RelativeMoveModule`) lift the kart
+    /// into the air instead of slamming it underground when upside-down.
     pub fn apply(&self, base: Mat4) -> Mat4 {
-        let mut rot = self.world_rotation.unwrap_or_else(|| crate::spatial::rot_of(&base)) * self.extra_rotation;
+        let base_rot = self.world_rotation.unwrap_or_else(|| crate::spatial::rot_of(&base));
+        let mut rot = base_rot * self.extra_rotation;
         if let Some(s) = self.scale {
             rot = Mat3::from_cols(rot.x_axis * s.x, rot.y_axis * s.y, rot.z_axis * s.z);
         }
         let mut pos = self.world_position.unwrap_or_else(|| base.w_axis.truncate());
         if self.local_offset != Vec3::ZERO {
-            pos += rot * self.local_offset;
+            pos += base_rot * self.local_offset;
         }
         crate::spatial::compose(rot, pos)
     }

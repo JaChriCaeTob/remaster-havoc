@@ -139,7 +139,10 @@ impl World {
             // a segment from a point along a vector: the first surface on it, or nothing (0, 0, 0)
             "GetCollisionPoint" | "GetCollisionVector" => {
                 let (from, along) = (arg(0).vector(), arg(1).vector());
-                let hit = self.collision.ray(from, from + along, false);
+                // CPA raycasts are front-face only so LOS rays from cliff-perched
+                // actors (e.g. `NIK_mChameleon` Matuvus in `moor_00`/`moor_30`)
+                // don't hit backfaces of overhanging rock shells.
+                let hit = self.collision.ray(from, from + along, true);
                 Value::Vector(match (hit, name) {
                     (Some(h), "GetCollisionPoint") => h.point,
                     (Some(h), _) => h.normal,
@@ -148,7 +151,7 @@ impl World {
             }
             "GetCollisionPointMaterial" => {
                 let (from, along, mask) = (arg(0).vector(), arg(1).vector(), arg(3).int() as u16);
-                Value::Vector(self.collision.ray_where(from, from + along, false, |f| f & mask != 0).map_or(Vec3::ZERO, |h| h.point))
+                Value::Vector(self.collision.ray_where(from, from + along, true, |f| f & mask != 0).map_or(Vec3::ZERO, |h| h.point))
             }
             "GetMechanicGravityFactor" => Value::Float(self.gravity_of(me)),
             "JumpImpulsion" => Value::Vector(jump_impulse(arg(0).vector(), arg(1).vector(), arg(2).float(), self.gravity_of(me))),

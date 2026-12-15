@@ -2089,3 +2089,19 @@ fn non_rocket_fist_never_hijacks_camera_and_brain_freq_throttles() {
     assert_eq!(w.camera.layers[1].target_actor, None, "killing fist must clear camera target");
     assert!(!w.is_camera_scripted());
 }
+
+#[test]
+fn shoe_kart_crash_flip_hops_upward_not_underground() {
+    let base = Mat4::from_translation(Vec3::new(10.0, 20.0, 0.0));
+    let ov = crate::world::ChannelOverride {
+        extra_rotation: glam::Mat3::from_rotation_x(std::f32::consts::PI), // 180 deg upside-down flip
+        local_offset: Vec3::new(0.0, 0.0, 0.7),                              // +0.7 * Sinus(90 deg) crash hop
+        ..Default::default()
+    };
+    let out = ov.apply(base);
+    assert!(
+        out.w_axis.z > 0.65,
+        "RelativeMoveModule +Z hop must lift Shoe Kart upward even when upside-down (got z={})",
+        out.w_axis.z
+    );
+}

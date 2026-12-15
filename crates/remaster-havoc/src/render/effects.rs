@@ -36,19 +36,29 @@ pub fn squares(sprites: &[Sprite], materials: &HashMap<Ptr, usize>, eye: Vec3, r
             run = Some((material, vertices.len() as u32));
         }
         let (mut a, mut b) = match s.look {
-            TrailLook::Facing => (right, up),
-            TrailLook::Across => (s.axes[0], s.axes[1]),
+            TrailLook::Facing => (right * s.size, up * s.size),
+            TrailLook::Across => (s.axes[0] * s.size, s.axes[1] * s.size),
+            TrailLook::Beam => {
+                let along = s.axes[0];
+                let view = (eye - s.position).normalize_or(up);
+                let side = along.cross(view).normalize_or(right);
+                (side * s.size, along)
+            }
         };
         // turned to the eye, so it is a front face
         if a.cross(b).dot(eye - s.position) < 0.0 {
-            b = -b;
+            if s.look == TrailLook::Beam {
+                a = -a;
+            } else {
+                b = -b;
+            }
         }
-        (a, b) = (a * s.size, b * s.size);
+        let [u0, v0, u1, v1] = s.uv;
         let corner = |p: Vec3, uv: [f32; 2]| Vertex { position: p.into(), color: s.color, uv0: uv, uv1: uv, weights: [1.0; 2], wind: [0.0; 4], normal: [0.0; 3] };
-        let top_left = corner(s.position - a + b, [0.0, 0.0]);
-        let top_right = corner(s.position + a + b, [1.0, 0.0]);
-        let bottom_left = corner(s.position - a - b, [0.0, 1.0]);
-        let bottom_right = corner(s.position + a - b, [1.0, 1.0]);
+        let top_left = corner(s.position - a + b, [u0, v0]);
+        let top_right = corner(s.position + a + b, [u1, v0]);
+        let bottom_left = corner(s.position - a - b, [u0, v1]);
+        let bottom_right = corner(s.position + a - b, [u1, v1]);
         vertices.extend([top_left, bottom_left, bottom_right, top_left, bottom_right, top_right]);
     }
     close(run, vertices, draws);
@@ -60,7 +70,7 @@ mod tests {
     use r3_data::level::memory::FileId;
 
     fn sprite(material: Option<Ptr>, look: TrailLook) -> Sprite {
-        Sprite { material, look, position: Vec3::new(0.0, 5.0, 0.0), size: 0.5, axes: [Vec3::X, Vec3::Z], color: [1.0, 0.5, 0.25, 0.75] }
+        Sprite { material, look, position: Vec3::new(0.0, 5.0, 0.0), size: 0.5, axes: [Vec3::X, Vec3::Z], color: [1.0, 0.5, 0.25, 0.75], uv: [0.0, 0.0, 1.0, 1.0] }
     }
 
     #[test]

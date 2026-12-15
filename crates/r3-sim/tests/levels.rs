@@ -1626,3 +1626,173 @@ fn moor_00_red_powerup_progression_shoe_kart_and_plum() {
         world.describe(powerz),
     );
 }
+
+#[test]
+fn moor_00_and_moor_30_matuvu_targeting_works_through_stdcam_and_cliff_backfaces() {
+    let Some(dir) = data() else { return };
+    for (lvl_name, frog_name) in [("moor_00", "XAP_Chameleon_01"), ("moor_30", "XAP_NIK_mChameleon_I3")] {
+        let level = Level::load(&dir, lvl_name).expect(lvl_name);
+        let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+        let chars = Characters::read(&level).expect("chars");
+        let mut world = World::new(&level, ai, &chars);
+        let ray = world.main_actor.expect("Rayman");
+        let frog = world.find(frog_name).expect(frog_name);
+
+        // Let any opening cutscene start and finish so Rayman stays where we place him.
+        for t in 0..1800 {
+            world.step(1.0 / 60.0);
+            if t >= 30 && !world.cinemascope && world.cine.active_names().is_empty() {
+                break;
+            }
+        }
+        // Place Rayman 10u in front of the cliff-perched Matuvu and aim in first-person
+        // look mode for 2.2s (holding through `StdCam` `Cam_SetCameraModeForEngine(0)` ticks).
+        let frog_pos = world.actors[frog].position();
+        let bank = world.actors[frog].rotation().z_axis.normalize_or(glam::Vec3::Z);
+        let eye = frog_pos + bank * 10.0;
+        let fwd = (frog_pos - eye).normalize();
+        let grat = world.find("YAM_GenGratificator_I1");
+        let mut saw_reticle = false;
+        let mut saw_points = false;
+        for _ in 0..160 {
+            world.actors[ray].set_position(eye - glam::Vec3::new(0.0, 0.0, 1.5));
+            world.actors[ray].prev_transform = world.actors[ray].transform;
+            world.set_first_person_look(Some((eye, fwd, 2.0)));
+            world.step(1.0 / 60.0);
+            if world.effects.hud_sprites.iter().any(|s| s.slot == 10 && s.alpha > 0.1) {
+                saw_reticle = true;
+            }
+            if let Some(g) = grat {
+                if world.actors[g].mind.as_ref().and_then(|m| m.vars.get(16)).is_some_and(|v| v.int() >= 250) {
+                    saw_points = true;
+                }
+            }
+            if !world.actors[frog].active {
+                break;
+            }
+        }
+        assert!(
+            saw_reticle,
+            "{lvl_name} {frog_name} must display Matuvu reticle (slot 10) in first-person look mode (desc={}, cine={}, cines={:?}, ray={:.1}, frog={:.1}, awake={}, too_far={}, bits={:#x}, b7={:?}, v5={:?})",
+            world.describe(frog),
+            world.cinemascope,
+            world.cine.active_names(),
+            world.actors[ray].position(),
+            world.actors[frog].position(),
+            world.awake(frog),
+            world.too_far(frog),
+            world.actors[frog].custom_bits,
+            world.actors[frog].mind.as_ref().and_then(|m| m.vars.get(7)),
+            world.actors[frog].mind.as_ref().and_then(|m| m.vars.get(5)),
+        );
+        assert!(
+            saw_points || !world.actors[frog].active,
+            "{lvl_name} {frog_name} must award +250 points and capture after 1.5s aim (desc={}, active={})",
+            world.describe(frog),
+            world.actors[frog].active,
+        );
+    }
+}
+
+#[test]
+fn moor_30_hoodsorcerer_beams_and_flying_hoodstormer_flipbook_flames() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "moor_30").expect("load moor_30");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut world = World::new(&level, ai, &chars);
+    let ray = world.main_actor.expect("Rayman");
+
+    for _ in 0..20 {
+        world.step(1.0 / 60.0);
+    }
+
+    // 1. Flying Hoodstormer (`YAM_DebutStic1` / `NIN_m_NewStic`) emits `LaunchAGO(10010)`
+    // animated 4x4 flipbook flame puffs (single 0.25x0.25 UV tile, never the full 4x4 sheet).
+    let stic = world.find("YAM_DebutStic1").expect("YAM_DebutStic1");
+    world.actors[stic].custom_bits &= !((1u64 << 16) | (1u64 << 19));
+    world.actors[stic].spo_flags &= !r3_sim::Spo::INVISIBLE;
+    let stic_pos = world.actors[stic].position();
+    world.actors[ray].set_position(stic_pos + glam::Vec3::new(0.0, -4.0, -2.0));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    let mut saw_flipbook_flame = false;
+    for _ in 0..45 {
+        world.step(1.0 / 60.0);
+        for sp in world.effects.sprites() {
+            let du = sp.uv[2] - sp.uv[0];
+            let dv = sp.uv[3] - sp.uv[1];
+            if du < 0.26 && dv < 0.26 && du > 0.15 {
+                saw_flipbook_flame = true;
+                break;
+            }
+        }
+        if saw_flipbook_flame {
+            break;
+        }
+    }
+    assert!(
+        saw_flipbook_flame,
+        "Flying Hoodstormer must emit single-cell 4x4 flipbook flame sprites (stic={}, awake={}, bits={:#x}, particles={})",
+        world.describe(stic),
+        world.awake(stic),
+        world.actors[stic].custom_bits,
+        world.effects.particles.len(),
+    );
+
+    // 2. Hoodsorcerer (`YAM_FinalCagouSorcier` / `MAT_mCagouSorcier`) emits `LaunchAGO(2021)`
+    // arcane protection beams + target shield rings when protecting an enemy.
+    let sorc = world.find("YAM_FinalCagouSorcier").expect("YAM_FinalCagouSorcier");
+    world.actors[sorc].custom_bits &= !((1u64 << 16) | (1u64 << 19));
+    world.actors[sorc].spo_flags &= !r3_sim::Spo::INVISIBLE;
+    // Wake its protected target(s) in `PersoArray_2` and place Rayman nearby.
+    let targets: Vec<_> = world.actors[sorc]
+        .mind
+        .as_ref()
+        .and_then(|m| m.vars.get(2))
+        .and_then(|v| match v {
+            r3_sim::Value::Array(arr) => Some(arr.iter().filter_map(|x| x.ptr()).collect::<Vec<_>>()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut first_target = None;
+    for tptr in targets {
+        if let Some(tid) = world.actors.iter().position(|a| a.data == tptr) {
+            world.actors[tid].custom_bits &= !((1u64 << 16) | (1u64 << 19) | (1u64 << 15) | (1u64 << 13));
+            world.actors[tid].spo_flags &= !(r3_sim::Spo::INVISIBLE | 1);
+            if first_target.is_none() {
+                first_target = Some(tid);
+            }
+        }
+    }
+    // Clear Perso_1 trigger gate so the sorcerer wakes immediately in rule[1] -> rule[3] -> rule[2].
+    if let Some(m) = world.actors[sorc].mind.as_mut() {
+        m.vars[1] = r3_sim::Value::NOBODY;
+    }
+    let anchor = first_target.map_or_else(|| world.actors[sorc].position(), |tid| world.actors[tid].position());
+    let mut saw_beam = false;
+    for _ in 0..120 {
+        // Aim Rayman at the sorcerer's guarded Hoodlum (`Rayman.?_152` lock target) so the sorcerer protects it.
+        if let Some(tid) = first_target {
+            let tdata = world.actors[tid].data;
+            if let Some(rm) = world.actors[ray].mind.as_mut() {
+                if let Some(slot) = rm.vars.get_mut(152) {
+                    *slot = r3_sim::Value::Ptr(Some(tdata));
+                }
+            }
+        }
+        world.actors[ray].set_position(anchor + glam::Vec3::new(0.0, -4.0, 0.0));
+        world.actors[ray].prev_transform = world.actors[ray].transform;
+        world.step(1.0 / 60.0);
+        if world.effects.beams.iter().any(|b| b.kind == 2021)
+            && world.effects.sprites().iter().any(|s| s.look == r3_sim::effects::TrailLook::Beam)
+        {
+            saw_beam = true;
+            break;
+        }
+    }
+    assert!(
+        saw_beam,
+        "Hoodsorcerer must emit LaunchAGO(2021) protection beam ribbons & shield aura (sorc={})",
+        world.describe(sorc)
+    );
+}

@@ -1476,6 +1476,7 @@ impl LevelScene {
                                 size,
                                 axes: [Vec3::X, Vec3::Z],
                                 color: [1.0, 0.98, 0.9, alpha],
+                                uv: [0.0, 0.0, 1.0, 1.0],
                             });
                         }
                     }

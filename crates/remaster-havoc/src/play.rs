@@ -228,7 +228,7 @@ impl Play {
             let look = Vec3::new(self.pitch.cos() * self.yaw.cos(), self.pitch.cos() * self.yaw.sin(), self.pitch.sin());
             let head = position + Vec3::Z * FIRST_PERSON_HEIGHT;
             let mut eye = head + look * 0.25;
-            if let Some(hit) = collision.ray(head, eye, false) {
+            if let Some(hit) = collision.ray(head, eye, true) {
                 eye = head + look * (hit.distance - 0.1).max(0.0);
             }
             return FlyCamera::new(eye, self.yaw, self.pitch);

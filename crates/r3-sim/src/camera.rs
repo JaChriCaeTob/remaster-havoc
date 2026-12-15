@@ -860,7 +860,12 @@ impl World {
                 self.camera.layers[1] = base;
             }
             "Cam_SetCameraModeForEngine" => {
-                self.camera.mode = arg(0).int();
+                // While the viewer's first-person look mode is active (`fp_view.is_some()`),
+                // keep `mode = 1` so `StdCam.rule[1]`/`rule[2]` cannot clobber look mode
+                // and break `NIK_mChameleon` Matuvu targeting on the same tick.
+                if self.camera.fp_view.is_none() {
+                    self.camera.mode = arg(0).int();
+                }
             }
             _ => return false,
         }

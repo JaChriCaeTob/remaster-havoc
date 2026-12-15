@@ -44,6 +44,8 @@ pub enum TrailLook {
     Facing,
     /// Squares across the direction given at launch.
     Across,
+    /// Camera-facing stretched ribbon segment (`axes[0]` = half-vector along segment, `size` = half-width).
+    Beam,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,6 +113,19 @@ pub struct ParticleEffect {
     pub persistent: bool,
 }
 
+/// A 3D energy beam or tether launched via `LaunchAGO(2021 / 2026 / 10020, start, end, mat, width)`
+/// (Hoodsorcerer protection beam + target shield, Teensy Ghost awakening beam, LockJaw lightning).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BeamEffect {
+    pub handle: i32,
+    pub kind: i32,
+    pub start: Vec3,
+    pub end: Vec3,
+    pub material: Option<Ptr>,
+    pub width: f32,
+    pub ttl: f32,
+}
+
 /// A 2D HUD sprite launched via `LaunchAGO(125, min_pct, max_pct_alpha, mat, slot)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HudSprite {
@@ -121,6 +136,10 @@ pub struct HudSprite {
     pub alpha: f32,
     pub material: Option<Ptr>,
     pub ttl: f32,
+    /// Set when shown during the current tick so another actor sharing the same
+    /// HUD slot (e.g. a second `NIK_mChameleon` Matuvu in `wood_10`) cannot hide
+    /// an active reticle on the exact same tick.
+    pub shown_this_tick: bool,
 }
 
 /// Script-driven cutscene score & combo meter widget (`LaunchAGO(10028)` /
@@ -164,6 +183,10 @@ pub struct Effects {
     /// Short-lived and handle-tracked 3D billboard effects (swirls, lock-on
     /// crosshairs, sparks, impact puffs).
     pub particles: Vec<ParticleEffect>,
+    /// Short-lived 3D energy beams (`LaunchAGO(2021 / 2026 / 10020)`).
+    pub beams: Vec<BeamEffect>,
+    /// Elapsed effect animation time in seconds (drives beam UV scroll & pulse).
+    pub elapsed: f32,
     /// Floating 3D world-space score popups (`LaunchAGO(10027)`).
     pub score_popups: Vec<ScorePopup>,
     /// 2D HUD icons/bars drawn by `LaunchAGO(125, ...)`.
@@ -187,6 +210,8 @@ impl Default for Effects {
         Effects {
             trail_classes: [TrailClass::new(10012, TrailLook::Across, 1.0 / 60.0), TrailClass::new(10014, TrailLook::Facing, 1.0 / 135.0)],
             particles: Vec::new(),
+            beams: Vec::new(),
+            elapsed: 0.0,
             score_popups: Vec::new(),
             hud_sprites: Vec::new(),
             cine_combo_hud: None,
@@ -272,6 +297,7 @@ impl Effects {
                     alpha,
                     material,
                     ttl: f32::INFINITY,
+                    shown_this_tick: true,
                 });
             }
             return true;
@@ -280,11 +306,14 @@ impl Effects {
         // 2D HUD sprite (`LaunchAGO(125, vec(x0,y0,0), vec(x1,y1,alpha), mat, slot)`).
         // Scripts call this once to show (`alpha > 0`) and once with `alpha == 0`
         // to hide, so active sprites persist until explicitly hidden or killed.
+        // Do not let a hide call overwrite a sprite that was just shown on the
+        // exact same tick by another actor sharing the slot (e.g. multiple
+        // `NIK_mChameleon` Matuvus in `wood_10`/`wood_11`/`wood_19` sharing slot 10).
         if kind == 125 {
             let handle = self.alloc_handle();
             let slot = value.round() as i32;
-            self.hud_sprites.retain(|s| s.slot != slot);
             if direction.z > 0.5 {
+                self.hud_sprites.retain(|s| s.slot != slot);
                 let alpha = (direction.z / 255.0).clamp(0.0, 1.0);
                 self.hud_sprites.push(HudSprite {
                     handle,
@@ -294,8 +323,36 @@ impl Effects {
                     alpha,
                     material,
                     ttl: f32::INFINITY,
+                    shown_this_tick: true,
                 });
+            } else {
+                self.hud_sprites.retain(|s| s.slot != slot || s.shown_this_tick);
             }
+            return true;
+        }
+
+        // 3D energy beams (`LaunchAGO(2021)` Hoodsorcerer protection beam + shield,
+        // `LaunchAGO(2026)` Teensy Ghost awakening beam, `LaunchAGO(10020)` LockJaw
+        // electric tether): refreshed every tick while active.
+        if matches!(kind, 2021 | 2026 | 10020) {
+            let handle = self.alloc_handle();
+            if self.beams.len() >= 96 {
+                self.beams.remove(0);
+            }
+            let width = match kind {
+                2021 => (0.34 * value.abs().clamp(0.6, 2.5) * 0.55).clamp(0.22, 0.55),
+                2026 => (0.28 * value.abs().clamp(0.6, 2.5) * 0.55).clamp(0.18, 0.48),
+                _ => 0.16,
+            };
+            self.beams.push(BeamEffect {
+                handle,
+                kind,
+                start: position,
+                end: direction,
+                material,
+                width,
+                ttl: 0.055,
+            });
             return true;
         }
 
@@ -617,6 +674,73 @@ impl Effects {
             return true;
         }
 
+        // Animated 4x4 flipbook jetpack & exhaust flames (`LaunchAGO(10010, pos, dir, mat, val)`
+        // using `sfx/ago_steamfire.tga`): emitted underneath flying Hoodstormers (`NIN_m_NewStic`,
+        // `val == 1.0` every 8 ticks) and from Shoe Kart (`Mic_mRayKart`, `val == 0.1..0.2` every
+        // boost tick). Plays through the 15 active fire frames (0..=14) as puffs advect along `dir`.
+        if kind == 10010 {
+            let is_jetpack = value.abs() >= 0.5;
+            let min_interval = if is_jetpack { 0.05 } else { 0.030 };
+            let too_soon = self.particles.iter().any(|p| {
+                p.kind == 10010 && p.age < min_interval && p.position.distance_squared(position) < 1.44
+            });
+            if too_soon {
+                return true;
+            }
+            let first_handle = self.alloc_handle();
+            let seed = (first_handle as u32)
+                .wrapping_mul(2654435761)
+                ^ position.x.to_bits().wrapping_mul(2246822519)
+                ^ position.y.to_bits().wrapping_mul(3266489917);
+            let count = if is_jetpack { 2 } else { 1 };
+            let dir_n = direction.normalize_or_zero();
+            for i in 0..count {
+                if self.particles.len() >= 256 {
+                    self.particles.remove(0);
+                }
+                let h = if i == 0 { first_handle } else { self.alloc_handle() };
+                let s = seed.wrapping_add((i as u32).wrapping_mul(0x9e3779b9));
+                let f0 = ((s & 0xffff) as f32) / 65535.0;
+                let f1 = (((s >> 16) & 0xffff) as f32) / 65535.0;
+                let f2 = ((s.rotate_left(9) & 0xffff) as f32) / 65535.0;
+                let ang = f0 * std::f32::consts::TAU;
+                let spread = if is_jetpack { 0.10 + f1 * 0.16 } else { 0.04 + f1 * 0.09 };
+                let offset = if is_jetpack {
+                    Vec3::new(ang.cos() * spread, ang.sin() * spread, -0.35 - f2 * 0.25)
+                } else {
+                    Vec3::new(ang.cos() * spread, ang.sin() * spread, (f2 - 0.3) * 0.12)
+                };
+                let vel = if is_jetpack {
+                    // Downward hovering jet thrust mixed with gentle backward exhaust & curl.
+                    dir_n * (1.2 + f1 * 1.1) + Vec3::new(ang.cos() * 0.45, ang.sin() * 0.45, -1.6 - f2 * 0.9)
+                } else {
+                    // Crisp backward Shoe Kart exhaust flame shooting out the tailpipe.
+                    dir_n * (3.0 + f1 * 1.8) + Vec3::new(ang.cos() * 0.35, ang.sin() * 0.35, 0.45 + f2 * 0.55)
+                };
+                let sz = if is_jetpack {
+                    0.40 + f2 * 0.22
+                } else {
+                    0.24 + value.abs().clamp(0.0, 0.5) * 0.45 + f2 * 0.14
+                };
+                let lifetime = if is_jetpack { 0.42 + f0 * 0.16 } else { 0.32 + f0 * 0.14 };
+                self.particles.push(ParticleEffect {
+                    handle: h,
+                    kind,
+                    position: position + offset,
+                    velocity: vel,
+                    material,
+                    size: sz,
+                    color: [1.0, 0.92, 0.78, 0.95],
+                    age: if i > 0 { 0.04 } else { 0.0 },
+                    total_age: 0.0,
+                    lifetime,
+                    persistent: false,
+                });
+            }
+            self.last_handle = first_handle;
+            return true;
+        }
+
         // Underwater swimming bubbles (`LaunchAGO(10024)` / `LaunchAGO(27)` called
         // every frame by `YLT_RaymanModel.rule[49]` and `Levelmoor_19.rule[4]`):
         // throttle per emitter and release small clusters of buoyant, varied-size
@@ -765,11 +889,13 @@ impl Effects {
     /// `AGO_Kill(handle)`: removes a tracked effect immediately.
     pub fn kill(&mut self, handle: i32) {
         self.particles.retain(|p| p.handle != handle);
+        self.beams.retain(|b| b.handle != handle);
         self.hud_sprites.retain(|s| s.handle != handle);
     }
 
     /// Ages the trails and particles by `dt` seconds.
     pub fn update(&mut self, dt: f32) {
+        self.elapsed += dt;
         // Screen fade ramp.
         let fade_speed = self.screen_fade_speed.max(0.1);
         if self.screen_fade < self.screen_fade_target {
@@ -780,11 +906,16 @@ impl Effects {
 
         // Age finite-TTL 2D HUD sprites and animate the cutscene combo meter.
         for s in &mut self.hud_sprites {
+            s.shown_this_tick = false;
             if s.ttl.is_finite() {
                 s.ttl -= dt;
             }
         }
         self.hud_sprites.retain(|s| s.ttl > 0.0);
+        for b in &mut self.beams {
+            b.ttl -= dt;
+        }
+        self.beams.retain(|b| b.ttl > 0.0);
         if let Some(hud) = &mut self.cine_combo_hud {
             hud.flash = (hud.flash - dt).max(0.0);
             if hud.combo_active && hud.combo_fill > 0.15 {
@@ -840,6 +971,7 @@ impl Effects {
 
     /// The squares to draw, trail by trail, oldest first.
     pub fn sprites(&self) -> Vec<Sprite> {
+        const FULL_UV: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
         let mut out = Vec::new();
         for class in &self.trail_classes {
             for trail in &class.trails {
@@ -848,18 +980,122 @@ impl Effects {
                 let mut before_life = 0.0;
                 for p in &trail.points {
                     if p.life > 0.0 {
-                        out.push(Sprite { material: class.material, look: class.look, position: p.position, size: p.size, axes: p.axes, color: [r, g, b, p.alpha()] });
+                        out.push(Sprite { material: class.material, look: class.look, position: p.position, size: p.size, axes: p.axes, color: [r, g, b, p.alpha()], uv: FULL_UV });
                         // the points in line take their life between this one's and the one before
                         let own = if p.life == NEW { BORN } else { p.life };
                         let other = if before_life == NEW { BORN } else { before_life };
                         let step = (other - own) / (p.between.len() + 1) as f32;
                         for (i, &at) in p.between.iter().enumerate() {
                             let life = own + step * (i + 1) as f32;
-                            out.push(Sprite { material: class.material, look: class.look, position: at, size: puff_size(life, class.scale), axes: p.axes, color: [r, g, b, alpha(life)] });
+                            out.push(Sprite { material: class.material, look: class.look, position: at, size: puff_size(life, class.scale), axes: p.axes, color: [r, g, b, alpha(life)], uv: FULL_UV });
                         }
                     }
                     before_life = p.life;
                 }
+            }
+        }
+        // 3D energy beams (`LaunchAGO(2021)` Hoodsorcerer protection beam + target shield,
+        // `LaunchAGO(2026)` Teensy Ghost beam, `LaunchAGO(10020)` LockJaw lightning tether).
+        for b in &self.beams {
+            let delta = b.end - b.start;
+            let dist = delta.length();
+            if dist < 0.05 {
+                continue;
+            }
+            let dir = delta / dist;
+            let [perp_a, perp_b] = across(dir);
+            let segs = if b.kind == 10020 { 1 } else { (dist / 2.2).ceil().clamp(4.0, 14.0) as usize };
+            let mut pts = Vec::with_capacity(segs + 1);
+            for i in 0..=segs {
+                let frac = i as f32 / segs as f32;
+                let mut p = b.start.lerp(b.end, frac);
+                if b.kind != 10020 && i > 0 && i < segs {
+                    // Smooth arcane undulation pinned at both endpoints.
+                    let env = (frac * std::f32::consts::PI).sin();
+                    let wave1 = (self.elapsed * 9.5 + frac * 7.0 + b.handle as f32 * 0.7).sin() * 0.22 * env;
+                    let wave2 = (self.elapsed * 7.0 - frac * 5.5 + b.handle as f32 * 1.1).cos() * 0.16 * env;
+                    p += perp_a * wave1 + perp_b * wave2;
+                }
+                pts.push(p);
+            }
+            let (outer_tint, core_tint, scroll_speed) = match b.kind {
+                2021 => ([0.82, 0.56, 1.0, 0.82], [1.0, 0.90, 1.0, 0.94], 2.6),
+                2026 => ([0.62, 0.92, 1.0, 0.80], [0.95, 1.0, 1.0, 0.92], 3.2),
+                _ => ([0.42, 0.85, 1.0, 0.86], [0.92, 0.98, 1.0, 0.95], 4.5),
+            };
+            let v_scroll = -self.elapsed * scroll_speed;
+            for i in 0..segs {
+                let p0 = pts[i];
+                let p1 = pts[i + 1];
+                let mid = (p0 + p1) * 0.5;
+                let half = (p1 - p0) * 0.5;
+                let seg_len = half.length() * 2.0;
+                if seg_len < 1e-4 {
+                    continue;
+                }
+                let v0 = (i as f32 / segs as f32) * (dist * 0.35) + v_scroll;
+                let v1 = ((i + 1) as f32 / segs as f32) * (dist * 0.35) + v_scroll;
+                // Outer luminous arcane ribbon.
+                out.push(Sprite {
+                    material: b.material,
+                    look: TrailLook::Beam,
+                    position: mid,
+                    size: b.width,
+                    axes: [half, perp_a],
+                    color: outer_tint,
+                    uv: [0.0, v0, 1.0, v1],
+                });
+                // Bright inner energy core ribbon.
+                out.push(Sprite {
+                    material: b.material,
+                    look: TrailLook::Beam,
+                    position: mid,
+                    size: b.width * 0.45,
+                    axes: [half, perp_a],
+                    color: core_tint,
+                    uv: [0.0, v0 * 1.4 - self.elapsed * 1.8, 1.0, v1 * 1.4 - self.elapsed * 1.8],
+                });
+            }
+            if b.kind == 2021 {
+                // Glowing cast orb between the Hoodsorcerer's hands.
+                let pulse = 0.5 + 0.5 * (self.elapsed * 11.0).sin();
+                out.push(Sprite {
+                    material: b.material,
+                    look: TrailLook::Facing,
+                    position: b.start,
+                    size: 0.42 + 0.10 * pulse,
+                    axes: [Vec3::X, Vec3::Y],
+                    color: [0.92, 0.68, 1.0, 0.85],
+                    uv: FULL_UV,
+                });
+                // Protective magic shield halo around the guarded enemy (`MAT_mCagouSorcier`
+                // stops `end` 4u in front of `Perso_8`'s center so the shield wraps `Perso_8`).
+                let shield_center = b.end + dir * 3.0;
+                let spin = self.elapsed * 2.4;
+                for ring in 0..3 {
+                    let a0 = spin + ring as f32 * 2.094_395;
+                    let tilt = 0.65 + 0.35 * (ring as f32 - 1.0).abs();
+                    let ax = Vec3::new(a0.cos(), a0.sin(), tilt * (a0 * 0.7).sin()).normalize();
+                    let ay = ax.cross(Vec3::new(-a0.sin(), a0.cos(), 0.55)).normalize_or(Vec3::Z);
+                    out.push(Sprite {
+                        material: b.material,
+                        look: TrailLook::Across,
+                        position: shield_center,
+                        size: 1.75 + 0.14 * pulse,
+                        axes: [ax, ay],
+                        color: [0.76, 0.52, 1.0, 0.54],
+                        uv: FULL_UV,
+                    });
+                }
+                out.push(Sprite {
+                    material: b.material,
+                    look: TrailLook::Facing,
+                    position: shield_center,
+                    size: 1.55 + 0.12 * pulse,
+                    axes: [Vec3::X, Vec3::Y],
+                    color: [0.85, 0.65, 1.0, 0.36],
+                    uv: FULL_UV,
+                });
             }
         }
         for p in &self.particles {
@@ -905,6 +1141,7 @@ impl Effects {
                         size: radius,
                         axes: [ax, ay],
                         color: tint,
+                        uv: FULL_UV,
                     });
                 }
                 // Central camera-facing vortex core so the funnel reads solid even edge-on.
@@ -915,7 +1152,39 @@ impl Effects {
                     size: 1.05 * base_scale,
                     axes: [Vec3::X, Vec3::Z],
                     color: [0.46, 1.0, 0.56, p.color[3] * alive * 0.58],
+                    uv: FULL_UV,
                 });
+                continue;
+            }
+            if p.kind == 10010 {
+                // 4x4 animated flipbook flame (`sfx/ago_steamfire.tga`, frames 0..=14 active).
+                let t = (p.age / p.lifetime.max(1e-3)).clamp(0.0, 1.0);
+                let frame = ((t * 15.0) as usize).min(14);
+                let col = (frame % 4) as f32;
+                let row = (frame / 4) as f32;
+                // Slightly inset UV cell to avoid bleeding neighboring flipbook frames.
+                let eps = 0.008;
+                let uv = [col * 0.25 + eps, row * 0.25 + eps, (col + 1.0) * 0.25 - eps, (row + 1.0) * 0.25 - eps];
+                let scale = p.size * (0.68 + 0.72 * t);
+                let alpha = p.color[3] * (t * 7.0).min(1.0) * (1.0 - t * t);
+                // Hot white-gold core -> rich orange -> deep ember fade.
+                let color = [
+                    1.0,
+                    (1.0 - t * 0.42).clamp(0.45, 1.0),
+                    (0.85 - t * 0.72).clamp(0.10, 0.85),
+                    alpha,
+                ];
+                if alpha > 0.01 && scale > 0.01 {
+                    out.push(Sprite {
+                        material: p.material,
+                        look: TrailLook::Facing,
+                        position: p.position,
+                        size: scale,
+                        axes: [Vec3::X, Vec3::Y],
+                        color,
+                        uv,
+                    });
+                }
                 continue;
             }
             let t = if p.persistent { 0.0 } else { (p.age / p.lifetime.max(1e-3)).clamp(0.0, 1.0) };
@@ -964,6 +1233,7 @@ impl Effects {
                     size: scale,
                     axes: [Vec3::X, Vec3::Y],
                     color: [p.color[0], p.color[1], p.color[2], alpha],
+                    uv: FULL_UV,
                 });
             }
         }
@@ -1008,11 +1278,13 @@ pub struct Sprite {
     pub material: Option<Ptr>,
     pub look: TrailLook,
     pub position: Vec3,
-    /// Half its side.
+    /// Half its side (or half-width for [`TrailLook::Beam`]).
     pub size: f32,
-    /// Its half axes when it doesn't face the camera.
+    /// Its half axes when it doesn't face the camera (or `[half_along, _]` for [`TrailLook::Beam`]).
     pub axes: [Vec3; 2],
     pub color: [f32; 4],
+    /// Texture sub-rectangle `[u0, v0, u1, v1]` (for flipbook sprite sheets and scrolling beams).
+    pub uv: [f32; 4],
 }
 
 #[cfg(test)]
@@ -1106,5 +1378,38 @@ mod tests {
             e.update(1.0 / 60.0);
         }
         assert!(e.particles.is_empty(), "underwater bubbles must pop cleanly");
+    }
+
+    #[test]
+    fn flipbook_flames_10010_beams_2021_and_multi_matuvu_slot_10() {
+        let mut e = Effects::default();
+        // 1. Multi-Matuvu HUD slot 10: second actor hiding slot 10 on the same tick
+        // must NOT erase the active reticle shown by the first actor; hiding on the
+        // NEXT tick (when nobody shows it) cleanly clears it.
+        assert!(e.launch(125, Vec3::new(37.5, 35.0, 0.0), Vec3::new(62.5, 65.0, 100.0), None, 10.0));
+        assert!(e.launch(125, Vec3::ZERO, Vec3::ZERO, None, 10.0));
+        assert_eq!(e.hud_sprites.len(), 1, "same-tick hide must not wipe active Matuvu reticle");
+        e.update(1.0 / 60.0);
+        assert!(e.launch(125, Vec3::ZERO, Vec3::ZERO, None, 10.0));
+        assert!(e.hud_sprites.is_empty(), "next-tick hide must clear reticle once un-aimed");
+
+        // 2. Flipbook jetpack/exhaust flames (`10010`) advance across single 0.25x0.25 UV tiles.
+        assert!(e.launch(10010, Vec3::ZERO, Vec3::NEG_X, None, 1.0));
+        e.update(0.02);
+        let early = e.sprites();
+        assert!(!early.is_empty());
+        assert!(early[0].uv[2] - early[0].uv[0] < 0.26, "10010 must use single 4x4 cell UV");
+        let early_u0 = early[0].uv[0];
+        e.update(0.18);
+        let mid = e.sprites();
+        assert!(!mid.is_empty());
+        assert!(mid[0].uv[0] != early_u0 || mid[0].uv[1] > 0.0, "10010 flipbook frame must advance");
+
+        // 3. Hoodsorcerer magic beam (`2021`) emits Beam ribbons + hand orb + target shield rings.
+        let mut eb = Effects::default();
+        assert!(eb.launch(2021, Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), None, 2.0));
+        let sp = eb.sprites();
+        assert!(sp.iter().any(|s| s.look == TrailLook::Beam), "2021 must emit Beam ribbon segments");
+        assert!(sp.iter().any(|s| s.look == TrailLook::Across && s.position.x > 11.0), "2021 must emit target shield halo");
     }
 }
