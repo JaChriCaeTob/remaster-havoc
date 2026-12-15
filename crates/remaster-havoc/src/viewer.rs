@@ -312,7 +312,15 @@ impl LevelView {
 
     /// The water's input for this frame.
     pub fn water_input(&mut self) -> WaterInput {
-        self.water.take()
+        let mut input = self.water.take();
+        if let State::Ready(scene) = &mut self.state {
+            for d in scene.take_cauldron_drops() {
+                if input.drops.len() < 16 {
+                    input.drops.push(d);
+                }
+            }
+        }
+        input
     }
 
     /// Starts from this camera instead of the level's start (developer option).

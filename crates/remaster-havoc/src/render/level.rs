@@ -188,13 +188,16 @@ pub struct ClothPiece {
     pub vertices: Range<u32>,
 }
 
-/// A static circular boiling cauldron liquid mesh (e.g. Bégoniax's potion in
-/// `Swamp_60`) whose 3D vertex geometry undulates and bubbles in place while
-/// keeping its rim sealed to the cauldron pot.
+/// A custom high-resolution circular boiling cauldron liquid waterline
+/// (replacing Bégoniax's coarse legacy potion cap in `Swamp_60` when modern
+/// materials are enabled) whose 3D vertex geometry swells, boils, pops, and
+/// sends physical ripple rings across the brew while staying sealed inside the
+/// copper cauldron wall.
 pub struct BoilingSurfaceData {
     pub vertices: Range<u32>,
-    pub node: NodeId,
+    pub sector: Option<NodeId>,
     pub center_xy: [f32; 2],
+    pub base_z: f32,
     pub radius: f32,
 }
 
@@ -220,6 +223,12 @@ pub struct DrawData {
     pub double_sided: bool,
     /// True when this static draw is a torch/brazier flame replaced by 3D volumetric flames in modern mode.
     pub is_flame: bool,
+    /// True when this draw is the coarse legacy cauldron liquid mesh (`Swamp_60` `node=213`)
+    /// replaced by our custom high-resolution 3D-animated waterline & basin in modern mode.
+    pub is_cauldron_legacy: bool,
+    /// True when this draw is synthesized exclusively for modern mode (e.g. custom cauldron
+    /// waterline and sealed interior basin) and hidden when modern materials are toggled off.
+    pub modern_only: bool,
 }
 
 /// A static IPO with `mesh.look_at != 0` whose quad must face the camera each frame.
@@ -276,6 +285,11 @@ pub struct LevelSceneData {
     pub static_billboards: Vec<StaticBillboard>,
     /// Static boiling cauldron potion surfaces animated directly in 3D geometry.
     pub boiling_surfaces: Vec<BoilingSurfaceData>,
+    /// Modern acid/potion material shared by custom cauldron waterlines, rising
+    /// 3D translucent potion bubbles, and popping splash droplets.
+    pub cauldron_water_material: Option<usize>,
+    /// Procedural soft radial cloud material for rising emerald cauldron steam.
+    pub cauldron_steam_material: Option<usize>,
 }
 
 /// At most this many texture layers are drawn per material.
@@ -313,11 +327,14 @@ impl LevelSceneData {
             flames: Vec::new(),
             static_billboards: Vec::new(),
             boiling_surfaces: Vec::new(),
+            cauldron_water_material: None,
+            cauldron_steam_material: None,
         };
         let mut texture_slots = std::mem::take(&mut out.texture_slots);
         let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
         // per draw: a mirrored copy (reflection built into the level)
         let mut mirrored: Vec<bool> = Vec::new();
+        let mut legacy_cauldrons: Vec<(NodeId, Option<NodeId>, [f32; 2], f32, f32)> = Vec::new();
 
         for inst in &geo.instances {
             let mesh = &geo.meshes[&inst.mesh];
@@ -472,12 +489,8 @@ impl LevelSceneData {
                     if is_cauldron_potion {
                         let center_xy = [(lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5];
                         let radius = ((hi.x - lo.x).max(hi.y - lo.y) * 0.5).max(1.0);
-                        out.boiling_surfaces.push(BoilingSurfaceData {
-                            vertices: start..end,
-                            node: inst.node,
-                            center_xy,
-                            radius,
-                        });
+                        let mean_z = (lo.z + hi.z) * 0.5;
+                        legacy_cauldrons.push((inst.node, sector, center_xy, radius, mean_z));
                     }
                     mirrored.push(flipped);
                     out.draws.push(DrawData {
@@ -492,6 +505,8 @@ impl LevelSceneData {
                         initially_hidden,
                         double_sided,
                         is_flame: is_torch_flame,
+                        is_cauldron_legacy: is_cauldron_potion,
+                        modern_only: false,
                     });
                 }
             }
@@ -517,10 +532,224 @@ impl LevelSceneData {
             receives_shadow: false,
             source: None,
         });
+        out.build_custom_cauldrons(&legacy_cauldrons, &mut mirrored);
         out.recess_coplanar_riverbeds();
         out.build_cloth(&mirrored);
         out.camera_collision = out.solid_surfaces();
         out
+    }
+
+    /// Replaces coarse legacy cauldron potion meshes (e.g. `Swamp_60` `node=213`)
+    /// with a sealed deep interior cauldron basin liner and a high-resolution
+    /// polar "waterline" mesh fitted snugly inside the enclosing copper cauldron
+    /// rim (`mar_cauldron4.gf`), ready for real 3D wave/blister geometry
+    /// animation, modern acid shading, GPU ripples, rising 3D bubbles, and steam.
+    fn build_custom_cauldrons(
+        &mut self,
+        legacy_cauldrons: &[(NodeId, Option<NodeId>, [f32; 2], f32, f32)],
+        mirrored: &mut Vec<bool>,
+    ) {
+        if legacy_cauldrons.is_empty() {
+            return;
+        }
+        // 1. Opaque dark-jade basin liner material (seals the hollow copper pot underneath
+        //    so depth-buffer thickness produces a natural rim meniscus & deep cauldron glow).
+        let basin_mat = self.materials.len();
+        self.materials.push(MaterialData {
+            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+            layer0_op: 2,
+            operation: 0,
+            additive: false,
+            weighted: false,
+            cull: false,
+            animation: Vec::new(),
+            skin_textures: Vec::new(),
+            modern: None,
+            receives_shadow: false,
+            source: None,
+        });
+
+        // 2. Modern witch-potion acid waterline material (shared by the 3D animated
+        //    waterline disk, translucent rising 3D bubbles, and popping splash droplets).
+        let water_mat = self.materials.len();
+        self.materials.push(MaterialData {
+            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+            layer0_op: 2,
+            operation: 0,
+            additive: false,
+            weighted: false,
+            cull: true,
+            animation: Vec::new(),
+            skin_textures: Vec::new(),
+            modern: Some(ModernLook::Water(WaterLook {
+                color: Some([0.24, 0.92, 0.08]),
+                clarity: 0.42,
+                waves: 0.62,
+                acid: true,
+                portal: false,
+                lava: false,
+            })),
+            receives_shadow: false,
+            source: None,
+        });
+        self.cauldron_water_material = Some(water_mat);
+
+        // 3. Soft procedural wispy cloud texture for rising luminous cauldron steam.
+        let steam_tex = self.textures.len();
+        self.textures.push(TextureSlot {
+            path: String::from("__cauldron_steam__"),
+            source: None,
+            data: build_soft_steam_texture(),
+            transparent: true,
+            light: true,
+        });
+        let steam_mat = self.materials.len();
+        self.materials.push(MaterialData {
+            layers: vec![LayerData {
+                texture: steam_tex,
+                wrap: Wrap { repeat_u: false, repeat_v: false, mirror_u: false, mirror_v: false },
+                scroll: [0.0; 2],
+            }],
+            layer0_op: 1,
+            operation: 0,
+            additive: true,
+            weighted: false,
+            cull: false,
+            animation: Vec::new(),
+            skin_textures: Vec::new(),
+            modern: None,
+            receives_shadow: false,
+            source: None,
+        });
+        self.cauldron_steam_material = Some(steam_mat);
+
+        for &(legacy_node, legacy_sector, fallback_xy, fallback_r, fallback_z) in legacy_cauldrons {
+            // Fit directly to the enclosing copper cauldron pot (`mar_cauldron*`) if present.
+            let pot_fit = self.draws.iter().find_map(|d| {
+                let is_pot = self.materials[d.material]
+                    .layers
+                    .iter()
+                    .any(|l| self.textures[l.texture].path.contains("mar_cauldron"));
+                if !is_pot
+                    || fallback_xy[0] < d.lo[0]
+                    || fallback_xy[0] > d.hi[0]
+                    || fallback_xy[1] < d.lo[1]
+                    || fallback_xy[1] > d.hi[1]
+                {
+                    return None;
+                }
+                let pot_verts = &self.vertices[d.vertices.start as usize..d.vertices.end as usize];
+                let approx_xy = [(d.lo[0] + d.hi[0]) * 0.5, (d.lo[1] + d.hi[1]) * 0.5];
+                let z_cut = d.lo[2] + (d.hi[2] - d.lo[2]) * 0.65;
+                let mut r_min = f32::INFINITY;
+                for v in pot_verts {
+                    if v.position[2] > z_cut {
+                        let r = (v.position[0] - approx_xy[0]).hypot(v.position[1] - approx_xy[1]);
+                        if r > 1.0 {
+                            r_min = r_min.min(r);
+                        }
+                    }
+                }
+                if !r_min.is_finite() {
+                    return None;
+                }
+                // Average unique inner-throat ring vertices for sub-millimeter circle center & rim height.
+                let mut seen: HashMap<[i32; 3], [f32; 3]> = HashMap::new();
+                for v in pot_verts {
+                    if v.position[2] > z_cut {
+                        let r = (v.position[0] - approx_xy[0]).hypot(v.position[1] - approx_xy[1]);
+                        if r <= r_min + 0.14 {
+                            let key = [
+                                (v.position[0] * 200.0).round() as i32,
+                                (v.position[1] * 200.0).round() as i32,
+                                (v.position[2] * 200.0).round() as i32,
+                            ];
+                            seen.entry(key).or_insert(v.position);
+                        }
+                    }
+                }
+                if seen.len() < 8 {
+                    return None;
+                }
+                let n = seen.len() as f32;
+                let cx = seen.values().map(|p| p[0]).sum::<f32>() / n;
+                let cy = seen.values().map(|p| p[1]).sum::<f32>() / n;
+                let z_throat = seen.values().map(|p| p[2]).sum::<f32>() / n;
+                let r_throat = seen.values().map(|p| (p[0] - cx).hypot(p[1] - cy)).sum::<f32>() / n;
+                Some((d.node, d.sector, [cx, cy], r_throat, z_throat))
+            });
+
+            let (owner_node, owner_sector, center_xy, r_throat, z_throat) = pot_fit.unwrap_or((
+                legacy_node,
+                legacy_sector,
+                fallback_xy,
+                (fallback_r - 0.28).max(2.0),
+                fallback_z - 0.15,
+            ));
+
+            // Seat the waterline cleanly inside the copper wall thickness (`r_inner ≈ 4.93..r_outer ≈ 5.47`
+            // at `z = z_throat + 0.23 = 3.82`) so there is never a gap or exterior bleed-through.
+            let base_z = z_throat + 0.23;
+            let radius = r_throat + 0.28;
+
+            // --- Draw A: Recessed dark-emerald interior cauldron basin liner (Opaque, modern_only) ---
+            let basin_start = self.vertices.len() as u32;
+            let basin_profile: [(f32, f32, [f32; 4]); 6] = [
+                (0.0, z_throat - 1.62, [0.06, 0.20, 0.06, 1.0]),
+                (r_throat * 0.28, z_throat - 1.50, [0.05, 0.18, 0.05, 1.0]),
+                (r_throat * 0.58, z_throat - 1.15, [0.04, 0.14, 0.04, 1.0]),
+                (r_throat * 0.85, z_throat - 0.52, [0.03, 0.10, 0.03, 1.0]),
+                (r_throat - 0.02, z_throat - 0.03, [0.02, 0.07, 0.02, 1.0]),
+                (r_throat + 0.22, z_throat + 0.10, [0.02, 0.06, 0.02, 1.0]),
+            ];
+            emit_polar_basin(&mut self.vertices, center_xy, &basin_profile, 48);
+            let basin_end = self.vertices.len() as u32;
+            let basin_r = r_throat + 0.22;
+            mirrored.push(false);
+            self.draws.push(DrawData {
+                vertices: basin_start..basin_end,
+                node: owner_node,
+                sector: owner_sector,
+                material: basin_mat,
+                center: [center_xy[0], center_xy[1], z_throat - 0.75],
+                lo: [center_xy[0] - basin_r, center_xy[1] - basin_r, z_throat - 1.65],
+                hi: [center_xy[0] + basin_r, center_xy[1] + basin_r, z_throat + 0.12],
+                plane: None,
+                initially_hidden: false,
+                double_sided: true,
+                is_flame: false,
+                is_cauldron_legacy: false,
+                modern_only: true,
+            });
+
+            // --- Draw B: High-resolution 3D-animated cauldron waterline (Blend::Water acid, modern_only) ---
+            let wl_start = self.vertices.len() as u32;
+            emit_polar_waterline(&mut self.vertices, center_xy, base_z, radius, 24, 64);
+            let wl_end = self.vertices.len() as u32;
+            mirrored.push(false);
+            self.draws.push(DrawData {
+                vertices: wl_start..wl_end,
+                node: owner_node,
+                sector: owner_sector,
+                material: water_mat,
+                center: [center_xy[0], center_xy[1], base_z],
+                lo: [center_xy[0] - radius, center_xy[1] - radius, base_z - 0.45],
+                hi: [center_xy[0] + radius, center_xy[1] + radius, base_z + 0.85],
+                plane: Some(([0.0, 0.0, 1.0], base_z)),
+                initially_hidden: false,
+                double_sided: false,
+                is_flame: false,
+                is_cauldron_legacy: false,
+                modern_only: true,
+            });
+            self.boiling_surfaces.push(BoilingSurfaceData {
+                vertices: wl_start..wl_end,
+                sector: owner_sector,
+                center_xy,
+                base_z,
+                radius,
+            });
+        }
     }
 
     /// Some levels (such as `intro_10`'s twilight pond) author an opaque
@@ -576,7 +805,7 @@ impl LevelSceneData {
     fn solid_surfaces(&self) -> CollisionWorld {
         let mut world = CollisionWorld::default();
         for d in &self.draws {
-            if d.initially_hidden {
+            if d.initially_hidden || d.is_cauldron_legacy || d.modern_only {
                 continue;
             }
             if self.world.as_ref().is_some_and(|w| w.spo_for_node(d.node).is_some()) {
@@ -1008,6 +1237,10 @@ pub struct LevelScene {
     cloths: Vec<ClothRuntime>,
     /// Boiling cauldron liquid meshes whose 3D geometry animates each frame.
     boiling: Vec<BoilingRuntime>,
+    /// GPU ripple drops emitted when 3D cauldron boil blisters burst.
+    cauldron_drops: Vec<super::water::Drop>,
+    /// Timestamp of the previous boiling step (for detecting blister pop crossings).
+    prev_boiling_time: f32,
     /// Objects of the level that scripts move.
     movers: Vec<Mover>,
     /// Posed characters, rebuilt every frame.
@@ -1058,16 +1291,19 @@ struct MoverPart {
     hi: Vec3,
     /// True when textured with ambient birds (`mar_birds*.gf`) for procedural wing flapping.
     is_bird: bool,
+    /// True when this SPO part is a legacy cauldron potion cap hidden in modern mode.
+    is_cauldron_legacy: bool,
 }
 
 impl Mover {
     /// Places the object's vertices (and its draws' bounds) where its place
     /// and visibility say, and writes them to the buffer. Hidden objects are
     /// squeezed to a point, which nothing draws.
-    fn place(&mut self, queue: &wgpu::Queue, buffer: &wgpu::Buffer, draws: &mut [GpuDraw], delta: Mat4, visible: bool, bird_time: Option<f32>) {
+    fn place(&mut self, queue: &wgpu::Queue, buffer: &wgpu::Buffer, draws: &mut [GpuDraw], delta: Mat4, visible: bool, bird_time: Option<f32>, modern: bool) {
         for part in &self.parts {
-            let mut moved = moved_vertices(&part.rest, delta, visible);
-            if visible && part.is_bird {
+            let show = visible && !(modern && part.is_cauldron_legacy);
+            let mut moved = moved_vertices(&part.rest, delta, show);
+            if show && part.is_bird {
                 if let Some(time) = bird_time {
                     flap_bird_vertices(&mut moved, self.spo, time);
                 }
@@ -1209,15 +1445,218 @@ struct ClothRuntime {
 
 struct BoilingRuntime {
     vertices: Range<u32>,
+    sector: Option<NodeId>,
     rest: Vec<Vertex>,
     live: Vec<Vertex>,
     center_xy: [f32; 2],
+    base_z: f32,
     radius: f32,
     /// Shared-vertex group index for each vertex in `rest`/`live` so area-weighted
     /// triangle normals average seamlessly across shared corners.
     group_of: Vec<usize>,
     group_count: usize,
     at_rest: bool,
+}
+
+/// One of the asynchronous 3D boiling blisters on a custom cauldron waterline,
+/// shared between the 3D vertex animator, the GPU ripple drop emitter, and the
+/// 3D pop-droplet / rising-bubble effect spawner so every pop is synchronized.
+#[derive(Clone, Copy)]
+pub(crate) struct CauldronDome {
+    /// Local XY offset from cauldron center.
+    pub dx: f32,
+    pub dy: f32,
+    /// Deterministic cycle id (for per-pop droplet directions).
+    pub cycle_id: u32,
+    /// Normalized lifecycle phase `[0..1)`; pops at `CAULDRON_POP_U`.
+    pub u: f32,
+    /// Current signed 3D dome / pop-crater height.
+    pub height: f32,
+    /// `1 / (2 * sigma^2)` for the blister's smooth Gaussian profile.
+    pub inv_2s2: f32,
+    /// Current expanding 3D circular wave ring radius (`0` before pop).
+    pub ring_r: f32,
+    /// Current expanding 3D circular wave ring amplitude (`0` before pop).
+    pub ring_amp: f32,
+}
+
+/// Lifecycle phase at which a 3D cauldron boil blister bursts.
+pub(crate) const CAULDRON_POP_U: f32 = 0.60;
+
+/// Speed (cycles/s), phase offset, radial band, and 3D height for the 7 asynchronous blisters.
+const CAULDRON_DOMES: [(f32, f32, f32, f32); 7] = [
+    (0.46, 0.00, 0.22, 0.54),
+    (0.38, 0.17, 0.48, 0.46),
+    (0.53, 0.34, 0.32, 0.50),
+    (0.34, 0.51, 0.58, 0.42),
+    (0.49, 0.67, 0.16, 0.58),
+    (0.41, 0.81, 0.42, 0.48),
+    (0.57, 0.93, 0.28, 0.44),
+];
+
+pub(crate) fn cauldron_dome_states(radius: f32, time: f32) -> [CauldronDome; 7] {
+    let mut out = [CauldronDome {
+        dx: 0.0,
+        dy: 0.0,
+        cycle_id: 0,
+        u: 0.0,
+        height: 0.0,
+        inv_2s2: 1.0,
+        ring_r: 0.0,
+        ring_amp: 0.0,
+    }; 7];
+    for (k, &(speed, phase, base_rad, amp)) in CAULDRON_DOMES.iter().enumerate() {
+        let cyc = time * speed + phase;
+        let id = cyc.floor() as i32;
+        let u = cyc.fract();
+        let h1 = ((id.wrapping_mul(73856093) ^ ((k as i32 + 1).wrapping_mul(19349663))) as u32)
+            .wrapping_mul(2654435761);
+        let h2 = h1.rotate_left(13).wrapping_mul(2246822519);
+        let angle = (h1 & 0xffff) as f32 * (std::f32::consts::TAU / 65535.0);
+        let frac_r = (base_rad * 0.62 + ((h2 & 0xffff) as f32 / 65535.0) * 0.34).clamp(0.08, 0.68);
+        let dx = angle.cos() * frac_r * radius;
+        let dy = angle.sin() * frac_r * radius;
+
+        // Swell smoothly up to `CAULDRON_POP_U` with a slight high-tension tremor right before popping,
+        // collapse into a concave dimple crater, and launch an expanding 3D circular wave ring.
+        let swell = smoothstep_f32(0.0, CAULDRON_POP_U, u).powf(1.25);
+        let tremor = 1.0 + 0.055 * smoothstep_f32(0.42, CAULDRON_POP_U, u) * (u * 55.0).sin();
+        let alive = 1.0 - smoothstep_f32(CAULDRON_POP_U, CAULDRON_POP_U + 0.11, u);
+        let crater = -0.34
+            * smoothstep_f32(CAULDRON_POP_U + 0.03, CAULDRON_POP_U + 0.12, u)
+            * (1.0 - smoothstep_f32(CAULDRON_POP_U + 0.14, 0.90, u));
+        let height = amp * (swell * tremor * alive + crater);
+        let sigma = radius * (0.092 + 0.052 * (swell * alive));
+
+        let (ring_r, ring_amp) = if u > CAULDRON_POP_U {
+            let p = ((u - CAULDRON_POP_U) / (1.0 - CAULDRON_POP_U)).clamp(0.0, 1.0);
+            let r = radius * (0.10 + 0.44 * p);
+            let a = amp * 0.34 * (1.0 - p).powf(1.5) * smoothstep_f32(0.0, 0.12, p);
+            (r, a)
+        } else {
+            (0.0, 0.0)
+        };
+
+        out[k] = CauldronDome {
+            dx,
+            dy,
+            cycle_id: h1,
+            u,
+            height,
+            inv_2s2: 1.0 / (2.0 * sigma * sigma).max(1e-4),
+            ring_r,
+            ring_amp,
+        };
+    }
+    out
+}
+
+/// Emits a sealed concave dark-jade cauldron basin liner (CCW facing upward)
+/// directly underneath our custom waterline so depth-buffer thickness yields
+/// a realistic rim meniscus and nothing beneath the pot can ever peek through.
+fn emit_polar_basin(vertices: &mut Vec<Vertex>, center_xy: [f32; 2], profile: &[(f32, f32, [f32; 4])], segs: usize) {
+    if profile.len() < 2 || segs < 3 {
+        return;
+    }
+    let make = |r: f32, z: f32, col: [f32; 4], s: usize| -> Vertex {
+        let th = (s as f32 / segs as f32) * std::f32::consts::TAU;
+        let (sn, cs) = th.sin_cos();
+        Vertex {
+            position: [center_xy[0] + r * cs, center_xy[1] + r * sn, z],
+            color: col,
+            uv0: [0.5, 0.5],
+            uv1: [0.5, 0.5],
+            weights: [1.0, 1.0],
+            wind: [0.0; 4],
+            normal: [0.0, 0.0, 1.0],
+        }
+    };
+    let c = make(profile[0].0, profile[0].1, profile[0].2, 0);
+    for s in 0..segs {
+        let s1 = (s + 1) % segs;
+        let a = make(profile[1].0, profile[1].1, profile[1].2, s);
+        let b = make(profile[1].0, profile[1].1, profile[1].2, s1);
+        vertices.extend_from_slice(&[c, a, b]);
+    }
+    for ring in 1..profile.len() - 1 {
+        let (r0, z0, c0) = profile[ring];
+        let (r1, z1, c1) = profile[ring + 1];
+        for s in 0..segs {
+            let s1 = (s + 1) % segs;
+            let p00 = make(r0, z0, c0, s);
+            let p10 = make(r1, z1, c1, s);
+            let p11 = make(r1, z1, c1, s1);
+            let p01 = make(r0, z0, c0, s1);
+            vertices.extend_from_slice(&[p00, p10, p11, p00, p11, p01]);
+        }
+    }
+}
+
+/// Emits a high-resolution polar disk waterline (CCW viewed from `+Z`) ready
+/// for smooth per-frame 3D vertex wave & boil-blister animation.
+fn emit_polar_waterline(vertices: &mut Vec<Vertex>, center_xy: [f32; 2], base_z: f32, radius: f32, rings: usize, segs: usize) {
+    let inv_d = 1.0 / (2.0 * radius.max(1e-4));
+    let ring_r = |i: usize| -> f32 {
+        let t = i as f32 / rings as f32;
+        radius * t.powf(0.88)
+    };
+    let make = |r: f32, s: usize| -> Vertex {
+        let th = (s as f32 / segs as f32) * std::f32::consts::TAU;
+        let (sn, cs) = th.sin_cos();
+        let rx = r * cs;
+        let ry = r * sn;
+        let uv = [0.5 + rx * inv_d, 0.5 + ry * inv_d];
+        Vertex {
+            position: [center_xy[0] + rx, center_xy[1] + ry, base_z],
+            color: [1.0, 1.0, 1.0, 1.0],
+            uv0: uv,
+            uv1: uv,
+            weights: [1.0, 1.0],
+            wind: [0.0; 4],
+            normal: [0.0, 0.0, 1.0],
+        }
+    };
+    let center = make(0.0, 0);
+    let r1 = ring_r(1);
+    for s in 0..segs {
+        let s1 = (s + 1) % segs;
+        let a = make(r1, s);
+        let b = make(r1, s1);
+        vertices.extend_from_slice(&[center, a, b]);
+    }
+    for i in 1..rings {
+        let ra = ring_r(i);
+        let rb = ring_r(i + 1);
+        for s in 0..segs {
+            let s1 = (s + 1) % segs;
+            let p00 = make(ra, s);
+            let p10 = make(rb, s);
+            let p11 = make(rb, s1);
+            let p01 = make(ra, s1);
+            vertices.extend_from_slice(&[p00, p10, p11, p00, p11, p01]);
+        }
+    }
+}
+
+/// Procedural 64×64 silky wispy cloud puff texture (zero alpha at borders so
+/// bilinear sampling never creates square edges around cauldron steam plumes).
+fn build_soft_steam_texture() -> TextureData {
+    const N: u32 = 64;
+    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
+    for y in 0..N {
+        for x in 0..N {
+            let u = ((x as f32 + 0.5) / N as f32) * 2.0 - 1.0;
+            let v = ((y as f32 + 0.5) / N as f32) * 2.0 - 1.0;
+            let r = u.hypot(v);
+            let radial = (1.0 - smoothstep_f32(0.18, 0.94, r)).powf(1.55);
+            let wisp = 0.72
+                + 0.16 * (u * 3.8 + v * 2.4).sin() * (u * 2.2 - v * 3.5).cos()
+                + 0.12 * (u * 6.5 - v * 5.2).cos();
+            let a = (radial * wisp).clamp(0.0, 1.0);
+            rgba.extend_from_slice(&[255, 255, 255, (a * 255.0).round() as u8]);
+        }
+    }
+    TextureData::from_images(vec![Image { width: N, height: N, rgba }]).unwrap_or_else(|| TextureData::solid([255; 4]))
 }
 
 fn build_boiling_runtime(surface: &BoilingSurfaceData, all_vertices: &[Vertex]) -> BoilingRuntime {
@@ -1238,9 +1677,11 @@ fn build_boiling_runtime(surface: &BoilingSurfaceData, all_vertices: &[Vertex]) 
     let group_count = by_pos.len();
     BoilingRuntime {
         vertices: surface.vertices.clone(),
+        sector: surface.sector,
         rest,
         live,
         center_xy: surface.center_xy,
+        base_z: surface.base_z,
         radius: surface.radius,
         group_of,
         group_count,
@@ -1253,10 +1694,11 @@ fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Animates a circular cauldron potion mesh directly in 3D vertex space:
-/// pins the outer rim smoothly to the pot walls while the interior churns with
-/// heavy rolling swells, radial simmer waves, localized rising-and-popping 3D
-/// boil domes, and recomputed smooth shared-vertex normals.
+/// Animates our high-resolution circular cauldron waterline directly in 3D
+/// vertex space: keeps the outer rim sealed inside the copper wall while the
+/// brew visibly churns with rolling swells, vortex slosh, 7 swelling-and-popping
+/// 3D boil blisters, expanding 3D circular pop waves, crest glow weights, and
+/// smooth area-weighted shared-vertex normals.
 fn animate_boiling_surface(
     rest: &[Vertex],
     live: &mut [Vertex],
@@ -1266,71 +1708,63 @@ fn animate_boiling_surface(
     group_count: usize,
     time: f32,
 ) {
-    // 5 asynchronous localized 3D boil domes that swell up and collapse across the cauldron.
-    const DOMES: [(f32, f32, f32, f32); 5] = [
-        (0.42, 0.00, 0.20, 0.64),
-        (0.35, 0.23, 0.44, 0.58),
-        (0.49, 0.51, 0.34, 0.62),
-        (0.31, 0.74, 0.54, 0.52),
-        (0.46, 0.89, 0.16, 0.68),
-    ];
     let inv_r = 1.0 / radius.max(1e-4);
-    let mut dome_states = [(0.0f32, 0.0f32, 0.0f32, 1.0f32); 5];
-    for (k, &(speed, phase, base_rad, amp)) in DOMES.iter().enumerate() {
-        let cyc = time * speed + phase;
-        let id = cyc.floor() as i32;
-        let u = cyc.fract();
-        // Deterministic per-cycle dome placement inside the cauldron interior.
-        let h1 = ((id.wrapping_mul(73856093) ^ ((k as i32 + 1).wrapping_mul(19349663))) as u32)
-            .wrapping_mul(2654435761);
-        let h2 = h1.rotate_left(13).wrapping_mul(2246822519);
-        let angle = (h1 & 0xffff) as f32 * (std::f32::consts::TAU / 65535.0);
-        let frac_r = (base_rad * 0.65 + ((h2 & 0xffff) as f32 / 65535.0) * 0.34).clamp(0.08, 0.62);
-        let dx = angle.cos() * frac_r * radius;
-        let dy = angle.sin() * frac_r * radius;
-        // Swell slowly (0..0.66), peak briefly, then pop and rebound slightly (0.66..0.96).
-        let rise = smoothstep_f32(0.0, 0.64, u).powf(1.35);
-        let pop = 1.0 - smoothstep_f32(0.66, 0.84, u);
-        let dimple = -0.22 * smoothstep_f32(0.76, 0.85, u) * (1.0 - smoothstep_f32(0.85, 0.98, u));
-        let h = amp * (rise * pop + dimple);
-        let sigma = radius * (0.14 + 0.06 * (rise * pop));
-        dome_states[k] = (dx, dy, h, 1.0 / (2.0 * sigma * sigma).max(1e-4));
-    }
+    let dome_states = cauldron_dome_states(radius, time);
+    let ring_width = (radius * 0.085).max(0.18);
+    let inv_2rw2 = 1.0 / (2.0 * ring_width * ring_width);
 
     for (dst, src) in live.iter_mut().zip(rest.iter()) {
         *dst = *src;
         let rx = src.position[0] - center_xy[0];
         let ry = src.position[1] - center_xy[1];
-        let r_norm = (rx.hypot(ry) * inv_r).clamp(0.0, 1.0);
-        // Pin the outer circular rim firmly to the cauldron walls so no gap ever opens.
-        let rim_pin = 1.0 - smoothstep_f32(0.76, 0.99, r_norm);
+        let radial = rx.hypot(ry);
+        let r_norm = (radial * inv_r).clamp(0.0, 1.0);
+        // Pin the outer circular rim firmly inside the copper cauldron wall so no gap ever opens.
+        let rim_pin = 1.0 - smoothstep_f32(0.84, 0.985, r_norm);
         if rim_pin <= 1e-4 {
+            dst.weights = [src.weights[0], 1.0];
             continue;
         }
-        let radial = rx.hypot(ry);
-        let swell = 0.24 * (rx * 0.62 + ry * 0.44 - time * 2.15).sin()
-            + 0.18 * (rx * -0.52 + ry * 0.78 + time * 1.72).sin()
-            + 0.14 * (radial * 1.45 - time * 3.10).sin();
+        let theta = ry.atan2(rx);
+        let swell = 0.14 * (rx * 0.66 + ry * 0.46 - time * 1.95).sin()
+            + 0.11 * (rx * -0.54 + ry * 0.78 + time * 1.58).sin()
+            + 0.09 * (radial * 1.65 - time * 2.85).sin()
+            + 0.08 * r_norm * (theta * 2.0 - time * 1.15).sin();
 
         let mut domes = 0.0f32;
-        for &(bx, by, bh, inv_2s2) in &dome_states {
-            let ddx = rx - bx;
-            let ddy = ry - by;
+        let mut dome_glow = 0.0f32;
+        for d in &dome_states {
+            let ddx = rx - d.dx;
+            let ddy = ry - d.dy;
             let d2 = ddx * ddx + ddy * ddy;
-            domes += bh * (-d2 * inv_2s2).exp();
+            let g = (-d2 * d.inv_2s2).exp();
+            domes += d.height * g;
+            if d.height > 0.0 {
+                dome_glow += d.height * g;
+            }
+            if d.ring_amp > 1e-4 {
+                let dr = d2.sqrt() - d.ring_r;
+                let ring = d.ring_amp * (-dr * dr * inv_2rw2).exp();
+                domes += ring;
+                dome_glow += ring * 1.35;
+            }
         }
 
         let dz = (swell + domes) * rim_pin;
-        let slosh_x = 0.18 * rim_pin * (ry * 0.55 + time * 1.45).sin();
-        let slosh_y = 0.18 * rim_pin * (rx * 0.55 - time * 1.30).cos();
+        // Subtle swirling horizontal advection so the thick witch's brew visibly churns in place.
+        let swirl_ang = 0.032 * rim_pin * (1.0 - r_norm * 0.5) * (time * 1.35 + radial * 0.8).sin();
+        let slosh_x = 0.10 * rim_pin * (ry * 0.58 + time * 1.40).sin() - ry * swirl_ang;
+        let slosh_y = 0.10 * rim_pin * (rx * 0.58 - time * 1.25).cos() + rx * swirl_ang;
         dst.position = [src.position[0] + slosh_x, src.position[1] + slosh_y, src.position[2] + dz];
 
-        // Gentle crest glow / trough depth accentuating the 3D boiling domes while keeping the authored texture.
-        let shade = (1.0 + dz * 0.24).clamp(0.84, 1.24);
-        dst.color = [src.color[0] * shade, src.color[1] * shade, src.color[2] * shade, src.color[3]];
+        // Pass 3D crest/trough contrast into `weights.y` so `water.wgsl` illuminates rising
+        // 3D boil domes from within and deepens wave troughs & pop craters.
+        let crest = (1.0 + dz * 1.15 + dome_glow * rim_pin * 0.95).clamp(0.58, 2.25);
+        dst.weights = [src.weights[0], crest];
     }
 
-    // Recompute smooth area-weighted shared-vertex normals so lighting and sheen roll across the waves.
+    // Recompute smooth area-weighted shared-vertex normals so glossy reflections & highlights
+    // roll cleanly across every 3D wave, rising boil dome, and expanding ripple ring.
     let mut accum = vec![Vec3::ZERO; group_count];
     for tri in (0..live.len()).step_by(3) {
         if tri + 2 >= live.len() {
@@ -1380,7 +1814,6 @@ impl LevelScene {
         let boiling = data
             .boiling_surfaces
             .iter()
-            .filter(|s| data.world.as_ref().is_none_or(|w| w.spo_for_node(s.node).is_none()))
             .map(|s| build_boiling_runtime(s, &data.vertices))
             .collect();
         data.vertices = Vec::new();
@@ -1430,6 +1863,8 @@ impl LevelScene {
             modern: true,
             cloths,
             boiling,
+            cauldron_drops: Vec::new(),
+            prev_boiling_time: 0.0,
             movers,
             dynamic_buffer: None,
             shadow: None,
@@ -1455,13 +1890,24 @@ impl LevelScene {
         let Some(world) = data.world.as_ref() else { return Vec::new() };
         let mut by_spo: HashMap<usize, Vec<MoverPart>> = HashMap::new();
         for (i, d) in data.draws.iter().enumerate() {
+            if d.modern_only {
+                continue;
+            }
             let Some(spo) = world.spo_for_node(d.node) else { continue };
             let rest = data.vertices[d.vertices.start as usize..d.vertices.end as usize].to_vec();
             let is_bird = data.materials[d.material]
                 .layers
                 .iter()
                 .any(|l| data.textures[l.texture].path.contains("birds"));
-            by_spo.entry(spo).or_default().push(MoverPart { draw: i, vertices: d.vertices.clone(), rest, lo: Vec3::from(d.lo), hi: Vec3::from(d.hi), is_bird });
+            by_spo.entry(spo).or_default().push(MoverPart {
+                draw: i,
+                vertices: d.vertices.clone(),
+                rest,
+                lo: Vec3::from(d.lo),
+                hi: Vec3::from(d.hi),
+                is_bird,
+                is_cauldron_legacy: d.is_cauldron_legacy,
+            });
         }
         let mut movers: Vec<Mover> = by_spo
             .into_iter()
@@ -1487,7 +1933,7 @@ impl LevelScene {
             let spo = &world.spos[m.spo];
             if spo.version != m.seen || (self.modern && m.has_birds && spo.visible()) {
                 m.seen = spo.version;
-                m.place(queue, &self.vertex_buffer, &mut self.draws, spo.delta(), spo.visible(), bird_time);
+                m.place(queue, &self.vertex_buffer, &mut self.draws, spo.delta(), spo.visible(), bird_time, self.modern);
             }
         }
     }
@@ -1580,7 +2026,10 @@ impl LevelScene {
             .iter()
             .enumerate()
             .map(|(idx, d)| {
-                let hidden_static = (d.initially_hidden && !mover_draws.contains(&idx)) || (d.is_flame && self.modern);
+                let hidden_static = (d.initially_hidden && !mover_draws.contains(&idx))
+                    || (d.is_flame && self.modern)
+                    || (d.is_cauldron_legacy && self.modern)
+                    || (d.modern_only && !self.modern);
                 GpuDraw {
                     vertices: if hidden_static { 0..0 } else { d.vertices.clone() },
                     material: d.material,
@@ -1705,9 +2154,17 @@ impl LevelScene {
         queue.write_buffer(buffer, c.piece.vertices.start as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&c.vertices));
     }
 
-    /// Animates boiling cauldron liquid meshes directly in the static vertex buffer.
+    /// Drains GPU water ripple drops emitted when 3D cauldron boil blisters burst.
+    pub fn take_cauldron_drops(&mut self) -> Vec<super::water::Drop> {
+        std::mem::take(&mut self.cauldron_drops)
+    }
+
+    /// Animates our custom boiling cauldron waterlines directly in the static vertex buffer
+    /// and emits synchronized GPU ripple drops whenever a 3D boil blister pops.
     fn update_boiling(&mut self, queue: &wgpu::Queue) {
+        let prev_time = self.prev_boiling_time;
         let time = self.elapsed;
+        self.prev_boiling_time = time;
         for b in &mut self.boiling {
             let offset = b.vertices.start as u64 * std::mem::size_of::<Vertex>() as u64;
             if !self.modern {
@@ -1720,6 +2177,23 @@ impl LevelScene {
             animate_boiling_surface(&b.rest, &mut b.live, b.center_xy, b.radius, &b.group_of, b.group_count, time);
             b.at_rest = false;
             queue.write_buffer(&self.vertex_buffer, offset, bytemuck::cast_slice(&b.live));
+
+            // Fire a real GPU ripple drop whenever a 3D blister crosses `CAULDRON_POP_U`.
+            if time > prev_time && self.cauldron_drops.len() < 8 {
+                let prev_domes = cauldron_dome_states(b.radius, prev_time);
+                let curr_domes = cauldron_dome_states(b.radius, time);
+                for (p, c) in prev_domes.iter().zip(curr_domes.iter()) {
+                    let popped = (p.cycle_id == c.cycle_id && p.u < CAULDRON_POP_U && c.u >= CAULDRON_POP_U)
+                        || (p.cycle_id != c.cycle_id && c.u >= CAULDRON_POP_U);
+                    if popped && self.cauldron_drops.len() < 8 {
+                        self.cauldron_drops.push(super::water::Drop {
+                            position: glam::Vec2::new(b.center_xy[0] + c.dx, b.center_xy[1] + c.dy),
+                            radius: 0.72,
+                            depth: 0.36,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1938,6 +2412,35 @@ impl LevelScene {
                     &mut vertices,
                     &mut posed,
                 );
+            }
+        }
+        // Real 3D cauldron effects above our custom waterline: rising glossy translucent
+        // emerald potion bubbles, synchronized 3D blister pop droplets, and curling green steam.
+        if self.modern && !self.boiling.is_empty() {
+            if let (Some(water_mat), Some(steam_mat)) = (self.data.cauldron_water_material, self.data.cauldron_steam_material) {
+                let player_pos = self.player().map(|(p, _, _)| p);
+                let vis = self.data.environment.visible_sectors(eye, player_pos);
+                for b in &self.boiling {
+                    let visible = match (&vis, b.sector) {
+                        (Some(set), Some(sec)) => set.contains(&sec),
+                        _ => true,
+                    };
+                    let center = Vec3::new(b.center_xy[0], b.center_xy[1], b.base_z);
+                    if visible && center.distance_squared(eye) < 120.0 * 120.0 {
+                        super::effects::cauldron_effects(
+                            center,
+                            b.radius,
+                            self.elapsed,
+                            water_mat,
+                            steam_mat,
+                            eye,
+                            right,
+                            up,
+                            &mut vertices,
+                            &mut posed,
+                        );
+                    }
+                }
             }
         }
         // Orient static `look_at != 0` billboard IPOs toward the camera every frame
@@ -2547,50 +3050,88 @@ mod tests {
 
     #[test]
     fn animate_boiling_surface_displaces_interior_pins_rim_and_updates_normals() {
-        // Simple 4-triangle fan centered at (0, 0, 3) with outer rim at r = 5.0
-        let center = vertex([0.0, 0.0, 3.0]);
-        let r0 = vertex([5.0, 0.0, 3.0]);
-        let r1 = vertex([0.0, 5.0, 3.0]);
-        let r2 = vertex([-5.0, 0.0, 3.0]);
-        let r3 = vertex([0.0, -5.0, 3.0]);
-        let rest = vec![center, r0, r1, center, r1, r2, center, r2, r3, center, r3, r0];
-        let surface = BoilingSurfaceData { vertices: 0..rest.len() as u32, node: 0, center_xy: [0.0, 0.0], radius: 5.0 };
+        let mut rest = Vec::new();
+        emit_polar_waterline(&mut rest, [0.0, 0.0], 3.0, 5.0, 8, 16);
+        let surface = BoilingSurfaceData {
+            vertices: 0..rest.len() as u32,
+            sector: None,
+            center_xy: [0.0, 0.0],
+            base_z: 3.0,
+            radius: 5.0,
+        };
         let mut rt = build_boiling_runtime(&surface, &rest);
-        let mut min_cz = f32::INFINITY;
-        let mut max_cz = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
+        let mut max_crest = 0.0f32;
         for step in 0..80 {
             animate_boiling_surface(&rt.rest, &mut rt.live, rt.center_xy, rt.radius, &rt.group_of, rt.group_count, step as f32 * 0.06);
-            // Rim vertices stay strictly pinned to rest positions.
-            for &rim_idx in &[1usize, 2, 4, 5, 7, 8, 10, 11] {
-                assert_eq!(rt.live[rim_idx].position, rt.rest[rim_idx].position, "rim vertex {rim_idx} must stay sealed");
+            // Outer rim vertices (`r >= 4.99`) must stay strictly pinned to rest positions.
+            for (live_v, rest_v) in rt.live.iter().zip(rt.rest.iter()) {
+                let r = rest_v.position[0].hypot(rest_v.position[1]);
+                if r >= 4.99 {
+                    assert_eq!(live_v.position, rest_v.position, "rim vertex must stay sealed to cauldron wall");
+                } else {
+                    min_z = min_z.min(live_v.position[2]);
+                    max_z = max_z.max(live_v.position[2]);
+                    max_crest = max_crest.max(live_v.weights[1]);
+                }
             }
-            // All shared center corners move identically (zero cracks) and share identical smooth normals.
-            for &c_idx in &[3usize, 6, 9] {
+            // Shared center corners (first vertex of each of the 16 center fan triangles) must never tear.
+            for s in 1..16 {
+                let c_idx = s * 3;
                 assert_eq!(rt.live[c_idx].position, rt.live[0].position, "shared center corners must never tear");
                 assert_eq!(rt.live[c_idx].normal, rt.live[0].normal, "shared center corners must share smooth normal");
             }
-            min_cz = min_cz.min(rt.live[0].position[2]);
-            max_cz = max_cz.max(rt.live[0].position[2]);
         }
-        assert!(max_cz - min_cz > 0.4, "cauldron center must visibly heave in 3D (z range {min_cz:.2}..{max_cz:.2})");
+        assert!(max_z - min_z > 0.55, "cauldron interior must visibly heave in 3D (z range {min_z:.2}..{max_z:.2})");
+        assert!(max_crest > 1.35, "raised 3D boil domes must encode crest glow in weights.y (got {max_crest:.2})");
     }
 
     #[test]
-    fn swamp_60_cauldron_potion_registers_for_geometry_animation() {
+    fn swamp_60_cauldron_replaces_legacy_liquid_with_custom_waterline_and_basin() {
         let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from).or_else(r3_data::install::guess).and_then(|d| r3_data::install::data_dir(&d)) else { return };
         let level = Level::load(&dir, "Swamp_60").unwrap();
         let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
         let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
         let dummy = || TextureLookup {
             source: None,
             images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
         };
-        let data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
-        assert_eq!(data.boiling_surfaces.len(), 1, "Swamp_60 should register exactly Bégoniax's cauldron liquid mesh");
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        // Legacy coarse potion mesh (`node=213`) must be tagged for replacement in modern mode.
+        let legacy = data.draws.iter().find(|d| d.node == 213).expect("legacy cauldron draw node 213");
+        assert!(legacy.is_cauldron_legacy, "node 213 must be marked as legacy cauldron liquid");
+
+        // Custom high-res waterline & sealed basin liner must be synthesized and fit `node=98` snugly.
+        assert_eq!(data.boiling_surfaces.len(), 1, "Swamp_60 should synthesize one custom cauldron waterline");
         let cauldron = &data.boiling_surfaces[0];
-        assert_eq!(cauldron.node, 213, "Swamp_60 cauldron potion should be static node 213");
-        assert_eq!(cauldron.vertices.len(), 810, "Swamp_60 cauldron potion has 270 triangles (810 vertices)");
-        assert!((cauldron.radius - 5.05).abs() < 0.3, "cauldron radius should be ~5.05u (got {})", cauldron.radius);
+        assert_eq!(cauldron.vertices.len(), (64 + 23 * 64 * 2) * 3, "custom waterline has 3,008 smooth triangles");
+        assert!((cauldron.center_xy[0] - -0.468).abs() < 0.05 && (cauldron.center_xy[1] - 1.047).abs() < 0.05, "waterline center must match node 98 pot center (got {:?})", cauldron.center_xy);
+        assert!((cauldron.base_z - 3.82).abs() < 0.1, "waterline base_z should sit at ~3.82 (got {})", cauldron.base_z);
+        assert!((cauldron.radius - 5.08).abs() < 0.1, "waterline radius should tuck inside copper wall at ~5.08 (got {})", cauldron.radius);
+        assert!(data.cauldron_water_material.is_some() && data.cauldron_steam_material.is_some());
+
+        // Every triangle of the custom waterline must wind CCW facing +Z so backface culling works.
+        for tri in data.vertices[cauldron.vertices.start as usize..cauldron.vertices.end as usize].chunks_exact(3) {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|v| Vec3::from(v.position));
+            assert!((b - a).cross(c - a).z > 0.0, "custom waterline triangles must wind CCW upward");
+        }
+
+        // Even with `world` attached (where both `node=98` and `node=213` are SPOs!), custom modern_only
+        // draws must NOT be claimed by `Mover`, while legacy `node=213` mover part is flagged legacy.
+        data.world = Some(r3_sim::World::new(&level, ai, &chars));
+        let movers = LevelScene::build_movers(&data);
+        for m in &movers {
+            for p in &m.parts {
+                assert!(!data.draws[p.draw].modern_only, "custom modern cauldron draws must never be overwritten by Mover");
+            }
+        }
+        assert!(
+            movers.iter().flat_map(|m| m.parts.iter()).any(|p| p.is_cauldron_legacy),
+            "legacy SPO cauldron node 213 must be flagged so Mover keeps it hidden in modern mode"
+        );
     }
 
     #[test]

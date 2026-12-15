@@ -62,7 +62,7 @@ struct VertexOut {
     @location(1) uv0: vec2<f32>,
     @location(2) world: vec3<f32>,
     @location(3) normal: vec3<f32>,
-    @location(4) weight: f32,
+    @location(4) weights: vec2<f32>,
 };
 
 @vertex
@@ -73,7 +73,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.uv0 = v.uv0;
     out.world = v.position;
     out.normal = v.normal;
-    out.weight = v.weights.x;
+    out.weights = v.weights;
     return out;
 }
 
@@ -215,6 +215,41 @@ fn bubble_layer(p: vec2<f32>, t: f32, cell_scale: f32, speed: f32, seed_offset: 
     return vec4<f32>(dome, ring, grad.x, grad.y);
 }
 
+// Translucent glowing 3D witch-potion bubble rising from Bégoniax's boiling cauldron
+// (tagged by `in.weights.y > 2.5`). Composites cleanly in the blended pass OVER the
+// glowing cauldron waterline so the bubbling brew shines straight through the center.
+fn shade_potion_bubble(in: VertexOut, t: f32, n_smooth: vec3<f32>, view: vec3<f32>) -> vec4<f32> {
+    let normal = n_smooth;
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+    let rim = pow(1.0 - ndv, 2.25);
+
+    // Swirling toxic-emerald to golden-chartreuse soap-film shimmer across the bubble skin.
+    let swirl = 0.5 + 0.5 * (
+        sin(normal.x * 5.2 + normal.z * 3.8 + t * 2.4) * cos(normal.y * 4.6 - t * 1.9)
+    );
+    let irid = mix(
+        vec3<f32>(0.24, 1.15, 0.22),
+        vec3<f32>(0.92, 1.55, 0.28),
+        smoothstep(0.18, 0.85, swirl),
+    );
+    let core_tint = vec3<f32>(0.18, 0.72, 0.14);
+
+    // Dual crisp glossy wet specular highlights (overhead key + warm hearth bounce).
+    let key_dir = normalize(vec3<f32>(0.26, 0.20, 0.94));
+    let fill_dir = normalize(vec3<f32>(-0.48, -0.34, 0.81));
+    let spec_key = pow(max(dot(normal, normalize(key_dir + view)), 0.0), 220.0) * 2.6
+        + pow(max(dot(normal, normalize(key_dir + view)), 0.0), 36.0) * 0.26;
+    let spec_fill = pow(max(dot(normal, normalize(fill_dir + view)), 0.0), 110.0) * 0.95;
+
+    let fade = clamp(in.color.a, 0.0, 1.0);
+    let alpha = clamp((0.20 + 0.74 * rim + clamp(spec_key * 0.28, 0.0, 0.35)) * fade, 0.0, 0.96);
+    var rgb = mix(core_tint, irid, 0.38 + 0.62 * rim) * (0.72 + 0.55 * rim);
+    rgb += vec3<f32>(0.92, 1.48, 0.62) * spec_key + vec3<f32>(1.15, 0.92, 0.42) * spec_fill;
+    var out_rgb = rgb * alpha;
+    out_rgb = mix(out_rgb, fog_tint(in.world) * alpha, fog_amount(in.world));
+    return vec4<f32>(out_rgb, alpha);
+}
+
 fn shade_acid(
     in: VertexOut,
     t: f32,
@@ -228,8 +263,14 @@ fn shade_acid(
     below: f32,
     thickness: f32,
 ) -> vec4<f32> {
+    if (in.weights.y > 2.5) {
+        return shade_potion_bubble(in, t, n_smooth, view);
+    }
     let base_col = material.water.rgb;
     let drift = flow * 0.45 + vec2<f32>(0.22, -0.15);
+    // 3D animated cauldron meshes encode height crest/trough contrast around 1.0 in `weights.y`
+    // (standard flat acid pools carry `weights.y == 1.0` -> `boil_crest == 0.0`).
+    let boil_crest = clamp(in.weights.y - 1.0, -0.45, 1.35);
 
     // Smooth triplanar blend so both horizontal pools (Knaaren acid, cauldron top)
     // and steep 3D curved splashes/thrown potion globs (`Swamp_60` `sfx/bouillasse.gf`)
@@ -277,27 +318,31 @@ fn shade_acid(
         bubble_grad = mix(bubble_grad, b_side.zw * 0.48, side_w);
     }
 
-    // Perturbed viscous acid normal combining smooth mesh curvature, GPU ripples, waves, and bubble domes.
+    // Perturbed viscous acid normal combining smooth 3D animated curvature, GPU ripples, waves, and bubble domes.
     let flat_pert = vec3<f32>(-(slope * 0.85 + bubble_grad), 0.0);
     let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_smooth.z) > 0.92);
     let t_ax = normalize(cross(up_ref, n_smooth));
     let b_ax = cross(n_smooth, t_ax);
     let curved_pert = t_ax * (-bubble_grad.x) + b_ax * (-bubble_grad.y);
-    let normal = normalize(mix(n_geo, n_smooth, 0.85) + mix(flat_pert, curved_pert, side_w));
+    let normal = normalize(mix(n_geo, n_smooth, 0.88) + mix(flat_pert, curved_pert, side_w));
     let ndv = clamp(dot(normal, view), 0.0, 1.0);
     let fresnel = clamp(0.08 + 0.72 * pow(1.0 - ndv, 3.2), 0.08, 0.80);
 
-    // Glossy toxic highlight on ripples, waves, and bubble domes.
+    // Glossy toxic highlights (overhead key + secondary warm bounce so 3D boil domes gleam dynamically).
     let light_dir = normalize(vec3<f32>(0.24, 0.18, 0.95));
-    let half_v = normalize(light_dir + view);
-    let ndh = max(dot(normal, half_v), 0.0);
-    let spec = pow(ndh, 96.0) * (0.75 + dome * 1.4) + pow(ndh, 22.0) * 0.18;
+    let bounce_dir = normalize(vec3<f32>(-0.46, -0.32, 0.83));
+    let ndh = max(dot(normal, normalize(light_dir + view)), 0.0);
+    let ndh2 = max(dot(normal, normalize(bounce_dir + view)), 0.0);
+    let crest_pos = max(boil_crest, 0.0);
+    let spec = pow(ndh, 110.0) * (0.68 + dome * 1.15 + crest_pos * 0.55)
+        + pow(ndh, 24.0) * (0.13 + crest_pos * 0.08)
+        + pow(ndh2, 64.0) * (0.22 + crest_pos * 0.25);
 
     // Rich dark-jade depths -> vivid radioactive emerald -> incandescent chartreuse veins.
-    let deep_col = base_col * vec3<f32>(0.10, 0.24, 0.12);
-    let mid_col = base_col * vec3<f32>(0.65, 1.05, 0.45);
-    let glow_col = vec3<f32>(0.76, 1.45, 0.18);
-    let foam_col = vec3<f32>(0.92, 1.55, 0.38);
+    let deep_col = base_col * vec3<f32>(0.08, 0.22, 0.10);
+    let mid_col = base_col * vec3<f32>(0.52, 0.92, 0.34);
+    let glow_col = vec3<f32>(0.58, 1.24, 0.14);
+    let foam_col = vec3<f32>(0.78, 1.38, 0.28);
 
     // Rapid opaque extinction: completely hides canyon floors & submerged platform legs!
     let depth_fade = 1.0 - exp(-thickness / 0.24);
@@ -305,17 +350,24 @@ fn shade_acid(
     let shore_froth = shore_edge * smoothstep(0.28, 0.72, swirl + veins * 0.45);
 
     var rgb = mix(deep_col, mid_col, smoothstep(0.18, 0.82, swirl));
-    rgb = mix(rgb, glow_col, clamp(veins * 0.68 + shore_edge * 0.55, 0.0, 0.92));
+    // Sculpt 3D geometry troughs deeper and illuminate raised 3D boil blisters from within
+    // without blowing out the cauldron center into flat white-yellow bloom.
+    let trough = clamp(-boil_crest * 1.35, 0.0, 0.66);
+    rgb = mix(rgb, deep_col * 0.52, trough);
+    // Directional 3D wave slope shading makes heaving domes and craters read crisply in 3D.
+    let slope_lit = clamp(0.76 + dot(n_smooth, light_dir) * 0.32 + dot(n_smooth, bounce_dir) * 0.14, 0.56, 1.24);
+    rgb *= mix(1.0, slope_lit, clamp(abs(boil_crest) * 1.8 + 0.35 * step(0.01, abs(boil_crest)), 0.0, 1.0));
+    rgb = mix(rgb, glow_col, clamp(veins * 0.56 + shore_edge * 0.44 + crest_pos * 0.22, 0.0, 0.86));
 
-    // Subsurface glow inside raised bubble domes + popping acid rings + GPU ripple wakes!
-    let dome_glow = dome * (0.55 + 0.45 * (1.0 - ndv));
-    let ripple_glow = smoothstep(0.03, 0.22, ripple) * 0.95;
-    rgb += glow_col * (dome_glow * 0.58 + ripple_glow * 0.65);
-    rgb = mix(rgb, foam_col, clamp(pop_ring * 0.65 + shore_froth * 0.72, 0.0, 0.90));
+    // Subsurface glow inside raised 2D/3D bubble domes + popping acid rings + GPU ripple wakes!
+    let dome_glow = dome * (0.48 + 0.40 * (1.0 - ndv)) + crest_pos * (0.28 + 0.34 * (1.0 - ndv));
+    let ripple_glow = smoothstep(0.03, 0.22, ripple) * 0.85;
+    rgb += glow_col * (dome_glow * 0.44 + ripple_glow * 0.52);
+    rgb = mix(rgb, foam_col, clamp(pop_ring * 0.58 + shore_froth * 0.62 + smoothstep(0.68, 1.28, crest_pos) * 0.22, 0.0, 0.86));
 
     // Subtle green-tinted Fresnel sheen + specular highlights on bubbles and waves.
-    let refl_tint = max(camera.fog_color.rgb * 0.45, vec3<f32>(0.08, 0.20, 0.08)) + vec3<f32>(0.08, 0.28, 0.06);
-    rgb = mix(rgb, refl_tint, fresnel * 0.38) + vec3<f32>(0.88, 1.35, 0.48) * spec;
+    let refl_tint = max(camera.fog_color.rgb * 0.42, vec3<f32>(0.06, 0.18, 0.06)) + vec3<f32>(0.06, 0.24, 0.05);
+    rgb = mix(rgb, refl_tint, fresnel * 0.34) + vec3<f32>(0.78, 1.22, 0.40) * spec;
 
     // Fully opaque almost immediately away from the 2cm shoreline feather so nothing
     // underneath (canyon floors, submerged geometry) ever peeks through; curved 3D
@@ -715,7 +767,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             below = max(dot(n_geo, in.world - behind), 0.0);
         }
     }
-    let edge_mask = smoothstep(0.02, 0.35, in.weight);
+    let edge_mask = smoothstep(0.02, 0.35, in.weights.x);
     if (edge_mask <= 0.002) {
         discard;
     }

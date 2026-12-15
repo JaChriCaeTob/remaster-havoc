@@ -241,6 +241,190 @@ pub fn sorcerer_bubbles(
     }
 }
 
+/// Emits real 3D dynamic effects above our custom boiling cauldron waterline:
+/// 1. Rising translucent glowing emerald-chartreuse 3D potion bubbles (geodesic spheres
+///    tagged with `weights.y = 3.0` for `water.wgsl`'s `shade_potion_bubble`) that bud
+///    from the brew, wobble lazily upward, and pop cleanly.
+/// 2. Glossy glowing 3D potion splash droplets launching in parabolic arcs directly out
+///    of each of the 7 3D boiling blisters at the exact moment it bursts (`CAULDRON_POP_U`).
+/// 3. Soft swirling emerald-lime cauldron steam wisps drifting gently above the brew.
+#[allow(clippy::too_many_arguments)]
+pub fn cauldron_effects(
+    center: Vec3,
+    radius: f32,
+    elapsed: f32,
+    water_material: usize,
+    steam_material: usize,
+    eye: Vec3,
+    right: Vec3,
+    up: Vec3,
+    vertices: &mut Vec<Vertex>,
+    draws: &mut Vec<PosedDraw>,
+) {
+    let emit_sphere = |pos: Vec3, radii: Vec3, subdivisions: u32, weight_y: f32, alpha: f32, vertices: &mut Vec<Vertex>, draws: &mut Vec<PosedDraw>| {
+        let (sv, sn, sc) = smooth_ellipsoid(pos, radii, subdivisions);
+        let start = vertices.len() as u32;
+        for (vi, uv0, uv1) in sc {
+            let p = sv[vi as usize];
+            let n = sn[vi as usize];
+            vertices.push(Vertex {
+                position: p.into(),
+                color: [1.0, 1.0, 1.0, alpha],
+                uv0,
+                uv1,
+                weights: [1.0, weight_y],
+                wind: [0.0; 4],
+                normal: n.into(),
+            });
+        }
+        let end = vertices.len() as u32;
+        if end > start {
+            draws.push(PosedDraw {
+                material: water_material,
+                vertices: start..end,
+                center: pos,
+                lo: pos - radii,
+                hi: pos + radii,
+                force_double_sided: false,
+            });
+        }
+    };
+
+    // 1. Synchronized 3D pop-splash droplets erupting out of every bursting 3D boil blister.
+    let domes = super::level::cauldron_dome_states(radius, elapsed);
+    for d in &domes {
+        if d.u < super::level::CAULDRON_POP_U || d.u > super::level::CAULDRON_POP_U + 0.34 {
+            continue;
+        }
+        let p = ((d.u - super::level::CAULDRON_POP_U) / 0.34).clamp(0.0, 1.0);
+        let origin = center + Vec3::new(d.dx, d.dy, 0.14);
+        for k in 0..4u32 {
+            let h = d.cycle_id.wrapping_mul(2654435761) ^ k.wrapping_mul(2246822519);
+            let ang = ((h & 0xffff) as f32 / 65535.0) * std::f32::consts::TAU;
+            let spd_xy = 0.75 + (((h >> 16) & 0xff) as f32 / 255.0) * 1.15;
+            let peak_z = 0.65 + (((h >> 24) & 0xff) as f32 / 255.0) * 0.95;
+            let arc_z = 4.0 * peak_z * p * (1.0 - p);
+            let pos = origin + Vec3::new(ang.cos() * spd_xy * p, ang.sin() * spd_xy * p, arc_z);
+            let r = (0.065 + 0.045 * (1.0 - p)) * (1.0 - (p * 1.15 - 0.15).max(0.0).powi(3));
+            if r > 0.015 {
+                let stretch = 1.0 + 0.35 * (1.0 - 2.0 * p).abs();
+                emit_sphere(pos, Vec3::new(r, r, r * stretch), 1, 1.80, 1.0, vertices, draws);
+            }
+        }
+    }
+
+    // 2. Rising glossy translucent 3D emerald potion bubbles floating upward from the brew.
+    const BUBBLE_COUNT: usize = 12;
+    for i in 0..BUBBLE_COUNT {
+        let seed = ((i as u32).wrapping_add(1)).wrapping_mul(747796405).wrapping_add(2891336453);
+        let speed = 0.20 + ((seed & 0xff) as f32 / 255.0) * 0.14;
+        let phase = (((seed >> 8) & 0xffff) as f32) / 65535.0;
+        let cyc = elapsed * speed + phase;
+        let id = cyc.floor() as u32;
+        let u = cyc.fract();
+
+        let h1 = (id.wrapping_mul(1664525) ^ seed).wrapping_mul(2246822519);
+        let h2 = h1.rotate_left(11).wrapping_mul(2654435761);
+        let ang = ((h1 & 0xffff) as f32 / 65535.0) * std::f32::consts::TAU;
+        let r_frac = 0.10 + (((h2 & 0xffff) as f32 / 65535.0).sqrt()) * 0.68;
+        let base_r = 0.13 + (((h1 >> 16) & 0xff) as f32 / 255.0) * 0.18;
+        let max_h = 2.4 + (((h2 >> 16) & 0xff) as f32 / 255.0) * 4.4;
+
+        // Smooth grow-in out of the brew (0..0.14), gentle drift upward, brief swell & clean pop (0.88..1.0).
+        let grow = (u / 0.14).clamp(0.0, 1.0);
+        let grow_s = grow * grow * (3.0 - 2.0 * grow);
+        let pop_fade = 1.0 - ((u - 0.88) / 0.12).clamp(0.0, 1.0);
+        let alpha = grow_s * pop_fade;
+        if alpha <= 0.02 {
+            continue;
+        }
+        let wobble_t = elapsed * (2.6 + (i as f32) * 0.21) + phase * std::f32::consts::TAU;
+        let drift_x = ang.cos() * r_frac * radius + wobble_t.sin() * 0.28 * u;
+        let drift_y = ang.sin() * r_frac * radius + (wobble_t * 0.83).cos() * 0.28 * u;
+        let z = 0.05 + u.powf(0.92) * max_h;
+        let r = base_r * (0.45 + 0.65 * grow_s) * (1.0 + 0.14 * (1.0 - pop_fade));
+        let squash = 1.0 + 0.09 * (wobble_t * 1.4).sin();
+        let radii = Vec3::new(r * squash, r * squash, r / squash);
+        emit_sphere(center + Vec3::new(drift_x, drift_y, z), radii, 2, 3.0, alpha, vertices, draws);
+    }
+
+    // 3. Swirling luminous emerald cauldron steam wisps rising above the brew.
+    const STEAM_COUNT: usize = 16;
+    let steam_start = vertices.len() as u32;
+    let mut s_sum = Vec3::ZERO;
+    let mut s_lo = Vec3::splat(f32::INFINITY);
+    let mut s_hi = Vec3::splat(f32::NEG_INFINITY);
+    for i in 0..STEAM_COUNT {
+        let seed = ((i as u32).wrapping_add(17)).wrapping_mul(2654435761);
+        let speed = 0.14 + ((seed & 0xff) as f32 / 255.0) * 0.08;
+        let phase = (i as f32) / STEAM_COUNT as f32;
+        let cyc = elapsed * speed + phase;
+        let id = cyc.floor() as u32;
+        let u = cyc.fract();
+
+        let h1 = (id.wrapping_mul(1103515245) ^ seed).wrapping_mul(2246822519);
+        let ang0 = ((h1 & 0xffff) as f32 / 65535.0) * std::f32::consts::TAU;
+        let rad0 = radius * (0.08 + (((h1 >> 16) & 0xff) as f32 / 255.0) * 0.52);
+        // Gentle rising spiral vortex curl above the cauldron mouth.
+        let swirl_ang = ang0 + u * 1.35 + (elapsed * 0.45 + phase * 6.28).sin() * 0.25;
+        let rad = rad0 * (1.0 - 0.15 * u) + u * 0.65;
+        let pos = center + Vec3::new(swirl_ang.cos() * rad, swirl_ang.sin() * rad, 0.45 + u * 6.2);
+
+        let fade_in = (u / 0.22).clamp(0.0, 1.0);
+        let fade_out = 1.0 - ((u - 0.35) / 0.65).clamp(0.0, 1.0);
+        let alpha = fade_in * fade_in * fade_out * fade_out * 0.085;
+        if alpha <= 0.002 {
+            continue;
+        }
+        let size = 1.15 + u * 1.85;
+        let spin = (phase * 6.283 + elapsed * (0.28 + (i % 3) as f32 * 0.10)) * if i % 2 == 0 { 1.0 } else { -1.0 };
+        let (sn, cs) = spin.sin_cos();
+        let a = (right * cs + up * sn) * size;
+        let mut b = (-right * sn + up * cs) * size;
+        if a.cross(b).dot(eye - pos) < 0.0 {
+            b = -b;
+        }
+        let col = [0.36, 0.96, 0.18, alpha];
+        let corner = |p: Vec3, uv: [f32; 2]| Vertex {
+            position: p.into(),
+            color: col,
+            uv0: uv,
+            uv1: uv,
+            weights: [1.0; 2],
+            wind: [0.0; 4],
+            normal: [0.0; 3],
+        };
+        let tl = pos - a + b;
+        let tr = pos + a + b;
+        let bl = pos - a - b;
+        let br = pos + a - b;
+        for q in [tl, tr, bl, br] {
+            s_lo = s_lo.min(q);
+            s_hi = s_hi.max(q);
+        }
+        s_sum += pos * 6.0;
+        vertices.extend([
+            corner(tl, [0.0, 0.0]),
+            corner(bl, [0.0, 1.0]),
+            corner(br, [1.0, 1.0]),
+            corner(tl, [0.0, 0.0]),
+            corner(br, [1.0, 1.0]),
+            corner(tr, [1.0, 0.0]),
+        ]);
+    }
+    let steam_end = vertices.len() as u32;
+    if steam_end > steam_start {
+        draws.push(PosedDraw {
+            material: steam_material,
+            vertices: steam_start..steam_end,
+            center: s_sum / (steam_end - steam_start) as f32,
+            lo: s_lo,
+            hi: s_hi,
+            force_double_sided: true,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +490,33 @@ mod tests {
                 }
                 let face_n = (p[1] - p[0]).cross(p[2] - p[0]);
                 assert!(face_n.dot(n_avg) > 0.0, "triangles must be CCW outward-wound");
+            }
+        }
+    }
+
+    #[test]
+    fn cauldron_effects_emit_bubbles_droplets_and_steam_above_waterline() {
+        let (mut vertices, mut draws) = (Vec::new(), Vec::new());
+        let center = Vec3::new(-0.47, 1.05, 3.82);
+        let eye = Vec3::new(9.4, -9.6, 10.4);
+        cauldron_effects(center, 5.08, 1.45, 77, 78, eye, Vec3::X, Vec3::Z, &mut vertices, &mut draws);
+        let water_draws: Vec<_> = draws.iter().filter(|d| d.material == 77).collect();
+        let steam_draws: Vec<_> = draws.iter().filter(|d| d.material == 78).collect();
+        assert!(!water_draws.is_empty(), "must emit rising 3D potion bubbles / splash droplets");
+        assert_eq!(steam_draws.len(), 1, "must batch soft cauldron steam wisps into one draw");
+        // Rising bubbles must be tagged with `weights.y > 2.5` for translucent bubble shading.
+        let has_translucent_bubble = water_draws.iter().any(|d| {
+            vertices[d.vertices.start as usize..d.vertices.end as usize]
+                .iter()
+                .all(|v| v.weights[1] > 2.5)
+        });
+        assert!(has_translucent_bubble, "rising 3D cauldron bubbles must tag weights.y > 2.5");
+        // Every emitted 3D bubble & droplet sphere must have CCW outward winding.
+        for d in water_draws {
+            for tri in vertices[d.vertices.start as usize..d.vertices.end as usize].chunks_exact(3) {
+                let p: Vec<Vec3> = tri.iter().map(|v| Vec3::from(v.position)).collect();
+                let n_avg: Vec3 = tri.iter().map(|v| Vec3::from(v.normal)).sum();
+                assert!((p[1] - p[0]).cross(p[2] - p[0]).dot(n_avg) > 0.0, "cauldron 3D sphere must wind CCW outward");
             }
         }
     }
