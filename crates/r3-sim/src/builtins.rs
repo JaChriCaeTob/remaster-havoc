@@ -615,9 +615,13 @@ impl World {
                 let kind = arg(0).int();
                 // Lock-on reticle effects (`10005` outer ring, `10033` inner
                 // crosshair): Rayman's script also emits them for passive
-                // pre-targets (`Perso_152`), so gate rendering to active
-                // strafe lock-on (`Perso_147`).
-                if matches!(kind, 10005 | 10033) && self.lock_target_position().is_none() {
+                // pre-targets (`Perso_152`). Gate to active strafe lock-on
+                // (`Perso_147`) OR while carrying an object (`Perso_167`, e.g.
+                // a plum aimed at a `NIK_mPlumMagnet` or throw target).
+                if matches!(kind, 10005 | 10033)
+                    && self.lock_target_position().is_none()
+                    && !self.is_carrying_object()
+                {
                     return Value::Void;
                 }
                 if !self.effects.launch(kind, arg(1).vector(), arg(2).vector(), arg(3).ptr(), arg(4).float()) {

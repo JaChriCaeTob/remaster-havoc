@@ -333,7 +333,33 @@ impl Effects {
 
         // 3D energy beams (`LaunchAGO(2021)` Hoodsorcerer protection beam + shield,
         // `LaunchAGO(2026)` Teensy Ghost awakening beam, `LaunchAGO(10020)` LockJaw
-        // electric tether): refreshed every tick while active.
+        // electric tether, `LaunchAGO(10999)` LockJaw blue-suit flying fist chain):
+        // refreshed every tick while active.
+        if kind == 10999 {
+            let handle = self.alloc_handle();
+            // `YAM_Poing` `macro@fix:0x0f9068` passes `value = -1` for the left
+            // fist and `+1` for the right fist; encode the hand slot in `width`'s
+            // sign so both chains update independently without stacking.
+            let left_hand = value < 0.0;
+            self.beams.retain(|b| !(b.kind == 10999 && (b.width < 0.0) == left_hand));
+            // On frame 0 (`Int_44 == 0`), `YAM_Poing` passes `vec(0, 0, 0)` as a
+            // chain-init reset; do not draw a chain segment to the world origin.
+            if direction.length_squared() >= 1e-4 {
+                if self.beams.len() >= 96 {
+                    self.beams.remove(0);
+                }
+                self.beams.push(BeamEffect {
+                    handle,
+                    kind: 10999,
+                    start: position,
+                    end: direction,
+                    material,
+                    width: if left_hand { -0.22 } else { 0.22 },
+                    ttl: 0.055,
+                });
+            }
+            return true;
+        }
         if matches!(kind, 2021 | 2026 | 10020) {
             let handle = self.alloc_handle();
             if self.beams.len() >= 96 {
@@ -1013,6 +1039,57 @@ impl Effects {
             }
             let dir = delta / dist;
             let [perp_a, perp_b] = across(dir);
+            let width = b.width.abs();
+            if b.kind == 10999 {
+                // Blue-suit LockJaw flying fist chain (`YAM_Poing` `macro@fix:0x0f9068`):
+                // curved metallic chain with slight gravity sag and whip motion,
+                // UV-tiled per chain link without scrolling so links stay anchored.
+                let segs = (dist / 0.75).ceil().clamp(4.0, 24.0) as usize;
+                let hand_phase = if b.width < 0.0 { -1.2 } else { 1.2 };
+                let sag_amp = 0.22 * (dist / 10.0).clamp(0.15, 1.3);
+                let mut pts = Vec::with_capacity(segs + 1);
+                for i in 0..=segs {
+                    let frac = i as f32 / segs as f32;
+                    let mut p = b.start.lerp(b.end, frac);
+                    if i > 0 && i < segs {
+                        let env = (frac * std::f32::consts::PI).sin();
+                        let whip = (self.elapsed * 15.0 - frac * 8.0 + hand_phase).sin() * 0.10 * env;
+                        p += perp_a * whip - Vec3::Z * (sag_amp * env);
+                    }
+                    pts.push(p);
+                }
+                let tiles = (dist * 1.65).max(1.0);
+                for i in 0..segs {
+                    let p0 = pts[i];
+                    let p1 = pts[i + 1];
+                    let mid = (p0 + p1) * 0.5;
+                    let half = (p1 - p0) * 0.5;
+                    if half.length_squared() < 1e-8 {
+                        continue;
+                    }
+                    let v0 = (i as f32 / segs as f32) * tiles;
+                    let v1 = ((i + 1) as f32 / segs as f32) * tiles;
+                    out.push(Sprite {
+                        material: b.material,
+                        look: TrailLook::Beam,
+                        position: mid,
+                        size: width,
+                        axes: [half, perp_a],
+                        color: [0.88, 0.94, 1.0, 0.98],
+                        uv: [0.0, v0, 1.0, v1],
+                    });
+                    out.push(Sprite {
+                        material: b.material,
+                        look: TrailLook::Beam,
+                        position: mid,
+                        size: width * 0.42,
+                        axes: [half, perp_a],
+                        color: [0.55, 0.90, 1.0, 0.72],
+                        uv: [0.0, v0, 1.0, v1],
+                    });
+                }
+                continue;
+            }
             let segs = if b.kind == 10020 { 1 } else { (dist / 2.2).ceil().clamp(4.0, 14.0) as usize };
             let mut pts = Vec::with_capacity(segs + 1);
             for i in 0..=segs {
@@ -1420,5 +1497,26 @@ mod tests {
         let sp = eb.sprites();
         assert!(sp.iter().any(|s| s.look == TrailLook::Beam), "2021 must emit Beam ribbon segments");
         assert!(sp.iter().any(|s| s.look == TrailLook::Across && s.position.x > 11.0), "2021 must emit target shield halo");
+    }
+
+    #[test]
+    fn lockjaw_fist_chain_10999_tracks_both_hands_and_ignores_origin_init() {
+        let mut e = Effects::default();
+        let mat = Ptr::new(r3_data::level::memory::FileId::Fix, 0xfc644);
+        // Frame 0 init (`direction == Vec3::ZERO`) must be accepted without drawing to origin.
+        assert!(e.launch(10999, Vec3::new(5.0, 5.0, 2.0), Vec3::ZERO, Some(mat), -1.0));
+        assert!(e.beams.is_empty());
+        // Active left (-1) and right (+1) flying fists draw independent chain beams.
+        assert!(e.launch(10999, Vec3::new(5.0, 5.0, 2.0), Vec3::new(13.0, 5.0, 2.0), Some(mat), -1.0));
+        assert!(e.launch(10999, Vec3::new(5.0, 6.0, 2.0), Vec3::new(11.0, 6.0, 2.0), Some(mat), 1.0));
+        assert_eq!(e.beams.len(), 2);
+        // Refreshing the left fist replaces only the left slot.
+        assert!(e.launch(10999, Vec3::new(5.0, 5.0, 2.0), Vec3::new(15.0, 5.0, 2.0), Some(mat), -1.0));
+        assert_eq!(e.beams.len(), 2);
+        let sp = e.sprites();
+        assert!(sp.iter().any(|s| s.look == TrailLook::Beam && s.position.x > 13.0));
+        // Expires cleanly once launches stop.
+        e.update(0.1);
+        assert!(e.beams.is_empty());
     }
 }

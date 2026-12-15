@@ -329,6 +329,52 @@ impl MixerState {
             }
         }
 
+        // One-shot SFX per-actor retrigger / polyphony guard (matching DARE's
+        // per-actor resource limits): scripts like `NIK_mPlum` fire bounce SFX
+        // on every ground-contact tick during a 200ms settle window. Suppress
+        // identical re-triggers within 110ms on the same actor and cap active
+        // overlapping copies so rapid bounces never stack and clip loudly.
+        if voice.category == SoundCategory::Sound && !voice.loop_playlist && voice.actor.is_some() {
+            let mut same_count = 0usize;
+            let mut oldest_idx = None;
+            let mut too_soon = false;
+            for (idx, v) in self.voices.iter().enumerate() {
+                if v.category == SoundCategory::Sound
+                    && !v.loop_playlist
+                    && !v.is_fading_out()
+                    && !v.paused
+                    && v.actor == voice.actor
+                    && (v.event_id == voice.event_id || v.target_uuid == voice.target_uuid)
+                {
+                    let elapsed_s = if v.segment_idx == 0 {
+                        let rate = v.playlist.first().map_or(48_000.0, |s| s.audio.sample_rate.max(1) as f32);
+                        v.cursor as f32 / rate
+                    } else {
+                        1.0
+                    };
+                    if elapsed_s < 0.11 {
+                        too_soon = true;
+                        break;
+                    }
+                    same_count += 1;
+                    if oldest_idx.is_none() {
+                        oldest_idx = Some(idx);
+                    }
+                }
+            }
+            if too_soon {
+                if let Ok(mut map) = self.in_flight.try_lock() {
+                    map.remove(&handle);
+                }
+                return;
+            }
+            if same_count >= 2 {
+                if let Some(idx) = oldest_idx {
+                    self.voices[idx].start_fade_out(0.03);
+                }
+            }
+        }
+
         if self.voices.len() >= MAX_VOICES {
             // Drop the oldest non-music SFX voice.
             if let Some(idx) = self
@@ -1272,6 +1318,35 @@ mod tests {
         mixer.add_voice(make_loop(10));
         mixer.add_voice(make_loop(11));
         assert_eq!(mixer.voices.iter().filter(|v| v.event_id == 0x460002).count(), 1);
+
+        // Rapid same-actor one-shot SFX spam (e.g. plum bouncing on every tick
+        // while settling) must not stack overlapping voices within 110ms.
+        let make_bounce = |handle: i32| Voice {
+            handle,
+            event_id: 0x370008,
+            target_uuid: (3, 0x370008),
+            category: SoundCategory::Sound,
+            actor: Some(9),
+            position: None,
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment { wav_uuid: (3, 0x370008), audio: test_tone(48000, 24000, 10000), gain_linear: 1.0, looping: false }],
+            segment_idx: 0,
+            loop_playlist: false,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 300.0,
+            paused: false,
+        };
+        mixer.add_voice(make_bounce(12));
+        mixer.add_voice(make_bounce(13));
+        mixer.add_voice(make_bounce(14));
+        assert_eq!(mixer.voices.iter().filter(|v| v.event_id == 0x370008).count(), 1);
+        // After > 110ms (6000 frames @ 48 kHz), a genuine follow-up bounce plays normally.
+        let mut bounce_buf = vec![0.0f32; 6000 * 2];
+        mixer.mix_into(&mut bounce_buf, 2);
+        mixer.add_voice(make_bounce(15));
+        assert_eq!(mixer.voices.iter().filter(|v| v.event_id == 0x370008).count(), 2);
 
         // Pausing all requests must pause existing voices while letting newly
         // started sounds (like Teensie locket SFX/jingles) play normally.

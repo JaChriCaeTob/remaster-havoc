@@ -215,11 +215,12 @@ impl World {
                 let (a, b) = (arg(0).vector().normalize_or_zero(), arg(1).vector().normalize_or_zero());
                 Value::Float(a.dot(b))
             }
-            // Rebound velocity off a surface normal with restitution factor `k`:
-            // `v - (1 + k) * dot(v, n) * n` (k=0 slides, k=1 reflects).
+            // Rebound velocity off a surface normal with restitution factor `k`
+            // (`Rayman3.exe` `0x4d7910`): `k * (v - 2 * dot(v, n) * n)` so both
+            // normal and tangential components damp by `k` on every bounce.
             "ComputeRebondVector" => {
                 let (v, n, k) = (arg(0).vector(), arg(1).vector().normalize_or_zero(), arg(2).float());
-                Value::Vector(if n == Vec3::ZERO { v } else { v - (1.0 + k) * v.dot(n) * n })
+                Value::Vector(if n == Vec3::ZERO { v * k } else { (v - 2.0 * v.dot(n) * n) * k })
             }
             // Vector from point `p` to the closest point on segment `[a, b]`.
             "VecteurPointSegment" => {
@@ -490,13 +491,20 @@ impl World {
                 }
             }
             "SetPersoAtModulePosition" | "BatchSetPersoAtModulePosition" => {
-                // `target.(SetPersoAtModulePosition(source, module))`:
-                // places `me` (`target`) at `source`'s channel `module` in world space
-                // (e.g. `Perso_167.(SetPersoAtModulePosition(MainActor, Module(0x1c)))`
-                // attaches a carried plum to Rayman's overhead carry bone).
+                // `target.(SetPersoAtModulePosition(source, module))` (`Rayman3.exe`
+                // `0x4be6b0`): copies `source`'s channel `module` world rotation and
+                // position onto `me` (e.g. Globox lifting and tilting the plum-juice
+                // barrel at `Module(0x3b)` during `globox.state101`, and Rayman's
+                // overhead carry bone `Module(0x1c)`).
                 if let (Some(source), Ok(ch)) = (self.arg_actor(args, 0), i16::try_from(arg(1).int())) {
                     if let Some(m) = self.channel_transform(source, ch) {
-                        self.actors[me].set_position(m.w_axis.truncate());
+                        let rot = rot_of(&m);
+                        self.actors[me].transform = Mat4::from_cols(
+                            rot.x_axis.extend(0.0),
+                            rot.y_axis.extend(0.0),
+                            rot.z_axis.extend(0.0),
+                            m.w_axis,
+                        );
                     }
                 }
             }

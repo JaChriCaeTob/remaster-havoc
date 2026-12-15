@@ -381,6 +381,34 @@ impl Renderer {
             self.ao.render(device, queue, encoder, size, &cam, &targets.depth, &targets.color, resolve);
         }
 
+        // Prepare 3D volumetric flames once; when crystals/bubbles are visible,
+        // also composite flames into `targets.opaque_resolved` BEFORE `crystal_pass`
+        // (while `targets.depth` still holds only opaque scene depth) so flames
+        // behind bubbles/glass are refracted with chromatic dispersion. After
+        // `crystal_pass` writes bubble front depth, the main flame draw in
+        // `level blended` automatically depth-clips behind bubbles and renders
+        // normally outside or in front of them.
+        let visible_flames = scene.visible_flames(eye);
+        let flame_draw = self.flame.prepare(device, queue, &cam, size, &targets.depth, &visible_flames);
+        if has_crystal {
+            if let Some((ref flame_group, flame_count)) = flame_draw {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("level flame refraction backdrop"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.opaque_resolved,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                self.flame.draw_bg(&mut pass, &self.camera.group, flame_group, flame_count);
+            }
+        }
+
         // faceted crystals / gems: sample `targets.opaque_resolved` for screen-space
         // refraction and write front-facet depth so additive glow auras frame them cleanly.
         if has_crystal {
@@ -425,8 +453,6 @@ impl Renderer {
 
         // blended geometry, water, and 3D volumetric flames over opaque; depth is read-only; resolves into HDR buffer
         let water_group = has_water.then(|| self.water.bind_group(device, queue, &cam, plane, size, &targets.depth));
-        let visible_flames = scene.visible_flames(eye);
-        let flame_draw = self.flame.prepare(device, queue, &cam, size, &targets.depth, &visible_flames);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("level blended"),

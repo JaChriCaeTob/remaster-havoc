@@ -1225,6 +1225,16 @@ impl World {
         (actor.active && !actor.template).then(|| actor.position())
     }
 
+    /// True while Rayman is carrying an object (e.g. a plum in `Perso_167`),
+    /// where `YLT_RaymanModel` uses soft target `Perso_152` to draw the throw
+    /// targeting icon (`LaunchAGO(10005 / 10033)`).
+    pub fn is_carrying_object(&self) -> bool {
+        let Some(main) = self.main_actor else { return false };
+        let Some(mind) = self.actors[main].mind.as_ref() else { return false };
+        let Some(ptr) = mind.vars.get(167).and_then(Value::ptr) else { return false };
+        self.actor_of(ptr).is_some_and(|a| self.actors[a].active && !self.actors[a].template)
+    }
+
     /// Which object that scripts move a scene node belongs to: the node itself
     /// or the one it is attached to.
     pub fn spo_for_node(&self, node: NodeId) -> Option<usize> {

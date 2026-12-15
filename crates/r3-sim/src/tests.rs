@@ -1530,7 +1530,7 @@ fn broad_logic_primitives_lists_math_freeze_and_recursive_spo_flags() {
     let parent_spo = ptr(0x910);
     let child_spo = ptr(0x911);
     let body = vec![
-        set(var(0), func("ComputeRebondVector", vec![vec3(1.0, 0.0, -1.0), vec3(0.0, 0.0, 1.0), real(1.0)])),
+        set(var(0), func("ComputeRebondVector", vec![vec3(4.0, 0.0, -4.0), vec3(0.0, 0.0, 1.0), real(0.75)])),
         set(var(1), func("VecteurPointSegment", vec![vec3(1.0, 2.0, 0.0), vec3(0.0, 0.0, 0.0), vec3(4.0, 0.0, 0.0)])),
         set(var(2), func("And", vec![int(13), int(7)])),
         set(var(3), func("TernEq", vec![int(5), int(5), real(2.5), real(-1.0)])),
@@ -1571,7 +1571,7 @@ fn broad_logic_primitives_lists_math_freeze_and_recursive_spo_flags() {
     w.spos.push(crate::Spo { node: 11, at: child_spo, world: Mat4::IDENTITY, rest: Mat4::IDENTITY, flags: 0, version: 0, children: Vec::new() });
 
     ticks(&mut w, 1);
-    assert_eq!(v(&w, 0, 0), Value::Vector(Vec3::new(1.0, 0.0, 1.0)));
+    assert_eq!(v(&w, 0, 0), Value::Vector(Vec3::new(3.0, 0.0, 3.0)));
     assert_eq!(v(&w, 0, 1), Value::Vector(Vec3::new(0.0, -2.0, 0.0)));
     assert_eq!(v(&w, 0, 2), Value::Int(5));
     assert_eq!(v(&w, 0, 3), Value::Float(2.5));
@@ -2104,4 +2104,28 @@ fn shoe_kart_crash_flip_hops_upward_not_underground() {
         "RelativeMoveModule +Z hop must lift Shoe Kart upward even when upside-down (got z={})",
         out.w_axis.z
     );
+}
+
+#[test]
+fn carrying_object_enables_targeting_reticle_without_strafe_lock() {
+    let body = vec![
+        proc("LaunchAGO", vec![int(10005), vec3(4.0, 5.0, 2.0), vec3(0.0, 0.0, 0.0), int(0), real(2.0)]),
+        proc("LaunchAGO", vec![int(10033), vec3(4.0, 5.0, 2.0), vec3(0.0, 0.0, 0.0), int(0), real(2.5)]),
+    ];
+    let vars = vec![DsgType::Perso; 170];
+    let m = model(vec![behavior(1, vec![body])], vec![], &vars);
+    let mut w = world(m, 1, 2, &vars, HashMap::new());
+    w.main_actor = Some(0);
+    let plum_ptr = w.actors[1].data;
+
+    // Neither strafe-locked (`Perso_147`) nor carrying (`Perso_167`): suppressed.
+    ticks(&mut w, 1);
+    assert!(w.effects.particles.is_empty(), "passive reticle must stay suppressed when not locking or carrying");
+
+    // Carrying a plum (`Perso_167` valid): targeting reticle (`10005` + `10033`) appears!
+    w.actors[0].mind.as_mut().unwrap().vars[167] = Value::Ptr(Some(plum_ptr));
+    assert!(w.is_carrying_object());
+    ticks(&mut w, 1);
+    assert!(w.effects.particles.iter().any(|p| p.kind == 10005), "outer targeting ring must show while carrying plum");
+    assert!(w.effects.particles.iter().any(|p| p.kind == 10033), "inner targeting crosshair must show while carrying plum");
 }
