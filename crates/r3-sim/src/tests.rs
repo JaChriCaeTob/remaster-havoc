@@ -2033,7 +2033,9 @@ fn set_full_perso_orientation_mode_2_levels_pitched_swimmer_and_boss_cameras() {
     assert!(w.is_camera_scripted(), "boss camera must drive viewport");
     assert!(!w.is_cutscene_skippable(), "playable bossfight must NOT show cutscene skip prompt");
 
-    // `swamp_51` / `knaar_60` style (`UByte_64 == 3`, `Boolean_29 = 1`, `Boolean_30 = 1`, `ref_axis` active).
+    // `swamp_51` / `knaar_60` style (`UByte_64 == 3`, `Boolean_29 = 1`, `Boolean_30 = 1`, `ref_axis` active):
+    // requires an active boss nearby so non-boss `Cam_ForceRefAxis` triggers (like `flash_10`'s
+    // curved-punch cart) stay in free orbit while real bossfights activate.
     let cv = &mut w.actors[1].mind.as_mut().unwrap().vars;
     cv[64] = Value::Int(3);
     cv[29] = Value::Int(1);
@@ -2041,7 +2043,14 @@ fn set_full_perso_orientation_mode_2_levels_pitched_swimmer_and_boss_cameras() {
     w.camera.forced_position_active = false;
     w.camera.forced_target_active = false;
     w.camera.forced_ref_axis_active = true;
-    assert!(w.is_boss_camera_active(), "Boolean_29/30 + ref_axis boss camera must activate");
+    assert!(!w.is_boss_camera_active(), "non-forced Boolean_29/30 + ref_axis without a boss must stay free orbit");
+    let mut boss = w.actors[0].clone();
+    boss.name = "RazoffFinal".to_owned();
+    boss.model = Some("NIN_m_RazoffFinal".to_owned());
+    boss.data = ptr(0x250);
+    w.actors.push(boss);
+    w.by_data.insert(ptr(0x250), 2);
+    assert!(w.is_boss_camera_active(), "Boolean_29/30 + ref_axis boss camera must activate when boss is active");
     assert!(w.is_camera_scripted());
     assert!(!w.is_cutscene_skippable());
 
@@ -2128,4 +2137,57 @@ fn carrying_object_enables_targeting_reticle_without_strafe_lock() {
     ticks(&mut w, 1);
     assert!(w.effects.particles.iter().any(|p| p.kind == 10005), "outer targeting ring must show while carrying plum");
     assert!(w.effects.particles.iter().any(|p| p.kind == 10033), "inner targeting crosshair must show while carrying plum");
+}
+
+#[test]
+fn custom_bit_18_destroys_actor_on_anim_end_and_spawns_swamp_83_grapple_hook() {
+    // 1. Unit check: setting bit 18 (`0x20000`, e.g. `ChangeManyCustomBits(229376, 229376)`)
+    // destroys the actor as soon as its one-shot death animation reaches its final frame.
+    let die_state = ptr(0x710);
+    let states: HashMap<_, _> = [(
+        die_state,
+        StateInfo { frames: 4.0, speed: 60.0, next: None, custom_bits: 0, mechanics: None, animation: None },
+    )]
+    .into();
+    let body = vec![proc("ChangeManyCustomBits", vec![int(229_376), int(229_376)])];
+    let mut w = world(model(vec![behavior(1, vec![body])], vec![], &[]), 1, 1, &[], states);
+    w.actors[0].state = Some(die_state);
+    ticks(&mut w, 3);
+    assert!(w.actors[0].active, "actor stays active while death animation is still playing");
+    ticks(&mut w, 2);
+    assert!(!w.actors[0].active, "custom bit 18 (0x20000) must kill actor once death animation ends");
+
+    // 2. Real-level check in `swamp_83`: when `FRG_Caggarde_A` enters its death macro
+    // (`caggarde.state12` + `229376`), it dies cleanly, triggering `FRG_Bonus_Grappin_C`
+    // to spawn and reveal `FRG_LumGrappin_C` (the missing LockJaw flying hook).
+    let Some(dir) = std::env::var_os("R3_DATA")
+        .map(std::path::PathBuf::from)
+        .or_else(r3_data::install::guess)
+        .and_then(|d| r3_data::install::data_dir(&d))
+    else {
+        return;
+    };
+    let level = r3_data::level::Level::load(&dir, "swamp_83").unwrap();
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+    let mut sw = World::new(&level, ai, &chars);
+    ticks(&mut sw, 20);
+    let cagg = sw.find("FRG_Caggarde_A").unwrap();
+    let lum = sw.find("FRG_LumGrappin_C").unwrap();
+    assert!(!sw.actors[lum].visible(), "FRG_LumGrappin_C starts hidden before FRG_Caggarde_A dies");
+    // Place Rayman in the room next to `FRG_Caggarde_A` and enter `macro@lvl:0x4c692c`'s death
+    // state (`caggarde.state12` = `lvl:0x40d684`, 35 frames @ 30fps, next = None) + custom bits `229376`.
+    let cagg_pos = sw.actors[cagg].position();
+    if let Some(main) = sw.main_actor {
+        sw.actors[main].set_position(cagg_pos + Vec3::new(3.0, 0.0, 0.0));
+    }
+    sw.actors[cagg].state = Some(Ptr::new(r3_data::level::memory::FileId::Lvl, 0x40d684));
+    sw.actors[cagg].frame = 0.0;
+    sw.actors[cagg].action_ended = false;
+    sw.actors[cagg].custom_bits |= 229_376;
+    // 70 ticks for `caggarde.state12` (35f @ 30fps) to finish and kill `FRG_Caggarde_A`,
+    // plus ~42 ticks (700 ms) for `FRG_Bonus_Grappin_C`'s sparkle trail before revealing `FRG_LumGrappin_C`.
+    ticks(&mut sw, 140);
+    assert!(!sw.actors[cagg].active, "FRG_Caggarde_A must die via KILL_ON_ANIM_END after state12 finishes");
+    assert!(sw.actors[lum].visible(), "FRG_LumGrappin_C LockJaw flying hook must appear after FRG_Caggarde_A dies");
 }

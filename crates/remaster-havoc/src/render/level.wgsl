@@ -251,6 +251,9 @@ fn shade(in: VertexOut, t0: vec4<f32>, color: vec4<f32>) -> Shaded {
         switch material.params.y {
             // additive
             case 1u: { c = c + vec4<f32>(t1.rgb * t1.a * w, 0.0); }
+            // alpha-blended over layer 0 (e.g. crevice/detail overlays like `charact/pickup.gf`
+            // over `sfx/gold02_txy_reflect.gf` crowns or chrome armor trim)
+            case 3u: { c = vec4<f32>(mix(c.rgb, (color * t1).rgb, t1.a * w), c.a); }
             // multiply
             case 4u: { c = c * mix(vec4<f32>(1.0), vec4<f32>(t1.rgb, 1.0), t1.a * w); }
             // lightmap

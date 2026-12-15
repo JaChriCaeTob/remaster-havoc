@@ -19,6 +19,8 @@ pub struct WaterLook {
     pub color: Option<[f32; 3]>,
     /// Opaque bubbling toxic acid (e.g. Desert of the Knaaren acid pools, Bégoniax's cauldron).
     pub acid: bool,
+    /// Glowing bubbling molten lava (e.g. Hoodlum Headquarters / Factory levels).
+    pub lava: bool,
     /// Vertical enchanted liquid-mirror portal (e.g. Bégoniax's mirror in `Swamp_60`).
     pub portal: bool,
 }
@@ -103,6 +105,17 @@ pub struct BubbleLook {
     pub arcane: bool,
 }
 
+/// Gleaming reflective metallic 24k gold (e.g. Teensie Highway / Fairy Council crowns).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GoldLook {
+    /// Metallic gold reflectance tint F0 (gamma space).
+    pub color: [f32; 3],
+    /// Surface mirror polish (0..1; higher = sharper reflections & tighter highlights).
+    pub polish: f32,
+    /// Specular glint intensity multiplier.
+    pub specular: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModernLook {
     Water(WaterLook),
@@ -111,6 +124,7 @@ pub enum ModernLook {
     Crystal(CrystalLook),
     Glass(GlassLook),
     Bubble(BubbleLook),
+    Gold(GoldLook),
 }
 
 #[derive(Deserialize)]
@@ -127,6 +141,7 @@ struct Entry {
     waves: Option<f32>,
     color: Option<String>,
     acid: Option<bool>,
+    lava: Option<bool>,
     portal: Option<bool>,
     sway: Option<f32>,
     flutter: Option<f32>,
@@ -144,6 +159,7 @@ struct Entry {
     scale: Option<f32>,
     iridescence: Option<f32>,
     arcane: Option<bool>,
+    polish: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -178,6 +194,7 @@ impl ModernMaterials {
                     waves: e.waves.unwrap_or(0.5).clamp(0.0, 1.0),
                     color: e.color.as_deref().and_then(parse_color),
                     acid: e.acid.unwrap_or(false),
+                    lava: e.lava.unwrap_or(false),
                     portal: e.portal.unwrap_or(false),
                 }),
                 "foliage" => ModernLook::Foliage(FoliageLook {
@@ -221,6 +238,11 @@ impl ModernMaterials {
                     dispersion: e.dispersion.unwrap_or(0.65).clamp(0.0, 1.0),
                     specular: e.specular.unwrap_or(1.65).clamp(0.0, 4.0),
                     arcane: e.arcane.unwrap_or(false),
+                }),
+                "gold" => ModernLook::Gold(GoldLook {
+                    color: e.color.as_deref().and_then(parse_color).unwrap_or([1.0, 0.82, 0.28]),
+                    polish: e.polish.unwrap_or(0.88).clamp(0.0, 1.0),
+                    specular: e.specular.unwrap_or(1.65).clamp(0.0, 4.0),
                 }),
                 other => {
                     log::warn!("{source}: {}: unknown kind {other:?}", e.texture);
@@ -327,6 +349,12 @@ mod tests {
         }
         for tex in ["knagrott/kna_water01.gf", "knagrott/kna_waterfx.gf", "sfx/greenblob_waterfx.gf", "sfx/bouillasse.gf"] {
             assert!(matches!(builtin.get(tex), Some(ModernLook::Water(w)) if w.acid), "{tex} should be acid water");
+        }
+        for tex in ["factory/fac_fusion00.gf", "factory/fac_waterfx.gf", "factory/fac_blob02.gf", "factory/fac_red.gf", "sfx/redblood_waterfx.gf"] {
+            assert!(matches!(builtin.get(tex), Some(ModernLook::Water(w)) if w.lava), "{tex} should be molten lava");
+        }
+        for tex in ["sfx/gold02_txy_reflect.gf", "charact/gum_crown.gf"] {
+            assert!(matches!(builtin.get(tex), Some(ModernLook::Gold(_))), "{tex} should be reflective gold");
         }
         assert!(matches!(builtin.get("sfx/pink_txy_reflect.gf"), Some(ModernLook::Bubble(b)) if !b.arcane), "Globox 3D bubble should use bubble shader");
         assert!(matches!(builtin.get("sfx/shockwave.gf"), Some(ModernLook::Bubble(b)) if b.arcane), "Hoodsorcerer shield sphere should use arcane bubble shader");

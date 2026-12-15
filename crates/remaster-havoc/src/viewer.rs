@@ -924,6 +924,7 @@ fn load(
             None
         }
     };
+    data.rebuild_camera_collision();
     // the materials the scripts' effects draw with (the trails of Rayman's fist)
     let mut effect_materials: Vec<_> = data.world.as_ref().map(|w| w.ai().references().visual_materials.into_iter().collect()).unwrap_or_default();
     effect_materials.sort();

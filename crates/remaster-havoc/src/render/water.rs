@@ -457,6 +457,14 @@ mod tests {
             label: Some("ripples test"),
             source: wgpu::ShaderSource::Wgsl(include_str!("ripples.wgsl").into()),
         });
+        let _crystal = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("crystal test"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("crystal.wgsl").into()),
+        });
+        let _level = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("level test"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("level.wgsl").into()),
+        });
         let err = pollster::block_on(scope.pop());
         assert!(err.is_none(), "WGSL validation error: {err:?}");
     }

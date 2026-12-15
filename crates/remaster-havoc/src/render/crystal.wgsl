@@ -27,12 +27,14 @@ struct Camera {
 struct Material {
     scroll: vec4<f32>,
     params: vec4<u32>,
-    // Packed refractive parameters:
+    // Packed shader parameters:
     // Crystal: x=IOR, y=transparency, z=dispersion, w=specular
     // Glass:   x=IOR, y=transparency, z=bump,       w=specular
+    // Bubble:  x=IOR, y=iridescence,  z=dispersion, w=specular
+    // Gold:    rgb=24k metallic F0 tint, w=specular
     crystal: vec4<f32>,
-    // x: 0.0 = cut crystal gem, 1.0 = antique bumpy church-window glass
-    // y: spatial ripple frequency for glass mode
+    // x: 0.0 = crystal gem, 1.0 = leaded glass, 2.0 = soap/arcane bubble, 3.0 = reflective 24k gold
+    // y: spatial ripple frequency (glass) / arcane flag (bubble) / polish (gold)
     water2: vec4<f32>,
 };
 
@@ -49,6 +51,8 @@ struct CrystalPass {
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var tex0: texture_2d<f32>;
 @group(1) @binding(2) var samp0: sampler;
+@group(1) @binding(3) var tex1: texture_2d<f32>;
+@group(1) @binding(4) var samp1: sampler;
 @group(2) @binding(0) var<uniform> pass_data: CrystalPass;
 @group(2) @binding(1) var scene_bg: texture_2d<f32>;
 @group(2) @binding(2) var linear_clamp: sampler;
@@ -69,6 +73,7 @@ struct VertexOut {
     @location(1) uv0: vec2<f32>,
     @location(2) world: vec3<f32>,
     @location(3) normal: vec3<f32>,
+    @location(4) uv1: vec2<f32>,
 };
 
 @vertex
@@ -79,6 +84,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.uv0 = v.uv0;
     out.world = v.position;
     out.normal = v.normal;
+    out.uv1 = v.uv1;
     return out;
 }
 
@@ -574,6 +580,86 @@ fn shade_bubble(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) 
     return vec4<f32>(rgb, 1.0);
 }
 
+// Mode 3 (`material.water2.x >= 2.5`) — Reflective Burnished 24k Gold (crowns):
+// - Physical conductor Schlick Fresnel (`F0` = rich 24k metallic gold tint)
+// - High-contrast golden studio/sky environment reflection blended with live
+//   screen-space surrounding room reflection (`scene_bg`)
+// - Sculpted crevice AO from layer 1 (`charact/pickup.gf` when present) so carved
+//   grooves show warm bronze depth without ever crushing to black
+// - Razor-sharp HDR specular glints & beveled crown-tip edge shimmer
+fn shade_gold(in: VertexOut, view: vec3<f32>, n_geo: vec3<f32>, n_smooth: vec3<f32>) -> vec4<f32> {
+    let t0 = textureSample(tex0, samp0, in.uv0);
+    let t1 = textureSample(tex1, samp1, in.uv1);
+
+    let f0 = clamp(material.crystal.rgb, vec3<f32>(0.78, 0.54, 0.14), vec3<f32>(1.0, 0.92, 0.58));
+    let spec_strength = material.crystal.w;
+    let polish = clamp(material.water2.y, 0.15, 1.0);
+
+    // Blend smooth crown curvature with crisp geometric facet edges for jewel-like crown tips.
+    let normal = normalize(mix(n_smooth, n_geo, 0.24));
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+    let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - ndv, 4.6);
+
+    // Optional layer-1 crevice occlusion (`charact/pickup.gf` carries AO in alpha with black RGB).
+    var crevice_ao = 1.0;
+    if (material.params.x > 1u && material.params.y == 3u) {
+        let t1_luma = dot(t1.rgb, vec3<f32>(0.299, 0.587, 0.114));
+        // If layer 1 is a black AO overlay (`charact/pickup.gf`), keep sculpted warm-bronze depth
+        // (`0.56..1.0`); otherwise softly blend painted royal details (gems/trim).
+        if (t1_luma < 0.08) {
+            crevice_ao = mix(1.0, 0.56, clamp(t1.a, 0.0, 1.0));
+        }
+    }
+    // Subtle micro-variation from the source texture luminance so hammered/engraved gold breathes.
+    let tex_luma = dot(t0.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let surface_var = mix(0.88, 1.12, clamp(tex_luma, 0.0, 1.0));
+
+    // High-contrast reflective dome + live screen-space room reflection from `scene_bg`.
+    let refl_dir = reflect(-view, normal);
+    let sky_base = max(mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5), vec3<f32>(0.24, 0.26, 0.34));
+    let env_studio = studio_env(refl_dir, sky_base);
+
+    // Project reflected ray onto screen plane to pull real room colors (e.g. stained glass in flash_10).
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let refl_screen = vec2<f32>(
+        dot(refl_dir, pass_data.view_right.xyz),
+        -dot(refl_dir, pass_data.view_up.xyz),
+    );
+    let ruv = clamp(screen_uv + refl_screen * 0.24, vec2<f32>(0.01), vec2<f32>(0.99));
+    let room_refl = textureSampleLevel(scene_bg, linear_clamp, ruv, 0.0).rgb;
+    let room_luma = dot(room_refl, vec3<f32>(0.299, 0.587, 0.114));
+    let room_w = clamp(polish * 0.42 * smoothstep(0.02, 0.22, room_luma), 0.0, 0.42);
+    let env_comb = mix(env_studio, max(room_refl * 1.35, env_studio * 0.65), room_w);
+
+    // Rich metallic gold response: dark burnished amber-bronze shadows right next to gleaming gold bands.
+    let light_floor = max(in.color.rgb, vec3<f32>(0.58, 0.54, 0.46));
+    let metal_refl = env_comb * fresnel * (0.85 + 0.35 * polish) * surface_var;
+    let warm_core = f0 * vec3<f32>(0.42, 0.26, 0.06) * (0.45 + 0.55 * ndv) * light_floor;
+
+    // Multi-lobe HDR golden specular glints + sparkling beveled crown-tip ridges.
+    let key_dir = normalize(vec3<f32>(0.36, -0.24, 0.90));
+    let cam_glint1 = normalize(view + pass_data.view_up.xyz * 0.48 + pass_data.view_right.xyz * 0.32);
+    let cam_glint2 = normalize(view + pass_data.view_up.xyz * 0.26 - pass_data.view_right.xyz * 0.44);
+    let h_key = normalize(key_dir + view);
+    let h_c1 = normalize(cam_glint1 + view);
+    let h_c2 = normalize(cam_glint2 + view);
+    let exp_sharp = mix(64.0, 220.0, polish);
+    let exp_broad = mix(18.0, 48.0, polish);
+    let spec_sharp = pow(max(dot(normal, h_key), 0.0), exp_sharp) * 2.8
+        + pow(max(dot(normal, h_c1), 0.0), exp_sharp * 0.75) * 1.9
+        + pow(max(dot(normal, h_c2), 0.0), exp_sharp * 0.65) * 1.15;
+    let spec_broad = pow(max(dot(normal, h_key), 0.0), exp_broad) * 0.42
+        + pow(max(dot(normal, h_c1), 0.0), exp_broad) * 0.28;
+    let bevel = smoothstep(0.05, 0.36, 1.0 - clamp(dot(n_geo, n_smooth), 0.0, 1.0));
+    let bevel_fire = bevel * (0.28 + 0.65 * pow(max(dot(n_smooth, h_c1), 0.0), 6.0));
+    let spec_tint = mix(f0, vec3<f32>(1.0, 0.96, 0.82), 0.55);
+    let specular = spec_tint * (spec_sharp + spec_broad + bevel_fire) * spec_strength;
+
+    var rgb = (warm_core + metal_refl) * crevice_ao + specular * (0.65 + 0.35 * crevice_ao);
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
+    return vec4<f32>(rgb, 1.0);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let to_eye = camera.eye.xyz - in.world;
@@ -594,6 +680,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
+    if (material.water2.x >= 2.5) {
+        return shade_gold(in, view, n_geo, n_smooth);
+    }
     if (material.water2.x >= 1.5) {
         return shade_bubble(in, view, dist, n_smooth);
     }

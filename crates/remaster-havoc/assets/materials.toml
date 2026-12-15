@@ -187,6 +187,48 @@ clarity = 0.36
 waves = 0.52
 color = "#42e81a"
 
+# Hoodlum Headquarters / Factory levels (`fact_22`, `fact_34`, `fact_40`, `fact_50`, `fact_55`):
+# glowing churning molten lava with volcanic crust plates and popping magma bubbles
+[[material]]
+texture = "factory/fac_fusion00.gf"
+kind = "water"
+lava = true
+clarity = 0.25
+waves = 0.45
+color = "#ff3c0c"
+
+[[material]]
+texture = "factory/fac_waterfx.gf"
+kind = "water"
+lava = true
+clarity = 0.25
+waves = 0.45
+color = "#ff3008"
+
+[[material]]
+texture = "factory/fac_blob02.gf"
+kind = "water"
+lava = true
+clarity = 0.25
+waves = 0.48
+color = "#ff380a"
+
+[[material]]
+texture = "factory/fac_red.gf"
+kind = "water"
+lava = true
+clarity = 0.25
+waves = 0.42
+color = "#ff2e08"
+
+[[material]]
+texture = "sfx/redblood_waterfx.gf"
+kind = "water"
+lava = true
+clarity = 0.25
+waves = 0.48
+color = "#ff340a"
+
 # Land of the Livid Dead shallow waterfall pools & surface shimmer (moor_00, moor_30)
 [[material]]
 texture = "lande/lan_waterfx.gf"
@@ -824,3 +866,19 @@ iridescence = 1.65
 dispersion = 0.88
 specular = 1.85
 arcane = true
+
+# Teensie Highway / Fairy Council golden crowns (`LAU_mKey` / `sfx/gold02_txy_reflect.gf`)
+# and Gumsi's royal crown (`charact/gum_crown.gf`): gleaming reflective 24k metallic gold
+[[material]]
+texture = 'sfx/gold02_txy_reflect.gf'
+kind = 'gold'
+color = '#ffd646'
+polish = 0.90
+specular = 1.75
+
+[[material]]
+texture = 'charact/gum_crown.gf'
+kind = 'gold'
+color = '#f8ca42'
+polish = 0.82
+specular = 1.55

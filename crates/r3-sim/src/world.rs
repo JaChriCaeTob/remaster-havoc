@@ -84,6 +84,11 @@ pub mod custom_bits {
     pub const NO_MECHANICS: u64 = 1 << 15;
     /// Bit 17 (1-based): stop AI / brain (`0x45d8aa`).
     pub const NO_AI: u64 = 1 << 16;
+    /// Bit 18 (1-based, `0x20000`): destroy actor (`KillPerso`) as soon as its
+    /// current animation ends (`Rayman3.exe` `0x45d876` -> `0x457bd0` -> `0x449010`;
+    /// used by `Mic_mCaggarde` death `ChangeManyCustomBits(229376, 229376)` so
+    /// `FRG_Bonus_Grappin_C` spawns `FRG_LumGrappin_C` in `swamp_83`).
+    pub const KILL_ON_ANIM_END: u64 = 1 << 17;
     /// Bit 19 (1-based): stop animation when beyond `too_far` (`0x451836`).
     pub const NO_ANIM_TOO_FAR: u64 = 1 << 18;
     /// Bit 20 (1-based): stop AI when beyond `too_far` (`0x45d8b2`).
@@ -1414,6 +1419,14 @@ impl World {
         true
     }
 
+    /// Deactivates an actor (`KillPerso` / `DesactivateObject` / `KILL_ON_ANIM_END`).
+    pub(crate) fn kill_actor(&mut self, a: ActorId) {
+        self.reset_cheap_lists_of(a);
+        self.clear_camera_target_if(a);
+        self.actors[a].active = false;
+        self.sound.stop_actor(a);
+    }
+
     pub fn ai(&self) -> &Arc<Ai> {
         &self.ai
     }
@@ -1457,6 +1470,14 @@ impl World {
             }
             if self.actors[a].active && self.actors[a].cine_anim.is_none() && self.anim_enabled(a) {
                 self.advance_animation(a, dt);
+            }
+            // Match `Rayman3.exe` (`0x45d876` -> `0x457bd0` -> `0x449010`):
+            // custom bit 18 (`0x20000`) destroys the actor when its animation ends.
+            if self.actors[a].active
+                && self.actors[a].custom_bits & custom_bits::KILL_ON_ANIM_END != 0
+                && self.actors[a].action_ended
+            {
+                self.kill_actor(a);
             }
         }
         self.update_screen_visibility();

@@ -26,7 +26,7 @@ use super::cloth::{self, Cloth};
 use super::environment::{Environment, Fog};
 use super::light_pass::SceneLights;
 use super::lights::LevelLights;
-use crate::modern::{BubbleLook, ClothLook, CrystalLook, FoliageLook, GlassLook, ModernLook, ModernMaterials, WaterLook};
+use crate::modern::{BubbleLook, ClothLook, CrystalLook, FoliageLook, GlassLook, GoldLook, ModernLook, ModernMaterials, WaterLook};
 use super::texture::{AlphaUse, TextureData};
 use super::shadow::{self, ShadowFit};
 use super::wind::WindUniform;
@@ -148,14 +148,22 @@ impl MaterialData {
         }
     }
 
+    pub fn gold(&self) -> Option<GoldLook> {
+        match self.modern {
+            Some(ModernLook::Gold(g)) => Some(g),
+            _ => None,
+        }
+    }
+
     /// Whether other things can be fixed to a surface with this material
-    /// (cloth, water, crystal, glass, bubble, glows and fading cards can't hold anything).
+    /// (cloth, water, crystal, glass, bubble, gold, glows and fading cards can't hold anything).
     fn solid(&self) -> bool {
         self.cloth().is_none()
             && self.water().is_none()
             && self.crystal().is_none()
             && self.glass().is_none()
             && self.bubble().is_none()
+            && self.gold().is_none()
             && !self.reflective()
             && !self.additive
             && !self.weighted
@@ -178,6 +186,16 @@ const SHADOW_RANGE: f32 = 90.0;
 pub struct ClothPiece {
     pub cloth: Cloth,
     pub vertices: Range<u32>,
+}
+
+/// A static circular boiling cauldron liquid mesh (e.g. Bégoniax's potion in
+/// `Swamp_60`) whose 3D vertex geometry undulates and bubbles in place while
+/// keeping its rim sealed to the cauldron pot.
+pub struct BoilingSurfaceData {
+    pub vertices: Range<u32>,
+    pub node: NodeId,
+    pub center_xy: [f32; 2],
+    pub radius: f32,
 }
 
 pub struct DrawData {
@@ -256,6 +274,8 @@ pub struct LevelSceneData {
     pub flames: Vec<super::flame::FlameInstance>,
     /// Static `look_at != 0` billboard IPOs oriented toward the camera per frame.
     pub static_billboards: Vec<StaticBillboard>,
+    /// Static boiling cauldron potion surfaces animated directly in 3D geometry.
+    pub boiling_surfaces: Vec<BoilingSurfaceData>,
 }
 
 /// At most this many texture layers are drawn per material.
@@ -292,6 +312,7 @@ impl LevelSceneData {
             sorcerer_shield_material: 0,
             flames: Vec::new(),
             static_billboards: Vec::new(),
+            boiling_surfaces: Vec::new(),
         };
         let mut texture_slots = std::mem::take(&mut out.texture_slots);
         let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
@@ -437,6 +458,27 @@ impl LevelSceneData {
                     } else {
                         None
                     };
+                    let is_cauldron_potion = !initially_hidden
+                        && !flipped
+                        && (end - start) >= 60
+                        && layer0_path.starts_with("sfx/smoke00")
+                        && layer0_path.ends_with("txy.gf")
+                        && {
+                            let dx = hi.x - lo.x;
+                            let dy = hi.y - lo.y;
+                            let dz = hi.z - lo.z;
+                            dx > 3.0 && dy > 3.0 && dx < 16.0 && dy < 16.0 && dz < 3.0 && (dx / dy) > 0.75 && (dx / dy) < 1.35
+                        };
+                    if is_cauldron_potion {
+                        let center_xy = [(lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5];
+                        let radius = ((hi.x - lo.x).max(hi.y - lo.y) * 0.5).max(1.0);
+                        out.boiling_surfaces.push(BoilingSurfaceData {
+                            vertices: start..end,
+                            node: inst.node,
+                            center_xy,
+                            radius,
+                        });
+                    }
                     mirrored.push(flipped);
                     out.draws.push(DrawData {
                         vertices: start..end,
@@ -519,14 +561,25 @@ impl LevelSceneData {
         }
     }
 
+    /// Rebuilds the playing camera's collision world once `self.world` is
+    /// attached so script-moved SPOs (e.g. moving carts, lifts, doors, and
+    /// rotating switches like `flash_10`'s curved-punch gondola) are excluded
+    /// instead of leaving stale ghost walls at their rest positions.
+    pub fn rebuild_camera_collision(&mut self) {
+        self.camera_collision = self.solid_surfaces();
+    }
+
     /// The level's solid surfaces as they are drawn, for keeping the playing
     /// camera out of walls: the game's collision meshes are coarser than
-    /// what you see. Plants, glass, glows and water let the camera through;
-    /// cut-out rock and fences don't.
+    /// what you see. Plants, glass, glows, water, and script-moved SPOs let
+    /// the camera through; cut-out rock and fences don't.
     fn solid_surfaces(&self) -> CollisionWorld {
         let mut world = CollisionWorld::default();
         for d in &self.draws {
             if d.initially_hidden {
+                continue;
+            }
+            if self.world.as_ref().is_some_and(|w| w.spo_for_node(d.node).is_some()) {
                 continue;
             }
             let m = &self.materials[d.material];
@@ -536,6 +589,10 @@ impl LevelSceneData {
                 || m.reflective()
                 || m.water().is_some()
                 || m.foliage().is_some()
+                || m.glass().is_some()
+                || m.crystal().is_some()
+                || m.bubble().is_some()
+                || m.gold().is_some()
                 || m.modern.is_some_and(|l| matches!(l, ModernLook::Cloth(_)))
                 || texture.light
                 || (texture.transparent && texture.data.alpha == AlphaUse::Blend);
@@ -949,6 +1006,8 @@ pub struct LevelScene {
     modern: bool,
     /// Cloth in the wind, with the vertices it moves.
     cloths: Vec<ClothRuntime>,
+    /// Boiling cauldron liquid meshes whose 3D geometry animates each frame.
+    boiling: Vec<BoilingRuntime>,
     /// Objects of the level that scripts move.
     movers: Vec<Mover>,
     /// Posed characters, rebuilt every frame.
@@ -1148,6 +1207,153 @@ struct ClothRuntime {
     at_rest: bool,
 }
 
+struct BoilingRuntime {
+    vertices: Range<u32>,
+    rest: Vec<Vertex>,
+    live: Vec<Vertex>,
+    center_xy: [f32; 2],
+    radius: f32,
+    /// Shared-vertex group index for each vertex in `rest`/`live` so area-weighted
+    /// triangle normals average seamlessly across shared corners.
+    group_of: Vec<usize>,
+    group_count: usize,
+    at_rest: bool,
+}
+
+fn build_boiling_runtime(surface: &BoilingSurfaceData, all_vertices: &[Vertex]) -> BoilingRuntime {
+    let rest = all_vertices[surface.vertices.start as usize..surface.vertices.end as usize].to_vec();
+    let live = rest.clone();
+    let mut by_pos: HashMap<[i32; 3], usize> = HashMap::new();
+    let mut group_of = Vec::with_capacity(rest.len());
+    for v in &rest {
+        let key = [
+            (v.position[0] * 1000.0).round() as i32,
+            (v.position[1] * 1000.0).round() as i32,
+            (v.position[2] * 1000.0).round() as i32,
+        ];
+        let next = by_pos.len();
+        let g = *by_pos.entry(key).or_insert(next);
+        group_of.push(g);
+    }
+    let group_count = by_pos.len();
+    BoilingRuntime {
+        vertices: surface.vertices.clone(),
+        rest,
+        live,
+        center_xy: surface.center_xy,
+        radius: surface.radius,
+        group_of,
+        group_count,
+        at_rest: true,
+    }
+}
+
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Animates a circular cauldron potion mesh directly in 3D vertex space:
+/// pins the outer rim smoothly to the pot walls while the interior churns with
+/// heavy rolling swells, radial simmer waves, localized rising-and-popping 3D
+/// boil domes, and recomputed smooth shared-vertex normals.
+fn animate_boiling_surface(
+    rest: &[Vertex],
+    live: &mut [Vertex],
+    center_xy: [f32; 2],
+    radius: f32,
+    group_of: &[usize],
+    group_count: usize,
+    time: f32,
+) {
+    // 5 asynchronous localized 3D boil domes that swell up and collapse across the cauldron.
+    const DOMES: [(f32, f32, f32, f32); 5] = [
+        (0.42, 0.00, 0.20, 0.64),
+        (0.35, 0.23, 0.44, 0.58),
+        (0.49, 0.51, 0.34, 0.62),
+        (0.31, 0.74, 0.54, 0.52),
+        (0.46, 0.89, 0.16, 0.68),
+    ];
+    let inv_r = 1.0 / radius.max(1e-4);
+    let mut dome_states = [(0.0f32, 0.0f32, 0.0f32, 1.0f32); 5];
+    for (k, &(speed, phase, base_rad, amp)) in DOMES.iter().enumerate() {
+        let cyc = time * speed + phase;
+        let id = cyc.floor() as i32;
+        let u = cyc.fract();
+        // Deterministic per-cycle dome placement inside the cauldron interior.
+        let h1 = ((id.wrapping_mul(73856093) ^ ((k as i32 + 1).wrapping_mul(19349663))) as u32)
+            .wrapping_mul(2654435761);
+        let h2 = h1.rotate_left(13).wrapping_mul(2246822519);
+        let angle = (h1 & 0xffff) as f32 * (std::f32::consts::TAU / 65535.0);
+        let frac_r = (base_rad * 0.65 + ((h2 & 0xffff) as f32 / 65535.0) * 0.34).clamp(0.08, 0.62);
+        let dx = angle.cos() * frac_r * radius;
+        let dy = angle.sin() * frac_r * radius;
+        // Swell slowly (0..0.66), peak briefly, then pop and rebound slightly (0.66..0.96).
+        let rise = smoothstep_f32(0.0, 0.64, u).powf(1.35);
+        let pop = 1.0 - smoothstep_f32(0.66, 0.84, u);
+        let dimple = -0.22 * smoothstep_f32(0.76, 0.85, u) * (1.0 - smoothstep_f32(0.85, 0.98, u));
+        let h = amp * (rise * pop + dimple);
+        let sigma = radius * (0.14 + 0.06 * (rise * pop));
+        dome_states[k] = (dx, dy, h, 1.0 / (2.0 * sigma * sigma).max(1e-4));
+    }
+
+    for (dst, src) in live.iter_mut().zip(rest.iter()) {
+        *dst = *src;
+        let rx = src.position[0] - center_xy[0];
+        let ry = src.position[1] - center_xy[1];
+        let r_norm = (rx.hypot(ry) * inv_r).clamp(0.0, 1.0);
+        // Pin the outer circular rim firmly to the cauldron walls so no gap ever opens.
+        let rim_pin = 1.0 - smoothstep_f32(0.76, 0.99, r_norm);
+        if rim_pin <= 1e-4 {
+            continue;
+        }
+        let radial = rx.hypot(ry);
+        let swell = 0.24 * (rx * 0.62 + ry * 0.44 - time * 2.15).sin()
+            + 0.18 * (rx * -0.52 + ry * 0.78 + time * 1.72).sin()
+            + 0.14 * (radial * 1.45 - time * 3.10).sin();
+
+        let mut domes = 0.0f32;
+        for &(bx, by, bh, inv_2s2) in &dome_states {
+            let ddx = rx - bx;
+            let ddy = ry - by;
+            let d2 = ddx * ddx + ddy * ddy;
+            domes += bh * (-d2 * inv_2s2).exp();
+        }
+
+        let dz = (swell + domes) * rim_pin;
+        let slosh_x = 0.18 * rim_pin * (ry * 0.55 + time * 1.45).sin();
+        let slosh_y = 0.18 * rim_pin * (rx * 0.55 - time * 1.30).cos();
+        dst.position = [src.position[0] + slosh_x, src.position[1] + slosh_y, src.position[2] + dz];
+
+        // Gentle crest glow / trough depth accentuating the 3D boiling domes while keeping the authored texture.
+        let shade = (1.0 + dz * 0.24).clamp(0.84, 1.24);
+        dst.color = [src.color[0] * shade, src.color[1] * shade, src.color[2] * shade, src.color[3]];
+    }
+
+    // Recompute smooth area-weighted shared-vertex normals so lighting and sheen roll across the waves.
+    let mut accum = vec![Vec3::ZERO; group_count];
+    for tri in (0..live.len()).step_by(3) {
+        if tri + 2 >= live.len() {
+            break;
+        }
+        let a = Vec3::from(live[tri].position);
+        let b = Vec3::from(live[tri + 1].position);
+        let c = Vec3::from(live[tri + 2].position);
+        let n = (b - a).cross(c - a);
+        if n.length_squared() > 1e-10 {
+            accum[group_of[tri]] += n;
+            accum[group_of[tri + 1]] += n;
+            accum[group_of[tri + 2]] += n;
+        }
+    }
+    for (v, &g) in live.iter_mut().zip(group_of.iter()) {
+        let n = accum[g];
+        if n.length_squared() > 1e-10 {
+            v.normal = n.normalize().into();
+        }
+    }
+}
+
 /// The scripts run at this rate, whatever the frame rate is.
 const SIM_STEP: f32 = 1.0 / 60.0;
 /// Steps taken at most in one frame.
@@ -1171,6 +1377,12 @@ impl LevelScene {
             .map(|piece| ClothRuntime { vertices: data.vertices[piece.vertices.start as usize..piece.vertices.end as usize].to_vec(), piece, at_rest: true })
             .collect();
         let movers = Self::build_movers(&data);
+        let boiling = data
+            .boiling_surfaces
+            .iter()
+            .filter(|s| data.world.as_ref().is_none_or(|w| w.spo_for_node(s.node).is_none()))
+            .map(|s| build_boiling_runtime(s, &data.vertices))
+            .collect();
         data.vertices = Vec::new();
         let textures = data
             .textures
@@ -1217,6 +1429,7 @@ impl LevelScene {
             by_source,
             modern: true,
             cloths,
+            boiling,
             movers,
             dynamic_buffer: None,
             shadow: None,
@@ -1304,16 +1517,20 @@ impl LevelScene {
                 let scroll_mul = if self.scroll_on[i] { 1.0 } else { 0.0 };
                 let blend = blend_of(m, &self.data.textures, self.modern);
                 let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
-                let (water, water2) = match (m.water(), m.crystal(), m.glass(), m.bubble()) {
-                    (Some(w), _, _, _) => {
+                let (water, water2) = match (m.water(), m.crystal(), m.glass(), m.bubble(), m.gold()) {
+                    (Some(w), _, _, _, _) => {
                         let texture = &self.data.textures[m.layers[0].texture].data;
                         let c = w.color.or_else(|| texture.average_color()).unwrap_or([0.2, 0.3, 0.3]);
-                        ([c[0], c[1], c[2], w.clarity], [w.waves, if w.acid { 1.0 } else { 0.0 }, if w.portal { 1.0 } else { 0.0 }, 0.0])
+                        (
+                            [c[0], c[1], c[2], w.clarity],
+                            [w.waves, if w.acid { 1.0 } else { 0.0 }, if w.portal { 1.0 } else { 0.0 }, if w.lava { 1.0 } else { 0.0 }],
+                        )
                     }
-                    (None, Some(c), _, _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4]),
-                    (None, None, Some(g), _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, 0.0, 0.0]),
-                    (None, None, None, Some(b)) => ([b.ior, b.iridescence, b.dispersion, b.specular], [2.0, if b.arcane { 1.0 } else { 0.0 }, 0.0, 0.0]),
-                    (None, None, None, None) => ([0.0; 4], [0.0; 4]),
+                    (None, Some(c), _, _, _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4]),
+                    (None, None, Some(g), _, _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, 0.0, 0.0]),
+                    (None, None, None, Some(b), _) => ([b.ior, b.iridescence, b.dispersion, b.specular], [2.0, if b.arcane { 1.0 } else { 0.0 }, 0.0, 0.0]),
+                    (None, None, None, None, Some(g)) => ([g.color[0], g.color[1], g.color[2], g.specular], [3.0, g.polish, 0.0, 0.0]),
+                    (None, None, None, None, None) => ([0.0; 4], [0.0; 4]),
                 };
                 let wind = match m.foliage() {
                     Some(f) if self.modern => [f.sway, f.flutter, 0.0, 0.0],
@@ -1396,10 +1613,12 @@ impl LevelScene {
                 .collect();
             for &(i, z_i, lo_i, hi_i) in &planes {
                 let area_i = ((hi_i.x - lo_i.x).max(0.0) * (hi_i.y - lo_i.y).max(0.0)).max(1e-4);
-                let is_cartoon_fx = self.data.materials[self.draws[i].material]
-                    .layers
-                    .iter()
-                    .any(|l| self.data.textures[l.texture].path.contains("cartoonwater_waterfx"));
+                let mat_i = &self.data.materials[self.draws[i].material];
+                let is_lava_i = mat_i.water().is_some_and(|w| w.lava);
+                let is_fx_overlay = mat_i.layers.iter().any(|l| {
+                    let p = &self.data.textures[l.texture].path;
+                    p.contains("cartoonwater_waterfx") || p.contains("fac_waterfx") || p.contains("redblood_waterfx")
+                });
                 let redundant = planes.iter().any(|&(j, z_j, lo_j, hi_j)| {
                     if i == j {
                         return false;
@@ -1412,12 +1631,20 @@ impl LevelScene {
                     let dz = z_j - z_i;
                     let sub_surface = (0.02..=1.5).contains(&dz);
                     let area_j = ((hi_j.x - lo_j.x).max(0.0) * (hi_j.y - lo_j.y).max(0.0)).max(1e-4);
-                    // Only suppress legacy `cartoonwater_waterfx` ripple decals
-                    // floating directly above a larger pond — never suppress
-                    // genuine elevated pools (e.g. `moor_00`'s waterfall basin
-                    // sitting above the outer moor ocean).
-                    let small_floating_overlay = is_cartoon_fx && (-2.0..=-0.02).contains(&dz) && area_i < area_j * 0.25;
-                    sub_surface || small_floating_overlay
+                    // Only suppress legacy ripple/lava FX decals (`cartoonwater_waterfx`,
+                    // `fac_waterfx`, `redblood_waterfx`) floating directly above a larger
+                    // pool — never suppress genuine elevated pools (e.g. `moor_00`'s
+                    // waterfall basin) or standalone factory lava pools (`fact_50`).
+                    let max_ratio = if is_lava_i { 0.75 } else { 0.25 };
+                    let small_floating_overlay = is_fx_overlay && (-2.0..=-0.02).contains(&dz) && area_i < area_j * max_ratio;
+                    // Suppress coplanar overlapping duplicate lava layers (e.g. `fact_55`
+                    // `fac_blob02` coplanar with a larger `fac_red` pool at `z = -75.9`).
+                    let is_lava_j = self.data.materials[self.draws[j].material].water().is_some_and(|w| w.lava);
+                    let coplanar_dup_lava = is_lava_i
+                        && is_lava_j
+                        && dz.abs() < 0.02
+                        && (area_i < area_j * 0.98 || ((area_i - area_j).abs() <= area_j * 0.02 && i > j));
+                    sub_surface || small_floating_overlay || coplanar_dup_lava
                 });
                 if redundant {
                     self.draws[i].vertices = 0..0;
@@ -1476,6 +1703,24 @@ impl LevelScene {
             v.position = c.piece.cloth.corner_position(i).into();
         }
         queue.write_buffer(buffer, c.piece.vertices.start as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&c.vertices));
+    }
+
+    /// Animates boiling cauldron liquid meshes directly in the static vertex buffer.
+    fn update_boiling(&mut self, queue: &wgpu::Queue) {
+        let time = self.elapsed;
+        for b in &mut self.boiling {
+            let offset = b.vertices.start as u64 * std::mem::size_of::<Vertex>() as u64;
+            if !self.modern {
+                if !b.at_rest {
+                    b.at_rest = true;
+                    queue.write_buffer(&self.vertex_buffer, offset, bytemuck::cast_slice(&b.rest));
+                }
+                continue;
+            }
+            animate_boiling_surface(&b.rest, &mut b.live, b.center_xy, b.radius, &b.group_of, b.group_count, time);
+            b.at_rest = false;
+            queue.write_buffer(&self.vertex_buffer, offset, bytemuck::cast_slice(&b.live));
+        }
     }
 
     /// Steps the simulation (scripts and animation clocks) in fixed ticks and
@@ -1642,6 +1887,7 @@ impl LevelScene {
             self.update_movers(queue);
         }
         self.move_textures(queue);
+        self.update_boiling(queue);
         let eye = camera.position;
         let right = camera.right();
         let up = right.cross(camera.forward());
@@ -1753,7 +1999,9 @@ impl LevelScene {
         let mut points = Vec::new();
         for d in posed {
             let blend = self.materials[d.material].blend;
-            if matches!(blend, Blend::Opaque | Blend::Cutout) && d.center.distance(eye) < SHADOW_RANGE {
+            if (matches!(blend, Blend::Opaque | Blend::Cutout) || self.data.materials[d.material].gold().is_some())
+                && d.center.distance(eye) < SHADOW_RANGE
+            {
                 casters.push(self.draws.len());
                 points.extend(vertices[d.vertices.start as usize..d.vertices.end as usize].iter().map(|v| Vec3::from(v.position)));
             }
@@ -1872,7 +2120,7 @@ impl LevelScene {
             .filter(|d| {
                 !d.vertices.is_empty()
                     && d.blend == Blend::Water
-                    && !self.data.materials[d.material].water().is_some_and(|w| w.acid)
+                    && !self.data.materials[d.material].water().is_some_and(|w| w.acid || w.lava)
                     && match (&vis, d.sector) {
                         (Some(set), Some(sec)) => set.contains(&sec),
                         _ => true,
@@ -1929,7 +2177,7 @@ fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
     if modern && m.water().is_some() {
         return Blend::Water;
     }
-    if modern && (m.crystal().is_some() || m.glass().is_some() || m.bubble().is_some()) {
+    if modern && (m.crystal().is_some() || m.glass().is_some() || m.bubble().is_some() || m.gold().is_some()) {
         return Blend::Crystal;
     }
     let first = &textures[m.layers[0].texture];
@@ -2295,5 +2543,108 @@ mod tests {
                 "reflection plane at {eye:?} must stay on lower pond z≈-35.4, not overhead terrace (got z={best:.2})"
             );
         }
+    }
+
+    #[test]
+    fn animate_boiling_surface_displaces_interior_pins_rim_and_updates_normals() {
+        // Simple 4-triangle fan centered at (0, 0, 3) with outer rim at r = 5.0
+        let center = vertex([0.0, 0.0, 3.0]);
+        let r0 = vertex([5.0, 0.0, 3.0]);
+        let r1 = vertex([0.0, 5.0, 3.0]);
+        let r2 = vertex([-5.0, 0.0, 3.0]);
+        let r3 = vertex([0.0, -5.0, 3.0]);
+        let rest = vec![center, r0, r1, center, r1, r2, center, r2, r3, center, r3, r0];
+        let surface = BoilingSurfaceData { vertices: 0..rest.len() as u32, node: 0, center_xy: [0.0, 0.0], radius: 5.0 };
+        let mut rt = build_boiling_runtime(&surface, &rest);
+        let mut min_cz = f32::INFINITY;
+        let mut max_cz = f32::NEG_INFINITY;
+        for step in 0..80 {
+            animate_boiling_surface(&rt.rest, &mut rt.live, rt.center_xy, rt.radius, &rt.group_of, rt.group_count, step as f32 * 0.06);
+            // Rim vertices stay strictly pinned to rest positions.
+            for &rim_idx in &[1usize, 2, 4, 5, 7, 8, 10, 11] {
+                assert_eq!(rt.live[rim_idx].position, rt.rest[rim_idx].position, "rim vertex {rim_idx} must stay sealed");
+            }
+            // All shared center corners move identically (zero cracks) and share identical smooth normals.
+            for &c_idx in &[3usize, 6, 9] {
+                assert_eq!(rt.live[c_idx].position, rt.live[0].position, "shared center corners must never tear");
+                assert_eq!(rt.live[c_idx].normal, rt.live[0].normal, "shared center corners must share smooth normal");
+            }
+            min_cz = min_cz.min(rt.live[0].position[2]);
+            max_cz = max_cz.max(rt.live[0].position[2]);
+        }
+        assert!(max_cz - min_cz > 0.4, "cauldron center must visibly heave in 3D (z range {min_cz:.2}..{max_cz:.2})");
+    }
+
+    #[test]
+    fn swamp_60_cauldron_potion_registers_for_geometry_animation() {
+        let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from).or_else(r3_data::install::guess).and_then(|d| r3_data::install::data_dir(&d)) else { return };
+        let level = Level::load(&dir, "Swamp_60").unwrap();
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+        let data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        assert_eq!(data.boiling_surfaces.len(), 1, "Swamp_60 should register exactly Bégoniax's cauldron liquid mesh");
+        let cauldron = &data.boiling_surfaces[0];
+        assert_eq!(cauldron.node, 213, "Swamp_60 cauldron potion should be static node 213");
+        assert_eq!(cauldron.vertices.len(), 810, "Swamp_60 cauldron potion has 270 triangles (810 vertices)");
+        assert!((cauldron.radius - 5.05).abs() < 0.3, "cauldron radius should be ~5.05u (got {})", cauldron.radius);
+    }
+
+    #[test]
+    fn factory_lava_flash_10_gold_crowns_and_cart_collision() {
+        let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from).or_else(r3_data::install::guess).and_then(|d| r3_data::install::data_dir(&d)) else { return };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+
+        // 1. All 5 factory levels must resolve their molten surfaces to modern lava
+        //    (static visible pools OR script-controlled rising lava SPOs like `fact_22`).
+        for name in ["fact_22", "fact_34", "fact_40", "fact_50", "fact_55"] {
+            let level = Level::load(&dir, name).unwrap();
+            let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+            let chars = r3_data::level::character::Characters::read(&level).unwrap();
+            let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+            let world = r3_sim::World::new(&level, ai, &chars);
+            let data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+            let lava_draws = data
+                .draws
+                .iter()
+                .filter(|d| {
+                    (!d.initially_hidden || world.spo_for_node(d.node).is_some())
+                        && data.materials[d.material].water().is_some_and(|w| w.lava)
+                })
+                .count();
+            assert!(lava_draws > 0, "{name} should have glowing modern lava draws (visible or SPO-driven)");
+        }
+
+        // 2. flash_10 crown material (`sfx/gold02_txy_reflect.gf`) must resolve to Gold + Blend::Crystal,
+        //    and rebuilding camera collision with `world` attached must exclude moving SPOs (cart & switch).
+        let level = Level::load(&dir, "flash_10").unwrap();
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        let _char_data = super::super::characters::CharacterSceneData::build(&level, chars.clone(), &mut data, &modern, &mut |_| dummy());
+        let crown_mat = data
+            .materials
+            .iter()
+            .find(|m| m.layers.iter().any(|l| data.textures[l.texture].path == "sfx/gold02_txy_reflect.gf"))
+            .expect("flash_10 crown material");
+        assert!(crown_mat.gold().is_some(), "flash_10 crown must use ModernLook::Gold");
+        assert_eq!(blend_of(crown_mat, &data.textures, true), Blend::Crystal, "modern gold crowns must route to crystal/metallic pass");
+
+        data.world = Some(r3_sim::World::new(&level, ai, &chars));
+        data.rebuild_camera_collision();
+        let focus = Vec3::new(282.0, -250.0, -96.5);
+        let cam = Vec3::new(282.0, -255.4, -95.0);
+        assert!(
+            data.camera_collision.ray(focus, cam, false).is_none(),
+            "script-moved gondola cart and rotating switch must not block the camera ray in flash_10"
+        );
     }
 }

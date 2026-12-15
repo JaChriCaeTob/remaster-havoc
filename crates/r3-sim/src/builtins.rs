@@ -720,18 +720,12 @@ impl World {
             }
             "KillPerso" | "KillPersoAndClearVariable" | "DeletePersoFromGame" => {
                 if let Some(a) = self.arg_actor(&args, 0) {
-                    self.reset_cheap_lists_of(a);
-                    self.clear_camera_target_if(a);
-                    self.actors[a].active = false;
-                    self.sound.stop_actor(a);
+                    self.kill_actor(a);
                 }
             }
             "DesactivateObject" => {
                 if let Some(a) = self.arg_actor(&args, 0).or(Some(me)) {
-                    self.reset_cheap_lists_of(a);
-                    self.clear_camera_target_if(a);
-                    self.actors[a].active = false;
-                    self.sound.stop_actor(a);
+                    self.kill_actor(a);
                 }
             }
             "ActivateObject" => {

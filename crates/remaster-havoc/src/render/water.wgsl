@@ -21,7 +21,7 @@ struct Material {
     params: vec4<u32>,
     // rgb: the water's colour, a: clarity (units seen into the water)
     water: vec4<f32>,
-    // x: wave strength, y: 1.0 when bubbling opaque toxic acid, z: 1.0 when vertical magic mirror portal
+    // x: wave strength, y: 1.0 acid, z: 1.0 vertical magic mirror portal, w: 1.0 glowing molten lava
     water2: vec4<f32>,
 };
 
@@ -397,6 +397,130 @@ fn shade_mirror_portal(
     return vec4<f32>(out_rgb, alpha);
 }
 
+// Molten bubbling volcanic lava for Hoodlum Headquarters / Factory levels
+// (`fact_22`, `fact_34`, `fact_40`, `fact_50`, `fact_55`): slow churning obsidian
+// crust plates cracking into incandescent HDR magma fissures, swelling & bursting
+// molten lava bubbles, sizzling contact shorelines, and interactive ripple wakes.
+fn shade_lava(
+    in: VertexOut,
+    t: f32,
+    n_geo: vec3<f32>,
+    n_smooth: vec3<f32>,
+    view: vec3<f32>,
+    flow: vec2<f32>,
+    slope: vec2<f32>,
+    ripple: f32,
+    footprint: f32,
+    below: f32,
+    thickness: f32,
+) -> vec4<f32> {
+    let drift = flow * 0.55 + vec2<f32>(0.16, -0.11);
+    let flat_w = smoothstep(0.35, 0.78, abs(n_smooth.z));
+    let side_w = 1.0 - flat_w;
+
+    // Thick viscous tectonic magma convection: dark volcanic crust plates drifting
+    // apart over searing glowing magma fissures.
+    let warp_uv = in.world.xy * 0.14 + drift * t * 0.12;
+    let w1 = noised(warp_uv).yz;
+    let w2 = noised(in.world.xy * 0.28 - drift * t * 0.16 + w1 * 0.95).yz;
+    let magma_p = in.world.xy * 0.20 + w1 * 0.75 + w2 * 0.42 + drift * t * 0.08;
+    var cells = noised(magma_p).x * 0.5 + 0.5;
+    var crack_n = abs(noised(magma_p * 1.65 + vec2<f32>(t * 0.07, -t * 0.06)).x);
+    var fissures = pow(clamp(1.0 - crack_n * 2.35, 0.0, 1.0), 2.2);
+    var fine_cracks = pow(clamp(1.0 - abs(noised(magma_p * 3.4 - vec2<f32>(t * 0.11, t * 0.09)).x) * 2.6, 0.0, 1.0), 2.8);
+
+    // Two Voronoi scales of swelling & popping molten magma blisters (distance-faded).
+    let b_vis_big = 1.0 - smoothstep(0.24, 0.68, footprint);
+    let b_vis_small = 1.0 - smoothstep(0.10, 0.34, footprint);
+    let p_rot = vec2<f32>(0.8 * in.world.x - 0.6 * in.world.y, 0.6 * in.world.x + 0.8 * in.world.y);
+    let b_big = bubble_layer(in.world.xy - drift * t * 0.14, t, 0.30, 0.72, 0x7a2b5193u) * b_vis_big;
+    let b_small = bubble_layer(p_rot + drift * t * 0.11, t, 0.74, 1.08, 0x4c9e2f1bu) * b_vis_small;
+
+    var dome = max(b_big.x, b_small.x * 0.85);
+    var pop_ring = clamp(b_big.y + b_small.y * 0.90, 0.0, 1.5);
+    var bubble_grad = b_big.zw * 0.48 + vec2<f32>(0.8 * b_small.z + 0.6 * b_small.w, -0.6 * b_small.z + 0.8 * b_small.w) * 0.34;
+
+    if (side_w > 0.01) {
+        let horiz_n = normalize(vec3<f32>(n_smooth.x, n_smooth.y, 0.0) + vec3<f32>(1e-4, 0.0, 0.0));
+        let ax = abs(horiz_n.y);
+        let ay = abs(horiz_n.x);
+        let w_sum = max(ax * ax + ay * ay, 1e-4);
+        let wx = (ax * ax) / w_sum;
+        let wy = (ay * ay) / w_sum;
+        let sw_warp = fall_noised(in.world, wx, wy, 0.32, 0.22, t * 0.65, vec2<f32>(0.0));
+        let sw_cell = fall_noised(in.world, wx, wy, 0.48, 0.32, t * 1.05, sw_warp.yz * 0.65);
+        let sw_fis = fall_noised(in.world, wx, wy, 0.85, 0.56, t * 1.35 + 5.2, -sw_warp.yz * 0.40);
+        let side_cells = sw_cell.x * 0.5 + 0.5;
+        let side_fis = pow(clamp(1.0 - abs(sw_fis.x) * 2.2, 0.0, 1.0), 2.1);
+        let side_p = vec2<f32>(in.world.x * 0.7071 + in.world.y * 0.7071, in.world.z + t * 0.55);
+        let b_side = bubble_layer(side_p, t, 0.68, 0.95, 0x9b3e1745u) * b_vis_small;
+        cells = mix(cells, side_cells, side_w);
+        fissures = mix(fissures, side_fis, side_w);
+        dome = mix(dome, max(b_side.x, dome * 0.35), side_w);
+        pop_ring = mix(pop_ring, clamp(b_side.y * 1.1, 0.0, 1.5), side_w);
+        bubble_grad = mix(bubble_grad, b_side.zw * 0.48, side_w);
+    }
+
+    // Perturbed viscous magma normal combining surface swells, crust ridges, and bubble domes.
+    let flat_pert = vec3<f32>(-(slope * 0.65 + bubble_grad + w2 * 0.18), 0.0);
+    let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_smooth.z) > 0.92);
+    let t_ax = normalize(cross(up_ref, n_smooth));
+    let b_ax = cross(n_smooth, t_ax);
+    let curved_pert = t_ax * (-bubble_grad.x) + b_ax * (-bubble_grad.y);
+    let normal = normalize(mix(n_geo, n_smooth, 0.82) + mix(flat_pert, curved_pert, side_w));
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+    let fresnel = clamp(0.06 + 0.65 * pow(1.0 - ndv, 3.0), 0.06, 0.72);
+
+    // Hot glowing shoreline around pilings, cavern rock, and pipes + interactive ripple flares.
+    let shore_edge = (1.0 - smoothstep(0.0, 0.85, below)) * smoothstep(0.0, 0.03, below) * flat_w;
+    let ripple_flare = smoothstep(0.025, 0.20, ripple) * 0.85;
+    let breathe = 0.06 * sin(t * 1.65 + cells * 5.0);
+
+    // Temperature field (0.0 = dark cooled volcanic crust, 1.0+ = blazing white-yellow magma core).
+    let crust_open = smoothstep(0.26, 0.84, cells);
+    let bubble_heat = dome * (0.48 + 0.35 * (1.0 - ndv)) + pop_ring * 0.75;
+    let heat = clamp(
+        crust_open * 0.48
+        + fissures * 0.76
+        + fine_cracks * 0.36
+        + bubble_heat
+        + shore_edge * 0.48
+        + ripple_flare
+        + breathe,
+        0.0,
+        1.38,
+    );
+
+    // Physical blackbody magma color ramp (HDR > 1.0 feeds bloom for real furnace glow).
+    let crust_col = vec3<f32>(0.11, 0.025, 0.02);
+    let crimson_col = vec3<f32>(0.88, 0.07, 0.015);
+    let orange_col = vec3<f32>(1.72, 0.42, 0.03);
+    let yellow_col = vec3<f32>(2.45, 1.48, 0.24);
+    let core_col = vec3<f32>(2.95, 2.45, 1.25);
+
+    var rgb = mix(crust_col, crimson_col, smoothstep(0.10, 0.36, heat));
+    rgb = mix(rgb, orange_col, smoothstep(0.34, 0.66, heat));
+    rgb = mix(rgb, yellow_col, smoothstep(0.64, 0.96, heat));
+    rgb = mix(rgb, core_col, smoothstep(0.94, 1.32, heat));
+
+    // Glossy obsidian sheen on cooled crust plates & hot specular highlights on bubble domes.
+    let light_dir = normalize(vec3<f32>(0.22, 0.18, 0.96));
+    let half_v = normalize(light_dir + view);
+    let ndh = max(dot(normal, half_v), 0.0);
+    let spec = pow(ndh, 72.0) * (0.35 + dome * 1.15) + pow(ndh, 18.0) * 0.14;
+    let crust_mask = 1.0 - smoothstep(0.18, 0.55, heat);
+    rgb += vec3<f32>(1.35, 0.55, 0.18) * (spec + fresnel * 0.22 * crust_mask);
+
+    // Fully opaque viscous lava away from the 2cm shoreline feather so sub-floors never peek through.
+    let depth_fade = 1.0 - exp(-thickness / 0.22);
+    let alpha = clamp(max(smoothstep(0.0, 0.04, below), depth_fade), 0.0, 1.0);
+    let pool_alpha = select(alpha, 1.0, below > 0.12);
+    let solid_alpha = max(pool_alpha, smoothstep(0.05, 0.45, side_w) * 0.98);
+    var out_rgb = rgb * solid_alpha;
+    out_rgb = mix(out_rgb, fog_tint(in.world) * solid_alpha, fog_amount(in.world) * 0.72);
+    return vec4<f32>(out_rgb, solid_alpha);
+}
+
 // Triplanar vertical-falling gradient noise sampled purely from continuous world
 // coordinates (X,Z) and (Y,Z) blended by the smooth normal so curved waterfall
 // quads NEVER exhibit diagonal triangle seams.
@@ -602,6 +726,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if (dot(n_smooth, view) < 0.0) {
             n_smooth = -n_smooth;
         }
+    }
+    if (material.water2.w > 0.5) {
+        return shade_lava(in, t, n_geo, n_smooth, view, flow, slope, ripple, footprint, below, thickness) * edge_mask;
     }
     if (material.water2.y > 0.5) {
         return shade_acid(in, t, n_geo, n_smooth, view, flow, slope, ripple, footprint, below, thickness) * edge_mask;

@@ -395,7 +395,7 @@ impl World {
                     if cam_mode == 17 && self.camera.is_forced() {
                         return true;
                     }
-                    if b29 && b30 {
+                    if b29 && b30 && (self.camera.is_forced() || self.has_active_boss()) {
                         return true;
                     }
                     if b25 && self.camera.forced_position_active && self.camera.forced_target_active {
@@ -961,6 +961,43 @@ mod tests {
             assert!(
                 !world.is_boss_camera_active(),
                 "FRG_CamBegoEntry must not trigger boss camera while Bégoniax is asleep/far away"
+            );
+        }
+    }
+
+    #[test]
+    fn flash_10_curved_punch_cart_does_not_hijack_camera() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = r3_data::level::Level::load(&dir, "flash_10").unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+        let mut world = World::new(&level, ai, &chars);
+        for tick in 0..2400 {
+            world.set_sound_playback_status(false, false);
+            world.step(1.0 / 60.0);
+            if tick > 30 && !world.cinemascope && world.cine.active_camera.is_none() {
+                break;
+            }
+        }
+        let main = world.main_actor.unwrap();
+        for pos in [Vec3::new(281.7, -261.6, -99.8), Vec3::new(281.7, -260.5, -99.8)] {
+            world.actors[main].set_position(pos);
+            for _ in 0..15 {
+                world.step(1.0 / 60.0);
+            }
+            assert!(
+                !world.is_boss_camera_active(),
+                "flash_10 cart at {pos:?} must not trigger boss camera hijack"
+            );
+            assert!(
+                !world.is_camera_scripted(),
+                "flash_10 cart at {pos:?} must keep free orbit camera"
             );
         }
     }
