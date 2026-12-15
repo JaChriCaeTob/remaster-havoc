@@ -1,26 +1,31 @@
-// Screen-space ambient occlusion (two passes):
-// 1. `fs_ao`: half-resolution hemisphere SSAO from the opaque pass's reverse-Z
-//    depth buffer, reconstructing edge-safe normals from minimum-delta neighbors
-//    and rotating a 12-tap kernel per pixel via Interleaved Gradient Noise.
-// 2. `fs_composite`: depth-aware 3x3 bilateral blur composited as subtle dark
-//    occlusion directly onto the multisampled scene colour target before the
-//    blended/water/glow pass.
+// Screen-space ambient occlusion, screen-space contact shadows, and glossy floor SSR:
+// 1. `fs_ao`: half-resolution 12-tap hemisphere SSAO + 6-step depth-buffer contact
+//    shadow raymarch toward the key sun (zero bias gap under shoes/props).
+// 2. `fs_composite`: depth-aware 3x3 bilateral blur composited onto the multisampled
+//    opaque scene colour buffer before blended/water/crystal passes.
+// 3. `fs_ssr`: half-resolution screen-space reflection march gated strictly to
+//    upward-facing nearby floor pixels (n.z > 0.82, dist < 38u) -> < 0.2ms.
+// 4. `fs_ssr_composite`: 3x3 bilateral soft composite onto the scene colour target.
 
 struct AoUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
     eye: vec4<f32>,
-    // xy: full screen size (px), zw: half-res AO target size (px)
+    // xy: full screen size (px), zw: half-res target size (px)
     screen: vec4<f32>,
-    // x: radius (world units), y: bias (world units), z: strength (0..1), w: fog fade end
+    // x: radius (world units), y: bias (world units), z: AO strength (0..1), w: fog fade end
     params: vec4<f32>,
+    // xyz: unit vector TOWARD key sun light, w: contact shadow strength (0..1)
+    sun_dir: vec4<f32>,
+    // x: ssr strength (0..1), y: nearest water Z, z: 1 if water Z valid, w: elapsed time
+    ssr: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> ao: AoUniform;
 @group(0) @binding(1) var scene_depth: texture_depth_multisampled_2d;
 
-// Pass 2 bindings (composite)
-@group(1) @binding(0) var ao_tex: texture_2d<f32>;
+// Pass 2 / Pass 3 / Pass 4 auxiliary texture binding
+@group(1) @binding(0) var aux_tex: texture_2d<f32>;
 @group(1) @binding(1) var linear_clamp: sampler;
 
 struct VsOut {
@@ -50,8 +55,6 @@ fn world_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     return h.xyz / h.w;
 }
 
-// Reconstruct world normal using minimum-depth-delta neighbors so object
-// silhouettes do not produce false normals or dark halos.
 fn reconstruct_normal(px: vec2<i32>, p: vec3<f32>, d: f32) -> vec3<f32> {
     let step = 2;
     let px_l = px - vec2<i32>(step, 0);
@@ -104,25 +107,22 @@ fn fs_ao(in: VsOut) -> @location(0) f32 {
 
     let p = world_pos((vec2<f32>(full_px) + 0.5) / ao.screen.xy, d);
     let dist_eye = distance(p, ao.eye.xyz);
-    // Fade AO smoothly at far distance so distant mountains stay crisp
     let dist_fade = 1.0 - smoothstep(ao.params.w * 0.45, ao.params.w, dist_eye);
     if (dist_fade <= 0.01) {
         return 1.0;
     }
 
     let n = reconstruct_normal(full_px, p, d);
-    // Orthonormal tangent basis around the surface normal
     let up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.92);
     let t = normalize(cross(up, n));
     let b = cross(n, t);
 
     let base_radius = ao.params.x * clamp(0.55 + dist_eye * 0.03, 0.55, 2.2);
     let base_bias = ao.params.y * clamp(0.6 + dist_eye * 0.025, 0.6, 2.5);
-    let rot = ign(floor(in.clip.xy)) * 6.2831853;
+    let jitter = ign(floor(in.clip.xy));
+    let rot = jitter * 6.2831853;
 
-    // Two-scale 12-tap hemisphere kernel:
-    // - Even taps: tight contact radius (under shoes, mushroom stems, wooden planks)
-    // - Odd taps: wide architectural radius (cliff overhangs, giant tree trunks, cave arches)
+    // 1. Two-scale 12-tap hemisphere SSAO
     var occ = 0.0;
     let count = 12u;
     for (var i = 0u; i < count; i++) {
@@ -132,7 +132,6 @@ fn fs_ao(in: VsOut) -> @location(0) f32 {
         let fi = (f32(i >> 1u) + 0.5) / 6.0;
         let r = sqrt(fi) * radius;
         let theta = f32(i) * 2.3999632 + rot;
-        // Hemisphere elevation: higher samples near centre, lower near rim
         let z = mix(0.20, 0.85, 1.0 - fi);
         let xy = sqrt(max(1.0 - z * z, 0.0));
         let dir = t * (cos(theta) * xy) + b * (sin(theta) * xy) + n * z;
@@ -154,7 +153,6 @@ fn fs_ao(in: VsOut) -> @location(0) f32 {
         let occluder = world_pos(suv, sd);
         let v = occluder - p;
         let vlen = length(v);
-        // Occluder must lie within radius and in front of the surface plane
         if (vlen > bias && vlen < radius * 1.45) {
             let vn = dot(v / vlen, n);
             if (vn > 0.14) {
@@ -164,9 +162,52 @@ fn fs_ao(in: VsOut) -> @location(0) f32 {
             }
         }
     }
+    let ao_vis = 1.0 - clamp(occ / f32(count) * 2.45, 0.0, 1.0) * dist_fade;
 
-    let raw = clamp(occ / f32(count) * 2.45, 0.0, 1.0);
-    return 1.0 - raw * dist_fade;
+    // 2. Screen-Space Contact Shadows: short 6-step raymarch toward the key sun
+    //    for nearby sun-facing pixels (< 36u), eliminating shadow-map bias gaps
+    //    beneath Rayman's shoes, gems, pillars, and small props.
+    var contact_occ = 0.0;
+    let sun_l = ao.sun_dir.xyz;
+    let cs_strength = ao.sun_dir.w;
+    if (cs_strength > 0.01 && dist_eye < 36.0 && dot(n, sun_l) > 0.08) {
+        let cs_fade = (1.0 - smoothstep(22.0, 36.0, dist_eye)) * smoothstep(0.08, 0.28, dot(n, sun_l));
+        let max_len = clamp(0.85 + dist_eye * 0.016, 0.85, 1.65);
+        let step_len = max_len / 6.0;
+        let origin = p + n * (0.04 + dist_eye * 0.002);
+        for (var s = 0u; s < 6u; s++) {
+            let march_d = (f32(s) + 0.35 + jitter * 0.65) * step_len;
+            let ray_p = origin + sun_l * march_d;
+            let clip = ao.view_proj * vec4<f32>(ray_p, 1.0);
+            if (clip.w <= 0.0) {
+                break;
+            }
+            let ndc = clip.xyz / clip.w;
+            let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            if (any(suv < vec2<f32>(0.0)) || any(suv > vec2<f32>(1.0))) {
+                break;
+            }
+            let sd = depth_at(vec2<i32>(suv * ao.screen.xy));
+            if (sd <= 0.0) {
+                continue;
+            }
+            // Reversed-Z: sd > ndc.z means scene geometry is closer to camera than the ray sample
+            if (sd > ndc.z) {
+                let occ_p = world_pos(suv, sd);
+                let ray_dist = distance(ray_p, ao.eye.xyz);
+                let occ_dist = distance(occ_p, ao.eye.xyz);
+                let thickness = ray_dist - occ_dist;
+                if (thickness > 0.03 && thickness < 0.65) {
+                    let hit_w = (1.0 - f32(s) / 6.5) * (1.0 - smoothstep(0.32, 0.65, thickness));
+                    contact_occ = max(contact_occ, hit_w);
+                    break;
+                }
+            }
+        }
+        contact_occ *= cs_strength * cs_fade;
+    }
+
+    return clamp(ao_vis * (1.0 - contact_occ * 0.45), 0.0, 1.0);
 }
 
 @fragment
@@ -180,12 +221,11 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     let texel = 1.0 / ao.screen.zw;
     var sum = 0.0;
     var wsum = 0.0;
-    // 3x3 depth-aware bilateral filter over the half-res AO buffer
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
             let off = vec2<f32>(f32(dx), f32(dy));
             let suv = clamp(in.uv + off * texel, vec2<f32>(0.001), vec2<f32>(0.999));
-            let sample_ao = textureSampleLevel(ao_tex, linear_clamp, suv, 0.0).r;
+            let sample_ao = textureSampleLevel(aux_tex, linear_clamp, suv, 0.0).r;
             let sd = depth_at(px + vec2<i32>(dx * 2, dy * 2));
             let dz = abs(sd - d0) / max(d0, 1e-4);
             let spatial = select(1.0, 0.65, dx != 0 || dy != 0);
@@ -196,6 +236,149 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     }
     let smooth_ao = sum / max(wsum, 1e-4);
     let dark = clamp((1.0 - smooth_ao) * ao.params.z, 0.0, 0.72);
-    // Darken scene colour via standard alpha blending: rgb = 0, a = dark
     return vec4<f32>(0.0, 0.0, 0.0, dark);
+}
+
+// ---- Glossy Floor Screen-Space Reflections (Half-Resolution) ---------------
+// Strictly gated to upward-facing floor pixels (`n.z > 0.82`) within 38 units
+// so walls, ceilings, characters, and sky exit immediately with zero raymarch cost.
+
+@fragment
+fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
+    let base_strength = ao.ssr.x;
+    if (base_strength <= 0.01) {
+        return vec4<f32>(0.0);
+    }
+    let full_px = vec2<i32>(in.uv * ao.screen.xy);
+    let d = depth_at(full_px);
+    if (d <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let p = world_pos((vec2<f32>(full_px) + 0.5) / ao.screen.xy, d);
+    let to_eye = ao.eye.xyz - p;
+    let dist_eye = length(to_eye);
+    if (dist_eye > 38.0 || dist_eye < 0.4) {
+        return vec4<f32>(0.0);
+    }
+    let n = reconstruct_normal(full_px, p, d);
+    // Only glossy upward-facing floors (stone, marble, tiles, wet banks, ice)
+    if (n.z < 0.82) {
+        return vec4<f32>(0.0);
+    }
+    let view = to_eye / dist_eye;
+    let ndv = clamp(dot(n, view), 0.0, 1.0);
+    if (ndv > 0.88) {
+        return vec4<f32>(0.0);
+    }
+    // Boost glossiness automatically in the capillary wet zone right next to waterlines
+    var eff_strength = base_strength;
+    if (ao.ssr.z > 0.5) {
+        let above_w = p.z - ao.ssr.y;
+        if (above_w > -0.25 && above_w < 1.15) {
+            eff_strength = max(eff_strength, 0.58 * (1.0 - smoothstep(0.05, 1.15, above_w)));
+        }
+    }
+    let refl = reflect(-view, n);
+    if (refl.z < -0.05) {
+        return vec4<f32>(0.0);
+    }
+
+    let jitter = ign(floor(in.clip.xy));
+    let max_ray = clamp(12.0 + dist_eye * 0.35, 12.0, 24.0);
+    let origin = p + n * 0.06;
+    var hit_uv = vec2<f32>(0.0);
+    var hit_t = 0.0;
+    var found = false;
+    var prev_t = 0.0;
+
+    // 12 accelerating raymarch steps + 3 binary refinement steps
+    for (var i = 1u; i <= 12u; i++) {
+        let frac = (f32(i) - 0.5 + jitter * 0.5) / 12.0;
+        let t = max_ray * frac * frac;
+        let ray_p = origin + refl * t;
+        let clip = ao.view_proj * vec4<f32>(ray_p, 1.0);
+        if (clip.w <= 0.0) {
+            break;
+        }
+        let ndc = clip.xyz / clip.w;
+        let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (any(suv < vec2<f32>(0.005)) || any(suv > vec2<f32>(0.995))) {
+            break;
+        }
+        let sd = depth_at(vec2<i32>(suv * ao.screen.xy));
+        if (sd <= 0.0) {
+            prev_t = t;
+            continue;
+        }
+        if (sd > ndc.z) {
+            let occ_p = world_pos(suv, sd);
+            let thick = distance(ray_p, ao.eye.xyz) - distance(occ_p, ao.eye.xyz);
+            if (thick > 0.0 && thick < 1.35 + t * 0.14) {
+                // Binary search refinement between prev_t and t
+                var lo = prev_t;
+                var hi = t;
+                var best_uv = suv;
+                for (var b = 0u; b < 3u; b++) {
+                    let mid = 0.5 * (lo + hi);
+                    let mp = origin + refl * mid;
+                    let mc = ao.view_proj * vec4<f32>(mp, 1.0);
+                    let mndc = mc.xyz / max(mc.w, 1e-5);
+                    let muv = vec2<f32>(mndc.x * 0.5 + 0.5, 0.5 - mndc.y * 0.5);
+                    let msd = depth_at(vec2<i32>(muv * ao.screen.xy));
+                    if (msd > mndc.z) {
+                        hi = mid;
+                        best_uv = muv;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                hit_uv = best_uv;
+                hit_t = hi;
+                found = true;
+                break;
+            }
+        }
+        prev_t = t;
+    }
+    if (!found) {
+        return vec4<f32>(0.0);
+    }
+
+    let hit_col = textureSampleLevel(aux_tex, linear_clamp, hit_uv, 0.0).rgb;
+    let edge = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
+    let edge_fade = smoothstep(0.01, 0.14, edge);
+    let ray_fade = 1.0 - smoothstep(max_ray * 0.45, max_ray, hit_t);
+    let dist_fade = 1.0 - smoothstep(24.0, 38.0, dist_eye);
+    let fresnel = pow(1.0 - ndv, 3.2);
+    let floor_mask = smoothstep(0.82, 0.94, n.z);
+    let alpha = clamp(eff_strength * fresnel * edge_fade * ray_fade * dist_fade * floor_mask * 0.72, 0.0, 0.44);
+    // Clamp fireflies so HDR blooms stay smooth and satin-glossy
+    let safe_col = hit_col / (vec3<f32>(1.0) + max(hit_col - vec3<f32>(1.8), vec3<f32>(0.0)) * 0.5);
+    return vec4<f32>(safe_col * alpha, alpha);
+}
+
+@fragment
+fn fs_ssr_composite(in: VsOut) -> @location(0) vec4<f32> {
+    let px = vec2<i32>(in.clip.xy);
+    let d0 = depth_at(px);
+    if (d0 <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let texel = 1.0 / ao.screen.zw;
+    var sum = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let off = vec2<f32>(f32(dx), f32(dy));
+            let suv = clamp(in.uv + off * texel, vec2<f32>(0.001), vec2<f32>(0.999));
+            let s = textureSampleLevel(aux_tex, linear_clamp, suv, 0.0);
+            let sd = depth_at(px + vec2<i32>(dx * 2, dy * 2));
+            let dz = abs(sd - d0) / max(d0, 1e-4);
+            let spatial = select(1.0, 0.65, dx != 0 || dy != 0);
+            let w = spatial * exp(-dz * 22.0);
+            sum += s * w;
+            wsum += w;
+        }
+    }
+    return sum / max(wsum, 1e-4);
 }

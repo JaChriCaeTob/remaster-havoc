@@ -469,6 +469,10 @@ mod tests {
             label: Some("tessellate test"),
             source: wgpu::ShaderSource::Wgsl(include_str!("tessellate.wgsl").into()),
         });
+        let _ao = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ao test"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("ao.wgsl").into()),
+        });
         let err = pollster::block_on(scope.pop());
         assert!(err.is_none(), "WGSL validation error: {err:?}");
     }

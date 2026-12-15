@@ -2894,13 +2894,28 @@ impl LevelScene {
                     continue;
                 }
             }
-            let Some((n, plane_d)) = d.plane.filter(|(n, _)| n.z > 0.7) else { continue };
+            let Some((n, plane_d)) = d.plane.filter(|(n, _)| n.z.abs() > 0.7) else { continue };
             let dist = eye.clamp(d.lo, d.hi).distance(eye);
             if dist < 85.0 && best.is_none_or(|(bd, _)| dist < bd) {
                 best = Some((dist, plane_d / n.z));
             }
         }
-        best.map(|(_, z)| z)
+        if let Some((_, z)) = best {
+            return Some(z);
+        }
+        // Fallback for sealed underwater arenas (e.g. `moor_19` Céloche): probe directly
+        // upward for a collision WATER ceiling so submerged seabed/walls still get caustics.
+        if let Some(world) = self.world.as_ref() {
+            if let Some(hit) = world.collision.ray_where(
+                eye,
+                eye + Vec3::Z * 45.0,
+                false,
+                |f| f & r3_data::level::collision::flags::WATER != 0,
+            ) {
+                return Some(hit.point.z);
+            }
+        }
+        None
     }
 
     /// The reflective surface whose plane to render reflections for: the nearest
@@ -2954,6 +2969,40 @@ impl LevelScene {
             return None;
         }
         Some((self.tess_input_buffer.as_ref()?, self.dynamic_buffer.as_ref()?, self.tess_tri_count))
+    }
+
+    /// Direction TOWARD the key sun at `eye` (for contact shadows & volumetric god rays).
+    pub fn sun_to_light(&self, eye: Vec3) -> Vec3 {
+        let sun = self.data.characters.sun_at(eye);
+        let dir = -sun.travel;
+        if dir.length_squared() > 1e-4 && dir.z > 0.08 {
+            dir.normalize()
+        } else {
+            Vec3::new(0.26, 0.22, 0.94).normalize()
+        }
+    }
+
+    /// Glossy floor SSR strength tuned to the current level's materials (strong
+    /// on ice, Fairy Council marble, and Razoff's polished tile hall; moderate on
+    /// damp caves/swamps/factories; subtle shoreline-only elsewhere).
+    pub fn ssr_strength(&self) -> f32 {
+        if !self.modern {
+            return 0.0;
+        }
+        let has = |keys: &[&str]| {
+            self.data.materials.iter().any(|m| {
+                m.layers
+                    .first()
+                    .is_some_and(|l| keys.iter().any(|k| self.data.textures[l.texture].path.contains(k)))
+            })
+        };
+        if has(&["mo_ice", "lep_glace", "con_sol", "con_floor", "raz_sol", "raz_floor"]) {
+            0.46
+        } else if has(&["kna_", "mar_", "fac_", "tow_", "lan_"]) {
+            0.28
+        } else {
+            0.14
+        }
     }
 
     /// Visible 3D volumetric torch flames for the current camera (empty when

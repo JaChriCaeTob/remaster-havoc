@@ -726,6 +726,46 @@ fn eval_steep_pom(
     return PomResult(albedo, n_pom, self_shadow);
 }
 
+// Dual-layer animated Voronoi/interference caustics projected onto submerged
+// surfaces (`world.z < water_z`). Zero texture fetches; only evaluated underwater.
+fn caustic_wave(p: vec2<f32>, t: f32) -> f32 {
+    var uv = p;
+    var acc = 0.0;
+    let w1 = sin(uv.x * 1.45 + t * 1.35 + cos(uv.y * 1.25 - t * 1.05));
+    let w2 = cos(uv.y * 1.65 - t * 1.15 + sin(uv.x * 1.35 + t * 0.92));
+    uv += vec2<f32>(w1, w2) * 0.42;
+    let c1 = abs(sin(uv.x * 2.1 + uv.y * 1.3 + t * 1.6) + cos(uv.y * 2.3 - uv.x * 1.5 - t * 1.3));
+    let c2 = abs(sin(uv.x * 3.1 - uv.y * 2.4 - t * 1.9) + cos(uv.x * 1.8 + uv.y * 2.9 + t * 1.5));
+    let ridge1 = pow(clamp(1.0 - c1 * 0.55, 0.0, 1.0), 4.0);
+    let ridge2 = pow(clamp(1.0 - c2 * 0.55, 0.0, 1.0), 4.5);
+    acc = ridge1 * 0.65 + ridge2 * 0.55;
+    return clamp(acc, 0.0, 1.4);
+}
+
+fn underwater_caustics(world: vec3<f32>, n_geo: vec3<f32>, water_z: f32, dist_eye: f32) -> vec3<f32> {
+    let sub_depth = water_z - world.z;
+    if (sub_depth <= 0.0 || dist_eye >= 60.0) {
+        return vec3<f32>(0.0);
+    }
+    let up_facing = smoothstep(-0.25, 0.42, n_geo.z);
+    if (up_facing <= 0.01) {
+        return vec3<f32>(0.0);
+    }
+    let dist_fade = 1.0 - smoothstep(34.0, 60.0, dist_eye);
+    let surface_fade = smoothstep(0.0, 0.28, sub_depth);
+    // Shallow riverbeds stay brightest; deep underwater arenas (like moor_19) retain lively caustic light.
+    let depth_fade = 0.28 + 0.72 * exp(-sub_depth * 0.048);
+    let t = camera.time.x;
+    // Slight directional refraction slant along key sunlight + RGB prism dispersion
+    let p_base = (world.xy + vec2<f32>(0.22, 0.18) * min(sub_depth, 18.0)) * 0.56;
+    let disp = clamp(0.05 + sub_depth * 0.012, 0.05, 0.17);
+    let cr = caustic_wave(p_base + vec2<f32>(disp, 0.0), t);
+    let cg = caustic_wave(p_base, t);
+    let cb = caustic_wave(p_base - vec2<f32>(disp, disp * 0.6), t);
+    let chroma = vec3<f32>(cr * 0.85, cg * 1.08, cb * 1.24);
+    return chroma * (up_facing * surface_fade * depth_fade * dist_fade * 0.68);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // derivatives need every pixel of a quad: before anything is discarded
@@ -843,6 +883,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             let wet_fresnel = pow(1.0 - ndv, 4.0) * wetness;
             // Realistic wet darkening (internal reflection inside thin water film)
             let wet_darken = mix(1.0, 0.78, wetness);
+            // Projected chromatic underwater caustics on submerged terrain & characters
+            var caustics = vec3<f32>(0.0);
+            if (camera.time.w > 0.5 && in.world.z < camera.time.z) {
+                caustics = underwater_caustics(in.world, n_geo, camera.time.z, dist_eye) * shadow_vis;
+            }
 
             if (is_character) {
                 // Crisp fairy-tale rim light + directional specular + wet sheen + subtle warm SSS
@@ -856,7 +901,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                 let char_sss = vec3<f32>(1.0, 0.56, 0.40) * c.rgb * wrap_sss * 0.22;
                 let luma_scale = 0.45 + 0.55 * dot(in.color.rgb, vec3<f32>(0.333));
                 c = vec4<f32>(
-                    c.rgb * wet_darken + char_sss + rim + dl.specular * (0.55 + 0.65 * wetness) + vec3<f32>(key_spec) * luma_scale,
+                    c.rgb * wet_darken + c.rgb * caustics * 0.85 + char_sss + rim + dl.specular * (0.55 + 0.65 * wetness) + vec3<f32>(key_spec) * luma_scale,
                     c.a
                 );
             } else {
@@ -876,7 +921,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                     sss_contrib = c.rgb * tint * mat_sss * (back_sun * 0.55 + wrap_sun * 0.22 + dot(torch_trans, vec3<f32>(0.333)) * 0.65);
                 }
                 c = vec4<f32>(
-                    c.rgb * (relief_scale * wet_darken) + sss_contrib + dl.specular * (shadow_vis * (1.0 + 0.75 * wetness)) + vec3<f32>(wet_spec) + grazing,
+                    c.rgb * (relief_scale * wet_darken) + (c.rgb * 0.85 + vec3<f32>(0.12, 0.20, 0.24)) * caustics + sss_contrib + dl.specular * (shadow_vis * (1.0 + 0.75 * wetness)) + vec3<f32>(wet_spec) + grazing,
                     c.a
                 );
             }

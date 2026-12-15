@@ -392,11 +392,25 @@ impl Renderer {
             draw_list(&mut pass, &self.pipelines, &self.shadow.receive_group, scene, &order[..split], false, time);
         }
 
-        // screen-space ambient occlusion over the opaque scene before crystals/blended/water/glows;
-        // also resolves `targets.color` into `targets.opaque_resolved` when crystals need refraction.
+        // screen-space ambient occlusion, contact shadows, and glossy floor SSR
+        // over the opaque scene before crystals/blended/water/glows; also resolves
+        // `targets.color` into `targets.opaque_resolved` when crystals need refraction.
         if scene.modern() {
-            let resolve = has_crystal.then_some(&targets.opaque_resolved);
-            self.ao.render(device, queue, encoder, size, &cam, &targets.depth, &targets.color, resolve);
+            let sun_to_light = scene.sun_to_light(eye);
+            let ssr_strength = scene.ssr_strength();
+            self.ao.render(
+                device,
+                queue,
+                encoder,
+                size,
+                &cam,
+                sun_to_light,
+                ssr_strength,
+                &targets.depth,
+                &targets.color,
+                &targets.opaque_resolved,
+                has_crystal,
+            );
         }
 
         // Prepare 3D volumetric flames once; when crystals/bubbles are visible,
