@@ -1,0 +1,248 @@
+//! Interactive snow, sand, and mud heightfield deformation (`deform.wgsl`).
+//!
+//! Maintains a sliding 256×256 `Rgba16Float` world-space window anchored around
+//! Rayman (or the camera in fly mode) covering `FIELD_SPAN × FIELD_SPAN` units
+//! (~12.5 cm/texel). Only dispatched in levels that actually contain deformable
+//! snow/sand/mud surfaces; zero GPU cost everywhere else.
+
+use egui_wgpu::wgpu;
+use glam::Vec2;
+
+pub const FIELD_TEXELS: u32 = 256;
+pub const FIELD_SPAN: f32 = 32.0;
+pub const MAX_STAMPS: usize = 16;
+
+/// One footprint / contact stamp in world XY.
+#[derive(Debug, Clone, Copy)]
+pub struct DeformStamp {
+    pub xy: Vec2,
+    pub radius: f32,
+    pub strength: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct DeformStepUniform {
+    origin_span_dt: [f32; 4],
+    shift_count: [i32; 4],
+    stamps: [[f32; 4]; MAX_STAMPS],
+}
+
+/// Uniform sampled by `level.wgsl` (`@group(2) @binding(3)`).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DeformInfoUniform {
+    /// `xy` = field world min corner, `z` = world span, `w` = `1.0` when active else `0.0`.
+    pub rect: [f32; 4],
+}
+
+pub struct DeformField {
+    pipeline: wgpu::ComputePipeline,
+    step_buffer: wgpu::Buffer,
+    step_groups: [wgpu::BindGroup; 2],
+    pub info_buffer: wgpu::Buffer,
+    pub views: [wgpu::TextureView; 2],
+    pub sampler: wgpu::Sampler,
+    current: usize,
+    origin_tx: Option<[i32; 2]>,
+    active: bool,
+}
+
+impl DeformField {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("deform"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("deform.wgsl").into()),
+        });
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("deform step"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: compute,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("deform"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("deform"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let make_tex = |label| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: FIELD_TEXELS, height: FIELD_TEXELS, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let views = [make_tex("deform 0"), make_tex("deform 1")];
+        let step_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("deform step uniform"),
+            size: std::mem::size_of::<DeformStepUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let make_group = |src: usize, dst: usize| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("deform step"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: step_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[src]) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&views[dst]) },
+                ],
+            })
+        };
+        // step_groups[0] reads views[0] -> writes views[1]; step_groups[1] reads views[1] -> writes views[0]
+        let step_groups = [make_group(0, 1), make_group(1, 0)];
+
+        let info_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("deform info uniform"),
+            size: std::mem::size_of::<DeformInfoUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("deform sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        Self {
+            pipeline,
+            step_buffer,
+            step_groups,
+            info_buffer,
+            views,
+            sampler,
+            current: 0,
+            origin_tx: None,
+            active: false,
+        }
+    }
+
+    pub fn current_index(&self) -> usize {
+        self.current
+    }
+
+    /// Disables terrain deformation sampling for levels without snow/sand/mud (zero GPU dispatch).
+    pub fn set_inactive(&mut self, queue: &wgpu::Queue) {
+        if self.active || self.origin_tx.is_some() {
+            self.active = false;
+            self.origin_tx = None;
+            let info = DeformInfoUniform { rect: [0.0, 0.0, FIELD_SPAN, 0.0] };
+            queue.write_buffer(&self.info_buffer, 0, bytemuck::bytes_of(&info));
+        }
+    }
+
+    /// Advances the sliding heightfield and stamps new footprints/tracks.
+    pub fn step(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        center: Vec2,
+        dt: f32,
+        stamps: &[DeformStamp],
+    ) {
+        let texel_world = FIELD_SPAN / FIELD_TEXELS as f32;
+        let new_tx = [
+            ((center.x - FIELD_SPAN * 0.5) / texel_world).floor() as i32,
+            ((center.y - FIELD_SPAN * 0.5) / texel_world).floor() as i32,
+        ];
+        let (shift, reset) = match self.origin_tx {
+            Some(old) => {
+                let dx = new_tx[0] - old[0];
+                let dy = new_tx[1] - old[1];
+                if dx.abs() >= FIELD_TEXELS as i32 || dy.abs() >= FIELD_TEXELS as i32 {
+                    ([0, 0], 1)
+                } else {
+                    ([dx, dy], 0)
+                }
+            }
+            None => ([0, 0], 1),
+        };
+        self.origin_tx = Some(new_tx);
+        self.active = true;
+
+        let origin = Vec2::new(new_tx[0] as f32 * texel_world, new_tx[1] as f32 * texel_world);
+        let mut stamp_arr = [[0.0f32; 4]; MAX_STAMPS];
+        let count = stamps.len().min(MAX_STAMPS);
+        for (i, s) in stamps.iter().take(count).enumerate() {
+            stamp_arr[i] = [s.xy.x, s.xy.y, s.radius, s.strength.clamp(0.0, 1.0)];
+        }
+
+        let u = DeformStepUniform {
+            origin_span_dt: [origin.x, origin.y, FIELD_SPAN, dt.clamp(0.0, 0.1)],
+            shift_count: [shift[0], shift[1], count as i32, reset],
+            stamps: stamp_arr,
+        };
+        queue.write_buffer(&self.step_buffer, 0, bytemuck::bytes_of(&u));
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("deform step"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.step_groups[self.current], &[]);
+            pass.dispatch_workgroups(FIELD_TEXELS.div_ceil(8), FIELD_TEXELS.div_ceil(8), 1);
+        }
+        self.current = 1 - self.current;
+
+        let info = DeformInfoUniform { rect: [origin.x, origin.y, FIELD_SPAN, 1.0] };
+        queue.write_buffer(&self.info_buffer, 0, bytemuck::bytes_of(&info));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deform_uniform_layouts_match_wgsl() {
+        assert_eq!(std::mem::size_of::<DeformStepUniform>(), 16 + 16 + 16 * 16);
+        assert_eq!(std::mem::size_of::<DeformInfoUniform>(), 16);
+    }
+}

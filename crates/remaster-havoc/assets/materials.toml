@@ -980,3 +980,383 @@ foam_color = '#e4ffb8'
 fill = 0.68
 ior = 1.52
 wobble = 0.90
+
+# Phase 5: 3D Instanced Shell Grass, Moss & Plush Velvet Carpets
+[[material]]
+texture = 'wood/wood_moss.gf'
+kind = 'shell'
+height = 0.40
+density = 22.0
+taper = 1.20
+sway = 0.34
+color = '#b8e868'
+
+[[material]]
+texture = 'wood/wood_moss_night.gf'
+kind = 'shell'
+height = 0.38
+density = 22.0
+taper = 1.20
+sway = 0.30
+color = '#6ec898'
+
+[[material]]
+texture = 'wood/wood_ground.gf'
+kind = 'shell'
+height = 0.32
+density = 24.0
+taper = 1.35
+sway = 0.28
+color = '#b0dc6a'
+
+[[material]]
+texture = 'lande/lan_moss04.gf'
+kind = 'shell'
+height = 0.42
+density = 22.0
+taper = 1.18
+sway = 0.38
+color = '#98e058'
+
+[[material]]
+texture = 'lande/lan_moss05.gf'
+kind = 'shell'
+height = 0.40
+density = 24.0
+taper = 1.22
+sway = 0.36
+color = '#9ce460'
+
+[[material]]
+texture = 'lande/lan_moss30.gf'
+kind = 'shell'
+height = 0.40
+density = 22.0
+taper = 1.22
+sway = 0.36
+color = '#98dc5e'
+
+[[material]]
+texture = 'maraisbego/mar_moss.gf'
+kind = 'shell'
+height = 0.34
+density = 26.0
+taper = 1.28
+sway = 0.26
+color = '#8ec852'
+
+[[material]]
+texture = 'maraisbego/mar_moss2.gf'
+kind = 'shell'
+height = 0.34
+density = 26.0
+taper = 1.28
+sway = 0.26
+color = '#86c24c'
+
+[[material]]
+texture = 'bonus/mar_moss_yb_ps2.gf'
+kind = 'shell'
+height = 0.34
+density = 26.0
+taper = 1.28
+sway = 0.26
+color = '#8ec852'
+
+[[material]]
+texture = 'maraisbego/raz_carpet1.gf'
+kind = 'shell'
+height = 0.08
+density = 88.0
+taper = 1.10
+sway = 0.0
+velvet = true
+color = '#f0a8a0'
+
+[[material]]
+texture = 'maraisbego/mar_carpet02.gf'
+kind = 'shell'
+height = 0.08
+density = 88.0
+taper = 1.10
+sway = 0.0
+velvet = true
+color = '#e8c498'
+
+# Phase 5: Deformable Sparkling Alpine Snow & Glacial Ice
+[[material]]
+texture = 'mountain/mo_snow.gf'
+kind = 'surface'
+pom = 0.018
+sss = 0.48
+color = '#90c8ff'
+wetness = 0.14
+deform = 1.0
+sparkle = 0.95
+
+[[material]]
+texture = 'mountain/mo_mtsnow1.gf'
+kind = 'surface'
+pom = 0.018
+sss = 0.45
+color = '#90c8ff'
+wetness = 0.14
+deform = 1.0
+sparkle = 0.92
+
+[[material]]
+texture = 'mountain/mo_snoway1.gf'
+kind = 'surface'
+pom = 0.020
+sss = 0.46
+color = '#90c8ff'
+wetness = 0.16
+deform = 1.0
+sparkle = 0.95
+
+[[material]]
+texture = 'mountain/mo_band_snow1.gf'
+kind = 'surface'
+pom = 0.018
+sss = 0.42
+color = '#90c8ff'
+wetness = 0.14
+deform = 0.90
+sparkle = 0.85
+
+[[material]]
+texture = 'mountain/mo_band_snow2.gf'
+kind = 'surface'
+pom = 0.018
+sss = 0.42
+color = '#90c8ff'
+wetness = 0.14
+deform = 0.90
+sparkle = 0.85
+
+[[material]]
+texture = 'mountain/mo_band_snow3.gf'
+kind = 'surface'
+pom = 0.018
+sss = 0.42
+color = '#90c8ff'
+wetness = 0.14
+deform = 0.90
+sparkle = 0.85
+
+[[material]]
+texture = 'mountain/mo_snowstone02.gf'
+kind = 'surface'
+pom = 0.030
+sss = 0.28
+color = '#90c8ff'
+wetness = 0.18
+deform = 0.65
+sparkle = 0.70
+
+[[material]]
+texture = 'mountain/mo_snowstone02_deco.gf'
+kind = 'surface'
+pom = 0.032
+sss = 0.26
+color = '#90c8ff'
+wetness = 0.18
+deform = 0.60
+sparkle = 0.68
+
+[[material]]
+texture = 'mountain/mo_snowstone04.gf'
+kind = 'surface'
+pom = 0.030
+sss = 0.28
+color = '#90c8ff'
+wetness = 0.18
+deform = 0.65
+sparkle = 0.70
+
+[[material]]
+texture = 'sfx/terresnow.gf'
+kind = 'surface'
+pom = 0.018
+sss = 0.45
+color = '#90c8ff'
+wetness = 0.14
+deform = 1.0
+sparkle = 0.90
+
+[[material]]
+texture = 'bonus/mo_snowstone_yb_ps2.gf'
+kind = 'surface'
+pom = 0.028
+sss = 0.28
+color = '#90c8ff'
+wetness = 0.16
+deform = 0.65
+sparkle = 0.68
+
+[[material]]
+texture = 'mountain/mo_ice03.gf'
+kind = 'surface'
+pom = 0.024
+sss = 0.55
+color = '#78dcff'
+wetness = 0.70
+deform = 0.0
+sparkle = 0.65
+
+[[material]]
+texture = 'mountain/mo_ice05.gf'
+kind = 'surface'
+pom = 0.024
+sss = 0.55
+color = '#78dcff'
+wetness = 0.70
+deform = 0.0
+sparkle = 0.65
+
+[[material]]
+texture = 'mountain/mo_ice07.gf'
+kind = 'surface'
+pom = 0.024
+sss = 0.55
+color = '#78dcff'
+wetness = 0.70
+deform = 0.0
+sparkle = 0.65
+
+[[material]]
+texture = 'leptys/lep_glace02.gf'
+kind = 'surface'
+pom = 0.024
+sss = 0.55
+color = '#80d8ff'
+wetness = 0.72
+deform = 0.0
+sparkle = 0.68
+
+# Phase 5: Deformable Sand & Swamp Mud (persistent footprints & Funkyboard trenches)
+[[material]]
+texture = 'maraisbego/raz_sand.gf'
+kind = 'surface'
+pom = 0.022
+sss = 0.0
+wetness = 0.06
+deform = 0.75
+sparkle = 0.12
+
+[[material]]
+texture = 'maraisbego/mar_mud2.gf'
+kind = 'surface'
+pom = 0.026
+sss = 0.0
+wetness = 0.55
+deform = 0.85
+sparkle = 0.0
+
+[[material]]
+texture = 'bonus/mar_mud2_yb_ps2.gf'
+kind = 'surface'
+pom = 0.026
+sss = 0.0
+wetness = 0.55
+deform = 0.85
+sparkle = 0.0
+
+[[material]]
+texture = 'templeptz/ptz_sand2.gf'
+kind = 'surface'
+pom = 0.022
+sss = 0.0
+wetness = 0.06
+deform = 0.72
+sparkle = 0.10
+
+[[material]]
+texture = 'knagrott/dead_sol01.gf'
+kind = 'surface'
+pom = 0.028
+sss = 0.0
+wetness = 0.06
+deform = 0.68
+sparkle = 0.08
+
+[[material]]
+texture = 'knagrott/dead_sol02.gf'
+kind = 'surface'
+pom = 0.028
+sss = 0.0
+wetness = 0.06
+deform = 0.68
+sparkle = 0.08
+
+[[material]]
+texture = 'knagrott/dead_sol_04.gf'
+kind = 'surface'
+pom = 0.028
+sss = 0.0
+wetness = 0.06
+deform = 0.68
+sparkle = 0.08
+
+[[material]]
+texture = 'knagrott/dead_sol_05.gf'
+kind = 'surface'
+pom = 0.028
+sss = 0.0
+wetness = 0.06
+deform = 0.68
+sparkle = 0.08
+
+[[material]]
+texture = 'knagrott/kna_ground01.gf'
+kind = 'surface'
+pom = 0.028
+sss = 0.0
+wetness = 0.06
+deform = 0.68
+sparkle = 0.08
+
+[[material]]
+texture = 'knagrott/kna_ground02.gf'
+kind = 'surface'
+pom = 0.028
+sss = 0.0
+wetness = 0.06
+deform = 0.68
+sparkle = 0.08
+
+[[material]]
+texture = 'knagrott/kna_ground03.gf'
+kind = 'surface'
+pom = 0.028
+sss = 0.0
+wetness = 0.06
+deform = 0.68
+sparkle = 0.08
+
+[[material]]
+texture = 'knagrott/kna_ground04.gf'
+kind = 'surface'
+pom = 0.028
+sss = 0.0
+wetness = 0.06
+deform = 0.68
+sparkle = 0.08
+
+[[material]]
+texture = 'knagrott/kna_ground06.gf'
+kind = 'surface'
+pom = 0.028
+sss = 0.0
+wetness = 0.06
+deform = 0.68
+sparkle = 0.08
+
+[[material]]
+texture = 'knagrott/kna_ground07.gf'
+kind = 'surface'
+pom = 0.028
+sss = 0.0
+wetness = 0.06
+deform = 0.68
+sparkle = 0.08

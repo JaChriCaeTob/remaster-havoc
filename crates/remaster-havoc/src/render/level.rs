@@ -23,10 +23,15 @@ use r3_sim::{ActorId, World};
 use super::camera::FlyCamera;
 use super::characters::{CharacterRuntime, CharacterSceneData};
 use super::cloth::{self, Cloth};
+use super::deform::{DeformStamp, MAX_STAMPS};
 use super::environment::{Environment, Fog};
 use super::light_pass::SceneLights;
 use super::lights::LevelLights;
-use crate::modern::{BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, GlassLook, GoldLook, LiquidGlassLook, ModernLook, ModernMaterials, SurfaceLook, WaterLook};
+use super::shells::ShellDraw;
+use crate::modern::{
+    BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, GlassLook, GoldLook, LiquidGlassLook, ModernLook, ModernMaterials, ShellLook, SurfaceLook,
+    WaterLook,
+};
 use super::texture::{AlphaUse, TextureData};
 use super::shadow::{self, ShadowFit};
 use super::wind::WindUniform;
@@ -172,6 +177,13 @@ impl MaterialData {
     pub fn liquid_glass(&self) -> Option<LiquidGlassLook> {
         match self.modern {
             Some(ModernLook::LiquidGlass(l)) => Some(l),
+            _ => None,
+        }
+    }
+
+    pub fn shell(&self) -> Option<ShellLook> {
+        match self.modern {
+            Some(ModernLook::Shell(s)) => Some(s),
             _ => None,
         }
     }
@@ -1338,12 +1350,19 @@ pub struct LevelScene {
     sim_time: f32,
     /// Visual clock for procedural mover animations (e.g. flapping ambient birds).
     elapsed: f32,
+    /// Last frame delta time (seconds), forwarded to sliding GPU deform simulation.
+    last_dt: f32,
     /// Dynamic Rayman water immersion wetness (`0..=1`), decaying over ~7.5s after climbing out.
     rayman_wetness: f32,
     /// True during ticks when Rayman is currently submerged/wading in water.
     rayman_in_water: bool,
     /// Per-character 2D spring-pendulum slosh integrators for Alyx liquid-in-glass props.
     slosh_states: HashMap<usize, SloshState>,
+    /// Static vertex buffer & batches for 3D instanced shell grass, moss & velvet carpets.
+    pub shell_buffer: Option<wgpu::Buffer>,
+    pub shell_draws: Vec<ShellDraw>,
+    /// True if any static draw in this level uses deformable snow/sand/mud (`deform > 0`).
+    has_deform: bool,
     /// The characters follow their scripts (a setting).
     ai_on: bool,
     /// `draws` holds the level's draws first, then this frame's characters.
@@ -1947,6 +1966,13 @@ impl LevelScene {
             .iter()
             .map(|s| build_boiling_runtime(s, &data.vertices))
             .collect();
+        let (shell_buffer, shell_draws) = build_shell_batches(device, &data);
+        let has_deform = data.draws.iter().any(|d| {
+            !d.initially_hidden
+                && !d.is_flame
+                && !d.is_cauldron_legacy
+                && data.materials[d.material].surface().is_some_and(|s| s.deform > 0.01)
+        });
         data.vertices = Vec::new();
         let textures = data
             .textures
@@ -2009,9 +2035,13 @@ impl LevelScene {
             level_actors,
             sim_time: 0.0,
             elapsed: 0.0,
+            last_dt: 1.0 / 60.0,
             rayman_wetness: 0.0,
             rayman_in_water: false,
             slosh_states: HashMap::new(),
+            shell_buffer,
+            shell_draws,
+            has_deform,
             ai_on: true,
             static_draws: 0,
             lights,
@@ -2123,14 +2153,19 @@ impl LevelScene {
                         )
                     }
                     (None, None, None, None, None, None, None, Some(sf), _) => (
-                        [sf.pom, sf.sss, sf.wetness, 0.0],
+                        [sf.pom, sf.sss, sf.wetness, sf.deform],
                         [0.0, sf.sss_color[0], sf.sss_color[1], sf.sss_color[2]],
                         None,
                     ),
                     // Foliage automatically receives lush warm-green backlit subsurface scattering.
                     (None, None, None, None, None, None, None, None, Some(_)) => ([0.0, 0.72, 0.0, 0.0], [0.0, 0.68, 0.96, 0.26], None),
-                    (None, None, None, None, None, None, None, None, None) => ([0.0; 4], [0.0; 4], None),
+                    (None, None, None, None, None, None, None, None, None) => match m.shell() {
+                        Some(sh) if !sh.velvet => ([0.014, 0.35, 0.0, 0.0], [0.0, 0.68, 0.96, 0.28], None),
+                        Some(_) => ([0.016, 0.0, 0.0, 0.0], [0.0; 4], None),
+                        None => ([0.0; 4], [0.0; 4], None),
+                    },
                 };
+                let sparkle = m.surface().map_or(0.0, |sf| sf.sparkle);
                 let wind = if let Some(foam) = liquid_foam {
                     foam
                 } else {
@@ -2145,7 +2180,7 @@ impl LevelScene {
                     water,
                     water2,
                     wind,
-                    offset: [offset[0], -offset[1], 0.0, 0.0],
+                    offset: [offset[0], -offset[1], sparkle, 0.0],
                 };
                 queue.write_buffer(uniform, 0, bytemuck::bytes_of(&u));
                 let layer1 = m.layers.get(1).unwrap_or(&m.layers[0]);
@@ -2487,8 +2522,9 @@ impl LevelScene {
             for &i in self.by_source.get(at).into_iter().flatten() {
                 if self.offsets[i] != [u, v] {
                     self.offsets[i] = [u, v];
+                    let sparkle = self.data.materials[i].surface().map_or(0.0, |s| s.sparkle);
                     // V runs the other way after the row flip
-                    queue.write_buffer(&self.uniforms[i], std::mem::offset_of!(MaterialUniform, offset) as u64, bytemuck::bytes_of(&[u, -v, 0.0f32, 0.0]));
+                    queue.write_buffer(&self.uniforms[i], std::mem::offset_of!(MaterialUniform, offset) as u64, bytemuck::bytes_of(&[u, -v, sparkle, 0.0]));
                 }
             }
         }
@@ -2516,6 +2552,7 @@ impl LevelScene {
 
     pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32, camera: &FlyCamera, fast_forward: bool) {
         self.elapsed += dt;
+        self.last_dt = dt;
         self.simulate(queue, dt, fast_forward);
         if !self.ai_on {
             self.update_movers(queue);
@@ -3005,6 +3042,95 @@ impl LevelScene {
         }
     }
 
+    pub fn has_deform(&self) -> bool {
+        self.modern && self.has_deform
+    }
+
+    pub fn last_dt(&self) -> f32 {
+        self.last_dt
+    }
+
+    pub fn visible_sectors(&self, eye: Vec3) -> Option<std::collections::HashSet<NodeId>> {
+        let player_pos = self.player().map(|(p, _, _)| p);
+        self.data.environment.visible_sectors(eye, player_pos)
+    }
+
+    /// Player world position, helicopter-hair downdraft strength (`0..1`), and active flag
+    /// for interactive 3D shell grass trample & swirling downdraft bending.
+    pub fn player_grass_interaction(&self) -> (Vec3, f32, bool) {
+        let Some((pos, _, _)) = self.player() else {
+            return (Vec3::ZERO, 0.0, false);
+        };
+        let heli = if self.world.as_ref().is_some_and(|w| w.is_player_helicoptering()) {
+            1.0
+        } else {
+            0.0
+        };
+        (pos, heli, true)
+    }
+
+    /// Active footprint/contact stamps in world XY for the sliding snow/sand/mud heightfield.
+    pub fn deform_stamps(&self, eye: Vec3) -> (glam::Vec2, Vec<DeformStamp>) {
+        let player_info = self.player();
+        let center = player_info.map_or(eye.truncate(), |(p, _, _)| p.truncate());
+        let mut stamps = Vec::with_capacity(MAX_STAMPS);
+
+        if let Some(world) = self.world.as_ref() {
+            if let Some(main) = world.main_actor {
+                if let Some(a) = world.actors.get(main) {
+                    if a.active && a.visible() {
+                        let p = a.position();
+                        let vel = a.speed;
+                        let grounded = a.motion.on_ground || a.motion.report.ground.is_some() || vel.z.abs() < 1.8;
+                        if grounded && !world.is_player_helicoptering() {
+                            let vel_xy = glam::Vec2::new(vel.x, vel.y);
+                            let speed = vel_xy.length();
+                            let fwd = if speed > 0.3 {
+                                vel_xy / speed
+                            } else {
+                                let (_, f, _) = player_info.unwrap();
+                                glam::Vec2::new(f.x, f.y).normalize_or_zero()
+                            };
+                            let side = glam::Vec2::new(-fwd.y, fwd.x);
+                            if speed > 7.5 {
+                                // Fast Funkyboard / slide trench
+                                stamps.push(DeformStamp { xy: p.truncate(), radius: 0.62, strength: 1.0 });
+                            } else if speed > 0.35 {
+                                // Alternating boot prints while walking / running
+                                let stride = (self.elapsed * 9.5).sin();
+                                let foot_side = if stride >= 0.0 { 0.24 } else { -0.24 };
+                                let foot_xy = p.truncate() + side * foot_side + fwd * (stride * 0.14);
+                                stamps.push(DeformStamp { xy: foot_xy, radius: 0.42, strength: 0.94 });
+                            } else {
+                                // Both boots resting in snow/sand
+                                stamps.push(DeformStamp { xy: p.truncate() + side * 0.22, radius: 0.36, strength: 0.88 });
+                                stamps.push(DeformStamp { xy: p.truncate() - side * 0.22, radius: 0.36, strength: 0.88 });
+                            }
+                        }
+                    }
+                }
+            }
+            // Nearby active grounded characters, barrels, and snowballs also leave trails
+            for (idx, a) in world.actors.iter().enumerate() {
+                if stamps.len() >= MAX_STAMPS {
+                    break;
+                }
+                if Some(idx) == world.main_actor || !a.active || !a.visible() {
+                    continue;
+                }
+                let p = a.position();
+                if p.truncate().distance_squared(center) > 14.5 * 14.5 {
+                    continue;
+                }
+                if a.motion.on_ground || a.motion.report.ground.is_some() {
+                    stamps.push(DeformStamp { xy: p.truncate(), radius: 0.50, strength: 0.78 });
+                }
+            }
+        }
+
+        (center, stamps)
+    }
+
     /// Visible 3D volumetric torch flames for the current camera (empty when
     /// modern materials are disabled).
     pub fn visible_flames(&self, eye: Vec3) -> Vec<super::flame::FlameInstance> {
@@ -3054,7 +3180,7 @@ fn default_surface_look(tex_path: &str) -> Option<SurfaceLook> {
         } else {
             [0.70, 0.96, 0.30]
         };
-        return Some(SurfaceLook { pom: 0.014, sss: 0.78, sss_color, wetness: 0.14 });
+        return Some(SurfaceLook { pom: 0.014, sss: 0.78, sss_color, wetness: 0.14, deform: 0.0, sparkle: 0.0 });
     }
     let high_relief = [
         "brick", "bric", "stone", "pier", "pave", "dalle", "tile", "carrel", "plank", "wood", "bois", "bark", "ecorce", "kna_", "raz_", "con_", "ptz_",
@@ -3076,7 +3202,92 @@ fn default_surface_look(tex_path: &str) -> Option<SurfaceLook> {
     } else {
         0.0
     };
-    Some(SurfaceLook { pom, sss: 0.0, sss_color: [0.0; 3], wetness })
+    let deform = if p.contains("snow") || p.contains("neige") {
+        0.95
+    } else if p.contains("sand") || p.contains("sable") || p.contains("mud") || p.contains("boue") {
+        0.72
+    } else {
+        0.0
+    };
+    let sparkle = if p.contains("snow") || p.contains("neige") {
+        0.88
+    } else if p.contains("ice") || p.contains("glace") {
+        0.60
+    } else {
+        0.0
+    };
+    Some(SurfaceLook { pom, sss: 0.0, sss_color: [0.0; 3], wetness, deform, sparkle })
+}
+
+/// Extracts upward-facing static triangles of `ModernLook::Shell` materials into a
+/// dedicated crack-free smooth-normal vertex buffer for 3D instanced shell grass,
+/// moss, and plush velvet carpets. Returns `(None, empty)` when a level has none.
+fn build_shell_batches(device: &wgpu::Device, data: &LevelSceneData) -> (Option<wgpu::Buffer>, Vec<ShellDraw>) {
+    let mut shell_verts: Vec<Vertex> = Vec::new();
+    let mut shell_draws: Vec<ShellDraw> = Vec::new();
+
+    for d in &data.draws {
+        if d.initially_hidden || d.is_flame || d.is_cauldron_legacy || d.modern_only {
+            continue;
+        }
+        if data.world.as_ref().is_some_and(|w| w.spo_for_node(d.node).is_some()) {
+            continue;
+        }
+        let Some(spec) = data.materials[d.material].shell() else { continue };
+        let min_nz = if spec.velvet { 0.40 } else { 0.66 };
+        let src = &data.vertices[d.vertices.start as usize..d.vertices.end as usize];
+        let start = shell_verts.len() as u32;
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let mut smooth_sum: HashMap<[i32; 3], Vec3> = HashMap::new();
+
+        for tri in src.chunks_exact(3) {
+            let p0 = Vec3::from(tri[0].position);
+            let p1 = Vec3::from(tri[1].position);
+            let p2 = Vec3::from(tri[2].position);
+            let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+            if n.z < min_nz {
+                continue;
+            }
+            for &v in tri {
+                let p = Vec3::from(v.position);
+                lo = lo.min(p);
+                hi = hi.max(p);
+                let key = [(p.x * 100.0).round() as i32, (p.y * 100.0).round() as i32, (p.z * 100.0).round() as i32];
+                *smooth_sum.entry(key).or_insert(Vec3::ZERO) += n;
+                shell_verts.push(v);
+            }
+        }
+        let end = shell_verts.len() as u32;
+        if end > start {
+            // Assign welded smooth vertex normals so adjacent sloped turf faces extrude crack-free
+            for v in &mut shell_verts[start as usize..end as usize] {
+                let p = Vec3::from(v.position);
+                let key = [(p.x * 100.0).round() as i32, (p.y * 100.0).round() as i32, (p.z * 100.0).round() as i32];
+                let sn = smooth_sum.get(&key).copied().unwrap_or(Vec3::Z).normalize_or_zero();
+                v.normal = if sn.length_squared() > 1e-4 { sn.to_array() } else { [0.0, 0.0, 1.0] };
+            }
+            hi.z += spec.height;
+            shell_draws.push(ShellDraw {
+                vertices: start..end,
+                material: d.material,
+                sector: d.sector,
+                lo,
+                hi,
+                spec,
+            });
+        }
+    }
+
+    if shell_verts.is_empty() {
+        return (None, Vec::new());
+    }
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("shell grass vertices"),
+        contents: bytemuck::cast_slice(&shell_verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    (Some(buffer), shell_draws)
 }
 
 fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {

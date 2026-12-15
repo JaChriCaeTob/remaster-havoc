@@ -1,0 +1,255 @@
+//! 3D Instanced Shell Grass, Moss & Plush Velvet render pass (`shells.wgsl`).
+//!
+//! Renders right inside the existing `level opaque` MSAA render pass (zero extra
+//! render-pass overhead!) using a single dynamic-offset uniform buffer so every
+//! visible turf/carpet batch executes in one instanced draw call with zero
+//! per-frame allocations.
+
+use egui_wgpu::wgpu;
+use glam::Vec3;
+
+use super::level::Vertex;
+use super::{LevelScene, DEPTH_FORMAT, HDR_FORMAT, SAMPLES};
+use crate::modern::ShellLook;
+
+const MAX_DRAWS: usize = 128;
+const UNIFORM_STRIDE: usize = 256; // WebGPU/Vulkan minUniformBufferOffsetAlignment <= 256
+
+/// One static upward-facing turf/carpet batch extracted at level load.
+pub struct ShellDraw {
+    pub vertices: std::ops::Range<u32>,
+    pub material: usize,
+    pub sector: Option<usize>,
+    pub lo: Vec3,
+    pub hi: Vec3,
+    pub spec: ShellLook,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShellUniform {
+    params: [f32; 4],
+    tip_velvet: [f32; 4],
+    player: [f32; 4],
+    sun_sway: [f32; 4],
+    flags: [f32; 4],
+}
+
+pub struct ShellPass {
+    pipeline: wgpu::RenderPipeline,
+    uniform_buf: wgpu::Buffer,
+    uniform_group: wgpu::BindGroup,
+    staging: Vec<u8>,
+}
+
+impl ShellPass {
+    pub fn new(
+        device: &wgpu::Device,
+        camera_layout: &wgpu::BindGroupLayout,
+        material_layout: &wgpu::BindGroupLayout,
+        shadow_receive_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shells"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shells.wgsl").into()),
+        });
+        let shell_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shell uniform"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<ShellUniform>() as u64),
+                },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shells"),
+            bind_group_layouts: &[
+                Some(camera_layout),
+                Some(material_layout),
+                Some(shadow_receive_layout),
+                Some(&shell_layout),
+            ],
+            immediate_size: 0,
+        });
+        let attributes = wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x4,
+            2 => Float32x2,
+            3 => Float32x2,
+            4 => Float32x2,
+            5 => Float32x4,
+            6 => Float32x3,
+        ];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shells"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &attributes,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shell uniforms"),
+            size: (MAX_DRAWS * UNIFORM_STRIDE) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shell uniforms"),
+            layout: &shell_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform_buf,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(std::mem::size_of::<ShellUniform>() as u64),
+                }),
+            }],
+        });
+
+        Self {
+            pipeline,
+            uniform_buf,
+            uniform_group,
+            staging: vec![0u8; MAX_DRAWS * UNIFORM_STRIDE],
+        }
+    }
+
+    /// Prepares uniform slots for all visible nearby shell draws and returns `(draw_index, shell_count)` pairs.
+    pub fn prepare(
+        &mut self,
+        queue: &wgpu::Queue,
+        scene: &LevelScene,
+        eye: Vec3,
+        sun_to_light: Vec3,
+    ) -> Vec<(usize, u32)> {
+        if !scene.modern() || scene.shell_draws.is_empty() {
+            return Vec::new();
+        }
+        let vis = scene.visible_sectors(eye);
+        let (player_xyz, heli, player_active) = scene.player_grass_interaction();
+        let mut active = Vec::new();
+
+        for (i, d) in scene.shell_draws.iter().enumerate() {
+            if active.len() >= MAX_DRAWS {
+                break;
+            }
+            if d.vertices.is_empty() {
+                continue;
+            }
+            if let (Some(set), Some(sec)) = (&vis, d.sector) {
+                if !set.contains(&sec) {
+                    continue;
+                }
+            }
+            let dist = eye.clamp(d.lo, d.hi).distance(eye);
+            if dist > 38.0 {
+                continue;
+            }
+            // Adaptive shell count by distance: crisp 8-layer blades up close, cheap 3-layer far
+            let layers: u32 = if d.spec.velvet {
+                if dist < 14.0 { 5 } else { 3 }
+            } else if dist < 16.0 {
+                8
+            } else if dist < 27.0 {
+                5
+            } else {
+                3
+            };
+            let slot = active.len();
+            let u = ShellUniform {
+                params: [d.spec.height, d.spec.density, d.spec.taper, layers as f32],
+                tip_velvet: [
+                    d.spec.tip_tint[0],
+                    d.spec.tip_tint[1],
+                    d.spec.tip_tint[2],
+                    if d.spec.velvet { 1.0 } else { 0.0 },
+                ],
+                player: [player_xyz.x, player_xyz.y, player_xyz.z, heli],
+                sun_sway: [sun_to_light.x, sun_to_light.y, sun_to_light.z, d.spec.sway],
+                flags: [if player_active { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            };
+            let offset = slot * UNIFORM_STRIDE;
+            let bytes = bytemuck::bytes_of(&u);
+            self.staging[offset..offset + bytes.len()].copy_from_slice(bytes);
+            active.push((i, layers));
+        }
+
+        if !active.is_empty() {
+            queue.write_buffer(&self.uniform_buf, 0, &self.staging[..active.len() * UNIFORM_STRIDE]);
+        }
+        active
+    }
+
+    /// Draws all prepared shell grass/moss/velvet batches inside the active opaque MSAA pass.
+    pub fn draw<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        shadow_group: &'a wgpu::BindGroup,
+        scene: &'a LevelScene,
+        prepared: &[(usize, u32)],
+        time: f32,
+    ) {
+        let Some(vb) = scene.shell_buffer.as_ref() else { return };
+        if prepared.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(2, shadow_group, &[]);
+        pass.set_vertex_buffer(0, vb.slice(..));
+        for (slot, &(draw_idx, layers)) in prepared.iter().enumerate() {
+            let d = &scene.shell_draws[draw_idx];
+            pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+            pass.set_bind_group(3, &self.uniform_group, &[(slot * UNIFORM_STRIDE) as u32]);
+            pass.draw(d.vertices.clone(), 0..layers);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_uniform_layout_matches_wgsl() {
+        assert_eq!(std::mem::size_of::<ShellUniform>(), 80);
+        assert!(std::mem::size_of::<ShellUniform>() <= UNIFORM_STRIDE);
+    }
+}

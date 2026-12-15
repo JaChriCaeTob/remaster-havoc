@@ -473,6 +473,14 @@ mod tests {
             label: Some("ao test"),
             source: wgpu::ShaderSource::Wgsl(include_str!("ao.wgsl").into()),
         });
+        let _deform = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("deform test"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("deform.wgsl").into()),
+        });
+        let _shells = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shells test"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shells.wgsl").into()),
+        });
         let err = pollster::block_on(scope.pop());
         assert!(err.is_none(), "WGSL validation error: {err:?}");
     }

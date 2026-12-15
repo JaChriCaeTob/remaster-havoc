@@ -146,17 +146,40 @@ pub struct CobwebLook {
 }
 
 /// Physically inspired modern surface response in `level.wgsl`: steep Parallax
-/// Occlusion Mapping (POM), Subsurface Scattering (SSS), and wet/glossy sheen.
+/// Occlusion Mapping (POM), Subsurface Scattering (SSS), wet/glossy sheen,
+/// interactive snow/sand/mud heightfield deformation, and micro-facet snow sparkle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceLook {
     /// Steep POM displacement depth in UV space (`0.0` = off, typical `0.02..0.045`).
     pub pom: f32,
-    /// Subsurface translucency intensity (`0.0..1.5`; e.g. mushrooms, leaves, slimes).
+    /// Subsurface translucency intensity (`0.0..1.5`; e.g. mushrooms, leaves, slimes, snow).
     pub sss: f32,
     /// Subsurface transmission tint (gamma RGB).
     pub sss_color: [f32; 3],
     /// Built-in surface wetness / glossy sheen (`0.0..1.0`).
     pub wetness: f32,
+    /// Interactive snow/sand/mud heightfield deformability (`0.0` = rigid, `1.0` = deep powder snow).
+    pub deform: f32,
+    /// View-dependent micro-facet snow/ice crystal sparkle (`0.0..1.5`).
+    pub sparkle: f32,
+}
+
+/// 3D instanced shell-textured turf, moss, or plush velvet carpet rendered over
+/// upward-facing static triangles (`render/shells.rs`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShellLook {
+    /// Max blade/pile extrusion height in game units (`0.06` velvet, `0.34..0.46` grass).
+    pub height: f32,
+    /// World-space blade clump density (higher = finer grass/pile).
+    pub density: f32,
+    /// Blade tip taper exponent (`0.8..2.2`).
+    pub taper: f32,
+    /// Wind sway amplitude multiplier (`0.0` = stiff velvet, `0.25..0.5` = grass).
+    pub sway: f32,
+    /// Plush velvet/carpet pile mode (fine isotropic fibers + Charlie velvet sheen).
+    pub velvet: bool,
+    /// Sunlit tip tint multiplier (RGB).
+    pub tip_tint: [f32; 3],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -171,6 +194,7 @@ pub enum ModernLook {
     Cobweb(CobwebLook),
     Surface(SurfaceLook),
     LiquidGlass(LiquidGlassLook),
+    Shell(ShellLook),
 }
 
 #[derive(Deserialize)]
@@ -214,6 +238,11 @@ struct Entry {
     foam_color: Option<String>,
     fill: Option<f32>,
     wobble: Option<f32>,
+    deform: Option<f32>,
+    sparkle: Option<f32>,
+    height: Option<f32>,
+    taper: Option<f32>,
+    velvet: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -315,6 +344,16 @@ impl ModernMaterials {
                     sss: e.sss.unwrap_or(0.0).clamp(0.0, 1.5),
                     sss_color: e.color.as_deref().and_then(parse_color).unwrap_or([0.85, 0.92, 0.35]),
                     wetness: e.wetness.unwrap_or(0.0).clamp(0.0, 1.0),
+                    deform: e.deform.unwrap_or(0.0).clamp(0.0, 1.5),
+                    sparkle: e.sparkle.unwrap_or(0.0).clamp(0.0, 1.5),
+                }),
+                "shell" => ModernLook::Shell(ShellLook {
+                    height: e.height.unwrap_or(0.36).clamp(0.03, 1.2),
+                    density: e.density.unwrap_or(24.0).clamp(4.0, 160.0),
+                    taper: e.taper.unwrap_or(1.25).clamp(0.4, 3.0),
+                    sway: e.sway.unwrap_or(0.28).clamp(0.0, 1.5),
+                    velvet: e.velvet.unwrap_or(false),
+                    tip_tint: e.color.as_deref().and_then(parse_color).unwrap_or([1.14, 1.20, 0.88]),
                 }),
                 other => {
                     log::warn!("{source}: {}: unknown kind {other:?}", e.texture);
@@ -438,6 +477,9 @@ mod tests {
         m.add("[[material]]\ntexture = 'knagrott\\kna_wall.gf'\nkind = 'surface'\npom = 0.04\nsss = 0.5\nwetness = 0.3\ncolor = '#aaff44'\n", "test");
         let Some(ModernLook::Surface(sf)) = m.get("knagrott/kna_wall.gf") else { panic!() };
         assert!((sf.pom - 0.04).abs() < 1e-5 && (sf.sss - 0.5).abs() < 1e-5 && (sf.wetness - 0.3).abs() < 1e-5);
+        assert!(matches!(builtin.get("wood/wood_moss.gf"), Some(ModernLook::Shell(sh)) if !sh.velvet && sh.height > 0.3));
+        assert!(matches!(builtin.get("maraisbego/raz_carpet1.gf"), Some(ModernLook::Shell(sh)) if sh.velvet));
+        assert!(matches!(builtin.get("mountain/mo_snow.gf"), Some(ModernLook::Surface(sf)) if sf.deform > 0.8 && sf.sparkle > 0.8));
         assert!(matches!(builtin.get("lande/lan_waterfx.gf"), Some(ModernLook::Water(_))), "moor waterfall pool should use water shader");
     }
 }

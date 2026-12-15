@@ -56,6 +56,14 @@ struct Shadow {
 @group(2) @binding(0) var<uniform> shadow: Shadow;
 @group(2) @binding(1) var shadow_map: texture_depth_2d;
 @group(2) @binding(2) var shadow_sampler: sampler_comparison;
+// Interactive snow / sand / mud deformation heightfield (deform.rs)
+struct DeformInfo {
+    // xy = field world min corner, z = world span, w = 1 when active else 0
+    rect: vec4<f32>,
+};
+@group(2) @binding(3) var<uniform> deform_info: DeformInfo;
+@group(2) @binding(4) var deform_tex: texture_2d<f32>;
+@group(2) @binding(5) var deform_samp: sampler;
 
 // The levels' point lights (lights.rs): a grid of cells that list the lights
 // reaching them, and the shadow maps of the nearest few (light_pass.rs)
@@ -234,6 +242,15 @@ fn vs_main(v: VertexIn) -> VertexOut {
             + sin(t * 1.75 + position.y * 0.27 - position.x * 0.11) * 0.35;
         let cross_w = cos(t * 0.72 + position.x * 0.15 - position.z * 0.18);
         position += vec3<f32>(gust * 0.18 * sway_w, cross_w * 0.14 * sway_w, sin(t * 1.3 + position.x * 0.2) * 0.05 * sway_w);
+    } else if (camera.time.y > 0.5 && material.water.w > 0.01 && deform_info.rect.w > 0.5 && v.normal.z > 0.48) {
+        // Physical snow / sand / mud vertex depression into carved footprint tracks + raised displaced rim
+        let duv = (position.xy - deform_info.rect.xy) / max(deform_info.rect.z, 1.0);
+        if (duv.x > 0.02 && duv.x < 0.98 && duv.y > 0.02 && duv.y < 0.98) {
+            let def = textureSampleLevel(deform_tex, deform_samp, duv, 0.0);
+            let edge = smoothstep(0.02, 0.10, min(min(duv.x, 1.0 - duv.x), min(duv.y, 1.0 - duv.y)));
+            let dz = (-def.r * 0.24 + def.g * 0.08) * material.water.w * edge;
+            position.z += dz;
+        }
     }
     out.clip = camera.view_proj * vec4<f32>(position, 1.0);
     out.color = v.color;
@@ -766,6 +783,77 @@ fn underwater_caustics(world: vec3<f32>, n_geo: vec3<f32>, water_z: f32, dist_ey
     return chroma * (up_facing * surface_fade * depth_fade * dist_fade * 0.68);
 }
 
+// View-dependent 3D pinpoint micro-facet crystal glitter for alpine snow & glacial ice.
+// Uses a 3D cell lattice with radial pinpoint kernels so slopes never show stripes/blocks.
+fn snow_sparkle(world: vec3<f32>, n_geo: vec3<f32>, view: vec3<f32>, key_dir: vec3<f32>, dist_eye: f32, amount: f32) -> vec3<f32> {
+    if (amount <= 0.01 || dist_eye >= 28.0) {
+        return vec3<f32>(0.0);
+    }
+    // Only sparkle on snow-covered upward-to-gently-sloped terrain (never steep cliffs)
+    let fade = (1.0 - smoothstep(10.0, 28.0, dist_eye)) * smoothstep(0.42, 0.80, n_geo.z);
+    if (fade <= 0.01) {
+        return vec3<f32>(0.0);
+    }
+    let half_v = normalize(key_dir + view);
+    var glint = 0.0;
+    for (var layer = 0; layer < 2; layer = layer + 1) {
+        let scale = select(26.0, 44.0, layer == 1);
+        let wp = world * scale + vec3<f32>(f32(layer) * 19.3, f32(layer) * 7.1, f32(layer) * 13.7);
+        let cell = floor(wp);
+        let f = fract(wp);
+        let ci = vec2<i32>(i32(cell.x) + i32(cell.z) * 53, i32(cell.y) + i32(cell.z) * 97);
+        let h1 = hash2(ci + vec2<i32>(11, 3));
+        let h2 = hash2(ci + vec2<i32>(29, 17));
+        let h3 = hash2(ci + vec2<i32>(53, 7));
+        let h4 = hash2(ci + vec2<i32>(71, 43));
+        let center = vec3<f32>(0.2 + 0.6 * h1, 0.2 + 0.6 * h2, 0.2 + 0.6 * h4);
+        let dot_mask = smoothstep(0.26, 0.04, length(f - center));
+        let mn = normalize(n_geo + vec3<f32>(h1 - 0.5, h2 - 0.5, 0.35) * 0.85);
+        let align = pow(max(dot(mn, half_v), 0.0), 120.0);
+        let sparse = smoothstep(0.70, 0.98, h3);
+        glint += dot_mask * align * sparse * select(1.0, 0.75, layer == 1);
+    }
+    return vec3<f32>(1.10, 1.32, 1.75) * (glint * amount * fade * 1.85);
+}
+
+struct DeformDetail {
+    normal: vec3<f32>,
+    depression: f32,
+    rim: f32,
+};
+
+// High-resolution finite-difference footprint normal + recess AO from the sliding
+// 256x256 deform heightfield so footprints stay razor-sharp even on large quads.
+fn eval_deform_detail(world: vec3<f32>, n_in: vec3<f32>, deform_strength: f32, dist_eye: f32) -> DeformDetail {
+    var res = DeformDetail(n_in, 0.0, 0.0);
+    if (deform_strength <= 0.01 || deform_info.rect.w < 0.5 || dist_eye >= 28.0) {
+        return res;
+    }
+    let span = max(deform_info.rect.z, 1.0);
+    let duv = (world.xy - deform_info.rect.xy) / span;
+    if (duv.x <= 0.02 || duv.x >= 0.98 || duv.y <= 0.02 || duv.y >= 0.98) {
+        return res;
+    }
+    let edge = smoothstep(0.02, 0.09, min(min(duv.x, 1.0 - duv.x), min(duv.y, 1.0 - duv.y)));
+    let dist_fade = 1.0 - smoothstep(18.0, 28.0, dist_eye);
+    let w = edge * dist_fade * deform_strength;
+    let c = textureSampleLevel(deform_tex, deform_samp, duv, 0.0);
+    let e = 1.25 / 256.0;
+    let h_at = vec4<f32>(
+        textureSampleLevel(deform_tex, deform_samp, duv + vec2<f32>(e, 0.0), 0.0).r - textureSampleLevel(deform_tex, deform_samp, duv + vec2<f32>(e, 0.0), 0.0).g * 0.35,
+        textureSampleLevel(deform_tex, deform_samp, duv - vec2<f32>(e, 0.0), 0.0).r - textureSampleLevel(deform_tex, deform_samp, duv - vec2<f32>(e, 0.0), 0.0).g * 0.35,
+        textureSampleLevel(deform_tex, deform_samp, duv + vec2<f32>(0.0, e), 0.0).r - textureSampleLevel(deform_tex, deform_samp, duv + vec2<f32>(0.0, e), 0.0).g * 0.35,
+        textureSampleLevel(deform_tex, deform_samp, duv - vec2<f32>(0.0, e), 0.0).r - textureSampleLevel(deform_tex, deform_samp, duv - vec2<f32>(0.0, e), 0.0).g * 0.35,
+    );
+    // Positive depression slopes downward (-Z), so gradient points inward toward track rim
+    let gx = (h_at.x - h_at.y) * (1.55 * w);
+    let gy = (h_at.z - h_at.w) * (1.55 * w);
+    res.normal = normalize(n_in + vec3<f32>(gx, gy, 0.0));
+    res.depression = clamp(c.r * w, 0.0, 1.0);
+    res.rim = clamp(c.g * w, 0.0, 1.0);
+    return res;
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // derivatives need every pixel of a quad: before anything is discarded
@@ -810,10 +898,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Standard material surface tuning (POM depth, SSS intensity, wetness boost).
+    // Standard material surface tuning (POM depth, SSS intensity, wetness, snow/sand deform & sparkle).
     let pom_depth = select(0.0, material.water.x, modern && !is_character && !is_additive && !is_cobweb);
     let mat_sss = select(0.0, material.water.y, modern && !is_character && !is_additive && !is_cobweb);
     let mat_wet = select(0.0, material.water.z, modern && !is_character && !is_additive && !is_cobweb);
+    let mat_deform = select(0.0, material.water.w, modern && !is_character && !is_additive && !is_cobweb);
+    let mat_sparkle = select(0.0, material.offset.z, modern && !is_character && !is_additive && !is_cobweb);
     let sss_tint = material.water2.yzw;
 
     // Steep POM on nearby high-relief opaque surfaces; cheap Mikkelsen bump elsewhere.
@@ -828,6 +918,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     } else if (modern && !is_character && !is_additive && !is_cobweb) {
         n = perturb_normal(n_geo, dx, dy, dhx, dhy, dist_eye);
     }
+
+    // Interactive snow / sand / mud footprint heightfield normal & cavity darkening
+    let def_detail = eval_deform_detail(in.world, n, select(0.0, mat_deform, n_geo.z > 0.45), dist_eye);
+    n = def_detail.normal;
 
     // Capillary shoreline wetness along every water bank (camera.time.z = nearest water Z).
     var shore_wet = 0.0;
@@ -899,19 +993,34 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                 // Soft warm wrap subsurface scatter across Rayman's nose, hands, and cheeks
                 let wrap_sss = in.extra.y * smoothstep(-0.35, 0.55, dot(n_geo, key_dir)) * (1.0 - ndv * 0.55);
                 let char_sss = vec3<f32>(1.0, 0.56, 0.40) * c.rgb * wrap_sss * 0.22;
+                // Subtle plush Charlie/velvet grazing sheen on saturated fabrics (Rayman's hoodie & Hoodlum cloaks)
+                let c_max = max(c.r, max(c.g, c.b));
+                let c_min = min(c.r, min(c.g, c.b));
+                let sat = (c_max - c_min) / max(c_max, 0.05);
+                let velvet_sheen = c.rgb * pow(1.0 - ndv, 2.6) * (0.24 * sat * (1.0 - wetness));
                 let luma_scale = 0.45 + 0.55 * dot(in.color.rgb, vec3<f32>(0.333));
                 c = vec4<f32>(
-                    c.rgb * wet_darken + c.rgb * caustics * 0.85 + char_sss + rim + dl.specular * (0.55 + 0.65 * wetness) + vec3<f32>(key_spec) * luma_scale,
+                    c.rgb * wet_darken + c.rgb * caustics * 0.85 + char_sss + velvet_sheen + rim + dl.specular * (0.55 + 0.65 * wetness) + vec3<f32>(key_spec) * luma_scale,
                     c.a
                 );
             } else {
-                // Tactile micro-relief from POM/bump + point-light specular + wet sheen + backlit SSS
-                let relief = dot(n - n_geo, key_dir) * 0.32;
-                let relief_scale = clamp(1.0 + relief, 0.76, 1.26);
+                // Tactile micro-relief from POM/bump + deform cavity shading + point-light specular + wet sheen + backlit SSS + snow sparkle
+                let relief = dot(n - n_geo, key_dir) * 0.34;
+                let relief_scale = clamp(1.0 + relief, 0.72, 1.28);
+                // Inside depressed snow tracks shift slightly icy-blue shadowed; sand/mud darkens warmly
+                let is_snow_track = mat_sparkle > 0.25;
+                let track_tint = select(
+                    mix(vec3<f32>(1.0), vec3<f32>(0.68, 0.64, 0.58), def_detail.depression),
+                    mix(vec3<f32>(1.0), vec3<f32>(0.62, 0.78, 0.96), def_detail.depression),
+                    is_snow_track,
+                );
+                let rim_lift = 1.0 + def_detail.rim * 0.14;
                 let half_k = normalize(key_dir + view);
-                let wet_spec = pow(max(dot(n, half_k), 0.0), 48.0) * (0.36 * wetness) * shadow_vis;
+                let wet_spec = pow(max(dot(n, half_k), 0.0), 48.0) * (0.36 * wetness + 0.12 * def_detail.rim) * shadow_vis;
                 let grazing = sky_tint * (fresnel * 0.085 + wet_fresnel * 0.34) * clamp(dot(in.color.rgb, vec3<f32>(0.333)) + 0.25, 0.0, 1.0);
-                // Backlit subsurface translucency for swamp mushrooms, forest foliage, and slimes
+                // Micro-facet diamond crystal glints across snowbanks & ice
+                let sparkle = snow_sparkle(in.world, n, view, key_dir, dist_eye, mat_sparkle) * shadow_vis;
+                // Backlit subsurface translucency for swamp mushrooms, forest foliage, slimes, and alpine snow
                 var sss_contrib = vec3<f32>(0.0);
                 if (mat_sss > 0.01) {
                     let back_sun = pow(clamp(dot(view, normalize(-key_dir + n * 0.45)), 0.0, 1.0), 3.0) * shadow_vis;
@@ -921,7 +1030,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                     sss_contrib = c.rgb * tint * mat_sss * (back_sun * 0.55 + wrap_sun * 0.22 + dot(torch_trans, vec3<f32>(0.333)) * 0.65);
                 }
                 c = vec4<f32>(
-                    c.rgb * (relief_scale * wet_darken) + (c.rgb * 0.85 + vec3<f32>(0.12, 0.20, 0.24)) * caustics + sss_contrib + dl.specular * (shadow_vis * (1.0 + 0.75 * wetness)) + vec3<f32>(wet_spec) + grazing,
+                    c.rgb * (relief_scale * wet_darken * rim_lift) * track_tint + (c.rgb * 0.85 + vec3<f32>(0.12, 0.20, 0.24)) * caustics + sss_contrib + sparkle + dl.specular * (shadow_vis * (1.0 + 0.75 * wetness)) + vec3<f32>(wet_spec) + grazing,
                     c.a
                 );
             }

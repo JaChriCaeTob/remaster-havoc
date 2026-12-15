@@ -3,6 +3,7 @@
 
 use egui_wgpu::wgpu;
 
+use super::deform::DeformField;
 use super::shadow::{ShadowUniform, MAP_SIZE};
 use super::{level, Blend, LevelScene, DEPTH_FORMAT};
 
@@ -11,9 +12,9 @@ pub struct ShadowMap {
     buffer: wgpu::Buffer,
     /// The sun's camera, for the pass that draws into the map.
     pass_group: wgpu::BindGroup,
-    /// What the level shader binds (group 2).
+    /// What the level shader binds (group 2: shadow map + terrain deformation heightfield).
     pub receive_layout: wgpu::BindGroupLayout,
-    pub receive_group: wgpu::BindGroup,
+    receive_groups: [wgpu::BindGroup; 2],
     casters: Casters,
 }
 
@@ -67,7 +68,12 @@ impl Casters {
 }
 
 impl ShadowMap {
-    pub fn new(device: &wgpu::Device, camera_layout: &wgpu::BindGroupLayout, material_layout: &wgpu::BindGroupLayout) -> ShadowMap {
+    pub fn new(
+        device: &wgpu::Device,
+        camera_layout: &wgpu::BindGroupLayout,
+        material_layout: &wgpu::BindGroupLayout,
+        deform: &DeformField,
+    ) -> ShadowMap {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shadow map"),
             size: wgpu::Extent3d { width: MAP_SIZE, height: MAP_SIZE, depth_or_array_layers: 1 },
@@ -111,6 +117,28 @@ impl ShadowMap {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -122,18 +150,28 @@ impl ShadowMap {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
-        let receive_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("shadow receive"),
-            layout: &receive_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
-            ],
-        });
+        let make_receive = |idx: usize| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("shadow receive"),
+                layout: &receive_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: deform.info_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&deform.views[idx]) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&deform.sampler) },
+                ],
+            })
+        };
+        let receive_groups = [make_receive(0), make_receive(1)];
 
         let casters = Casters::new(device, camera_layout, material_layout);
-        ShadowMap { view, buffer, pass_group, receive_layout, receive_group, casters }
+        ShadowMap { view, buffer, pass_group, receive_layout, receive_groups, casters }
+    }
+
+    pub fn receive_group(&self, deform_idx: usize) -> &wgpu::BindGroup {
+        &self.receive_groups[deform_idx & 1]
     }
 
     /// Uploads this frame's shadow (or none) and draws the characters into the map.

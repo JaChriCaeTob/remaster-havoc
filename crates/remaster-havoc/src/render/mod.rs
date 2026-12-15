@@ -18,6 +18,7 @@ pub mod effects;
 pub mod environment;
 pub mod cloth;
 pub mod crystal;
+pub mod deform;
 pub mod flame;
 pub mod foliage;
 pub mod light_pass;
@@ -25,6 +26,7 @@ pub mod lighting;
 pub mod lights;
 pub mod shadow;
 pub mod shadow_map;
+pub mod shells;
 pub mod level;
 pub mod post;
 pub mod tessellate;
@@ -158,6 +160,8 @@ pub struct Renderer {
     camera: CameraSlot,
     reflection_camera: CameraSlot,
     shadow: shadow_map::ShadowMap,
+    deform: deform::DeformField,
+    shells: shells::ShellPass,
     pub(crate) lights: light_pass::LightPass,
     water: water::Water,
     crystal: crystal::Crystal,
@@ -205,7 +209,9 @@ impl Renderer {
             label: Some("material"),
             entries: &[uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT), texture(1), sampler(2), texture(3), sampler(4)],
         });
-        let shadow = shadow_map::ShadowMap::new(device, &camera_layout, &material_layout);
+        let deform = deform::DeformField::new(device);
+        let shadow = shadow_map::ShadowMap::new(device, &camera_layout, &material_layout, &deform);
+        let shells = shells::ShellPass::new(device, &camera_layout, &material_layout, &shadow.receive_layout);
         let lights = light_pass::LightPass::new(device, &camera_layout, &material_layout);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("level"),
@@ -228,7 +234,24 @@ impl Renderer {
         let ao = ao::AoPass::new(device, HDR_FORMAT);
         let tessellator = tessellate::Tessellator::new(device);
         let post = post::PostPass::new(device, format);
-        Self { material_layout, pipelines, samplers: HashMap::new(), camera, reflection_camera, shadow, lights, water, crystal, flame, ao, tessellator, post, targets: None }
+        Self {
+            material_layout,
+            pipelines,
+            samplers: HashMap::new(),
+            camera,
+            reflection_camera,
+            shadow,
+            deform,
+            shells,
+            lights,
+            water,
+            crystal,
+            flame,
+            ao,
+            tessellator,
+            post,
+            targets: None,
+        }
     }
 
     /// The sampler for a texture layer's wrapping.
@@ -324,6 +347,15 @@ impl Renderer {
             self.tessellator.dispatch(device, queue, encoder, tess_in, tess_out, tri_count);
         }
 
+        // Interactive snow / sand / mud deformation heightfield (zero GPU cost in other levels)
+        if scene.has_deform() {
+            let (center, stamps) = scene.deform_stamps(eye);
+            self.deform.step(queue, encoder, center, scene.last_dt(), &stamps);
+        } else {
+            self.deform.set_inactive(queue);
+        }
+        let shadow_receive_idx = self.deform.current_index();
+
         // characters' shadows first: every pass below reads the map
         self.shadow.render(queue, encoder, scene, time);
         self.lights.render(queue, encoder, scene, eye, time);
@@ -360,16 +392,19 @@ impl Renderer {
                     multiview_mask: None,
                 });
                 pass.set_bind_group(0, &self.reflection_camera.group, &[]);
-                draw_list(&mut pass, &self.pipelines, &self.shadow.receive_group, scene, &order, true, time);
+                draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &order, true, time);
             }
             None => self.water.no_reflection(),
         }
 
         let order = scene.draw_order(eye);
         let split = order.iter().position(|&i| scene.draws[i].blend.is_blended()).unwrap_or(order.len());
+        let sun_to_light = scene.sun_to_light(eye);
+        let prepared_shells = self.shells.prepare(queue, scene, eye, sun_to_light);
         let targets = self.targets.as_ref().unwrap();
 
-        // opaque and cut-out geometry; the depth is kept for the water
+        // opaque and cut-out geometry (+ 3D instanced shell grass/moss/velvet in the same pass);
+        // the depth is kept for SSAO, SSR, water, and depth-based effects
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("level opaque"),
@@ -389,14 +424,14 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.camera.group, &[]);
-            draw_list(&mut pass, &self.pipelines, &self.shadow.receive_group, scene, &order[..split], false, time);
+            draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &order[..split], false, time);
+            self.shells.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, &prepared_shells, time);
         }
 
         // screen-space ambient occlusion, contact shadows, and glossy floor SSR
         // over the opaque scene before crystals/blended/water/glows; also resolves
         // `targets.color` into `targets.opaque_resolved` when crystals need refraction.
         if scene.modern() {
-            let sun_to_light = scene.sun_to_light(eye);
             let ssr_strength = scene.ssr_strength();
             self.ao.render(
                 device,
@@ -520,7 +555,7 @@ impl Renderer {
                     if current != Some(key) {
                         pass.set_pipeline(&self.pipelines[&key]);
                         // group 2 is the water's after a water draw: the shadow map again
-                        pass.set_bind_group(2, &self.shadow.receive_group, &[]);
+                        pass.set_bind_group(2, self.shadow.receive_group(shadow_receive_idx), &[]);
                         pass.set_bind_group(3, &scene.lights.bind_group, &[]);
                         current = Some(key);
                     }
