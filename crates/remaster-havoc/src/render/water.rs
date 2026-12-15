@@ -481,6 +481,14 @@ mod tests {
             label: Some("shells test"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shells.wgsl").into()),
         });
+        let _godrays = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("godrays test"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("godrays.wgsl").into()),
+        });
+        let _particles = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("particles test"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("particles.wgsl").into()),
+        });
         let err = pollster::block_on(scope.pop());
         assert!(err.is_none(), "WGSL validation error: {err:?}");
     }

@@ -25,8 +25,10 @@ use super::characters::{CharacterRuntime, CharacterSceneData};
 use super::cloth::{self, Cloth};
 use super::deform::{DeformStamp, MAX_STAMPS};
 use super::environment::{Environment, Fog};
+use super::godrays::GodRayPreset;
 use super::light_pass::SceneLights;
 use super::lights::LevelLights;
+use super::particles::ParticlePreset;
 use super::shells::ShellDraw;
 use crate::modern::{
     BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, GlassLook, GoldLook, LiquidGlassLook, ModernLook, ModernMaterials, ShellLook, SurfaceLook,
@@ -327,6 +329,8 @@ pub struct LevelSceneData {
     pub cauldron_steam_material: Option<usize>,
     /// Procedural soft translucent droplet material for Rayman's post-swim drips.
     pub water_droplet_material: Option<usize>,
+    /// Lowercase level name (`wood_10`, `fact_55`, `mount_4x`, ...) for biome atmosphere presets.
+    pub level_name: String,
 }
 
 /// At most this many texture layers are drawn per material.
@@ -367,6 +371,7 @@ impl LevelSceneData {
             cauldron_water_material: None,
             cauldron_steam_material: None,
             water_droplet_material: None,
+            level_name: level.name.to_ascii_lowercase(),
         };
         let mut texture_slots = std::mem::take(&mut out.texture_slots);
         let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
@@ -1363,6 +1368,8 @@ pub struct LevelScene {
     pub shell_draws: Vec<ShellDraw>,
     /// True if any static draw in this level uses deformable snow/sand/mud (`deform > 0`).
     has_deform: bool,
+    /// True if this level includes cathedral/mansion stained-glass textures (`vitrail`).
+    has_stained_glass: bool,
     /// The characters follow their scripts (a setting).
     ai_on: bool,
     /// `draws` holds the level's draws first, then this frame's characters.
@@ -1973,6 +1980,7 @@ impl LevelScene {
                 && !d.is_cauldron_legacy
                 && data.materials[d.material].surface().is_some_and(|s| s.deform > 0.01)
         });
+        let has_stained_glass = data.textures.iter().any(|t| t.path.contains("vitrail"));
         data.vertices = Vec::new();
         let textures = data
             .textures
@@ -2042,6 +2050,7 @@ impl LevelScene {
             shell_buffer,
             shell_draws,
             has_deform,
+            has_stained_glass,
             ai_on: true,
             static_draws: 0,
             lights,
@@ -3048,6 +3057,65 @@ impl LevelScene {
 
     pub fn last_dt(&self) -> f32 {
         self.last_dt
+    }
+
+    /// Biome-tuned Volumetric God Ray preset (off when modern materials are disabled).
+    pub fn godray_preset(&self, underwater: bool) -> GodRayPreset {
+        if !self.modern {
+            return GodRayPreset { tint: [0.0; 3], strength: 0.0, stained_glass: 0.0, world_weight: 0.0, sun_weight: 0.0 };
+        }
+        if underwater {
+            return GodRayPreset {
+                tint: [0.32, 0.88, 1.0],
+                strength: 0.65,
+                stained_glass: 0.0,
+                world_weight: 0.90,
+                sun_weight: 0.72,
+            };
+        }
+        let n = self.data.level_name.as_str();
+        let glass = if self.has_stained_glass { 0.72 } else { 0.0 };
+        if n.starts_with("intro_") {
+            GodRayPreset { tint: [0.96, 0.86, 0.66], strength: 0.62, stained_glass: glass, world_weight: 0.78, sun_weight: 0.86 }
+        } else if n.starts_with("wood_") {
+            GodRayPreset { tint: [1.0, 0.92, 0.64], strength: 0.68, stained_glass: glass * 0.6, world_weight: 0.72, sun_weight: 1.0 }
+        } else if n.starts_with("swamp_") {
+            GodRayPreset { tint: [0.84, 0.92, 0.70], strength: 0.56, stained_glass: glass * 0.85, world_weight: 0.78, sun_weight: 0.70 }
+        } else if n.starts_with("moor_") {
+            GodRayPreset { tint: [0.94, 0.96, 0.82], strength: 0.65, stained_glass: 0.0, world_weight: 0.66, sun_weight: 0.95 }
+        } else if n.starts_with("knaar_") {
+            GodRayPreset { tint: [1.0, 0.78, 0.42], strength: 0.64, stained_glass: 0.0, world_weight: 0.94, sun_weight: 0.68 }
+        } else if n.starts_with("fact_") || n.starts_with("snipe_") {
+            GodRayPreset { tint: [1.0, 0.56, 0.22], strength: 0.62, stained_glass: 0.0, world_weight: 0.92, sun_weight: 0.62 }
+        } else if n.starts_with("mount_") || n.starts_with("lept_") {
+            GodRayPreset { tint: [0.88, 0.94, 1.0], strength: 0.65, stained_glass: 0.0, world_weight: 0.66, sun_weight: 0.95 }
+        } else if n.starts_with("flash_") {
+            GodRayPreset { tint: [0.86, 0.82, 1.0], strength: 0.36, stained_glass: 0.85, world_weight: 0.65, sun_weight: 0.40 }
+        } else {
+            GodRayPreset { tint: [0.96, 0.90, 0.76], strength: 0.50, stained_glass: glass, world_weight: 0.65, sun_weight: 0.75 }
+        }
+    }
+
+    /// Biome-tuned GPU Compute Atmospheric Particle preset (off when modern materials are disabled).
+    pub fn particle_preset(&self, underwater: bool) -> ParticlePreset {
+        if !self.modern {
+            return ParticlePreset { kind: 0, color_a: [0.0; 3], color_b: [0.0; 3], intensity: 0.0 };
+        }
+        if underwater {
+            return ParticlePreset { kind: 4, color_a: [0.42, 1.35, 1.55], color_b: [0.82, 1.65, 1.88], intensity: 0.82 };
+        }
+        let n = self.data.level_name.as_str();
+        if n.starts_with("fact_") || n.starts_with("snipe_") {
+            ParticlePreset { kind: 2, color_a: [3.2, 1.05, 0.16], color_b: [2.6, 1.85, 0.36], intensity: 0.96 }
+        } else if n.starts_with("mount_") || n.starts_with("lept_") {
+            ParticlePreset { kind: 3, color_a: [0.94, 0.98, 1.06], color_b: [0.76, 0.88, 1.02], intensity: 0.90 }
+        } else if n.starts_with("knaar_") || n.starts_with("tower_") || n.starts_with("flash_") {
+            ParticlePreset { kind: 1, color_a: [1.45, 1.15, 0.65], color_b: [1.05, 0.92, 0.72], intensity: 0.62 }
+        } else if n.starts_with("wood_") || n.starts_with("intro_") || n.starts_with("swamp_") || n.starts_with("moor_") {
+            ParticlePreset { kind: 0, color_a: [1.95, 2.25, 0.45], color_b: [0.65, 2.15, 1.15], intensity: 0.86 }
+        } else {
+            ParticlePreset { kind: 1, color_a: [1.35, 1.18, 0.85], color_b: [0.95, 0.92, 0.82], intensity: 0.50 }
+        }
     }
 
     pub fn visible_sectors(&self, eye: Vec3) -> Option<std::collections::HashSet<NodeId>> {

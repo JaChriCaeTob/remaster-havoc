@@ -21,9 +21,11 @@ pub mod crystal;
 pub mod deform;
 pub mod flame;
 pub mod foliage;
+pub mod godrays;
 pub mod light_pass;
 pub mod lighting;
 pub mod lights;
+pub mod particles;
 pub mod shadow;
 pub mod shadow_map;
 pub mod shells;
@@ -167,6 +169,8 @@ pub struct Renderer {
     crystal: crystal::Crystal,
     flame: flame::FlamePass,
     ao: ao::AoPass,
+    godrays: godrays::GodRayPass,
+    particles: particles::AtmosphericParticles,
     tessellator: tessellate::Tessellator,
     post: post::PostPass,
     targets: Option<Targets>,
@@ -232,6 +236,8 @@ impl Renderer {
         let crystal = crystal::Crystal::new(device, HDR_FORMAT, &camera_layout, &material_layout);
         let flame = flame::FlamePass::new(device, HDR_FORMAT, &camera_layout);
         let ao = ao::AoPass::new(device, HDR_FORMAT);
+        let godrays = godrays::GodRayPass::new(device);
+        let particles = particles::AtmosphericParticles::new(device);
         let tessellator = tessellate::Tessellator::new(device);
         let post = post::PostPass::new(device, format);
         Self {
@@ -248,6 +254,8 @@ impl Renderer {
             crystal,
             flame,
             ao,
+            godrays,
+            particles,
             tessellator,
             post,
             targets: None,
@@ -326,16 +334,20 @@ impl Renderer {
         let mut cam = *camera;
         let eye = glam::Vec3::from_slice(&cam.eye[..3]);
         cam.time[1] = if scene.modern() { 1.0 } else { 0.0 };
+        let mut underwater = false;
         if scene.modern() {
             if let Some(wz) = scene.nearest_water_z(eye) {
                 cam.time[2] = wz;
                 cam.time[3] = 1.0;
+                underwater = eye.z < wz - 0.15;
             } else {
                 cam.time[2] = 0.0;
                 cam.time[3] = 0.0;
             }
         }
         queue.write_buffer(&self.camera.buffer, 0, bytemuck::bytes_of(&cam));
+        let particle_preset = scene.particle_preset(underwater);
+        let godray_preset = scene.godray_preset(underwater);
         let time = cam.time[0];
         let [r, g, b, _] = cam.background.map(f64::from);
         let clear = wgpu::Color { r, g, b, a: 1.0 };
@@ -355,6 +367,9 @@ impl Renderer {
             self.deform.set_inactive(queue);
         }
         let shadow_receive_idx = self.deform.current_index();
+
+        // GPU compute atmospheric particles (fireflies, dust motes, molten embers, snow flurries)
+        self.particles.step(queue, encoder, &cam, scene.last_dt(), particle_preset);
 
         // characters' shadows first: every pass below reads the map
         self.shadow.render(queue, encoder, scene, time);
@@ -566,6 +581,23 @@ impl Renderer {
             if let Some((ref flame_group, flame_count)) = flame_draw {
                 self.flame.draw(&mut pass, &self.camera.group, flame_group, flame_count);
             }
+            self.particles.draw(&mut pass, particle_preset);
+        }
+
+        // Half-resolution volumetric god rays & biome light shafts bilaterally composited onto HDR resolved
+        let targets = self.targets.as_ref().unwrap();
+        if scene.modern() {
+            self.godrays.render(
+                device,
+                queue,
+                encoder,
+                size,
+                &cam,
+                sun_to_light,
+                godray_preset,
+                &targets.depth,
+                &targets.resolved,
+            );
         }
 
         // HDR bloom + ACES filmic tone mapping into the window target
