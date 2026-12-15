@@ -95,10 +95,40 @@ impl Environment {
             (None, Some(pp)) if eye.distance(pp) < 18.0 => self.sector_at(pp)?,
             (None, _) => return None,
         };
-        let mut vis = HashSet::with_capacity(active.graphic_sectors.len() + 4);
-        vis.insert(active.node);
-        for &g in &active.graphic_sectors {
-            vis.insert(g);
+        let mut vis = HashSet::with_capacity(active.graphic_sectors.len() + 8);
+        let add_sector = |vis: &mut HashSet<NodeId>, s: &SectorFog| {
+            vis.insert(s.node);
+            for &g in &s.graphic_sectors {
+                vis.insert(g);
+            }
+        };
+        add_sector(&mut vis, active);
+        let strictly_contains = |outer: &SectorFog, inner: &SectorFog| {
+            inner.lo.cmpge(outer.lo).all() && inner.hi.cmple(outer.hi).all()
+        };
+        // When `eye` lies in a transition overlap between two equal-priority
+        // sibling sectors that do NOT strictly enclose one another (such as
+        // `swamp_83` Sector 148 & Sector 194 at `[-560.8, -53.7, -29.4]`), keep
+        // both visible so neither area disappears into a void. Enclosed rooms
+        // like `Swamp_60` Sector 117 inside Sector 164 remain isolated because
+        // the outer sector strictly encloses the interior room.
+        for other in &self.sectors {
+            if other.is_virtual || other.node == active.node || other.priority != active.priority {
+                continue;
+            }
+            if eye.cmpge(other.lo).all() && eye.cmple(other.hi).all() && !strictly_contains(other, active) {
+                add_sector(&mut vis, other);
+            }
+        }
+        // Similarly, if the nearby player stands in an adjacent equal-priority
+        // sibling sector that does not strictly enclose `active`, include the
+        // player's sector so the terrain directly beneath Rayman never vanishes.
+        if let Some(pp) = player.filter(|pp| eye.distance(*pp) < 18.0) {
+            if let Some(ps) = self.sector_at(pp) {
+                if ps.node != active.node && ps.priority == active.priority && !strictly_contains(ps, active) {
+                    add_sector(&mut vis, ps);
+                }
+            }
         }
         // Respect each sector's authored `graphic_sectors` when the level
         // explicitly links virtual sectors (so zone-specific backdrop domes
@@ -175,5 +205,26 @@ mod tests {
             .visible_sectors(Vec3::new(52.8, 54.0, -43.7), None)
             .expect("underwater position should be inside a sector");
         assert!(vis_underwater.contains(&underwater_dome), "underwater backdrop dome must stay visible underwater");
+    }
+
+    #[test]
+    fn swamp_83_overlap_keeps_surrounding_world_visible() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(install::guess)
+            .and_then(|d| install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = Level::load(&dir, "swamp_83").unwrap();
+        let sectors = Sector::read_all(&level.memory, &level.scene).unwrap();
+        let env = Environment::new(&sectors);
+        let eye = Vec3::new(-560.8, -53.7, -29.4);
+        let vis = env
+            .visible_sectors(eye, Some(Vec3::new(-563.0, -54.0, -34.0)))
+            .expect("swamp_83 overlap eye must be in a sector");
+        assert!(vis.contains(&148), "Sector 148 should be visible");
+        assert!(vis.contains(&194), "overlapping sibling Sector 194 must remain visible at {eye:.1?}");
+        assert!(vis.contains(&189), "Sector 194's linked Sector 189 must remain visible");
     }
 }

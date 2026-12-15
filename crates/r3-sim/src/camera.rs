@@ -313,26 +313,36 @@ impl World {
         }
     }
 
-    /// True when an active bossfight actor is present and awake in the level.
+    /// True when an active bossfight actor is present, awake, and within arena
+    /// combat range of the player (prevents distant bosses like `Swamp_60`'s
+    /// `SET_mBego_I2` from making entrance/hallway `ODA_GenCamera`s hijack the
+    /// free orbit camera 400 units away on the swamp mushrooms or in the cellar).
     fn has_active_boss(&self) -> bool {
-        const BOSS_MODELS: &[&str] = &[
-            "SET_mCeloche",
-            "SET_mBego",
-            "NIN_m_Razoff",
-            "NIN_m_RazoffFinal",
-            "LAU_mMastercagSnipe",
-            "LAU_mRefluxPremier",
-            "YAM_mRefluxTow40",
-            "NIN_m_RefluxLept15",
-            "NIN_m_SpaceFight",
-            "NIN_m_Hrolk",
+        const BOSS_MODELS: &[(&str, f32)] = &[
+            ("SET_mCeloche", 95.0),
+            ("SET_mBego", 38.0),
+            ("NIN_m_Razoff", 75.0),
+            ("NIN_m_RazoffFinal", 85.0),
+            ("LAU_mMastercagSnipe", 75.0),
+            ("LAU_mRefluxPremier", 85.0),
+            ("YAM_mRefluxTow40", 95.0),
+            ("NIN_m_RefluxLept15", 110.0),
+            ("NIN_m_SpaceFight", 140.0),
+            ("NIN_m_Hrolk", 85.0),
         ];
+        let main_pos = self.main_actor.map(|id| self.actors[id].position());
         self.actors.iter().any(|a| {
-            a.active
-                && !a.template
-                && a.model
-                    .as_deref()
-                    .is_some_and(|m| BOSS_MODELS.iter().any(|b| m.eq_ignore_ascii_case(b)))
+            if !a.active || a.template || (a.custom_bits & crate::world::custom_bits::NO_AI) != 0 {
+                return false;
+            }
+            let Some(&(_, max_range)) = a
+                .model
+                .as_deref()
+                .and_then(|m| BOSS_MODELS.iter().find(|&&(b, _)| m.eq_ignore_ascii_case(b)))
+            else {
+                return false;
+            };
+            main_pos.is_none_or(|p| a.position().distance(p) <= max_range)
         })
     }
 
@@ -348,7 +358,7 @@ impl World {
     ///   secondary combat actor (`Perso_4`, e.g. `moor_19` Céloche
     ///   `SET_ODA_GenCamera_CamFight2`, `fact_55` `OLP_GenCam_Hrolk`,
     ///   `moor_30` `YAM_CamFinalVague1`), carry a boss/fight/arena camera
-    ///   name, or run while a boss actor is active (`wood_50` Master Kaag,
+    ///   name, or run while a boss actor is awake nearby (`wood_50` Master Kaag,
     ///   `tower_40` Reflux 2 phase cameras, `knaar_70`, etc.).
     pub fn is_boss_camera_active(&self) -> bool {
         if !self.camera.updated {
@@ -357,6 +367,19 @@ impl World {
         let cam_driven = self.camera.is_forced() || self.camera.forced_ref_axis_active;
         if !cam_driven {
             return false;
+        }
+        // Reject stale faraway forced camera coordinates (e.g. a 1-frame
+        // `StdCamer` exit snap 330u away in `Swamp_60`) during non-cinemascope play.
+        if self.camera.forced_position_active {
+            if let Some(main_id) = self.main_actor {
+                let forced_pos = self.camera.layers[1]
+                    .forced_position
+                    .or(self.camera.layers[0].forced_position)
+                    .unwrap_or(self.camera.position);
+                if forced_pos.distance(self.actors[main_id].position()) > 90.0 {
+                    return false;
+                }
+            }
         }
         let oda_id = self.find("ODA_Director");
         let oda_mind = oda_id.and_then(|id| self.actors[id].mind.as_ref());
@@ -420,7 +443,7 @@ impl World {
                 return true;
             }
             let lower = cam.name.to_ascii_lowercase();
-            if ["fight", "boss", "phase", "arene", "hrolk", "celoche", "reflux", "bego", "razoff", "vague"]
+            if ["fight", "boss", "phase", "arene", "hrolk", "celoche", "reflux", "razoff", "vague"]
                 .iter()
                 .any(|kw| lower.contains(kw))
             {
@@ -870,5 +893,75 @@ impl World {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swamp_60_entrance_mushrooms_do_not_trigger_boss_camera() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = r3_data::level::Level::load(&dir, "Swamp_60").unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+        let mut world = World::new(&level, ai, &chars);
+        // Fast-forward past the Swamp_60 intro cutscene (starts on tick 1-2) so Rayman stands on the entrance mushrooms.
+        for tick in 0..2400 {
+            world.set_sound_playback_status(false, false);
+            world.step(1.0 / 60.0);
+            if tick > 30 && !world.cinemascope && world.cine.active_camera.is_none() {
+                break;
+            }
+        }
+        assert!(!world.cinemascope && world.cine.active_camera.is_none(), "Swamp_60 intro cutscene should finish");
+        for _ in 0..30 {
+            world.step(1.0 / 60.0);
+        }
+        assert!(
+            !world.is_boss_camera_active(),
+            "Swamp_60 entrance mushrooms (400u from Bégoniax) must not hijack into boss camera"
+        );
+        let main = world.main_actor.map(|a| (world.actors[a].name.clone(), world.actors[a].mind.as_ref().and_then(|m| m.vars.get(4)).map(|v| v.int())));
+        let tgt = world.camera.layers[1].target_actor.map(|a| world.actors[a].name.clone());
+        let std_no_ai = world.find("StdCamer").is_some_and(|a| world.actors[a].custom_bits & crate::world::custom_bits::NO_AI != 0);
+        assert!(
+            !world.is_camera_scripted(),
+            "Swamp_60 entrance mushrooms must keep free orbit camera (cinemascope={}, cine_cam={:?}, rocket={:?}, boss={}, main={:?}, tgt={:?}, forced={}, std_no_ai={})",
+            world.cinemascope,
+            world.cine.active_camera.is_some(),
+            world.shock_rocket_actor(),
+            world.is_boss_camera_active(),
+            main,
+            tgt,
+            world.camera.is_forced(),
+            std_no_ai,
+        );
+        // Even if `ODA_Director` points at `FRG_CamBegoEntry` on the mushrooms,
+        // it must not trigger the boss camera hijack while Bégoniax is 400u away.
+        if let (Some(oda), Some(bego_entry)) = (world.find("ODA_Director"), world.find("FRG_CamBegoEntry")) {
+            let ptr = world.actors[bego_entry].data;
+            if let Some(mind) = world.actors[oda].mind.as_mut() {
+                if let Some(v) = mind.vars.get_mut(123) {
+                    *v = Value::Int(1);
+                }
+                if let Some(v) = mind.vars.get_mut(13) {
+                    *v = Value::Ptr(Some(ptr));
+                }
+            }
+            world.camera.forced_position_active = true;
+            world.camera.layers[1].forced_position = Some(world.actors[world.main_actor.unwrap()].position() + Vec3::new(0.0, -5.0, 4.0));
+            assert!(
+                !world.is_boss_camera_active(),
+                "FRG_CamBegoEntry must not trigger boss camera while Bégoniax is asleep/far away"
+            );
+        }
     }
 }

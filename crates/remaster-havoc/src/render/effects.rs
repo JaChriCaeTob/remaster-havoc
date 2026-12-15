@@ -21,8 +21,17 @@ pub fn squares(sprites: &[Sprite], materials: &HashMap<Ptr, usize>, eye: Vec3, r
         if let Some((material, start)) = run {
             let end = vertices.len() as u32;
             if end > start {
-                let center = vertices[start as usize..].iter().map(|v| Vec3::from(v.position)).sum::<Vec3>() / (end - start) as f32;
-                draws.push(PosedDraw { material, vertices: start..end, center });
+                let mut sum = Vec3::ZERO;
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                for v in &vertices[start as usize..end as usize] {
+                    let p = Vec3::from(v.position);
+                    sum += p;
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+                let center = sum / (end - start) as f32;
+                draws.push(PosedDraw { material, vertices: start..end, center, lo, hi, force_double_sided: true });
             }
         }
     };
@@ -99,7 +108,14 @@ pub fn sorcerer_bubbles(
         }
         let end = vertices.len() as u32;
         if end > start {
-            draws.push(PosedDraw { material: shield_material, vertices: start..end, center });
+            draws.push(PosedDraw {
+                material: shield_material,
+                vertices: start..end,
+                center,
+                lo: center - Vec3::splat(radius),
+                hi: center + Vec3::splat(radius),
+                force_double_sided: false,
+            });
         }
     };
 
@@ -205,10 +221,20 @@ pub fn sorcerer_bubbles(
             }
             let end = vertices.len() as u32;
             if end > start {
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                for v in &vertices[start as usize..end as usize] {
+                    let p = Vec3::from(v.position);
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
                 draws.push(PosedDraw {
                     material: shield_material,
                     vertices: start..end,
                     center: (tube_start + tube_end) * 0.5,
+                    lo,
+                    hi,
+                    force_double_sided: false,
                 });
             }
         }

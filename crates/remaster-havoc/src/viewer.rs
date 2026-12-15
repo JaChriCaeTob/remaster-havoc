@@ -558,7 +558,7 @@ impl LevelView {
         self.camera.fly(input, dt, fast);
         if let State::Ready(scene) = &self.state {
             let splash = std::mem::take(&mut self.splash) || splash_key;
-            self.water.update(scene, self.camera.position, self.camera.forward(), dt, splash, self.ambient_ripples);
+            self.water.update(scene, self.camera.position, self.camera.forward(), dt, splash, self.ambient_ripples, false);
         }
         if let Some(wind) = &mut self.wind {
             wind.update(dt, self.camera.position);
@@ -791,9 +791,10 @@ impl LevelView {
             }
         }
         self.last_play_pos = Some((position, self.camera.position));
-        // Rayman wading leaves a wake; F splashes where the camera looks
+        // Rayman wading leaves a wake; hovering with helicopter hair ripples water within fixed height; F splashes
         let splash = std::mem::take(&mut self.splash) || splash_key;
-        self.water.update(scene, position + Vec3::Z * 0.4, self.camera.forward(), dt, splash, self.ambient_ripples);
+        let helicoptering = scene.world().is_some_and(|w| w.is_player_helicoptering());
+        self.water.update(scene, position + Vec3::Z * 0.4, self.camera.forward(), dt, splash, self.ambient_ripples, helicoptering);
         if let Some(wind) = &mut self.wind {
             wind.update(dt, self.camera.position);
         }

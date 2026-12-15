@@ -870,9 +870,27 @@ impl AudioEngine {
                     return;
                 }
 
+                // Player pickup chimes & HUD alerts are emitted either from a
+                // parked cheap-character manager (`NIK_mPickup` 100-300u away from
+                // the collected gem!) or from Rayman/GenGratificator. Play them as
+                // crisp 2D non-attenuated HUD SFX (`position = None`, `actor = None`)
+                // so distance never silences them and rapid gem trails arpeggiate
+                // cleanly without hitting the per-actor bounce retrigger guard.
+                let is_hud_2d_sfx = matches!(
+                    event_id,
+                    0x000b_0046 // Play_RSb_TimerOffAlert01 (suit expiry alert)
+                    | 0x0055_0000 // Play_OI_PickUp01 (generic pickup)
+                    | 0x0055_0014 // Play_OIr_Locket01 (cage medallion lock-in)
+                    | 0x0055_0015 // Play_OI_Diamond01 (yellow/red/green gem)
+                    | 0x0055_0016 // Play_OI_Diamond02 (gem)
+                    | 0x0055_0017 // Play_OI_Diamond03 (gem)
+                    | 0x0055_0019 // Play_OIr_LocketGem01 (cage medallion chime)
+                    | 0x0052_0025 // LAU_mLums red lum heal chime
+                );
+
                 // Skip faraway 3D one-shot SFX before even decoding.
                 let rolloff = rolloff.unwrap_or(DEFAULT_ROLLOFF);
-                if category == SoundCategory::Sound {
+                if category == SoundCategory::Sound && !is_hud_2d_sfx {
                     if let Some(pos) = position {
                         if pos.distance(listener_pos) > rolloff.1 * 1.15 {
                             return;
@@ -891,16 +909,12 @@ impl AudioEngine {
                     0
                 };
 
-                // `Play_RSb_TimerOffAlert01` (0x000b0046) is Rayman's 2-second
-                // suit-powerup run-out alert: play it as a 2D HUD alert so camera
-                // distance never attenuates it into silence.
-                let is_timer_alert = event_id == 0x000b_0046;
                 let req = DecodeRequest {
                     handle,
                     category,
                     resolved,
-                    actor,
-                    position: (matches!(category, SoundCategory::Sound) && !is_timer_alert)
+                    actor: if is_hud_2d_sfx { None } else { actor },
+                    position: (matches!(category, SoundCategory::Sound) && !is_hud_2d_sfx)
                         .then_some(position)
                         .flatten(),
                     rolloff,

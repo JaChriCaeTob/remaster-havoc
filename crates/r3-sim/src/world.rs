@@ -1545,6 +1545,68 @@ impl World {
         self.held_before = std::mem::take(&mut self.held_now);
         self.held_now = self.controls.validated(&self.input, &self.input_before, &self.held_before);
         self.input_before = self.input.clone();
+        self.sync_global_progression_to_save();
+    }
+
+    /// Persist cage-freed counts and completed 6-cage max-HP extensions from
+    /// `"global"` (`GlobalActorModel`) immediately into `self.game_flow.save`
+    /// so players keep extended lifebars even if they quit or switch maps
+    /// before reaching a level-exit autosave trigger.
+    fn sync_global_progression_to_save(&mut self) {
+        let Some(g) = self.actors.iter().find(|a| {
+            a.name.eq_ignore_ascii_case("global") || a.model.as_deref() == Some("GlobalActorModel")
+        }) else {
+            return;
+        };
+        let Some(mind) = &g.mind else { return };
+        // Wait until `GlobalActorModel.rule[0]` has finished loading the save.
+        if !mind.vars.get(126).is_some_and(Value::truthy) {
+            return;
+        }
+        let g_hp = mind.vars.get(60).map_or(0, Value::int);
+        let g_max = mind.vars.get(61).map_or(0, Value::int);
+        let saved_max = self.game_flow.save.scalars.get("save max life").copied().unwrap_or(0);
+        if saved_max > 0 && g_max > saved_max {
+            self.game_flow.save.scalars.insert("save max life".to_owned(), g_max);
+            self.game_flow.save.scalars.insert("save current life".to_owned(), g_hp.max(g_max));
+            self.game_flow.save.dirty = true;
+        }
+        let g_cages_total = mind.vars.get(129).map_or(0, Value::int);
+        if g_cages_total > self.game_flow.save.cages[0] {
+            self.game_flow.save.cages[0] = g_cages_total;
+            let env_idx = mind.vars.get(124).map_or(0, Value::int);
+            let g_cages_env = mind.vars.get(128).map_or(0, Value::int);
+            if let Ok(ei) = usize::try_from(env_idx) {
+                if ei > 0 && ei < self.game_flow.save.cages.len() && g_cages_env > self.game_flow.save.cages[ei] {
+                    self.game_flow.save.cages[ei] = g_cages_env;
+                }
+            }
+            if let Some(Value::Array(arr)) = mind.vars.get(46) {
+                let words: Vec<i32> = arr.iter().map(Value::int).collect();
+                self.game_flow.save.arrays.insert("global save".to_owned(), words);
+            }
+            self.game_flow.save.dirty = true;
+        }
+    }
+
+    /// True while Rayman is gliding with his helicopter hair (`YLT_RaymanModel.rule[4]`,
+    /// `UByte_0 == 23`) or flying with the Throttle Copter suit (`rule[30]` / `rule[47]`,
+    /// `UByte_0 == 24`). Used to drive height-capped downdraft ripples on water below him.
+    pub fn is_player_helicoptering(&self) -> bool {
+        let Some(id) = self.main_actor else { return false };
+        let actor = &self.actors[id];
+        if !actor.active {
+            return false;
+        }
+        let Some(mind) = actor.mind.as_ref() else { return false };
+        if mind
+            .rule
+            .and_then(|r| self.ai.behavior_ref(r))
+            .is_some_and(|b| !b.reflex && matches!(b.index, 4 | 30 | 47))
+        {
+            return true;
+        }
+        matches!(mind.vars.first().map(Value::int), Some(23 | 24))
     }
 
     /// Horizontal body-to-body push between solid standing characters whose

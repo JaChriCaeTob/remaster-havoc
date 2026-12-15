@@ -76,8 +76,21 @@ pub struct Play {
     /// Raw mouse motion accumulated since the last `play_frame` (consumed by
     /// direct Shock Rocket steering when active).
     pending_mouse: [f32; 2],
+    /// Camera-cut movement direction latching: when the active camera yaw jumps
+    /// abruptly across a cut (e.g. scripted/orbit transition or doorway angle
+    /// switch) while the player is holding a movement direction, keep steering
+    /// relative to the pre-cut yaw until they release or turn the stick.
+    last_camera_yaw: f32,
+    last_stick_len: f32,
+    last_stick_angle: f32,
+    latched_yaw: Option<f32>,
+    latched_stick_angle: f32,
     /// The game's keys for [`GAME_KEYS`], as the level's bindings have them.
     game_keys: [Option<u16>; 5],
+}
+
+fn wrap_pi(a: f32) -> f32 {
+    (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
 }
 
 impl Play {
@@ -91,8 +104,9 @@ impl Play {
             }
             key
         });
+        let initial_yaw = facing.y.atan2(facing.x);
         Play {
-            yaw: facing.y.atan2(facing.x),
+            yaw: initial_yaw,
             pitch: -0.25,
             distance: DISTANCE.1,
             idle: 0.0,
@@ -102,6 +116,11 @@ impl Play {
             look_was_down: false,
             look_hold_secs: 0.0,
             pending_mouse: [0.0, 0.0],
+            last_camera_yaw: initial_yaw,
+            last_stick_len: 0.0,
+            last_stick_angle: 0.0,
+            latched_yaw: None,
+            latched_stick_angle: 0.0,
             game_keys,
         }
     }
@@ -185,9 +204,14 @@ impl Play {
 
     /// The game's input for these keys, the stick turned by the active camera
     /// yaw (`camera_yaw` overrides the orbit yaw while a scripted camera like
-    /// Bégoniax's cauldron camera is active).
-    pub fn input(&self, keys: Keys, camera_yaw: Option<f32>) -> Input {
+    /// Bégoniax's cauldron camera is active). Abrupt camera-yaw cuts while the
+    /// player is holding a movement direction temporarily latch the pre-cut
+    /// reference yaw until the player releases or noticeably turns the stick,
+    /// so Rayman never unexpectedly spins backwards across room or camera cuts.
+    pub fn input(&mut self, keys: Keys, camera_yaw: Option<f32>) -> Input {
         if self.first_person {
+            self.latched_yaw = None;
+            self.last_stick_len = 0.0;
             let mut key_set = HashSet::new();
             if let Some(k) = self.game_keys[4] {
                 key_set.insert(k);
@@ -197,7 +221,30 @@ impl Play {
         let [x, y] = keys.move_axis;
         let length = (x * x + y * y).sqrt();
         let stick = if length > 1.0 { [x / length, y / length] } else { [x, y] };
-        let yaw = camera_yaw.unwrap_or(self.yaw);
+        let active_yaw = camera_yaw.unwrap_or(self.yaw);
+        if length < 0.12 {
+            self.latched_yaw = None;
+        } else {
+            let stick_angle = stick[1].atan2(stick[0]);
+            if let Some(latched) = self.latched_yaw {
+                let steered = wrap_pi(stick_angle - self.latched_stick_angle).abs() > 0.55;
+                let converged = wrap_pi(active_yaw - latched).abs() < 0.15;
+                if steered || converged {
+                    self.latched_yaw = None;
+                }
+            } else if self.last_stick_len >= 0.12 {
+                let yaw_jump = wrap_pi(active_yaw - self.last_camera_yaw).abs();
+                let stick_steady = wrap_pi(stick_angle - self.last_stick_angle).abs() < 0.55;
+                if yaw_jump > 0.35 && stick_steady {
+                    self.latched_yaw = Some(self.last_camera_yaw);
+                    self.latched_stick_angle = stick_angle;
+                }
+            }
+            self.last_stick_angle = stick_angle;
+        }
+        let yaw = self.latched_yaw.unwrap_or(active_yaw);
+        self.last_camera_yaw = active_yaw;
+        self.last_stick_len = length;
         let forward = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
         let right = forward.cross(Vec3::Z);
         let held = [keys.jump, keys.shoot, keys.strafe, keys.crouch, false];
@@ -285,6 +332,22 @@ mod tests {
         // scripted camera yaw overrides orbit yaw so A/D orbits around boss arenas
         let scripted = play.input(Keys { move_axis: [1.0, 0.0], ..Default::default() }, Some(0.0));
         assert!((scripted.world_stick - Vec3::NEG_Y).length() < 1e-5);
+    }
+
+    #[test]
+    fn camera_cut_latches_movement_direction_until_release_or_steer() {
+        let mut play = Play::new(Vec3::Y, &Controls::default());
+        // Holding forward (+Y) with camera facing +Y (pi/2)
+        let before = play.input(Keys { move_axis: [0.0, 1.0], ..Default::default() }, Some(std::f32::consts::FRAC_PI_2));
+        assert!((before.world_stick - Vec3::Y).length() < 1e-4);
+        // Sudden 180-degree camera cut to -Y while player keeps holding W:
+        // movement must stay latched to +Y instead of walking Rayman backwards!
+        let during = play.input(Keys { move_axis: [0.0, 1.0], ..Default::default() }, Some(-std::f32::consts::FRAC_PI_2));
+        assert!((during.world_stick - Vec3::Y).length() < 1e-4, "camera cut must latch movement direction, got {:?}", during.world_stick);
+        // Releasing stick releases the latch; pressing W again follows the new camera (-Y)
+        let _ = play.input(Keys { move_axis: [0.0, 0.0], ..Default::default() }, Some(-std::f32::consts::FRAC_PI_2));
+        let after = play.input(Keys { move_axis: [0.0, 1.0], ..Default::default() }, Some(-std::f32::consts::FRAC_PI_2));
+        assert!((after.world_stick - Vec3::NEG_Y).length() < 1e-4);
     }
 
     #[test]

@@ -178,6 +178,15 @@ clarity = 0.40
 waves = 0.46
 color = "#2ee420"
 
+# Bégoniax's boiling witch cauldron, splash geyser & thrown potion globs (`Swamp_60`)
+[[material]]
+texture = "sfx/bouillasse.gf"
+kind = "water"
+acid = true
+clarity = 0.36
+waves = 0.52
+color = "#42e81a"
+
 # Land of the Livid Dead shallow waterfall pools & surface shimmer (moor_00, moor_30)
 [[material]]
 texture = "lande/lan_waterfx.gf"

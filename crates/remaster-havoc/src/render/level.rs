@@ -307,7 +307,7 @@ impl LevelSceneData {
                 let material = part.material.and_then(|p| geo.materials.get(&p));
                 let index = *material_slots.entry(part.material).or_insert_with(|| {
                     let mut data = out.material(level, material, Some(mesh), &mut texture_slots, resolve);
-                    data.modern = data.layers.iter().find_map(|l| modern.get(&out.textures[l.texture].path));
+                    data.modern = out.resolve_modern_look(&data, modern);
                     out.materials.push(data);
                     out.materials.len() - 1
                 });
@@ -424,7 +424,19 @@ impl LevelSceneData {
                     }
                     out.triangles += part.triangles.len();
                     let m = &out.materials[index];
-                    let plane = if m.reflective() || m.water().is_some() { horizontal_plane(&positions) } else { None };
+                    let plane = if m.reflective() || m.water().is_some() {
+                        horizontal_plane(&positions).or_else(|| {
+                            m.water().filter(|w| w.portal).and_then(|_| {
+                                let normals: Vec<Vec3> = out.vertices[start as usize..end as usize]
+                                    .iter()
+                                    .map(|v| Vec3::from(v.normal))
+                                    .collect();
+                                vertical_plane(&positions, &normals)
+                            })
+                        })
+                    } else {
+                        None
+                    };
                     mirrored.push(flipped);
                     out.draws.push(DrawData {
                         vertices: start..end,
@@ -584,6 +596,18 @@ impl LevelSceneData {
         }
     }
 
+    /// Looks up the modern surface material for `data`, tagging vertical magic
+    /// mirrors (`mar_eau2.gf` paired with `mar_eau3_reflect1.gf`) as `portal`.
+    fn resolve_modern_look(&self, data: &MaterialData, modern: &ModernMaterials) -> Option<ModernLook> {
+        let mut look = data.layers.iter().find_map(|l| modern.get(&self.textures[l.texture].path))?;
+        if let ModernLook::Water(ref mut w) = look {
+            if data.layers.iter().any(|l| self.textures[l.texture].path.contains("mar_eau3_reflect")) {
+                w.portal = true;
+            }
+        }
+        Some(look)
+    }
+
     /// Adds a material of a character mesh, or of an effect (no mesh);
     /// returns its index.
     pub fn add_material(
@@ -597,7 +621,7 @@ impl LevelSceneData {
         let mut slots = std::mem::take(&mut self.texture_slots);
         let mut data = self.material(level, material, mesh, &mut slots, resolve);
         self.texture_slots = slots;
-        data.modern = data.layers.iter().find_map(|l| modern.get(&self.textures[l.texture].path));
+        data.modern = self.resolve_modern_look(&data, modern);
         // characters don't shadow themselves (the map has no normals to bias by)
         data.receives_shadow = false;
         self.materials.push(data);
@@ -793,6 +817,24 @@ fn horizontal_plane(positions: &[Vec3]) -> Option<(Vec3, f32)> {
     flat.then_some((n, d))
 }
 
+/// The plane of a flat vertical mirror/portal mesh (`Swamp_60` Bégoniax's magic
+/// mirror), aligned with its authored vertex normals so `n` faces into the room.
+fn vertical_plane(positions: &[Vec3], normals: &[Vec3]) -> Option<(Vec3, f32)> {
+    let area: Vec3 = positions.chunks_exact(3).map(|t| (t[1] - t[0]).cross(t[2] - t[0])).sum();
+    let mut n = area.try_normalize()?;
+    if n.z.abs() >= 0.35 {
+        return None;
+    }
+    let avg_vn: Vec3 = normals.iter().copied().sum();
+    if avg_vn.length_squared() > 1e-6 && n.dot(avg_vn) < 0.0 {
+        n = -n;
+    }
+    let (lo, hi) = positions.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+    let d = positions.iter().map(|&p| n.dot(p)).sum::<f32>() / positions.len() as f32;
+    let flat = positions.iter().all(|&p| (n.dot(p) - d).abs() <= 0.02 * (hi - lo).length());
+    flat.then_some((n, d))
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct MaterialUniform {
@@ -864,13 +906,25 @@ pub struct GpuDraw {
 impl GpuDraw {
     /// Whether this draw lies under a reflective surface, seen from `eye`:
     /// within its footprint and wholly on the far side of its plane.
+    /// When `eye` is below the surface (`eye_side < 0`), only treat objects above
+    /// it as behind the water if `eye` is actually inside the surface's XY
+    /// footprint (underwater), never when viewing an upper terrace from a lower area.
     fn behind(&self, surface: &GpuDraw, eye: Vec3) -> bool {
         let Some((n, d)) = surface.plane else { return false };
         // the plane faces up or down, so the footprint is the XY extent
         let overlaps = self.lo.x < surface.hi.x && self.hi.x > surface.lo.x && self.lo.y < surface.hi.y && self.hi.y > surface.lo.y;
+        if !overlaps {
+            return false;
+        }
         let eye_side = n.dot(eye) - d;
+        if eye_side < 0.0 {
+            let eye_under_surface = eye.x >= surface.lo.x && eye.x <= surface.hi.x && eye.y >= surface.lo.y && eye.y <= surface.hi.y;
+            if !eye_under_surface {
+                return false;
+            }
+        }
         let mut corners = (0..8).map(|k| Vec3::select(glam::BVec3::new(k & 1 != 0, k & 2 != 0, k & 4 != 0), self.hi, self.lo));
-        overlaps && corners.all(|c| (n.dot(c) - d) * eye_side < 0.0)
+        corners.all(|c| (n.dot(c) - d) * eye_side < 0.0)
     }
 }
 
@@ -915,6 +969,8 @@ pub struct LevelScene {
     level_actors: usize,
     /// Time not yet simulated, seconds.
     sim_time: f32,
+    /// Visual clock for procedural mover animations (e.g. flapping ambient birds).
+    elapsed: f32,
     /// The characters follow their scripts (a setting).
     ai_on: bool,
     /// `draws` holds the level's draws first, then this frame's characters.
@@ -929,6 +985,8 @@ struct Mover {
     spo: usize,
     /// Which version of the object was last drawn.
     seen: u32,
+    /// True when any part is an ambient V-shaped bird flock that flaps its wings.
+    has_birds: bool,
     parts: Vec<MoverPart>,
 }
 
@@ -939,15 +997,22 @@ struct MoverPart {
     rest: Vec<Vertex>,
     lo: Vec3,
     hi: Vec3,
+    /// True when textured with ambient birds (`mar_birds*.gf`) for procedural wing flapping.
+    is_bird: bool,
 }
 
 impl Mover {
     /// Places the object's vertices (and its draws' bounds) where its place
     /// and visibility say, and writes them to the buffer. Hidden objects are
     /// squeezed to a point, which nothing draws.
-    fn place(&mut self, queue: &wgpu::Queue, buffer: &wgpu::Buffer, draws: &mut [GpuDraw], delta: Mat4, visible: bool) {
+    fn place(&mut self, queue: &wgpu::Queue, buffer: &wgpu::Buffer, draws: &mut [GpuDraw], delta: Mat4, visible: bool, bird_time: Option<f32>) {
         for part in &self.parts {
-            let moved = moved_vertices(&part.rest, delta, visible);
+            let mut moved = moved_vertices(&part.rest, delta, visible);
+            if visible && part.is_bird {
+                if let Some(time) = bird_time {
+                    flap_bird_vertices(&mut moved, self.spo, time);
+                }
+            }
             queue.write_buffer(buffer, part.vertices.start as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&moved));
             // the box that holds the moved box
             let corners = (0..8).map(|k| delta.transform_point3(Vec3::select(glam::BVec3::new(k & 1 != 0, k & 2 != 0, k & 4 != 0), part.hi, part.lo)));
@@ -956,6 +1021,99 @@ impl Mover {
             d.lo = lo;
             d.hi = hi;
             d.center = (lo + hi) * 0.5;
+        }
+    }
+}
+
+/// Animates 2-triangle (6-vertex) V-shaped ambient sky birds (`mar_birds*.gf`)
+/// by rotating each bird's two unshared wingtip vertices symmetrically around
+/// its shared head-to-tail spine, with per-bird phase, varied beat tempo,
+/// brief soaring glides, and subtle body counter-bob.
+fn flap_bird_vertices(verts: &mut [Vertex], flock_seed: usize, time: f32) {
+    for (bird_idx, bird) in verts.chunks_exact_mut(6).enumerate() {
+        let p: [Vec3; 6] = std::array::from_fn(|k| Vec3::from(bird[k].position));
+        // Find the two vertices shared between triangle 0 (0..3) and triangle 1 (3..6):
+        // those form the head-to-tail spine, and the remaining two are left/right wingtips.
+        let mut shared0 = [false; 3];
+        let mut shared1 = [false; 3];
+        let mut spine_pts = [Vec3::ZERO; 2];
+        let mut n_shared = 0usize;
+        for i in 0..3 {
+            for j in 0..3 {
+                if !shared1[j] && p[i].distance_squared(p[3 + j]) < 1e-4 {
+                    shared0[i] = true;
+                    shared1[j] = true;
+                    if n_shared < 2 {
+                        spine_pts[n_shared] = (p[i] + p[3 + j]) * 0.5;
+                    }
+                    n_shared += 1;
+                    break;
+                }
+            }
+        }
+        if n_shared != 2 {
+            continue;
+        }
+        let Some(wing_a) = shared0.iter().position(|&s| !s) else { continue };
+        let Some(wing_b_rel) = shared1.iter().position(|&s| !s) else { continue };
+        let wing_b = 3 + wing_b_rel;
+        let spine_vec = spine_pts[0] - spine_pts[1];
+        let Some(spine) = spine_vec.try_normalize() else { continue };
+        let wa_proj = spine_pts[1] + spine * (p[wing_a] - spine_pts[1]).dot(spine);
+        let wb_proj = spine_pts[1] + spine * (p[wing_b] - spine_pts[1]).dot(spine);
+        let arm_a = p[wing_a] - wa_proj;
+        let arm_b = p[wing_b] - wb_proj;
+        let arm_len = (arm_a.length() + arm_b.length()) * 0.5;
+        if arm_len < 1e-4 {
+            continue;
+        }
+        let mut bird_up = spine.cross((arm_a - arm_b).normalize_or_zero()).normalize_or_zero();
+        if bird_up.length_squared() < 1e-4 {
+            bird_up = Vec3::Z;
+        } else if bird_up.z < 0.0 {
+            bird_up = -bird_up;
+        }
+        // Per-bird deterministic hash for organic flock desynchronization & gliding pauses.
+        let h = ((bird_idx as u32).wrapping_add(1).wrapping_mul(2654435761))
+            ^ ((flock_seed as u32).wrapping_mul(2246822519));
+        let f0 = ((h & 0xffff) as f32) / 65535.0;
+        let f1 = (((h >> 16) & 0xffff) as f32) / 65535.0;
+        let phase0 = f0 * std::f32::consts::TAU;
+        let freq = 3.2 + f1 * 1.4;
+        let glide_phase = (time * (0.72 + f0 * 0.36) + f1 * std::f32::consts::TAU).sin();
+        // Smoothly pause flapping ~22% of each ~7s cycle into a gentle soaring glide.
+        let glide_amp = (glide_phase * 2.2 + 0.90).clamp(0.22, 1.0);
+        let theta = time * freq * std::f32::consts::TAU + phase0;
+        let beat = theta.sin() + 0.18 * (2.0 * theta).sin();
+        let flap_angle = glide_amp * beat * 0.72 + (1.0 - glide_amp) * 0.16;
+        let bob = bird_up * (-beat * glide_amp * arm_len * 0.12);
+
+        let sign_a = if spine.cross(arm_a).dot(bird_up) >= 0.0 { 1.0 } else { -1.0 };
+        let sign_b = if spine.cross(arm_b).dot(bird_up) >= 0.0 { 1.0 } else { -1.0 };
+        let new_a = wa_proj + glam::Quat::from_axis_angle(spine, sign_a * flap_angle) * arm_a;
+        let new_b = wb_proj + glam::Quat::from_axis_angle(spine, sign_b * flap_angle) * arm_b;
+
+        for (k, v) in bird.iter_mut().enumerate() {
+            let pos = if k == wing_a {
+                new_a + bob
+            } else if k == wing_b {
+                new_b + bob
+            } else {
+                p[k] + bob
+            };
+            v.position = pos.into();
+        }
+        // Recompute crisp wing face normals so sunlight glints across flapping wings.
+        for tri in bird.chunks_exact_mut(3) {
+            let a = Vec3::from(tri[0].position);
+            let b = Vec3::from(tri[1].position);
+            let c = Vec3::from(tri[2].position);
+            let n = (b - a).cross(c - a).normalize_or_zero();
+            if n.length_squared() > 1e-6 {
+                for v in tri {
+                    v.normal = n.into();
+                }
+            }
         }
     }
 }
@@ -1069,6 +1227,7 @@ impl LevelScene {
             level_characters,
             level_actors,
             sim_time: 0.0,
+            elapsed: 0.0,
             ai_on: true,
             static_draws: 0,
             lights,
@@ -1085,9 +1244,19 @@ impl LevelScene {
         for (i, d) in data.draws.iter().enumerate() {
             let Some(spo) = world.spo_for_node(d.node) else { continue };
             let rest = data.vertices[d.vertices.start as usize..d.vertices.end as usize].to_vec();
-            by_spo.entry(spo).or_default().push(MoverPart { draw: i, vertices: d.vertices.clone(), rest, lo: Vec3::from(d.lo), hi: Vec3::from(d.hi) });
+            let is_bird = data.materials[d.material]
+                .layers
+                .iter()
+                .any(|l| data.textures[l.texture].path.contains("birds"));
+            by_spo.entry(spo).or_default().push(MoverPart { draw: i, vertices: d.vertices.clone(), rest, lo: Vec3::from(d.lo), hi: Vec3::from(d.hi), is_bird });
         }
-        let mut movers: Vec<Mover> = by_spo.into_iter().map(|(spo, parts)| Mover { spo, seen: 0, parts }).collect();
+        let mut movers: Vec<Mover> = by_spo
+            .into_iter()
+            .map(|(spo, parts)| {
+                let has_birds = parts.iter().any(|p| p.is_bird);
+                Mover { spo, seen: 0, has_birds, parts }
+            })
+            .collect();
         movers.sort_by_key(|m| m.spo);
         movers
     }
@@ -1100,11 +1269,12 @@ impl LevelScene {
     /// Puts the objects scripts moved where they are now.
     fn update_movers(&mut self, queue: &wgpu::Queue) {
         let Some(world) = self.world.as_ref() else { return };
+        let bird_time = self.modern.then_some(self.elapsed);
         for m in &mut self.movers {
             let spo = &world.spos[m.spo];
-            if spo.version != m.seen {
+            if spo.version != m.seen || (self.modern && m.has_birds && spo.visible()) {
                 m.seen = spo.version;
-                m.place(queue, &self.vertex_buffer, &mut self.draws, spo.delta(), spo.visible());
+                m.place(queue, &self.vertex_buffer, &mut self.draws, spo.delta(), spo.visible(), bird_time);
             }
         }
     }
@@ -1138,7 +1308,7 @@ impl LevelScene {
                     (Some(w), _, _, _) => {
                         let texture = &self.data.textures[m.layers[0].texture].data;
                         let c = w.color.or_else(|| texture.average_color()).unwrap_or([0.2, 0.3, 0.3]);
-                        ([c[0], c[1], c[2], w.clarity], [w.waves, if w.acid { 1.0 } else { 0.0 }, 0.0, 0.0])
+                        ([c[0], c[1], c[2], w.clarity], [w.waves, if w.acid { 1.0 } else { 0.0 }, if w.portal { 1.0 } else { 0.0 }, 0.0])
                     }
                     (None, Some(c), _, _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4]),
                     (None, None, Some(g), _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, 0.0, 0.0]),
@@ -1221,7 +1391,7 @@ impl LevelScene {
                 .draws
                 .iter()
                 .enumerate()
-                .filter(|(_, d)| d.blend == Blend::Water && d.plane.is_some())
+                .filter(|(_, d)| d.blend == Blend::Water && d.plane.is_some_and(|(n, _)| n.z > 0.7))
                 .map(|(i, d)| (i, d.center.z, d.lo, d.hi))
                 .collect();
             for &(i, z_i, lo_i, hi_i) in &planes {
@@ -1466,7 +1636,11 @@ impl LevelScene {
     }
 
     pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32, camera: &FlyCamera, fast_forward: bool) {
+        self.elapsed += dt;
         self.simulate(queue, dt, fast_forward);
+        if !self.ai_on {
+            self.update_movers(queue);
+        }
         self.move_textures(queue);
         let eye = camera.position;
         let right = camera.right();
@@ -1538,9 +1712,13 @@ impl LevelScene {
             let m = super::characters::billboard_matrix(sb.transform, sb.look_at, eye, up);
             let start = vertices.len() as u32;
             let mut center = Vec3::ZERO;
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
             for v in &sb.local_vertices {
                 let p = m.transform_point3(Vec3::from(v.position));
                 center += p;
+                lo = lo.min(p);
+                hi = hi.max(p);
                 vertices.push(Vertex { position: p.into(), ..*v });
             }
             let end = vertices.len() as u32;
@@ -1549,6 +1727,9 @@ impl LevelScene {
                     material: sb.material,
                     vertices: start..end,
                     center: center / (end - start) as f32,
+                    lo,
+                    hi,
+                    force_double_sided: false,
                 });
             }
         }
@@ -1580,12 +1761,12 @@ impl LevelScene {
                 vertices: d.vertices,
                 material: d.material,
                 blend: self.materials[d.material].blend,
-                cull: self.data.materials[d.material].cull || (self.modern && self.data.materials[d.material].bubble().is_some()),
+                cull: !d.force_double_sided && (self.data.materials[d.material].cull || (self.modern && self.data.materials[d.material].bubble().is_some())),
                 dynamic: true,
                 sector: None,
                 center: d.center,
-                lo: d.center,
-                hi: d.center,
+                lo: d.lo,
+                hi: d.hi,
                 plane: None,
             });
         }
@@ -1624,7 +1805,11 @@ impl LevelScene {
             (d.blend, d.cull, d.material)
         });
         let (mut surfaces, others): (Vec<usize>, Vec<usize>) = blend.into_iter().partition(|&i| self.draws[i].plane.is_some());
-        let under_a_surface = |i: &usize| surfaces.iter().any(|&s| self.draws[*i].behind(&self.draws[s], eye));
+        let under_a_surface = |i: &usize| {
+            surfaces
+                .iter()
+                .any(|&s| self.draws[s].plane.is_some_and(|(n, _)| n.z > 0.7) && self.draws[*i].behind(&self.draws[s], eye))
+        };
         let (mut under, mut rest): (Vec<usize>, Vec<usize>) = others.into_iter().partition(under_a_surface);
         let distance = |i: usize| self.draws[i].center.distance_squared(eye);
         for group in [&mut under, &mut surfaces, &mut rest] {
@@ -1662,23 +1847,55 @@ impl LevelScene {
         }
     }
 
-    /// Flat modern water surfaces: plane (normal up, distance) and the XY
-    /// extent (min, max).
+    /// Flat horizontal modern water surfaces: plane (normal up, distance) and
+    /// the XY extent (min, max). Vertical magic mirrors are excluded so footstep
+    /// and helicopter ripples never project onto vertical walls.
     pub fn water_surfaces(&self) -> impl Iterator<Item = ((Vec3, f32), Vec3, Vec3)> + '_ {
-        self.draws.iter().filter(|d| d.blend == Blend::Water).filter_map(|d| d.plane.map(|p| (p, d.lo, d.hi)))
-    }
-
-    /// The water surface whose plane to render reflections for: the nearest
-    /// non-acid water surface (opaque bubbling acid uses procedural toxic sheen
-    /// instead of a mirror reflection pass).
-    pub fn reflection_plane(&self, eye: Vec3) -> Option<(Vec3, f32)> {
-        let distance = |lo: Vec3, hi: Vec3| eye.clamp(lo, hi).distance(eye);
         self.draws
             .iter()
-            .filter(|d| d.blend == Blend::Water && !self.data.materials[d.material].water().is_some_and(|w| w.acid))
-            .filter_map(|d| d.plane.map(|p| (p, d.lo, d.hi)))
-            .min_by(|a, b| distance(a.1, a.2).total_cmp(&distance(b.1, b.2)))
-            .map(|s| s.0)
+            .filter(|d| d.blend == Blend::Water)
+            .filter_map(|d| d.plane.filter(|(n, _)| n.z > 0.7).map(|p| (p, d.lo, d.hi)))
+    }
+
+    /// The reflective surface whose plane to render reflections for: the nearest
+    /// currently visible non-acid water (or vertical magic mirror portal) surface
+    /// facing the camera, ignoring culled sectors and overhead terraces above
+    /// the eye (which otherwise steal reflections when the camera rises slightly,
+    /// e.g. `Swamp_81` Sector 199 at `z = -27.6` vs Sector 176 at `z = -35.4`).
+    pub fn reflection_plane(&self, eye: Vec3) -> Option<(Vec3, f32)> {
+        let player_pos = self.player().map(|(p, _, _)| p);
+        let vis = self.data.environment.visible_sectors(eye, player_pos);
+        let distance = |lo: Vec3, hi: Vec3| eye.clamp(lo, hi).distance(eye);
+        let candidates = self
+            .draws
+            .iter()
+            .filter(|d| {
+                !d.vertices.is_empty()
+                    && d.blend == Blend::Water
+                    && !self.data.materials[d.material].water().is_some_and(|w| w.acid)
+                    && match (&vis, d.sector) {
+                        (Some(set), Some(sec)) => set.contains(&sec),
+                        _ => true,
+                    }
+            })
+            .filter_map(|d| d.plane.map(|p| (p, d.lo, d.hi)));
+        // Prefer surfaces whose front side faces the camera (`n · eye >= d - 0.5`),
+        // falling back to any visible surface only if the camera is underwater.
+        let mut best_front: Option<((Vec3, f32), f32)> = None;
+        let mut best_any: Option<((Vec3, f32), f32)> = None;
+        for (plane, lo, hi) in candidates {
+            let (n, d) = plane;
+            let dist = distance(lo, hi);
+            if n.dot(eye) >= d - 0.5 {
+                if best_front.is_none_or(|(_, bd)| dist < bd) {
+                    best_front = Some((plane, dist));
+                }
+            }
+            if best_any.is_none_or(|(_, bd)| dist < bd) {
+                best_any = Some((plane, dist));
+            }
+        }
+        best_front.or(best_any).map(|(p, _)| p)
     }
 
     pub fn missing(&self) -> &[String] {
@@ -1971,5 +2188,112 @@ mod tests {
         let mat = &data.materials[draws[0].material];
         assert!(mat.bubble().is_some(), "sfx/pink_txy_reflect.gf must use ModernLook::Bubble");
         assert_eq!(blend_of(mat, &data.textures, true), Blend::Crystal);
+    }
+
+    #[test]
+    fn flap_bird_vertices_moves_both_wings_symmetrically_around_spine() {
+        let rest = vec![
+            vertex([0.0, 1.0, 0.0]),  // head
+            vertex([-1.0, 0.0, 0.0]), // left wingtip
+            vertex([0.0, -1.0, 0.0]), // tail
+            vertex([0.0, -1.0, 0.0]), // tail
+            vertex([1.0, 0.0, 0.0]),  // right wingtip
+            vertex([0.0, 1.0, 0.0]),  // head
+        ];
+        let mut min_z = f32::INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
+        for step in 0..80 {
+            let mut v = rest.clone();
+            flap_bird_vertices(&mut v, 0, step as f32 * 0.05);
+            let lw = Vec3::from(v[1].position);
+            let rw = Vec3::from(v[4].position);
+            let head = Vec3::from(v[0].position);
+            let tail = Vec3::from(v[2].position);
+            // Both wings flap symmetrically at identical height and preserve wing span length.
+            assert!((lw.z - rw.z).abs() < 1e-4, "left/right wings must flap symmetrically ({lw:?} vs {rw:?})");
+            let mid = (head + tail) * 0.5;
+            assert!(((lw - mid).length() - 1.0).abs() < 1e-4, "left wing length must stay constant");
+            assert!(((rw - mid).length() - 1.0).abs() < 1e-4, "right wing length must stay constant");
+            min_z = min_z.min(lw.z - mid.z);
+            max_z = max_z.max(lw.z - mid.z);
+        }
+        assert!(max_z - min_z > 0.5, "wings must visibly flap above and below spine (range {min_z}..{max_z})");
+    }
+
+    #[test]
+    fn swamp_60_mirror_portal_acid_potion_and_flapping_birds() {
+        let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from).or_else(r3_data::install::guess).and_then(|d| r3_data::install::data_dir(&d)) else { return };
+        let level = Level::load(&dir, "Swamp_60").unwrap();
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        // Mirror portal (`node 158`) must be tagged as a vertical magic mirror portal
+        // with a vertical plane whose normal points into the room toward Rayman.
+        let mirror = data.draws.iter().find(|d| d.node == 158).expect("Swamp_60 mirror node 158");
+        let mirror_water = data.materials[mirror.material].water().expect("mirror must use water pipeline");
+        assert!(mirror_water.portal, "Swamp_60 mirror portal must set portal=true");
+        let (n, d) = mirror.plane.expect("Swamp_60 mirror must have a vertical reflection plane");
+        assert!(n[2].abs() < 0.15, "mirror plane must be vertical (got n={n:?})");
+        let room_pt = Vec3::new(-92.7, -19.6, -21.8);
+        assert!(Vec3::from(n).dot(room_pt) > d, "mirror plane normal must face into room toward Rayman");
+
+        // Ambient sky birds (`mar_birds2.gf`) must register as flapping bird movers.
+        data.world = Some(r3_sim::World::new(&level, ai, &chars));
+        let movers = LevelScene::build_movers(&data);
+        assert!(movers.iter().any(|m| m.has_birds), "Swamp_60 ambient birds must be flagged for wing flapping");
+
+        // Cauldron potion & thrown globs (`sfx/bouillasse.gf`) must resolve to acid water.
+        let _char_data = super::super::characters::CharacterSceneData::build(&level, chars, &mut data, &modern, &mut |_| dummy());
+        let has_bouillasse_acid = data.materials.iter().any(|m| {
+            m.water().is_some_and(|w| w.acid)
+                && m.layers.iter().any(|l| data.textures[l.texture].path == "sfx/bouillasse.gf")
+        });
+        assert!(has_bouillasse_acid, "Swamp_60 cauldron/potion `sfx/bouillasse.gf` must use modern acid shader");
+    }
+
+    #[test]
+    fn swamp_81_water_reflection_plane_stays_locked_when_rising() {
+        let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from).or_else(r3_data::install::guess).and_then(|d| r3_data::install::data_dir(&d)) else { return };
+        let level = Level::load(&dir, "Swamp_81").unwrap();
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        data.environment = Environment::new(&sectors);
+        for eye in [Vec3::new(-178.7, 140.9, -31.6), Vec3::new(-177.8, 140.2, -31.2)] {
+            let vis = data.environment.visible_sectors(eye, Some(eye));
+            let best = data
+                .draws
+                .iter()
+                .filter(|d| {
+                    !d.initially_hidden
+                        && data.materials[d.material].water().is_some_and(|w| !w.acid)
+                        && match (&vis, d.sector) {
+                            (Some(set), Some(sec)) => set.contains(&sec),
+                            _ => true,
+                        }
+                })
+                .filter_map(|d| d.plane.map(|(n, dist)| ((Vec3::from(n), dist), Vec3::from(d.lo), Vec3::from(d.hi))))
+                .filter(|((n, dist), _, _)| n.dot(eye) >= *dist - 0.5)
+                .min_by(|(_, lo1, hi1), (_, lo2, hi2)| {
+                    eye.clamp(*lo1, *hi1).distance(eye).total_cmp(&eye.clamp(*lo2, *hi2).distance(eye))
+                })
+                .map(|((_n, dist), _, _)| dist)
+                .expect("visible front-facing water plane in Swamp_81");
+            assert!(
+                (best - -35.4).abs() < 1.0,
+                "reflection plane at {eye:?} must stay on lower pond z≈-35.4, not overhead terrace (got z={best:.2})"
+            );
+        }
     }
 }

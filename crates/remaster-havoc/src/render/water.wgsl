@@ -21,7 +21,7 @@ struct Material {
     params: vec4<u32>,
     // rgb: the water's colour, a: clarity (units seen into the water)
     water: vec4<f32>,
-    // x: wave strength, y: 1.0 when bubbling opaque toxic acid
+    // x: wave strength, y: 1.0 when bubbling opaque toxic acid, z: 1.0 when vertical magic mirror portal
     water2: vec4<f32>,
 };
 
@@ -219,6 +219,7 @@ fn shade_acid(
     in: VertexOut,
     t: f32,
     n_geo: vec3<f32>,
+    n_smooth: vec3<f32>,
     view: vec3<f32>,
     flow: vec2<f32>,
     slope: vec2<f32>,
@@ -230,13 +231,19 @@ fn shade_acid(
     let base_col = material.water.rgb;
     let drift = flow * 0.45 + vec2<f32>(0.22, -0.15);
 
+    // Smooth triplanar blend so both horizontal pools (Knaaren acid, cauldron top)
+    // and steep 3D curved splashes/thrown potion globs (`Swamp_60` `sfx/bouillasse.gf`)
+    // boil cleanly without vertical coordinate stretching.
+    let flat_w = smoothstep(0.35, 0.78, abs(n_smooth.z));
+    let side_w = 1.0 - flat_w;
+
     // Domain-warped swirling toxic convection currents (thick viscous magma/acid look).
     let warp_uv = in.world.xy * 0.24 + drift * t * 0.18;
     let w1 = noised(warp_uv).yz;
     let w2 = noised(in.world.xy * 0.48 - drift * t * 0.24 + w1 * 0.85).yz;
     let swirl_p = in.world.xy * 0.34 + w1 * 0.65 + w2 * 0.35 + drift * t * 0.12;
-    let swirl = noised(swirl_p).x * 0.5 + 0.5;
-    let veins = pow(clamp(1.0 - abs(noised(swirl_p * 1.75 + vec2<f32>(t * 0.14, -t * 0.11)).x) * 2.4, 0.0, 1.0), 2.4);
+    var swirl = noised(swirl_p).x * 0.5 + 0.5;
+    var veins = pow(clamp(1.0 - abs(noised(swirl_p * 1.75 + vec2<f32>(t * 0.14, -t * 0.11)).x) * 2.4, 0.0, 1.0), 2.4);
 
     // Two rotated Voronoi scales of animated boiling & popping bubbles (distance-faded against aliasing).
     let b_vis_big = 1.0 - smoothstep(0.18, 0.55, footprint);
@@ -245,12 +252,38 @@ fn shade_acid(
     let b_big = bubble_layer(in.world.xy - drift * t * 0.22, t, 0.52, 1.0, 0x13579bdfu) * b_vis_big;
     let b_small = bubble_layer(p_rot + drift * t * 0.16, t, 1.15, 1.35, 0x2468ace1u) * b_vis_small;
 
-    let dome = max(b_big.x, b_small.x * 0.85);
-    let pop_ring = clamp(b_big.y + b_small.y * 0.85, 0.0, 1.4);
-    let bubble_grad = b_big.zw * 0.42 + vec2<f32>(0.8 * b_small.z + 0.6 * b_small.w, -0.6 * b_small.z + 0.8 * b_small.w) * 0.32;
+    var dome = max(b_big.x, b_small.x * 0.85);
+    var pop_ring = clamp(b_big.y + b_small.y * 0.85, 0.0, 1.4);
+    var bubble_grad = b_big.zw * 0.42 + vec2<f32>(0.8 * b_small.z + 0.6 * b_small.w, -0.6 * b_small.z + 0.8 * b_small.w) * 0.32;
 
-    // Perturbed viscous acid normal combining GPU ripples, flowing waves, and bubble domes.
-    let normal = normalize(n_geo + vec3<f32>(-(slope * 0.85 + bubble_grad), 0.0));
+    if (side_w > 0.01) {
+        let horiz_n = normalize(vec3<f32>(n_smooth.x, n_smooth.y, 0.0) + vec3<f32>(1e-4, 0.0, 0.0));
+        let ax = abs(horiz_n.y);
+        let ay = abs(horiz_n.x);
+        let w_sum = max(ax * ax + ay * ay, 1e-4);
+        let wx = (ax * ax) / w_sum;
+        let wy = (ay * ay) / w_sum;
+        let sw_warp = fall_noised(in.world, wx, wy, 0.48, 0.42, -t * 0.95, vec2<f32>(0.0));
+        let sw_n = fall_noised(in.world, wx, wy, 0.72, 0.62, -t * 1.45, sw_warp.yz * 0.55);
+        let sw_vein = fall_noised(in.world, wx, wy, 1.25, 1.10, -t * 1.90 + 7.1, -sw_warp.yz * 0.35);
+        let side_swirl = sw_n.x * 0.5 + 0.5;
+        let side_veins = pow(clamp(1.0 - abs(sw_vein.x) * 2.2, 0.0, 1.0), 2.3);
+        let side_p = vec2<f32>(in.world.x * 0.7071 + in.world.y * 0.7071, in.world.z - t * 0.65);
+        let b_side = bubble_layer(side_p, t, 1.05, 1.25, 0x369cf258u) * b_vis_small;
+        swirl = mix(swirl, side_swirl, side_w);
+        veins = mix(veins, side_veins, side_w);
+        dome = mix(dome, max(b_side.x, dome * 0.4), side_w);
+        pop_ring = mix(pop_ring, clamp(b_side.y * 1.1, 0.0, 1.4), side_w);
+        bubble_grad = mix(bubble_grad, b_side.zw * 0.48, side_w);
+    }
+
+    // Perturbed viscous acid normal combining smooth mesh curvature, GPU ripples, waves, and bubble domes.
+    let flat_pert = vec3<f32>(-(slope * 0.85 + bubble_grad), 0.0);
+    let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_smooth.z) > 0.92);
+    let t_ax = normalize(cross(up_ref, n_smooth));
+    let b_ax = cross(n_smooth, t_ax);
+    let curved_pert = t_ax * (-bubble_grad.x) + b_ax * (-bubble_grad.y);
+    let normal = normalize(mix(n_geo, n_smooth, 0.85) + mix(flat_pert, curved_pert, side_w));
     let ndv = clamp(dot(normal, view), 0.0, 1.0);
     let fresnel = clamp(0.08 + 0.72 * pow(1.0 - ndv, 3.2), 0.08, 0.80);
 
@@ -268,7 +301,7 @@ fn shade_acid(
 
     // Rapid opaque extinction: completely hides canyon floors & submerged platform legs!
     let depth_fade = 1.0 - exp(-thickness / 0.24);
-    let shore_edge = (1.0 - smoothstep(0.0, 0.65, below)) * smoothstep(0.0, 0.03, below);
+    let shore_edge = (1.0 - smoothstep(0.0, 0.65, below)) * smoothstep(0.0, 0.03, below) * flat_w;
     let shore_froth = shore_edge * smoothstep(0.28, 0.72, swirl + veins * 0.45);
 
     var rgb = mix(deep_col, mid_col, smoothstep(0.18, 0.82, swirl));
@@ -285,13 +318,83 @@ fn shade_acid(
     rgb = mix(rgb, refl_tint, fresnel * 0.38) + vec3<f32>(0.88, 1.35, 0.48) * spec;
 
     // Fully opaque almost immediately away from the 2cm shoreline feather so nothing
-    // underneath (canyon floors, submerged geometry) ever peeks through!
+    // underneath (canyon floors, submerged geometry) ever peeks through; curved 3D
+    // cauldron mounds and airborne potion globs stay solid even near thin silhouettes.
     let alpha = clamp(max(smoothstep(0.0, 0.05, below), depth_fade), 0.0, 1.0);
-    // For deep open pools where `below` is huge, force 100% solid alpha.
-    let solid_alpha = select(alpha, 1.0, below > 0.14);
+    let pool_alpha = select(alpha, 1.0, below > 0.14);
+    let solid_alpha = max(pool_alpha, smoothstep(0.05, 0.45, side_w) * 0.98);
     var out_rgb = rgb * solid_alpha;
     out_rgb = mix(out_rgb, fog_tint(in.world) * solid_alpha, fog_amount(in.world));
     return vec4<f32>(out_rgb, solid_alpha);
+}
+
+// Enchanted vertical magic mirror portal (`Swamp_60` Bégoniax's mirror): live planar
+// reflection of Rayman and the room through gently rippling liquid glass, framed by
+// iridescent violet-aqua-silver arcane wisps.
+fn shade_mirror_portal(
+    in: VertexOut,
+    t: f32,
+    n_smooth: vec3<f32>,
+    view: vec3<f32>,
+    screen_uv: vec2<f32>,
+) -> vec4<f32> {
+    let m_right = normalize(cross(vec3<f32>(0.0, 0.0, 1.0), n_smooth) + vec3<f32>(1e-4, 0.0, 0.0));
+    let m_up = normalize(cross(n_smooth, m_right));
+    let mp = vec2<f32>(dot(in.world, m_right), dot(in.world, m_up));
+
+    // Gentle liquid-mercury swells + slow arcane dimensional ripples.
+    let w1 = noised(mp * 0.42 + vec2<f32>(t * 0.18, -t * 0.26));
+    let w2 = noised(mp * 0.95 + vec2<f32>(-t * 0.28, t * 0.34) + w1.yz * 0.35);
+    let w3 = noised(mp * 1.90 + vec2<f32>(t * 0.42, t * 0.22));
+    let grad = w1.yz * 0.48 + w2.yz * 0.34 + w3.yz * 0.18;
+
+    let band = sin(mp.y * 1.15 - t * 2.1 + w1.x * 1.8);
+    let band_d = cos(mp.y * 1.15 - t * 2.1 + w1.x * 1.8) * 0.22;
+    let rip = vec2<f32>(grad.x, grad.y + band_d);
+
+    let normal = normalize(n_smooth + m_right * (-rip.x * 0.18) + m_up * (-rip.y * 0.18));
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+    let fresnel = clamp(0.14 + 0.80 * pow(1.0 - ndv, 2.8), 0.14, 0.94);
+
+    // Live planar reflection of Rayman & the candle-lit room with subtle chromatic dispersion.
+    let plane = water.reflect_plane;
+    var reflected = mix(vec3<f32>(0.10, 0.16, 0.30), vec3<f32>(0.36, 0.56, 0.78), clamp(w1.x * 0.5 + 0.5, 0.0, 1.0));
+    if (water.screen.z > 0.0) {
+        let plane_dist = abs(dot(plane.xyz, in.world) - plane.w);
+        if (plane_dist < 2.6) {
+            let offset = clamp(rip * 0.011, vec2<f32>(-0.028), vec2<f32>(0.028));
+            let chroma = clamp(rip * 0.0022, vec2<f32>(-0.006), vec2<f32>(0.006));
+            let uv_r = clamp(screen_uv + offset + chroma, vec2<f32>(0.002), vec2<f32>(0.998));
+            let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
+            let uv_b = clamp(screen_uv + offset - chroma, vec2<f32>(0.002), vec2<f32>(0.998));
+            let sampled = vec3<f32>(
+                textureSampleLevel(reflection, linear_clamp, uv_r, 0.0).r,
+                textureSampleLevel(reflection, linear_clamp, uv_g, 0.0).g,
+                textureSampleLevel(reflection, linear_clamp, uv_b, 0.0).b,
+            );
+            let plane_w = 1.0 - smoothstep(0.4, 2.6, plane_dist);
+            reflected = mix(reflected, sampled, plane_w);
+        }
+    }
+
+    // Iridescent silver-aqua-violet arcane wisps & crisp mirror highlights.
+    let swirl = clamp(w1.x * 0.45 + w2.x * 0.35 + band * 0.20, -1.0, 1.0) * 0.5 + 0.5;
+    let portal_tint = mix(vec3<f32>(0.34, 0.68, 0.94), vec3<f32>(0.76, 0.54, 1.00), swirl);
+    let wisp = pow(clamp(1.0 - abs(w2.x) * 2.1, 0.0, 1.0), 2.4) * (0.45 + 0.55 * swirl);
+
+    let light_dir = normalize(vec3<f32>(0.25, 0.35, 0.90));
+    let half_v = normalize(light_dir + view);
+    let ndh = max(dot(normal, half_v), 0.0);
+    let spec = pow(ndh, 140.0) * 1.15 + pow(ndh, 28.0) * 0.22;
+
+    let aura_mix = clamp(0.12 + fresnel * 0.26 + wisp * 0.14, 0.12, 0.46);
+    var rgb = mix(reflected * vec3<f32>(0.94, 0.98, 1.05), portal_tint, aura_mix);
+    rgb += portal_tint * wisp * 0.22 + vec3<f32>(0.88, 0.94, 1.0) * spec;
+
+    let alpha = 0.96;
+    var out_rgb = rgb * alpha;
+    out_rgb = mix(out_rgb, fog_tint(in.world) * alpha, fog_amount(in.world));
+    return vec4<f32>(out_rgb, alpha);
 }
 
 // Triplanar vertical-falling gradient noise sampled purely from continuous world
@@ -493,15 +596,20 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         discard;
     }
     let clarity = material.water.a;
-    if (material.water2.y > 0.5) {
-        return shade_acid(in, t, n_geo, view, flow, slope, ripple, footprint, below, thickness) * edge_mask;
-    }
     var n_smooth = n_geo;
     if (dot(in.normal, in.normal) > 0.001) {
         n_smooth = normalize(in.normal);
         if (dot(n_smooth, view) < 0.0) {
             n_smooth = -n_smooth;
         }
+    }
+    if (material.water2.y > 0.5) {
+        return shade_acid(in, t, n_geo, n_smooth, view, flow, slope, ripple, footprint, below, thickness) * edge_mask;
+    }
+    // Vertical magic mirror portal (`Swamp_60` Bégoniax's mirror): live planar reflection
+    // + liquid-glass ripples instead of falling waterfall streaks.
+    if (material.water2.z > 0.5 && abs(n_smooth.z) < 0.45) {
+        return shade_mirror_portal(in, t, n_smooth, view, screen_uv) * edge_mask;
     }
     // Steep/vertical water meshes (waterfalls, cascades): use rushing vertical
     // curtain shader blended cleanly into horizontal pond water on curved lips.

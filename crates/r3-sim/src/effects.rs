@@ -831,6 +831,41 @@ impl Effects {
             return true;
         }
 
+        // Rising billowing vapor / splash / potion-trail puffs (`LaunchAGO(45)`
+        // used by `SET_mPotion` flying globs & cauldron splashes, cages, etc.).
+        if kind == 45 {
+            let first_handle = self.alloc_handle();
+            let seed = (first_handle as u32)
+                .wrapping_mul(2654435761)
+                ^ position.x.to_bits().wrapping_mul(2246822519)
+                ^ position.y.to_bits().wrapping_mul(3266489917);
+            let f0 = ((seed & 0xffff) as f32) / 65535.0;
+            let f1 = (((seed >> 16) & 0xffff) as f32) / 65535.0;
+            let angle = f0 * std::f32::consts::TAU;
+            let scale_arg = value.abs().clamp(0.25, 2.5);
+            let size = 0.24 + scale_arg * 0.28;
+            let lifetime = 0.38 + f1 * 0.20;
+            let vel = Vec3::new(angle.cos() * (0.35 + f1 * 0.45), angle.sin() * (0.35 + f1 * 0.45), 0.75 + f0 * 0.65);
+            if self.particles.len() >= 256 {
+                self.particles.remove(0);
+            }
+            self.particles.push(ParticleEffect {
+                handle: first_handle,
+                kind,
+                position,
+                velocity: vel,
+                material,
+                size,
+                color: [0.95, 1.0, 0.90, 0.88],
+                age: 0.0,
+                total_age: 0.0,
+                lifetime,
+                persistent: false,
+            });
+            self.last_handle = first_handle;
+            return true;
+        }
+
         // 3D billboard particles: arrival swirls (55, 68, 105), sparkles/auras
         // (0, 2, 7, 30, 50, 60, 69, 10021, 10025), and lock-on markers.
         if let Some((size, lifetime, color)) = particle_spec(kind, value) {
@@ -1042,52 +1077,70 @@ impl Effects {
             let width = b.width.abs();
             if b.kind == 10999 {
                 // Blue-suit LockJaw flying fist chain (`YAM_Poing` `macro@fix:0x0f9068`):
-                // curved metallic chain with slight gravity sag and whip motion,
-                // UV-tiled per chain link without scrolling so links stay anchored.
-                let segs = (dist / 0.75).ceil().clamp(4.0, 24.0) as usize;
+                // `VisualMaterial(0xfc644)` (`sfx/ray_chain.gf`) is a single 32x32
+                // chain-link ring with `ClampToEdge` wrap and transparent outer
+                // borders (rows 0 & 31 alpha == 0). Every link MUST use `0..1` UVs
+                // (never tiled `v > 1.0`, which clamps to row 31 alpha == 0!).
+                let links = (dist / 0.34).ceil().clamp(3.0, 56.0) as usize;
                 let hand_phase = if b.width < 0.0 { -1.2 } else { 1.2 };
-                let sag_amp = 0.22 * (dist / 10.0).clamp(0.15, 1.3);
-                let mut pts = Vec::with_capacity(segs + 1);
-                for i in 0..=segs {
-                    let frac = i as f32 / segs as f32;
+                let sag_amp = 0.20 * (dist / 10.0).clamp(0.12, 1.2);
+                let mut pts = Vec::with_capacity(links + 1);
+                for i in 0..=links {
+                    let frac = i as f32 / links as f32;
                     let mut p = b.start.lerp(b.end, frac);
-                    if i > 0 && i < segs {
+                    if i > 0 && i < links {
                         let env = (frac * std::f32::consts::PI).sin();
-                        let whip = (self.elapsed * 15.0 - frac * 8.0 + hand_phase).sin() * 0.10 * env;
+                        let whip = (self.elapsed * 15.0 - frac * 8.0 + hand_phase).sin() * 0.11 * env;
                         p += perp_a * whip - Vec3::Z * (sag_amp * env);
                     }
                     pts.push(p);
                 }
-                let tiles = (dist * 1.65).max(1.0);
-                for i in 0..segs {
+                let link_w = width.max(0.24);
+                for i in 0..links {
                     let p0 = pts[i];
                     let p1 = pts[i + 1];
                     let mid = (p0 + p1) * 0.5;
-                    let half = (p1 - p0) * 0.5;
-                    if half.length_squared() < 1e-8 {
+                    let seg = p1 - p0;
+                    let seg_len = seg.length();
+                    if seg_len < 1e-4 {
                         continue;
                     }
-                    let v0 = (i as f32 / segs as f32) * tiles;
-                    let v1 = ((i + 1) as f32 / segs as f32) * tiles;
+                    // Slight overlap between consecutive links so the chain reads
+                    // as continuous interlocking rings along the whole flight path.
+                    let half = (seg / seg_len) * (seg_len * 0.64).max(0.18);
+                    let tint = if i % 2 == 0 {
+                        [0.86, 0.94, 1.0, 1.0]
+                    } else {
+                        [0.64, 0.88, 1.0, 1.0]
+                    };
                     out.push(Sprite {
                         material: b.material,
                         look: TrailLook::Beam,
                         position: mid,
-                        size: width,
+                        size: link_w,
                         axes: [half, perp_a],
-                        color: [0.88, 0.94, 1.0, 0.98],
-                        uv: [0.0, v0, 1.0, v1],
-                    });
-                    out.push(Sprite {
-                        material: b.material,
-                        look: TrailLook::Beam,
-                        position: mid,
-                        size: width * 0.42,
-                        axes: [half, perp_a],
-                        color: [0.55, 0.90, 1.0, 0.72],
-                        uv: [0.0, v0, 1.0, v1],
+                        color: tint,
+                        uv: FULL_UV,
                     });
                 }
+                continue;
+            }
+            if b.kind == 10020 {
+                // Grapple-swing LockJaw chain (`YAM_Poing` `macro@fix:0x0f9070`):
+                // emits one `LaunchAGO(10020, seg_start, seg_end, VisualMaterial(0xfc644), _)`
+                // per chain link; render each link with un-scrolled `0..1` UVs so
+                // `ClampToEdge` never samples the transparent border of `ray_chain.gf`.
+                let mid = (b.start + b.end) * 0.5;
+                let half = dir * (dist * 0.65).max(0.18);
+                out.push(Sprite {
+                    material: b.material,
+                    look: TrailLook::Beam,
+                    position: mid,
+                    size: width.max(0.22),
+                    axes: [half, perp_a],
+                    color: [0.85, 0.94, 1.0, 1.0],
+                    uv: FULL_UV,
+                });
                 continue;
             }
             let segs = if b.kind == 10020 { 1 } else { (dist / 2.2).ceil().clamp(4.0, 14.0) as usize };
@@ -1283,6 +1336,9 @@ impl Effects {
             } else if p.kind == 10024 || p.kind == 27 {
                 // Underwater bubbles pop in softly, stay crisp while rising, then pop cleanly.
                 p.color[3] * (t * 8.0).min(1.0) * (1.0 - t * t * t)
+            } else if p.kind == 45 {
+                // Potion/splash vapor puffs pop in quickly then dissipate smoothly.
+                p.color[3] * (t * 6.0).min(1.0) * (1.0 - t)
             } else {
                 p.color[3] * (1.0 - t)
             };
@@ -1297,6 +1353,9 @@ impl Effects {
             } else if p.kind == 10024 || p.kind == 27 {
                 // Underwater air bubbles gently expand as they ascend.
                 p.size * (0.78 + 0.42 * t)
+            } else if p.kind == 45 {
+                // Rising potion/splash puffs billow outward as they fade.
+                p.size * (0.72 + 0.78 * t)
             } else if p.kind == 10026 {
                 // Smoke puffs billow outward as they rise and dissipate.
                 p.size * (0.65 + 0.95 * t)
@@ -1515,6 +1574,9 @@ mod tests {
         assert_eq!(e.beams.len(), 2);
         let sp = e.sprites();
         assert!(sp.iter().any(|s| s.look == TrailLook::Beam && s.position.x > 13.0));
+        // Every chain link must stay within [0, 1] UVs because `sfx/ray_chain.gf`
+        // uses `ClampToEdge` with transparent border rows.
+        assert!(sp.iter().filter(|s| s.look == TrailLook::Beam).all(|s| s.uv == [0.0, 0.0, 1.0, 1.0]));
         // Expires cleanly once launches stop.
         e.update(0.1);
         assert!(e.beams.is_empty());

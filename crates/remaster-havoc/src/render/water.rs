@@ -438,4 +438,26 @@ mod tests {
         assert!((p - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-5);
         assert_eq!(m.clip, [0.0, 0.0, 1.0, 0.95]);
     }
+
+    #[test]
+    fn water_shader_validates_on_gpu() {
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else {
+            return;
+        };
+        let Ok((device, _queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+            return;
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _water = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("water test"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("water.wgsl").into()),
+        });
+        let _ripples = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ripples test"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("ripples.wgsl").into()),
+        });
+        let err = pollster::block_on(scope.pop());
+        assert!(err.is_none(), "WGSL validation error: {err:?}");
+    }
 }

@@ -13,6 +13,9 @@ pub struct WaterActivity {
     last_eye: Option<Vec3>,
     /// Cooldown between movement wake drops so walking produces smooth wakes.
     wake_in: f32,
+    /// Cooldown & phase between helicopter downdraft ripple pulses.
+    heli_in: f32,
+    heli_phase: f32,
     /// Seconds until the next ambient ripple.
     ambient_in: f32,
     rng: u64,
@@ -20,13 +23,19 @@ pub struct WaterActivity {
     later: Vec<(f32, Drop)>,
 }
 
+/// Maximum height (game units) above a water surface at which Rayman's
+/// helicopter hair generates downdraft ripples directly underneath him.
+const HELI_RIPPLE_MAX_HEIGHT: f32 = 4.5;
+
 /// A splash bobs the surface a few times, each weaker and the other way,
 /// so it throws several rings: (seconds after the start, share of the depth).
 const SPLASH_BOBS: [(f32, f32); 4] = [(0.0, 1.0), (0.09, -0.6), (0.18, 0.35), (0.27, -0.15)];
 
 impl WaterActivity {
-    /// Gathers this frame's disturbances.
-    pub fn update(&mut self, scene: &LevelScene, eye: Vec3, forward: Vec3, dt: f32, splash: bool, ambient: bool) {
+    /// Gathers this frame's disturbances (`helicoptering` is true while Rayman
+    /// is hovering with his helicopter hair or Throttle Copter, generating
+    /// downdraft water ripples only within [`HELI_RIPPLE_MAX_HEIGHT`] units).
+    pub fn update(&mut self, scene: &LevelScene, eye: Vec3, forward: Vec3, dt: f32, splash: bool, ambient: bool, helicoptering: bool) {
         self.input.dt = dt;
         self.input.focus = eye.truncate();
         let mut due = Vec::new();
@@ -58,6 +67,31 @@ impl WaterActivity {
                 if (eye.z - h).abs() < 1.0 && speed > 0.5 {
                     self.wake_in = 0.09;
                     self.push(Drop { position: eye.truncate(), radius: 0.80, depth: (speed * 0.012).min(0.11) });
+                }
+            }
+        }
+
+        // Helicopter hair / Throttle Copter downdraft ripples directly underneath
+        // Rayman, strictly capped to `HELI_RIPPLE_MAX_HEIGHT` above the water.
+        self.heli_in = (self.heli_in - dt).max(0.0);
+        if helicoptering && self.heli_in <= 0.0 {
+            if let Some(h) = height_at(eye.truncate()) {
+                let feet_z = eye.z - 0.4;
+                let height_above = feet_z - h;
+                if (-0.2..=HELI_RIPPLE_MAX_HEIGHT).contains(&height_above) {
+                    let atten = (1.0 - (height_above.max(0.0) / HELI_RIPPLE_MAX_HEIGHT)).clamp(0.0, 1.0);
+                    let strength = atten * atten;
+                    if strength > 0.02 {
+                        self.heli_in = 0.085;
+                        self.heli_phase = (self.heli_phase + 2.399_963_2) % std::f32::consts::TAU;
+                        let swirl_r = 0.22 + 0.36 * (1.0 - atten);
+                        let offset = Vec2::new(self.heli_phase.cos(), self.heli_phase.sin()) * swirl_r;
+                        self.push(Drop {
+                            position: eye.truncate() + offset,
+                            radius: 0.72 + 0.42 * (1.0 - atten),
+                            depth: 0.03 + 0.11 * strength,
+                        });
+                    }
                 }
             }
         }

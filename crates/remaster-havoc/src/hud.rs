@@ -270,31 +270,56 @@ fn draw_health_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
     }
     let ratio = (hud.hp as f32 / hud.hp_max as f32).clamp(0.0, 1.0);
     let pad = 22.0;
-    let card = Rect::from_min_size(Pos2::new(screen.min.x + pad, screen.min.y + pad), Vec2::new(236.0, 44.0));
-    let bg = Color32::from_rgba_unmultiplied(18, 14, 34, 195);
+    // Scale bar width with `hp_max` (just like Rayman 3's extending lifebar:
+    // base 40 HP -> 196px, extending +18px per +10 max HP cage upgrade).
+    let ext_steps = ((hud.hp_max.max(40) - 40) as f32 / 10.0).clamp(0.0, 10.0);
+    let card_w = (196.0 + ext_steps * 18.0).min(screen.width() * 0.36);
+    let card = Rect::from_min_size(Pos2::new(screen.min.x + pad, screen.min.y + pad), Vec2::new(card_w, 44.0));
+    let bg = if hud.hp_extending {
+        Color32::from_rgba_unmultiplied(24, 34, 42, 220)
+    } else {
+        Color32::from_rgba_unmultiplied(18, 14, 34, 195)
+    };
+    let border_col = if hud.hp_extending {
+        Color32::from_rgba_unmultiplied(255, 224, 108, 235)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+    };
     painter.rect_filled(card, CornerRadius::same(12), bg);
-    painter.rect_stroke(card, CornerRadius::same(12), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)), egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        card,
+        CornerRadius::same(12),
+        Stroke::new(if hud.hp_extending { 2.0 } else { 1.0 }, border_col),
+        egui::StrokeKind::Inside,
+    );
 
+    let (title, title_col) = if hud.hp_extending {
+        ("LIFE EXTENDED!", Color32::from_rgb(255, 226, 112))
+    } else {
+        ("HEALTH", LILAC)
+    };
     painter.text(
         Pos2::new(card.min.x + 12.0, card.min.y + 11.0),
         Align2::LEFT_CENTER,
-        "HEALTH",
+        title,
         semibold(11.0),
-        LILAC,
+        title_col,
     );
     painter.text(
         Pos2::new(card.max.x - 12.0, card.min.y + 11.0),
         Align2::RIGHT_CENTER,
         format!("{}/{}", hud.hp.max(0), hud.hp_max),
         semibold(12.0),
-        MIST,
+        if hud.hp_extending { Color32::from_rgb(165, 255, 196) } else { MIST },
     );
 
     let bar_bg = Rect::from_min_max(Pos2::new(card.min.x + 12.0, card.min.y + 24.0), Pos2::new(card.max.x - 12.0, card.max.y - 9.0));
     painter.rect_filled(bar_bg, CornerRadius::same(5), Color32::from_rgba_unmultiplied(255, 255, 255, 24));
     if ratio > 0.0 {
         let fill = Rect::from_min_max(bar_bg.min, Pos2::new(bar_bg.min.x + bar_bg.width() * ratio, bar_bg.max.y));
-        let col = if ratio > 0.55 {
+        let col = if hud.hp_extending {
+            Color32::from_rgb(122, 248, 168)
+        } else if ratio > 0.55 {
             Color32::from_rgb(76, 214, 142)
         } else if ratio > 0.25 {
             Color32::from_rgb(245, 189, 66)

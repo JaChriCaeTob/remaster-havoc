@@ -145,11 +145,15 @@ impl CharacterRuntime {
     }
 }
 
-/// A posed character draw: material, vertex range, centre.
+/// A posed character draw: material, vertex range, centre, world AABB, and
+/// whether backface culling must be suppressed (e.g. camera-facing effect quads).
 pub struct PosedDraw {
     pub material: usize,
     pub vertices: Range<u32>,
     pub center: Vec3,
+    pub lo: Vec3,
+    pub hi: Vec3,
+    pub force_double_sided: bool,
 }
 
 impl CharacterSceneData {
@@ -410,8 +414,10 @@ impl CharacterSceneData {
                     }
                     skin
                 };
-                // morphing (faces, mouths): the targets' offsets, before skinning
-                let morphed = (!channel.morphs.is_empty()).then(|| morph(&mesh.vertices, &channel.morphs, morph_targets));
+                // morphing (faces, mouths): only apply targets authored for this
+                // exact base mesh so swapped suit/helmet meshes never receive
+                // bare-head facial vertex offsets (which caused idle spikes).
+                let morphed = (!channel.morphs.is_empty()).then(|| morph(entry.mesh, &mesh.vertices, &channel.morphs, morph_targets));
                 let source = morphed.as_deref().unwrap_or(&mesh.vertices);
                 let posed: Vec<(Vec3, Vec3)> = (0..mesh.vertices.len())
                     .map(|i| {
@@ -436,6 +442,8 @@ impl CharacterSceneData {
                 for part in &mesh.parts {
                     let start = vertices.len() as u32;
                     let mut center = Vec3::ZERO;
+                    let mut lo = Vec3::splat(f32::INFINITY);
+                    let mut hi = Vec3::splat(f32::NEG_INFINITY);
                     for tri in part.corners.chunks_exact(3) {
                         let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
                         for k in order {
@@ -453,11 +461,20 @@ impl CharacterSceneData {
                                 normal: n.into(),
                             });
                             center += p;
+                            lo = lo.min(p);
+                            hi = hi.max(p);
                         }
                     }
                     let end = vertices.len() as u32;
                     if end > start {
-                        draws.push(PosedDraw { material: part.material, vertices: start..end, center: center / (end - start) as f32 });
+                        draws.push(PosedDraw {
+                            material: part.material,
+                            vertices: start..end,
+                            center: center / (end - start) as f32,
+                            lo,
+                            hi,
+                            force_double_sided: false,
+                        });
                     }
                 }
             }
@@ -496,12 +513,16 @@ pub(crate) fn billboard_matrix(object: Mat4, look_at: u32, eye: Vec3, cam_up: Ve
 }
 
 /// A mesh's vertices with morph targets applied: each target's offsets, times
-/// how far it is morphed, are added (targets add up; offsets for vertices the
-/// mesh doesn't have are ignored).
-fn morph(vertices: &[Vec3], morphs: &[(u16, f32)], targets: &HashMap<u16, MorphTarget>) -> Vec<Vec3> {
+/// how far it is morphed, are added — ONLY when `target.mesh == mesh` so
+/// swapped suit/helmet meshes never inherit facial morphs authored for Rayman's
+/// bare head mesh.
+fn morph(mesh: Ptr, vertices: &[Vec3], morphs: &[(u16, f32)], targets: &HashMap<u16, MorphTarget>) -> Vec<Vec3> {
     let mut out = vertices.to_vec();
     for &(object, progress) in morphs {
         let Some(target) = targets.get(&object) else { continue };
+        if target.mesh != mesh {
+            continue;
+        }
         for &(i, offset) in &target.vertices {
             if let Some(v) = out.get_mut(i as usize) {
                 *v += Vec3::from(offset) * progress;
@@ -600,20 +621,30 @@ mod tests {
 
     #[test]
     fn a_morph_adds_its_offsets_by_how_far_it_goes() {
+        let at = Ptr::new(r3_data::level::memory::FileId::Lvl, 0);
         let base = vec![Vec3::ZERO, Vec3::ONE, Vec3::ONE];
-        let half = morph(&base, &[(5, 0.5)], &targets());
+        let half = morph(at, &base, &[(5, 0.5)], &targets());
         assert_eq!(half, vec![Vec3::new(0.5, 0.0, 0.0), Vec3::ONE, Vec3::new(1.0, 2.0, 1.0)]);
         // not at all: the mesh as it is
-        assert_eq!(morph(&base, &[(5, 0.0)], &targets()), base);
+        assert_eq!(morph(at, &base, &[(5, 0.0)], &targets()), base);
     }
 
     #[test]
     fn morphs_add_up_and_ignore_what_does_not_exist() {
+        let at = Ptr::new(r3_data::level::memory::FileId::Lvl, 0);
         let base = vec![Vec3::ZERO, Vec3::ONE, Vec3::ONE];
-        let both = morph(&base, &[(5, 1.0), (6, 0.25), (7, 1.0)], &targets());
+        let both = morph(at, &base, &[(5, 1.0), (6, 0.25), (7, 1.0)], &targets());
         // vertex 99 isn't in the mesh, target 7 isn't known: neither does harm
         assert_eq!(both[0], Vec3::new(1.0, 0.0, 1.0));
         assert_eq!(both.len(), 3);
+    }
+
+    #[test]
+    fn morph_skips_targets_for_swapped_suit_mesh() {
+        let helmet = Ptr::new(r3_data::level::memory::FileId::Lvl, 0x1234);
+        let base = vec![Vec3::ZERO, Vec3::ONE, Vec3::ONE];
+        // Targets in `targets()` belong to mesh `lvl:0`, NOT `helmet`: no vertex spikes!
+        assert_eq!(morph(helmet, &base, &[(5, 1.0), (6, 1.0)], &targets()), base);
     }
 
     #[test]

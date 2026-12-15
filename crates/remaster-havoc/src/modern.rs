@@ -17,8 +17,10 @@ pub struct WaterLook {
     pub waves: f32,
     /// The water's colour (gamma space); `None` takes the original texture's.
     pub color: Option<[f32; 3]>,
-    /// Opaque bubbling toxic acid (e.g. Desert of the Knaaren acid pools).
+    /// Opaque bubbling toxic acid (e.g. Desert of the Knaaren acid pools, Bégoniax's cauldron).
     pub acid: bool,
+    /// Vertical enchanted liquid-mirror portal (e.g. Bégoniax's mirror in `Swamp_60`).
+    pub portal: bool,
 }
 
 /// A plant that moves in the wind.
@@ -125,6 +127,7 @@ struct Entry {
     waves: Option<f32>,
     color: Option<String>,
     acid: Option<bool>,
+    portal: Option<bool>,
     sway: Option<f32>,
     flutter: Option<f32>,
     hanging: Option<bool>,
@@ -175,6 +178,7 @@ impl ModernMaterials {
                     waves: e.waves.unwrap_or(0.5).clamp(0.0, 1.0),
                     color: e.color.as_deref().and_then(parse_color),
                     acid: e.acid.unwrap_or(false),
+                    portal: e.portal.unwrap_or(false),
                 }),
                 "foliage" => ModernLook::Foliage(FoliageLook {
                     sway: e.sway.unwrap_or(0.6).clamp(0.0, 2.0),
@@ -321,7 +325,7 @@ mod tests {
         ] {
             assert!(matches!(builtin.get(tex), Some(ModernLook::Glass(_))), "{tex} should be glass");
         }
-        for tex in ["knagrott/kna_water01.gf", "knagrott/kna_waterfx.gf", "sfx/greenblob_waterfx.gf"] {
+        for tex in ["knagrott/kna_water01.gf", "knagrott/kna_waterfx.gf", "sfx/greenblob_waterfx.gf", "sfx/bouillasse.gf"] {
             assert!(matches!(builtin.get(tex), Some(ModernLook::Water(w)) if w.acid), "{tex} should be acid water");
         }
         assert!(matches!(builtin.get("sfx/pink_txy_reflect.gf"), Some(ModernLook::Bubble(b)) if !b.arcane), "Globox 3D bubble should use bubble shader");

@@ -125,6 +125,9 @@ impl SaveState {
 pub struct HudSnapshot {
     pub hp: i32,
     pub hp_max: i32,
+    /// True while `GlobalActorModel.rule[8]` is animating Rayman's lifebar
+    /// extension after completing a 6-cage circle (`+10` max HP).
+    pub hp_extending: bool,
     pub score_total: i32,
     pub score_level: i32,
     pub combo_points: i32,
@@ -362,18 +365,40 @@ impl World {
     pub fn hud_snapshot(&self) -> HudSnapshot {
         // Rayman's live HP and max HP are tracked in `"global"` (`GlobalActorModel`)
         // DSG variables: `vars[60]` (`Int_60` = current HP) and `vars[61]` (`Int_61`
-        // = max HP, e.g. 40 in wood_10, 60 in knaar_10, up to 80 after cage upgrades).
-        // `Rayman.hit_points` in StdGame is never modified when Rayman takes damage!
+        // = max HP, e.g. 40 in wood_10, 60 in knaar_10, up to 110+ after cage upgrades).
+        // During `GlobalActorModel.rule[8]` (6-cage lifebar extension animation),
+        // `g.hit_points` / `g.hit_points_max` ramp up smoothly by +10 before `Int_60`
+        // / `Int_61` are updated at the end of the rule — surface those live growing
+        // values and set `hp_extending = true` so the HUD bar extends in real time!
         let mut hp = 0;
         let mut hp_max = 0;
+        let mut hp_extending = false;
+        let mut live_cages_total = self.game_flow.save.total_cages();
+        let mut live_cages_level = self.game_flow.save.current_env_cages();
         if let Some(g) = self.actors.iter().find(|a| {
             a.name.eq_ignore_ascii_case("global") || a.model.as_deref() == Some("GlobalActorModel")
         }) {
             if let Some(mind) = &g.mind {
+                let in_extend_rule = mind
+                    .rule
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .is_some_and(|r| !r.reflex && r.index == 8);
                 let g_max = mind.vars.get(61).map_or(0, Value::int);
-                if g_max > 0 {
+                if in_extend_rule && g.hit_points_max > 0 {
+                    hp = g.hit_points.max(0);
+                    hp_max = g.hit_points_max;
+                    hp_extending = true;
+                } else if g_max > 0 {
                     hp = mind.vars.get(60).map_or(g_max, Value::int).max(0);
                     hp_max = g_max;
+                }
+                let g_cages_total = mind.vars.get(129).map_or(0, Value::int);
+                let g_cages_level = mind.vars.get(128).map_or(0, Value::int);
+                if g_cages_total > live_cages_total {
+                    live_cages_total = g_cages_total;
+                }
+                if g_cages_level > live_cages_level {
+                    live_cages_level = g_cages_level;
                 }
             }
         }
@@ -493,13 +518,14 @@ impl World {
         HudSnapshot {
             hp,
             hp_max,
+            hp_extending,
             score_total: self.game_flow.save.total_score().max(live_level_score),
             score_level: live_level_score,
             combo_points,
             combo_active,
             combo_fill,
-            cages_total: self.game_flow.save.total_cages(),
-            cages_level: self.game_flow.save.current_env_cages(),
+            cages_total: live_cages_total,
+            cages_level: live_cages_level,
             powerup_kind,
             powerup_remaining_secs,
             powerup_fill,
