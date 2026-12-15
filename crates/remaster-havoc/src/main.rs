@@ -132,6 +132,11 @@ impl App {
                     Some(v) => v.request_play(arg == "--play-here"),
                     None => log::warn!("{arg} goes after --view"),
                 },
+                // after `--view`: open directly in interactive Photo Mode (`F2`)
+                "--photo-mode" => match &mut view {
+                    Some(v) => v.request_photo_mode(),
+                    None => log::warn!("--photo-mode goes after --view"),
+                },
                 // after `--view`: hold the stick while playing, `--stick 0,1` forward
                 "--stick" => {
                     let stick = args.next().and_then(|s| {
@@ -217,10 +222,12 @@ impl App {
             let extra = r.egui_renderer.update_buffers(&r.gpu.device, &r.gpu.queue, &mut encoder, &primitives, &screen);
             let size = (r.gpu.config.width, r.gpu.config.height);
             let water_input = self.view.as_mut().map(|v| v.water_input()).unwrap_or_default();
+            let photo_capture = self.view.as_mut().and_then(|v| v.take_photo_capture());
             let scene = self.view.as_ref().and_then(|v| Some((v, v.scene()?)));
             if let Some((view, scene)) = scene {
                 let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
-                r.renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &target, size, scene, &camera, &water_input);
+                let overrides = view.post_overrides();
+                r.renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &target, size, scene, &camera, &water_input, overrides);
             }
             // the UI goes over the level, when one was drawn
             let load = if scene.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
@@ -242,6 +249,23 @@ impl App {
                 r.egui_renderer.render(&mut pass, &primitives, &screen);
             }
             r.gpu.queue.submit(extra.into_iter().chain([encoder.finish()]));
+            if let Some(path) = photo_capture {
+                match capture::save_png(&r.gpu.device, &r.gpu.queue, &frame.texture, &path) {
+                    Ok(()) => {
+                        let msg = format!("Saved {}", path.display());
+                        log::info!("{msg}");
+                        if let Some(v) = &mut self.view {
+                            v.note_photo_saved(msg);
+                        }
+                    }
+                    Err(e) => {
+                        log::error!("photo screenshot: {e}");
+                        if let Some(v) = &mut self.view {
+                            v.note_photo_saved(format!("Save failed: {e}"));
+                        }
+                    }
+                }
+            }
             let started = *self.dev.started.get_or_insert_with(std::time::Instant::now);
             let due = started.elapsed().as_secs_f64() >= self.dev.wait.unwrap_or(2.0);
             if let Some(path) = self.dev.screenshot.as_ref().filter(|_| due) {

@@ -38,6 +38,7 @@ use crate::water_activity::WaterActivity;
 use crate::render::characters::CharacterSceneData;
 use crate::render::environment::Environment;
 use crate::render::level::TextureLookup;
+use crate::render::post::PostOverrides;
 use crate::render::{CameraUniform, FlyCamera, LevelScene, LevelSceneData, Renderer};
 use crate::ui::theme::*;
 
@@ -61,6 +62,61 @@ enum State {
     Loading(Receiver<Result<Loaded, String>>),
     Ready(Box<LevelScene>),
     Failed(String),
+}
+
+/// Interactive Photo Mode (`F2`): freezes gameplay, unlocks free camera,
+/// exposes FOV / Bokeh DoF / custom Sun Angle sliders, HUD toggle (`H`), and clean PNG capture (`F12`).
+struct PhotoMode {
+    active: bool,
+    frozen: bool,
+    hide_hud: bool,
+    fov_deg: f32,
+    dof_enabled: bool,
+    /// `0.0` = auto-focus screen center; `> 0` = manual focus distance in game units.
+    dof_focus: f32,
+    dof_aperture: f32,
+    sun_override: bool,
+    sun_azimuth_deg: f32,
+    sun_elevation_deg: f32,
+    saved_camera: Option<FlyCamera>,
+    frozen_time: f32,
+    pending_capture: Option<PathBuf>,
+    saved_toast: Option<(String, Instant)>,
+    /// CLI option `--photo-mode`: open directly into Photo Mode once the level is ready.
+    requested: bool,
+}
+
+impl Default for PhotoMode {
+    fn default() -> Self {
+        Self {
+            active: false,
+            frozen: true,
+            hide_hud: false,
+            fov_deg: 60.0,
+            dof_enabled: false,
+            dof_focus: 0.0,
+            dof_aperture: 0.55,
+            sun_override: false,
+            sun_azimuth_deg: 40.0,
+            sun_elevation_deg: 55.0,
+            saved_camera: None,
+            frozen_time: 0.0,
+            pending_capture: None,
+            saved_toast: None,
+            requested: false,
+        }
+    }
+}
+
+impl PhotoMode {
+    fn sun_dir(&self) -> Option<Vec3> {
+        if !self.sun_override {
+            return None;
+        }
+        let az = self.sun_azimuth_deg.to_radians();
+        let el = self.sun_elevation_deg.to_radians();
+        Some(Vec3::new(el.cos() * az.cos(), el.cos() * az.sin(), el.sin()).normalize())
+    }
 }
 
 pub struct LevelView {
@@ -126,6 +182,8 @@ pub struct LevelView {
     hud_textures: HashMap<r3_data::level::memory::Ptr, egui::TextureHandle>,
     /// Active text & voice language.
     language: Language,
+    /// Interactive Photo Mode (`F2`).
+    photo: PhotoMode,
 }
 
 impl LevelView {
@@ -185,7 +243,24 @@ impl LevelView {
             pending_hud_images: HashMap::new(),
             hud_textures: HashMap::new(),
             language,
+            photo: PhotoMode::default(),
         }
+    }
+
+    /// Starts Photo Mode once the level finishes loading (CLI `--photo-mode`).
+    pub fn request_photo_mode(&mut self) {
+        self.photo.requested = true;
+        self.photo.dof_enabled = true;
+    }
+
+    /// Takes any pending Photo Mode PNG capture path requested this frame.
+    pub fn take_photo_capture(&mut self) -> Option<PathBuf> {
+        self.photo.pending_capture.take()
+    }
+
+    /// Records the saved screenshot toast after `capture::save_png` finishes.
+    pub fn note_photo_saved(&mut self, msg: String) {
+        self.photo.saved_toast = Some((msg, Instant::now()));
     }
 
     /// Starts playing Rayman once the level is shown (developer option);
@@ -253,14 +328,83 @@ impl LevelView {
 
     /// Raw mouse motion, in counts.
     pub fn mouse_motion(&mut self, dx: f32, dy: f32) {
+        if self.photo.active {
+            return;
+        }
         if let Some(play) = &mut self.play {
             play.mouse(dx, dy);
         }
     }
 
-    /// Whether the cursor should be captured (while playing).
+    /// Whether the cursor should be captured (while playing, never inside Photo Mode).
     pub fn wants_mouse_lock(&self) -> bool {
-        self.play.is_some()
+        self.play.is_some() && !self.photo.active
+    }
+
+    fn toggle_photo_mode(&mut self) {
+        if self.photo.active {
+            self.photo.active = false;
+            self.photo.hide_hud = false;
+            if let Some(cam) = self.photo.saved_camera.take() {
+                self.camera = cam;
+            }
+            log::info!("{}: photo mode exited", self.name);
+        } else {
+            self.photo.active = true;
+            self.photo.frozen = true;
+            self.photo.hide_hud = false;
+            self.photo.saved_camera = Some(self.camera);
+            self.photo.fov_deg = self.camera.fov_y.to_degrees().clamp(25.0, 100.0);
+            self.photo.frozen_time = self.shown.elapsed().as_secs_f32();
+            // Pre-focus on Rayman when he's in front of the camera so enabling DoF frames him sharply
+            if let Some(scene) = self.scene() {
+                if let Some((pos, _, _)) = scene.player() {
+                    let to_p = (pos + Vec3::Z * 0.8) - self.camera.position;
+                    let d = to_p.length();
+                    if d > 1.0 && d < 50.0 && to_p.normalize_or_zero().dot(self.camera.forward()) > 0.3 {
+                        self.photo.dof_focus = d;
+                    }
+                }
+            }
+            log::info!("{}: photo mode entered at {:.1}", self.name, self.camera.position);
+        }
+    }
+
+    fn queue_photo_capture(&mut self) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let dir = PathBuf::from("screenshots");
+        let path = dir.join(format!("remaster_{}_{ts}.png", self.name.to_ascii_lowercase()));
+        self.photo.pending_capture = Some(path);
+    }
+
+    /// Post-processing overrides for this frame (Photo Mode DoF/sun, Matuvu telephoto
+    /// auto-focus bokeh, or subtle cutscene background bokeh; zero GPU cost otherwise).
+    pub fn post_overrides(&self) -> PostOverrides {
+        if self.photo.active {
+            return PostOverrides {
+                dof_focus: self.photo.dof_focus,
+                dof_aperture: if self.photo.dof_enabled { self.photo.dof_aperture } else { 0.0 },
+                sun_override: self.photo.sun_dir(),
+            };
+        }
+        let Some(scene) = self.scene() else {
+            return PostOverrides::default();
+        };
+        if let Some(play) = &self.play {
+            if play.is_first_person() && play.fp_zoom() > 1.25 {
+                let ap = ((play.fp_zoom() - 1.20) * 0.26).clamp(0.0, 0.55);
+                return PostOverrides { dof_focus: 0.0, dof_aperture: ap, sun_override: None };
+            }
+        }
+        if scene.world().is_some_and(|w| w.cinemascope) {
+            let focus = scene
+                .player()
+                .map_or(0.0, |(pos, _, _)| (pos + Vec3::Z * 0.8).distance(self.camera.position).clamp(2.5, 45.0));
+            return PostOverrides { dof_focus: focus, dof_aperture: 0.24, sun_override: None };
+        }
+        PostOverrides::default()
     }
 
     fn start_playing(&mut self) {
@@ -350,9 +494,11 @@ impl LevelView {
             scene.set_shadows(display.character_shadows);
             scene.set_lights(queue, display.dynamic_lights, display.light_shadows.slots());
             scene.set_character_ai(display.character_ai);
-            let fast_forward = self.skipping_cutscene
+            let sim_dt = if self.photo.active && self.photo.frozen { 0.0 } else { dt };
+            let fast_forward = !self.photo.active
+                && self.skipping_cutscene
                 && scene.world().is_some_and(|w| w.is_cutscene_skippable());
-            scene.update_characters(device, queue, dt, &self.camera, fast_forward);
+            scene.update_characters(device, queue, sim_dt, &self.camera, fast_forward);
             let still_skippable = scene.world().is_some_and(|w| w.is_cutscene_skippable());
             if !still_skippable {
                 self.skipping_cutscene = false;
@@ -411,8 +557,10 @@ impl LevelView {
                     }
                 }
             }
-            let wind = self.wind.as_ref().map_or(WindUniform::CALM, |w| w.uniform());
-            scene.update_cloth(queue, dt, self.shown.elapsed().as_secs_f32(), &wind, self.camera.position);
+            if sim_dt > 0.0 {
+                let wind = self.wind.as_ref().map_or(WindUniform::CALM, |w| w.uniform());
+                scene.update_cloth(queue, sim_dt, self.shown.elapsed().as_secs_f32(), &wind, self.camera.position);
+            }
         }
         if let State::Loading(rx) = &self.state {
             match rx.try_recv() {
@@ -476,12 +624,22 @@ impl LevelView {
 
     pub fn camera_uniform(&self, aspect: f32) -> CameraUniform {
         let p = self.camera.position;
-        let zoom = self.play.as_ref().map_or(1.0, |pl| pl.fp_zoom());
-        let cam = FlyCamera { fov_y: (self.camera.fov_y / zoom).clamp(0.18, 1.5), ..self.camera };
+        let fov_y = if self.photo.active {
+            self.photo.fov_deg.to_radians().clamp(0.35, 1.85)
+        } else {
+            let zoom = self.play.as_ref().map_or(1.0, |pl| pl.fp_zoom());
+            (self.camera.fov_y / zoom).clamp(0.18, 1.5)
+        };
+        let cam = FlyCamera { fov_y, ..self.camera };
+        let elapsed = if self.photo.active && self.photo.frozen {
+            self.photo.frozen_time
+        } else {
+            self.shown.elapsed().as_secs_f32()
+        };
         let mut u = CameraUniform {
             view_proj: cam.view_proj(aspect).to_cols_array_2d(),
             eye: [p.x, p.y, p.z, 1.0],
-            time: [self.shown.elapsed().as_secs_f32(), 0.0, 0.0, 0.0],
+            time: [elapsed, 0.0, 0.0, 0.0],
             fog_color: [0.0; 4],
             fog: [0.0; 4],
             background: [0.0, 0.0, 0.0, 1.0],
@@ -539,6 +697,13 @@ impl LevelView {
         keys.shoot |= shoot;
         keys.strafe |= strafe;
         keys.crouch |= crouch;
+        let f2_pressed = ui.input(|i| i.key_pressed(Key::F2));
+        if matches!(self.state, State::Ready(_)) && (f2_pressed || std::mem::take(&mut self.photo.requested)) {
+            self.toggle_photo_mode();
+        }
+        if self.photo.active {
+            return self.photo_frame(ui, dt, response);
+        }
         let requested = matches!(self.state, State::Ready(_)) && std::mem::take(&mut self.play_requested);
         if (play_key || requested) && self.play.is_none() {
             let here = if requested { std::mem::take(&mut self.play_here_requested) } else { shift };
@@ -653,7 +818,7 @@ impl LevelView {
         let mut top = vec![(painter.layout_no_wrap(title, display(30.0), MIST), 4.0)];
         top.extend(lines.into_iter().map(|l| (painter.layout_no_wrap(l, body(14.0), LILAC), 2.0)));
         panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 8.0), top);
-        let hint = "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · G gust · P play Rayman (Shift+P: here) · Esc back";
+        let hint = "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · G gust · F2 photo · P play Rayman · Esc back";
         let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
         let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
         panel(at, vec![(hint, 0.0)]);
@@ -871,7 +1036,7 @@ impl LevelView {
             } else if now_fp {
                 "First-person look · Mouse look · Scroll zoom · MClick exit · Esc free camera"
             } else {
-                "WASD move · Space jump · Click shoot · RMB align & strafe · MClick look · C crouch · F3 debug · P/Esc free camera"
+                "WASD move · Space jump · Click shoot · RMB align & strafe · MClick look · C crouch · F2 photo · F3 debug · P/Esc free camera"
             };
             let hint = painter.layout_no_wrap(hint.to_owned(), body(13.0), LILAC.gamma_multiply(0.85));
             let at = screen.left_bottom() + egui::vec2(pad + 10.0, -pad - 6.0 - hint.size().y);
@@ -883,6 +1048,130 @@ impl LevelView {
             self.stop_playing("pressed Esc");
         }
         self.pending_action.take()
+    }
+
+    /// A frame of interactive Photo Mode (`F2`): free-fly camera, frozen sim,
+    /// live FOV / Bokeh DoF / Sun Angle controls, `H` hide HUD, `F12` save PNG.
+    fn photo_frame(&mut self, ui: &mut egui::Ui, dt: f32, response: egui::Response) -> Option<ViewAction> {
+        let (input, fast, wheel, esc, hide_key, freeze_key, shot_key) = ui.input(|i| {
+            let axis = |pos: &[Key], neg: &[Key]| {
+                let down = |ks: &[Key]| ks.iter().any(|k| i.key_down(*k));
+                down(pos) as i32 as f32 - down(neg) as i32 as f32
+            };
+            let input = Vec3::new(
+                axis(&[Key::D, Key::ArrowRight], &[Key::A, Key::ArrowLeft]),
+                axis(&[Key::W, Key::ArrowUp], &[Key::S, Key::ArrowDown]),
+                axis(&[Key::E], &[Key::Q]),
+            );
+            (
+                input,
+                i.modifiers.shift,
+                i.smooth_scroll_delta().y,
+                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::H),
+                i.key_pressed(Key::Space),
+                i.key_pressed(Key::F12),
+            )
+        });
+        if esc {
+            self.toggle_photo_mode();
+            return None;
+        }
+        if hide_key {
+            self.photo.hide_hud = !self.photo.hide_hud;
+        }
+        if freeze_key {
+            self.photo.frozen = !self.photo.frozen;
+            if self.photo.frozen {
+                self.photo.frozen_time = self.shown.elapsed().as_secs_f32();
+            }
+        }
+        if shot_key {
+            self.queue_photo_capture();
+        }
+        self.camera.fly(input, dt, fast);
+        if response.dragged() && !ui.ctx().is_pointer_over_egui() {
+            let d = response.drag_delta();
+            self.camera.look(d.x, d.y);
+        }
+        if wheel != 0.0 && !ui.ctx().is_pointer_over_egui() {
+            self.camera.speed = (self.camera.speed * (1.0 + wheel * 0.002)).clamp(1.0, 200.0);
+        }
+
+        // Keep the capture frame 100% UI-free when saving a Photo Mode PNG.
+        if self.photo.hide_hud || self.photo.pending_capture.is_some() {
+            return None;
+        }
+
+        let screen = ui.max_rect();
+        let pad = 18.0;
+        let ctx = ui.ctx().clone();
+        let mut capture_now = false;
+        let mut exit_now = false;
+        let frame = egui::Frame::window(ui.style())
+            .fill(NIGHT.gamma_multiply(0.84))
+            .corner_radius(10.0)
+            .inner_margin(12.0);
+        egui::Window::new("Photo Mode")
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-pad, pad))
+            .resizable(false)
+            .collapsible(false)
+            .default_width(275.0)
+            .frame(frame)
+            .show(&ctx, |ui| {
+                ui.checkbox(&mut self.photo.frozen, "Freeze simulation (Space)");
+                ui.add(egui::Slider::new(&mut self.photo.fov_deg, 25.0..=100.0).text("FOV (°)"));
+                ui.separator();
+                ui.checkbox(&mut self.photo.dof_enabled, "Bokeh Depth of Field");
+                if self.photo.dof_enabled {
+                    ui.add(
+                        egui::Slider::new(&mut self.photo.dof_focus, 0.0..=55.0)
+                            .text("Focus (0=Auto)"),
+                    );
+                    ui.add(egui::Slider::new(&mut self.photo.dof_aperture, 0.0..=1.6).text("Aperture"));
+                }
+                ui.separator();
+                ui.checkbox(&mut self.photo.sun_override, "Custom Sun Angle");
+                if self.photo.sun_override {
+                    ui.add(egui::Slider::new(&mut self.photo.sun_azimuth_deg, 0.0..=360.0).text("Azimuth °"));
+                    ui.add(egui::Slider::new(&mut self.photo.sun_elevation_deg, 10.0..=85.0).text("Elevation °"));
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Save PNG (F12)").clicked() {
+                        capture_now = true;
+                    }
+                    if ui.button("Hide UI (H)").clicked() {
+                        self.photo.hide_hud = true;
+                    }
+                    if ui.button("Exit (F2)").clicked() {
+                        exit_now = true;
+                    }
+                });
+                if let Some((msg, at)) = &self.photo.saved_toast {
+                    if at.elapsed().as_secs_f32() < 4.0 {
+                        ui.label(egui::RichText::new(msg).color(LILAC).size(12.0));
+                    }
+                }
+            });
+        if capture_now {
+            self.queue_photo_capture();
+        }
+        if exit_now {
+            self.toggle_photo_mode();
+        }
+
+        let painter = ui.painter().clone();
+        let hint = painter.layout_no_wrap(
+            "Photo Mode · Drag look · WASD/E/Q move · Space freeze · H hide UI · F12 save PNG · F2/Esc exit".to_owned(),
+            body(13.0),
+            LILAC.gamma_multiply(0.9),
+        );
+        let at = screen.left_bottom() + egui::vec2(pad + 10.0, -pad - 6.0 - hint.size().y);
+        let rect = egui::Rect::from_min_size(at, hint.size()).expand2(egui::vec2(10.0, 5.0));
+        painter.rect_filled(rect, 8.0, NIGHT.gamma_multiply(0.65));
+        painter.galley(at, hint, MIST);
+        None
     }
 }
 

@@ -3220,6 +3220,85 @@ impl LevelScene {
             })
             .collect()
     }
+
+    /// Screen-space heat-haze emitters `[uv_x, uv_y, screen_radius, strength]` for
+    /// molten lava pools, Bégoniax's boiling cauldron, nearby torch flames, and
+    /// active Shock Rocket thrusters. Empty in cool/non-modern scenes (zero GPU cost).
+    pub fn heat_emitters(&self, eye: Vec3, view_proj: Mat4) -> Vec<[f32; 4]> {
+        if !self.modern {
+            return Vec::new();
+        }
+        let vis = self.visible_sectors(eye);
+        let mut raw: Vec<(f32, [f32; 4])> = Vec::new();
+
+        let mut push_world = |pos: Vec3, world_r: f32, strength: f32, max_dist: f32| {
+            let dist = pos.distance(eye);
+            if dist > max_dist || dist < 0.35 {
+                return;
+            }
+            let clip = view_proj * pos.extend(1.0);
+            if clip.w <= 0.35 {
+                return;
+            }
+            let uv_x = clip.x / clip.w * 0.5 + 0.5;
+            let uv_y = 0.5 - clip.y / clip.w * 0.5;
+            if !(-0.35..=1.35).contains(&uv_x) || !(-0.25..=1.45).contains(&uv_y) {
+                return;
+            }
+            let fade = 1.0 - smoothstep_f32(max_dist * 0.55, max_dist, dist);
+            let s = strength * fade;
+            if s <= 0.02 {
+                return;
+            }
+            let screen_r = (world_r / dist * 0.85).clamp(0.035, 0.44);
+            raw.push((s * screen_r, [uv_x, uv_y, screen_r, s]));
+        };
+
+        // 1. Active Shock Rocket exhaust plume
+        if let Some(world) = self.world.as_ref() {
+            if let Some(rocket) = world.shock_rocket_actor() {
+                let p = world.actors[rocket].position();
+                push_world(p, 1.8, 1.0, 42.0);
+            }
+        }
+        // 2. Boiling cauldron potion surface (Swamp_60)
+        for b in &self.boiling {
+            let p = Vec3::new(b.center_xy[0], b.center_xy[1], b.base_z + 0.4);
+            push_world(p, b.radius * 1.15, 0.90, 28.0);
+        }
+        // 3. Visible Factory molten lava surfaces
+        for d in &self.draws {
+            if d.vertices.is_empty() || d.blend != Blend::Water {
+                continue;
+            }
+            if !self.data.materials[d.material].water().is_some_and(|w| w.lava) {
+                continue;
+            }
+            if let (Some(set), Some(sec)) = (&vis, d.sector) {
+                if !set.contains(&sec) {
+                    continue;
+                }
+            }
+            let nearest = eye.clamp(d.lo, d.hi);
+            push_world(nearest + Vec3::Z * 0.5, 4.4, 0.92, 38.0);
+            let mid = (d.lo + d.hi) * 0.5;
+            if mid.distance_squared(nearest) > 16.0 {
+                push_world(mid + Vec3::Z * 0.5, 5.2, 0.78, 46.0);
+            }
+        }
+        // 4. Nearby visible volumetric torch/brazier flames
+        for f in &self.data.flames {
+            if let (Some(set), Some(sec)) = (&vis, f.sector) {
+                if !set.contains(&sec) {
+                    continue;
+                }
+            }
+            push_world(f.center + Vec3::Z * (f.half_height * 0.4), f.radius * 2.5, 0.65, 22.0);
+        }
+
+        raw.sort_by(|a, b| b.0.total_cmp(&a.0));
+        raw.into_iter().take(super::post::MAX_HEAT_EMITTERS).map(|(_, e)| e).collect()
+    }
 }
 
 /// Automatic one-time load classifier giving Rayman 3's static opaque textures

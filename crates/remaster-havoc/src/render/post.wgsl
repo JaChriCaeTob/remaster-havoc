@@ -3,20 +3,37 @@
 //    (eliminates specular/glow fireflies) into half-res mip 0.
 // 2. `fs_down`: 13-tap Jimenez progressive downsample through the bloom mip chain.
 // 3. `fs_up`: 9-tap tent-filter upsample accumulated additively up the mip chain.
-// 4. `fs_tonemap`: composites multi-scale linear bloom onto the HDR scene, applies
-//    ACES filmic tone mapping, gentle vibrance, subtle vignette, and encodes to gamma.
+// 4. `fs_tonemap`: screen-space rising thermal heat haze (zero cost when no
+//    nearby heat emitters), optional 12-tap Golden-Angle Vogel-disk depth-aware
+//    bokeh DoF (zero cost in normal gameplay), multi-scale linear bloom, ACES
+//    filmic tone mapping, gentle vibrance, subtle vignette, and gamma encoding.
 
 struct PostUniform {
     // xy: source texture texel size (1/w, 1/h), z: bloom radius / strength, w: modern (1 or 0)
     params: vec4<f32>,
 };
 
+struct TonemapExtras {
+    inv_view_proj: mat4x4<f32>,
+    // xyz = camera eye, w = elapsed time (seconds)
+    eye_time: vec4<f32>,
+    // x = focus distance (<= 0 auto-focuses center pixel), y = aperture (0 = off),
+    // z = dof active (1 or 0), w = active heat emitter count (0..12)
+    dof_heat: vec4<f32>,
+    // x = full width, y = full height, z = aspect, w = unused
+    screen: vec4<f32>,
+    // Each heat emitter: xy = screen UV, z = screen radius, w = shimmer strength
+    heat_emitters: array<vec4<f32>, 12>,
+};
+
 @group(0) @binding(0) var<uniform> post: PostUniform;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var linear_clamp: sampler;
 
-// Composite-only secondary binding (bloom texture)
+// Composite-only secondary bindings (bloom + scene depth + DoF/heat extras)
 @group(1) @binding(0) var bloom_tex: texture_2d<f32>;
+@group(1) @binding(1) var scene_depth: texture_depth_multisampled_2d;
+@group(1) @binding(2) var<uniform> extras: TonemapExtras;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -126,15 +143,101 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn dist_at_uv(uv: vec2<f32>) -> f32 {
+    let px = vec2<i32>(clamp(uv * extras.screen.xy, vec2<f32>(0.0), extras.screen.xy - vec2<f32>(1.0)));
+    let d = textureLoad(scene_depth, px, 0);
+    if (d <= 0.00025) {
+        return 140.0;
+    }
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+    let h = extras.inv_view_proj * ndc;
+    let world = h.xyz / max(h.w, 1e-5);
+    return length(world - extras.eye_time.xyz);
+}
+
+// Rising convective heat-haze UV warp above molten lava, boiling cauldrons,
+// blazing braziers, and Shock Rocket thrusters (zero cost when heat_count == 0).
+fn heat_haze_offset(uv: vec2<f32>) -> vec2<f32> {
+    let count = i32(round(extras.dof_heat.w));
+    if (count <= 0) {
+        return vec2<f32>(0.0);
+    }
+    let aspect = extras.screen.z;
+    var mask = 0.0;
+    for (var i = 0; i < count; i = i + 1) {
+        let e = extras.heat_emitters[i];
+        let r = max(e.z, 0.02);
+        // Plume extends upward in screen space (-Y in UV) above the heat source
+        let dx = (uv.x - e.x) * aspect;
+        let dy_up = e.y - uv.y;
+        if (dy_up > -r * 0.45 && dy_up < r * 2.35 && abs(dx) < r * 1.45) {
+            let horiz = 1.0 - smoothstep(0.0, r * (0.95 + max(dy_up, 0.0) * 0.45), abs(dx));
+            let vert = smoothstep(-r * 0.45, r * 0.20, dy_up) * (1.0 - smoothstep(r * 0.55, r * 2.35, dy_up));
+            mask = max(mask, horiz * vert * e.w);
+        }
+    }
+    if (mask <= 0.002) {
+        return vec2<f32>(0.0);
+    }
+    let t = extras.eye_time.w;
+    let w1 = sin(uv.y * 58.0 + t * 8.2 + cos(uv.x * 34.0 - t * 3.1));
+    let w2 = cos(uv.y * 92.0 + t * 12.6 - sin(uv.x * 48.0 + t * 4.7));
+    let amp = mask * 0.0036;
+    return vec2<f32>((w1 * 0.65 + w2 * 0.35) * amp / max(aspect, 0.5), (w2 * 0.45) * amp);
+}
+
+fn eval_coc(dist: f32, focus: f32, aperture: f32) -> f32 {
+    let diff = abs(dist - focus);
+    // Gentle focus dead-zone around the focal plane so Rayman stays razor sharp
+    let dead = max(focus * 0.14, 1.2);
+    let out_of_focus = max(diff - dead, 0.0) / max(dist + 2.5, 2.5);
+    return clamp(out_of_focus * aperture * 1.45, 0.0, 1.0);
+}
+
 @fragment
 fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
-    let raw = textureSampleLevel(src_tex, linear_clamp, in.uv, 0.0).rgb;
     if (post.params.w < 0.5) {
-        return vec4<f32>(clamp(raw, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        let raw_classic = textureSampleLevel(src_tex, linear_clamp, in.uv, 0.0).rgb;
+        return vec4<f32>(clamp(raw_classic, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 
-    let scene_lin = to_linear(raw);
-    let bloom_lin = textureSampleLevel(bloom_tex, linear_clamp, in.uv, 0.0).rgb;
+    // 1. Optional rising thermal heat shimmer (zero cost when no nearby heat emitters)
+    let haze_uv = clamp(in.uv + heat_haze_offset(in.uv), vec2<f32>(0.001), vec2<f32>(0.999));
+
+    // 2. Optional 12-tap Golden-Angle Vogel-disk bokeh DoF (zero cost during normal play)
+    var scene_lin = to_linear(textureSampleLevel(src_tex, linear_clamp, haze_uv, 0.0).rgb);
+    if (extras.dof_heat.z > 0.5 && extras.dof_heat.y > 0.001) {
+        let focus = select(extras.dof_heat.x, dist_at_uv(vec2<f32>(0.5, 0.5)), extras.dof_heat.x <= 0.01);
+        let aperture = extras.dof_heat.y;
+        let d_center = dist_at_uv(haze_uv);
+        let coc = eval_coc(d_center, focus, aperture);
+        if (coc > 0.025) {
+            let max_rad_px = 13.0 * coc;
+            let texel = post.params.xy;
+            let golden = 2.39996323;
+            let rot = fract(52.9829189 * fract(dot(in.clip.xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
+            var acc = scene_lin;
+            var wsum = 1.0;
+            for (var i = 0; i < 16; i = i + 1) {
+                let r = sqrt((f32(i) + 0.5) / 16.0) * max_rad_px;
+                let a = f32(i) * golden + rot;
+                let suv = clamp(haze_uv + vec2<f32>(cos(a), sin(a)) * (r * texel), vec2<f32>(0.001), vec2<f32>(0.999));
+                let sd = dist_at_uv(suv);
+                let scoc = eval_coc(sd, focus, aperture);
+                // Prevent sharp foreground characters from bleeding into blurred backgrounds
+                let bg_ok = select(smoothstep(0.0, coc, scoc), 1.0, sd >= d_center - 0.9);
+                let s_col = to_linear(textureSampleLevel(src_tex, linear_clamp, suv, 0.0).rgb);
+                // Mild HDR bokeh highlight boost creates lush luminous bokeh circles
+                let hi_w = 1.0 + clamp(luma(s_col) - 0.85, 0.0, 2.0) * 0.45;
+                let w = (0.15 + 0.85 * bg_ok) * hi_w;
+                acc += s_col * w;
+                wsum += w;
+            }
+            scene_lin = acc / wsum;
+        }
+    }
+
+    let bloom_lin = textureSampleLevel(bloom_tex, linear_clamp, haze_uv, 0.0).rgb;
 
     // Combine HDR scene + soft multi-scale bloom
     var col = scene_lin + bloom_lin * post.params.z;

@@ -330,6 +330,7 @@ impl Renderer {
         scene: &LevelScene,
         camera: &CameraUniform,
         water_input: &water::WaterInput,
+        post_overrides: post::PostOverrides,
     ) {
         let mut cam = *camera;
         let eye = glam::Vec3::from_slice(&cam.eye[..3]);
@@ -414,7 +415,7 @@ impl Renderer {
 
         let order = scene.draw_order(eye);
         let split = order.iter().position(|&i| scene.draws[i].blend.is_blended()).unwrap_or(order.len());
-        let sun_to_light = scene.sun_to_light(eye);
+        let sun_to_light = post_overrides.sun_override.unwrap_or_else(|| scene.sun_to_light(eye));
         let prepared_shells = self.shells.prepare(queue, scene, eye, sun_to_light);
         let targets = self.targets.as_ref().unwrap();
 
@@ -600,9 +601,22 @@ impl Renderer {
             );
         }
 
-        // HDR bloom + ACES filmic tone mapping into the window target
-        let resolved = &self.targets.as_ref().unwrap().resolved;
-        self.post.render(device, queue, encoder, size, resolved, target, scene.modern());
+        // HDR heat haze + optional bokeh DoF + bloom + ACES filmic tone mapping into the window target
+        let vp = glam::Mat4::from_cols_array_2d(&cam.view_proj);
+        let heat_emitters = scene.heat_emitters(eye, vp);
+        self.post.render(
+            device,
+            queue,
+            encoder,
+            size,
+            &cam,
+            &targets.depth,
+            &targets.resolved,
+            target,
+            scene.modern(),
+            post_overrides,
+            &heat_emitters,
+        );
     }
 }
 

@@ -5,8 +5,9 @@
 //! passthrough blit so the classic renderer output stays unchanged.
 
 use egui_wgpu::wgpu;
+use glam::{Mat4, Vec3};
 
-use super::HDR_FORMAT;
+use super::{CameraUniform, HDR_FORMAT};
 
 /// Number of bloom mip levels (half-res down to 1/32-res).
 const MIPS: usize = 5;
@@ -14,11 +15,34 @@ const MIPS: usize = 5;
 const FILTER_RADIUS: f32 = 1.15;
 /// Bloom intensity added into the HDR scene before tone mapping.
 const BLOOM_STRENGTH: f32 = 0.24;
+/// Maximum simultaneous screen-space heat-haze emitters (lava/cauldron/flames/rocket).
+pub const MAX_HEAT_EMITTERS: usize = 12;
+
+/// Optional per-frame cinematic overrides (Photo Mode, Matuvu look zoom, cutscenes).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PostOverrides {
+    /// Bokeh DoF focus distance in world units (`<= 0` auto-focuses center pixel).
+    pub dof_focus: f32,
+    /// Bokeh DoF aperture blur radius (`0` = disabled, zero GPU cost during normal gameplay).
+    pub dof_aperture: f32,
+    /// Optional custom sun direction override from Photo Mode (normalized vector TOWARD sun).
+    pub sun_override: Option<Vec3>,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct PostUniform {
     params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TonemapExtras {
+    inv_view_proj: [[f32; 4]; 4],
+    eye_time: [f32; 4],
+    dof_heat: [f32; 4],
+    screen: [f32; 4],
+    heat_emitters: [[f32; 4]; MAX_HEAT_EMITTERS],
 }
 
 struct Mip {
@@ -45,6 +69,7 @@ pub struct PostPass {
     down_u: Vec<wgpu::Buffer>,
     up_u: Vec<wgpu::Buffer>,
     tonemap_u: wgpu::Buffer,
+    extras_u: wgpu::Buffer,
     chain: Option<Chain>,
 }
 
@@ -81,12 +106,26 @@ impl PostPass {
 
         let bloom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("post bloom"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                count: None,
-            }],
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: true },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
         });
 
         let single_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -147,6 +186,13 @@ impl PostPass {
             })
         };
 
+        let extras_u = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("post extras u"),
+            size: std::mem::size_of::<TonemapExtras>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         PostPass {
             src_layout,
             bloom_layout,
@@ -159,6 +205,7 @@ impl PostPass {
             down_u: (0..MIPS - 1).map(|_| make_u("post down u")).collect(),
             up_u: (0..MIPS - 1).map(|_| make_u("post up u")).collect(),
             tonemap_u: make_u("post tonemap u"),
+            extras_u,
             chain: None,
         }
     }
@@ -201,15 +248,20 @@ impl PostPass {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         size: (u32, u32),
+        camera: &CameraUniform,
+        scene_depth: &wgpu::TextureView,
         hdr_scene: &wgpu::TextureView,
         target: &wgpu::TextureView,
         modern: bool,
+        overrides: PostOverrides,
+        heat_emitters: &[[f32; 4]],
     ) {
         self.ensure_chain(device, size);
         let mips = &self.chain.as_ref().unwrap().mips;
@@ -287,16 +339,42 @@ impl PostPass {
             }
         }
 
-        // 4. Tonemap + bloom composite (or passthrough when modern is off)
+        // 4. Tonemap + heat haze + optional bokeh DoF + bloom composite (or passthrough when modern is off)
         let u = PostUniform {
             params: [1.0 / size.0 as f32, 1.0 / size.1 as f32, BLOOM_STRENGTH, if modern { 1.0 } else { 0.0 }],
         };
         queue.write_buffer(&self.tonemap_u, 0, bytemuck::bytes_of(&u));
+
+        let mut emitters = [[0.0f32; 4]; MAX_HEAT_EMITTERS];
+        let heat_count = if modern { heat_emitters.len().min(MAX_HEAT_EMITTERS) } else { 0 };
+        for (i, &e) in heat_emitters.iter().take(heat_count).enumerate() {
+            emitters[i] = e;
+        }
+        let vp = Mat4::from_cols_array_2d(&camera.view_proj);
+        let dof_active = modern && overrides.dof_aperture > 0.001;
+        let extras = TonemapExtras {
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
+            eye_time: [camera.eye[0], camera.eye[1], camera.eye[2], camera.time[0]],
+            dof_heat: [
+                overrides.dof_focus,
+                overrides.dof_aperture.clamp(0.0, 2.0),
+                if dof_active { 1.0 } else { 0.0 },
+                heat_count as f32,
+            ],
+            screen: [size.0 as f32, size.1 as f32, size.0 as f32 / size.1.max(1) as f32, 0.0],
+            heat_emitters: emitters,
+        };
+        queue.write_buffer(&self.extras_u, 0, bytemuck::bytes_of(&extras));
+
         let src_group = self.src_group(device, &self.tonemap_u, hdr_scene);
         let bloom_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("post bloom"),
             layout: &self.bloom_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&mips[0].view) }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&mips[0].view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
+                wgpu::BindGroupEntry { binding: 2, resource: self.extras_u.as_entire_binding() },
+            ],
         });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("tonemap"),
@@ -325,5 +403,6 @@ mod tests {
     #[test]
     fn post_uniform_matches_shader_size() {
         assert_eq!(std::mem::size_of::<PostUniform>(), 16);
+        assert_eq!(std::mem::size_of::<TonemapExtras>(), 64 + 16 * 3 + 16 * MAX_HEAT_EMITTERS);
     }
 }
