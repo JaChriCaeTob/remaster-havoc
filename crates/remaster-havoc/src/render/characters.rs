@@ -56,6 +56,9 @@ struct CharacterMesh {
     /// Curved PN-Triangle subdivision factor (`3` = 9× smoother triangles for
     /// Rayman in modern mode; `0` = draw as authored).
     smooth_subdiv: u8,
+    /// True for meshes belonging to Rayman (receives dynamic water wetness &
+    /// warm skin/fabric SSS hints in `Vertex::wind`).
+    is_rayman: bool,
     /// Volumetric 3D Red Lum upgrade `(half_radius, hot_core_uv)` for legacy
     /// cylindrical `look_at == 1` Lum quads (`charact/newredlum.gf`, `lum_red.gf`).
     volumetric_lum: Option<(f32, [f32; 2])>,
@@ -335,6 +338,7 @@ impl CharacterSceneData {
                     bones,
                     weights,
                     smooth_subdiv,
+                    is_rayman: rayman_meshes.contains(at),
                     volumetric_lum,
                 },
             );
@@ -430,17 +434,17 @@ impl CharacterSceneData {
     }
 
     /// Poses every character: world-space vertices and their draws.
-    pub fn pose(&self, runtime: &[CharacterRuntime], eye: Vec3, cam_up: Vec3, modern: bool) -> (Vec<Vertex>, Vec<PosedDraw>) {
+    pub fn pose(&self, runtime: &[CharacterRuntime], eye: Vec3, cam_up: Vec3, modern: bool, rayman_wetness: f32) -> (Vec<Vertex>, Vec<PosedDraw>) {
         let mut vertices = Vec::new();
         let mut draws = Vec::new();
-        self.pose_into(runtime, eye, cam_up, modern, &mut vertices, &mut draws);
+        self.pose_into(runtime, eye, cam_up, modern, rayman_wetness, &mut vertices, &mut draws);
         (vertices, draws)
     }
 
     /// Poses `runtime` into existing vertex and draw buffers, orienting
     /// `look_at` billboard meshes (Red Lums, powerup glows, grapple rings,
     /// projectiles) toward the camera at `eye` with up vector `cam_up`.
-    pub fn pose_into(&self, runtime: &[CharacterRuntime], eye: Vec3, cam_up: Vec3, modern: bool, vertices: &mut Vec<Vertex>, draws: &mut Vec<PosedDraw>) {
+    pub fn pose_into(&self, runtime: &[CharacterRuntime], eye: Vec3, cam_up: Vec3, modern: bool, rayman_wetness: f32, vertices: &mut Vec<Vertex>, draws: &mut Vec<PosedDraw>) {
         for rt in runtime {
             if !rt.visible {
                 continue;
@@ -535,6 +539,15 @@ impl CharacterSceneData {
                     .collect();
                 // a mirrored object (negative scale) winds the other way
                 let mirrored = object.determinant() < 0.0;
+                let char_extra = if modern {
+                    if mesh.is_rayman {
+                        [rayman_wetness.clamp(0.0, 1.0), 0.36, 0.0, 0.0]
+                    } else {
+                        [0.0, 0.16, 0.0, 0.0]
+                    }
+                } else {
+                    [0.0; 4]
+                };
                 let welded = (modern && mesh.smooth_subdiv > 1).then(|| welded_smooth_normals(&posed, &mesh.parts, mirrored));
                 for part in &mesh.parts {
                     let start = vertices.len() as u32;
@@ -542,7 +555,7 @@ impl CharacterSceneData {
                     let mut lo = Vec3::splat(f32::INFINITY);
                     let mut hi = Vec3::splat(f32::NEG_INFINITY);
                     if let (true, Some(welded)) = (part.smoothable, welded.as_deref()) {
-                        emit_pn_subdivided_part(part, &posed, welded, mirrored, &lit, vertices, &mut center, &mut lo, &mut hi);
+                        emit_pn_subdivided_part(part, &posed, welded, mirrored, &lit, char_extra, vertices, &mut center, &mut lo, &mut hi);
                     } else {
                         let dim = if modern && mesh.volumetric_lum.is_some() { 0.55 } else { 1.0 };
                         for tri in part.corners.chunks_exact(3) {
@@ -558,7 +571,7 @@ impl CharacterSceneData {
                                     uv0,
                                     uv1,
                                     weights: [1.0; 2],
-                                    wind: [0.0; 4],
+                                    wind: char_extra,
                                     normal: n.into(),
                                 });
                                 center += p;
@@ -718,6 +731,7 @@ fn emit_pn_subdivided_part(
     welded: &[(Vec3, f32)],
     mirrored: bool,
     lit: &super::lighting::Lit,
+    char_extra: [f32; 4],
     vertices: &mut Vec<Vertex>,
     center: &mut Vec3,
     lo: &mut Vec3,
@@ -818,7 +832,7 @@ fn emit_pn_subdivided_part(
                 uv0,
                 uv1,
                 weights: [1.0; 2],
-                wind: [0.0; 4],
+                wind: char_extra,
                 normal: n.into(),
             };
         }
@@ -1110,7 +1124,7 @@ mod tests {
         let mut center = Vec3::ZERO;
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
-        emit_pn_subdivided_part(&part, &posed, &welded, false, &lit, &mut verts, &mut center, &mut lo, &mut hi);
+        emit_pn_subdivided_part(&part, &posed, &welded, false, &lit, [0.0; 4], &mut verts, &mut center, &mut lo, &mut hi);
         assert_eq!(verts.len(), 2 * 9 * 3, "2 triangles × 9 sub-tris × 3 verts");
         assert!(verts.iter().all(|v| v.position.iter().all(|c| c.is_finite()) && v.normal.iter().all(|c| c.is_finite())));
         let max_sum = verts[..9 * 3].iter().map(|v| v.position[0] + v.position[1] + v.position[2]).fold(0.0f32, f32::max);

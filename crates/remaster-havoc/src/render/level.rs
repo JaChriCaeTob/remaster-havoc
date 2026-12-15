@@ -26,7 +26,7 @@ use super::cloth::{self, Cloth};
 use super::environment::{Environment, Fog};
 use super::light_pass::SceneLights;
 use super::lights::LevelLights;
-use crate::modern::{BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, GlassLook, GoldLook, ModernLook, ModernMaterials, WaterLook};
+use crate::modern::{BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, GlassLook, GoldLook, ModernLook, ModernMaterials, SurfaceLook, WaterLook};
 use super::texture::{AlphaUse, TextureData};
 use super::shadow::{self, ShadowFit};
 use super::wind::WindUniform;
@@ -158,6 +158,13 @@ impl MaterialData {
     pub fn cobweb(&self) -> Option<CobwebLook> {
         match self.modern {
             Some(ModernLook::Cobweb(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub fn surface(&self) -> Option<SurfaceLook> {
+        match self.modern {
+            Some(ModernLook::Surface(s)) => Some(s),
             _ => None,
         }
     }
@@ -298,6 +305,8 @@ pub struct LevelSceneData {
     pub cauldron_water_material: Option<usize>,
     /// Procedural soft radial cloud material for rising emerald cauldron steam.
     pub cauldron_steam_material: Option<usize>,
+    /// Procedural soft translucent droplet material for Rayman's post-swim drips.
+    pub water_droplet_material: Option<usize>,
 }
 
 /// At most this many texture layers are drawn per material.
@@ -337,6 +346,7 @@ impl LevelSceneData {
             boiling_surfaces: Vec::new(),
             cauldron_water_material: None,
             cauldron_steam_material: None,
+            water_droplet_material: None,
         };
         let mut texture_slots = std::mem::take(&mut out.texture_slots);
         let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
@@ -541,6 +551,37 @@ impl LevelSceneData {
             source: None,
         });
         out.build_custom_cauldrons(&legacy_cauldrons, &mut mirrored);
+        // Only allocate the lightweight radial water-droplet material in levels that have water.
+        let has_real_water = out.materials.iter().any(|m| m.water().is_some_and(|w| !w.lava && !w.portal));
+        if has_real_water {
+            let drop_tex = out.textures.len();
+            out.textures.push(TextureSlot {
+                path: "<procedural:water_droplet>".into(),
+                source: None,
+                data: build_soft_steam_texture(),
+                transparent: true,
+                light: false,
+            });
+            let drop_mat = out.materials.len();
+            out.materials.push(MaterialData {
+                layers: vec![LayerData {
+                    texture: drop_tex,
+                    wrap: Wrap { repeat_u: false, repeat_v: false, mirror_u: false, mirror_v: false },
+                    scroll: [0.0; 2],
+                }],
+                layer0_op: 3,
+                operation: 0,
+                additive: false,
+                weighted: false,
+                cull: false,
+                animation: Vec::new(),
+                skin_textures: Vec::new(),
+                modern: None,
+                receives_shadow: false,
+                source: None,
+            });
+            out.water_droplet_material = Some(drop_mat);
+        }
         out.recess_coplanar_riverbeds();
         out.build_cloth(&mirrored);
         out.camera_collision = out.solid_surfaces();
@@ -892,15 +933,27 @@ impl LevelSceneData {
     }
 
     /// Looks up the modern surface material for `data`, tagging vertical magic
-    /// mirrors (`mar_eau2.gf` paired with `mar_eau3_reflect1.gf`) as `portal`.
+    /// mirrors (`mar_eau2.gf` paired with `mar_eau3_reflect1.gf`) as `portal`,
+    /// and synthesizing conservative POM/SSS/wetness defaults for eligible
+    /// static opaque world materials not explicitly overridden in `materials.toml`.
     fn resolve_modern_look(&self, data: &MaterialData, modern: &ModernMaterials) -> Option<ModernLook> {
-        let mut look = data.layers.iter().find_map(|l| modern.get(&self.textures[l.texture].path))?;
-        if let ModernLook::Water(ref mut w) = look {
-            if data.layers.iter().any(|l| self.textures[l.texture].path.contains("mar_eau3_reflect")) {
-                w.portal = true;
+        if let Some(mut look) = data.layers.iter().find_map(|l| modern.get(&self.textures[l.texture].path)) {
+            if let ModernLook::Water(ref mut w) = look {
+                if data.layers.iter().any(|l| self.textures[l.texture].path.contains("mar_eau3_reflect")) {
+                    w.portal = true;
+                }
             }
+            return Some(look);
         }
-        Some(look)
+        // Auto-classify opaque static world surfaces for Steep POM, SSS, and wet sheen.
+        if !data.receives_shadow || data.additive || data.weighted || data.reflective() || data.layers[0].scroll != [0.0, 0.0] {
+            return None;
+        }
+        let tex = &self.textures[data.layers[0].texture];
+        if tex.light || (tex.transparent && tex.data.alpha != AlphaUse::None) {
+            return None;
+        }
+        default_surface_look(&tex.path).map(ModernLook::Surface)
     }
 
     /// Adds a material of a character mesh, or of an effect (no mesh);
@@ -1272,6 +1325,10 @@ pub struct LevelScene {
     sim_time: f32,
     /// Visual clock for procedural mover animations (e.g. flapping ambient birds).
     elapsed: f32,
+    /// Dynamic Rayman water immersion wetness (`0..=1`), decaying over ~7.5s after climbing out.
+    rayman_wetness: f32,
+    /// True during ticks when Rayman is currently submerged/wading in water.
+    rayman_in_water: bool,
     /// The characters follow their scripts (a setting).
     ai_on: bool,
     /// `draws` holds the level's draws first, then this frame's characters.
@@ -1885,6 +1942,8 @@ impl LevelScene {
             level_actors,
             sim_time: 0.0,
             elapsed: 0.0,
+            rayman_wetness: 0.0,
+            rayman_in_water: false,
             ai_on: true,
             static_draws: 0,
             lights,
@@ -1972,8 +2031,8 @@ impl LevelScene {
                 let scroll_mul = if self.scroll_on[i] { 1.0 } else { 0.0 };
                 let blend = blend_of(m, &self.data.textures, self.modern);
                 let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
-                let (water, water2) = match (m.water(), m.crystal(), m.glass(), m.bubble(), m.gold(), m.cobweb()) {
-                    (Some(w), _, _, _, _, _) => {
+                let (water, water2) = match (m.water(), m.crystal(), m.glass(), m.bubble(), m.gold(), m.cobweb(), m.surface(), m.foliage()) {
+                    (Some(w), _, _, _, _, _, _, _) => {
                         let texture = &self.data.textures[m.layers[0].texture].data;
                         let c = w.color.or_else(|| texture.average_color()).unwrap_or([0.2, 0.3, 0.3]);
                         (
@@ -1981,12 +2040,18 @@ impl LevelScene {
                             [w.waves, if w.acid { 1.0 } else { 0.0 }, if w.portal { 1.0 } else { 0.0 }, if w.lava { 1.0 } else { 0.0 }],
                         )
                     }
-                    (None, Some(c), _, _, _, _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4]),
-                    (None, None, Some(g), _, _, _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, 0.0, 0.0]),
-                    (None, None, None, Some(b), _, _) => ([b.ior, b.iridescence, b.dispersion, b.specular], [2.0, if b.arcane { 1.0 } else { 0.0 }, 0.0, 0.0]),
-                    (None, None, None, None, Some(g), _) => ([g.color[0], g.color[1], g.color[2], g.specular], [3.0, g.polish, 0.0, 0.0]),
-                    (None, None, None, None, None, Some(cw)) => ([cw.density, if self.modern { cw.sway } else { 0.0 }, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0]),
-                    (None, None, None, None, None, None) => ([0.0; 4], [0.0; 4]),
+                    (None, Some(c), _, _, _, _, _, _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4]),
+                    (None, None, Some(g), _, _, _, _, _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, 0.0, 0.0]),
+                    (None, None, None, Some(b), _, _, _, _) => ([b.ior, b.iridescence, b.dispersion, b.specular], [2.0, if b.arcane { 1.0 } else { 0.0 }, 0.0, 0.0]),
+                    (None, None, None, None, Some(g), _, _, _) => ([g.color[0], g.color[1], g.color[2], g.specular], [3.0, g.polish, 0.0, 0.0]),
+                    (None, None, None, None, None, Some(cw), _, _) => ([cw.density, if self.modern { cw.sway } else { 0.0 }, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0]),
+                    (None, None, None, None, None, None, Some(sf), _) => (
+                        [sf.pom, sf.sss, sf.wetness, 0.0],
+                        [0.0, sf.sss_color[0], sf.sss_color[1], sf.sss_color[2]],
+                    ),
+                    // Foliage automatically receives lush warm-green backlit subsurface scattering.
+                    (None, None, None, None, None, None, None, Some(_)) => ([0.0, 0.72, 0.0, 0.0], [0.0, 0.68, 0.96, 0.26]),
+                    (None, None, None, None, None, None, None, None) => ([0.0; 4], [0.0; 4]),
                 };
                 let wind = match m.foliage() {
                     Some(f) if self.modern => [f.sway, f.flutter, 0.0, 0.0],
@@ -2372,10 +2437,28 @@ impl LevelScene {
         }
         self.move_textures(queue);
         self.update_boiling(queue);
+        // Track Rayman's dynamic water immersion wetness (ramps quickly while wading/swimming,
+        // decays smoothly over ~7.5s after climbing onto dry land).
+        let player_now = self.player().map(|(p, _, _)| p);
+        let in_water = if let (Some(pos), Some(world)) = (player_now, self.world.as_ref()) {
+            let touch_water = world.main_actor.is_some_and(|a| world.actors[a].motion.report.water.is_some());
+            let under_plane = self.water_surfaces().any(|((n, d), lo, hi)| {
+                pos.x >= lo.x && pos.x <= hi.x && pos.y >= lo.y && pos.y <= hi.y && pos.z < (d - n.x * pos.x - n.y * pos.y) / n.z + 0.35
+            });
+            touch_water || under_plane
+        } else {
+            false
+        };
+        self.rayman_in_water = in_water;
+        if in_water {
+            self.rayman_wetness = (self.rayman_wetness + dt * 4.5).min(1.0);
+        } else {
+            self.rayman_wetness = (self.rayman_wetness - dt / 7.5).max(0.0);
+        }
         let eye = camera.position;
         let right = camera.right();
         let up = right.cross(camera.forward());
-        let (mut vertices, mut posed) = self.data.characters.pose(&self.characters, eye, up, self.modern);
+        let (mut vertices, mut posed) = self.data.characters.pose(&self.characters, eye, up, self.modern, self.rayman_wetness);
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
             let mut cheap_rts = Vec::new();
             let mut sprites = world.effects.sprites_with_options(self.modern);
@@ -2411,7 +2494,7 @@ impl LevelScene {
                 }
             }
             if !cheap_rts.is_empty() {
-                self.data.characters.pose_into(&cheap_rts, eye, up, self.modern, &mut vertices, &mut posed);
+                self.data.characters.pose_into(&cheap_rts, eye, up, self.modern, 0.0, &mut vertices, &mut posed);
             }
             super::effects::squares(&sprites, &self.data.effect_materials, eye, right, up, &mut vertices, &mut posed);
             if self.modern && !world.effects.beams.is_empty() {
@@ -2422,6 +2505,12 @@ impl LevelScene {
                     &mut vertices,
                     &mut posed,
                 );
+            }
+        }
+        // Glistening water droplets dripping off Rayman after climbing out of water.
+        if self.modern && !self.rayman_in_water && self.rayman_wetness > 0.12 {
+            if let (Some(pos), Some(drop_mat)) = (player_now, self.data.water_droplet_material) {
+                super::effects::wet_drips(pos, self.rayman_wetness, self.elapsed, drop_mat, eye, right, up, &mut vertices, &mut posed);
             }
         }
         // Real 3D cauldron effects above our custom waterline: rising glossy translucent
@@ -2608,14 +2697,42 @@ impl LevelScene {
         }
     }
 
-    /// Flat horizontal modern water surfaces: plane (normal up, distance) and
-    /// the XY extent (min, max). Vertical magic mirrors are excluded so footstep
-    /// and helicopter ripples never project onto vertical walls.
+    /// Flat horizontal modern water surfaces (excluding molten lava and vertical
+    /// magic mirrors): plane (normal up, distance) and XY extent (min, max).
     pub fn water_surfaces(&self) -> impl Iterator<Item = ((Vec3, f32), Vec3, Vec3)> + '_ {
         self.draws
             .iter()
-            .filter(|d| d.blend == Blend::Water)
+            .filter(|d| d.blend == Blend::Water && !self.data.materials[d.material].water().is_some_and(|w| w.lava || w.portal))
             .filter_map(|d| d.plane.filter(|(n, _)| n.z > 0.7).map(|p| (p, d.lo, d.hi)))
+    }
+
+    /// World Z height of the nearest visible horizontal non-lava water surface
+    /// within 85 units of `eye` (drives shoreline capillary wetness in Phase 1 and
+    /// projected chromatic underwater caustics in Phase 4).
+    pub fn nearest_water_z(&self, eye: Vec3) -> Option<f32> {
+        let player_pos = self.player().map(|(p, _, _)| p);
+        let vis = self.data.environment.visible_sectors(eye, player_pos);
+        let mut best: Option<(f32, f32)> = None;
+        for d in &self.draws {
+            if d.vertices.is_empty() || d.blend != Blend::Water {
+                continue;
+            }
+            let Some(w) = self.data.materials[d.material].water() else { continue };
+            if w.lava || w.portal || w.acid {
+                continue;
+            }
+            if let (Some(set), Some(sec)) = (&vis, d.sector) {
+                if !set.contains(&sec) {
+                    continue;
+                }
+            }
+            let Some((n, plane_d)) = d.plane.filter(|(n, _)| n.z > 0.7) else { continue };
+            let dist = eye.clamp(d.lo, d.hi).distance(eye);
+            if dist < 85.0 && best.is_none_or(|(bd, _)| dist < bd) {
+                best = Some((dist, plane_d / n.z));
+            }
+        }
+        best.map(|(_, z)| z)
     }
 
     /// The reflective surface whose plane to render reflections for: the nearest
@@ -2684,6 +2801,57 @@ impl LevelScene {
             })
             .collect()
     }
+}
+
+/// Automatic one-time load classifier giving Rayman 3's static opaque textures
+/// conservative Steep POM, Subsurface Scattering, and wet-surface gloss without
+/// requiring hand-listing all 1,500+ level textures. Explicit `kind = 'surface'`
+/// entries in `materials.toml` always take precedence.
+fn default_surface_look(tex_path: &str) -> Option<SurfaceLook> {
+    let p = tex_path;
+    if p.is_empty()
+        || p.starts_with('<')
+        || [
+            "sky", "ciel", "cloud", "nuag", "back", "fond", "sfx/", "halo", "glow", "fog", "shadow", "alpha", "feu", "fire", "flam", "light", "lum",
+            "charact/", "birds", "spider",
+        ]
+        .iter()
+        .any(|k| p.contains(k))
+    {
+        return None;
+    }
+    if ["champi", "mush", "fungi", "slime", "bave", "crapaud", "toad", "feuil", "leaf", "petal", "fleur", "flower", "mousse", "moss"]
+        .iter()
+        .any(|k| p.contains(k))
+    {
+        let sss_color = if p.contains("champi") || p.contains("mush") || p.contains("fungi") {
+            [1.0, 0.78, 0.34]
+        } else {
+            [0.70, 0.96, 0.30]
+        };
+        return Some(SurfaceLook { pom: 0.014, sss: 0.78, sss_color, wetness: 0.14 });
+    }
+    let high_relief = [
+        "brick", "bric", "stone", "pier", "pave", "dalle", "tile", "carrel", "plank", "wood", "bois", "bark", "ecorce", "kna_", "raz_", "con_", "ptz_",
+        "fac_", "tow_", "grille", "metal", "fer",
+    ]
+    .iter()
+    .any(|k| p.contains(k));
+    let medium_relief = ["rock", "roc", "wall", "mur", "sol", "floor", "mar_", "lan_", "mo_", "terre", "ground", "cliff", "sand", "sable", "snow", "neige"]
+        .iter()
+        .any(|k| p.contains(k));
+    if !high_relief && !medium_relief {
+        return None;
+    }
+    let pom = if high_relief { 0.030 } else { 0.020 };
+    let wetness = if ["ice", "glace", "wet", "humid", "marb", "con_sol", "con_floor", "con_marb"].iter().any(|k| p.contains(k)) {
+        0.46
+    } else if ["mar_", "swamp", "egout", "grot", "kna_"].iter().any(|k| p.contains(k)) {
+        0.16
+    } else {
+        0.0
+    };
+    Some(SurfaceLook { pom, sss: 0.0, sss_color: [0.0; 3], wetness })
 }
 
 fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
@@ -2945,7 +3113,7 @@ mod tests {
         rt.set(Some(state57), 10.0, Mat4::from_translation(Vec3::new(35.0, -54.0, -6.3)), true, None, &[], None, None, None, None, None, None);
         let mut verts = Vec::new();
         let mut draws = Vec::new();
-        char_data.pose_into(&[rt], Vec3::new(46.0, -50.6, -3.7), Vec3::Z, true, &mut verts, &mut draws);
+        char_data.pose_into(&[rt], Vec3::new(46.0, -50.6, -3.7), Vec3::Z, true, 0.0, &mut verts, &mut draws);
         assert!(verts.len() >= 1280 * 3 && !draws.is_empty(), "Globox bouncy bubble must be subdivided into a smooth round sphere (got {} tris)", verts.len() / 3);
         let c0 = verts[0].color;
         assert!(c0[0] > 0.1 && c0[3] > 0.5, "bubble vertex color must not multiply to zero (got {c0:?})");
@@ -3241,13 +3409,17 @@ mod tests {
             .iter()
             .position(|&n| k10.scene.nodes[n].title().eq_ignore_ascii_case("rayman"))
             .expect("Rayman in Knaar_10");
-        let (v_classic, _) = char_data.pose(&[rts[ray_idx].clone()], Vec3::new(0.0, -5.0, 2.0), Vec3::Z, false);
-        let (v_modern, _) = char_data.pose(&[rts[ray_idx].clone()], Vec3::new(0.0, -5.0, 2.0), Vec3::Z, true);
+        let (v_classic, _) = char_data.pose(&[rts[ray_idx].clone()], Vec3::new(0.0, -5.0, 2.0), Vec3::Z, false, 0.0);
+        let (v_modern, _) = char_data.pose(&[rts[ray_idx].clone()], Vec3::new(0.0, -5.0, 2.0), Vec3::Z, true, 0.75);
         assert!(
             v_modern.len() >= v_classic.len() * 5,
             "Rayman modern mesh must be smoothly subdivided (classic={}, modern={})",
             v_classic.len(),
             v_modern.len()
+        );
+        assert!(
+            v_modern.iter().any(|v| (v.wind[0] - 0.75).abs() < 1e-4 && v.wind[1] > 0.2),
+            "Rayman vertices must carry dynamic wetness & skin SSS hints"
         );
 
         let lum_idx = char_data
@@ -3258,7 +3430,7 @@ mod tests {
         let mut lum_rt = rts[lum_idx].clone();
         let lum_origin = Vec3::ZERO;
         lum_rt = lum_rt.at(glam::Mat4::from_translation(lum_origin));
-        let (lum_v, lum_draws) = char_data.pose(&[lum_rt], lum_origin + Vec3::new(0.0, 0.0, 5.0), Vec3::Y, true);
+        let (lum_v, lum_draws) = char_data.pose(&[lum_rt], lum_origin + Vec3::new(0.0, 0.0, 5.0), Vec3::Y, true, 0.0);
         assert!(!lum_v.is_empty());
         let lum_core = lum_draws
             .iter()

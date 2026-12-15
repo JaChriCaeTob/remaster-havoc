@@ -425,6 +425,91 @@ pub fn cauldron_effects(
     }
 }
 
+/// Lightweight glistening water droplets dripping off Rayman for a few seconds
+/// after he climbs out of water (`wetness > 0.12`). Emits at most 8 small
+/// alpha-blended teardrop billboards in a single draw call.
+#[allow(clippy::too_many_arguments)]
+pub fn wet_drips(
+    origin: Vec3,
+    wetness: f32,
+    elapsed: f32,
+    material: usize,
+    eye: Vec3,
+    right: Vec3,
+    up: Vec3,
+    vertices: &mut Vec<Vertex>,
+    draws: &mut Vec<PosedDraw>,
+) {
+    if wetness <= 0.12 || origin.distance_squared(eye) > 35.0 * 35.0 {
+        return;
+    }
+    let count = ((wetness * 8.0).round() as usize).clamp(2, 8);
+    let start = vertices.len() as u32;
+    let mut sum = Vec3::ZERO;
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    let view_n = (eye - origin).normalize_or(Vec3::Z);
+    for i in 0..count {
+        let seed = ((i as u32).wrapping_add(3)).wrapping_mul(747796405).wrapping_add(2891336453);
+        let rate = 1.65 + ((seed & 0xff) as f32 / 255.0) * 0.85;
+        let phase = (((seed >> 8) & 0xffff) as f32) / 65535.0;
+        let cyc = elapsed * rate + phase;
+        let id = cyc.floor() as u32;
+        let u = cyc.fract();
+        let h = (id.wrapping_mul(1664525) ^ seed).wrapping_mul(2246822519);
+        let ang = ((h & 0xffff) as f32 / 65535.0) * std::f32::consts::TAU;
+        let rad = 0.14 + (((h >> 16) & 0xff) as f32 / 255.0) * 0.34;
+        let z0 = 0.45 + (((h >> 24) & 0xff) as f32 / 255.0) * 1.15;
+        // Gravity fall from body/gloves/hoodie down toward feet, fading cleanly at ground.
+        let fall = 1.35 * u * u;
+        let z = z0 - fall;
+        if z < 0.04 {
+            continue;
+        }
+        let fade = (u / 0.15).min(1.0) * (1.0 - ((u - 0.72) / 0.28).clamp(0.0, 1.0));
+        let alpha = (fade * wetness * 0.68).clamp(0.0, 0.72);
+        if alpha <= 0.03 {
+            continue;
+        }
+        let pos = origin + Vec3::new(ang.cos() * rad, ang.sin() * rad, z);
+        let hw = 0.026 + 0.012 * wetness;
+        let hh = hw * (1.45 + 0.9 * u);
+        let a = right * hw;
+        let b = up * hh;
+        let tl = pos - a + b;
+        let tr = pos + a + b;
+        let bl = pos - a - b;
+        let br = pos + a - b;
+        for q in [tl, tr, bl, br] {
+            lo = lo.min(q);
+            hi = hi.max(q);
+        }
+        sum += pos * 6.0;
+        let col = [0.78, 0.90, 1.0, alpha];
+        let v = |p: Vec3, uv: [f32; 2]| Vertex {
+            position: p.into(),
+            color: col,
+            uv0: uv,
+            uv1: uv,
+            weights: [1.0; 2],
+            wind: [0.0; 4],
+            normal: view_n.into(),
+        };
+        vertices.extend([v(tl, [0.0, 0.0]), v(bl, [0.0, 1.0]), v(br, [1.0, 1.0]), v(tl, [0.0, 0.0]), v(br, [1.0, 1.0]), v(tr, [1.0, 0.0])]);
+    }
+    let end = vertices.len() as u32;
+    if end > start {
+        draws.push(PosedDraw {
+            material,
+            vertices: start..end,
+            center: sum / (end - start) as f32,
+            lo,
+            hi,
+            force_double_sided: true,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

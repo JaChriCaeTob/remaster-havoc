@@ -112,6 +112,8 @@ struct VertexOut {
     @location(3) weights: vec2<f32>,
     @location(4) world: vec3<f32>,
     @location(5) normal: vec3<f32>,
+    // characters: x = dynamic wetness (0..1), y = skin/fabric SSS hint
+    @location(6) extra: vec2<f32>,
 };
 
 // ---- wind -----------------------------------------------------------------
@@ -241,6 +243,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.weights = v.weights;
     out.world = position;
     out.normal = v.normal;
+    out.extra = select(vec2<f32>(0.0), v.wind.xy, material.params.w != 0u);
     return out;
 }
 
@@ -624,11 +627,112 @@ fn shade_cobweb(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dl: DynamicLig
     return vec4<f32>(rgb * alpha, alpha);
 }
 
+// Steep Parallax Occlusion Mapping (distance-LOD 4..8 adaptive steps + linear
+// secant contact refinement + 1-tap self-shadowing + aligned parallax normal).
+// Only invoked on nearby opaque textured stone/brick/wood surfaces (< 24u), so
+// distant geometry and sky domes pay zero texture bandwidth.
+struct PomResult {
+    albedo: vec4<f32>,
+    normal: vec3<f32>,
+    self_shadow: f32,
+};
+
+fn pom_height_at(uv: vec2<f32>, duvx: vec2<f32>, duvy: vec2<f32>) -> f32 {
+    let rgb = textureSampleGrad(tex0, samp0, uv, duvx, duvy).rgb;
+    let luma = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
+    return clamp((luma - 0.14) * 1.24, 0.0, 1.0);
+}
+
+fn eval_steep_pom(
+    uv0: vec2<f32>,
+    t0_raw: vec4<f32>,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    key_dir: vec3<f32>,
+    dx: vec3<f32>,
+    dy: vec3<f32>,
+    duvx: vec2<f32>,
+    duvy: vec2<f32>,
+    depth: f32,
+    dist_eye: f32,
+) -> PomResult {
+    let fade = 1.0 - smoothstep(14.0, 24.0, dist_eye);
+    let det_uv = duvx.x * duvy.y - duvx.y * duvy.x;
+    if (fade <= 0.01 || abs(det_uv) < 1e-8) {
+        return PomResult(t0_raw, n_geo, 1.0);
+    }
+    let inv_det = 1.0 / det_uv;
+    let t_raw = (dx * duvy.y - dy * duvx.y) * inv_det;
+    let b_raw = (dy * duvx.x - dx * duvy.x) * inv_det;
+    let t_ortho = t_raw - n_geo * dot(t_raw, n_geo);
+    let b_ortho = b_raw - n_geo * dot(b_raw, n_geo);
+    let t_len = length(t_ortho);
+    let b_len = length(b_ortho);
+    if (t_len < 1e-5 || b_len < 1e-5) {
+        return PomResult(t0_raw, n_geo, 1.0);
+    }
+    let t_dir = t_ortho / t_len;
+    let b_dir = b_ortho / b_len;
+
+    let ndv = clamp(abs(dot(view, n_geo)), 0.0, 1.0);
+    let vz = max(ndv, 0.42);
+    let eff_depth = depth * fade;
+    let total_shift = vec2<f32>(dot(view, t_dir), dot(view, b_dir)) * (eff_depth / vz);
+    // Adaptive step count: 4 taps straight-on, 8 taps at grazing angles.
+    let steps = u32(round(mix(8.0, 4.0, ndv)));
+    let layer_step = 1.0 / f32(steps);
+    let delta_uv = total_shift * layer_step;
+
+    var cur_uv = uv0;
+    var cur_layer = 1.0;
+    var cur_h = pom_height_at(cur_uv, duvx, duvy);
+    var prev_uv = cur_uv;
+    var prev_layer = cur_layer;
+    var prev_h = cur_h;
+
+    for (var i = 0u; i < 8u; i++) {
+        if (i >= steps || cur_h >= cur_layer) {
+            break;
+        }
+        prev_uv = cur_uv;
+        prev_layer = cur_layer;
+        prev_h = cur_h;
+        cur_uv -= delta_uv;
+        cur_layer -= layer_step;
+        cur_h = pom_height_at(cur_uv, duvx, duvy);
+    }
+    // Secant refinement removes discrete layer stepping completely.
+    let after = max(cur_h - cur_layer, 0.0);
+    let before = max(prev_layer - prev_h, 0.0);
+    let w = after / max(after + before, 1e-5);
+    let uv_pom = mix(cur_uv, prev_uv, w);
+
+    let albedo = textureSampleGrad(tex0, samp0, uv_pom, duvx, duvy);
+    let h_pom = clamp((dot(albedo.rgb, vec3<f32>(0.299, 0.587, 0.114)) - 0.14) * 1.24, 0.0, 1.0);
+
+    // 1-tap directional POM self-shadowing inside deep mortar seams & carvings.
+    let l_shift = vec2<f32>(dot(key_dir, t_dir), dot(key_dir, b_dir)) * (eff_depth * 0.60);
+    let h_lit = pom_height_at(uv_pom + l_shift, duvx, duvy);
+    let self_shadow = 1.0 - clamp((h_lit - h_pom - 0.06) * 1.45, 0.0, 0.36) * fade;
+
+    // 2-tap aligned finite-difference bump normal at the parallax-displaced UV.
+    let eps = max(max(length(duvx), length(duvy)) * 1.15, 0.0022);
+    let hu = pom_height_at(uv_pom + vec2<f32>(eps, 0.0), duvx, duvy) - h_pom;
+    let hv = pom_height_at(uv_pom + vec2<f32>(0.0, eps), duvx, duvy) - h_pom;
+    let grad = t_dir * hu + b_dir * hv;
+    let glen = length(grad);
+    let clamped = select(grad, grad * (0.95 / glen), glen > 0.95);
+    let n_pom = normalize(n_geo - clamped * (0.55 * fade));
+    return PomResult(albedo, n_pom, self_shadow);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // derivatives need every pixel of a quad: before anything is discarded
     let dx = dpdx(in.world);
     let dy = dpdy(in.world);
+    let duvx = dpdx(in.uv0);
+    let duvy = dpdy(in.uv0);
     let t0_raw = textureSample(tex0, samp0, in.uv0);
     let h0 = dot(t0_raw.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let dhx = dpdx(h0);
@@ -640,9 +744,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let modern = camera.time.y > 0.5;
     let is_character = material.params.w != 0u;
     let is_additive = material.params.z == 1u;
+    let is_cobweb = material.water2.x > 3.5;
     let to_eye = camera.eye.xyz - in.world;
     let dist_eye = length(to_eye);
     let view = to_eye / max(dist_eye, 1e-4);
+    let key_dir = normalize(vec3<f32>(0.26, 0.22, 0.94));
 
     // Smooth interpolated vertex normal when provided, falling back to the
     // geometric screen-derivative normal for meshes/billboards without normals.
@@ -663,10 +769,43 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             n_geo = -n_geo;
         }
     }
-    let n = select(n_geo, perturb_normal(n_geo, dx, dy, dhx, dhy, dist_eye), modern && !is_character && !is_additive);
 
-    // surface gloss estimated gently from albedo brightness (wet rocks/mushrooms/shoes shine softly)
-    let gloss = select(0.0, clamp(0.16 + 0.34 * h0, 0.14, 0.48), modern && !is_additive);
+    // Standard material surface tuning (POM depth, SSS intensity, wetness boost).
+    let pom_depth = select(0.0, material.water.x, modern && !is_character && !is_additive && !is_cobweb);
+    let mat_sss = select(0.0, material.water.y, modern && !is_character && !is_additive && !is_cobweb);
+    let mat_wet = select(0.0, material.water.z, modern && !is_character && !is_additive && !is_cobweb);
+    let sss_tint = material.water2.yzw;
+
+    // Steep POM on nearby high-relief opaque surfaces; cheap Mikkelsen bump elsewhere.
+    var t0_eff = t0_raw;
+    var pom_shadow = 1.0;
+    var n = n_geo;
+    if (pom_depth > 0.001 && dist_eye < 24.0) {
+        let pom = eval_steep_pom(in.uv0, t0_raw, n_geo, view, key_dir, dx, dy, duvx, duvy, pom_depth, dist_eye);
+        t0_eff = pom.albedo;
+        n = pom.normal;
+        pom_shadow = pom.self_shadow;
+    } else if (modern && !is_character && !is_additive && !is_cobweb) {
+        n = perturb_normal(n_geo, dx, dy, dhx, dhy, dist_eye);
+    }
+
+    // Capillary shoreline wetness along every water bank (camera.time.z = nearest water Z).
+    var shore_wet = 0.0;
+    if (modern && !is_character && !is_additive && !is_cobweb && camera.time.w > 0.5) {
+        let above_w = in.world.z - camera.time.z;
+        if (above_w > -0.55 && above_w < 1.15) {
+            let band_h = 0.68 + 0.28 * noise2(in.world.xy * 0.62);
+            shore_wet = (1.0 - smoothstep(0.04, band_h, above_w))
+                * smoothstep(-0.55, -0.08, above_w)
+                * smoothstep(-0.35, 0.15, n_geo.z + 0.35);
+        }
+    }
+    let wetness = select(clamp(max(mat_wet, shore_wet), 0.0, 1.0), clamp(in.extra.x, 0.0, 1.0), is_character);
+
+    // surface gloss boosted smoothly by wetness and albedo brightness
+    let h_eff = dot(t0_eff.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let base_gloss = clamp(0.16 + 0.34 * h_eff, 0.14, 0.48);
+    let gloss = select(0.0, clamp(base_gloss + wetness * 0.48, 0.14, 0.95), modern && !is_additive);
 
     let has_lights = light_grid.look.x > 0.0 && light_grid.dims.x > 0u;
     var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
@@ -674,7 +813,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         dl = dynamic_light(in.world, n, view, gloss);
     }
 
-    if (material.water2.x > 3.5) {
+    if (is_cobweb) {
         return shade_cobweb(in, n_geo, view, dl, modern);
     }
 
@@ -688,32 +827,58 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         vertex_light = vec4<f32>(in.color.rgb + dl.diffuse * 0.36, in.color.a);
     }
 
-    let s = shade(in, t0_raw, vertex_light);
+    let s = shade(in, t0_eff, vertex_light);
     var c = s.color;
 
     // additive things (glows) are light themselves; the rest receives shadows + modern surface response
     if (!is_additive) {
         let dl_luma = dot(dl.diffuse, vec3<f32>(0.299, 0.587, 0.114));
         let shadow_vis = shadow_light(in.world, n_geo, dl_luma);
-        c = vec4<f32>(c.rgb * shadow_vis, c.a);
+        c = vec4<f32>(c.rgb * (shadow_vis * pom_shadow), c.a);
 
         if (modern) {
-            let key_dir = normalize(vec3<f32>(0.26, 0.22, 0.94));
             let sky_tint = max(camera.fog_color.rgb * 1.35, vec3<f32>(0.28, 0.38, 0.55));
-            let fresnel = pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 3.2);
+            let ndv = clamp(dot(n, view), 0.0, 1.0);
+            let fresnel = pow(1.0 - ndv, 3.2);
+            let wet_fresnel = pow(1.0 - ndv, 4.0) * wetness;
+            // Realistic wet darkening (internal reflection inside thin water film)
+            let wet_darken = mix(1.0, 0.78, wetness);
 
             if (is_character) {
-                // Crisp fairy-tale rim light + directional specular highlight on characters
+                // Crisp fairy-tale rim light + directional specular + wet sheen + subtle warm SSS
                 let half_k = normalize(key_dir + view);
-                let key_spec = pow(max(dot(n_geo, half_k), 0.0), 22.0) * 0.16;
-                let rim = sky_tint * fresnel * 0.34;
-                c = vec4<f32>(c.rgb + rim + dl.specular * 0.55 + vec3<f32>(key_spec) * (0.45 + 0.55 * dot(in.color.rgb, vec3<f32>(0.333))), c.a);
+                let spec_pow = mix(22.0, 56.0, wetness);
+                let spec_mul = mix(0.16, 0.52, wetness);
+                let key_spec = pow(max(dot(n_geo, half_k), 0.0), spec_pow) * spec_mul;
+                let rim = sky_tint * (fresnel * 0.34 + wet_fresnel * 0.42);
+                // Soft warm wrap subsurface scatter across Rayman's nose, hands, and cheeks
+                let wrap_sss = in.extra.y * smoothstep(-0.35, 0.55, dot(n_geo, key_dir)) * (1.0 - ndv * 0.55);
+                let char_sss = vec3<f32>(1.0, 0.56, 0.40) * c.rgb * wrap_sss * 0.22;
+                let luma_scale = 0.45 + 0.55 * dot(in.color.rgb, vec3<f32>(0.333));
+                c = vec4<f32>(
+                    c.rgb * wet_darken + char_sss + rim + dl.specular * (0.55 + 0.65 * wetness) + vec3<f32>(key_spec) * luma_scale,
+                    c.a
+                );
             } else {
-                // Tactile micro-relief from procedural bump + point-light specular + soft moonlight grazing
-                let relief = dot(n - n_geo, key_dir) * 0.30;
-                let relief_scale = clamp(1.0 + relief, 0.78, 1.24);
-                let grazing = sky_tint * fresnel * 0.085 * clamp(dot(in.color.rgb, vec3<f32>(0.333)) + 0.25, 0.0, 1.0);
-                c = vec4<f32>(c.rgb * relief_scale + dl.specular * shadow_vis + grazing, c.a);
+                // Tactile micro-relief from POM/bump + point-light specular + wet sheen + backlit SSS
+                let relief = dot(n - n_geo, key_dir) * 0.32;
+                let relief_scale = clamp(1.0 + relief, 0.76, 1.26);
+                let half_k = normalize(key_dir + view);
+                let wet_spec = pow(max(dot(n, half_k), 0.0), 48.0) * (0.36 * wetness) * shadow_vis;
+                let grazing = sky_tint * (fresnel * 0.085 + wet_fresnel * 0.34) * clamp(dot(in.color.rgb, vec3<f32>(0.333)) + 0.25, 0.0, 1.0);
+                // Backlit subsurface translucency for swamp mushrooms, forest foliage, and slimes
+                var sss_contrib = vec3<f32>(0.0);
+                if (mat_sss > 0.01) {
+                    let back_sun = pow(clamp(dot(view, normalize(-key_dir + n * 0.45)), 0.0, 1.0), 3.0) * shadow_vis;
+                    let wrap_sun = clamp((dot(n, key_dir) + 0.55) / 1.55, 0.0, 1.0) * 0.35;
+                    let torch_trans = dl.diffuse * (0.38 + 0.45 * fresnel);
+                    let tint = select(vec3<f32>(0.75, 0.95, 0.30), sss_tint, dot(sss_tint, vec3<f32>(1.0)) > 0.01);
+                    sss_contrib = c.rgb * tint * mat_sss * (back_sun * 0.55 + wrap_sun * 0.22 + dot(torch_trans, vec3<f32>(0.333)) * 0.65);
+                }
+                c = vec4<f32>(
+                    c.rgb * (relief_scale * wet_darken) + sss_contrib + dl.specular * (shadow_vis * (1.0 + 0.75 * wetness)) + vec3<f32>(wet_spec) + grazing,
+                    c.a
+                );
             }
         } else {
             let over = max(c.rgb - vec3<f32>(0.9), vec3<f32>(0.0));

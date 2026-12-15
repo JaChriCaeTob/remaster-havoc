@@ -298,9 +298,18 @@ impl Renderer {
         water_input: &water::WaterInput,
     ) {
         let mut cam = *camera;
-        cam.time[1] = if scene.modern() { 1.0 } else { 0.0 };
-        queue.write_buffer(&self.camera.buffer, 0, bytemuck::bytes_of(&cam));
         let eye = glam::Vec3::from_slice(&cam.eye[..3]);
+        cam.time[1] = if scene.modern() { 1.0 } else { 0.0 };
+        if scene.modern() {
+            if let Some(wz) = scene.nearest_water_z(eye) {
+                cam.time[2] = wz;
+                cam.time[3] = 1.0;
+            } else {
+                cam.time[2] = 0.0;
+                cam.time[3] = 0.0;
+            }
+        }
+        queue.write_buffer(&self.camera.buffer, 0, bytemuck::bytes_of(&cam));
         let time = cam.time[0];
         let [r, g, b, _] = cam.background.map(f64::from);
         let clear = wgpu::Color { r, g, b, a: 1.0 };

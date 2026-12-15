@@ -126,6 +126,20 @@ pub struct CobwebLook {
     pub sway: f32,
 }
 
+/// Physically inspired modern surface response in `level.wgsl`: steep Parallax
+/// Occlusion Mapping (POM), Subsurface Scattering (SSS), and wet/glossy sheen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceLook {
+    /// Steep POM displacement depth in UV space (`0.0` = off, typical `0.02..0.045`).
+    pub pom: f32,
+    /// Subsurface translucency intensity (`0.0..1.5`; e.g. mushrooms, leaves, slimes).
+    pub sss: f32,
+    /// Subsurface transmission tint (gamma RGB).
+    pub sss_color: [f32; 3],
+    /// Built-in surface wetness / glossy sheen (`0.0..1.0`).
+    pub wetness: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModernLook {
     Water(WaterLook),
@@ -136,6 +150,7 @@ pub enum ModernLook {
     Bubble(BubbleLook),
     Gold(GoldLook),
     Cobweb(CobwebLook),
+    Surface(SurfaceLook),
 }
 
 #[derive(Deserialize)]
@@ -172,6 +187,9 @@ struct Entry {
     arcane: Option<bool>,
     polish: Option<f32>,
     density: Option<f32>,
+    pom: Option<f32>,
+    sss: Option<f32>,
+    wetness: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -259,6 +277,12 @@ impl ModernMaterials {
                 "cobweb" => ModernLook::Cobweb(CobwebLook {
                     density: e.density.unwrap_or(1.0).clamp(0.1, 2.5),
                     sway: e.sway.unwrap_or(1.0).clamp(0.0, 2.5),
+                }),
+                "surface" => ModernLook::Surface(SurfaceLook {
+                    pom: e.pom.unwrap_or(0.03).clamp(0.0, 0.08),
+                    sss: e.sss.unwrap_or(0.0).clamp(0.0, 1.5),
+                    sss_color: e.color.as_deref().and_then(parse_color).unwrap_or([0.85, 0.92, 0.35]),
+                    wetness: e.wetness.unwrap_or(0.0).clamp(0.0, 1.0),
                 }),
                 other => {
                     log::warn!("{source}: {}: unknown kind {other:?}", e.texture);
@@ -375,6 +399,9 @@ mod tests {
         assert!(matches!(builtin.get("sfx/pink_txy_reflect.gf"), Some(ModernLook::Bubble(b)) if !b.arcane), "Globox 3D bubble should use bubble shader");
         assert!(matches!(builtin.get("sfx/shockwave.gf"), Some(ModernLook::Bubble(b)) if b.arcane), "Hoodsorcerer shield sphere should use arcane bubble shader");
         assert!(matches!(builtin.get("knagrott/kna_spider_mul_effect.gf"), Some(ModernLook::Cobweb(_))), "Knaaren cobweb sheets should use procedural cobweb shader");
+        m.add("[[material]]\ntexture = 'knagrott\\kna_wall.gf'\nkind = 'surface'\npom = 0.04\nsss = 0.5\nwetness = 0.3\ncolor = '#aaff44'\n", "test");
+        let Some(ModernLook::Surface(sf)) = m.get("knagrott/kna_wall.gf") else { panic!() };
+        assert!((sf.pom - 0.04).abs() < 1e-5 && (sf.sss - 0.5).abs() < 1e-5 && (sf.wetness - 0.3).abs() < 1e-5);
         assert!(matches!(builtin.get("lande/lan_waterfx.gf"), Some(ModernLook::Water(_))), "moor waterfall pool should use water shader");
     }
 }
