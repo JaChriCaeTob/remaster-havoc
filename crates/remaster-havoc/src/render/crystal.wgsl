@@ -33,9 +33,13 @@ struct Material {
     // Bubble:  x=IOR, y=iridescence,  z=dispersion, w=specular
     // Gold:    rgb=24k metallic F0 tint, w=specular
     crystal: vec4<f32>,
-    // x: 0.0 = crystal gem, 1.0 = leaded glass, 2.0 = soap/arcane bubble, 3.0 = reflective 24k gold
-    // y: spatial ripple frequency (glass) / arcane flag (bubble) / polish (gold)
+    // x: 0.0 = crystal gem, 1.0 = leaded/imperfect glass, 2.0 = soap/arcane bubble,
+    //    3.0 = reflective 24k gold, 4.0 = Alyx sloshing liquid-in-glass
+    // y: spatial ripple frequency (glass) / arcane flag (bubble) / polish (gold) / fill (liquid_glass)
+    // z: industrial imperfections (glass) / wobble scale (liquid_glass)
     water2: vec4<f32>,
+    // LiquidGlass: rgb = meniscus foam highlight tint
+    wind: vec4<f32>,
 };
 
 struct CrystalPass {
@@ -74,6 +78,8 @@ struct VertexOut {
     @location(2) world: vec3<f32>,
     @location(3) normal: vec3<f32>,
     @location(4) uv1: vec2<f32>,
+    // LiquidGlass: x = normalized local height (-1..1), y = slosh plane dz, z = agitation, w = 1 if dynamic
+    @location(5) liquid: vec4<f32>,
 };
 
 @vertex
@@ -85,6 +91,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.world = v.position;
     out.normal = v.normal;
     out.uv1 = v.uv1;
+    out.liquid = v.wind;
     return out;
 }
 
@@ -247,7 +254,48 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -
     let gentle_wave = (w_tan * cos(in.world.x * 0.45 + in.world.y * 0.30)
                      + w_bit * sin(in.world.z * 0.42 - in.world.x * 0.28)) * (0.028 * glass_mask * dist_fade);
 
-    var normal = normalize(base_n + bevel_vec + gentle_wave);
+    // Industrial blown-glass imperfections (Factory glass tubes, lamps, antique panes):
+    // wavy borosilicate thickness ripples, trapped air bubbles, diagonal micro-scratches,
+    // mineral grime streaks, and selective frosted refraction distortion.
+    let imp = clamp(material.water2.z, 0.0, 1.5);
+    var imp_n = vec3<f32>(0.0);
+    var scratch_glint = 0.0;
+    var bubble_glint = 0.0;
+    var grime = 0.0;
+    if (imp > 0.05) {
+        let wp = in.world * max(material.water2.y * 0.45, 0.8);
+        // 1. Thick hand-blown glass ripples (distorts machinery/pipes visible behind tubes)
+        let wx = sin(wp.x * 1.45 + wp.z * 1.9 + sin(wp.y * 1.2) * 0.8);
+        let wy = cos(wp.y * 1.60 - wp.z * 1.35 + cos(wp.x * 1.1) * 0.7);
+        imp_n += (w_tan * wx + w_bit * wy) * (0.095 * imp * dist_fade);
+
+        // 2. Sparse trapped air bubbles / glass seeds inside the thick tube wall
+        let bcell = floor(wp * 3.8);
+        let bfrac = fract(wp * 3.8);
+        let bh = fract(sin(vec3<f32>(
+            dot(bcell, vec3<f32>(127.1, 311.7, 74.7)),
+            dot(bcell, vec3<f32>(269.5, 183.3, 246.1)),
+            dot(bcell, vec3<f32>(113.5, 271.9, 124.6)),
+        )) * 43758.5453);
+        let bdist = length(bfrac - (vec3<f32>(0.2) + bh * 0.6));
+        let b_exist = step(0.72, fract(bh.x * 19.3 + bh.y * 7.1));
+        let bubble = (1.0 - smoothstep(0.05, 0.14, bdist)) * b_exist * imp * dist_fade;
+        bubble_glint = bubble;
+        imp_n += normalize(bfrac - vec3<f32>(0.5)) * (bubble * 0.32);
+
+        // 3. Fine anisotropic industrial scuffs & diagonal scratches
+        let s1 = fract(sin(floor((in.world.x * 7.5 + in.world.z * 11.2) * 3.5)) * 43758.5);
+        let s2 = abs(fract((in.world.x * 2.4 - in.world.y * 1.9 + in.world.z * 3.2) * 2.6 + s1 * 0.4) - 0.5);
+        let s_mask = smoothstep(0.55, 0.92, sin(in.world.z * 2.1 + in.world.x * 1.7) * 0.5 + 0.5);
+        scratch_glint = (1.0 - smoothstep(0.008, 0.030, s2)) * s_mask * imp * dist_fade * 0.55;
+
+        // 4. Mineral grime / condensation streaks (frosts refraction slightly in dirty patches)
+        let g1 = sin(wp.x * 0.85 + sin(wp.y * 1.3)) * cos(wp.z * 0.65 + cos(wp.x * 0.9));
+        let g2 = sin(wp.y * 2.1 - wp.z * 1.7 + wp.x * 1.4);
+        grime = clamp(smoothstep(0.18, 0.82, 0.5 + 0.35 * g1 + 0.22 * g2) * imp * 0.46, 0.0, 0.55);
+    }
+
+    var normal = normalize(base_n + bevel_vec + gentle_wave + imp_n);
     if (dot(normal, view) < 0.08) {
         normal = normalize(mix(base_n, normal, 0.35));
     }
@@ -256,9 +304,9 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -
     // Physical Fresnel for glass (~4.5% at normal incidence, silky sheen at grazing angles).
     let r0 = (ior - 1.0) / (ior + 1.0);
     let f0 = r0 * r0;
-    let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - ndv, 4.2), f0, 0.70) * glass_mask;
+    let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - ndv, 4.2), f0, 0.76) * glass_mask;
 
-    // Smooth optical screen-space refraction through the leaded glass panes.
+    // Smooth optical screen-space refraction through the leaded / industrial glass panes.
     let screen_uv = in.clip.xy * pass_data.screen.zw;
     let refr_dir = refract(-view, normal, 1.0 / ior);
     let bend = refr_dir + view;
@@ -266,17 +314,24 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -
         dot(bend, pass_data.view_right.xyz),
         -dot(bend, pass_data.view_up.xyz),
     );
-    let dist_scale = clamp(0.11 / clamp(dist * 0.08, 0.50, 3.5), 0.010, 0.075);
+    let dist_scale = clamp((0.11 + 0.04 * imp) / clamp(dist * 0.08, 0.50, 3.5), 0.010, 0.095);
     let offset = bend_screen * dist_scale * glass_mask;
-    let disp = 0.06;
+    let disp = 0.06 + 0.08 * imp;
     let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
     let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
     let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
-    let refracted_bg = vec3<f32>(
+    var refracted_bg = vec3<f32>(
         textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0).r,
         textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0).g,
         textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
     );
+    // Selective 2-tap condensation frost blur ONLY in dirty/steamed patches on imperfect tubes
+    if (grime > 0.22) {
+        let blur_r = pass_data.screen.zw * (2.6 * grime);
+        let b1 = textureSampleLevel(scene_bg, linear_clamp, clamp(uv_g + vec2<f32>(blur_r.x, blur_r.y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+        let b2 = textureSampleLevel(scene_bg, linear_clamp, clamp(uv_g - vec2<f32>(blur_r.x, blur_r.y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+        refracted_bg = mix(refracted_bg, (refracted_bg + b1 + b2) * (1.0 / 3.0), clamp((grime - 0.22) * 1.8, 0.0, 0.72));
+    }
 
     // Rich stained-glass colour filtering & backlit glow.
     // Over dark interior ceilings/walls, colored stained glass keeps its warm luminous
@@ -306,9 +361,14 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -
     let soft_sheen = pow(max(dot(normal, h_top), 0.0), 28.0) * (0.14 + 0.28 * bevel_slope)
                    + pow(max(dot(normal, h_top), 0.0), 8.0) * 0.06;
     let sheen_color = mix(vec3<f32>(0.94, 0.96, 1.0), stained_hue, 0.32);
-    let spec = sheen_color * soft_sheen * spec_strength * glass_mask;
+    let imp_glints = vec3<f32>(0.92, 0.99, 0.96) * (bubble_glint * 0.95 + scratch_glint * (0.28 + 0.65 * pow(1.0 - ndv, 2.0)));
+    let spec = sheen_color * soft_sheen * spec_strength * (1.0 - grime * 0.55) * glass_mask + imp_glints;
 
-    var rgb = mix(glass_body, env_refl, clamp(fresnel * 0.54 + 0.03 * glass_mask, 0.0, 0.62)) + spec;
+    // Thick soda-lime industrial tube rim tint (subtle green-cyan glass thickness at grazing angles) + grime tint
+    let soda_rim = vec3<f32>(0.52, 0.92, 0.82) * (pow(1.0 - ndv, 2.8) * 0.28 * imp);
+    let dirty_body = mix(glass_body, vec3<f32>(0.28, 0.30, 0.25) * max(in.color.rgb, vec3<f32>(0.45)), grime * 0.36);
+
+    var rgb = mix(dirty_body, env_refl, clamp(fresnel * 0.56 + 0.03 * glass_mask, 0.0, 0.66)) + spec + soda_rim;
     rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
     return vec4<f32>(rgb, 1.0);
 }
@@ -660,8 +720,137 @@ fn shade_gold(in: VertexOut, view: vec3<f32>, n_geo: vec3<f32>, n_smooth: vec3<f
     return vec4<f32>(rgb, 1.0);
 }
 
+// Half-Life: Alyx–style Sloshing Liquid-in-Glass Shader (`material.water2.x >= 3.5`):
+// Driven by per-actor spring-damped pendulum physics packed into `in.liquid` (`Vertex::wind`),
+// rendering interior top meniscus & glowing liquid volume on back faces, and refracted
+// liquid + rising fizzing micro-bubbles + frothy meniscus ring + glossy glass on front faces.
+fn shade_liquid_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>, is_front: bool) -> vec4<f32> {
+    let t = camera.time.x;
+    let tex_sample = textureSample(tex0, samp0, in.uv0);
+    if (tex_sample.a < 0.05) {
+        discard;
+    }
+
+    let fill_frac = clamp(material.water2.y, 0.1, 0.95);
+    let wobble_mul = material.water2.z;
+    let ior = max(material.crystal.w, 1.25);
+
+    // Compute normalized local height (-1 = vessel base, +1 = vessel top) + tilted slosh plane.
+    var h_norm: f32;
+    var slosh_dz: f32;
+    var agitation: f32;
+    if (in.liquid.w > 0.5) {
+        h_norm = in.liquid.x;
+        slosh_dz = in.liquid.y * wobble_mul;
+        agitation = clamp(in.liquid.z * wobble_mul, 0.0, 1.2);
+    } else {
+        h_norm = (1.0 - clamp(in.uv0.y, 0.0, 1.0)) * 2.0 - 1.0;
+        slosh_dz = (0.045 * wobble_mul) * sin(t * 2.1 + in.world.x * 1.7 + in.world.y * 1.3);
+        agitation = 0.18;
+    }
+    let fill_line = mix(-0.82, 0.82, fill_frac);
+    let ripple = (0.016 + 0.042 * agitation)
+        * sin(in.world.x * 10.5 + t * 5.6)
+        * cos(in.world.y * 10.5 - t * 4.7);
+    let level_diff = (h_norm + slosh_dz + ripple) - fill_line;
+
+    // Liquid colour: explicit `materials.toml` tint, or vivid hue auto-extracted from `tex0`
+    // so every Laser-Washing Powder can keeps its exact iconic green/orange/blue/yellow hue!
+    var liq_color = material.crystal.rgb;
+    if (dot(liq_color, vec3<f32>(1.0)) < 0.05) {
+        let tc = tex_sample.rgb;
+        let max_c = max(tc.r, max(tc.g, tc.b));
+        let luma = dot(tc, vec3<f32>(0.299, 0.587, 0.114));
+        let sat = clamp(mix(vec3<f32>(luma), tc, 1.65), vec3<f32>(0.08), vec3<f32>(1.2));
+        liq_color = select(vec3<f32>(0.28, 0.88, 0.96), sat / max(max_c, 0.25), max_c > 0.18);
+    }
+    let foam_color = select(mix(liq_color, vec3<f32>(1.0), 0.72), material.wind.rgb, dot(material.wind.rgb, vec3<f32>(1.0)) > 0.05);
+
+    // Back faces render ONLY the glowing interior liquid surface & top meniscus seen from above.
+    if (!is_front) {
+        if (level_diff > 0.04) {
+            discard;
+        }
+        let surface_band = smoothstep(-0.22, 0.02, level_diff);
+        let swirl = 0.5 + 0.5 * sin(in.world.x * 14.0 + in.world.y * 11.0 - t * 3.4);
+        var top_rgb = mix(liq_color * 0.72, foam_color * 1.18, surface_band * (0.48 + 0.25 * swirl + 0.25 * agitation));
+        top_rgb = mix(top_rgb, fog_tint(in.world), fog_amount(in.world));
+        return vec4<f32>(top_rgb, 1.0);
+    }
+
+    let normal = n_smooth;
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+    let r0 = (ior - 1.0) / (ior + 1.0);
+    let f0 = r0 * r0;
+    let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - ndv, 4.0), f0, 0.84);
+
+    // Screen-space refraction through the curved glass bottle wall (stronger bend inside liquid).
+    let in_liquid = 1.0 - smoothstep(-0.02, 0.03, level_diff);
+    let eff_ior = mix(ior, ior + 0.12, in_liquid);
+    let refr_dir = refract(-view, normal, 1.0 / eff_ior);
+    let bend = refr_dir + view;
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let bend_screen = vec2<f32>(
+        dot(bend, pass_data.view_right.xyz),
+        -dot(bend, pass_data.view_up.xyz),
+    );
+    let dist_scale = clamp(0.085 / clamp(dist * 0.12, 0.45, 3.8), 0.008, 0.068);
+    let offset = bend_screen * dist_scale * (0.75 + 0.45 * in_liquid);
+    let disp = 0.12 + 0.14 * in_liquid;
+    let bg_r = textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).r;
+    let bg_g = textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).g;
+    let bg_b = textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).b;
+    let bg = vec3<f32>(bg_r, bg_g, bg_b);
+
+    // Empty upper glass chamber: clear curved refraction + subtle label/glass detail.
+    let sky_base = mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5);
+    let env_refl = glass_env(reflect(-view, normal), sky_base);
+    let empty_glass = mix(bg * vec3<f32>(0.94, 0.98, 1.0), tex_sample.rgb * max(in.color.rgb, vec3<f32>(0.45)), 0.22);
+
+    // Glowing liquid interior: Beer-Lambert depth absorption + rising fizzing micro-bubbles!
+    let depth_in_liq = clamp(-level_diff * 0.75 + (1.0 - ndv) * 0.65, 0.05, 1.35);
+    let sigma = (vec3<f32>(1.0) - clamp(liq_color, vec3<f32>(0.04), vec3<f32>(1.0))) * 2.1 + vec3<f32>(0.08);
+    let beer = exp(-sigma * depth_in_liq);
+
+    // Animated rising fizz bubbles drifting upward toward the tilted meniscus
+    let rise_speed = 1.45 + 1.8 * agitation;
+    let bp = vec3<f32>(in.world.x * 9.0, in.world.y * 9.0, in.world.z * 9.0 - t * rise_speed);
+    let bcell = floor(bp);
+    let bfrac = fract(bp);
+    let bh = fract(sin(vec3<f32>(
+        dot(bcell, vec3<f32>(127.1, 311.7, 74.7)),
+        dot(bcell, vec3<f32>(269.5, 183.3, 246.1)),
+        dot(bcell, vec3<f32>(113.5, 271.9, 124.6)),
+    )) * 43758.5453);
+    let b_present = step(0.58 - 0.26 * agitation, fract(bh.x * 13.7 + bh.z * 5.3));
+    let fizz = (1.0 - smoothstep(0.08, 0.24, length(bfrac - (vec3<f32>(0.2) + bh * 0.6)))) * b_present * in_liquid;
+
+    // Internal glowing core + transmitted background + sparkling fizz bubbles
+    let glow_core = liq_color * (0.48 + 0.42 * ndv + 0.18 * (1.0 - depth_in_liq * 0.5));
+    var liquid_body = bg * beer * 0.55 + glow_core + foam_color * (fizz * 0.95);
+
+    // Signature Half-Life: Alyx bright frothy meniscus ring right at the sloshing liquid line!
+    let meniscus_w = 0.068 + 0.055 * agitation;
+    let meniscus = exp(-pow(level_diff / meniscus_w, 2.0));
+    let meniscus_froth = 0.72 + 0.28 * sin(in.world.x * 26.0 + in.world.y * 22.0 + t * 6.0);
+    liquid_body = mix(liquid_body, foam_color * (1.28 + 0.35 * agitation), clamp(meniscus * meniscus_froth * 0.88, 0.0, 0.92));
+
+    var body = mix(empty_glass, liquid_body, in_liquid);
+
+    // Curved glass rim Fresnel + sharp HDR dual-lobe specular highlights
+    let key_dir = normalize(vec3<f32>(0.34, -0.22, 0.91));
+    let cam_glint = normalize(view + pass_data.view_up.xyz * 0.46 + pass_data.view_right.xyz * 0.32);
+    let spec1 = pow(max(dot(normal, normalize(key_dir + view)), 0.0), 140.0) * 2.2;
+    let spec2 = pow(max(dot(normal, normalize(cam_glint + view)), 0.0), 64.0) * 1.15;
+    let spec = vec3<f32>(0.96, 0.99, 1.0) * (spec1 + spec2);
+
+    var rgb = mix(body, env_refl, clamp(fresnel * 0.62, 0.0, 0.72)) + spec + liq_color * (pow(1.0 - ndv, 3.0) * 0.28 * in_liquid);
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
+    return vec4<f32>(rgb, 1.0);
+}
+
 @fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let to_eye = camera.eye.xyz - in.world;
     let dist = max(length(to_eye), 0.001);
     let view = to_eye / dist;
@@ -680,6 +869,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
+    if (material.water2.x >= 3.5) {
+        return shade_liquid_glass(in, view, dist, n_smooth, is_front);
+    }
     if (material.water2.x >= 2.5) {
         return shade_gold(in, view, n_geo, n_smooth);
     }

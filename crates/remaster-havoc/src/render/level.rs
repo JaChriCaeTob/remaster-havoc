@@ -26,7 +26,7 @@ use super::cloth::{self, Cloth};
 use super::environment::{Environment, Fog};
 use super::light_pass::SceneLights;
 use super::lights::LevelLights;
-use crate::modern::{BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, GlassLook, GoldLook, ModernLook, ModernMaterials, SurfaceLook, WaterLook};
+use crate::modern::{BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, GlassLook, GoldLook, LiquidGlassLook, ModernLook, ModernMaterials, SurfaceLook, WaterLook};
 use super::texture::{AlphaUse, TextureData};
 use super::shadow::{self, ShadowFit};
 use super::wind::WindUniform;
@@ -169,8 +169,15 @@ impl MaterialData {
         }
     }
 
+    pub fn liquid_glass(&self) -> Option<LiquidGlassLook> {
+        match self.modern {
+            Some(ModernLook::LiquidGlass(l)) => Some(l),
+            _ => None,
+        }
+    }
+
     /// Whether other things can be fixed to a surface with this material
-    /// (cloth, water, crystal, glass, bubble, gold, cobweb, glows and fading cards can't hold anything).
+    /// (cloth, water, crystal, glass, bubble, gold, cobweb, liquid_glass, glows and fading cards can't hold anything).
     fn solid(&self) -> bool {
         self.cloth().is_none()
             && self.water().is_none()
@@ -179,6 +186,7 @@ impl MaterialData {
             && self.bubble().is_none()
             && self.gold().is_none()
             && self.cobweb().is_none()
+            && self.liquid_glass().is_none()
             && !self.reflective()
             && !self.additive
             && !self.weighted
@@ -872,6 +880,7 @@ impl LevelSceneData {
                 || m.bubble().is_some()
                 || m.gold().is_some()
                 || m.cobweb().is_some()
+                || m.liquid_glass().is_some()
                 || m.modern.is_some_and(|l| matches!(l, ModernLook::Cloth(_)))
                 || texture.light
                 || (texture.transparent && texture.data.alpha == AlphaUse::Blend);
@@ -1333,12 +1342,64 @@ pub struct LevelScene {
     rayman_wetness: f32,
     /// True during ticks when Rayman is currently submerged/wading in water.
     rayman_in_water: bool,
+    /// Per-character 2D spring-pendulum slosh integrators for Alyx liquid-in-glass props.
+    slosh_states: HashMap<usize, SloshState>,
     /// The characters follow their scripts (a setting).
     ai_on: bool,
     /// `draws` holds the level's draws first, then this frame's characters.
     static_draws: usize,
     /// The level's point lights.
     pub lights: SceneLights,
+}
+
+/// Per-actor 2D damped spring-pendulum integrator driving *Half-Life: Alyx*–style
+/// liquid sloshing inside moving powerup vials, Hoodboomer bottles, and flasks.
+#[derive(Default, Clone, Copy)]
+struct SloshState {
+    prev_pos: Option<Vec3>,
+    prev_vel: Vec3,
+    prev_yaw: f32,
+    wobble: [f32; 2],
+    wobble_vel: [f32; 2],
+}
+
+impl SloshState {
+    fn step(&mut self, pos: Vec3, yaw: f32, dt: f32, seed: f32, elapsed: f32) -> ([f32; 2], f32) {
+        let dt = dt.clamp(1.0 / 240.0, 0.05);
+        let (accel, d_yaw) = if let Some(prev) = self.prev_pos {
+            let vel = (pos - prev) / dt;
+            let raw_acc = (vel - self.prev_vel) / dt;
+            let acc = raw_acc.clamp(Vec3::splat(-36.0), Vec3::splat(36.0));
+            let mut dy = yaw - self.prev_yaw;
+            if dy > std::f32::consts::PI {
+                dy -= std::f32::consts::TAU;
+            } else if dy < -std::f32::consts::PI {
+                dy += std::f32::consts::TAU;
+            }
+            let yaw_rate = (dy / dt).clamp(-14.0, 14.0);
+            self.prev_vel = vel;
+            (acc, yaw_rate)
+        } else {
+            self.prev_vel = Vec3::ZERO;
+            (Vec3::ZERO, 0.0)
+        };
+        self.prev_pos = Some(pos);
+        self.prev_yaw = yaw;
+
+        // Subtle idle ambient shimmer + real acceleration & spin slosh impulses.
+        let idle_x = (elapsed * 2.2 + seed).sin() * 0.25;
+        let idle_y = (elapsed * 1.85 + seed * 1.7).cos() * 0.25;
+        let ix = -accel.x * 0.065 + d_yaw.sin() * (d_yaw.abs() * 0.045) + idle_x;
+        let iy = -accel.y * 0.065 + d_yaw.cos() * (d_yaw.abs() * 0.045) + idle_y;
+        let omega2 = 88.0; // ~1.5 Hz natural slosh frequency
+        let damp = 2.6;
+        self.wobble_vel[0] += (ix - self.wobble[0] * omega2 - self.wobble_vel[0] * damp) * dt;
+        self.wobble_vel[1] += (iy - self.wobble[1] * omega2 - self.wobble_vel[1] * damp) * dt;
+        self.wobble[0] = (self.wobble[0] + self.wobble_vel[0] * dt).clamp(-0.78, 0.78);
+        self.wobble[1] = (self.wobble[1] + self.wobble_vel[1] * dt).clamp(-0.78, 0.78);
+        let agitation = (self.wobble[0].hypot(self.wobble[1]) * 1.35 + self.wobble_vel[0].hypot(self.wobble_vel[1]) * 0.08).clamp(0.0, 1.2);
+        (self.wobble, agitation)
+    }
 }
 
 /// An object of the level that scripts move: its vertices as the level has
@@ -1950,6 +2011,7 @@ impl LevelScene {
             elapsed: 0.0,
             rayman_wetness: 0.0,
             rayman_in_water: false,
+            slosh_states: HashMap::new(),
             ai_on: true,
             static_draws: 0,
             lights,
@@ -2037,31 +2099,45 @@ impl LevelScene {
                 let scroll_mul = if self.scroll_on[i] { 1.0 } else { 0.0 };
                 let blend = blend_of(m, &self.data.textures, self.modern);
                 let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
-                let (water, water2) = match (m.water(), m.crystal(), m.glass(), m.bubble(), m.gold(), m.cobweb(), m.surface(), m.foliage()) {
-                    (Some(w), _, _, _, _, _, _, _) => {
+                let (water, water2, liquid_foam) = match (m.water(), m.crystal(), m.glass(), m.bubble(), m.gold(), m.cobweb(), m.liquid_glass(), m.surface(), m.foliage()) {
+                    (Some(w), _, _, _, _, _, _, _, _) => {
                         let texture = &self.data.textures[m.layers[0].texture].data;
                         let c = w.color.or_else(|| texture.average_color()).unwrap_or([0.2, 0.3, 0.3]);
                         (
                             [c[0], c[1], c[2], w.clarity],
                             [w.waves, if w.acid { 1.0 } else { 0.0 }, if w.portal { 1.0 } else { 0.0 }, if w.lava { 1.0 } else { 0.0 }],
+                            None,
                         )
                     }
-                    (None, Some(c), _, _, _, _, _, _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4]),
-                    (None, None, Some(g), _, _, _, _, _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, 0.0, 0.0]),
-                    (None, None, None, Some(b), _, _, _, _) => ([b.ior, b.iridescence, b.dispersion, b.specular], [2.0, if b.arcane { 1.0 } else { 0.0 }, 0.0, 0.0]),
-                    (None, None, None, None, Some(g), _, _, _) => ([g.color[0], g.color[1], g.color[2], g.specular], [3.0, g.polish, 0.0, 0.0]),
-                    (None, None, None, None, None, Some(cw), _, _) => ([cw.density, if self.modern { cw.sway } else { 0.0 }, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0]),
-                    (None, None, None, None, None, None, Some(sf), _) => (
+                    (None, Some(c), _, _, _, _, _, _, _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4], None),
+                    (None, None, Some(g), _, _, _, _, _, _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, g.imperfections, 0.0], None),
+                    (None, None, None, Some(b), _, _, _, _, _) => ([b.ior, b.iridescence, b.dispersion, b.specular], [2.0, if b.arcane { 1.0 } else { 0.0 }, 0.0, 0.0], None),
+                    (None, None, None, None, Some(g), _, _, _, _) => ([g.color[0], g.color[1], g.color[2], g.specular], [3.0, g.polish, 0.0, 0.0], None),
+                    (None, None, None, None, None, Some(cw), _, _, _) => ([cw.density, if self.modern { cw.sway } else { 0.0 }, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0], None),
+                    (None, None, None, None, None, None, Some(lq), _, _) => {
+                        let c = lq.color.unwrap_or([0.0, 0.0, 0.0]);
+                        (
+                            [c[0], c[1], c[2], lq.ior],
+                            [4.0, lq.fill, lq.wobble, 0.0],
+                            Some([lq.foam_color[0], lq.foam_color[1], lq.foam_color[2], 0.0]),
+                        )
+                    }
+                    (None, None, None, None, None, None, None, Some(sf), _) => (
                         [sf.pom, sf.sss, sf.wetness, 0.0],
                         [0.0, sf.sss_color[0], sf.sss_color[1], sf.sss_color[2]],
+                        None,
                     ),
                     // Foliage automatically receives lush warm-green backlit subsurface scattering.
-                    (None, None, None, None, None, None, None, Some(_)) => ([0.0, 0.72, 0.0, 0.0], [0.0, 0.68, 0.96, 0.26]),
-                    (None, None, None, None, None, None, None, None) => ([0.0; 4], [0.0; 4]),
+                    (None, None, None, None, None, None, None, None, Some(_)) => ([0.0, 0.72, 0.0, 0.0], [0.0, 0.68, 0.96, 0.26], None),
+                    (None, None, None, None, None, None, None, None, None) => ([0.0; 4], [0.0; 4], None),
                 };
-                let wind = match m.foliage() {
-                    Some(f) if self.modern => [f.sway, f.flutter, 0.0, 0.0],
-                    _ => [0.0; 4],
+                let wind = if let Some(foam) = liquid_foam {
+                    foam
+                } else {
+                    match m.foliage() {
+                        Some(f) if self.modern => [f.sway, f.flutter, 0.0, 0.0],
+                        _ => [0.0; 4],
+                    }
                 };
                 let u = MaterialUniform {
                     scroll: [m.layers[0].scroll[0] * scroll_mul, m.layers[0].scroll[1] * scroll_mul, scroll1[0] * scroll_mul, scroll1[1] * scroll_mul],
@@ -2115,7 +2191,10 @@ impl LevelScene {
                     vertices: if hidden_static { 0..0 } else { d.vertices.clone() },
                     material: d.material,
                     blend: self.materials[d.material].blend,
-                    cull: self.data.materials[d.material].cull && !d.double_sided && self.data.materials[d.material].cobweb().is_none(),
+                    cull: self.data.materials[d.material].cull
+                        && !d.double_sided
+                        && self.data.materials[d.material].cobweb().is_none()
+                        && !(self.modern && self.data.materials[d.material].liquid_glass().is_some()),
                     dynamic: false,
                     sector: d.sector,
                     center: Vec3::from(d.center),
@@ -2469,12 +2548,34 @@ impl LevelScene {
         let mut tess_tris = Vec::new();
         let mut tess_draws = Vec::new();
         let mut tess_out_verts = 0u32;
+        // Step 2D spring-pendulum slosh physics only for visible nearby characters
+        // when modern mode is active and the level actually contains liquid-glass materials.
+        let has_liquid_glass = self.modern && self.data.materials.iter().any(|m| m.liquid_glass().is_some());
+        let mut slosh_map: HashMap<usize, ([f32; 2], f32)> = HashMap::new();
+        if has_liquid_glass {
+            for (idx, rt) in self.characters.iter().enumerate() {
+                let Some(actor_id) = self.actor_of.get(idx).copied().flatten() else { continue };
+                let Some(world) = self.world.as_ref() else { continue };
+                let Some(a) = world.actors.get(actor_id) else { continue };
+                if !a.active || !a.visible() || a.position().distance_squared(eye) > 65.0 * 65.0 {
+                    continue;
+                }
+                let _ = rt;
+                let m = world.display_transform(actor_id, self.sim_time, SIM_STEP);
+                let pos = m.w_axis.truncate();
+                let yaw = m.y_axis.y.atan2(m.y_axis.x);
+                let st = self.slosh_states.entry(idx).or_default();
+                let val = st.step(pos, yaw, dt, idx as f32 * 1.37, self.elapsed);
+                slosh_map.insert(idx, val);
+            }
+        }
         self.data.characters.pose_into_gpu(
             &self.characters,
             eye,
             up,
             self.modern,
             self.rayman_wetness,
+            has_liquid_glass.then_some(&slosh_map),
             &mut vertices,
             &mut posed,
             &mut tess_tris,
@@ -2522,6 +2623,7 @@ impl LevelScene {
                     up,
                     self.modern,
                     0.0,
+                    None,
                     &mut vertices,
                     &mut posed,
                     &mut tess_tris,
@@ -2935,7 +3037,7 @@ fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
     if modern && m.water().is_some() {
         return Blend::Water;
     }
-    if modern && (m.crystal().is_some() || m.glass().is_some() || m.bubble().is_some() || m.gold().is_some()) {
+    if modern && (m.crystal().is_some() || m.glass().is_some() || m.bubble().is_some() || m.gold().is_some() || m.liquid_glass().is_some()) {
         return Blend::Crystal;
     }
     let first = &textures[m.layers[0].texture];

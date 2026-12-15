@@ -890,3 +890,93 @@ texture = 'knagrott/kna_spider_mul_effect.gf'
 kind = 'cobweb'
 density = 1.0
 sway = 1.0
+
+# Hoodlum Headquarters industrial glass tubes (`fact_55`, `snipe_00`) & glass lamps:
+# thick curved refraction with blown-glass waves, trapped air bubbles, scratches & grime
+[[material]]
+texture = 'factory/fac_tube.gf'
+kind = 'glass'
+ior = 1.54
+transparency = 0.78
+bump = 0.65
+specular = 1.70
+scale = 3.2
+imperfections = 1.0
+
+[[material]]
+texture = 'factory/fac_oillamp.gf'
+kind = 'glass'
+ior = 1.52
+transparency = 0.68
+bump = 0.45
+specular = 1.45
+scale = 2.6
+imperfections = 0.75
+
+[[material]]
+texture = 'factory/fac_lantern1.gf'
+kind = 'glass'
+ior = 1.52
+transparency = 0.66
+bump = 0.45
+specular = 1.40
+scale = 2.6
+imperfections = 0.70
+
+[[material]]
+texture = 'maraisbego/raz_glass1.gf'
+kind = 'glass'
+ior = 1.52
+transparency = 0.72
+bump = 0.48
+specular = 1.35
+scale = 2.4
+imperfections = 0.45
+
+[[material]]
+texture = 'templeptz/ptz_glasses.gf'
+kind = 'glass'
+ior = 1.52
+transparency = 0.72
+bump = 0.45
+specular = 1.35
+scale = 2.4
+imperfections = 0.40
+
+# Half-Life: Alyx–style sloshing liquid-in-glass vessels:
+# powerup glass vials (`sfx/fiol.gf`), Hoodboomer bottles (`charact/cagbomb_bottle.gf`),
+# potion flasks (`charact/cagoufiole.gf`), and Bégoniax's shelf potion bottles (`mar_glass2.gf`)
+[[material]]
+texture = 'sfx/fiol.gf'
+kind = 'liquid_glass'
+fill = 0.66
+ior = 1.50
+wobble = 1.15
+foam_color = '#e6faff'
+
+[[material]]
+texture = 'charact/cagbomb_bottle.gf'
+kind = 'liquid_glass'
+color = '#58ff3a'
+foam_color = '#ddff9e'
+fill = 0.62
+ior = 1.48
+wobble = 1.35
+
+[[material]]
+texture = 'charact/cagoufiole.gf'
+kind = 'liquid_glass'
+color = '#b248ff'
+foam_color = '#f0ccff'
+fill = 0.66
+ior = 1.50
+wobble = 1.25
+
+[[material]]
+texture = 'maraisbego/mar_glass2.gf'
+kind = 'liquid_glass'
+color = '#88ff28'
+foam_color = '#e4ffb8'
+fill = 0.68
+ior = 1.52
+wobble = 0.90

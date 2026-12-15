@@ -87,6 +87,25 @@ pub struct GlassLook {
     pub specular: f32,
     /// Spatial frequency of the glass ripples (higher = tighter hammered dimples).
     pub scale: f32,
+    /// Industrial glass imperfections (0 = clean stained glass, 1 = Factory blown tubes
+    /// with ripples, trapped air bubbles, micro-scratches, grime & frosted condensation).
+    pub imperfections: f32,
+}
+
+/// *Half-Life: Alyx*–style sloshing liquid-in-glass shader (powerup cans,
+/// Bégoniax potion flasks, Hoodboomer bottles, and glowing glass vials).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiquidGlassLook {
+    /// Liquid transmission tint (gamma RGB); `None` derives vivid hue from texture.
+    pub color: Option<[f32; 3]>,
+    /// Meniscus foam highlight tint (gamma RGB).
+    pub foam_color: [f32; 3],
+    /// Fill fraction (`0.1..0.95`, e.g. `0.64`).
+    pub fill: f32,
+    /// Glass shell IOR (`1.33..1.65`).
+    pub ior: f32,
+    /// Spring-pendulum slosh responsiveness multiplier (`0..2`).
+    pub wobble: f32,
 }
 
 /// Iridescent soap/oil-film glassy bubble with chromatic RGB dispersion,
@@ -151,6 +170,7 @@ pub enum ModernLook {
     Gold(GoldLook),
     Cobweb(CobwebLook),
     Surface(SurfaceLook),
+    LiquidGlass(LiquidGlassLook),
 }
 
 #[derive(Deserialize)]
@@ -190,6 +210,10 @@ struct Entry {
     pom: Option<f32>,
     sss: Option<f32>,
     wetness: Option<f32>,
+    imperfections: Option<f32>,
+    foam_color: Option<String>,
+    fill: Option<f32>,
+    wobble: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -261,6 +285,14 @@ impl ModernMaterials {
                     bump: e.bump.unwrap_or(0.38).clamp(0.0, 1.5),
                     specular: e.specular.unwrap_or(1.25).clamp(0.0, 4.0),
                     scale: e.scale.unwrap_or(2.2).clamp(0.25, 16.0),
+                    imperfections: e.imperfections.unwrap_or(0.0).clamp(0.0, 1.5),
+                }),
+                "liquid_glass" => ModernLook::LiquidGlass(LiquidGlassLook {
+                    color: e.color.as_deref().and_then(parse_color),
+                    foam_color: e.foam_color.as_deref().and_then(parse_color).unwrap_or([0.92, 0.98, 1.0]),
+                    fill: e.fill.unwrap_or(0.64).clamp(0.1, 0.95),
+                    ior: e.ior.unwrap_or(1.48).clamp(1.05, 2.0),
+                    wobble: e.wobble.unwrap_or(1.0).clamp(0.0, 2.5),
                 }),
                 "bubble" => ModernLook::Bubble(BubbleLook {
                     ior: e.ior.unwrap_or(1.36).clamp(1.05, 2.0),
@@ -399,6 +431,10 @@ mod tests {
         assert!(matches!(builtin.get("sfx/pink_txy_reflect.gf"), Some(ModernLook::Bubble(b)) if !b.arcane), "Globox 3D bubble should use bubble shader");
         assert!(matches!(builtin.get("sfx/shockwave.gf"), Some(ModernLook::Bubble(b)) if b.arcane), "Hoodsorcerer shield sphere should use arcane bubble shader");
         assert!(matches!(builtin.get("knagrott/kna_spider_mul_effect.gf"), Some(ModernLook::Cobweb(_))), "Knaaren cobweb sheets should use procedural cobweb shader");
+        assert!(matches!(builtin.get("factory/fac_tube.gf"), Some(ModernLook::Glass(g)) if g.imperfections > 0.5), "Factory glass tubes should use imperfect refractive glass");
+        for tex in ["sfx/fiol.gf", "charact/cagbomb_bottle.gf", "charact/cagoufiole.gf", "maraisbego/mar_glass2.gf"] {
+            assert!(matches!(builtin.get(tex), Some(ModernLook::LiquidGlass(_))), "{tex} should use Alyx sloshing liquid_glass shader");
+        }
         m.add("[[material]]\ntexture = 'knagrott\\kna_wall.gf'\nkind = 'surface'\npom = 0.04\nsss = 0.5\nwetness = 0.3\ncolor = '#aaff44'\n", "test");
         let Some(ModernLook::Surface(sf)) = m.get("knagrott/kna_wall.gf") else { panic!() };
         assert!((sf.pom - 0.04).abs() < 1e-5 && (sf.sss - 0.5).abs() < 1e-5 && (sf.wetness - 0.3).abs() < 1e-5);

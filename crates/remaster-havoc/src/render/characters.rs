@@ -30,9 +30,12 @@ struct MeshPart {
     diffuse: [f32; 4],
     /// Per triangle corner: vertex index, texture coordinates of both layers.
     corners: Vec<(u16, [f32; 2], [f32; 2])>,
-    /// True for Rayman's opaque 3D body/suit/fist parts that receive Curved
-    /// PN-Triangle smoothing in modern mode.
+    /// True for opaque organic parts eligible for GPU adaptive PN-Triangle smoothing.
     smoothable: bool,
+    /// True for *Half-Life: Alyx* sloshing liquid-in-glass parts (`sfx/fiol.gf`,
+    /// `cagbomb_bottle.gf`, `cagoufiole.gf`), which pack per-vessel slosh plane
+    /// height & agitation into `Vertex::wind` and render double-sided.
+    is_liquid_glass: bool,
 }
 
 /// Precomputed unit geodesic icosphere (`dirs` + outward CCW `tris`) shared by
@@ -248,14 +251,16 @@ impl CharacterSceneData {
                     if d[0] + d[1] + d[2] < 1e-4 { [1.0; 4] } else { d }
                 });
                 let mat_data = &scene.materials[index];
+                let is_liquid_glass = mat_data.liquid_glass().is_some();
                 let smoothable = eligible_tess
                     && !mat_data.additive
                     && !mat_data.weighted
                     && !mat_data.reflective()
                     && mat_data.bubble().is_none()
+                    && !is_liquid_glass
                     && mat_data.layer0_op == 2
                     && !part.triangles.is_empty();
-                parts.push(MeshPart { material: index, diffuse, corners, smoothable });
+                parts.push(MeshPart { material: index, diffuse, corners, smoothable, is_liquid_glass });
             }
             let (bones, weights) = match &mesh.deform {
                 Some(d) => (d.bones.iter().map(Mat4::from_cols_array_2d).collect(), d.weights.clone()),
@@ -472,7 +477,7 @@ impl CharacterSceneData {
         let mut tess_tris = Vec::new();
         let mut tess_draws = Vec::new();
         let mut tess_out_verts = 0u32;
-        self.pose_into_gpu(runtime, eye, cam_up, modern, rayman_wetness, vertices, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
+        self.pose_into_gpu(runtime, eye, cam_up, modern, rayman_wetness, None, vertices, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
         if tess_out_verts > 0 {
             let base = vertices.len() as u32;
             vertices.resize(
@@ -509,6 +514,7 @@ impl CharacterSceneData {
         cam_up: Vec3,
         modern: bool,
         rayman_wetness: f32,
+        slosh_by_rt: Option<&HashMap<usize, ([f32; 2], f32)>>,
         vertices: &mut Vec<Vertex>,
         draws: &mut Vec<PosedDraw>,
         tess_tris: &mut Vec<TessInputTri>,
@@ -516,7 +522,7 @@ impl CharacterSceneData {
         tess_out_verts: &mut u32,
     ) {
         let mut weld_scratch: Vec<(Vec3, f32)> = Vec::new();
-        for rt in runtime {
+        for (rt_idx, rt) in runtime.iter().enumerate() {
             if !rt.visible {
                 continue;
             }
@@ -670,6 +676,22 @@ impl CharacterSceneData {
                     let mut lo = Vec3::splat(f32::INFINITY);
                     let mut hi = Vec3::splat(f32::NEG_INFINITY);
                     let dim = if modern && mesh.volumetric_lum.is_some() { 0.55 } else { 1.0 };
+                    // For Half-Life: Alyx liquid-in-glass parts, compute vessel local bounds
+                    // so every vertex packs normalized height + linear tilted slosh plane dz.
+                    let liquid_frame = (modern && part.is_liquid_glass).then(|| {
+                        let mut p_lo = Vec3::splat(f32::INFINITY);
+                        let mut p_hi = Vec3::splat(f32::NEG_INFINITY);
+                        for &(vi, _, _) in &part.corners {
+                            if let Some(&(p, _)) = posed.get(vi as usize) {
+                                p_lo = p_lo.min(p);
+                                p_hi = p_hi.max(p);
+                            }
+                        }
+                        let c = (p_lo + p_hi) * 0.5;
+                        let half_h = ((p_hi.z - p_lo.z) * 0.5).max(0.08);
+                        let (wob, agi) = slosh_by_rt.and_then(|m| m.get(&rt_idx).copied()).unwrap_or(([0.0, 0.0], 0.12));
+                        (c, half_h, wob, agi)
+                    });
                     for tri in part.corners.chunks_exact(3) {
                         let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
                         for k in order {
@@ -677,13 +699,20 @@ impl CharacterSceneData {
                             let Some(&(p, n)) = posed.get(vi as usize) else { continue };
                             let light = lit.shade(p, n);
                             let d = part.diffuse;
+                            let v_wind = if let Some((vc, half_h, wob, agi)) = liquid_frame {
+                                let h_norm = ((p.z - vc.z) / half_h).clamp(-1.0, 1.0);
+                                let slosh_dz = ((p.x - vc.x) * wob[0] + (p.y - vc.y) * wob[1]) / half_h;
+                                [h_norm, slosh_dz, agi, 1.0]
+                            } else {
+                                char_extra
+                            };
                             vertices.push(Vertex {
                                 position: p.into(),
                                 color: [d[0] * light.x * dim, d[1] * light.y * dim, d[2] * light.z * dim, d[3]],
                                 uv0,
                                 uv1,
                                 weights: [1.0; 2],
-                                wind: char_extra,
+                                wind: v_wind,
                                 normal: n.into(),
                             });
                             center += p;
@@ -723,7 +752,7 @@ impl CharacterSceneData {
                             center: center / (end - start) as f32,
                             lo,
                             hi,
-                            force_double_sided: false,
+                            force_double_sided: liquid_frame.is_some(),
                         });
                     }
                 }
@@ -1288,6 +1317,7 @@ mod tests {
                 (5, [1.0, 0.0], [0.0, 0.0]),
             ],
             smoothable: true,
+            is_liquid_glass: false,
         };
         let positions: Vec<Vec3> = posed.iter().map(|&(p, _)| p).collect();
         let (weld_of, weld_count) = precompute_weld_groups(&positions);
