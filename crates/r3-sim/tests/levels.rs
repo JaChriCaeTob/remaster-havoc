@@ -901,9 +901,11 @@ fn swamp_60_begoniax_boss_fight() {
         }
     }
 
-    // Enter Bégoniax's hut to trigger CineIntro_Swamp60 and run until it finishes.
+    // Enter Bégoniax's hut to trigger CineIntro_Swamp60 and run until it finishes
+    // (syncing the orbit camera behind Rayman just as the viewer does during walk-up).
     world.actors[ray].set_position(glam::Vec3::new(-0.2, -38.0, 0.0));
     world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.sync_camera(glam::Vec3::new(-0.2, -45.0, 3.5), glam::Vec3::Y);
     let mut saw_intro_cine = false;
     for _ in 0..320 {
         world.step(1.0 / 60.0);

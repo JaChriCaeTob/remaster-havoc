@@ -1218,6 +1218,63 @@ fn camera_calls_move_and_orient_camera_and_save_restore_constants() {
 }
 
 #[test]
+fn camera_layer1_expires_each_tick_and_forced_or_no_visibility_skips_ray_pull() {
+    // Tick 1: force target far away on layer 1 and call Cam_UpdatePosition.
+    // Tick 2: only force position (no Cam_ForceTarget) — stale layer-1 forced
+    // target must have expired back to layer 0 (Rayman3.exe 0x45fcd0 / 0x4f16b1).
+    let mut body = branch(
+        "If",
+        cond("Cond_Equal", vec![var(0), int(0)]),
+        vec![
+            proc("Cam_ForcePosition", vec![int(1), int(1), vec3(0.0, -10.0, 4.0)]),
+            proc("Cam_ForceTarget", vec![int(1), int(1), vec3(50.0, 50.0, 0.0)]),
+            proc("Cam_SetFlagNoLinearParsing", vec![int(1), int(1)]),
+            proc("Cam_SetFlagNoTargetParsing", vec![int(1), int(1)]),
+        ],
+        Some(vec![
+            proc("Cam_ForcePosition", vec![int(1), int(1), vec3(0.0, -12.0, 5.0)]),
+            proc("Cam_SetFlagNoLinearParsing", vec![int(1), int(1)]),
+            proc("Cam_SetFlagNoTargetParsing", vec![int(1), int(1)]),
+        ]),
+    );
+    body.push(proc("Cam_UpdatePosition", vec![]));
+    body.push(op("Operator_PlusPlusAffect", vec![var(0)]));
+
+    let vars = [DsgType::Int];
+    let mut w = world(model(vec![behavior(1, vec![body])], vec![], &vars), 1, 1, &vars, HashMap::new());
+    w.main_actor = Some(0);
+    // Put a front-facing wall at y = -5 facing +Y directly between target (0,0,1.5) and forced camera (0,-12,5).
+    for (a, b, c) in [
+        (Vec3::new(-5.0, -5.0, -5.0), Vec3::new(5.0, -5.0, -5.0), Vec3::new(5.0, -5.0, 10.0)),
+        (Vec3::new(-5.0, -5.0, -5.0), Vec3::new(5.0, -5.0, 10.0), Vec3::new(-5.0, -5.0, 10.0)),
+    ] {
+        w.collision.add(crate::collide::Surface {
+            a,
+            b,
+            c,
+            normal: Vec3::Y,
+            flags: 0,
+            ai_type: 0,
+            spo: None,
+        });
+    }
+    ticks(&mut w, 1);
+    assert_eq!(w.camera.target, Vec3::new(50.0, 50.0, 0.0));
+    assert!(w.camera.forced_target_active);
+
+    // Next tick: forced_target from tick 1 must be gone, and forced_position
+    // must NOT be pulled forward to y = -5 by the intervening wall (0x4e5793).
+    ticks(&mut w, 1);
+    assert!(!w.camera.forced_target_active, "layer-1 Cam_ForceTarget must expire after Cam_UpdatePosition");
+    assert!(w.camera.layers[1].forced_target.is_none());
+    assert!(
+        (w.camera.position - Vec3::new(0.0, -12.0, 5.0)).length() < 0.01,
+        "forced camera position must skip obstacle ray pull-in, got {:?}",
+        w.camera.position
+    );
+}
+
+#[test]
 fn engine_custom_bits_gate_ai_and_too_far_as_in_exe() {
     // Actor 1 runs once, increments var 0, then disables its own AI via
     // ChangeManyCustomBits(106496, 106496) (NO_ANIM | NO_MECHANICS | NO_AI) + BreakAI.

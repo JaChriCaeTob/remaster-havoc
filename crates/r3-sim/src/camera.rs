@@ -1,9 +1,10 @@
 //! The game's camera controller (`StdCamer` and its `Cam_*` calls).
 //!
 //! `StdCamer` runs two parameter layers: a persistent base (`layer == 0`,
-//! saved and restored around each tick by `Cam_SaveConstants` and
-//! `Cam_RestoreConstants`) and a working frame layer (`layer == 1`, modified
-//! by the active rule and committed by `Cam_UpdatePosition`).
+//! written by `Cam_*(0, ...)`) and a per-tick working layer (`layer == 1`,
+//! lazily copied from `layer == 0` on the first `layer == 1` write or
+//! `Cam_UpdatePosition` after the previous `Cam_UpdatePosition` completed —
+//! matching `Rayman3.exe` `0x45fcd0` and `0x4f16b1`).
 //!
 //! `Cam_UpdatePosition` moves the `StdCamer` actor smoothly towards the
 //! requested position and target (snapping when the `NoLinearParsing` /
@@ -97,8 +98,9 @@ pub mod cam_flags {
 pub struct CameraState {
     /// Two parameter layers: 0 = persistent base, 1 = working frame.
     pub layers: [CameraParams; 2],
-    /// Snapshot stored by `Cam_SaveConstants`, put back by `Cam_RestoreConstants`.
-    pub saved: CameraParams,
+    /// Global camera constants id saved by `Cam_SaveConstants` and restored by
+    /// `Cam_RestoreConstants` (`Rayman3.exe` `0x4f2670`).
+    pub saved_constants_id: i32,
     /// Current world-space position and look-at target after `Cam_UpdatePosition`.
     pub position: Vec3,
     pub target: Vec3,
@@ -113,6 +115,10 @@ pub struct CameraState {
     /// `Cam_UpdatePosition` so look-mode targets (`NIK_mChameleon` Matuvus)
     /// always test against the player's actual mouse-aimed ray.
     pub fp_view: Option<(Vec3, Vec3)>,
+    /// True once `layers[1]` has been initialized from `layers[0]` for the
+    /// current camera tick (`Rayman3.exe` `[cam+0x74] & 1` in `0x45fcd0`,
+    /// cleared by `Cam_UpdatePosition` at `0x4f16b1`).
+    pub layer1_dirty: bool,
     /// True once `Cam_UpdatePosition` has run at least once.
     pub updated: bool,
 }
@@ -121,8 +127,8 @@ impl Default for CameraState {
     fn default() -> CameraState {
         let base = CameraParams::default();
         CameraState {
-            layers: [base.clone(), base.clone()],
-            saved: base,
+            layers: [base.clone(), base],
+            saved_constants_id: 0,
             position: Vec3::ZERO,
             target: Vec3::ZERO,
             mode: 0,
@@ -131,6 +137,7 @@ impl Default for CameraState {
             forced_target_active: false,
             forced_ref_axis_active: false,
             fp_view: None,
+            layer1_dirty: false,
             updated: false,
         }
     }
@@ -141,13 +148,39 @@ impl CameraState {
         if v == 0 { 0 } else { 1 }
     }
 
-    /// Reads layer `idx` (0 or 1).
+    /// Reads the effective parameters for layer `idx` (0 or 1). When `idx == 1`
+    /// has not been written since the last `Cam_UpdatePosition`, its effective
+    /// state is the persistent base `layers[0]` (`Rayman3.exe` `0x45fcd0`).
     pub fn layer(&self, idx: i32) -> &CameraParams {
-        &self.layers[Self::layer_index(idx)]
+        if idx != 0 && !self.layer1_dirty {
+            &self.layers[0]
+        } else {
+            &self.layers[Self::layer_index(idx)]
+        }
     }
 
-    fn layer_mut(&mut self, idx: i32) -> &mut CameraParams {
-        &mut self.layers[Self::layer_index(idx)]
+    /// Initializes the per-tick working layer (`layers[1]`) from the persistent
+    /// base layer (`layers[0]`) on the first `layer == 1` write or
+    /// `Cam_UpdatePosition` after the previous `Cam_UpdatePosition` completed
+    /// (matching `Rayman3.exe` `0x45fcd0`).
+    fn ensure_layer1(&mut self) {
+        if !self.layer1_dirty {
+            self.layers[1] = self.layers[0].clone();
+            self.layer1_dirty = true;
+        }
+    }
+
+    /// Applies `f` to the per-tick working layer (`idx == 1`, copying from
+    /// `layers[0]` first if needed) or persistently to both `layers[0]` and
+    /// `layers[1]` (`idx != 1`), matching `Rayman3.exe` `0x4cef10` / `0x4f1d61`.
+    fn modify_layer(&mut self, idx: i32, mut f: impl FnMut(&mut CameraParams)) {
+        if idx == 1 {
+            self.ensure_layer1();
+            f(&mut self.layers[1]);
+        } else {
+            f(&mut self.layers[0]);
+            f(&mut self.layers[1]);
+        }
     }
 
     /// True while a script is forcing the camera position or target during a
@@ -463,9 +496,6 @@ impl World {
         if self.camera.layers[1].target_actor == Some(actor) {
             self.camera.layers[1].target_actor = None;
         }
-        if self.camera.saved.target_actor == Some(actor) {
-            self.camera.saved.target_actor = None;
-        }
     }
 
     /// True when `actor` is a `YAM_Poing` fist that is NOT currently flying as
@@ -622,6 +652,7 @@ impl World {
     }
 
     fn update_camera_position(&mut self, me: ActorId) {
+        self.camera.ensure_layer1();
         if self.camera.mode == 1 {
             if let Some((eye, forward)) = self.camera.fp_view {
                 let forward = forward.normalize_or(Vec3::X);
@@ -630,6 +661,7 @@ impl World {
                 self.camera.forced_position_active = false;
                 self.camera.forced_target_active = false;
                 self.camera.forced_ref_axis_active = false;
+                self.camera.layer1_dirty = false;
                 self.camera.updated = true;
                 let m = look_transform(eye, eye + forward);
                 self.actors[me].transform = m;
@@ -642,10 +674,17 @@ impl World {
         let desired_target = p.forced_target.unwrap_or_else(|| self.compute_cam_target());
         let mut desired_pos = p.forced_position.unwrap_or_else(|| self.compute_best_pos());
 
-        // Keep out of solid front-facing walls unless NoObstacle is set (front_only
-        // avoids slamming into one-way ceilings/water-caps from underneath, such as
-        // `moor_19`'s z = -29.4 cap during the Céloche bossfight).
-        if p.flags & cam_flags::NO_OBSTACLE == 0 {
+        // Keep out of solid front-facing walls unless `NoObstacle` or
+        // `NoVisibility` is set, or the script explicitly forced the camera
+        // position/target (`Rayman3.exe` `0x4e5793` / `0x4e58c1` / `0x4e5bee`:
+        // visibility raycasting is skipped under `NO_VISIBILITY`, and obstacle
+        // pull-in is skipped whenever `FORCE_POSITION` or `FORCE_TARGET` is
+        // active — preventing forced boss cameras like `moor_19` Céloche's
+        // `SET_ODA_GenCamera_CamFight2` from slamming onto arena geometry).
+        let skip_collision_ray = (p.flags & (cam_flags::NO_OBSTACLE | cam_flags::NO_VISIBILITY)) != 0
+            || p.forced_position.is_some()
+            || p.forced_target.is_some();
+        if !skip_collision_ray {
             if let Some(hit) = self.collision.ray(desired_target, desired_pos, true) {
                 let dir = (desired_pos - desired_target).normalize_or_zero();
                 desired_pos = desired_target + dir * (hit.distance - 0.35).max(0.4);
@@ -677,6 +716,7 @@ impl World {
         self.camera.forced_position_active = p.forced_position.is_some();
         self.camera.forced_target_active = p.forced_target.is_some();
         self.camera.forced_ref_axis_active = p.ref_axis.is_some();
+        self.camera.layer1_dirty = false;
         self.camera.updated = true;
 
         if p.flags & cam_flags::FIXED_ORIENTATION != 0 {
@@ -716,124 +756,151 @@ impl World {
         let layer = arg(0).int();
         let enable = arg(1).int();
         let set_flag = |this: &mut World, bit: u32| {
-            let p = this.camera.layer_mut(layer);
-            if enable != 0 {
-                p.flags |= bit;
-            } else {
-                p.flags &= !bit;
-            }
+            this.camera.modify_layer(layer, |p| {
+                if enable > 0 {
+                    p.flags |= bit;
+                } else {
+                    p.flags &= !bit;
+                }
+            });
         };
         match name {
             "Cam_UpdatePosition" => self.update_camera_position(me),
             "Cam_ChangeShiftTarget" => {
                 let v = arg(2).vector();
-                let p = self.camera.layer_mut(layer);
-                if enable > 0 {
-                    p.shift_target = v;
-                } else if enable == 0 {
-                    p.shift_target = Vec3::ZERO;
-                }
+                let default = CameraParams::default().shift_target;
+                self.camera.modify_layer(layer, |p| {
+                    if enable > 0 {
+                        p.shift_target = v;
+                    } else if enable == 0 {
+                        p.shift_target = Vec3::ZERO;
+                    } else {
+                        p.shift_target = default;
+                    }
+                });
             }
             "Cam_ChangeShiftPos" => {
                 let v = arg(2).vector();
-                let p = self.camera.layer_mut(layer);
-                if enable > 0 {
-                    p.shift_pos = v;
-                } else if enable == 0 {
-                    p.shift_pos = Vec3::ZERO;
-                }
+                let default = CameraParams::default().shift_pos;
+                self.camera.modify_layer(layer, |p| {
+                    if enable > 0 {
+                        p.shift_pos = v;
+                    } else if enable == 0 {
+                        p.shift_pos = Vec3::ZERO;
+                    } else {
+                        p.shift_pos = default;
+                    }
+                });
             }
             "Cam_ChangeDistMin" => {
                 let v = arg(2).float();
-                if enable > 0 {
-                    self.camera.layer_mut(layer).dist_min = v;
-                } else if enable < 0 {
-                    let base = self.camera.layers[0].dist_min;
-                    self.camera.layer_mut(layer).dist_min = base;
-                }
+                let base = if layer == 1 { self.camera.layers[0].dist_min } else { CameraParams::default().dist_min };
+                self.camera.modify_layer(layer, |p| {
+                    if enable > 0 {
+                        p.dist_min = v;
+                    } else if enable < 0 {
+                        p.dist_min = base;
+                    }
+                });
             }
             "Cam_ChangeDistMax" => {
                 let v = arg(2).float();
-                if enable > 0 {
-                    self.camera.layer_mut(layer).dist_max = v;
-                } else if enable < 0 {
-                    let base = self.camera.layers[0].dist_max;
-                    self.camera.layer_mut(layer).dist_max = base;
-                }
+                let base = if layer == 1 { self.camera.layers[0].dist_max } else { CameraParams::default().dist_max };
+                self.camera.modify_layer(layer, |p| {
+                    if enable > 0 {
+                        p.dist_max = v;
+                    } else if enable < 0 {
+                        p.dist_max = base;
+                    }
+                });
             }
             "Cam_ChangeBoundDistMin" => {
+                let v = arg(2).float();
                 if enable > 0 {
-                    self.camera.layer_mut(layer).bound_dist_min = arg(2).float();
+                    self.camera.modify_layer(layer, |p| p.bound_dist_min = v);
                 }
             }
             "Cam_ChangeBoundDistMax" => {
+                let v = arg(2).float();
                 if enable > 0 {
-                    self.camera.layer_mut(layer).bound_dist_max = arg(2).float();
+                    self.camera.modify_layer(layer, |p| p.bound_dist_max = v);
                 }
             }
             "Cam_ChangeAngleAlpha" => {
+                let v = arg(2).float();
                 if enable > 0 {
-                    self.camera.layer_mut(layer).angle_alpha = arg(2).float();
+                    self.camera.modify_layer(layer, |p| p.angle_alpha = v);
                 }
             }
             "Cam_ChangeAngleTheta" => {
+                let v = arg(2).float();
                 if enable > 0 {
-                    self.camera.layer_mut(layer).angle_theta = arg(2).float();
+                    self.camera.modify_layer(layer, |p| p.angle_theta = v);
                 }
             }
             "Cam_ChangeLinearSpeed" => {
+                let v = arg(2).float();
                 if enable > 0 {
-                    self.camera.layer_mut(layer).linear_speed = arg(2).float();
+                    self.camera.modify_layer(layer, |p| p.linear_speed = v);
                 }
             }
             "Cam_ChangeLinearIncreaseSpeed" => {
+                let v = arg(2).float();
                 if enable > 0 {
-                    self.camera.layer_mut(layer).linear_inc = arg(2).float();
+                    self.camera.modify_layer(layer, |p| p.linear_inc = v);
                 }
             }
             "Cam_ChangeLinearDecreaseSpeed" => {
+                let v = arg(2).float();
                 if enable > 0 {
-                    self.camera.layer_mut(layer).linear_dec = arg(2).float();
+                    self.camera.modify_layer(layer, |p| p.linear_dec = v);
                 }
             }
             "Cam_ChangeAngularSpeed" => {
+                let v = arg(2).float();
                 if enable > 0 {
-                    self.camera.layer_mut(layer).angular_speed = arg(2).float();
+                    self.camera.modify_layer(layer, |p| p.angular_speed = v);
                 }
             }
             "Cam_ChangeAngularIncreaseSpeed" => {
+                let v = arg(2).float();
                 if enable > 0 {
-                    self.camera.layer_mut(layer).angular_inc = arg(2).float();
+                    self.camera.modify_layer(layer, |p| p.angular_inc = v);
                 }
             }
             "Cam_ChangeAngularDecreaseSpeed" => {
+                let v = arg(2).float();
                 if enable > 0 {
-                    self.camera.layer_mut(layer).angular_dec = arg(2).float();
+                    self.camera.modify_layer(layer, |p| p.angular_dec = v);
                 }
             }
             "Cam_ChangeTargetSpeed" => {
+                let v = arg(2).float();
                 if enable > 0 {
-                    self.camera.layer_mut(layer).target_speed = arg(2).float();
+                    self.camera.modify_layer(layer, |p| p.target_speed = v);
                 }
             }
             "Cam_ChangeTargetIncreaseSpeed" => {
+                let v = arg(2).float();
                 if enable > 0 {
-                    self.camera.layer_mut(layer).target_inc = arg(2).float();
+                    self.camera.modify_layer(layer, |p| p.target_inc = v);
                 }
             }
             "Cam_ChangeTargetDecreaseSpeed" => {
+                let v = arg(2).float();
                 if enable > 0 {
-                    self.camera.layer_mut(layer).target_dec = arg(2).float();
+                    self.camera.modify_layer(layer, |p| p.target_dec = v);
                 }
             }
             "Cam_ChangeFocal" => {
+                let v = arg(2).float().max(0.1);
                 if enable > 0 {
-                    self.camera.layer_mut(layer).focal = arg(2).float().max(0.1);
+                    self.camera.modify_layer(layer, |p| p.focal = v);
                 }
             }
             "Cam_ChangeTgtPerso" => {
                 let who = if enable > 0 { self.arg_actor(args, 2) } else { None };
-                self.camera.layer_mut(layer).target_actor = who;
+                self.camera.modify_layer(layer, |p| p.target_actor = who);
             }
             "Cam_SetFlagNoDynamicTarget" => set_flag(self, cam_flags::NO_DYNAMIC_TARGET),
             "Cam_SetFlagNoAverageMoveTgtPerso" => set_flag(self, cam_flags::NO_AVERAGE_MOVE_TGT),
@@ -853,25 +920,22 @@ impl World {
                 self.camera.constants_id = arg(0).int();
             }
             "Cam_SaveConstants" => {
-                self.camera.saved = self.camera.layers[1].clone();
+                self.camera.saved_constants_id = self.camera.constants_id;
             }
             "Cam_RestoreConstants" => {
-                self.camera.layers[1] = self.camera.saved.clone();
-                self.camera.layers[1].forced_position = None;
-                self.camera.layers[1].forced_target = None;
-                self.camera.layers[1].ref_axis = None;
+                self.camera.constants_id = self.camera.saved_constants_id;
             }
             "Cam_ForceTarget" => {
                 let v = (enable > 0).then(|| arg(2).vector());
-                self.camera.layer_mut(layer).forced_target = v;
+                self.camera.modify_layer(layer, |p| p.forced_target = v);
             }
             "Cam_ForcePosition" => {
                 let v = (enable > 0).then(|| arg(2).vector());
-                self.camera.layer_mut(layer).forced_position = v;
+                self.camera.modify_layer(layer, |p| p.forced_position = v);
             }
             "Cam_ForceRefAxis" => {
                 let v = (enable > 0).then(|| (arg(2).vector(), arg(3).vector()));
-                self.camera.layer_mut(layer).ref_axis = v;
+                self.camera.modify_layer(layer, |p| p.ref_axis = v);
             }
             "Cam_ForceBestPos" => {
                 let best = self.compute_best_pos();
@@ -881,6 +945,7 @@ impl World {
             "Cam_ForceNormalState" => {
                 let base = self.camera.layers[0].clone();
                 self.camera.layers[1] = base;
+                self.camera.layer1_dirty = false;
             }
             "Cam_SetCameraModeForEngine" => {
                 // While the viewer's first-person look mode is active (`fp_view.is_some()`),
@@ -1000,5 +1065,122 @@ mod tests {
                 "flash_10 cart at {pos:?} must keep free orbit camera"
             );
         }
+    }
+
+    #[test]
+    fn moor_19_boss_camera_faces_celoche_and_never_flips_inside_boss() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = r3_data::level::Level::load(&dir, "moor_19").unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+        let mut world = World::new(&level, ai, &chars);
+        let ray = world.find("Rayman").unwrap();
+        let celo = world.find("XAP_Celoche").unwrap();
+        let plonge = world.find("XAP_GenDetecteRay_Plonge").unwrap();
+        let p10 = world.actors[celo]
+            .mind
+            .as_ref()
+            .and_then(|m| m.vars.get(10))
+            .and_then(|v| v.ptr())
+            .and_then(|p| world.actors.iter().position(|a| a.data == p));
+        for _ in 0..240 {
+            world.step(1.0 / 60.0);
+        }
+        world.actors[plonge].custom_bits |= 1u64 << 32;
+        let arena_wp = world.waypoints.iter().find(|(p, _)| p.offset == 0x10c2a4).map(|(_, w)| w.position).unwrap();
+        world.actors[ray].set_position(arena_wp);
+        world.actors[ray].prev_transform = world.actors[ray].transform;
+        for _ in 0..80 {
+            world.step(1.0 / 60.0);
+        }
+        if let Some(p10i) = p10 {
+            world.actors[p10i].custom_bits |= 1u64 << 32;
+        }
+        for _ in 0..900 {
+            world.step(1.0 / 60.0);
+        }
+
+        // Céloche's body rises above its arena floor pivot (`z = -50`) around
+        // `WayPoint_64` (`[211.5, 78.8, -25.0]`).
+        let celo_center = Vec3::new(211.5, 78.8, -25.0);
+
+        // Verify every player position reported in the bug log (plus the far
+        // side of the arena): `SET_ODA_GenCamera_CamFight2` must NOT retain
+        // stale pre-fight `forced_target`, must stay behind Rayman facing
+        // inward toward Céloche, and must NEVER slam into Céloche's arena
+        // column (`[194.4, 88.2]`) facing the outer wall.
+        for pos in [
+            Vec3::new(242.5, 118.8, -29.4),
+            Vec3::new(227.6, 133.4, -29.5),
+            Vec3::new(231.5, 107.8, -29.4),
+            Vec3::new(219.7, 121.7, -29.5),
+            Vec3::new(224.7, 101.3, -27.6),
+            Vec3::new(150.0, 88.2, -29.4),
+            Vec3::new(194.4, 45.0, -29.4),
+        ] {
+            world.actors[ray].set_position(pos);
+            world.actors[ray].prev_transform = world.actors[ray].transform;
+            // Let smooth camera parsing settle at this arena vantage point.
+            for _ in 0..240 {
+                world.step(1.0 / 60.0);
+            }
+            assert!(world.is_boss_camera_active(), "moor_19 CamFight2 must stay active at {pos:?}");
+            assert!(world.is_camera_scripted() && !world.is_cutscene_skippable());
+            assert!(
+                world.camera.layers[1].forced_target.is_none(),
+                "stale pre-fight forced_target must expire on layer 1 (got {:?} at {pos:?})",
+                world.camera.layers[1].forced_target,
+            );
+            let (cam_pos, cam_tgt, _) = world.camera_view().expect("camera_view");
+            let ray_pos = world.actors[ray].position();
+            let radial_ray = (ray_pos - celo_center).truncate();
+            let radial_cam = (cam_pos - celo_center).truncate();
+            assert!(
+                radial_cam.length() > radial_ray.length() + 10.0,
+                "camera must stay radially behind Rayman at {pos:?} (cam={cam_pos:.1}, ray={ray_pos:.1})",
+            );
+            let look = (cam_tgt - cam_pos).normalize_or_zero();
+            let to_ray = (ray_pos + Vec3::Z * 3.0 - cam_pos).normalize_or_zero();
+            let to_celo = (celo_center - cam_pos).normalize_or_zero();
+            assert!(
+                look.dot(to_ray) > 0.90,
+                "camera must frame Rayman at {pos:?} (dot={:.2}, cam={cam_pos:.1} -> {cam_tgt:.1})",
+                look.dot(to_ray),
+            );
+            assert!(
+                look.dot(to_celo) > 0.85,
+                "camera must look inward toward Céloche at {pos:?} (dot={:.2}, cam={cam_pos:.1} -> {cam_tgt:.1})",
+                look.dot(to_celo),
+            );
+        }
+
+        // Sweep smoothly around the northeast quadrant where the 50-75u
+        // camera flips happened in `latest.log` and confirm zero jumps.
+        let mut prev_cam = world.camera_view().unwrap().0;
+        let mut max_jump = 0.0f32;
+        for i in 0..=180 {
+            let angle = (i as f32 / 180.0) * std::f32::consts::PI * 0.75;
+            let p = Vec3::new(211.5 + 38.0 * angle.cos(), 78.8 + 38.0 * angle.sin(), -29.4);
+            world.actors[ray].set_position(p);
+            world.actors[ray].prev_transform = world.actors[ray].transform;
+            if i == 0 {
+                for _ in 0..240 {
+                    world.step(1.0 / 60.0);
+                }
+                prev_cam = world.camera_view().unwrap().0;
+                continue;
+            }
+            world.step(1.0 / 60.0);
+            let cur_cam = world.camera_view().unwrap().0;
+            max_jump = max_jump.max(cur_cam.distance(prev_cam));
+            prev_cam = cur_cam;
+        }
+        assert!(max_jump < 3.0, "orbiting Céloche must never teleport the camera (max_jump={max_jump:.2}u)");
     }
 }
