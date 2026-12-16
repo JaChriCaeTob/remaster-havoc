@@ -2361,10 +2361,79 @@ fn flash_30_steep_slide_chute_glides_without_sticking() {
     assert!(saw_slide_ground, "Rayman must register ground contact on Flash_30's steep SLIDE chute (mid={mid:.1?}, n={n:.2?}, end={end:.1?}, rules={rules_seen:?})");
     assert!(entered_slide_rule, "Rayman must enter YLT_RaymanModel.rule[29] slide state on Flash_30 chute (rules={rules_seen:?}, start={drop_pt:.1?}, end={end:.1?})");
     assert!(
-        drop_pt.z - end.z > 4.0,
-        "Rayman must glide smoothly down the steep chute instead of sticking (start z={:.2}, end z={:.2}, rules={rules_seen:?})",
+        drop_pt.z - end.z > 10.0,
+        "Rayman must glide all the way down the first Flash_30 chute (both 65° and 39° halves) without sticking (start z={:.2}, end z={:.2}, rules={rules_seen:?})",
         drop_pt.z,
         end.z
+    );
+
+    // Also verify the second Flash_30 SLIDE chute (`x ≈ 125 -> 142`, `z ≈ -98 -> -113`) glides cleanly.
+    let drop2 = glam::Vec3::new(126.2, -339.0, -97.7);
+    world.actors[ray].set_position(drop2);
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[ray].speed = glam::Vec3::ZERO;
+    let mut peak_slide_speed = 0.0f32;
+    for _ in 0..120 {
+        world.step(1.0 / 60.0);
+        peak_slide_speed = peak_slide_speed.max(world.actors[ray].speed.length());
+    }
+    let end2 = world.actors[ray].position();
+    assert!(
+        drop2.z - end2.z > 12.0 && peak_slide_speed > 10.0,
+        "Rayman must glide briskly down Flash_30's second chute without sticking (start={drop2:.2?}, end={end2:.2?}, peak_v={peak_slide_speed:.2})"
+    );
+}
+
+#[test]
+fn flash_30_illusory_fake_wall_has_no_collision_from_room_3() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "flash_30").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+    let ray = world.main_actor.unwrap();
+    for _ in 0..360 {
+        world.step(1.0 / 60.0);
+        if world.actors[ray]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| ai.behavior_ref(r))
+            .is_some_and(|b| !b.reflex && matches!(b.index, 0 | 1 | 2))
+            && world.clock.frame > 30
+        {
+            break;
+        }
+    }
+
+    // Room 3 (`Sector 108`) omits `Sector 121` (`node=122`, the illusory wall
+    // at `y = -474.6`, `x = 73.7..80.9`, `z = -58.6..-50.7`) from `collision_sectors`.
+    let start = glam::Vec3::new(77.0, -471.5, -56.5);
+    let sec = world.sector_at(start);
+    assert_eq!(sec, Some(108));
+    let allowed = world.collision.allowed_sectors(sec).map(|s| s.to_vec());
+    let mut contacts = Vec::new();
+    world
+        .collision
+        .contacts_in_sectors(Some(ray), allowed.as_deref(), glam::Vec3::new(77.0, -474.5, -55.5), 0.9, 0.02, &mut contacts);
+    assert!(
+        contacts.is_empty(),
+        "Flash_30 illusory wall node 122 (Sector 121) must not collide from Sector 108, got {contacts:?}"
+    );
+
+    // Propel Rayman straight through the illusory wall into the secret exit corridor (`y < -478`).
+    world.actors[ray].set_position(start);
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[ray].motion.overrides.set_flag(r3_sim::dynamics::mech::GRAVITY, false);
+    for _ in 0..80 {
+        world.actors[ray].motion.imposed = r3_sim::dynamics::Request::world(glam::Vec3::new(0.0, -10.0, 0.0));
+        world.step(1.0 / 60.0);
+    }
+    let end = world.actors[ray].position();
+    assert!(
+        end.y < -478.0,
+        "Rayman must pass straight through Flash_30's illusory wall at y=-474.6 into the secret corridor (end={end:.2?}, wall={:?})",
+        world.actors[ray].motion.report.wall
     );
 }
 

@@ -2256,11 +2256,13 @@ impl World {
     }
 
     /// Non-virtual sector containing `p` (highest priority, smallest volume tie-break).
+    /// Ignores zero-volume 2D visual-mask sectors (such as `Flash_30` Sector 121
+    /// `lo.y == hi.y == -474.6`) that are excluded from neighboring `collision_sectors`.
     pub fn sector_at(&self, p: Vec3) -> Option<NodeId> {
         let pt = [p.x, p.y, p.z];
         self.sectors
             .iter()
-            .filter(|s| !s.is_virtual && s.contains(pt))
+            .filter(|s| !s.is_virtual && s.volume() > 0.0 && s.contains(pt))
             .max_by(|a, b| {
                 a.priority
                     .cmp(&b.priority)
@@ -2289,6 +2291,7 @@ impl World {
                             .iter()
                             .filter(|s| {
                                 !s.is_virtual
+                                    && s.volume() > 0.0
                                     && s.node != cur_id
                                     && s.contains(pt)
                                     && (s.priority > cur.priority
@@ -2305,6 +2308,7 @@ impl World {
                             .iter()
                             .filter(|s| {
                                 !s.is_virtual
+                                    && s.volume() > 0.0
                                     && s.contains(pt)
                                     && (cur.collision_sectors.contains(&s.node) || cur.graphic_sectors.contains(&s.node))
                             })

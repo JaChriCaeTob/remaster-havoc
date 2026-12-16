@@ -124,6 +124,7 @@ pub struct RayHit {
 #[derive(Debug)]
 struct Mover {
     spo: usize,
+    sector: Option<NodeId>,
     surfaces: Vec<Surface>,
     min: Vec3,
     max: Vec3,
@@ -189,7 +190,7 @@ impl CollisionWorld {
                 world.sector_collide.insert(s.node, allowed);
             }
         }
-        let mut movers: HashMap<usize, Vec<Surface>> = HashMap::new();
+        let mut movers: HashMap<usize, (Option<Option<NodeId>>, Vec<Surface>)> = HashMap::new();
         for instance in &collision.instances {
             let Some(mesh) = collision.meshes.get(&instance.mesh) else { continue };
             let m = Mat4::from_cols_array_2d(&instance.transform);
@@ -197,7 +198,15 @@ impl CollisionWorld {
             let spo_ptr = spo_of_node.get(&instance.node).copied();
             let owner_sector = sector_of_node.get(&instance.node).copied();
             let into = match mover_of_node.get(&instance.node) {
-                Some(&spo) => Some(movers.entry(spo).or_default()),
+                Some(&spo) => {
+                    let entry = movers.entry(spo).or_insert((None, Vec::new()));
+                    entry.0 = Some(match entry.0 {
+                        None => owner_sector,
+                        Some(prev) if prev == owner_sector => prev,
+                        Some(_) => None,
+                    });
+                    Some(&mut entry.1)
+                }
                 None => None,
             };
             let mut placed = Vec::new();
@@ -224,9 +233,9 @@ impl CollisionWorld {
         }
         let mut movers: Vec<_> = movers.into_iter().collect();
         movers.sort_by_key(|(spo, _)| *spo);
-        for (spo, surfaces) in movers {
+        for (spo, (sector, surfaces)) in movers {
             let (min, max) = surfaces.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), s| (lo.min(s.min()), hi.max(s.max())));
-            world.movers.push(Mover { spo, surfaces, min, max, delta: Mat4::IDENTITY, inverse: Mat4::IDENTITY, solid: true });
+            world.movers.push(Mover { spo, sector: sector.flatten(), surfaces, min, max, delta: Mat4::IDENTITY, inverse: Mat4::IDENTITY, solid: true });
         }
         world
     }
@@ -264,7 +273,7 @@ impl CollisionWorld {
     #[cfg(test)]
     pub(crate) fn add_mover(&mut self, spo: usize, surfaces: Vec<Surface>, delta: Mat4) {
         let (min, max) = surfaces.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), s| (lo.min(s.min()), hi.max(s.max())));
-        self.movers.push(Mover { spo, surfaces, min, max, delta, inverse: delta.inverse(), solid: true });
+        self.movers.push(Mover { spo, sector: None, surfaces, min, max, delta, inverse: delta.inverse(), solid: true });
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -412,6 +421,11 @@ impl CollisionWorld {
             if !m.solid {
                 continue;
             }
+            if let (Some(allowed), Some(sec)) = (allowed_sectors, m.sector) {
+                if !allowed.contains(&sec) {
+                    continue;
+                }
+            }
             let local = m.inverse.transform_point3(centre);
             if local.cmplt(m.min - reach).any() || local.cmpgt(m.max + reach).any() {
                 continue;
@@ -500,6 +514,11 @@ impl CollisionWorld {
         for m in &self.movers {
             if !m.solid {
                 continue;
+            }
+            if let (Some(allowed), Some(sec)) = (allowed_sectors, m.sector) {
+                if !allowed.contains(&sec) {
+                    continue;
+                }
             }
             let (o, e) = (m.inverse.transform_point3(from), m.inverse.transform_point3(to));
             let local_dir = (e - o).normalize_or_zero();
@@ -737,7 +756,7 @@ mod tests {
     fn a_moved_object_is_touched_where_it_is_now() {
         let mut w = CollisionWorld::default();
         let wall = vec![Surface { a: Vec3::new(0.0, -5.0, 0.0), b: Vec3::new(0.0, 5.0, 0.0), c: Vec3::new(0.0, 0.0, 5.0), normal: Vec3::X, flags: 0, ai_type: 0, spo: None }];
-        w.movers.push(Mover { spo: 0, surfaces: wall, min: Vec3::new(0.0, -5.0, 0.0), max: Vec3::new(0.0, 5.0, 5.0), delta: Mat4::IDENTITY, inverse: Mat4::IDENTITY, solid: true });
+        w.movers.push(Mover { spo: 0, sector: None, surfaces: wall, min: Vec3::new(0.0, -5.0, 0.0), max: Vec3::new(0.0, 5.0, 5.0), delta: Mat4::IDENTITY, inverse: Mat4::IDENTITY, solid: true });
         let mut hits = Vec::new();
         w.contacts(Vec3::new(0.5, 0.0, 1.0), 0.8, 0.0, &mut hits);
         assert_eq!(hits.len(), 1);

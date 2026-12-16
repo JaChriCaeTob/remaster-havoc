@@ -274,6 +274,7 @@ impl Move<'_> {
             transform.z_axis.truncate().normalize_or(Vec3::Z),
         );
         let mut v = speed;
+        let prev_slide_ground = motion.report.ground.filter(|g| g.flags & surface::SLIDE != 0);
         // the move of its own this tick: the animation's step, turned into
         // the world, with a script's proposal along the axes it gives
         let animated = motion.animated.filter(|_| flag(mech::ANIMATION)).map(|a| transform.transform_vector3(a));
@@ -288,6 +289,15 @@ impl Move<'_> {
                     v.z = if flag(mech::INERTIA) { p.z + (v.z - p.z) * inertia(2).powf(ticks) } else { p.z };
                 }
             }
+            None if prev_slide_ground.is_some() => {
+                // On slippery `SLIDE` chutes, keep accumulated downhill speed
+                // instead of zeroing `v.xy` every tick (even when `INERTIA` is
+                // cleared or small during falling/cooldown rules).
+                let drag = if flag(mech::INERTIA) { inertia(0).max(0.97) } else { 0.985 };
+                let keep = drag.powf(ticks);
+                v.x *= keep;
+                v.y *= keep;
+            }
             None if flag(mech::INERTIA) => {
                 for k in 0..2 {
                     v[k] *= inertia(k).powf(ticks);
@@ -301,7 +311,7 @@ impl Move<'_> {
             }
         }
         // without gravity, inertia or ballistic SHOOT nothing carries vertical speed either
-        if !flag(mech::GRAVITY) && !flag(mech::INERTIA) && !flag(mech::KEEP_Z_SPEED) && !flag(mech::SHOOT) {
+        if !flag(mech::GRAVITY) && !flag(mech::INERTIA) && !flag(mech::KEEP_Z_SPEED) && !flag(mech::SHOOT) && prev_slide_ground.is_none() {
             v.z = proposal.map_or(0.0, |p| p.z);
         }
         if flag(mech::GRAVITY) {
@@ -310,6 +320,26 @@ impl Move<'_> {
         // last, as the engine does: an imposed speed is the speed along its axes
         if !motion.imposed.is_empty() {
             v = motion.imposed.apply(v, rotation);
+            // `YLT_RaymanModel.rule[29]` imposes a strictly horizontal downhill
+            // speed (`Vector_21 * min(20, Int_25 * 0.04)`, `z == 0`) while
+            // sliding on a `SLIDE` chute. Project that speed down onto the
+            // chute's tangent plane with a slight inward bias so Rayman hugs
+            // steep 65° chutes instead of launching horizontally into mid-air
+            // and immediately exiting `rule[29]` on `!CollideWithGround()`.
+            if let Some(g) = prev_slide_ground {
+                let n = g.normal.normalize_or(Vec3::Z);
+                if n.z > 0.15 && n.z < 0.99 && v.z >= -0.05 {
+                    let horiz = Vec3::new(v.x, v.y, 0.0);
+                    let h_len = horiz.length();
+                    if h_len > 1e-3 && horiz.dot(n) > 0.0 {
+                        let slope_z = -(v.x * n.x + v.y * n.y) / n.z;
+                        let tangent = Vec3::new(v.x, v.y, slope_z).normalize_or(horiz / h_len);
+                        v = tangent * h_len - n * 1.5;
+                    } else if h_len <= 1e-3 {
+                        v -= n * 1.5;
+                    }
+                }
+            }
         }
         if flag(mech::SPEED_LIMIT) {
             for k in 0..3 {
@@ -357,18 +387,31 @@ impl Move<'_> {
             centre += delta / steps as f32;
             resolve(self.collision, self.exclude_actor, self.allowed_sectors, step_prev, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
         }
-        // walking down a slope or off a small step: stay on the ground
-        let was_slide = motion.report.ground.is_some_and(|g| g.flags & surface::SLIDE != 0);
-        if motion.on_ground && report.ground.is_none() && v.z <= 0.0 {
-            let slope_reach = if was_slide { 3.5 } else { STEP_DOWN_SLOPE };
-            let reach = STEP_DOWN + Vec3::new(delta.x, delta.y, 0.0).length() * slope_reach;
+        // walking down a slope or off a small step: stay on the ground.
+        // On `SLIDE` chutes, also probe along the previous slope normal `-n` so
+        // `SetFullPersoOrientation(n, ...)` tilting Rayman's ZDM sphere outward
+        // on tick 1 of `rule[29]` never detaches him from a steep 65° chute.
+        if let Some(prev_g) = prev_slide_ground.filter(|_| report.ground.is_none() && v.z <= 0.5) {
+            let n = prev_g.normal.normalize_or(Vec3::Z);
+            let probe = self
+                .collision
+                .ray_in_sectors(self.allowed_sectors, centre, centre - n * (radius + 1.05), true)
+                .or_else(|| {
+                    let reach = 0.65 + Vec3::new(delta.x, delta.y, 0.0).length() * 3.5;
+                    self.collision.ray_in_sectors(self.allowed_sectors, centre, centre - Vec3::Z * (radius + reach), true)
+                });
+            if let Some(hit) = probe {
+                if Kind::of_surface(hit.normal, hit.flags) == Kind::Ground && !ignored_surface(hit.flags, pass_grate) && hit.flags & surface::WATER == 0 {
+                    centre = hit.point + hit.normal.normalize_or(Vec3::Z) * radius;
+                    report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None, spo: hit.spo });
+                    resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
+                }
+            }
+        } else if motion.on_ground && report.ground.is_none() && v.z <= 0.0 {
+            let reach = STEP_DOWN + Vec3::new(delta.x, delta.y, 0.0).length() * STEP_DOWN_SLOPE;
             if let Some(hit) = self.collision.ray_in_sectors(self.allowed_sectors, centre, centre - Vec3::Z * (radius + reach), true) {
                 if Kind::of_surface(hit.normal, hit.flags) == Kind::Ground && !ignored_surface(hit.flags, pass_grate) && hit.flags & surface::WATER == 0 {
-                    centre.z = if hit.flags & surface::SLIDE != 0 && hit.normal.z < GROUND_COS {
-                        hit.point.z + radius / hit.normal.z.max(0.25)
-                    } else {
-                        hit.point.z + radius
-                    };
+                    centre.z = hit.point.z + radius;
                     report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None, spo: hit.spo });
                     resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
                 }
@@ -404,7 +447,7 @@ impl Move<'_> {
             if (is_slide_mat || past_limit || forced_slide) && ground.normal.z < 0.999 {
                 let n = ground.normal.normalize_or(Vec3::Z);
                 let down = Vec3::NEG_Z - n * Vec3::NEG_Z.dot(n);
-                let strength = o.slide.unwrap_or(if is_slide_mat { 0.85 } else { 0.55 }).clamp(0.0, 2.0);
+                let strength = o.slide.unwrap_or(if is_slide_mat { 1.0 } else { 0.55 }).clamp(0.0, 2.0);
                 let g = o.gravity.unwrap_or(m.gravity);
                 v += down * (g * strength * self.dt);
                 for k in 0..3 {
@@ -415,9 +458,10 @@ impl Move<'_> {
             }
         }
         if let Some(ground) = report.ground {
-            if ground.flags & surface::SLIDE != 0 && ground.normal.z < GROUND_COS {
-                // On steep slide chutes, preserve downhill tangent velocity instead
-                // of clamping `v.z = 0` (which makes Rayman detach and stall).
+            if ground.flags & surface::SLIDE != 0 || ground.normal.z < GROUND_COS {
+                // On `SLIDE` chutes (both steep 65° upper ramps and 39° lower
+                // ramps), preserve downhill tangent velocity instead of clamping
+                // `v.z = 0` (which stalls Rayman on the slope).
                 let n = ground.normal.normalize_or(Vec3::Z);
                 let into = v.dot(n);
                 if into < 0.0 {
@@ -618,9 +662,9 @@ fn resolve(
         let Some(c) = deepest else { break };
         match Kind::of_surface(c.push, c.flags) {
             Kind::Ground => {
-                if c.push.z < GROUND_COS {
-                    // Steep `SLIDE` chute: push out along the chute normal and
-                    // keep tangent downhill velocity intact.
+                if c.flags & surface::SLIDE != 0 || c.push.z < GROUND_COS {
+                    // `SLIDE` chute: push out along the chute normal and keep
+                    // tangent downhill velocity intact across all slope angles.
                     *centre += c.push * c.depth;
                     let into = v.dot(c.push);
                     if into < 0.0 {
