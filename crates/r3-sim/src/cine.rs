@@ -58,6 +58,8 @@ pub(crate) struct ActiveTrack {
     pub end_state: Option<Ptr>,
     pub end_comport: Option<Ptr>,
     pub end_reflex: Option<Ptr>,
+    pub restore_ai_on_end: bool,
+    pub restore_mechanics_on_end: bool,
     pub events: Vec<r3_data::level::cine::CineEvent>,
     /// Linked level SPOs driven by channels of this track:
     /// `(spo_index, channel_id, frame0_channel_world_inv)`.
@@ -160,8 +162,8 @@ impl World {
         actor.prev_transform = ref_transform;
         actor.speed = glam::Vec3::ZERO;
         actor.blend = None;
-        actor.sub_anims.clear();
         actor.cine_anim = Some(CineAnimOverride { bank, a3d: t.a3d, frame: 0.0, fps });
+        self.clear_sub_animations(actor_id);
         if let Some(cp) = t.start_comport {
             self.change_comport(actor_id, Some(Some(cp)), None);
         }
@@ -198,6 +200,8 @@ impl World {
             end_state: t.end_state,
             end_comport: t.end_comport,
             end_reflex: t.end_reflex,
+            restore_ai_on_end: t.restore_ai_on_end,
+            restore_mechanics_on_end: t.restore_mechanics_on_end,
             events: t.events.clone(),
             spo_links,
             finished: false,
@@ -434,6 +438,12 @@ impl World {
             if let Some(a) = self.actors.get_mut(tr.actor) {
                 a.cine_anim = None;
                 a.custom_bits &= !custom_bits::IN_CINE;
+                if tr.restore_ai_on_end {
+                    a.custom_bits &= !custom_bits::NO_AI;
+                }
+                if tr.restore_mechanics_on_end {
+                    a.custom_bits &= !custom_bits::NO_MECHANICS;
+                }
                 if let Some(mat) = final_mat {
                     let pos = mat.w_axis.truncate();
                     if pos.is_finite() {

@@ -396,7 +396,7 @@ impl Renderer {
 
         let has_water = scene.draws.iter().any(|d| d.blend == Blend::Water);
         let plane = if has_water { scene.reflection_plane(eye) } else { None };
-        if has_water {
+        if scene.has_real_water() {
             self.water.simulate(device, queue, encoder, water_input);
         }
 
@@ -405,7 +405,11 @@ impl Renderer {
             Some(plane) => {
                 let mirrored = water::mirrored_camera(&cam, plane);
                 queue.write_buffer(&self.reflection_camera.buffer, 0, bytemuck::bytes_of(&mirrored));
-                let order: Vec<usize> = scene.draw_order_with_vis(glam::Vec3::from_slice(&mirrored.eye[..3]), eye).into_iter().filter(|&i| scene.draws[i].blend != Blend::Water).collect();
+                let order: Vec<usize> = scene
+                    .draw_order_for_reflection(glam::Vec3::from_slice(&mirrored.eye[..3]), eye)
+                    .into_iter()
+                    .filter(|&i| scene.draws[i].blend != Blend::Water)
+                    .collect();
                 let (color, resolved, depth) = self.water.reflection_target(device, size);
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("reflection"),
@@ -434,14 +438,20 @@ impl Renderer {
         let split = order.iter().position(|&i| scene.draws[i].blend.is_blended()).unwrap_or(order.len());
         let mut has_non_glass_crystal = false;
         let mut has_glass = false;
+        let mut has_solid_mirror = false;
         for &i in &order[split..] {
             let d = &scene.draws[i];
-            if d.blend == Blend::Crystal && !d.vertices.is_empty() {
+            if d.vertices.is_empty() {
+                continue;
+            }
+            if d.blend == Blend::Crystal {
                 if scene.is_glass_draw(i) {
                     has_glass = true;
                 } else {
                     has_non_glass_crystal = true;
                 }
+            } else if scene.is_solid_mirror_draw(i) {
+                has_solid_mirror = true;
             }
         }
         let has_crystal = has_non_glass_crystal || has_glass;
@@ -492,6 +502,51 @@ impl Renderer {
                 &targets.opaque_resolved,
                 has_crystal,
             );
+        }
+
+        // Prepare water bind group once for both solid planar mirrors (drawn before
+        // crystal/glass so diamond platforms refract the mirror floor cleanly) and
+        // regular water/lava/acid draws in `level blended`.
+        let water_group = has_water.then(|| self.water.bind_group(device, queue, &cam, plane, size, &targets.depth));
+        if has_solid_mirror {
+            if let Some(group) = &water_group {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("level planar mirrors"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.color,
+                        depth_slice: None,
+                        resolve_target: has_crystal.then_some(&targets.opaque_resolved),
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &targets.depth,
+                        depth_ops: None,
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.camera.group, &[]);
+                pass.set_bind_group(2, group, &[]);
+                let mut current_cull = None;
+                let mut buffer = None;
+                for &i in &order[split..] {
+                    if !scene.is_solid_mirror_draw(i) {
+                        continue;
+                    }
+                    let d = &scene.draws[i];
+                    if !set_buffer(&mut pass, scene, d, &mut buffer) {
+                        continue;
+                    }
+                    if current_cull != Some(d.cull) {
+                        pass.set_pipeline(self.water.pipeline(d.cull));
+                        current_cull = Some(d.cull);
+                    }
+                    pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                    pass.draw(d.vertices.clone(), 0..1);
+                }
+            }
         }
 
         // Prepare 3D volumetric flames once; when crystals/bubbles are visible,
@@ -643,7 +698,6 @@ impl Renderer {
         }
 
         // blended geometry, water, and 3D volumetric flames over opaque; depth is read-only; resolves into HDR buffer
-        let water_group = has_water.then(|| self.water.bind_group(device, queue, &cam, plane, size, &targets.depth));
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("level blended"),
@@ -663,7 +717,7 @@ impl Renderer {
             let mut buffer = None;
             for &i in &order[split..] {
                 let d = &scene.draws[i];
-                if d.blend == Blend::Crystal {
+                if d.blend == Blend::Crystal || (has_solid_mirror && scene.is_solid_mirror_draw(i)) {
                     continue;
                 }
                 if !set_buffer(&mut pass, scene, d, &mut buffer) {
@@ -760,13 +814,19 @@ fn draw_list(
         if !set_buffer(pass, scene, d, &mut buffer) {
             continue;
         }
-        let blend = if d.blend == Blend::Crystal { Blend::Opaque } else { d.blend };
+        let mat_idx = if mirrored { d.reflection_material.unwrap_or(d.material) } else { d.material };
+        let mat_blend = if mirrored && d.reflection_material.is_some() {
+            scene.materials[mat_idx].blend
+        } else {
+            d.blend
+        };
+        let blend = if mat_blend == Blend::Crystal { Blend::Opaque } else { mat_blend };
         let key = (blend, d.cull, mirrored);
         if current != Some(key) {
             pass.set_pipeline(&pipelines[&key]);
             current = Some(key);
         }
-        pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+        pass.set_bind_group(1, scene.materials[mat_idx].bind_group(time), &[]);
         pass.draw(d.vertices.clone(), 0..1);
     }
 }

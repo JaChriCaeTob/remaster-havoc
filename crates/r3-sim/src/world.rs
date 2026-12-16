@@ -128,6 +128,9 @@ pub struct GameInit {
     /// the character's scene node (e.g. `NIN_m_BouletShadow` in `Swamp_51` starts
     /// with `0x2` = invisible so only its shadow renders, not a duplicate Razoff).
     pub spo_flags: u32,
+    /// `StdGame+0x11 == 1`: re-initialize to initial state/position on `KillPerso`
+    /// (`Rayman3.exe` `0x448f90` -> `0x448bc0(perso, 4)`), keeping `active = true`.
+    pub reinit_on_kill: bool,
 }
 
 impl Default for GameInit {
@@ -142,6 +145,7 @@ impl Default for GameInit {
             custom_bits: 0,
             has_dynamics: true,
             spo_flags: 0,
+            reinit_on_kill: false,
         }
     }
 }
@@ -414,6 +418,10 @@ pub struct Actor {
     pub blend: Option<BlendFrom>,
     /// Its animation ended (or came round) since the last tick.
     pub action_ended: bool,
+    /// State custom bits of the state that just ended on this tick (preserved
+    /// across `state -> rest_loop` chaining so `if (CheckAnimEnd()) { if (IsCurrentStateCustomBitSet(...)) }`
+    /// still observes the completed state's flags, e.g. `CagouSnipe.state39 -> state26`).
+    pub(crate) ended_state_custom_bits: u8,
     /// The user events (by bit) its animation passed this tick, for
     /// `UserEvent_IsSet`, and the channel each happened on.
     pub user_events: u32,
@@ -509,7 +517,10 @@ pub struct Actor {
     /// Current non-virtual sector tracking this actor continuously across
     /// overlapping sector AABBs (`Rayman3.exe` `0x59067b..0x5906f0`).
     pub current_sector: Option<NodeId>,
-    /// What it is put back to when generated.
+    /// `StdGame+0x11 == 1`: non-always actors reset to `start` on `KillPerso`
+    /// instead of becoming inactive (`Wood_50` `LAU_CagouSnipeCRS_01..06`).
+    pub reinit_on_kill: bool,
+    /// What it is put back to when generated or re-initialized.
     start: Start,
 }
 
@@ -517,6 +528,8 @@ pub struct Actor {
 struct Start {
     state: Option<Ptr>,
     custom_bits: u64,
+    transform: Mat4,
+    spo_flags: u32,
 }
 
 impl Actor {
@@ -711,6 +724,13 @@ pub struct World {
     /// Actors rescheduled by `ForcePersoHandling` to run again after the main
     /// mind pass on the current frame.
     pub(crate) deferred_minds: Vec<ActorId>,
+    /// Short timer (seconds) and locked horizontal facing direction after Rayman
+    /// exits a ladder/climbable wall (`rule[69]`/`rule[48]`) into his top-ledge
+    /// mantle hop (`rule[17]` -> `rule[18]`/`rule[2]`/`rule[3]`), steering
+    /// `pad.global` into the ledge while holding up until landing so free-orbit
+    /// camera yaw never sends him sideways or drops him back down the ladder.
+    pub(crate) ladder_mantle_assist: f32,
+    pub(crate) ladder_mantle_dir: Vec3,
 }
 
 impl World {
@@ -803,6 +823,7 @@ impl World {
                 custom_bits: info.custom_bits,
                 has_dynamics: info.dynamics.is_some(),
                 spo_flags: node.flags & 0x03,
+                reinit_on_kill: info.init_type == 1,
             };
             actors.push(ActorInit {
                 active: !inactive,
@@ -958,7 +979,18 @@ impl World {
                     .filter(|(_, a)| !a.template)
                     .map(|(i, a)| (a.node, i))
                     .collect();
-                self.collision.attach_actor_zdr(&c, &actor_of_node);
+                let projectile_pass_actors: HashSet<usize> = self
+                    .actors
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| {
+                        a.model
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case("LAU_mMastercagSnipe"))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                self.collision.attach_actor_zdr(&c, &actor_of_node, &projectile_pass_actors);
                 self.collision.follow_actors(&self.actors);
             }
             Err(e) => log::warn!("{}: no collision: {e}", level.name),
@@ -987,7 +1019,34 @@ impl World {
             if !spheres.is_empty() {
                 actor.body = Some(Body { spheres });
             }
-            let zones = zone_sets.entry(at).or_insert_with(|| Arc::new(ZoneSet::new(&set, &materials))).clone();
+            let mut zones = zone_sets.entry(at).or_insert_with(|| Arc::new(ZoneSet::new(&set, &materials))).clone();
+            // QOL hitbox improvements for `Wood_50` Master Kaag & player-controlled Stomper:
+            // - `LAU_mGenLockMastercag`: enlarge cockpit Shock Rocket target ZDE (2.0 -> 3.8)
+            //   so steered rockets reliably hit instead of grazing past and wasting a cycle.
+            // - `LAU_mGenEcrasement`: enlarge Stomper foot crush ZDE (0.4, r=1.2 -> 1.0, r=2.6)
+            //   to match the giant visual stomper boots when crushing sniper Hoodlums.
+            if actor.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("LAU_mGenLockMastercag")) {
+                let mut custom = (*zones).clone();
+                for z in &mut custom.zones[ZoneKind::Zde as usize] {
+                    for s in z {
+                        if let crate::zones::Shape::Sphere { radius, .. } = s {
+                            *radius = radius.max(3.8);
+                        }
+                    }
+                }
+                zones = Arc::new(custom);
+            } else if actor.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("LAU_mGenEcrasement")) {
+                let mut custom = (*zones).clone();
+                for z in &mut custom.zones[ZoneKind::Zde as usize] {
+                    for s in z {
+                        if let crate::zones::Shape::Sphere { centre, radius, .. } = s {
+                            centre.z = centre.z.max(1.0);
+                            *radius = radius.max(2.6);
+                        }
+                    }
+                }
+                zones = Arc::new(custom);
+            }
             actor.zones = Some(Zones::new(zones));
         }
         self.controls = Controls::new(&level.fix.entry_actions);
@@ -1131,6 +1190,7 @@ impl World {
                 sub_anims: Vec::new(),
                 blend: None,
                 action_ended: false,
+                ended_state_custom_bits: 0,
                 user_events: 0,
                 user_event_channels: [0; 32],
                 action_return: 0,
@@ -1168,7 +1228,13 @@ impl World {
                 active: init.active && !init.template,
                 template: init.template,
                 slot: None,
-                start: Start { state: init.state, custom_bits: init.game.custom_bits },
+                reinit_on_kill: init.game.reinit_on_kill,
+                start: Start {
+                    state: init.state,
+                    custom_bits: init.game.custom_bits,
+                    transform: init.transform,
+                    spo_flags: init.game.spo_flags,
+                },
                 mind,
                 body: None,
                 has_dynamics: init.game.has_dynamics,
@@ -1247,6 +1313,8 @@ impl World {
             current_sector: None,
             static_spos: HashMap::new(),
             deferred_minds: Vec::new(),
+            ladder_mantle_assist: 0.0,
+            ladder_mantle_dir: Vec3::ZERO,
         }
     }
 
@@ -1366,24 +1434,33 @@ impl World {
 
     /// Puts a character back as it starts, playing at `at`.
     fn restart(&mut self, i: ActorId, at: Vec3) {
+        self.clear_sub_animations(i);
         let a = &mut self.actors[i];
         a.active = true;
         a.set_position(at);
         a.speed = Vec3::ZERO;
         a.scale = Vec3::ONE;
-        a.spo_flags = 0;
+        a.spo_flags = a.start.spo_flags;
         a.brain_freq = 1;
         a.brain_tick = 0;
         a.state = a.start.state;
+        a.action_root = a.start.state;
+        a.anim_cycle = 0;
         a.frame = 0.0;
-        a.sub_anims.clear();
+        a.cine_anim = None;
         a.blend = None;
         a.action_ended = false;
+        a.ended_state_custom_bits = 0;
         a.anim_frozen = false;
         a.custom_bits = a.start.custom_bits;
         // the engine's restart puts the hit points back (0x4634b5)
         a.hit_points = a.hit_points_init.0;
+        a.hit_points_max = a.hit_points_init.1;
         a.custom.clear();
+        a.hidden_channels.clear();
+        a.channel_overrides.clear();
+        a.father = None;
+        a.motion = Motion::default();
         a.collider = None;
         a.last_collision_actor = None;
         if let Some(z) = a.zones.as_mut() {
@@ -1396,6 +1473,7 @@ impl World {
             m.vars = m.initial.clone();
             m.rule_wait = None;
             m.reflex_wait = None;
+            m.turns = 0;
             m.switches += 1;
         }
         self.cine.last_ref.remove(&i);
@@ -1463,12 +1541,35 @@ impl World {
         true
     }
 
-    /// Deactivates an actor (`KillPerso` / `DesactivateObject` / `KILL_ON_ANIM_END`).
+    /// Deactivates an actor (`DesactivateObject`): always sets `active = false`
+    /// without re-initializing.
+    pub(crate) fn deactivate_actor(&mut self, a: ActorId) {
+        self.reset_cheap_lists_of(a);
+        self.clear_camera_target_if(a);
+        self.clear_sub_animations(a);
+        self.actors[a].active = false;
+        self.sound.stop_actor(a);
+    }
+
+    /// Destroys an actor (`KillPerso` / `KillPersoAndClearVariable` /
+    /// `DeletePersoFromGame` / `KILL_ON_ANIM_END`). Matches `Rayman3.exe`
+    /// `0x448f90`: non-always actors with `StdGame+0x11 == 1` (`reinit_on_kill`)
+    /// are re-initialized in place (`0x448bc0(perso, 4)`) back to their initial
+    /// transform/mind/state with `active = true` so wave controllers (e.g.
+    /// `Wood_50` `LAU_mGestionSnipers_Wood50`) detect the kill and reuse them.
     pub(crate) fn kill_actor(&mut self, a: ActorId) {
         self.reset_cheap_lists_of(a);
         self.clear_camera_target_if(a);
-        self.actors[a].active = false;
+        self.clear_sub_animations(a);
         self.sound.stop_actor(a);
+        if self.actors[a].slot.is_none() && self.actors[a].reinit_on_kill {
+            let start_tf = self.actors[a].start.transform;
+            self.actors[a].transform = start_tf;
+            let pos = start_tf.w_axis.truncate();
+            self.restart(a, pos);
+        } else {
+            self.actors[a].active = false;
+        }
     }
 
     pub fn ai(&self) -> &Arc<Ai> {
@@ -1487,7 +1588,7 @@ impl World {
         if let Some(initial_ev) = self.sound.pending_initial_sound.take() {
             self.sound.emit_theme_event(initial_ev);
         }
-        self.read_input();
+        self.read_input(dt);
         let frozen_by = self.engine_frozen_by;
         let runs_while_frozen = |actors: &[Actor], a: ActorId| -> bool {
             let Some(owner) = frozen_by else { return true };
@@ -1581,6 +1682,37 @@ impl World {
             }
         }
         if frozen_by.is_none() {
+            // Improve player-controlled Stomper (`Wood_50` `LAU_mMastercagSnipe`)
+            // turning radius ("Wendekreis"): `rule[23]` restricts turns to one-foot
+            // half-stride windows with sluggish 0.96 smoothing. Allow crisp turning
+            // toward the stick throughout player-controlled movement rules (`19/23/27`).
+            if self.pad.force > 10.0 {
+                let dir = Vec3::new(self.pad.global.x, self.pad.global.y, 0.0);
+                if dir.length_squared() > 1e-4 {
+                    for a in 0..self.actors.len() {
+                        if !self.actors[a].active {
+                            continue;
+                        }
+                        if self.actors[a]
+                            .model
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case("LAU_mMastercagSnipe"))
+                            && self.actors[a]
+                                .mind
+                                .as_ref()
+                                .and_then(|m| m.rule)
+                                .and_then(|r| self.ai.behavior_ref(r))
+                                .is_some_and(|b| !b.reflex && matches!(b.index, 19 | 23 | 27))
+                        {
+                            self.actors[a].transform = crate::dynamics::turn_toward(
+                                self.actors[a].transform,
+                                dir,
+                                3.6 * dt,
+                            );
+                        }
+                    }
+                }
+            }
             self.collision.follow(&self.spos);
             self.collision.follow_actors(&self.actors);
             for a in 0..self.actors.len() {
@@ -1597,7 +1729,7 @@ impl World {
 
     /// Which input actions are validated, from what the player holds, and
     /// where the stick is.
-    fn read_input(&mut self) {
+    fn read_input(&mut self, dt: f32) {
         let [x, y] = self.input.stick;
         let force = (x * x + y * y).sqrt().min(1.0) * 100.0;
         let sector = if force < 10.0 {
@@ -1606,7 +1738,26 @@ impl World {
             let ang = (y.atan2(x)).rem_euclid(std::f32::consts::TAU);
             1 + (((ang + std::f32::consts::FRAC_PI_8) / std::f32::consts::FRAC_PI_4) as i32 % 8)
         };
-        self.pad = PadReading { global: self.input.world_stick * 100.0, horizontal: x * 100.0, vertical: y * 100.0, force, true_force: force, rotation: 0.0, sector };
+        let mut global = self.input.world_stick * 100.0;
+        if self.ladder_mantle_assist > 0.0 {
+            self.ladder_mantle_assist = (self.ladder_mantle_assist - dt).max(0.0);
+            let still_mantling = self.main_actor.is_some_and(|m| {
+                let a = &self.actors[m];
+                !a.motion.on_ground
+                    && a.mind
+                        .as_ref()
+                        .and_then(|mind| mind.rule)
+                        .and_then(|r| self.ai.behavior_ref(r))
+                        .is_some_and(|b| !b.reflex && matches!(b.index, 2 | 3 | 17 | 18))
+            });
+            if still_mantling && y > 0.15 && self.ladder_mantle_dir != Vec3::ZERO {
+                global = self.ladder_mantle_dir * force.max(y * 100.0);
+            } else {
+                self.ladder_mantle_assist = 0.0;
+                self.ladder_mantle_dir = Vec3::ZERO;
+            }
+        }
+        self.pad = PadReading { global, horizontal: x * 100.0, vertical: y * 100.0, force, true_force: force, rotation: 0.0, sector };
         self.pad.rotation = self.pad_rotation();
         self.held_before = std::mem::take(&mut self.held_now);
         self.held_now = self.controls.validated(&self.input, &self.input_before, &self.held_before);
@@ -1996,10 +2147,12 @@ impl World {
         }
         let Some(state) = actor.state else {
             actor.action_ended = false;
+            actor.ended_state_custom_bits = 0;
             return;
         };
         let Some(info) = self.states.get(&state).copied() else {
             actor.action_ended = false;
+            actor.ended_state_custom_bits = 0;
             return;
         };
         if info.frames <= 0.0 || actor.anim_frozen {
@@ -2013,6 +2166,7 @@ impl World {
             return;
         }
         actor.action_ended = false;
+        actor.ended_state_custom_bits = 0;
         let before = actor.frame;
         actor.frame += dt * info.speed * actor.anim_rate;
         // how fast the frames it passed move and turn it (states with the animation flag)
@@ -2070,6 +2224,9 @@ impl World {
                 Some(next) if next != state => {
                     let lands_on_loop = self.states.get(&next).is_none_or(|ni| ni.next == Some(next));
                     actor.action_ended = lands_on_loop;
+                    if lands_on_loop {
+                        actor.ended_state_custom_bits = info.custom_bits;
+                    }
                     actor.state = Some(next);
                     actor.frame = 0.0;
                     actor.anim_cycle = 0;

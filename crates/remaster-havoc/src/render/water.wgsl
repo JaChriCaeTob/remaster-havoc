@@ -23,6 +23,10 @@ struct Material {
     water: vec4<f32>,
     // x: wave strength, y: 1.0 acid, z: 1.0 vertical magic mirror portal, w: 1.0 glowing molten lava
     water2: vec4<f32>,
+    wind: vec4<f32>,
+    offset: vec4<f32>,
+    fog_color: vec4<f32>,
+    fog_params: vec4<f32>,
 };
 
 struct Water {
@@ -390,6 +394,36 @@ fn shade_mirror_portal(
     view: vec3<f32>,
     screen_uv: vec2<f32>,
 ) -> vec4<f32> {
+    // Solid polished temple mirror surface (`waves == 0.0`, e.g. `Flash_30` obsidian
+    // mirror floors & mirror wall): crisp, un-rippled planar reflection blended over
+    // the authored polished stone tile so reflection-only platforms read crystal-clear
+    // in both Classic and Modern modes.
+    if (material.water2.x < 0.01) {
+        let base_tex = textureSample(tex0, samp0, in.uv0).rgb * max(in.color.rgb, vec3<f32>(0.38));
+        let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
+        let plane = water.reflect_plane;
+        var reflected = base_tex * 0.55 + vec3<f32>(0.04, 0.07, 0.13);
+        var has_refl = 0.0;
+        if (water.screen.z > 0.0) {
+            let plane_dist = abs(dot(plane.xyz, in.world) - plane.w);
+            if (plane_dist < 2.6) {
+                let sampled = textureSampleLevel(reflection, linear_clamp, clamp(screen_uv, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+                let plane_w = 1.0 - smoothstep(0.4, 2.6, plane_dist);
+                reflected = mix(reflected, sampled * 1.15, plane_w);
+                has_refl = plane_w;
+            }
+        }
+        let refl_w = mix(0.76, 0.94, pow(1.0 - ndv, 1.8)) * max(has_refl, 0.35);
+        var rgb = mix(base_tex * 0.78, reflected, refl_w);
+        if (camera.time.y > 0.5) {
+            let light_dir = normalize(vec3<f32>(0.25, 0.35, 0.90));
+            let spec = pow(max(dot(n_smooth, normalize(light_dir + view)), 0.0), 110.0) * 0.32;
+            rgb += vec3<f32>(0.82, 0.91, 1.0) * spec;
+        }
+        rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
+        return vec4<f32>(rgb, 1.0);
+    }
+
     let m_right = normalize(cross(vec3<f32>(0.0, 0.0, 1.0), n_smooth) + vec3<f32>(1e-4, 0.0, 0.0));
     let m_up = normalize(cross(n_smooth, m_right));
     let mp = vec2<f32>(dot(in.world, m_right), dot(in.world, m_up));
@@ -663,12 +697,16 @@ fn shade_waterfall(
 }
 
 fn fog_amount(world: vec3<f32>) -> f32 {
-    if (camera.fog_color.a == 0.0) {
+    if (material.fog_color.a < -0.5) {
+        return 0.0;
+    }
+    let use_mat = material.fog_color.a > 0.5;
+    if (!use_mat && camera.fog_color.a == 0.0) {
         return 0.0;
     }
     let to_pt = world - camera.eye.xyz;
     let d = length(to_pt);
-    let f = camera.fog;
+    let f = select(camera.fog, material.fog_params, use_mat);
     var t = select(0.0, 1.0, d >= f.x);
     if (f.y > f.x) {
         t = clamp((d - f.x) / (f.y - f.x), 0.0, 1.0);
@@ -687,15 +725,19 @@ fn fog_amount(world: vec3<f32>) -> f32 {
 }
 
 fn fog_tint(world: vec3<f32>) -> vec3<f32> {
-    if (camera.time.y > 0.5 && camera.background.a > 0.5) {
+    let use_mat = material.fog_color.a > 0.5;
+    let base_rgb = select(camera.fog_color.rgb, material.fog_color.rgb, use_mat);
+    let same_zone = !use_mat || length(material.fog_color.rgb - camera.fog_color.rgb) < 0.04;
+    if (camera.time.y > 0.5 && same_zone && camera.background.a > 0.5) {
         let bg_luma = dot(camera.background.rgb, vec3<f32>(0.299, 0.587, 0.114));
         if (bg_luma > 0.04) {
             let d = distance(world, camera.eye.xyz);
-            let far_ref = max(camera.fog.y, 120.0);
-            return mix(camera.fog_color.rgb, camera.background.rgb, smoothstep(far_ref * 0.55, far_ref * 1.15, d) * 0.65);
+            let f = select(camera.fog, material.fog_params, use_mat);
+            let far_ref = max(f.y, 120.0);
+            return mix(base_rgb, camera.background.rgb, smoothstep(far_ref * 0.55, far_ref * 1.15, d) * 0.65);
         }
     }
-    return camera.fog_color.rgb;
+    return base_rgb;
 }
 
 @fragment
@@ -802,7 +844,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let ndv = clamp(dot(normal, view), 0.0, 1.0);
     let fresnel = clamp(0.055 + 0.865 * pow(1.0 - ndv, 4.0), 0.055, 0.92) * edge_soft;
     let refl_dir = reflect(-view, normal);
-    let env_dark = mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5) * 0.65;
+    let use_mat_fog = material.fog_color.a > 0.5;
+    let eff_fog_rgb = select(camera.fog_color.rgb, material.fog_color.rgb, use_mat_fog);
+    let env_dark = select(
+        mix(camera.background.rgb, eff_fog_rgb, camera.fog_color.a * 0.5),
+        eff_fog_rgb,
+        use_mat_fog,
+    ) * 0.65;
     let sky_base = max(env_dark, material.water.rgb * 0.42 + vec3<f32>(0.04, 0.08, 0.14));
     let sky_zenith = sky_base * 0.92 + vec3<f32>(0.08, 0.14, 0.24);
     var reflected = mix(sky_base, sky_zenith, clamp(refl_dir.z * 0.75 + 0.25, 0.0, 1.0));

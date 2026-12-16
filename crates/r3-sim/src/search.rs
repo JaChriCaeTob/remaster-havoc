@@ -108,13 +108,25 @@ impl World {
     /// within the search range.
     pub fn nearest(&self, me: ActorId, mask: u64) -> Option<ActorId> {
         let from = self.actors[me].position();
+        let is_fist = self.actors[me].model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("YAM_Poing"));
         let mut best: Option<(ActorId, f32)> = None;
         for a in 0..self.actors.len() {
             if !self.candidate(me, a, mask) {
                 continue;
             }
             let d = self.actors[a].position().distance(from);
-            if self.in_range(d) && best.is_none_or(|(_, b)| d < b) {
+            // Generous Shock Rocket homing attract radius onto Master Kaag's
+            // cockpit lock (`LAU_mGenLockMastercag`), doubling its 6u lock range
+            // to 12u so steered rockets reliably snap onto the boss instead of
+            // sailing past and wasting a cycle.
+            let range_d = if is_fist
+                && self.actors[a].model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("LAU_mGenLockMastercag"))
+            {
+                d * 0.5
+            } else {
+                d
+            };
+            if self.in_range(range_d) && best.is_none_or(|(_, b)| d < b) {
                 best = Some((a, d));
             }
         }

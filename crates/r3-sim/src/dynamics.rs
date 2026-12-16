@@ -45,7 +45,7 @@ use r3_data::level::character::Mechanics;
 use r3_data::level::collision::flags as surface;
 use r3_data::level::memory::Ptr;
 
-use crate::collide::{CollisionWorld, Contact, Kind};
+use crate::collide::{CollisionWorld, Contact, Kind, GROUND_COS};
 
 /// Bits of a mechanics card's flags (names from raymap).
 pub mod mech {
@@ -358,11 +358,17 @@ impl Move<'_> {
             resolve(self.collision, self.exclude_actor, self.allowed_sectors, step_prev, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
         }
         // walking down a slope or off a small step: stay on the ground
+        let was_slide = motion.report.ground.is_some_and(|g| g.flags & surface::SLIDE != 0);
         if motion.on_ground && report.ground.is_none() && v.z <= 0.0 {
-            let reach = STEP_DOWN + Vec3::new(delta.x, delta.y, 0.0).length() * STEP_DOWN_SLOPE;
+            let slope_reach = if was_slide { 3.5 } else { STEP_DOWN_SLOPE };
+            let reach = STEP_DOWN + Vec3::new(delta.x, delta.y, 0.0).length() * slope_reach;
             if let Some(hit) = self.collision.ray_in_sectors(self.allowed_sectors, centre, centre - Vec3::Z * (radius + reach), true) {
-                if Kind::of(hit.normal) == Kind::Ground && !ignored_surface(hit.flags, pass_grate) && hit.flags & surface::WATER == 0 {
-                    centre.z = hit.point.z + radius;
+                if Kind::of_surface(hit.normal, hit.flags) == Kind::Ground && !ignored_surface(hit.flags, pass_grate) && hit.flags & surface::WATER == 0 {
+                    centre.z = if hit.flags & surface::SLIDE != 0 && hit.normal.z < GROUND_COS {
+                        hit.point.z + radius / hit.normal.z.max(0.25)
+                    } else {
+                        hit.point.z + radius
+                    };
                     report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None, spo: hit.spo });
                     resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
                 }
@@ -408,11 +414,52 @@ impl Move<'_> {
                 }
             }
         }
-        if report.ground.is_some() && v.z < 0.0 {
-            v.z = 0.0;
+        if let Some(ground) = report.ground {
+            if ground.flags & surface::SLIDE != 0 && ground.normal.z < GROUND_COS {
+                // On steep slide chutes, preserve downhill tangent velocity instead
+                // of clamping `v.z = 0` (which makes Rayman detach and stall).
+                let n = ground.normal.normalize_or(Vec3::Z);
+                let into = v.dot(n);
+                if into < 0.0 {
+                    v -= n * into;
+                }
+            } else if v.z < 0.0 {
+                v.z = 0.0;
+            }
         }
         let stood = report.ground.is_some();
-        let new_pos = centre - offset;
+        let mut new_pos = centre - offset;
+        // Ceiling vine / gymnastics traversal (`mech::GYMNASTICS` without `GRAVITY`,
+        // e.g. `rayman.state7`/`state8` in `intro_20`): follow sloped and stepped
+        // `HANGABLE_CEILING` undersides at the actual hand sensor XY (`sphere[1]`,
+        // which `YLT rule[22]` offsets 1u forward in the climb direction) so Rayman's
+        // hand sphere stays continuously in contact with rising ceilings.
+        if flag(mech::GYMNASTICS) && !flag(mech::GRAVITY) {
+            let (hand_world, hand_top) = match body.spheres.get(1) {
+                Some(s) => (
+                    new_pos + transform.transform_vector3(Vec3::new(s.centre.x * scale.x, s.centre.y * scale.y, 0.0)),
+                    (s.centre.z + s.radius) * scale.z,
+                ),
+                None => (new_pos, 2.7),
+            };
+            let cast_up = |xy: Vec3| {
+                self.collision.ray_where_in_sectors(
+                    self.allowed_sectors,
+                    xy + Vec3::Z * 1.2,
+                    xy + Vec3::Z * (hand_top + 2.5),
+                    true,
+                    |f| f & surface::HANGABLE_CEILING != 0 && f & surface::NO_COLLISION == 0,
+                )
+            };
+            let hit = cast_up(hand_world).or_else(|| cast_up(new_pos));
+            if let Some(hit) = hit {
+                if hit.normal.z < -0.2 {
+                    let target_z = hit.point.z - hand_top + 0.14;
+                    let max_step = 14.0 * self.dt;
+                    new_pos.z += (target_z - new_pos.z).clamp(-max_step, max_step);
+                }
+            }
+        }
         transform.w_axis = new_pos.extend(1.0);
         // secondary active ZDM spheres (head/ceiling sensor, hand ledge-grab
         // sensors, climbable wall sensor, swimming depth sensor): report
@@ -438,16 +485,14 @@ impl Move<'_> {
                         }
                         continue;
                     }
-                    match Kind::of(c.push) {
+                    match Kind::of_surface(c.push, c.flags) {
                         Kind::Ground => {
                             if report.ground.is_none() && (c.flags & (surface::GRABBABLE_LEDGE | surface::TRAMPOLINE) != 0 || s.flags & 0x0008 != 0) {
                                 report.ground = Some(Touch::of(c, s.flags));
                             }
                         }
                         Kind::Wall => {
-                            if report.wall.is_none() || (c.flags & surface::CLIMBABLE_WALL != 0 && report.wall.is_some_and(|w| w.flags & surface::CLIMBABLE_WALL == 0)) {
-                                report.wall = Some(Touch::of(c, s.flags));
-                            }
+                            merge_wall_touch(&mut report.wall, c, s.flags);
                         }
                         Kind::Ceiling => {
                             if report.ceiling.is_none() || (c.flags & surface::HANGABLE_CEILING != 0 && report.ceiling.is_some_and(|t| t.flags & surface::HANGABLE_CEILING == 0)) {
@@ -482,6 +527,33 @@ const GRATE_WALL: u16 = surface::WALL | surface::PASS_PROJECTILE;
 
 fn ignored_surface(flags: u16, pass_grate: bool) -> bool {
     flags & surface::NO_COLLISION != 0 || (pass_grate && flags & GRATE_WALL == GRATE_WALL)
+}
+
+const WALL_SPECIAL_MASK: u16 = surface::CLIMBABLE_WALL | surface::WALL | surface::ELECTRIC;
+
+/// Merges a wall contact into `slot`, keeping climbable/ladder bits (`0x48` / `0xc0`)
+/// from being masked by an adjacent plain wall contact on the same tick.
+fn merge_wall_touch(slot: &mut Option<Touch>, c: &Contact, zdm_flags: u16) {
+    match slot {
+        None => *slot = Some(Touch::of(c, zdm_flags)),
+        Some(existing) => {
+            let new_climb = c.flags & surface::CLIMBABLE_WALL != 0;
+            let old_climb = existing.flags & surface::CLIMBABLE_WALL != 0;
+            let new_bits = (c.flags & WALL_SPECIAL_MASK).count_ones();
+            let old_bits = (existing.flags & WALL_SPECIAL_MASK).count_ones();
+            if (new_climb && !old_climb)
+                || (new_climb == old_climb && (new_bits > old_bits || (c.flags != 0 && existing.flags == 0)))
+            {
+                let mut merged = Touch::of(c, zdm_flags);
+                if existing.normal.dot(c.face) > 0.7 {
+                    merged.flags |= existing.flags & WALL_SPECIAL_MASK;
+                }
+                *existing = merged;
+            } else if existing.normal.dot(c.face) > 0.7 {
+                existing.flags |= c.flags & WALL_SPECIAL_MASK;
+            }
+        }
+    }
 }
 
 /// Pushes a sphere out of what it is in, takes away the speed into those
@@ -523,25 +595,43 @@ fn resolve(
             if prev_side < -0.02 || (prev_side < radius * 0.75 && moving_out) {
                 continue;
             }
-            let slot = match Kind::of(c.push) {
-                Kind::Ground => &mut report.ground,
-                Kind::Wall => &mut report.wall,
-                Kind::Ceiling => &mut report.ceiling,
-            };
-            if slot.is_none() || (c.flags != 0 && slot.is_some_and(|t| t.flags == 0)) {
-                *slot = Some(Touch::of(c, zdm_flags));
+            match Kind::of_surface(c.push, c.flags) {
+                Kind::Ground => {
+                    if report.ground.is_none()
+                        || (c.flags & surface::SLIDE != 0 && report.ground.is_some_and(|t| t.flags & surface::SLIDE == 0))
+                        || (c.flags != 0 && report.ground.is_some_and(|t| t.flags == 0))
+                    {
+                        report.ground = Some(Touch::of(c, zdm_flags));
+                    }
+                }
+                Kind::Wall => merge_wall_touch(&mut report.wall, c, zdm_flags),
+                Kind::Ceiling => {
+                    if report.ceiling.is_none() || (c.flags != 0 && report.ceiling.is_some_and(|t| t.flags == 0)) {
+                        report.ceiling = Some(Touch::of(c, zdm_flags));
+                    }
+                }
             }
             if c.depth > 0.0 && deepest.as_ref().is_none_or(|d| c.depth > d.depth) {
                 deepest = Some(*c);
             }
         }
         let Some(c) = deepest else { break };
-        match Kind::of(c.push) {
+        match Kind::of_surface(c.push, c.flags) {
             Kind::Ground => {
-                // ground holds the body up without letting it slide down a slope
-                centre.z += c.depth / c.push.z;
-                if v.z < 0.0 {
-                    v.z = 0.0;
+                if c.push.z < GROUND_COS {
+                    // Steep `SLIDE` chute: push out along the chute normal and
+                    // keep tangent downhill velocity intact.
+                    *centre += c.push * c.depth;
+                    let into = v.dot(c.push);
+                    if into < 0.0 {
+                        *v -= c.push * into;
+                    }
+                } else {
+                    // ground holds the body up without letting it slide down a slope
+                    centre.z += c.depth / c.push.z;
+                    if v.z < 0.0 {
+                        v.z = 0.0;
+                    }
                 }
             }
             Kind::Ceiling => {

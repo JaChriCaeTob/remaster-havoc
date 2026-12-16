@@ -272,6 +272,13 @@ impl World {
             });
         if let Some((impose, own, axes)) = request {
             if impose { &mut motion.imposed } else { &mut motion.proposed }.ask(axes, own);
+            // If an actor was pinned by `FixePositionPerso` earlier on the same
+            // tick (e.g. Rayman releasing a carried plum in `rule[32]` right
+            // before `NIK_mPlum.reflex[1]` calls `ImposeAbsoluteSpeed(JumpImpulsion)`),
+            // a non-zero imposed launch speed releases the pin so the throw fires.
+            if impose && axes.iter().any(|a| a.is_some_and(|v| v.abs() > 1e-4)) {
+                actor.position_fixed = false;
+            }
             return true;
         }
         match name {

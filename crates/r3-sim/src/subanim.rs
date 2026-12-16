@@ -73,6 +73,35 @@ impl World {
         self.sub_infos(a)?.get(index as usize)
     }
 
+    /// Fires on-enter (`enter = true`) or on-exit (`enter = false`) sound events
+    /// attached to sub-animation `index` of actor `a`'s family (e.g.
+    /// `Play_RFb_FistLoaded01` looping charge hum on enter, and
+    /// `Stop_RFr_FistLoading01` / `Stop_RFb_FistLoaded01` on exit).
+    pub(crate) fn emit_sub_anim_edge_sounds(&mut self, a: ActorId, index: u32, enter: bool) {
+        let events: Vec<(u32, i16)> = self
+            .sub_info(a, index)
+            .map(|info| {
+                info.events
+                    .iter()
+                    .filter(|e| if enter { e.is_on_enter() } else { e.is_on_exit() })
+                    .filter_map(|e| e.sound_event().map(|code| (code, e.channel)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (code, channel) in events {
+            self.emit_anim_sound(a, code, channel);
+        }
+    }
+
+    /// Stops all active sub-animations on `a`, emitting their on-exit sound
+    /// events so looping or charging sub-animation sounds never linger.
+    pub(crate) fn clear_sub_animations(&mut self, a: ActorId) {
+        let indices: Vec<u32> = self.actors[a].sub_anims.drain(..).map(|s| s.index).collect();
+        for idx in indices {
+            self.emit_sub_anim_edge_sounds(a, idx, false);
+        }
+    }
+
     /// Moves an actor's sub-animations on by `dt` seconds; fires any user
     /// events and sound events whose frames were crossed, and stops one-shot
     /// sub-animations that reached their end.
@@ -82,6 +111,7 @@ impl World {
         }
         let infos = self.sub_infos(a).cloned();
         let mut sub_sounds: Vec<(u32, i16)> = Vec::new();
+        let mut ended_indices: Vec<u32> = Vec::new();
         let actor = &mut self.actors[a];
         actor.sub_anims.retain_mut(|s| {
             let Some(info) = infos.as_ref().and_then(|i| i.get(s.index as usize)) else { return false };
@@ -112,6 +142,7 @@ impl World {
             }
             if to >= info.frames {
                 if s.once {
+                    ended_indices.push(s.index);
                     return false;
                 }
                 // a new round from its first frame, so that an `EndSubAnim`
@@ -127,6 +158,9 @@ impl World {
         });
         for (event_id, channel) in sub_sounds {
             self.emit_anim_sound(a, event_id, channel);
+        }
+        for idx in ended_indices {
+            self.emit_sub_anim_edge_sounds(a, idx, false);
         }
     }
 
@@ -178,7 +212,11 @@ impl World {
             "StartSubAnimSmooth" => (0.0, arg(3).float()),
             "StartSubAnimSmoothWithFrame" => (arg(3).float(), 3.0),
             "StopSubAnim" => {
+                let before = self.actors[me].sub_anims.len();
                 self.actors[me].sub_anims.retain(|s| s.index != index);
+                if self.actors[me].sub_anims.len() != before {
+                    self.emit_sub_anim_edge_sounds(me, index, false);
+                }
                 return true;
             }
             "EndSubAnim" => {
@@ -204,11 +242,21 @@ impl World {
         let start_frame = frame.clamp(0.0, (info.frames - 1.0).max(0.0));
         let started = SubAnim { index, frame: start_frame, elapsed: 0.0, start_frame, once: arg(2).truthy(), smooth: smooth.max(0.0), a: arg(1).truthy(), bits: 0, cycle: 0 };
         let list = &mut self.actors[me].sub_anims;
-        match list.iter_mut().find(|s| s.index == index) {
+        let restarted = match list.iter_mut().find(|s| s.index == index) {
             // started again: from the frame given, keeping its bits
-            Some(s) => *s = SubAnim { bits: s.bits, ..started },
-            None => list.push(started),
+            Some(s) => {
+                *s = SubAnim { bits: s.bits, ..started };
+                true
+            }
+            None => {
+                list.push(started);
+                false
+            }
+        };
+        if restarted {
+            self.emit_sub_anim_edge_sounds(me, index, false);
         }
+        self.emit_sub_anim_edge_sounds(me, index, true);
         true
     }
 }

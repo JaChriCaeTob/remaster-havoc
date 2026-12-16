@@ -67,6 +67,19 @@ impl Kind {
             Kind::Wall
         }
     }
+
+    /// Classifies a surface taking its material flags into account: authored
+    /// `SLIDE` chutes (e.g. `Flash_30`, ~65°, `normal.z ≈ 0.41`) still count as
+    /// ground so Rayman enters his slide behaviour instead of hitting a wall.
+    pub fn of_surface(normal: Vec3, flags: u16) -> Kind {
+        if normal.z >= GROUND_COS || (flags & flags::SLIDE != 0 && normal.z > 0.15) {
+            Kind::Ground
+        } else if normal.z <= -GROUND_COS {
+            Kind::Ceiling
+        } else {
+            Kind::Wall
+        }
+    }
 }
 
 /// Where a sphere touches (or nearly touches) the level.
@@ -89,7 +102,7 @@ pub struct Contact {
 
 impl Contact {
     pub fn kind(&self) -> Kind {
-        Kind::of(self.face)
+        Kind::of_surface(self.face, self.flags)
     }
 
     pub fn is_water(&self) -> bool {
@@ -259,12 +272,25 @@ impl CollisionWorld {
     }
 
     /// Attaches solid character `ZDR` meshes (`Mic_mCrateToBreak`, `Mic_mBarrel`, etc.)
-    /// mapped by scene `NodeId -> ActorId`.
-    pub fn attach_actor_zdr(&mut self, collision: &Collision, actor_of_node: &HashMap<NodeId, usize>) {
+    /// mapped by scene `NodeId -> ActorId`. Actors listed in `projectile_pass_actors`
+    /// keep solid character collision while letting projectiles (`SPIDER`/`SHOOT`)
+    /// pass through (so Shock Rockets don't detonate prematurely on Master Kaag's
+    /// legs before reaching his cockpit lock).
+    pub fn attach_actor_zdr(
+        &mut self,
+        collision: &Collision,
+        actor_of_node: &HashMap<NodeId, usize>,
+        projectile_pass_actors: &std::collections::HashSet<usize>,
+    ) {
         let mut by_actor: HashMap<usize, Vec<Surface>> = HashMap::new();
         for instance in &collision.actor_instances {
             let Some(&actor) = actor_of_node.get(&instance.node) else { continue };
             let Some(mesh) = collision.meshes.get(&instance.mesh) else { continue };
+            let extra_flags = if projectile_pass_actors.contains(&actor) {
+                flags::WALL | flags::PASS_PROJECTILE
+            } else {
+                0
+            };
             let m = Mat4::from_cols_array_2d(&instance.transform);
             let vertices: Vec<Vec3> = mesh.vertices.iter().map(|v| m.transform_point3(Vec3::from(*v))).collect();
             let list = by_actor.entry(actor).or_default();
@@ -274,7 +300,7 @@ impl CollisionWorld {
                 for (i, t) in group.triangles.iter().enumerate() {
                     let (Some(&a), Some(&b), Some(&c)) = (vertices.get(t[0] as usize), vertices.get(t[1] as usize), vertices.get(t[2] as usize)) else { continue };
                     let Some(normal) = face_normal(a, b, c, group.normals.get(i).map(|n| m.transform_vector3(Vec3::from(*n)))) else { continue };
-                    list.push(Surface { a, b, c, normal, flags: surface_flags, ai_type, spo: None });
+                    list.push(Surface { a, b, c, normal, flags: surface_flags | extra_flags, ai_type, spo: None });
                 }
             }
         }
@@ -440,7 +466,7 @@ impl CollisionWorld {
         self.ray_where_in_sectors(None, from, to, front_only, keep)
     }
 
-    fn ray_where_in_sectors(&self, allowed_sectors: Option<&[NodeId]>, from: Vec3, to: Vec3, front_only: bool, keep: impl Fn(u16) -> bool) -> Option<RayHit> {
+    pub fn ray_where_in_sectors(&self, allowed_sectors: Option<&[NodeId]>, from: Vec3, to: Vec3, front_only: bool, keep: impl Fn(u16) -> bool) -> Option<RayHit> {
         let d = to - from;
         let length = d.length();
         if length < 1e-6 {

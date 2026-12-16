@@ -61,6 +61,12 @@ pub struct CineTrack {
     pub end_comport: Option<Ptr>,
     /// AI reflex (`Comport`) to switch the actor to when the track finishes (`+0x144 != 0`).
     pub end_reflex: Option<Ptr>,
+    /// Clear `custom_bits::NO_AI` when the track finishes (`+0x11C != 0 && +0x11E == 0`;
+    /// `Rayman3.exe` `0x45e9c7..0x45e9e2`).
+    pub restore_ai_on_end: bool,
+    /// Clear `custom_bits::NO_MECHANICS` when the track finishes (`+0x11D != 0 && +0x11F == 0`;
+    /// `Rayman3.exe` `0x45e9e8..0x45ea05`).
+    pub restore_mechanics_on_end: bool,
     /// DARE music/ambiance event attached to this cutscene track (`+0x158`).
     pub music_event: Option<u32>,
     /// Total animation frames in this track.
@@ -132,6 +138,10 @@ fn read_tracks(mem: &Memory, list_at: Ptr) -> Vec<CineTrack> {
         let perso = loose_ptr(mem, t.add(0x10C));
         let end_state = loose_ptr(mem, t.add(0x110));
         let hide_state = loose_ptr(mem, t.add(0x114));
+        let restore_ai_on_end = mem.cursor(t.add(0x11C)).u8().unwrap_or(0) != 0
+            && mem.cursor(t.add(0x11E)).u8().unwrap_or(0) == 0;
+        let restore_mechanics_on_end = mem.cursor(t.add(0x11D)).u8().unwrap_or(0) != 0
+            && mem.cursor(t.add(0x11F)).u8().unwrap_or(0) == 0;
         let ref_node = loose_ptr(mem, t.add(0x124));
         let copy_end_channel = mem.cursor(t.add(0x128)).u8().unwrap_or(0) != 0;
         let end_channel = copy_end_channel.then(|| mem.cursor(t.add(0x12A)).u16().unwrap_or(0));
@@ -157,6 +167,8 @@ fn read_tracks(mem: &Memory, list_at: Ptr) -> Vec<CineTrack> {
                     start_comport,
                     end_comport,
                     end_reflex,
+                    restore_ai_on_end,
+                    restore_mechanics_on_end,
                     music_event,
                     frames,
                     fps: if fps == 0 { 30 } else { fps },

@@ -64,25 +64,34 @@ impl Environment {
     }
 
     fn sector_at(&self, p: Vec3) -> Option<&SectorFog> {
-        let volume = |s: &SectorFog| (s.hi - s.lo).max(Vec3::ZERO).element_product();
+        // Matches `Rayman3.exe` `0x4fff40` (`SECT_fn_p_stFindSectorOfPoint`):
+        // highest priority among containing non-virtual sectors, breaking ties
+        // by minimum distance from `p` to the sector AABB centre `(lo + hi) * 0.5`.
+        let center_dist_sq = |s: &SectorFog| p.distance_squared((s.lo + s.hi) * 0.5);
         let inside = |s: &&SectorFog| !s.is_virtual && p.cmpge(s.lo).all() && p.cmple(s.hi).all();
         self.sectors
             .iter()
             .filter(inside)
-            .max_by(|a, b| a.priority.cmp(&b.priority).then(volume(b).total_cmp(&volume(a))))
+            .max_by(|a, b| a.priority.cmp(&b.priority).then(center_dist_sq(b).total_cmp(&center_dist_sq(a))))
     }
 
     /// Set of sector `NodeId`s visible from `eye` (optionally anchored to the
     /// nearby `player` position when the 3rd-person camera clips slightly outside
-    /// a smaller interior sector's border, e.g. `Swamp_60` Sector 117 cellar).
+    /// a smaller enclosed interior sector's border, e.g. `Swamp_60` Sector 117 cellar).
+    /// Matches `Rayman3.exe` `0x4d05eb..0x4d0668`: draws the active sector and
+    /// its authored `graphic_sectors` without unioning unrelated overlapping
+    /// sectors (such as `moor_19` Sector 98 slicing into underwater tunnel Sector 66).
     /// Returns `None` when outside every sector (free camera high in the sky).
     pub fn visible_sectors(&self, eye: Vec3, player: Option<Vec3>) -> Option<HashSet<NodeId>> {
-        let volume = |s: &SectorFog| (s.hi - s.lo).max(Vec3::ZERO).element_product();
+        let strictly_contains = |outer: &SectorFog, inner: &SectorFog| {
+            inner.lo.cmpge(outer.lo).all() && inner.hi.cmple(outer.hi).all()
+        };
+        let contains = |s: &SectorFog, p: Vec3| p.cmpge(s.lo).all() && p.cmple(s.hi).all();
         let eye_sec = self.sector_at(eye);
         let active = match (eye_sec, player) {
             (Some(es), Some(pp)) if eye.distance(pp) < 18.0 => {
                 if let Some(ps) = self.sector_at(pp) {
-                    if ps.node != es.node && (ps.priority > es.priority || (ps.priority == es.priority && volume(ps) < volume(es))) {
+                    if ps.node != es.node && (ps.priority > es.priority || (ps.priority == es.priority && strictly_contains(es, ps))) {
                         ps
                     } else {
                         es
@@ -103,27 +112,11 @@ impl Environment {
             }
         };
         add_sector(&mut vis, active);
-        let strictly_contains = |outer: &SectorFog, inner: &SectorFog| {
-            inner.lo.cmpge(outer.lo).all() && inner.hi.cmple(outer.hi).all()
-        };
-        // When `eye` lies in a transition overlap between two equal-priority
-        // sibling sectors that do NOT strictly enclose one another (such as
-        // `swamp_83` Sector 148 & Sector 194 at `[-560.8, -53.7, -29.4]`), keep
-        // both visible so neither area disappears into a void. Enclosed rooms
-        // like `Swamp_60` Sector 117 inside Sector 164 remain isolated because
-        // the outer sector strictly encloses the interior room.
-        for other in &self.sectors {
-            if other.is_virtual || other.node == active.node || other.priority != active.priority {
-                continue;
-            }
-            if eye.cmpge(other.lo).all() && eye.cmple(other.hi).all() && !strictly_contains(other, active) {
-                add_sector(&mut vis, other);
-            }
-        }
-        // Similarly, if the nearby player stands in an adjacent equal-priority
-        // sibling sector that does not strictly enclose `active`, include the
-        // player's sector so the terrain directly beneath Rayman never vanishes.
-        if let Some(pp) = player.filter(|pp| eye.distance(*pp) < 18.0) {
+        // If the nearby player has already stepped outside `active` into an
+        // adjacent equal-priority sector that does not strictly enclose
+        // `active`, keep the player's sector visible so the ground beneath
+        // Rayman never vanishes across a doorway threshold.
+        if let Some(pp) = player.filter(|pp| eye.distance(*pp) < 18.0 && !contains(active, *pp)) {
             if let Some(ps) = self.sector_at(pp) {
                 if ps.node != active.node && ps.priority == active.priority && !strictly_contains(ps, active) {
                     add_sector(&mut vis, ps);
@@ -153,12 +146,17 @@ impl Environment {
     }
 
     /// The fog at `eye`: that of the sector containing it, the highest
-    /// priority and then the smallest sector first. Outside every sector with
-    /// fog, the fog of the largest sector (the level's outdoors).
+    /// priority and then closest to sector centre (`0x4fff40`). Outside every
+    /// sector with fog, the fog of the largest sector (the level's outdoors).
     pub fn fog_at(&self, eye: Vec3) -> Option<Fog> {
         let volume = |s: &SectorFog| (s.hi - s.lo).max(Vec3::ZERO).element_product();
-        let inside = |s: &&SectorFog| s.fog.is_some() && eye.cmpge(s.lo).all() && eye.cmple(s.hi).all();
-        let best = self.sectors.iter().filter(inside).max_by(|a, b| a.priority.cmp(&b.priority).then(volume(b).total_cmp(&volume(a))));
+        let center_dist_sq = |s: &SectorFog| eye.distance_squared((s.lo + s.hi) * 0.5);
+        let inside = |s: &&SectorFog| !s.is_virtual && s.fog.is_some() && eye.cmpge(s.lo).all() && eye.cmple(s.hi).all();
+        let best = self
+            .sectors
+            .iter()
+            .filter(inside)
+            .max_by(|a, b| a.priority.cmp(&b.priority).then(center_dist_sq(b).total_cmp(&center_dist_sq(a))));
         best.or_else(|| self.sectors.iter().filter(|s| s.fog.is_some()).max_by(|a, b| volume(a).total_cmp(&volume(b)))).and_then(|s| s.fog)
     }
 }
@@ -223,8 +221,27 @@ mod tests {
         let vis = env
             .visible_sectors(eye, Some(Vec3::new(-563.0, -54.0, -34.0)))
             .expect("swamp_83 overlap eye must be in a sector");
-        assert!(vis.contains(&148), "Sector 148 should be visible");
-        assert!(vis.contains(&194), "overlapping sibling Sector 194 must remain visible at {eye:.1?}");
+        assert!(vis.contains(&194), "center-distance tie-breaker must select Sector 194 at {eye:.1?}");
         assert!(vis.contains(&189), "Sector 194's linked Sector 189 must remain visible");
+    }
+
+    #[test]
+    fn moor_19_underwater_tunnel_culls_celoche_arena_sector_98() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(install::guess)
+            .and_then(|d| install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = Level::load(&dir, "moor_19").unwrap();
+        let sectors = Sector::read_all(&level.memory, &level.scene).unwrap();
+        let env = Environment::new(&sectors);
+        let eye = Vec3::new(178.6, -57.5, -50.1);
+        let vis = env
+            .visible_sectors(eye, Some(Vec3::new(176.0, -58.0, -51.5)))
+            .expect("moor_19 tunnel eye must be in a sector");
+        assert!(vis.contains(&66), "underwater tunnel Sector 66 must be visible");
+        assert!(!vis.contains(&98), "Céloche arena Sector 98 must NOT clip into underwater tunnel Sector 66");
     }
 }

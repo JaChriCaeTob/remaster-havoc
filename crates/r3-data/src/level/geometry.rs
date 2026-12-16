@@ -455,6 +455,14 @@ pub struct Instance {
     pub mesh: Ptr,
     /// Baked lighting per vertex, when the object has it.
     pub colors: Option<Vec<[f32; 4]>>,
+    /// Set when this IPO (or an ancestor Sector) has CPA draw flag bit 23
+    /// (`0x0080_0000`, reflection-only geometry such as `Flash_30`'s mirror-
+    /// revealed invisible platforms or `intro_15` Sector 269 reflection proxies).
+    pub reflection_only: bool,
+    /// Set when this IPO (or an ancestor Sector) has CPA draw flag bit 24
+    /// (`0x0100_0000`, hidden in planar mirror reflections, e.g. `Flash_30`
+    /// Sector 121's jump-through illusory wall `node=122` hiding the exit room).
+    pub no_reflection: bool,
 }
 
 /// All static geometry of a level, ready to draw.
@@ -470,13 +478,19 @@ pub struct StaticGeometry {
 /// Super-object draw flag bit 23 (`0x0080_0000`, stored inverted in the file
 /// and un-inverted in [`super::scene::Node::draw_flags`]): geometry built as a
 /// low-detail proxy solely for planar mirror reflections (such as `intro_15`'s
-/// virtual `Sector 269` overlapping `Sector 158`).
+/// virtual `Sector 269` overlapping `Sector 158`, or `Flash_30`'s invisible
+/// mirror-room platforms).
 const DRAW_FLAG_REFLECTION_ONLY: u32 = 0x0080_0000;
 
-fn is_reflection_only(scene: &Scene, mut id: NodeId) -> bool {
+/// Super-object draw flag bit 24 (`0x0100_0000`): geometry excluded from planar
+/// mirror reflections (such as `Flash_30` Sector 121's illusory jump-through wall
+/// `node=122`, which vanishes in the mirror floor to reveal the secret exit).
+const DRAW_FLAG_NO_REFLECTION: u32 = 0x0100_0000;
+
+fn ancestor_has_draw_flag(scene: &Scene, mut id: NodeId, flag: u32) -> bool {
     for _ in 0..64 {
         let n = &scene.nodes[id];
-        if n.draw_flags != !0 && n.draw_flags & DRAW_FLAG_REFLECTION_ONLY != 0 {
+        if n.draw_flags != !0 && n.draw_flags & flag != 0 {
             return true;
         }
         match n.parent {
@@ -489,7 +503,7 @@ fn is_reflection_only(scene: &Scene, mut id: NodeId) -> bool {
 
 impl StaticGeometry {
     /// Reads every static object (IPO) in the level's scene graph, with the
-    /// most detailed LOD of each, excluding reflection-only proxy sectors.
+    /// most detailed LOD of each, tagging reflection-only and no-reflection draws.
     pub fn read(level: &Level) -> Result<StaticGeometry> {
         let mem = &level.memory;
         let mut out = StaticGeometry::default();
@@ -497,9 +511,8 @@ impl StaticGeometry {
             if !matches!(node.kind, NodeKind::Ipo | NodeKind::Ipo2) {
                 continue;
             }
-            if is_reflection_only(&level.scene, id) {
-                continue;
-            }
+            let reflection_only = ancestor_has_draw_flag(&level.scene, id, DRAW_FLAG_REFLECTION_ONLY);
+            let no_reflection = ancestor_has_draw_flag(&level.scene, id, DRAW_FLAG_NO_REFLECTION);
             let Some(data) = node.data else { continue };
             let mut ipo = mem.cursor(data);
             let physical = ipo.ptr()?;
@@ -535,19 +548,33 @@ impl StaticGeometry {
             };
             let vertex_count = out.meshes[&mesh_at].vertices.len();
             let colors = colors.filter(|c| c.len() >= vertex_count);
-            out.instances.push(Instance { node: id, transform: level.scene.world_transform(id), mesh: mesh_at, colors });
+            out.instances.push(Instance {
+                node: id,
+                transform: level.scene.world_transform(id),
+                mesh: mesh_at,
+                colors,
+                reflection_only,
+                no_reflection,
+            });
         }
         Ok(out)
     }
 
     pub fn triangle_count(&self) -> usize {
-        self.instances.iter().map(|i| self.meshes[&i.mesh].parts.iter().map(|p| p.triangles.len()).sum::<usize>()).sum()
+        self.instances
+            .iter()
+            .filter(|i| !i.reflection_only)
+            .map(|i| self.meshes[&i.mesh].parts.iter().map(|p| p.triangles.len()).sum::<usize>())
+            .sum()
     }
 
     /// The bounds of all instances' vertices in world space.
     pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {
         let mut b: Option<([f32; 3], [f32; 3])> = None;
         for inst in &self.instances {
+            if inst.reflection_only {
+                continue;
+            }
             for v in &self.meshes[&inst.mesh].vertices {
                 let p = transform_point(&inst.transform, *v);
                 let (lo, hi) = b.get_or_insert((p, p));

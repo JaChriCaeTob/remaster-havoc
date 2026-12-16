@@ -2271,3 +2271,647 @@ fn moor_19_celoche_fish_standoff_and_guided_torpedo_damages_boss() {
         world.actors[celo].hit_points
     );
 }
+
+#[test]
+fn flash_30_steep_slide_chute_glides_without_sticking() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "flash_30").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+    let ray = world.main_actor.unwrap();
+    // Wait until level-entry arrival (`rule[61]`) finishes and Rayman has control.
+    for _ in 0..360 {
+        world.step(1.0 / 60.0);
+        if world.actors[ray]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| ai.behavior_ref(r))
+            .is_some_and(|b| !b.reflex && matches!(b.index, 0 | 1 | 2))
+            && world.clock.frame > 30
+        {
+            break;
+        }
+    }
+    // Locate a steep (~65°) SLIDE triangle near the user's screenshot (155.5, -359.1, -107.8).
+    let col = r3_data::level::collision::Collision::read(&level).unwrap();
+    let ref_pt = glam::Vec3::new(155.5, -359.1, -107.8);
+    let mut best_tri: Option<(glam::Vec3, glam::Vec3, f32)> = None;
+    for inst in &col.instances {
+        let Some(mesh) = col.meshes.get(&inst.mesh) else { continue };
+        let m = glam::Mat4::from_cols_array_2d(&inst.transform);
+        for g in &mesh.triangles {
+            let flags = g.material.and_then(|p| col.materials.get(&p)).and_then(|mt| mt.collide).map_or(0, |c| c.flags);
+            if flags & r3_data::level::collision::flags::SLIDE == 0 {
+                continue;
+            }
+            for (ti, t) in g.triangles.iter().enumerate() {
+                let a = m.transform_point3(glam::Vec3::from(mesh.vertices[t[0] as usize]));
+                let b = m.transform_point3(glam::Vec3::from(mesh.vertices[t[1] as usize]));
+                let c = m.transform_point3(glam::Vec3::from(mesh.vertices[t[2] as usize]));
+                let n = g
+                    .normals
+                    .get(ti)
+                    .map(|v| m.transform_vector3(glam::Vec3::from(*v)).normalize_or_zero())
+                    .unwrap_or_else(|| (b - a).cross(c - a).normalize_or_zero());
+                if n.z > 0.2 && n.z < 0.7 {
+                    let mid = (a + b + c) / 3.0;
+                    let d = mid.distance(ref_pt);
+                    if best_tri.is_none_or(|(_, _, bd)| d < bd) {
+                        best_tri = Some((mid, n, d));
+                    }
+                }
+            }
+        }
+    }
+    let (mid, n, _) = best_tri.expect("Flash_30 must have a steep SLIDE chute triangle");
+    let drop_pt = mid + n * 0.9;
+    world.actors[ray].set_position(drop_pt);
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[ray].speed = glam::Vec3::ZERO;
+
+    let mut entered_slide_rule = false;
+    let mut saw_slide_ground = false;
+    let mut rules_seen = Vec::new();
+    for _ in 0..150 {
+        world.step(1.0 / 60.0);
+        if world.actors[ray]
+            .motion
+            .report
+            .ground
+            .is_some_and(|g| g.flags & r3_data::level::collision::flags::SLIDE != 0)
+        {
+            saw_slide_ground = true;
+        }
+        if let Some(r) = world.actors[ray].mind.as_ref().and_then(|m| m.rule) {
+            if let Some(b) = ai.behavior_ref(r) {
+                if !b.reflex {
+                    if rules_seen.last() != Some(&b.index) {
+                        rules_seen.push(b.index);
+                    }
+                    if b.index == 29 {
+                        entered_slide_rule = true;
+                    }
+                }
+            }
+        }
+    }
+    let end = world.actors[ray].position();
+    assert!(saw_slide_ground, "Rayman must register ground contact on Flash_30's steep SLIDE chute (mid={mid:.1?}, n={n:.2?}, end={end:.1?}, rules={rules_seen:?})");
+    assert!(entered_slide_rule, "Rayman must enter YLT_RaymanModel.rule[29] slide state on Flash_30 chute (rules={rules_seen:?}, start={drop_pt:.1?}, end={end:.1?})");
+    assert!(
+        drop_pt.z - end.z > 4.0,
+        "Rayman must glide smoothly down the steep chute instead of sticking (start z={:.2}, end z={:.2}, rules={rules_seen:?})",
+        drop_pt.z,
+        end.z
+    );
+}
+
+#[test]
+fn intro_15_cutscene_restores_ai_and_kills_boat_hoodlums() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "intro_15").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai, &chars);
+    let b1 = world.find("FRG_BaffeSimple_01").expect("FRG_BaffeSimple_01");
+    let b2 = world.find("FRG_BaffeSimple_02").expect("FRG_BaffeSimple_02");
+    for _ in 0..20 {
+        world.step(1.0 / 60.0);
+    }
+    // Start and complete `cine_intro15_03c`, whose end_comport switches both
+    // boat Hoodlums to `ODA_mBaffeSimple.rule[6]` (`KillPerso(Me)`).
+    world.start_cine("cine_intro15_03c");
+    assert!(world.cine.is_playing("cine_intro15_03c"));
+    world.end_cine("cine_intro15_03c");
+    for _ in 0..10 {
+        world.step(1.0 / 60.0);
+    }
+    assert!(
+        !world.actors[b1].active && !world.actors[b2].active,
+        "FRG_BaffeSimple_01 & 02 must be killed after cine_intro15_03c ends (active={}, {})",
+        world.actors[b1].active,
+        world.actors[b2].active
+    );
+}
+
+#[test]
+fn intro_20_overhead_ceiling_vine_climbs_to_end() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "intro_20").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+    let ray = world.main_actor.unwrap();
+    for _ in 0..360 {
+        world.step(1.0 / 60.0);
+        if world.actors[ray]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| ai.behavior_ref(r))
+            .is_some_and(|b| !b.reflex && matches!(b.index, 0 | 1 | 2))
+            && world.clock.frame > 30
+        {
+            break;
+        }
+    }
+    let col = r3_data::level::collision::Collision::read(&level).unwrap();
+    let mut vine_pts = Vec::new();
+    for inst in &col.instances {
+        let Some(mesh) = col.meshes.get(&inst.mesh) else { continue };
+        let m = glam::Mat4::from_cols_array_2d(&inst.transform);
+        for g in &mesh.triangles {
+            let flags = g.material.and_then(|p| col.materials.get(&p)).and_then(|mt| mt.collide).map_or(0, |c| c.flags);
+            if flags & r3_data::level::collision::flags::HANGABLE_CEILING == 0 {
+                continue;
+            }
+            for (ti, t) in g.triangles.iter().enumerate() {
+                let a = m.transform_point3(glam::Vec3::from(mesh.vertices[t[0] as usize]));
+                let b = m.transform_point3(glam::Vec3::from(mesh.vertices[t[1] as usize]));
+                let c = m.transform_point3(glam::Vec3::from(mesh.vertices[t[2] as usize]));
+                let n = g
+                    .normals
+                    .get(ti)
+                    .map(|v| m.transform_vector3(glam::Vec3::from(*v)).normalize_or_zero())
+                    .unwrap_or_else(|| (b - a).cross(c - a).normalize_or_zero());
+                if n.z < -0.2 {
+                    let mid = (a + b + c) / 3.0;
+                    if (mid.x - (-153.8)).abs() < 25.0 && (mid.y - 80.0).abs() < 30.0 {
+                        vine_pts.push(mid);
+                    }
+                }
+            }
+        }
+    }
+    assert!(!vine_pts.is_empty(), "intro_20 must have HANGABLE_CEILING vine near (-153.8, 80)");
+    // Follow the actual curved `intro_20` ceiling vine centerline around the rock
+    // notch at y≈82 (`(-158.5, 92) -> (-158.5, 81.5) -> (-160.2, 77.5) -> (-162.8, 74) -> (-163.0, 64)`).
+    let waypoints = [
+        glam::Vec2::new(-158.5, 81.5),
+        glam::Vec2::new(-160.2, 77.5),
+        glam::Vec2::new(-162.8, 74.0),
+        glam::Vec2::new(-163.0, 64.0),
+    ];
+    let start_xy = glam::Vec2::new(-158.5, 92.0);
+    let target_xy = *waypoints.last().unwrap();
+    let dir0 = (waypoints[0] - start_xy).normalize().extend(0.0);
+    let vine_hit = world
+        .collision
+        .ray_where(
+            glam::Vec3::new(start_xy.x, start_xy.y, 74.0),
+            glam::Vec3::new(start_xy.x, start_xy.y, 84.0),
+            true,
+            |f| f & r3_data::level::collision::flags::HANGABLE_CEILING != 0,
+        )
+        .expect("ray hit under vine start");
+    let ray_model = world.actors[ray].mind.as_ref().unwrap().model;
+    let r3 = ai.models[&ray_model].rules[3].at;
+    world.change_comport(ray, Some(Some(r3)), None);
+    world.actors[ray].set_position(glam::Vec3::new(start_xy.x, start_xy.y, vine_hit.point.z - 2.65));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[ray].face(dir0);
+    world.actors[ray].speed = glam::Vec3::new(0.0, 0.0, 1.0);
+    world.input.stick = [0.0, 1.0];
+    world.input.world_stick = dir0;
+
+    let mut climbed_z_max = f32::MIN;
+    let mut best_dist_to_end = f32::MAX;
+    let mut wp_idx = 0usize;
+    for _ in 0..600 {
+        let p = world.actors[ray].position();
+        if wp_idx + 1 < waypoints.len() && (p.truncate() - waypoints[wp_idx]).length() < 1.2 {
+            wp_idx += 1;
+        }
+        let aim = (waypoints[wp_idx] - p.truncate()).normalize_or_zero().extend(0.0);
+        if aim != glam::Vec3::ZERO {
+            world.input.world_stick = aim;
+        }
+        world.step(1.0 / 60.0);
+        let p = world.actors[ray].position();
+        climbed_z_max = climbed_z_max.max(p.z);
+        best_dist_to_end = best_dist_to_end.min((p.truncate() - target_xy).length());
+    }
+    assert!(
+        best_dist_to_end < 2.0 && climbed_z_max > 79.8,
+        "Rayman must climb the rising intro_20 ceiling vine all the way to its high end (max_z={climbed_z_max:.2}, best_dist={best_dist_to_end:.2}, cur={:.1?})",
+        world.actors[ray].position()
+    );
+}
+
+#[test]
+fn wood_19_sideways_camera_ladder_top_vaults_onto_ledge() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "wood_19").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+    let ray = world.main_actor.unwrap();
+    for _ in 0..360 {
+        world.step(1.0 / 60.0);
+        if world.actors[ray]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| ai.behavior_ref(r))
+            .is_some_and(|b| !b.reflex && matches!(b.index, 0 | 1 | 2))
+            && world.clock.frame > 30
+        {
+            break;
+        }
+    }
+    let col = r3_data::level::collision::Collision::read(&level).unwrap();
+    let ladder_mask = r3_data::level::collision::flags::CLIMBABLE_WALL | r3_data::level::collision::flags::WALL;
+    let mut ladder_hit: Option<(glam::Vec3, glam::Vec3, f32)> = None;
+    for inst in &col.instances {
+        let Some(mesh) = col.meshes.get(&inst.mesh) else { continue };
+        let m = glam::Mat4::from_cols_array_2d(&inst.transform);
+        for g in &mesh.triangles {
+            let flags = g.material.and_then(|p| col.materials.get(&p)).and_then(|mt| mt.collide).map_or(0, |c| c.flags);
+            if flags & ladder_mask != ladder_mask {
+                continue;
+            }
+            for (ti, t) in g.triangles.iter().enumerate() {
+                let a = m.transform_point3(glam::Vec3::from(mesh.vertices[t[0] as usize]));
+                let b = m.transform_point3(glam::Vec3::from(mesh.vertices[t[1] as usize]));
+                let c = m.transform_point3(glam::Vec3::from(mesh.vertices[t[2] as usize]));
+                let n = g
+                    .normals
+                    .get(ti)
+                    .map(|v| m.transform_vector3(glam::Vec3::from(*v)).normalize_or_zero())
+                    .unwrap_or_else(|| (b - a).cross(c - a).normalize_or_zero());
+                if n.z.abs() < 0.3 {
+                    let mid = (a + b + c) / 3.0;
+                    if ladder_hit.is_none_or(|(_, _, hi)| mid.z > hi) {
+                        ladder_hit = Some((mid, n, mid.z));
+                    }
+                }
+            }
+        }
+    }
+    let (top_mid, normal, top_z) = ladder_hit.expect("wood_19 must have a climbable ladder");
+    let into_wall = glam::Vec3::new(-normal.x, -normal.y, 0.0).normalize();
+    let sideways = glam::Vec3::new(-into_wall.y, into_wall.x, 0.0);
+    // Start in air (`rule[3]`) 3.5u below the top of the ladder facing into it so
+    // Rayman immediately latches onto `rule[69]`, then rotate camera/world_stick
+    // 90° sideways while climbing up to the top ledge!
+    let ray_model = world.actors[ray].mind.as_ref().unwrap().model;
+    let r3 = ai.models[&ray_model].rules[3].at;
+    world.change_comport(ray, Some(Some(r3)), None);
+    let start_pos = glam::Vec3::new(top_mid.x + normal.x * 0.85, top_mid.y + normal.y * 0.85, top_z - 3.5);
+    world.actors[ray].set_position(start_pos);
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[ray].face(into_wall);
+    world.input.stick = [0.0, 1.0];
+    world.input.world_stick = into_wall;
+
+    let mut climbed = false;
+    let mut landed_on_top = false;
+    let mut max_z = start_pos.z;
+    // Remove ladder debug print now that it passes!
+    for _ in 0..240 {
+        let on_ladder = world.actors[ray]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| ai.behavior_ref(r))
+            .is_some_and(|b| !b.reflex && matches!(b.index, 48 | 69));
+        if on_ladder {
+            climbed = true;
+            world.input.world_stick = sideways;
+        }
+        world.step(1.0 / 60.0);
+        let p = world.actors[ray].position();
+        max_z = max_z.max(p.z);
+        if climbed && !on_ladder && world.actors[ray].motion.on_ground && p.z >= top_z {
+            landed_on_top = true;
+            world.input.stick = [0.0, 0.0];
+            world.input.world_stick = glam::Vec3::ZERO;
+        }
+    }
+    let end_pos = world.actors[ray].position();
+    assert!(climbed, "Rayman must grab the wood_19 ladder (max_z={max_z:.2}, end={end_pos:.2?})");
+    assert!(
+        landed_on_top && end_pos.z >= top_z,
+        "Rayman must vault onto and stand on the top ledge of the ladder even with a sideways camera (top_z={top_z:.2}, max_z={max_z:.2}, landed={landed_on_top}, end={end_pos:.2?})"
+    );
+}
+
+#[test]
+fn wood_10_fist_charge_loops_loaded_sound_and_stops_on_release() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "wood_10").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+    let ray = world.main_actor.unwrap();
+    // Wait until level-entry arrival (`rule[61]`) finishes!
+    for _ in 0..360 {
+        world.step(1.0 / 60.0);
+        if world.clock.frame > 40
+            && world.cine.active_names().is_empty()
+            && world.actors[ray]
+                .mind
+                .as_ref()
+                .and_then(|m| m.rule)
+                .and_then(|r| ai.behavior_ref(r))
+                .is_some_and(|b| !b.reflex && matches!(b.index, 0 | 1 | 2))
+        {
+            break;
+        }
+    }
+    let shoot_key = world.controls.key_for("Action_Tirer").or_else(|| world.controls.key_for("Key_Tirer")).unwrap();
+    let mut saw_loading = false;
+    let mut saw_loaded_loop = false;
+    let mut saw_stop_loading = false;
+    let mut saw_stop_loaded = false;
+    let mut all_events = Vec::new();
+    let mut sub_history = Vec::new();
+
+    // Hold Shoot for 4s (240 frames) so wind-up (`sub_anim[3]`, 120f @ 60fps = 2s)
+    // transitions into full-charge hold (`sub_anim[4]`).
+    world.sound.take_commands();
+    world.input.keys.insert(shoot_key);
+    for _ in 0..240 {
+        world.step(1.0 / 60.0);
+        let cur_subs: Vec<u32> = world.actors[ray].sub_anims.iter().map(|s| s.index).collect();
+        if sub_history.last() != Some(&cur_subs) {
+            sub_history.push(cur_subs);
+        }
+        for cmd in world.sound.take_commands() {
+            if let r3_sim::SoundCommand::Play { event_id, .. } = cmd {
+                all_events.push(event_id);
+                match event_id {
+                    0x003f_0019 => saw_loading = true,
+                    0x003f_001a => saw_loaded_loop = true,
+                    0x003f_001c => saw_stop_loading = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Release Shoot to fire the charged fist: Stop_RFb_FistLoaded01 must emit.
+    world.input.keys.remove(&shoot_key);
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+        for cmd in world.sound.take_commands() {
+            if let r3_sim::SoundCommand::Play { event_id, .. } = cmd {
+                all_events.push(event_id);
+                match event_id {
+                    0x003f_001b => saw_stop_loaded = true,
+                    0x003f_001c => saw_stop_loading = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(saw_loading, "Charging fist must emit Play_RFr_FistLoading01 (0x3f0019); subs={sub_history:?}");
+    assert!(saw_stop_loading, "Wind-up sub-anim exit must emit Stop_RFr_FistLoading01 (0x3f001c); subs={sub_history:?}");
+    assert!(saw_loaded_loop, "Full-charge hold sub-anim enter must emit looping Play_RFb_FistLoaded01 (0x3f001a); subs={sub_history:?}, events={all_events:#x?}");
+    assert!(saw_stop_loaded, "Releasing charged fist must emit Stop_RFb_FistLoaded01 (0x3f001b); subs={sub_history:?}");
+}
+
+#[test]
+fn wood_10_plum_throw_launches_toward_magnet() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "wood_10").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+    let ray = world.main_actor.unwrap();
+    let plum = world.find("BEN_Laprune").expect("Wood_10 BEN_Laprune");
+    let magnet = world.find("BEN_plum_magnet").expect("Wood_10 BEN_plum_magnet");
+    for _ in 0..360 {
+        world.step(1.0 / 60.0);
+        if world.clock.frame > 40
+            && world.cine.active_names().is_empty()
+            && world.actors[ray]
+                .mind
+                .as_ref()
+                .and_then(|m| m.rule)
+                .and_then(|r| ai.behavior_ref(r))
+                .is_some_and(|b| !b.reflex && matches!(b.index, 0 | 1 | 2))
+        {
+            break;
+        }
+    }
+    let mpos = world.actors[magnet].position();
+    // Knock the hanging plum (`rule[3]`) down by sending it a fist hit collider
+    // (same as Rayman punching it off the tree branch!), then wait for it to land.
+    let plum_pos0 = world.actors[plum].position();
+    let plum_ground = world
+        .collision
+        .ray(glam::Vec3::new(mpos.x - 8.0, mpos.y - 4.0, mpos.z + 5.0), glam::Vec3::new(mpos.x - 8.0, mpos.y - 4.0, mpos.z - 25.0), true)
+        .map(|h| h.point + glam::Vec3::Z * 0.8)
+        .unwrap_or(plum_pos0);
+    // Put Rayman right into carrying the grounded plum (`YLT rule[32]` with `?_176 = plum`,
+    // `NIK_mPlum rule[3]` + `reflex[1]` + `bit 56 = 1`), wait 15 ticks so Rayman is
+    // holding it steadily facing `BEN_plum_magnet`, then press Shoot (`Action_Tirer`)
+    // to throw it and verify the same-tick `FixePositionPerso` + `ImposeAbsoluteSpeed(JumpImpulsion)`
+    // launches the plum cleanly toward the magnet instead of dropping it!
+    let plum_ptr = world.actors[plum].data;
+    let plum_model = world.actors[plum].mind.as_ref().unwrap().model;
+    let plum_ref1 = ai.models[&plum_model].reflexes[1].at;
+    let ray_model = world.actors[ray].mind.as_ref().unwrap().model;
+    let carry_rule = ai.models[&ray_model].rules[32].at;
+    let plum_r3 = ai.models[&plum_model].rules[3].at;
+    world.actors[plum].custom_bits &= !(1u64 << 13 | 1u64 << 15 | 1u64 << 16);
+    world.actors[plum].custom_bits |= 1u64 << 55;
+    world.change_comport(plum, Some(Some(plum_r3)), Some(Some(plum_ref1)));
+    let ppos = plum_ground;
+    let to_mag = (mpos - ppos).truncate().normalize().extend(0.0);
+    world.actors[ray].set_position(ppos);
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[ray].face(to_mag);
+    if let Some(m) = world.actors[ray].mind.as_mut() {
+        m.vars[167] = r3_sim::Value::Ptr(Some(plum_ptr));
+    }
+    world.change_comport(ray, Some(Some(carry_rule)), None);
+    let shoot_key = world.controls.key_for("Action_Tirer").or_else(|| world.controls.key_for("Key_Tirer")).unwrap();
+    for _ in 0..25 {
+        world.step(1.0 / 60.0);
+    }
+    let start_plum = world.actors[plum].position();
+    world.input.keys.insert(shoot_key);
+    world.step(1.0 / 60.0);
+    world.step(1.0 / 60.0);
+    world.input.keys.remove(&shoot_key);
+    let mut max_speed = 0.0f32;
+    let mut min_dist_to_mag = start_plum.distance(mpos);
+    for _ in 0..120 {
+        world.step(1.0 / 60.0);
+        max_speed = max_speed.max(world.actors[plum].speed.length());
+        min_dist_to_mag = min_dist_to_mag.min(world.actors[plum].position().distance(mpos));
+    }
+    assert!(
+        max_speed > 5.0,
+        "Throwing carried plum must impart real launch velocity instead of dropping (max_speed={max_speed:.2}, ray_rule={:?}, plum_rule={:?})",
+        world.actors[ray].mind.as_ref().and_then(|m| m.rule).and_then(|r| ai.behavior_ref(r)),
+        world.actors[plum].mind.as_ref().and_then(|m| m.rule).and_then(|r| ai.behavior_ref(r)),
+    );
+    assert!(
+        min_dist_to_mag < start_plum.distance(mpos) - 2.0,
+        "Thrown plum must travel toward BEN_plum_magnet (start_d={:.2}, min_d={min_dist_to_mag:.2})",
+        start_plum.distance(mpos)
+    );
+}
+
+#[test]
+fn wood_50_boss_rocket_hitbox_stomper_qol_and_wave2_progression() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "wood_50").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+
+    let lock = world.find("LAU_mGenLockMastercag_I1").expect("LAU_mGenLockMastercag_I1");
+    let lock_r = world.actors[lock]
+        .zones
+        .as_ref()
+        .unwrap()
+        .set
+        .zones[r3_data::level::collision::ZoneKind::Zde as usize]
+        .iter()
+        .flatten()
+        .filter_map(|s| match *s {
+            r3_sim::zones::Shape::Sphere { radius, .. } => Some(radius),
+            _ => None,
+        })
+        .fold(0.0f32, f32::max);
+    assert!(lock_r >= 3.8, "Master Kaag cockpit lock ZDE radius should be enlarged (>= 3.8, got {lock_r})");
+
+    let stomp = world.find("LAU_mGenEcrasement_I1").expect("LAU_mGenEcrasement_I1");
+    let stomp_r = world.actors[stomp]
+        .zones
+        .as_ref()
+        .unwrap()
+        .set
+        .zones[r3_data::level::collision::ZoneKind::Zde as usize]
+        .iter()
+        .flatten()
+        .filter_map(|s| match *s {
+            r3_sim::zones::Shape::Sphere { radius, .. } => Some(radius),
+            _ => None,
+        })
+        .fold(0.0f32, f32::max);
+    assert!(stomp_r >= 2.6, "Stomper foot crush ZDE radius should be enlarged (>= 2.6, got {stomp_r})");
+
+    let boss = world.find("LAU_mMastercagSnipe_I1").expect("LAU_mMastercagSnipe_I1");
+    assert!(!world.actors[boss].reinit_on_kill, "LAU_mMastercagSnipe_I1 must have reinit_on_kill = false");
+    let snipers: Vec<usize> = (1..=6)
+        .map(|i| world.find(&format!("LAU_CagouSnipeCRS_0{i}")).expect("sniper"))
+        .collect();
+    for &s in &snipers {
+        assert!(world.actors[s].reinit_on_kill, "Wood_50 sniper {} must have reinit_on_kill = true", world.actors[s].name);
+    }
+
+    let mgr = world
+        .actors
+        .iter()
+        .position(|a| a.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("LAU_mGestionSnipers_Wood50")))
+        .expect("LAU_mGestionSnipers_Wood50");
+    // Step 30 ticks so `GestionSnipers.rule[0]` initializes `?_7`/`?_8`/`?_9`/`?_10`
+    // and sleeps in `rule[1]`, then trigger Wave 1 exactly as `LAU_mMastercagSnipe`
+    // does (clear `NO_AI` bit 17 and set bit 33).
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+    }
+    world.actors[mgr].custom_bits &= !(1u64 << 16);
+    world.actors[mgr].custom_bits |= 1u64 << 32;
+    world.actors[boss].custom_bits |= 1u64 << 32;
+    for _ in 0..420 {
+        world.step(1.0 / 60.0);
+    }
+    let cur_rule_idx = |w: &World, a: usize| {
+        w.actors[a]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| ai.behavior_ref(r))
+            .map(|b| b.index)
+    };
+    assert_eq!(cur_rule_idx(&world, mgr), Some(2), "Wave manager must enter rule[2] (Wave 1 active)");
+
+    // Repeatedly stomp active arena snipers (`KillPerso(Me)` -> reinit back to start
+    // pos with `active = true`) until Wave 1 finishes and `?_36` (wave counter)
+    // advances from 0 to >= 1 (Wave 2)!
+    // Find the lethal death state of `LAU_CagouSnipeCRS` (`state[44]`, state custom bit `0x1`,
+    // which `rule[12]` checks before calling `KillPerso(Me)`).
+    let sniper_ch = chars
+        .characters
+        .iter()
+        .find(|c| c.node == world.actors[snipers[0]].node)
+        .expect("sniper character");
+    let lethal_state = sniper_ch
+        .states
+        .iter()
+        .find(|(_, st)| st.index == 44)
+        .map(|(&ptr, _)| ptr)
+        .expect("CagouSnipeCRS state 44");
+
+    let ray = world.main_actor.unwrap();
+    let mut wave_num = 0;
+    for _round in 0..20 {
+        let rpos = world.actors[ray].position();
+        for &s in &snipers {
+            if world.actors[s].active && (world.actors[s].custom_bits & (1u64 << 16) == 0) {
+                // Place the deployed sniper inside the arena near Rayman (within
+                // `too_far` and > 2u from its hidden spawn spot), then trigger its
+                // lethal death rule[12] (`KillPerso(Me)` -> `reinit_on_kill`).
+                world.actors[s].set_position(rpos + glam::Vec3::new(5.0, 0.0, 0.0));
+                world.step(1.0 / 60.0);
+                if let Some(m) = world.actors[s].mind.as_mut() {
+                    if let Some(v) = m.vars.get_mut(7) {
+                        *v = r3_sim::Value::Ptr(Some(lethal_state));
+                    }
+                    if let Some(v) = m.vars.get_mut(11) {
+                        *v = r3_sim::Value::Int(1);
+                    }
+                }
+                let s_model = world.actors[s].mind.as_ref().unwrap().model;
+                let die_rule = ai.models[&s_model].rules[12].at;
+                world.change_comport(s, Some(Some(die_rule)), None);
+            }
+        }
+        for _ in 0..180 {
+            world.step(1.0 / 60.0);
+            wave_num = world.actors[mgr]
+                .mind
+                .as_ref()
+                .and_then(|m| m.vars.get(36))
+                .map_or(0, |v| v.int());
+            if wave_num >= 1 {
+                break;
+            }
+        }
+        if wave_num >= 1 {
+            break;
+        }
+    }
+    assert!(
+        wave_num >= 1,
+        "Killing Wave 1 snipers must advance LAU_mGestionSnipers_Wood50 wave counter ?_36 to Wave 2 (wave={wave_num}, rule={:?})",
+        cur_rule_idx(&world, mgr)
+    );
+
+    // 4. Verify player-controlled Stomper turns crisply (tightened "Wendekreis")
+    //    even on a 180° reversal!
+    let boss_model = world.actors[boss].mind.as_ref().unwrap().model;
+    let walk_rule = ai.models[&boss_model].rules[23].at;
+    world.change_comport(boss, Some(Some(walk_rule)), None);
+    let init_dir = world.actors[boss].sighting().truncate().normalize();
+    let target_dir = -init_dir; // full 180° reversal
+    world.input.stick = [0.0, 1.0];
+    world.input.world_stick = target_dir.extend(0.0);
+    for _ in 0..60 {
+        world.step(1.0 / 60.0);
+    }
+    let after_dir = world.actors[boss].sighting().truncate().normalize();
+    assert!(
+        after_dir.dot(target_dir) > 0.9,
+        "Player-controlled Stomper must complete a 180° reversal within 1s (dot={:.2})",
+        after_dir.dot(target_dir)
+    );
+}
+

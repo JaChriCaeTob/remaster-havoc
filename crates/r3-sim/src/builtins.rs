@@ -197,7 +197,18 @@ impl World {
             "CheckActionEnd" | "CheckAnimEnd" => self.actors[me].action_ended,
             // numbered from 1 (0x4f7598)
             "IsCustomBitSet" => custom_bit(arg(0).int()).is_some_and(|b| self.actors[me].custom_bits & b != 0),
-            "IsCurrentStateCustomBitSet" => self.actors[me].state.and_then(|s| self.states.get(&s)).is_some_and(|s| s.custom_bits as i32 & arg(0).int() != 0),
+            "IsCurrentStateCustomBitSet" => {
+                let cur = self.actors[me]
+                    .state
+                    .and_then(|s| self.states.get(&s))
+                    .map_or(0, |s| s.custom_bits);
+                let ended = if self.actors[me].action_ended {
+                    self.actors[me].ended_state_custom_bits
+                } else {
+                    0
+                };
+                ((cur | ended) as i32) & arg(0).int() != 0
+            }
             // beyond the too-far limit from the main character
             "IsTooFar" => self.too_far(me),
             "IsTimeElapsed" => (self.clock.time_ms as i64) - (arg(0).int() as i64) >= arg(1).int() as i64,
@@ -390,7 +401,18 @@ impl World {
                 Value::Float(f(0) * k + f(2) * (1.0 - k))
             }
             "TemporalVectorCombination" => {
-                let k = f(1).clamp(0.0, 1.0).powf(self.clock.delta_ms as f32 / (1000.0 / 60.0));
+                // Tighten player-controlled Stomper (`LAU_mMastercagSnipe`)
+                // turning radius ("Wendekreis") from sluggish 0.96 -> 0.72.
+                let mut factor = f(1).clamp(0.0, 1.0);
+                if factor > 0.85
+                    && self.actors[me]
+                        .model
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("LAU_mMastercagSnipe"))
+                {
+                    factor = factor.min(0.72);
+                }
+                let k = factor.powf(self.clock.delta_ms as f32 / (1000.0 / 60.0));
                 Value::Vector(arg(0).vector() * k + arg(2).vector() * (1.0 - k))
             }
             "VectorCombination" => Value::Vector(arg(0).vector() * f(1) + arg(2).vector() * (1.0 - f(1))),
@@ -727,7 +749,7 @@ impl World {
             }
             "DesactivateObject" => {
                 if let Some(a) = self.arg_actor(&args, 0).or(Some(me)) {
-                    self.kill_actor(a);
+                    self.deactivate_actor(a);
                 }
             }
             "ActivateObject" => {
@@ -884,6 +906,29 @@ impl World {
         }
         if changed_rule {
             self.actors[a].brain_tick = 0;
+            if self.main_actor == Some(a) {
+                let (prev, next) = self.actors[a]
+                    .mind
+                    .as_ref()
+                    .map_or((None, None), |m| (m.prev_rule, m.rule));
+                let from_climb = prev
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .is_some_and(|b| !b.reflex && matches!(b.index, 48 | 69));
+                let to_mantle = next
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .is_some_and(|b| !b.reflex && matches!(b.index, 2 | 3 | 17 | 18));
+                if from_climb && to_mantle {
+                    let f = self.actors[a].sighting();
+                    let dir = Vec3::new(f.x, f.y, 0.0).normalize_or_zero();
+                    if dir != Vec3::ZERO {
+                        self.ladder_mantle_assist = 0.75;
+                        self.ladder_mantle_dir = dir;
+                        if self.input.stick[1] > 0.15 {
+                            self.pad.global = dir * self.pad.force.max(self.input.stick[1] * 100.0);
+                        }
+                    }
+                }
+            }
         }
     }
 

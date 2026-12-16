@@ -119,6 +119,9 @@ pub struct CharacterInfo {
     pub hit_points_limit: u8,
     pub hit_points_init: u8,
     pub hit_points_max_init: u8,
+    /// `StdGame+0x11`: death/respawn init mode (`1` = re-initialize in place on
+    /// `KillPerso` per `Rayman3.exe` `0x448f90`, `2` = remove/deactivate).
+    pub init_type: u8,
     /// Its mind only runs within this distance of the main character.
     pub too_far: u8,
 }
@@ -314,7 +317,10 @@ impl<'a> SceneReader<'a> {
             info.family = self.types.name(0, family);
             info.model = self.types.name(1, model);
             info.instance = self.types.name(2, instance);
-            s.skip(4 + 12 + 1)?;
+            // 0x0c..0x10: u32, 0x10: u8, 0x11: u8 init_type (1 = reinit on KillPerso, 2 = remove)
+            s.skip(5)?;
+            info.init_type = s.u8()?;
+            s.skip(11)?;
             info.hit_points = s.u8()?;
             info.hit_points_max = s.u8()?;
             info.hit_points_limit = s.u8()?;

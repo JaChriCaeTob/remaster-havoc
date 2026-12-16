@@ -76,6 +76,52 @@ pub struct LayerData {
     pub scroll: [f32; 2],
 }
 
+/// Per-material sector fog behavior uploaded in `MaterialUniform.fog_color` / `fog_params`.
+/// Keeps distant outdoor sectors (e.g. `flash_10` Sector 288 ocean/rocks/ship) tinted by
+/// their own authored daylight mist even when viewed through an indoor doorway whose active
+/// camera sector (`Sector 304`) has dark indoor fog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SectorFogOverride {
+    /// Inherit the active camera sector's fog (`fog_color.a = 0.0`).
+    #[default]
+    Inherit,
+    /// Disable fog completely (virtual skybox sectors with no fog, `fog_color.a = -1.0`).
+    None,
+    /// Use the owning sector's authored fog (`fog_color.a = 1.0`), quantized for deduplication.
+    Sector {
+        color: [u16; 3],
+        near: i32,
+        far: i32,
+        blend_near: u16,
+        blend_far: u16,
+    },
+}
+
+impl SectorFogOverride {
+    fn from_fog(f: &r3_data::level::sector::Light) -> Self {
+        let q01 = |v: f32| (v.clamp(0.0, 1.0) * 10000.0).round() as u16;
+        let qdist = |v: f32| (v.clamp(-100_000.0, 100_000.0) * 10.0).round() as i32;
+        Self::Sector {
+            color: [q01(f.color[0]), q01(f.color[1]), q01(f.color[2])],
+            near: qdist(f.near),
+            far: qdist(f.far),
+            blend_near: q01(f.fog_blend_near / 255.0),
+            blend_far: q01(f.fog_blend_far / 255.0),
+        }
+    }
+
+    pub fn to_uniform(self) -> ([f32; 4], [f32; 4]) {
+        match self {
+            Self::Inherit => ([0.0; 4], [0.0; 4]),
+            Self::None => ([0.0, 0.0, 0.0, -1.0], [0.0; 4]),
+            Self::Sector { color, near, far, blend_near, blend_far } => (
+                [color[0] as f32 / 10000.0, color[1] as f32 / 10000.0, color[2] as f32 / 10000.0, 1.0],
+                [near as f32 / 10.0, far as f32 / 10.0, blend_near as f32 / 10000.0, blend_far as f32 / 10000.0],
+            ),
+        }
+    }
+}
+
 pub struct MaterialData {
     pub layers: Vec<LayerData>,
     /// Layer 0 blend operation from the level file (`2` is opaque even when the
@@ -100,6 +146,13 @@ pub struct MaterialData {
     pub receives_shadow: bool,
     /// The visual material it was made from, which scripts name.
     pub source: Option<Ptr>,
+    /// Owning sector's fog override (so distant outdoor sectors aren't crushed
+    /// by an indoor camera sector's dark fog).
+    pub sector_fog: SectorFogOverride,
+    /// True for no-collision illusory jump-through walls (`DRAW_FLAG_NO_REFLECTION`
+    /// non-virtual wall, e.g. `Flash_30` Sector 121 `node=122`): renders a subtle
+    /// glitchy chromatic aberration effect in Modern mode to signal passability.
+    pub glitch_wall: bool,
 }
 
 /// Layer operation of a reflection mask: the layer's alpha is how strongly
@@ -266,6 +319,16 @@ pub struct DrawData {
     /// True when this draw is synthesized exclusively for modern mode (e.g. custom cauldron
     /// waterline and sealed interior basin) and hidden when modern materials are toggled off.
     pub modern_only: bool,
+    /// True for `DRAW_FLAG_REFLECTION_ONLY` geometry (such as `Flash_30`
+    /// mirror-puzzle platforms & reflection-only secret corridor `node=186`).
+    pub reflection_only: bool,
+    /// True for `DRAW_FLAG_NO_REFLECTION` geometry (such as `Flash_30`
+    /// Sector 121 jump-through illusory wall `node=122`): omitted from planar
+    /// mirror reflections in both Classic and Modern mode.
+    pub no_reflection: bool,
+    /// Optional optical crystal glass material used in Modern main pass for
+    /// `reflection_only` puzzle platforms (`Flash_30`).
+    pub diamond_material: Option<usize>,
 }
 
 /// A static IPO with `mesh.look_at != 0` whose quad must face the camera each frame.
@@ -374,24 +437,126 @@ impl LevelSceneData {
             level_name: level.name.to_ascii_lowercase(),
         };
         let mut texture_slots = std::mem::take(&mut out.texture_slots);
-        let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
+        let mut material_slots: HashMap<(Option<Ptr>, SectorFogOverride, bool), usize> = HashMap::new();
         // per draw: a mirrored copy (reflection built into the level)
         let mut mirrored: Vec<bool> = Vec::new();
         let mut legacy_cauldrons: Vec<(NodeId, Option<NodeId>, [f32; 2], f32, f32)> = Vec::new();
 
+        // Map each sector to its authored fog override so outdoor sectors (e.g.
+        // `flash_10` Sector 288 sea/rocks/ship) use their own daylight mist
+        // instead of an indoor camera sector's black fog, and virtual skybox
+        // sectors with no fog bypass fog cleanly.
+        let mut sector_fogs: HashMap<NodeId, SectorFogOverride> = HashMap::new();
+        let mut virtual_sectors: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+        for s in r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap_or_default() {
+            if s.is_virtual {
+                virtual_sectors.insert(s.node);
+            }
+            let fog_mode = match s.fog() {
+                Some(f) => SectorFogOverride::from_fog(f),
+                None if s.is_virtual => SectorFogOverride::None,
+                None => SectorFogOverride::Inherit,
+            };
+            sector_fogs.insert(s.node, fog_mode);
+        }
+
+        let mut diamond_platform_material: Option<usize> = None;
+        let mut mirror_material_slots: HashMap<(Option<Ptr>, SectorFogOverride), usize> = HashMap::new();
+
         for inst in &geo.instances {
             let mesh = &geo.meshes[&inst.mesh];
-            let initially_hidden = node_or_ancestor_hidden(&level.scene, inst.node);
+            let node = &level.scene.nodes[inst.node];
+            let is_flash30_refl = inst.reflection_only
+                && out.level_name == "flash_30"
+                && !node.is_hidden();
+            if inst.reflection_only && !is_flash30_refl {
+                continue;
+            }
+            // In `Flash_30`, the 8 invisible floating puzzle platforms (`nodes 174, 177-180,
+            // 183-185`) are compact (< 9.5u across), whereas `node=186` in Sector 181 is a
+            // 22.8u reflection-only duplicate of the real stone secret corridor behind
+            // `node=122`. Only the compact platforms get optical glass in Modern main pass;
+            // `node=186` remains pure reflection-only so it never overlaps `node=109`.
+            let is_flash30_platform = is_flash30_refl && {
+                let (lo, hi) = mesh.vertices.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &v| {
+                    let p = Vec3::from(transform_point(&inst.transform, v));
+                    (lo.min(p), hi.max(p))
+                });
+                (hi - lo).max_element() < 9.5
+            };
+            let initially_hidden = if is_flash30_refl {
+                false
+            } else {
+                node_or_ancestor_hidden(&level.scene, inst.node)
+            };
+            let is_planar_mirror = !initially_hidden
+                && out.level_name == "flash_30"
+                && node.kind == r3_data::level::scene::NodeKind::Ipo2;
             let sector = owning_sector(&level.scene, inst.node);
+            let sector_fog = sector.and_then(|s| sector_fogs.get(&s).copied()).unwrap_or(SectorFogOverride::Inherit);
+            let is_illusory_wall = !initially_hidden
+                && inst.no_reflection
+                && sector.is_some_and(|s| !virtual_sectors.contains(&s));
             let double_sided = node_disables_cull(&level.scene, inst.node);
             for part in &mesh.parts {
+                // Skip 1-triangle untextured dummy anchor markers (`Flash_30` nodes 173, 176, 182)
+                if is_flash30_refl && part.triangles.len() <= 1 {
+                    continue;
+                }
                 let material = part.material.and_then(|p| geo.materials.get(&p));
-                let index = *material_slots.entry(part.material).or_insert_with(|| {
-                    let mut data = out.material(level, material, Some(mesh), &mut texture_slots, resolve);
-                    data.modern = out.resolve_modern_look(&data, modern);
-                    out.materials.push(data);
-                    out.materials.len() - 1
-                });
+                let index = if is_planar_mirror {
+                    *mirror_material_slots.entry((part.material, sector_fog)).or_insert_with(|| {
+                        let mut data = out.material(level, material, Some(mesh), &mut texture_slots, resolve);
+                        data.sector_fog = sector_fog;
+                        data.modern = Some(ModernLook::Water(crate::modern::WaterLook {
+                            clarity: 100.0,
+                            waves: 0.0,
+                            color: None,
+                            acid: false,
+                            lava: false,
+                            portal: true,
+                        }));
+                        out.materials.push(data);
+                        out.materials.len() - 1
+                    })
+                } else {
+                    *material_slots.entry((part.material, sector_fog, is_illusory_wall)).or_insert_with(|| {
+                        let mut data = out.material(level, material, Some(mesh), &mut texture_slots, resolve);
+                        data.sector_fog = sector_fog;
+                        data.glitch_wall = is_illusory_wall;
+                        data.modern = out.resolve_modern_look(&data, modern);
+                        out.materials.push(data);
+                        out.materials.len() - 1
+                    })
+                };
+                let draw_diamond_mat = if is_flash30_platform {
+                    Some(*diamond_platform_material.get_or_insert_with(|| {
+                        out.materials.push(MaterialData {
+                            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+                            layer0_op: 2,
+                            operation: 0,
+                            additive: false,
+                            weighted: false,
+                            cull: true,
+                            animation: Vec::new(),
+                            skin_textures: Vec::new(),
+                            modern: Some(ModernLook::Crystal(crate::modern::CrystalLook {
+                                ior: 2.38,
+                                transparency: 0.94,
+                                dispersion: 0.88,
+                                specular: 1.75,
+                                diamond: true,
+                            })),
+                            receives_shadow: false,
+                            source: None,
+                            sector_fog: SectorFogOverride::Inherit,
+                            glitch_wall: false,
+                        });
+                        out.materials.len() - 1
+                    }))
+                } else {
+                    None
+                };
                 let diffuse = material.map_or([1.0; 4], |m| m.diffuse);
                 let layers: Vec<_> = material.map(|m| m.layers.iter().take(MAX_LAYERS).collect()).unwrap_or_default();
                 let start = out.vertices.len() as u32;
@@ -443,8 +608,10 @@ impl LevelSceneData {
                                 // the texture decoder flips rows to top-down
                                 uv[k] = [u, 1.0 - v];
                             }
-                            if let Some(w) = mesh.blend_weights.get(layer.blend_index as usize).and_then(|w| w.as_ref()) {
-                                weights[k] = w[vi];
+                            if !(k == 0 && layer.operation == 2 && out.materials[index].water().is_none()) {
+                                if let Some(w) = mesh.blend_weights.get(layer.blend_index as usize).and_then(|w| w.as_ref()) {
+                                    weights[k] = w[vi];
+                                }
                             }
                         }
                         out.vertices.push(Vertex { position, color, uv0: uv[0], uv1: uv[1], weights, wind: [0.0; 4], normal });
@@ -467,11 +634,22 @@ impl LevelSceneData {
                     let box_h = hi.z - lo.z;
                     let layer0_path = out.textures[out.materials[index].layers[0].texture].path.as_str();
                     let flame_pal = super::flame::flame_palette(layer0_path);
-                    let is_torch_flame = !initially_hidden && !flipped && flame_pal.is_some() && box_w < 6.0 && box_h > 0.12 && box_h < 8.0;
+                    let is_torch_flame = !initially_hidden && !flipped && flame_pal.is_some() && box_w < 6.0 && box_h > 0.12 && box_h < 12.0;
                     if let (true, Some(palette)) = (is_torch_flame, flame_pal) {
-                        let c = (lo + hi) * 0.5;
-                        let half_height = (box_h * 0.56).max(0.45);
-                        let radius = (box_w * 0.48).clamp(half_height * 0.44, half_height * 0.85);
+                        let (c, half_height, radius) = if box_h > 5.5 {
+                            // Tall outdoor campfire billboards (e.g. `Wood_10` nodes 259/296, h≈9.4u):
+                            // anchor a natural volumetric fire column to the log base instead of letting
+                            // an oversized flame tower through overhead arches.
+                            let half_height = (box_h * 0.30).min(2.6);
+                            let radius = (box_w * 0.48).clamp(0.85, 1.65);
+                            let c = Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, lo.z + half_height * 0.92);
+                            (c, half_height, radius)
+                        } else {
+                            let c = (lo + hi) * 0.5;
+                            let half_height = (box_h * 0.56).max(0.45);
+                            let radius = (box_w * 0.48).clamp(half_height * 0.44, half_height * 0.85);
+                            (c, half_height, radius)
+                        };
                         let seed = (c.x * 1.37 + c.y * 2.13 + c.z * 0.79).sin() * 100.0;
                         out.flames.push(super::flame::FlameInstance {
                             center: c,
@@ -550,6 +728,9 @@ impl LevelSceneData {
                         is_flame: is_torch_flame,
                         is_cauldron_legacy: is_cauldron_potion,
                         modern_only: false,
+                        reflection_only: is_flash30_refl,
+                        no_reflection: inst.no_reflection,
+                        diamond_material: draw_diamond_mat,
                     });
                 }
             }
@@ -574,6 +755,8 @@ impl LevelSceneData {
             })),
             receives_shadow: false,
             source: None,
+            sector_fog: SectorFogOverride::Inherit,
+            glitch_wall: false,
         });
         out.build_custom_cauldrons(&legacy_cauldrons, &mut mirrored);
         // Only allocate the lightweight radial water-droplet material in levels that have water.
@@ -604,6 +787,8 @@ impl LevelSceneData {
                 modern: None,
                 receives_shadow: false,
                 source: None,
+                sector_fog: SectorFogOverride::Inherit,
+                glitch_wall: false,
             });
             out.water_droplet_material = Some(drop_mat);
         }
@@ -642,6 +827,8 @@ impl LevelSceneData {
             modern: None,
             receives_shadow: false,
             source: None,
+            sector_fog: SectorFogOverride::Inherit,
+            glitch_wall: false,
         });
 
         // 2. Modern witch-potion acid waterline material (shared by the 3D animated
@@ -666,6 +853,8 @@ impl LevelSceneData {
             })),
             receives_shadow: false,
             source: None,
+            sector_fog: SectorFogOverride::Inherit,
+            glitch_wall: false,
         });
         self.cauldron_water_material = Some(water_mat);
 
@@ -695,6 +884,8 @@ impl LevelSceneData {
             modern: None,
             receives_shadow: false,
             source: None,
+            sector_fog: SectorFogOverride::Inherit,
+            glitch_wall: false,
         });
         self.cauldron_steam_material = Some(steam_mat);
 
@@ -795,6 +986,9 @@ impl LevelSceneData {
                 is_flame: false,
                 is_cauldron_legacy: false,
                 modern_only: true,
+                reflection_only: false,
+                no_reflection: false,
+                diamond_material: None,
             });
 
             // --- Draw B: High-resolution 3D-animated cauldron waterline (Blend::Water acid, modern_only) ---
@@ -816,6 +1010,9 @@ impl LevelSceneData {
                 is_flame: false,
                 is_cauldron_legacy: false,
                 modern_only: true,
+                reflection_only: false,
+                no_reflection: false,
+                diamond_material: None,
             });
             self.boiling_surfaces.push(BoilingSurfaceData {
                 vertices: wl_start..wl_end,
@@ -1005,6 +1202,8 @@ impl LevelSceneData {
             })),
             receives_shadow: false,
             source: None,
+            sector_fog: SectorFogOverride::Inherit,
+            glitch_wall: false,
         });
 
         for w in windows {
@@ -1039,6 +1238,9 @@ impl LevelSceneData {
                 is_flame: false,
                 is_cauldron_legacy: false,
                 modern_only: true,
+                reflection_only: false,
+                no_reflection: false,
+                diamond_material: None,
             });
         }
     }
@@ -1096,7 +1298,7 @@ impl LevelSceneData {
     fn solid_surfaces(&self) -> CollisionWorld {
         let mut world = CollisionWorld::default();
         for d in &self.draws {
-            if d.initially_hidden || d.is_cauldron_legacy || d.modern_only {
+            if d.initially_hidden || d.is_cauldron_legacy || d.modern_only || d.reflection_only {
                 continue;
             }
             if self.world.as_ref().is_some_and(|w| w.spo_for_node(d.node).is_some()) {
@@ -1240,6 +1442,8 @@ impl LevelSceneData {
                 modern: None,
                 receives_shadow: true,
                 source: None,
+                sector_fog: SectorFogOverride::Inherit,
+                glitch_wall: false,
             };
         };
         let mut layers = Vec::new();
@@ -1260,16 +1464,18 @@ impl LevelSceneData {
         let layer0_op = first.map_or(2, |l| l.operation);
         let additive = first.is_some_and(|l| l.operation == 1)
             || m.layers.iter().any(|l| l.properties & 0x20 != 0 && (l.properties as u32) & 0x8000_0000 == 0);
-        // Only treat per-vertex layer-0 weights as alpha-blended when they
-        // contain actual fractional fade values; binary `{0.0, 1.0}` weight
-        // arrays (e.g. `Knaar_10`'s `dead_background.gf` cactus ring) must stay
-        // in their opaque/cutout depth pass so closer mist draws in front.
-        let weighted = first.zip(mesh).is_some_and(|(l, mesh)| {
-            mesh.blend_weights
-                .get(l.blend_index as usize)
-                .and_then(|w| w.as_ref())
-                .is_some_and(|ws| ws.iter().any(|&w| w > 0.01 && w < 0.99))
-        });
+        // Only treat per-vertex layer-0 weights as alpha-blended when layer 0
+        // actually uses a blended operation (`layer0_op != 2`) and contains
+        // fractional fade values. Opaque base layers (`layer0_op == 2`, such as
+        // `flash_10` Sector 328's `lum_sky1.gf` + `wood_sky.gf` sky dome) never
+        // alpha-blend against the black clear color behind them.
+        let weighted = layer0_op != 2
+            && first.zip(mesh).is_some_and(|(l, mesh)| {
+                mesh.blend_weights
+                    .get(l.blend_index as usize)
+                    .and_then(|w| w.as_ref())
+                    .is_some_and(|ws| ws.iter().any(|&w| w > 0.01 && w < 0.99))
+            });
         let mut skin_textures = Vec::with_capacity(m.animation.len());
         let mut animation = Vec::new();
         for &(texture, duration) in &m.animation {
@@ -1304,6 +1510,8 @@ impl LevelSceneData {
             additive,
             weighted,
             cull: m.culls_back_faces() && !blended_op && !additive && !double_sided_portal,
+            sector_fog: SectorFogOverride::Inherit,
+            glitch_wall: false,
         }
     }
 
@@ -1441,6 +1649,10 @@ struct MaterialUniform {
     /// xy: where a script put layer 0's texture (`FixeDecalageTexture`), in
     /// texture widths, V already turned the way the rows are
     offset: [f32; 4],
+    /// Per-sector fog override (`a = 0.0` inherit camera fog, `1.0` sector fog, `-1.0` no fog).
+    fog_color: [f32; 4],
+    /// `[near, far, blend_near, blend_far]` when `fog_color[3] > 0.5`.
+    fog_params: [f32; 4],
 }
 
 pub struct GpuMaterial {
@@ -1452,7 +1664,7 @@ pub struct GpuMaterial {
     skin_groups: Vec<wgpu::BindGroup>,
     /// Active 0-based skin index when selected by script, overriding `animation`.
     active_skin: Option<usize>,
-    blend: Blend,
+    pub blend: Blend,
 }
 
 impl GpuMaterial {
@@ -1492,6 +1704,17 @@ pub struct GpuDraw {
     pub lo: Vec3,
     pub hi: Vec3,
     plane: Option<(Vec3, f32)>,
+    /// True for `DRAW_FLAG_REFLECTION_ONLY` geometry (`Flash_30` invisible
+    /// platforms and reflection-only secret corridor duplicate `node=186`).
+    pub reflection_only: bool,
+    /// True for `DRAW_FLAG_NO_REFLECTION` geometry (`Flash_30` Sector 121
+    /// illusory jump-through wall `node=122`): hidden in mirror reflections.
+    pub no_reflection: bool,
+    /// Optional fallback material for the planar reflection pass (authored solid
+    /// texture for `Flash_30` glass platforms so they reflect cleanly in mirrors).
+    /// When `None` on a `reflection_only` draw (e.g. `node=186`), the draw is
+    /// hidden in the main view even in Modern mode.
+    pub reflection_material: Option<usize>,
 }
 
 impl GpuDraw {
@@ -2460,7 +2683,11 @@ impl LevelScene {
                             None,
                         )
                     }
-                    (None, Some(c), _, _, _, _, _, _, _) => ([c.ior, c.transparency, c.dispersion, c.specular], [0.0; 4], None),
+                    (None, Some(c), _, _, _, _, _, _, _) => (
+                        [c.ior, c.transparency, c.dispersion, c.specular],
+                        [if c.diamond { 5.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                        None,
+                    ),
                     (None, None, Some(g), _, _, _, _, _, _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, g.imperfections, 0.0], None),
                     (None, None, None, Some(b), _, _, _, _, _) => ([b.ior, b.iridescence, b.dispersion, b.specular], [2.0, if b.arcane { 1.0 } else { 0.0 }, 0.0, 0.0], None),
                     (None, None, None, None, Some(g), _, _, _, _) => ([g.color[0], g.color[1], g.color[2], g.specular], [3.0, g.polish, 0.0, 0.0], None),
@@ -2488,6 +2715,10 @@ impl LevelScene {
                     },
                 };
                 let sparkle = m.surface().map_or(0.0, |sf| sf.sparkle);
+                let mut water2 = water2;
+                if self.modern && m.glitch_wall && blend != Blend::Water && blend != Blend::Crystal {
+                    water2[0] = 2.0;
+                }
                 let wind = if let Some(foam) = liquid_foam {
                     foam
                 } else {
@@ -2496,6 +2727,7 @@ impl LevelScene {
                         _ => [0.0; 4],
                     }
                 };
+                let (fog_color, fog_params) = m.sector_fog.to_uniform();
                 let u = MaterialUniform {
                     scroll: [m.layers[0].scroll[0] * scroll_mul, m.layers[0].scroll[1] * scroll_mul, scroll1[0] * scroll_mul, scroll1[1] * scroll_mul],
                     params: [m.layers.len() as u32, m.operation, blend.shader_code(), !m.receives_shadow as u32],
@@ -2503,6 +2735,8 @@ impl LevelScene {
                     water2,
                     wind,
                     offset: [offset[0], -offset[1], sparkle, 0.0],
+                    fog_color,
+                    fog_params,
                 };
                 queue.write_buffer(uniform, 0, bytemuck::bytes_of(&u));
                 let layer1 = m.layers.get(1).unwrap_or(&m.layers[0]);
@@ -2544,20 +2778,28 @@ impl LevelScene {
                     || (d.is_flame && self.modern)
                     || (d.is_cauldron_legacy && self.modern)
                     || (d.modern_only && !self.modern);
+                let active_material = if self.modern {
+                    d.diamond_material.unwrap_or(d.material)
+                } else {
+                    d.material
+                };
                 GpuDraw {
                     vertices: if hidden_static { 0..0 } else { d.vertices.clone() },
-                    material: d.material,
-                    blend: self.materials[d.material].blend,
-                    cull: self.data.materials[d.material].cull
+                    material: active_material,
+                    blend: self.materials[active_material].blend,
+                    cull: self.data.materials[active_material].cull
                         && !d.double_sided
-                        && !(self.modern && self.data.materials[d.material].cobweb().is_some())
-                        && !(self.modern && self.data.materials[d.material].liquid_glass().is_some()),
+                        && !(self.modern && self.data.materials[active_material].cobweb().is_some())
+                        && !(self.modern && self.data.materials[active_material].liquid_glass().is_some()),
                     dynamic: false,
                     sector: d.sector,
                     center: Vec3::from(d.center),
                     lo: Vec3::from(d.lo),
                     hi: Vec3::from(d.hi),
                     plane: if hidden_static { None } else { d.plane.map(|(n, dist)| (Vec3::from(n), dist)) },
+                    reflection_only: d.reflection_only,
+                    no_reflection: d.no_reflection,
+                    reflection_material: d.diamond_material.map(|_| d.material),
                 }
             })
             .collect();
@@ -3145,6 +3387,9 @@ impl LevelScene {
                 lo: d.lo,
                 hi: d.hi,
                 plane: None,
+                reflection_only: false,
+                no_reflection: false,
+                reflection_material: None,
             });
         }
         if self.shadows_on && !points.is_empty() {
@@ -3159,15 +3404,32 @@ impl LevelScene {
     /// visibility from `vis_eye` (so overlapping outdoor/indoor sectors such as
     /// `Swamp_60` Sector 164 never slice through interior cellars like Sector 117).
     pub fn draw_order(&self, eye: Vec3) -> Vec<usize> {
-        self.draw_order_with_vis(eye, eye)
+        self.draw_order_inner(eye, eye, false)
     }
 
-    pub fn draw_order_with_vis(&self, eye: Vec3, vis_eye: Vec3) -> Vec<usize> {
+    pub fn draw_order_for_reflection(&self, eye: Vec3, vis_eye: Vec3) -> Vec<usize> {
+        self.draw_order_inner(eye, vis_eye, true)
+    }
+
+    fn draw_order_inner(&self, eye: Vec3, vis_eye: Vec3, reflection_pass: bool) -> Vec<usize> {
         let player_pos = self.player().map(|(p, _, _)| p);
         let vis = self.data.environment.visible_sectors(vis_eye, player_pos);
         let visible = |i: usize| {
             let d = &self.draws[i];
             if d.vertices.is_empty() {
+                return false;
+            }
+            // `DRAW_FLAG_REFLECTION_ONLY` geometry: in Classic mode, all of it
+            // is hidden in the main view (only visible in mirror reflections);
+            // in Modern mode, compact platforms with a clear glass override
+            // (`reflection_material.is_some()`) render in the main view while
+            // reflection-only room proxies (`node=186`) stay reflection-only.
+            if d.reflection_only && !reflection_pass && (!self.modern || d.reflection_material.is_none()) {
+                return false;
+            }
+            // `DRAW_FLAG_NO_REFLECTION` geometry (e.g. `Flash_30` Sector 121
+            // illusory wall `node=122`): omitted from planar mirror reflections.
+            if d.no_reflection && reflection_pass {
                 return false;
             }
             match (&vis, d.sector) {
@@ -3237,9 +3499,32 @@ impl LevelScene {
     /// so `render/mod.rs` can render crystals/gems/bottles before glass and let
     /// glass panes/tubes refract gems sitting behind or inside them.
     pub fn is_glass_draw(&self, index: usize) -> bool {
-        self.draws
-            .get(index)
-            .is_some_and(|d| self.data.materials[d.material].glass().is_some())
+        self.draws.get(index).is_some_and(|d| {
+            let m = &self.data.materials[d.material];
+            m.glass().is_some() || m.crystal().is_some_and(|c| c.diamond)
+        })
+    }
+
+    /// Whether draw `index` is a solid polished planar mirror (`portal && waves == 0.0`,
+    /// e.g. `Flash_30`'s mirror floors/walls) that renders into the backdrop before
+    /// `Blend::Crystal` glass so diamond platforms refract the mirror floor cleanly.
+    pub fn is_solid_mirror_draw(&self, index: usize) -> bool {
+        self.draws.get(index).is_some_and(|d| {
+            d.blend == Blend::Water
+                && self.data.materials[d.material]
+                    .water()
+                    .is_some_and(|w| w.portal && w.waves < 0.01)
+        })
+    }
+
+    /// True when the level has at least one non-portal water/lava/acid surface
+    /// that needs the GPU ripple simulation compute pass.
+    pub fn has_real_water(&self) -> bool {
+        self.draws.iter().any(|d| {
+            !d.vertices.is_empty()
+                && d.blend == Blend::Water
+                && self.data.materials[d.material].water().is_some_and(|w| !w.portal)
+        })
     }
 
     /// Up to 4 nearest visible horizontal non-lava/non-acid water volumes within
@@ -3712,7 +3997,7 @@ fn build_shell_batches(device: &wgpu::Device, data: &LevelSceneData) -> (Option<
     let mut shell_draws: Vec<ShellDraw> = Vec::new();
 
     for d in &data.draws {
-        if d.initially_hidden || d.is_flame || d.is_cauldron_legacy || d.modern_only {
+        if d.initially_hidden || d.is_flame || d.is_cauldron_legacy || d.modern_only || d.reflection_only {
             continue;
         }
         if data.world.as_ref().is_some_and(|w| w.spo_for_node(d.node).is_some()) {
@@ -3779,7 +4064,7 @@ fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
     if modern && m.cobweb().is_some() {
         return Blend::Alpha;
     }
-    if modern && m.water().is_some() {
+    if m.water().is_some_and(|w| w.portal && w.waves == 0.0) || (modern && m.water().is_some()) {
         return Blend::Water;
     }
     // 3D soap bubbles & Hoodsorcerer arcane shields author additive flags in CPA (`op=1`),
@@ -3893,6 +4178,8 @@ mod tests {
             modern: None,
             receives_shadow: true,
             source: None,
+            sector_fog: SectorFogOverride::Inherit,
+            glitch_wall: false,
         };
         assert_eq!(blend_of(&mat, &[tex], true), Blend::Opaque);
     }
@@ -4518,6 +4805,149 @@ mod tests {
                 );
                 assert_eq!(blend_of(m, &data.textures, true), Blend::Water);
             }
+        }
+    }
+
+    #[test]
+    fn flash_10_skybox_and_wood_10_campfire_and_flash_30_diamond_platforms() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+
+        // #2 + Follow-up #A: flash_10 uses per-sector fog overrides so exterior
+        // Sector 288 geometry (sea rocks, bridge, pirate ship, ocean) carries its
+        // bright cyan-white mist (`[0.8, 1.0, 1.0]`, near=55..311) instead of
+        // indoor Sector 304's black fog, while virtual sky sectors stay un-fogged.
+        {
+            let lvl = Level::load(&dir, "flash_10").unwrap();
+            let geo = r3_data::level::geometry::StaticGeometry::read(&lvl).unwrap();
+            let data = LevelSceneData::build(&lvl, &geo, &modern, &mut |_| dummy());
+            let sec288_draws: Vec<_> = data.draws.iter().filter(|d| d.sector == Some(288)).collect();
+            assert!(!sec288_draws.is_empty(), "flash_10 must contain exterior Sector 288 draws");
+            for d in &sec288_draws {
+                let (fc, fp) = data.materials[d.material].sector_fog.to_uniform();
+                assert!(fc[3] > 0.5, "flash_10 Sector 288 draw must carry explicit sector fog");
+                assert!(fc[0] > 0.7 && fc[1] > 0.9 && fc[2] > 0.9, "Sector 288 must use bright daylight sea mist, got {fc:?}");
+                assert!(fp[0] >= 50.0 && fp[1] >= 300.0, "Sector 288 fog near/far mismatch: {fp:?}");
+            }
+            let sec330_draws: Vec<_> = data.draws.iter().filter(|d| d.sector == Some(330)).collect();
+            assert!(!sec330_draws.is_empty());
+            for d in &sec330_draws {
+                assert_eq!(data.materials[d.material].sector_fog, SectorFogOverride::None);
+            }
+            let sec328_draws: Vec<_> = data.draws.iter().filter(|d| d.sector == Some(328)).collect();
+            assert!(!sec328_draws.is_empty());
+            for d in &sec328_draws {
+                let m = &data.materials[d.material];
+                let (_, fp) = m.sector_fog.to_uniform();
+                assert!(fp[0] >= 1500.0, "flash_10 sky dome Sector 328 must keep far sky fog, got {fp:?}");
+                assert_eq!(blend_of(m, &data.textures, true), Blend::Opaque, "flash_10 layer0_op=2 sky dome must render opaque (no black horizon fade)");
+                assert!(
+                    data.vertices[d.vertices.start as usize..d.vertices.end as usize]
+                        .iter()
+                        .all(|v| (v.weights[0] - 1.0).abs() < 1e-4),
+                    "flash_10 layer0_op=2 sky dome must keep full layer-0 weight 1.0"
+                );
+            }
+        }
+
+        // #8: Wood_10 tall campfire fire billboards (nodes 259 & 296, h ~9.4u) are
+        // promoted to anchored 3D volumetric flames instead of huge 2D quads.
+        {
+            let lvl = Level::load(&dir, "wood_10").unwrap();
+            let geo = r3_data::level::geometry::StaticGeometry::read(&lvl).unwrap();
+            let data = LevelSceneData::build(&lvl, &geo, &modern, &mut |_| dummy());
+            let campfire_flames: Vec<_> = data
+                .flames
+                .iter()
+                .filter(|f| (f.center - Vec3::new(235.0, -63.0, -18.0)).truncate().length() < 16.0)
+                .collect();
+            assert!(
+                !campfire_flames.is_empty(),
+                "Wood_10 campfire must emit an anchored 3D volumetric flame (flames: {:?})",
+                data.flames.iter().map(|f| f.center).collect::<Vec<_>>()
+            );
+            for f in &campfire_flames {
+                assert!(f.half_height <= 2.65, "Wood_10 campfire flame too tall: {}", f.half_height);
+            }
+            let raw_campfire_quads = data
+                .draws
+                .iter()
+                .filter(|d| matches!(d.node, 259 | 296) && !d.is_flame)
+                .count();
+            assert_eq!(raw_campfire_quads, 0, "Wood_10 campfire raw 2D fire billboards must be replaced by 3D flame");
+        }
+
+        // #4 + Follow-ups #B & #C: Flash_30 compact invisible platforms become
+        // clear optical crystal glass in Modern (hidden in Classic main view,
+        // solid in mirror reflections); secret corridor duplicate node 186 stays
+        // pure reflection-only; illusory jump-through wall node 122 (Sector 121)
+        // is omitted from mirror reflections and gets the glitch chromatic
+        // aberration shader in Modern mode.
+        {
+            let lvl = Level::load(&dir, "flash_30").unwrap();
+            let geo = r3_data::level::geometry::StaticGeometry::read(&lvl).unwrap();
+            let data = LevelSceneData::build(&lvl, &geo, &modern, &mut |_| dummy());
+            let glass_platforms: Vec<_> = data
+                .draws
+                .iter()
+                .filter(|d| d.reflection_only && d.diamond_material.is_some())
+                .collect();
+            assert!(
+                glass_platforms.len() >= 24,
+                "Flash_30 must assign clear optical glass to all 8 compact mirror platforms (found {} draws)",
+                glass_platforms.len()
+            );
+            for d in &glass_platforms {
+                let dm = d.diamond_material.unwrap();
+                assert!(
+                    matches!(data.materials[dm].crystal(), Some(c) if c.diamond),
+                    "Flash_30 platform optical glass material must set CrystalLook.diamond = true"
+                );
+                assert_eq!(blend_of(&data.materials[dm], &data.textures, true), Blend::Crystal);
+            }
+            // Secret corridor duplicate `node=186` must stay pure reflection-only (no glass overlap).
+            let corridor_proxy: Vec<_> = data.draws.iter().filter(|d| d.node == 186).collect();
+            assert!(!corridor_proxy.is_empty(), "Flash_30 reflection-only secret corridor node 186 must exist");
+            for d in &corridor_proxy {
+                assert!(d.reflection_only && d.diamond_material.is_none());
+            }
+            // Illusory jump-through wall `node=122` (Sector 121): no_reflection + glitch_wall!
+            let fake_wall: Vec<_> = data.draws.iter().filter(|d| d.node == 122).collect();
+            assert!(!fake_wall.is_empty(), "Flash_30 illusory jump-through wall node 122 must exist");
+            for d in &fake_wall {
+                assert!(d.no_reflection, "Flash_30 fake wall node 122 must be tagged no_reflection");
+                assert!(
+                    data.materials[d.material].glitch_wall,
+                    "Flash_30 fake wall node 122 must enable glitch chromatic aberration shader"
+                );
+            }
+            let mirror_draws: Vec<_> = data
+                .draws
+                .iter()
+                .filter(|d| matches!(d.node, 93 | 103 | 120 | 142))
+                .collect();
+            assert!(!mirror_draws.is_empty(), "Flash_30 Ipo2 mirror floors/walls must be present");
+            for d in &mirror_draws {
+                let m = &data.materials[d.material];
+                assert!(
+                    matches!(m.water(), Some(w) if w.portal && w.waves == 0.0),
+                    "Flash_30 Ipo2 mirror node {} must use crisp portal mirror water material",
+                    d.node
+                );
+                assert_eq!(blend_of(m, &data.textures, true), Blend::Water);
+                assert_eq!(blend_of(m, &data.textures, false), Blend::Water, "Classic mode must also render Flash_30 planar mirrors");
+            }
+            assert!(data.draws.iter().any(|d| d.plane.is_some()), "Flash_30 must register horizontal planar mirrors");
         }
     }
 }

@@ -40,6 +40,9 @@ struct Material {
     water2: vec4<f32>,
     // LiquidGlass: rgb = meniscus foam highlight tint
     wind: vec4<f32>,
+    offset: vec4<f32>,
+    fog_color: vec4<f32>,
+    fog_params: vec4<f32>,
 };
 
 struct CrystalPass {
@@ -96,12 +99,16 @@ fn vs_main(v: VertexIn) -> VertexOut {
 }
 
 fn fog_amount(world: vec3<f32>) -> f32 {
-    if (camera.fog_color.a == 0.0) {
+    if (material.fog_color.a < -0.5) {
+        return 0.0;
+    }
+    let use_mat = material.fog_color.a > 0.5;
+    if (!use_mat && camera.fog_color.a == 0.0) {
         return 0.0;
     }
     let to_pt = world - camera.eye.xyz;
     let d = length(to_pt);
-    let f = camera.fog;
+    let f = select(camera.fog, material.fog_params, use_mat);
     var t = select(0.0, 1.0, d >= f.x);
     if (f.y > f.x) {
         t = clamp((d - f.x) / (f.y - f.x), 0.0, 1.0);
@@ -120,15 +127,19 @@ fn fog_amount(world: vec3<f32>) -> f32 {
 }
 
 fn fog_tint(world: vec3<f32>) -> vec3<f32> {
-    if (camera.time.y > 0.5 && camera.background.a > 0.5) {
+    let use_mat = material.fog_color.a > 0.5;
+    let base_rgb = select(camera.fog_color.rgb, material.fog_color.rgb, use_mat);
+    let same_zone = !use_mat || length(material.fog_color.rgb - camera.fog_color.rgb) < 0.04;
+    if (camera.time.y > 0.5 && same_zone && camera.background.a > 0.5) {
         let bg_luma = dot(camera.background.rgb, vec3<f32>(0.299, 0.587, 0.114));
         if (bg_luma > 0.04) {
             let d = distance(world, camera.eye.xyz);
-            let far_ref = max(camera.fog.y, 120.0);
-            return mix(camera.fog_color.rgb, camera.background.rgb, smoothstep(far_ref * 0.55, far_ref * 1.15, d) * 0.65);
+            let f = select(camera.fog, material.fog_params, use_mat);
+            let far_ref = max(f.y, 120.0);
+            return mix(base_rgb, camera.background.rgb, smoothstep(far_ref * 0.55, far_ref * 1.15, d) * 0.65);
         }
     }
-    return camera.fog_color.rgb;
+    return base_rgb;
 }
 
 // High-contrast studio/sky environment probe so polished glass & gems show
@@ -874,6 +885,99 @@ fn shade_liquid_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<
     return vec4<f32>(rgb, 1.0);
 }
 
+// Clear Optical Crystal Glass Shader (`material.water2.x >= 4.5`):
+// Ultra-clear, diamond-grade smooth optical glass for `Flash_30`'s mirror-puzzle
+// platforms: razor-crisp planar & chamfered glass faces, water-white optical
+// clarity straight through the slab, high-IOR refraction of `scene_bg`, rich
+// 5-band prismatic spectral dispersion along angled rims & chamfers, and sharp
+// specular edge glints without any milky/frosted reflection veil.
+fn shade_diamond_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_geo: vec3<f32>, n_smooth: vec3<f32>) -> vec4<f32> {
+    let ior = max(material.crystal.x, 2.25);
+    let dispersion = clamp(material.crystal.z, 0.35, 1.0);
+    let spec_strength = material.crystal.w;
+
+    // Preserve the crisp flat top and sharp chamfered octagonal sides of the real
+    // 3D platform geometry (avoiding pillowy blurred smooth normals that look frosted).
+    let crease = 1.0 - clamp(dot(n_geo, n_smooth), 0.0, 1.0);
+    let edge_line = smoothstep(0.14, 0.48, crease);
+    let normal = normalize(mix(n_geo, n_smooth, 0.16));
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+
+    // Physical optical Fresnel: nearly invisible straight through the broad glass top,
+    // crisp mirror reflection jumping cleanly on steep grazing side faces.
+    let r0 = (ior - 1.0) / (ior + 1.0);
+    let f0 = r0 * r0;
+    let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - ndv, 4.8), f0, 0.94);
+
+    // True high-IOR refraction vector + strong crisp 5-band spectral dispersion
+    let refr_dir = refract(-view, normal, 1.0 / ior);
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let bend = refr_dir + view;
+    let bend_screen = vec2<f32>(
+        dot(bend, pass_data.view_right.xyz),
+        -dot(bend, pass_data.view_up.xyz),
+    );
+    // Gentle, distortion-free lens shift on flat top; bold prismatic bend on angled chamfers/sides
+    let angle_weight = 0.42 + 1.15 * pow(1.0 - ndv, 1.35) + edge_line * 0.55;
+    let dist_scale = clamp(0.072 / clamp(dist * 0.085, 0.35, 3.4), 0.008, 0.058);
+    let offset = bend_screen * dist_scale * angle_weight;
+
+    // 5-band spectral sampling (R / Y / G / C / B) summing to neutral white on uniform bg,
+    // producing razor-clean optical diamond dispersion rainbows across edges and details behind.
+    let disp = dispersion * (0.20 + 0.52 * pow(1.0 - ndv, 1.25) + 0.42 * edge_line);
+    let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_y = clamp(screen_uv + offset * (1.0 - disp * 0.5), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_c = clamp(screen_uv + offset * (1.0 + disp * 0.5), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
+
+    let s_r = textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0);
+    let s_y = textureSampleLevel(scene_bg, linear_clamp, uv_y, 0.0);
+    let s_g = textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0);
+    let s_c = textureSampleLevel(scene_bg, linear_clamp, uv_c, 0.0);
+    let s_b = textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0);
+    let refracted_bg = vec3<f32>(
+        s_r.r * 0.55 + s_y.r * 0.45,
+        s_y.g * 0.30 + s_g.g * 0.40 + s_c.g * 0.30,
+        s_c.b * 0.45 + s_b.b * 0.55,
+    );
+
+    // High-contrast crisp optical reflection (dark shadow troughs + razor bright highlights,
+    // never a cloudy grey veil over the clear center of the glass)
+    let refl = reflect(-view, normal);
+    let sky_base = max(mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5), vec3<f32>(0.08, 0.14, 0.24));
+    let d_shift = cross(refl, normal) * (dispersion * 0.30);
+    let env_raw = vec3<f32>(
+        studio_env(normalize(refl - d_shift), sky_base).r,
+        studio_env(refl, sky_base).g,
+        studio_env(normalize(refl + d_shift), sky_base).b,
+    );
+    // Keep only crisp bright specular bands of the environment reflection, not flat ambient grey
+    let prism_refl = pow(max(env_raw, vec3<f32>(0.0)), vec3<f32>(1.65)) * 1.15;
+
+    // Razor-sharp optical crystal specular glints + delicate spectral dispersion along true chamfers
+    let key_dir = normalize(vec3<f32>(0.34, -0.26, 0.90));
+    let h_key = normalize(key_dir + view);
+    let h_cam = normalize(normalize(view + pass_data.view_up.xyz * 0.44 + pass_data.view_right.xyz * 0.24) + view);
+    let spec_pin = pow(max(dot(normal, h_key), 0.0), 480.0) * 3.4
+                 + pow(max(dot(normal, h_cam), 0.0), 320.0) * 1.9
+                 + pow(max(dot(normal, h_key), 0.0), 96.0) * 0.10;
+
+    let spectral_phase = dot(refr_dir, pass_data.view_right.xyz) * 7.0 + dot(normal, pass_data.view_up.xyz) * 4.5 + (1.0 - ndv) * 6.28;
+    let spectral = 0.5 + 0.5 * cos(spectral_phase + vec3<f32>(0.0, 2.094, 4.188));
+    let grazing_rim = pow(1.0 - ndv, 3.8);
+    // Crisp prismatic rim outline & thin optical edge gleam (zero fuzzy cloudiness)
+    let edge_prism = mix(vec3<f32>(0.92, 0.97, 1.0), spectral, 0.62) * (grazing_rim * 0.42 + edge_line * (0.14 + 0.24 * (1.0 - ndv)));
+
+    // Ultra-clear glass body: 92-96% pure refracted background in center, crisp specular & dispersion on edges
+    let clear_body = refracted_bg * mix(vec3<f32>(1.0), vec3<f32>(0.94, 0.98, 1.02), pow(1.0 - ndv, 2.8));
+    let refl_mix = clamp(fresnel * 0.14 + grazing_rim * 0.36, 0.02, 0.54);
+    var rgb = mix(clear_body, prism_refl, refl_mix);
+    rgb += edge_prism + vec3<f32>(0.99, 0.995, 1.0) * spec_pin * spec_strength;
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
+    return vec4<f32>(rgb, 1.0);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let to_eye = camera.eye.xyz - in.world;
@@ -894,6 +998,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         }
     }
 
+    if (material.water2.x >= 4.5) {
+        return shade_diamond_glass(in, view, dist, n_geo, n_smooth);
+    }
     if (material.water2.x >= 3.5) {
         return shade_liquid_glass(in, view, dist, n_smooth, is_front);
     }

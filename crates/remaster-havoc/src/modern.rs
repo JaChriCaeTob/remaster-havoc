@@ -73,6 +73,9 @@ pub struct CrystalLook {
     pub dispersion: f32,
     /// Specular highlight intensity multiplier.
     pub specular: f32,
+    /// Clear cut-diamond glass mode (high-IOR chromatic refraction + sparkling
+    /// diamond fire on semi-invisible platforms such as `Flash_30` mirror puzzles).
+    pub diamond: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -307,6 +310,7 @@ impl ModernMaterials {
                     transparency: e.transparency.unwrap_or(0.32).clamp(0.0, 0.95),
                     dispersion: e.dispersion.unwrap_or(0.35).clamp(0.0, 1.0),
                     specular: e.specular.unwrap_or(1.5).clamp(0.0, 4.0),
+                    diamond: false,
                 }),
                 "glass" => ModernLook::Glass(GlassLook {
                     ior: e.ior.unwrap_or(1.52).clamp(1.05, 2.2),

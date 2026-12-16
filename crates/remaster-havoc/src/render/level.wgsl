@@ -38,8 +38,13 @@ struct Material {
     water2: vec4<f32>,
     // plants: x how far they bend, y how much the leaves shake; 0 = still
     wind: vec4<f32>,
-    // xy: where a script put layer 0's texture (FixeDecalageTexture)
+    // xy: where a script put layer 0's texture (FixeDecalageTexture), z: snow sparkle
     offset: vec4<f32>,
+    // Per-sector fog override: rgb = sector fog colour,
+    // a = 0.0 inherit camera fog, > 0.5 use this sector's fog, < -0.5 disable fog (virtual skybox).
+    fog_color: vec4<f32>,
+    // near, far, blend_near, blend_far when fog_color.a > 0.5
+    fog_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -264,6 +269,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.weights = v.weights;
     out.world = position;
     out.normal = v.normal;
+    // Characters pack `(wetness, sss_hint)` in `v.wind.xy`.
     out.extra = select(vec2<f32>(0.0), v.wind.xy, material.params.w != 0u);
     return out;
 }
@@ -303,12 +309,16 @@ fn shade(in: VertexOut, t0: vec4<f32>, color: vec4<f32>) -> Shaded {
 
 // How much of the sector's fog + subtle low-altitude valley mist covers this point (0..1).
 fn fog_amount(world: vec3<f32>) -> f32 {
-    if (camera.fog_color.a == 0.0) {
+    if (material.fog_color.a < -0.5) {
+        return 0.0;
+    }
+    let use_mat = material.fog_color.a > 0.5;
+    if (!use_mat && camera.fog_color.a == 0.0) {
         return 0.0;
     }
     let to_pt = world - camera.eye.xyz;
     let d = length(to_pt);
-    let f = camera.fog;
+    let f = select(camera.fog, material.fog_params, use_mat);
     var t = select(0.0, 1.0, d >= f.x);
     if (f.y > f.x) {
         t = clamp((d - f.x) / (f.y - f.x), 0.0, 1.0);
@@ -331,17 +341,22 @@ fn fog_amount(world: vec3<f32>) -> f32 {
 }
 
 // Blend fog colour smoothly toward non-black sky clear colours near the sector's
-// authored far distance (never darkening black-background outdoor skybox domes).
+// authored far distance (never darkening black-background outdoor skybox domes
+// or leaking an indoor camera sector's background onto distant outdoor sectors).
 fn fog_tint(world: vec3<f32>) -> vec3<f32> {
-    if (camera.time.y > 0.5 && camera.background.a > 0.5) {
+    let use_mat = material.fog_color.a > 0.5;
+    let base_rgb = select(camera.fog_color.rgb, material.fog_color.rgb, use_mat);
+    let same_zone = !use_mat || length(material.fog_color.rgb - camera.fog_color.rgb) < 0.04;
+    if (camera.time.y > 0.5 && same_zone && camera.background.a > 0.5) {
         let bg_luma = dot(camera.background.rgb, vec3<f32>(0.299, 0.587, 0.114));
         if (bg_luma > 0.04) {
             let d = distance(world, camera.eye.xyz);
-            let far_ref = max(camera.fog.y, 120.0);
-            return mix(camera.fog_color.rgb, camera.background.rgb, smoothstep(far_ref * 0.55, far_ref * 1.15, d) * 0.65);
+            let f = select(camera.fog, material.fog_params, use_mat);
+            let far_ref = max(f.y, 120.0);
+            return mix(base_rgb, camera.background.rgb, smoothstep(far_ref * 0.55, far_ref * 1.15, d) * 0.65);
         }
     }
-    return camera.fog_color.rgb;
+    return base_rgb;
 }
 
 // How much light reaches a point after the characters' shadows (0..1). Edges
@@ -926,6 +941,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let is_character = material.params.w != 0u;
     let is_additive = material.params.z == 1u;
     let is_cobweb = material.water2.x > 3.5;
+    let is_glitch_wall = modern && !is_character && !is_additive && material.water2.x > 1.5 && material.water2.x < 2.5;
     let to_eye = camera.eye.xyz - in.world;
     let dist_eye = length(to_eye);
     let view = to_eye / max(dist_eye, 1e-4);
@@ -949,6 +965,64 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if (dot(n_geo, view) < 0.0) {
             n_geo = -n_geo;
         }
+    }
+
+    // Glitchy chromatic aberration effect for no-collision illusory jump-through walls
+    // (e.g. `Flash_30` Sector 121 `node=122`): horizontal reality-tear slices, bold RGB
+    // chromatic channel splitting, and subtle holographic scanline flicker so the player
+    // can immediately spot that the wall is not real.
+    if (is_glitch_wall) {
+        let t = camera.time.x;
+        let ndv = clamp(dot(n_geo, view), 0.0, 1.0);
+        let beat = fract(t * 0.55);
+        let burst = smoothstep(0.0, 0.04, beat) * (1.0 - smoothstep(0.22, 0.34, beat))
+            + smoothstep(0.56, 0.60, beat) * (1.0 - smoothstep(0.70, 0.78, beat)) * 0.70;
+
+        // Horizontal glitch slices at two vertical frequencies (coarse blocks + fine scan tears)
+        let tick1 = i32(floor(t * 3.5));
+        let tick2 = i32(floor(t * 9.5));
+        let row1 = i32(floor(in.world.z * 2.4));
+        let row2 = i32(floor(in.world.z * 9.5));
+        let h1 = hash2(vec2<i32>(row1, tick1));
+        let h2 = hash2(vec2<i32>(row2, tick2 + 37));
+        let h1_dir = hash2(vec2<i32>(row1 + 19, tick1 + 7)) * 2.0 - 1.0;
+        let h2_dir = hash2(vec2<i32>(row2 + 53, tick2 + 13)) * 2.0 - 1.0;
+
+        let slice1 = step(0.66 - burst * 0.24, h1);
+        let slice2 = step(0.78 - burst * 0.20, h2);
+        let tear_u = slice1 * h1_dir * (0.022 + 0.042 * burst)
+            + slice2 * h2_dir * (0.014 + 0.032 * burst)
+            + sin(in.world.z * 3.8 - t * 4.5) * 0.005;
+
+        // Chromatic aberration RGB channel separation (always readable, stronger on tears & grazing edges)
+        let ca_u = 0.016 + 0.018 * (1.0 - ndv) + (slice1 * 0.024 + slice2 * 0.018) * (0.65 + 0.65 * burst);
+        let ca_v = 0.0045 + slice2 * 0.008 * h2_dir;
+        let uv_g = in.uv0 + vec2<f32>(tear_u, 0.0);
+        let uv_r = uv_g + vec2<f32>(ca_u, ca_v);
+        let uv_b = uv_g - vec2<f32>(ca_u, ca_v * 0.75);
+
+        let sr = textureSampleGrad(tex0, samp0, uv_r, duvx, duvy);
+        let sg = textureSampleGrad(tex0, samp0, uv_g, duvx, duvy);
+        let sb = textureSampleGrad(tex0, samp0, uv_b, duvx, duvy);
+        var wall_rgb = vec3<f32>(sr.r, sg.g, sb.b) * in.color.rgb;
+
+        // Prismatic RGB edge bleed wherever displaced R/B channels separate across stone relief
+        let red_bleed = max(sr.r - sg.g, 0.0);
+        let blue_bleed = max(sb.b - sg.g, 0.0);
+        let chroma_fringe = vec3<f32>(red_bleed * 1.55, (red_bleed + blue_bleed) * 0.28, blue_bleed * 1.65)
+            + vec3<f32>(0.95, 0.14, 0.52) * (slice1 * max(h1_dir, 0.0) * 0.24)
+            + vec3<f32>(0.10, 0.88, 1.00) * (slice1 * max(-h1_dir, 0.0) * 0.26);
+
+        // Moving subtle scanline shimmer + thin cyan/magenta phase lines + grazing hologram rim
+        let scan = 0.90 + 0.10 * sin(in.world.z * 42.0 - t * 14.0);
+        let phase_bar = pow(max(sin(in.world.z * 4.2 - t * 3.4), 0.0), 22.0) * (0.35 + 0.45 * burst);
+        let rim = pow(1.0 - ndv, 2.2) * vec3<f32>(0.24, 0.76, 1.0) * 0.42;
+        let pulse_tint = mix(vec3<f32>(0.16, 0.92, 1.0), vec3<f32>(1.0, 0.22, 0.72), 0.5 + 0.5 * sin(in.world.z * 2.1 + t * 5.0));
+
+        wall_rgb = wall_rgb * scan + chroma_fringe * (0.65 + 0.45 * burst) + pulse_tint * (phase_bar * 0.45 + slice2 * 0.14) + rim;
+        let fog = fog_amount(in.world);
+        let fog_rgb = fog_tint(in.world);
+        return vec4<f32>(mix(wall_rgb, fog_rgb, fog), sg.a * in.color.a);
     }
 
     // Standard material surface tuning (POM depth, SSS intensity, wetness, snow/sand deform & sparkle).
