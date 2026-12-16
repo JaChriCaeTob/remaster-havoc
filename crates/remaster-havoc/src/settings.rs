@@ -100,6 +100,11 @@ pub struct Display {
     pub vsync: bool,
     /// Size of menus and text relative to the default.
     pub ui_scale: f32,
+    /// Classic 2003 graphics preset: switches off all modern shaders,
+    /// dynamic point lights, character shadow maps, tessellation, and post-FX
+    /// at once (toggled anytime in-game with `F1`) without forgetting the
+    /// individual modern preferences below.
+    pub classic_graphics: bool,
     /// Modern looks for the materials listed in `materials.toml` (water, plants and cloth in the wind);
     /// off draws every material as the original did.
     pub modern_materials: bool,
@@ -148,9 +153,46 @@ impl Default for Settings {
     }
 }
 
+impl Display {
+    /// Whether modern shaders, water, grass shells, tessellation, and post-FX are active.
+    pub fn effective_modern(&self) -> bool {
+        !self.classic_graphics && self.modern_materials
+    }
+
+    /// Whether real-time character sun shadow maps are active.
+    pub fn effective_character_shadows(&self) -> bool {
+        !self.classic_graphics && self.character_shadows
+    }
+
+    /// Whether real-time per-pixel level point lights are active.
+    pub fn effective_dynamic_lights(&self) -> bool {
+        !self.classic_graphics && self.dynamic_lights
+    }
+
+    /// Active point-light shadow cube slots (zero in Classic 2003 mode or when lights are off).
+    pub fn effective_light_shadow_slots(&self) -> usize {
+        if self.effective_dynamic_lights() {
+            self.light_shadows.slots()
+        } else {
+            0
+        }
+    }
+}
+
 impl Default for Display {
     fn default() -> Self {
-        Self { fullscreen: false, vsync: true, ui_scale: 1.0, modern_materials: true, ambient_ripples: true, character_shadows: true, dynamic_lights: true, light_shadows: LightShadows::default(), character_ai: true }
+        Self {
+            fullscreen: false,
+            vsync: true,
+            ui_scale: 1.0,
+            classic_graphics: false,
+            modern_materials: true,
+            ambient_ripples: true,
+            character_shadows: true,
+            dynamic_lights: true,
+            light_shadows: LightShadows::default(),
+            character_ai: true,
+        }
     }
 }
 
@@ -201,5 +243,28 @@ mod tests {
         }
         assert_eq!(names.len(), 5);
         assert_eq!(tags.len(), 5);
+    }
+
+    #[test]
+    fn classic_graphics_overrides_modern_pillars_without_losing_preferences() {
+        let mut d = Display::default();
+        assert!(!d.classic_graphics);
+        assert!(d.effective_modern());
+        assert!(d.effective_character_shadows());
+        assert!(d.effective_dynamic_lights());
+        assert!(d.effective_light_shadow_slots() > 0);
+
+        d.classic_graphics = true;
+        assert!(!d.effective_modern());
+        assert!(!d.effective_character_shadows());
+        assert!(!d.effective_dynamic_lights());
+        assert_eq!(d.effective_light_shadow_slots(), 0);
+
+        // Switching back restores every configured modern preference intact.
+        d.classic_graphics = false;
+        assert!(d.effective_modern());
+        assert!(d.effective_character_shadows());
+        assert!(d.effective_dynamic_lights());
+        assert_eq!(d.effective_light_shadow_slots(), d.light_shadows.slots());
     }
 }

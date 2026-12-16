@@ -2464,7 +2464,8 @@ impl LevelScene {
                     (None, None, Some(g), _, _, _, _, _, _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, g.imperfections, 0.0], None),
                     (None, None, None, Some(b), _, _, _, _, _) => ([b.ior, b.iridescence, b.dispersion, b.specular], [2.0, if b.arcane { 1.0 } else { 0.0 }, 0.0, 0.0], None),
                     (None, None, None, None, Some(g), _, _, _, _) => ([g.color[0], g.color[1], g.color[2], g.specular], [3.0, g.polish, 0.0, 0.0], None),
-                    (None, None, None, None, None, Some(cw), _, _, _) => ([cw.density, if self.modern { cw.sway } else { 0.0 }, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0], None),
+                    (None, None, None, None, None, Some(cw), _, _, _) if self.modern => ([cw.density, cw.sway, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0], None),
+                    (None, None, None, None, None, Some(_), _, _, _) => ([0.0; 4], [0.0; 4], None),
                     (None, None, None, None, None, None, Some(lq), _, _) => {
                         let c = lq.color.unwrap_or([0.0, 0.0, 0.0]);
                         (
@@ -2549,7 +2550,7 @@ impl LevelScene {
                     blend: self.materials[d.material].blend,
                     cull: self.data.materials[d.material].cull
                         && !d.double_sided
-                        && self.data.materials[d.material].cobweb().is_none()
+                        && !(self.modern && self.data.materials[d.material].cobweb().is_some())
                         && !(self.modern && self.data.materials[d.material].liquid_glass().is_some()),
                     dynamic: false,
                     sector: d.sector,
@@ -3775,7 +3776,7 @@ fn build_shell_batches(device: &wgpu::Device, data: &LevelSceneData) -> (Option<
 }
 
 fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
-    if m.cobweb().is_some() {
+    if modern && m.cobweb().is_some() {
         return Blend::Alpha;
     }
     if modern && m.water().is_some() {

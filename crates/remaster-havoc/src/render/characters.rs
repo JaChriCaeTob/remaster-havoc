@@ -47,6 +47,13 @@ struct UnitSphere {
 }
 
 #[derive(Debug, Clone)]
+struct SmoothBubbleMesh {
+    vertices: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    corners: Vec<(u16, [f32; 2], [f32; 2])>,
+}
+
+#[derive(Debug, Clone)]
 struct CharacterMesh {
     vertices: Vec<Vec3>,
     normals: Vec<Vec3>,
@@ -70,6 +77,10 @@ struct CharacterMesh {
     /// Volumetric 3D Red Lum upgrade `(half_radius, hot_core_uv)` for legacy
     /// cylindrical `look_at == 1` Lum quads (`charact/newredlum.gf`, `lum_red.gf`).
     volumetric_lum: Option<(f32, [f32; 2])>,
+    /// Smooth 1,280-triangle geodesic replacement for low-poly rigid bubble
+    /// spheres in modern mode (keeping the original 2003 polygon mesh intact
+    /// for Classic mode).
+    smooth_bubble: Option<SmoothBubbleMesh>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -266,7 +277,7 @@ impl CharacterSceneData {
                 Some(d) => (d.bones.iter().map(Mat4::from_cols_array_2d).collect(), d.weights.clone()),
                 None => (Vec::new(), Vec::new()),
             };
-            let (mut verts, mut normals) = {
+            let (verts, normals) = {
                 let v: Vec<Vec3> = mesh.vertices.iter().map(|v| Vec3::from(*v)).collect();
                 let n: Vec<Vec3> = if mesh.normals.len() == v.len() {
                     mesh.normals.iter().map(|v| Vec3::from(*v)).collect()
@@ -288,11 +299,11 @@ impl CharacterSceneData {
                 };
                 (v, n)
             };
-            // Replace low-poly rigid bubble spheres (e.g. Globox's 168-triangle
-            // plum-juice bubble `sfx/pink_txy_reflect.gf`) with a smooth 1280-tri
-            // subdivided ellipsoid matched to the exact authored center & radii
-            // so its silhouette is genuinely round instead of polygonal.
-            if bones.is_empty()
+            // Build a smooth 1280-tri subdivided ellipsoid alongside low-poly rigid
+            // bubble spheres (e.g. Globox's 168-triangle plum-juice bubble
+            // `sfx/pink_txy_reflect.gf`) so modern mode renders a genuinely round
+            // silhouette while Classic 2003 mode preserves the original low-poly mesh.
+            let smooth_bubble = if bones.is_empty()
                 && parts.len() == 1
                 && scene.materials[parts[0].material].bubble().is_some()
                 && verts.len() >= 12
@@ -310,11 +321,13 @@ impl CharacterSceneData {
                 let max_r = radii.max_element();
                 if min_r > 0.05 && max_r / min_r < 3.0 {
                     let (sv, sn, sc) = smooth_ellipsoid(center, radii, 3);
-                    verts = sv;
-                    normals = sn;
-                    parts[0].corners = sc;
+                    Some(SmoothBubbleMesh { vertices: sv, normals: sn, corners: sc })
+                } else {
+                    None
                 }
-            }
+            } else {
+                None
+            };
             // Detect legacy cylindrical Red Lum billboard cores (`charact/newredlum.gf`
             // and `charact/lum_red.gf`) which collapse into a flat vertical sliver
             // when viewed from above, so modern mode renders them as true 3D glowing
@@ -367,6 +380,7 @@ impl CharacterSceneData {
                     weld_count,
                     is_rayman: is_rayman_mesh,
                     volumetric_lum,
+                    smooth_bubble,
                 },
             );
         }
@@ -593,17 +607,22 @@ impl CharacterSceneData {
                     }
                     skin
                 };
+                let use_smooth_bubble = modern.then_some(()).and_then(|()| mesh.smooth_bubble.as_ref());
                 // morphing (faces, mouths): only apply targets authored for this
                 // exact base mesh so swapped suit/helmet meshes never receive
                 // bare-head facial vertex offsets (which caused idle spikes).
-                let morphed = (!channel.morphs.is_empty()).then(|| morph(entry.mesh, &mesh.vertices, &channel.morphs, morph_targets));
-                let source = morphed.as_deref().unwrap_or(&mesh.vertices);
-                let posed: Vec<(Vec3, Vec3)> = (0..mesh.vertices.len())
+                let morphed = (use_smooth_bubble.is_none() && !channel.morphs.is_empty())
+                    .then(|| morph(entry.mesh, &mesh.vertices, &channel.morphs, morph_targets));
+                let (source, source_normals): (&[Vec3], &[Vec3]) = match use_smooth_bubble {
+                    Some(sb) => (&sb.vertices, &sb.normals),
+                    None => (morphed.as_deref().unwrap_or(&mesh.vertices), &mesh.normals),
+                };
+                let posed: Vec<(Vec3, Vec3)> = (0..source.len())
                     .map(|i| {
                         let v = source[i];
-                        let n = mesh.normals.get(i).copied().unwrap_or(Vec3::Z);
+                        let n = source_normals.get(i).copied().unwrap_or(Vec3::Z);
                         match mesh.weights.get(i) {
-                            Some(ws) if !mesh.bones.is_empty() => {
+                            Some(ws) if use_smooth_bubble.is_none() && !mesh.bones.is_empty() => {
                                 let (mut p, mut nn) = (Vec3::ZERO, Vec3::ZERO);
                                 for &(b, w) in ws {
                                     let m = skin[(b as usize).min(skin.len() - 1)];
@@ -692,7 +711,8 @@ impl CharacterSceneData {
                         let (wob, agi) = slosh_by_rt.and_then(|m| m.get(&rt_idx).copied()).unwrap_or(([0.0, 0.0], 0.12));
                         (c, half_h, wob, agi)
                     });
-                    for tri in part.corners.chunks_exact(3) {
+                    let corners = use_smooth_bubble.map_or(part.corners.as_slice(), |sb| sb.corners.as_slice());
+                    for tri in corners.chunks_exact(3) {
                         let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
                         for k in order {
                             let (vi, uv0, uv1) = tri[k];

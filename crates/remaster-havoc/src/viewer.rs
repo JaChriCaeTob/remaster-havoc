@@ -184,6 +184,8 @@ pub struct LevelView {
     language: Language,
     /// Interactive Photo Mode (`F2`).
     photo: PhotoMode,
+    /// Brief top-center toast shown after toggling Classic ↔ Remastered graphics (`F1`).
+    graphics_toast: Option<(bool, Instant)>,
 }
 
 impl LevelView {
@@ -244,6 +246,7 @@ impl LevelView {
             hud_textures: HashMap::new(),
             language,
             photo: PhotoMode::default(),
+            graphics_toast: None,
         }
     }
 
@@ -490,9 +493,9 @@ impl LevelView {
                     audio.set_language(language.lang_tag());
                 }
             }
-            scene.set_modern(device, queue, renderer, display.modern_materials);
-            scene.set_shadows(display.character_shadows);
-            scene.set_lights(queue, display.dynamic_lights, display.light_shadows.slots());
+            scene.set_modern(device, queue, renderer, display.effective_modern());
+            scene.set_shadows(display.effective_character_shadows());
+            scene.set_lights(queue, display.effective_dynamic_lights(), display.effective_light_shadow_slots());
             scene.set_character_ai(display.character_ai);
             let sim_dt = if self.photo.active && self.photo.frozen { 0.0 } else { dt };
             let fast_forward = !self.photo.active
@@ -566,6 +569,10 @@ impl LevelView {
             match rx.try_recv() {
                 Ok(Ok(loaded)) => {
                     let mut scene = LevelScene::upload(device, queue, renderer, loaded.data);
+                    scene.set_modern(device, queue, renderer, display.effective_modern());
+                    scene.set_shadows(display.effective_character_shadows());
+                    scene.set_lights(queue, display.effective_dynamic_lights(), display.effective_light_shadow_slots());
+                    scene.set_character_ai(display.character_ai);
                     if let (Some(save), Some(world)) = (self.initial_save.take(), scene.world_mut()) {
                         world.load_save(save);
                     }
@@ -615,6 +622,42 @@ impl LevelView {
         }
     }
 
+    /// Immediately applies a mid-frame Classic ↔ Remastered display switch
+    /// before `renderer.draw(...)` so `F1` has zero-frame latency even when
+    /// paused in Photo Mode.
+    pub fn sync_display(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, display: &Display) {
+        self.ambient_ripples = display.ambient_ripples;
+        let State::Ready(scene) = &mut self.state else { return };
+        scene.set_modern(device, queue, renderer, display.effective_modern());
+        scene.set_shadows(display.effective_character_shadows());
+        scene.set_lights(queue, display.effective_dynamic_lights(), display.effective_light_shadow_slots());
+        scene.set_character_ai(display.character_ai);
+        scene.update_characters(device, queue, 0.0, &self.camera, false);
+        let wind = self.wind.as_ref().map_or(WindUniform::CALM, |w| w.uniform());
+        scene.update_cloth(queue, 0.0, self.shown.elapsed().as_secs_f32(), &wind, self.camera.position);
+    }
+
+    /// Draws the brief top-center badge after toggling Classic ↔ Remastered graphics (`F1`).
+    fn draw_graphics_toast(&self, painter: &egui::Painter, screen: egui::Rect) {
+        let Some((classic, at)) = self.graphics_toast else { return };
+        let elapsed = at.elapsed().as_secs_f32();
+        if elapsed >= 2.0 {
+            return;
+        }
+        let alpha = (1.0 - ((elapsed - 1.35).max(0.0) / 0.65)).clamp(0.0, 1.0);
+        let (label, accent) = if classic {
+            ("Classic Graphics (2003)  ·  F1", egui::Color32::from_rgb(245, 198, 118))
+        } else {
+            ("Remastered Graphics  ·  F1", egui::Color32::from_rgb(138, 224, 255))
+        };
+        let galley = painter.layout_no_wrap(label.to_owned(), semibold(15.0), accent.gamma_multiply(alpha));
+        let pos = egui::pos2(screen.center().x - galley.size().x * 0.5, screen.min.y + 18.0);
+        let rect = egui::Rect::from_min_size(pos, galley.size()).expand2(egui::vec2(14.0, 7.0));
+        painter.rect_filled(rect, 10.0, NIGHT.gamma_multiply(0.82 * alpha));
+        painter.rect_stroke(rect, 10.0, egui::Stroke::new(1.0, accent.gamma_multiply(0.55 * alpha)), egui::StrokeKind::Inside);
+        painter.galley(pos, galley, accent.gamma_multiply(alpha));
+    }
+
     pub fn scene(&self) -> Option<&LevelScene> {
         match &self.state {
             State::Ready(s) => Some(s),
@@ -652,8 +695,8 @@ impl LevelView {
         u
     }
 
-    /// Camera controls and the overlay.
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<ViewAction> {
+    /// Camera controls and the overlay. Returns `(action, display_changed)`.
+    pub fn ui(&mut self, ui: &mut egui::Ui, display_settings: &mut Display) -> (Option<ViewAction>, bool) {
         let now = Instant::now();
         let dt = self.last_frame.map_or(0.0, |t| (now - t).as_secs_f32()).min(0.1);
         self.last_frame = Some(now);
@@ -664,6 +707,20 @@ impl LevelView {
         let painter = ui.painter().clone();
         let response = ui.interact(screen, ui.scope_id().with("view"), egui::Sense::click_and_drag());
         let mut action = None;
+        let mut display_changed = false;
+
+        // Global in-game Classic (2003) ↔ Remastered graphics toggle (`F1`) works
+        // seamlessly in Play mode, Free camera mode, and Photo Mode.
+        if ui.input(|i| i.key_pressed(Key::F1)) {
+            display_settings.classic_graphics = !display_settings.classic_graphics;
+            self.graphics_toast = Some((display_settings.classic_graphics, Instant::now()));
+            display_changed = true;
+            log::info!(
+                "{}: graphics toggled to {}",
+                self.name,
+                if display_settings.classic_graphics { "Classic (2003)" } else { "Remastered" }
+            );
+        }
 
         // the view has no text fields, so the keys are always the camera's
         let keys = ui.input(|i| {
@@ -704,7 +761,8 @@ impl LevelView {
             self.toggle_photo_mode();
         }
         if self.photo.active {
-            return self.photo_frame(ui, dt, response);
+            let (photo_action, photo_display_changed) = self.photo_frame(ui, dt, response, display_settings);
+            return (photo_action, display_changed || photo_display_changed);
         }
         let requested = matches!(self.state, State::Ready(_)) && std::mem::take(&mut self.play_requested);
         if (play_key || requested) && self.play.is_none() {
@@ -716,7 +774,8 @@ impl LevelView {
             self.stop_playing("pressed P");
         }
         if self.play.is_some() {
-            return self.play_frame(ui, dt, keys);
+            let play_action = self.play_frame(ui, dt, keys);
+            return (play_action, display_changed);
         }
         let (input, fast, wheel, esc, splash_key, gust_key) = ui.input(|i| {
             let axis = |pos: &[Key], neg: &[Key]| {
@@ -820,10 +879,11 @@ impl LevelView {
         let mut top = vec![(painter.layout_no_wrap(title, display(30.0), MIST), 4.0)];
         top.extend(lines.into_iter().map(|l| (painter.layout_no_wrap(l, body(14.0), LILAC), 2.0)));
         panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 8.0), top);
-        let hint = "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · G gust · F2 photo · P play Rayman · Esc back";
+        let hint = "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · G gust · F1 graphics · F2 photo · P play Rayman · Esc back";
         let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
         let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
         panel(at, vec![(hint, 0.0)]);
+        self.draw_graphics_toast(&painter, screen);
         if !self.pending_hud_images.is_empty() {
             let ctx = ui.ctx();
             for (ptr, img) in self.pending_hud_images.drain() {
@@ -841,7 +901,7 @@ impl LevelView {
                 crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, None, &self.hud_textures, Some(vp));
             }
         }
-        self.pending_action.take().or(action)
+        (self.pending_action.take().or(action), display_changed)
     }
 
     /// A frame of playing: the keys go to the game, the camera follows Rayman.
@@ -1034,11 +1094,11 @@ impl LevelView {
         if !cinemascope {
             let pad = 14.0;
             let hint = if is_shock_rocket {
-                "Shock Rocket · Mouse aim & steer · LMB fire · Esc free camera"
+                "Shock Rocket · Mouse aim & steer · LMB fire · F1 graphics · Esc free camera"
             } else if now_fp {
-                "First-person look · Mouse look · Scroll zoom · MClick exit · Esc free camera"
+                "First-person look · Mouse look · Scroll zoom · MClick exit · F1 graphics · Esc free camera"
             } else {
-                "WASD move · Space jump · Click shoot · RMB align & strafe · MClick look · C crouch · F2 photo · F3 debug · P/Esc free camera"
+                "WASD move · Space jump · Click shoot · RMB align & strafe · MClick look · C crouch · F1 graphics · F2 photo · F3 debug · P/Esc free camera"
             };
             let hint = painter.layout_no_wrap(hint.to_owned(), body(13.0), LILAC.gamma_multiply(0.85));
             let at = screen.left_bottom() + egui::vec2(pad + 10.0, -pad - 6.0 - hint.size().y);
@@ -1046,6 +1106,7 @@ impl LevelView {
             painter.rect_filled(rect, 8.0, NIGHT.gamma_multiply(0.55));
             painter.galley(at, hint, MIST);
         }
+        self.draw_graphics_toast(&painter, screen);
         if esc {
             self.stop_playing("pressed Esc");
         }
@@ -1053,8 +1114,9 @@ impl LevelView {
     }
 
     /// A frame of interactive Photo Mode (`F2`): free-fly camera, frozen sim,
-    /// live FOV / Bokeh DoF / Sun Angle controls, `H` hide HUD, `F12` save PNG.
-    fn photo_frame(&mut self, ui: &mut egui::Ui, dt: f32, response: egui::Response) -> Option<ViewAction> {
+    /// live FOV / Bokeh DoF / Sun Angle / Classic graphics controls, `H` hide HUD, `F12` save PNG.
+    fn photo_frame(&mut self, ui: &mut egui::Ui, dt: f32, response: egui::Response, display: &mut Display) -> (Option<ViewAction>, bool) {
+        let mut display_changed = false;
         let (input, fast, wheel, esc, hide_key, freeze_key, shot_key) = ui.input(|i| {
             let axis = |pos: &[Key], neg: &[Key]| {
                 let down = |ks: &[Key]| ks.iter().any(|k| i.key_down(*k));
@@ -1077,7 +1139,7 @@ impl LevelView {
         });
         if esc {
             self.toggle_photo_mode();
-            return None;
+            return (None, display_changed);
         }
         if hide_key {
             self.photo.hide_hud = !self.photo.hide_hud;
@@ -1102,7 +1164,7 @@ impl LevelView {
 
         // Keep the capture frame 100% UI-free when saving a Photo Mode PNG.
         if self.photo.hide_hud || self.photo.pending_capture.is_some() {
-            return None;
+            return (None, display_changed);
         }
 
         let screen = ui.max_rect();
@@ -1122,6 +1184,10 @@ impl LevelView {
             .frame(frame)
             .show(&ctx, |ui| {
                 ui.checkbox(&mut self.photo.frozen, "Freeze simulation (Space)");
+                if ui.checkbox(&mut display.classic_graphics, "Classic 2003 graphics (F1)").changed() {
+                    self.graphics_toast = Some((display.classic_graphics, Instant::now()));
+                    display_changed = true;
+                }
                 ui.add(egui::Slider::new(&mut self.photo.fov_deg, 25.0..=100.0).text("FOV (°)"));
                 ui.separator();
                 ui.checkbox(&mut self.photo.dof_enabled, "Bokeh Depth of Field");
@@ -1164,8 +1230,9 @@ impl LevelView {
         }
 
         let painter = ui.painter().clone();
+        self.draw_graphics_toast(&painter, screen);
         let hint = painter.layout_no_wrap(
-            "Photo Mode · Drag look · WASD/E/Q move · Space freeze · H hide UI · F12 save PNG · F2/Esc exit".to_owned(),
+            "Photo Mode · Drag look · WASD/E/Q move · Space freeze · F1 graphics · H hide UI · F12 save PNG · F2/Esc exit".to_owned(),
             body(13.0),
             LILAC.gamma_multiply(0.9),
         );
@@ -1173,7 +1240,7 @@ impl LevelView {
         let rect = egui::Rect::from_min_size(at, hint.size()).expand2(egui::vec2(10.0, 5.0));
         painter.rect_filled(rect, 8.0, NIGHT.gamma_multiply(0.65));
         painter.galley(at, hint, MIST);
-        None
+        (None, display_changed)
     }
 }
 

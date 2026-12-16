@@ -368,25 +368,30 @@ impl Menu {
                         settings.display.ui_scale = size;
                     }
                 });
-                setting(ui, "Modern materials", "Water with real reflections, depth and ripples; plants and cloth that move in the wind. Off shows the original textures.", |ui| {
-                    toggle(ui, &mut settings.display.modern_materials);
+                setting(ui, "Classic 2003 graphics", "Original 2003 rendering: baked vertex lighting, original meshes, textures, and effects. Toggle anytime in-game with F1.", |ui| {
+                    toggle(ui, &mut settings.display.classic_graphics);
                 });
-                setting(ui, "Character shadows", "Characters cast soft shadows on the level, from the level's own light.", |ui| {
-                    toggle(ui, &mut settings.display.character_shadows);
-                });
-                setting(ui, "Level lights", "The lights of the level shine on it for real, in every pixel, instead of only what is baked into the level.", |ui| {
-                    toggle(ui, &mut settings.display.dynamic_lights);
-                });
-                if settings.display.dynamic_lights {
-                    setting(ui, "Light shadows", "How many of the lights nearest to you cast shadows.", |ui| {
-                        segmented(ui, &mut settings.display.light_shadows, &[("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)]);
+                ui.add_enabled_ui(!settings.display.classic_graphics, |ui| {
+                    setting(ui, "Modern materials", "Water with real reflections, depth and ripples; plants and cloth that move in the wind. Off shows the original textures.", |ui| {
+                        toggle(ui, &mut settings.display.modern_materials);
                     });
-                }
-                setting(ui, "Character scripts", "Characters follow the scripts of the game: they pick behaviours and animations by themselves. Collision and physics are not in yet, so some stand oddly (Rayman falls). Off plays each one's starting animation and the ones that follow it.", |ui| {
-                    toggle(ui, &mut settings.display.character_ai);
+                    setting(ui, "Character shadows", "Characters cast soft shadows on the level, from the level's own light.", |ui| {
+                        toggle(ui, &mut settings.display.character_shadows);
+                    });
+                    setting(ui, "Level lights", "The lights of the level shine on it for real, in every pixel, instead of only what is baked into the level.", |ui| {
+                        toggle(ui, &mut settings.display.dynamic_lights);
+                    });
+                    if settings.display.dynamic_lights {
+                        setting(ui, "Light shadows", "How many of the lights nearest to you cast shadows.", |ui| {
+                            segmented(ui, &mut settings.display.light_shadows, &[("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)]);
+                        });
+                    }
+                    setting(ui, "Ambient ripples", "Small ripples now and then on modern water.", |ui| {
+                        toggle(ui, &mut settings.display.ambient_ripples);
+                    });
                 });
-                setting(ui, "Ambient ripples", "Small ripples now and then on modern water.", |ui| {
-                    toggle(ui, &mut settings.display.ambient_ripples);
+                setting(ui, "Character scripts", "Characters follow the scripts of the game: they pick behaviours and animations by themselves. Off plays each one's starting animation and the ones that follow it.", |ui| {
+                    toggle(ui, &mut settings.display.character_ai);
                 });
             }
             1 => {

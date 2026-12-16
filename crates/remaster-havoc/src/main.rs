@@ -168,6 +168,8 @@ impl App {
                     Some(v) => v.request_splash(),
                     None => log::warn!("--splash goes after --view"),
                 },
+                // start directly in Classic 2003 graphics mode (same as pressing F1 in-game)
+                "--classic" => settings.display.classic_graphics = true,
                 other => log::warn!("unknown option {other}"),
             }
         }
@@ -198,12 +200,23 @@ impl App {
         let raw_input = r.egui_input.take_egui_input(&r.window);
         let mut actions = Vec::new();
         let mut view_action = None;
+        let mut view_display_changed = false;
         let gpu_name = r.gpu.adapter_name.clone();
         let (settings, data, save, menu, view) = (&mut self.settings, &self.data, &self.save, &mut self.menu, &mut self.view);
         let mut output = r.egui.run_ui(raw_input, |ui| match view {
-            Some(view) => view_action = view.ui(ui),
+            Some(view) => {
+                let (act, changed) = view.ui(ui, &mut settings.display);
+                view_action = act;
+                view_display_changed = changed;
+            }
             None => actions = menu.show(ui, settings, data, &assets, save, &gpu_name),
         });
+        if view_display_changed {
+            self.settings.save();
+            if let Some(view) = &mut self.view {
+                view.sync_display(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &self.settings.display);
+            }
+        }
         r.egui_input.handle_platform_output(&r.window, output.platform_output);
         let primitives = r.egui.tessellate(output.shapes, output.pixels_per_point);
 
