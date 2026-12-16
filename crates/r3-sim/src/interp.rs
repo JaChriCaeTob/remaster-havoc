@@ -119,40 +119,64 @@ impl World {
     }
 
     /// One tick of a character's mind: the reflex, then the rule.
+    ///
+    /// Matches `Rayman3.exe` (`0x4df3a0..0x4df4df`): when a behaviour switches
+    /// itself via `ChangeMyComport` / `ChangeMyComportReflex` /
+    /// `ChangeMyComportAndMyReflex` without `SetActionReturn(1)`, execution
+    /// immediately chains into the newly active behaviour on the same tick.
+    /// Calling `SetActionReturn(1)` yields until the next tick.
     pub(crate) fn run_mind(&mut self, ai: &Ai, a: ActorId) {
+        const MAX_CHAINS: usize = 8;
         self.search = Default::default();
         if let Some(mind) = self.actors[a].mind.as_mut() {
             mind.turns = mind.turns.wrapping_add(1);
             self.turn = mind.turns as u8;
         }
         for reflex in [true, false] {
-            let Some(mind) = self.actors[a].mind.as_ref() else { return };
-            let Some(b) = (if reflex { mind.reflex } else { mind.rule }) else { continue };
-            let switches = mind.switches;
-            let Some(program) = self.program(ai, b) else { continue };
-            let mind = self.actors[a].mind.as_mut().unwrap();
-            let pending = if reflex { mind.reflex_wait.take() } else { mind.rule_wait.take() };
-            let (start_idx, mut resume_wait) = match pending {
-                Some((idx, w)) if idx < program.len() => (idx, Some(w)),
-                _ => (0, None),
-            };
-            let mut next_wait = None;
-            self.running_reflex = reflex;
-            for (i, trees) in program.iter().enumerate().skip(start_idx) {
-                let resume = resume_wait.take();
-                match self.exec_list(ai, trees, Cx::of(a), resume.as_ref().map(|w| (w, 0)), 0) {
-                    Flow::Suspend(w) => {
-                        next_wait = Some((i, w));
+            for _chain in 0..MAX_CHAINS {
+                let Some(mind) = self.actors[a].mind.as_ref() else { return };
+                let Some(b) = (if reflex { mind.reflex } else { mind.rule }) else { break };
+                let switches = mind.switches;
+                let changes_before = mind.changes[reflex as usize];
+                let Some(program) = self.program(ai, b) else { break };
+                self.actors[a].action_return = 0;
+                let mind = self.actors[a].mind.as_mut().unwrap();
+                let pending = if reflex { mind.reflex_wait.take() } else { mind.rule_wait.take() };
+                let (start_idx, mut resume_wait) = match pending {
+                    Some((idx, w)) if idx < program.len() => (idx, Some(w)),
+                    _ => (0, None),
+                };
+                let mut next_wait = None;
+                self.running_reflex = reflex;
+                let mut ended = false;
+                for (i, trees) in program.iter().enumerate().skip(start_idx) {
+                    let resume = resume_wait.take();
+                    match self.exec_list(ai, trees, Cx::of(a), resume.as_ref().map(|w| (w, 0)), 0) {
+                        Flow::Suspend(w) => {
+                            next_wait = Some((i, w));
+                            break;
+                        }
+                        Flow::End => {
+                            ended = true;
+                            break;
+                        }
+                        Flow::Done | Flow::Break => {}
+                    }
+                    if self.actors[a].action_return & 1 != 0 {
                         break;
                     }
-                    Flow::End => break,
-                    Flow::Done | Flow::Break => {}
                 }
-            }
-            let mind = self.actors[a].mind.as_mut().unwrap();
-            // a script that switched behaviours leaves the old one's wait behind
-            if mind.switches == switches {
-                *(if reflex { &mut mind.reflex_wait } else { &mut mind.rule_wait }) = next_wait;
+                let actor = &mut self.actors[a];
+                let action_ret = actor.action_return;
+                let mind = actor.mind.as_mut().unwrap();
+                // a script that switched behaviours leaves the old one's wait behind
+                if mind.switches == switches {
+                    *(if reflex { &mut mind.reflex_wait } else { &mut mind.rule_wait }) = next_wait;
+                }
+                let switched_self = ended && mind.changes[reflex as usize] != changes_before;
+                if action_ret & 1 != 0 || !switched_self {
+                    break;
+                }
             }
         }
     }
@@ -318,8 +342,9 @@ impl World {
                     }
                 }
                 _ => {
+                    let armed_yield = self.actors[cx.scope].action_return & 1 != 0;
                     self.eval(ai, t, cx);
-                    if self.changes_of(cx.scope) != changes {
+                    if self.changes_of(cx.scope) != changes || (armed_yield && self.actors[cx.scope].action_return & 1 != 0) {
                         return Flow::End;
                     }
                 }

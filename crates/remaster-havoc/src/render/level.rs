@@ -4475,4 +4475,48 @@ mod tests {
             assert!((d.hi[2] - d.lo[2]) > 5.0, "chute glass must span full viewing window height");
         }
     }
+
+    #[test]
+    fn tower_and_knaar_60_lava_surfaces_use_molten_lava_shader() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+
+        for (lvl_name, expected_tex) in [
+            ("Tower_10", "tower/tow_waterfx.gf"),
+            ("Tower_20", "tower/tow_lava01.gf"),
+            ("Tower_20", "tower/tow_waterflow.gf"),
+            ("Knaar_60", "knagrott/kna_magma.gf"),
+        ] {
+            let lvl = Level::load(&dir, lvl_name).unwrap();
+            let geo = r3_data::level::geometry::StaticGeometry::read(&lvl).unwrap();
+            let data = LevelSceneData::build(&lvl, &geo, &modern, &mut |_| dummy());
+            let lava_draws: Vec<_> = data
+                .draws
+                .iter()
+                .filter(|d| {
+                    let m = &data.materials[d.material];
+                    m.layers.iter().any(|l| data.textures[l.texture].path == expected_tex)
+                })
+                .collect();
+            assert!(!lava_draws.is_empty(), "{lvl_name} must contain {expected_tex}");
+            for d in lava_draws {
+                let m = &data.materials[d.material];
+                assert!(
+                    matches!(m.water(), Some(w) if w.lava),
+                    "{lvl_name} {expected_tex} must resolve to molten lava"
+                );
+                assert_eq!(blend_of(m, &data.textures, true), Blend::Water);
+            }
+        }
+    }
 }

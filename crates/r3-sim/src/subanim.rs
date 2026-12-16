@@ -26,17 +26,21 @@
 
 use std::sync::Arc;
 
+use r3_data::level::character::AnimEvent;
+
 use crate::value::Value;
 use crate::world::{ActorId, World};
 
 /// What the engine knows of a family's sub-animation.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SubAnimInfo {
     /// The bank and the animation in it.
     pub animation: (usize, u16),
     pub frames: f32,
     /// Frames a second.
     pub speed: f32,
+    /// Frame events (user events and sounds) fired while this sub-animation plays.
+    pub events: Arc<[AnimEvent]>,
 }
 
 /// A sub-animation that plays.
@@ -55,6 +59,8 @@ pub struct SubAnim {
     pub a: bool,
     /// What `WriteCBSubAnim` wrote.
     pub bits: u32,
+    /// Completed loop count (for sound event repeat intervals).
+    pub cycle: u32,
 }
 
 impl World {
@@ -63,36 +69,65 @@ impl World {
         self.sub_animations.get(self.actors[a].family.as_deref()?)
     }
 
-    fn sub_info(&self, a: ActorId, index: u32) -> Option<SubAnimInfo> {
-        self.sub_infos(a)?.get(index as usize).copied()
+    fn sub_info(&self, a: ActorId, index: u32) -> Option<&SubAnimInfo> {
+        self.sub_infos(a)?.get(index as usize)
     }
 
-    /// Moves an actor's sub-animations on by `dt` seconds; those that end at
-    /// their end and come to it stop.
+    /// Moves an actor's sub-animations on by `dt` seconds; fires any user
+    /// events and sound events whose frames were crossed, and stops one-shot
+    /// sub-animations that reached their end.
     pub(crate) fn advance_sub_animations(&mut self, a: ActorId, dt: f32) {
         if self.actors[a].sub_anims.is_empty() {
             return;
         }
         let infos = self.sub_infos(a).cloned();
+        let mut sub_sounds: Vec<(u32, i16)> = Vec::new();
         let actor = &mut self.actors[a];
         actor.sub_anims.retain_mut(|s| {
             let Some(info) = infos.as_ref().and_then(|i| i.get(s.index as usize)) else { return false };
+            let from = s.frame;
             s.elapsed += dt;
-            let frame = s.start_frame + s.elapsed * info.speed;
-            if frame >= info.frames {
+            let to = s.start_frame + s.elapsed * info.speed;
+            let wrapped = to >= info.frames && !s.once;
+            if !info.events.is_empty() {
+                let cycle = s.cycle;
+                for e in info.events.iter() {
+                    let f = e.frame as f32;
+                    let passed = (from <= f && f < to.min(info.frames)) || (wrapped && f < to - info.frames);
+                    if passed {
+                        if let Some(n) = e.user_event() {
+                            actor.user_events |= 1 << n;
+                            actor.user_event_channels[n as usize] = e.channel;
+                        }
+                        if !e.is_on_exit() && !e.is_on_enter() {
+                            if let Some(code) = e.sound_event() {
+                                let interval = e.repeat_interval();
+                                if interval <= 1 || cycle % interval == 0 {
+                                    sub_sounds.push((code, e.channel));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if to >= info.frames {
                 if s.once {
                     return false;
                 }
                 // a new round from its first frame, so that an `EndSubAnim`
                 // ends it at the end of the round and not at once
-                s.frame = frame % info.frames.max(1.0);
+                s.frame = to % info.frames.max(1.0);
                 s.start_frame = 0.0;
                 s.elapsed = if info.speed > 0.0 { s.frame / info.speed } else { 0.0 };
+                s.cycle = s.cycle.wrapping_add(1);
             } else {
-                s.frame = frame;
+                s.frame = to;
             }
             true
         });
+        for (event_id, channel) in sub_sounds {
+            self.emit_anim_sound(a, event_id, channel);
+        }
     }
 
     /// What an actor's sub-animations show: (animation in the bank, frame,
@@ -167,7 +202,7 @@ impl World {
         };
         let Some(info) = self.sub_info(me, index) else { return true };
         let start_frame = frame.clamp(0.0, (info.frames - 1.0).max(0.0));
-        let started = SubAnim { index, frame: start_frame, elapsed: 0.0, start_frame, once: arg(2).truthy(), smooth: smooth.max(0.0), a: arg(1).truthy(), bits: 0 };
+        let started = SubAnim { index, frame: start_frame, elapsed: 0.0, start_frame, once: arg(2).truthy(), smooth: smooth.max(0.0), a: arg(1).truthy(), bits: 0, cycle: 0 };
         let list = &mut self.actors[me].sub_anims;
         match list.iter_mut().find(|s| s.index == index) {
             // started again: from the frame given, keeping its bits

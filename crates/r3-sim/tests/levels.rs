@@ -2055,3 +2055,217 @@ fn knaar_10_shock_rocket_triggers_gong_and_cutscene_smashes_wall() {
         world.cine.active_names()
     );
 }
+
+#[test]
+fn tower_10_hrolk_gore02_walks_upright_and_fires_subanim_projectiles() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Tower_10").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+    let beh_str = |p: r3_data::level::memory::Ptr| {
+        ai.behavior_ref(p).map_or_else(|| format!("{p}"), |r| format!("{}[{}]", if r.reflex { "reflex" } else { "rule" }, r.index))
+    };
+    let ray = world.actors.iter().position(|a| a.name == "Rayman").unwrap();
+    let gore02: Vec<usize> = world
+        .actors
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.name.starts_with("PSY_NIN_m_Hrolk_gore02_"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(gore02.len(), 3, "expected 3 gore02 Hrolks in Tower_10");
+
+    // Step past intro cutscene, place Rayman inside the gore02 arena, and wake
+    // all 3 Hrolks (clearing hibernate bits + setting cb33).
+    for _ in 0..300 {
+        world.step(1.0 / 60.0);
+    }
+    world.actors[ray].set_position(glam::Vec3::new(-18.0, 78.0, 0.5));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[ray].speed = glam::Vec3::ZERO;
+    for &h in &gore02 {
+        world.actors[h].custom_bits &= !0x0001_a000;
+        world.actors[h].custom_bits |= 1u64 << 32;
+    }
+    world.actors[ray].custom_bits |= 1u64 << 32;
+
+    let mut fired_projectiles = 0usize;
+    let mut ever_subanim = false;
+    let mut reached_combat = vec![false; gore02.len()];
+    for _ in 0..900 {
+        world.step(1.0 / 60.0);
+        for (idx, &h) in gore02.iter().enumerate() {
+            let r = world.actors[h].mind.as_ref().and_then(|m| m.rule).map(&beh_str);
+            if matches!(r.as_deref(), Some("rule[5]" | "rule[2]" | "rule[6]")) {
+                reached_combat[idx] = true;
+            }
+            if !world.actors[h].sub_anims.is_empty() {
+                ever_subanim = true;
+            }
+        }
+        let active_projs = world
+            .actors
+            .iter()
+            .filter(|a| a.active && !a.template && a.model.as_deref() == Some("YAM_CagProjectile"))
+            .count();
+        fired_projectiles = fired_projectiles.max(active_projs);
+    }
+    for (idx, &h) in gore02.iter().enumerate() {
+        let a = &world.actors[h];
+        let zup = a.rotation().z_axis;
+        assert!(reached_combat[idx], "{} never exited spawn walk-in rule[1]: pos={:.2} zup={:.2}", a.name, a.position(), zup);
+        assert!(zup.z > 0.95, "{} tipped over / folded: z_axis={zup:.3}", a.name);
+    }
+    assert!(ever_subanim, "Hrolk never started an attack sub-animation");
+    assert!(fired_projectiles > 0, "Hrolk never fired YAM_CagProjectile via sub-animation UserEvent(0)");
+}
+
+#[test]
+fn tower_10_climbing_grate_cannot_clip_into_overhead_pocket() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Tower_10").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+    let ray = world.find("Rayman").unwrap();
+    for _ in 0..300 {
+        world.step(1.0 / 60.0);
+    }
+
+    // 1. Jumping up (straight and angled toward the wall) from the Sector 212
+    // climbing grate (`node=213`, z=4..9.6) must stay in Sector 212, bump its
+    // sloped ceiling cleanly, and NEVER land on Sector 237's non-adjacent
+    // overlapping floor (`node=238`, z=12.36).
+    for vel in [glam::Vec3::new(0.0, 0.0, 14.0), glam::Vec3::new(4.0, 2.0, 14.0)] {
+        world.actors[ray].set_position(glam::Vec3::new(3.5, -76.0, 9.2));
+        world.actors[ray].prev_transform = world.actors[ray].transform;
+        world.actors[ray].current_sector = Some(212);
+        world.actors[ray].speed = vel;
+        for _ in 0..90 {
+            world.step(1.0 / 60.0);
+        }
+        let end = world.actors[ray].position();
+        assert_eq!(world.actors[ray].current_sector, Some(212), "must stay in Sector 212 during grate jump (vel={vel:?})");
+        assert!(end.z < 5.0, "Rayman got trapped in the overhead Sector 237 pocket at {end:.2} (vel={vel:?})");
+    }
+
+    // 2. Conversely, walking inside Sector 237 toward its overlapping corner
+    // `(3.0, -76.2, 12.4)` keeps Rayman in Sector 237 on `node=238`'s floor
+    // instead of dropping through or colliding with Sector 212's ceiling.
+    world.actors[ray].set_position(glam::Vec3::new(10.0, -78.0, 12.6));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[ray].current_sector = Some(237);
+    world.actors[ray].speed = glam::Vec3::ZERO;
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+    }
+    let dir_to_corner = glam::Vec3::new(-1.0, 0.25, 0.0).normalize();
+    world.input.stick = [0.0, 1.0];
+    world.input.world_stick = dir_to_corner;
+    for _ in 0..60 {
+        world.step(1.0 / 60.0);
+    }
+    let pos237 = world.actors[ray].position();
+    assert_eq!(world.actors[ray].current_sector, Some(237), "walking in Sector 237 overlap must stay in Sector 237 (pos={pos237:.2})");
+    assert!(pos237.z > 11.0 && pos237.z < 13.5, "Rayman must stay standing on Sector 237's floor (pos={pos237:.2})");
+}
+
+#[test]
+fn moor_19_celoche_fish_standoff_and_guided_torpedo_damages_boss() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "moor_19").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+    let beh_str = |p: r3_data::level::memory::Ptr| {
+        ai.behavior_ref(p).map_or_else(|| format!("{p}"), |r| format!("{}[{}]", if r.reflex { "reflex" } else { "rule" }, r.index))
+    };
+    let ray = world.actors.iter().position(|a| a.name == "Rayman").unwrap();
+    let celo = world.actors.iter().position(|a| a.name == "XAP_Celoche").unwrap();
+    let sub = world.actors.iter().position(|a| a.model.as_deref() == Some("SET_mSubCagCeloche")).unwrap();
+    let plonge = world.actors.iter().position(|a| a.name == "XAP_GenDetecteRay_Plonge").unwrap();
+    let ray_ch = chars.characters.iter().find(|c| c.node == world.actors[ray].node).unwrap();
+
+    let p10 = world.actors[celo]
+        .mind
+        .as_ref()
+        .and_then(|m| m.vars.get(10))
+        .and_then(|v| v.ptr())
+        .and_then(|p| world.actors.iter().position(|a| a.data == p));
+    for _ in 0..240 {
+        world.step(1.0 / 60.0);
+    }
+    world.actors[plonge].custom_bits |= 1u64 << 32;
+    let arena_wp = world.waypoints.iter().find(|(p, _)| p.offset == 0x10c2a4).map(|(_, w)| w.position).unwrap();
+    world.actors[ray].set_position(arena_wp);
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    for _ in 0..80 {
+        world.step(1.0 / 60.0);
+    }
+    let jump_key = world.controls.key_for("Key_Sauter").unwrap();
+    world.input.keys.insert(jump_key);
+    world.step(1.0 / 60.0);
+    world.input.keys.remove(&jump_key);
+    for _ in 0..130 {
+        world.step(1.0 / 60.0);
+    }
+    if let Some(p10i) = p10 {
+        world.actors[p10i].custom_bits |= 1u64 << 32;
+    }
+    for _ in 0..1000 {
+        world.step(1.0 / 60.0);
+        let sr = world.actors[sub].mind.as_ref().and_then(|m| m.rule).map(&beh_str);
+        if sr.as_deref() == Some("rule[2]") {
+            break;
+        }
+    }
+
+    let init_celo_hp = world.actors[celo].hit_points;
+    let init_ray_hp = world.actors[ray].hit_points;
+    let mut dodge_cd = 0usize;
+    let mut saw_zero_grav_dodge = false;
+    let mut min_sub_dz_while_grounded = f32::MAX;
+    for f in 0..900 {
+        let rpos = world.actors[ray].position();
+        let cpos = world.actors[celo].position();
+        let to_celo = (cpos - rpos).truncate().normalize_or_zero().extend(0.0);
+        let side = glam::Vec3::new(-to_celo.y, to_celo.x, 0.0);
+        world.input.world_stick = if (f / 80) % 2 == 0 { (to_celo * 0.3 + side * 0.95).normalize() } else { (to_celo * 0.3 - side * 0.95).normalize() };
+        world.input.stick = [0.0, 1.0];
+        let near_torp = world.actors.iter().any(|a| {
+            a.active
+                && !a.template
+                && a.model.as_deref() == Some("SET_mTargetTorpedo")
+                && a.position().distance(rpos) < 6.5
+                && a.mind.as_ref().and_then(|m| m.rule).map(&beh_str).is_some_and(|s| s == "rule[2]" || s == "rule[6]")
+        });
+        if near_torp && dodge_cd == 0 {
+            world.input.keys.insert(jump_key);
+            dodge_cd = 120;
+        } else {
+            world.input.keys.remove(&jump_key);
+            dodge_cd = dodge_cd.saturating_sub(1);
+        }
+        world.step(1.0 / 60.0);
+        let ray_st = world.actors[ray].state.and_then(|s| ray_ch.states.get(&s)).map(|s| s.index);
+        if ray_st == Some(113) {
+            saw_zero_grav_dodge = true;
+        }
+        if world.actors[ray].motion.on_ground {
+            let dz = world.actors[sub].position().z - world.actors[ray].position().z;
+            min_sub_dz_while_grounded = min_sub_dz_while_grounded.min(dz);
+        }
+    }
+    assert!(saw_zero_grav_dodge, "Rayman must chain into zero-gravity state 113 before NO_AI freezes him on dodge");
+    assert!(
+        min_sub_dz_while_grounded > 14.0,
+        "SET_mSubCagCeloche must stay high above Rayman instead of sinking into his face (min dz={min_sub_dz_while_grounded:.2})"
+    );
+    assert_eq!(world.actors[ray].hit_points, init_ray_hp, "Rayman should dodge incoming torpedoes cleanly");
+    assert!(
+        world.actors[celo].hit_points < init_celo_hp,
+        "Guided dodged torpedo must hit XAP_Celoche and deal damage ({init_celo_hp} -> {})",
+        world.actors[celo].hit_points
+    );
+}

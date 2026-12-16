@@ -43,10 +43,17 @@ pub(crate) fn turned_about(m: &Mat4, axis: Vec3, angle: f32, pivot: Vec3) -> Mat
 
 /// The matrix of an object that looks along `sighting` with its top
 /// towards `up`: X (its horizon) is the side, right-handed with Y and Z.
+/// Always produces an orthonormal basis even when `sighting` is pitched.
 fn looking(sighting: Vec3, top: Vec3, at: Vec3) -> Mat4 {
-    let y = -sighting;
-    let x = y.cross(top);
-    compose(Mat3::from_cols(x, y, x.cross(y)), at)
+    let y = (-sighting).normalize_or(Vec3::NEG_Y);
+    let mut x = y.cross(top);
+    if x.length_squared() < 1e-10 {
+        let fallback = if y.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        x = y.cross(fallback);
+    }
+    let x = x.normalize();
+    let z = x.cross(y).normalize();
+    compose(Mat3::from_cols(x, y, z), at)
 }
 
 /// Faces along `forward`. An upright object (`upright`) turns about Z only;

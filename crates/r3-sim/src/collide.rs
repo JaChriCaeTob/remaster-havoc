@@ -134,6 +134,11 @@ struct ActorMover {
 #[derive(Debug, Default)]
 pub struct CollisionWorld {
     surfaces: Vec<Surface>,
+    /// Owning non-virtual sector for each static surface in `surfaces` (`None`
+    /// for virtual/root sectors or synthetic test geometry, which always collide).
+    surface_sectors: Vec<Option<NodeId>>,
+    /// Per non-virtual sector: `{self} ∪ collision_sectors` (`Rayman3.exe` `0x59067b..0x5906f0`).
+    sector_collide: HashMap<NodeId, Vec<NodeId>>,
     grid: HashMap<[i32; 3], Vec<u32>>,
     big: Vec<u32>,
     movers: Vec<Mover>,
@@ -148,15 +153,36 @@ impl CollisionWorld {
     /// Places the level's collision meshes. `mover_of_node` says which
     /// objects scripts move; `spo_of_node` maps every scene node to its
     /// SuperObject pointer so `GetSPO_GetCollidedSPO` resolves static ledges
-    /// as well as moving platforms.
-    pub fn new(collision: &Collision, mover_of_node: &HashMap<NodeId, usize>, spo_of_node: &HashMap<NodeId, Ptr>) -> CollisionWorld {
+    /// as well as moving platforms; `sector_of_node` maps static nodes to their
+    /// owning non-virtual sector so overlapping rooms only collide with their
+    /// own sector and `collision_sectors@0x30` (`Rayman3.exe` `0x59067b..0x5906f0`).
+    pub fn new(
+        collision: &Collision,
+        mover_of_node: &HashMap<NodeId, usize>,
+        spo_of_node: &HashMap<NodeId, Ptr>,
+        sector_of_node: &HashMap<NodeId, NodeId>,
+        sectors: &[r3_data::level::sector::Sector],
+    ) -> CollisionWorld {
         let mut world = CollisionWorld::default();
+        for s in sectors {
+            if !s.is_virtual {
+                let mut allowed = Vec::with_capacity(1 + s.collision_sectors.len());
+                allowed.push(s.node);
+                for &n in &s.collision_sectors {
+                    if !allowed.contains(&n) {
+                        allowed.push(n);
+                    }
+                }
+                world.sector_collide.insert(s.node, allowed);
+            }
+        }
         let mut movers: HashMap<usize, Vec<Surface>> = HashMap::new();
         for instance in &collision.instances {
             let Some(mesh) = collision.meshes.get(&instance.mesh) else { continue };
             let m = Mat4::from_cols_array_2d(&instance.transform);
             let vertices: Vec<Vec3> = mesh.vertices.iter().map(|v| m.transform_point3(Vec3::from(*v))).collect();
             let spo_ptr = spo_of_node.get(&instance.node).copied();
+            let owner_sector = sector_of_node.get(&instance.node).copied();
             let into = match mover_of_node.get(&instance.node) {
                 Some(&spo) => Some(movers.entry(spo).or_default()),
                 None => None,
@@ -173,7 +199,11 @@ impl CollisionWorld {
             }
             match into {
                 Some(list) => list.extend(placed),
-                None => world.surfaces.extend(placed),
+                None => {
+                    let count = placed.len();
+                    world.surfaces.extend(placed);
+                    world.surface_sectors.extend(std::iter::repeat_n(owner_sector, count));
+                }
             }
         }
         for i in 0..world.surfaces.len() {
@@ -208,7 +238,14 @@ impl CollisionWorld {
     /// Adds a fixed surface.
     pub fn add(&mut self, s: Surface) {
         self.surfaces.push(s);
+        self.surface_sectors.push(None);
         self.index(self.surfaces.len() as u32 - 1);
+    }
+
+    /// The sector IDs whose static collision surfaces are active for an actor
+    /// standing in `sector` (`{sector} ∪ sector.collision_sectors`).
+    pub fn allowed_sectors(&self, sector: Option<NodeId>) -> Option<&[NodeId]> {
+        sector.and_then(|s| self.sector_collide.get(&s).map(Vec::as_slice))
     }
 
     #[cfg(test)]
@@ -315,10 +352,31 @@ impl CollisionWorld {
 
     /// Like [`Self::contacts`], skipping any actor-backed `ZDR` belonging to `exclude_actor`.
     pub fn contacts_excluding(&self, exclude_actor: Option<usize>, centre: Vec3, radius: f32, skin: f32, out: &mut Vec<Contact>) {
+        self.contacts_in_sectors(exclude_actor, None, centre, radius, skin, out);
+    }
+
+    /// Like [`Self::contacts_excluding`], restricting static world surfaces to
+    /// `allowed_sectors` (when `Some`) plus surfaces without a non-virtual sector.
+    pub fn contacts_in_sectors(
+        &self,
+        exclude_actor: Option<usize>,
+        allowed_sectors: Option<&[NodeId]>,
+        centre: Vec3,
+        radius: f32,
+        skin: f32,
+        out: &mut Vec<Contact>,
+    ) {
         let reach = Vec3::splat(radius + skin);
         let mut near = Vec::new();
         self.candidates(centre - reach, centre + reach, &mut near);
         for i in near {
+            if let Some(allowed) = allowed_sectors {
+                if let Some(sec) = self.surface_sectors.get(i as usize).copied().flatten() {
+                    if !allowed.contains(&sec) {
+                        continue;
+                    }
+                }
+            }
             let s = &self.surfaces[i as usize];
             if let Some(c) = touch(s, centre, radius, skin) {
                 out.push(Contact { mover: None, ..c });
@@ -372,8 +430,17 @@ impl CollisionWorld {
         self.ray_where(from, to, front_only, |flags| flags & (flags::NO_COLLISION | flags::WATER) == 0)
     }
 
+    /// Like [`Self::ray`], restricting static surfaces to `allowed_sectors`.
+    pub fn ray_in_sectors(&self, allowed_sectors: Option<&[NodeId]>, from: Vec3, to: Vec3, front_only: bool) -> Option<RayHit> {
+        self.ray_where_in_sectors(allowed_sectors, from, to, front_only, |flags| flags & (flags::NO_COLLISION | flags::WATER) == 0)
+    }
+
     /// Like [`Self::ray`], among the surfaces whose flags pass `keep`.
     pub fn ray_where(&self, from: Vec3, to: Vec3, front_only: bool, keep: impl Fn(u16) -> bool) -> Option<RayHit> {
+        self.ray_where_in_sectors(None, from, to, front_only, keep)
+    }
+
+    fn ray_where_in_sectors(&self, allowed_sectors: Option<&[NodeId]>, from: Vec3, to: Vec3, front_only: bool, keep: impl Fn(u16) -> bool) -> Option<RayHit> {
         let d = to - from;
         let length = d.length();
         if length < 1e-6 {
@@ -395,6 +462,13 @@ impl CollisionWorld {
         let mut near = Vec::new();
         self.walk(from, to, &mut near);
         for i in near {
+            if let Some(allowed) = allowed_sectors {
+                if let Some(sec) = self.surface_sectors.get(i as usize).copied().flatten() {
+                    if !allowed.contains(&sec) {
+                        continue;
+                    }
+                }
+            }
             consider(&self.surfaces[i as usize], from, dir, &|n| n, &mut best);
         }
         for m in &self.movers {

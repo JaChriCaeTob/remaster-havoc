@@ -155,13 +155,16 @@ pub struct Transition {
 /// (the family's *sub-animations*): Rayman's fists winding up, charging and
 /// throwing while he stands, walks or jumps. Scripts name one by its place
 /// in the family's list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubAnimation {
     /// Animation in the family's bank.
     pub animation: u16,
     pub frames: u16,
     /// Frames a second.
     pub speed: u8,
+    /// Frame events (user events and animation sounds) fired as the
+    /// sub-animation plays.
+    pub events: Vec<AnimEvent>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -261,7 +264,9 @@ impl Characters {
                 let Some(r) = mem.pointer_at(e.add(4)) else { continue };
                 let mut c = mem.cursor(r);
                 let (frames, speed) = (c.u16()?, c.u8()?);
-                sub_animations.push(SubAnimation { animation: mem.cursor(r.add(0x0C)).u16()?, frames, speed });
+                let animation = mem.cursor(r.add(0x0C)).u16()?;
+                let events = read_events(mem, r)?;
+                sub_animations.push(SubAnimation { animation, frames, speed, events });
             }
             let mut table_ptrs: Vec<Ptr> = Vec::new();
             for p in [object_list, initial_object_list, loose_ptr(mem, family.add(0x28))].into_iter().flatten() {

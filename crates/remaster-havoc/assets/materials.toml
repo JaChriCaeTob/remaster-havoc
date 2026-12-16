@@ -229,6 +229,40 @@ clarity = 0.25
 waves = 0.48
 color = "#ff340a"
 
+# Tower of the Leptys (`Tower_10`, `Tower_20`) molten lava channels & lava falls,
+# plus the Desert of the Knaaren Reflux arena magma (`Knaar_60`)
+[[material]]
+texture = "tower/tow_waterfx.gf"
+kind = "water"
+lava = true
+clarity = 0.25
+waves = 0.48
+color = "#ff320a"
+
+[[material]]
+texture = "tower/tow_lava01.gf"
+kind = "water"
+lava = true
+clarity = 0.25
+waves = 0.45
+color = "#ff340a"
+
+[[material]]
+texture = "tower/tow_waterflow.gf"
+kind = "water"
+lava = true
+clarity = 0.25
+waves = 0.52
+color = "#ff3c0c"
+
+[[material]]
+texture = "knagrott/kna_magma.gf"
+kind = "water"
+lava = true
+clarity = 0.25
+waves = 0.45
+color = "#ff380a"
+
 # Land of the Livid Dead shallow waterfall pools & surface shimmer (moor_00, moor_30)
 [[material]]
 texture = "lande/lan_waterfx.gf"

@@ -523,24 +523,24 @@ fn shade_lava(
     let ndv = clamp(dot(normal, view), 0.0, 1.0);
     let fresnel = clamp(0.06 + 0.65 * pow(1.0 - ndv, 3.0), 0.06, 0.72);
 
-    // Hot glowing shoreline around pilings, cavern rock, and pipes + interactive ripple flares.
-    let shore_edge = (1.0 - smoothstep(0.0, 0.85, below)) * smoothstep(0.0, 0.03, below) * flat_w;
+    // Hot glowing shoreline strictly along pilings, stone trench walls, and pipes + interactive ripple flares.
+    let shore_edge = (1.0 - smoothstep(0.0, 0.34, below)) * smoothstep(0.0, 0.03, below) * flat_w;
     let ripple_flare = smoothstep(0.025, 0.20, ripple) * 0.85;
     let breathe = 0.06 * sin(t * 1.65 + cells * 5.0);
 
     // Temperature field (0.0 = dark cooled volcanic crust, 1.0+ = blazing white-yellow magma core).
-    let crust_open = smoothstep(0.26, 0.84, cells);
-    let bubble_heat = dome * (0.48 + 0.35 * (1.0 - ndv)) + pop_ring * 0.75;
+    let crust_open = smoothstep(0.32, 0.86, cells);
+    let bubble_heat = dome * (0.48 + 0.35 * (1.0 - ndv)) + pop_ring * 0.72;
     let heat = clamp(
-        crust_open * 0.48
-        + fissures * 0.76
-        + fine_cracks * 0.36
+        crust_open * 0.44
+        + fissures * 0.72
+        + fine_cracks * 0.32
         + bubble_heat
-        + shore_edge * 0.48
+        + shore_edge * 0.36
         + ripple_flare
         + breathe,
         0.0,
-        1.38,
+        1.35,
     );
 
     // Physical blackbody magma color ramp (HDR > 1.0 feeds bloom for real furnace glow).

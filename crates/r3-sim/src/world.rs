@@ -506,6 +506,9 @@ pub struct Actor {
     /// `n > 1` = every `n`-th frame so sound emitters/turtles run at authored pace).
     pub(crate) brain_freq: u16,
     pub(crate) brain_tick: u16,
+    /// Current non-virtual sector tracking this actor continuously across
+    /// overlapping sector AABBs (`Rayman3.exe` `0x59067b..0x5906f0`).
+    pub current_sector: Option<NodeId>,
     /// What it is put back to when generated.
     start: Start,
 }
@@ -734,7 +737,12 @@ impl World {
                 sub_animations.entry(family).or_insert_with(|| {
                     c.sub_animations
                         .iter()
-                        .map(|s| SubAnimInfo { animation: (c.bank, s.animation), frames: s.frames.max(1) as f32, speed: s.speed as f32 })
+                        .map(|s| SubAnimInfo {
+                            animation: (c.bank, s.animation),
+                            frames: s.frames.max(1) as f32,
+                            speed: s.speed as f32,
+                            events: Arc::from(s.events.as_slice()),
+                        })
                         .collect::<Arc<[_]>>()
                 });
             }
@@ -898,6 +906,7 @@ impl World {
             world.spos[i].children = kids;
         }
         world.state_places = state_places;
+        world.sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap_or_default();
         world.attach_physics(level);
         world.state_events = state_events;
         world.transitions = transitions;
@@ -905,8 +914,11 @@ impl World {
         world.always_slots = level.always.slots.clone();
         world.banks = Arc::new(characters.banks.clone());
         world.cine = crate::CinePlayer::from_level(level);
-        world.sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap_or_default();
-        world.current_sector = world.main_actor.and_then(|m| world.sector_at(world.actors[m].position()));
+        for a in 0..world.actors.len() {
+            let pos = world.actors[a].position();
+            world.actors[a].current_sector = world.sector_at(pos);
+        }
+        world.current_sector = world.main_actor.and_then(|m| world.actors[m].current_sector);
         world.sound.pending_initial_sound = level.header.initial_sound_event;
         let fam_by_idx: HashMap<u32, Ptr> = level.families.iter().map(|f| (f.index, f.at)).collect();
         for actor in &mut world.actors {
@@ -921,14 +933,24 @@ impl World {
     /// characters' bodies and the names of the input actions.
     fn attach_physics(&mut self, level: &Level) {
         let mut node_spo: HashMap<NodeId, Ptr> = HashMap::with_capacity(level.scene.nodes.len());
+        let non_virtual_sectors: HashSet<NodeId> = self.sectors.iter().filter(|s| !s.is_virtual).map(|s| s.node).collect();
+        let mut sector_of_node: HashMap<NodeId, NodeId> = HashMap::new();
         self.static_spos.clear();
         for (idx, n) in level.scene.nodes.iter().enumerate() {
             node_spo.insert(idx, n.at);
             self.static_spos.insert(n.at, Mat4::from_cols_array_2d(&level.scene.world_transform(idx)));
+            let mut cur = Some(idx);
+            while let Some(nid) = cur {
+                if non_virtual_sectors.contains(&nid) {
+                    sector_of_node.insert(idx, nid);
+                    break;
+                }
+                cur = level.scene.nodes[nid].parent;
+            }
         }
         match Collision::read(level) {
             Ok(c) => {
-                self.collision = CollisionWorld::new(&c, &self.spo_of_node, &node_spo);
+                self.collision = CollisionWorld::new(&c, &self.spo_of_node, &node_spo, &sector_of_node, &self.sectors);
                 let actor_of_node: HashMap<NodeId, usize> = self
                     .actors
                     .iter()
@@ -1156,6 +1178,7 @@ impl World {
                 last_handled_frame: 0,
                 brain_freq: 1,
                 brain_tick: 0,
+                current_sector: None,
             });
         }
         let main_actor = actors.iter().position(|a| a.name.eq_ignore_ascii_case("rayman")).or_else(|| actors.iter().position(|a| a.family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("rayman"))));
@@ -1768,7 +1791,6 @@ impl World {
             return;
         };
         let empty_body = Body::default();
-        let body = actor.body.as_ref().unwrap_or(&empty_body);
         let mut start_transform = actor.transform;
         let prev_father = actor.father;
         // Carried by a platform actor we are standing on (e.g. rolling/floating plum).
@@ -1778,7 +1800,12 @@ impl World {
                 start_transform.w_axis += delta.extend(0.0);
             }
         }
-        let mv = Move { collision: &self.collision, mechanics, dt, exclude_actor: Some(a) };
+        let prev_pos = actor.prev_transform.w_axis.truncate();
+        let cur_sector = self.update_actor_sector(a, prev_pos);
+        let allowed_sectors = self.collision.allowed_sectors(cur_sector);
+        let actor = &self.actors[a];
+        let body = actor.body.as_ref().unwrap_or(&empty_body);
+        let mv = Move { collision: &self.collision, mechanics, dt, exclude_actor: Some(a), allowed_sectors };
         let (active_zdm, primary_off) = actor.zones.as_ref().map_or((1, false), |z| (z.active_mask(ZoneKind::Zdm), z.is_forced_off(ZoneKind::Zdm, 0)));
         let mut motion = actor.motion.clone();
         let (mut transform, mut speed) = mv.run(start_transform, actor.scale, actor.speed, body, active_zdm, primary_off, &mut motion);
@@ -1786,14 +1813,20 @@ impl World {
 
         // Walkable actor-platform collision (e.g. standing/riding on `NIK_mPlum`
         // when `HierSetPlatformType(1)` is active). Matches `Move::run`'s
-        // collision enable condition (`!ghost && !primary_off && o.off & COLLISION == 0`).
+        // collision enable condition.
+        let eff_flags = (mechanics.flags | motion.overrides.on) & !motion.overrides.off;
+        let collides = (eff_flags
+            & (crate::dynamics::mech::COLLISION
+                | crate::dynamics::mech::GYMNASTICS
+                | crate::dynamics::mech::ON_GROUND
+                | crate::dynamics::mech::CLIMBING
+                | crate::dynamics::mech::SWIM
+                | crate::dynamics::mech::SPIDER
+                | crate::dynamics::mech::SHOOT)
+            != 0)
+            && (motion.overrides.off & crate::dynamics::mech::COLLISION == 0);
         let mut landed_on_platform: Option<ActorId> = None;
-        if !motion.ghost
-            && !primary_off
-            && (motion.overrides.off & crate::dynamics::mech::COLLISION == 0)
-            && body.spheres.first().is_some()
-            && speed.z <= 0.6
-        {
+        if !motion.ghost && !primary_off && collides && body.spheres.first().is_some() && speed.z <= 0.6 {
             let pos = transform.w_axis.truncate();
             let rider_r = body
                 .spheres
@@ -1849,6 +1882,8 @@ impl World {
                 self.actors[a].father = None;
             }
         }
+        let moved_from = start_transform.w_axis.truncate();
+        self.update_actor_sector(a, moved_from);
     }
 
     /// Updates custom bit 12 (`NOT_ON_SCREEN`, `1 << 11`) from the active camera
@@ -1950,6 +1985,7 @@ impl World {
     }
 
     fn advance_animation(&mut self, a: ActorId, dt: f32) {
+        self.actors[a].user_events = 0;
         self.advance_sub_animations(a, dt);
         let actor = &mut self.actors[a];
         if let Some(b) = actor.blend.as_mut() {
@@ -1958,7 +1994,6 @@ impl World {
                 actor.blend = None;
             }
         }
-        actor.user_events = 0;
         let Some(state) = actor.state else {
             actor.action_ended = false;
             return;
@@ -2077,9 +2112,65 @@ impl World {
             .map(|s| s.node)
     }
 
+    /// Updates `actor.current_sector` continuously across overlapping sector
+    /// AABBs: while the actor stays inside its current sector without teleporting,
+    /// it only transitions to a strictly higher-priority sector or a smaller
+    /// sector listed in its `collision_sectors` (so overlapping non-adjacent
+    /// rooms like `Tower_10`'s Sector 212 and Sector 237 never cross-collide).
+    pub(crate) fn update_actor_sector(&mut self, a: ActorId, prev_pos: Vec3) -> Option<NodeId> {
+        if self.sectors.is_empty() {
+            return None;
+        }
+        let pos = self.actors[a].position();
+        let pt = [pos.x, pos.y, pos.z];
+        let continuous = pos.distance_squared(prev_pos) <= 16.0;
+        let next = if continuous {
+            if let Some(cur_id) = self.actors[a].current_sector {
+                if let Some(cur) = self.sectors.iter().find(|s| s.node == cur_id) {
+                    if cur.contains(pt) {
+                        self.sectors
+                            .iter()
+                            .filter(|s| {
+                                !s.is_virtual
+                                    && s.node != cur_id
+                                    && s.contains(pt)
+                                    && (s.priority > cur.priority
+                                        || (s.priority == cur.priority
+                                            && cur.collision_sectors.contains(&s.node)
+                                            && s.volume() < cur.volume()))
+                            })
+                            .max_by(|x, y| x.priority.cmp(&y.priority).then_with(|| y.volume().total_cmp(&x.volume())))
+                            .map(|s| s.node)
+                            .or(Some(cur_id))
+                    } else {
+                        // Exited `cur`: prefer an adjacent sector containing `pt`.
+                        self.sectors
+                            .iter()
+                            .filter(|s| {
+                                !s.is_virtual
+                                    && s.contains(pt)
+                                    && (cur.collision_sectors.contains(&s.node) || cur.graphic_sectors.contains(&s.node))
+                            })
+                            .max_by(|x, y| x.priority.cmp(&y.priority).then_with(|| y.volume().total_cmp(&x.volume())))
+                            .map(|s| s.node)
+                            .or_else(|| self.sector_at(pos))
+                    }
+                } else {
+                    self.sector_at(pos)
+                }
+            } else {
+                self.sector_at(pos)
+            }
+        } else {
+            self.sector_at(pos)
+        };
+        self.actors[a].current_sector = next;
+        next
+    }
+
     fn update_sector_audio(&mut self) {
         let Some(main) = self.main_actor else { return };
-        let Some(cur) = self.sector_at(self.actors[main].position()) else { return };
+        let Some(cur) = self.actors[main].current_sector.or_else(|| self.sector_at(self.actors[main].position())) else { return };
         let prev = self.current_sector;
         if prev == Some(cur) {
             return;
@@ -2103,7 +2194,7 @@ impl World {
         }
     }
 
-    fn emit_anim_sound(&mut self, a: ActorId, event_id: u32, channel: i16) {
+    pub(crate) fn emit_anim_sound(&mut self, a: ActorId, event_id: u32, channel: i16) {
         let pos = if channel >= 0 {
             self.channel_transform(a, channel).map(|m| m.w_axis.truncate())
         } else {

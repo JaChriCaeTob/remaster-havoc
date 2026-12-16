@@ -321,16 +321,31 @@ fn hit_by_collider_auto_consumes_without_reinit_collider() {
 }
 
 #[test]
-fn a_changed_behaviour_runs_from_the_next_tick() {
+fn a_changed_behaviour_chains_same_tick_unless_action_return_yields() {
+    // Without SetActionReturn(1), switching rules chains directly into the new
+    // rule on the same tick (Rayman3.exe 0x4df4bf / 0x4df414).
     let to_second = vec![proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))])];
-    let second = vec![op("Operator_PlusAffect", vec![var(0), int(1)])];
-    let mut w = simple(vec![behavior(1, vec![to_second]), behavior(2, vec![second])], &[DsgType::Int]);
+    let second = || vec![op("Operator_PlusAffect", vec![var(0), int(1)])];
+    let mut w = simple(vec![behavior(1, vec![to_second]), behavior(2, vec![second()])], &[DsgType::Int]);
     ticks(&mut w, 1);
     assert_eq!(w.actors[0].mind.as_ref().unwrap().rule, Some(ptr(2)));
     assert_eq!(w.actors[0].mind.as_ref().unwrap().prev_rule, Some(ptr(1)));
-    assert_eq!(v(&w, 0, 0), Value::Int(0));
+    assert_eq!(v(&w, 0, 0), Value::Int(1));
     ticks(&mut w, 3);
-    assert_eq!(v(&w, 0, 0), Value::Int(3));
+    assert_eq!(v(&w, 0, 0), Value::Int(4));
+
+    // With SetActionReturn(1) before ChangeMyComport, the new rule yields until
+    // the next tick (Rayman3.exe 0x4baa94 / 0x4df4ad).
+    let to_second_yield = vec![
+        proc("SetActionReturn", vec![int(1)]),
+        proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))]),
+    ];
+    let mut w2 = simple(vec![behavior(1, vec![to_second_yield]), behavior(2, vec![second()])], &[DsgType::Int]);
+    ticks(&mut w2, 1);
+    assert_eq!(w2.actors[0].mind.as_ref().unwrap().rule, Some(ptr(2)));
+    assert_eq!(v(&w2, 0, 0), Value::Int(0));
+    ticks(&mut w2, 3);
+    assert_eq!(v(&w2, 0, 0), Value::Int(3));
 }
 
 #[test]
@@ -779,7 +794,11 @@ fn a_vector_times_a_scalar_either_way_round() {
 fn with_sub_animations(body: Vec<T>, vars: &[DsgType], subs: &[(f32, f32)]) -> World {
     let mut w = simple(vec![behavior(1, vec![body])], vars);
     w.actors[0].family = Some("family".into());
-    let infos: Vec<_> = subs.iter().enumerate().map(|(i, &(frames, speed))| crate::SubAnimInfo { animation: (0, 10 + i as u16), frames, speed }).collect();
+    let infos: Vec<_> = subs
+        .iter()
+        .enumerate()
+        .map(|(i, &(frames, speed))| crate::SubAnimInfo { animation: (0, 10 + i as u16), frames, speed, events: std::sync::Arc::from([]) })
+        .collect();
     w.sub_animations.insert("family".into(), infos.into());
     w
 }
@@ -1057,6 +1076,7 @@ fn cheap_character_list_picks_up_nearest_item_and_reactivates_on_timer() {
         proc("SetCheapCharacterListMinDistance", vec![var(0), real(2.0)]),
         proc("SetCheapCharacterListTimer", vec![var(0), int(50)]),
         proc("SetCheapCharacterListMode", vec![var(0), int(1)]),
+        proc("SetActionReturn", vec![int(1)]),
         proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))]),
     ];
     let poll = vec![
@@ -1729,6 +1749,7 @@ fn restore_last_theme_stops_powerup_music_when_no_music_played_before() {
             proc("SND_SaveCurrentTheme", vec![]),
             proc("SND_StopMusic", vec![]),
             proc("SND_SendMusicRequest", vec![ev(0x003b_0038)]),
+            proc("SetActionReturn", vec![int(1)]),
             proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))]),
         ]],
     );
@@ -1811,6 +1832,7 @@ fn powerup_hud_zoom_slider_anim_exit_sounds_and_shock_rocket_steering() {
             proc("JffTxt_Affiche", vec![int(5), vec3(371.0, 130.0, 6.0), txt(1), real(255.0)]),
             proc("LaunchAGO", vec![int(110), vec3(37.0, 8.6, 0.0), vec3(60.0, 14.2, 255.0), pointer(NodeKind::VisualMaterial, ptr(0x125004)), real(150.0)]),
             proc("ChangeAction", vec![pointer(NodeKind::ActionRef, st_helico)]),
+            proc("SetActionReturn", vec![int(1)]),
             proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))]),
         ]],
     );
@@ -1961,6 +1983,7 @@ fn player_is_dead_and_bonus_gauge_5606() {
         vec![vec![
             proc("LaunchAGO", vec![int(5606), vec3(92.0, 83.0, 0.0), vec3(47500.0, 95000.0, 0.0), pointer(NodeKind::VisualMaterial, ptr(0x109300)), real(1.0)]),
             proc("PlayerIsDead", vec![]),
+            proc("SetActionReturn", vec![int(1)]),
             proc("ChangeMyComport", vec![pointer(NodeKind::ComportRef, ptr(2))]),
         ]],
     );

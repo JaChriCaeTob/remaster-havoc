@@ -855,23 +855,34 @@ impl World {
     }
 
     /// Puts a character in other behaviours. `None` leaves one as it is.
+    /// Switching to the behaviour already running is a no-op (`Rayman3.exe` `0x4bc218`).
     pub fn change_comport(&mut self, a: ActorId, rule: Option<Option<Ptr>>, reflex: Option<Option<Ptr>>) {
         let Some(mind) = self.actors[a].mind.as_mut() else { return };
-        let reset_tick = rule.is_some();
+        let mut changed_rule = false;
+        let mut changed_any = false;
         if let Some(rule) = rule {
-            mind.prev_rule = mind.rule;
-            mind.rule = rule;
-            mind.rule_wait = None;
-            mind.changes[0] += 1;
+            if mind.rule != rule {
+                mind.prev_rule = mind.rule;
+                mind.rule = rule;
+                mind.rule_wait = None;
+                mind.changes[0] += 1;
+                changed_rule = true;
+                changed_any = true;
+            }
         }
         if let Some(reflex) = reflex {
-            mind.prev_reflex = mind.reflex;
-            mind.reflex = reflex;
-            mind.reflex_wait = None;
-            mind.changes[1] += 1;
+            if mind.reflex != reflex {
+                mind.prev_reflex = mind.reflex;
+                mind.reflex = reflex;
+                mind.reflex_wait = None;
+                mind.changes[1] += 1;
+                changed_any = true;
+            }
         }
-        mind.switches += 1;
-        if reset_tick {
+        if changed_any {
+            mind.switches += 1;
+        }
+        if changed_rule {
             self.actors[a].brain_tick = 0;
         }
     }

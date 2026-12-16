@@ -461,7 +461,17 @@ mod tests {
         for tex in ["knagrott/kna_water01.gf", "knagrott/kna_waterfx.gf", "sfx/greenblob_waterfx.gf", "sfx/bouillasse.gf"] {
             assert!(matches!(builtin.get(tex), Some(ModernLook::Water(w)) if w.acid), "{tex} should be acid water");
         }
-        for tex in ["factory/fac_fusion00.gf", "factory/fac_waterfx.gf", "factory/fac_blob02.gf", "factory/fac_red.gf", "sfx/redblood_waterfx.gf"] {
+        for tex in [
+            "factory/fac_fusion00.gf",
+            "factory/fac_waterfx.gf",
+            "factory/fac_blob02.gf",
+            "factory/fac_red.gf",
+            "sfx/redblood_waterfx.gf",
+            "tower/tow_waterfx.gf",
+            "tower/tow_lava01.gf",
+            "tower/tow_waterflow.gf",
+            "knagrott/kna_magma.gf",
+        ] {
             assert!(matches!(builtin.get(tex), Some(ModernLook::Water(w)) if w.lava), "{tex} should be molten lava");
         }
         for tex in ["sfx/gold02_txy_reflect.gf", "charact/gum_crown.gf"] {
