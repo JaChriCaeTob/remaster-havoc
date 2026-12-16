@@ -32,8 +32,8 @@ struct MeshPart {
     corners: Vec<(u16, [f32; 2], [f32; 2])>,
     /// True for opaque organic parts eligible for GPU adaptive PN-Triangle smoothing.
     smoothable: bool,
-    /// True for *Half-Life: Alyx* sloshing liquid-in-glass parts (`sfx/fiol.gf`,
-    /// `cagbomb_bottle.gf`, `cagoufiole.gf`), which pack per-vessel slosh plane
+    /// True for *Half-Life: Alyx* sloshing liquid-in-glass parts
+    /// (`cagbomb_bottle.gf`, `cagoufiole.gf`), which pack per-vessel slosh plane
     /// height & agitation into `Vertex::wind` and render double-sided.
     is_liquid_glass: bool,
 }

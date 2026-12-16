@@ -607,6 +607,7 @@ impl LevelSceneData {
             });
             out.water_droplet_material = Some(drop_mat);
         }
+        out.build_factory_chute_glass(&mut mirrored);
         out.recess_coplanar_riverbeds();
         out.build_cloth(&mirrored);
         out.camera_collision = out.solid_surfaces();
@@ -822,6 +823,222 @@ impl LevelSceneData {
                 center_xy,
                 base_z,
                 radius,
+            });
+        }
+    }
+
+    /// Detects Hoodlum Headquarters riveted vertical wall-jump chutes (`Fact_22`
+    /// `node=153` & `node=181`, composed of `factory/fac_machine4.gf` + `fac_machine6.gf`
+    /// with a tall rectangular front viewing slot) and seals each window slot with
+    /// a curved industrial blown-glass cylinder pane rendered through our imperfect
+    /// refractive glass shader (`ModernLook::Glass`, `modern_only: true`).
+    fn build_factory_chute_glass(&mut self, mirrored: &mut Vec<bool>) {
+        // Collect nodes that have both `fac_machine4.gf` and `fac_machine6.gf`
+        let mut has_m6 = std::collections::HashSet::new();
+        for d in &self.draws {
+            if d.initially_hidden || d.vertices.is_empty() {
+                continue;
+            }
+            let mat = &self.materials[d.material];
+            if mat.layers.iter().any(|l| self.textures[l.texture].path == "factory/fac_machine6.gf") {
+                has_m6.insert(d.node);
+            }
+        }
+        if has_m6.is_empty() {
+            return;
+        }
+
+        // Geometrically extract the 4 inner vertical window-jamb corners for each chute
+        struct ChuteWindow {
+            node: NodeId,
+            sector: Option<NodeId>,
+            base_l: [f32; 2],
+            base_r: [f32; 2],
+            out_dir: [f32; 2],
+            z_lo: f32,
+            z_hi: f32,
+        }
+        let mut windows: Vec<ChuteWindow> = Vec::new();
+        let mut seen_nodes = std::collections::HashSet::new();
+
+        for d in &self.draws {
+            if d.initially_hidden || d.vertices.is_empty() || !has_m6.contains(&d.node) || !seen_nodes.insert(d.node) {
+                continue;
+            }
+            let mat = &self.materials[d.material];
+            if !mat.layers.iter().any(|l| self.textures[l.texture].path == "factory/fac_machine4.gf") {
+                seen_nodes.remove(&d.node);
+                continue;
+            }
+            let verts = &self.vertices[d.vertices.start as usize..d.vertices.end as usize];
+            if verts.len() < 30 {
+                continue;
+            }
+            let inv_n = 1.0 / verts.len() as f32;
+            let mut cx = 0.0f32;
+            let mut cy = 0.0f32;
+            for v in verts {
+                cx += v.position[0];
+                cy += v.position[1];
+            }
+            let chute_center = glam::Vec2::new(cx * inv_n, cy * inv_n);
+
+            // Deduplicate long vertical edges (dz in 4.0..8.5, horizontal drift < 0.05)
+            let mut vedges: Vec<(glam::Vec2, f32, f32)> = Vec::new();
+            for tri in verts.chunks_exact(3) {
+                for (ia, ib) in [(0, 1), (1, 2), (2, 0)] {
+                    let a = Vec3::from(tri[ia].position);
+                    let b = Vec3::from(tri[ib].position);
+                    let dz = (a.z - b.z).abs();
+                    let dxy = (a.truncate() - b.truncate()).length();
+                    if (4.0..=8.5).contains(&dz) && dxy < 0.05 {
+                        let xy = (a.truncate() + b.truncate()) * 0.5;
+                        let (zlo, zhi) = if a.z < b.z { (a.z, b.z) } else { (b.z, a.z) };
+                        if !vedges.iter().any(|&(p, l, h)| {
+                            p.distance(xy) < 0.06 && (l - zlo).abs() < 0.08 && (h - zhi).abs() < 0.08
+                        }) {
+                            vedges.push((xy, zlo, zhi));
+                        }
+                    }
+                }
+            }
+
+            // Group vertical edges by shared `(z_lo, z_hi)` and find the 4-corner jamb rectangle
+            let mut used = vec![false; vedges.len()];
+            for i in 0..vedges.len() {
+                if used[i] {
+                    continue;
+                }
+                let (_, z0, z1) = vedges[i];
+                let mut group = Vec::new();
+                for j in i..vedges.len() {
+                    if !used[j] && (vedges[j].1 - z0).abs() < 0.10 && (vedges[j].2 - z1).abs() < 0.10 {
+                        used[j] = true;
+                        group.push(vedges[j].0);
+                    }
+                }
+                if group.len() != 4 {
+                    continue;
+                }
+                // Identify the jamb rectangle: 2 short depth sides (~0.5..1.0) × 2 long width sides (~1.3..2.5)
+                let p0 = group[0];
+                let mut others: Vec<(f32, glam::Vec2)> =
+                    group[1..].iter().map(|&p| (p.distance(p0), p)).collect();
+                others.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let (d_depth, p_depth) = others[0];
+                let (d_width, p_width) = others[1];
+                let (d_diag, p_diag) = others[2];
+                if !(0.45..=1.05).contains(&d_depth)
+                    || !(1.25..=2.60).contains(&d_width)
+                    || (d_diag - d_depth.hypot(d_width)).abs() > 0.16
+                {
+                    continue;
+                }
+                // Parallel width spans: `(p0, p_width)` and `(p_depth, p_diag)`.
+                // The outer face of the window sits farther from the chute's interior centroid.
+                let mid_a = (p0 + p_width) * 0.5;
+                let mid_b = (p_depth + p_diag) * 0.5;
+                let ((front_a, front_b), (back_a, back_b)) =
+                    if mid_a.distance(chute_center) >= mid_b.distance(chute_center) {
+                        ((p0, p_width), (p_depth, p_diag))
+                    } else {
+                        ((p_depth, p_diag), (p0, p_width))
+                    };
+                let out_dir = (((front_a + front_b) * 0.5) - ((back_a + back_b) * 0.5)).normalize_or_zero();
+                if out_dir == glam::Vec2::ZERO {
+                    continue;
+                }
+                // Orient `(left, right)` so `tangent.cross(Z)` points along `+out_dir`
+                let tab = (front_b - front_a).normalize_or_zero();
+                let cross_z = glam::Vec2::new(tab.y, -tab.x);
+                let (front_l, front_r, back_l, back_r) = if cross_z.dot(out_dir) >= 0.0 {
+                    (front_a, front_b, back_a, back_b)
+                } else {
+                    (front_b, front_a, back_b, back_a)
+                };
+                // Seat the glass edges 34% recessed inside the beveled red metal jambs
+                let base_l = front_l.lerp(back_l, 0.34);
+                let base_r = front_r.lerp(back_r, 0.34);
+                windows.push(ChuteWindow {
+                    node: d.node,
+                    sector: d.sector,
+                    base_l: base_l.to_array(),
+                    base_r: base_r.to_array(),
+                    out_dir: out_dir.to_array(),
+                    z_lo: z0,
+                    z_hi: z1,
+                });
+                break;
+            }
+        }
+
+        if windows.is_empty() {
+            return;
+        }
+
+        let glass_tex = self.textures.len();
+        self.textures.push(TextureSlot {
+            path: String::from("__factory_chute_glass__"),
+            source: None,
+            data: build_factory_glass_texture(),
+            transparent: false,
+            light: false,
+        });
+        let glass_mat = self.materials.len();
+        let clamp_wrap = Wrap { repeat_u: false, repeat_v: false, mirror_u: false, mirror_v: false };
+        self.materials.push(MaterialData {
+            layers: vec![LayerData { texture: glass_tex, wrap: clamp_wrap, scroll: [0.0; 2] }],
+            layer0_op: 2,
+            operation: 0,
+            additive: false,
+            weighted: false,
+            cull: false,
+            animation: Vec::new(),
+            skin_textures: Vec::new(),
+            modern: Some(ModernLook::Glass(crate::modern::GlassLook {
+                ior: 1.54,
+                transparency: 0.92,
+                bump: 0.32,
+                specular: 1.85,
+                scale: 3.0,
+                imperfections: 1.0,
+            })),
+            receives_shadow: false,
+            source: None,
+        });
+
+        for w in windows {
+            let start = self.vertices.len() as u32;
+            let (lo, hi) = emit_curved_chute_glass(
+                &mut self.vertices,
+                glam::Vec2::from(w.base_l),
+                glam::Vec2::from(w.base_r),
+                glam::Vec2::from(w.out_dir),
+                w.z_lo,
+                w.z_hi,
+                14,
+                20,
+            );
+            let end = self.vertices.len() as u32;
+            mirrored.push(false);
+            self.draws.push(DrawData {
+                vertices: start..end,
+                node: w.node,
+                sector: w.sector,
+                material: glass_mat,
+                center: [
+                    0.5 * (lo.x + hi.x),
+                    0.5 * (lo.y + hi.y),
+                    0.5 * (lo.z + hi.z),
+                ],
+                lo: lo.to_array(),
+                hi: hi.to_array(),
+                plane: None,
+                initially_hidden: false,
+                double_sided: true,
+                is_flame: false,
+                is_cauldron_legacy: false,
+                modern_only: true,
             });
         }
     }
@@ -1793,6 +2010,101 @@ fn emit_polar_waterline(vertices: &mut Vec<Vertex>, center_xy: [f32; 2], base_z:
             vertices.extend_from_slice(&[p00, p10, p11, p00, p11, p01]);
         }
     }
+}
+
+/// Procedural 64×64 industrial borosilicate factory tube glass texture:
+/// clear cool sea-green glass center with dark factory soot & rubber-gasket
+/// grime around the perimeter frame edges and faint horizontal annealing bands.
+fn build_factory_glass_texture() -> TextureData {
+    const N: u32 = 64;
+    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
+    for y in 0..N {
+        let v = (y as f32 + 0.5) / N as f32;
+        for x in 0..N {
+            let u = (x as f32 + 0.5) / N as f32;
+            // Subtle soot/oil accumulation near the riveted metal frame perimeter
+            let edge_u = (u.min(1.0 - u) / 0.14).clamp(0.0, 1.0);
+            let edge_v = (v.min(1.0 - v) / 0.09).clamp(0.0, 1.0);
+            let edge_clean = (edge_u * edge_v).powf(0.55);
+            // Soft blown-glass annealing ripples + faint vertical condensation streaks
+            let streak = 0.5 + 0.5 * ((u * 26.0 + (v * 5.0).sin() * 1.4).sin() * (v * 9.0 + u * 7.0).cos());
+            let band = 0.5 + 0.5 * (v * 22.0 + (u * 8.0).sin() * 0.6).sin();
+            let grime_rim = (1.0 - edge_clean) * (0.55 + 0.35 * streak);
+            let base_r = 186.0 + 18.0 * band - grime_rim * 96.0;
+            let base_g = 216.0 + 16.0 * band - grime_rim * 102.0;
+            let base_b = 210.0 + 14.0 * band - grime_rim * 106.0;
+            rgba.extend_from_slice(&[
+                base_r.clamp(42.0, 240.0) as u8,
+                base_g.clamp(48.0, 248.0) as u8,
+                base_b.clamp(46.0, 245.0) as u8,
+                255,
+            ]);
+        }
+    }
+    TextureData::from_images(vec![Image { width: N, height: N, rgba }]).unwrap_or_else(|| TextureData::solid([195, 220, 215, 255]))
+}
+
+/// Emits a smoothly curved cylindrical glass window pane tucked snugly inside a
+/// vertical factory chute frame, with CCW triangles and analytical outward normals.
+#[allow(clippy::too_many_arguments)]
+fn emit_curved_chute_glass(
+    vertices: &mut Vec<Vertex>,
+    base_l: glam::Vec2,
+    base_r: glam::Vec2,
+    out_dir: glam::Vec2,
+    z_lo: f32,
+    z_hi: f32,
+    cols: usize,
+    rows: usize,
+) -> (Vec3, Vec3) {
+    let span = base_r - base_l;
+    let width = span.length().max(1e-4);
+    let tangent = span / width;
+    // Tuck 0.06u horizontally and 0.14u vertically into the red metal bezel to prevent edge gaps
+    let p_l = base_l - tangent * 0.06;
+    let p_r = base_r + tangent * 0.06;
+    let z0 = z_lo - 0.14;
+    let z1 = z_hi + 0.12;
+    let bulge = 0.28f32;
+
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+
+    let sample = |iu: usize, iv: usize| -> Vertex {
+        let u = iu as f32 / cols as f32;
+        let v = iv as f32 / rows as f32;
+        let phi = (u - 0.5) * 2.0;
+        let arc = bulge * (1.0 - phi * phi);
+        let xy = p_l.lerp(p_r, u) + out_dir * arc;
+        let z = z0 + (z1 - z0) * v;
+        // Analytical curved cylinder normal (±44° across the window width for rich rim Fresnel)
+        let n2 = (out_dir + tangent * (phi * 0.92)).normalize_or_zero();
+        Vertex {
+            position: [xy.x, xy.y, z],
+            color: [0.88, 0.94, 0.92, 1.0],
+            uv0: [u, v],
+            uv1: [u, v],
+            weights: [1.0, 1.0],
+            wind: [0.0; 4],
+            normal: [n2.x, n2.y, 0.0],
+        }
+    };
+
+    for iv in 0..rows {
+        for iu in 0..cols {
+            let p00 = sample(iu, iv);
+            let p10 = sample(iu + 1, iv);
+            let p11 = sample(iu + 1, iv + 1);
+            let p01 = sample(iu, iv + 1);
+            for p in [p00, p10, p11, p01] {
+                let v3 = Vec3::from(p.position);
+                lo = lo.min(v3);
+                hi = hi.max(v3);
+            }
+            vertices.extend_from_slice(&[p00, p10, p11, p00, p11, p01]);
+        }
+    }
+    (lo, hi)
 }
 
 /// Procedural 64×64 silky wispy cloud puff texture (zero alpha at borders so
@@ -2920,13 +3232,24 @@ impl LevelScene {
             .filter_map(|d| d.plane.filter(|(n, _)| n.z > 0.7).map(|p| (p, d.lo, d.hi)))
     }
 
-    /// World Z height of the nearest visible horizontal non-lava water surface
-    /// within 85 units of `eye` (drives shoreline capillary wetness in Phase 1 and
-    /// projected chromatic underwater caustics in Phase 4).
-    pub fn nearest_water_z(&self, eye: Vec3) -> Option<f32> {
+    /// Whether draw `index` is a refractive glass surface (`ModernLook::Glass`)
+    /// so `render/mod.rs` can render crystals/gems/bottles before glass and let
+    /// glass panes/tubes refract gems sitting behind or inside them.
+    pub fn is_glass_draw(&self, index: usize) -> bool {
+        self.draws
+            .get(index)
+            .is_some_and(|d| self.data.materials[d.material].glass().is_some())
+    }
+
+    /// Up to 4 nearest visible horizontal non-lava/non-acid water volumes within
+    /// 95 units of `eye`: `([lo.x, lo.y, hi.x, hi.y], plane_z)` sorted nearest-first.
+    /// Bounding caustics and shoreline wetness strictly to each pool's XY footprint
+    /// prevents elevated ponds from projecting false caustics onto dry caves, roots,
+    /// or bridges elsewhere in the level (e.g. `intro_15`).
+    pub fn nearby_water_volumes(&self, eye: Vec3) -> Vec<([f32; 4], f32)> {
         let player_pos = self.player().map(|(p, _, _)| p);
         let vis = self.data.environment.visible_sectors(eye, player_pos);
-        let mut best: Option<(f32, f32)> = None;
+        let mut candidates: Vec<(f32, [f32; 4], f32)> = Vec::new();
         for d in &self.draws {
             if d.vertices.is_empty() || d.blend != Blend::Water {
                 continue;
@@ -2942,26 +3265,40 @@ impl LevelScene {
             }
             let Some((n, plane_d)) = d.plane.filter(|(n, _)| n.z.abs() > 0.7) else { continue };
             let dist = eye.clamp(d.lo, d.hi).distance(eye);
-            if dist < 85.0 && best.is_none_or(|(bd, _)| dist < bd) {
-                best = Some((dist, plane_d / n.z));
+            if dist < 95.0 {
+                candidates.push((dist, [d.lo.x, d.lo.y, d.hi.x, d.hi.y], plane_d / n.z));
             }
         }
-        if let Some((_, z)) = best {
-            return Some(z);
-        }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out: Vec<([f32; 4], f32)> = candidates
+            .into_iter()
+            .take(4)
+            .map(|(_, bounds, z)| (bounds, z))
+            .collect();
+
         // Fallback for sealed underwater arenas (e.g. `moor_19` Céloche): probe directly
         // upward for a collision WATER ceiling so submerged seabed/walls still get caustics.
-        if let Some(world) = self.world.as_ref() {
-            if let Some(hit) = world.collision.ray_where(
-                eye,
-                eye + Vec3::Z * 45.0,
-                false,
-                |f| f & r3_data::level::collision::flags::WATER != 0,
-            ) {
-                return Some(hit.point.z);
+        let eye_covered = out.iter().any(|&(b, wz)| {
+            eye.x >= b[0] && eye.x <= b[2] && eye.y >= b[1] && eye.y <= b[3] && eye.z < wz
+        });
+        if !eye_covered {
+            if let Some(world) = self.world.as_ref() {
+                if let Some(hit) = world.collision.ray_where(
+                    eye,
+                    eye + Vec3::Z * 45.0,
+                    false,
+                    |f| f & r3_data::level::collision::flags::WATER != 0,
+                ) {
+                    let b = [eye.x - 65.0, eye.y - 65.0, eye.x + 65.0, eye.y + 65.0];
+                    if out.len() == 4 {
+                        out[3] = (b, hit.point.z);
+                    } else {
+                        out.push((b, hit.point.z));
+                    }
+                }
             }
         }
-        None
+        out
     }
 
     /// The reflective surface whose plane to render reflections for: the nearest
@@ -3444,12 +3781,17 @@ fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
     if modern && m.water().is_some() {
         return Blend::Water;
     }
-    if modern && (m.crystal().is_some() || m.glass().is_some() || m.bubble().is_some() || m.gold().is_some() || m.liquid_glass().is_some()) {
+    // 3D soap bubbles & Hoodsorcerer arcane shields author additive flags in CPA (`op=1`),
+    // so keep `Bubble` ahead of the additive sprite guard.
+    if modern && m.bubble().is_some() {
         return Blend::Crystal;
     }
     let first = &textures[m.layers[0].texture];
     if m.additive || first.light {
         return Blend::Additive;
+    }
+    if modern && (m.crystal().is_some() || m.glass().is_some() || m.gold().is_some() || m.liquid_glass().is_some()) {
+        return Blend::Crystal;
     }
     if m.weighted || m.reflective() {
         return Blend::Alpha;
@@ -4032,5 +4374,105 @@ mod tests {
                     && (d.hi - d.lo).min_element() > 0.4
             });
         assert!(lum_core.is_some(), "Red Lum must emit a 3D volumetric orb with real thickness along X, Y, and Z from overhead");
+    }
+
+    #[test]
+    fn intro_15_water_bounds_fact_50_fiol_additive_and_fact_22_chute_glass() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+
+        // 1. intro_15: elevated pond (`z ≈ +2.58`) must stay tightly bounded in XY so
+        //    neither the hollow log `(-21.7, 18.9, 0.3)` nor dry bridge `(52.7, 27.9, 6.6)`
+        //    is falsely considered underwater for caustics or shoreline wetness.
+        let i15 = Level::load(&dir, "intro_15").unwrap();
+        let geo15 = r3_data::level::geometry::StaticGeometry::read(&i15).unwrap();
+        let data15 = LevelSceneData::build(&i15, &geo15, &modern, &mut |_| dummy());
+        let water_boxes: Vec<([f32; 4], f32)> = data15
+            .draws
+            .iter()
+            .filter_map(|d| {
+                let w = data15.materials[d.material].water()?;
+                if w.lava || w.portal || w.acid {
+                    return None;
+                }
+                let (n, pd) = d.plane.filter(|(n, _)| n[2].abs() > 0.7)?;
+                Some(([d.lo[0], d.lo[1], d.hi[0], d.hi[1]], pd / n[2]))
+            })
+            .collect();
+        assert!(!water_boxes.is_empty(), "intro_15 must contain horizontal water draws");
+        let is_submerged = |p: Vec3| {
+            water_boxes
+                .iter()
+                .any(|&(b, wz)| p.x >= b[0] && p.x <= b[2] && p.y >= b[1] && p.y <= b[3] && p.z < wz)
+        };
+        assert!(!is_submerged(Vec3::new(-21.7, 18.9, 0.3)), "dry hollow log must not receive caustics");
+        assert!(!is_submerged(Vec3::new(52.7, 27.9, 1.5)), "dry forest bridge/root must not receive caustics");
+        assert!(is_submerged(Vec3::new(42.0, 16.0, 1.0)), "actual upper pond bed must still receive caustics");
+
+        // 2. Fact_50: additive Hoodboomer trail sprite `sfx/fiol.gf` must stay Blend::Additive
+        //    (never routed into Blend::Crystal / LiquidGlass), while `charact/cagbomb_bottle.gf`
+        //    stays sloshing LiquidGlass.
+        let f50 = Level::load(&dir, "fact_50").unwrap();
+        let geo50 = r3_data::level::geometry::StaticGeometry::read(&f50).unwrap();
+        let mut data50 = LevelSceneData::build(&f50, &geo50, &modern, &mut |_| dummy());
+        let chars50 = r3_data::level::character::Characters::read(&f50).unwrap();
+        let _cd50 = super::super::characters::CharacterSceneData::build(&f50, chars50, &mut data50, &modern, &mut |_| dummy());
+        let ai50 = r3_data::level::ai::Ai::read(&f50).unwrap();
+        let mut saw_fiol = false;
+        for &ptr in &ai50.references().visual_materials {
+            if let Ok(mat) = r3_data::level::geometry::Material::read(&f50.memory, ptr) {
+                let idx = data50.add_material(&f50, Some(&mat), None, &modern, &mut |_| dummy());
+                let m = &data50.materials[idx];
+                if m.layers.iter().any(|l| data50.textures[l.texture].path == "sfx/fiol.gf") {
+                    saw_fiol = true;
+                    assert_eq!(blend_of(m, &data50.textures, true), Blend::Additive, "sfx/fiol.gf trail sprite must stay additive");
+                    assert!(m.liquid_glass().is_none(), "sfx/fiol.gf must not be classified as LiquidGlass");
+                }
+            }
+        }
+        assert!(saw_fiol, "Fact_50 AI references should include sfx/fiol.gf");
+        assert!(
+            data50.materials.iter().any(|m| {
+                m.layers.iter().any(|l| data50.textures[l.texture].path == "charact/cagbomb_bottle.gf")
+                    && m.liquid_glass().is_some()
+                    && blend_of(m, &data50.textures, true) == Blend::Crystal
+            }),
+            "Fact_50 Hoodboomer bottle must remain LiquidGlass"
+        );
+
+        // 3. Fact_22: vertical factory wall-jump chutes (node=153 & node=181) must each
+        //    receive a curved modern-only imperfect refractive glass pane fitted cleanly
+        //    inside the front viewing window slot.
+        let f22 = Level::load(&dir, "fact_22").unwrap();
+        let geo22 = r3_data::level::geometry::StaticGeometry::read(&f22).unwrap();
+        let data22 = LevelSceneData::build(&f22, &geo22, &modern, &mut |_| dummy());
+        let chute_glass: Vec<&DrawData> = data22
+            .draws
+            .iter()
+            .filter(|d| {
+                d.modern_only
+                    && data22.materials[d.material]
+                        .layers
+                        .iter()
+                        .any(|l| data22.textures[l.texture].path == "__factory_chute_glass__")
+            })
+            .collect();
+        assert_eq!(chute_glass.len(), 2, "Fact_22 must synthesize curved refractive glass panes for both wall-jump chutes");
+        for d in chute_glass {
+            let m = &data22.materials[d.material];
+            assert!(matches!(m.glass(), Some(g) if g.imperfections >= 0.9), "chute pane must use imperfect glass");
+            assert_eq!(blend_of(m, &data22.textures, true), Blend::Crystal);
+            assert!((d.hi[2] - d.lo[2]) > 5.0, "chute glass must span full viewing window height");
+        }
     }
 }

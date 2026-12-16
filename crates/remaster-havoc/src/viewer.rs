@@ -645,6 +645,8 @@ impl LevelView {
             background: [0.0, 0.0, 0.0, 1.0],
             clip: [0.0, 0.0, 0.0, -1.0],
             wind: self.wind.as_ref().map_or(WindUniform::CALM, |w| w.uniform()),
+            water_boxes: [[0.0; 4]; 4],
+            water_zs: [-1.0e9; 4],
         };
         u.set_fog(self.scene().and_then(|s| s.fog_at(p)));
         u

@@ -20,6 +20,10 @@ struct Camera {
     wind_steady: vec4<f32>,
     wind_extra: vec4<f32>,
     wind_gusts: array<vec4<f32>, 16>,
+    // Up to 4 nearby visible non-lava/non-acid water XY bounds [lo.x, lo.y, hi.x, hi.y]
+    // and their surface heights `water_zs` (< -1e8 means unused).
+    water_boxes: array<vec4<f32>, 4>,
+    water_zs: vec4<f32>,
 };
 
 struct Material {
@@ -759,9 +763,64 @@ fn caustic_wave(p: vec2<f32>, t: f32) -> f32 {
     return clamp(acc, 0.0, 1.4);
 }
 
-fn underwater_caustics(world: vec3<f32>, n_geo: vec3<f32>, water_z: f32, dist_eye: f32) -> vec3<f32> {
-    let sub_depth = water_z - world.z;
-    if (sub_depth <= 0.0 || dist_eye >= 60.0) {
+// Finds the lowest active water volume strictly above `world.z` whose XY footprint
+// contains `world.xy`, returning `vec2(water_z, smooth_edge_weight)`.
+fn water_above(world: vec3<f32>) -> vec2<f32> {
+    var best_z = 1e9;
+    var best_w = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let wz = camera.water_zs[i];
+        if (wz < -1e8 || world.z >= wz) {
+            continue;
+        }
+        let b = camera.water_boxes[i];
+        let edge = min(min(world.x - b.x, b.z - world.x), min(world.y - b.y, b.w - world.y));
+        if (edge > 0.0 && wz < best_z) {
+            best_z = wz;
+            best_w = smoothstep(0.0, 0.45, edge);
+        }
+    }
+    return vec2<f32>(best_z, best_w);
+}
+
+// Capillary shoreline wetness strictly along the XY banks of nearby active water pools.
+fn shoreline_wetness(world: vec3<f32>, n_geo: vec3<f32>) -> f32 {
+    var best = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let wz = camera.water_zs[i];
+        if (wz < -1e8) {
+            continue;
+        }
+        let above_w = world.z - wz;
+        if (above_w <= -0.55 || above_w >= 1.15) {
+            continue;
+        }
+        let b = camera.water_boxes[i];
+        let edge = min(min(world.x - b.x, b.z - world.x), min(world.y - b.y, b.w - world.y));
+        if (edge <= -1.35) {
+            continue;
+        }
+        let xy_w = smoothstep(-1.35, -0.05, edge);
+        let band_h = 0.68 + 0.28 * noise2(world.xy * 0.62);
+        let w = (1.0 - smoothstep(0.04, band_h, above_w))
+            * smoothstep(-0.55, -0.08, above_w)
+            * smoothstep(-0.35, 0.15, n_geo.z + 0.35)
+            * xy_w;
+        best = max(best, w);
+    }
+    return best;
+}
+
+fn underwater_caustics(world: vec3<f32>, n_geo: vec3<f32>, dist_eye: f32) -> vec3<f32> {
+    if (dist_eye >= 60.0) {
+        return vec3<f32>(0.0);
+    }
+    let wa = water_above(world);
+    if (wa.y <= 0.001) {
+        return vec3<f32>(0.0);
+    }
+    let sub_depth = wa.x - world.z;
+    if (sub_depth <= 0.0) {
         return vec3<f32>(0.0);
     }
     let up_facing = smoothstep(-0.25, 0.42, n_geo.z);
@@ -780,7 +839,7 @@ fn underwater_caustics(world: vec3<f32>, n_geo: vec3<f32>, water_z: f32, dist_ey
     let cg = caustic_wave(p_base, t);
     let cb = caustic_wave(p_base - vec2<f32>(disp, disp * 0.6), t);
     let chroma = vec3<f32>(cr * 0.85, cg * 1.08, cb * 1.24);
-    return chroma * (up_facing * surface_fade * depth_fade * dist_fade * 0.68);
+    return chroma * (up_facing * surface_fade * depth_fade * dist_fade * wa.y * 0.68);
 }
 
 // View-dependent 3D pinpoint micro-facet crystal glitter for alpine snow & glacial ice.
@@ -923,16 +982,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let def_detail = eval_deform_detail(in.world, n, select(0.0, mat_deform, n_geo.z > 0.45), dist_eye);
     n = def_detail.normal;
 
-    // Capillary shoreline wetness along every water bank (camera.time.z = nearest water Z).
+    // Capillary shoreline wetness strictly along the XY banks of nearby water pools.
     var shore_wet = 0.0;
     if (modern && !is_character && !is_additive && !is_cobweb && camera.time.w > 0.5) {
-        let above_w = in.world.z - camera.time.z;
-        if (above_w > -0.55 && above_w < 1.15) {
-            let band_h = 0.68 + 0.28 * noise2(in.world.xy * 0.62);
-            shore_wet = (1.0 - smoothstep(0.04, band_h, above_w))
-                * smoothstep(-0.55, -0.08, above_w)
-                * smoothstep(-0.35, 0.15, n_geo.z + 0.35);
-        }
+        shore_wet = shoreline_wetness(in.world, n_geo);
     }
     let wetness = select(clamp(max(mat_wet, shore_wet), 0.0, 1.0), clamp(in.extra.x, 0.0, 1.0), is_character);
 
@@ -977,10 +1030,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             let wet_fresnel = pow(1.0 - ndv, 4.0) * wetness;
             // Realistic wet darkening (internal reflection inside thin water film)
             let wet_darken = mix(1.0, 0.78, wetness);
-            // Projected chromatic underwater caustics on submerged terrain & characters
+            // Projected chromatic underwater caustics strictly inside submerged water volumes
             var caustics = vec3<f32>(0.0);
-            if (camera.time.w > 0.5 && in.world.z < camera.time.z) {
-                caustics = underwater_caustics(in.world, n_geo, camera.time.z, dist_eye) * shadow_vis;
+            if (camera.time.w > 0.5) {
+                caustics = underwater_caustics(in.world, n_geo, dist_eye) * shadow_vis;
             }
 
             if (is_character) {

@@ -97,6 +97,10 @@ pub struct CameraUniform {
     pub clip: [f32; 4],
     /// The wind plants move in.
     pub wind: wind::WindUniform,
+    /// Up to 4 nearby visible non-lava/non-acid water XY footprints `[lo.x, lo.y, hi.x, hi.y]`.
+    pub water_boxes: [[f32; 4]; 4],
+    /// Surface Z of each water volume in `water_boxes` (`< -1e8` = inactive slot).
+    pub water_zs: [f32; 4],
 }
 
 impl CameraUniform {
@@ -336,11 +340,25 @@ impl Renderer {
         let eye = glam::Vec3::from_slice(&cam.eye[..3]);
         cam.time[1] = if scene.modern() { 1.0 } else { 0.0 };
         let mut underwater = false;
+        cam.water_boxes = [[0.0; 4]; 4];
+        cam.water_zs = [-1.0e9; 4];
         if scene.modern() {
-            if let Some(wz) = scene.nearest_water_z(eye) {
-                cam.time[2] = wz;
+            let volumes = scene.nearby_water_volumes(eye);
+            if !volumes.is_empty() {
+                cam.time[2] = volumes[0].1;
                 cam.time[3] = 1.0;
-                underwater = eye.z < wz - 0.15;
+                for (i, &(bounds, wz)) in volumes.iter().take(4).enumerate() {
+                    cam.water_boxes[i] = bounds;
+                    cam.water_zs[i] = wz;
+                    if eye.x >= bounds[0]
+                        && eye.x <= bounds[2]
+                        && eye.y >= bounds[1]
+                        && eye.y <= bounds[3]
+                        && eye.z < wz - 0.15
+                    {
+                        underwater = true;
+                    }
+                }
             } else {
                 cam.time[2] = 0.0;
                 cam.time[3] = 0.0;
@@ -377,7 +395,6 @@ impl Renderer {
         self.lights.render(queue, encoder, scene, eye, time);
 
         let has_water = scene.draws.iter().any(|d| d.blend == Blend::Water);
-        let has_crystal = scene.draws.iter().any(|d| d.blend == Blend::Crystal && !d.vertices.is_empty());
         let plane = if has_water { scene.reflection_plane(eye) } else { None };
         if has_water {
             self.water.simulate(device, queue, encoder, water_input);
@@ -415,6 +432,19 @@ impl Renderer {
 
         let order = scene.draw_order(eye);
         let split = order.iter().position(|&i| scene.draws[i].blend.is_blended()).unwrap_or(order.len());
+        let mut has_non_glass_crystal = false;
+        let mut has_glass = false;
+        for &i in &order[split..] {
+            let d = &scene.draws[i];
+            if d.blend == Blend::Crystal && !d.vertices.is_empty() {
+                if scene.is_glass_draw(i) {
+                    has_glass = true;
+                } else {
+                    has_non_glass_crystal = true;
+                }
+            }
+        }
+        let has_crystal = has_non_glass_crystal || has_glass;
         let sun_to_light = post_overrides.sun_override.unwrap_or_else(|| scene.sun_to_light(eye));
         let prepared_shells = self.shells.prepare(queue, scene, eye, sun_to_light);
         let targets = self.targets.as_ref().unwrap();
@@ -492,9 +522,13 @@ impl Renderer {
             }
         }
 
-        // faceted crystals / gems: sample `targets.opaque_resolved` for screen-space
-        // refraction and write front-facet depth so additive glow auras frame them cleanly.
-        if has_crystal {
+        // Two-stage crystal/glass refraction:
+        // 1. Gems, gold crowns, bubbles, and liquid bottles draw first; when glass
+        //    windows/tubes are also visible, hardware tile-resolve updates
+        //    `targets.opaque_resolved` in-place so Pass 2 refracts gems behind glass
+        //    instead of overwriting them (e.g. yellow gems inside `Fact_22` tubes).
+        // 2. Refractive glass windows & factory tubes draw second reading the updated backdrop.
+        if has_non_glass_crystal {
             let crystal_group = self.crystal.bind_group(device, queue, &cam, size, &targets.opaque_resolved);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("level crystal"),
@@ -519,7 +553,81 @@ impl Renderer {
             let mut buffer = None;
             for &i in &order[split..] {
                 let d = &scene.draws[i];
-                if d.blend != Blend::Crystal {
+                if d.blend != Blend::Crystal || scene.is_glass_draw(i) {
+                    continue;
+                }
+                if !set_buffer(&mut pass, scene, d, &mut buffer) {
+                    continue;
+                }
+                if current_cull != Some(d.cull) {
+                    pass.set_pipeline(self.crystal.pipeline(d.cull));
+                    current_cull = Some(d.cull);
+                }
+                pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                pass.draw(d.vertices.clone(), 0..1);
+            }
+        }
+        if has_glass {
+            if has_non_glass_crystal {
+                // Separate hardware MSAA resolve pass so `targets.opaque_resolved` is
+                // never simultaneously sampled (RESOURCE) and resolved into (COLOR_TARGET).
+                {
+                    let _resolve = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("level crystal->glass resolve"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &targets.color,
+                            depth_slice: None,
+                            resolve_target: Some(&targets.opaque_resolved),
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                }
+                if let Some((ref flame_group, flame_count)) = flame_draw {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("level glass flame backdrop"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &targets.opaque_resolved,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    self.flame.draw_bg(&mut pass, &self.camera.group, flame_group, flame_count);
+                }
+            }
+            let glass_group = self.crystal.bind_group(device, queue, &cam, size, &targets.opaque_resolved);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("level glass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.color,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.camera.group, &[]);
+            pass.set_bind_group(2, &glass_group, &[]);
+            let mut current_cull = None;
+            let mut buffer = None;
+            for &i in &order[split..] {
+                let d = &scene.draws[i];
+                if d.blend != Blend::Crystal || !scene.is_glass_draw(i) {
                     continue;
                 }
                 if !set_buffer(&mut pass, scene, d, &mut buffer) {

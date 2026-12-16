@@ -264,35 +264,38 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -
     var grime = 0.0;
     if (imp > 0.05) {
         let wp = in.world * max(material.water2.y * 0.45, 0.8);
-        // 1. Thick hand-blown glass ripples (distorts machinery/pipes visible behind tubes)
-        let wx = sin(wp.x * 1.45 + wp.z * 1.9 + sin(wp.y * 1.2) * 0.8);
-        let wy = cos(wp.y * 1.60 - wp.z * 1.35 + cos(wp.x * 1.1) * 0.7);
-        imp_n += (w_tan * wx + w_bit * wy) * (0.095 * imp * dist_fade);
+        // 1. Subtle hand-blown borosilicate glass waves (organic lensing without S-curve glare)
+        let wx = sin(wp.x * 1.35 + wp.z * 1.45 + sin(wp.y * 1.1) * 0.7)
+               + 0.45 * sin(wp.z * 3.1 - wp.x * 2.2);
+        let wy = cos(wp.y * 1.40 - wp.z * 1.25 + cos(wp.x * 1.0) * 0.6)
+               + 0.45 * cos(wp.z * 2.8 + wp.y * 2.4);
+        imp_n += (w_tan * wx + w_bit * wy) * (0.028 * imp * dist_fade);
 
-        // 2. Sparse trapped air bubbles / glass seeds inside the thick tube wall
-        let bcell = floor(wp * 3.8);
-        let bfrac = fract(wp * 3.8);
+        // 2. Tiny pinpoint trapped glass seeds / air micro-bubbles inside the thick wall
+        let bcell = floor(wp * 7.2);
+        let bfrac = fract(wp * 7.2);
         let bh = fract(sin(vec3<f32>(
             dot(bcell, vec3<f32>(127.1, 311.7, 74.7)),
             dot(bcell, vec3<f32>(269.5, 183.3, 246.1)),
             dot(bcell, vec3<f32>(113.5, 271.9, 124.6)),
         )) * 43758.5453);
-        let bdist = length(bfrac - (vec3<f32>(0.2) + bh * 0.6));
-        let b_exist = step(0.72, fract(bh.x * 19.3 + bh.y * 7.1));
-        let bubble = (1.0 - smoothstep(0.05, 0.14, bdist)) * b_exist * imp * dist_fade;
+        let bdist = length(bfrac - (vec3<f32>(0.22) + bh * 0.56));
+        let b_exist = step(0.84, fract(bh.x * 19.3 + bh.y * 7.1 + bh.z * 11.7));
+        let bubble = (1.0 - smoothstep(0.025, 0.075, bdist)) * b_exist * imp * dist_fade;
         bubble_glint = bubble;
-        imp_n += normalize(bfrac - vec3<f32>(0.5)) * (bubble * 0.32);
+        imp_n += normalize(bfrac - vec3<f32>(0.5)) * (bubble * 0.18);
 
-        // 3. Fine anisotropic industrial scuffs & diagonal scratches
+        // 3. Fine anisotropic hairline factory scuffs & diagonal scratches
         let s1 = fract(sin(floor((in.world.x * 7.5 + in.world.z * 11.2) * 3.5)) * 43758.5);
         let s2 = abs(fract((in.world.x * 2.4 - in.world.y * 1.9 + in.world.z * 3.2) * 2.6 + s1 * 0.4) - 0.5);
-        let s_mask = smoothstep(0.55, 0.92, sin(in.world.z * 2.1 + in.world.x * 1.7) * 0.5 + 0.5);
-        scratch_glint = (1.0 - smoothstep(0.008, 0.030, s2)) * s_mask * imp * dist_fade * 0.55;
+        let s_mask = smoothstep(0.62, 0.94, sin(in.world.z * 2.1 + in.world.x * 1.7) * 0.5 + 0.5);
+        scratch_glint = (1.0 - smoothstep(0.005, 0.018, s2)) * s_mask * imp * dist_fade * 0.42;
 
-        // 4. Mineral grime / condensation streaks (frosts refraction slightly in dirty patches)
+        // 4. Patchy industrial soot/condensation smudges (mostly subtle; thickens near frame edges)
         let g1 = sin(wp.x * 0.85 + sin(wp.y * 1.3)) * cos(wp.z * 0.65 + cos(wp.x * 0.9));
         let g2 = sin(wp.y * 2.1 - wp.z * 1.7 + wp.x * 1.4);
-        grime = clamp(smoothstep(0.18, 0.82, 0.5 + 0.35 * g1 + 0.22 * g2) * imp * 0.46, 0.0, 0.55);
+        let frame_soot = clamp(1.0 - luma, 0.0, 1.0);
+        grime = clamp((smoothstep(0.28, 0.88, 0.5 + 0.35 * g1 + 0.22 * g2) * 0.36 + frame_soot * 0.72) * imp, 0.0, 0.62);
     }
 
     var normal = normalize(base_n + bevel_vec + gentle_wave + imp_n);
@@ -343,32 +346,55 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -
 
     let bg_luma = dot(refracted_bg, vec3<f32>(0.299, 0.587, 0.114));
     let is_stained = smoothstep(0.08, 0.28, chroma);
+    let clear_tube = smoothstep(0.45, 0.90, imp) * (1.0 - is_stained);
     let bg_trans_factor = mix(1.0, smoothstep(0.03, 0.36, bg_luma) * 0.82 + 0.18, is_stained);
 
     let transmitted = refracted_bg * stained_tint * bevel_relief;
     let lit_surface = rgb_tex * max(in.color.rgb, vec3<f32>(0.54)) * bevel_relief;
-    let backlit = rgb_tex * stained_tint * smoothstep(0.14, 0.85, luma) * 0.32 * glass_mask;
-    let trans_weight = clamp(base_transparency * (0.68 + 0.32 * ndv) * (1.0 - fresnel * 0.45) * bg_trans_factor, 0.0, 0.84) * glass_mask;
-    let glass_body = mix(lit_surface + backlit, transmitted + lit_surface * 0.34, trans_weight);
+    let backlit = rgb_tex * stained_tint * smoothstep(0.14, 0.85, luma) * 0.32 * glass_mask * (1.0 - clear_tube);
+    let base_tw = clamp(base_transparency * (0.68 + 0.32 * ndv) * (1.0 - fresnel * 0.45) * bg_trans_factor, 0.0, 0.84);
+    let tube_tw = clamp(0.96 * (1.0 - fresnel * 0.45), 0.45, 0.97);
+    let trans_weight = mix(base_tw, tube_tw, clear_tube) * glass_mask;
+    let body_tint_mix = mix(0.34, 0.01, clear_tube);
+    let glass_body = mix(lit_surface + backlit, transmitted + lit_surface * body_tint_mix, trans_weight);
 
     // Azimuth-symmetric glossy Fresnel reflection + gentle view-aligned bevel sheen.
     let refl = reflect(-view, normal);
     let sky_base = mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5);
-    let env_refl = glass_env(refl, sky_base) * mix(vec3<f32>(1.0), stained_tint, 0.30);
+    // Keep clear industrial tube reflections moody & deep so dark shafts never turn milky grey.
+    let raw_env = glass_env(refl, sky_base) * mix(vec3<f32>(1.0), stained_tint, 0.30);
+    let env_refl = mix(raw_env, raw_env * vec3<f32>(0.26, 0.34, 0.36), clear_tube);
 
     let top_light = normalize(vec3<f32>(view.x, view.y, max(view.z, 0.0) + 0.85));
     let h_top = normalize(top_light + view);
     let soft_sheen = pow(max(dot(normal, h_top), 0.0), 28.0) * (0.14 + 0.28 * bevel_slope)
                    + pow(max(dot(normal, h_top), 0.0), 8.0) * 0.06;
     let sheen_color = mix(vec3<f32>(0.94, 0.96, 1.0), stained_hue, 0.32);
-    let imp_glints = vec3<f32>(0.92, 0.99, 0.96) * (bubble_glint * 0.95 + scratch_glint * (0.28 + 0.65 * pow(1.0 - ndv, 2.0)));
-    let spec = sheen_color * soft_sheen * spec_strength * (1.0 - grime * 0.55) * glass_mask + imp_glints;
 
-    // Thick soda-lime industrial tube rim tint (subtle green-cyan glass thickness at grazing angles) + grime tint
-    let soda_rim = vec3<f32>(0.52, 0.92, 0.82) * (pow(1.0 - ndv, 2.8) * 0.28 * imp);
-    let dirty_body = mix(glass_body, vec3<f32>(0.28, 0.30, 0.25) * max(in.color.rgb, vec3<f32>(0.45)), grime * 0.36);
+    // Sleek, razor-sharp curved-glass flank reflection streaks (warm furnace on one curve,
+    // cool factory skylight on the opposite curve) leaving the middle crystal-clear & transparent.
+    var tube_refl = vec3<f32>(0.0);
+    if (clear_tube > 0.01) {
+        let cam_right_l = normalize(view + pass_data.view_right.xyz * 0.72 + pass_data.view_up.xyz * 0.22);
+        let cam_left_l = normalize(view - pass_data.view_right.xyz * 0.78 + pass_data.view_up.xyz * 0.18);
+        let h_cr = normalize(cam_right_l + view);
+        let h_cl = normalize(cam_left_l + view);
+        let right_streak = pow(max(dot(normal, h_cr), 0.0), 220.0) * vec3<f32>(1.0, 0.84, 0.62) * 0.95
+                         + pow(max(dot(normal, h_cr), 0.0), 36.0) * vec3<f32>(0.95, 0.72, 0.45) * 0.10;
+        let left_streak = pow(max(dot(normal, h_cl), 0.0), 170.0) * vec3<f32>(0.68, 0.94, 1.0) * 0.70
+                        + pow(max(dot(normal, h_cl), 0.0), 28.0) * vec3<f32>(0.50, 0.78, 0.88) * 0.08;
+        tube_refl = (right_streak + left_streak) * clear_tube * (1.0 - grime * 0.65);
+    }
 
-    var rgb = mix(dirty_body, env_refl, clamp(fresnel * 0.56 + 0.03 * glass_mask, 0.0, 0.66)) + spec + soda_rim;
+    let imp_glints = vec3<f32>(0.86, 0.96, 0.94) * (bubble_glint * (0.22 + 0.55 * pow(1.0 - ndv, 1.6)) + scratch_glint * (0.14 + 0.55 * pow(1.0 - ndv, 2.2)));
+    let spec = sheen_color * soft_sheen * spec_strength * (1.0 - grime * 0.55) * (1.0 - clear_tube * 0.75) * glass_mask + tube_refl + imp_glints;
+
+    // Thick soda-lime borosilicate tube edge tint (deep emerald-teal strictly along curved flanks) + subtle smoky grime
+    let soda_rim = vec3<f32>(0.24, 0.68, 0.58) * (pow(1.0 - ndv, mix(2.8, 3.2, clear_tube)) * mix(0.28, 0.44, clear_tube) * imp);
+    let grime_lit = vec3<f32>(0.15, 0.17, 0.14) * max(in.color.rgb, vec3<f32>(0.45));
+    let dirty_body = mix(glass_body, grime_lit, grime * mix(0.36, 0.24, clear_tube));
+
+    var rgb = mix(dirty_body, env_refl, clamp(fresnel * mix(0.56, 0.52, clear_tube) + 0.03 * glass_mask * (1.0 - clear_tube), 0.0, 0.66)) + spec + soda_rim;
     rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
     return vec4<f32>(rgb, 1.0);
 }

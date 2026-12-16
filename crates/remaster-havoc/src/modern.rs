@@ -471,7 +471,8 @@ mod tests {
         assert!(matches!(builtin.get("sfx/shockwave.gf"), Some(ModernLook::Bubble(b)) if b.arcane), "Hoodsorcerer shield sphere should use arcane bubble shader");
         assert!(matches!(builtin.get("knagrott/kna_spider_mul_effect.gf"), Some(ModernLook::Cobweb(_))), "Knaaren cobweb sheets should use procedural cobweb shader");
         assert!(matches!(builtin.get("factory/fac_tube.gf"), Some(ModernLook::Glass(g)) if g.imperfections > 0.5), "Factory glass tubes should use imperfect refractive glass");
-        for tex in ["sfx/fiol.gf", "charact/cagbomb_bottle.gf", "charact/cagoufiole.gf", "maraisbego/mar_glass2.gf"] {
+        assert!(builtin.get("sfx/fiol.gf").is_none(), "sfx/fiol.gf is an additive trail sprite, not liquid_glass");
+        for tex in ["charact/cagbomb_bottle.gf", "charact/cagoufiole.gf", "maraisbego/mar_glass2.gf"] {
             assert!(matches!(builtin.get(tex), Some(ModernLook::LiquidGlass(_))), "{tex} should use Alyx sloshing liquid_glass shader");
         }
         m.add("[[material]]\ntexture = 'knagrott\\kna_wall.gf'\nkind = 'surface'\npom = 0.04\nsss = 0.5\nwetness = 0.3\ncolor = '#aaff44'\n", "test");

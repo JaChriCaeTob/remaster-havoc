@@ -944,16 +944,9 @@ scale = 2.4
 imperfections = 0.40
 
 # Half-Life: Alyx–style sloshing liquid-in-glass vessels:
-# powerup glass vials (`sfx/fiol.gf`), Hoodboomer bottles (`charact/cagbomb_bottle.gf`),
-# potion flasks (`charact/cagoufiole.gf`), and Bégoniax's shelf potion bottles (`mar_glass2.gf`)
-[[material]]
-texture = 'sfx/fiol.gf'
-kind = 'liquid_glass'
-fill = 0.66
-ior = 1.50
-wobble = 1.15
-foam_color = '#e6faff'
-
+# Hoodboomer bottles (`charact/cagbomb_bottle.gf`), potion flasks (`charact/cagoufiole.gf`),
+# and Bégoniax's shelf potion bottles (`mar_glass2.gf`).
+# Note: `sfx/fiol.gf` is a 2D additive fiery trail sprite (`op=1`), NOT a 3D bottle!
 [[material]]
 texture = 'charact/cagbomb_bottle.gf'
 kind = 'liquid_glass'

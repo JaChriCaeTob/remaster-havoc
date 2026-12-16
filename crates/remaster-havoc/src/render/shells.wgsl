@@ -72,7 +72,7 @@ struct VertexOut {
     @location(2) world: vec3<f32>,
     @location(3) base_xy: vec2<f32>,
     @location(4) normal: vec3<f32>,
-    // x = normalized shell height h (0..1), y = trample/downdraft flatten (0..1), z = dist_fade (0..1)
+    // x = normalized shell height h (0..1), y = unextruded terrain base Z, z = dist_fade (0..1)
     @location(5) shell_info: vec3<f32>,
 };
 
@@ -176,44 +176,21 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     let slope_w = select(smoothstep(0.68, 0.90, n.z), 1.0, is_velvet);
 
     var bend = vec2<f32>(0.0);
-    var flatten = 0.0;
     let time = camera.time.x;
 
     if (!is_velvet && dist_fade > 0.001) {
-        // Rolling wind gusts + gentle micro-flutter
+        // Rolling macro wind gusts + gentle micro-flutter (smooth across coarse terrain triangles;
+        // fine player footstep parting & helicopter downdraft run per-pixel in `fs_main` so
+        // coarse terrain edges never create straight flattened strips or dead zones).
         let wp = wind_push(v.position.xy, time);
         let flutter = vec2<f32>(
             sin(time * 2.8 + v.position.x * 1.15 + v.position.y * 0.75),
             cos(time * 2.4 + v.position.y * 1.05 - v.position.x * 0.85),
         ) * 0.08;
         bend += (wp + flutter) * (sway * h * h * max_height * 1.9);
-
-        // Interactive Rayman footstep trample + helicopter-hair downdraft
-        if (shell_u.flags.x > 0.5) {
-            let d_xy = v.position.xy - shell_u.player.xy;
-            let r_xy = length(d_xy);
-            let rad_dir = select(vec2<f32>(1.0, 0.0), d_xy / max(r_xy, 1e-4), r_xy > 1e-3);
-            let dz_foot = abs(v.position.z - shell_u.player.z);
-            if (dz_foot < 1.8 && r_xy < 1.65) {
-                let foot_w = (1.0 - smoothstep(0.45, 1.65, r_xy)) * (1.0 - smoothstep(0.9, 1.8, dz_foot));
-                flatten = max(flatten, foot_w * 0.96);
-                bend += rad_dir * (foot_w * h * max_height * 1.55);
-            }
-            let heli = shell_u.player.w;
-            let dz_heli = shell_u.player.z - v.position.z;
-            if (heli > 0.05 && dz_heli > -0.4 && dz_heli < 5.2 && r_xy < 4.2) {
-                let h_fall = 1.0 - smoothstep(1.5, 5.2, max(dz_heli, 0.0));
-                let r_fall = 1.0 - smoothstep(0.5, 4.2, r_xy);
-                let blast = heli * h_fall * r_fall;
-                let swirl = vec2<f32>(-rad_dir.y, rad_dir.x);
-                let pulse = 0.78 + 0.22 * sin(time * 18.0 - r_xy * 3.5);
-                flatten = max(flatten, blast * 0.72 * pulse);
-                bend += (rad_dir * 0.85 + swirl * 0.55) * (blast * pulse * h * max_height * 2.2);
-            }
-        }
     }
 
-    let lift = max_height * h * dist_fade * slope_w * (1.0 - flatten * 0.94);
+    let lift = max_height * h * dist_fade * slope_w;
     let pos = v.position + n * lift + vec3<f32>(bend, 0.0);
 
     out.clip = camera.view_proj * vec4<f32>(pos, 1.0);
@@ -223,7 +200,7 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     // Keep blade pattern anchored to original world XY minus wind shear so blades bend smoothly
     out.base_xy = v.position.xy;
     out.normal = n;
-    out.shell_info = vec3<f32>(h, flatten, dist_fade);
+    out.shell_info = vec3<f32>(h, v.position.z, dist_fade);
     return out;
 }
 
@@ -245,7 +222,7 @@ fn blade_layer(xy: vec2<f32>, h: f32, taper: f32, scale: f32) -> f32 {
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let h = in.shell_info.x;
-    let flatten = in.shell_info.y;
+    let base_z = in.shell_info.y;
     let dist_fade = in.shell_info.z;
     if (dist_fade < 0.02) {
         discard;
@@ -255,6 +232,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let is_velvet = shell_u.tip_velvet.w > 0.5;
     let density = shell_u.params.y;
     let taper = shell_u.params.z;
+    var flatten = 0.0;
 
     if (is_velvet) {
         // Dense plush woven carpet fibers
@@ -271,15 +249,53 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if (tex.b > tex.g * 1.08 && tex.g < 0.45) {
             discard;
         }
+
+        // Exact per-pixel circular Rayman footstep parting + helicopter-hair swirling downdraft.
+        // Fast squared-distance early-out skips >95% of meadow pixels in 2 ALU ops.
+        var sample_xy = in.base_xy;
+        var h_scale = 1.0;
+        if (shell_u.flags.x > 0.5) {
+            let d_xy = in.base_xy - shell_u.player.xy;
+            let r2 = dot(d_xy, d_xy);
+            if (r2 < 18.5) {
+                let r_xy = sqrt(r2);
+                let rad_dir = select(vec2<f32>(1.0, 0.0), d_xy / max(r_xy, 1e-4), r_xy > 1e-3);
+                let dz_foot = abs(base_z - shell_u.player.z);
+                if (r_xy < 1.55 && dz_foot < 1.65) {
+                    let z_w = 1.0 - smoothstep(0.65, 1.65, dz_foot);
+                    // Directly under Rayman's shoes: crush blades cleanly to ground (no sneaker clipping)
+                    let core_w = (1.0 - smoothstep(0.20, 0.58, r_xy)) * z_w;
+                    // Circular parting collar: blades bend smoothly radially outward away from boots
+                    let ring_w = (1.0 - smoothstep(0.32, 1.48, r_xy)) * z_w;
+                    flatten = max(flatten, ring_w * 0.90);
+                    h_scale = min(h_scale, clamp(1.0 - core_w * 0.96 - ring_w * 0.24, 0.02, 1.0));
+                    let push = ring_w * (1.0 - core_w * 0.30) * h * shell_u.params.x * 1.75;
+                    sample_xy -= rad_dir * push;
+                }
+                let heli = shell_u.player.w;
+                let dz_heli = shell_u.player.z - base_z;
+                if (heli > 0.05 && dz_heli > -0.4 && dz_heli < 5.2 && r_xy < 4.2) {
+                    let h_fall = 1.0 - smoothstep(1.4, 5.2, max(dz_heli, 0.0));
+                    let r_fall = (1.0 - smoothstep(0.4, 4.2, r_xy)) * smoothstep(0.05, 0.45, r_xy);
+                    let blast = heli * h_fall * r_fall;
+                    let swirl = vec2<f32>(-rad_dir.y, rad_dir.x);
+                    let pulse = 0.78 + 0.22 * sin(camera.time.x * 18.0 - r_xy * 3.5);
+                    flatten = max(flatten, blast * 0.72 * pulse);
+                    h_scale = min(h_scale, clamp(1.0 - blast * 0.45 * pulse, 0.14, 1.0));
+                    sample_xy -= (rad_dir * 0.82 + swirl * 0.58) * (blast * pulse * h * shell_u.params.x * 1.95);
+                }
+            }
+        }
+
         // Modulate grass height naturally by texture turf color so dirt patches stay shorter
         let turf_mask = clamp((tex.g - max(tex.r, tex.b) * 0.70) * 3.0 + 0.56, 0.34, 1.08);
         // Subtle macro clumpiness (patches of taller meadow tufts)
-        let clump = 0.76 + 0.34 * noise2(in.base_xy * 0.48);
-        let h_eff = h / clamp(turf_mask * clump, 0.34, 1.15);
+        let clump = 0.76 + 0.34 * noise2(sample_xy * 0.48);
+        let h_eff = h / clamp(turf_mask * clump * h_scale, 0.02, 1.15);
 
         // Two rotated overlapping painterly blade layers for lush fullness
-        let b1 = blade_layer(in.base_xy, h_eff, taper, density * 0.58);
-        let rot = vec2<f32>(in.base_xy.x * 0.8 - in.base_xy.y * 0.6, in.base_xy.x * 0.6 + in.base_xy.y * 0.8);
+        let b1 = blade_layer(sample_xy, h_eff, taper, density * 0.58);
+        let rot = vec2<f32>(sample_xy.x * 0.8 - sample_xy.y * 0.6, sample_xy.x * 0.6 + sample_xy.y * 0.8);
         let b2 = blade_layer(rot + vec2<f32>(11.3, 5.7), h_eff, taper, density * 0.86);
         if (max(b1, b2) <= 0.0) {
             discard;
