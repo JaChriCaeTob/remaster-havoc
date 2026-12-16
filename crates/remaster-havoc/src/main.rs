@@ -168,8 +168,9 @@ impl App {
                     Some(v) => v.request_splash(),
                     None => log::warn!("--splash goes after --view"),
                 },
-                // start directly in Classic 2003 graphics mode (same as pressing F1 in-game)
+                // start directly in Classic 2003 or Remastered graphics mode (same as pressing F1 in-game)
                 "--classic" => settings.display.classic_graphics = true,
+                "--modern" => settings.display.classic_graphics = false,
                 other => log::warn!("unknown option {other}"),
             }
         }

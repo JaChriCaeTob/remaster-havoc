@@ -301,7 +301,7 @@ fn shade(in: VertexOut, t0: vec4<f32>, color: vec4<f32>) -> Shaded {
     return Shaded(c, reflection);
 }
 
-// How much of the sector's fog + atmospheric horizon/height mist covers this point (0..1).
+// How much of the sector's fog + subtle low-altitude valley mist covers this point (0..1).
 fn fog_amount(world: vec3<f32>) -> f32 {
     if (camera.fog_color.a == 0.0) {
         return 0.0;
@@ -314,37 +314,31 @@ fn fog_amount(world: vec3<f32>) -> f32 {
         t = clamp((d - f.x) / (f.y - f.x), 0.0, 1.0);
     }
     var amount = mix(f.z, f.w, t);
-    // Modern atmospheric fog:
-    // 1. Subtle low-altitude height mist separating foreground/midground/valleys.
-    // 2. Smooth distant horizon fog that hides small-level edges while tapering off
-    //    above the horizon so overhead sky domes stay crisp and vivid.
-    if (camera.time.y > 0.5) {
+    // Subtle modern aerial depth: gently enriches low-altitude valley mist while
+    // strictly respecting the sector's authored far distance and maximum fog
+    // density (`f.w`) so distant landmarks (e.g. `moor_19` Céloche & hills) and
+    // skybox domes never wash out into flat solid silhouettes.
+    if (camera.time.y > 0.5 && f.w > 0.01) {
         let ray_up = to_pt.z / max(d, 0.001);
-        let sky_clear = 1.0 - smoothstep(0.16, 0.48, ray_up);
-        let dist_mist = smoothstep(22.0, 110.0, d);
-        let below_eye = clamp((camera.eye.z - world.z + 6.0) / 36.0, 0.25, 1.15);
-        let height_mist = dist_mist * below_eye * 0.30 * sky_clear;
-        let far_t = smoothstep(38.0, 145.0, d);
-        let horizon_veil = (1.0 - exp(-3.4 * far_t * far_t)) * 0.96 * sky_clear;
-        let extra = clamp(height_mist + horizon_veil * (1.0 - height_mist), 0.0, 0.96);
-        amount = clamp(amount + extra * (1.0 - amount), 0.0, 0.98);
+        let sky_clear = 1.0 - smoothstep(0.08, 0.36, ray_up);
+        let far_ref = max(f.y, 120.0);
+        let dist_mist = smoothstep(max(f.x, 24.0), far_ref, d);
+        let below_eye = clamp((camera.eye.z - world.z + 4.0) / 36.0, 0.0, 1.0);
+        let valley_mist = dist_mist * below_eye * sky_clear * (0.18 * f.w);
+        amount = min(amount + valley_mist * (1.0 - amount), max(f.w, 0.85));
     }
     return amount;
 }
 
-// Blend fog colour smoothly into the sky/background horizon at long range so
-// distant edges of small levels dissolve seamlessly instead of leaving dark cutouts.
+// Blend fog colour smoothly toward non-black sky clear colours near the sector's
+// authored far distance (never darkening black-background outdoor skybox domes).
 fn fog_tint(world: vec3<f32>) -> vec3<f32> {
     if (camera.time.y > 0.5 && camera.background.a > 0.5) {
-        let d = distance(world, camera.eye.xyz);
         let bg_luma = dot(camera.background.rgb, vec3<f32>(0.299, 0.587, 0.114));
-        if (bg_luma > 0.02) {
-            return mix(camera.fog_color.rgb, camera.background.rgb, smoothstep(50.0, 140.0, d));
-        } else {
-            // In enclosed underground/cave sectors (black background), fade far
-            // virtual skybox geometry (> 260u) to dark cave shadow so tiny mesh
-            // cracks never glow bright slate-blue.
-            return mix(camera.fog_color.rgb, camera.fog_color.rgb * 0.12, smoothstep(260.0, 480.0, d));
+        if (bg_luma > 0.04) {
+            let d = distance(world, camera.eye.xyz);
+            let far_ref = max(camera.fog.y, 120.0);
+            return mix(camera.fog_color.rgb, camera.background.rgb, smoothstep(far_ref * 0.55, far_ref * 1.15, d) * 0.65);
         }
     }
     return camera.fog_color.rgb;
