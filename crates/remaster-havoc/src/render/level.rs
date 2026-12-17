@@ -293,6 +293,10 @@ pub struct BoilingSurfaceData {
 
 pub struct DrawData {
     pub vertices: Range<u32>,
+    /// Refined Modern-mode geometry range inside `LevelSceneData::vertices`
+    /// (crease-aware PN-triangle smoothing, displacement, architectural bevels).
+    /// `None` uses `vertices` directly; Classic mode always renders `vertices`.
+    pub modern_vertices: Option<Range<u32>>,
     /// The scene node of the static object it belongs to.
     pub node: NodeId,
     /// Owning `NodeKind::Sector` ancestor for graphic-sector visibility culling.
@@ -355,6 +359,8 @@ pub struct LevelSceneData {
     pub textures: Vec<TextureSlot>,
     pub bounds: Option<(Vec3, Vec3)>,
     pub triangles: usize,
+    /// Active triangle count when Modern refined geometry is rendered.
+    pub modern_triangles: usize,
     /// Triangles of plants that move in the wind.
     pub plant_triangles: usize,
     /// Flags, banners, tents and curtains that the wind moves.
@@ -403,7 +409,18 @@ const MAX_LAYERS: usize = 2;
 const WHITE: usize = 0;
 
 impl LevelSceneData {
+    #[cfg(test)]
     pub fn build(level: &Level, geo: &StaticGeometry, modern: &ModernMaterials, resolve: &mut dyn FnMut(&str) -> TextureLookup) -> LevelSceneData {
+        Self::build_with_rework(level, geo, modern, &crate::rework_mesh::MeshReworkIndex::default(), resolve)
+    }
+
+    pub fn build_with_rework(
+        level: &Level,
+        geo: &StaticGeometry,
+        modern: &ModernMaterials,
+        mesh_rework: &crate::rework_mesh::MeshReworkIndex,
+        resolve: &mut dyn FnMut(&str) -> TextureLookup,
+    ) -> LevelSceneData {
         let mut out = LevelSceneData {
             vertices: Vec::new(),
             draws: Vec::new(),
@@ -417,6 +434,7 @@ impl LevelSceneData {
             }],
             bounds: geo.bounds().map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi))),
             triangles: 0,
+            modern_triangles: 0,
             plant_triangles: 0,
             cloths: Vec::new(),
             missing: Vec::new(),
@@ -463,6 +481,22 @@ impl LevelSceneData {
         let mut diamond_platform_material: Option<usize> = None;
         let mut mirror_material_slots: HashMap<(Option<Ptr>, SectorFogOverride), usize> = HashMap::new();
 
+        // Pre-load any external `.obj` mesh overrides matching static CPA meshes by content hash.
+        let mut static_reworks: HashMap<Ptr, crate::rework_mesh::ReworkedObjMesh> = HashMap::new();
+        if !mesh_rework.is_empty() {
+            for (&ptr, mesh) in &geo.meshes {
+                let hash = crate::rework_mesh::mesh_content_hash(level, mesh, &geo.materials);
+                if let Some(res) = mesh_rework.load(hash) {
+                    match res {
+                        Ok(rw) => {
+                            static_reworks.insert(ptr, rw);
+                        }
+                        Err(err) => log::warn!("rework mesh {:08x}: {err}", hash),
+                    }
+                }
+            }
+        }
+
         for inst in &geo.instances {
             let mesh = &geo.meshes[&inst.mesh];
             let node = &level.scene.nodes[inst.node];
@@ -498,7 +532,30 @@ impl LevelSceneData {
                 && inst.no_reflection
                 && sector.is_some_and(|s| !virtual_sectors.contains(&s));
             let double_sided = node_disables_cull(&level.scene, inst.node);
-            for part in &mesh.parts {
+            let rw_static = static_reworks.get(&inst.mesh);
+            let rw_colors: Option<Vec<[f32; 4]>> = rw_static.map(|rw| {
+                if let Some(cols) = inst.colors.as_ref() {
+                    let orig_v: Vec<Vec3> = mesh.vertices.iter().map(|&v| Vec3::from(v)).collect();
+                    let soft = |x: f32| {
+                        if x <= 0.0 {
+                            0.0
+                        } else if x <= 1.0 {
+                            x
+                        } else {
+                            let over = x - 1.0;
+                            1.0 + (over / (1.0 + over)) * 0.45
+                        }
+                    };
+                    let orig_c: Vec<[f32; 4]> = cols
+                        .iter()
+                        .map(|c| [soft(c[0]), soft(c[1]), soft(c[2]), c[3].clamp(0.0, 1.0)])
+                        .collect();
+                    crate::rework_mesh::transfer_vertex_colors(&orig_v, &orig_c, &rw.vertices)
+                } else {
+                    vec![[1.0; 4]; rw.vertices.len()]
+                }
+            });
+            for (part_idx, part) in mesh.parts.iter().enumerate() {
                 // Skip 1-triangle untextured dummy anchor markers (`Flash_30` nodes 173, 176, 182)
                 if is_flash30_refl && part.triangles.len() <= 1 {
                     continue;
@@ -713,9 +770,42 @@ impl LevelSceneData {
                         let mean_z = (lo.z + hi.z) * 0.5;
                         legacy_cauldrons.push((inst.node, sector, center_xy, radius, mean_z));
                     }
+                    let mut draw_modern_vertices = None;
+                    if let (Some(rw), Some(rcols)) = (rw_static, rw_colors.as_ref()) {
+                        if let Some(rw_part) = rw.parts.iter().find(|p| p.part_index == part_idx) {
+                            let m_start = out.vertices.len() as u32;
+                            for tri in rw_part.corners.chunks_exact(3) {
+                                for corner in corner_order {
+                                    let (vi, uv0) = tri[corner];
+                                    let idx = vi as usize;
+                                    let Some(&lp) = rw.vertices.get(idx) else { continue };
+                                    let position = transform_point(&inst.transform, lp.into());
+                                    let ln = rw.normals.get(idx).copied().unwrap_or(Vec3::Z);
+                                    let wn = normal_mat * ln;
+                                    let normal = if wn.length_squared() > 1e-8 { wn.normalize().into() } else { [0.0; 3] };
+                                    let light = rcols.get(idx).copied().unwrap_or([1.0; 4]);
+                                    let color = std::array::from_fn(|k| light[k] * diffuse[k]);
+                                    out.vertices.push(Vertex {
+                                        position,
+                                        color,
+                                        uv0,
+                                        uv1: uv0,
+                                        weights: [1.0; 2],
+                                        wind: [0.0; 4],
+                                        normal,
+                                    });
+                                }
+                            }
+                            let m_end = out.vertices.len() as u32;
+                            if m_end > m_start {
+                                draw_modern_vertices = Some(m_start..m_end);
+                            }
+                        }
+                    }
                     mirrored.push(flipped);
                     out.draws.push(DrawData {
                         vertices: start..end,
+                        modern_vertices: draw_modern_vertices,
                         node: inst.node,
                         sector,
                         material: index,
@@ -796,6 +886,7 @@ impl LevelSceneData {
         out.recess_coplanar_riverbeds();
         out.build_cloth(&mirrored);
         out.camera_collision = out.solid_surfaces();
+        super::static_geo::refine_static_geometry(&mut out);
         out
     }
 
@@ -974,6 +1065,7 @@ impl LevelSceneData {
             mirrored.push(false);
             self.draws.push(DrawData {
                 vertices: basin_start..basin_end,
+                modern_vertices: None,
                 node: owner_node,
                 sector: owner_sector,
                 material: basin_mat,
@@ -998,6 +1090,7 @@ impl LevelSceneData {
             mirrored.push(false);
             self.draws.push(DrawData {
                 vertices: wl_start..wl_end,
+                modern_vertices: None,
                 node: owner_node,
                 sector: owner_sector,
                 material: water_mat,
@@ -1222,6 +1315,7 @@ impl LevelSceneData {
             mirrored.push(false);
             self.draws.push(DrawData {
                 vertices: start..end,
+                modern_vertices: None,
                 node: w.node,
                 sector: w.sector,
                 material: glass_mat,
@@ -1806,6 +1900,9 @@ pub struct LevelScene {
     /// Static vertex buffer & batches for 3D instanced shell grass, moss & velvet carpets.
     pub shell_buffer: Option<wgpu::Buffer>,
     pub shell_draws: Vec<ShellDraw>,
+    /// Static instance buffer & sector batches for procedural 3D surface scatter props.
+    pub scatter_buffer: Option<wgpu::Buffer>,
+    pub scatter_batches: Vec<super::scatter::ScatterBatch>,
     /// True if any static draw in this level uses deformable snow/sand/mud (`deform > 0`).
     has_deform: bool,
     /// True if this level includes cathedral/mansion stained-glass textures (`vitrail`).
@@ -1884,6 +1981,8 @@ struct MoverPart {
     draw: usize,
     vertices: Range<u32>,
     rest: Vec<Vertex>,
+    /// Refined Modern-mode vertices for this moving SPO, if generated.
+    modern: Option<(Range<u32>, Vec<Vertex>)>,
     lo: Vec3,
     hi: Vec3,
     /// True when textured with ambient birds (`mar_birds*.gf`) for procedural wing flapping.
@@ -1899,13 +1998,17 @@ impl Mover {
     fn place(&mut self, queue: &wgpu::Queue, buffer: &wgpu::Buffer, draws: &mut [GpuDraw], delta: Mat4, visible: bool, bird_time: Option<f32>, modern: bool) {
         for part in &self.parts {
             let show = visible && !(modern && part.is_cauldron_legacy);
-            let mut moved = moved_vertices(&part.rest, delta, show);
+            let (dst_range, src_rest) = match (&part.modern, modern) {
+                (Some((m_range, m_rest)), true) => (m_range, m_rest.as_slice()),
+                _ => (&part.vertices, part.rest.as_slice()),
+            };
+            let mut moved = moved_vertices(src_rest, delta, show);
             if show && part.is_bird {
                 if let Some(time) = bird_time {
                     flap_bird_vertices(&mut moved, self.spo, time);
                 }
             }
-            queue.write_buffer(buffer, part.vertices.start as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&moved));
+            queue.write_buffer(buffer, dst_range.start as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&moved));
             // the box that holds the moved box
             let corners = (0..8).map(|k| delta.transform_point3(Vec3::select(glam::BVec3::new(k & 1 != 0, k & 2 != 0, k & 4 != 0), part.hi, part.lo)));
             let (lo, hi) = corners.fold((Vec3::MAX, Vec3::MIN), |(lo, hi), c| (lo.min(c), hi.max(c)));
@@ -2509,6 +2612,7 @@ impl LevelScene {
             .map(|s| build_boiling_runtime(s, &data.vertices))
             .collect();
         let (shell_buffer, shell_draws) = build_shell_batches(device, &data);
+        let (scatter_buffer, scatter_batches) = super::scatter::build_scatter_batches(device, &data);
         let has_deform = data.draws.iter().any(|d| {
             !d.initially_hidden
                 && !d.is_flame
@@ -2584,6 +2688,8 @@ impl LevelScene {
             slosh_states: HashMap::new(),
             shell_buffer,
             shell_draws,
+            scatter_buffer,
+            scatter_batches,
             has_deform,
             has_stained_glass,
             ai_on: true,
@@ -2605,6 +2711,10 @@ impl LevelScene {
             }
             let Some(spo) = world.spo_for_node(d.node) else { continue };
             let rest = data.vertices[d.vertices.start as usize..d.vertices.end as usize].to_vec();
+            let modern = d
+                .modern_vertices
+                .as_ref()
+                .map(|r| (r.clone(), data.vertices[r.start as usize..r.end as usize].to_vec()));
             let is_bird = data.materials[d.material]
                 .layers
                 .iter()
@@ -2613,6 +2723,7 @@ impl LevelScene {
                 draw: i,
                 vertices: d.vertices.clone(),
                 rest,
+                modern,
                 lo: Vec3::from(d.lo),
                 hi: Vec3::from(d.hi),
                 is_bird,
@@ -2783,8 +2894,15 @@ impl LevelScene {
                 } else {
                     d.material
                 };
+                let active_vertices = if hidden_static {
+                    0..0
+                } else if self.modern {
+                    d.modern_vertices.clone().unwrap_or_else(|| d.vertices.clone())
+                } else {
+                    d.vertices.clone()
+                };
                 GpuDraw {
-                    vertices: if hidden_static { 0..0 } else { d.vertices.clone() },
+                    vertices: active_vertices,
                     material: active_material,
                     blend: self.materials[active_material].blend,
                     cull: self.data.materials[active_material].cull
@@ -3463,7 +3581,7 @@ impl LevelScene {
     }
 
     pub fn triangles(&self) -> usize {
-        self.data.triangles
+        if self.modern { self.data.modern_triangles } else { self.data.triangles }
     }
 
     pub fn reflective_surfaces(&self) -> usize {
@@ -3483,6 +3601,10 @@ impl LevelScene {
         if self.modern != on {
             self.modern = on;
             self.rebuild_materials(device, queue, renderer);
+            for m in &mut self.movers {
+                m.seen = u32::MAX;
+            }
+            self.update_movers(queue);
         }
     }
 
@@ -4005,7 +4127,8 @@ fn build_shell_batches(device: &wgpu::Device, data: &LevelSceneData) -> (Option<
         }
         let Some(spec) = data.materials[d.material].shell() else { continue };
         let min_nz = if spec.velvet { 0.40 } else { 0.66 };
-        let src = &data.vertices[d.vertices.start as usize..d.vertices.end as usize];
+        let range = d.modern_vertices.as_ref().unwrap_or(&d.vertices);
+        let src = &data.vertices[range.start as usize..range.end as usize];
         let start = shell_verts.len() as u32;
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
@@ -4060,7 +4183,7 @@ fn build_shell_batches(device: &wgpu::Device, data: &LevelSceneData) -> (Option<
     (Some(buffer), shell_draws)
 }
 
-fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
+pub(crate) fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
     if modern && m.cobweb().is_some() {
         return Blend::Alpha;
     }

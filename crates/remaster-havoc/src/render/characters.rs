@@ -54,6 +54,22 @@ struct SmoothBubbleMesh {
 }
 
 #[derive(Debug, Clone)]
+struct ReworkedCharPart {
+    material: usize,
+    diffuse: [f32; 4],
+    corners: Vec<(u32, [f32; 2])>,
+    is_liquid_glass: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ReworkedCharacterMesh {
+    vertices: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    weights: Vec<Vec<(u8, f32)>>,
+    parts: Vec<ReworkedCharPart>,
+}
+
+#[derive(Debug, Clone)]
 struct CharacterMesh {
     vertices: Vec<Vec3>,
     normals: Vec<Vec3>,
@@ -81,6 +97,9 @@ struct CharacterMesh {
     /// spheres in modern mode (keeping the original 2003 polygon mesh intact
     /// for Classic mode).
     smooth_bubble: Option<SmoothBubbleMesh>,
+    /// Optional external reworked `.obj` mesh loaded from `rework/meshes/`
+    /// (with automatic K-NN skin-weight transfer onto the CPA skeleton).
+    rework: Option<ReworkedCharacterMesh>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -199,7 +218,20 @@ pub struct PosedDraw {
 
 impl CharacterSceneData {
     /// Prepares the characters' meshes, adding their materials to `scene`.
+    #[cfg(test)]
     pub fn build(level: &Level, characters: Characters, scene: &mut LevelSceneData, modern: &ModernMaterials, resolve: &mut dyn FnMut(&str) -> TextureLookup) -> CharacterSceneData {
+        Self::build_with_rework(level, characters, scene, modern, &crate::rework_mesh::MeshReworkIndex::default(), resolve)
+    }
+
+    /// Prepares the characters' meshes with optional external `.obj` overrides from `rework/meshes/`.
+    pub fn build_with_rework(
+        level: &Level,
+        characters: Characters,
+        scene: &mut LevelSceneData,
+        modern: &ModernMaterials,
+        mesh_rework: &crate::rework_mesh::MeshReworkIndex,
+        resolve: &mut dyn FnMut(&str) -> TextureLookup,
+    ) -> CharacterSceneData {
         // Identify all meshes belonging to Rayman (playable body, cutscene model,
         // Laser-Washing Powder suits, and thrown fists) so modern mode can apply
         // crack-free Curved PN-Triangle smoothing to his low-poly silhouette.
@@ -233,8 +265,8 @@ impl CharacterSceneData {
             let is_rayman_mesh = rayman_meshes.contains(at);
             let total_tris: usize = mesh.parts.iter().map(|p| p.triangles.len()).sum();
             let eligible_tess = mesh.look_at == 0
-                && mesh.vertices.len() >= 20
-                && (is_rayman_mesh || (24..=2600).contains(&total_tris));
+                && mesh.vertices.len() >= 8
+                && (is_rayman_mesh || (12..=4500).contains(&total_tris));
             let mut parts = Vec::new();
             for part in &mesh.parts {
                 let material = part.material.and_then(|p| characters.materials.get(&p));
@@ -269,7 +301,7 @@ impl CharacterSceneData {
                     && !mat_data.reflective()
                     && mat_data.bubble().is_none()
                     && !is_liquid_glass
-                    && mat_data.layer0_op == 2
+                    && super::level::blend_of(mat_data, &scene.textures, true) == super::Blend::Opaque
                     && !part.triangles.is_empty();
                 parts.push(MeshPart { material: index, diffuse, corners, smoothable, is_liquid_glass });
             }
@@ -366,6 +398,44 @@ impl CharacterSceneData {
             } else {
                 (Vec::new(), 0)
             };
+            let rework = if !mesh_rework.is_empty() && !parts.is_empty() {
+                let hash = crate::rework_mesh::mesh_content_hash(level, mesh, &characters.materials);
+                match mesh_rework.load(hash) {
+                    Some(Ok(rw)) => {
+                        let rw_weights = if bones.is_empty() {
+                            Vec::new()
+                        } else {
+                            crate::rework_mesh::transfer_skin_weights(&verts, &weights, &rw.vertices)
+                        };
+                        let rw_parts: Vec<ReworkedCharPart> = rw
+                            .parts
+                            .into_iter()
+                            .map(|rp| {
+                                let base = &parts[rp.part_index.min(parts.len() - 1)];
+                                ReworkedCharPart {
+                                    material: base.material,
+                                    diffuse: base.diffuse,
+                                    corners: rp.corners,
+                                    is_liquid_glass: base.is_liquid_glass,
+                                }
+                            })
+                            .collect();
+                        (!rw_parts.is_empty()).then_some(ReworkedCharacterMesh {
+                            vertices: rw.vertices,
+                            normals: rw.normals,
+                            weights: rw_weights,
+                            parts: rw_parts,
+                        })
+                    }
+                    Some(Err(err)) => {
+                        log::warn!("rework character mesh {:08x}: {err}", hash);
+                        None
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
             meshes.insert(
                 *at,
                 CharacterMesh {
@@ -381,6 +451,7 @@ impl CharacterSceneData {
                     is_rayman: is_rayman_mesh,
                     volumetric_lum,
                     smooth_bubble,
+                    rework,
                 },
             );
         }
@@ -607,22 +678,24 @@ impl CharacterSceneData {
                     }
                     skin
                 };
-                let use_smooth_bubble = modern.then_some(()).and_then(|()| mesh.smooth_bubble.as_ref());
+                let use_rework = modern.then_some(()).and_then(|()| mesh.rework.as_ref());
+                let use_smooth_bubble = (use_rework.is_none() && modern).then_some(()).and_then(|()| mesh.smooth_bubble.as_ref());
                 // morphing (faces, mouths): only apply targets authored for this
                 // exact base mesh so swapped suit/helmet meshes never receive
                 // bare-head facial vertex offsets (which caused idle spikes).
-                let morphed = (use_smooth_bubble.is_none() && !channel.morphs.is_empty())
+                let morphed = (use_rework.is_none() && use_smooth_bubble.is_none() && !channel.morphs.is_empty())
                     .then(|| morph(entry.mesh, &mesh.vertices, &channel.morphs, morph_targets));
-                let (source, source_normals): (&[Vec3], &[Vec3]) = match use_smooth_bubble {
-                    Some(sb) => (&sb.vertices, &sb.normals),
-                    None => (morphed.as_deref().unwrap_or(&mesh.vertices), &mesh.normals),
+                let (source, source_normals, active_weights): (&[Vec3], &[Vec3], &[Vec<(u8, f32)>]) = match (use_rework, use_smooth_bubble) {
+                    (Some(rw), _) => (&rw.vertices, &rw.normals, &rw.weights),
+                    (None, Some(sb)) => (&sb.vertices, &sb.normals, &[]),
+                    (None, None) => (morphed.as_deref().unwrap_or(&mesh.vertices), &mesh.normals, &mesh.weights),
                 };
                 let posed: Vec<(Vec3, Vec3)> = (0..source.len())
                     .map(|i| {
                         let v = source[i];
                         let n = source_normals.get(i).copied().unwrap_or(Vec3::Z);
-                        match mesh.weights.get(i) {
-                            Some(ws) if use_smooth_bubble.is_none() && !mesh.bones.is_empty() => {
+                        match active_weights.get(i) {
+                            Some(ws) if !mesh.bones.is_empty() && !ws.is_empty() => {
                                 let (mut p, mut nn) = (Vec3::ZERO, Vec3::ZERO);
                                 for &(b, w) in ws {
                                     let m = skin[(b as usize).min(skin.len() - 1)];
@@ -646,6 +719,68 @@ impl CharacterSceneData {
                 } else {
                     [0.0; 4]
                 };
+                if let Some(rw) = use_rework {
+                    for part in &rw.parts {
+                        let start = vertices.len() as u32;
+                        let mut center = Vec3::ZERO;
+                        let mut lo = Vec3::splat(f32::INFINITY);
+                        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                        let liquid_frame = part.is_liquid_glass.then(|| {
+                            let mut p_lo = Vec3::splat(f32::INFINITY);
+                            let mut p_hi = Vec3::splat(f32::NEG_INFINITY);
+                            for &(vi, _) in &part.corners {
+                                if let Some(&(p, _)) = posed.get(vi as usize) {
+                                    p_lo = p_lo.min(p);
+                                    p_hi = p_hi.max(p);
+                                }
+                            }
+                            let c = (p_lo + p_hi) * 0.5;
+                            let half_h = ((p_hi.z - p_lo.z) * 0.5).max(0.08);
+                            let (wob, agi) = slosh_by_rt.and_then(|m| m.get(&rt_idx).copied()).unwrap_or(([0.0, 0.0], 0.12));
+                            (c, half_h, wob, agi)
+                        });
+                        for tri in part.corners.chunks_exact(3) {
+                            let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
+                            for k in order {
+                                let (vi, uv0) = tri[k];
+                                let Some(&(p, n)) = posed.get(vi as usize) else { continue };
+                                let light = lit.shade(p, n);
+                                let d = part.diffuse;
+                                let v_wind = if let Some((vc, half_h, wob, agi)) = liquid_frame {
+                                    let h_norm = ((p.z - vc.z) / half_h).clamp(-1.0, 1.0);
+                                    let slosh_dz = ((p.x - vc.x) * wob[0] + (p.y - vc.y) * wob[1]) / half_h;
+                                    [h_norm, slosh_dz, agi, 1.0]
+                                } else {
+                                    char_extra
+                                };
+                                vertices.push(Vertex {
+                                    position: p.into(),
+                                    color: [d[0] * light.x, d[1] * light.y, d[2] * light.z, d[3]],
+                                    uv0,
+                                    uv1: uv0,
+                                    weights: [1.0; 2],
+                                    wind: v_wind,
+                                    normal: n.into(),
+                                });
+                                center += p;
+                                lo = lo.min(p);
+                                hi = hi.max(p);
+                            }
+                        }
+                        let end = vertices.len() as u32;
+                        if end > start {
+                            draws.push(PosedDraw {
+                                material: part.material,
+                                vertices: start..end,
+                                center: center / (end - start) as f32,
+                                lo,
+                                hi,
+                                force_double_sided: false,
+                            });
+                        }
+                    }
+                    continue;
+                }
                 // Distance-adaptive tessellation LOD:
                 //   - subdiv 3 (9× tris): Rayman within 26u, any character within 18u
                 //   - subdiv 2 (4× tris): mid-range 18..42u
@@ -842,7 +977,7 @@ pub(crate) fn tessellation_lod(eligible: bool, is_rayman: bool, distance: f32) -
     if !eligible {
         return 1;
     }
-    if (is_rayman && distance < 26.0) || distance < 18.0 {
+    if (is_rayman && distance < 28.0) || distance < 22.0 {
         3
     } else if distance < 42.0 {
         2

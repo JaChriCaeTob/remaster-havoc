@@ -26,9 +26,11 @@ pub mod light_pass;
 pub mod lighting;
 pub mod lights;
 pub mod particles;
+pub mod scatter;
 pub mod shadow;
 pub mod shadow_map;
 pub mod shells;
+pub mod static_geo;
 pub mod level;
 pub mod post;
 pub mod tessellate;
@@ -168,6 +170,7 @@ pub struct Renderer {
     shadow: shadow_map::ShadowMap,
     deform: deform::DeformField,
     shells: shells::ShellPass,
+    scatter: scatter::ScatterPass,
     pub(crate) lights: light_pass::LightPass,
     water: water::Water,
     crystal: crystal::Crystal,
@@ -221,6 +224,7 @@ impl Renderer {
         let shadow = shadow_map::ShadowMap::new(device, &camera_layout, &material_layout, &deform);
         let shells = shells::ShellPass::new(device, &camera_layout, &material_layout, &shadow.receive_layout);
         let lights = light_pass::LightPass::new(device, &camera_layout, &material_layout);
+        let scatter = scatter::ScatterPass::new(device, &camera_layout, &shadow.receive_layout, &lights.layout);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("level"),
             bind_group_layouts: &[Some(&camera_layout), Some(&material_layout), Some(&shadow.receive_layout), Some(&lights.layout)],
@@ -253,6 +257,7 @@ impl Renderer {
             shadow,
             deform,
             shells,
+            scatter,
             lights,
             water,
             crystal,
@@ -482,6 +487,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.camera.group, &[]);
             draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &order[..split], false, time);
             self.shells.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, &prepared_shells, time);
+            self.scatter.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, eye);
         }
 
         // screen-space ambient occlusion, contact shadows, and glossy floor SSR

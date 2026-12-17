@@ -72,6 +72,11 @@ impl Rework {
         self.root.join("materials.toml")
     }
 
+    /// Reworked `.obj` mesh overrides (see `crate::rework_mesh`).
+    pub fn meshes_dir(&self) -> PathBuf {
+        self.root.join("meshes")
+    }
+
     /// Where the reworked version of a texture lives (whether or not it exists).
     pub fn path_for(&self, archive: &str, entry_path: &str) -> PathBuf {
         let family = if archive.starts_with("vignette") { "vignettes" } else { "textures" };

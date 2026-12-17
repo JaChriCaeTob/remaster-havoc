@@ -14,6 +14,7 @@ mod modern;
 mod play;
 mod render;
 mod rework;
+mod rework_mesh;
 mod save;
 mod settings;
 mod text;
@@ -494,6 +495,45 @@ impl ApplicationHandler for App {
 
 fn main() {
     logging::init();
+    // Headless CLI utility: `--export-meshes <level|all>` exports deduplicated
+    // CPA character/prop & static meshes as `.obj` into `rework/meshes/exported/`
+    // for automated batch remeshing (`tools/batch_rework_meshes.py`) and exits.
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(pos) = raw_args.iter().position(|a| a == "--export-meshes") {
+        let target = raw_args.get(pos + 1).map(String::as_str).unwrap_or("all");
+        let mut settings = Settings::load();
+        if settings.game_dir.is_none() {
+            settings.game_dir = r3_data::install::guess();
+        }
+        let data = match open_data(&settings) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("export-meshes failed: {e}");
+                std::process::exit(1);
+            }
+        };
+        let rework = settings.rework();
+        match rework_mesh::export_level_meshes(&data, &rework, target) {
+            Ok(rep) => {
+                println!(
+                    "exported meshes ({target}): {} level(s), {} written, {} kept, {} failed -> {}",
+                    rep.levels,
+                    rep.written,
+                    rep.kept,
+                    rep.failed.len(),
+                    rework.meshes_dir().join("exported").display()
+                );
+                for err in &rep.failed {
+                    eprintln!("  warning: {err}");
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("export-meshes failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let event_loop = match EventLoop::new() {
         Ok(l) => l,
         Err(e) => {
