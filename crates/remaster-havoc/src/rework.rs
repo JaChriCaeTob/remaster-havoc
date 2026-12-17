@@ -83,10 +83,12 @@ impl Rework {
         self.root.join(family).join(Path::new(entry_path).with_extension("png"))
     }
 
-    /// The reworked texture, if there is one.
+    /// The reworked texture, if there is one (using a fast mtime-validated raw
+    /// binary cache in `rework/.cache/textures/` so 4× HD upscaled PNGs reload
+    /// almost instantaneously).
     pub fn load(&self, archive: &str, entry_path: &str) -> Option<Result<Image, String>> {
         let path = self.path_for(archive, entry_path);
-        path.is_file().then(|| read_png(&path).map_err(|e| format!("{}: {e}", path.display())))
+        path.is_file().then(|| load_png_cached(&self.root, &path).map_err(|e| format!("{}: {e}", path.display())))
     }
 
     /// Writes `image` as the starting point for reworking a texture. An existing
@@ -154,7 +156,71 @@ impl Rework {
 }
 
 /// Reads a PNG of any colour type and bit depth as RGBA8.
-pub fn read_png(path: &Path) -> Result<Image, String> {
+pub fn cache_key_for(path: &Path) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path.to_string_lossy().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Loads a reworked PNG via a tiny raw RGBA binary cache (`rework/.cache/textures/`)
+/// invalidated automatically by file size & mtime — eliminates repeated PNG decompression
+/// stalls when using 4× HD upscaled texture packs.
+fn load_png_cached(rework_root: &Path, path: &Path) -> Result<Image, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let src_len = meta.len();
+    let src_mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+
+    // Only cache larger textures (>= 64 KB PNG, e.g. 512px–2048px HD reworks)
+    let cache_path = (src_len >= 65_536).then(|| {
+        rework_root
+            .join(".cache")
+            .join("textures")
+            .join(format!("{:016x}.r3tex", cache_key_for(path)))
+    });
+
+    if let Some(cp) = &cache_path {
+        if let Ok(bytes) = std::fs::read(cp) {
+            if bytes.len() >= 28 && &bytes[0..4] == b"R3TX" {
+                let len = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
+                let mtime = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
+                let width = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+                let height = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+                let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+                if len == src_len && mtime == src_mtime && bytes.len() == 28 + expected {
+                    return Ok(Image { width, height, rgba: bytes[28..].to_vec() });
+                }
+            }
+        }
+    }
+
+    let img = read_png(path)?;
+    if let Some(cp) = &cache_path {
+        if let Some(parent) = cp.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut buf = Vec::with_capacity(28 + img.rgba.len());
+        buf.extend_from_slice(b"R3TX");
+        buf.extend_from_slice(&src_len.to_le_bytes());
+        buf.extend_from_slice(&src_mtime.to_le_bytes());
+        buf.extend_from_slice(&img.width.to_le_bytes());
+        buf.extend_from_slice(&img.height.to_le_bytes());
+        buf.extend_from_slice(&img.rgba);
+        let tmp = cp.with_extension("r3tex.part");
+        if std::fs::write(&tmp, &buf).is_ok() {
+            let _ = std::fs::rename(&tmp, cp);
+        }
+    }
+    Ok(img)
+}
+
+fn read_png(path: &Path) -> Result<Image, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut decoder = png::Decoder::new(BufReader::new(file));
     decoder.set_transformations(png::Transformations::normalize_to_color8());

@@ -13,8 +13,14 @@ use glam::Vec3;
 
 use glam::camera::rh::{proj::directx, view};
 
-/// Width and height of the shadow map, in texels.
+/// Width and height of the character shadow map, in texels.
 pub const MAP_SIZE: u32 = 2048;
+/// Width and height of the static world + foliage sun shadow cascade, in texels.
+pub const WORLD_MAP_SIZE: u32 = 1024;
+/// World-space width/height of the texel-snapped static world shadow box (game units).
+pub const WORLD_BOX_SIZE: f32 = 64.0;
+/// Depth bias for the wider static world shadow map (game units).
+const WORLD_BIAS: f32 = 0.28;
 /// The box grows in steps of this many units.
 const STEP: f32 = 8.0;
 /// Room around the characters, in units.
@@ -52,20 +58,64 @@ impl Sun {
     }
 }
 
-/// What the shader reads: the sun's view of the world and the shadow's look.
+/// What the shader reads: the sun's view of the world and the shadow's look
+/// (near character cascade + wide static world/foliage sun cascade).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ShadowUniform {
     pub view_proj: [[f32; 4]; 4],
-    /// x: how much light a shadow takes away (0: no shadows),
-    /// y: one texel in texture coordinates, z: depth bias
+    /// x: how much light a character shadow takes away (0: no shadows),
+    /// y: one texel in texture coordinates, z: depth bias, w: elapsed wind time
     pub params: [f32; 4],
     /// xyz: sun travel direction (unit), w: orthographic depth span (`far - near`) in world units.
     pub sun: [f32; 4],
+    /// Static world + wind-swaying foliage sun shadow cascade matrix.
+    pub world_view_proj: [[f32; 4]; 4],
+    /// x: world shadow strength (0: off), y: 1 / WORLD_MAP_SIZE, z: world depth bias, w: world depth span
+    pub world_params: [f32; 4],
 }
 
 impl ShadowUniform {
-    pub const OFF: ShadowUniform = ShadowUniform { view_proj: [[0.0; 4]; 4], params: [0.0; 4], sun: [0.0, 0.0, -1.0, 1.0] };
+    pub const OFF: ShadowUniform = ShadowUniform {
+        view_proj: [[0.0; 4]; 4],
+        params: [0.0; 4],
+        sun: [0.0, 0.0, -1.0, 1.0],
+        world_view_proj: [[0.0; 4]; 4],
+        world_params: [0.0; 4],
+    };
+}
+
+/// Camera uniform written into the shadow pass when rendering the static world cascade.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct WorldShadowPassUniform {
+    pub view_proj: [[f32; 4]; 4],
+    /// x: wind_x, y: wind_y, z: elapsed time, w: wind active (0 or 1)
+    pub params: [f32; 4],
+}
+
+/// Fits a texel-snapped orthographic sun shadow cascade around `focus` covering
+/// `WORLD_BOX_SIZE` game units for static structures and wind-swaying tree canopies.
+pub fn fit_world(focus: Vec3, sun: Sun) -> Option<([[f32; 4]; 4], [f32; 4])> {
+    if sun.strength <= 0.05 {
+        return None;
+    }
+    let up = if sun.travel.z.abs() > 0.95 { Vec3::X } else { Vec3::Z };
+    let view = view::look_to_mat4(Vec3::ZERO, sun.travel, up);
+    let c = view.transform_point3(focus);
+    let texel = WORLD_BOX_SIZE / WORLD_MAP_SIZE as f32;
+    let snap = |v: f32| (v / texel).round() * texel;
+    let (cx, cy) = (snap(c.x), snap(c.y));
+    let half = WORLD_BOX_SIZE * 0.5;
+    // Span 110u above and 80u below focus so tall Clearleaf canopies & arches cast cleanly
+    let near = -c.z - 110.0;
+    let far = -c.z + 80.0;
+    let proj = directx::orthographic(cx - half, cx + half, cy - half, cy + half, near, far);
+    let view_proj = (proj * view).to_cols_array_2d();
+    let span = (far - near).max(1.0);
+    // Keep world sun shadow subtle & natural (never crushing Rayman 3's baked lighting)
+    let strength = (sun.strength * 0.62).clamp(0.16, 0.36);
+    Some((view_proj, [strength, 1.0 / WORLD_MAP_SIZE as f32, WORLD_BIAS / span, span]))
 }
 
 /// A fitted shadow map: what the shaders read.
@@ -107,6 +157,8 @@ pub fn fit(casters: &[Vec3], sun: Sun) -> Option<ShadowFit> {
         view_proj: view_proj.to_cols_array_2d(),
         params: [sun.strength, 1.0 / MAP_SIZE as f32, BIAS / span, 0.0],
         sun: [sun.travel.x, sun.travel.y, sun.travel.z, span],
+        world_view_proj: [[0.0; 4]; 4],
+        world_params: [0.0; 4],
     };
     Some(ShadowFit { uniform })
 }
@@ -185,6 +237,23 @@ mod tests {
 
     #[test]
     fn the_uniform_matches_the_shader() {
-        assert_eq!(std::mem::size_of::<ShadowUniform>(), 96);
+        assert_eq!(std::mem::size_of::<ShadowUniform>(), 176);
+        assert_eq!(std::mem::size_of::<WorldShadowPassUniform>(), 80);
+    }
+
+    #[test]
+    fn world_shadow_cascade_snaps_to_texels() {
+        let s = sun();
+        let (vp0, p0) = fit_world(Vec3::new(10.0, 20.0, 5.0), s).unwrap();
+        let (vp1, _) = fit_world(Vec3::new(10.03, 20.02, 5.0), s).unwrap();
+        assert!(p0[0] > 0.1 && p0[0] <= 0.36);
+        let m0 = Mat4::from_cols_array_2d(&vp0);
+        let m1 = Mat4::from_cols_array_2d(&vp1);
+        let probe = Vec3::new(12.0, 22.0, 4.0);
+        let n0 = (m0 * probe.extend(1.0)).truncate();
+        let n1 = (m1 * probe.extend(1.0)).truncate();
+        let frac = |v: f32| (v * WORLD_MAP_SIZE as f32 * 0.5).rem_euclid(1.0);
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02 || (a - b).abs() > 0.98;
+        assert!(near(frac(n0.x), frac(n1.x)) && near(frac(n0.y), frac(n1.y)));
     }
 }

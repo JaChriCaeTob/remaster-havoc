@@ -91,6 +91,223 @@ struct InFlightEntry {
     voice_gen: u64,
 }
 
+/// Biome-aware environmental acoustics (Schroeder stereo reverb + underwater
+/// low-pass submersion filter).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioEnvironment {
+    /// Wet reverb mix on 3D SFX & voices (`0.0` = dry/classic, `0.0..=0.45`).
+    pub wet: f32,
+    /// Comb filter feedback controlling decay length (`0.45..=0.88`).
+    pub room_size: f32,
+    /// High-frequency damping inside the reverb tail (`0.15..=0.85`).
+    pub damping: f32,
+    /// Submersion factor (`0.0` = air, `1.0` = underwater muffled low-pass).
+    pub underwater: f32,
+}
+
+impl AudioEnvironment {
+    pub const DRY: Self = Self { wet: 0.0, room_size: 0.5, damping: 0.5, underwater: 0.0 };
+
+    /// Computes a biome-tuned acoustic environment for `level_name`.
+    /// Classic 2003 mode (`!modern`) stays completely dry.
+    pub fn for_level(level_name: &str, underwater: bool, modern: bool) -> Self {
+        if !modern {
+            return Self::DRY;
+        }
+        let n = level_name.to_ascii_lowercase();
+        if n.starts_with("menu") {
+            return Self::DRY;
+        }
+        if underwater {
+            return Self { wet: 0.26, room_size: 0.74, damping: 0.78, underwater: 1.0 };
+        }
+        if n.starts_with("knaar_") {
+            // Deep desert cavern stone echo
+            Self { wet: 0.29, room_size: 0.84, damping: 0.28, underwater: 0.0 }
+        } else if n.starts_with("flash_") {
+            // Crystalline temple / Heart of the World shimmering hall
+            Self { wet: 0.27, room_size: 0.82, damping: 0.20, underwater: 0.0 }
+        } else if n.starts_with("fact_") || n.starts_with("snipe_") || n.starts_with("tower_") {
+            // Resonant Hoodlum industrial foundry / Tower of the Leptys
+            Self { wet: 0.24, room_size: 0.78, damping: 0.32, underwater: 0.0 }
+        } else if n.starts_with("intro_") {
+            // Enchanted Fairy Council stone sanctuary
+            Self { wet: 0.21, room_size: 0.75, damping: 0.36, underwater: 0.0 }
+        } else if n.starts_with("swamp_") || n.starts_with("moor_") {
+            // Damp Bog of Murk wetlands & Razoff's mansion
+            Self { wet: 0.19, room_size: 0.72, damping: 0.52, underwater: 0.0 }
+        } else if n.starts_with("mount_") || n.starts_with("lept_") {
+            // Wide alpine canyon reflections
+            Self { wet: 0.17, room_size: 0.76, damping: 0.40, underwater: 0.0 }
+        } else if n.starts_with("wood_") {
+            // Airy Clearleaf Forest early reflections
+            Self { wet: 0.11, room_size: 0.58, damping: 0.58, underwater: 0.0 }
+        } else {
+            Self { wet: 0.12, room_size: 0.62, damping: 0.50, underwater: 0.0 }
+        }
+    }
+}
+
+struct CombFilter {
+    buf: Vec<f32>,
+    idx: usize,
+    filter_store: f32,
+}
+
+impl CombFilter {
+    fn new(len: usize) -> Self {
+        Self { buf: vec![0.0; len.max(16)], idx: 0, filter_store: 0.0 }
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, feedback: f32, damp: f32) -> f32 {
+        let output = self.buf[self.idx];
+        self.filter_store = output * (1.0 - damp) + self.filter_store * damp;
+        if self.filter_store.abs() < 1e-18 {
+            self.filter_store = 0.0;
+        }
+        let next = input + self.filter_store * feedback;
+        self.buf[self.idx] = if next.abs() < 1e-18 { 0.0 } else { next };
+        self.idx += 1;
+        if self.idx >= self.buf.len() {
+            self.idx = 0;
+        }
+        output
+    }
+}
+
+struct AllpassFilter {
+    buf: Vec<f32>,
+    idx: usize,
+}
+
+impl AllpassFilter {
+    fn new(len: usize) -> Self {
+        Self { buf: vec![0.0; len.max(8)], idx: 0 }
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        let buf_out = self.buf[self.idx];
+        let output = -input + buf_out;
+        let next = input + buf_out * 0.5;
+        self.buf[self.idx] = if next.abs() < 1e-18 { 0.0 } else { next };
+        self.idx += 1;
+        if self.idx >= self.buf.len() {
+            self.idx = 0;
+        }
+        output
+    }
+}
+
+/// Lock-free, zero-allocation stereo Schroeder reverb + cascaded underwater LPF.
+struct EnvDsp {
+    combs_l: [CombFilter; 4],
+    combs_r: [CombFilter; 4],
+    allpass_l: [AllpassFilter; 2],
+    allpass_r: [AllpassFilter; 2],
+    /// Smoothed current acoustic parameters.
+    cur: AudioEnvironment,
+    target: AudioEnvironment,
+    /// Two-stage stereo 1-pole low-pass state for underwater muffling (~520 Hz).
+    lp1_l: f32,
+    lp1_r: f32,
+    lp2_l: f32,
+    lp2_r: f32,
+    lp_alpha: f32,
+    /// Envelope tracker so idle dry reverb skips DSP with zero CPU overhead.
+    tail_energy: f32,
+}
+
+impl EnvDsp {
+    fn new(sample_rate: f32) -> Self {
+        let scale = (sample_rate / 44100.0).clamp(0.5, 4.0);
+        let s = |n: usize| ((n as f32 * scale).round() as usize).max(16);
+        let cutoff_hz = 520.0f32;
+        let lp_alpha = 1.0 - (-2.0 * std::f32::consts::PI * cutoff_hz / sample_rate.max(8000.0)).exp();
+        Self {
+            combs_l: [CombFilter::new(s(1116)), CombFilter::new(s(1188)), CombFilter::new(s(1277)), CombFilter::new(s(1356))],
+            combs_r: [CombFilter::new(s(1139)), CombFilter::new(s(1211)), CombFilter::new(s(1300)), CombFilter::new(s(1379))],
+            allpass_l: [AllpassFilter::new(s(556)), AllpassFilter::new(s(441))],
+            allpass_r: [AllpassFilter::new(s(579)), AllpassFilter::new(s(464))],
+            cur: AudioEnvironment::DRY,
+            target: AudioEnvironment::DRY,
+            lp1_l: 0.0,
+            lp1_r: 0.0,
+            lp2_l: 0.0,
+            lp2_r: 0.0,
+            lp_alpha,
+            tail_energy: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process_frame(&mut self, dry_l: f32, dry_r: f32, send_l: f32, send_r: f32, dt: f32) -> (f32, f32) {
+        let slew = (dt * 6.0).min(1.0);
+        self.cur.wet += (self.target.wet - self.cur.wet) * slew;
+        self.cur.room_size += (self.target.room_size - self.cur.room_size) * slew;
+        self.cur.damping += (self.target.damping - self.cur.damping) * slew;
+        self.cur.underwater += (self.target.underwater - self.cur.underwater) * slew;
+
+        let mut out_l = dry_l;
+        let mut out_r = dry_r;
+
+        let send_mag = send_l.abs() + send_r.abs();
+        if self.cur.wet > 1e-4 || self.tail_energy > 1e-5 {
+            // Feed mono-weighted stereo sum with subtle cross-coupling into Schroeder comb bank
+            let in_l = (send_l * 0.72 + send_r * 0.28) * 0.24;
+            let in_r = (send_r * 0.72 + send_l * 0.28) * 0.24;
+            let fb = self.cur.room_size.clamp(0.40, 0.88);
+            let damp = self.cur.damping.clamp(0.10, 0.88);
+
+            let mut wl = 0.0f32;
+            let mut wr = 0.0f32;
+            for c in &mut self.combs_l {
+                wl += c.process(in_l, fb, damp);
+            }
+            for c in &mut self.combs_r {
+                wr += c.process(in_r, fb, damp);
+            }
+            for a in &mut self.allpass_l {
+                wl = a.process(wl);
+            }
+            for a in &mut self.allpass_r {
+                wr = a.process(wr);
+            }
+
+            let wet_gain = self.cur.wet.clamp(0.0, 0.45);
+            out_l += wl * wet_gain;
+            out_r += wr * wet_gain;
+
+            let mag = (wl.abs() + wr.abs()).max(send_mag);
+            self.tail_energy = self.tail_energy * 0.9992 + mag * 0.0008;
+            if self.tail_energy < 1e-7 && self.cur.wet <= 1e-4 {
+                self.tail_energy = 0.0;
+            }
+        }
+
+        // Smooth 2-pole underwater low-pass filter (~520 Hz), bypassed cleanly in air.
+        if self.cur.underwater > 1e-4 {
+            let a = self.lp_alpha;
+            self.lp1_l += (out_l - self.lp1_l) * a;
+            self.lp1_r += (out_r - self.lp1_r) * a;
+            self.lp2_l += (self.lp1_l - self.lp2_l) * a;
+            self.lp2_r += (self.lp1_r - self.lp2_r) * a;
+            let u = self.cur.underwater.clamp(0.0, 1.0);
+            // Gentle overall gain dip (~-1.5 dB) + warm low-pass submersion
+            out_l = out_l * (1.0 - u) + self.lp2_l * (u * 0.88);
+            out_r = out_r * (1.0 - u) + self.lp2_r * (u * 0.88);
+        } else {
+            self.lp1_l = out_l;
+            self.lp1_r = out_r;
+            self.lp2_l = out_l;
+            self.lp2_r = out_r;
+        }
+
+        (out_l, out_r)
+    }
+}
+
 /// Lock-free commands sent from the main thread and decode worker to the
 /// realtime audio callback that exclusively owns [`MixerState`].
 enum MixerOp {
@@ -104,6 +321,7 @@ enum MixerOp {
     SetPrevMusicFadeOut(f32),
     SetStereo(bool),
     SetUserSettings(AudioSettings),
+    SetEnvironment(AudioEnvironment),
     UpdateFrame {
         listener_pos: Vec3,
         listener_right: Vec3,
@@ -126,6 +344,8 @@ struct MixerState {
     user: AudioSettings,
     /// Temporary mute while fast-forwarding a cutscene.
     fast_forward_muted: bool,
+    /// Environmental stereo Schroeder reverb + underwater low-pass filter.
+    env_dsp: EnvDsp,
     /// Shared status snapshot updated via non-blocking `try_lock`.
     snapshot: Arc<Mutex<AudioSnapshot>>,
     /// Shared in-flight decode map; handles are removed only once the voice is
@@ -152,6 +372,7 @@ impl MixerState {
             prev_music_fade_out: 1.0,
             user,
             fast_forward_muted: false,
+            env_dsp: EnvDsp::new(sample_rate),
             snapshot,
             in_flight,
         }
@@ -251,6 +472,9 @@ impl MixerState {
             }
             MixerOp::SetUserSettings(user) => {
                 self.user = user;
+            }
+            MixerOp::SetEnvironment(env) => {
+                self.env_dsp.target = env;
             }
             MixerOp::UpdateFrame {
                 listener_pos,
@@ -436,6 +660,8 @@ impl MixerState {
 
             let mut sum_l = 0.0f32;
             let mut sum_r = 0.0f32;
+            let mut rev_l = 0.0f32;
+            let mut rev_r = 0.0f32;
 
             let mut i = 0;
             while i < self.voices.len() {
@@ -525,13 +751,26 @@ impl MixerState {
                     idx0
                 };
                 let scale = bus_gain * duck * v.fade_gain * seg.gain_linear * (1.0 / 32768.0);
+                // 3D world SFX send full signal to biome reverb; dialogue gets a subtle room glue;
+                // stereo music, jingles, and crisp menu clicks stay dry.
+                let rev_send = match v.category {
+                    SoundCategory::Sound => {
+                        if v.position.is_some() { 1.0 } else { 0.22 }
+                    }
+                    SoundCategory::Voice => 0.48,
+                    SoundCategory::Music | SoundCategory::Ambiance | SoundCategory::Jingle | SoundCategory::Menu => 0.0,
+                };
                 if scale > 1e-6 && (gain_l > 0.0 || gain_r > 0.0) {
                     if src_ch == 1 {
                         let s0 = seg.audio.samples[idx0] as f32;
                         let s1 = seg.audio.samples[idx1] as f32;
                         let s = (s0 + (s1 - s0) * frac) * scale;
-                        sum_l += s * gain_l;
-                        sum_r += s * gain_r;
+                        let vl = s * gain_l;
+                        let vr = s * gain_r;
+                        sum_l += vl;
+                        sum_r += vr;
+                        rev_l += vl * rev_send;
+                        rev_r += vr * rev_send;
                     } else {
                         let l0 = seg.audio.samples[idx0 * 2] as f32;
                         let r0 = seg.audio.samples[idx0 * 2 + 1] as f32;
@@ -539,18 +778,19 @@ impl MixerState {
                         let r1 = seg.audio.samples[idx1 * 2 + 1] as f32;
                         let sl = (l0 + (l1 - l0) * frac) * scale;
                         let sr = (r0 + (r1 - r0) * frac) * scale;
-                        if v.position.is_some() {
+                        let (vl, vr) = if v.position.is_some() {
                             let mono = 0.5 * (sl + sr);
-                            sum_l += mono * gain_l;
-                            sum_r += mono * gain_r;
+                            (mono * gain_l, mono * gain_r)
                         } else if self.stereo {
-                            sum_l += sl;
-                            sum_r += sr;
+                            (sl, sr)
                         } else {
                             let mono = 0.5 * (sl + sr);
-                            sum_l += mono;
-                            sum_r += mono;
-                        }
+                            (mono, mono)
+                        };
+                        sum_l += vl;
+                        sum_r += vr;
+                        rev_l += vl * rev_send;
+                        rev_r += vr * rev_send;
                     }
                 }
 
@@ -572,9 +812,11 @@ impl MixerState {
                 i += 1;
             }
 
-            // Gentle soft-limiter to prevent digital clipping on loud mixes.
-            let out_l = soft_clip(sum_l);
-            let out_r = soft_clip(sum_r);
+            // Apply biome environmental Schroeder reverb + underwater low-pass filter,
+            // then gentle soft-limiter to prevent digital clipping on loud mixes.
+            let (fx_l, fx_r) = self.env_dsp.process_frame(sum_l, sum_r, rev_l, rev_r, dt);
+            let out_l = soft_clip(fx_l);
+            let out_r = soft_clip(fx_r);
 
             let base = f * channels;
             if channels == 1 {
@@ -641,6 +883,8 @@ pub struct AudioEngine {
     /// (`Play_VD_KN30_Kna2_07_01..10`) so multiple Knaaren never chain taunts
     /// back-to-back across rooms with zero silence.
     last_knaaren_banter: Option<std::time::Instant>,
+    /// Last pushed acoustic environment (only sends `MixerOp` on change).
+    last_env: AudioEnvironment,
 }
 
 impl AudioEngine {
@@ -734,6 +978,7 @@ impl AudioEngine {
             data_dir: data_dir.to_path_buf(),
             lang,
             last_knaaren_banter: None,
+            last_env: AudioEnvironment::DRY,
         }
     }
 
@@ -749,6 +994,13 @@ impl AudioEngine {
 
     pub fn set_user_settings(&mut self, user: AudioSettings) {
         self.send_op(MixerOp::SetUserSettings(user));
+    }
+
+    pub fn set_environment(&mut self, env: AudioEnvironment) {
+        if self.last_env != env {
+            self.last_env = env;
+            self.send_op(MixerOp::SetEnvironment(env));
+        }
     }
 
     /// Sync DARE event metadata (`Stop_*`, ambiance, and jingle IDs) into `world`.
@@ -1430,5 +1682,74 @@ mod tests {
         for id in [0x0047_0051, 0x0063_0001, 0x0063_0027, 0x0063_002e, 0x0063_0042, 0x0063_0047] {
             assert!(!is_knaaren_banter_voice(id), "story voice {id:#x} must stay 2D and unthrottled");
         }
+    }
+
+    #[test]
+    fn reverb_tail_decays_smoothly_without_nans() {
+        let mut dsp = EnvDsp::new(48_000.0);
+        let cave = AudioEnvironment::for_level("Knaar_10", false, true);
+        assert!(cave.wet > 0.2 && cave.room_size > 0.8);
+        dsp.cur = cave;
+        dsp.target = cave;
+
+        let dt = 1.0 / 48_000.0;
+        // Feed a short 10ms impulse burst
+        for _ in 0..480 {
+            let (l, r) = dsp.process_frame(0.5, 0.5, 0.5, 0.5, dt);
+            assert!(l.is_finite() && r.is_finite());
+        }
+        // Measure early reverb tail (50ms..150ms after burst) vs late tail (1.5s..1.6s)
+        let mut early_energy = 0.0f32;
+        for _ in 0..2400 {
+            let _ = dsp.process_frame(0.0, 0.0, 0.0, 0.0, dt);
+        }
+        for _ in 0..4800 {
+            let (l, r) = dsp.process_frame(0.0, 0.0, 0.0, 0.0, dt);
+            assert!(l.is_finite() && r.is_finite());
+            early_energy += l * l + r * r;
+        }
+        for _ in 0..64_000 {
+            let _ = dsp.process_frame(0.0, 0.0, 0.0, 0.0, dt);
+        }
+        let mut late_energy = 0.0f32;
+        for _ in 0..4800 {
+            let (l, r) = dsp.process_frame(0.0, 0.0, 0.0, 0.0, dt);
+            assert!(l.is_finite() && r.is_finite());
+            late_energy += l * l + r * r;
+        }
+        assert!(early_energy > 0.01, "expected audible cave reverb tail: {early_energy}");
+        assert!(late_energy < early_energy * 0.25, "expected smooth decay: early={early_energy}, late={late_energy}");
+    }
+
+    #[test]
+    fn underwater_lowpass_attenuates_high_frequencies() {
+        let sr = 48_000.0f32;
+        let dt = 1.0 / sr;
+        let measure_rms = |env: AudioEnvironment, freq_hz: f32| -> f32 {
+            let mut dsp = EnvDsp::new(sr);
+            dsp.cur = env;
+            dsp.target = env;
+            let mut sum_sq = 0.0f32;
+            let n = 4800;
+            for i in 0..n {
+                let s = (2.0 * std::f32::consts::PI * freq_hz * i as f32 * dt).sin();
+                let (l, _) = dsp.process_frame(s, s, 0.0, 0.0, dt);
+                if i >= 480 {
+                    sum_sq += l * l;
+                }
+            }
+            (sum_sq / (n - 480) as f32).sqrt()
+        };
+
+        let uw = AudioEnvironment::for_level("Swamp_60", true, true);
+        let dry_hi = measure_rms(AudioEnvironment::DRY, 6000.0);
+        let uw_hi = measure_rms(uw, 6000.0);
+        let uw_lo = measure_rms(uw, 180.0);
+
+        assert!(dry_hi > 0.65, "dry 6 kHz signal must pass untouched: {dry_hi}");
+        assert!(uw_hi < dry_hi * 0.15, "underwater LPF must strongly muffle 6 kHz: uw={uw_hi}, dry={dry_hi}");
+        assert!(uw_lo > 0.45, "underwater LPF must preserve warm 180 Hz bass: {uw_lo}");
+        // Classic mode must always stay completely dry
+        assert_eq!(AudioEnvironment::for_level("Knaar_10", true, false), AudioEnvironment::DRY);
     }
 }

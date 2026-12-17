@@ -1293,6 +1293,9 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
             },
         );
     }
+    // Free large Pass 1 spatial/edge hash maps before Pass 3 allocates refined geometry.
+    drop(weld_map);
+    drop(edges);
 
     let lookup_edge = |ga: u32, gb: u32, pa: Vec3, pb: Vec3| -> EdgePlan {
         let key = if ga < gb { (ga, gb) } else { (gb, ga) };
@@ -1435,6 +1438,14 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
             refined_ranges.push((di, start..end));
         }
     }
+
+    // Drop temporary topology/heightmap tables before extending `data.vertices` to lower peak RSS.
+    drop(edge_plans);
+    drop(draw_tris);
+    drop(csr_faces);
+    drop(csr_offsets);
+    drop(heightmaps);
+    drop(weld_acc);
 
     data.vertices.extend_from_slice(&refined_out);
     for (di, range) in refined_ranges {

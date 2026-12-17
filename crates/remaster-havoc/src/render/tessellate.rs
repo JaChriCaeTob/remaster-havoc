@@ -42,6 +42,7 @@ pub struct Tessellator {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     uniform: wgpu::Buffer,
+    cached: Option<((u64, u64), wgpu::BindGroup)>,
 }
 
 impl Tessellator {
@@ -104,38 +105,44 @@ impl Tessellator {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Self { layout, pipeline, uniform }
+        Self { layout, pipeline, uniform, cached: None }
     }
 
     /// Dispatches the GPU PN-Triangle tessellation pass whenever `tri_count > 0`.
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         input: &wgpu::Buffer,
         output: &wgpu::Buffer,
         tri_count: u32,
+        buf_gens: (u64, u64),
     ) {
         if tri_count == 0 {
             return;
         }
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&TessUniform { counts: [tri_count, 0, 0, 0] }));
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("character tessellate group"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: input.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: output.as_entire_binding() },
-            ],
-        });
+        if self.cached.as_ref().is_none_or(|(g, _)| *g != buf_gens) {
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("character tessellate group"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: input.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: output.as_entire_binding() },
+                ],
+            });
+            self.cached = Some((buf_gens, bind_group));
+        }
+        let bind_group = &self.cached.as_ref().unwrap().1;
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("character tessellate"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_bind_group(0, bind_group, &[]);
         pass.dispatch_workgroups(tri_count.div_ceil(64), 1, 1);
     }
 }

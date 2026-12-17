@@ -22,6 +22,8 @@ struct Shadow {
     view_proj: mat4x4<f32>,
     params: vec4<f32>,
     sun: vec4<f32>,
+    world_view_proj: mat4x4<f32>,
+    world_params: vec4<f32>,
 };
 
 struct LightGrid {
@@ -42,6 +44,7 @@ struct PointLight {
 @group(1) @binding(0) var<uniform> shadow: Shadow;
 @group(1) @binding(1) var shadow_map: texture_depth_2d;
 @group(1) @binding(2) var shadow_sampler: sampler_comparison;
+@group(1) @binding(6) var world_shadow_map: texture_depth_2d;
 
 @group(2) @binding(0) var<uniform> light_grid: LightGrid;
 @group(2) @binding(1) var<storage, read> point_lights: array<PointLight>;
@@ -126,18 +129,29 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VertexOut {
 }
 
 fn directional_shadow(world: vec3<f32>, n: vec3<f32>) -> f32 {
-    if (shadow.params.x <= 0.0) {
-        return 1.0;
+    var vis = 1.0;
+    if (shadow.params.x > 0.0) {
+        let clip = shadow.view_proj * vec4<f32>(world + n * 0.05, 1.0);
+        let ndc = clip.xyz / max(clip.w, 1e-5);
+        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (uv.x >= 0.01 && uv.x <= 0.99 && uv.y >= 0.01 && uv.y <= 0.99 && ndc.z > 0.0 && ndc.z < 1.0) {
+            let d = clamp(ndc.z - shadow.params.z, 0.0, 1.0);
+            let lit = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, d);
+            vis = min(vis, mix(1.0 - shadow.params.x, 1.0, lit));
+        }
     }
-    let clip = shadow.view_proj * vec4<f32>(world + n * 0.05, 1.0);
-    let ndc = clip.xyz / max(clip.w, 1e-5);
-    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if (uv.x < 0.01 || uv.x > 0.99 || uv.y < 0.01 || uv.y > 0.99 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return 1.0;
+    let ws = shadow.world_params.x;
+    if (ws > 0.001) {
+        let wp = shadow.world_view_proj * vec4<f32>(world + n * 0.22, 1.0);
+        let wuv = vec2<f32>(wp.x * 0.5 + 0.5, 0.5 - wp.y * 0.5);
+        let wedge = min(min(wuv.x, 1.0 - wuv.x), min(wuv.y, 1.0 - wuv.y));
+        if (wedge > 0.0 && wp.z > 0.0 && wp.z < 1.0) {
+            let rz = clamp(wp.z - shadow.world_params.z, 0.0, 1.0);
+            let lit = textureSampleCompareLevel(world_shadow_map, shadow_sampler, wuv, rz);
+            vis = min(vis, 1.0 - ws * (1.0 - lit) * smoothstep(0.0, 0.12, wedge));
+        }
     }
-    let d = clamp(ndc.z - shadow.params.z, 0.0, 1.0);
-    let lit = textureSampleCompareLevel(shadow_map, shadow_sampler, uv, d);
-    return mix(1.0 - shadow.params.x, 1.0, lit);
+    return vis;
 }
 
 fn eval_point_lights(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {

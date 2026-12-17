@@ -31,6 +31,7 @@ pub struct Crystal {
     pipelines: HashMap<bool, wgpu::RenderPipeline>,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    cached_bg: Option<(u64, wgpu::BindGroup)>,
 }
 
 impl Crystal {
@@ -150,21 +151,22 @@ impl Crystal {
             ..Default::default()
         });
 
-        Crystal { layout, pipelines, uniform, sampler }
+        Crystal { layout, pipelines, uniform, sampler, cached_bg: None }
     }
 
     pub fn pipeline(&self, cull: bool) -> &wgpu::RenderPipeline {
         &self.pipelines[&cull]
     }
 
-    pub fn bind_group(
-        &self,
+    pub fn prepare(
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         camera: &CameraUniform,
         size: (u32, u32),
         scene_bg: &wgpu::TextureView,
-    ) -> wgpu::BindGroup {
+        targets_gen: u64,
+    ) {
         let (right, up, fwd) = camera_basis(camera);
         let w = size.0.max(1) as f32;
         let h = size.1.max(1) as f32;
@@ -175,15 +177,22 @@ impl Crystal {
             view_fwd: [fwd.x, fwd.y, fwd.z, 0.0],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("crystal"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_bg) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        })
+        if self.cached_bg.as_ref().is_none_or(|(g, _)| *g != targets_gen) {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("crystal"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_bg) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            });
+            self.cached_bg = Some((targets_gen, bg));
+        }
+    }
+
+    pub fn active_bind_group(&self) -> Option<&wgpu::BindGroup> {
+        self.cached_bg.as_ref().map(|(_, bg)| bg)
     }
 }
 

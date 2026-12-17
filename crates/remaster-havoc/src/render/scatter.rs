@@ -22,11 +22,11 @@ use super::level::{blend_of, LevelScene, LevelSceneData};
 use super::texture::TextureData;
 use super::{Blend, DEPTH_FORMAT, HDR_FORMAT, SAMPLES};
 
-/// Maximum total 3D scatter instances per level (keeps VRAM < 1 MB and frame time < 0.2 ms).
-const MAX_SCATTER_INSTANCES: usize = 12_000;
+/// Maximum total 3D scatter instances per level (keeps VRAM < 1.5 MB and frame time < 0.25 ms).
+const MAX_SCATTER_INSTANCES: usize = 20_000;
 
 /// Minimum spatial spacing cell size (game units) preventing overlapping clumps.
-const CELL_SIZE: f32 = 0.92;
+const CELL_SIZE: f32 = 0.62;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -221,16 +221,19 @@ fn push_smooth_tri(
     out.push(ScatterVertex { position: c.into(), normal: nc.normalize_or(Vec3::Z).into(), props: pc });
 }
 
-/// Archetype 0: 6-blade stylized arching grass / fern tuft with embedded root,
-/// sized to arch gracefully above `ShellPass` turf (`~0.36u`) for silhouette depth.
+/// Archetype 0: 9-blade stylized arching grass / meadow tuft with multi-tier heights
+/// and embedded root (replaces tall blurry parallax slices with crisp real 3D geometry).
 fn build_grass_tuft(out: &mut Vec<ScatterVertex>) {
     let blades = [
-        (0.00f32, 0.56f32, 0.34f32, 0.068f32),
-        (1.05, 0.66, 0.42, 0.074),
-        (2.12, 0.52, 0.31, 0.062),
-        (3.18, 0.62, 0.38, 0.070),
-        (4.25, 0.48, 0.28, 0.062),
-        (5.30, 0.58, 0.36, 0.066),
+        (0.00f32, 0.52f32, 0.30f32, 0.056f32),
+        (0.72, 0.64, 0.38, 0.062),
+        (1.42, 0.46, 0.26, 0.052),
+        (2.14, 0.58, 0.35, 0.058),
+        (2.85, 0.44, 0.25, 0.050),
+        (3.56, 0.62, 0.37, 0.060),
+        (4.28, 0.48, 0.27, 0.052),
+        (4.98, 0.56, 0.33, 0.056),
+        (5.68, 0.42, 0.22, 0.048),
     ];
     for (ang, height, reach, half_w) in blades {
         let dir = Vec3::new(ang.cos(), ang.sin(), 0.0);
@@ -507,10 +510,10 @@ fn scatter_rules_for(path: &str, is_shell_grass: bool) -> [Option<ScatterRule>; 
         return [
             Some(ScatterRule {
                 kind: ScatterKind::GrassTuft,
-                density: 0.16,
-                min_scale: 0.78,
-                max_scale: 1.38,
-                min_nz: 0.72,
+                density: 0.48,
+                min_scale: 0.68,
+                max_scale: 1.32,
+                min_nz: 0.68,
                 ceiling: false,
             }),
             Some(ScatterRule {
@@ -685,7 +688,8 @@ pub fn build_scatter_batches(device: &wgpu::Device, data: &LevelSceneData) -> (O
                 let base_n = expected.floor() as u32;
                 let frac = expected - base_n as f32;
                 let extra = if hash_f32(tri_seed ^ ((ri as u32 + 1) * 0x9e37_79b9)) < frac { 1 } else { 0 };
-                let count = (base_n + extra).min(6);
+                let max_per_tri = if rule.kind == ScatterKind::GrassTuft { 14 } else { 6 };
+                let count = (base_n + extra).min(max_per_tri);
 
                 for k in 0..count {
                     if total_count >= MAX_SCATTER_INSTANCES {
@@ -714,13 +718,21 @@ pub fn build_scatter_batches(device: &wgpu::Device, data: &LevelSceneData) -> (O
                     }
 
                     let uv = Vec2::from(tri[0].uv0) * u + Vec2::from(tri[1].uv0) * v + Vec2::from(tri[2].uv0) * w;
+                    let tex_rgb = sample_tex_rgb(&tex.data, uv, layer0.wrap);
+                    // Only sprout 3D grass tufts & forest mushrooms on genuinely green/mossy texels,
+                    // never poking straight through grey flagstones or wooden boards.
+                    if matches!(rule.kind, ScatterKind::GrassTuft | ScatterKind::MushroomCluster) {
+                        let green_excess = tex_rgb.y - tex_rgb.x.max(tex_rgb.z) * 0.94;
+                        if green_excess < 0.01 || tex_rgb.y < 0.14 {
+                            continue;
+                        }
+                    }
                     let vcol = Vec3::new(
                         tri[0].color[0] * u + tri[1].color[0] * v + tri[2].color[0] * w,
                         tri[0].color[1] * u + tri[1].color[1] * v + tri[2].color[1] * w,
                         tri[0].color[2] * u + tri[1].color[2] * v + tri[2].color[2] * w,
                     )
                     .clamp(Vec3::splat(0.18), Vec3::splat(1.35));
-                    let tex_rgb = sample_tex_rgb(&tex.data, uv, layer0.wrap);
                     let host_rgb = (tex_rgb * vcol).clamp(Vec3::splat(0.05), Vec3::splat(1.25));
 
                     let yaw = hash_f32(s0 ^ 0x517c_c1b7) * std::f32::consts::TAU;

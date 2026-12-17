@@ -1867,8 +1867,10 @@ pub struct LevelScene {
     movers: Vec<Mover>,
     /// Posed characters, rebuilt every frame (plain vertices first, GPU-tessellated tail after).
     pub dynamic_buffer: Option<wgpu::Buffer>,
+    dynamic_buf_gen: u64,
     /// Compact base triangles uploaded for GPU PN-Triangle character tessellation.
     tess_input_buffer: Option<wgpu::Buffer>,
+    tess_buf_gen: u64,
     /// Number of base triangles to expand on the GPU this frame (`0` skips compute pass).
     tess_tri_count: u32,
     /// What the characters near the eye shadow this frame.
@@ -2623,8 +2625,13 @@ impl LevelScene {
         data.vertices = Vec::new();
         let textures = data
             .textures
-            .iter()
-            .map(|t| t.data.upload(device, queue, if t.path.is_empty() { "white" } else { &t.path }).create_view(&Default::default()))
+            .iter_mut()
+            .map(|t| {
+                let view = t.data.upload(device, queue, if t.path.is_empty() { "white" } else { &t.path }).create_view(&Default::default());
+                // Free CPU-side uncompressed RGBA mip chain right after GPU upload (metadata/alpha stays).
+                t.data.mips = Vec::new();
+                view
+            })
             .collect();
         // filled in by rebuild_materials
         let uniforms = data
@@ -2671,7 +2678,9 @@ impl LevelScene {
             prev_boiling_time: 0.0,
             movers,
             dynamic_buffer: None,
+            dynamic_buf_gen: 0,
             tess_input_buffer: None,
+            tess_buf_gen: 0,
             tess_tri_count: 0,
             shadow: None,
             shadows_on: true,
@@ -2766,8 +2775,9 @@ impl LevelScene {
 
     /// Replaces a texture (its rework PNG changed) and updates what uses it.
     pub fn replace_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, slot: usize, images: Vec<Image>) {
-        let Some(data) = TextureData::from_images(images) else { return };
+        let Some(mut data) = TextureData::from_images(images) else { return };
         self.textures[slot] = data.upload(device, queue, &self.data.textures[slot].path).create_view(&Default::default());
+        data.mips = Vec::new();
         self.data.textures[slot].data = data;
         self.rebuild_materials(device, queue, renderer);
     }
@@ -3288,6 +3298,8 @@ impl LevelScene {
                 slosh_map.insert(idx, val);
             }
         }
+        let vis_set = self.data.environment.visible_sectors(eye, player_now);
+        let visibility = vis_set.as_ref().map(|v| (&self.data.environment, v));
         self.data.characters.pose_into_gpu(
             &self.characters,
             eye,
@@ -3295,6 +3307,7 @@ impl LevelScene {
             self.modern,
             self.rayman_wetness,
             has_liquid_glass.then_some(&slosh_map),
+            visibility,
             &mut vertices,
             &mut posed,
             &mut tess_tris,
@@ -3311,6 +3324,13 @@ impl LevelScene {
                     for (idx, item) in list.items.iter().enumerate() {
                         if !item.active {
                             continue;
+                        }
+                        if item.position.distance_squared(eye) > 45.0 * 45.0 {
+                            if let Some((env, vis)) = visibility {
+                                if !env.is_point_visible(vis, item.position) {
+                                    continue;
+                                }
+                            }
                         }
                         cheap_rts.push(owner_rt.at(list.item_transform(item, owner_m)));
                         if let Some(aura) = list.aura {
@@ -3343,6 +3363,7 @@ impl LevelScene {
                     self.modern,
                     0.0,
                     None,
+                    visibility,
                     &mut vertices,
                     &mut posed,
                     &mut tess_tris,
@@ -3451,6 +3472,7 @@ impl LevelScene {
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
+            self.dynamic_buf_gen = self.dynamic_buf_gen.wrapping_add(1);
         }
         if !vertices.is_empty() {
             queue.write_buffer(self.dynamic_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&vertices));
@@ -3471,6 +3493,7 @@ impl LevelScene {
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
+                self.tess_buf_gen = self.tess_buf_gen.wrapping_add(1);
             }
             queue.write_buffer(self.tess_input_buffer.as_ref().unwrap(), 0, tess_bytes);
             self.tess_tri_count = tess_tris.len() as u32;
@@ -3555,22 +3578,40 @@ impl LevelScene {
                 _ => true,
             }
         };
-        let blended = |i: &usize| self.draws[*i].blend.is_blended();
-        let (blend, mut solid): (Vec<usize>, Vec<usize>) = (0..self.draws.len()).filter(|&i| visible(i)).partition(blended);
-        solid.sort_by_key(|&i| {
+        let mut solid = Vec::with_capacity(self.draws.len());
+        let mut surfaces = Vec::new();
+        let mut others = Vec::new();
+        for i in 0..self.draws.len() {
+            if !visible(i) {
+                continue;
+            }
+            let d = &self.draws[i];
+            if !d.blend.is_blended() {
+                solid.push(i);
+            } else if d.plane.is_some() {
+                surfaces.push(i);
+            } else {
+                others.push(i);
+            }
+        }
+        solid.sort_unstable_by_key(|&i| {
             let d = &self.draws[i];
             (d.blend, d.cull, d.material)
         });
-        let (mut surfaces, others): (Vec<usize>, Vec<usize>) = blend.into_iter().partition(|&i| self.draws[i].plane.is_some());
+        let distance = |i: usize| self.draws[i].center.distance_squared(eye);
+        if surfaces.is_empty() {
+            others.sort_unstable_by(|&a, &b| distance(b).total_cmp(&distance(a)));
+            solid.extend_from_slice(&others);
+            return solid;
+        }
         let under_a_surface = |i: &usize| {
             surfaces
                 .iter()
                 .any(|&s| self.draws[s].plane.is_some_and(|(n, _)| n.z > 0.7) && self.draws[*i].behind(&self.draws[s], eye))
         };
         let (mut under, mut rest): (Vec<usize>, Vec<usize>) = others.into_iter().partition(under_a_surface);
-        let distance = |i: usize| self.draws[i].center.distance_squared(eye);
         for group in [&mut under, &mut surfaces, &mut rest] {
-            group.sort_by(|&a, &b| distance(b).total_cmp(&distance(a)));
+            group.sort_unstable_by(|&a, &b| distance(b).total_cmp(&distance(a)));
             solid.extend_from_slice(group);
         }
         solid
@@ -3709,6 +3750,13 @@ impl LevelScene {
         out
     }
 
+    /// True when `eye` lies submerged beneath a nearby visible water surface.
+    pub fn is_point_underwater(&self, eye: Vec3) -> bool {
+        self.nearby_water_volumes(eye)
+            .into_iter()
+            .any(|(b, wz)| eye.x >= b[0] && eye.x <= b[2] && eye.y >= b[1] && eye.y <= b[3] && eye.z < wz - 0.15)
+    }
+
     /// The reflective surface whose plane to render reflections for: the nearest
     /// currently visible non-acid water (or vertical magic mirror portal) surface
     /// facing the camera, ignoring culled sectors and overhead terraces above
@@ -3754,12 +3802,17 @@ impl LevelScene {
         &self.data.missing
     }
 
-    /// Buffers for the GPU PN-Triangle character tessellation compute pass.
-    pub fn tess_buffers(&self) -> Option<(&wgpu::Buffer, &wgpu::Buffer, u32)> {
+    /// Buffers and generation keys for the GPU PN-Triangle character tessellation pass.
+    pub fn tess_buffers(&self) -> Option<(&wgpu::Buffer, &wgpu::Buffer, u32, (u64, u64))> {
         if self.tess_tri_count == 0 {
             return None;
         }
-        Some((self.tess_input_buffer.as_ref()?, self.dynamic_buffer.as_ref()?, self.tess_tri_count))
+        Some((
+            self.tess_input_buffer.as_ref()?,
+            self.dynamic_buffer.as_ref()?,
+            self.tess_tri_count,
+            (self.tess_buf_gen, self.dynamic_buf_gen),
+        ))
     }
 
     /// Direction TOWARD the key sun at `eye` (for contact shadows & volumetric god rays).
@@ -3771,6 +3824,39 @@ impl LevelScene {
         } else {
             Vec3::new(0.26, 0.22, 0.94).normalize()
         }
+    }
+
+    pub fn sun_at(&self, pos: Vec3) -> super::shadow::Sun {
+        self.data.characters.sun_at(pos)
+    }
+
+    pub fn shadows_enabled(&self) -> bool {
+        self.shadows_on
+    }
+
+    pub fn static_draw_slice(&self) -> &[GpuDraw] {
+        &self.draws[..self.static_draws.min(self.draws.len())]
+    }
+
+    /// True when static draw `d` should cast into the Modern world + foliage sun shadow cascade
+    /// (excludes virtual skyboxes, sky/backdrop domes, and glitch walls).
+    pub fn is_world_shadow_caster(&self, d: &GpuDraw) -> bool {
+        let Some(mat) = self.data.materials.get(d.material) else { return false };
+        if mat.sector_fog == SectorFogOverride::None || mat.glitch_wall {
+            return false;
+        }
+        // Skip oversized backdrop/skybox meshes (> 160u across)
+        if (d.hi - d.lo).max_element() > 160.0 {
+            return false;
+        }
+        let path = mat
+            .layers
+            .first()
+            .and_then(|l| self.data.textures.get(l.texture))
+            .map(|t| t.path.as_str())
+            .unwrap_or("");
+        let p = path.to_ascii_lowercase();
+        !(p.contains("sky") || p.contains("ciel") || p.contains("fond") || p.contains("nuage") || p.contains("cloud"))
     }
 
     /// Glossy floor SSR strength tuned to the current level's materials (strong

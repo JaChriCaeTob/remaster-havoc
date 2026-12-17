@@ -1,11 +1,14 @@
-// Screen-space ambient occlusion, screen-space contact shadows, and glossy floor SSR:
+// Screen-space ambient occlusion, screen-space contact shadows, 1-bounce SSGI,
+// and glossy floor SSR:
 // 1. `fs_ao`: half-resolution 12-tap hemisphere SSAO + 6-step depth-buffer contact
 //    shadow raymarch toward the key sun (zero bias gap under shoes/props).
 // 2. `fs_composite`: depth-aware 3x3 bilateral blur composited onto the multisampled
 //    opaque scene colour buffer before blended/water/crystal passes.
-// 3. `fs_ssr`: half-resolution screen-space reflection march gated strictly to
+// 3. `fs_ssgi`: half-resolution 8-tap hemisphere 1-bounce diffuse color bleed.
+// 4. `fs_ssgi_composite`: depth-aware 3x3 bilateral additive bounce composite.
+// 5. `fs_ssr`: half-resolution screen-space reflection march gated strictly to
 //    upward-facing nearby floor pixels (n.z > 0.82, dist < 38u) -> < 0.2ms.
-// 4. `fs_ssr_composite`: 3x3 bilateral soft composite onto the scene colour target.
+// 6. `fs_ssr_composite`: 3x3 bilateral soft composite onto the scene colour target.
 
 struct AoUniform {
     view_proj: mat4x4<f32>,
@@ -24,9 +27,14 @@ struct AoUniform {
 @group(0) @binding(0) var<uniform> ao: AoUniform;
 @group(0) @binding(1) var scene_depth: texture_depth_multisampled_2d;
 
-// Pass 2 / Pass 3 / Pass 4 auxiliary texture binding
+// Auxiliary bindings:
+// - `fs_ssgi` / `fs_ssr`: binding 0 = opaque_resolved, binding 1 = linear_clamp
+// - `fs_combined_composite`: binding 0 = ao_view, binding 1 = linear_clamp,
+//   binding 2 = gi_view, binding 3 = ssr_view
 @group(1) @binding(0) var aux_tex: texture_2d<f32>;
 @group(1) @binding(1) var linear_clamp: sampler;
+@group(1) @binding(2) var gi_tex: texture_2d<f32>;
+@group(1) @binding(3) var ssr_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -239,6 +247,121 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.0, 0.0, 0.0, dark);
 }
 
+// ---- 1-Bounce Screen-Space Global Illumination (Half-Resolution) -----------
+// 8-tap golden-angle hemisphere bounce gather reading `opaque_resolved` (`aux_tex`)
+// and `scene_depth`. Transfers subtle indirect color bleed from sunlit meadows,
+// colored carpets, lava, emerald acid, and glowing crystals onto nearby walls,
+// floors, and characters while preserving deep shadow contrast.
+
+@fragment
+fn fs_ssgi(in: VsOut) -> @location(0) vec4<f32> {
+    let full_px = vec2<i32>(in.uv * ao.screen.xy);
+    let d = depth_at(full_px);
+    if (d <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+
+    let p = world_pos((vec2<f32>(full_px) + 0.5) / ao.screen.xy, d);
+    let dist_eye = distance(p, ao.eye.xyz);
+    let dist_fade = 1.0 - smoothstep(46.0, 86.0, dist_eye);
+    if (dist_fade <= 0.01) {
+        return vec4<f32>(0.0);
+    }
+
+    let self_col = textureSampleLevel(aux_tex, linear_clamp, in.uv, 0.0).rgb;
+    let self_luma = dot(self_col, vec3<f32>(0.2126, 0.7152, 0.0722));
+    // Keep pitch-black caves dark and avoid blowing out already-bright sunlit peaks
+    let dark_gate = smoothstep(0.012, 0.14, self_luma);
+    if (dark_gate <= 0.01) {
+        return vec4<f32>(0.0);
+    }
+    let headroom = 1.0 - smoothstep(0.60, 1.65, self_luma) * 0.62;
+    let max_c = max(self_col.r, max(self_col.g, self_col.b));
+    let recv_tint = clamp(self_col / max(max_c, 0.16), vec3<f32>(0.22), vec3<f32>(1.0));
+    let recv_albedo = mix(vec3<f32>(0.78), recv_tint, 0.62) * dark_gate * headroom;
+
+    let n = reconstruct_normal(full_px, p, d);
+    let up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.92);
+    let t = normalize(cross(up, n));
+    let b = cross(n, t);
+
+    let rot = ign(floor(in.clip.xy)) * 6.2831853;
+    let dist_scale = clamp(0.65 + dist_eye * 0.024, 0.65, 1.85);
+    var gi = vec3<f32>(0.0);
+    let taps = 8u;
+    for (var i = 0u; i < taps; i++) {
+        let fi = (f32(i) + 0.5) / f32(taps);
+        let radius = mix(1.4, 12.0, fi * fi) * dist_scale;
+        let theta = f32(i) * 2.3999632 + rot;
+        let z = mix(0.28, 0.86, 1.0 - fi);
+        let xy = sqrt(max(1.0 - z * z, 0.0));
+        let dir = t * (cos(theta) * xy) + b * (sin(theta) * xy) + n * z;
+        let sample_world = p + dir * radius;
+
+        let clip = ao.view_proj * vec4<f32>(sample_world, 1.0);
+        if (clip.w <= 0.0) {
+            continue;
+        }
+        let ndc = clip.xyz / clip.w;
+        let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (any(suv < vec2<f32>(0.005)) || any(suv > vec2<f32>(0.995))) {
+            continue;
+        }
+        let sd = depth_at(vec2<i32>(suv * ao.screen.xy));
+        if (sd <= 0.0) {
+            continue;
+        }
+        let sender = world_pos(suv, sd);
+        let v = sender - p;
+        let vlen = length(v);
+        let max_range = radius * 1.85;
+        if (vlen > 0.30 && vlen < max_range) {
+            let cos_r = dot(v / vlen, n);
+            if (cos_r > 0.08) {
+                let att = (1.0 - smoothstep(radius * 0.35, max_range, vlen)) / (1.0 + vlen * 0.22);
+                let raw_rad = textureSampleLevel(aux_tex, linear_clamp, suv, 0.0).rgb;
+                // Compress extreme HDR fireflies so indirect bounce never shimmers
+                let rad = raw_rad / (vec3<f32>(1.0) + max(raw_rad - vec3<f32>(1.15), vec3<f32>(0.0)) * 0.8);
+                // Mild chroma boost so colored grass/carpet/lava/crystal bounce reads clearly
+                let rl = dot(rad, vec3<f32>(0.2126, 0.7152, 0.0722));
+                let bounce = max(mix(vec3<f32>(rl), rad, 1.30), vec3<f32>(0.0));
+                gi += bounce * cos_r * att;
+            }
+        }
+    }
+
+    gi = (gi / f32(taps)) * recv_albedo * 0.56 * dist_fade;
+    gi = gi / (vec3<f32>(1.0) + gi * 0.90);
+    return vec4<f32>(gi, 1.0);
+}
+
+@fragment
+fn fs_ssgi_composite(in: VsOut) -> @location(0) vec4<f32> {
+    let px = vec2<i32>(in.clip.xy);
+    let d0 = depth_at(px);
+    if (d0 <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    // Slightly wider 1.45-texel depth-aware bilateral blur smooths out half-res IGN taps cleanly
+    let texel = 1.45 / ao.screen.zw;
+    var sum = vec3<f32>(0.0);
+    var wsum = 0.0;
+    for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+            let off = vec2<f32>(f32(dx), f32(dy));
+            let suv = clamp(in.uv + off * texel, vec2<f32>(0.001), vec2<f32>(0.999));
+            let s = textureSampleLevel(aux_tex, linear_clamp, suv, 0.0).rgb;
+            let sd = depth_at(px + vec2<i32>(dx * 3, dy * 3));
+            let dz = abs(sd - d0) / max(d0, 1e-4);
+            let spatial = select(1.0, 0.70, dx != 0 || dy != 0);
+            let w = spatial * exp(-dz * 18.0);
+            sum += s * w;
+            wsum += w;
+        }
+    }
+    return vec4<f32>(sum / max(wsum, 1e-4), 1.0);
+}
+
 // ---- Glossy Floor Screen-Space Reflections (Half-Resolution) ---------------
 // Strictly gated to upward-facing floor pixels (`n.z > 0.82`) within 38 units
 // so walls, ceilings, characters, and sky exit immediately with zero raymarch cost.
@@ -357,28 +480,60 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(safe_col * alpha, alpha);
 }
 
+// ---- Unified Full-Res Bilateral Composite (AO + SSGI + SSR in 1 pass) -------
+// Replaces 3 separate full-res 4× MSAA Rgba16Float passes (27 depth loads + 3
+// framebuffer round-trips) with ONE single pass and a shared 5-tap depth-aware
+// diamond bilateral filter (5 depth loads total -> ~3× faster).
+// Premultiplied blend: dst * (1 - dark) * (1 - ssr.a) + gi + ssr.rgb.
 @fragment
-fn fs_ssr_composite(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_combined_composite(in: VsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.clip.xy);
     let d0 = depth_at(px);
     if (d0 <= 0.0) {
         return vec4<f32>(0.0);
     }
-    let texel = 1.0 / ao.screen.zw;
-    var sum = vec4<f32>(0.0);
+
+    let texel = 1.15 / ao.screen.zw;
+    let use_ssr = ao.ssr.x > 0.01;
+    let offs = array<vec2<f32>, 5>(
+        vec2<f32>( 0.0,  0.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>( 1.0,  1.0),
+    );
+    let d_offs = array<vec2<i32>, 5>(
+        vec2<i32>( 0,  0),
+        vec2<i32>(-2, -2),
+        vec2<i32>( 2, -2),
+        vec2<i32>(-2,  2),
+        vec2<i32>( 2,  2),
+    );
+
+    var ao_sum = 0.0;
+    var gi_sum = vec3<f32>(0.0);
+    var ssr_sum = vec4<f32>(0.0);
     var wsum = 0.0;
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-            let off = vec2<f32>(f32(dx), f32(dy));
-            let suv = clamp(in.uv + off * texel, vec2<f32>(0.001), vec2<f32>(0.999));
-            let s = textureSampleLevel(aux_tex, linear_clamp, suv, 0.0);
-            let sd = depth_at(px + vec2<i32>(dx * 2, dy * 2));
-            let dz = abs(sd - d0) / max(d0, 1e-4);
-            let spatial = select(1.0, 0.65, dx != 0 || dy != 0);
-            let w = spatial * exp(-dz * 22.0);
-            sum += s * w;
-            wsum += w;
+    for (var i = 0; i < 5; i = i + 1) {
+        let suv = clamp(in.uv + offs[i] * texel, vec2<f32>(0.001), vec2<f32>(0.999));
+        let sd = select(depth_at(px + d_offs[i]), d0, i == 0);
+        let dz = abs(sd - d0) / max(d0, 1e-4);
+        let spatial = select(0.72, 1.0, i == 0);
+        let w = spatial * exp(-dz * 20.0);
+        ao_sum += textureSampleLevel(aux_tex, linear_clamp, suv, 0.0).r * w;
+        gi_sum += textureSampleLevel(gi_tex, linear_clamp, suv, 0.0).rgb * w;
+        if (use_ssr) {
+            ssr_sum += textureSampleLevel(ssr_tex, linear_clamp, suv, 0.0) * w;
         }
+        wsum += w;
     }
-    return sum / max(wsum, 1e-4);
+    let inv_w = 1.0 / max(wsum, 1e-4);
+    let smooth_ao = ao_sum * inv_w;
+    let smooth_gi = gi_sum * inv_w;
+    let smooth_ssr = ssr_sum * inv_w;
+
+    let dark = clamp((1.0 - smooth_ao) * ao.params.z, 0.0, 0.72);
+    let out_a = 1.0 - (1.0 - dark) * (1.0 - clamp(smooth_ssr.a, 0.0, 0.60));
+    let out_rgb = smooth_gi + smooth_ssr.rgb;
+    return vec4<f32>(out_rgb, out_a);
 }

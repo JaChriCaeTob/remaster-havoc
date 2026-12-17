@@ -1,12 +1,14 @@
-// Characters seen from the sun, into the shadow map (depth only). Cut-out
-// parts (wings, hair cards) test their texture's alpha, as they do when drawn.
+// Characters and static world/foliage seen from the sun into shadow maps (depth only).
+// Cut-out parts (leaves, canopies, wings, hair cards) test their texture's alpha and
+// apply live breeze sway to wind-animated plants so dappled tree shadows move naturally.
 
 struct Light {
     view_proj: mat4x4<f32>,
+    // World pass packs: xy = steady wind dir * strength, z = elapsed time, w = wind active (1 or 0)
     params: vec4<f32>,
 };
 
-// The same material block as level.wgsl; only the texture is used here.
+// The same material block as level.wgsl; texture & wind sway are read here.
 struct Material {
     scroll: vec4<f32>,
     params: vec4<u32>,
@@ -24,6 +26,7 @@ struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) color: vec4<f32>,
     @location(2) uv0: vec2<f32>,
+    @location(5) wind: vec4<f32>,
 };
 
 struct VertexOut {
@@ -34,8 +37,21 @@ struct VertexOut {
 
 @vertex
 fn vs_shadow(v: VertexIn) -> VertexOut {
+    var pos = v.position;
+    // Live breeze sway on overhead tree canopies & foliage casting dappled sun shadows
+    if (light.params.w > 0.5 && material.wind.x > 0.0 && v.wind.x > 0.001) {
+        let t = light.params.z;
+        let phase = v.wind.z * 91.7 + pos.x * 0.17 + pos.y * 0.13;
+        let sway = sin(t * 1.35 + phase) * 0.65 + sin(t * 2.55 + phase * 1.4) * 0.35;
+        let amp = abs(v.wind.y) * v.wind.x * material.wind.x * 0.24;
+        pos += vec3<f32>(
+            (light.params.x + 0.35) * sway * amp,
+            (light.params.y + 0.20) * sway * amp,
+            0.0,
+        );
+    }
     var out: VertexOut;
-    out.clip = light.view_proj * vec4<f32>(v.position, 1.0);
+    out.clip = light.view_proj * vec4<f32>(pos, 1.0);
     out.alpha = v.color.a;
     out.uv = v.uv0;
     return out;
@@ -44,7 +60,7 @@ fn vs_shadow(v: VertexIn) -> VertexOut {
 @fragment
 fn fs_cutout(in: VertexOut) {
     let a = in.alpha * textureSample(tex0, samp0, in.uv).a;
-    if (a < 0.5) {
+    if (a < 0.42) {
         discard;
     }
 }

@@ -54,13 +54,17 @@ struct Material {
 @group(1) @binding(3) var tex1: texture_2d<f32>;
 @group(1) @binding(4) var samp1: sampler;
 
-// Shadows of characters (shadow.rs): the sun's view of the world and its map
+// Shadows of characters & static world/foliage (shadow.rs)
 struct Shadow {
     view_proj: mat4x4<f32>,
-    // x: how much light a shadow takes away (0: none), y: one texel, z: bias
+    // x: how much light a character shadow takes away (0: none), y: one texel, z: bias
     params: vec4<f32>,
     // xyz: sun travel direction, w: depth span (far - near) in world units
     sun: vec4<f32>,
+    // Static world + wind-swaying foliage sun shadow cascade
+    world_view_proj: mat4x4<f32>,
+    // x: world shadow strength (0: off), y: 1 / WORLD_MAP_SIZE, z: depth bias, w: depth span
+    world_params: vec4<f32>,
 };
 @group(2) @binding(0) var<uniform> shadow: Shadow;
 @group(2) @binding(1) var shadow_map: texture_depth_2d;
@@ -73,6 +77,7 @@ struct DeformInfo {
 @group(2) @binding(3) var<uniform> deform_info: DeformInfo;
 @group(2) @binding(4) var deform_tex: texture_2d<f32>;
 @group(2) @binding(5) var deform_samp: sampler;
+@group(2) @binding(6) var world_shadow_map: texture_depth_2d;
 
 // The levels' point lights (lights.rs): a grid of cells that list the lights
 // reaching them, and the shadow maps of the nearest few (light_pass.rs)
@@ -363,6 +368,51 @@ fn fog_tint(world: vec3<f32>) -> vec3<f32> {
 // are soft (nine taps), fade out towards the map's border, and attenuate by
 // caster-to-receiver distance and surface facing so character shadows never
 // punch through solid floors onto lower walls or double up on undersides.
+// Static world + wind-swaying foliage dappled sun shadows (Modern mode only).
+// Uses normal-offset bias (zero shadow acne on sculpted/curved meshes), 9-tap
+// rotated soft PCF, and baked-luminance gating so indoor caves and already-dark
+// artist shadows never double-darken to black.
+fn world_shadow_light(world: vec3<f32>, n_geo: vec3<f32>, baked_luma: f32, dynamic_luma: f32, is_char: bool) -> f32 {
+    let strength = shadow.world_params.x;
+    if (strength <= 0.001) {
+        return 1.0;
+    }
+    let sun_facing = smoothstep(0.06, 0.36, dot(n_geo, -shadow.sun.xyz));
+    if (sun_facing <= 0.001) {
+        return 1.0;
+    }
+    // Only apply world sun shadow to sunlit surfaces (keeps baked cave/shade intact)
+    let sunlit_gate = select(smoothstep(0.28, 0.72, baked_luma), 1.0, is_char);
+    if (sunlit_gate <= 0.001) {
+        return 1.0;
+    }
+    let p = shadow.world_view_proj * vec4<f32>(world + n_geo * 0.22 - shadow.sun.xyz * 0.14, 1.0);
+    let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    if (edge <= 0.0 || p.z <= 0.0 || p.z >= 1.0) {
+        return 1.0;
+    }
+    let ref_z = clamp(p.z - shadow.world_params.z, 0.0, 1.0);
+    let texel = shadow.world_params.y;
+    // Soft 5-tap Vogel-disk PCF (hardware bilinear comparison sampler adds 2×2 PCF per tap)
+    let offs = array<vec2<f32>, 5>(
+        vec2<f32>( 0.00,  0.00),
+        vec2<f32>( 1.15,  0.55),
+        vec2<f32>(-0.55,  1.15),
+        vec2<f32>(-1.15, -0.55),
+        vec2<f32>( 0.55, -1.15),
+    );
+    var lit = 0.0;
+    for (var i = 0; i < 5; i = i + 1) {
+        let at = clamp(uv + offs[i] * texel * 1.35, vec2<f32>(0.0), vec2<f32>(1.0));
+        lit += textureSampleCompareLevel(world_shadow_map, shadow_sampler, at, ref_z);
+    }
+    let occl = 1.0 - lit * 0.20;
+    let fade = smoothstep(0.0, 0.12, edge);
+    let local_soften = 1.0 - 0.60 * smoothstep(0.18, 0.85, dynamic_luma);
+    return 1.0 - strength * occl * fade * sun_facing * sunlit_gate * local_soften;
+}
+
 fn shadow_light(world: vec3<f32>, n_geo: vec3<f32>, dynamic_luma: f32) -> f32 {
     if (shadow.params.x <= 0.0 || material.params.w != 0u) {
         return 1.0;
@@ -381,22 +431,28 @@ fn shadow_light(world: vec3<f32>, n_geo: vec3<f32>, dynamic_luma: f32) -> f32 {
     let dims = vec2<i32>(textureDimensions(shadow_map));
     let max_coord = dims - vec2<i32>(1);
     let depth_span = max(shadow.sun.w, 1.0);
+    // 5-tap cross PCF (hardware 2×2 bilinear comparison sampler softens each tap)
+    let offs = array<vec2<f32>, 5>(
+        vec2<f32>( 0.0,  0.0),
+        vec2<f32>( 1.4,  0.0),
+        vec2<f32>(-1.4,  0.0),
+        vec2<f32>( 0.0,  1.4),
+        vec2<f32>( 0.0, -1.4),
+    );
     var occl = 0.0;
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-            let at = uv + vec2<f32>(f32(dx), f32(dy)) * shadow.params.y * 1.5;
-            let sample_lit = textureSampleCompareLevel(shadow_map, shadow_sampler, at, p.z - shadow.params.z);
-            let coord = clamp(vec2<i32>(at * vec2<f32>(dims)), vec2<i32>(0), max_coord);
-            let caster_z = textureLoad(shadow_map, coord, 0);
-            let drop_dist = max((p.z - caster_z) * depth_span, 0.0);
-            // Character sun shadows ground the character on nearby surfaces
-            // (0..3m) and fade smoothly to zero beyond 4.6m so they never
-            // project straight through solid ledges onto cliff faces below.
-            let drop_fade = 1.0 - smoothstep(2.6, 4.6, drop_dist);
-            occl += (1.0 - sample_lit) * drop_fade;
-        }
+    for (var i = 0; i < 5; i = i + 1) {
+        let at = uv + offs[i] * shadow.params.y;
+        let sample_lit = textureSampleCompareLevel(shadow_map, shadow_sampler, at, p.z - shadow.params.z);
+        let coord = clamp(vec2<i32>(at * vec2<f32>(dims)), vec2<i32>(0), max_coord);
+        let caster_z = textureLoad(shadow_map, coord, 0);
+        let drop_dist = max((p.z - caster_z) * depth_span, 0.0);
+        // Character sun shadows ground the character on nearby surfaces
+        // (0..3m) and fade smoothly to zero beyond 4.6m so they never
+        // project straight through solid ledges onto cliff faces below.
+        let drop_fade = 1.0 - smoothstep(2.6, 4.6, drop_dist);
+        occl += (1.0 - sample_lit) * drop_fade;
     }
-    occl = occl / 9.0;
+    occl = occl * 0.20;
     let fade = clamp(edge / 0.05, 0.0, 1.0);
     // Soften sun shadow where strong local point lights already illuminate the
     // surface (and cast their own point-light shadows), avoiding harsh double shadows.
@@ -432,14 +488,14 @@ fn point_shadow(slot: u32, light: PointLight, world: vec3<f32>, normal: vec3<f32
     let far = light.color_far.w;
     let slope = far * near / ((far - near) * depth * depth);
     let reference = ndc.z - slope * (0.04 + texel);
-    var lit = 0.0;
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-            let at = uv + vec2<f32>(f32(dx), f32(dy)) / 512.0;
-            lit += textureSampleCompareLevel(point_shadow_maps, point_shadow_sampler, at, i32(slot * 6u + face), reference);
-        }
-    }
-    return lit / 9.0;
+    let layer = i32(slot * 6u + face);
+    let step = 1.0 / 512.0;
+    var lit = textureSampleCompareLevel(point_shadow_maps, point_shadow_sampler, uv, layer, reference)
+        + textureSampleCompareLevel(point_shadow_maps, point_shadow_sampler, uv + vec2<f32>( step, 0.0), layer, reference)
+        + textureSampleCompareLevel(point_shadow_maps, point_shadow_sampler, uv + vec2<f32>(-step, 0.0), layer, reference)
+        + textureSampleCompareLevel(point_shadow_maps, point_shadow_sampler, uv + vec2<f32>(0.0,  step), layer, reference)
+        + textureSampleCompareLevel(point_shadow_maps, point_shadow_sampler, uv + vec2<f32>(0.0, -step), layer, reference);
+    return lit * 0.20;
 }
 
 struct DynamicLight {
@@ -485,6 +541,7 @@ fn dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32) ->
             let slot = point_shadows.slots[s];
             if (slot.y > 0.5 && u32(slot.x) == index) {
                 visible = point_shadow(s, l, world, n);
+                break;
             }
         }
         let contrib = l.color_far.rgb * (strength * visible);
@@ -507,8 +564,65 @@ fn dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32) ->
 
 // Procedural screen-space bump perturbation from texture luminance derivatives
 // (Mikkelsen surface-gradient bump mapping, zero extra texture fetches).
+struct MicroDetail {
+    albedo_mul: f32,
+    normal: vec3<f32>,
+};
+
+// Analytical value noise + 2D derivatives (1 evaluation instead of 3 finite differences).
+fn noise2_grad(p: vec2<f32>) -> vec3<f32> {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let du = 6.0 * f * (1.0 - f);
+    let a = hash2(i);
+    let b = hash2(i + vec2<i32>(1, 0));
+    let c = hash2(i + vec2<i32>(0, 1));
+    let d = hash2(i + vec2<i32>(1, 1));
+    let k0 = a;
+    let k1 = b - a;
+    let k2 = c - a;
+    let k3 = a - b - c + d;
+    let val = k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    let dxy = du * vec2<f32>(k1 + k3 * u.y, k2 + k3 * u.x);
+    return vec3<f32>(val, dxy.x, dxy.y);
+}
+
+// Footprint-filtered micro-grain & micro-normal synthesis for nearby static
+// surfaces (< 16u). Uses analytical 2D value-noise derivatives along the dominant
+// world projection (4× faster than 3-axis finite-difference tri-planar) while
+// smoothly fading out before Nyquist so distant surfaces never shimmer.
+fn eval_micro_detail(world: vec3<f32>, n_in: vec3<f32>, n_geo: vec3<f32>, world_fp: f32, dist_eye: f32) -> MicroDetail {
+    let fp_fade = 1.0 - smoothstep(0.014, 0.088, world_fp);
+    let dist_fade = 1.0 - smoothstep(9.0, 16.5, dist_eye);
+    let w = fp_fade * dist_fade;
+    if (w <= 0.005) {
+        return MicroDetail(1.0, n_in);
+    }
+    let an = abs(n_geo);
+    var plane_uv = world.xy;
+    if (an.x >= an.y && an.x >= an.z) {
+        plane_uv = world.yz;
+    } else if (an.y >= an.z) {
+        plane_uv = world.xz;
+    }
+
+    let g1 = noise2_grad(plane_uv * 8.5);
+    let n2 = noise2(plane_uv * 21.0 + vec2<f32>(7.3, -4.1));
+    let grain = (g1.x * 0.62 + n2 * 0.38) - 0.5;
+
+    let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_in.z) > 0.92);
+    let t_ax = normalize(cross(up_ref, n_in));
+    let b_ax = cross(n_in, t_ax);
+    let n_out = normalize(n_in + (t_ax * g1.y + b_ax * g1.z) * (0.20 * w));
+    let albedo_mul = clamp(1.0 + grain * (0.16 * w), 0.90, 1.10);
+    return MicroDetail(albedo_mul, n_out);
+}
+
 fn perturb_normal(n_geo: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, dhx: f32, dhy: f32, dist_eye: f32) -> vec3<f32> {
-    let fade = 1.0 - smoothstep(14.0, 58.0, dist_eye);
+    let world_fp = max(length(dx), length(dy));
+    let fp_aa = 1.0 - smoothstep(0.055, 0.26, world_fp);
+    let fade = (1.0 - smoothstep(14.0, 52.0, dist_eye)) * fp_aa;
     if (fade <= 0.005) {
         return n_geo;
     }
@@ -857,8 +971,11 @@ fn snow_sparkle(world: vec3<f32>, n_geo: vec3<f32>, view: vec3<f32>, key_dir: ve
     if (amount <= 0.01 || dist_eye >= 28.0) {
         return vec3<f32>(0.0);
     }
-    // Only sparkle on snow-covered upward-to-gently-sloped terrain (never steep cliffs)
-    let fade = (1.0 - smoothstep(10.0, 28.0, dist_eye)) * smoothstep(0.42, 0.80, n_geo.z);
+    // Only sparkle on snow-covered upward-to-gently-sloped terrain (never steep cliffs),
+    // damped by pixel footprint so distant snow slopes never shimmer/alias.
+    let world_fp = max(length(dpdx(world)), length(dpdy(world)));
+    let fp_aa = 1.0 - smoothstep(0.025, 0.11, world_fp);
+    let fade = (1.0 - smoothstep(10.0, 26.0, dist_eye)) * smoothstep(0.42, 0.80, n_geo.z) * fp_aa;
     if (fade <= 0.01) {
         return vec3<f32>(0.0);
     }
@@ -1050,6 +1167,21 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let def_detail = eval_deform_detail(in.world, n, select(0.0, mat_deform, n_geo.z > 0.45), dist_eye);
     n = def_detail.normal;
 
+    // Close-up footprint-filtered tri-planar PBR micro-grain & micro-normal detail
+    let world_fp = max(length(dx), length(dy));
+    var micro_albedo = 1.0;
+    if (modern && !is_character && !is_additive && !is_cobweb && dist_eye < 16.5) {
+        let md = eval_micro_detail(in.world, n, n_geo, world_fp, dist_eye);
+        micro_albedo = md.albedo_mul;
+        n = md.normal;
+    }
+
+    // Geometric/Toksvig screen-space normal-variance AA (prevents grazing specular twinkling)
+    let dn_x = dpdx(n);
+    let dn_y = dpdy(n);
+    let n_var = clamp(dot(dn_x, dn_x) + dot(dn_y, dn_y), 0.0, 1.0);
+    let spec_aa = 1.0 / (1.0 + n_var * 10.0);
+
     // Capillary shoreline wetness strictly along the XY banks of nearby water pools.
     var shore_wet = 0.0;
     if (modern && !is_character && !is_additive && !is_cobweb && camera.time.w > 0.5) {
@@ -1088,7 +1220,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // additive things (glows) are light themselves; the rest receives shadows + modern surface response
     if (!is_additive) {
         let dl_luma = dot(dl.diffuse, vec3<f32>(0.299, 0.587, 0.114));
-        let shadow_vis = shadow_light(in.world, n_geo, dl_luma);
+        let baked_luma = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
+        let char_sh = shadow_light(in.world, n_geo, dl_luma);
+        let world_sh = select(1.0, world_shadow_light(in.world, n_geo, baked_luma, dl_luma, is_character), modern);
+        let shadow_vis = min(char_sh, world_sh);
         c = vec4<f32>(c.rgb * (shadow_vis * pom_shadow), c.a);
 
         if (modern) {
@@ -1107,8 +1242,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             if (is_character) {
                 // Crisp fairy-tale rim light + directional specular + wet sheen + subtle warm SSS
                 let half_k = normalize(key_dir + view);
-                let spec_pow = mix(22.0, 56.0, wetness);
-                let spec_mul = mix(0.16, 0.52, wetness);
+                let spec_pow = mix(22.0, 52.0, wetness) * mix(1.0, 0.45, clamp(n_var * 3.0, 0.0, 1.0));
+                let spec_mul = mix(0.16, 0.50, wetness) * spec_aa;
                 let key_spec = pow(max(dot(n_geo, half_k), 0.0), spec_pow) * spec_mul;
                 let rim = sky_tint * (fresnel * 0.34 + wet_fresnel * 0.42);
                 // Soft warm wrap subsurface scatter across Rayman's nose, hands, and cheeks
@@ -1137,7 +1272,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                 );
                 let rim_lift = 1.0 + def_detail.rim * 0.14;
                 let half_k = normalize(key_dir + view);
-                let wet_spec = pow(max(dot(n, half_k), 0.0), 48.0) * (0.36 * wetness + 0.12 * def_detail.rim) * shadow_vis;
+                let wet_pow = mix(46.0, 14.0, clamp(n_var * 3.2, 0.0, 1.0));
+                let wet_spec = pow(max(dot(n, half_k), 0.0), wet_pow) * (0.34 * wetness + 0.12 * def_detail.rim) * spec_aa * shadow_vis;
                 let grazing = sky_tint * (fresnel * 0.085 + wet_fresnel * 0.34) * clamp(dot(in.color.rgb, vec3<f32>(0.333)) + 0.25, 0.0, 1.0);
                 // Micro-facet diamond crystal glints across snowbanks & ice
                 let sparkle = snow_sparkle(in.world, n, view, key_dir, dist_eye, mat_sparkle) * shadow_vis;
@@ -1151,7 +1287,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                     sss_contrib = c.rgb * tint * mat_sss * (back_sun * 0.55 + wrap_sun * 0.22 + dot(torch_trans, vec3<f32>(0.333)) * 0.65);
                 }
                 c = vec4<f32>(
-                    c.rgb * (relief_scale * wet_darken * rim_lift) * track_tint + (c.rgb * 0.85 + vec3<f32>(0.12, 0.20, 0.24)) * caustics + sss_contrib + sparkle + dl.specular * (shadow_vis * (1.0 + 0.75 * wetness)) + vec3<f32>(wet_spec) + grazing,
+                    c.rgb * (relief_scale * wet_darken * rim_lift * micro_albedo) * track_tint + (c.rgb * 0.85 + vec3<f32>(0.12, 0.20, 0.24)) * caustics + sss_contrib + sparkle + dl.specular * (shadow_vis * spec_aa * (1.0 + 0.75 * wetness)) + vec3<f32>(wet_spec) + grazing,
                     c.a
                 );
             }

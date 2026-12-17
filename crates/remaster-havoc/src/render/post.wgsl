@@ -256,5 +256,114 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
     let vig = 1.0 - dot(p, p) * 0.09;
     col *= clamp(vig, 0.78, 1.0);
 
-    return vec4<f32>(to_gamma(col), 1.0);
+    let gamma_rgb = to_gamma(col);
+    // Pack perceptual gamma luma in alpha for zero-cost FXAA 3.11 neighbor queries
+    let lum = dot(gamma_rgb, vec3<f32>(0.299, 0.587, 0.114));
+    return vec4<f32>(gamma_rgb, lum);
+}
+
+// High-quality edge-preserving FXAA 3.11 pass (stabilizes shader/POM/grass/specular
+// aliasing on top of 4× MSAA while preserving crisp surface textures).
+@fragment
+fn fs_fxaa(in: VsOut) -> @location(0) vec4<f32> {
+    let t = post.params.xy;
+    let uv = in.uv;
+
+    let rgbl_m = textureSampleLevel(src_tex, linear_clamp, uv, 0.0);
+    let luma_m = rgbl_m.a;
+    let luma_n = textureSampleLevel(src_tex, linear_clamp, uv + vec2<f32>(0.0, -t.y), 0.0).a;
+    let luma_s = textureSampleLevel(src_tex, linear_clamp, uv + vec2<f32>(0.0,  t.y), 0.0).a;
+    let luma_e = textureSampleLevel(src_tex, linear_clamp, uv + vec2<f32>( t.x, 0.0), 0.0).a;
+    let luma_w = textureSampleLevel(src_tex, linear_clamp, uv + vec2<f32>(-t.x, 0.0), 0.0).a;
+
+    let range_min = min(luma_m, min(min(luma_n, luma_s), min(luma_e, luma_w)));
+    let range_max = max(luma_m, max(max(luma_n, luma_s), max(luma_e, luma_w)));
+    let range = range_max - range_min;
+    if (range < max(0.045, range_max * 0.125)) {
+        return vec4<f32>(rgbl_m.rgb, 1.0);
+    }
+
+    let luma_nw = textureSampleLevel(src_tex, linear_clamp, uv + vec2<f32>(-t.x, -t.y), 0.0).a;
+    let luma_ne = textureSampleLevel(src_tex, linear_clamp, uv + vec2<f32>( t.x, -t.y), 0.0).a;
+    let luma_sw = textureSampleLevel(src_tex, linear_clamp, uv + vec2<f32>(-t.x,  t.y), 0.0).a;
+    let luma_se = textureSampleLevel(src_tex, linear_clamp, uv + vec2<f32>( t.x,  t.y), 0.0).a;
+
+    let luma_ns = luma_n + luma_s;
+    let luma_ew = luma_e + luma_w;
+    let luma_l = (luma_ns + luma_ew) * 0.25;
+    let range_l = abs(luma_l - luma_m);
+    let blend_l = clamp((range_l / max(range, 1e-4) - 0.25) / 0.75, 0.0, 1.0);
+    let subpix = blend_l * blend_l * (3.0 - 2.0 * blend_l) * 0.62;
+
+    let edge_h = abs(-2.0 * luma_w + (luma_nw + luma_sw))
+        + abs(-2.0 * luma_m + luma_ns) * 2.0
+        + abs(-2.0 * luma_e + (luma_ne + luma_se));
+    let edge_v = abs(-2.0 * luma_n + (luma_nw + luma_ne))
+        + abs(-2.0 * luma_m + luma_ew) * 2.0
+        + abs(-2.0 * luma_s + (luma_sw + luma_se));
+    let horiz = edge_h >= edge_v;
+
+    let luma1 = select(luma_w, luma_n, horiz);
+    let luma2 = select(luma_e, luma_s, horiz);
+    let grad1 = abs(luma1 - luma_m);
+    let grad2 = abs(luma2 - luma_m);
+    let steep1 = grad1 >= grad2;
+    let grad_scaled = 0.25 * max(grad1, grad2);
+
+    var step_len = select(t.x, t.y, horiz);
+    var luma_local = 0.5 * (luma_m + select(luma2, luma1, steep1));
+    if (steep1) {
+        step_len = -step_len;
+    }
+
+    var cur_uv = uv;
+    if (horiz) {
+        cur_uv.y += step_len * 0.5;
+    } else {
+        cur_uv.x += step_len * 0.5;
+    }
+    let off = select(vec2<f32>(0.0, t.y), vec2<f32>(t.x, 0.0), horiz);
+
+    var uv1 = cur_uv - off;
+    var uv2 = cur_uv + off;
+    var end1 = textureSampleLevel(src_tex, linear_clamp, uv1, 0.0).a - luma_local;
+    var end2 = textureSampleLevel(src_tex, linear_clamp, uv2, 0.0).a - luma_local;
+    var done1 = abs(end1) >= grad_scaled;
+    var done2 = abs(end2) >= grad_scaled;
+
+    let steps = array<f32, 5>(1.0, 1.5, 2.0, 2.0, 4.0);
+    for (var i = 0; i < 5; i = i + 1) {
+        if (done1 && done2) {
+            break;
+        }
+        let s = steps[i];
+        if (!done1) {
+            uv1 -= off * s;
+            end1 = textureSampleLevel(src_tex, linear_clamp, uv1, 0.0).a - luma_local;
+            done1 = abs(end1) >= grad_scaled;
+        }
+        if (!done2) {
+            uv2 += off * s;
+            end2 = textureSampleLevel(src_tex, linear_clamp, uv2, 0.0).a - luma_local;
+            done2 = abs(end2) >= grad_scaled;
+        }
+    }
+
+    let dist1 = select(uv.y - uv1.y, uv.x - uv1.x, horiz);
+    let dist2 = select(uv2.y - uv.y, uv2.x - uv.x, horiz);
+    let near1 = dist1 < dist2;
+    let dist_min = min(dist1, dist2);
+    let span = max(dist1 + dist2, 1e-5);
+    let good_span = select((end2 < 0.0) != (luma_m - luma_local < 0.0), (end1 < 0.0) != (luma_m - luma_local < 0.0), near1);
+    let edge_blend = select(0.0, 0.5 - dist_min / span, good_span);
+    let final_blend = max(edge_blend, subpix);
+
+    var final_uv = uv;
+    if (horiz) {
+        final_uv.y += step_len * final_blend;
+    } else {
+        final_uv.x += step_len * final_blend;
+    }
+    let rgb = textureSampleLevel(src_tex, linear_clamp, final_uv, 0.0).rgb;
+    return vec4<f32>(rgb, 1.0);
 }

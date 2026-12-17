@@ -360,14 +360,21 @@ impl Effects {
             }
             return true;
         }
-        if matches!(kind, 2021 | 2026 | 10020) {
+        if matches!(kind, 2021 | 2022 | 2025 | 2026 | 10020) {
             let handle = self.alloc_handle();
+            // Reflux/storm lightning (`2025`) and Teensy spirit beams (`2022`) occasionally
+            // pass zeroed reset vectors on init; only emit a beam when endpoints are distinct.
+            let dist_sq = position.distance_squared(direction);
+            if matches!(kind, 2022 | 2025) && (dist_sq < 0.04 || dist_sq > 160_000.0) {
+                return true;
+            }
             if self.beams.len() >= 96 {
                 self.beams.remove(0);
             }
             let width = match kind {
                 2021 => (0.34 * value.abs().clamp(0.6, 2.5) * 0.55).clamp(0.22, 0.55),
-                2026 => (0.28 * value.abs().clamp(0.6, 2.5) * 0.55).clamp(0.18, 0.48),
+                2022 | 2026 => (0.28 * value.abs().clamp(0.6, 2.5) * 0.55).clamp(0.18, 0.48),
+                2025 => (0.36 * value.abs().clamp(0.6, 2.5) * 0.55).clamp(0.22, 0.60),
                 _ => 0.16,
             };
             self.beams.push(BeamEffect {
@@ -378,6 +385,51 @@ impl Effects {
                 material,
                 width,
                 ttl: 0.055,
+            });
+            return true;
+        }
+
+        // Screen post-process, camera FX, weather controllers (replaced by modern GPU
+        // HDR bloom, SSAO/SSGI, godrays, FXAA, and compute atmospheric particles),
+        // and global HUD companions (`4608` paired with `4606`).
+        if is_controller_ago(kind) {
+            self.alloc_handle();
+            return true;
+        }
+
+        // Fairy light motes (`3014` in `intro_20`) and Knaaren desert aura puffs
+        // (`3031` in `knaar_*`): throttled per emitter so continuous scripts add
+        // atmospheric sparkle without saturating the 256-particle pool.
+        if matches!(kind, 3014 | 3031) {
+            let min_interval = if kind == 3014 { 0.09 } else { 0.14 };
+            let too_soon = self.particles.iter().any(|p| {
+                p.kind == kind && p.age < min_interval && p.position.distance_squared(position) < 4.0
+            });
+            if too_soon || (material.is_none() && position.length_squared() < 1e-3) {
+                self.alloc_handle();
+                return true;
+            }
+            let handle = self.alloc_handle();
+            if self.particles.len() >= 256 {
+                self.particles.remove(0);
+            }
+            let (size, lifetime, vel, color) = if kind == 3014 {
+                (0.22, 0.55, Vec3::new(0.0, 0.0, 0.45), [1.0, 0.95, 0.68, 0.80])
+            } else {
+                (0.34, 0.42, Vec3::new(0.0, 0.0, 0.30), [0.85, 0.74, 0.58, 0.62])
+            };
+            self.particles.push(ParticleEffect {
+                handle,
+                kind,
+                position,
+                velocity: vel,
+                material,
+                size,
+                color,
+                age: 0.0,
+                total_age: 0.0,
+                lifetime,
+                persistent: false,
             });
             return true;
         }
@@ -867,13 +919,23 @@ impl Effects {
         }
 
         // 3D billboard particles: arrival swirls (55, 68, 105), sparkles/auras
-        // (0, 2, 7, 30, 50, 60, 69, 10021, 10025), and lock-on markers.
+        // (0, 2, 7, 30, 50, 60, 69, 10021, 10025), explosions/sparks/dust/fire jets.
         if let Some((size, lifetime, color)) = particle_spec(kind, value) {
             let handle = self.alloc_handle();
+            // Skip zero-origin controller resets that provide no material or world position.
+            if material.is_none() && position.length_squared() < 1e-3 {
+                return true;
+            }
             if self.particles.len() >= 256 {
                 self.particles.remove(0);
             }
-            let vel = if matches!(kind, 55 | 68 | 105) { Vec3::new(0.0, 0.0, 0.6) } else { Vec3::ZERO };
+            let vel = if matches!(kind, 5 | 11 | 26 | 28 | 55 | 68 | 105) {
+                Vec3::new(0.0, 0.0, 0.6)
+            } else if matches!(kind, 176 | 177 | 178) {
+                direction.clamp_length_max(4.0) + Vec3::new(0.0, 0.0, 0.5)
+            } else {
+                Vec3::ZERO
+            };
             self.particles.push(ParticleEffect {
                 handle,
                 kind,
@@ -900,6 +962,9 @@ impl Effects {
     /// die without calling `AGO_Kill` (like `YAM_Poing`'s Vortex tornado 10022)
     /// dissolve and despawn cleanly instead of getting stuck in mid-air.
     pub fn reinit(&mut self, handle: i32, kind: i32, position: Vec3, _direction: Vec3, material: Option<Ptr>, value: f32) {
+        if is_controller_ago(kind) {
+            return;
+        }
         let refresh_ttl = if kind == 10022 { 0.14 } else { 0.18 };
         if let Some(p) = self.particles.iter_mut().find(|p| p.handle == handle) {
             p.position = position;
@@ -1159,7 +1224,8 @@ impl Effects {
             }
             let (outer_tint, core_tint, scroll_speed) = match b.kind {
                 2021 => ([0.82, 0.56, 1.0, 0.82], [1.0, 0.90, 1.0, 0.94], 2.6),
-                2026 => ([0.62, 0.92, 1.0, 0.80], [0.95, 1.0, 1.0, 0.92], 3.2),
+                2022 | 2026 => ([0.62, 0.92, 1.0, 0.80], [0.95, 1.0, 1.0, 0.92], 3.2),
+                2025 => ([0.72, 0.88, 1.0, 0.90], [1.0, 0.98, 0.82, 0.98], 6.5),
                 _ => ([0.42, 0.85, 1.0, 0.86], [0.92, 0.98, 1.0, 0.95], 4.5),
             };
             let v_scroll = -self.elapsed * scroll_speed;
@@ -1386,6 +1452,27 @@ impl Effects {
     }
 }
 
+/// Non-billboard AGO controllers (camera lens/blur FX `1242`, global/level post-process
+/// filters `5000..=5013`, weather managers `3001..=3007` handled by our GPU compute
+/// `AtmosphericParticles`, level environment controllers `175/2031/2033/3299`, and HUD
+/// companion `4608`).
+fn is_controller_ago(kind: i32) -> bool {
+    matches!(
+        kind,
+        175 | 1242
+            | 2031
+            | 2033
+            | 3001
+            | 3003
+            | 3005
+            | 3006
+            | 3007
+            | 3299
+            | 4608
+            | 5000..=5013
+    )
+}
+
 /// Visual parameters `(half_size, lifetime_secs, rgba)` for supported 3D
 /// `LaunchAGO` particle kinds (arrival swirl, lock-on crosshair, sparks, glows).
 fn particle_spec(kind: i32, value: f32) -> Option<(f32, f32, [f32; 4])> {
@@ -1394,6 +1481,33 @@ fn particle_spec(kind: i32, value: f32) -> Option<(f32, f32, [f32; 4])> {
         27 | 10024 => (0.11, 1.0, [0.84, 0.96, 1.0, 0.65]),
         // Sparks / charge glows / hand sparkles / muzzle flashes / powerup aura
         0 | 2 | 45 | 60 | 69 | 10003 | 10021 | 10022 | 10023 | 10025 => (0.28, 0.25, [0.95, 0.9, 1.0, 0.85]),
+        // Fiery exhaust / meteor / balloon burner puffs (`NIK_mSpoCagPump`, `ODA_Meteor`, `YAM_mMongolfiere`)
+        5 => (0.42, 0.45, [1.0, 0.78, 0.48, 0.82]),
+        // Steam / vapor puffs (`NIK_mSpoCagPump`)
+        11 => (0.36, 0.45, [0.92, 0.96, 1.0, 0.72]),
+        // Snow & ice spray (`Mic_mIceGlob`, `Mic_mSnowSurf`)
+        15 => (0.30, 0.40, [0.90, 0.97, 1.0, 0.80]),
+        // Grenade & projectile smoke trails (`NIN_m_GrenadeBase`, `NIN_m_ProjecBase`)
+        20 => (0.32, 0.35, [0.95, 0.88, 0.72, 0.80]),
+        // Rayman footstep / landing dust & water spray (`YLT_RaymanModel`)
+        26 => (0.26, 0.35, [0.94, 0.92, 0.86, 0.72]),
+        // Swamp plant spore / pollen puffs (`NIK_mSpoPlant`)
+        28 => (0.34, 0.48, [0.78, 0.96, 0.62, 0.78]),
+        // Cannon / Hrolk shell blasts & muzzle sparks (`NIN_m_ObusHrolk`, `NIN_m_GrenadeBase`, `NIN_m_RazBof`)
+        47 => (0.55, 0.50, [1.0, 0.82, 0.52, 0.88]),
+        49 => (0.48, 0.42, [1.0, 0.86, 0.55, 0.90]),
+        // Bomb / snowboard / sniper boost trails (`NIN_m_Bomb_Lept15`, `Mic_mSnowSurf`, `YAM_mCagouSnipeRace`)
+        51 => (0.36, 0.38, [1.0, 0.84, 0.48, 0.86]),
+        // Target hit sparkles (`NIN_m_GenCible`) & heavy impact dust (`Mic_GlobBarrelIntro`, `LAU_mGrosseTache`)
+        155 => (0.40, 0.40, [1.0, 0.95, 0.60, 0.88]),
+        157 => (0.52, 0.48, [0.92, 0.86, 0.72, 0.82]),
+        // Reflux / fire-snake flame jets & fireballs (`ODA_SnakeFire`, `LAU_mWallSnakeFire`, `SET_mBFSht`)
+        176 | 177 | 178 => (0.46, 0.36, [1.0, 0.68, 0.28, 0.92]),
+        // Fairy motes / Knaaren aura fallback for `reinit`
+        3014 => (0.22, 0.50, [1.0, 0.95, 0.68, 0.80]),
+        3031 => (0.34, 0.42, [0.85, 0.74, 0.58, 0.62]),
+        // Hoodlum shooter / balloon attack flash & impact marker
+        3500 => (0.32, 0.30, [1.0, 0.85, 0.60, 0.78]),
         // Smoke / dust / impact / plum splash / sleep Zs
         10013 | 10017 | 10018 => (0.35, 0.45, [0.95, 0.92, 0.85, 0.8]),
         // Ambient dust / fireflies / powerup pickup bursts (`YAM_mPowerz`, `intro_15`, etc.)
@@ -1580,5 +1694,29 @@ mod tests {
         // Expires cleanly once launches stop.
         e.update(0.1);
         assert!(e.beams.is_empty());
+    }
+
+    #[test]
+    fn controller_beams_and_throttled_ambient_ago_kinds_are_handled() {
+        let mut e = Effects::default();
+        // Global/camera/weather controllers allocate handles without spawning stray billboards.
+        for kind in [175, 1242, 2031, 2033, 3001, 3003, 3005, 3006, 3007, 3299, 4608, 5000, 5005, 5012, 5013] {
+            assert!(e.launch(kind, Vec3::ZERO, Vec3::ZERO, None, 1.0), "controller kind {kind} should be handled");
+            let h = e.last_handle;
+            e.reinit(h, kind, Vec3::ZERO, Vec3::ZERO, None, 1.0);
+        }
+        assert!(e.particles.is_empty(), "controller AGOs must never spawn stray 3D billboards");
+        assert!(e.beams.is_empty());
+
+        // Reflux/storm lightning (2025) & Teensy ghost beam (2022) emit 3D beams when endpoints differ.
+        assert!(e.launch(2025, Vec3::new(0.0, 0.0, 10.0), Vec3::new(4.0, 0.0, 0.0), None, 1.5));
+        assert!(e.launch(2022, Vec3::new(1.0, 0.0, 2.0), Vec3::new(6.0, 0.0, 2.0), None, 1.0));
+        assert_eq!(e.beams.len(), 2);
+
+        // Continuous fairy motes (3014) throttle per emitter instead of flooding the particle pool.
+        for _ in 0..20 {
+            assert!(e.launch(3014, Vec3::new(10.0, 5.0, 3.0), Vec3::ZERO, None, 1.0));
+        }
+        assert_eq!(e.particles.iter().filter(|p| p.kind == 3014).count(), 1);
     }
 }

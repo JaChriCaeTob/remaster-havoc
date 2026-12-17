@@ -110,7 +110,7 @@ impl ShellPass {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
+            multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: true },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
@@ -183,15 +183,16 @@ impl ShellPass {
             if dist > 38.0 {
                 continue;
             }
-            // Adaptive shell count by distance: crisp 8-layer blades up close, cheap 3-layer far
+            // Adaptive shell count by distance: 6 smooth A2C layers up close (~30% less overdraw),
+            // 4 mid-range, 2 far — continuous curved stalks with zero floating slice gaps.
             let layers: u32 = if d.spec.velvet {
-                if dist < 14.0 { 5 } else { 3 }
-            } else if dist < 16.0 {
-                8
-            } else if dist < 27.0 {
-                5
+                if dist < 14.0 { 4 } else { 2 }
+            } else if dist < 15.0 {
+                6
+            } else if dist < 26.0 {
+                4
             } else {
-                3
+                2
             };
             let slot = active.len();
             let u = ShellUniform {

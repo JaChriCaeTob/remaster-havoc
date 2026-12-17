@@ -1,11 +1,14 @@
-//! Screen-space ambient occlusion (SSAO), screen-space contact shadows, and
-//! glossy floor screen-space reflections (SSR) over the opaque scene depth buffer.
+//! Screen-space ambient occlusion (SSAO), screen-space contact shadows,
+//! 1-bounce screen-space global illumination (SSGI), and glossy floor
+//! screen-space reflections (SSR) over the opaque scene depth buffer.
 //!
 //! Runs right after the opaque pass and before blended/crystal/water passes:
 //! 1. Half-resolution 12-tap hemisphere SSAO + 6-step contact shadow march (`R8Unorm`).
-//! 2. Full-resolution 3×3 bilateral AO+contact composite onto `scene_color`
-//!    (resolving into `opaque_resolved` when SSR or crystals need the backdrop).
-//! 3. Optional half-resolution upward-floor-gated SSR (`Rgba16Float`) + 3×3 bilateral
+//! 2. Full-resolution 3×3 bilateral AO+contact composite onto `scene_color`,
+//!    resolving into `opaque_resolved` (zero extra copy) for SSGI, SSR, and crystals.
+//! 3. Half-resolution 8-tap 1-bounce diffuse SSGI (`Rgba16Float`, reusing the shared
+//!    half-res HDR target for zero extra VRAM) + 3×3 bilateral additive composite.
+//! 4. Optional half-resolution upward-floor-gated SSR (`Rgba16Float`) + 3×3 bilateral
 //!    composite onto `scene_color` (zero raymarch cost on walls/ceilings/characters/sky).
 
 use egui_wgpu::wgpu;
@@ -38,17 +41,23 @@ struct AoUniform {
 
 struct Target {
     size: (u32, u32),
+    targets_gen: u64,
     ao_view: wgpu::TextureView,
+    gi_view: wgpu::TextureView,
     ssr_view: wgpu::TextureView,
+    depth_group: wgpu::BindGroup,
+    bg_group: wgpu::BindGroup,
+    composite_group: wgpu::BindGroup,
 }
 
 pub struct AoPass {
     depth_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
+    composite_tex_layout: wgpu::BindGroupLayout,
     ao_pipeline: wgpu::RenderPipeline,
-    composite_pipeline: wgpu::RenderPipeline,
+    ssgi_pipeline: wgpu::RenderPipeline,
     ssr_pipeline: wgpu::RenderPipeline,
-    ssr_composite_pipeline: wgpu::RenderPipeline,
+    combined_composite_pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     target: Option<Target>,
@@ -97,6 +106,36 @@ impl AoPass {
             ],
         });
 
+        let composite_tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ssao+ssgi+ssr composite tex"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+            ],
+        });
+
         let ao_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ssao"),
             bind_group_layouts: &[Some(&depth_layout)],
@@ -120,26 +159,23 @@ impl AoPass {
         });
 
         let dual_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ssao/ssr composite"),
+            label: Some("ssgi/ssr half"),
             bind_group_layouts: &[Some(&depth_layout), Some(&tex_layout)],
             immediate_size: 0,
         });
-        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ssao composite"),
+
+        let ssgi_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ssgi half"),
             layout: Some(&dual_pipe_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
-            multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
+            multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_composite"),
+                entry_point: Some("fs_ssgi"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::COLOR,
-                })],
+                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
             cache: None,
@@ -162,16 +198,21 @@ impl AoPass {
             cache: None,
         });
 
-        let ssr_composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ssr composite"),
-            layout: Some(&dual_pipe_layout),
+        let combined_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ssao+ssgi+ssr composite"),
+            bind_group_layouts: &[Some(&depth_layout), Some(&composite_tex_layout)],
+            immediate_size: 0,
+        });
+        let combined_composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ssao+ssgi+ssr composite"),
+            layout: Some(&combined_pipe_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_ssr_composite"),
+                entry_point: Some("fs_combined_composite"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: color_format,
@@ -198,7 +239,18 @@ impl AoPass {
             ..Default::default()
         });
 
-        AoPass { depth_layout, tex_layout, ao_pipeline, composite_pipeline, ssr_pipeline, ssr_composite_pipeline, uniform, sampler, target: None }
+        AoPass {
+            depth_layout,
+            tex_layout,
+            composite_tex_layout,
+            ao_pipeline,
+            ssgi_pipeline,
+            ssr_pipeline,
+            combined_composite_pipeline,
+            uniform,
+            sampler,
+            target: None,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -214,35 +266,55 @@ impl AoPass {
         scene_depth: &wgpu::TextureView,
         scene_color: &wgpu::TextureView,
         opaque_resolved: &wgpu::TextureView,
+        targets_gen: u64,
         need_opaque_resolve: bool,
     ) {
         let half = ((size.0 / 2).max(1), (size.1 / 2).max(1));
-        if self.target.as_ref().is_none_or(|t| t.size != half) {
-            let ao_view = device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("ssao half"),
-                    size: wgpu::Extent3d { width: half.0, height: half.1, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::R8Unorm,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default());
-            let ssr_view = device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("ssr half"),
-                    size: wgpu::Extent3d { width: half.0, height: half.1, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: HDR_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default());
-            self.target = Some(Target { size: half, ao_view, ssr_view });
+        if self.target.as_ref().is_none_or(|t| t.size != half || t.targets_gen != targets_gen) {
+            let make_half = |label, format| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d { width: half.0, height: half.1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            };
+            let ao_view = make_half("ssao half", wgpu::TextureFormat::R8Unorm);
+            let gi_view = make_half("ssgi half", HDR_FORMAT);
+            let ssr_view = make_half("ssr half", HDR_FORMAT);
+            let depth_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ssao depth"),
+                layout: &self.depth_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
+                ],
+            });
+            let bg_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ssgi/ssr scene bg"),
+                layout: &self.tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(opaque_resolved) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            });
+            let composite_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ssao+ssgi+ssr composite"),
+                layout: &self.composite_tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&ao_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&gi_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&ssr_view) },
+                ],
+            });
+            self.target = Some(Target { size: half, targets_gen, ao_view, gi_view, ssr_view, depth_group, bg_group, composite_group });
         }
 
         let run_ssr = ssr_strength > 0.01;
@@ -258,15 +330,6 @@ impl AoPass {
             ssr: [ssr_strength, camera.time[2], camera.time[3], camera.time[0]],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
-
-        let depth_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ssao depth"),
-            layout: &self.depth_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
-            ],
-        });
 
         let target = self.target.as_ref().unwrap();
         // 1. Half-res SSAO + Screen-Space Contact Shadows
@@ -285,27 +348,60 @@ impl AoPass {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.ao_pipeline);
-            pass.set_bind_group(0, &depth_group, &[]);
+            pass.set_bind_group(0, &target.depth_group, &[]);
             pass.draw(0..3, 0..1);
         }
 
-        let ao_tex_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ssao tex"),
-            layout: &self.tex_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&target.ao_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        });
-
-        // 2. Full-res AO+contact composite onto scene_color; resolve into opaque_resolved if SSR or crystals read it.
+        // 2. Half-res 1-bounce diffuse SSGI (reads opaque_resolved directly from the opaque pass)
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ssao composite"),
+                label: Some("ssgi half"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.gi_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.ssgi_pipeline);
+            pass.set_bind_group(0, &target.depth_group, &[]);
+            pass.set_bind_group(1, &target.bg_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 3. Optional half-res Glossy Floor SSR
+        if run_ssr {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ssr half"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.ssr_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.ssr_pipeline);
+            pass.set_bind_group(0, &target.depth_group, &[]);
+            pass.set_bind_group(1, &target.bg_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 4. Single unified full-res bilateral composite (AO + SSGI + SSR in one 4× MSAA pass)
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ssao+ssgi+ssr composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: scene_color,
                     depth_slice: None,
-                    resolve_target: (run_ssr || need_opaque_resolve).then_some(opaque_resolved),
+                    resolve_target: need_opaque_resolve.then_some(opaque_resolved),
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
@@ -313,69 +409,10 @@ impl AoPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.composite_pipeline);
-            pass.set_bind_group(0, &depth_group, &[]);
-            pass.set_bind_group(1, &ao_tex_group, &[]);
+            pass.set_pipeline(&self.combined_composite_pipeline);
+            pass.set_bind_group(0, &target.depth_group, &[]);
+            pass.set_bind_group(1, &target.composite_group, &[]);
             pass.draw(0..3, 0..1);
-        }
-
-        // 3. Optional half-res Glossy Floor SSR + bilateral composite
-        if run_ssr {
-            let bg_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ssr scene bg"),
-                layout: &self.tex_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(opaque_resolved) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                ],
-            });
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("ssr half"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target.ssr_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.ssr_pipeline);
-                pass.set_bind_group(0, &depth_group, &[]);
-                pass.set_bind_group(1, &bg_group, &[]);
-                pass.draw(0..3, 0..1);
-            }
-
-            let ssr_tex_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ssr tex"),
-                layout: &self.tex_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&target.ssr_view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                ],
-            });
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("ssr composite"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: scene_color,
-                        depth_slice: None,
-                        resolve_target: need_opaque_resolve.then_some(opaque_resolved),
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.ssr_composite_pipeline);
-                pass.set_bind_group(0, &depth_group, &[]);
-                pass.set_bind_group(1, &ssr_tex_group, &[]);
-                pass.draw(0..3, 0..1);
-            }
         }
     }
 }

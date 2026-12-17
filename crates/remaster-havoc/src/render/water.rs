@@ -95,6 +95,8 @@ pub struct Water {
     sampler: wgpu::Sampler,
     ripples: Ripples,
     reflection: Option<Reflection>,
+    refl_gen: u64,
+    cached_bg: Option<(u64, u64, usize, wgpu::BindGroup)>,
     /// Whether the reflection target holds this frame's reflection.
     reflected: bool,
     format: wgpu::TextureFormat,
@@ -192,7 +194,7 @@ impl Water {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Water { layout, pipelines, uniform, sampler, ripples: Ripples::new(device), reflection: None, reflected: false, format }
+        Water { layout, pipelines, uniform, sampler, ripples: Ripples::new(device), reflection: None, refl_gen: 0, cached_bg: None, reflected: false, format }
     }
 
     pub fn pipeline(&self, cull: bool) -> &wgpu::RenderPipeline {
@@ -204,15 +206,21 @@ impl Water {
         self.ripples.simulate(device, queue, encoder, input);
     }
 
-    /// The target to render this frame's reflection into, the screen's size:
-    /// colour (multisampled), its resolve, depth.
-    pub fn reflection_target(&mut self, device: &wgpu::Device, size: (u32, u32)) -> (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView) {
-        if self.reflection.as_ref().is_none_or(|r| r.size != size) {
+    /// The target to render this frame's reflection into: half-resolution for
+    /// rippled water (saves 75% reflection VRAM & fragment bandwidth) or full
+    /// resolution for razor-sharp planar solid mirrors (`Flash_30`).
+    pub fn reflection_target(&mut self, device: &wgpu::Device, size: (u32, u32), full_res: bool) -> (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView) {
+        let target_size = if full_res {
+            size
+        } else {
+            ((size.0 / 2).max(1), (size.1 / 2).max(1))
+        };
+        if self.reflection.as_ref().is_none_or(|r| r.size != target_size) {
             let make = |format, samples, usage, label| {
                 device
                     .create_texture(&wgpu::TextureDescriptor {
                         label: Some(label),
-                        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                        size: wgpu::Extent3d { width: target_size.0, height: target_size.1, depth_or_array_layers: 1 },
                         mip_level_count: 1,
                         sample_count: samples,
                         dimension: wgpu::TextureDimension::D2,
@@ -224,11 +232,12 @@ impl Water {
             };
             let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
             self.reflection = Some(Reflection {
-                size,
+                size: target_size,
                 color: make(self.format, SAMPLES, attachment, "reflection"),
                 resolved: make(self.format, 1, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "reflection resolved"),
                 depth: make(DEPTH_FORMAT, SAMPLES, attachment, "reflection depth"),
             });
+            self.refl_gen = self.refl_gen.wrapping_add(1);
         }
         self.reflected = true;
         let r = self.reflection.as_ref().unwrap();
@@ -239,8 +248,9 @@ impl Water {
         self.reflected = false;
     }
 
-    /// The bind group for drawing water this frame.
-    pub fn bind_group(
+    /// Prepares and caches the bind group for drawing water this frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_bind_group(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -248,7 +258,8 @@ impl Water {
         plane: Option<(Vec3, f32)>,
         size: (u32, u32),
         scene_depth: &wgpu::TextureView,
-    ) -> wgpu::BindGroup {
+        targets_gen: u64,
+    ) {
         let view_proj = Mat4::from_cols_array_2d(&camera.view_proj);
         let field = self.ripples.field_rect();
         let reflect_plane = match plane.filter(|_| self.reflected) {
@@ -264,21 +275,29 @@ impl Water {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         if self.reflection.is_none() {
             // a placeholder, so the layout is always satisfied
-            self.reflection_target(device, (2, 2));
+            self.reflection_target(device, (2, 2), true);
             self.reflected = false;
         }
-        let reflection = &self.reflection.as_ref().unwrap().resolved;
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("water"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(reflection) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.ripples.textures[self.ripples.current]) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        })
+        let key = (targets_gen, self.refl_gen, self.ripples.current);
+        if self.cached_bg.as_ref().is_none_or(|(tg, rg, rc, _)| (*tg, *rg, *rc) != key) {
+            let reflection = &self.reflection.as_ref().unwrap().resolved;
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("water"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(reflection) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.ripples.textures[self.ripples.current]) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            });
+            self.cached_bg = Some((key.0, key.1, key.2, bg));
+        }
+    }
+
+    pub fn active_bind_group(&self) -> Option<&wgpu::BindGroup> {
+        self.cached_bg.as_ref().map(|(_, _, _, bg)| bg)
     }
 }
 

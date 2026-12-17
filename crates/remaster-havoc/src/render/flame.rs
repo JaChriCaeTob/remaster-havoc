@@ -73,6 +73,7 @@ pub struct FlamePass {
     cube_buffer: wgpu::Buffer,
     instance_buffer: Option<wgpu::Buffer>,
     instance_capacity: usize,
+    cached_scene_bg: Option<(u64, wgpu::BindGroup)>,
 }
 
 impl FlamePass {
@@ -185,10 +186,20 @@ impl FlamePass {
             contents: bytemuck::cast_slice(&cube_verts),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        Self { pipeline, pipeline_bg, scene_layout, scene_buffer, cube_buffer, instance_buffer: None, instance_capacity: 0 }
+        Self {
+            pipeline,
+            pipeline_bg,
+            scene_layout,
+            scene_buffer,
+            cube_buffer,
+            instance_buffer: None,
+            instance_capacity: 0,
+            cached_scene_bg: None,
+        }
     }
 
-    /// Uploads visible flames and builds the scene bind group for this frame.
+    /// Uploads visible flames and ensures the cached scene bind group is current.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -196,8 +207,9 @@ impl FlamePass {
         camera: &CameraUniform,
         size: (u32, u32),
         depth: &wgpu::TextureView,
+        targets_gen: u64,
         flames: &[FlameInstance],
-    ) -> Option<(wgpu::BindGroup, u32)> {
+    ) -> Option<u32> {
         if flames.is_empty() {
             return None;
         }
@@ -227,23 +239,26 @@ impl FlamePass {
         }
         queue.write_buffer(self.instance_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&gpu));
 
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("flame scene"),
-            layout: &self.scene_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.scene_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
-            ],
-        });
-        Some((group, gpu.len() as u32))
+        if self.cached_scene_bg.as_ref().is_none_or(|(g, _)| *g != targets_gen) {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("flame scene"),
+                layout: &self.scene_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.scene_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+                ],
+            });
+            self.cached_scene_bg = Some((targets_gen, group));
+        }
+        Some(gpu.len() as u32)
     }
 
-    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, camera_group: &'a wgpu::BindGroup, scene_group: &'a wgpu::BindGroup, count: u32) {
-        self.draw_with(&self.pipeline, pass, camera_group, scene_group, count);
+    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, camera_group: &'a wgpu::BindGroup, count: u32) {
+        self.draw_with(&self.pipeline, pass, camera_group, count);
     }
 
-    pub fn draw_bg<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, camera_group: &'a wgpu::BindGroup, scene_group: &'a wgpu::BindGroup, count: u32) {
-        self.draw_with(&self.pipeline_bg, pass, camera_group, scene_group, count);
+    pub fn draw_bg<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, camera_group: &'a wgpu::BindGroup, count: u32) {
+        self.draw_with(&self.pipeline_bg, pass, camera_group, count);
     }
 
     fn draw_with<'a>(
@@ -251,10 +266,10 @@ impl FlamePass {
         pipeline: &'a wgpu::RenderPipeline,
         pass: &mut wgpu::RenderPass<'a>,
         camera_group: &'a wgpu::BindGroup,
-        scene_group: &'a wgpu::BindGroup,
         count: u32,
     ) {
         let Some(instances) = self.instance_buffer.as_ref() else { return };
+        let Some((_, scene_group)) = self.cached_scene_bg.as_ref() else { return };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, camera_group, &[]);
         pass.set_bind_group(1, scene_group, &[]);

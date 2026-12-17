@@ -52,7 +52,15 @@ struct Mip {
 
 struct Chain {
     full_size: (u32, u32),
+    targets_gen: u64,
     mips: Vec<Mip>,
+    ldr_view: wgpu::TextureView,
+    bright_group: wgpu::BindGroup,
+    down_groups: Vec<wgpu::BindGroup>,
+    up_groups: Vec<wgpu::BindGroup>,
+    tonemap_src_group: wgpu::BindGroup,
+    bloom_group: wgpu::BindGroup,
+    fxaa_group: wgpu::BindGroup,
 }
 
 pub struct PostPass {
@@ -62,6 +70,8 @@ pub struct PostPass {
     down_pipeline: wgpu::RenderPipeline,
     up_pipeline: wgpu::RenderPipeline,
     tonemap_pipeline: wgpu::RenderPipeline,
+    tonemap_ldr_pipeline: wgpu::RenderPipeline,
+    fxaa_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     /// Per-pass uniform buffers so queued draws within one command buffer do
     /// not overwrite each other's parameters before execution.
@@ -166,7 +176,9 @@ impl PostPass {
         let bright_pipeline = make_pipe("post bright", &single_layout, "fs_bright", HDR_FORMAT, None);
         let down_pipeline = make_pipe("post down", &single_layout, "fs_down", HDR_FORMAT, None);
         let up_pipeline = make_pipe("post up", &single_layout, "fs_up", HDR_FORMAT, additive);
-        let tonemap_pipeline = make_pipe("post tonemap", &composite_layout, "fs_tonemap", surface_format, None);
+        let tonemap_pipeline = make_pipe("post tonemap classic", &composite_layout, "fs_tonemap", surface_format, None);
+        let tonemap_ldr_pipeline = make_pipe("post tonemap ldr", &composite_layout, "fs_tonemap", wgpu::TextureFormat::Rgba8Unorm, None);
+        let fxaa_pipeline = make_pipe("post fxaa", &single_layout, "fs_fxaa", surface_format, None);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("post linear"),
@@ -200,6 +212,8 @@ impl PostPass {
             down_pipeline,
             up_pipeline,
             tonemap_pipeline,
+            tonemap_ldr_pipeline,
+            fxaa_pipeline,
             sampler,
             bright_u: make_u("post bright u"),
             down_u: (0..MIPS - 1).map(|_| make_u("post down u")).collect(),
@@ -210,12 +224,20 @@ impl PostPass {
         }
     }
 
-    fn ensure_chain(&mut self, device: &wgpu::Device, size: (u32, u32)) {
-        if self.chain.as_ref().is_some_and(|c| c.full_size == size) {
+    fn ensure_chain(
+        &mut self,
+        device: &wgpu::Device,
+        size: (u32, u32),
+        scene_depth: &wgpu::TextureView,
+        hdr_scene: &wgpu::TextureView,
+        targets_gen: u64,
+    ) {
+        if self.chain.as_ref().is_some_and(|c| c.full_size == size && c.targets_gen == targets_gen) {
             return;
         }
         let mut mips = Vec::with_capacity(MIPS);
-        let (mut w, mut h) = (size.0, size.1);
+        // Start the Kawase bloom pyramid at quarter-res (4× fewer bloom pixels & softer halos)
+        let (mut w, mut h) = ((size.0 / 2).max(1), (size.1 / 2).max(1));
         for i in 0..MIPS {
             w = (w / 2).max(1);
             h = (h / 2).max(1);
@@ -233,7 +255,44 @@ impl PostPass {
                 .create_view(&Default::default());
             mips.push(Mip { size: (w, h), view });
         }
-        self.chain = Some(Chain { full_size: size, mips });
+        let ldr_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("post tonemap ldr"),
+                size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let bright_group = self.src_group(device, &self.bright_u, hdr_scene);
+        let down_groups: Vec<_> = (0..MIPS - 1).map(|i| self.src_group(device, &self.down_u[i], &mips[i].view)).collect();
+        let up_groups: Vec<_> = (0..MIPS - 1).map(|i| self.src_group(device, &self.up_u[i], &mips[i + 1].view)).collect();
+        let tonemap_src_group = self.src_group(device, &self.tonemap_u, hdr_scene);
+        let fxaa_group = self.src_group(device, &self.tonemap_u, &ldr_view);
+        let bloom_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post bloom"),
+            layout: &self.bloom_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&mips[0].view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
+                wgpu::BindGroupEntry { binding: 2, resource: self.extras_u.as_entire_binding() },
+            ],
+        });
+        self.chain = Some(Chain {
+            full_size: size,
+            targets_gen,
+            mips,
+            ldr_view,
+            bright_group,
+            down_groups,
+            up_groups,
+            tonemap_src_group,
+            bloom_group,
+            fxaa_group,
+        });
     }
 
     fn src_group(&self, device: &wgpu::Device, uniform: &wgpu::Buffer, tex: &wgpu::TextureView) -> wgpu::BindGroup {
@@ -258,19 +317,20 @@ impl PostPass {
         camera: &CameraUniform,
         scene_depth: &wgpu::TextureView,
         hdr_scene: &wgpu::TextureView,
+        targets_gen: u64,
         target: &wgpu::TextureView,
         modern: bool,
         overrides: PostOverrides,
         heat_emitters: &[[f32; 4]],
     ) {
-        self.ensure_chain(device, size);
-        let mips = &self.chain.as_ref().unwrap().mips;
+        self.ensure_chain(device, size, scene_depth, hdr_scene, targets_gen);
+        let chain = self.chain.as_ref().unwrap();
+        let mips = &chain.mips;
 
         if modern {
             // 1. Bright-pass extraction into mip 0
             let u = PostUniform { params: [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0] };
             queue.write_buffer(&self.bright_u, 0, bytemuck::bytes_of(&u));
-            let group = self.src_group(device, &self.bright_u, hdr_scene);
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("bloom bright"),
@@ -286,7 +346,7 @@ impl PostPass {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.bright_pipeline);
-                pass.set_bind_group(0, &group, &[]);
+                pass.set_bind_group(0, &chain.bright_group, &[]);
                 pass.draw(0..3, 0..1);
             }
 
@@ -295,7 +355,6 @@ impl PostPass {
                 let (sw, sh) = mips[i].size;
                 let u = PostUniform { params: [1.0 / sw as f32, 1.0 / sh as f32, 0.0, 1.0] };
                 queue.write_buffer(&self.down_u[i], 0, bytemuck::bytes_of(&u));
-                let group = self.src_group(device, &self.down_u[i], &mips[i].view);
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("bloom down"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -310,7 +369,7 @@ impl PostPass {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.down_pipeline);
-                pass.set_bind_group(0, &group, &[]);
+                pass.set_bind_group(0, &chain.down_groups[i], &[]);
                 pass.draw(0..3, 0..1);
             }
 
@@ -319,7 +378,6 @@ impl PostPass {
                 let (sw, sh) = mips[i + 1].size;
                 let u = PostUniform { params: [1.0 / sw as f32, 1.0 / sh as f32, FILTER_RADIUS, 1.0] };
                 queue.write_buffer(&self.up_u[i], 0, bytemuck::bytes_of(&u));
-                let group = self.src_group(device, &self.up_u[i], &mips[i + 1].view);
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("bloom up"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -334,7 +392,7 @@ impl PostPass {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.up_pipeline);
-                pass.set_bind_group(0, &group, &[]);
+                pass.set_bind_group(0, &chain.up_groups[i], &[]);
                 pass.draw(0..3, 0..1);
             }
         }
@@ -366,33 +424,63 @@ impl PostPass {
         };
         queue.write_buffer(&self.extras_u, 0, bytemuck::bytes_of(&extras));
 
-        let src_group = self.src_group(device, &self.tonemap_u, hdr_scene);
-        let bloom_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("post bloom"),
-            layout: &self.bloom_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&mips[0].view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
-                wgpu::BindGroupEntry { binding: 2, resource: self.extras_u.as_entire_binding() },
-            ],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("tonemap"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.tonemap_pipeline);
-        pass.set_bind_group(0, &src_group, &[]);
-        pass.set_bind_group(1, &bloom_group, &[]);
-        pass.draw(0..3, 0..1);
+        if modern {
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("tonemap ldr"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &chain.ldr_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.tonemap_ldr_pipeline);
+                pass.set_bind_group(0, &chain.tonemap_src_group, &[]);
+                pass.set_bind_group(1, &chain.bloom_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("fxaa"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.fxaa_pipeline);
+                pass.set_bind_group(0, &chain.fxaa_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        } else {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tonemap classic"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.tonemap_pipeline);
+            pass.set_bind_group(0, &chain.tonemap_src_group, &[]);
+            pass.set_bind_group(1, &chain.bloom_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 }
 

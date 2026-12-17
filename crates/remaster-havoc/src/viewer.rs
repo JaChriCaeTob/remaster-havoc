@@ -24,7 +24,7 @@ use r3_data::level::sector::Sector;
 use r3_data::level::Level;
 
 use crate::assets::Assets;
-use crate::audio::AudioEngine;
+use crate::audio::{AudioEngine, AudioEnvironment};
 use crate::climate::Climates;
 use crate::data::GameData;
 use crate::modern::ModernMaterials;
@@ -506,8 +506,11 @@ impl LevelView {
             if !still_skippable {
                 self.skipping_cutscene = false;
             }
+            let listener_underwater = scene.modern() && scene.is_point_underwater(self.camera.position);
+            let env_audio = AudioEnvironment::for_level(&self.name, listener_underwater, scene.modern());
             if let (Some(audio), Some(world)) = (&mut self.audio, scene.world_mut()) {
                 audio.set_user_settings(audio_settings);
+                audio.set_environment(env_audio);
                 audio.update(world, self.camera.position, self.camera.right(), self.skipping_cutscene);
             }
             if let Some(world) = scene.world_mut() {
@@ -1280,7 +1283,13 @@ fn load(
         None => TextureLookup { source: None, images: None },
     };
     let modern = ModernMaterials::load(&assets.rework.materials_file());
-    let mut data = LevelSceneData::build(&level, &geo, &modern, &mut resolve);
+    let mesh_rework = crate::rework_mesh::MeshReworkIndex::scan(&assets.rework.meshes_dir());
+    if !mesh_rework.is_empty() {
+        log::info!("{}: loaded {} reworked mesh override(s) from {}", level.name, mesh_rework.len(), assets.rework.meshes_dir().display());
+    }
+    let mut data = LevelSceneData::build_with_rework(&level, &geo, &modern, &mesh_rework, &mut resolve);
+    // Free raw CPA static geometry before reading characters & AI scripts to lower peak load RAM.
+    drop(geo);
     let characters = Characters::read(&level).map_err(|e| e.to_string())?;
     // the scripts that drive the characters; without them the characters just play their animations
     data.world = match Ai::read(&level) {
@@ -1327,7 +1336,7 @@ fn load(
             rgba,
         });
     }
-    let characters = CharacterSceneData::build(&level, characters, &mut data, &modern, &mut resolve);
+    let characters = CharacterSceneData::build_with_rework(&level, characters, &mut data, &modern, &mesh_rework, &mut resolve);
     data.characters = characters;
     let sectors = Sector::read_all(&level.memory, &level.scene).map_err(|e| e.to_string())?;
     data.environment = Environment::new(&sectors);

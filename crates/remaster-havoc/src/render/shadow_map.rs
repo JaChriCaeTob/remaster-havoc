@@ -1,21 +1,34 @@
-//! The shadow map on the GPU: the depth texture characters are drawn into
-//! from the sun (see `shadow.rs`), and the group the level shader reads it by.
+//! Dual-cascade sun shadow maps on the GPU:
+//! 1. High-resolution character shadow map (`2048²`, fitted tightly around nearby characters).
+//! 2. Wide texel-snapped static world + wind-swaying foliage shadow cascade (`1024²`,
+//!    Modern mode only) so Clearleaf trees, arches, boulders, and scaffolds cast soft
+//!    dappled sun shadows across the terrain, grass, and characters.
 
 use egui_wgpu::wgpu;
+use glam::Vec3;
 
 use super::deform::DeformField;
-use super::shadow::{ShadowUniform, MAP_SIZE};
-use super::{level, Blend, LevelScene, DEPTH_FORMAT};
+use super::shadow::{fit_world, ShadowUniform, WorldShadowPassUniform, MAP_SIZE, WORLD_BOX_SIZE, WORLD_MAP_SIZE};
+use super::{level, Blend, CameraUniform, LevelScene, DEPTH_FORMAT};
 
 pub struct ShadowMap {
     view: wgpu::TextureView,
+    world_view: wgpu::TextureView,
     buffer: wgpu::Buffer,
-    /// The sun's camera, for the pass that draws into the map.
+    world_pass_buffer: wgpu::Buffer,
+    /// The sun's camera for the character shadow pass.
     pass_group: wgpu::BindGroup,
-    /// What the level shader binds (group 2: shadow map + terrain deformation heightfield).
+    /// The sun's camera for the static world + foliage shadow pass.
+    world_pass_group: wgpu::BindGroup,
+    /// What the level/shell/scatter shaders bind (group 2: shadow maps + deform field).
     pub receive_layout: wgpu::BindGroupLayout,
     receive_groups: [wgpu::BindGroup; 2],
     casters: Casters,
+    /// Cached scene ID & world shadow cascade matrix so static world depth only
+    /// re-renders when the texel-snapped cascade moves or on alternating wind frames.
+    last_world_scene: u64,
+    last_world_vp: [[f32; 4]; 4],
+    world_tick: u32,
 }
 
 /// The pipelines that draw casters into a depth map (the sun's and the
@@ -29,7 +42,12 @@ impl Casters {
     pub fn new(device: &wgpu::Device, camera_layout: &wgpu::BindGroupLayout, material_layout: &wgpu::BindGroupLayout) -> Casters {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shadow"), source: wgpu::ShaderSource::Wgsl(include_str!("shadow.wgsl").into()) });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadow"), bind_group_layouts: &[Some(camera_layout), Some(material_layout)], immediate_size: 0 });
-        let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2];
+        let attributes = [
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 12, shader_location: 1 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 28, shader_location: 2 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 52, shader_location: 5 },
+        ];
         let make = |cutout: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(if cutout { "shadow cutout" } else { "shadow opaque" }),
@@ -38,9 +56,13 @@ impl Casters {
                     module: &shader,
                     entry_point: Some("vs_shadow"),
                     compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<level::Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attributes })],
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<level::Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &attributes,
+                    })],
                 },
-                // no culling: both sides of a thin part block the light
+                // no culling: both sides of a thin part or leaf card block the light
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
@@ -74,20 +96,32 @@ impl ShadowMap {
         material_layout: &wgpu::BindGroupLayout,
         deform: &DeformField,
     ) -> ShadowMap {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("shadow map"),
-            size: wgpu::Extent3d { width: MAP_SIZE, height: MAP_SIZE, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
+        let make_depth = |label, sz| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: sz, height: sz, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: DEPTH_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let view = make_depth("shadow map", MAP_SIZE);
+        let world_view = make_depth("world shadow map", WORLD_MAP_SIZE);
+
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shadow uniform"),
             size: std::mem::size_of::<ShadowUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let world_pass_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("world shadow pass uniform"),
+            size: std::mem::size_of::<WorldShadowPassUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -95,6 +129,11 @@ impl ShadowMap {
             label: Some("shadow camera"),
             layout: camera_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+        });
+        let world_pass_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world shadow camera"),
+            layout: camera_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: world_pass_buffer.as_entire_binding() }],
         });
         let receive_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow receive"),
@@ -139,6 +178,12 @@ impl ShadowMap {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -161,30 +206,122 @@ impl ShadowMap {
                     wgpu::BindGroupEntry { binding: 3, resource: deform.info_buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&deform.views[idx]) },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&deform.sampler) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&world_view) },
                 ],
             })
         };
         let receive_groups = [make_receive(0), make_receive(1)];
 
         let casters = Casters::new(device, camera_layout, material_layout);
-        ShadowMap { view, buffer, pass_group, receive_layout, receive_groups, casters }
+        ShadowMap {
+            view,
+            world_view,
+            buffer,
+            world_pass_buffer,
+            pass_group,
+            world_pass_group,
+            receive_layout,
+            receive_groups,
+            casters,
+            last_world_scene: 0,
+            last_world_vp: [[0.0; 4]; 4],
+            world_tick: 0,
+        }
     }
 
     pub fn receive_group(&self, deform_idx: usize) -> &wgpu::BindGroup {
         &self.receive_groups[deform_idx & 1]
     }
 
-    /// Uploads this frame's shadow (or none) and draws the characters into the map.
-    pub fn render(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, scene: &LevelScene, time: f32) {
-        let Some(shadow) = &scene.shadow else {
-            queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&ShadowUniform::OFF));
-            return;
+    /// Uploads this frame's character + static world shadow uniforms and renders both depth maps.
+    pub fn render(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, scene: &LevelScene, camera: &CameraUniform, eye: Vec3, time: f32) {
+        let mut uniform = match &scene.shadow {
+            Some(shadow) if scene.dynamic_buffer.is_some() => shadow.fit.uniform,
+            _ => ShadowUniform::OFF,
         };
-        let Some(vertices) = scene.dynamic_buffer.as_ref() else {
-            queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&ShadowUniform::OFF));
-            return;
+
+        // 1. Fit & render static world + wind-swaying foliage cascade in Modern mode
+        let world_focus = scene.player().map(|(p, _, _)| p).unwrap_or(eye);
+        let world_sun = scene.sun_at(world_focus);
+        let world_fit = if scene.modern() && scene.shadows_enabled() {
+            fit_world(world_focus, world_sun)
+        } else {
+            None
         };
-        queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&shadow.fit.uniform));
+        if let Some((w_vp, w_params)) = world_fit {
+            uniform.world_view_proj = w_vp;
+            uniform.world_params = w_params;
+            if uniform.params[0] <= 0.0 {
+                uniform.sun = [world_sun.travel.x, world_sun.travel.y, world_sun.travel.z, w_params[3]];
+            }
+            self.world_tick = self.world_tick.wrapping_add(1);
+            let scene_id = scene.lights.id;
+            let wind_active = camera.wind.steady[3] > 0.5;
+            let moved = scene_id != self.last_world_scene || w_vp != self.last_world_vp;
+            // Re-render immediately whenever the level or snapped cascade box moves,
+            // and every 2nd frame when wind sways overhead canopies (~60-80 Hz smooth).
+            if moved || (wind_active && (self.world_tick & 1) == 0) {
+                self.last_world_scene = scene_id;
+                self.last_world_vp = w_vp;
+                let pass_u = WorldShadowPassUniform {
+                    view_proj: w_vp,
+                    params: [
+                        camera.wind.steady[0] * camera.wind.steady[2],
+                        camera.wind.steady[1] * camera.wind.steady[2],
+                        time,
+                        if wind_active { 1.0 } else { 0.0 },
+                    ],
+                };
+                queue.write_buffer(&self.world_pass_buffer, 0, bytemuck::bytes_of(&pass_u));
+
+                let vis = scene.visible_sectors(eye);
+                let max_r = WORLD_BOX_SIZE * 0.72;
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("world shadow map"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.world_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.world_pass_group, &[]);
+                pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
+                let mut current = None;
+                for d in scene.static_draw_slice() {
+                    if d.vertices.is_empty() || d.reflection_only || !matches!(d.blend, Blend::Opaque | Blend::Cutout) {
+                        continue;
+                    }
+                    if !scene.is_world_shadow_caster(d) {
+                        continue;
+                    }
+                    if let (Some(set), Some(sec)) = (&vis, d.sector) {
+                        if !set.contains(&sec) {
+                            continue;
+                        }
+                    }
+                    if world_focus.clamp(d.lo, d.hi).distance(world_focus) > max_r {
+                        continue;
+                    }
+                    let cutout = d.blend == Blend::Cutout;
+                    if current != Some(cutout) {
+                        pass.set_pipeline(self.casters.pipeline(cutout));
+                        current = Some(cutout);
+                    }
+                    pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                    pass.draw(d.vertices.clone(), 0..1);
+                }
+            }
+        }
+
+        queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&uniform));
+
+        // 2. Render near high-resolution character shadow cascade
+        let Some(shadow) = &scene.shadow else { return };
+        let Some(vertices) = scene.dynamic_buffer.as_ref() else { return };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("shadow map"),
             color_attachments: &[],

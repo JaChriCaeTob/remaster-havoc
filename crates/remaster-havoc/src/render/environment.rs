@@ -75,6 +75,14 @@ impl Environment {
             .max_by(|a, b| a.priority.cmp(&b.priority).then(center_dist_sq(b).total_cmp(&center_dist_sq(a))))
     }
 
+    /// True when `p` sits inside a sector in `vis`, or outside all non-virtual sectors.
+    pub fn is_point_visible(&self, vis: &HashSet<NodeId>, p: Vec3) -> bool {
+        match self.sector_at(p) {
+            Some(sec) => vis.contains(&sec.node),
+            None => true,
+        }
+    }
+
     /// Set of sector `NodeId`s visible from `eye` (optionally anchored to the
     /// nearby `player` position when the 3rd-person camera clips slightly outside
     /// a smaller enclosed interior sector's border, e.g. `Swamp_60` Sector 117 cellar).

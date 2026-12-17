@@ -14,7 +14,7 @@ use egui_wgpu::wgpu::util::DeviceExt;
 use glam::{Mat4, Vec3};
 
 use super::lights::{self, GpuLight, GridUniform, LevelLights, SlotsUniform, BAKED_SHARE, MAP_SIZE, MAX_SLOTS, STRENGTH};
-use super::shadow::ShadowUniform;
+use super::shadow::WorldShadowPassUniform;
 use super::shadow_map::Casters;
 use super::{Blend, LevelScene, DEPTH_FORMAT};
 
@@ -29,6 +29,8 @@ struct Slot {
     light: Option<u32>,
     /// The cache holds the level as this light sees it.
     ready: bool,
+    /// True when `live` differs from `cache` (characters were drawn or cache just rebuilt).
+    live_dirty: bool,
     faces: [Mat4; 6],
 }
 
@@ -118,7 +120,7 @@ impl LightPass {
             .map(|_| {
                 let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("light face"),
-                    size: std::mem::size_of::<ShadowUniform>() as u64,
+                    size: std::mem::size_of::<WorldShadowPassUniform>() as u64,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -130,7 +132,7 @@ impl LightPass {
                 Face { buffer, group }
             })
             .collect();
-        let slots = (0..MAX_SLOTS).map(|_| Slot { light: None, ready: false, faces: [Mat4::IDENTITY; 6] }).collect();
+        let slots = (0..MAX_SLOTS).map(|_| Slot { light: None, ready: false, live_dirty: true, faces: [Mat4::IDENTITY; 6] }).collect();
         LightPass {
             layout,
             cache,
@@ -156,6 +158,7 @@ impl LightPass {
             for s in &mut self.slots {
                 s.light = None;
                 s.ready = false;
+                s.live_dirty = true;
             }
         }
         // choose the lights; a slot beyond the wanted count stays empty
@@ -164,7 +167,7 @@ impl LightPass {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             let light = chosen.get(i).copied().flatten();
             if slot.light != light {
-                *slot = Slot { light, ready: false, faces: [Mat4::IDENTITY; 6] };
+                *slot = Slot { light, ready: false, live_dirty: true, faces: [Mat4::IDENTITY; 6] };
             }
         }
 
@@ -182,14 +185,12 @@ impl LightPass {
         // caches to the maps, and the characters over them
         let mut uniform = SlotsUniform::NONE;
         let static_draws = scene.static_draw_count();
-        for (i, slot) in self.slots.iter().enumerate() {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
             let (Some(light), true) = (slot.light, slot.ready) else { continue };
             uniform.slots[i] = [light as f32, 1.0, 0.0, 0.0];
             for (f, m) in slot.faces.iter().enumerate() {
                 uniform.faces[i * 6 + f] = m.to_cols_array_2d();
             }
-            let copy = |texture| wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: (i * 6) as u32 }, aspect: wgpu::TextureAspect::DepthOnly };
-            encoder.copy_texture_to_texture(copy(&self.cache), copy(&self.live), wgpu::Extent3d { width: MAP_SIZE, height: MAP_SIZE, depth_or_array_layers: 6 });
             let l = &scene.lights.cpu.lights[light as usize];
             let (position, far) = (l.position(), l.far());
             let casters: Vec<usize> = (static_draws..scene.draws.len())
@@ -198,7 +199,16 @@ impl LightPass {
                     matches!(draw.blend, Blend::Opaque | Blend::Cutout) && draw.center.distance(position) < far + CHARACTER_RADIUS
                 })
                 .collect();
-            let Some(buffer) = scene.dynamic_buffer.as_ref().filter(|_| !casters.is_empty()) else { continue };
+            let has_casters = !casters.is_empty() && scene.dynamic_buffer.is_some();
+            // Skip copying all 6 faces (6 MB/slot) when `live` already matches `cache`
+            // and no characters are within this light's radius.
+            if !has_casters && !slot.live_dirty {
+                continue;
+            }
+            let copy = |texture| wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: (i * 6) as u32 }, aspect: wgpu::TextureAspect::DepthOnly };
+            encoder.copy_texture_to_texture(copy(&self.cache), copy(&self.live), wgpu::Extent3d { width: MAP_SIZE, height: MAP_SIZE, depth_or_array_layers: 6 });
+            slot.live_dirty = has_casters;
+            let Some(buffer) = scene.dynamic_buffer.as_ref().filter(|_| has_casters) else { continue };
             for (f, m) in slot.faces.iter().enumerate() {
                 let visible: Vec<usize> = casters
                     .iter()
@@ -254,7 +264,7 @@ impl LightPass {
             .collect();
         for (f, m) in faces.iter().enumerate() {
             let face = &self.faces[i * 6 + f];
-            queue.write_buffer(&face.buffer, 0, bytemuck::bytes_of(&ShadowUniform { view_proj: m.to_cols_array_2d(), params: [0.0; 4], sun: [0.0, 0.0, -1.0, 1.0] }));
+            queue.write_buffer(&face.buffer, 0, bytemuck::bytes_of(&WorldShadowPassUniform { view_proj: m.to_cols_array_2d(), params: [0.0; 4] }));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("light shadow level"),
                 color_attachments: &[],
@@ -282,6 +292,7 @@ impl LightPass {
         }
         self.slots[i].faces = faces;
         self.slots[i].ready = true;
+        self.slots[i].live_dirty = true;
     }
 }
 

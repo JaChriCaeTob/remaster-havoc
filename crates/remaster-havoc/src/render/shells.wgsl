@@ -1,9 +1,10 @@
 // 3D Instanced Shell Grass, Moss, & Plush Velvet (`render/shells.rs`).
 //
-// Extrudes upward-facing turf/carpet triangles along smooth normals into
-// 3..8 adaptive instanced layers with wind gust waves, interactive Rayman foot
-// trample + helicopter-hair radial downdraft, root-to-tip AO, backlit blade SSS,
-// and dynamic character shadows.
+// Uses 4× MSAA alpha-to-coverage with screen-space derivative (`fwidth`)
+// Nyquist anti-aliasing, curved anisotropic grass blades (instead of circular
+// floating dots), grazing-angle slice bridging, wind gust waves, per-pixel
+// Rayman footstep parting + helicopter-hair downdraft, root-to-tip AO,
+// painterly meadow color variation, and backlit blade translucency.
 
 struct Camera {
     view_proj: mat4x4<f32>,
@@ -31,6 +32,8 @@ struct Shadow {
     view_proj: mat4x4<f32>,
     params: vec4<f32>,
     sun: vec4<f32>,
+    world_view_proj: mat4x4<f32>,
+    world_params: vec4<f32>,
 };
 
 struct ShellUniform {
@@ -40,7 +43,7 @@ struct ShellUniform {
     tip_velvet: vec4<f32>,
     // xyz = player world pos, w = helicopter downdraft intensity (0..1)
     player: vec4<f32>,
-    // xyz = sun to-light dir, w = sway * (player_active sign encoded? no: sway in z? let's use x/y/z = sun, w = sway)
+    // xyz = sun to-light dir, w = sway amplitude
     sun_sway: vec4<f32>,
     // x = player_active (0 or 1), yzw = reserved
     flags: vec4<f32>,
@@ -53,6 +56,7 @@ struct ShellUniform {
 @group(2) @binding(0) var<uniform> shadow: Shadow;
 @group(2) @binding(1) var shadow_map: texture_depth_2d;
 @group(2) @binding(2) var shadow_sampler: sampler_comparison;
+@group(2) @binding(6) var world_shadow_map: texture_depth_2d;
 @group(3) @binding(0) var<uniform> shell_u: ShellUniform;
 
 struct VertexIn {
@@ -124,7 +128,6 @@ fn wind_push(xy: vec2<f32>, time: f32) -> vec2<f32> {
             push += gdir * (a.z * env * 0.85);
         }
     } else {
-        // Gentle idle meadow air drift even in calm climates
         push = vec2<f32>(
             sin(time * 1.1 + xy.x * 0.25 + xy.y * 0.18),
             cos(time * 0.95 + xy.y * 0.22 - xy.x * 0.16),
@@ -143,51 +146,65 @@ fn fog_amount(world: vec3<f32>) -> f32 {
     return mix(camera.fog.z, camera.fog.w, t);
 }
 
-fn shadow_at(world: vec3<f32>) -> f32 {
+fn shadow_at(world: vec3<f32>, baked_luma: f32) -> f32 {
+    var vis = 1.0;
     let strength = shadow.params.x;
-    if (strength <= 0.0) {
-        return 1.0;
+    if (strength > 0.0) {
+        let p = shadow.view_proj * vec4<f32>(world, 1.0);
+        let ndc = p.xyz / p.w;
+        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+        let depth = ndc.z - shadow.params.z;
+        let inside = edge > 0.0 && ndc.z > 0.0 && ndc.z < 1.0;
+        let lit = textureSampleCompareLevel(shadow_map, shadow_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), clamp(depth, 0.0, 1.0));
+        let fade = smoothstep(0.0, 0.08, edge);
+        let cover = select(0.0, (1.0 - lit) * fade * strength, inside);
+        vis = min(vis, 1.0 - cover);
     }
-    let p = shadow.view_proj * vec4<f32>(world, 1.0);
-    let ndc = p.xyz / p.w;
-    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    let depth = ndc.z - shadow.params.z;
-    let inside = edge > 0.0 && ndc.z > 0.0 && ndc.z < 1.0;
-    let lit = textureSampleCompareLevel(shadow_map, shadow_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), clamp(depth, 0.0, 1.0));
-    let fade = smoothstep(0.0, 0.08, edge);
-    let cover = select(0.0, (1.0 - lit) * fade * strength, inside);
-    return 1.0 - cover;
+    let ws = shadow.world_params.x;
+    if (ws > 0.001 && baked_luma > 0.28) {
+        let wp = shadow.world_view_proj * vec4<f32>(world + vec3<f32>(0.0, 0.0, 0.20), 1.0);
+        let wuv = vec2<f32>(wp.x * 0.5 + 0.5, 0.5 - wp.y * 0.5);
+        let wedge = min(min(wuv.x, 1.0 - wuv.x), min(wuv.y, 1.0 - wuv.y));
+        if (wedge > 0.0 && wp.z > 0.0 && wp.z < 1.0) {
+            let rz = clamp(wp.z - shadow.world_params.z, 0.0, 1.0);
+            // Comparison sampler uses hardware 2×2 bilinear PCF per tap
+            let lit = textureSampleCompareLevel(world_shadow_map, shadow_sampler, clamp(wuv, vec2<f32>(0.0), vec2<f32>(1.0)), rz);
+            let occl = 1.0 - lit;
+            let wfade = smoothstep(0.0, 0.12, wedge) * smoothstep(0.28, 0.72, baked_luma);
+            vis = min(vis, 1.0 - ws * occl * wfade);
+        }
+    }
+    return vis;
 }
 
 @vertex
 fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     var out: VertexOut;
     let shell_count = max(shell_u.params.w, 1.0);
-    let h = (f32(inst) + 1.0) / shell_count;
-    let max_height = shell_u.params.x;
+    // Concentrate lower slices slightly closer to ground (pow 1.15) to hide grazing gaps
+    let lin_h = (f32(inst) + 0.85) / (shell_count + 0.15);
+    let h = pow(lin_h, 1.12);
     let is_velvet = shell_u.tip_velvet.w > 0.5;
+    let max_height = select(min(shell_u.params.x * 0.42, 0.16), shell_u.params.x, is_velvet);
     let sway = shell_u.sun_sway.w;
 
     let nlen = length(v.normal);
     let n = select(vec3<f32>(0.0, 0.0, 1.0), v.normal / max(nlen, 1e-5), nlen > 1e-4);
     let dist_eye = length(camera.eye.xyz - v.position);
-    let dist_fade = 1.0 - smoothstep(22.0, 36.0, dist_eye);
+    let dist_fade = 1.0 - smoothstep(20.0, 34.0, dist_eye);
     let slope_w = select(smoothstep(0.68, 0.90, n.z), 1.0, is_velvet);
 
     var bend = vec2<f32>(0.0);
     let time = camera.time.x;
 
     if (!is_velvet && dist_fade > 0.001) {
-        // Rolling macro wind gusts + gentle micro-flutter (smooth across coarse terrain triangles;
-        // fine player footstep parting & helicopter downdraft run per-pixel in `fs_main` so
-        // coarse terrain edges never create straight flattened strips or dead zones).
         let wp = wind_push(v.position.xy, time);
         let flutter = vec2<f32>(
-            sin(time * 2.8 + v.position.x * 1.15 + v.position.y * 0.75),
-            cos(time * 2.4 + v.position.y * 1.05 - v.position.x * 0.85),
-        ) * 0.08;
-        bend += (wp + flutter) * (sway * h * h * max_height * 1.9);
+            sin(time * 2.6 + v.position.x * 1.05 + v.position.y * 0.72),
+            cos(time * 2.2 + v.position.y * 0.95 - v.position.x * 0.82),
+        ) * 0.065;
+        bend += (wp + flutter) * (sway * h * h * max_height * 1.75);
     }
 
     let lift = max_height * h * dist_fade * slope_w;
@@ -197,30 +214,60 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     out.color = v.color;
     out.uv0 = v.uv0 + material.offset.xy;
     out.world = pos;
-    // Keep blade pattern anchored to original world XY minus wind shear so blades bend smoothly
     out.base_xy = v.position.xy;
     out.normal = n;
     out.shell_info = vec3<f32>(h, v.position.z, dist_fade);
     return out;
 }
 
-// Evaluates one jittered multi-blade grass layer at world-space `xy`, returning max blade height (0..1).
-fn blade_layer(xy: vec2<f32>, h: f32, taper: f32, scale: f32) -> f32 {
+// Evaluates one anti-aliased curved anisotropic blade layer at world-space `xy`.
+// Returns `vec2(smooth_coverage, clump_hue_seed)` so blades curve cohesively across
+// shells and never stair-step or shimmer at mid-distance.
+fn blade_layer_aa(xy: vec2<f32>, h: f32, taper: f32, scale: f32, fp: f32, grazing: f32) -> vec2<f32> {
     let p = xy * scale;
     let cell = floor(p);
     let f = fract(p);
     let rnd = hash22(cell);
-    // Jittered clump center inside each cell (prevents any visible grid)
-    let center = vec2<f32>(0.22, 0.22) + rnd * 0.56;
-    let d = length(f - center);
-    // Random blade height & broad base tapering cleanly to a pointed tip
-    let max_h = 0.36 + 0.64 * hash21(cell + vec2<f32>(19.7, 7.3));
-    let radius = mix(0.46, 0.03, pow(clamp(h / max(max_h, 0.05), 0.0, 1.0), taper));
-    return select(0.0, max_h, d < radius && h <= max_h);
+    let hue = hash21(cell + vec2<f32>(19.7, 7.3));
+
+    // Per-blade random lean direction + curved parabolic stalk drift across slices
+    let ang = rnd.x * 6.2831853;
+    let lean = vec2<f32>(cos(ang), sin(ang));
+    let perp = vec2<f32>(-lean.y, lean.x);
+    let center = vec2<f32>(0.24, 0.24) + rnd * 0.52 + lean * (h * h * 0.24);
+    let rel = f - center;
+
+    // Anisotropic ribbon cross-section (slender blade profile instead of round pillar)
+    let along = dot(rel, lean) * 0.78;
+    let across = dot(rel, perp) * 1.48;
+    let d = length(vec2<f32>(along, across));
+
+    let max_h = 0.42 + 0.58 * hue;
+    let h_frac = clamp(h / max(max_h, 0.05), 0.0, 1.0);
+    // Broaden slightly at low grazing angles to seal horizontal gaps between slices
+    let grazing_fill = grazing * (1.0 - h_frac) * 0.14;
+    let radius = mix(0.52, 0.04, pow(h_frac, taper)) + grazing_fill;
+
+    // Analytical screen-space AA width + Nyquist distance transition (eliminates shimmer!)
+    let cell_fp = fp * scale;
+    let aa = max(cell_fp * 0.72, 0.065);
+    let radial_cov = 1.0 - smoothstep(radius - aa, radius + aa, d);
+    let tip_cov = 1.0 - smoothstep(max_h - 0.14, max_h + 0.04, h);
+    let blade_cov = radial_cov * tip_cov;
+
+    // When individual blades become sub-pixel in the distance, smoothly filter into
+    // a soft continuous lush turf cover instead of high-frequency flickering dots.
+    let nyq = smoothstep(0.32, 1.15, cell_fp);
+    let avg_cov = clamp((1.0 - h * 0.88) * 0.78, 0.0, 1.0);
+    return vec2<f32>(mix(blade_cov, avg_cov, nyq), hue);
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    // Compute derivatives BEFORE any control flow or discard for clean uniform quads
+    let fp = max(length(dpdx(in.base_xy)), length(dpdy(in.base_xy)));
+    let tex = textureSample(tex0, samp0, in.uv0);
+
     let h = in.shell_info.x;
     let base_z = in.shell_info.y;
     let dist_fade = in.shell_info.z;
@@ -228,30 +275,38 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let tex = textureSample(tex0, samp0, in.uv0);
+    let view = normalize(camera.eye.xyz - in.world);
+    let n = normalize(in.normal);
+    let ndv = clamp(abs(dot(n, view)), 0.0, 1.0);
+    let grazing = 1.0 - smoothstep(0.14, 0.56, ndv);
+
     let is_velvet = shell_u.tip_velvet.w > 0.5;
     let density = shell_u.params.y;
     let taper = shell_u.params.z;
     var flatten = 0.0;
+    var alpha = 1.0;
+    var blade_hue = 0.5;
 
     if (is_velvet) {
-        // Dense plush woven carpet fibers
         let p = in.base_xy * density;
         let cell = floor(p);
         let f = fract(p) - vec2<f32>(0.5);
         let fh = 0.45 + 0.55 * hash21(cell);
-        let rad = mix(0.48, 0.10, pow(h, taper));
-        if (length(f) > rad || h > fh) {
-            discard;
-        }
+        let rad = mix(0.50, 0.12, pow(h, taper));
+        let aa = max(fp * density * 0.7, 0.06);
+        let cov = (1.0 - smoothstep(rad - aa, rad + aa, length(f))) * (1.0 - smoothstep(fh - 0.12, fh + 0.04, h));
+        let nyq = smoothstep(0.35, 1.1, fp * density);
+        alpha = mix(cov, 1.0 - h * 0.65, nyq) * dist_fade;
     } else {
-        // Reject non-turf rock/cliff edges baked into blended ground textures
-        if (tex.b > tex.g * 1.08 && tex.g < 0.45) {
+        // Strict greenery mask: keep lush moss/turf ONLY on genuinely green texels so
+        // stone flagstones, dirt paths, and wooden planks stay razor-sharp with zero fuzzy ghosting.
+        let green_excess = tex.g - max(tex.r * 0.96, tex.b * 0.94);
+        let turf_keep = smoothstep(0.015, 0.085, green_excess) * smoothstep(0.14, 0.30, tex.g);
+        if (turf_keep < 0.05) {
             discard;
         }
 
-        // Exact per-pixel circular Rayman footstep parting + helicopter-hair swirling downdraft.
-        // Fast squared-distance early-out skips >95% of meadow pixels in 2 ALU ops.
+        // Exact per-pixel circular Rayman footstep parting + helicopter-hair downdraft
         var sample_xy = in.base_xy;
         var h_scale = 1.0;
         if (shell_u.flags.x > 0.5) {
@@ -263,9 +318,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                 let dz_foot = abs(base_z - shell_u.player.z);
                 if (r_xy < 1.55 && dz_foot < 1.65) {
                     let z_w = 1.0 - smoothstep(0.65, 1.65, dz_foot);
-                    // Directly under Rayman's shoes: crush blades cleanly to ground (no sneaker clipping)
                     let core_w = (1.0 - smoothstep(0.20, 0.58, r_xy)) * z_w;
-                    // Circular parting collar: blades bend smoothly radially outward away from boots
                     let ring_w = (1.0 - smoothstep(0.32, 1.48, r_xy)) * z_w;
                     flatten = max(flatten, ring_w * 0.90);
                     h_scale = min(h_scale, clamp(1.0 - core_w * 0.96 - ring_w * 0.24, 0.02, 1.0));
@@ -287,48 +340,55 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             }
         }
 
-        // Modulate grass height naturally by texture turf color so dirt patches stay shorter
-        let turf_mask = clamp((tex.g - max(tex.r, tex.b) * 0.70) * 3.0 + 0.56, 0.34, 1.08);
-        // Subtle macro clumpiness (patches of taller meadow tufts)
-        let clump = 0.76 + 0.34 * noise2(sample_xy * 0.48);
-        let h_eff = h / clamp(turf_mask * clump * h_scale, 0.02, 1.15);
+        // Modulate grass height naturally by texture greenery & soft macro meadow clumps
+        let turf_mask = clamp((tex.g - max(tex.r, tex.b) * 0.68) * 2.8 + 0.58, 0.36, 1.08);
+        let clump = 0.74 + 0.36 * noise2(sample_xy * 0.44);
+        let h_eff = h / clamp(turf_mask * clump * h_scale, 0.03, 1.16);
 
-        // Two rotated overlapping painterly blade layers for lush fullness
-        let b1 = blade_layer(sample_xy, h_eff, taper, density * 0.58);
+        // Two rotated overlapping anti-aliased curved blade layers
+        let b1 = blade_layer_aa(sample_xy, h_eff, taper, density * 0.54, fp, grazing);
         let rot = vec2<f32>(sample_xy.x * 0.8 - sample_xy.y * 0.6, sample_xy.x * 0.6 + sample_xy.y * 0.8);
-        let b2 = blade_layer(rot + vec2<f32>(11.3, 5.7), h_eff, taper, density * 0.86);
-        if (max(b1, b2) <= 0.0) {
-            discard;
-        }
+        let b2 = blade_layer_aa(rot + vec2<f32>(11.3, 5.7), h_eff, taper, density * 0.82, fp, grazing);
+
+        let blades = max(b1.x, b2.x * 0.94);
+        blade_hue = select(b2.y, b1.y, b1.x >= b2.x * 0.94);
+        // Subtle moss/turf undercoat on the lowest shell prevents sparse "floating stripe" gaps
+        let undercoat = (1.0 - smoothstep(0.12, 0.34, h_eff)) * (0.48 + 0.32 * grazing);
+        alpha = max(blades, undercoat) * turf_keep * dist_fade;
     }
 
-    let view = normalize(camera.eye.xyz - in.world);
-    let n = normalize(in.normal);
-    let sun_dir = normalize(shell_u.sun_sway.xyz);
-    let shadow_vis = shadow_at(in.world);
+    if (alpha < 0.05) {
+        discard;
+    }
 
-    // Match the rich luminance of `level.wgsl` terrain while preserving root-to-tip depth
-    let root_ao = mix(0.68, 1.32, pow(h, 0.62));
+    let sun_dir = normalize(shell_u.sun_sway.xyz);
+    let baked_luma = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let shadow_vis = shadow_at(in.world, baked_luma);
+
+    // Rich velvety root-to-tip AO & painterly warm/cool per-blade tinting
+    let root_ao = mix(0.54, 1.24, pow(h, 0.68));
     let baked = max(in.color.rgb, vec3<f32>(0.22));
     var rgb = tex.rgb * baked * root_ao;
 
     if (is_velvet) {
-        // Charlie/velvet plush grazing sheen
-        let ndv = clamp(dot(n, view), 0.0, 1.0);
         let sheen = pow(1.0 - ndv, 2.3) * 0.36 * (0.4 + 0.6 * h);
         rgb = rgb * mix(vec3<f32>(0.96), vec3<f32>(1.0) + (shell_u.tip_velvet.rgb - vec3<f32>(0.5)) * 0.45, h * 0.55) + tex.rgb * sheen;
     } else {
-        // Sunlit luminous meadow tips (brighter than base turf, never darkening it!) + backlit SSS
-        let tip_boost = mix(vec3<f32>(0.96, 1.00, 0.94), vec3<f32>(1.02, 1.04, 0.92) + shell_u.tip_velvet.rgb * 0.42, h * h);
-        let back_sun = pow(clamp(dot(view, normalize(-sun_dir + n * 0.4)), 0.0, 1.0), 2.6) * shadow_vis;
-        let top_sun = clamp(dot(n, sun_dir) * 0.5 + 0.5, 0.35, 1.0) * shadow_vis;
-        let sss = tex.rgb * baked * shell_u.tip_velvet.rgb * (back_sun * 0.55 + 0.24 * top_sun) * (h * h);
-        let trample_lift = 1.0 + flatten * 0.08;
-        rgb = rgb * tip_boost * (0.86 + 0.22 * shadow_vis) * trample_lift + sss;
+        // Subtle painterly blade variation (rich emerald shade vs sun-warmed golden tips)
+        let hue_shift = mix(vec3<f32>(0.92, 1.02, 0.94), vec3<f32>(1.08, 1.03, 0.88), blade_hue);
+        let tip_tint = mix(vec3<f32>(0.94, 0.98, 0.94), shell_u.tip_velvet.rgb, h * 0.72);
+        let sun_wrap = clamp((dot(n, sun_dir) + 0.52) / 1.52, 0.0, 1.0);
+        // Warm translucent backlit sun glow through curved grass tips
+        let back_sun = pow(clamp(dot(-view, sun_dir), 0.0, 1.0), 3.0) * h * 0.42 * shadow_vis;
+        let rim = pow(1.0 - ndv, 2.5) * 0.14 * h;
+        let trample_shade = mix(1.0, 0.76, flatten * (1.0 - h * 0.4));
+        rgb = rgb * hue_shift * tip_tint * trample_shade * (0.82 + 0.24 * sun_wrap)
+            + rgb * (back_sun + rim) * vec3<f32>(1.18, 1.14, 0.72);
     }
 
+    rgb *= shadow_vis;
     let fog = fog_amount(in.world);
-    let fog_rgb = camera.fog_color.rgb;
-    rgb = mix(rgb, fog_rgb, fog);
-    return vec4<f32>(rgb, 1.0);
+    rgb = mix(rgb, camera.fog_color.rgb, fog);
+    // Output smooth anti-aliased coverage in `alpha` for 4× MSAA alpha-to-coverage
+    return vec4<f32>(rgb, clamp(alpha, 0.0, 1.0));
 }

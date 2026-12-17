@@ -562,7 +562,7 @@ impl CharacterSceneData {
         let mut tess_tris = Vec::new();
         let mut tess_draws = Vec::new();
         let mut tess_out_verts = 0u32;
-        self.pose_into_gpu(runtime, eye, cam_up, modern, rayman_wetness, None, vertices, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
+        self.pose_into_gpu(runtime, eye, cam_up, modern, rayman_wetness, None, None, vertices, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
         if tess_out_verts > 0 {
             let base = vertices.len() as u32;
             vertices.resize(
@@ -600,6 +600,7 @@ impl CharacterSceneData {
         modern: bool,
         rayman_wetness: f32,
         slosh_by_rt: Option<&HashMap<usize, ([f32; 2], f32)>>,
+        visibility: Option<(&super::environment::Environment, &std::collections::HashSet<r3_data::level::scene::NodeId>)>,
         vertices: &mut Vec<Vertex>,
         draws: &mut Vec<PosedDraw>,
         tess_tris: &mut Vec<TessInputTri>,
@@ -607,11 +608,26 @@ impl CharacterSceneData {
         tess_out_verts: &mut u32,
     ) {
         let mut weld_scratch: Vec<(Vec3, f32)> = Vec::new();
+        let mut skin: Vec<Mat4> = Vec::new();
+        let mut posed: Vec<(Vec3, Vec3)> = Vec::new();
+        let mut overlays: Vec<(usize, f32, f32)> = Vec::new();
         for (rt_idx, rt) in runtime.iter().enumerate() {
             if !rt.visible {
                 continue;
             }
             let Some(model) = rt.model.map(|m| &self.characters[m]) else { continue };
+            let character = rt.transform.unwrap_or_else(|| Mat4::from_cols_array_2d(&model.transform));
+            let char_pos = character.w_axis.truncate();
+            let char_dist = char_pos.distance(eye);
+            // Skip skeletal posing, CPU skinning, and GPU uploads for distant characters
+            // sitting inside culled sectors (keeps all nearby / shadow-casting actors).
+            if char_dist > 45.0 {
+                if let Some((env, vis)) = visibility {
+                    if !env.is_point_visible(vis, char_pos) {
+                        continue;
+                    }
+                }
+            }
             let pose = if let Some((bank_idx, a3d, frame)) = rt.cine_anim {
                 let Some(bank) = self.banks.get(bank_idx) else { continue };
                 let Ok(pose) = bank.pose(a3d as usize, frame) else { continue };
@@ -620,14 +636,12 @@ impl CharacterSceneData {
                 let bank = &self.banks[model.bank];
                 let Some(state) = rt.state.and_then(|s| model.states.get(&s)) else { continue };
                 let Some(animation) = state.animation.map(|a| a as usize) else { continue };
-                let overlays: Vec<(usize, f32, f32)> = rt.sub_animations.iter().flatten().map(|&(a, f, w)| (a as usize, f, w)).collect();
+                overlays.clear();
+                overlays.extend(rt.sub_animations.iter().flatten().map(|&(a, f, w)| (a as usize, f, w)));
                 let from = rt.blend_from.map(|(a, f, w)| (a as usize, f, w));
                 let Ok(pose) = bank.pose_with(animation, rt.frame, &overlays, from) else { continue };
                 pose
             };
-            let character = rt.transform.unwrap_or_else(|| Mat4::from_cols_array_2d(&model.transform));
-            let char_pos = character.w_axis.truncate();
-            let char_dist = char_pos.distance(eye);
             let mut lit = self.lighting.at(char_pos);
             if let Some((ambient, direction, color)) = rt.internal_light {
                 lit.add_own_light(ambient, direction, color);
@@ -666,18 +680,18 @@ impl CharacterSceneData {
                 } else {
                     raw_object
                 };
-                // per bone: mesh space to world
-                let skin: Vec<Mat4> = if mesh.bones.is_empty() {
-                    vec![object]
+                // per bone: mesh space to world (reusing scratch buffer)
+                skin.clear();
+                if mesh.bones.is_empty() {
+                    skin.push(object);
                 } else {
-                    let mut skin = vec![object; mesh.bones.len()];
+                    skin.resize(mesh.bones.len(), object);
                     for &(mesh_channel, bone, link) in &pose.bone_links {
                         if mesh_channel == ci && bone < mesh.bones.len() {
                             skin[bone] = channel_worlds[link] * mesh.bones[bone];
                         }
                     }
-                    skin
-                };
+                }
                 let use_rework = modern.then_some(()).and_then(|()| mesh.rework.as_ref());
                 let use_smooth_bubble = (use_rework.is_none() && modern).then_some(()).and_then(|()| mesh.smooth_bubble.as_ref());
                 // morphing (faces, mouths): only apply targets authored for this
@@ -690,24 +704,25 @@ impl CharacterSceneData {
                     (None, Some(sb)) => (&sb.vertices, &sb.normals, &[]),
                     (None, None) => (morphed.as_deref().unwrap_or(&mesh.vertices), &mesh.normals, &mesh.weights),
                 };
-                let posed: Vec<(Vec3, Vec3)> = (0..source.len())
-                    .map(|i| {
-                        let v = source[i];
-                        let n = source_normals.get(i).copied().unwrap_or(Vec3::Z);
-                        match active_weights.get(i) {
-                            Some(ws) if !mesh.bones.is_empty() && !ws.is_empty() => {
-                                let (mut p, mut nn) = (Vec3::ZERO, Vec3::ZERO);
-                                for &(b, w) in ws {
-                                    let m = skin[(b as usize).min(skin.len() - 1)];
-                                    p += m.transform_point3(v) * w;
-                                    nn += m.transform_vector3(n) * w;
-                                }
-                                (p, nn.normalize_or(Vec3::Z))
+                posed.clear();
+                posed.reserve(source.len());
+                for i in 0..source.len() {
+                    let v = source[i];
+                    let n = source_normals.get(i).copied().unwrap_or(Vec3::Z);
+                    let pair = match active_weights.get(i) {
+                        Some(ws) if !mesh.bones.is_empty() && !ws.is_empty() => {
+                            let (mut p, mut nn) = (Vec3::ZERO, Vec3::ZERO);
+                            for &(b, w) in ws {
+                                let m = skin[(b as usize).min(skin.len() - 1)];
+                                p += m.transform_point3(v) * w;
+                                nn += m.transform_vector3(n) * w;
                             }
-                            _ => (object.transform_point3(v), object.transform_vector3(n).normalize_or(Vec3::Z)),
+                            (p, nn.normalize_or(Vec3::Z))
                         }
-                    })
-                    .collect();
+                        _ => (object.transform_point3(v), object.transform_vector3(n).normalize_or(Vec3::Z)),
+                    };
+                    posed.push(pair);
+                }
                 // a mirrored object (negative scale) winds the other way
                 let mirrored = object.determinant() < 0.0;
                 let char_extra = if modern {

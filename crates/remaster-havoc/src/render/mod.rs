@@ -126,6 +126,7 @@ impl CameraUniform {
 
 struct Targets {
     size: (u32, u32),
+    gen: u64,
     color: wgpu::TextureView,
     /// Opaque + AO scene resolved before crystals/blended passes, sampled by
     /// `crystal.wgsl` for screen-space refraction.
@@ -164,6 +165,9 @@ type PipelineKey = (Blend, bool, bool);
 pub struct Renderer {
     pub(crate) material_layout: wgpu::BindGroupLayout,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    /// Deferred shader + layout for lazily building the 8 `mirrored = true`
+    /// reflection pipelines on the first level that actually renders a reflection.
+    mirrored_init: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
     samplers: HashMap<Wrap, wgpu::Sampler>,
     camera: CameraSlot,
     reflection_camera: CameraSlot,
@@ -181,6 +185,7 @@ pub struct Renderer {
     tessellator: tessellate::Tessellator,
     post: post::PostPass,
     targets: Option<Targets>,
+    targets_gen: u64,
 }
 
 impl Renderer {
@@ -233,9 +238,7 @@ impl Renderer {
         let mut pipelines = HashMap::new();
         for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
             for cull in [false, true] {
-                for mirrored in [false, true] {
-                    pipelines.insert((blend, cull, mirrored), pipeline(device, &layout, &shader, HDR_FORMAT, blend, cull, mirrored));
-                }
+                pipelines.insert((blend, cull, false), pipeline(device, &layout, &shader, HDR_FORMAT, blend, cull, false));
             }
         }
         let camera = CameraSlot::new(device, &camera_layout, "camera");
@@ -251,6 +254,7 @@ impl Renderer {
         Self {
             material_layout,
             pipelines,
+            mirrored_init: Some((shader, layout)),
             samplers: HashMap::new(),
             camera,
             reflection_camera,
@@ -268,6 +272,7 @@ impl Renderer {
             tessellator,
             post,
             targets: None,
+            targets_gen: 0,
         }
     }
 
@@ -316,8 +321,10 @@ impl Renderer {
                     .create_view(&Default::default())
             };
             let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+            self.targets_gen = self.targets_gen.wrapping_add(1);
             self.targets = Some(Targets {
                 size,
+                gen: self.targets_gen,
                 color: make(HDR_FORMAT, SAMPLES, attachment, "scene hdr color"),
                 opaque_resolved: make(HDR_FORMAT, 1, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "scene hdr opaque resolved"),
                 resolved: make(HDR_FORMAT, 1, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "scene hdr resolved"),
@@ -379,8 +386,8 @@ impl Renderer {
 
         // GPU adaptive character PN-Triangle tessellation runs first so shadow,
         // point-light shadow, reflection, and main passes all read smooth vertices.
-        if let Some((tess_in, tess_out, tri_count)) = scene.tess_buffers() {
-            self.tessellator.dispatch(device, queue, encoder, tess_in, tess_out, tri_count);
+        if let Some((tess_in, tess_out, tri_count, buf_gens)) = scene.tess_buffers() {
+            self.tessellator.dispatch(device, queue, encoder, tess_in, tess_out, tri_count, buf_gens);
         }
 
         // Interactive snow / sand / mud deformation heightfield (zero GPU cost in other levels)
@@ -395,19 +402,28 @@ impl Renderer {
         // GPU compute atmospheric particles (fireflies, dust motes, molten embers, snow flurries)
         self.particles.step(queue, encoder, &cam, scene.last_dt(), particle_preset);
 
-        // characters' shadows first: every pass below reads the map
-        self.shadow.render(queue, encoder, scene, time);
+        // characters' + static world/foliage sun shadows first: every pass below reads the maps
+        self.shadow.render(queue, encoder, scene, &cam, eye, time);
         self.lights.render(queue, encoder, scene, eye, time);
 
         let has_water = scene.draws.iter().any(|d| d.blend == Blend::Water);
         let plane = if has_water { scene.reflection_plane(eye) } else { None };
+        let any_solid_mirror = has_water && (0..scene.draws.len()).any(|i| scene.is_solid_mirror_draw(i));
         if scene.has_real_water() {
             self.water.simulate(device, queue, encoder, water_input);
         }
 
-        // what the water reflects: the level mirrored in its plane
+        // what the water reflects: the level mirrored in its plane (half-res for rippled
+        // water, full-res for crisp planar solid mirrors such as `Flash_30`)
         match plane {
             Some(plane) => {
+                if let Some((shader, layout)) = self.mirrored_init.take() {
+                    for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
+                        for cull in [false, true] {
+                            self.pipelines.insert((blend, cull, true), pipeline(device, &layout, &shader, HDR_FORMAT, blend, cull, true));
+                        }
+                    }
+                }
                 let mirrored = water::mirrored_camera(&cam, plane);
                 queue.write_buffer(&self.reflection_camera.buffer, 0, bytemuck::bytes_of(&mirrored));
                 let order: Vec<usize> = scene
@@ -415,7 +431,7 @@ impl Renderer {
                     .into_iter()
                     .filter(|&i| scene.draws[i].blend != Blend::Water)
                     .collect();
-                let (color, resolved, depth) = self.water.reflection_target(device, size);
+                let (color, resolved, depth) = self.water.reflection_target(device, size, any_solid_mirror);
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("reflection"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -465,14 +481,16 @@ impl Renderer {
         let targets = self.targets.as_ref().unwrap();
 
         // opaque and cut-out geometry (+ 3D instanced shell grass/moss/velvet in the same pass);
-        // the depth is kept for SSAO, SSR, water, and depth-based effects
+        // the depth is kept for SSAO, SSGI, SSR, water, and depth-based effects.
+        // In modern mode, resolve `targets.color` into `targets.opaque_resolved` right on the
+        // opaque pass end (hardware tile resolve) so half-res SSGI & SSR read it with zero extra copy.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("level opaque"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &targets.color,
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target: scene.modern().then_some(&targets.opaque_resolved),
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -506,16 +524,17 @@ impl Renderer {
                 &targets.depth,
                 &targets.color,
                 &targets.opaque_resolved,
+                targets.gen,
                 has_crystal,
             );
         }
 
-        // Prepare water bind group once for both solid planar mirrors (drawn before
-        // crystal/glass so diamond platforms refract the mirror floor cleanly) and
-        // regular water/lava/acid draws in `level blended`.
-        let water_group = has_water.then(|| self.water.bind_group(device, queue, &cam, plane, size, &targets.depth));
+        // Prepare cached water bind group once for both solid planar mirrors and regular water draws.
+        if has_water {
+            self.water.prepare_bind_group(device, queue, &cam, plane, size, &targets.depth, targets.gen);
+        }
         if has_solid_mirror {
-            if let Some(group) = &water_group {
+            if let Some(group) = self.water.active_bind_group() {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("level planar mirrors"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -563,9 +582,9 @@ impl Renderer {
         // `level blended` automatically depth-clips behind bubbles and renders
         // normally outside or in front of them.
         let visible_flames = scene.visible_flames(eye);
-        let flame_draw = self.flame.prepare(device, queue, &cam, size, &targets.depth, &visible_flames);
+        let flame_count = self.flame.prepare(device, queue, &cam, size, &targets.depth, targets.gen, &visible_flames);
         if has_crystal {
-            if let Some((ref flame_group, flame_count)) = flame_draw {
+            if let Some(count) = flame_count {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("level flame refraction backdrop"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -579,7 +598,7 @@ impl Renderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                self.flame.draw_bg(&mut pass, &self.camera.group, flame_group, flame_count);
+                self.flame.draw_bg(&mut pass, &self.camera.group, count);
             }
         }
 
@@ -590,42 +609,44 @@ impl Renderer {
         //    instead of overwriting them (e.g. yellow gems inside `Fact_22` tubes).
         // 2. Refractive glass windows & factory tubes draw second reading the updated backdrop.
         if has_non_glass_crystal {
-            let crystal_group = self.crystal.bind_group(device, queue, &cam, size, &targets.opaque_resolved);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("level crystal"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.color,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &targets.depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, &self.camera.group, &[]);
-            pass.set_bind_group(2, &crystal_group, &[]);
-            let mut current_cull = None;
-            let mut buffer = None;
-            for &i in &order[split..] {
-                let d = &scene.draws[i];
-                if d.blend != Blend::Crystal || scene.is_glass_draw(i) {
-                    continue;
+            self.crystal.prepare(device, queue, &cam, size, &targets.opaque_resolved, targets.gen);
+            if let Some(crystal_group) = self.crystal.active_bind_group() {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("level crystal"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.color,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &targets.depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.camera.group, &[]);
+                pass.set_bind_group(2, crystal_group, &[]);
+                let mut current_cull = None;
+                let mut buffer = None;
+                for &i in &order[split..] {
+                    let d = &scene.draws[i];
+                    if d.blend != Blend::Crystal || scene.is_glass_draw(i) {
+                        continue;
+                    }
+                    if !set_buffer(&mut pass, scene, d, &mut buffer) {
+                        continue;
+                    }
+                    if current_cull != Some(d.cull) {
+                        pass.set_pipeline(self.crystal.pipeline(d.cull));
+                        current_cull = Some(d.cull);
+                    }
+                    pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                    pass.draw(d.vertices.clone(), 0..1);
                 }
-                if !set_buffer(&mut pass, scene, d, &mut buffer) {
-                    continue;
-                }
-                if current_cull != Some(d.cull) {
-                    pass.set_pipeline(self.crystal.pipeline(d.cull));
-                    current_cull = Some(d.cull);
-                }
-                pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
-                pass.draw(d.vertices.clone(), 0..1);
             }
         }
         if has_glass {
@@ -647,7 +668,7 @@ impl Renderer {
                         multiview_mask: None,
                     });
                 }
-                if let Some((ref flame_group, flame_count)) = flame_draw {
+                if let Some(count) = flame_count {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("level glass flame backdrop"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -661,45 +682,47 @@ impl Renderer {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    self.flame.draw_bg(&mut pass, &self.camera.group, flame_group, flame_count);
+                    self.flame.draw_bg(&mut pass, &self.camera.group, count);
                 }
             }
-            let glass_group = self.crystal.bind_group(device, queue, &cam, size, &targets.opaque_resolved);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("level glass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.color,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &targets.depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, &self.camera.group, &[]);
-            pass.set_bind_group(2, &glass_group, &[]);
-            let mut current_cull = None;
-            let mut buffer = None;
-            for &i in &order[split..] {
-                let d = &scene.draws[i];
-                if d.blend != Blend::Crystal || !scene.is_glass_draw(i) {
-                    continue;
+            self.crystal.prepare(device, queue, &cam, size, &targets.opaque_resolved, targets.gen);
+            if let Some(glass_group) = self.crystal.active_bind_group() {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("level glass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.color,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &targets.depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.camera.group, &[]);
+                pass.set_bind_group(2, glass_group, &[]);
+                let mut current_cull = None;
+                let mut buffer = None;
+                for &i in &order[split..] {
+                    let d = &scene.draws[i];
+                    if d.blend != Blend::Crystal || !scene.is_glass_draw(i) {
+                        continue;
+                    }
+                    if !set_buffer(&mut pass, scene, d, &mut buffer) {
+                        continue;
+                    }
+                    if current_cull != Some(d.cull) {
+                        pass.set_pipeline(self.crystal.pipeline(d.cull));
+                        current_cull = Some(d.cull);
+                    }
+                    pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                    pass.draw(d.vertices.clone(), 0..1);
                 }
-                if !set_buffer(&mut pass, scene, d, &mut buffer) {
-                    continue;
-                }
-                if current_cull != Some(d.cull) {
-                    pass.set_pipeline(self.crystal.pipeline(d.cull));
-                    current_cull = Some(d.cull);
-                }
-                pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
-                pass.draw(d.vertices.clone(), 0..1);
             }
         }
 
@@ -730,7 +753,7 @@ impl Renderer {
                     continue;
                 }
                 if d.blend == Blend::Water {
-                    let Some(group) = &water_group else { continue };
+                    let Some(group) = self.water.active_bind_group() else { continue };
                     pass.set_pipeline(self.water.pipeline(d.cull));
                     pass.set_bind_group(2, group, &[]);
                     current = None;
@@ -747,8 +770,8 @@ impl Renderer {
                 pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
                 pass.draw(d.vertices.clone(), 0..1);
             }
-            if let Some((ref flame_group, flame_count)) = flame_draw {
-                self.flame.draw(&mut pass, &self.camera.group, flame_group, flame_count);
+            if let Some(count) = flame_count {
+                self.flame.draw(&mut pass, &self.camera.group, count);
             }
             self.particles.draw(&mut pass, particle_preset);
         }
@@ -766,6 +789,7 @@ impl Renderer {
                 godray_preset,
                 &targets.depth,
                 &targets.resolved,
+                targets.gen,
             );
         }
 
@@ -780,6 +804,7 @@ impl Renderer {
             &cam,
             &targets.depth,
             &targets.resolved,
+            targets.gen,
             target,
             scene.modern(),
             post_overrides,
