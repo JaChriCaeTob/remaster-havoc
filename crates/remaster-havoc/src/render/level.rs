@@ -3928,24 +3928,63 @@ impl LevelScene {
     }
 
     /// Biome-tuned GPU Compute Atmospheric Particle preset (off when modern materials are disabled).
+    /// Each Rayman 3 world gets its own distinct silhouette, motion physics, density, and palette
+    /// instead of repeating green fireflies across every outdoor biome.
     pub fn particle_preset(&self, underwater: bool) -> ParticlePreset {
         if !self.modern {
-            return ParticlePreset { kind: 0, color_a: [0.0; 3], color_b: [0.0; 3], intensity: 0.0 };
+            return ParticlePreset { kind: 0, color_a: [0.0; 3], color_b: [0.0; 3], intensity: 0.0, density: 0.0 };
         }
         if underwater {
-            return ParticlePreset { kind: 4, color_a: [0.42, 1.35, 1.55], color_b: [0.82, 1.65, 1.88], intensity: 0.82 };
+            return ParticlePreset {
+                kind: 4,
+                color_a: [0.55, 1.25, 1.48],
+                color_b: [0.88, 1.55, 1.78],
+                intensity: 0.78,
+                density: 0.75,
+            };
         }
         let n = self.data.level_name.as_str();
-        if n.starts_with("fact_") || n.starts_with("snipe_") {
-            ParticlePreset { kind: 2, color_a: [3.2, 1.05, 0.16], color_b: [2.6, 1.85, 0.36], intensity: 0.96 }
+        if n == "wood_50" {
+            // Master Kaag's dusty timber battle pit: warm floating sawdust & arena dust
+            ParticlePreset { kind: 7, color_a: [1.05, 0.90, 0.66], color_b: [0.82, 0.72, 0.54], intensity: 0.56, density: 0.48 }
+        } else if n.starts_with("wood_") {
+            // Clearleaf Forest: fluttering autumn/woodland leaves + warm sunlit dandelion fluff
+            ParticlePreset { kind: 6, color_a: [1.35, 1.18, 0.78], color_b: [1.10, 1.05, 0.85], intensity: 0.82, density: 0.65 }
+        } else if n.starts_with("intro_") {
+            // Fairy Council: enchanted golden-lavender 4-point fairy glints + soft sunbeam pollen
+            ParticlePreset { kind: 5, color_a: [1.85, 1.55, 0.85], color_b: [1.15, 1.45, 2.05], intensity: 0.72, density: 0.52 }
+        } else if n.starts_with("swamp_8") {
+            // Razoff's haunted gothic mansion interior: subtle silvery chandelier dust motes
+            ParticlePreset { kind: 1, color_a: [1.05, 1.02, 0.96], color_b: [0.85, 0.90, 1.02], intensity: 0.52, density: 0.44 }
+        } else if n.starts_with("swamp_") {
+            // Bog of Murk outdoors: sparse eerie bog will-o'-wisps + drifting misty swamp spores
+            ParticlePreset { kind: 0, color_a: [1.65, 1.95, 0.52], color_b: [0.58, 1.65, 1.35], intensity: 0.76, density: 0.58 }
+        } else if n.starts_with("moor_") {
+            // Land of the Livid Dead: ethereal cyan-violet spectral wisps & drifting moor mist
+            ParticlePreset { kind: 8, color_a: [0.95, 1.65, 1.95], color_b: [1.25, 0.95, 1.85], intensity: 0.74, density: 0.62 }
+        } else if n == "knaar_10" || n == "knaar_60" || n == "knaar_70" {
+            // Desert of the Knaaren outdoors & Reflux arena: wind-swept sand streaks & ochre dust
+            ParticlePreset { kind: 7, color_a: [1.28, 0.96, 0.56], color_b: [1.02, 0.76, 0.44], intensity: 0.78, density: 0.72 }
+        } else if n.starts_with("knaar_") {
+            // Deep Knaaren subterranean tunnels: sparse weightless ancient sandstone crypt dust
+            ParticlePreset { kind: 1, color_a: [1.25, 0.98, 0.62], color_b: [0.95, 0.80, 0.58], intensity: 0.50, density: 0.42 }
+        } else if n.starts_with("fact_") || n.starts_with("snipe_") {
+            // Hoodlum HQ foundry: streaking molten embers + tumbling charred dark soot ash
+            ParticlePreset { kind: 2, color_a: [3.10, 1.05, 0.18], color_b: [2.55, 1.80, 0.36], intensity: 0.92, density: 0.86 }
         } else if n.starts_with("mount_") || n.starts_with("lept_") {
-            ParticlePreset { kind: 3, color_a: [0.94, 0.98, 1.06], color_b: [0.76, 0.88, 1.02], intensity: 0.90 }
-        } else if n.starts_with("knaar_") || n.starts_with("tower_") || n.starts_with("flash_") {
-            ParticlePreset { kind: 1, color_a: [1.45, 1.15, 0.65], color_b: [1.05, 0.92, 0.72], intensity: 0.62 }
-        } else if n.starts_with("wood_") || n.starts_with("intro_") || n.starts_with("swamp_") || n.starts_with("moor_") {
-            ParticlePreset { kind: 0, color_a: [1.95, 2.25, 0.45], color_b: [0.65, 2.15, 1.15], intensity: 0.86 }
+            // Summit Beyond the Clouds: crisp 6-point snowflakes & sparkling alpine ice glints
+            ParticlePreset { kind: 3, color_a: [0.94, 0.98, 1.06], color_b: [0.78, 0.90, 1.05], intensity: 0.90, density: 0.92 }
+        } else if n.starts_with("flash_") {
+            // Heart of the World / Crystal caverns: amethyst & aqua 4-point crystalline star glints
+            ParticlePreset { kind: 5, color_a: [1.75, 0.88, 2.05], color_b: [0.68, 1.68, 1.95], intensity: 0.64, density: 0.46 }
+        } else if n.starts_with("tower_") {
+            // Tower of the Leptys: storm-charged golden-violet arcane sparks & rising tower mist
+            ParticlePreset { kind: 8, color_a: [1.75, 1.25, 2.10], color_b: [1.95, 1.55, 0.72], intensity: 0.70, density: 0.58 }
+        } else if n.starts_with("sea_") || n.starts_with("ship_") {
+            // Coastal / ship levels: breezy translucent white-aqua ocean spray
+            ParticlePreset { kind: 9, color_a: [0.92, 1.05, 1.12], color_b: [0.76, 0.96, 1.05], intensity: 0.68, density: 0.62 }
         } else {
-            ParticlePreset { kind: 1, color_a: [1.35, 1.18, 0.85], color_b: [0.95, 0.92, 0.82], intensity: 0.50 }
+            ParticlePreset { kind: 1, color_a: [1.20, 1.10, 0.90], color_b: [0.92, 0.90, 0.84], intensity: 0.44, density: 0.40 }
         }
     }
 
@@ -3966,6 +4005,49 @@ impl LevelScene {
             0.0
         };
         (pos, heli, true)
+    }
+
+    /// Live player + nearby moving character / flying fist interaction data for
+    /// 3D instanced grass tufts (`render/scatter.wgsl`).
+    pub fn scatter_interaction(&self, eye: Vec3) -> super::scatter::ScatterUniform {
+        let mut out = super::scatter::ScatterUniform::default();
+        let Some(world) = self.world.as_ref().filter(|_| self.ai_on) else {
+            return out;
+        };
+        let mut focus = eye;
+        if let Some((pos, _, vel)) = self.player() {
+            let heli = if world.is_player_helicoptering() { 1.0 } else { 0.0 };
+            out.player = [pos.x, pos.y, pos.z, heli];
+            out.player_vel = [vel.x, vel.y, vel.z, 1.0];
+            focus = pos;
+        }
+        // Gather up to 4 nearest active secondary pushers (prioritizing flying fists
+        // `YAM_Poing` so charged shots visibly whip grass aside in their wake, plus
+        // nearby moving actors like Globox, Hoodlums, and plums).
+        let main = world.main_actor;
+        let mut candidates: Vec<(bool, f32, [f32; 4])> = Vec::new();
+        for (id, a) in world.actors.iter().enumerate() {
+            if Some(id) == main || !a.active || !a.visible() {
+                continue;
+            }
+            let is_fist = a.model.as_deref() == Some("YAM_Poing");
+            let moving = a.speed.length_squared() > 0.25;
+            if !is_fist && !moving {
+                continue;
+            }
+            let p = world.display_transform(id, self.sim_time, SIM_STEP).w_axis.truncate();
+            let d2 = p.distance_squared(focus).min(p.distance_squared(eye));
+            if d2 > 38.0 * 38.0 {
+                continue;
+            }
+            let radius = if is_fist { 2.25 } else { 1.55 };
+            candidates.push((is_fist, d2, [p.x, p.y, p.z, radius]));
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
+        for (slot, (_, _, data)) in candidates.into_iter().take(4).enumerate() {
+            out.movers[slot] = data;
+        }
+        out
     }
 
     /// Active footprint/contact stamps in world XY for the sliding snow/sand/mud heightfield.

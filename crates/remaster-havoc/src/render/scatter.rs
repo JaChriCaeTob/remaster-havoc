@@ -55,6 +55,24 @@ pub struct ScatterInstance {
     pub tip_color: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ScatterUniform {
+    /// xyz = Rayman world position, w = helicopter downdraft intensity (0..1)
+    pub player: [f32; 4],
+    /// xyz = Rayman world velocity (u/s), w = 1.0 when player is active
+    pub player_vel: [f32; 4],
+    /// Up to 4 secondary grass pushers (flying fist, Globox, Hoodlums, plums):
+    /// xyz = world position, w = influence radius (<= 0.0 inactive)
+    pub movers: [[f32; 4]; 4],
+}
+
+impl Default for ScatterUniform {
+    fn default() -> Self {
+        Self { player: [0.0; 4], player_vel: [0.0; 4], movers: [[0.0; 4]; 4] }
+    }
+}
+
 /// One contiguous range of instances sharing an archetype and owning sector.
 pub struct ScatterBatch {
     pub kind: ScatterKind,
@@ -68,6 +86,8 @@ pub struct ScatterPass {
     pipeline: wgpu::RenderPipeline,
     mesh_buf: wgpu::Buffer,
     mesh_ranges: [Range<u32>; 4],
+    uniform_buf: wgpu::Buffer,
+    uniform_group: wgpu::BindGroup,
 }
 
 impl ScatterPass {
@@ -81,9 +101,27 @@ impl ScatterPass {
             label: Some("scatter"),
             source: wgpu::ShaderSource::Wgsl(include_str!("scatter.wgsl").into()),
         });
+        let scatter_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scatter interaction"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scatter"),
-            bind_group_layouts: &[Some(camera_layout), Some(shadow_receive_layout), Some(lights_layout)],
+            bind_group_layouts: &[
+                Some(camera_layout),
+                Some(shadow_receive_layout),
+                Some(lights_layout),
+                Some(&scatter_layout),
+            ],
             immediate_size: 0,
         });
         let vert_attrs = wgpu::vertex_attr_array![
@@ -150,8 +188,28 @@ impl ScatterPass {
             contents: bytemuck::cast_slice(&mesh_verts),
             usage: wgpu::BufferUsages::VERTEX,
         });
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("scatter interaction"),
+            contents: bytemuck::bytes_of(&ScatterUniform::default()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let uniform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scatter interaction"),
+            layout: &scatter_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() }],
+        });
 
-        Self { pipeline, mesh_buf, mesh_ranges }
+        Self { pipeline, mesh_buf, mesh_ranges, uniform_buf, uniform_group }
+    }
+
+    /// Uploads Rayman's live position, velocity, helicopter downdraft, and nearby
+    /// moving characters / flying fists for interactive 3D grass bending.
+    pub fn prepare(&self, queue: &wgpu::Queue, scene: &LevelScene, eye: Vec3) {
+        if !scene.modern() || scene.scatter_batches.is_empty() {
+            return;
+        }
+        let u = scene.scatter_interaction(eye);
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
     }
 
     /// Draws all visible nearby 3D scatter batches inside the active opaque MSAA pass.
@@ -185,6 +243,7 @@ impl ScatterPass {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(1, shadow_group, &[]);
                 pass.set_bind_group(2, &scene.lights.bind_group, &[]);
+                pass.set_bind_group(3, &self.uniform_group, &[]);
                 pass.set_vertex_buffer(0, self.mesh_buf.slice(..));
                 pass.set_vertex_buffer(1, inst_buf.slice(..));
                 bound = true;
@@ -833,6 +892,7 @@ mod tests {
     fn scatter_layouts_and_archetype_meshes_are_valid() {
         assert_eq!(std::mem::size_of::<ScatterVertex>(), 40);
         assert_eq!(std::mem::size_of::<ScatterInstance>(), 64);
+        assert_eq!(std::mem::size_of::<ScatterUniform>(), 96);
         let (verts, ranges) = build_archetype_meshes();
         for (i, r) in ranges.iter().enumerate() {
             assert!(!r.is_empty(), "archetype {i} must have non-empty geometry");

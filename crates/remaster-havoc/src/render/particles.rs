@@ -14,11 +14,23 @@ pub const PARTICLE_COUNT: u32 = 1536;
 /// Biome atmospheric particle preset.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParticlePreset {
-    /// `0` = fireflies, `1` = dust motes, `2` = molten lava embers, `3` = snow flurries, `4` = underwater plankton.
+    /// Biome archetype:
+    /// - `0` = Swamp wisps & drifting bog spores
+    /// - `1` = Indoor / crypt / manor dust motes
+    /// - `2` = Molten furnace embers & tumbling dark soot ash
+    /// - `3` = Alpine 6-point snowflakes & ice glints
+    /// - `4` = Underwater specular micro-bubbles & drifting plankton
+    /// - `5` = Enchanted fairy / crystal 4-point glints & sunlit pollen
+    /// - `6` = Tumbling woodland leaves & warm sunlit dandelion fluff
+    /// - `7` = Wind-swept desert sand streaks & warm arena dust
+    /// - `8` = Haunted moorland spectral wisps & cool mist specks
+    /// - `9` = Coastal ocean spray & sea mist
     pub kind: u32,
     pub color_a: [f32; 3],
     pub color_b: [f32; 3],
     pub intensity: f32,
+    /// Fraction of `PARTICLE_COUNT` rendered (`0.0..=1.0`), tuning visual density per biome.
+    pub density: f32,
 }
 
 #[repr(C)]
@@ -232,12 +244,16 @@ impl AtmosphericParticles {
 
     /// Draws the simulated atmospheric particles inside the active MSAA blended pass.
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, preset: ParticlePreset) {
-        if !self.initialized || preset.intensity <= 0.001 {
+        if !self.initialized || preset.intensity <= 0.001 || preset.density <= 0.001 {
+            return;
+        }
+        let count = ((PARTICLE_COUNT as f32) * preset.density.clamp(0.0, 1.0)).round() as u32;
+        if count == 0 {
             return;
         }
         pass.set_pipeline(&self.render_pipeline);
         pass.set_bind_group(0, &self.render_group, &[]);
-        pass.draw(0..6, 0..PARTICLE_COUNT);
+        pass.draw(0..6, 0..count.min(PARTICLE_COUNT));
     }
 }
 

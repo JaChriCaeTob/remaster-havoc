@@ -478,6 +478,7 @@ impl Renderer {
         let has_crystal = has_non_glass_crystal || has_glass;
         let sun_to_light = post_overrides.sun_override.unwrap_or_else(|| scene.sun_to_light(eye));
         let prepared_shells = self.shells.prepare(queue, scene, eye, sun_to_light);
+        self.scatter.prepare(queue, scene, eye);
         let targets = self.targets.as_ref().unwrap();
 
         // opaque and cut-out geometry (+ 3D instanced shell grass/moss/velvet in the same pass);

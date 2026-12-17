@@ -39,6 +39,16 @@ struct PointLight {
     hi: vec4<f32>,
 };
 
+struct ScatterUniform {
+    // xyz = Rayman world position, w = helicopter downdraft intensity (0..1)
+    player: vec4<f32>,
+    // xyz = Rayman velocity (u/s), w = player_active (0 or 1)
+    player_vel: vec4<f32>,
+    // Up to 4 secondary grass pushers (flying fist, Globox, Hoodlums, plums):
+    // xyz = world pos, w = influence radius (<= 0 inactive)
+    movers: array<vec4<f32>, 4>,
+};
+
 @group(0) @binding(0) var<uniform> camera: Camera;
 
 @group(1) @binding(0) var<uniform> shadow: Shadow;
@@ -50,6 +60,8 @@ struct PointLight {
 @group(2) @binding(1) var<storage, read> point_lights: array<PointLight>;
 @group(2) @binding(2) var<storage, read> light_cells: array<vec2<u32>>;
 @group(2) @binding(3) var<storage, read> light_indices: array<u32>;
+
+@group(3) @binding(0) var<uniform> scatter_u: ScatterUniform;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -100,25 +112,124 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VertexOut {
     let scale = inst.pos_scale.w * fade;
 
     let basis = build_basis(inst.up_yaw.xyz, inst.up_yaw.w);
-    var local_p = v.position * scale;
+    var local_p = basis * (v.position * scale);
+    var wn = normalize(basis * v.normal);
 
-    // Gentle wind sway on flexible blades / fern fronds (`props.z > 0`).
-    if (v.props.z > 0.01 && fade > 0.01) {
+    // Interactive grass physics + wind/gust sway on flexible grass tufts (`props.z > 0`).
+    // Rocks, mushrooms, and crystals have `props.z == 0` so they remain firmly planted.
+    let flex = v.props.z;
+    if (flex > 0.01 && fade > 0.01) {
         let t = camera.time.x;
         let phase = inst.base_color.a * 6.283185;
         let wind_dir = select(vec2<f32>(0.85, 0.52), camera.wind_steady.xy, camera.wind_steady.w > 0.5 && length(camera.wind_steady.xy) > 0.01);
         let wind_amp = select(0.16, 0.14 + camera.wind_steady.z * 0.34, camera.wind_steady.w > 0.5);
         let sway = sin(t * 2.15 + phase + anchor.x * 0.31 + anchor.y * 0.27) * 0.65
             + sin(t * 4.10 + phase * 1.7 + anchor.y * 0.43) * 0.35;
-        let push = sway * wind_amp * v.props.z * scale;
-        let world_sway = vec3<f32>(wind_dir.x * push, wind_dir.y * push, -abs(push) * 0.18);
-        local_p = basis * local_p + world_sway;
-    } else {
-        local_p = basis * local_p;
+        var push_xy = wind_dir * (sway * wind_amp);
+
+        // Rolling wind gusts across meadows (matches level trees/plants)
+        if (camera.wind_steady.w > 0.5) {
+            for (var gi = 0u; gi < 8u; gi++) {
+                let a = camera.wind_gusts[gi * 2u];
+                if (a.z <= 0.0) {
+                    continue;
+                }
+                let b = camera.wind_gusts[gi * 2u + 1u];
+                let d = anchor.xy - a.xy;
+                let gdir = vec2<f32>(cos(a.w), sin(a.w));
+                let gside = vec2<f32>(-gdir.y, gdir.x);
+                let u = -dot(d, gdir) / max(b.x, 0.1);
+                let c = dot(d, gside) / max(b.y, 0.1);
+                if (u > -0.6 && u < 2.2 && abs(c) < 2.5) {
+                    let across = exp(-c * c);
+                    let wave = (1.0 - exp(-max(u, 0.0) / 0.12)) * exp(-max(u, 0.0) / 0.55);
+                    push_xy += gdir * (a.z * across * wave * 0.45);
+                }
+            }
+        }
+
+        // Blend anchor + vertex XY so individual blades of a 9-blade tuft split
+        // cleanly left/right right around Rayman's feet and body.
+        let sample_xy = anchor.xy + local_p.xy * 0.55;
+        var react_xy = vec2<f32>(0.0);
+
+        // 1. Rayman footstep/body parting + running wake + helicopter vortex downdraft
+        if (scatter_u.player_vel.w > 0.5) {
+            let d_xy = sample_xy - scatter_u.player.xy;
+            let r2 = dot(d_xy, d_xy);
+            if (r2 < 26.0) {
+                let r_xy = sqrt(r2);
+                // If dead-center under Rayman, fall back to blade's own radial direction
+                let blade_dir = select(vec2<f32>(cos(phase), sin(phase)), normalize(local_p.xy), length(local_p.xy) > 0.01);
+                let rad_dir = select(blade_dir, d_xy / r_xy, r_xy > 0.04);
+                let dz_foot = abs(anchor.z - scatter_u.player.z);
+                if (r_xy < 2.25 && dz_foot < 2.1) {
+                    let z_w = 1.0 - smoothstep(0.75, 2.1, dz_foot);
+                    let r_w = 1.0 - smoothstep(0.30, 2.25, r_xy);
+                    let core_w = 1.0 - smoothstep(0.15, 0.95, r_xy);
+                    // Strong radial parting + gentle forward running wake push
+                    let vel_xy = scatter_u.player_vel.xy;
+                    let spd = length(vel_xy);
+                    let wake = select(vec2<f32>(0.0), (vel_xy / max(spd, 0.1)) * min(spd * 0.035, 0.35), spd > 0.5);
+                    let flutter = 1.0 + 0.08 * sin(t * 14.0 + phase * 3.0);
+                    react_xy += (rad_dir * (0.95 + core_w * 0.65) + wake * 0.45) * (r_w * z_w * 1.45 * flutter);
+                }
+
+                // Helicopter hair radial vortex downdraft
+                let heli = scatter_u.player.w;
+                let dz_heli = scatter_u.player.z - anchor.z;
+                if (heli > 0.05 && dz_heli > -0.5 && dz_heli < 5.6 && r_xy < 5.0) {
+                    let h_fall = 1.0 - smoothstep(1.5, 5.6, max(dz_heli, 0.0));
+                    let r_fall = (1.0 - smoothstep(0.45, 5.0, r_xy)) * smoothstep(0.05, 0.42, r_xy);
+                    let swirl = vec2<f32>(-rad_dir.y, rad_dir.x);
+                    let pulse = 0.76 + 0.24 * sin(t * 21.0 - r_xy * 3.6 + phase);
+                    let blast = heli * h_fall * r_fall * pulse;
+                    react_xy += (rad_dir * 0.80 + swirl * 0.60) * (blast * 1.65);
+                }
+            }
+        }
+
+        // 2. Nearby secondary movers (flying fist `YAM_Poing`, Globox, Hoodlums, plums)
+        for (var mi = 0u; mi < 4u; mi++) {
+            let m = scatter_u.movers[mi];
+            if (m.w <= 0.05) {
+                continue;
+            }
+            let d_xy = sample_xy - m.xy;
+            let r2 = dot(d_xy, d_xy);
+            if (r2 < m.w * m.w) {
+                let dz = abs(anchor.z - m.z);
+                if (dz < 2.2) {
+                    let r_xy = sqrt(r2);
+                    let blade_dir = select(vec2<f32>(cos(phase), sin(phase)), normalize(local_p.xy), length(local_p.xy) > 0.01);
+                    let rad_dir = select(blade_dir, d_xy / r_xy, r_xy > 0.04);
+                    let z_w = 1.0 - smoothstep(0.85, 2.2, dz);
+                    let r_w = 1.0 - smoothstep(m.w * 0.18, m.w, r_xy);
+                    react_xy += rad_dir * (r_w * z_w * 1.25);
+                }
+            }
+        }
+
+        // Arc-length preserving 3D bend: roots stay anchored while upper blades pivot
+        // downward cleanly without stretching or clipping underground.
+        let total_xy = push_xy + react_xy;
+        let bend_mag = length(total_xy);
+        if (bend_mag > 1e-4) {
+            let bend_dir = total_xy / bend_mag;
+            // Non-linear saturation caps bend at ~78 degrees (1.36 rad) so blades flatten
+            // naturally under Rayman's boots without inverting through the floor.
+            let flex_curve = pow(flex, 1.15);
+            let angle = (1.36 * bend_mag) / (1.0 + bend_mag * 0.72) * flex_curve;
+            let h_blade = max(local_p.z, 0.05 * scale);
+            let horiz = sin(angle) * h_blade * 1.18;
+            let drop = (1.0 - cos(angle)) * h_blade * 0.90;
+            local_p += vec3<f32>(bend_dir.x * horiz, bend_dir.y * horiz, -drop);
+            // Tilt blade normal smoothly with the bend so parted grass catches sunlit highlights
+            wn = normalize(wn + vec3<f32>(bend_dir.x, bend_dir.y, 0.0) * (sin(angle) * 0.72));
+        }
     }
 
     let world = anchor + local_p;
-    let wn = normalize(basis * v.normal);
 
     out.clip = camera.view_proj * vec4<f32>(world, 1.0);
     out.world = world;
