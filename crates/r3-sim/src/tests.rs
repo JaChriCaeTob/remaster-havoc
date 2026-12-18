@@ -2537,3 +2537,103 @@ fn wood_50_mastercag_turn_rate_and_foot_grounding() {
         "Master Kaag Phase-1 boss must never self-lift off its own foot colliders (phase1_max_z={phase1_max_z:.2})"
     );
 }
+
+#[test]
+fn wood50_phase2_mastercag_never_glides_or_escapes_arena() {
+    let Ok(dir) = std::env::var("R3_DATA") else { return };
+    let level = r3_data::level::Level::load(std::path::Path::new(&dir), "wood_50").unwrap();
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+    let mut w = World::new(&level, ai.clone(), &chars);
+
+    // Advance past intro cutscene so the arena is live.
+    for tick in 0..2400 {
+        w.set_sound_playback_status(false, false);
+        w.step(1.0 / 60.0);
+        if tick > 30 && !w.cinemascope && w.cine.active_camera.is_none() {
+            break;
+        }
+    }
+    let mc = w.find("LAU_mMastercagSnipe_I1").unwrap();
+    let mc_model = w.actors[mc].mind.as_ref().unwrap().model;
+    // Mirror `Mastercag.rule[12]` Phase-2 entry: activate ZDM 1 & 2 and wake
+    // `Perso_4`/`Perso_5` foot stompers so `Move::run` executes full collision +
+    // `STEP_DOWN` with `Mastercag`'s own `ZDR` active!
+    if let Some(zones) = w.actors[mc].zones.as_mut() {
+        zones.force(r3_data::level::collision::ZoneKind::Zdm, 0, 1);
+        zones.force(r3_data::level::collision::ZoneKind::Zdm, 1, 1);
+    }
+    let mc_vars = w.actors[mc].mind.as_ref().unwrap().vars.clone();
+    for vi in [4usize, 5] {
+        if let Some(p) = mc_vars.get(vi).and_then(Value::ptr) {
+            if let Some(&id) = w.by_data.get(&p) {
+                w.actors[id].custom_bits &= !crate::world::custom_bits::NO_AI;
+            }
+        }
+    }
+    let rule27 = ai.model(mc_model).unwrap().rules[27].at;
+    let st11 = chars
+        .characters
+        .iter()
+        .find(|c| c.node == w.actors[mc].node)
+        .unwrap()
+        .states
+        .values()
+        .find(|s| s.index == 11)
+        .unwrap()
+        .at;
+    w.actors[mc].set_position(Vec3::new(9.5, -0.8, -3.12));
+    w.actors[mc].prev_transform = w.actors[mc].transform;
+    w.actors[mc].state = Some(st11);
+    if let Some(m) = w.actors[mc].mind.as_mut() {
+        m.rule = Some(rule27);
+        if let Some(v) = m.vars.get_mut(134) {
+            *v = Value::Float(-3.22);
+        }
+    }
+    let jump_key = w.controls.key_for("Action_Sauter").unwrap();
+    let mut walk_max_z = f32::NEG_INFINITY;
+    let mut walk_min_z = f32::INFINITY;
+    let mut max_xy = 0.0f32;
+    for tick in 0..500 {
+        w.input.keys.clear();
+        if tick == 150 {
+            w.input.keys.insert(jump_key);
+        }
+        // Walk across the arena, jump at t=150, then push straight toward `LAU_mGenColMastercag_I1`
+        // at `(26.6, 35.2)` to exercise `RelativeMovePerso(..., 1)` arena boundary pushback.
+        let dir_xy = if tick < 300 {
+            let ang = (tick as f32) * 0.015;
+            Vec3::new(ang.cos(), ang.sin(), 0.0)
+        } else {
+            Vec3::new(0.45, 0.89, 0.0)
+        };
+        w.input.stick = [0.0, 1.0];
+        w.input.world_stick = dir_xy;
+        w.step(1.0 / 60.0);
+        let p = w.actors[mc].position();
+        let rule = w.actors[mc]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| ai.behavior_ref(r))
+            .map(|b| b.index);
+        if rule != Some(24) {
+            walk_max_z = walk_max_z.max(p.z);
+            walk_min_z = walk_min_z.min(p.z);
+        }
+        max_xy = max_xy.max((p.x - 9.5).hypot(p.y + 0.8));
+    }
+    assert!(
+        walk_max_z < -1.8,
+        "Phase-2 player-controlled Master Kaag must never glide into the air on its own ZDR (walk_max_z={walk_max_z:.2})"
+    );
+    assert!(
+        walk_min_z > -4.0,
+        "Phase-2 player-controlled Master Kaag must not sink through the arena floor (walk_min_z={walk_min_z:.2})"
+    );
+    assert!(
+        max_xy < 80.0,
+        "RelativeMovePerso(..., 1) arena boundary pushback must keep Master Kaag inside the arena (max_xy={max_xy:.1})"
+    );
+}

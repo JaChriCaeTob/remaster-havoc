@@ -395,10 +395,10 @@ impl Move<'_> {
             let n = prev_g.normal.normalize_or(Vec3::Z);
             let probe = self
                 .collision
-                .ray_in_sectors(self.allowed_sectors, centre, centre - n * (radius + 1.05), true)
+                .ray_in_sectors_excluding(self.exclude_actor, self.allowed_sectors, centre, centre - n * (radius + 1.05), true)
                 .or_else(|| {
                     let reach = 0.65 + Vec3::new(delta.x, delta.y, 0.0).length() * 3.5;
-                    self.collision.ray_in_sectors(self.allowed_sectors, centre, centre - Vec3::Z * (radius + reach), true)
+                    self.collision.ray_in_sectors_excluding(self.exclude_actor, self.allowed_sectors, centre, centre - Vec3::Z * (radius + reach), true)
                 });
             if let Some(hit) = probe {
                 if Kind::of_surface(hit.normal, hit.flags) == Kind::Ground && !ignored_surface(hit.flags, pass_grate) && hit.flags & surface::WATER == 0 {
@@ -409,8 +409,12 @@ impl Move<'_> {
             }
         } else if motion.on_ground && report.ground.is_none() && v.z <= 0.0 {
             let reach = STEP_DOWN + Vec3::new(delta.x, delta.y, 0.0).length() * STEP_DOWN_SLOPE;
-            if let Some(hit) = self.collision.ray_in_sectors(self.allowed_sectors, centre, centre - Vec3::Z * (radius + reach), true) {
-                if Kind::of_surface(hit.normal, hit.flags) == Kind::Ground && !ignored_surface(hit.flags, pass_grate) && hit.flags & surface::WATER == 0 {
+            if let Some(hit) = self.collision.ray_in_sectors_excluding(self.exclude_actor, self.allowed_sectors, centre, centre - Vec3::Z * (radius + reach), true) {
+                if Kind::of_surface(hit.normal, hit.flags) == Kind::Ground
+                    && !ignored_surface(hit.flags, pass_grate)
+                    && hit.flags & surface::WATER == 0
+                    && hit.point.z + radius <= centre.z + 0.05
+                {
                     centre.z = hit.point.z + radius;
                     report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None, spo: hit.spo });
                     resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
@@ -424,7 +428,7 @@ impl Move<'_> {
             let reach = STEP_DOWN + Vec3::new(delta.x, delta.y, 0.0).length() * STEP_DOWN_SLOPE;
             let ground_under = |p: Vec3| {
                 self.collision
-                    .ray_in_sectors(self.allowed_sectors, p, p - Vec3::Z * (radius + reach), true)
+                    .ray_in_sectors_excluding(self.exclude_actor, self.allowed_sectors, p, p - Vec3::Z * (radius + reach), true)
                     .filter(|h| Kind::of(h.normal) == Kind::Ground && h.flags & surface::NO_COLLISION == 0 && h.flags & surface::WATER == 0)
             };
             if ground_under(centre).is_none() {

@@ -307,8 +307,10 @@ impl World {
             "SetPersoAbsolutePosition" => self.actors[me].set_position(arg(0).vector()),
             "RelativeMovePerso" => {
                 let by = arg(0).vector();
+                let world_space = arg(1).truthy();
                 let a = &mut self.actors[me];
-                let p = a.position() + a.rotation() * by;
+                let delta = if world_space { by } else { a.rotation() * by };
+                let p = a.position() + delta;
                 a.set_position(p);
             }
             "ZoomPerso" => self.actors[me].scale = arg(0).vector(),

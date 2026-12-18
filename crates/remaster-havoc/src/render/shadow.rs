@@ -26,7 +26,7 @@ const STEP: f32 = 8.0;
 /// Room around the characters, in units.
 const MARGIN: f32 = 2.0;
 /// How far behind the characters (along the light) shadows are still cast.
-const REACH: f32 = 400.0;
+const REACH: f32 = 96.0;
 /// In front of the nearest character there is nothing to catch.
 const LEAD: f32 = 4.0;
 /// A receiver this much (units) closer to the light than the stored depth

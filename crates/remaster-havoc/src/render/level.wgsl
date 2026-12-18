@@ -431,6 +431,26 @@ fn shadow_light(world: vec3<f32>, n_geo: vec3<f32>, dynamic_luma: f32) -> f32 {
     let dims = vec2<i32>(textureDimensions(shadow_map));
     let max_coord = dims - vec2<i32>(1);
     let depth_span = max(shadow.sun.w, 1.0);
+    let sun_z = max(abs(shadow.sun.z), 0.30);
+    // Static world depth along the same sun ray (Modern mode): if a solid
+    // floor/bridge sits between the character and this receiver, suppress
+    // bleed-through onto lower rooms/cliffs without clipping tall bosses.
+    var has_world_depth = false;
+    var world_dist = 0.0;
+    if (shadow.world_params.x > 0.001) {
+        let wp = shadow.world_view_proj * vec4<f32>(world, 1.0);
+        let wuv = vec2<f32>(wp.x * 0.5 + 0.5, 0.5 - wp.y * 0.5);
+        let wedge = min(min(wuv.x, 1.0 - wuv.x), min(wuv.y, 1.0 - wuv.y));
+        if (wedge > 0.02 && wp.z > 0.0 && wp.z < 1.0) {
+            let wdims = vec2<i32>(textureDimensions(world_shadow_map));
+            let wcoord = clamp(vec2<i32>(wuv * vec2<f32>(wdims)), vec2<i32>(0), wdims - vec2<i32>(1));
+            let w_caster_z = textureLoad(world_shadow_map, wcoord, 0);
+            if (w_caster_z < 0.999) {
+                has_world_depth = true;
+                world_dist = max((wp.z - w_caster_z) * max(shadow.world_params.w, 1.0), 0.0);
+            }
+        }
+    }
     // 5-tap cross PCF (hardware 2×2 bilinear comparison sampler softens each tap)
     let offs = array<vec2<f32>, 5>(
         vec2<f32>( 0.0,  0.0),
@@ -446,10 +466,15 @@ fn shadow_light(world: vec3<f32>, n_geo: vec3<f32>, dynamic_luma: f32) -> f32 {
         let coord = clamp(vec2<i32>(at * vec2<f32>(dims)), vec2<i32>(0), max_coord);
         let caster_z = textureLoad(shadow_map, coord, 0);
         let drop_dist = max((p.z - caster_z) * depth_span, 0.0);
-        // Character sun shadows ground the character on nearby surfaces
-        // (0..3m) and fade smoothly to zero beyond 4.6m so they never
-        // project straight through solid ledges onto cliff faces below.
-        let drop_fade = 1.0 - smoothstep(2.6, 4.6, drop_dist);
+        // Attenuate by vertical height (`drop_z`) past tall-boss scale (16..26m)
+        // so tall characters like 13.6m Master Kaag and angled-sun Hoodlums
+        // cast complete, unbroken silhouettes onto the arena floor.
+        let drop_z = drop_dist * sun_z;
+        var drop_fade = 1.0 - smoothstep(16.0, 26.0, drop_z);
+        if (has_world_depth && world_dist > 1.5 && world_dist < drop_dist - 0.6) {
+            let floor_block = smoothstep(1.5, 2.5, world_dist) * smoothstep(0.6, 1.4, drop_dist - world_dist);
+            drop_fade *= (1.0 - floor_block);
+        }
         occl += (1.0 - sample_lit) * drop_fade;
     }
     occl = occl * 0.20;

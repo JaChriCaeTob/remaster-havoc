@@ -472,12 +472,26 @@ impl CollisionWorld {
 
     /// Like [`Self::ray`], restricting static surfaces to `allowed_sectors`.
     pub fn ray_in_sectors(&self, allowed_sectors: Option<&[NodeId]>, from: Vec3, to: Vec3, front_only: bool) -> Option<RayHit> {
-        self.ray_where_in_sectors(allowed_sectors, from, to, front_only, |flags| flags & (flags::NO_COLLISION | flags::WATER) == 0)
+        self.ray_where_in_sectors_excluding(None, allowed_sectors, from, to, front_only, |flags| flags & (flags::NO_COLLISION | flags::WATER) == 0)
+    }
+
+    /// Like [`Self::ray_in_sectors`], skipping any actor-backed `ZDR` belonging to `exclude_actor`.
+    pub fn ray_in_sectors_excluding(
+        &self,
+        exclude_actor: Option<usize>,
+        allowed_sectors: Option<&[NodeId]>,
+        from: Vec3,
+        to: Vec3,
+        front_only: bool,
+    ) -> Option<RayHit> {
+        self.ray_where_in_sectors_excluding(exclude_actor, allowed_sectors, from, to, front_only, |flags| {
+            flags & (flags::NO_COLLISION | flags::WATER) == 0
+        })
     }
 
     /// Like [`Self::ray`], among the surfaces whose flags pass `keep`.
     pub fn ray_where(&self, from: Vec3, to: Vec3, front_only: bool, keep: impl Fn(u16) -> bool) -> Option<RayHit> {
-        self.ray_where_in_sectors(None, from, to, front_only, keep)
+        self.ray_where_in_sectors_excluding(None, None, from, to, front_only, keep)
     }
 
     /// Ray against static level terrain only (excluding moving SPOs and
@@ -507,6 +521,18 @@ impl CollisionWorld {
     }
 
     pub fn ray_where_in_sectors(&self, allowed_sectors: Option<&[NodeId]>, from: Vec3, to: Vec3, front_only: bool, keep: impl Fn(u16) -> bool) -> Option<RayHit> {
+        self.ray_where_in_sectors_excluding(None, allowed_sectors, from, to, front_only, keep)
+    }
+
+    pub fn ray_where_in_sectors_excluding(
+        &self,
+        exclude_actor: Option<usize>,
+        allowed_sectors: Option<&[NodeId]>,
+        from: Vec3,
+        to: Vec3,
+        front_only: bool,
+        keep: impl Fn(u16) -> bool,
+    ) -> Option<RayHit> {
         let d = to - from;
         let length = d.length();
         if length < 1e-6 {
@@ -563,7 +589,7 @@ impl CollisionWorld {
             }
         }
         for m in &self.actor_movers {
-            if !m.solid {
+            if !m.solid || exclude_actor == Some(m.actor) {
                 continue;
             }
             let (o, e) = (m.inverse.transform_point3(from), m.inverse.transform_point3(to));

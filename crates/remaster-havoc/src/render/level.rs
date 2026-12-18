@@ -269,7 +269,10 @@ pub struct ShadowView {
 }
 
 /// Characters farther than this (game units) from the eye cast no shadows.
-const SHADOW_RANGE: f32 = 90.0;
+/// Characters within this distance of the camera (or within
+/// `SHADOW_FOCUS_RANGE` of the active shadow focus) cast shadows.
+const SHADOW_RANGE: f32 = 120.0;
+const SHADOW_FOCUS_RANGE: f32 = 100.0;
 
 /// A piece of cloth in the level: which vertices of the scene's vertex
 /// buffer it moves.
@@ -3200,6 +3203,18 @@ impl LevelScene {
         Some((m.w_axis.truncate(), actor.sighting(), actor.speed))
     }
 
+    /// World-space focus shared by both the character shadow map and the
+    /// static world/foliage shadow cascade: tracks the active player when near
+    /// the camera (including wide boss arenas like `Wood_50`), and falls back
+    /// to `eye` in free-cam mode or distant cutscenes so both cascades always
+    /// agree on the exact same sector sun direction.
+    pub fn shadow_focus(&self, eye: Vec3) -> Vec3 {
+        self.player()
+            .map(|(p, _, _)| p)
+            .filter(|p| p.distance_squared(eye) <= 75.0 * 75.0)
+            .unwrap_or(eye)
+    }
+
     pub fn character_count(&self) -> usize {
         self.data.characters.count()
     }
@@ -3498,13 +3513,17 @@ impl LevelScene {
             queue.write_buffer(self.tess_input_buffer.as_ref().unwrap(), 0, tess_bytes);
             self.tess_tri_count = tess_tris.len() as u32;
         }
-        // the characters near the eye cast shadows (opaque and cut-out parts)
+        // Characters near the camera or the active player/arena focus cast
+        // shadows (opaque, cut-out, and metallic gold parts). Checking both
+        // `eye` and `focus` ensures wide boss cameras (e.g. `Wood_50` at
+        // `(48, 32, 18)`) keep full shadows on every enemy across the arena.
+        let focus = self.shadow_focus(eye);
         let mut casters = Vec::new();
         let mut points = Vec::new();
         for d in posed {
             let blend = self.materials[d.material].blend;
             if (matches!(blend, Blend::Opaque | Blend::Cutout) || self.data.materials[d.material].gold().is_some())
-                && d.center.distance(eye) < SHADOW_RANGE
+                && (d.center.distance(eye) < SHADOW_RANGE || d.center.distance(focus) < SHADOW_FOCUS_RANGE)
             {
                 casters.push(self.draws.len());
                 // Fit the shadow frustum from the draw's world AABB corners (8 points vs
@@ -3534,8 +3553,7 @@ impl LevelScene {
             });
         }
         if self.shadows_on && !points.is_empty() {
-            let centre = points.iter().copied().sum::<Vec3>() / points.len() as f32;
-            let sun = self.data.characters.sun_at(centre);
+            let sun = self.data.characters.sun_at(focus);
             self.shadow = shadow::fit(&points, sun).map(|fit| ShadowView { fit, casters });
         }
     }
@@ -5240,5 +5258,80 @@ mod tests {
             }
             assert!(data.draws.iter().any(|d| d.plane.is_some()), "Flash_30 must register horizontal planar mirrors");
         }
+    }
+
+    #[test]
+    fn wood50_arena_shadow_frustum_covers_boss_and_enemies() {
+        let Ok(dir) = std::env::var("R3_DATA") else { return };
+        let level = Level::load(std::path::Path::new(&dir), "wood_50").unwrap();
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+        data.characters = super::super::characters::CharacterSceneData::build(&level, chars, &mut data, &modern, &mut |_| dummy());
+        data.environment = super::super::environment::Environment::new(&sectors);
+        data.characters.set_lighting(super::super::lighting::Lighting::new(&sectors));
+
+        let rt = data.characters.start();
+        let boss_eye = Vec3::new(48.0, 32.0, 18.0);
+        let arena_focus = Vec3::new(9.5, -0.8, -3.0);
+        let vis = data.environment.visible_sectors(boss_eye, Some(arena_focus));
+        let mut verts = Vec::new();
+        let mut draws = Vec::new();
+        let mut tess_tris = Vec::new();
+        let mut tess_draws = Vec::new();
+        let mut tess_out = 0u32;
+        data.characters.pose_into_gpu(
+            &rt,
+            boss_eye,
+            Vec3::Z,
+            true,
+            0.0,
+            None,
+            vis.as_ref().map(|v| (&data.environment, v)),
+            &mut verts,
+            &mut draws,
+            &mut tess_tris,
+            &mut tess_draws,
+            &mut tess_out,
+        );
+        draws.extend(tess_draws);
+
+        let mut pts = Vec::new();
+        let mut mastercag_casts = false;
+        let mut sniper_casters = 0usize;
+        for d in &draws {
+            let m = &data.materials[d.material];
+            let b = blend_of(m, &data.textures, true);
+            let tex = m.layers.first().and_then(|l| data.textures.get(l.texture)).map(|t| t.path.as_str()).unwrap_or("");
+            let is_caster = (matches!(b, Blend::Opaque | Blend::Cutout) || m.gold().is_some())
+                && (d.center.distance(boss_eye) < SHADOW_RANGE || d.center.distance(arena_focus) < SHADOW_FOCUS_RANGE);
+            if is_caster {
+                if tex.contains("masterportic") {
+                    mastercag_casts = true;
+                }
+                if tex.contains("cagsniper") {
+                    sniper_casters += 1;
+                }
+                for &x in &[d.lo.x, d.hi.x] {
+                    for &y in &[d.lo.y, d.hi.y] {
+                        for &z in &[d.lo.z, d.hi.z] {
+                            pts.push(Vec3::new(x, y, z));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(mastercag_casts, "Master Kaag must cast shadows from Wood_50 boss camera");
+        assert!(sniper_casters >= 4, "Arena Hoodlum snipers across Wood_50 must stay inside shadow range from boss camera (got {sniper_casters})");
+        let sun = data.characters.sun_at(arena_focus);
+        assert!(sun.strength > 0.65, "Wood_50 arena should have strong sun shadow (got {:.2})", sun.strength);
+        let fit = shadow::fit(&pts, sun).expect("Wood_50 shadow frustum must fit");
+        assert!(fit.uniform.sun[3] < 260.0, "Character shadow depth span should stay tight for precision (got {:.1})", fit.uniform.sun[3]);
     }
 }
