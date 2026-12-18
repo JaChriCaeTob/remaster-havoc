@@ -32,7 +32,7 @@ use crate::render::water::WaterInput;
 use crate::render::lighting::Lighting;
 use crate::render::lights::LevelLights;
 use crate::render::wind::{self, Wind, WindUniform};
-use crate::settings::{AudioSettings, Display, Language};
+use crate::settings::{AudioSettings, Display, Language, LightShadows, Settings};
 use crate::play::{Keys, Play};
 use crate::water_activity::WaterActivity;
 use crate::render::characters::CharacterSceneData;
@@ -177,8 +177,8 @@ pub struct LevelView {
     /// A stick held while playing, whatever the keys (`--stick`).
     held_stick: Option<[f32; 2]>,
     /// Buttons held or tapped while playing (`--hold`, `--tap`): jump,
-    /// shoot, strafe, crouch.
-    held_buttons: [Press; 4],
+    /// shoot, strafe, crouch, walk/sneak, grimace.
+    held_buttons: [Press; 6],
     /// Where to put Rayman once his scripts have started (Shift+P).
     teleport: Option<Vec3>,
     /// Since when (simulation ms) Rayman has stood still, for the teleport.
@@ -202,7 +202,13 @@ pub struct LevelView {
     saved_sync: Option<(usize, SaveState)>,
     /// Whether the in-game pause menu is open (`Esc` in Play mode).
     paused: bool,
-    /// Brief feedback message inside the pause menu (e.g. `"Progress saved to Slot 1"`).
+    /// Open Pause Menu immediately once Play mode begins (`--pause`, `--pause-settings`).
+    pause_requested: bool,
+    /// Whether the embedded Settings panel inside the Pause Menu is open.
+    pause_settings_open: bool,
+    /// Active tab inside Pause Settings: `0` = Display, `1` = Audio, `2` = Controls.
+    pause_settings_tab: usize,
+    /// Brief feedback message inside the pause menu (e.g. `"Saved to Slot 1!"`).
     pause_note: Option<(String, Instant)>,
     /// Last time progress was saved to disk (for the brief HUD toast).
     last_saved: Option<Instant>,
@@ -271,7 +277,7 @@ impl LevelView {
             play_requested: false,
             play_here_requested: false,
             held_stick: None,
-            held_buttons: [Press::Off; 4],
+            held_buttons: [Press::Off; 6],
             teleport: None,
             still_since: None,
             play_note: None,
@@ -284,6 +290,9 @@ impl LevelView {
             session,
             saved_sync: None,
             paused: false,
+            pause_requested: false,
+            pause_settings_open: false,
+            pause_settings_tab: 0,
             pause_note: None,
             last_saved: None,
             pending_action: None,
@@ -338,16 +347,34 @@ impl LevelView {
         self.play_here_requested = here;
     }
 
-    /// Holds a button while playing: `jump`, `shoot`, `strafe` or
-    /// `crouch`; tapped, it is pressed for a tenth of every second
-    /// (developer options). `false` for another name.
+    /// Opens the Pause Menu (and optionally Settings) right after Play starts (`--pause`, `--pause-settings`).
+    pub fn request_pause(&mut self, open_settings: bool, sample_saved_note: bool) {
+        self.play_requested = true;
+        self.pause_requested = true;
+        self.pause_settings_open = open_settings;
+        if sample_saved_note {
+            self.pause_note = Some(("Saved to Slot 1!".to_owned(), Instant::now()));
+        }
+    }
+
+    /// Holds a button while playing: `jump`, `shoot`, `strafe`, `crouch`,
+    /// `walk`/`sneak`, or `grimace`; tapped, it is pressed for a tenth of
+    /// every second (developer options). `false` for another name.
     pub fn hold_button(&mut self, name: &str, tapped: bool) -> bool {
         // `shoot@6`: held from 6 s on
         let (name, from) = match name.split_once('@') {
             Some((name, at)) => (name, at.parse::<f32>().ok()),
             None => (name, None),
         };
-        let Some(i) = ["jump", "shoot", "strafe", "crouch"].iter().position(|b| *b == name) else { return false };
+        let i = match name {
+            "jump" => 0,
+            "shoot" => 1,
+            "strafe" => 2,
+            "crouch" => 3,
+            "walk" | "sneak" => 4,
+            "grimace" => 5,
+            _ => return false,
+        };
         self.held_buttons[i] = match (tapped, from) {
             (true, _) => Press::Tapped,
             (false, Some(t)) => Press::HeldFrom(t),
@@ -525,6 +552,11 @@ impl LevelView {
 
     /// The water's input for this frame.
     pub fn water_input(&mut self) -> WaterInput {
+        if let State::Ready(scene) = &mut self.state {
+            for d in scene.take_splash_drops() {
+                self.water.splash(d);
+            }
+        }
         let mut input = self.water.take();
         if let State::Ready(scene) = &mut self.state {
             for d in scene.take_cauldron_drops() {
@@ -800,8 +832,8 @@ impl LevelView {
         u
     }
 
-    /// Camera controls and the overlay. Returns `(action, display_changed)`.
-    pub fn ui(&mut self, ui: &mut egui::Ui, display_settings: &mut Display) -> (Option<ViewAction>, bool) {
+    /// Camera controls and the overlay. Returns `(action, settings_changed)`.
+    pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings) -> (Option<ViewAction>, bool) {
         let now = Instant::now();
         let dt = self.last_frame.map_or(0.0, |t| (now - t).as_secs_f32()).min(0.1);
         self.last_frame = Some(now);
@@ -812,18 +844,18 @@ impl LevelView {
         let painter = ui.painter().clone();
         let response = ui.interact(screen, ui.scope_id().with("view"), egui::Sense::click_and_drag());
         let mut action = None;
-        let mut display_changed = false;
+        let mut settings_changed = false;
 
         // Global in-game Classic (2003) ↔ Remastered graphics toggle (`F1`) works
         // seamlessly in Play mode, Free camera mode, and Photo Mode.
         if ui.input(|i| i.key_pressed(Key::F1)) {
-            display_settings.classic_graphics = !display_settings.classic_graphics;
-            self.graphics_toast = Some((display_settings.classic_graphics, Instant::now()));
-            display_changed = true;
+            settings.display.classic_graphics = !settings.display.classic_graphics;
+            self.graphics_toast = Some((settings.display.classic_graphics, Instant::now()));
+            settings_changed = true;
             log::info!(
                 "{}: graphics toggled to {}",
                 self.name,
-                if display_settings.classic_graphics { "Classic (2003)" } else { "Remastered" }
+                if settings.display.classic_graphics { "Classic (2003)" } else { "Remastered" }
             );
         }
 
@@ -839,6 +871,8 @@ impl LevelView {
                 shoot: i.pointer.primary_down() || i.key_down(Key::K),
                 strafe: i.pointer.secondary_down() || i.modifiers.shift,
                 crouch: i.key_down(Key::C) || i.modifiers.ctrl,
+                walk: i.modifiers.alt,
+                grimace: i.key_down(Key::G) || i.key_down(Key::V),
                 look: i.pointer.middle_down(),
                 confirm: i.key_down(Key::Enter),
                 back: i.key_down(Key::Backspace),
@@ -851,7 +885,7 @@ impl LevelView {
         }
         let shown = self.shown.elapsed().as_secs_f32();
         let tap = shown.fract() < 0.1;
-        let [jump, shoot, strafe, crouch] = self.held_buttons.map(|p| match p {
+        let [jump, shoot, strafe, crouch, walk, grimace] = self.held_buttons.map(|p| match p {
             Press::Off => false,
             Press::Held => true,
             Press::HeldFrom(t) => shown >= t,
@@ -861,26 +895,31 @@ impl LevelView {
         keys.shoot |= shoot;
         keys.strafe |= strafe;
         keys.crouch |= crouch;
+        keys.walk |= walk;
+        keys.grimace |= grimace;
         let f2_pressed = ui.input(|i| i.key_pressed(Key::F2));
         if matches!(self.state, State::Ready(_)) && (f2_pressed || std::mem::take(&mut self.photo.requested)) {
             self.toggle_photo_mode();
         }
         if self.photo.active {
-            let (photo_action, photo_display_changed) = self.photo_frame(ui, dt, response, display_settings);
-            return (photo_action, display_changed || photo_display_changed);
+            let (photo_action, photo_display_changed) = self.photo_frame(ui, dt, response, &mut settings.display);
+            return (photo_action, settings_changed || photo_display_changed);
         }
         let requested = matches!(self.state, State::Ready(_)) && std::mem::take(&mut self.play_requested);
         if (play_key || requested) && self.play.is_none() {
             let here = if requested { std::mem::take(&mut self.play_here_requested) } else { shift };
             if !here || self.bring_player_to(self.camera.position) {
                 self.start_playing();
+                if std::mem::take(&mut self.pause_requested) {
+                    self.paused = true;
+                }
             }
         } else if play_key {
             self.stop_playing("pressed P");
         }
         if self.play.is_some() {
-            let play_action = self.play_frame(ui, dt, keys);
-            return (play_action, display_changed);
+            let (play_action, play_settings_changed) = self.play_frame(ui, dt, keys, settings);
+            return (play_action, settings_changed || play_settings_changed);
         }
         let (input, fast, wheel, esc, splash_key, gust_key) = ui.input(|i| {
             let axis = |pos: &[Key], neg: &[Key]| {
@@ -895,9 +934,11 @@ impl LevelView {
             (input, i.modifiers.shift, i.smooth_scroll_delta().y, i.key_pressed(Key::Escape), i.key_pressed(Key::F), i.key_pressed(Key::G))
         });
         self.camera.fly(input, dt, fast);
-        if let State::Ready(scene) = &self.state {
+        if let State::Ready(scene) = &mut self.state {
             let splash = std::mem::take(&mut self.splash) || splash_key;
-            self.water.update(scene, self.camera.position, self.camera.forward(), dt, splash, self.ambient_ripples, false);
+            if let Some(hit) = self.water.update(scene, self.camera.position, self.camera.forward(), dt, splash, self.ambient_ripples, false) {
+                scene.trigger_water_splash(hit, Vec3::ZERO, Vec3::Z, 1.15, false);
+            }
         }
         if let Some(wind) = &mut self.wind {
             wind.update(dt, self.camera.position);
@@ -1019,11 +1060,11 @@ impl LevelView {
                 crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, None, &self.hud_textures, Some(vp));
             }
         }
-        (self.pending_action.take().or(action), display_changed)
+        (self.pending_action.take().or(action), settings_changed)
     }
 
     /// A frame of playing: the keys go to the game, the camera follows Rayman.
-    fn play_frame(&mut self, ui: &mut egui::Ui, dt: f32, keys: Keys) -> Option<ViewAction> {
+    fn play_frame(&mut self, ui: &mut egui::Ui, dt: f32, keys: Keys, settings: &mut Settings) -> (Option<ViewAction>, bool) {
         let (esc, wheel, splash_key, skip_key, rmb_down) = ui.input(|i| {
             (
                 i.key_pressed(Key::Escape),
@@ -1035,28 +1076,33 @@ impl LevelView {
         });
         if self.paused {
             if esc {
+                if self.pause_settings_open {
+                    self.pause_settings_open = false;
+                    return (self.pending_action.take(), false);
+                }
                 self.paused = false;
-                return self.pending_action.take();
+                return (self.pending_action.take(), false);
             }
-            return self.pause_menu_frame(ui);
+            return self.pause_menu_frame(ui, settings);
         }
         if esc {
             self.paused = true;
+            self.pause_settings_open = false;
             self.pause_note = None;
-            return self.pending_action.take();
+            return (self.pending_action.take(), false);
         }
         if let Some(at) = self.teleport.take() {
             self.bring_player_to(at);
         }
-        let Some(play) = self.play.as_mut() else { return None };
+        let Some(play) = self.play.as_mut() else { return (None, false) };
         let [mouse_dx, mouse_dy] = play.take_mouse_delta();
         let State::Ready(scene) = &mut self.state else {
             self.play = None;
-            return None;
+            return (None, false);
         };
         let Some((position, facing, speed)) = scene.player() else {
             self.play = None;
-            return None;
+            return (None, false);
         };
         let is_scripted = scene.world().is_some_and(|w| w.is_camera_scripted());
         let is_shock_rocket = scene.world().is_some_and(|w| w.shock_rocket_actor().is_some());
@@ -1080,7 +1126,7 @@ impl LevelView {
         }
         let Some(world) = scene.world_mut() else {
             self.play = None;
-            return None;
+            return (None, false);
         };
         world.input = input;
         if is_shock_rocket {
@@ -1164,7 +1210,9 @@ impl LevelView {
         // Rayman wading leaves a wake; hovering with helicopter hair ripples water within fixed height; F splashes
         let splash = std::mem::take(&mut self.splash) || splash_key;
         let helicoptering = scene.world().is_some_and(|w| w.is_player_helicoptering());
-        self.water.update(scene, position + Vec3::Z * 0.4, self.camera.forward(), dt, splash, self.ambient_ripples, helicoptering);
+        if let Some(hit) = self.water.update(scene, position + Vec3::Z * 0.4, self.camera.forward(), dt, splash, self.ambient_ripples, helicoptering) {
+            scene.trigger_water_splash(hit, Vec3::ZERO, Vec3::Z, 1.15, false);
+        }
         if let Some(wind) = &mut self.wind {
             wind.update(dt, self.camera.position);
         }
@@ -1235,7 +1283,7 @@ impl LevelView {
             } else if now_fp {
                 "First-person look · Mouse look · Scroll zoom · MClick exit · F1 graphics · Esc pause"
             } else {
-                "WASD move · Space jump · Click shoot · RMB align & strafe · MClick look · C crouch · F1 graphics · F2 photo · F3 debug · P free cam · Esc pause"
+                "WASD move · Alt sneak · Space jump · Click shoot · RMB strafe · C crouch · G grimace · MClick look · F1 graphics · F2 photo · Esc pause"
             };
             let hint = painter.layout_no_wrap(hint.to_owned(), body(13.0), LILAC.gamma_multiply(0.85));
             let at = screen.left_bottom() + egui::vec2(pad + 10.0, -pad - 6.0 - hint.size().y);
@@ -1244,16 +1292,23 @@ impl LevelView {
             painter.galley(at, hint, MIST);
         }
         self.draw_graphics_toast(&painter, screen);
-        self.pending_action.take()
+        (self.pending_action.take(), false)
     }
 
     /// In-game Pause Menu overlay (`Esc` while playing): freezes simulation,
-    /// unlocks mouse cursor, and offers Resume, Save Progress, Restart Stage,
-    /// Free Camera, and Save & Main Menu.
-    fn pause_menu_frame(&mut self, ui: &mut egui::Ui) -> Option<ViewAction> {
+    /// unlocks mouse cursor, auto-sizes to fit dynamic status notes without
+    /// ever overflowing its frame, and offers Resume, Save Progress, Settings,
+    /// Restart Stage, Free Camera, and Save & Return to Menu.
+    fn pause_menu_frame(&mut self, ui: &mut egui::Ui, settings: &mut Settings) -> (Option<ViewAction>, bool) {
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
         painter.rect_filled(screen, 0.0, NIGHT.gamma_multiply(0.62));
+
+        if self.pause_settings_open {
+            let changed = self.pause_settings_frame(ui, screen, settings);
+            self.draw_graphics_toast(&painter, screen);
+            return (self.pending_action.take(), changed);
+        }
 
         let stage_label = r3_sim::campaign::display_stage_label(&self.name);
         let is_credits = self.name.eq_ignore_ascii_case("staff");
@@ -1266,141 +1321,169 @@ impl LevelView {
             })
             .unwrap_or((0, 0, 0.0));
 
-        let card_w = 380.0f32.min(screen.width() - 40.0);
-        let card_h = if self.session.campaign_slot().is_some() { 430.0 } else { 375.0 };
-        let card = egui::Rect::from_center_size(screen.center(), egui::vec2(card_w, card_h));
-        painter.rect_filled(card, 14.0, NIGHT.gamma_multiply(0.94));
-        painter.rect_stroke(card, 14.0, egui::Stroke::new(1.5, DUSK), egui::StrokeKind::Inside);
+        let card_inner_w = (360.0f32.min(screen.width() - 92.0)).max(240.0);
 
         let mut action = None;
         let mut do_resume = false;
         let mut do_save = false;
+        let mut do_settings = false;
         let mut do_restart = false;
         let mut do_skip_credits = false;
         let mut do_free_cam = false;
         let mut do_quit_menu = false;
 
-        let inner = card.shrink2(egui::vec2(26.0, 22.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-            ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new("Paused").font(display(40.0)).color(MIST));
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(&stage_label).font(semibold(16.0)).color(ACCENT));
-                let meta = match self.session {
-                    PlaySession::Campaign { slot, revisit_env } => {
-                        let tag = if revisit_env != 0 { " · Replay" } else { "" };
-                        format!(
-                            "Slot {}{tag} · Score {} · Cages {} · {}",
-                            slot + 1,
-                            group_digits(score.max(0) as usize),
-                            cages,
-                            crate::save::format_play_time(play_time)
-                        )
-                    }
-                    PlaySession::Sandbox => format!("Free Play ({}) · saves untouched", self.name),
-                };
-                ui.label(egui::RichText::new(meta).font(body(13.0)).color(LILAC));
-                ui.add_space(10.0);
+        let active_note = self
+            .pause_note
+            .as_ref()
+            .filter(|(_, at)| at.elapsed().as_secs_f32() < 3.5)
+            .map(|(note, _)| note.clone());
 
-                if let Some((note, at)) = &self.pause_note {
-                    if at.elapsed().as_secs_f32() < 3.5 {
-                        ui.label(egui::RichText::new(note).font(semibold(14.0)).color(ACCENT));
-                    }
-                }
-                ui.add_space(10.0);
+        egui::Area::new(egui::Id::unique("pause_menu_card"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE
+                    .fill(NIGHT.gamma_multiply(0.95))
+                    .stroke(egui::Stroke::new(1.5, DUSK))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(26, 22))
+                    .show(ui, |ui| {
+                        ui.set_width(card_inner_w);
+                        ui.vertical_centered(|ui| {
+                            ui.label(egui::RichText::new("Paused").font(display(40.0)).color(MIST));
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(&stage_label).font(semibold(16.0)).color(ACCENT));
+                            let meta = match self.session {
+                                PlaySession::Campaign { slot, revisit_env } => {
+                                    let tag = if revisit_env != 0 { " · Replay" } else { "" };
+                                    format!(
+                                        "Slot {}{tag} · Score {} · Cages {} · {}",
+                                        slot + 1,
+                                        group_digits(score.max(0) as usize),
+                                        cages,
+                                        crate::save::format_play_time(play_time)
+                                    )
+                                }
+                                PlaySession::Sandbox => format!("Free Play ({}) · saves untouched", self.name),
+                            };
+                            ui.label(egui::RichText::new(meta).font(body(13.0)).color(LILAC));
+                            ui.add_space(10.0);
 
-                let btn_size = egui::vec2(inner.width(), 38.0);
-                if ui
-                    .add_sized(
-                        btn_size,
-                        egui::Button::new(egui::RichText::new("Resume").font(semibold(16.0)).color(NIGHT))
-                            .fill(ACCENT)
-                            .corner_radius(8.0),
-                    )
-                    .clicked()
-                {
-                    do_resume = true;
-                }
-                ui.add_space(8.0);
+                            if let Some(note) = &active_note {
+                                ui.label(egui::RichText::new(note).font(semibold(14.0)).color(ACCENT));
+                                ui.add_space(8.0);
+                            } else {
+                                ui.add_space(4.0);
+                            }
 
-                if let PlaySession::Campaign { slot, .. } = self.session {
-                    let save_label = format!("Save Progress (Slot {})", slot + 1);
-                    if ui
-                        .add_sized(
-                            btn_size,
-                            egui::Button::new(egui::RichText::new(save_label).font(semibold(15.0)).color(MIST))
-                                .fill(DUSK)
-                                .corner_radius(8.0),
-                        )
-                        .clicked()
-                    {
-                        do_save = true;
-                    }
-                    ui.add_space(8.0);
-                }
+                            let btn_size = egui::vec2(card_inner_w, 38.0);
+                            if ui
+                                .add_sized(
+                                    btn_size,
+                                    egui::Button::new(egui::RichText::new("Resume").font(semibold(16.0)).color(NIGHT))
+                                        .fill(ACCENT)
+                                        .corner_radius(8.0),
+                                )
+                                .clicked()
+                            {
+                                do_resume = true;
+                            }
+                            ui.add_space(8.0);
 
-                if is_credits {
-                    if ui
-                        .add_sized(
-                            btn_size,
-                            egui::Button::new(egui::RichText::new("Finish Credits").font(semibold(15.0)).color(MIST))
-                                .fill(DUSK)
-                                .corner_radius(8.0),
-                        )
-                        .clicked()
-                    {
-                        do_skip_credits = true;
-                    }
-                    ui.add_space(8.0);
-                }
+                            if let PlaySession::Campaign { slot, .. } = self.session {
+                                let save_label = format!("Save Progress (Slot {})", slot + 1);
+                                if ui
+                                    .add_sized(
+                                        btn_size,
+                                        egui::Button::new(egui::RichText::new(save_label).font(semibold(15.0)).color(MIST))
+                                            .fill(DUSK)
+                                            .corner_radius(8.0),
+                                    )
+                                    .clicked()
+                                {
+                                    do_save = true;
+                                }
+                                ui.add_space(8.0);
+                            }
 
-                if ui
-                    .add_sized(
-                        btn_size,
-                        egui::Button::new(egui::RichText::new("Restart Stage").font(semibold(15.0)).color(MIST))
-                            .fill(DUSK)
-                            .corner_radius(8.0),
-                    )
-                    .clicked()
-                {
-                    do_restart = true;
-                }
-                ui.add_space(8.0);
+                            if ui
+                                .add_sized(
+                                    btn_size,
+                                    egui::Button::new(egui::RichText::new("Settings").font(semibold(15.0)).color(MIST))
+                                        .fill(DUSK)
+                                        .corner_radius(8.0),
+                                )
+                                .clicked()
+                            {
+                                do_settings = true;
+                            }
+                            ui.add_space(8.0);
 
-                if ui
-                    .add_sized(
-                        btn_size,
-                        egui::Button::new(egui::RichText::new("Free Camera (P)").font(semibold(15.0)).color(LILAC))
-                            .fill(NIGHT_DEEP)
-                            .corner_radius(8.0),
-                    )
-                    .clicked()
-                {
-                    do_free_cam = true;
-                }
-                ui.add_space(8.0);
+                            if is_credits {
+                                if ui
+                                    .add_sized(
+                                        btn_size,
+                                        egui::Button::new(egui::RichText::new("Finish Credits").font(semibold(15.0)).color(MIST))
+                                            .fill(DUSK)
+                                            .corner_radius(8.0),
+                                    )
+                                    .clicked()
+                                {
+                                    do_skip_credits = true;
+                                }
+                                ui.add_space(8.0);
+                            }
 
-                let quit_label = if self.session.campaign_slot().is_some() {
-                    "Save & Return to Menu"
-                } else {
-                    "Return to Menu"
-                };
-                if ui
-                    .add_sized(
-                        btn_size,
-                        egui::Button::new(egui::RichText::new(quit_label).font(semibold(15.0)).color(BERRY))
-                            .fill(NIGHT_DEEP)
-                            .corner_radius(8.0),
-                    )
-                    .clicked()
-                {
-                    do_quit_menu = true;
-                }
+                            if ui
+                                .add_sized(
+                                    btn_size,
+                                    egui::Button::new(egui::RichText::new("Restart Stage").font(semibold(15.0)).color(MIST))
+                                        .fill(DUSK)
+                                        .corner_radius(8.0),
+                                )
+                                .clicked()
+                            {
+                                do_restart = true;
+                            }
+                            ui.add_space(8.0);
+
+                            if ui
+                                .add_sized(
+                                    btn_size,
+                                    egui::Button::new(egui::RichText::new("Free Camera (P)").font(semibold(15.0)).color(LILAC))
+                                        .fill(NIGHT_DEEP)
+                                        .corner_radius(8.0),
+                                )
+                                .clicked()
+                            {
+                                do_free_cam = true;
+                            }
+                            ui.add_space(8.0);
+
+                            let quit_label = if self.session.campaign_slot().is_some() {
+                                "Save & Return to Menu"
+                            } else {
+                                "Return to Menu"
+                            };
+                            if ui
+                                .add_sized(
+                                    btn_size,
+                                    egui::Button::new(egui::RichText::new(quit_label).font(semibold(15.0)).color(BERRY))
+                                        .fill(NIGHT_DEEP)
+                                        .corner_radius(8.0),
+                                )
+                                .clicked()
+                            {
+                                do_quit_menu = true;
+                            }
+                        });
+                    });
             });
-        });
 
         if do_resume {
             self.paused = false;
+        } else if do_settings {
+            self.pause_settings_open = true;
         } else if do_save {
             if let PlaySession::Campaign { slot, .. } = self.session {
                 if let State::Ready(scene) = &mut self.state {
@@ -1470,7 +1553,182 @@ impl LevelView {
         }
 
         self.draw_graphics_toast(&painter, screen);
-        self.pending_action.take().or(action)
+        (self.pending_action.take().or(action), false)
+    }
+
+    /// Embedded in-game Settings overlay opened from the Pause Menu (Display, Audio, Controls).
+    /// Returns `true` when any setting changed so `App` persists and applies it live.
+    fn pause_settings_frame(&mut self, ui: &mut egui::Ui, screen: egui::Rect, settings: &mut Settings) -> bool {
+        const MENU_SIZES: [(&str, f32); 4] = [("Small", 0.85), ("Normal", 1.0), ("Large", 1.2), ("Larger", 1.4)];
+        let card_inner_w = (680.0f32.min(screen.width() - 84.0)).max(380.0);
+        let body_max_h = (screen.height() - 210.0).clamp(280.0, 500.0);
+        let before = settings.clone();
+        let mut go_back = false;
+
+        egui::Area::new(egui::Id::unique("pause_settings_card"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE
+                    .fill(NIGHT.gamma_multiply(0.96))
+                    .stroke(egui::Stroke::new(1.5, DUSK))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(26, 22))
+                    .show(ui, |ui| {
+                        ui.set_width(card_inner_w);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Settings").font(display(34.0)).color(MIST));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(egui::RichText::new("Back (Esc)").font(semibold(14.0)).color(MIST))
+                                            .fill(DUSK)
+                                            .corner_radius(8.0)
+                                            .min_size(egui::vec2(96.0, 32.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    go_back = true;
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            for (i, label) in ["Display", "Audio", "Controls"].iter().enumerate() {
+                                let sel = self.pause_settings_tab == i;
+                                let text = egui::RichText::new(*label)
+                                    .font(semibold(17.0))
+                                    .color(if sel { MIST } else { LILAC });
+                                let resp = ui.add(egui::Button::new(text).frame(false));
+                                if sel {
+                                    let r = resp.rect;
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(r.min.x + 2.0, r.max.y + 1.0),
+                                            egui::pos2(r.max.x - 2.0, r.max.y + 4.0),
+                                        ),
+                                        2.0,
+                                        ACCENT,
+                                    );
+                                }
+                                if resp.clicked() {
+                                    self.pause_settings_tab = i;
+                                }
+                                ui.add_space(14.0);
+                            }
+                        });
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("pause_settings_scroll")
+                            .min_scrolled_height(body_max_h)
+                            .max_height(body_max_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let row_w = (card_inner_w - 14.0).max(260.0);
+                                ui.set_width(row_w);
+                                match self.pause_settings_tab {
+                                    0 => {
+                                        let lang_note = format!("Subtitles, texts and voices ({}).", settings.language.label());
+                                        pause_setting_row(ui, row_w, "Language", &lang_note, |ui| {
+                                            segmented(
+                                                ui,
+                                                &mut settings.language,
+                                                &[
+                                                    ("EN", Language::English),
+                                                    ("FR", Language::French),
+                                                    ("ES", Language::Spanish),
+                                                    ("IT", Language::Italian),
+                                                    ("DE", Language::German),
+                                                ],
+                                            );
+                                        });
+                                        pause_setting_row(ui, row_w, "Fullscreen", "Borderless at desktop resolution.", |ui| {
+                                            toggle(ui, &mut settings.display.fullscreen);
+                                        });
+                                        pause_setting_row(ui, row_w, "Vertical sync", "Match display refresh rate.", |ui| {
+                                            toggle(ui, &mut settings.display.vsync);
+                                        });
+                                        pause_setting_row(ui, row_w, "Menu size", "Scale of menus and text.", |ui| {
+                                            let mut size = MENU_SIZES
+                                                .iter()
+                                                .map(|(_, v)| *v)
+                                                .min_by(|a, b| (a - settings.display.ui_scale).abs().total_cmp(&(b - settings.display.ui_scale).abs()))
+                                                .unwrap_or(1.0);
+                                            if segmented(ui, &mut size, &MENU_SIZES).changed() {
+                                                settings.display.ui_scale = size;
+                                            }
+                                        });
+                                        pause_setting_row(ui, row_w, "Classic 2003 graphics", "Authentic 2003 look (F1 anytime).", |ui| {
+                                            toggle(ui, &mut settings.display.classic_graphics);
+                                        });
+                                        ui.add_enabled_ui(!settings.display.classic_graphics, |ui| {
+                                            pause_setting_row(ui, row_w, "Modern materials", "Refractive water, swaying plants & PBR surfaces.", |ui| {
+                                                toggle(ui, &mut settings.display.modern_materials);
+                                            });
+                                            pause_setting_row(ui, row_w, "Character shadows", "Soft dynamic shadows under characters.", |ui| {
+                                                toggle(ui, &mut settings.display.character_shadows);
+                                            });
+                                            pause_setting_row(ui, row_w, "Level lights", "Per-pixel dynamic lighting from level lights.", |ui| {
+                                                toggle(ui, &mut settings.display.dynamic_lights);
+                                            });
+                                            if settings.display.dynamic_lights {
+                                                pause_setting_row(ui, row_w, "Light shadows", "Nearby dynamic lights casting shadows.", |ui| {
+                                                    segmented(
+                                                        ui,
+                                                        &mut settings.display.light_shadows,
+                                                        &[("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)],
+                                                    );
+                                                });
+                                            }
+                                            pause_setting_row(ui, row_w, "Ambient ripples", "Gentle ripples on modern water surfaces.", |ui| {
+                                                toggle(ui, &mut settings.display.ambient_ripples);
+                                            });
+                                        });
+                                        pause_setting_row(ui, row_w, "Character scripts", "Run game AI & behaviours.", |ui| {
+                                            toggle(ui, &mut settings.display.character_ai);
+                                        });
+                                    }
+                                    1 => {
+                                        pause_setting_row(ui, row_w, "Mute all", "Silence music, voices and sound effects.", |ui| {
+                                            toggle(ui, &mut settings.audio.muted);
+                                        });
+                                        pause_slider_row(ui, row_w, "Master volume", "Overall loudness.", &mut settings.audio.master);
+                                        pause_slider_row(ui, row_w, "Music & ambiance", "Background music and environment.", &mut settings.audio.music);
+                                        pause_slider_row(ui, row_w, "Sound effects", "Footsteps, punches, jumps and impacts.", &mut settings.audio.sfx);
+                                        pause_slider_row(ui, row_w, "Voices", "Character dialogue and Murfy's tips.", &mut settings.audio.voice);
+                                    }
+                                    _ => {
+                                        const BINDS: [(&str, &str); 13] = [
+                                            ("Move", "W A S D / Arrows"),
+                                            ("Walk / Sneak (Tribelles)", "Hold Alt + Move"),
+                                            ("Jump / Helicopter", "Space"),
+                                            ("Shoot / Charge Fist", "Left Click / K"),
+                                            ("Strafe / Lock-on / Align", "Right Click / Shift"),
+                                            ("Crouch / Roll", "C / Ctrl"),
+                                            ("Grimace (Black Lums)", "G / V"),
+                                            ("First-Person Look & Zoom", "Middle Click + Scroll"),
+                                            ("Classic / Remastered Graphics", "F1"),
+                                            ("Photo Mode", "F2"),
+                                            ("Debug Telemetry", "F3"),
+                                            ("Free Camera", "P"),
+                                            ("Pause Menu", "Esc"),
+                                        ];
+                                        for (label, binding) in BINDS {
+                                            pause_control_row(ui, row_w, label, binding);
+                                        }
+                                    }
+                                }
+                            });
+                    });
+            });
+
+        if go_back {
+            self.pause_settings_open = false;
+        }
+        *settings != before
     }
 
     /// A frame of interactive Photo Mode (`F2`): free-fly camera, frozen sim,
@@ -1772,4 +2030,58 @@ fn reload_changed(
             Err(err) => log::warn!("{}: {err}", archive.entries()[e].path),
         }
     }
+}
+
+fn pause_setting_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, control: impl FnOnce(&mut egui::Ui)) {
+    let row_h = 54.0;
+    let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
+    let split = row.min.x + row.width() * 0.50;
+    ui.painter().line_segment(
+        [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
+        egui::Stroke::new(1.0, DUSK),
+    );
+    let text = egui::Rect::from_min_max(row.min, egui::pos2(split - 14.0, row.max.y));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(label).font(semibold(15.0)).color(MIST));
+        ui.label(egui::RichText::new(note).font(body(12.5)).color(LILAC));
+    });
+    let ctrl = egui::Rect::from_min_max(egui::pos2(split, row.min.y), row.max);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(ctrl).layout(egui::Layout::left_to_right(egui::Align::Center)), control);
+    ui.advance_cursor_after_rect(row);
+    ui.add_space(6.0);
+}
+
+fn pause_slider_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, value: &mut f32) {
+    pause_setting_row(ui, row_w, label, note, |ui| {
+        ui.add(egui::Slider::new(value, 0.0..=1.0).show_value(false));
+        ui.add_space(8.0);
+        let pct = (*value * 100.0).round() as i32;
+        ui.label(egui::RichText::new(format!("{pct:>3}%")).font(semibold(13.0)).color(LILAC));
+    });
+}
+
+fn pause_control_row(ui: &mut egui::Ui, row_w: f32, label: &str, binding: &str) {
+    let row_h = 34.0;
+    let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
+    ui.painter().line_segment(
+        [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
+        egui::Stroke::new(1.0, DUSK.gamma_multiply(0.75)),
+    );
+    let left = egui::Rect::from_min_max(row.min, egui::pos2(row.center().x + 20.0, row.max.y));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        ui.label(egui::RichText::new(label).font(body(14.0)).color(MIST));
+    });
+    let right = egui::Rect::from_min_max(egui::pos2(row.center().x + 20.0, row.min.y), row.max);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+        egui::Frame::NONE
+            .fill(DUSK)
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(10, 3))
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(binding).font(semibold(13.0)).color(ACCENT));
+            });
+    });
+    ui.advance_cursor_after_rect(row);
+    ui.add_space(2.0);
 }

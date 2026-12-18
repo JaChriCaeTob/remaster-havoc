@@ -2802,3 +2802,161 @@ fn campaign_manifest_and_progression_flow_cover_full_game() {
         }
     }
 }
+
+#[test]
+fn intro_15_final_cutscene_hoodlums_jump_through_door_hole() {
+    let Some(dir) = std::env::var_os("R3_DATA")
+        .map(std::path::PathBuf::from)
+        .or_else(r3_data::install::guess)
+        .and_then(|d| r3_data::install::data_dir(&d))
+    else {
+        return;
+    };
+    let level = r3_data::level::Level::load(&dir, "intro_15").unwrap();
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+    let mut world = World::new(&level, ai, &chars);
+    for _ in 0..10 {
+        world.step(1.0 / 30.0);
+    }
+    world.end_cine("");
+    // Stand Rayman near the Fairy Council courtyard (off to the side of the door)
+    // and clear NO_AI on the courtyard actors (as happens after freeing Globox
+    // and hitting `FRG_SwitchSwap_01` before `cine_intro15_03c`). Without
+    // `disable_ai` (+0x11C) in `bind_cine_track`, `FRG_BaffeSimple_01`/`02`
+    // would run `ODA_mBaffeSimple.rule[1]` (`ChangeSightingAccordingTime`) and
+    // rotate their cutscene `ref_transform` sideways straight through the wall!
+    let ray = world.find("Rayman").unwrap();
+    world.actors[ray].set_position(Vec3::new(370.0, 72.0, 8.0));
+    let b1 = world.find("FRG_BaffeSimple_01").unwrap();
+    let b2 = world.find("FRG_BaffeSimple_02").unwrap();
+    let glob = world.find("NIN_m_Glob_IN15_I1").unwrap();
+    let swap = world.find("NIN_m_SwapSpoDoor_I1").unwrap();
+    for aid in [b1, b2, glob, swap] {
+        world.actors[aid].custom_bits &= !crate::world::custom_bits::NO_AI;
+    }
+    world.step(1.0 / 30.0);
+    world.start_cine("cine_intro15_03c");
+
+    let intact_door = world.spo_by_at[&r3_data::level::memory::Ptr::new(r3_data::level::memory::FileId::Lvl, 0x1de360)];
+    let smashed_door = world.spo_by_at[&r3_data::level::memory::Ptr::new(r3_data::level::memory::FileId::Lvl, 0x1d6674)];
+
+    let mut b1_passed_hole = false;
+    let mut b2_passed_hole = false;
+    let mut door_swapped = false;
+    for _ in 0..250 {
+        world.step(1.0 / 30.0);
+        if !world.cine.is_playing("cine_intro15_03c") {
+            break;
+        }
+        // `disable_ai` (+0x11C) must keep `NO_AI` set on both Slapdashes so their
+        // `ref_transform` stays aligned to the world +X/+Y reference frame.
+        for &(label, aid) in &[("b1", b1), ("b2", b2)] {
+            let a = &world.actors[aid];
+            assert!(
+                a.custom_bits & crate::world::custom_bits::NO_AI != 0,
+                "{label} must have NO_AI set during cine_intro15_03c"
+            );
+            assert!(
+                a.transform.x_axis.truncate().dot(Vec3::X) > 0.99,
+                "{label} cutscene ref_transform rotated away from door: x={:?}",
+                a.transform.x_axis.truncate()
+            );
+            if let Some(ov) = a.cine_anim {
+                if let Ok(pose) = world.banks[ov.bank].pose(ov.a3d as usize, ov.frame) {
+                    if let Some(ch0) = pose.channels.first() {
+                        let wp = (a.transform * Mat4::from_cols_array_2d(&ch0.world)).w_axis.truncate();
+                        if (wp.x - 388.4).abs() < 2.2 && (wp.y - 88.0).abs() < 1.6 && wp.z > 9.0 && wp.z < 13.5 {
+                            if aid == b1 {
+                                b1_passed_hole = true;
+                            } else {
+                                b2_passed_hole = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Globox has `disable_ai == 0` so `NIN_m_Glob_IN15.rule[1]` fires on
+        // `UserEvent_IsSet(0)` at frame 40 and swaps the smashed door in!
+        if (world.spos[intact_door].flags & 2) != 0 && (world.spos[smashed_door].flags & 2) == 0 {
+            door_swapped = true;
+        }
+    }
+    assert!(door_swapped, "Globox smashing the Fairy Council door must swap in the hole door during cine_intro15_03c");
+    assert!(b1_passed_hole, "FRG_BaffeSimple_01 must jump straight through the door hole");
+    assert!(b2_passed_hole, "FRG_BaffeSimple_02 must jump straight through the door hole");
+}
+
+#[test]
+fn wood_10_walk_sneak_and_grimace_bindings_trigger_authentic_states() {
+    let Some(dir) = std::env::var_os("R3_DATA")
+        .map(std::path::PathBuf::from)
+        .or_else(r3_data::install::guess)
+        .and_then(|d| r3_data::install::data_dir(&d))
+    else {
+        return;
+    };
+    let level = r3_data::level::Level::load(&dir, "wood_10").unwrap();
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+    let mut world = World::new(&level, ai, &chars);
+    // Let the arrival flight finish (~7 s) so Rayman is idle and under player control.
+    for _ in 0..240 {
+        world.step(1.0 / 30.0);
+    }
+    let ray = world.find("Rayman").unwrap();
+    let ray_place = |w: &World| w.actors[ray].state.and_then(|s| w.state_places.get(&s)).map(|&(p, _)| p);
+    let ray_mode = |w: &World| w.actors[ray].mind.as_ref().map(|m| m.vars[0].int()).unwrap_or(-1);
+
+    // 1. Holding Walk/Sneak (`stick = [0.0, 0.35]` → force 35 in 10..40) enters quiet
+    //    walk-start `state83` and loops in authentic tiptoe sneak `state53` (`UByte_0 == 1`).
+    let forward = world.actors[ray].sighting();
+    world.input.stick = [0.0, 0.35];
+    world.input.world_stick = forward * 0.35;
+    let mut saw_sneak_loop = false;
+    let mut saw_run_during_sneak = false;
+    for _ in 0..30 {
+        world.step(1.0 / 30.0);
+        if ray_place(&world) == Some(53) && ray_mode(&world) == 1 {
+            saw_sneak_loop = true;
+        }
+        if matches!(ray_place(&world), Some(2 | 54 | 84)) || ray_mode(&world) == 2 {
+            saw_run_during_sneak = true;
+        }
+    }
+    assert!(saw_sneak_loop, "holding Walk/Sneak stick (0.35) must enter tiptoe sneak state53 (UByte_0=1); got state={:?} mode={}", ray_place(&world), ray_mode(&world));
+    assert!(!saw_run_during_sneak, "Walk/Sneak must never enter loud run states");
+
+    // 2. Releasing Walk/Sneak (`stick = [0.0, 1.0]` → force 100 > 95) transitions into run (`state2`, `UByte_0 == 2`).
+    world.input.stick = [0.0, 1.0];
+    world.input.world_stick = forward;
+    let mut saw_run = false;
+    for _ in 0..15 {
+        world.step(1.0 / 30.0);
+        if matches!(ray_place(&world), Some(2 | 84)) && ray_mode(&world) == 2 {
+            saw_run = true;
+        }
+    }
+    assert!(saw_run, "full stick (1.0) must transition into run state2/state84 (UByte_0=2); got state={:?} mode={}", ray_place(&world), ray_mode(&world));
+
+    // 3. Pressing Grimace (`Key_Affiche_Jauge` → `Action_Affiche_Jauge`) with grimace unlocked
+    //    (`global.Boolean_6 = true`) transitions Rayman into `state173` (Grimace, `rule[50]`).
+    world.input.stick = [0.0, 0.0];
+    world.input.world_stick = Vec3::ZERO;
+    for _ in 0..20 {
+        world.step(1.0 / 30.0);
+    }
+    let global = world.find("global").unwrap();
+    world.actors[global].mind.as_mut().unwrap().vars[6] = crate::value::Value::Bool(true);
+    let grimace_key = world.controls.key_for("Key_Affiche_Jauge").expect("fix.lvl binds Key_Affiche_Jauge");
+    world.input.keys.insert(grimace_key);
+    let mut saw_grimace = false;
+    for _ in 0..10 {
+        world.step(1.0 / 30.0);
+        if ray_place(&world) == Some(173) {
+            saw_grimace = true;
+        }
+    }
+    assert!(saw_grimace, "pressing Key_Affiche_Jauge with Grimace unlocked must enter rayman.state173");
+}

@@ -41,6 +41,12 @@ pub struct Keys {
     pub shoot: bool,
     pub strafe: bool,
     pub crouch: bool,
+    /// Hold to walk/sneak quietly (`PAD2_GetTrueAnalogForce` in 5..70 → `rayman.state83`,
+    /// `UByte_0 = 1`, allowing Rayman to sneak up on Tribelles for bonus points).
+    pub walk: bool,
+    /// Grimace (`Key_Affiche_Jauge` → `Action_Affiche_Jauge` → `rayman.state173`,
+    /// converting nearby Black Lums into Red Lums to restore HP once unlocked).
+    pub grimace: bool,
     /// Middle mouse button (mouse wheel click) for first-person look mode.
     pub look: bool,
     /// Enter / Backspace for minigame & in-engine menu confirmations (`EngineMenu_Enter` / `EngineMenu_CloseSubMenu`).
@@ -48,9 +54,23 @@ pub struct Keys {
     pub back: bool,
 }
 
+/// Analog stick magnitude while holding Walk / Sneak (`0.35` → force `35.0`,
+/// right inside `YLT_RaymanModel`'s `10..40` true quiet tiptoe/sneak band
+/// `state83` → `state53`, `UByte_0 = 1`, so Tribelles never startle).
+const WALK_STICK_SCALE: f32 = 0.35;
+
 /// The game's actions whose keys the player's buttons press: jump,
-/// shoot, strafe, crouch, first-person look.
-const GAME_KEYS: [&str; 5] = ["Key_Sauter", "Key_Tirer", "Key_Strafe", "Key_Baisser", "Key_Camera_Look"];
+/// shoot, strafe, crouch, first-person look, grimace (`Action_Affiche_Jauge`),
+/// and keyboard slow-walk (`Action_Clavier_Ralentir`).
+const GAME_KEYS: [&str; 7] = [
+    "Key_Sauter",
+    "Key_Tirer",
+    "Key_Strafe",
+    "Key_Baisser",
+    "Key_Camera_Look",
+    "Key_Affiche_Jauge",
+    "Key_Walk",
+];
 
 /// Holding middle mouse at least this long exits look mode on release; a quick
 /// click toggles look mode on/off hands-free.
@@ -86,7 +106,7 @@ pub struct Play {
     latched_yaw: Option<f32>,
     latched_stick_angle: f32,
     /// The game's keys for [`GAME_KEYS`], as the level's bindings have them.
-    game_keys: [Option<u16>; 5],
+    game_keys: [Option<u16>; 7],
 }
 
 fn wrap_pi(a: f32) -> f32 {
@@ -220,7 +240,7 @@ impl Play {
         }
         let [x, y] = keys.move_axis;
         let length = (x * x + y * y).sqrt();
-        let stick = if length > 1.0 { [x / length, y / length] } else { [x, y] };
+        let mut stick = if length > 1.0 { [x / length, y / length] } else { [x, y] };
         let active_yaw = camera_yaw.unwrap_or(self.yaw);
         if length < 0.12 {
             self.latched_yaw = None;
@@ -245,9 +265,12 @@ impl Play {
         let yaw = self.latched_yaw.unwrap_or(active_yaw);
         self.last_camera_yaw = active_yaw;
         self.last_stick_len = length;
+        if keys.walk {
+            stick = [stick[0] * WALK_STICK_SCALE, stick[1] * WALK_STICK_SCALE];
+        }
         let forward = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
         let right = forward.cross(Vec3::Z);
-        let held = [keys.jump, keys.shoot, keys.strafe, keys.crouch, false];
+        let held = [keys.jump, keys.shoot, keys.strafe, keys.crouch, false, keys.grimace, keys.walk];
         let mut key_set: HashSet<u16> = held.iter().zip(&self.game_keys).filter(|(on, _)| **on).filter_map(|(_, k)| *k).collect();
         // Minigame menus (`ZHT_BonusInterface`) check `EngineMenu_Enter` (DIK_RETURN = 28 or
         // pad 0 btn 14 = Jump) and `EngineMenu_CloseSubMenu` (DIK_BACK = 14 or pad 0 btn 12 = Look).
@@ -320,7 +343,7 @@ mod tests {
     #[test]
     fn forward_on_the_stick_goes_where_the_camera_looks() {
         let mut play = Play::new(Vec3::Y, &Controls::default());
-        play.game_keys = [Some(46), Some(57), Some(157), Some(44), Some(45)];
+        play.game_keys = [Some(46), Some(57), Some(157), Some(44), Some(45), Some(47), Some(42)];
         let input = play.input(Keys { move_axis: [0.0, 1.0], jump: true, ..Default::default() }, None);
         assert!((input.world_stick - Vec3::Y).length() < 1e-5);
         // jumping presses the game's jump key (C)
@@ -332,6 +355,19 @@ mod tests {
         // scripted camera yaw overrides orbit yaw so A/D orbits around boss arenas
         let scripted = play.input(Keys { move_axis: [1.0, 0.0], ..Default::default() }, Some(0.0));
         assert!((scripted.world_stick - Vec3::NEG_Y).length() < 1e-5);
+    }
+
+    #[test]
+    fn walk_scales_stick_into_sneak_band_and_grimace_presses_jauge_key() {
+        let mut play = Play::new(Vec3::Y, &Controls::default());
+        play.game_keys = [Some(46), Some(57), Some(157), Some(44), Some(45), Some(47), Some(42)];
+        let sneak = play.input(Keys { move_axis: [1.0, 1.0], walk: true, ..Default::default() }, None);
+        let mag = (sneak.stick[0].hypot(sneak.stick[1])) * 100.0;
+        assert!(mag > 10.0 && mag <= 40.0, "sneak force must sit inside Rayman's 10..40 tiptoe sneak band, got {mag}");
+        assert!((sneak.world_stick.length() - WALK_STICK_SCALE).abs() < 1e-5);
+        assert!(sneak.keys.contains(&42));
+        let grim = play.input(Keys { grimace: true, ..Default::default() }, None);
+        assert_eq!(grim.keys, HashSet::from([47]));
     }
 
     #[test]
@@ -353,7 +389,7 @@ mod tests {
     #[test]
     fn middle_click_toggles_and_hold_releases_first_person_look() {
         let mut play = Play::new(Vec3::X, &Controls::default());
-        play.game_keys = [Some(46), Some(57), Some(157), Some(44), Some(45)];
+        play.game_keys = [Some(46), Some(57), Some(157), Some(44), Some(45), Some(47), Some(42)];
         // Quick click toggles on
         play.update_look_button(true, 0.016, Vec3::X, true);
         assert!(play.is_first_person());

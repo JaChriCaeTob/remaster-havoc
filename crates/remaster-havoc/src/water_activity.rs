@@ -35,7 +35,8 @@ impl WaterActivity {
     /// Gathers this frame's disturbances (`helicoptering` is true while Rayman
     /// is hovering with his helicopter hair or Throttle Copter, generating
     /// downdraft water ripples only within [`HELI_RIPPLE_MAX_HEIGHT`] units).
-    pub fn update(&mut self, scene: &LevelScene, eye: Vec3, forward: Vec3, dt: f32, splash: bool, ambient: bool, helicoptering: bool) {
+    /// Returns the world point of any manual `splash` (`F` / `--splash`) hit.
+    pub fn update(&mut self, scene: &LevelScene, eye: Vec3, forward: Vec3, dt: f32, splash: bool, ambient: bool, helicoptering: bool) -> Option<Vec3> {
         self.input.dt = dt;
         self.input.focus = eye.truncate();
         let mut due = Vec::new();
@@ -97,6 +98,7 @@ impl WaterActivity {
         }
 
         // a splash where the camera looks
+        let mut splash_hit = None;
         if splash {
             let hit = surfaces.iter().find_map(|&((n, d), lo, hi)| {
                 let along = n.dot(forward);
@@ -108,7 +110,10 @@ impl WaterActivity {
                 (t > 0.0 && p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y).then_some((t, p))
             });
             match hit {
-                Some((_, p)) => self.splash(Drop { position: p.truncate(), radius: 0.7, depth: 0.9 }),
+                Some((_, p)) => {
+                    self.splash(Drop { position: p.truncate(), radius: 0.7, depth: 0.9 });
+                    splash_hit = Some(p);
+                }
                 None => log::info!("splash: no water where the camera looks"),
             }
         }
@@ -125,12 +130,18 @@ impl WaterActivity {
                 }
             }
         }
+        splash_hit
     }
 
     /// A splash: the drop, followed by the surface bobbing back.
     pub fn splash(&mut self, d: Drop) {
         for (at, share) in SPLASH_BOBS {
-            self.later.push((at, Drop { depth: d.depth * share, ..d }));
+            let bob = Drop { depth: d.depth * share, ..d };
+            if at <= 0.0 {
+                self.push(bob);
+            } else {
+                self.later.push((at, bob));
+            }
         }
     }
 

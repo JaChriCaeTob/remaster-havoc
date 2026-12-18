@@ -399,8 +399,11 @@ pub struct LevelSceneData {
     pub cauldron_water_material: Option<usize>,
     /// Procedural soft radial cloud material for rising emerald cauldron steam.
     pub cauldron_steam_material: Option<usize>,
-    /// Procedural soft translucent droplet material for Rayman's post-swim drips.
+    /// Procedural soft translucent droplet material for Rayman's post-swim drips & water splashes.
     pub water_droplet_material: Option<usize>,
+    /// Vertical/steep modern waterfall curtains (`(lo, hi, center, normal)`) such as
+    /// `wood_10`'s intro water stream (`node=320`), used to trigger 3D jump-through splashes.
+    pub water_curtains: Vec<(Vec3, Vec3, Vec3, Vec3)>,
     /// Lowercase level name (`wood_10`, `fact_55`, `mount_4x`, ...) for biome atmosphere presets.
     pub level_name: String,
 }
@@ -455,6 +458,7 @@ impl LevelSceneData {
             cauldron_water_material: None,
             cauldron_steam_material: None,
             water_droplet_material: None,
+            water_curtains: Vec::new(),
             level_name: level.name.to_ascii_lowercase(),
         };
         let mut texture_slots = std::mem::take(&mut out.texture_slots);
@@ -757,6 +761,20 @@ impl LevelSceneData {
                     } else {
                         None
                     };
+                    if !initially_hidden
+                        && !flipped
+                        && plane.is_none()
+                        && m.water().is_some_and(|w| !w.lava && !w.acid && !w.portal)
+                    {
+                        let n_sum: Vec3 = out.vertices[start as usize..end as usize]
+                            .iter()
+                            .map(|v| Vec3::from(v.normal))
+                            .sum();
+                        let avg_n = n_sum.normalize_or(Vec3::X);
+                        if avg_n.z.abs() < 0.65 && (hi.z - lo.z) > 1.5 {
+                            out.water_curtains.push((lo, hi, (lo + hi) * 0.5, avg_n));
+                        }
+                    }
                     let is_cauldron_potion = !initially_hidden
                         && !flipped
                         && (end - start) >= 60
@@ -1901,6 +1919,16 @@ pub struct LevelScene {
     rayman_wetness: f32,
     /// True during ticks when Rayman is currently submerged/wading in water.
     rayman_in_water: bool,
+    /// Previous frame's player position for water-entry & waterfall-curtain crossing detection.
+    prev_player_pos: Option<Vec3>,
+    /// Cooldown timers preventing duplicate splash bursts across adjacent frames.
+    water_splash_cooldown: f32,
+    curtain_splash_cooldown: f32,
+    /// Active 3D ballistic water splash bursts (pool plunges + waterfall jump-throughs).
+    active_splashes: Vec<super::effects::WaterSplashBurst>,
+    /// Heightfield ripple splash drops emitted on water entry, drained by `LevelView::water_input`.
+    splash_drops: Vec<super::water::Drop>,
+    splash_seq: u32,
     /// Per-character 2D spring-pendulum slosh integrators for Alyx liquid-in-glass props.
     slosh_states: HashMap<usize, SloshState>,
     /// Static vertex buffer & batches for 3D instanced shell grass, moss & velvet carpets.
@@ -2698,6 +2726,12 @@ impl LevelScene {
             last_dt: 1.0 / 60.0,
             rayman_wetness: 0.0,
             rayman_in_water: false,
+            prev_player_pos: None,
+            water_splash_cooldown: 0.0,
+            curtain_splash_cooldown: 0.0,
+            active_splashes: Vec::new(),
+            splash_drops: Vec::new(),
+            splash_seq: 1,
             slosh_states: HashMap::new(),
             shell_buffer,
             shell_draws,
@@ -3050,6 +3084,31 @@ impl LevelScene {
         std::mem::take(&mut self.cauldron_drops)
     }
 
+    /// Drains GPU water ripple drops emitted when Rayman plunges into water.
+    pub fn take_splash_drops(&mut self) -> Vec<super::water::Drop> {
+        std::mem::take(&mut self.splash_drops)
+    }
+
+    /// Triggers a 3D water splash burst (mist crown + ballistic droplets).
+    /// Set `curtain = true` for passing through a vertical waterfall stream.
+    pub fn trigger_water_splash(&mut self, origin: Vec3, carry: Vec3, normal: Vec3, intensity: f32, curtain: bool) {
+        let seed = self.splash_seq.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        self.splash_seq = self.splash_seq.wrapping_add(1);
+        if self.active_splashes.len() >= 10 {
+            self.active_splashes.remove(0);
+        }
+        self.active_splashes.push(super::effects::WaterSplashBurst {
+            origin,
+            carry,
+            normal: normal.normalize_or(Vec3::Z),
+            intensity: intensity.clamp(0.65, 2.2),
+            curtain,
+            age: 0.0,
+            duration: if curtain { 1.05 } else { 0.92 },
+            seed,
+        });
+    }
+
     /// Animates our custom boiling cauldron waterlines directly in the static vertex buffer
     /// and emits synchronized GPU ripple drops whenever a 3D boil blister pops.
     fn update_boiling(&mut self, queue: &wgpu::Queue) {
@@ -3267,9 +3326,18 @@ impl LevelScene {
         }
         self.move_textures(queue);
         self.update_boiling(queue);
+        // Advance active 3D water splash bursts & cooldowns.
+        self.water_splash_cooldown = (self.water_splash_cooldown - dt).max(0.0);
+        self.curtain_splash_cooldown = (self.curtain_splash_cooldown - dt).max(0.0);
+        for burst in &mut self.active_splashes {
+            burst.age += dt;
+        }
+        self.active_splashes.retain(|b| b.age < b.duration);
         // Track Rayman's dynamic water immersion wetness (ramps quickly while wading/swimming,
-        // decays smoothly over ~7.5s after climbing onto dry land).
+        // decays smoothly over ~7.5s after climbing onto dry land) and emit 3D splashes on
+        // horizontal water entry or vertical waterfall curtain breakthroughs.
         let player_now = self.player().map(|(p, _, _)| p);
+        let was_in_water = self.rayman_in_water;
         let in_water = if let (Some(pos), Some(world)) = (player_now, self.world.as_ref()) {
             let touch_water = world.main_actor.is_some_and(|a| world.actors[a].motion.report.water.is_some());
             let under_plane = self.water_surfaces().any(|((n, d), lo, hi)| {
@@ -3279,6 +3347,86 @@ impl LevelScene {
         } else {
             false
         };
+        if let (Some(prev), Some(pos)) = (self.prev_player_pos, player_now) {
+            if dt > 1e-4 && pos.distance_squared(prev) < 12.0 * 12.0 {
+                let vel = (pos - prev) / dt;
+                // 1. Horizontal pool entry / plunge splash + GPU ripple drop.
+                let surf = self.water_surfaces().find_map(|((n, d), lo, hi)| {
+                    (pos.x >= lo.x && pos.x <= hi.x && pos.y >= lo.y && pos.y <= hi.y)
+                        .then(|| (n, (d - n.x * pos.x - n.y * pos.y) / n.z))
+                });
+                let crossed_surface = surf.is_some_and(|(_, z)| prev.z > z + 0.35 && pos.z <= z + 0.35);
+                if self.water_splash_cooldown <= 0.0 && ((!was_in_water && in_water) || crossed_surface) {
+                    let (origin, normal) = match surf {
+                        Some((n, z)) => (Vec3::new(pos.x, pos.y, z + 0.06), n),
+                        None => (pos + Vec3::Z * 0.15, Vec3::Z),
+                    };
+                    let impact = (-vel.z).max(0.0) + vel.truncate().length() * 0.35;
+                    let intensity = (0.90 + impact * 0.065).clamp(0.90, 1.85);
+                    self.trigger_water_splash(origin, Vec3::new(vel.x * 0.35, vel.y * 0.35, 0.0), normal, intensity, false);
+                    if self.splash_drops.len() < 8 {
+                        self.splash_drops.push(super::water::Drop {
+                            position: origin.truncate(),
+                            radius: (0.72 + 0.24 * intensity).min(1.25),
+                            depth: (0.48 * intensity).clamp(0.38, 1.05),
+                        });
+                    }
+                    self.rayman_wetness = 1.0;
+                    self.water_splash_cooldown = 0.45;
+                }
+                // 2. Vertical waterfall curtain pass-through spray (e.g. `wood_10` intro stream).
+                if self.curtain_splash_cooldown <= 0.0 && !self.data.water_curtains.is_empty() {
+                    let prev_mid = prev + Vec3::Z * 0.95;
+                    let mid = pos + Vec3::Z * 0.95;
+                    let speed = vel.length();
+                    let pad = Vec3::splat(0.85);
+                    let hit = self.data.water_curtains.iter().find_map(|&(lo, hi, center, normal)| {
+                        let exp_lo = lo - pad;
+                        let exp_hi = hi + pad;
+                        let seg_lo = prev_mid.min(mid);
+                        let seg_hi = prev_mid.max(mid);
+                        if seg_hi.x < exp_lo.x
+                            || seg_lo.x > exp_hi.x
+                            || seg_hi.y < exp_lo.y
+                            || seg_lo.y > exp_hi.y
+                            || seg_hi.z < exp_lo.z
+                            || seg_lo.z > exp_hi.z
+                        {
+                            return None;
+                        }
+                        let d0 = (prev_mid - center).dot(normal);
+                        let d1 = (mid - center).dot(normal);
+                        let crossed = (d0 <= 0.0 && d1 > 0.0) || (d0 >= 0.0 && d1 < 0.0);
+                        let inside_fast = speed > 2.2
+                            && mid.x >= exp_lo.x
+                            && mid.x <= exp_hi.x
+                            && mid.y >= exp_lo.y
+                            && mid.y <= exp_hi.y
+                            && mid.z >= exp_lo.z
+                            && mid.z <= exp_hi.z;
+                        if crossed || inside_fast {
+                            let hit_pos = if crossed && (d1 - d0).abs() > 1e-4 {
+                                let frac = (-d0 / (d1 - d0)).clamp(0.0, 1.0);
+                                prev_mid.lerp(mid, frac)
+                            } else {
+                                mid
+                            };
+                            let out_n = if vel.dot(normal) < 0.0 { -normal } else { normal };
+                            Some((hit_pos, out_n))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((hit_pos, out_n)) = hit {
+                        let intensity = (1.10 + speed * 0.045).clamp(1.10, 1.85);
+                        self.trigger_water_splash(hit_pos, vel * 0.55, out_n, intensity, true);
+                        self.rayman_wetness = 1.0;
+                        self.curtain_splash_cooldown = 0.35;
+                    }
+                }
+            }
+        }
+        self.prev_player_pos = player_now;
         self.rayman_in_water = in_water;
         if in_water {
             self.rayman_wetness = (self.rayman_wetness + dt * 4.5).min(1.0);
@@ -3402,6 +3550,12 @@ impl LevelScene {
         if self.modern && !self.rayman_in_water && self.rayman_wetness > 0.12 {
             if let (Some(pos), Some(drop_mat)) = (player_now, self.data.water_droplet_material) {
                 super::effects::wet_drips(pos, self.rayman_wetness, self.elapsed, drop_mat, eye, right, up, &mut vertices, &mut posed);
+            }
+        }
+        // 3D water splashes (pool plunges & waterfall curtain breakthroughs).
+        if self.modern && !self.active_splashes.is_empty() {
+            if let Some(drop_mat) = self.data.water_droplet_material {
+                super::effects::water_splashes(&self.active_splashes, drop_mat, eye, right, up, &mut vertices, &mut posed);
             }
         }
         // Real 3D cauldron effects above our custom waterline: rising glossy translucent
@@ -5359,6 +5513,35 @@ mod tests {
         assert!(
             flash_data.materials.iter().any(|m| m.glitch_wall),
             "flash_30 must retain its illusory glitch-wall shader material"
+        );
+    }
+
+    #[test]
+    fn wood_10_intro_water_stream_registers_curtain_and_modern_water() {
+        let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from) else { return };
+        let modern = ModernMaterials::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modern").as_path());
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+        let level = r3_data::level::Level::load(&dir, "wood_10").unwrap();
+        let geo = StaticGeometry::read(&level).unwrap();
+        let data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        assert!(data.water_droplet_material.is_some(), "wood_10 must allocate the water droplet / splash material");
+        let rayman_leap_pt = Vec3::new(-45.3, 90.0, 26.8);
+        let hits_intro_stream = data.water_curtains.iter().any(|&(lo, hi, _, _)| {
+            rayman_leap_pt.x >= lo.x - 1.0
+                && rayman_leap_pt.x <= hi.x + 1.0
+                && rayman_leap_pt.y >= lo.y - 1.0
+                && rayman_leap_pt.y <= hi.y + 1.0
+                && rayman_leap_pt.z >= lo.z - 1.0
+                && rayman_leap_pt.z <= hi.z + 1.0
+        });
+        assert!(
+            hits_intro_stream,
+            "wood_10 must register the intro waterfall stream around {:?} in water_curtains (got {:?})",
+            rayman_leap_pt,
+            data.water_curtains
         );
     }
 }

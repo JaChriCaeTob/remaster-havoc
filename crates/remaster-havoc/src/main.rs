@@ -146,6 +146,11 @@ impl App {
                     Some(v) => v.request_photo_mode(),
                     None => log::warn!("--photo-mode goes after --view"),
                 },
+                // after `--view`: open paused (optionally with Settings or sample save toast)
+                "--pause" | "--pause-saved" | "--pause-settings" => match &mut view {
+                    Some(v) => v.request_pause(arg == "--pause-settings", arg == "--pause-saved"),
+                    None => log::warn!("{arg} goes after --view"),
+                },
                 // after `--view`: hold the stick while playing, `--stick 0,1` forward
                 "--stick" => {
                     let stick = args.next().and_then(|s| {
@@ -159,14 +164,14 @@ impl App {
                     }
                 }
                 // after `--view`: hold a button while playing, `--hold shoot`
-                // (jump, shoot, strafe, crouch; `shoot@6` from 6 s on), or
-                // tap it once a second
+                // (jump, shoot, strafe, crouch, walk/sneak, grimace; `shoot@6` from 6 s on),
+                // or tap it once a second
                 "--hold" | "--tap" => {
                     let name = args.next().unwrap_or_default();
                     match &mut view {
                         Some(v) => {
                             if !v.hold_button(&name, arg == "--tap") {
-                                log::warn!("{arg} wants jump, shoot, strafe or crouch");
+                                log::warn!("{arg} wants jump, shoot, strafe, crouch, walk/sneak or grimace");
                             }
                         }
                         None => log::warn!("{arg} goes after --view"),
@@ -215,14 +220,14 @@ impl App {
         let raw_input = r.egui_input.take_egui_input(&r.window);
         let mut actions = Vec::new();
         let mut view_action = None;
-        let mut view_display_changed = false;
+        let mut view_settings_changed = false;
         let gpu_name = r.gpu.adapter_name.clone();
         let (settings, data, saves, menu, view) = (&mut self.settings, &self.data, &self.saves, &mut self.menu, &mut self.view);
         let mut output = r.egui.run_ui(raw_input, |ui| match view {
             Some(view) => {
-                let (act, changed) = view.ui(ui, &mut settings.display);
+                let (act, changed) = view.ui(ui, settings);
                 view_action = act;
-                view_display_changed = changed;
+                view_settings_changed = changed;
             }
             None => actions = menu.show(ui, settings, data, &assets, saves, &gpu_name),
         });
@@ -233,8 +238,14 @@ impl App {
                 }
             }
         }
-        if view_display_changed {
+        if view_settings_changed {
             self.settings.save();
+            r.gpu.set_vsync(self.settings.display.vsync);
+            let want_fullscreen = self.settings.display.fullscreen;
+            if r.window.fullscreen().is_some() != want_fullscreen {
+                r.window.set_fullscreen(want_fullscreen.then_some(Fullscreen::Borderless(None)));
+            }
+            r.egui.set_zoom_factor(self.settings.display.ui_scale);
             if let Some(view) = &mut self.view {
                 view.sync_display(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &self.settings.display);
             }

@@ -616,9 +616,11 @@ fn fall_noised(world: vec3<f32>, wx: f32, wy: f32, fx: f32, fz: f32, z_off: f32,
     return a * wx + b * wy;
 }
 
-// Swirling, aerated waterfall curtain for steep/vertical water surfaces
-// (`abs(n_smooth.z) < 0.68`), avoiding the flat horizontal-plane stretching and
-// harsh triangle-facet seams of pond water.
+// Swirling, richly textured rushing waterfall curtain for steep/vertical water
+// surfaces (`abs(n_smooth.z) < 0.68`): combines dual-scrolled original water
+// texture grain with multi-scale fine vertical falling filaments, glassy
+// depth-graded cerulean translucency, crisp specular glints, and soft contact
+// foam where the curtain meets rock rims or splash pools.
 fn shade_waterfall(
     in: VertexOut,
     t: f32,
@@ -638,59 +640,75 @@ fn shade_waterfall(
     let w_sum = max(ax * ax + ay * ay, 1e-4);
     let wx = (ax * ax) / w_sum;
     let wy = (ay * ay) / w_sum;
-    let fall_speed = 6.2;
+    let fall_speed = 7.4;
 
-    // Multi-layered domain-warped vertical falling streams (stretched vertically
-    // to read as fast rushing water sheets rather than static clouds).
-    let warp_n = fall_noised(in.world, wx, wy, 0.36, 0.14, t * 1.65, vec2<f32>(0.0));
+    // Gentle large-scale curl warp + 3 fine-to-medium vertical falling stream octaves
+    // so the water curtain reads as crisp rushing liquid sheets rather than broad flat bands.
+    let warp_n = fall_noised(in.world, wx, wy, 0.48, 0.16, t * 2.1, vec2<f32>(0.0));
     let vis2 = 1.0 - smoothstep(0.14, 0.45, footprint);
-    let vis3 = 1.0 - smoothstep(0.06, 0.24, footprint);
-    let n1 = fall_noised(in.world, wx, wy, 0.72, 0.20, t * fall_speed * 0.24, vec2<f32>(warp_n.x * 0.55, 0.0));
-    let n2 = fall_noised(in.world, wx, wy, 1.55, 0.38, t * fall_speed * 0.42 + 13.7, vec2<f32>(-warp_n.y * 0.35, 0.0)) * vis2;
-    let n3 = fall_noised(in.world, wx, wy, 3.10, 0.72, t * fall_speed * 0.64 - 5.3, vec2<f32>(warp_n.z * 0.22, 0.0)) * vis3;
+    let vis3 = 1.0 - smoothstep(0.05, 0.22, footprint);
+    let n1 = fall_noised(in.world, wx, wy, 1.45, 0.28, t * fall_speed * 0.26, vec2<f32>(warp_n.x * 0.42, 0.0));
+    let n2 = fall_noised(in.world, wx, wy, 3.10, 0.56, t * fall_speed * 0.44 + 13.7, vec2<f32>(-warp_n.y * 0.28, 0.0)) * vis2;
+    let n3 = fall_noised(in.world, wx, wy, 6.20, 1.08, t * fall_speed * 0.68 - 5.3, vec2<f32>(warp_n.z * 0.18, 0.0)) * vis3;
 
-    // Aerated white-water streaks & mist ribbons flowing straight down.
+    // Dual counter-scrolled samples of the level's flowing water texture (`tex0`, e.g.
+    // `wood_water02.gf`) warped by the stream turbulence so crisp rushing water texture
+    // detail travels continuously down the waterfall curtain.
+    let uv_base = in.uv0;
+    let uv_a = uv_base * vec2<f32>(1.65, 1.45) + vec2<f32>(warp_n.x * 0.065, -t * 0.68);
+    let uv_b = uv_base * vec2<f32>(2.95, 2.35) + vec2<f32>(-warp_n.y * 0.045 + 0.37, -t * 1.08);
+    let tex_a = textureSample(tex0, samp0, uv_a).rgb;
+    let tex_b = textureSample(tex0, samp0, uv_b).rgb;
+    let tex_flow = mix(tex_a, tex_b, 0.46);
+    let tex_luma = clamp(dot(tex_flow, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+    let orig_lum = clamp(dot(original, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+    // High-contrast flowing caustic/strand pattern derived from the scrolling water texture
+    let tex_strands = smoothstep(0.32, 0.78, tex_luma * 0.72 + orig_lum * 0.28);
+
+    // Fine slender falling water ribbons & aerated whitewater threads (no chunky sine bands).
     let stream_base = n1.x * 0.5 + 0.5;
-    let fine_streaks = (n2.x * 0.6 + n3.x * 0.4) * 0.5 + 0.5;
-    let ridge1 = pow(clamp(1.0 - abs(n1.x) * 2.0, 0.0, 1.0), 2.1);
-    let ridge2 = pow(clamp(1.0 - abs(n2.x) * 2.3, 0.0, 1.0), 2.5) * vis2;
-    let streak_foam = clamp(ridge1 * 0.52 + ridge2 * 0.48 + smoothstep(0.56, 0.86, stream_base * 0.62 + fine_streaks * 0.38) * 0.52, 0.0, 1.0);
+    let fine_streaks = (n2.x * 0.58 + n3.x * 0.42) * 0.5 + 0.5;
+    let filament1 = pow(clamp(1.0 - abs(n1.x) * 2.4, 0.0, 1.0), 3.4);
+    let filament2 = pow(clamp(1.0 - abs(n2.x) * 2.6, 0.0, 1.0), 3.2) * vis2;
+    let filament3 = pow(clamp(1.0 - abs(n3.x) * 2.4, 0.0, 1.0), 2.8) * vis3;
+    let froth = smoothstep(0.62, 0.90, stream_base * 0.45 + fine_streaks * 0.35 + tex_strands * 0.32);
+    let streak_foam = clamp(filament1 * 0.28 + filament2 * 0.42 + filament3 * 0.34 + froth * 0.50 + tex_strands * 0.22, 0.0, 1.0);
 
-    // Extra billowing churn where the curtain meets rock ledges or the splash pool below.
-    let impact_foam = (1.0 - smoothstep(0.0, 1.45, below)) * smoothstep(0.0, 0.04, below);
-    let splash_churn = impact_foam * (0.58 + 0.42 * fine_streaks);
-    let foam = clamp(streak_foam * 0.68 + splash_churn * 0.85, 0.0, 0.96);
+    // Extra billowing churn & frothy edge blend where the water curtain meets stone rims or pools.
+    let impact_foam = (1.0 - smoothstep(0.0, 1.35, below)) * smoothstep(0.0, 0.03, below);
+    let splash_churn = impact_foam * (0.52 + 0.48 * fine_streaks);
+    let foam = clamp(streak_foam * 0.62 + splash_churn * 0.88, 0.0, 0.96);
 
-    // Smooth curved normal perturbation along the curtain tangent & vertical axis.
-    let du = (n1.y * 0.30 + n2.y * 0.18 + n3.y * 0.11);
-    let dv = (n1.z * 0.14 + n2.z * 0.09);
-    let normal = normalize(horiz_n + across * (-du * 0.60) + vec3<f32>(0.0, 0.0, -dv * 0.40));
+    // Crisp multi-scale liquid normal perturbation along the curtain tangent & vertical fall.
+    let du = n1.y * 0.26 + n2.y * 0.24 + n3.y * 0.18 + (tex_luma - 0.5) * 0.35;
+    let dv = n1.z * 0.16 + n2.z * 0.14 + n3.z * 0.10;
+    let normal = normalize(horiz_n + across * (-du * 0.68) + vec3<f32>(0.0, 0.0, -dv * 0.46));
     let ndv = clamp(dot(normal, view), 0.0, 1.0);
-    let fresnel = clamp(0.10 + 0.72 * pow(1.0 - ndv, 3.2), 0.10, 0.82);
+    let fresnel = clamp(0.12 + 0.74 * pow(1.0 - ndv, 3.0), 0.12, 0.86);
 
-    // Sparkling specular glints dancing down the aerated water ridges.
+    // Sparkling sunlit specular glints dancing down the rushing water filaments.
     let light_dir = normalize(vec3<f32>(0.32, 0.24, 0.91));
     let half_v = normalize(light_dir + view);
     let ndh = max(dot(normal, half_v), 0.0);
-    let sparkle = (pow(ndh, 96.0) * 0.95 + pow(ndh, 24.0) * 0.24) * (0.45 + 0.55 * streak_foam);
+    let sparkle = (pow(ndh, 140.0) * 1.15 + pow(ndh, 28.0) * 0.28) * (0.35 + 0.65 * streak_foam);
 
-    // Luminous turquoise/cerulean falling water body -> airy sunlit cyan-white foam.
-    let light = max(in.color.rgb, vec3<f32>(0.42, 0.50, 0.62));
-    let deep_aqua = mix(material.water.rgb * 0.68, vec3<f32>(0.10, 0.44, 0.68), 0.55);
-    let bright_aqua = mix(material.water.rgb * 1.25, vec3<f32>(0.34, 0.76, 0.92), 0.55);
-    let orig_lum = dot(original, vec3<f32>(0.333));
-    let tex_hint = mix(0.92, 1.12, clamp(orig_lum, 0.0, 1.0));
-    let water_body = mix(deep_aqua, bright_aqua, clamp(stream_base * 0.7 + fine_streaks * 0.3, 0.0, 1.0)) * light * tex_hint;
+    // Deep glassy emerald-cerulean water body tinted by the scrolling water texture + sunlit foam.
+    let light = max(in.color.rgb, vec3<f32>(0.38, 0.48, 0.60));
+    let deep_aqua = mix(material.water.rgb * 0.52, vec3<f32>(0.06, 0.34, 0.56), 0.50);
+    let bright_aqua = mix(material.water.rgb * 1.18, vec3<f32>(0.26, 0.72, 0.90), 0.50);
+    let tex_color_hint = mix(vec3<f32>(0.76, 0.90, 0.98), clamp(tex_flow * 1.45, vec3<f32>(0.28), vec3<f32>(1.25)), 0.48);
+    let water_body = mix(deep_aqua, bright_aqua, clamp(stream_base * 0.45 + fine_streaks * 0.35 + tex_strands * 0.35, 0.0, 1.0)) * light * tex_color_hint;
 
-    let sky_tint = max(mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5), vec3<f32>(0.36, 0.54, 0.74));
-    let foam_col = mix(vec3<f32>(0.78, 0.92, 0.98), vec3<f32>(0.97, 0.99, 1.0), streak_foam) * (0.55 + 0.55 * light);
+    let sky_tint = max(mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5), vec3<f32>(0.34, 0.54, 0.74));
+    let foam_col = mix(vec3<f32>(0.76, 0.92, 0.98), vec3<f32>(0.97, 0.99, 1.0), clamp(streak_foam * 0.8 + filament2 * 0.35, 0.0, 1.0)) * (0.58 + 0.54 * light);
 
-    let depth_body = clamp(1.0 - exp(-thickness / 2.2), 0.42, 0.88);
-    let body_rgb = mix(water_body, sky_tint * 0.95, fresnel * 0.44);
-    var rgb = mix(body_rgb, foam_col, foam) + vec3<f32>(0.88, 0.97, 1.0) * sparkle;
+    let depth_body = clamp(1.0 - exp(-thickness / 2.6), 0.34, 0.82);
+    let body_rgb = mix(water_body, sky_tint * 0.95, fresnel * 0.46);
+    var rgb = mix(body_rgb, foam_col, foam) + vec3<f32>(0.90, 0.98, 1.0) * sparkle;
 
-    // Translucent in clear troughs so rocks behind peek through, opaque on white foam crests.
-    let alpha = clamp(mix(depth_body, 0.96, foam) + fresnel * 0.14, 0.48, 0.98);
+    // Translucent in clear rushing troughs so rocks/cave behind peek through, opaque on whitewater streaks.
+    let edge_soft = smoothstep(0.0, 0.10, below);
+    let alpha = clamp((mix(depth_body, 0.95, foam) + fresnel * 0.14) * mix(0.65, 1.0, edge_soft), 0.36, 0.96);
     var out_rgb = rgb * alpha;
     out_rgb = mix(out_rgb, fog_tint(in.world) * alpha, fog_amount(in.world));
     return vec4<f32>(out_rgb, alpha);

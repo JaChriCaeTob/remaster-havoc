@@ -510,6 +510,192 @@ pub fn wet_drips(
     }
 }
 
+/// Active 3D ballistic water splash burst triggered when Rayman jumps into a
+/// water pool (`curtain == false`) or leaps through a vertical waterfall curtain
+/// such as `wood_10`'s intro water stream (`curtain == true`).
+#[derive(Debug, Clone)]
+pub struct WaterSplashBurst {
+    pub origin: Vec3,
+    /// Directional momentum carried from the jumper into the spray plume.
+    pub carry: Vec3,
+    /// Surface normal (`Vec3::Z` for pools, waterfall normal for curtains).
+    pub normal: Vec3,
+    /// Splash energy multiplier (`0.45..=1.8`).
+    pub intensity: f32,
+    /// True for a waterfall jump-through curtain burst; false for a horizontal pool plunge.
+    pub curtain: bool,
+    /// Elapsed age in seconds.
+    pub age: f32,
+    /// Lifetime in seconds.
+    pub duration: f32,
+    pub seed: u32,
+}
+
+/// Emits frothy splash crowns, spray mist puffs, and velocity-elongated flying
+/// water droplets for all active [`WaterSplashBurst`] instances in a single
+/// alpha-blended draw call (`water_droplet_material`).
+#[allow(clippy::too_many_arguments)]
+pub fn water_splashes(
+    splashes: &[WaterSplashBurst],
+    material: usize,
+    eye: Vec3,
+    right: Vec3,
+    up: Vec3,
+    vertices: &mut Vec<Vertex>,
+    draws: &mut Vec<PosedDraw>,
+) {
+    if splashes.is_empty() {
+        return;
+    }
+    let start = vertices.len() as u32;
+    let mut sum = Vec3::ZERO;
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+
+    let mut push_quad = |pos: Vec3, axis_a: Vec3, axis_b: Vec3, color: [f32; 4]| {
+        let view_n = (eye - pos).normalize_or(Vec3::Z);
+        let tl = pos - axis_a + axis_b;
+        let tr = pos + axis_a + axis_b;
+        let bl = pos - axis_a - axis_b;
+        let br = pos + axis_a - axis_b;
+        for q in [tl, tr, bl, br] {
+            lo = lo.min(q);
+            hi = hi.max(q);
+        }
+        sum += pos * 6.0;
+        let v = |p: Vec3, uv: [f32; 2]| Vertex {
+            position: p.into(),
+            color,
+            uv0: uv,
+            uv1: uv,
+            weights: [1.0; 2],
+            wind: [0.0; 4],
+            normal: view_n.into(),
+        };
+        vertices.extend([
+            v(tl, [0.0, 0.0]),
+            v(bl, [0.0, 1.0]),
+            v(br, [1.0, 1.0]),
+            v(tl, [0.0, 0.0]),
+            v(br, [1.0, 1.0]),
+            v(tr, [1.0, 0.0]),
+        ]);
+    };
+
+    for s in splashes {
+        if s.age < 0.0 || s.age >= s.duration || s.origin.distance_squared(eye) > 95.0 * 95.0 {
+            continue;
+        }
+        let t = s.age;
+        let u = (t / s.duration).clamp(0.0, 1.0);
+        let intensity = s.intensity.clamp(0.45, 1.85);
+        let n_dir = s.normal.normalize_or(Vec3::Z);
+        let ref_axis = if n_dir.z.abs() > 0.85 { Vec3::X } else { Vec3::Z };
+        let tang_u = ref_axis.cross(n_dir).normalize_or(Vec3::X);
+        let tang_v = n_dir.cross(tang_u).normalize_or(Vec3::Y);
+
+        let hash_f = |i: u32, salt: u32| -> f32 {
+            let h = (s.seed.wrapping_mul(1664525) ^ i.wrapping_mul(747796405) ^ salt.wrapping_mul(2246822519))
+                .wrapping_mul(2654435761);
+            ((h >> 8) & 0xffff) as f32 / 65535.0
+        };
+
+        // 1. Expanding aerated whitewater crown / breakthrough mist sheet.
+        let mist_count = if s.curtain { 16 } else { 18 };
+        let mist_life = (s.duration * 0.62).max(0.35);
+        if t < mist_life {
+            let mu = (t / mist_life).clamp(0.0, 1.0);
+            let fade = (mu / 0.14).min(1.0) * (1.0 - ((mu - 0.35) / 0.65).clamp(0.0, 1.0));
+            for i in 0..mist_count {
+                let r0 = hash_f(i, 11);
+                let r1 = hash_f(i, 23);
+                let r2 = hash_f(i, 37);
+                let ang = (i as f32 / mist_count as f32) * std::f32::consts::TAU + (r0 - 0.5) * 0.32;
+                let radial = tang_u * ang.cos() + tang_v * ang.sin();
+                let (pos, size, alpha) = if s.curtain {
+                    let spread = (0.30 + 1.15 * r1) * intensity;
+                    let vel = radial * (1.2 + 2.0 * r1) * intensity
+                        + s.carry * (0.55 + 0.45 * r2)
+                        + n_dir * (1.4 + 1.8 * r0) * intensity
+                        + Vec3::Z * (0.35 + 1.05 * r0);
+                    let p = s.origin + n_dir * 0.35 + radial * (0.22 * spread) + vel * t - Vec3::Z * (4.8 * t * t);
+                    let sz = (0.22 + 0.28 * r2) * intensity * (0.62 + 0.95 * mu);
+                    (p, sz, (fade * (0.54 + 0.18 * r0)).clamp(0.0, 0.72))
+                } else {
+                    let out_speed = (1.5 + 2.4 * r1) * intensity;
+                    let up_speed = (2.6 + 2.8 * r2) * intensity;
+                    let p = s.origin
+                        + radial * (0.25 + out_speed * t * 0.72)
+                        + s.carry * (t * 0.35)
+                        + Vec3::Z * (up_speed * t - 6.8 * t * t).max(-0.08);
+                    let sz = (0.26 + 0.34 * r0) * intensity * (0.55 + 1.25 * mu);
+                    (p, sz, (fade * (0.54 + 0.20 * r1)).clamp(0.0, 0.76))
+                };
+                if alpha <= 0.02 {
+                    continue;
+                }
+                let col = [0.84, 0.95, 1.0, alpha];
+                push_quad(pos, right * size, up * size, col);
+            }
+        }
+
+        // 2. Ballistic glistening water droplets arcing outward & downward under gravity,
+        //    elongated along their flight velocity vector so they read as crisp liquid spray.
+        let drop_count = ((if s.curtain { 34.0 } else { 32.0 }) * intensity.sqrt()).round() as u32;
+        let gravity = if s.curtain { 12.5 } else { 15.0 };
+        let fade_out = (1.0 - ((u - 0.58) / 0.42).clamp(0.0, 1.0)) * (u / 0.05).min(1.0);
+        for i in 0..drop_count {
+            let r0 = hash_f(i, 53);
+            let r1 = hash_f(i, 71);
+            let r2 = hash_f(i, 97);
+            let r3 = hash_f(i, 131);
+            let ang = (i as f32 / drop_count as f32) * std::f32::consts::TAU + (r0 - 0.5) * 0.45;
+            let radial = tang_u * ang.cos() + tang_v * ang.sin();
+            let v0 = if s.curtain {
+                radial * (1.5 + 3.0 * r1) * intensity
+                    + s.carry * (0.55 + 0.65 * r2)
+                    + n_dir * ((0.5 + 2.4 * r3) * intensity)
+                    + Vec3::Z * (0.45 + 2.1 * r0) * intensity
+            } else {
+                radial * (1.6 + 3.6 * r1) * intensity
+                    + s.carry * 0.35
+                    + Vec3::Z * (4.2 + 5.4 * r2) * intensity
+            };
+            let pos = s.origin + radial * (0.18 + 0.32 * r3) + v0 * t - Vec3::Z * (0.5 * gravity * t * t);
+            if !s.curtain && pos.z < s.origin.z - 0.22 {
+                continue;
+            }
+            let vel = v0 - Vec3::Z * (gravity * t);
+            let speed = vel.length();
+            let hw = (0.048 + 0.068 * r3) * intensity * (1.0 - 0.35 * u);
+            let streak = (1.35 + (speed * 0.14).min(2.2)) * hw;
+            // Align the droplet's long axis along its screen-projected flight direction.
+            let view_dir = (eye - pos).normalize_or(Vec3::Z);
+            let along = (vel - view_dir * vel.dot(view_dir)).normalize_or(up);
+            let across = view_dir.cross(along).normalize_or(right);
+            let alpha = (fade_out * (0.68 + 0.24 * r1)).clamp(0.0, 0.92);
+            if alpha <= 0.02 {
+                continue;
+            }
+            let bright = 0.80 + 0.20 * r2;
+            let col = [0.76 * bright + 0.16, 0.91 * bright + 0.08, 1.0, alpha];
+            push_quad(pos, across * hw, along * streak, col);
+        }
+    }
+
+    let end = vertices.len() as u32;
+    if end > start {
+        draws.push(PosedDraw {
+            material,
+            vertices: start..end,
+            center: sum / (end - start) as f32,
+            lo,
+            hi,
+            force_double_sided: true,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,5 +790,36 @@ mod tests {
                 assert!((p[1] - p[0]).cross(p[2] - p[0]).dot(n_avg) > 0.0, "cauldron 3D sphere must wind CCW outward");
             }
         }
+    }
+
+    #[test]
+    fn water_splashes_emit_pool_plunge_and_curtain_spray_billboards() {
+        let splashes = [
+            WaterSplashBurst {
+                origin: Vec3::new(0.0, 0.0, 2.0),
+                carry: Vec3::new(2.0, 0.0, 0.0),
+                normal: Vec3::Z,
+                intensity: 1.2,
+                curtain: false,
+                age: 0.18,
+                duration: 0.95,
+                seed: 7,
+            },
+            WaterSplashBurst {
+                origin: Vec3::new(-44.5, 89.5, 26.5),
+                carry: Vec3::new(6.0, -3.5, -2.0),
+                normal: Vec3::new(0.87, -0.48, 0.03),
+                intensity: 1.35,
+                curtain: true,
+                age: 0.22,
+                duration: 1.05,
+                seed: 13,
+            },
+        ];
+        let (mut vertices, mut draws) = (Vec::new(), Vec::new());
+        water_splashes(&splashes, 99, Vec3::new(-32.0, 89.0, 23.0), Vec3::Y, Vec3::Z, &mut vertices, &mut draws);
+        assert_eq!(draws.len(), 1, "active water splashes should batch into one draw");
+        assert_eq!(draws[0].material, 99);
+        assert!(vertices.len() >= 180, "expected mist + ballistic droplets, got {} verts", vertices.len());
     }
 }

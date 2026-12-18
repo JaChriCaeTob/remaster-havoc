@@ -157,6 +157,12 @@ impl World {
         actor.active = true;
         actor.spo_flags &= !2; // visible
         actor.custom_bits &= !(custom_bits::NO_ANIM | custom_bits::NOT_ON_SCREEN);
+        if t.disable_ai {
+            actor.custom_bits |= custom_bits::NO_AI;
+        }
+        if t.disable_mechanics {
+            actor.custom_bits |= custom_bits::NO_MECHANICS;
+        }
         actor.custom_bits |= custom_bits::IN_CINE;
         actor.transform = ref_transform;
         actor.prev_transform = ref_transform;
@@ -164,8 +170,8 @@ impl World {
         actor.blend = None;
         actor.cine_anim = Some(CineAnimOverride { bank, a3d: t.a3d, frame: 0.0, fps });
         self.clear_sub_animations(actor_id);
-        if let Some(cp) = t.start_comport {
-            self.change_comport(actor_id, Some(Some(cp)), None);
+        if t.start_comport.is_some() || t.start_reflex.is_some() {
+            self.change_comport(actor_id, t.start_comport.map(Some), t.start_reflex.map(Some));
         }
         if let Some(music_ev) = t.music_event {
             self.sound.emit_theme_event(music_ev);

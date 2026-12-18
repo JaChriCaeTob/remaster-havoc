@@ -55,12 +55,22 @@ pub struct CineTrack {
     /// the track ends (`+0x128 != 0`, channel index at `+0x12A`; `Rayman3.exe`
     /// `0x45ea17..0x45ea6b`). `None` leaves the actor at its current transform.
     pub end_channel: Option<u16>,
-    /// AI rule (`Comport`) to switch the actor to when the track starts (`+0x12C != 0`).
+    /// AI rule (`Comport`) to switch the actor to when the track starts (`+0x12E != 0`, `+0x130`).
     pub start_comport: Option<Ptr>,
+    /// AI reflex (`Comport`) to switch the actor to when the track starts (`+0x134 != 0`, `+0x138`).
+    pub start_reflex: Option<Ptr>,
     /// AI rule (`Comport`) to switch the actor to when the track finishes (`+0x13C != 0`).
     pub end_comport: Option<Ptr>,
     /// AI reflex (`Comport`) to switch the actor to when the track finishes (`+0x144 != 0`).
     pub end_reflex: Option<Ptr>,
+    /// Set `custom_bits::NO_AI` (`0x10000`) while this track plays (`+0x11C != 0`;
+    /// `Rayman3.exe` `0x45efe8..0x45f008`). Prevents normal enemy AI (such as
+    /// `ODA_mBaffeSimple.rule[1]`'s `ChangeSightingAccordingTime` during
+    /// `intro_15` `cine_intro15_03c`) from rotating the cutscene root transform.
+    pub disable_ai: bool,
+    /// Set `custom_bits::NO_MECHANICS` (`0x8000`) while this track plays (`+0x11D != 0`;
+    /// `Rayman3.exe` `0x45f00b..0x45f018`).
+    pub disable_mechanics: bool,
     /// Clear `custom_bits::NO_AI` when the track finishes (`+0x11C != 0 && +0x11E == 0`;
     /// `Rayman3.exe` `0x45e9c7..0x45e9e2`).
     pub restore_ai_on_end: bool,
@@ -138,15 +148,19 @@ fn read_tracks(mem: &Memory, list_at: Ptr) -> Vec<CineTrack> {
         let perso = loose_ptr(mem, t.add(0x10C));
         let end_state = loose_ptr(mem, t.add(0x110));
         let hide_state = loose_ptr(mem, t.add(0x114));
-        let restore_ai_on_end = mem.cursor(t.add(0x11C)).u8().unwrap_or(0) != 0
-            && mem.cursor(t.add(0x11E)).u8().unwrap_or(0) == 0;
-        let restore_mechanics_on_end = mem.cursor(t.add(0x11D)).u8().unwrap_or(0) != 0
-            && mem.cursor(t.add(0x11F)).u8().unwrap_or(0) == 0;
-        let ref_node = loose_ptr(mem, t.add(0x124));
+        let disable_ai = mem.cursor(t.add(0x11C)).u8().unwrap_or(0) != 0;
+        let disable_mechanics = mem.cursor(t.add(0x11D)).u8().unwrap_or(0) != 0;
+        let restore_ai_on_end = disable_ai && mem.cursor(t.add(0x11E)).u8().unwrap_or(0) == 0;
+        let restore_mechanics_on_end = disable_mechanics && mem.cursor(t.add(0x11F)).u8().unwrap_or(0) == 0;
+        let use_ref_node = mem.cursor(t.add(0x122)).u8().unwrap_or(0) != 0;
+        let ref_node = if use_ref_node { loose_ptr(mem, t.add(0x124)) } else { None };
         let copy_end_channel = mem.cursor(t.add(0x128)).u8().unwrap_or(0) != 0;
         let end_channel = copy_end_channel.then(|| mem.cursor(t.add(0x12A)).u16().unwrap_or(0));
-        let has_start_comport = mem.cursor(t.add(0x12C)).u32().unwrap_or(0) != 0;
+        let is_overlay = mem.cursor(t.add(0x12D)).u8().unwrap_or(0) != 0;
+        let has_start_comport = !is_overlay && mem.cursor(t.add(0x12E)).u8().unwrap_or(0) != 0;
         let start_comport = if has_start_comport { loose_ptr(mem, t.add(0x130)) } else { None };
+        let has_start_reflex = !is_overlay && mem.cursor(t.add(0x134)).u8().unwrap_or(0) != 0;
+        let start_reflex = if has_start_reflex { loose_ptr(mem, t.add(0x138)) } else { None };
         let has_end_comport = mem.cursor(t.add(0x13C)).u8().unwrap_or(0) != 0;
         let end_comport = if has_end_comport { loose_ptr(mem, t.add(0x140)) } else { None };
         let has_end_reflex = mem.cursor(t.add(0x144)).u8().unwrap_or(0) != 0
@@ -165,8 +179,11 @@ fn read_tracks(mem: &Memory, list_at: Ptr) -> Vec<CineTrack> {
                     ref_node,
                     end_channel,
                     start_comport,
+                    start_reflex,
                     end_comport,
                     end_reflex,
+                    disable_ai,
+                    disable_mechanics,
                     restore_ai_on_end,
                     restore_mechanics_on_end,
                     music_event,
