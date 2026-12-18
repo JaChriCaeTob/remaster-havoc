@@ -3132,4 +3132,69 @@ fn intro_15_barrel_intro_and_globox_hug_cutscenes_fire() {
     );
 }
 
+#[test]
+fn menu_00_dj_locks_onto_beat_markers_not_450ms() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "menu_00").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let characters = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai, &characters);
+    let ray = world.find("Rayman").expect("Rayman");
+    let dj = world.find("Mic_TheDJ").expect("Mic_TheDJ");
+    // Mirror the live audio engine (`external_driver = true`, music playing)
+    // so beat-marker generation is tested on the exact production path.
+    for _ in 0..10 {
+        world.set_sound_playback_status(false, true);
+        world.step(1.0 / 60.0);
+    }
+    // Cross `Mic_TheDJ` into the portal hall (`DistanceYToPerso < 0`) so
+    // `Mic_mDJ.rule[2]` calls `SND_SendMusicRequestWithMarkers(0x65000f)` and
+    // initializes `Float_3 = 450`.
+    let dj_pos = world.actors[dj].position();
+    world.actors[ray].set_position(glam::Vec3::new(dj_pos.x, dj_pos.y - 10.0, dj_pos.z));
+    for _ in 0..400 {
+        world.set_sound_playback_status(false, true);
+        world.step(1.0 / 60.0);
+    }
+    let float_3 = world.actors[dj].mind.as_ref().unwrap().vars[3].float();
+    assert!(
+        (4200.0..=5100.0).contains(&float_3),
+        "menu_00 Mic_TheDJ Float_3 must lock to ~4640ms via music beat markers (not stay stuck at 450ms), got {float_3}"
+    );
+}
+
+#[test]
+fn sk8_levels_spawn_and_surf_on_rail_without_void_teleport() {
+    let Some(dir) = data() else { return };
+    for name in ["sk8_00", "sk8_10", "sk8_20"] {
+        let level = Level::load(&dir, name).unwrap();
+        let ai = Arc::new(Ai::read(&level).unwrap());
+        let characters = Characters::read(&level).unwrap();
+        let mut world = World::new(&level, ai, &characters);
+        let surfer = world.find("BEN_TonyHawk").expect("BEN_TonyHawk");
+        let start = world.actors[surfer].position();
+        assert!(start.length() > 100.0, "{name}: surfer spawn expected far from origin, got {start:?}");
+        for _ in 0..150 {
+            world.step(1.0 / 60.0);
+            let p = world.actors[surfer].position();
+            assert!(
+                p.length() > 100.0,
+                "{name}: BEN_TonyHawk teleported near origin/void ({p:?})!"
+            );
+        }
+        let end = world.actors[surfer].position();
+        assert_eq!(world.main_actor, Some(surfer), "{name}: main_actor should be BEN_TonyHawk");
+        assert!(
+            !world.is_cutscene_skippable(),
+            "{name}: playable Teensie Highway vehicle must not be flagged as a skippable cutscene"
+        );
+        let horiz = glam::Vec2::new(end.x - start.x, end.y - start.y).length();
+        assert!(
+            horiz > 40.0 && (end.z - start.z).abs() < 12.0,
+            "{name}: BEN_TonyHawk should surf smoothly along rail (start={start:?}, end={end:?}, horiz={horiz:.1})"
+        );
+    }
+}
+
+
 

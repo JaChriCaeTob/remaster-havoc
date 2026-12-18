@@ -24,6 +24,53 @@ use crate::value::Value;
 
 pub type ActorId = usize;
 
+/// Optional gameplay cheats toggled from the Pause -> Cheats menu.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cheats {
+    /// Player cannot lose HP or flinch from enemy attacks.
+    pub god_mode: bool,
+    /// Any damage dealt to an enemy, boss, or cage eliminates it in one hit.
+    pub one_hit_kill: bool,
+    /// Active Laser-Washing Powder suit never expires from time (overwritten
+    /// only by collecting a new suit, dying, or entering a new level).
+    pub infinite_suit_time: bool,
+    /// Boosts Rayman's jump impulse by ~1.65x.
+    pub super_jump: bool,
+    /// Hold Jump while helicoptering to fly/ascend indefinitely.
+    pub infinite_helicopter: bool,
+    /// Increases Rayman's movement speed by ~1.55x.
+    pub super_speed: bool,
+    /// Reduces gravity on Rayman to ~42% (Moon Mode).
+    pub low_gravity: bool,
+    /// Every punch fires at full golden max charge without holding Shoot.
+    pub instant_charge_fist: bool,
+    /// Keeps an active combo gauge from expiring while chaining points.
+    pub infinite_combo: bool,
+}
+
+impl Cheats {
+    pub fn any_active(&self) -> bool {
+        self.active_count() > 0
+    }
+
+    pub fn active_count(&self) -> usize {
+        [
+            self.god_mode,
+            self.one_hit_kill,
+            self.infinite_suit_time,
+            self.super_jump,
+            self.infinite_helicopter,
+            self.super_speed,
+            self.low_gravity,
+            self.instant_charge_fist,
+            self.infinite_combo,
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count()
+    }
+}
+
 /// What a smooth change of state (`ChangeActionSmooth(state, frames)`)
 /// blends from: the old animation, held where it was, giving way to the new
 /// one over that many of the new one's frames.
@@ -477,8 +524,10 @@ pub struct Actor {
     pub no_collision_with_projectile: bool,
     /// Skip secondary character collision (`SetNoCollisionWithSecondCharact`).
     pub no_collision_with_second_charact: bool,
-    /// Last actor this character collided with (`CollideWithPerso` / `GetLastCollisionActor`).
+    /// Last actor this character collided with (`GetLastCollisionActor`).
     pub last_collision_actor: Option<ActorId>,
+    /// Actor this character collided with during the current tick (`CollideWithPerso`).
+    pub frame_collision_actor: Option<ActorId>,
     /// Parent actor in CPA's actor hierarchy (`HierSetFather` / `HierFreeFather`
     /// / `HierGetFather` / `HierIsSonOfActor`, or a platform actor stood on).
     pub father: Option<ActorId>,
@@ -731,6 +780,8 @@ pub struct World {
     /// camera yaw never sends him sideways or drops him back down the ladder.
     pub(crate) ladder_mantle_assist: f32,
     pub(crate) ladder_mantle_dir: Vec3,
+    /// Active gameplay cheats (Pause -> Cheats).
+    pub cheats: Cheats,
 }
 
 impl World {
@@ -1222,6 +1273,7 @@ impl World {
                 no_collision_with_projectile: false,
                 no_collision_with_second_charact: false,
                 last_collision_actor: None,
+                frame_collision_actor: None,
                 father: None,
                 platform_type: 0,
                 hier_control_link: false,
@@ -1315,6 +1367,7 @@ impl World {
             deferred_minds: Vec::new(),
             ladder_mantle_assist: 0.0,
             ladder_mantle_dir: Vec3::ZERO,
+            cheats: Cheats::default(),
         }
     }
 
@@ -1463,6 +1516,7 @@ impl World {
         a.motion = Motion::default();
         a.collider = None;
         a.last_collision_actor = None;
+        a.frame_collision_actor = None;
         if let Some(z) = a.zones.as_mut() {
             *z = crate::zones::Zones::new(z.set.clone());
         }
@@ -1627,6 +1681,7 @@ impl World {
             }
         }
         self.update_screen_visibility();
+        self.apply_cheats_before_minds();
         let ai = self.ai.clone();
         self.deferred_minds.clear();
         // Match `Rayman3.exe` (`0x451f8c` -> `0x451cf0`, then `0x451a10`):
@@ -1682,6 +1737,7 @@ impl World {
             }
         }
         if frozen_by.is_none() {
+            self.apply_cheats_after_minds();
             self.fix_mastercag_squish_recovery();
             // Improve player-controlled Stomper (`Wood_50` `LAU_mMastercagSnipe`)
             // turning radius ("Wendekreis"): `rule[23]` restricts turns to one-foot
@@ -1995,11 +2051,262 @@ impl World {
         matches!(mind.vars.first().map(Value::int), Some(23 | 24))
     }
 
+    pub(crate) fn is_player_actor(&self, a: ActorId) -> bool {
+        self.main_actor == Some(a)
+            || self.actors[a].name.eq_ignore_ascii_case("Rayman")
+            || self.actors[a].family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("Rayman"))
+    }
+
+    pub(crate) fn is_player_or_global(&self, a: ActorId) -> bool {
+        self.is_player_actor(a)
+            || self.actors[a].name.eq_ignore_ascii_case("global")
+            || self.actors[a].model.as_deref() == Some("GlobalActorModel")
+    }
+
+    pub(crate) fn is_system_actor(&self, a: ActorId) -> bool {
+        let act = &self.actors[a];
+        act.name.eq_ignore_ascii_case("StdCamer")
+            || act.name.eq_ignore_ascii_case("ODA_Director")
+            || act.name.eq_ignore_ascii_case("World")
+            || act.model.as_deref() == Some("YAM_GenGratificator")
+            || act.name.starts_with("YAM_GenGratificator")
+    }
+
+    fn find_global(&self) -> Option<ActorId> {
+        self.actors.iter().position(|a| {
+            a.name.eq_ignore_ascii_case("global") || a.model.as_deref() == Some("GlobalActorModel")
+        })
+    }
+
+    /// Active Laser-Washing Powder suit (`0..=4`), or `None` when wearing normal clothes.
+    pub fn active_suit(&self) -> Option<u8> {
+        let g = self.find_global()?;
+        let mind = self.actors[g].mind.as_ref()?;
+        let kind = mind.vars.first().map_or(5, Value::int);
+        let dur = mind.vars.get(2).map_or(-1, Value::int);
+        if (0..=4).contains(&kind) && dur > 0 {
+            Some(kind as u8)
+        } else {
+            None
+        }
+    }
+
+    /// Equips a Laser-Washing Powder suit (`0` Heavy Metal Fist, `1` Throttle Copter,
+    /// `2` LockJaw, `3` Shock Rocket, `4` Vortex) or clears it (`None`).
+    /// `YLT_RaymanModel`'s reflex watches `global.Int_0 != Int_2` and automatically
+    /// switches Rayman's visual costume, gear, and capabilities on the next tick.
+    pub fn equip_suit(&mut self, kind: Option<u8>) {
+        let Some(g) = self.find_global() else { return };
+        let Some(mind) = self.actors[g].mind.as_mut() else { return };
+        if mind.vars.len() < 3 {
+            return;
+        }
+        match kind.filter(|&k| k <= 4) {
+            Some(k) => {
+                let dur_ms = match k {
+                    0 => 24_000, // Heavy Metal Fist
+                    1 => 3_000,  // Throttle Copter
+                    2 => 48_000, // LockJaw
+                    3 => 15_000, // Shock Rocket
+                    _ => 12_000, // Vortex
+                };
+                mind.vars[0] = Value::Int(k as i32);
+                mind.vars[1] = Value::Int(self.clock.time_ms as i32);
+                mind.vars[2] = Value::Int(dur_ms);
+            }
+            None => {
+                mind.vars[0] = Value::Int(5);
+                mind.vars[2] = Value::Int(-1);
+            }
+        }
+    }
+
+    /// Restores full health and expands the health bar to Rayman's maximum (80 HP).
+    pub fn refill_and_max_health(&mut self) {
+        if let Some(g) = self.find_global() {
+            let act = &mut self.actors[g];
+            let cap = act.hit_points_limit.max(80);
+            act.hit_points_limit = cap;
+            act.hit_points_max = 80.min(cap).max(act.hit_points_max);
+            act.hit_points = act.hit_points_max;
+            if let Some(mind) = act.mind.as_mut() {
+                if let Some(v) = mind.vars.get_mut(60) {
+                    *v = Value::Int(act.hit_points);
+                }
+                if let Some(v) = mind.vars.get_mut(61) {
+                    *v = Value::Int(act.hit_points_max);
+                }
+            }
+        }
+        if let Some(m) = self.main_actor {
+            let act = &mut self.actors[m];
+            if act.hit_points_max > 0 {
+                act.hit_points = act.hit_points_max;
+            }
+        }
+    }
+
+    /// Unlocks the Grimace power (`global.Boolean_6 = true`) early.
+    pub fn unlock_grimace(&mut self) {
+        if let Some(g) = self.find_global() {
+            if let Some(mind) = self.actors[g].mind.as_mut() {
+                if let Some(v) = mind.vars.get_mut(6) {
+                    *v = Value::Bool(true);
+                }
+            }
+        }
+    }
+
+    /// Whether the Grimace power (`global.Boolean_6`) is currently unlocked.
+    pub fn is_grimace_unlocked(&self) -> bool {
+        self.find_global()
+            .and_then(|g| self.actors[g].mind.as_ref())
+            .and_then(|m| m.vars.get(6))
+            .is_some_and(Value::truthy)
+    }
+
+    /// Grants bonus score directly to the live level gratificator and save state.
+    pub fn add_cheat_score(&mut self, delta: i32) {
+        if delta <= 0 {
+            return;
+        }
+        let mut updated_live = false;
+        for act in &mut self.actors {
+            if act.model.as_deref() == Some("YAM_GenGratificator") || act.name.starts_with("YAM_GenGratificator") {
+                if let Some(mind) = act.mind.as_mut() {
+                    if let Some(v) = mind.vars.get_mut(36) {
+                        *v = Value::Int(v.int().saturating_add(delta));
+                        updated_live = true;
+                    }
+                }
+            }
+        }
+        if updated_live {
+            self.sync_live_progress_to_save();
+        } else {
+            let env = self.game_flow.save.current_env.clamp(1, 9) as usize;
+            if let Some(slot) = self.game_flow.save.scores.get_mut(env) {
+                *slot = slot.saturating_add(delta);
+                self.game_flow.save.dirty = true;
+            }
+        }
+    }
+
+    fn refresh_infinite_suit_and_god_hp(&mut self) {
+        if let Some(g) = self.find_global() {
+            if self.cheats.god_mode && self.actors[g].hit_points_max > 0 {
+                self.actors[g].hit_points = self.actors[g].hit_points_max;
+            }
+            if self.cheats.infinite_suit_time {
+                if let Some(mind) = self.actors[g].mind.as_mut() {
+                    let kind = mind.vars.first().map_or(5, Value::int);
+                    let dur = mind.vars.get(2).map_or(-1, Value::int);
+                    if (0..=4).contains(&kind) && dur > 0 {
+                        if let Some(v) = mind.vars.get_mut(1) {
+                            *v = Value::Int(self.clock.time_ms as i32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_cheats_before_minds(&mut self) {
+        if !self.cheats.any_active() {
+            return;
+        }
+        self.refresh_infinite_suit_and_god_hp();
+        if self.cheats.infinite_combo {
+            let now_ms = self.clock.time_ms as i32;
+            for act in &mut self.actors {
+                if act.model.as_deref() == Some("YAM_GenGratificator") || act.name.starts_with("YAM_GenGratificator") {
+                    if let Some(mind) = act.mind.as_mut() {
+                        let active = mind.vars.get(29).is_some_and(Value::truthy);
+                        let dur = mind.vars.get(25).map_or(0, Value::int);
+                        if active && dur > 0 {
+                            if let Some(v) = mind.vars.get_mut(26) {
+                                *v = Value::Int(now_ms);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.cheats.infinite_helicopter && self.is_player_helicoptering() {
+            if let Some(main) = self.main_actor {
+                if let Some(mind) = self.actors[main].mind.as_mut() {
+                    if let (Some(max_v), Some(cur_v)) = (mind.vars.get(62).cloned(), mind.vars.get_mut(63)) {
+                        *cur_v = max_v;
+                    }
+                }
+            }
+        }
+        if self.cheats.instant_charge_fist {
+            if let Some(ray) = self.find("Rayman") {
+                if let Some(mind) = self.actors[ray].mind.as_mut() {
+                    // Left fist charge (`Int_136`, charging flag `Boolean_137`)
+                    let left_charging = mind.vars.get(137).is_some_and(Value::truthy)
+                        || mind.vars.get(136).is_some_and(|v| v.int() > 0);
+                    if left_charging {
+                        if let Some(v) = mind.vars.get_mut(136) {
+                            *v = Value::Int(2000);
+                        }
+                    }
+                    // Right fist charge (`Int_141`, charging flag `Boolean_142`)
+                    let right_charging = mind.vars.get(142).is_some_and(Value::truthy)
+                        || mind.vars.get(141).is_some_and(|v| v.int() > 0);
+                    if right_charging {
+                        if let Some(v) = mind.vars.get_mut(141) {
+                            *v = Value::Int(2000);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_cheats_after_minds(&mut self) {
+        if !self.cheats.any_active() {
+            return;
+        }
+        self.refresh_infinite_suit_and_god_hp();
+        if self.cheats.instant_charge_fist {
+            let vortex = self.active_suit() == Some(4);
+            let min_dmg = if vortex { 24.0 } else { 12.0 };
+            for act in &mut self.actors {
+                if !act.active || act.template || act.model.as_deref() != Some("YAM_Poing") {
+                    continue;
+                }
+                let Some(mind) = act.mind.as_mut() else { continue };
+                // Skip guided Shock Rockets (`Boolean_3 == true`).
+                if mind.vars.get(3).is_some_and(Value::truthy) {
+                    continue;
+                }
+                if mind.turns <= 1 {
+                    if let Some(v) = mind.vars.get_mut(14) {
+                        if v.float() < min_dmg {
+                            *v = Value::Float(min_dmg);
+                        }
+                    }
+                    if let Some(v) = mind.vars.get_mut(6) {
+                        let cur = v.float();
+                        if cur.abs() < 0.95 {
+                            *v = Value::Float(if cur < 0.0 { -1.0 } else { 1.0 });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Horizontal body-to-body push between solid standing characters whose
     /// primary ZDM spheres overlap (skips projectiles, triggers, ghosts, and
     /// characters without collision + gravity).
     fn separate_bodies(&mut self) {
         use crate::dynamics::mech;
+        for actor in &mut self.actors {
+            actor.frame_collision_actor = None;
+        }
         let mut solid: Vec<(ActorId, Vec3, f32)> = Vec::new();
         for a in 0..self.actors.len() {
             if !self.dynamics_enabled(a) {
@@ -2059,6 +2366,8 @@ impl World {
                 let (ai, aj) = (solid[i].0, solid[j].0);
                 self.actors[ai].last_collision_actor = Some(aj);
                 self.actors[aj].last_collision_actor = Some(ai);
+                self.actors[ai].frame_collision_actor = Some(aj);
+                self.actors[aj].frame_collision_actor = Some(ai);
             }
         }
         for (idx, delta) in push.into_iter().enumerate() {
@@ -2125,10 +2434,36 @@ impl World {
         let allowed_sectors = self.collision.allowed_sectors(cur_sector);
         let actor = &self.actors[a];
         let body = actor.body.as_ref().unwrap_or(&empty_body);
-        let mv = Move { collision: &self.collision, mechanics, dt, exclude_actor: Some(a), allowed_sectors };
+        let mut mechanics = mechanics;
         let (active_zdm, primary_off) = actor.zones.as_ref().map_or((1, false), |z| (z.active_mask(ZoneKind::Zdm), z.is_forced_off(ZoneKind::Zdm, 0)));
         let mut motion = actor.motion.clone();
-        let (mut transform, mut speed) = mv.run(start_transform, actor.scale, actor.speed, body, active_zdm, primary_off, &mut motion);
+        let mut in_speed = actor.speed;
+        if Some(a) == self.main_actor && !self.is_camera_scripted() {
+            if self.cheats.low_gravity {
+                mechanics.gravity *= 0.42;
+                if let Some(g) = &mut motion.overrides.gravity {
+                    *g *= 0.42;
+                }
+            }
+            if self.cheats.super_speed {
+                if let Some(sm) = &mut motion.overrides.speed_max {
+                    sm.x *= 1.55;
+                    sm.y *= 1.55;
+                }
+                if let Some(anim) = &mut motion.animated {
+                    anim.x *= 1.55;
+                    anim.y *= 1.55;
+                }
+            }
+            if self.cheats.infinite_helicopter && self.is_player_helicoptering() {
+                let target_z = if self.active_suit() == Some(1) { 8.0 } else { 4.5 };
+                motion.overrides.gravity = Some(0.0);
+                motion.imposed.ask([None, None, Some(in_speed.z.max(target_z))], false);
+                in_speed.z = in_speed.z.max(target_z);
+            }
+        }
+        let mv = Move { collision: &self.collision, mechanics, dt, exclude_actor: Some(a), allowed_sectors };
+        let (mut transform, mut speed) = mv.run(start_transform, actor.scale, in_speed, body, active_zdm, primary_off, &mut motion);
         motion.clear_requests();
 
         // Walkable actor-platform collision (e.g. standing/riding on `NIK_mPlum`
@@ -2265,12 +2600,25 @@ impl World {
         Vec3::from(step) * actor.scale * (info.speed * actor.anim_rate)
     }
 
-    /// Whether two active actors' ZDM bodies (or ZDE zones) currently overlap.
+    /// Whether an actor currently participates in ZDM actor-to-actor collision
+    /// (`CollideWithPerso` / `CollideWithThisPerso`). Excludes templates,
+    /// inactive actors, ghosts, actors frozen with `NO_MECHANICS` (such as
+    /// hidden `Rayman` riding `BEN_TonyHawk` on `sk8_00`), and forced-off ZDM.
+    pub(crate) fn can_collide_actor(&self, id: ActorId) -> bool {
+        let act = &self.actors[id];
+        act.active
+            && !act.template
+            && !act.motion.ghost
+            && act.custom_bits & custom_bits::NO_MECHANICS == 0
+            && !act.zones.as_ref().is_some_and(|z| z.is_forced_off(ZoneKind::Zdm, 0))
+    }
+
+    /// Whether two active actors' ZDM bodies currently overlap.
     pub(crate) fn actors_touching(&self, a: ActorId, b: ActorId) -> bool {
-        if a == b || !self.actors[a].active || !self.actors[b].active {
+        if a == b || !self.can_collide_actor(a) || !self.can_collide_actor(b) {
             return false;
         }
-        if self.actors[a].last_collision_actor == Some(b) || self.actors[b].last_collision_actor == Some(a) {
+        if self.actors[a].frame_collision_actor == Some(b) || self.actors[b].frame_collision_actor == Some(a) {
             return true;
         }
         let sphere_of = |id: ActorId| -> Option<(Vec3, f32)> {

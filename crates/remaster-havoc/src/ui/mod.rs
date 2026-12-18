@@ -489,7 +489,7 @@ impl Menu {
                 ui.add_space(12.0);
                 let ps = pad_kind == ControllerKind::PlayStation
                     || controller_name.is_some_and(|n| ControllerKind::from_name(n) == ControllerKind::PlayStation);
-                let binds: [(&str, &str, &str); 11] = if ps {
+                let binds: [(&str, &str, &str); 12] = if ps {
                     [
                         ("Move / Sneak", "Left Stick (tilt lightly to sneak)", "W A S D · Alt sneak"),
                         ("Camera (no invert)", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
@@ -500,6 +500,7 @@ impl Menu {
                         ("Crouch / Roll / Dive", "L1 / L2", "C / Ctrl"),
                         ("Grimace (Black Lums)", "Circle", "G / V"),
                         ("Look Mode & Zoom", "Triangle · L1/L2 & R1/R2", "Middle Click + Scroll"),
+                        ("Skip Cutscene", "Cross", "Enter / Tab"),
                         ("Photo / Freeze Mode", "Create / Select", "F2"),
                         ("Pause Menu", "Options / Start", "Esc"),
                     ]
@@ -514,6 +515,7 @@ impl Menu {
                         ("Crouch / Roll / Dive", "LB / LT (L1 / L2)", "C / Ctrl"),
                         ("Grimace (Black Lums)", "B / Circle", "G / V"),
                         ("Look Mode & Zoom", "Y / Triangle · LB/LT & RB/RT", "Middle Click + Scroll"),
+                        ("Skip Cutscene", "A / Cross", "Enter / Tab"),
                         ("Photo / Freeze Mode", "View / Select", "F2"),
                         ("Pause Menu", "Menu / Start", "Esc"),
                     ]

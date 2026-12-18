@@ -79,6 +79,8 @@ struct App {
     gamepad: gamepad::GamepadManager,
     /// Timestamp of last gamepad poll for menu/nav repeat timing.
     last_pad_poll: Option<std::time::Instant>,
+    /// Active gameplay cheats persisted across stage transitions (Pause → Cheats).
+    cheats: r3_sim::Cheats,
 }
 
 impl App {
@@ -151,13 +153,19 @@ impl App {
                     Some(v) => v.request_photo_mode(),
                     None => log::warn!("--photo-mode goes after --view"),
                 },
-                // after `--view`: open paused (optionally with Settings / Controls or sample save toast)
-                "--pause" | "--pause-saved" | "--pause-settings" | "--pause-controls" => match &mut view {
-                    Some(v) => v.request_pause(
-                        arg == "--pause-settings" || arg == "--pause-controls",
-                        arg == "--pause-saved",
-                        if arg == "--pause-controls" { 2 } else { 0 },
-                    ),
+                // after `--view`: open paused (optionally with Settings / Controls / Cheats or sample save toast)
+                "--pause" | "--pause-saved" | "--pause-settings" | "--pause-controls" | "--pause-cheats" => match &mut view {
+                    Some(v) => {
+                        if arg == "--pause-cheats" {
+                            v.request_pause_cheats();
+                        } else {
+                            v.request_pause(
+                                arg == "--pause-settings" || arg == "--pause-controls",
+                                arg == "--pause-saved",
+                                if arg == "--pause-controls" { 2 } else { 0 },
+                            );
+                        }
+                    }
                     None => log::warn!("{arg} goes after --view"),
                 },
                 // after `--view`: hold the stick while playing, `--stick 0,1` forward
@@ -210,6 +218,7 @@ impl App {
             mouse_locked: false,
             gamepad: gamepad::GamepadManager::new(),
             last_pad_poll: None,
+            cheats: r3_sim::Cheats::default(),
         }
     }
 
@@ -260,6 +269,7 @@ impl App {
             None => actions = menu.show(ui, settings, data, &assets, saves, &gpu_name, pad, controller_name.as_deref()),
         });
         if let Some(view) = &mut self.view {
+            self.cheats = view.cheats();
             if let Some((slot, state)) = view.take_saved_sync() {
                 if slot < save::SLOT_COUNT {
                     self.saves.slots[slot] = Some(state);
@@ -375,6 +385,7 @@ impl App {
                 }
                 if let Ok(d) = &self.data {
                     let mut next = viewer::LevelView::open_session(&name, d, assets.clone(), next_save, session, self.settings.language);
+                    next.set_cheats(self.cheats);
                     if play {
                         next.request_play(false);
                     }
@@ -404,14 +415,16 @@ impl App {
                 ui::Action::ViewLevel(name) => {
                     if let Ok(d) = &self.data {
                         let sandbox_save = self.saves.active().cloned().unwrap_or_default();
-                        self.view = Some(viewer::LevelView::open_session(
+                        let mut v = viewer::LevelView::open_session(
                             &name,
                             d,
                             assets.clone(),
                             sandbox_save,
                             viewer::PlaySession::Sandbox,
                             self.settings.language,
-                        ));
+                        );
+                        v.set_cheats(self.cheats);
+                        self.view = Some(v);
                     }
                 }
                 ui::Action::SelectSlot(slot) => {
@@ -436,6 +449,7 @@ impl App {
                             viewer::PlaySession::Campaign { slot, revisit_env: 0 },
                             self.settings.language,
                         );
+                        v.set_cheats(self.cheats);
                         v.request_play(false);
                         self.view = Some(v);
                     }
@@ -463,6 +477,7 @@ impl App {
                             viewer::PlaySession::Campaign { slot, revisit_env: 0 },
                             self.settings.language,
                         );
+                        v.set_cheats(self.cheats);
                         v.request_play(false);
                         self.view = Some(v);
                     }
@@ -489,6 +504,7 @@ impl App {
                                 viewer::PlaySession::Campaign { slot, revisit_env },
                                 self.settings.language,
                             );
+                            v.set_cheats(self.cheats);
                             v.request_play(false);
                             self.view = Some(v);
                         }

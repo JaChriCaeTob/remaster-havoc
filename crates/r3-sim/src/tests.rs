@@ -2960,3 +2960,123 @@ fn wood_10_walk_sneak_and_grimace_bindings_trigger_authentic_states() {
     }
     assert!(saw_grimace, "pressing Key_Affiche_Jauge with Grimace unlocked must enter rayman.state173");
 }
+
+#[test]
+fn cheats_god_mode_and_one_hit_kill() {
+    let vars = [DsgType::Int];
+    let mut w = world(model(vec![behavior(1, vec![vec![]])], vec![], &vars), 1, 4, &vars, HashMap::new());
+    w.actors[0].name = "Rayman".to_owned();
+    w.actors[1].name = "global".to_owned();
+    w.actors[2].name = "Hoodlum".to_owned();
+    w.actors[3].name = "StdCamer".to_owned();
+    w.main_actor = Some(0);
+    w.actors[1].hit_points = 40;
+    w.actors[1].hit_points_max = 40;
+    w.actors[1].hit_points_limit = 80;
+    w.actors[2].hit_points = 60;
+    w.actors[2].hit_points_max = 60;
+
+    // God Mode blocks player/global HP loss and kind-0 damage colliders,
+    // while preserving benign colliders (e.g. kind 14 level walk-in).
+    w.cheats.god_mode = true;
+    w.hit_points_procedure("SubHitPoints", &[Value::Ptr(Some(w.actors[1].data)), Value::Int(15)]);
+    assert_eq!(w.actors[1].hit_points, 40, "God Mode must block SubHitPoints on global");
+    w.hit_points_procedure("SetHitPoints", &[Value::Ptr(Some(w.actors[1].data)), Value::Int(10)]);
+    assert_eq!(w.actors[1].hit_points, 40, "God Mode must block SetHitPoints decrease on global");
+
+    w.collider_procedure("SetColliderType", &[Value::Int(50), Value::Int(0)], 0);
+    w.collider_procedure("SetColliderReal", &[Value::Int(50), Value::Int(0), Value::Float(10.0)], 0);
+    assert_eq!(w.collider_condition("HitByCollider", 0), Some(false), "God Mode must ignore damage collider kind 0 on Rayman");
+
+    w.collider_procedure("SetColliderType", &[Value::Int(50), Value::Int(14)], 0);
+    assert_eq!(w.collider_condition("HitByCollider", 0), Some(true), "God Mode must not block non-damage collider kind 14");
+
+    // One-Hit Kill drops enemy HP to 0 on any hit and boosts kind-0 damage collider reals,
+    // while never altering system actors like StdCamer.
+    w.cheats.one_hit_kill = true;
+    w.hit_points_procedure("SubHitPoints", &[Value::Ptr(Some(w.actors[2].data)), Value::Int(4)]);
+    assert_eq!(w.actors[2].hit_points, 0, "One-Hit Kill must reduce enemy HP to 0 on any hit");
+
+    w.collider_procedure("SetColliderType", &[Value::Int(10), Value::Int(0)], 2);
+    w.collider_procedure("SetColliderReal", &[Value::Int(10), Value::Int(0), Value::Float(4.0)], 2);
+    assert!(
+        w.actors[2].collider.unwrap().reals[0] >= 255.0,
+        "One-Hit Kill must boost kind-0 damage collider real on enemies"
+    );
+
+    w.collider_procedure("SetColliderType", &[Value::Int(10), Value::Int(0)], 3);
+    w.collider_procedure("SetColliderReal", &[Value::Int(10), Value::Int(0), Value::Float(3.0)], 3);
+    assert!(
+        (w.actors[3].collider.unwrap().reals[0] - 3.0).abs() < 1e-4,
+        "One-Hit Kill must not alter system actor colliders"
+    );
+}
+
+#[test]
+fn cheats_infinite_suit_time_overwrite_and_clear_semantics() {
+    let vars = [DsgType::Int; 65];
+    let mut w = simple(vec![behavior(1, vec![vec![]])], &vars);
+    w.actors[0].name = "global".to_owned();
+    {
+        let mv = &mut w.actors[0].mind.as_mut().unwrap().vars;
+        mv[0] = Value::Int(5); // no suit initially
+        mv[1] = Value::Int(0);
+        mv[2] = Value::Int(-1);
+        mv[6] = Value::Bool(false);
+    }
+    w.actors[0].hit_points = 30;
+    w.actors[0].hit_points_max = 40;
+    w.actors[0].hit_points_limit = 80;
+
+    // Equip LockJaw (kind 2) with Infinite Suit Time enabled.
+    w.cheats.infinite_suit_time = true;
+    w.equip_suit(Some(2));
+    assert_eq!(w.active_suit(), Some(2));
+    for _ in 0..120 {
+        w.step(1.0 / 60.0);
+    }
+    let start_ms = w.actors[0].mind.as_ref().unwrap().vars[1].int();
+    assert_eq!(start_ms, w.clock.time_ms as i32, "Infinite Suit Time must refresh start timestamp while suit is active");
+    assert_eq!(w.active_suit(), Some(2));
+
+    // Collecting a new suit overwrites the active suit cleanly.
+    w.equip_suit(Some(0));
+    assert_eq!(w.active_suit(), Some(0));
+
+    // Death (setting Int_0 = 5) clears the suit and Infinite Suit Time does not resurrect it.
+    w.actors[0].mind.as_mut().unwrap().vars[0] = Value::Int(5);
+    w.step(1.0 / 60.0);
+    assert_eq!(w.active_suit(), None);
+
+    // Instant actions: full/max HP and unlock Grimace.
+    w.refill_and_max_health();
+    assert_eq!((w.actors[0].hit_points, w.actors[0].hit_points_max), (80, 80));
+    assert!(!w.is_grimace_unlocked());
+    w.unlock_grimace();
+    assert!(w.is_grimace_unlocked());
+}
+
+#[test]
+fn cheats_super_jump_super_speed_and_low_gravity() {
+    let vars = [DsgType::Int];
+    let mut w = simple(vec![behavior(1, vec![vec![]])], &vars);
+    w.actors[0].name = "Rayman".to_owned();
+    w.main_actor = Some(0);
+
+    // Baseline jump & gravity
+    let base_g = w.physics_function("GetMechanicGravityFactor", &[], 0).unwrap().float();
+    assert!((base_g - 25.0).abs() < 1e-4);
+
+    w.cheats.low_gravity = true;
+    let moon_g = w.physics_function("GetMechanicGravityFactor", &[], 0).unwrap().float();
+    assert!((moon_g - 25.0 * 0.42).abs() < 1e-3, "Low Gravity must scale player gravity by 0.42");
+
+    w.cheats.super_jump = true;
+    w.cheats.super_speed = true;
+    w.physics_procedure("ImposeSpeedXYZ", &[Value::Float(4.0), Value::Float(10.0), Value::Float(12.0)], 0);
+    let imp = w.actors[0].motion.imposed;
+    assert!((imp.axes[0].unwrap() - 4.0 * 1.55).abs() < 1e-3, "Super Speed must scale X speed by 1.55");
+    assert!((imp.axes[1].unwrap() - 10.0 * 1.55).abs() < 1e-3, "Super Speed must scale Y speed by 1.55");
+    assert!((imp.axes[2].unwrap() - 12.0 * 1.65).abs() < 1e-3, "Super Jump must scale upward Z jump impulse by 1.65");
+}
+

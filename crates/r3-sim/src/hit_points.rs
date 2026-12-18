@@ -26,23 +26,43 @@ impl World {
             return false;
         }
         let n = byte(args.get(1));
-        if let Some(a) = args.first().and_then(|v| self.actor_of_value(v)) {
-            let a = &mut self.actors[a];
+        if let Some(a_id) = args.first().and_then(|v| self.actor_of_value(v)) {
+            let protect = self.cheats.god_mode && self.is_player_or_global(a_id);
+            let ohk = self.cheats.one_hit_kill && !self.is_player_or_global(a_id);
+            let a = &mut self.actors[a_id];
             match name {
-                "SetHitPoints" => a.hit_points = n,
+                "SetHitPoints" => {
+                    if protect && a.hit_points > 0 && n < a.hit_points {
+                        // God Mode prevents scripts from lowering player HP.
+                    } else if ohk && a.hit_points > 0 && n < a.hit_points {
+                        a.hit_points = 0;
+                    } else {
+                        a.hit_points = n;
+                    }
+                }
                 "SetHitPointsInit" => a.hit_points_init.0 = n,
                 "SetHitPointsToInitValue" => a.hit_points = a.hit_points_init.0,
                 "SetHitPointsToMaxValue" => a.hit_points = a.hit_points_max,
                 "AddHitPoints" => add(a, n),
-                "SubHitPoints" => a.hit_points = (a.hit_points - n).max(0),
+                "SubHitPoints" => {
+                    if !protect {
+                        if ohk && n > 0 {
+                            a.hit_points = 0;
+                        } else {
+                            a.hit_points = (a.hit_points - n).max(0);
+                        }
+                    }
+                }
                 "SetHitPointsMax" => a.hit_points_max = n,
                 "SetHitPointsMaxToInitValue" => a.hit_points_max = a.hit_points_init.1,
                 "SetHitPointsMaxToMaxValue" => a.hit_points_max = a.hit_points_limit,
                 "AddHitPointsMax" => a.hit_points_max = (a.hit_points_max + n).min(a.hit_points_limit),
                 // and the hit points come down to the new maximum (0x58ffa5)
                 _ => {
-                    a.hit_points_max = (a.hit_points_max - n).max(0);
-                    add(a, 0);
+                    if !protect {
+                        a.hit_points_max = (a.hit_points_max - n).max(0);
+                        add(a, 0);
+                    }
                 }
             }
         }
@@ -59,9 +79,17 @@ impl World {
                 add(&mut self.actors[a], n);
                 self.actors[a].hit_points
             }
-            ("SubAndGetHitPoints", Some(a)) => {
-                let a = &mut self.actors[a];
-                a.hit_points = (a.hit_points - n).max(0);
+            ("SubAndGetHitPoints", Some(a_id)) => {
+                let protect = self.cheats.god_mode && self.is_player_or_global(a_id);
+                let ohk = self.cheats.one_hit_kill && !self.is_player_or_global(a_id);
+                let a = &mut self.actors[a_id];
+                if !protect {
+                    if ohk && n > 0 {
+                        a.hit_points = 0;
+                    } else {
+                        a.hit_points = (a.hit_points - n).max(0);
+                    }
+                }
                 a.hit_points
             }
             ("GetHitPointsMax", Some(a)) => self.actors[a].hit_points_max,
@@ -70,10 +98,13 @@ impl World {
                 a.hit_points_max = (a.hit_points_max + n).min(a.hit_points_limit);
                 a.hit_points_max
             }
-            ("SubAndGetHitPointsMax", Some(a)) => {
-                let a = &mut self.actors[a];
-                a.hit_points_max = (a.hit_points_max - n).max(0);
-                add(a, 0);
+            ("SubAndGetHitPointsMax", Some(a_id)) => {
+                let protect = self.cheats.god_mode && self.is_player_or_global(a_id);
+                let a = &mut self.actors[a_id];
+                if !protect {
+                    a.hit_points_max = (a.hit_points_max - n).max(0);
+                    add(a, 0);
+                }
                 a.hit_points_max
             }
             _ => return None,

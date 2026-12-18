@@ -90,6 +90,12 @@ pub struct SoundState {
     pub saved_themes: Vec<(Option<u32>, Option<u32>)>,
     pub event_slots: HashMap<i32, u32>,
     pub music_markers: HashMap<i32, String>,
+    /// Beat-marker clock driven by `SND_SendMusicRequestWithMarkers` so rhythm-synced
+    /// actors (`menu_00` `Mic_mDJ`, `sk8_00` `LevelSk8_00`) receive regular beat
+    /// markers (`~103.45 BPM`, 8 beats = `4640 ms` matching `Mic_mDJ.rule[0]`).
+    music_marker_active: bool,
+    music_marker_timer: f32,
+    music_marker_beat: u32,
     pub semaphores: HashMap<i32, i32>,
     pub mecha_actor: Option<ActorId>,
     pub last_handle: i32,
@@ -137,6 +143,9 @@ impl Default for SoundState {
             saved_themes: Vec::new(),
             event_slots: HashMap::new(),
             music_markers: HashMap::new(),
+            music_marker_active: false,
+            music_marker_timer: 0.0,
+            music_marker_beat: 0,
             semaphores: HashMap::new(),
             mecha_actor: None,
             last_handle: 0,
@@ -216,6 +225,19 @@ impl SoundState {
     }
 
     pub(crate) fn tick(&mut self, dt: f32) {
+        if self.music_marker_active && self.music_playing && !self.paused[SoundCategory::Music as usize] {
+            // 103.45 BPM -> 0.58s/beat, 8 beats = 4640ms (matches `menu_00` `Mic_mDJ.rule[0]`).
+            const BEAT_SECS: f32 = 0.58;
+            self.music_marker_timer += dt;
+            while self.music_marker_timer >= BEAT_SECS {
+                self.music_marker_timer -= BEAT_SECS;
+                self.music_marker_beat = self.music_marker_beat.wrapping_add(1);
+                self.music_markers.insert(1, "beat".to_owned());
+                if self.music_marker_beat % 4 == 0 {
+                    self.music_markers.insert(2, "bar".to_owned());
+                }
+            }
+        }
         if !self.external_driver {
             if self.voice_fallback_timer > 0.0 {
                 self.voice_fallback_timer = (self.voice_fallback_timer - dt).max(0.0);
@@ -477,9 +499,16 @@ impl World {
             | "SND_SendVoiceRequestWithLipsChannelSemaphore" => {
                 self.sound.emit_play(SoundCategory::Voice, arg_ev(0), Some(me), pos);
             }
-            "SND_SendMusicRequest"
-            | "SND_SendMusicRequestWithMarkers"
-            | "SND_SendMusicRequestSemaphore" => {
+            "SND_SendMusicRequest" | "SND_SendMusicRequestSemaphore" => {
+                self.sound.music_marker_active = false;
+                self.sound.music_markers.clear();
+                self.sound.emit_play(SoundCategory::Music, arg_ev(0), None, None);
+            }
+            "SND_SendMusicRequestWithMarkers" => {
+                self.sound.music_marker_active = true;
+                self.sound.music_marker_timer = 0.0;
+                self.sound.music_marker_beat = 0;
+                self.sound.music_markers.clear();
                 self.sound.emit_play(SoundCategory::Music, arg_ev(0), None, None);
             }
             "SND_SendAmbianceRequest" | "SND_SendAmbianceRequestSemaphore" => {
@@ -536,6 +565,8 @@ impl World {
             }
             "SND_StopMusic" => {
                 self.sound.music_playing = false;
+                self.sound.music_marker_active = false;
+                self.sound.music_markers.clear();
                 if let Some(ev) = self.sound.current_music.take() {
                     self.sound.active_events.remove(&ev);
                 }
@@ -551,6 +582,8 @@ impl World {
             "SND_StopAllRequests" => {
                 self.sound.voice_playing = false;
                 self.sound.music_playing = false;
+                self.sound.music_marker_active = false;
+                self.sound.music_markers.clear();
                 self.sound.voice_fallback_timer = 0.0;
                 self.sound.current_music = None;
                 self.sound.current_ambiance = None;

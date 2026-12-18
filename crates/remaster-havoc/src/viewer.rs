@@ -209,6 +209,14 @@ pub struct LevelView {
     pause_settings_open: bool,
     /// Active tab inside Pause Settings: `0` = Display, `1` = Audio, `2` = Controls.
     pause_settings_tab: usize,
+    /// Whether the embedded Cheats panel inside the Pause Menu is open.
+    pause_cheats_open: bool,
+    /// Focused row inside Pause Cheats for controller D-Pad/stick navigation.
+    pause_cheats_focus: usize,
+    /// Active gameplay cheats (synced onto `World::cheats` on load & live).
+    cheats: r3_sim::Cheats,
+    /// Brief feedback note inside Pause Cheats (e.g. `"Equipped LockJaw!"`).
+    cheat_note: Option<(String, Instant)>,
     /// Focused button index inside the Pause Menu for controller D-Pad/stick navigation.
     pause_focus: usize,
     /// True when the most recent gameplay/menu input came from a controller (switches HUD hints & pause focus border).
@@ -298,6 +306,10 @@ impl LevelView {
             pause_requested: false,
             pause_settings_open: false,
             pause_settings_tab: 0,
+            pause_cheats_open: false,
+            pause_cheats_focus: 0,
+            cheats: r3_sim::Cheats::default(),
+            cheat_note: None,
             pause_focus: 0,
             using_gamepad: false,
             pause_note: None,
@@ -360,8 +372,32 @@ impl LevelView {
         self.pause_requested = true;
         self.pause_settings_open = open_settings;
         self.pause_settings_tab = settings_tab;
+        self.pause_cheats_open = false;
         if sample_saved_note {
             self.pause_note = Some(("Saved to Slot 1!".to_owned(), Instant::now()));
+        }
+    }
+
+    /// Opens the Pause → Cheats panel right after Play starts (`--pause-cheats`).
+    pub fn request_pause_cheats(&mut self) {
+        self.play_requested = true;
+        self.pause_requested = true;
+        self.pause_settings_open = false;
+        self.pause_cheats_open = true;
+    }
+
+    /// Active gameplay cheats toggled in Pause → Cheats.
+    pub fn cheats(&self) -> r3_sim::Cheats {
+        self.cheats
+    }
+
+    /// Applies gameplay cheat toggles (carried across stage transitions).
+    pub fn set_cheats(&mut self, cheats: r3_sim::Cheats) {
+        self.cheats = cheats;
+        if let State::Ready(scene) = &mut self.state {
+            if let Some(world) = scene.world_mut() {
+                world.cheats = cheats;
+            }
         }
     }
 
@@ -502,10 +538,10 @@ impl LevelView {
             }
         }
         if scene.world().is_some_and(|w| w.cinemascope) {
-            let focus = scene
-                .player()
-                .map_or(0.0, |(pos, _, _)| (pos + Vec3::Z * 0.8).distance(self.camera.position).clamp(2.5, 45.0));
-            return PostOverrides { dof_focus: focus, dof_aperture: 0.24, sun_override: None };
+            // Auto-focus (`dof_focus = 0.0`) on the framed center subject using the
+            // GPU depth cross so shots of André, Globox, Teensies, or the Heart of
+            // the World stay razor-sharp instead of blurring onto an off-camera Rayman.
+            return PostOverrides { dof_focus: 0.0, dof_aperture: 0.11, sun_override: None };
         }
         PostOverrides::default()
     }
@@ -720,6 +756,9 @@ impl LevelView {
                     if let (Some(save), Some(world)) = (self.initial_save.take(), scene.world_mut()) {
                         world.load_save(save);
                         world.game_flow.revisit_env = self.session.revisit_env();
+                        world.cheats = self.cheats;
+                    } else if let Some(world) = scene.world_mut() {
+                        world.cheats = self.cheats;
                     }
                     log::info!(
                         "{}: {} triangles ({} plants, {} pieces of cloth), {} draws ({} reflective surfaces), {} characters, loaded in {} ms",
@@ -1133,6 +1172,10 @@ impl LevelView {
                     self.pause_settings_open = false;
                     return (self.pending_action.take(), false);
                 }
+                if self.pause_cheats_open {
+                    self.pause_cheats_open = false;
+                    return (self.pending_action.take(), false);
+                }
                 self.paused = false;
                 return (self.pending_action.take(), false);
             }
@@ -1141,7 +1184,9 @@ impl LevelView {
         if esc || pad.start_pressed {
             self.paused = true;
             self.pause_settings_open = false;
+            self.pause_cheats_open = false;
             self.pause_note = None;
+            self.cheat_note = None;
             self.pause_focus = 0;
             return (self.pending_action.take(), false);
         }
@@ -1234,7 +1279,7 @@ impl LevelView {
         }
         let moving = Vec3::new(speed.x, speed.y, 0.0).length() > 1.0;
         if is_skippable {
-            if skip_key {
+            if skip_key || pad.south_pressed {
                 self.skipping_cutscene = !self.skipping_cutscene;
                 log::info!("{}: cutscene skip {}", self.name, if self.skipping_cutscene { "started" } else { "paused" });
             }
@@ -1327,7 +1372,16 @@ impl LevelView {
         if let Some(world) = scene.world() {
             let hud = world.hud_snapshot();
             let toast = self.last_saved.map_or(0.0, |t| (1.0 - (t.elapsed().as_secs_f32() - 1.5).max(0.0) / 0.8).clamp(0.0, 1.0));
-            let skip_hint = is_skippable.then_some(self.skipping_cutscene);
+            let skip_prompt = if self.using_gamepad {
+                match pad.kind {
+                    ControllerKind::PlayStation => "Cross · Skip",
+                    ControllerKind::Nintendo => "B · Skip",
+                    _ => "A · Skip",
+                }
+            } else {
+                "Enter / Tab · Skip"
+            };
+            let skip_hint = is_skippable.then_some((self.skipping_cutscene, skip_prompt));
             let aspect = screen.width() / screen.height().max(1.0);
             let vp = self.camera.view_proj(aspect);
             crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, now_fp.then_some(fp_zoom), &self.hud_textures, Some(vp));
@@ -1429,6 +1483,11 @@ impl LevelView {
             self.draw_graphics_toast(&painter, screen);
             return (self.pending_action.take(), changed);
         }
+        if self.pause_cheats_open {
+            self.pause_cheats_frame(ui, screen, pad);
+            self.draw_graphics_toast(&painter, screen);
+            return (self.pending_action.take(), false);
+        }
 
         let stage_label = r3_sim::campaign::display_stage_label(&self.name);
         let is_credits = self.name.eq_ignore_ascii_case("staff");
@@ -1448,6 +1507,7 @@ impl LevelView {
             SkipCutscene,
             Save,
             Settings,
+            Cheats,
             SkipCredits,
             Restart,
             FreeCam,
@@ -1461,6 +1521,7 @@ impl LevelView {
             items.push(PauseItem::Save);
         }
         items.push(PauseItem::Settings);
+        items.push(PauseItem::Cheats);
         if is_credits {
             items.push(PauseItem::SkipCredits);
         }
@@ -1536,6 +1597,14 @@ impl LevelView {
                                         (format!("Save Progress (Slot {})", slot + 1), MIST, DUSK, 15.0)
                                     }
                                     PauseItem::Settings => ("Settings".to_owned(), MIST, DUSK, 15.0),
+                                    PauseItem::Cheats => {
+                                        let active = self.cheats.active_count();
+                                        if active > 0 {
+                                            (format!("Cheats ({active} active)"), ACCENT, DUSK, 15.0)
+                                        } else {
+                                            ("Cheats".to_owned(), MIST, DUSK, 15.0)
+                                        }
+                                    }
                                     PauseItem::SkipCredits => ("Finish Credits".to_owned(), MIST, DUSK, 15.0),
                                     PauseItem::Restart => ("Restart Stage".to_owned(), MIST, DUSK, 15.0),
                                     PauseItem::FreeCam => ("Free Camera (P)".to_owned(), LILAC, NIGHT_DEEP, 15.0),
@@ -1579,6 +1648,11 @@ impl LevelView {
             }
             Some(PauseItem::Settings) => {
                 self.pause_settings_open = true;
+            }
+            Some(PauseItem::Cheats) => {
+                self.pause_cheats_open = true;
+                self.pause_cheats_focus = 0;
+                self.cheat_note = None;
             }
             Some(PauseItem::Save) => {
                 if let PlaySession::Campaign { slot, .. } = self.session {
@@ -1842,7 +1916,7 @@ impl LevelView {
                                         ui.add_space(6.0);
                                         let ps = pad.kind == ControllerKind::PlayStation
                                             || controller_name.is_some_and(|n| ControllerKind::from_name(n) == ControllerKind::PlayStation);
-                                        let binds: [(&str, &str, &str); 14] = if ps {
+                                        let binds: [(&str, &str, &str); 15] = if ps {
                                             [
                                                 ("Move / Walk / Sneak", "Left Stick (tilt to sneak)", "W A S D · Alt sneak"),
                                                 ("Camera (non-inverted)", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
@@ -1853,6 +1927,7 @@ impl LevelView {
                                                 ("Crouch / Roll / Dive", "L1 / L2", "C / Ctrl"),
                                                 ("Grimace (Black Lums)", "Circle", "G / V"),
                                                 ("First-Person Look & Zoom", "Triangle · L1/L2 & R1/R2", "Middle Click + Scroll"),
+                                                ("Skip Cutscene", "Cross", "Enter / Tab"),
                                                 ("Photo / Freeze Mode", "Create / Select", "F2"),
                                                 ("Pause Menu", "Options / Start", "Esc"),
                                                 ("Classic / Remastered Graphics", "—", "F1"),
@@ -1870,6 +1945,7 @@ impl LevelView {
                                                 ("Crouch / Roll / Dive", "LB / LT (L1 / L2)", "C / Ctrl"),
                                                 ("Grimace (Black Lums)", "B / Circle", "G / V"),
                                                 ("First-Person Look & Zoom", "Y / Triangle · LB/LT & RB/RT", "Middle Click + Scroll"),
+                                                ("Skip Cutscene", "A / Cross", "Enter / Tab"),
                                                 ("Photo / Freeze Mode", "View / Select", "F2"),
                                                 ("Pause Menu", "Menu / Start", "Esc"),
                                                 ("Classic / Remastered Graphics", "—", "F1"),
@@ -1890,6 +1966,352 @@ impl LevelView {
             self.pause_settings_open = false;
         }
         *settings != before
+    }
+
+    /// Embedded in-game Cheats overlay opened from the Pause Menu:
+    /// toggles (God Mode, One-Hit Kill, Infinite Suit Time, Super Jump, Infinite
+    /// Helicopter, Super Speed, Low Gravity, Always Max Charge Fist, Infinite
+    /// Combo Timer), Powerup Suit quick-equip, and instant refill/unlock actions.
+    fn pause_cheats_frame(&mut self, ui: &mut egui::Ui, screen: egui::Rect, pad: GamepadFrame) {
+        // 9 toggles + 1 suit selector row + 3 instant action buttons = 13 focus slots
+        const TOGGLE_COUNT: usize = 9;
+        const ROW_COUNT: usize = TOGGLE_COUNT + 4;
+        if pad.nav_down {
+            self.pause_cheats_focus = (self.pause_cheats_focus + 1) % ROW_COUNT;
+        }
+        if pad.nav_up {
+            self.pause_cheats_focus = (self.pause_cheats_focus + ROW_COUNT - 1) % ROW_COUNT;
+        }
+
+        let card_inner_w = (720.0f32.min(screen.width() - 84.0)).max(380.0);
+        let body_max_h = (screen.height() - 205.0).clamp(300.0, 560.0);
+        let mut go_back = false;
+        let mut cheats = self.cheats;
+
+        let (active_suit, grimace_unlocked) = self
+            .scene()
+            .and_then(|s| s.world())
+            .map(|w| (w.active_suit(), w.is_grimace_unlocked()))
+            .unwrap_or((None, false));
+
+        // Controller activation on focused toggle/action row.
+        let pad_toggle = pad.south_pressed || pad.nav_left || pad.nav_right;
+        let mut pending_suit: Option<Option<u8>> = None;
+        let mut do_max_hp = false;
+        let mut do_grimace = false;
+        let mut do_score = false;
+        if self.using_gamepad {
+            match self.pause_cheats_focus {
+                0 if pad_toggle => cheats.god_mode = !cheats.god_mode,
+                1 if pad_toggle => cheats.one_hit_kill = !cheats.one_hit_kill,
+                2 if pad_toggle => cheats.infinite_suit_time = !cheats.infinite_suit_time,
+                3 if pad_toggle => cheats.super_jump = !cheats.super_jump,
+                4 if pad_toggle => cheats.infinite_helicopter = !cheats.infinite_helicopter,
+                5 if pad_toggle => cheats.super_speed = !cheats.super_speed,
+                6 if pad_toggle => cheats.low_gravity = !cheats.low_gravity,
+                7 if pad_toggle => cheats.instant_charge_fist = !cheats.instant_charge_fist,
+                8 if pad_toggle => cheats.infinite_combo = !cheats.infinite_combo,
+                9 if pad.nav_left || pad.nav_right || pad.south_pressed => {
+                    let order: [Option<u8>; 6] = [None, Some(0), Some(1), Some(2), Some(3), Some(4)];
+                    let cur = order.iter().position(|&s| s == active_suit).unwrap_or(0);
+                    let next = if pad.nav_left {
+                        (cur + order.len() - 1) % order.len()
+                    } else {
+                        (cur + 1) % order.len()
+                    };
+                    pending_suit = Some(order[next]);
+                }
+                10 if pad.south_pressed => do_max_hp = true,
+                11 if pad.south_pressed => do_grimace = true,
+                12 if pad.south_pressed => do_score = true,
+                _ => {}
+            }
+        }
+
+        let active_note = self
+            .cheat_note
+            .as_ref()
+            .filter(|(_, at)| at.elapsed().as_secs_f32() < 3.0)
+            .map(|(note, _)| note.clone());
+
+        egui::Area::new(egui::Id::unique("pause_cheats_card"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE
+                    .fill(NIGHT.gamma_multiply(0.96))
+                    .stroke(egui::Stroke::new(1.5, DUSK))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(26, 22))
+                    .show(ui, |ui| {
+                        ui.set_width(card_inner_w);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Cheats").font(display(34.0)).color(MIST));
+                            let active = cheats.active_count();
+                            if active > 0 {
+                                ui.add_space(10.0);
+                                egui::Frame::NONE
+                                    .fill(DUSK)
+                                    .corner_radius(8.0)
+                                    .inner_margin(egui::Margin::symmetric(10, 4))
+                                    .show(ui, |ui| {
+                                        ui.label(egui::RichText::new(format!("{active} Active")).font(semibold(13.0)).color(ACCENT));
+                                    });
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(egui::RichText::new("Back (Esc)").font(semibold(14.0)).color(MIST))
+                                            .fill(DUSK)
+                                            .corner_radius(8.0)
+                                            .min_size(egui::vec2(96.0, 32.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    go_back = true;
+                                }
+                                if active > 0 {
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(egui::RichText::new("Disable All").font(semibold(13.5)).color(BERRY))
+                                                .fill(NIGHT_DEEP)
+                                                .stroke(egui::Stroke::new(1.0, DUSK))
+                                                .corner_radius(8.0)
+                                                .min_size(egui::vec2(96.0, 32.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        cheats = r3_sim::Cheats::default();
+                                        self.cheat_note = Some(("All cheats disabled.".to_owned(), Instant::now()));
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Toggles persist across stages; suits still reset on collecting a new one, death, or new level.",
+                                )
+                                .font(body(12.5))
+                                .color(LILAC),
+                            );
+                        });
+                        if let Some(note) = &active_note {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(note).font(semibold(13.5)).color(ACCENT));
+                        }
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("pause_cheats_scroll")
+                            .min_scrolled_height(body_max_h)
+                            .max_height(body_max_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let row_w = (card_inner_w - 14.0).max(260.0);
+                                ui.set_width(row_w);
+                                let rows: [(&str, &str, &mut bool); TOGGLE_COUNT] = [
+                                    (
+                                        "God Mode",
+                                        "Invincible to enemy damage, hazards, and HP loss.",
+                                        &mut cheats.god_mode,
+                                    ),
+                                    (
+                                        "One-Hit Kill",
+                                        "Any attack defeats enemies, bosses, and cages in one hit.",
+                                        &mut cheats.one_hit_kill,
+                                    ),
+                                    (
+                                        "Infinite Suit Time",
+                                        "Current powerup suit never times out (until swapped, death, or new level).",
+                                        &mut cheats.infinite_suit_time,
+                                    ),
+                                    (
+                                        "Super Jump",
+                                        "Boosts Rayman's vertical jump impulse by ~1.65x.",
+                                        &mut cheats.super_jump,
+                                    ),
+                                    (
+                                        "Infinite Helicopter",
+                                        "Hold Jump while gliding to hover and fly upward indefinitely.",
+                                        &mut cheats.infinite_helicopter,
+                                    ),
+                                    (
+                                        "Super Speed",
+                                        "Increases running and air movement speed by ~1.55x.",
+                                        &mut cheats.super_speed,
+                                    ),
+                                    (
+                                        "Low Gravity (Moon Mode)",
+                                        "Reduces gravity on Rayman to 42% for floaty leaps.",
+                                        &mut cheats.low_gravity,
+                                    ),
+                                    (
+                                        "Always Max Charge Fist",
+                                        "Every punch fires at full golden max charge immediately.",
+                                        &mut cheats.instant_charge_fist,
+                                    ),
+                                    (
+                                        "Infinite Combo Timer",
+                                        "Active combo gauge never runs out while chaining points.",
+                                        &mut cheats.infinite_combo,
+                                    ),
+                                ];
+                                for (idx, (label, note, val)) in rows.into_iter().enumerate() {
+                                    let focused = self.using_gamepad && self.pause_cheats_focus == idx;
+                                    if pause_cheat_toggle_row(ui, row_w, label, note, val, focused) {
+                                        self.pause_cheats_focus = idx;
+                                    }
+                                }
+
+                                ui.add_space(10.0);
+                                let suit_focused = self.using_gamepad && self.pause_cheats_focus == 9;
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Equip Laser-Washing Powder Suit")
+                                            .font(semibold(15.0))
+                                            .color(if suit_focused { ACCENT } else { MIST }),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        egui::RichText::new("Instantly equips a suit on Rayman")
+                                            .font(body(12.5))
+                                            .color(LILAC),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                let suits: [(&str, Option<u8>); 6] = [
+                                    ("Heavy Metal", Some(0)),
+                                    ("Throttle", Some(1)),
+                                    ("LockJaw", Some(2)),
+                                    ("Shock Rocket", Some(3)),
+                                    ("Vortex", Some(4)),
+                                    ("Clear", None),
+                                ];
+                                ui.horizontal_wrapped(|ui| {
+                                    for (s_label, s_kind) in suits {
+                                        let is_cur = active_suit == s_kind && s_kind.is_some();
+                                        let fill = if is_cur { ACCENT } else { DUSK };
+                                        let fg = if is_cur { NIGHT } else { MIST };
+                                        let mut btn = egui::Button::new(egui::RichText::new(s_label).font(semibold(13.0)).color(fg))
+                                            .fill(fill)
+                                            .corner_radius(7.0)
+                                            .min_size(egui::vec2(88.0, 32.0));
+                                        if suit_focused && is_cur {
+                                            btn = btn.stroke(egui::Stroke::new(2.0, MIST));
+                                        }
+                                        let r = ui.add(btn);
+                                        if r.hovered() {
+                                            self.pause_cheats_focus = 9;
+                                        }
+                                        if r.clicked() {
+                                            pending_suit = Some(s_kind);
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(12.0);
+                                ui.separator();
+                                ui.add_space(10.0);
+                                ui.label(egui::RichText::new("Instant Actions").font(semibold(15.0)).color(MIST));
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    let actions: [(usize, String, bool); 3] = [
+                                        (10, "Full & Max Health".to_owned(), false),
+                                        (
+                                            11,
+                                            if grimace_unlocked {
+                                                "Grimace Unlocked".to_owned()
+                                            } else {
+                                                "Unlock Grimace".to_owned()
+                                            },
+                                            grimace_unlocked,
+                                        ),
+                                        (12, "+10,000 Score".to_owned(), false),
+                                    ];
+                                    for (idx, lbl, done) in actions {
+                                        let focused = self.using_gamepad && self.pause_cheats_focus == idx;
+                                        let mut btn = egui::Button::new(
+                                            egui::RichText::new(lbl)
+                                                .font(semibold(13.5))
+                                                .color(if done { ACCENT } else { MIST }),
+                                        )
+                                        .fill(if done { NIGHT_DEEP } else { DUSK })
+                                        .corner_radius(8.0)
+                                        .min_size(egui::vec2(160.0, 34.0));
+                                        if focused {
+                                            btn = btn.stroke(egui::Stroke::new(2.0, MIST));
+                                        } else if done {
+                                            btn = btn.stroke(egui::Stroke::new(1.0, ACCENT));
+                                        }
+                                        let r = ui.add(btn);
+                                        if r.hovered() {
+                                            self.pause_cheats_focus = idx;
+                                        }
+                                        if r.clicked() {
+                                            match idx {
+                                                10 => do_max_hp = true,
+                                                11 => do_grimace = true,
+                                                12 => do_score = true,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                    });
+            });
+
+        if cheats != self.cheats {
+            self.set_cheats(cheats);
+        }
+        if let Some(suit_choice) = pending_suit {
+            if let State::Ready(scene) = &mut self.state {
+                if let Some(world) = scene.world_mut() {
+                    world.equip_suit(suit_choice);
+                }
+            }
+            let msg = match suit_choice {
+                Some(0) => "Equipped Heavy Metal Fist!",
+                Some(1) => "Equipped Throttle Copter!",
+                Some(2) => "Equipped LockJaw!",
+                Some(3) => "Equipped Shock Rocket!",
+                Some(4) => "Equipped Vortex!",
+                _ => "Cleared active suit.",
+            };
+            self.cheat_note = Some((msg.to_owned(), Instant::now()));
+        }
+        if do_max_hp {
+            if let State::Ready(scene) = &mut self.state {
+                if let Some(world) = scene.world_mut() {
+                    world.refill_and_max_health();
+                }
+            }
+            self.cheat_note = Some(("Health restored and maximized!".to_owned(), Instant::now()));
+        }
+        if do_grimace {
+            if let State::Ready(scene) = &mut self.state {
+                if let Some(world) = scene.world_mut() {
+                    world.unlock_grimace();
+                }
+            }
+            self.cheat_note = Some(("Grimace unlocked!".to_owned(), Instant::now()));
+        }
+        if do_score {
+            if let State::Ready(scene) = &mut self.state {
+                if let Some(world) = scene.world_mut() {
+                    world.add_cheat_score(10_000);
+                }
+            }
+            self.cheat_note = Some(("Added +10,000 bonus score!".to_owned(), Instant::now()));
+        }
+        if go_back {
+            self.pause_cheats_open = false;
+        }
     }
 
     /// A frame of interactive Photo Mode (`F2` / `Select`): free-fly camera, frozen sim,
@@ -2214,6 +2636,57 @@ fn reload_changed(
             Err(err) => log::warn!("{}: {err}", archive.entries()[e].path),
         }
     }
+}
+
+fn pause_cheat_toggle_row(
+    ui: &mut egui::Ui,
+    row_w: f32,
+    label: &str,
+    note: &str,
+    value: &mut bool,
+    focused: bool,
+) -> bool {
+    let row_h = 46.0;
+    let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
+    if focused {
+        ui.painter().rect_filled(row.shrink2(egui::vec2(0.0, 2.0)), 6.0, DUSK.gamma_multiply(0.35));
+    }
+    ui.painter().line_segment(
+        [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
+        egui::Stroke::new(1.0, DUSK),
+    );
+    let split = row.max.x - 110.0;
+    let text = egui::Rect::from_min_max(row.min + egui::vec2(6.0, 0.0), egui::pos2(split - 10.0, row.max.y));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+        ui.add_space(3.0);
+        ui.label(
+            egui::RichText::new(label)
+                .font(semibold(14.5))
+                .color(if *value || focused { ACCENT } else { MIST }),
+        );
+        ui.label(egui::RichText::new(note).font(body(11.5)).color(LILAC));
+    });
+    let ctrl = egui::Rect::from_min_max(egui::pos2(split, row.min.y), row.max - egui::vec2(4.0, 0.0));
+    let mut hovered = false;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(ctrl).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+        let on_btn = egui::Button::new(
+            egui::RichText::new(if *value { "ON" } else { "OFF" })
+                .font(semibold(13.0))
+                .color(if *value { NIGHT } else { LILAC }),
+        )
+        .fill(if *value { ACCENT } else { NIGHT_DEEP })
+        .stroke(egui::Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { MIST } else { DUSK }))
+        .corner_radius(7.0)
+        .min_size(egui::vec2(74.0, 28.0));
+        let resp = ui.add(on_btn);
+        hovered = resp.hovered();
+        if resp.clicked() {
+            *value = !*value;
+        }
+    });
+    ui.advance_cursor_after_rect(row);
+    ui.add_space(2.0);
+    hovered
 }
 
 fn pause_setting_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, control: impl FnOnce(&mut egui::Ui)) {

@@ -588,6 +588,14 @@ impl World {
             let actor = &self.actors[a];
             let is_rayman = actor.name.eq_ignore_ascii_case("Rayman")
                 || actor.family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("Rayman"));
+            let is_playable_vehicle = actor.model.as_deref().is_some_and(|m| {
+                m.eq_ignore_ascii_case("Mic_mRailsurf")
+                    || m.eq_ignore_ascii_case("Mic_mSnowSurf")
+                    || m.eq_ignore_ascii_case("LAU_mMastercagSnipe")
+            });
+            if is_playable_vehicle {
+                return false;
+            }
             if !is_rayman {
                 return true;
             }

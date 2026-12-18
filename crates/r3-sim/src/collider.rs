@@ -73,11 +73,16 @@ impl World {
     pub(crate) fn collider_condition(&mut self, name: &str, me: ActorId) -> Option<bool> {
         Some(match name {
             "HitByCollider" => {
+                let god_player = self.cheats.god_mode && self.is_player_actor(me);
                 if let Some(c) = self.actors[me].collider.as_mut() {
                     let was_hit = c.hit;
                     c.hit = false;
                     c.priority = 0;
-                    was_hit
+                    if god_player && c.kind == 0 {
+                        false
+                    } else {
+                        was_hit
+                    }
                 } else {
                     false
                 }
@@ -113,8 +118,16 @@ impl World {
             }
             "SetColliderReal" => {
                 if let Some(i) = slot(&arg(1)) {
-                    let value = arg(2).float();
+                    let mut value = arg(2).float();
+                    let ohk_target = self.cheats.one_hit_kill
+                        && i == 0
+                        && value > 0.0
+                        && !self.is_player_or_global(me)
+                        && !self.is_system_actor(me);
                     if let Some(m) = self.collider_to_fill(me, priority) {
+                        if ohk_target && m.kind == 0 {
+                            value = value.max(255.0);
+                        }
                         m.reals[i] = value;
                     }
                 }

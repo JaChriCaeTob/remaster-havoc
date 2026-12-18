@@ -36,7 +36,7 @@ pub fn draw(
     playing: bool,
     cinemascope: bool,
     saved_toast_alpha: f32,
-    skip_hint: Option<bool>,
+    skip_hint: Option<(bool, &str)>,
     fp_zoom: Option<f32>,
     sprite_textures: &HashMap<Ptr, egui::TextureHandle>,
     view_proj: Option<Mat4>,
@@ -153,9 +153,10 @@ pub fn draw(
     }
 
     // 3b. Cutscene / intro flight skip prompt.
-    if let Some(skipping) = skip_hint {
-        let label = if skipping { "Skipping…" } else { "Enter / Tab · Skip" };
-        let width = if skipping { 112.0 } else { 154.0 };
+    if let Some((skipping, prompt)) = skip_hint {
+        let label = if skipping { "Skipping…" } else { prompt };
+        let galley = painter.layout_no_wrap(label.to_owned(), semibold(12.5), MIST);
+        let width = (galley.size().x + 28.0).max(112.0);
         let bg = if skipping {
             Color32::from_rgba_unmultiplied(44, 28, 72, 225)
         } else {

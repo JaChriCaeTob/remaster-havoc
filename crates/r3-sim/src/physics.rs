@@ -8,16 +8,52 @@ use crate::dynamics::{jump_impulse, mech, turn_to, turn_toward, CollisionReport,
 use crate::value::Value;
 use crate::world::{ActorId, World};
 
-/// The touch a report kind names (`GetCollideMaterialType2(1)`...): 1
-/// ground, 2 wall, 3 ceiling, 4 water, otherwise whatever was touched.
-/// Read from how the game's scripts pair kinds and surface flags (1 with
-/// death and lava, 4 with water).
-fn touch_of(report: &CollisionReport, kind: i32) -> Option<Touch> {
+/// The touch a CPA collision kind names (`GetCollideMaterialType2`,
+/// `GetCollidePoint2`, `GetNormalCollideVector2`):
+/// 0 ground/any, 1 ground, 2 wall, 3 perso (actor collision), 4 water, 5 ceiling.
+fn touch_of(world: &World, me: ActorId, report: &CollisionReport, kind: i32) -> Option<Touch> {
     match kind {
+        0 => report.ground.or_else(|| report.any()).or(report.water),
         1 => report.ground,
         2 => report.wall,
-        3 => report.ceiling,
+        3 => {
+            let a = &world.actors[me];
+            let p_me = a.position();
+            if let Some(other_id) = a.frame_collision_actor.or(a.last_collision_actor) {
+                if let Some(b) = world.actors.get(other_id).filter(|act| act.active) {
+                    let p_other = b.position();
+                    let delta = p_me - p_other;
+                    let normal = delta.normalize_or(Vec3::Z);
+                    let contact = if let Some(s) = b.body.as_ref().and_then(|bd| bd.spheres.first()) {
+                        let r = s.radius * b.scale.max_element().max(1e-3);
+                        let c = p_other + b.transform.transform_vector3(s.centre * b.scale);
+                        c + normal * r
+                    } else {
+                        p_me.lerp(p_other, 0.5)
+                    };
+                    return Some(Touch {
+                        point: contact,
+                        normal,
+                        flags: 0,
+                        ai_type: 0,
+                        zdm_flags: 0,
+                        mover: None,
+                        spo: None,
+                    });
+                }
+            }
+            Some(Touch {
+                point: p_me,
+                normal: Vec3::Z,
+                flags: 0,
+                ai_type: 0,
+                zdm_flags: 0,
+                mover: None,
+                spo: None,
+            })
+        }
         4 => report.water,
+        5 => report.ceiling,
         _ => report.any().or(report.water),
     }
 }
@@ -46,7 +82,12 @@ impl World {
     /// without one).
     fn gravity_of(&self, a: ActorId) -> f32 {
         let card = self.actors[a].state.and_then(|s| self.states.get(&s)).and_then(|s| s.mechanics).map_or(25.0, |m| m.gravity);
-        self.actors[a].motion.overrides.gravity.unwrap_or(card)
+        let g = self.actors[a].motion.overrides.gravity.unwrap_or(card);
+        if self.cheats.low_gravity && Some(a) == self.main_actor && !self.is_camera_scripted() {
+            g * 0.42
+        } else {
+            g
+        }
     }
 
     /// How far the stick is pushed, 0 to 100, as the game measures it.
@@ -104,11 +145,11 @@ impl World {
             "PAD2_GetPadSector" => Value::Int(self.pad.sector),
             "PAD_GetHorizontalInvertion" | "PAD_GetVerticalInvertion" => Value::Int(0),
             "GetCollideMaterialType" => Value::Int(r.any().map_or(0, |t| t.flags as i32)),
-            "GetCollideMaterialType2" => Value::Int(touch_of(&r, arg(0).int()).map_or(0, |t| t.flags as i32)),
+            "GetCollideMaterialType2" => Value::Int(touch_of(self, me, &r, arg(0).int()).map_or(0, |t| t.flags as i32)),
             "GetCollidePoint" => Value::Vector(r.any().map_or(Vec3::ZERO, |t| t.point)),
-            "GetCollidePoint2" => Value::Vector(touch_of(&r, arg(0).int()).map_or(Vec3::ZERO, |t| t.point)),
+            "GetCollidePoint2" => Value::Vector(touch_of(self, me, &r, arg(0).int()).map_or(Vec3::ZERO, |t| t.point)),
             "GetNormalCollideVector" => Value::Vector(r.any().map_or(Vec3::ZERO, |t| t.normal)),
-            "GetNormalCollideVector2" => Value::Vector(touch_of(&r, arg(0).int()).map_or(Vec3::ZERO, |t| t.normal)),
+            "GetNormalCollideVector2" => Value::Vector(touch_of(self, me, &r, arg(0).int()).map_or(Vec3::ZERO, |t| t.normal)),
             // ground contact point when the surface is a grabbable ledge (exe 0x4d6e4d, bit 2)
             "GetHandsCollidePoint" => Value::Vector(r.ground.filter(|t| t.flags & surface::GRABBABLE_LEDGE != 0).map_or(Vec3::ZERO, |t| t.point)),
             // the static or moving SPO collided with (exe 0x4d8370)
@@ -246,6 +287,8 @@ impl World {
         }
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
         let f = |i: usize| args.get(i).map_or(0.0, |v| v.float());
+        let super_jump = self.cheats.super_jump && Some(me) == self.main_actor && !self.is_camera_scripted();
+        let super_speed = self.cheats.super_speed && Some(me) == self.main_actor && !self.is_camera_scripted();
         let actor = &mut self.actors[me];
         let motion = &mut actor.motion;
         // `ProposeSpeed…` and `ImposeSpeed…`: along the character's own axes,
@@ -270,7 +313,22 @@ impl World {
                 };
                 Some((impose, own, axes))
             });
-        if let Some((impose, own, axes)) = request {
+        if let Some((impose, own, mut axes)) = request {
+            if super_jump {
+                if let Some(z) = &mut axes[2] {
+                    if *z >= 6.0 && *z <= 32.0 {
+                        *z *= 1.65;
+                    }
+                }
+            }
+            if super_speed {
+                if let Some(x) = &mut axes[0] {
+                    *x *= 1.55;
+                }
+                if let Some(y) = &mut axes[1] {
+                    *y *= 1.55;
+                }
+            }
             if impose { &mut motion.imposed } else { &mut motion.proposed }.ask(axes, own);
             // If an actor was pinned by `FixePositionPerso` earlier on the same
             // tick (e.g. Rayman releasing a carried plum in `rule[32]` right

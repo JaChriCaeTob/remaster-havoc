@@ -235,11 +235,18 @@ impl World {
             "HierIsSonOfActor" => self.arg_actor(&args, 0).is_some_and(|parent| self.actors[me].father == Some(parent)),
             "CollideWithThisPerso" => self.arg_actor(&args, 0).is_some_and(|other| self.actors_touching(me, other)),
             "CollideWithPerso" => {
-                if self.actors[me].last_collision_actor.is_some() {
-                    true
+                if let Some(other) = self.actors[me].frame_collision_actor {
+                    if self.can_collide_actor(me) && self.can_collide_actor(other) {
+                        self.actors[me].last_collision_actor = Some(other);
+                        true
+                    } else {
+                        self.actors[me].frame_collision_actor = None;
+                        false
+                    }
                 } else {
                     let found = (0..self.actors.len()).find(|&other| other != me && self.actors_touching(me, other));
                     if let Some(other) = found {
+                        self.actors[me].frame_collision_actor = Some(other);
                         self.actors[me].last_collision_actor = Some(other);
                         true
                     } else {

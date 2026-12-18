@@ -190,10 +190,29 @@ fn heat_haze_offset(uv: vec2<f32>) -> vec2<f32> {
 
 fn eval_coc(dist: f32, focus: f32, aperture: f32) -> f32 {
     let diff = abs(dist - focus);
-    // Gentle focus dead-zone around the focal plane so Rayman stays razor sharp
-    let dead = max(focus * 0.14, 1.2);
+    // Gentle focus dead-zone around the focal plane so the framed subject stays razor sharp
+    let dead = max(focus * 0.16, 1.5);
     let out_of_focus = max(diff - dead, 0.0) / max(dist + 2.5, 2.5);
     return clamp(out_of_focus * aperture * 1.45, 0.0, 1.0);
+}
+
+// 5-point center cross depth sample for auto-focus: locks reliably onto
+// center-framed subjects (characters, altars, props) even if the exact center
+// pixel falls on a narrow gap between two subjects, while ignoring single
+// off-center foreground outliers.
+fn auto_focus_dist() -> f32 {
+    let d0 = dist_at_uv(vec2<f32>(0.50, 0.50));
+    let d1 = dist_at_uv(vec2<f32>(0.45, 0.50));
+    let d2 = dist_at_uv(vec2<f32>(0.55, 0.50));
+    let d3 = dist_at_uv(vec2<f32>(0.50, 0.45));
+    let d4 = dist_at_uv(vec2<f32>(0.50, 0.55));
+    var m1 = d0;
+    var m2 = 1e9;
+    if (d1 < m1) { m2 = m1; m1 = d1; } else if (d1 < m2) { m2 = d1; }
+    if (d2 < m1) { m2 = m1; m1 = d2; } else if (d2 < m2) { m2 = d2; }
+    if (d3 < m1) { m2 = m1; m1 = d3; } else if (d3 < m2) { m2 = d3; }
+    if (d4 < m1) { m2 = m1; m1 = d4; } else if (d4 < m2) { m2 = d4; }
+    return min(d0, m2);
 }
 
 @fragment
@@ -219,7 +238,7 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
     // 2. Optional 12-tap Golden-Angle Vogel-disk bokeh DoF (zero cost during normal play)
     var scene_lin = to_linear(textureSampleLevel(src_tex, linear_clamp, haze_uv, 0.0).rgb);
     if (extras.dof_heat.z > 0.5 && extras.dof_heat.y > 0.001) {
-        let focus = select(extras.dof_heat.x, dist_at_uv(vec2<f32>(0.5, 0.5)), extras.dof_heat.x <= 0.01);
+        let focus = select(extras.dof_heat.x, auto_focus_dist(), extras.dof_heat.x <= 0.01);
         let aperture = extras.dof_heat.y;
         let d_center = dist_at_uv(haze_uv);
         let coc = eval_coc(d_center, focus, aperture);
