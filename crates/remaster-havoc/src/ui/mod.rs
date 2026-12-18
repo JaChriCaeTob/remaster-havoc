@@ -382,7 +382,7 @@ impl Menu {
                         settings.display.ui_scale = size;
                     }
                 });
-                setting(ui, "Classic 2003 graphics", "Original 2003 rendering: baked vertex lighting, original meshes, textures, and effects. Toggle anytime in-game with F1.", |ui| {
+                setting(ui, "Classic 2003 graphics", "Authentic 2003 rendering: original meshes & textures, baked RLI + dynamic character shadows & Overlight glow. Toggle anytime in-game with F1.", |ui| {
                     toggle(ui, &mut settings.display.classic_graphics);
                 });
                 ui.add_enabled_ui(!settings.display.classic_graphics, |ui| {

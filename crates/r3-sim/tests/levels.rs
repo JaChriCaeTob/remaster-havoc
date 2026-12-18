@@ -2994,3 +2994,142 @@ fn wood_50_boss_rocket_hitbox_stomper_qol_and_wave2_progression() {
     );
 }
 
+#[test]
+fn intro_15_barrel_intro_and_globox_hug_cutscenes_fire() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "intro_15").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+
+    let murfy = world.find("NIN_m_MurfyIntro15_I1").unwrap();
+    let barrel = world.find("BEN_Glob_barrel").unwrap();
+    let door = world.find("FRG_SpoAutomaticDoor").unwrap();
+    let lcher3 = world.find("NIN_ODA_MultiCineTextLcher_I3").unwrap();
+    let ray = world.main_actor.unwrap();
+
+    let murfy_rule = |w: &World| {
+        w.actors[murfy]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| ai.behavior_ref(r))
+            .map(|b| b.index)
+    };
+
+    // Simulate realistic voice playback (~2s per voice request) and skip the opening cine.
+    let mut voice_until_ms = 0u32;
+    let step_with_voice = |w: &mut World, voice_until: &mut u32| {
+        let playing = w.clock.time_ms < *voice_until;
+        w.set_sound_playback_status(playing, false);
+        w.step(1.0 / 60.0);
+        for cmd in w.take_sound_commands() {
+            if matches!(cmd, r3_sim::SoundCommand::Play { category: r3_sim::SoundCategory::Voice, .. }) {
+                *voice_until = w.clock.time_ms + 2000;
+            }
+        }
+    };
+
+    for tick in 0..5000 {
+        if tick > 35 && world.is_cutscene_skippable() {
+            for _ in 0..16 {
+                world.set_sound_playback_status(false, false);
+                world.step(1.0 / 60.0);
+                let _ = world.take_sound_commands();
+                if !world.is_cutscene_skippable() {
+                    break;
+                }
+            }
+            voice_until_ms = 0;
+        } else {
+            step_with_voice(&mut world, &mut voice_until_ms);
+        }
+        if tick > 40 && !world.is_cutscene_skippable() && murfy_rule(&world) == Some(2) {
+            break;
+        }
+    }
+    assert_eq!(murfy_rule(&world), Some(2), "Murfy must enter guide rule[2] after intro_15 opening");
+
+    // Walk Rayman from spawn across Bridge A (triggers Murfy rule[4] manual open `state10 -> state11`),
+    // through the cave to the barrel island, and toward Globox's barrel.
+    let path = [
+        glam::Vec3::new(-72.0, 27.0, -5.0),
+        glam::Vec3::new(-35.0, 10.0, -2.0),
+        glam::Vec3::new(18.0, 7.0, 8.0),
+        glam::Vec3::new(64.0, 44.0, 3.0),
+        glam::Vec3::new(68.0, 83.0, 6.0),
+        glam::Vec3::new(50.0, 75.0, 18.0),
+        glam::Vec3::new(105.0, 92.0, 20.0),
+        glam::Vec3::new(148.0, 57.0, 14.0),
+        glam::Vec3::new(179.8, 54.7, 7.3),
+        glam::Vec3::new(188.4, 52.6, 2.0),
+        glam::Vec3::new(197.0, 27.4, -4.6),
+        glam::Vec3::new(207.6, 18.7, -5.0),
+    ];
+    let mut saw_bridge_manual = false;
+    let mut exited_bridge_manual = false;
+    let mut saw_barrel_cutscene = false;
+    let mut saw_barrel_flee = false;
+    for target in path {
+        let z0 = world
+            .collision
+            .ray(target + glam::Vec3::Z * 5.0, target - glam::Vec3::Z * 10.0, true)
+            .map_or(target.z, |h| h.point.z + 0.05);
+        world.actors[ray].set_position(glam::Vec3::new(target.x, target.y, z0));
+        for _ in 0..220 {
+            step_with_voice(&mut world, &mut voice_until_ms);
+            let mr = murfy_rule(&world);
+            if mr == Some(4) {
+                saw_bridge_manual = true;
+            } else if saw_bridge_manual && mr == Some(2) {
+                exited_bridge_manual = true;
+            }
+            if mr == Some(8) && world.is_camera_scripted() {
+                saw_barrel_cutscene = true;
+            }
+            if mr == Some(7) {
+                let br = world.actors[barrel]
+                    .mind
+                    .as_ref()
+                    .and_then(|m| m.rule)
+                    .and_then(|r| ai.behavior_ref(r))
+                    .map(|b| b.index);
+                if matches!(br, Some(2 | 3)) {
+                    saw_barrel_flee = true;
+                }
+            }
+        }
+    }
+    assert!(saw_bridge_manual, "Murfy should trigger Bridge A manual rule[4]");
+    assert!(exited_bridge_manual, "IsInAction(Murfy.state10) must stay true across state10->state11 so Murfy exits rule[4]");
+    assert!(saw_barrel_cutscene, "Cutscene 1 (Murfy rule[8] scripted barrel intro camera) must fire");
+    assert!(saw_barrel_flee, "Murfy must enter rule[7] and BEN_Glob_barrel must flee when approached");
+
+    // Trap the barrel behind FRG_SpoAutomaticDoor (door bit 33, barrel rule[4]), then break it (barrel bit 33).
+    world.actors[door].custom_bits |= 1u64 << 32;
+    let barrel_model = world.actors[barrel].mind.as_ref().unwrap().model;
+    let barrel_r4 = ai.models[&barrel_model].rules[4].at;
+    world.actors[barrel].mind.as_mut().unwrap().rule = Some(barrel_r4);
+    world.actors[barrel].set_position(glam::Vec3::new(260.6, 58.6, -2.1));
+    world.actors[ray].set_position(glam::Vec3::new(260.6, 55.0, -2.1));
+    for _ in 0..60 {
+        step_with_voice(&mut world, &mut voice_until_ms);
+    }
+    world.actors[barrel].custom_bits |= 1u64 << 32;
+    let mut saw_globox_hug = false;
+    for _ in 0..60 {
+        step_with_voice(&mut world, &mut voice_until_ms);
+        if world.cine.is_playing("cine_intro15_02") {
+            saw_globox_hug = true;
+            break;
+        }
+    }
+    assert!(
+        saw_globox_hug,
+        "Breaking the trapped barrel must launch cine_intro15_02 (Globox hug); murfy_rule={:?}, lcher3_bits={:#x}",
+        murfy_rule(&world),
+        world.actors[lcher3].custom_bits
+    );
+}
+
+

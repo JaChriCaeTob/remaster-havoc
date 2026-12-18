@@ -77,6 +77,11 @@ pub struct Light {
     pub fog_infinite: f32,
     pub transform: Transform,
     pub color: [f32; 4],
+    /// Paint-light enable byte at `0xB0` (`Rayman3.exe` `0x49633a`: `0` disables the light).
+    pub paint_light: bool,
+    /// Object-lighted bitmask at `0xB1` (`Rayman3.exe` `0x501cf0`/`0x496356`):
+    /// bit 0 (`0x01`) = static IPO RLI baking, bit 1 (`0x02`) = dynamic characters/persos.
+    pub object_lighted: u8,
     pub background_color: [f32; 4],
 }
 
@@ -97,11 +102,29 @@ impl Light {
         debug_assert_eq!(c.pos().offset - at.offset, 0x9C);
         let vec4 = |c: &mut super::memory::Cursor| -> Result<[f32; 4]> { Ok([c.f32()?, c.f32()?, c.f32()?, c.f32()?]) };
         let color = vec4(&mut c)?;
-        c.skip(4 + 4 + 5 * 12 + 4)?;
+        c.skip(4)?; // 0xAC
+        debug_assert_eq!(c.pos().offset - at.offset, 0xB0);
+        let paint_light = c.u8()? != 0;
+        let object_lighted = c.u8()?;
+        c.skip(2 + 5 * 12 + 4)?;
         let fog_blend_far = c.f32()?;
         c.f32()?;
         let background_color = vec4(&mut c)?;
-        Ok(Light { at, on, kind, near, far, fog_blend_near, fog_blend_far, fog_infinite, transform, color, background_color })
+        Ok(Light {
+            at,
+            on,
+            kind,
+            near,
+            far,
+            fog_blend_near,
+            fog_blend_far,
+            fog_infinite,
+            transform,
+            color,
+            paint_light,
+            object_lighted,
+            background_color,
+        })
     }
 }
 

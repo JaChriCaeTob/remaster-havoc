@@ -159,19 +159,23 @@ impl Display {
         !self.classic_graphics && self.modern_materials
     }
 
-    /// Whether real-time character sun shadow maps are active.
+    /// Whether real-time character drop shadows are active.
+    /// Original 2003 Rayman 3 rendered real-time character shadows (`DynamicShadows`),
+    /// while the modern static world/foliage sun cascade stays gated on `effective_modern()`.
     pub fn effective_character_shadows(&self) -> bool {
-        !self.classic_graphics && self.character_shadows
+        self.classic_graphics || self.character_shadows
     }
 
-    /// Whether real-time per-pixel level point lights are active.
+    /// Whether real-time diffuse level point lights are active.
+    /// Classic 2003 mode uses lightweight unshadowed diffuse sector lights (`effective_light_shadow_slots() == 0`)
+    /// so moving SPOs and lamp-lit rooms retain 3D shading without modern shadow cubes or PBR specular.
     pub fn effective_dynamic_lights(&self) -> bool {
-        !self.classic_graphics && self.dynamic_lights
+        self.classic_graphics || self.dynamic_lights
     }
 
     /// Active point-light shadow cube slots (zero in Classic 2003 mode or when lights are off).
     pub fn effective_light_shadow_slots(&self) -> usize {
-        if self.effective_dynamic_lights() {
+        if !self.classic_graphics && self.effective_dynamic_lights() {
             self.light_shadows.slots()
         } else {
             0
@@ -256,9 +260,9 @@ mod tests {
 
         d.classic_graphics = true;
         assert!(!d.effective_modern());
-        assert!(!d.effective_character_shadows());
-        assert!(!d.effective_dynamic_lights());
-        assert_eq!(d.effective_light_shadow_slots(), 0);
+        assert!(d.effective_character_shadows(), "Classic 2003 mode keeps authentic character drop shadows");
+        assert!(d.effective_dynamic_lights(), "Classic 2003 mode keeps unshadowed diffuse sector lights");
+        assert_eq!(d.effective_light_shadow_slots(), 0, "Classic 2003 mode disables modern point-light shadow cubes");
 
         // Switching back restores every configured modern preference intact.
         d.classic_graphics = false;

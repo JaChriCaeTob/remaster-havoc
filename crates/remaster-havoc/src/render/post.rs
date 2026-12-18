@@ -13,8 +13,10 @@ use super::{CameraUniform, HDR_FORMAT};
 const MIPS: usize = 5;
 /// Tent-filter upsample spread in texels.
 const FILTER_RADIUS: f32 = 1.15;
-/// Bloom intensity added into the HDR scene before tone mapping.
+/// Bloom intensity added into the HDR scene before tone mapping (Modern).
 const BLOOM_STRENGTH: f32 = 0.24;
+/// Subtle Classic 2003 Rayman 3 hardware Overlight glow on overbright lamps/windows/gems.
+const CLASSIC_OVERLIGHT_STRENGTH: f32 = 0.13;
 /// Maximum simultaneous screen-space heat-haze emitters (lava/cauldron/flames/rocket).
 pub const MAX_HEAT_EMITTERS: usize = 12;
 
@@ -327,9 +329,11 @@ impl PostPass {
         let chain = self.chain.as_ref().unwrap();
         let mips = &chain.mips;
 
-        if modern {
+        // Run bloom mip chain for both Modern bloom and Classic 2003 Overlight glow
+        // (Classic uses a strictly higher overbright threshold in `fs_bright`).
+        {
             // 1. Bright-pass extraction into mip 0
-            let u = PostUniform { params: [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, 1.0] };
+            let u = PostUniform { params: [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, if modern { 1.0 } else { 0.0 }] };
             queue.write_buffer(&self.bright_u, 0, bytemuck::bytes_of(&u));
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -397,9 +401,14 @@ impl PostPass {
             }
         }
 
-        // 4. Tonemap + heat haze + optional bokeh DoF + bloom composite (or passthrough when modern is off)
+        // 4. Tonemap + heat haze + optional bokeh DoF + bloom composite (or Classic 2003 Overlight composite)
         let u = PostUniform {
-            params: [1.0 / size.0 as f32, 1.0 / size.1 as f32, BLOOM_STRENGTH, if modern { 1.0 } else { 0.0 }],
+            params: [
+                1.0 / size.0 as f32,
+                1.0 / size.1 as f32,
+                if modern { BLOOM_STRENGTH } else { CLASSIC_OVERLIGHT_STRENGTH },
+                if modern { 1.0 } else { 0.0 },
+            ],
         };
         queue.write_buffer(&self.tonemap_u, 0, bytemuck::bytes_of(&u));
 

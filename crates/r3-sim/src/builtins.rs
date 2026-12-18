@@ -193,7 +193,11 @@ impl World {
                         && who.is_some_and(|a| self.actors[a].name.eq_ignore_ascii_case("StdCamer"))
                         && comport.and_then(|p| self.ai.behavior_ref(p)).is_some_and(|r| !r.reflex && r.index == 9))
             }
-            "IsInAction" => self.actors[me].state.is_some() && self.actors[me].state == arg(0).ptr(),
+            // `Rayman3.exe` `0x4575a0` compares `3DData->0x08` (`action_root`,
+            // the requested logical action) against the argument rather than
+            // the transient `3DData->0x04` playback state (which auto-chains
+            // along `State.next` or plays a `via` transition state).
+            "IsInAction" => self.actors[me].action_root.or(self.actors[me].state).is_some_and(|s| Some(s) == arg(0).ptr()),
             "CheckActionEnd" | "CheckAnimEnd" => self.actors[me].action_ended,
             // numbered from 1 (0x4f7598)
             "IsCustomBitSet" => custom_bit(arg(0).int()).is_some_and(|b| self.actors[me].custom_bits & b != 0),

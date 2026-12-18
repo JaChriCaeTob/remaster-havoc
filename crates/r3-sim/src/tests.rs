@@ -1905,6 +1905,7 @@ fn powerup_hud_zoom_slider_anim_exit_sounds_and_shock_rocket_steering() {
     let mut w = world(model(vec![r1, r2, r3], vec![], &vars), 1, 1, &vars, states);
     w.actors[0].name = "global".to_owned();
     w.actors[0].state = Some(st_idle);
+    w.actors[0].action_root = Some(st_idle);
     w.actors[0].mind.as_mut().unwrap().vars = vec![Value::Int(1), Value::Int(0), Value::Int(3000)];
     w.texts = vec![Arc::from("x%s"), Arc::from("")];
     w.state_events.insert(
@@ -1985,28 +1986,54 @@ fn one_shot_animation_holds_end_and_cyclic_idle_chain_does_not_restart() {
     assert_eq!(plays, 1, "one-shot state must only fire frame-0 sound once, never loop");
     assert!(w.actors[0].action_ended, "one-shot terminal state must keep action_ended = true");
 
-    // 2. Cyclic idle chain (`st0 -> st1 -> st0`, like Globox) ignores non-force
-    // `ChangeAction(st0)` while in `st1`, whereas non-cyclic `atk -> idle` allows re-triggering `atk`.
-    let (st0, st1, atk, idle) = (ptr(0xa100), ptr(0xa101), ptr(0xa102), ptr(0xa103));
+    // 2. Cyclic idle chain (`st0 -> st1 -> st0`, like Globox) and intro->loop
+    // action (`open -> hold -> hold`, like Murfy's manual `state10 -> state11`)
+    // preserve `action_root` (`3DData->0x08`) across `State.next`, matching
+    // `Rayman3.exe` `0x456e34`/`0x4575a0`: `IsInAction(root)` stays true,
+    // non-force `ChangeAction(root)` is a no-op, and `ChangeActionForce(root)`
+    // restarts the action.
+    let (st0, st1, open, hold, close, via_close) = (ptr(0xa100), ptr(0xa101), ptr(0xa102), ptr(0xa103), ptr(0xa104), ptr(0xa105));
     let states2: HashMap<_, _> = [
         (st0, StateInfo { frames: 2.0, speed: 60.0, next: Some(st1), custom_bits: 0, mechanics: None, animation: None }),
         (st1, StateInfo { frames: 20.0, speed: 60.0, next: Some(st0), custom_bits: 0, mechanics: None, animation: None }),
-        (atk, StateInfo { frames: 2.0, speed: 60.0, next: Some(idle), custom_bits: 0, mechanics: None, animation: None }),
-        (idle, StateInfo { frames: 20.0, speed: 60.0, next: Some(idle), custom_bits: 0, mechanics: None, animation: None }),
+        (open, StateInfo { frames: 2.0, speed: 60.0, next: Some(hold), custom_bits: 0, mechanics: None, animation: None }),
+        (hold, StateInfo { frames: 20.0, speed: 60.0, next: Some(hold), custom_bits: 0, mechanics: None, animation: None }),
+        (via_close, StateInfo { frames: 2.0, speed: 60.0, next: Some(close), custom_bits: 0, mechanics: None, animation: None }),
+        (close, StateInfo { frames: 20.0, speed: 60.0, next: Some(close), custom_bits: 0, mechanics: None, animation: None }),
     ]
     .into();
-    let mut w2 = world(model(vec![behavior(1, vec![vec![]])], vec![], &[]), 1, 1, &[], states2);
+    let check_is_in_open = branch(
+        "If",
+        cond("IsInAction", vec![pointer(NodeKind::ActionRef, open)]),
+        vec![set(var(0), int(1))],
+        Some(vec![set(var(0), int(0))]),
+    );
+    let mut w2 = world(model(vec![behavior(1, vec![check_is_in_open])], vec![], &[DsgType::Int]), 1, 1, &[DsgType::Int], states2);
+    w2.transitions.insert(hold, vec![Transition { target: close, via: via_close, linking: 0 }].into());
     w2.change_action(0, Some(st0));
     ticks(&mut w2, 3);
     assert_eq!(w2.actors[0].state, Some(st1), "should have chained from st0 into st1");
+    assert_eq!(w2.actors[0].action_root, Some(st0), "action_root must stay st0 across State.next");
     w2.change_action(0, Some(st0));
     assert_eq!(w2.actors[0].state, Some(st1), "non-force ChangeAction(st0) must not restart cyclic idle chain");
 
-    w2.change_action(0, Some(atk));
+    w2.change_action(0, Some(open));
     ticks(&mut w2, 3);
-    assert_eq!(w2.actors[0].state, Some(idle), "atk should chain into idle");
-    w2.change_action(0, Some(atk));
-    assert_eq!(w2.actors[0].state, Some(atk), "non-cyclic atk -> idle must allow re-triggering atk");
+    assert_eq!(w2.actors[0].state, Some(hold), "open should chain into hold");
+    assert_eq!(w2.actors[0].action_root, Some(open), "action_root must remain open after chaining to hold");
+    assert_eq!(v(&w2, 0, 0), Value::Int(1), "IsInAction(open) must stay true after open chains to hold");
+    w2.change_action(0, Some(open));
+    assert_eq!(w2.actors[0].state, Some(hold), "non-force ChangeAction(open) must not restart open -> hold");
+    w2.change_action_from(0, Some(open), false, 0.0, true);
+    assert_eq!(w2.actors[0].state, Some(open), "ChangeActionForce(open) must restart open");
+
+    ticks(&mut w2, 3);
+    assert_eq!(w2.actors[0].state, Some(hold));
+    w2.change_action(0, Some(close));
+    assert_eq!(w2.actors[0].state, Some(via_close), "transition plays via state first");
+    assert_eq!(w2.actors[0].action_root, Some(close), "action_root records target, not via (0x4571cc)");
+    ticks(&mut w2, 1);
+    assert_eq!(v(&w2, 0, 0), Value::Int(0), "IsInAction(open) must turn false once ChangeAction(close) starts via_close");
 }
 
 #[test]

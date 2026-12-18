@@ -2604,11 +2604,16 @@ impl World {
             return;
         }
         let current = self.actors[a].state;
-        let way = current.and_then(|s| self.transitions.get(&s)).and_then(|ts| ts.iter().find(|t| t.target == target));
-        let to = way.map(|t| t.via).filter(|v| self.states.contains_key(v)).unwrap_or(target);
-        if !force && (current == Some(to) || (self.actors[a].action_root == Some(to) && current.is_some_and(|c| self.state_chains_back_to(c, to)))) {
+        // `Rayman3.exe` `0x456e34` compares `3DData->0x08` (`action_root`, the
+        // requested logical action) against `target` and ignores non-`force`
+        // calls when they match — preserving multi-state idle chains (Globox)
+        // and intro->loop actions (`Murfy.state10 -> state11`) as well as
+        // in-flight `via` transitions without restarting from frame 0.
+        if !force && self.actors[a].action_root == Some(target) {
             return;
         }
+        let way = current.and_then(|s| self.transitions.get(&s)).and_then(|ts| ts.iter().find(|t| t.target == target));
+        let to = way.map(|t| t.via).filter(|v| self.states.contains_key(v)).unwrap_or(target);
         let linked = proportional || way.is_some_and(|t| t.linking == 1);
         let progress = match current.and_then(|s| self.states.get(&s)) {
             Some(info) if linked && info.frames > 0.0 => (self.actors[a].frame / info.frames).clamp(0.0, 1.0),
@@ -2625,7 +2630,8 @@ impl World {
             _ => None,
         };
         actor.state = Some(to);
-        actor.action_root = Some(to);
+        // `Rayman3.exe` `0x4571cc` records `target` (not `via`) in `3DData->0x08`.
+        actor.action_root = Some(target);
         actor.frame = if frames > 0.0 { (progress * frames).min(frames - 1e-3).max(0.0) } else { 0.0 };
         actor.action_ended = false;
         actor.motion.overrides = Default::default();
@@ -2640,26 +2646,6 @@ impl World {
             }
             self.emit_state_enter_sounds(a, to);
         }
-    }
-
-    /// True if following automatic `StateInfo::next` links from `from` cycles
-    /// back to `target` (e.g. `Mic_mGlobox`'s 8-state idle loop `state0..state7 -> state0`),
-    /// distinguishing cyclic idle chains from one-shot chains like `attack -> idle`.
-    fn state_chains_back_to(&self, from: Ptr, target: Ptr) -> bool {
-        let mut cur = from;
-        for _ in 0..16 {
-            let Some(next) = self.states.get(&cur).and_then(|s| s.next) else {
-                return false;
-            };
-            if next == target {
-                return true;
-            }
-            if next == cur {
-                return false;
-            }
-            cur = next;
-        }
-        false
     }
 
     /// Switches on the zones a state lists for each kind (0x45bb10), unless

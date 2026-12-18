@@ -85,7 +85,9 @@ fn fs_bright(in: VsOut) -> @location(0) vec4<f32> {
     let w3 = 1.0 / (1.0 + luma(c3));
     let avg = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / (w0 + w1 + w2 + w3);
 
-    let extracted = soft_threshold(avg, 0.82, 0.42);
+    let thresh = select(0.98, 0.82, post.params.w >= 0.5);
+    let knee = select(0.28, 0.42, post.params.w >= 0.5);
+    let extracted = soft_threshold(avg, thresh, knee);
     return vec4<f32>(extracted, 1.0);
 }
 
@@ -197,8 +199,18 @@ fn eval_coc(dist: f32, focus: f32, aperture: f32) -> f32 {
 @fragment
 fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
     if (post.params.w < 0.5) {
-        let raw_classic = textureSampleLevel(src_tex, linear_clamp, in.uv, 0.0).rgb;
-        return vec4<f32>(clamp(raw_classic, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        // Authentic Classic 2003 display pass: subtle hardware Overlight glow on
+        // overbright lamps/windows/gems + hue-preserving highlight shoulder, with
+        // zero modern ACES desaturation, vignette, heat haze, DoF, or FXAA.
+        let raw_classic = max(textureSampleLevel(src_tex, linear_clamp, in.uv, 0.0).rgb, vec3<f32>(0.0));
+        let overlight = textureSampleLevel(bloom_tex, linear_clamp, in.uv, 0.0).rgb;
+        var col_lin = to_linear(raw_classic) + overlight * post.params.z;
+        let peak = max(col_lin.r, max(col_lin.g, col_lin.b));
+        if (peak > 0.80) {
+            let rolled = 0.80 + 0.20 * tanh((peak - 0.80) / 0.70);
+            col_lin *= rolled / peak;
+        }
+        return vec4<f32>(to_gamma(col_lin), 1.0);
     }
 
     // 1. Optional rising thermal heat shimmer (zero cost when no nearby heat emitters)

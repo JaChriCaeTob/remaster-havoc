@@ -1230,13 +1230,43 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     var vertex_light = in.color;
-    if (!is_character && !is_additive && has_lights) {
-        let baked = in.color.rgb;
-        let room = 1.0 - 0.65 * clamp(dot(baked, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
-        vertex_light = vec4<f32>(max(baked * light_grid.look.y + dl.diffuse * room, vec3<f32>(0.0)), in.color.a);
-    } else if (modern && is_character && !is_additive && has_lights) {
-        // Characters pick up warm/cool glow from nearby dynamic point lights
-        vertex_light = vec4<f32>(in.color.rgb + dl.diffuse * 0.36, in.color.a);
+    let baked_luma_in = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    if (modern) {
+        if (!is_character && !is_additive && has_lights) {
+            let baked = in.color.rgb;
+            let room = 1.0 - 0.65 * clamp(baked_luma_in, 0.0, 1.0);
+            vertex_light = vec4<f32>(max(baked * light_grid.look.y + dl.diffuse * room, vec3<f32>(0.0)), in.color.a);
+        } else if (is_character && !is_additive && has_lights) {
+            // Characters pick up warm/cool glow from nearby dynamic point lights
+            vertex_light = vec4<f32>(in.color.rgb + dl.diffuse * 0.36, in.color.a);
+        }
+    } else if (!is_additive) {
+        // Authentic Classic 2003 shading (no normal maps, POM, PBR, SSAO, or shadow cubes):
+        // uses original 2003 vertex normals (`n_geo`), baked RLI with MODULATE2X contrast/
+        // overbright response, and lightweight unshadowed diffuse sector lights.
+        let sun_len = length(shadow.sun.xyz);
+        let c_sun = select(key_dir, normalize(-shadow.sun.xyz), shadow.sun.w > 0.01 && sun_len > 0.1);
+        let c_ndl = dot(n_geo, c_sun);
+        let c_hemi = n_geo.z * 0.5 + 0.5;
+        if (!is_character) {
+            let baked = in.color.rgb;
+            let room = 1.0 - 0.65 * clamp(baked_luma_in, 0.0, 1.0);
+            let base_lit = select(baked, max(baked * 0.90 + dl.diffuse * (room * 0.72), vec3<f32>(0.0)), has_lights);
+            // Subtle vertex-normal directional form so moving SPOs (doors, bridges, altars)
+            // and broad baked facets have genuine 3D shading instead of flat albedo.
+            let c_flat = smoothstep(0.32, 0.92, baked_luma_in);
+            let c_dir = mix(0.76, 1.15, clamp(c_ndl * 0.46 + c_hemi * 0.34 + 0.28, 0.0, 1.0));
+            let c_form = mix(1.0, c_dir, 0.48 + 0.36 * c_flat);
+            let c_shaped = pow(max(base_lit * c_form, vec3<f32>(0.0)), vec3<f32>(1.15)) * 1.08;
+            vertex_light = vec4<f32>(c_shaped, in.color.a);
+        } else {
+            // Characters carry authentic `0xB1 & 0x02` Gouraud vertex lighting plus gentle
+            // local diffuse point-light bounce and clean top-key legibility in dark alcoves.
+            let c_bounce = select(vec3<f32>(0.0), dl.diffuse * 0.28, has_lights);
+            let dark_room = 1.0 - clamp(baked_luma_in * 1.15, 0.0, 1.0);
+            let c_fill = vec3<f32>(0.05 + 0.13 * clamp(c_ndl * 0.5 + 0.5, 0.0, 1.0)) * dark_room;
+            vertex_light = vec4<f32>(max(in.color.rgb + c_bounce + c_fill, vec3<f32>(0.0)), in.color.a);
+        }
     }
 
     let s = shade(in, t0_eff, vertex_light);
@@ -1316,9 +1346,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                     c.a
                 );
             }
-        } else {
-            let over = max(c.rgb - vec3<f32>(0.9), vec3<f32>(0.0));
-            c = vec4<f32>(c.rgb / (vec3<f32>(1.0) + over * 0.25), c.a);
         }
     }
 
