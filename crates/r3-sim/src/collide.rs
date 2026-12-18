@@ -119,6 +119,8 @@ pub struct RayHit {
     pub flags: u16,
     pub ai_type: u32,
     pub spo: Option<Ptr>,
+    /// Moving SPO index (`CollisionWorld::movers`) when the ray hit a scripted mover.
+    pub mover: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -513,7 +515,7 @@ impl CollisionWorld {
             }
             if let Some(t) = hit_triangle(s, from, dir, length, front_only) {
                 if best.as_ref().is_none_or(|b| t < b.distance) {
-                    best = Some(RayHit { point: from + dir * t, normal: s.normal, distance: t, flags: s.flags, ai_type: s.ai_type, spo: s.spo });
+                    best = Some(RayHit { point: from + dir * t, normal: s.normal, distance: t, flags: s.flags, ai_type: s.ai_type, spo: s.spo, mover: None });
                 }
             }
         }
@@ -540,14 +542,14 @@ impl CollisionWorld {
         }
         let dir = d / length;
         let mut best: Option<RayHit> = None;
-        let consider = |s: &Surface, origin: Vec3, dir: Vec3, back: &dyn Fn(Vec3) -> Vec3, best: &mut Option<RayHit>| {
+        let consider = |s: &Surface, origin: Vec3, dir: Vec3, mover: Option<usize>, back: &dyn Fn(Vec3) -> Vec3, best: &mut Option<RayHit>| {
             if !keep(s.flags) {
                 return;
             }
             if let Some(t) = hit_triangle(s, origin, dir, length, front_only) {
                 if best.as_ref().is_none_or(|b| t < b.distance) {
                     let normal = back(s.normal);
-                    *best = Some(RayHit { point: from + dir * t, normal, distance: t, flags: s.flags, ai_type: s.ai_type, spo: s.spo });
+                    *best = Some(RayHit { point: from + dir * t, normal, distance: t, flags: s.flags, ai_type: s.ai_type, spo: s.spo, mover });
                 }
             }
         };
@@ -561,7 +563,7 @@ impl CollisionWorld {
                     }
                 }
             }
-            consider(&self.surfaces[i as usize], from, dir, &|n| n, &mut best);
+            consider(&self.surfaces[i as usize], from, dir, None, &|n| n, &mut best);
         }
         for m in &self.movers {
             if !m.solid {
@@ -585,7 +587,7 @@ impl CollisionWorld {
             }
             let delta = m.delta;
             for s in &m.surfaces {
-                consider(s, o, local_dir, &|n| delta.transform_vector3(n).normalize_or_zero(), &mut best);
+                consider(s, o, local_dir, Some(m.spo), &|n| delta.transform_vector3(n).normalize_or_zero(), &mut best);
             }
         }
         for m in &self.actor_movers {
@@ -604,7 +606,7 @@ impl CollisionWorld {
             }
             let delta = m.delta;
             for s in &m.surfaces {
-                consider(s, o, local_dir, &|n| delta.transform_vector3(n).normalize_or_zero(), &mut best);
+                consider(s, o, local_dir, None, &|n| delta.transform_vector3(n).normalize_or_zero(), &mut best);
             }
         }
         best

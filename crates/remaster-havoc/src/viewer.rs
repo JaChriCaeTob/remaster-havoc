@@ -42,12 +42,40 @@ use crate::render::post::PostOverrides;
 use crate::render::{CameraUniform, FlyCamera, LevelScene, LevelSceneData, Renderer};
 use crate::ui::theme::*;
 
+/// Whether this level view belongs to a persistent campaign save slot or is
+/// a sandboxed free-play / level-browser session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaySession {
+    /// Level Browser / `--view` sandbox — never modifies any campaign save slot.
+    Sandbox,
+    /// Persistent campaign save slot (`0..crate::save::SLOT_COUNT`).
+    /// When `revisit_env > 0`, Rayman 3's native world-revisit mode
+    /// (`PS2_MagicBox(6002)`) is active.
+    Campaign { slot: usize, revisit_env: i32 },
+}
+
+impl PlaySession {
+    pub fn campaign_slot(self) -> Option<usize> {
+        match self {
+            PlaySession::Campaign { slot, .. } => Some(slot),
+            PlaySession::Sandbox => None,
+        }
+    }
+
+    pub fn revisit_env(self) -> i32 {
+        match self {
+            PlaySession::Campaign { revisit_env, .. } => revisit_env,
+            PlaySession::Sandbox => 0,
+        }
+    }
+}
+
 /// What the viewer asks the application to do.
 pub enum ViewAction {
-    /// Back to the menu, carrying the latest save state.
-    Close(Option<SaveState>),
-    /// Seamless level transition requested by `ChangeMap`.
-    ChangeLevel { name: String, play: bool, save: SaveState },
+    /// Back to the menu, carrying the latest campaign save state if this was a campaign session.
+    Close { save: Option<(usize, SaveState)> },
+    /// Seamless level transition requested by `ChangeMap` or Restart Stage.
+    ChangeLevel { name: String, play: bool, save: SaveState, session: PlaySession },
 }
 
 struct Loaded {
@@ -168,6 +196,14 @@ pub struct LevelView {
     available_levels: Vec<String>,
     /// Persistent save state injected into `World` once loaded.
     initial_save: Option<SaveState>,
+    /// Campaign save slot binding (or `Sandbox` when browsing levels freely).
+    session: PlaySession,
+    /// Latest save state persisted to disk while inside the level, to keep `App::saves` synced.
+    saved_sync: Option<(usize, SaveState)>,
+    /// Whether the in-game pause menu is open (`Esc` in Play mode).
+    paused: bool,
+    /// Brief feedback message inside the pause menu (e.g. `"Progress saved to Slot 1"`).
+    pause_note: Option<(String, Instant)>,
     /// Last time progress was saved to disk (for the brief HUD toast).
     last_saved: Option<Instant>,
     /// Pending level/menu transition detected in `update()`, returned from `ui()`.
@@ -189,13 +225,20 @@ pub struct LevelView {
 }
 
 impl LevelView {
-    pub fn open_with_save(name: &str, data: &GameData, assets: Arc<Assets>, mut save: SaveState, language: Language) -> LevelView {
+    pub fn open_session(
+        name: &str,
+        data: &GameData,
+        assets: Arc<Assets>,
+        mut save: SaveState,
+        session: PlaySession,
+        language: Language,
+    ) -> LevelView {
         let (tx, rx) = channel();
         let dir = data.dir.clone();
         let data_dir = dir.clone();
         let available_levels: Vec<String> = data.levels.clone();
-        if !name.to_ascii_lowercase().starts_with("menu") {
-            save.last_level = Some(name.to_owned());
+        if let PlaySession::Campaign { revisit_env, .. } = session {
+            save.record_stage_entered(name, revisit_env != 0);
         }
         let archives: Vec<_> = data.archives.iter().filter(|(n, _)| n.starts_with("tex32")).cloned().collect();
         let level_name = name.to_owned();
@@ -238,6 +281,10 @@ impl LevelView {
             data_dir,
             available_levels,
             initial_save: Some(save),
+            session,
+            saved_sync: None,
+            paused: false,
+            pause_note: None,
             last_saved: None,
             pending_action: None,
             show_debug_hud: false,
@@ -248,6 +295,24 @@ impl LevelView {
             photo: PhotoMode::default(),
             graphics_toast: None,
         }
+    }
+
+    /// Takes any in-level campaign save written since the last frame so `App`
+    /// keeps its in-memory `SaveBank` in sync.
+    pub fn take_saved_sync(&mut self) -> Option<(usize, SaveState)> {
+        self.saved_sync.take()
+    }
+
+    /// Flushes live in-level progress for an active campaign session (e.g. on
+    /// window close) without touching sandboxed sessions.
+    pub fn flush_campaign_save(&mut self) -> Option<(usize, SaveState)> {
+        let PlaySession::Campaign { slot, .. } = self.session else { return None };
+        let State::Ready(scene) = &mut self.state else { return None };
+        let world = scene.world_mut()?;
+        let is_revisit = world.game_flow.revisit_env != 0;
+        world.sync_live_progress_to_save();
+        world.game_flow.save.record_stage_entered(&self.name, is_revisit);
+        Some((slot, world.save_state().clone()))
     }
 
     /// Starts Photo Mode once the level finishes loading (CLI `--photo-mode`).
@@ -331,7 +396,7 @@ impl LevelView {
 
     /// Raw mouse motion, in counts.
     pub fn mouse_motion(&mut self, dx: f32, dy: f32) {
-        if self.photo.active {
+        if self.photo.active || self.paused {
             return;
         }
         if let Some(play) = &mut self.play {
@@ -339,9 +404,9 @@ impl LevelView {
         }
     }
 
-    /// Whether the cursor should be captured (while playing, never inside Photo Mode).
+    /// Whether the cursor should be captured (while playing, never inside Photo Mode or Pause Menu).
     pub fn wants_mouse_lock(&self) -> bool {
-        self.play.is_some() && !self.photo.active
+        self.play.is_some() && !self.photo.active && !self.paused
     }
 
     fn toggle_photo_mode(&mut self) {
@@ -432,6 +497,7 @@ impl LevelView {
     }
 
     fn stop_playing(&mut self, reason: &str) {
+        self.paused = false;
         if self.play.take().is_some() {
             log::info!("{}: play mode ended ({reason}) · camera at {:.1}", self.name, self.camera.position);
             self.scripted_camera = false;
@@ -497,8 +563,9 @@ impl LevelView {
             scene.set_shadows(display.effective_character_shadows());
             scene.set_lights(queue, display.effective_dynamic_lights(), display.effective_light_shadow_slots());
             scene.set_character_ai(display.character_ai);
-            let sim_dt = if self.photo.active && self.photo.frozen { 0.0 } else { dt };
-            let fast_forward = !self.photo.active
+            let sim_dt = if self.paused || (self.photo.active && self.photo.frozen) { 0.0 } else { dt };
+            let fast_forward = !self.paused
+                && !self.photo.active
                 && self.skipping_cutscene
                 && scene.world().is_some_and(|w| w.is_cutscene_skippable());
             scene.update_characters(device, queue, sim_dt, &self.camera, fast_forward);
@@ -514,35 +581,59 @@ impl LevelView {
                 audio.update(world, self.camera.position, self.camera.right(), self.skipping_cutscene);
             }
             if let Some(world) = scene.world_mut() {
-                // Persist save state when scripts update progress or request autosave.
+                if matches!(self.session, PlaySession::Campaign { .. }) && self.play.is_some() && sim_dt > 0.0 {
+                    world.game_flow.save.play_time_secs += sim_dt as f64;
+                }
+                // Persist save state when scripts update progress or request autosave (campaign mode only).
                 if world.game_flow.save.dirty {
-                    if !self.name.to_ascii_lowercase().starts_with("menu") {
-                        world.game_flow.save.last_level = Some(self.name.clone());
-                    }
                     world.game_flow.save.dirty = false;
-                    if crate::save::save(&world.game_flow.save) {
-                        self.last_saved = Some(Instant::now());
+                    if let PlaySession::Campaign { slot, .. } = self.session {
+                        let is_revisit = world.game_flow.revisit_env != 0;
+                        world.sync_live_progress_to_save();
+                        world.game_flow.save.record_stage_entered(&self.name, is_revisit);
+                        if crate::save::write_slot_state(slot, &world.game_flow.save) {
+                            self.last_saved = Some(Instant::now());
+                            self.saved_sync = Some((slot, world.game_flow.save.clone()));
+                        }
                     }
                 }
                 // Check for script-driven map transitions (`ChangeMap`) or 2D menu calls.
                 if self.pending_action.is_none() {
                     if let Some(target) = world.game_flow.take_pending_map() {
-                        let save = world.save_state().clone();
+                        world.sync_live_progress_to_save();
                         let matched = self
                             .available_levels
                             .iter()
                             .find(|l| l.eq_ignore_ascii_case(&target))
                             .cloned();
-                        let is_menu = target.to_ascii_lowercase().starts_with("menu");
+                        let is_menu = r3_sim::campaign::is_return_to_menu_map(&target);
                         if is_menu {
                             log::info!("{}: script requested menu map `{target}` -> returning to menu", self.name);
-                            self.pending_action = Some(ViewAction::Close(Some(save)));
+                            let close_save = if let PlaySession::Campaign { slot, .. } = self.session {
+                                if self.name.eq_ignore_ascii_case("endgame") || self.name.eq_ignore_ascii_case("staff") {
+                                    world.game_flow.save.record_stage_completed(&self.name, None, false);
+                                }
+                                Some((slot, world.save_state().clone()))
+                            } else {
+                                None
+                            };
+                            self.pending_action = Some(ViewAction::Close { save: close_save });
                         } else if let Some(next_name) = matched {
-                            log::info!("{}: script ChangeMap -> `{next_name}`", self.name);
+                            let next_session = match self.session {
+                                PlaySession::Campaign { slot, .. } => {
+                                    let cur_revisit = world.game_flow.revisit_env;
+                                    world.game_flow.save.record_stage_completed(&self.name, Some(&next_name), cur_revisit != 0);
+                                    PlaySession::Campaign { slot, revisit_env: cur_revisit }
+                                }
+                                PlaySession::Sandbox => PlaySession::Sandbox,
+                            };
+                            let save = world.save_state().clone();
+                            log::info!("{}: script ChangeMap -> `{next_name}` (session={next_session:?})", self.name);
                             self.pending_action = Some(ViewAction::ChangeLevel {
                                 name: next_name,
                                 play: self.play.is_some(),
                                 save,
+                                session: next_session,
                             });
                         } else {
                             log::warn!("{}: script ChangeMap target `{target}` not found in game data", self.name);
@@ -554,11 +645,21 @@ impl LevelView {
                             name: self.name.clone(),
                             play: self.play.is_some(),
                             save,
+                            session: self.session,
                         });
                     } else if let Some(req) = world.game_flow.take_menu_request() {
                         if matches!(req, MenuRequest::Main | MenuRequest::BonusExit) {
                             log::info!("{}: script requested {req:?} -> returning to menu", self.name);
-                            self.pending_action = Some(ViewAction::Close(Some(world.save_state().clone())));
+                            world.sync_live_progress_to_save();
+                            let close_save = if let PlaySession::Campaign { slot, .. } = self.session {
+                                if self.name.eq_ignore_ascii_case("endgame") || self.name.eq_ignore_ascii_case("staff") {
+                                    world.game_flow.save.record_stage_completed(&self.name, None, false);
+                                }
+                                Some((slot, world.save_state().clone()))
+                            } else {
+                                None
+                            };
+                            self.pending_action = Some(ViewAction::Close { save: close_save });
                         }
                     }
                 }
@@ -578,6 +679,7 @@ impl LevelView {
                     scene.set_character_ai(display.character_ai);
                     if let (Some(save), Some(world)) = (self.initial_save.take(), scene.world_mut()) {
                         world.load_save(save);
+                        world.game_flow.revisit_env = self.session.revisit_env();
                     }
                     log::info!(
                         "{}: {} triangles ({} plants, {} pieces of cloth), {} draws ({} reflective surfaces), {} characters, loaded in {} ms",
@@ -804,8 +906,21 @@ impl LevelView {
             }
         }
         if esc {
-            let save = self.scene().and_then(|s| s.world()).map(|w| w.save_state().clone());
-            action = Some(ViewAction::Close(save));
+            let close_save = if let PlaySession::Campaign { slot, .. } = self.session {
+                if let State::Ready(scene) = &mut self.state {
+                    if let Some(world) = scene.world_mut() {
+                        world.sync_live_progress_to_save();
+                        Some((slot, world.save_state().clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            action = Some(ViewAction::Close { save: close_save });
         }
         if response.dragged() {
             let d = response.drag_delta();
@@ -918,6 +1033,18 @@ impl LevelView {
                 i.pointer.secondary_down(),
             )
         });
+        if self.paused {
+            if esc {
+                self.paused = false;
+                return self.pending_action.take();
+            }
+            return self.pause_menu_frame(ui);
+        }
+        if esc {
+            self.paused = true;
+            self.pause_note = None;
+            return self.pending_action.take();
+        }
         if let Some(at) = self.teleport.take() {
             self.bring_player_to(at);
         }
@@ -934,6 +1061,7 @@ impl LevelView {
         let is_scripted = scene.world().is_some_and(|w| w.is_camera_scripted());
         let is_shock_rocket = scene.world().is_some_and(|w| w.shock_rocket_actor().is_some());
         let is_skippable = scene.world().is_some_and(|w| w.is_cutscene_skippable());
+        let is_credits = self.name.eq_ignore_ascii_case("staff");
         let was_fp = play.is_first_person();
         play.update_look_button(keys.look, dt, facing, !is_scripted);
         let now_fp = play.is_first_person();
@@ -945,7 +1073,11 @@ impl LevelView {
         // Rayman) drives the view, orient WASD relative to the live scripted
         // camera yaw so Left/Right smoothly orbits the arena.
         let scripted_yaw = (is_scripted && !now_fp).then_some(self.camera.yaw);
-        let input = play.input(keys, scripted_yaw);
+        let mut input = play.input(keys, scripted_yaw);
+        if is_credits && (keys.confirm || keys.jump) {
+            // `staff` checks `JustPressedBut(Button_Start)` (Pad 0 btn 23) to skip credits to `endgame`.
+            input.pad_buttons.insert(23);
+        }
         let Some(world) = scene.world_mut() else {
             self.play = None;
             return None;
@@ -1096,12 +1228,14 @@ impl LevelView {
         }
         if !cinemascope {
             let pad = 14.0;
-            let hint = if is_shock_rocket {
-                "Shock Rocket · Mouse aim & steer · LMB fire · F1 graphics · Esc free camera"
+            let hint = if is_credits {
+                "End Credits · Enter or Space to finish · Esc pause"
+            } else if is_shock_rocket {
+                "Shock Rocket · Mouse aim & steer · LMB fire · F1 graphics · Esc pause"
             } else if now_fp {
-                "First-person look · Mouse look · Scroll zoom · MClick exit · F1 graphics · Esc free camera"
+                "First-person look · Mouse look · Scroll zoom · MClick exit · F1 graphics · Esc pause"
             } else {
-                "WASD move · Space jump · Click shoot · RMB align & strafe · MClick look · C crouch · F1 graphics · F2 photo · F3 debug · P/Esc free camera"
+                "WASD move · Space jump · Click shoot · RMB align & strafe · MClick look · C crouch · F1 graphics · F2 photo · F3 debug · P free cam · Esc pause"
             };
             let hint = painter.layout_no_wrap(hint.to_owned(), body(13.0), LILAC.gamma_multiply(0.85));
             let at = screen.left_bottom() + egui::vec2(pad + 10.0, -pad - 6.0 - hint.size().y);
@@ -1110,10 +1244,233 @@ impl LevelView {
             painter.galley(at, hint, MIST);
         }
         self.draw_graphics_toast(&painter, screen);
-        if esc {
-            self.stop_playing("pressed Esc");
-        }
         self.pending_action.take()
+    }
+
+    /// In-game Pause Menu overlay (`Esc` while playing): freezes simulation,
+    /// unlocks mouse cursor, and offers Resume, Save Progress, Restart Stage,
+    /// Free Camera, and Save & Main Menu.
+    fn pause_menu_frame(&mut self, ui: &mut egui::Ui) -> Option<ViewAction> {
+        let screen = ui.max_rect();
+        let painter = ui.painter().clone();
+        painter.rect_filled(screen, 0.0, NIGHT.gamma_multiply(0.62));
+
+        let stage_label = r3_sim::campaign::display_stage_label(&self.name);
+        let is_credits = self.name.eq_ignore_ascii_case("staff");
+        let (score, cages, play_time) = self
+            .scene()
+            .and_then(|s| s.world())
+            .map(|w| {
+                let hud = w.hud_snapshot();
+                (hud.score_total, hud.cages_total, w.save_state().play_time_secs)
+            })
+            .unwrap_or((0, 0, 0.0));
+
+        let card_w = 380.0f32.min(screen.width() - 40.0);
+        let card_h = if self.session.campaign_slot().is_some() { 430.0 } else { 375.0 };
+        let card = egui::Rect::from_center_size(screen.center(), egui::vec2(card_w, card_h));
+        painter.rect_filled(card, 14.0, NIGHT.gamma_multiply(0.94));
+        painter.rect_stroke(card, 14.0, egui::Stroke::new(1.5, DUSK), egui::StrokeKind::Inside);
+
+        let mut action = None;
+        let mut do_resume = false;
+        let mut do_save = false;
+        let mut do_restart = false;
+        let mut do_skip_credits = false;
+        let mut do_free_cam = false;
+        let mut do_quit_menu = false;
+
+        let inner = card.shrink2(egui::vec2(26.0, 22.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new("Paused").font(display(40.0)).color(MIST));
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(&stage_label).font(semibold(16.0)).color(ACCENT));
+                let meta = match self.session {
+                    PlaySession::Campaign { slot, revisit_env } => {
+                        let tag = if revisit_env != 0 { " · Replay" } else { "" };
+                        format!(
+                            "Slot {}{tag} · Score {} · Cages {} · {}",
+                            slot + 1,
+                            group_digits(score.max(0) as usize),
+                            cages,
+                            crate::save::format_play_time(play_time)
+                        )
+                    }
+                    PlaySession::Sandbox => format!("Free Play ({}) · saves untouched", self.name),
+                };
+                ui.label(egui::RichText::new(meta).font(body(13.0)).color(LILAC));
+                ui.add_space(10.0);
+
+                if let Some((note, at)) = &self.pause_note {
+                    if at.elapsed().as_secs_f32() < 3.5 {
+                        ui.label(egui::RichText::new(note).font(semibold(14.0)).color(ACCENT));
+                    }
+                }
+                ui.add_space(10.0);
+
+                let btn_size = egui::vec2(inner.width(), 38.0);
+                if ui
+                    .add_sized(
+                        btn_size,
+                        egui::Button::new(egui::RichText::new("Resume").font(semibold(16.0)).color(NIGHT))
+                            .fill(ACCENT)
+                            .corner_radius(8.0),
+                    )
+                    .clicked()
+                {
+                    do_resume = true;
+                }
+                ui.add_space(8.0);
+
+                if let PlaySession::Campaign { slot, .. } = self.session {
+                    let save_label = format!("Save Progress (Slot {})", slot + 1);
+                    if ui
+                        .add_sized(
+                            btn_size,
+                            egui::Button::new(egui::RichText::new(save_label).font(semibold(15.0)).color(MIST))
+                                .fill(DUSK)
+                                .corner_radius(8.0),
+                        )
+                        .clicked()
+                    {
+                        do_save = true;
+                    }
+                    ui.add_space(8.0);
+                }
+
+                if is_credits {
+                    if ui
+                        .add_sized(
+                            btn_size,
+                            egui::Button::new(egui::RichText::new("Finish Credits").font(semibold(15.0)).color(MIST))
+                                .fill(DUSK)
+                                .corner_radius(8.0),
+                        )
+                        .clicked()
+                    {
+                        do_skip_credits = true;
+                    }
+                    ui.add_space(8.0);
+                }
+
+                if ui
+                    .add_sized(
+                        btn_size,
+                        egui::Button::new(egui::RichText::new("Restart Stage").font(semibold(15.0)).color(MIST))
+                            .fill(DUSK)
+                            .corner_radius(8.0),
+                    )
+                    .clicked()
+                {
+                    do_restart = true;
+                }
+                ui.add_space(8.0);
+
+                if ui
+                    .add_sized(
+                        btn_size,
+                        egui::Button::new(egui::RichText::new("Free Camera (P)").font(semibold(15.0)).color(LILAC))
+                            .fill(NIGHT_DEEP)
+                            .corner_radius(8.0),
+                    )
+                    .clicked()
+                {
+                    do_free_cam = true;
+                }
+                ui.add_space(8.0);
+
+                let quit_label = if self.session.campaign_slot().is_some() {
+                    "Save & Return to Menu"
+                } else {
+                    "Return to Menu"
+                };
+                if ui
+                    .add_sized(
+                        btn_size,
+                        egui::Button::new(egui::RichText::new(quit_label).font(semibold(15.0)).color(BERRY))
+                            .fill(NIGHT_DEEP)
+                            .corner_radius(8.0),
+                    )
+                    .clicked()
+                {
+                    do_quit_menu = true;
+                }
+            });
+        });
+
+        if do_resume {
+            self.paused = false;
+        } else if do_save {
+            if let PlaySession::Campaign { slot, .. } = self.session {
+                if let State::Ready(scene) = &mut self.state {
+                    if let Some(world) = scene.world_mut() {
+                        let is_revisit = world.game_flow.revisit_env != 0;
+                        world.sync_live_progress_to_save();
+                        world.game_flow.save.record_stage_entered(&self.name, is_revisit);
+                        if crate::save::write_slot_state(slot, &world.game_flow.save) {
+                            self.last_saved = Some(Instant::now());
+                            self.saved_sync = Some((slot, world.game_flow.save.clone()));
+                            self.pause_note = Some((format!("Saved to Slot {}!", slot + 1), Instant::now()));
+                        } else {
+                            self.pause_note = Some(("Could not write save file.".to_owned(), Instant::now()));
+                        }
+                    }
+                }
+            }
+        } else if do_skip_credits {
+            let save = if let State::Ready(scene) = &mut self.state {
+                if let Some(world) = scene.world_mut() {
+                    world.sync_live_progress_to_save();
+                    if self.session.campaign_slot().is_some() {
+                        world.game_flow.save.record_stage_completed("staff", Some("endgame"), false);
+                    }
+                    world.save_state().clone()
+                } else {
+                    SaveState::default()
+                }
+            } else {
+                SaveState::default()
+            };
+            action = Some(ViewAction::Close {
+                save: self.session.campaign_slot().map(|slot| (slot, save)),
+            });
+        } else if do_restart {
+            let save = self
+                .scene()
+                .and_then(|s| s.world())
+                .map(|w| w.save_state().clone())
+                .unwrap_or_default();
+            action = Some(ViewAction::ChangeLevel {
+                name: self.name.clone(),
+                play: true,
+                save,
+                session: self.session,
+            });
+        } else if do_free_cam {
+            self.stop_playing("switched to free camera from pause menu");
+        } else if do_quit_menu {
+            let close_save = if let PlaySession::Campaign { slot, .. } = self.session {
+                if let State::Ready(scene) = &mut self.state {
+                    if let Some(world) = scene.world_mut() {
+                        let is_revisit = world.game_flow.revisit_env != 0;
+                        world.sync_live_progress_to_save();
+                        world.game_flow.save.record_stage_entered(&self.name, is_revisit);
+                        Some((slot, world.save_state().clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            action = Some(ViewAction::Close { save: close_save });
+        }
+
+        self.draw_graphics_toast(&painter, screen);
+        self.pending_action.take().or(action)
     }
 
     /// A frame of interactive Photo Mode (`F2`): free-fly camera, frozen sim,
@@ -1415,16 +1772,4 @@ fn reload_changed(
             Err(err) => log::warn!("{}: {err}", archive.entries()[e].path),
         }
     }
-}
-
-fn group_digits(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }

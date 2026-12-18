@@ -2,9 +2,12 @@
 //! level transitions (`ChangeMap`, `Begin2DMenu*`), and on-screen HUD text
 //! (`JffTxt_*`, `IntToText`, `FloatToText`, `FormateTexte*`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use r3_data::level::ai::{Ai, NodeKind, Tree};
+
+use crate::campaign;
 
 use crate::effects::{CineComboHud, HudSprite, ScorePopup};
 use crate::interp::Cx;
@@ -50,7 +53,7 @@ pub enum MenuRequest {
 }
 
 /// Persistent campaign & progression state carried across levels and saved to
-/// disk (`~/.local/share/remaster-havoc/save.toml`).
+/// disk (`~/.local/share/remaster-havoc/saves/slot_N.toml`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SaveState {
     /// Named integer variables (`SAV2_SetValue` / `SAV2_GetValue`), e.g.
@@ -70,8 +73,18 @@ pub struct SaveState {
     pub bonus_open: i32,
     pub end_of_game: bool,
     pub auto_save_enabled: bool,
-    /// Last active level name for Continue.
+    /// Last active campaign level name for Continue.
     pub last_level: Option<String>,
+    /// Furthest campaign stage ever reached in this save slot (never regresses on replay).
+    pub furthest_level: Option<String>,
+    /// Normalized lowercase campaign stage IDs completed via normal progression.
+    pub completed_levels: BTreeSet<String>,
+    /// Normalized lowercase campaign stage IDs unlocked for play/replay.
+    pub unlocked_levels: BTreeSet<String>,
+    /// Accumulated active campaign play time in seconds.
+    pub play_time_secs: f64,
+    /// Unix timestamp (seconds since epoch) when this slot was last saved.
+    pub updated_epoch_secs: u64,
     /// Set whenever scripts mutate save state or call `SAV2_AutoSaveOnDisk`.
     pub dirty: bool,
 }
@@ -89,12 +102,36 @@ impl Default for SaveState {
             end_of_game: false,
             auto_save_enabled: true,
             last_level: None,
+            furthest_level: None,
+            completed_levels: BTreeSet::new(),
+            unlocked_levels: BTreeSet::new(),
+            play_time_secs: 0.0,
+            updated_epoch_secs: 0,
             dirty: false,
         }
     }
 }
 
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 impl SaveState {
+    /// Creates a fresh campaign save starting at `intro_10` (The Fairy Council).
+    pub fn new_campaign() -> Self {
+        let mut s = Self::default();
+        s.record_stage_entered(campaign::CAMPAIGN_START_LEVEL, false);
+        s.updated_epoch_secs = now_epoch_secs();
+        s.dirty = false;
+        s
+    }
+
+    pub fn touch_timestamp(&mut self) {
+        self.updated_epoch_secs = now_epoch_secs();
+    }
+
     pub fn total_score(&self) -> i32 {
         let sum: i32 = self.scores[1..=9].iter().sum();
         self.scores[0].max(sum)
@@ -117,6 +154,265 @@ impl SaveState {
             .ok()
             .and_then(|i| self.cages.get(i).copied())
             .unwrap_or(0)
+    }
+
+    pub fn world_score(&self, env: u8) -> i32 {
+        self.scores.get(env as usize).copied().unwrap_or(0)
+    }
+
+    pub fn world_cages(&self, env: u8) -> i32 {
+        self.cages.get(env as usize).copied().unwrap_or(0)
+    }
+
+    /// Global campaign index (`0..`) of the furthest stage reached, or `None` if untouched.
+    pub fn furthest_campaign_index(&self) -> Option<usize> {
+        let mut best = self
+            .furthest_level
+            .as_deref()
+            .and_then(campaign::find_stage)
+            .map(|(i, _, _)| i);
+        if let Some(last) = self.last_level.as_deref().and_then(campaign::find_stage) {
+            best = Some(best.map_or(last.0, |b| b.max(last.0)));
+        }
+        for id in &self.unlocked_levels {
+            if let Some((i, _, _)) = campaign::find_stage(id) {
+                best = Some(best.map_or(i, |b| b.max(i)));
+            }
+        }
+        if self.end_of_game {
+            let last_idx = campaign::all_stages().count().saturating_sub(1);
+            best = Some(best.map_or(last_idx, |b| b.max(last_idx)));
+        }
+        best
+    }
+
+    /// Highest world environment (`1..=9`) unlocked in this save.
+    pub fn furthest_env(&self) -> u8 {
+        if self.end_of_game {
+            return 9;
+        }
+        let from_stage = self
+            .furthest_campaign_index()
+            .and_then(|idx| campaign::all_stages().nth(idx))
+            .map_or(1, |s| s.env);
+        let from_env = u8::try_from(self.current_env.clamp(1, 9)).unwrap_or(1);
+        from_stage.max(from_env)
+    }
+
+    /// Best playable stage to resume when clicking "Continue".
+    pub fn continue_level(&self) -> String {
+        if let Some(last) = &self.last_level {
+            if let Some((_, _, st)) = campaign::find_stage(last) {
+                if st.playable {
+                    return st.id.to_owned();
+                }
+            }
+        }
+        if let Some(furthest) = &self.furthest_level {
+            if let Some((_, _, st)) = campaign::find_stage(furthest) {
+                if st.playable {
+                    return st.id.to_owned();
+                }
+            }
+        }
+        if self.end_of_game {
+            return "lept_15".to_owned();
+        }
+        campaign::CAMPAIGN_START_LEVEL.to_owned()
+    }
+
+    /// Returns whether a campaign stage is unlocked in this save slot.
+    pub fn is_stage_unlocked(&self, level: &str) -> bool {
+        let lower = level.trim().to_ascii_lowercase();
+        if self.end_of_game {
+            return campaign::find_stage(&lower).is_some();
+        }
+        if self.unlocked_levels.contains(&lower) {
+            return true;
+        }
+        if let (Some((idx, _, _)), Some(furthest)) = (campaign::find_stage(&lower), self.furthest_campaign_index()) {
+            return idx <= furthest;
+        }
+        lower == campaign::CAMPAIGN_START_LEVEL
+    }
+
+    /// Returns whether a world (`1..=9`) is unlocked in this save slot.
+    pub fn is_world_unlocked(&self, env: u8) -> bool {
+        if env <= 1 || self.end_of_game {
+            return true;
+        }
+        campaign::world_by_env(env)
+            .is_some_and(|w| self.is_stage_unlocked(w.first_stage().id))
+    }
+
+    /// Returns `(completed_playable, total_playable)` stages in world `env`.
+    pub fn world_progress(&self, env: u8) -> (usize, usize) {
+        let Some(world) = campaign::world_by_env(env) else {
+            return (0, 0);
+        };
+        let total = world.playable_count();
+        if self.end_of_game {
+            return (total, total);
+        }
+        let done = world
+            .stages
+            .iter()
+            .filter(|s| s.playable && self.completed_levels.contains(s.id))
+            .count();
+        (done, total)
+    }
+
+    /// Overall campaign completion fraction (`0.0..=1.0`).
+    pub fn completion_fraction(&self) -> f32 {
+        if self.end_of_game {
+            return 1.0;
+        }
+        let total = campaign::playable_stage_count().max(1);
+        let done = campaign::all_stages()
+            .filter(|s| s.playable && self.completed_levels.contains(s.id))
+            .count();
+        (done as f32 / total as f32).clamp(0.0, 1.0)
+    }
+
+    /// Records entering `level` in campaign mode. Unlocks all stages up to
+    /// `level` and advances `furthest_level` monotonically. When `is_revisit`
+    /// is true, `last_level` is preserved so replaying an earlier world does
+    /// not overwrite the player's Continue checkpoint.
+    pub fn record_stage_entered(&mut self, level: &str, is_revisit: bool) {
+        let lower = level.trim().to_ascii_lowercase();
+        let Some((idx, _, stage)) = campaign::find_stage(&lower) else {
+            return;
+        };
+        if !is_revisit && stage.playable {
+            self.last_level = Some(stage.id.to_owned());
+        }
+        let prev_furthest = self.furthest_campaign_index();
+        if prev_furthest.is_none_or(|f| idx >= f) {
+            self.furthest_level = Some(stage.id.to_owned());
+            self.current_env = i32::from(stage.env);
+        }
+        for (i, st) in campaign::all_stages().enumerate() {
+            if i <= idx {
+                self.unlocked_levels.insert(st.id.to_owned());
+            }
+        }
+        if matches!(stage.id, "staff" | "endgame") {
+            self.end_of_game = true;
+            for st in campaign::all_stages() {
+                self.unlocked_levels.insert(st.id.to_owned());
+                if st.playable {
+                    self.completed_levels.insert(st.id.to_owned());
+                }
+            }
+        }
+    }
+
+    /// Records completing `from_level` via a script transition to `next_level`.
+    pub fn record_stage_completed(&mut self, from_level: &str, next_level: Option<&str>, is_revisit: bool) {
+        let from_lower = from_level.trim().to_ascii_lowercase();
+        if let Some((idx, _, st)) = campaign::find_stage(&from_lower) {
+            self.completed_levels.insert(st.id.to_owned());
+            self.unlocked_levels.insert(st.id.to_owned());
+            // Ensure all preceding stages are also marked unlocked.
+            for (i, prev) in campaign::all_stages().enumerate() {
+                if i <= idx {
+                    self.unlocked_levels.insert(prev.id.to_owned());
+                }
+            }
+            if st.id == "lept_15" || st.id == "staff" || st.id == "endgame" {
+                self.end_of_game = true;
+                for all in campaign::all_stages() {
+                    self.unlocked_levels.insert(all.id.to_owned());
+                    if all.playable {
+                        self.completed_levels.insert(all.id.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(next) = next_level {
+            let next_lower = next.trim().to_ascii_lowercase();
+            if matches!(next_lower.as_str(), "staff" | "endgame") {
+                self.end_of_game = true;
+            }
+            self.record_stage_entered(&next_lower, is_revisit);
+        }
+    }
+
+    /// Repairs/upgrades legacy saves that only stored `last_level`, `scores`,
+    /// `cages`, or `"global save"` bitfields so `furthest_level`,
+    /// `unlocked_levels`, and `completed_levels` are always consistent.
+    pub fn normalize_progression(&mut self) {
+        let has_any = self.last_level.is_some()
+            || self.furthest_level.is_some()
+            || !self.unlocked_levels.is_empty()
+            || !self.completed_levels.is_empty()
+            || self.total_score() > 0
+            || self.total_cages() > 0
+            || self.end_of_game
+            || !self.scalars.is_empty()
+            || !self.arrays.is_empty();
+        if !has_any {
+            return;
+        }
+        self.unlocked_levels.insert(campaign::CAMPAIGN_START_LEVEL.to_owned());
+        // Check `"global save"` world-entry bits (101..=109) and non-zero world scores/cages.
+        let mut highest_env = u8::try_from(self.current_env.clamp(1, 9)).unwrap_or(1);
+        for env in 1u8..=9 {
+            if self.scores[env as usize] > 0 || self.cages[env as usize] > 0 {
+                highest_env = highest_env.max(env);
+            }
+            if let Some(words) = self.arrays.get("global save") {
+                let bit_idx = 100 + env as usize;
+                let (w, b) = (bit_idx / 32, bit_idx % 32);
+                if words.get(w).is_some_and(|&v| ((v as u32) >> b) & 1 != 0) {
+                    highest_env = highest_env.max(env);
+                }
+            }
+        }
+        if let Some(world) = campaign::world_by_env(highest_env) {
+            if let Some((idx, _, _)) = campaign::find_stage(world.first_stage().id) {
+                for (i, st) in campaign::all_stages().enumerate() {
+                    if i <= idx {
+                        self.unlocked_levels.insert(st.id.to_owned());
+                    }
+                    if i < idx && st.playable && self.completed_levels.is_empty() {
+                        self.completed_levels.insert(st.id.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(last) = self.last_level.clone() {
+            if let Some((idx, _, st)) = campaign::find_stage(&last) {
+                self.last_level = Some(st.id.to_owned());
+                for (i, prev) in campaign::all_stages().enumerate() {
+                    if i <= idx {
+                        self.unlocked_levels.insert(prev.id.to_owned());
+                    }
+                    if i < idx && prev.playable {
+                        self.completed_levels.insert(prev.id.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(f_idx) = self.furthest_campaign_index() {
+            if let Some(st) = campaign::all_stages().nth(f_idx) {
+                self.furthest_level = Some(st.id.to_owned());
+                self.current_env = i32::from(st.env);
+                for (i, prev) in campaign::all_stages().enumerate() {
+                    if i <= f_idx {
+                        self.unlocked_levels.insert(prev.id.to_owned());
+                    }
+                }
+            }
+        }
+        if self.end_of_game {
+            for st in campaign::all_stages() {
+                self.unlocked_levels.insert(st.id.to_owned());
+                if st.playable {
+                    self.completed_levels.insert(st.id.to_owned());
+                }
+            }
+        }
     }
 }
 
@@ -159,6 +455,10 @@ pub struct HudSnapshot {
 #[derive(Debug, Clone)]
 pub struct GameFlow {
     pub save: SaveState,
+    /// Non-zero (`1..=9`) when replaying a previously unlocked earlier world
+    /// (`PS2_MagicBox(6002)`), so `GlobalActorModel` keeps that world's score/cages
+    /// intact and returns cleanly to the menu at the end of the world.
+    pub revisit_env: i32,
     /// Next level requested by `ChangeMap(name)`.
     pub pending_map: Option<String>,
     /// Reload of the current level requested by `PlayerIsDead` / `PlayerIsDeadWithPlacement`
@@ -180,6 +480,7 @@ impl Default for GameFlow {
     fn default() -> Self {
         Self {
             save: SaveState::default(),
+            revisit_env: 0,
             pending_map: None,
             reload_requested: false,
             menu_request: None,
@@ -358,6 +659,73 @@ impl World {
     /// Take a snapshot of persistent save state for disk persistence or carry-over.
     pub fn save_state(&self) -> &SaveState {
         &self.game_flow.save
+    }
+
+    /// Merges live in-level progress (Rayman's current/max HP, active world score,
+    /// freed cages, and `"global save"` bitfield) into `self.game_flow.save` so
+    /// manual saves or mid-level exits never lose progress.
+    pub fn sync_live_progress_to_save(&mut self) {
+        let mut live_env: Option<usize> = None;
+        if let Some(g) = self.actors.iter().find(|a| {
+            a.name.eq_ignore_ascii_case("global") || a.model.as_deref() == Some("GlobalActorModel")
+        }) {
+            if let Some(mind) = &g.mind {
+                let hp_max = mind.vars.get(61).map_or(0, Value::int);
+                let hp_cur = mind.vars.get(60).map_or(0, Value::int);
+                if hp_max > 0 {
+                    let prev_max = self.game_flow.save.scalars.get("save max life").copied().unwrap_or(0);
+                    self.game_flow.save.scalars.insert("save max life".to_owned(), prev_max.max(hp_max));
+                    if hp_cur > 0 {
+                        self.game_flow.save.scalars.insert("save current life".to_owned(), hp_cur.min(hp_max.max(prev_max)));
+                    }
+                }
+                let env_num = mind.vars.get(123).map_or(0, Value::int);
+                if (1..=9).contains(&env_num) {
+                    live_env = Some(env_num as usize);
+                }
+                let cages_lvl = mind.vars.get(128).map_or(0, Value::int);
+                let cages_tot = mind.vars.get(129).map_or(0, Value::int);
+                if let Some(e) = live_env {
+                    if cages_lvl > self.game_flow.save.cages[e] {
+                        self.game_flow.save.cages[e] = cages_lvl;
+                    }
+                }
+                let sum_cages: i32 = self.game_flow.save.cages[1..=9].iter().sum();
+                self.game_flow.save.cages[0] = self.game_flow.save.cages[0].max(cages_tot).max(sum_cages);
+
+                // Merge live `"global save"` bitfield (OR-in newly set cage/event bits so
+                // freed cages stay freed without ever clearing previously saved bits).
+                if let Some(Value::Array(items)) = mind.vars.get(46) {
+                    let has_nonzero = items.iter().any(|v| v.int() != 0);
+                    if has_nonzero {
+                        let dst = self.game_flow.save.arrays.entry("global save".to_owned()).or_default();
+                        if dst.len() < items.len() {
+                            dst.resize(items.len(), 0);
+                        }
+                        for (d, src) in dst.iter_mut().zip(items.iter()) {
+                            *d |= src.int();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(grat) = self
+            .actors
+            .iter()
+            .find(|a| a.model.as_deref() == Some("YAM_GenGratificator") || a.name.starts_with("YAM_GenGratificator"))
+        {
+            if let Some(mind) = &grat.mind {
+                let lvl_score = mind.vars.get(36).map_or(0, Value::int);
+                if lvl_score > 0 {
+                    let env_idx = live_env.unwrap_or_else(|| self.game_flow.save.current_env.clamp(1, 9) as usize);
+                    if lvl_score > self.game_flow.save.scores[env_idx] {
+                        self.game_flow.save.scores[env_idx] = lvl_score;
+                    }
+                    let sum_scores: i32 = self.game_flow.save.scores[1..=9].iter().sum();
+                    self.game_flow.save.scores[0] = self.game_flow.save.scores[0].max(sum_scores);
+                }
+            }
+        }
     }
 
     /// Extract HUD state (health, score, cages, target enemy, on-screen texts,
@@ -827,38 +1195,55 @@ impl World {
             // --- Rayman 3 campaign progression (`R3Set*`) ---
             "R3SetScore" => {
                 if let Ok(idx) = usize::try_from(arg(0).int()) {
+                    let val = arg(1).int();
                     if let Some(slot) = self.game_flow.save.scores.get_mut(idx) {
-                        *slot = arg(1).int();
+                        // Preserve high scores on chapter replays (`idx` 1..=9) while
+                        // keeping total (`idx` 0) at least the sum of all world scores.
+                        *slot = (*slot).max(val);
+                        if (1..=9).contains(&idx) {
+                            let sum: i32 = self.game_flow.save.scores[1..=9].iter().sum();
+                            self.game_flow.save.scores[0] = self.game_flow.save.scores[0].max(sum);
+                        }
                         self.game_flow.save.dirty = true;
                     }
                 }
             }
             "R3SetNbCage" => {
                 if let Ok(idx) = usize::try_from(arg(0).int()) {
+                    let val = arg(1).int();
                     if let Some(slot) = self.game_flow.save.cages.get_mut(idx) {
-                        *slot = arg(1).int();
+                        *slot = (*slot).max(val);
+                        if (1..=9).contains(&idx) {
+                            let sum: i32 = self.game_flow.save.cages[1..=9].iter().sum();
+                            self.game_flow.save.cages[0] = self.game_flow.save.cages[0].max(sum);
+                        }
                         self.game_flow.save.dirty = true;
                     }
                 }
             }
             "R3SetCurrentEnvNumber" => {
-                self.game_flow.save.current_env = arg(0).int();
-                self.game_flow.save.dirty = true;
+                let env = arg(0).int();
+                if self.game_flow.revisit_env == 0 {
+                    self.game_flow.save.current_env = self.game_flow.save.current_env.max(env);
+                    self.game_flow.save.dirty = true;
+                }
             }
             "R3SetNbCineOpen" => {
-                self.game_flow.save.cine_open = arg(0).int();
+                self.game_flow.save.cine_open = self.game_flow.save.cine_open.max(arg(0).int());
                 self.game_flow.save.dirty = true;
             }
             "R3SetNbBonusOpen" => {
-                self.game_flow.save.bonus_open = arg(0).int();
+                self.game_flow.save.bonus_open = self.game_flow.save.bonus_open.max(arg(0).int());
                 self.game_flow.save.dirty = true;
             }
             "R3SetAutoSave" => {
                 self.game_flow.save.auto_save_enabled = arg(0).truthy();
             }
             "R3SetEndOfGame" => {
-                self.game_flow.save.end_of_game = arg(0).truthy();
-                self.game_flow.save.dirty = true;
+                if arg(0).truthy() {
+                    self.game_flow.save.end_of_game = true;
+                    self.game_flow.save.dirty = true;
+                }
             }
 
             // --- On-screen HUD text (`JffTxt_*`) ---

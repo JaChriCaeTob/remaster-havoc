@@ -532,6 +532,7 @@ impl LevelSceneData {
             let sector = owning_sector(&level.scene, inst.node);
             let sector_fog = sector.and_then(|s| sector_fogs.get(&s).copied()).unwrap_or(SectorFogOverride::Inherit);
             let is_illusory_wall = !initially_hidden
+                && out.level_name == "flash_30"
                 && inst.no_reflection
                 && sector.is_some_and(|s| !virtual_sectors.contains(&s));
             let double_sided = node_disables_cull(&level.scene, inst.node);
@@ -5333,5 +5334,31 @@ mod tests {
         assert!(sun.strength > 0.65, "Wood_50 arena should have strong sun shadow (got {:.2})", sun.strength);
         let fit = shadow::fit(&pts, sun).expect("Wood_50 shadow frustum must fit");
         assert!(fit.uniform.sun[3] < 260.0, "Character shadow depth span should stay tight for precision (got {:.1})", fit.uniform.sun[3]);
+    }
+
+    #[test]
+    fn intro15_has_no_false_glitch_wall_while_flash30_keeps_illusory_wall() {
+        let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from) else { return };
+        let modern = ModernMaterials::default();
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+
+        let intro = r3_data::level::Level::load(&dir, "intro_15").unwrap();
+        let intro_geo = StaticGeometry::read(&intro).unwrap();
+        let intro_data = LevelSceneData::build(&intro, &intro_geo, &modern, &mut |_| dummy());
+        assert!(
+            intro_data.materials.iter().all(|m| !m.glitch_wall),
+            "intro_15 must not tag rock/bridge/tower IPOs as chromatic-aberration glitch walls"
+        );
+
+        let flash = r3_data::level::Level::load(&dir, "flash_30").unwrap();
+        let flash_geo = StaticGeometry::read(&flash).unwrap();
+        let flash_data = LevelSceneData::build(&flash, &flash_geo, &modern, &mut |_| dummy());
+        assert!(
+            flash_data.materials.iter().any(|m| m.glitch_wall),
+            "flash_30 must retain its illusory glitch-wall shader material"
+        );
     }
 }

@@ -156,3 +156,15 @@ pub fn glow_dot(painter: &egui::Painter, center: egui::Pos2, radius: f32, pulse:
     painter.circle_filled(center, radius, ACCENT);
     painter.circle_filled(center + egui::vec2(-radius * 0.3, -radius * 0.3), radius * 0.35, Color32::from_rgb(0xff, 0xf3, 0xc8));
 }
+
+pub fn group_digits(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}

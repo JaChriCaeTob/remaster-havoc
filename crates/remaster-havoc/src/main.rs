@@ -66,7 +66,7 @@ struct App {
     /// Fonts version the menus were last given.
     fonts_installed: Option<u64>,
     data: Result<GameData, String>,
-    save: r3_sim::SaveState,
+    saves: save::SaveBank,
     menu: ui::Menu,
     /// A level shown in 3D, in front of the menu.
     view: Option<viewer::LevelView>,
@@ -83,7 +83,7 @@ impl App {
             settings.game_dir = r3_data::install::guess();
         }
         let data = open_data(&settings);
-        let save = save::load();
+        let saves = save::SaveBank::load();
         let assets = assets::AssetHub::new(settings.rework());
         let mut menu = ui::Menu::new(&settings);
         let mut dev = DevOptions::default();
@@ -93,7 +93,7 @@ impl App {
             match arg.as_str() {
                 "--screenshot" => dev.screenshot = args.next().map(Into::into),
                 "--wait" => dev.wait = args.next().and_then(|s| s.parse().ok()),
-                // `--page home|levels|textures|fonts|options|data`
+                // `--page home|play|levels|textures|fonts|options|data`
                 "--page" => {
                     let page = args.next().unwrap_or_default();
                     menu.open(&page, &data, &assets.current());
@@ -101,14 +101,22 @@ impl App {
                 // after `--page textures`: `--select bonus` or `--select bonus/ball_water.gf`;
                 // after `--page levels`: `--select wood_10`
                 "--select" => menu.select(&args.next().unwrap_or_default()),
-                // `--view wood_10`: show a level in 3D (Esc returns to the levels page)
+                // `--view wood_10`: show a level in 3D sandbox (never mutates campaign saves)
                 "--view" => {
                     let name = args.next().unwrap_or_default();
                     match &data {
                         Ok(d) if d.levels.iter().any(|l| l.eq_ignore_ascii_case(&name)) => {
                             menu.open("levels", &data, &assets.current());
                             menu.select(&name);
-                            view = Some(viewer::LevelView::open_with_save(&name, d, assets.current(), save.clone(), settings.language));
+                            let sandbox_save = saves.active().cloned().unwrap_or_default();
+                            view = Some(viewer::LevelView::open_session(
+                                &name,
+                                d,
+                                assets.current(),
+                                sandbox_save,
+                                viewer::PlaySession::Sandbox,
+                                settings.language,
+                            ));
                         }
                         Ok(_) => log::warn!("no level named {name}"),
                         Err(e) => log::warn!("{e}"),
@@ -175,7 +183,7 @@ impl App {
                 other => log::warn!("unknown option {other}"),
             }
         }
-        Self { settings, assets, fonts_installed: None, data, save, menu, view, running: None, dev, mouse_locked: false }
+        Self { settings, assets, fonts_installed: None, data, saves, menu, view, running: None, dev, mouse_locked: false }
     }
 
     fn apply_display(&mut self) {
@@ -198,21 +206,33 @@ impl App {
         }
         if let Some(view) = &mut self.view {
             view.update(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &assets, &self.settings.display, self.settings.audio, self.settings.language);
+            if let Some((slot, state)) = view.take_saved_sync() {
+                if slot < save::SLOT_COUNT {
+                    self.saves.slots[slot] = Some(state);
+                }
+            }
         }
         let raw_input = r.egui_input.take_egui_input(&r.window);
         let mut actions = Vec::new();
         let mut view_action = None;
         let mut view_display_changed = false;
         let gpu_name = r.gpu.adapter_name.clone();
-        let (settings, data, save, menu, view) = (&mut self.settings, &self.data, &self.save, &mut self.menu, &mut self.view);
+        let (settings, data, saves, menu, view) = (&mut self.settings, &self.data, &self.saves, &mut self.menu, &mut self.view);
         let mut output = r.egui.run_ui(raw_input, |ui| match view {
             Some(view) => {
                 let (act, changed) = view.ui(ui, &mut settings.display);
                 view_action = act;
                 view_display_changed = changed;
             }
-            None => actions = menu.show(ui, settings, data, &assets, save, &gpu_name),
+            None => actions = menu.show(ui, settings, data, &assets, saves, &gpu_name),
         });
+        if let Some(view) = &mut self.view {
+            if let Some((slot, state)) = view.take_saved_sync() {
+                if slot < save::SLOT_COUNT {
+                    self.saves.slots[slot] = Some(state);
+                }
+            }
+        }
         if view_display_changed {
             self.settings.save();
             if let Some(view) = &mut self.view {
@@ -304,18 +324,18 @@ impl App {
         }
 
         match view_action {
-            Some(viewer::ViewAction::Close(latest_save)) => {
-                if let Some(s) = latest_save {
-                    save::save(&s);
-                    self.save = s;
+            Some(viewer::ViewAction::Close { save: latest_save }) => {
+                if let Some((slot, s)) = latest_save {
+                    self.saves.save_slot(slot, s);
                 }
                 self.view = None;
             }
-            Some(viewer::ViewAction::ChangeLevel { name, play, save: next_save }) => {
-                save::save(&next_save);
-                self.save = next_save.clone();
+            Some(viewer::ViewAction::ChangeLevel { name, play, save: next_save, session }) => {
+                if let viewer::PlaySession::Campaign { slot, .. } = session {
+                    self.saves.save_slot(slot, next_save.clone());
+                }
                 if let Ok(d) = &self.data {
-                    let mut next = viewer::LevelView::open_with_save(&name, d, assets.clone(), next_save, self.settings.language);
+                    let mut next = viewer::LevelView::open_session(&name, d, assets.clone(), next_save, session, self.settings.language);
                     if play {
                         next.request_play(false);
                     }
@@ -344,41 +364,92 @@ impl App {
                 ui::Action::Quit => event_loop.exit(),
                 ui::Action::ViewLevel(name) => {
                     if let Ok(d) = &self.data {
-                        self.view = Some(viewer::LevelView::open_with_save(&name, d, assets.clone(), self.save.clone(), self.settings.language));
+                        let sandbox_save = self.saves.active().cloned().unwrap_or_default();
+                        self.view = Some(viewer::LevelView::open_session(
+                            &name,
+                            d,
+                            assets.clone(),
+                            sandbox_save,
+                            viewer::PlaySession::Sandbox,
+                            self.settings.language,
+                        ));
                     }
                 }
-                ui::Action::NewGame => {
+                ui::Action::SelectSlot(slot) => {
+                    self.saves.select_slot(slot);
+                }
+                ui::Action::DeleteSlot(slot) => {
+                    self.saves.delete_slot(slot);
+                }
+                ui::Action::NewCampaign { slot } => {
                     if let Ok(d) = &self.data {
-                        self.save = r3_sim::SaveState::default();
-                        let start = if d.levels.iter().any(|l| l.eq_ignore_ascii_case("intro_10")) {
-                            "intro_10"
+                        let fresh = self.saves.start_new_campaign(slot);
+                        let start = if d.levels.iter().any(|l| l.eq_ignore_ascii_case(r3_sim::campaign::CAMPAIGN_START_LEVEL)) {
+                            r3_sim::campaign::CAMPAIGN_START_LEVEL
                         } else {
-                            d.levels.first().map(String::as_str).unwrap_or("wood_10")
+                            d.levels.first().map(String::as_str).unwrap_or("wood_11")
                         };
-                        self.save.last_level = Some(start.to_owned());
-                        save::save(&self.save);
-                        let mut v = viewer::LevelView::open_with_save(start, d, assets.clone(), self.save.clone(), self.settings.language);
+                        let mut v = viewer::LevelView::open_session(
+                            start,
+                            d,
+                            assets.clone(),
+                            fresh,
+                            viewer::PlaySession::Campaign { slot, revisit_env: 0 },
+                            self.settings.language,
+                        );
                         v.request_play(false);
                         self.view = Some(v);
                     }
                 }
-                ui::Action::ContinueGame => {
+                ui::Action::ContinueCampaign { slot } => {
                     if let Ok(d) = &self.data {
-                        let target = self
-                            .save
-                            .last_level
-                            .clone()
-                            .filter(|n| d.levels.iter().any(|l| l.eq_ignore_ascii_case(n)))
-                            .unwrap_or_else(|| "intro_10".to_owned());
-                        let mut v = viewer::LevelView::open_with_save(&target, d, assets.clone(), self.save.clone(), self.settings.language);
+                        self.saves.select_slot(slot);
+                        let state = self
+                            .saves
+                            .slot(slot)
+                            .cloned()
+                            .unwrap_or_else(|| self.saves.start_new_campaign(slot));
+                        let cont = state.continue_level();
+                        let target = d
+                            .levels
+                            .iter()
+                            .find(|l| l.eq_ignore_ascii_case(&cont))
+                            .cloned()
+                            .unwrap_or_else(|| r3_sim::campaign::CAMPAIGN_START_LEVEL.to_owned());
+                        let mut v = viewer::LevelView::open_session(
+                            &target,
+                            d,
+                            assets.clone(),
+                            state,
+                            viewer::PlaySession::Campaign { slot, revisit_env: 0 },
+                            self.settings.language,
+                        );
                         v.request_play(false);
                         self.view = Some(v);
                     }
                 }
-                ui::Action::PlayLevel(name) => {
+                ui::Action::PlayCampaignStage { slot, level, revisit } => {
                     if let Ok(d) = &self.data {
-                        if let Some(real) = d.levels.iter().find(|l| l.eq_ignore_ascii_case(&name)).cloned() {
-                            let mut v = viewer::LevelView::open_with_save(&real, d, assets.clone(), self.save.clone(), self.settings.language);
+                        self.saves.select_slot(slot);
+                        if let Some(real) = d.levels.iter().find(|l| l.eq_ignore_ascii_case(&level)).cloned() {
+                            let state = self
+                                .saves
+                                .slot(slot)
+                                .cloned()
+                                .unwrap_or_else(|| self.saves.start_new_campaign(slot));
+                            let revisit_env = if revisit {
+                                r3_sim::campaign::find_stage(&real).map_or(0, |(_, w, _)| i32::from(w.env))
+                            } else {
+                                0
+                            };
+                            let mut v = viewer::LevelView::open_session(
+                                &real,
+                                d,
+                                assets.clone(),
+                                state,
+                                viewer::PlaySession::Campaign { slot, revisit_env },
+                                self.settings.language,
+                            );
                             v.request_play(false);
                             self.view = Some(v);
                         }
@@ -456,7 +527,12 @@ impl ApplicationHandler for App {
         let Some(r) = &mut self.running else { return };
         let response = r.egui_input.on_window_event(&r.window, &event);
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if let Some((slot, state)) = self.view.as_mut().and_then(|v| v.flush_campaign_save()) {
+                    self.saves.save_slot(slot, state);
+                }
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 r.gpu.resize(size.width, size.height);
                 r.window.request_redraw();

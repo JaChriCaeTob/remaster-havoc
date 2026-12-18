@@ -234,9 +234,10 @@ impl Motion {
 /// counts as touching.
 const SKIN: f32 = 0.02;
 /// How far below its feet a walking body looks for ground to stay on: a
-/// small step, or as much as a steep slope drops over the distance walked.
-const STEP_DOWN: f32 = 0.12;
-const STEP_DOWN_SLOPE: f32 = 1.2;
+/// small step (e.g. rocking wooden bridge planks), or as much as a steep
+/// slope drops over the distance walked.
+const STEP_DOWN: f32 = 0.24;
+const STEP_DOWN_SLOPE: f32 = 1.25;
 
 /// One move of one body: new speed and position from the requests and the
 /// mechanics, then out of the level's surfaces.
@@ -258,11 +259,32 @@ impl Move<'_> {
         let flags = (m.flags | o.on) & !o.off;
         let flag = |f: u32| flags & f != 0;
         let mut transform = transform;
+        let prev_slide_ground = motion.report.ground.filter(|g| g.flags & surface::SLIDE != 0);
 
-        // carried by the platform it stands on
+        // Carried by the moving SPO platform stood on. Carry position and yaw
+        // around world Z, without pitching or rolling upright characters when a
+        // wooden bridge plank (`NIK_mSpoPont`) rocks around X/Y (which would
+        // otherwise tilt their local walk vector into bogus vertical `v.z` and
+        // detach them from the bridge).
         if let Some((spo, then)) = motion.platform {
             if let Some(now) = self.collision.mover_delta(spo) {
-                transform = now * then.inverse() * transform;
+                let step = now * then.inverse();
+                if transform.z_axis.z > 0.90 && prev_slide_ground.is_none() {
+                    let carried_pos = step.transform_point3(transform.w_axis.truncate());
+                    let carried_fwd = step.transform_vector3(transform.y_axis.truncate());
+                    let flat_fwd = Vec3::new(carried_fwd.x, carried_fwd.y, 0.0).normalize_or(
+                        Vec3::new(transform.y_axis.x, transform.y_axis.y, 0.0).normalize_or(Vec3::Y),
+                    );
+                    let right = flat_fwd.cross(Vec3::Z).normalize_or(Vec3::X);
+                    transform = Mat4::from_cols(
+                        right.extend(0.0),
+                        flat_fwd.extend(0.0),
+                        Vec3::Z.extend(0.0),
+                        carried_pos.extend(1.0),
+                    );
+                } else {
+                    transform = step * transform;
+                }
             }
         }
 
@@ -274,7 +296,6 @@ impl Move<'_> {
             transform.z_axis.truncate().normalize_or(Vec3::Z),
         );
         let mut v = speed;
-        let prev_slide_ground = motion.report.ground.filter(|g| g.flags & surface::SLIDE != 0);
         // the move of its own this tick: the animation's step, turned into
         // the world, with a script's proposal along the axes it gives
         let animated = motion.animated.filter(|_| flag(mech::ANIMATION)).map(|a| transform.transform_vector3(a));
@@ -407,18 +428,37 @@ impl Move<'_> {
                     resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
                 }
             }
-        } else if motion.on_ground && report.ground.is_none() && v.z <= 0.0 {
+        } else if (motion.on_ground || (flag(mech::ON_GROUND) && !flag(mech::GRAVITY))) && report.ground.is_none() && v.z <= 0.15 {
             let reach = STEP_DOWN + Vec3::new(delta.x, delta.y, 0.0).length() * STEP_DOWN_SLOPE;
-            if let Some(hit) = self.collision.ray_in_sectors_excluding(self.exclude_actor, self.allowed_sectors, centre, centre - Vec3::Z * (radius + reach), true) {
-                if Kind::of_surface(hit.normal, hit.flags) == Kind::Ground
-                    && !ignored_surface(hit.flags, pass_grate)
-                    && hit.flags & surface::WATER == 0
-                    && hit.point.z + radius <= centre.z + 0.05
-                {
-                    centre.z = hit.point.z + radius;
-                    report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None, spo: hit.spo });
-                    resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
+            let probe_ground = |p: Vec3| {
+                self.collision
+                    .ray_in_sectors_excluding(self.exclude_actor, self.allowed_sectors, p, p - Vec3::Z * (radius + reach), true)
+                    .filter(|hit| {
+                        Kind::of_surface(hit.normal, hit.flags) == Kind::Ground
+                            && !ignored_surface(hit.flags, pass_grate)
+                            && hit.flags & surface::WATER == 0
+                            && hit.point.z + radius <= centre.z + 0.05
+                    })
+            };
+            // Probe center first; if a zero-radius ray slips through a narrow
+            // seam between rocking wooden bridge planks (`NIK_mSpoPont`), check
+            // a tight foot-ring around the sphere center and take the highest plank.
+            let hit = probe_ground(centre).or_else(|| {
+                let r_off = radius * 0.35;
+                let mut best: Option<crate::collide::RayHit> = None;
+                for off in [Vec3::new(r_off, 0.0, 0.0), Vec3::new(-r_off, 0.0, 0.0), Vec3::new(0.0, r_off, 0.0), Vec3::new(0.0, -r_off, 0.0)] {
+                    if let Some(h) = probe_ground(centre + off) {
+                        if best.as_ref().is_none_or(|b| h.point.z > b.point.z) {
+                            best = Some(h);
+                        }
+                    }
                 }
+                best
+            });
+            if let Some(hit) = hit {
+                centre.z = hit.point.z + radius;
+                report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: hit.mover, spo: hit.spo });
+                resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
             }
         }
         // NeverFall (exe 0x515a42): if the character was on the ground and this
@@ -552,14 +592,20 @@ impl Move<'_> {
             }
         }
         // Track moving SPO platforms from standing ground, hand ledge-grab
-        // spheres, climbable walls, and hangable ceilings (preserving carry
-        // through zero-gravity hang/climb frames like `rayman.state12`/`state16`).
+        // spheres, climbable walls, and hangable ceilings. Preserve carry
+        // through zero-gravity hang/climb frames (like `rayman.state12`/`state16`,
+        // where `ON_GROUND` is off and `report.ground` is `None`), without
+        // clinging to an old plank after stepping onto static ground or running.
         let platform_spo = report
             .ground
             .and_then(|g| g.mover)
             .or_else(|| report.wall.filter(|w| w.flags & surface::CLIMBABLE_WALL != 0).and_then(|w| w.mover))
             .or_else(|| report.ceiling.filter(|c| c.flags & surface::HANGABLE_CEILING != 0).and_then(|c| c.mover))
-            .or_else(|| (!flag(mech::GRAVITY) && report.water.is_none()).then(|| motion.platform.map(|(spo, _)| spo)).flatten());
+            .or_else(|| {
+                (report.ground.is_none() && !flag(mech::ON_GROUND) && !flag(mech::GRAVITY) && report.water.is_none())
+                    .then(|| motion.platform.map(|(spo, _)| spo))
+                    .flatten()
+            });
         let platform = platform_spo.and_then(|spo| self.collision.mover_delta(spo).map(|d| (spo, d)));
         motion.on_ground = stood;
         motion.platform = platform;

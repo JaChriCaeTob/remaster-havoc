@@ -2637,3 +2637,141 @@ fn wood50_phase2_mastercag_never_glides_or_escapes_arena() {
         "RelativeMovePerso(..., 1) arena boundary pushback must keep Master Kaag inside the arena (max_xy={max_xy:.1})"
     );
 }
+
+#[test]
+fn intro15_wooden_plank_bridges_keep_rayman_grounded_and_upright() {
+    let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from) else { return };
+    let level = r3_data::level::Level::load(&dir, "intro_15").unwrap();
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+    let mut w = World::new(&level, ai.clone(), &chars);
+    let ray = w.main_actor.unwrap();
+    for tick in 0..7200 {
+        w.set_sound_playback_status(false, false);
+        w.step(1.0 / 60.0);
+        let st_idx = w.actors[ray]
+            .state
+            .and_then(|sp| chars.characters.iter().find(|ch| ch.node == w.actors[ray].node)?.states.get(&sp).map(|s| s.index));
+        if tick > 60 && !w.cinemascope && st_idx == Some(0) {
+            break;
+        }
+    }
+
+    // Both rocking SPO plank bridges (`FRG_SpoPont_A` & `FRG_SpoPont_E`) must
+    // carry Rayman upright without pitching his transform or dropping into air.
+    let base_a0 = Vec3::new(64.6, 52.0, 2.50);
+    let base_a1 = Vec3::new(60.5, 36.5, 2.50);
+    let dir_a = (base_a1 - base_a0).truncate().normalize().extend(0.0);
+    let perp_a = Vec3::new(-dir_a.y, dir_a.x, 0.0);
+
+    let base_e0 = Vec3::new(239.2, 16.5, -3.50);
+    let base_e1 = Vec3::new(252.5, 25.5, -2.20);
+
+    let cases: [(&str, Vec3, Vec3, f32); 6] = [
+        ("A_S_center", base_a0, base_a1, 1.0),
+        ("A_N_center", base_a1, base_a0, 1.0),
+        ("A_S_left", base_a0 + perp_a * 0.9, base_a1 + perp_a * 0.9, 1.0),
+        ("A_S_slow", base_a0, base_a1, 0.45),
+        ("E_NE_center", base_e0, base_e1, 1.0),
+        ("E_SW_center", base_e1, base_e0, 1.0),
+    ];
+    for (label, p0, p1, stick_mag) in cases {
+        let dir = (p1 - p0).truncate().normalize().extend(0.0);
+        let z0 = w
+            .collision
+            .ray(Vec3::new(p0.x, p0.y, p0.z + 3.0), Vec3::new(p0.x, p0.y, p0.z - 4.0), true)
+            .map_or(p0.z, |h| h.point.z + 0.05);
+        w.actors[ray].transform = glam::Mat4::from_translation(Vec3::new(p0.x, p0.y, z0));
+        w.actors[ray].prev_transform = w.actors[ray].transform;
+        w.actors[ray].speed = Vec3::ZERO;
+        w.actors[ray].motion.platform = None;
+        w.input.stick = [0.0, 0.0];
+        w.input.world_stick = Vec3::ZERO;
+        for _ in 0..25 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(w.actors[ray].motion.on_ground, "{label}: Rayman should be settled on ground before walking");
+        let mut air_ticks = 0usize;
+        let mut min_up_z = 1.0f32;
+        let mut reached = false;
+        for _ in 0..480 {
+            w.input.stick = [0.0, stick_mag];
+            w.input.world_stick = dir * stick_mag;
+            w.step(1.0 / 60.0);
+            let a = &w.actors[ray];
+            min_up_z = min_up_z.min(a.transform.z_axis.z);
+            if !a.motion.on_ground {
+                air_ticks += 1;
+            }
+            if (a.position() - p1).truncate().dot(dir.truncate()) >= -0.5 {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "{label}: Rayman did not finish crossing the intro_15 plank bridge");
+        assert_eq!(air_ticks, 0, "{label}: Rayman briefly dropped into air ({air_ticks} ticks) on intro_15 plank bridge");
+        assert!(min_up_z > 0.999, "{label}: rocking plank tilted Rayman's upright transform (min_up_z={min_up_z:.4})");
+    }
+}
+
+#[test]
+fn campaign_manifest_and_progression_flow_cover_full_game() {
+    use crate::campaign;
+    use crate::SaveState;
+
+    // 1. Canonical progression logic works standalone (without R3_DATA).
+    assert_eq!(campaign::CAMPAIGN_WORLDS.len(), 9);
+    assert!(!campaign::is_return_to_menu_map("menu_00"));
+    assert!(!campaign::is_return_to_menu_map("menu_10"));
+    assert!(!campaign::is_return_to_menu_map("menu_20"));
+    assert!(!campaign::is_return_to_menu_map("menu_30"));
+    assert!(campaign::is_return_to_menu_map("menumap"));
+    assert!(campaign::is_return_to_menu_map("menu_40"));
+
+    let mut save = SaveState::new_campaign();
+    assert_eq!(save.continue_level(), "intro_10");
+    assert!(save.is_world_unlocked(1));
+    assert!(!save.is_world_unlocked(2));
+
+    // Walk through World 1 -> World 2 -> revisit World 1 -> finish campaign at lept_15 -> staff -> endgame.
+    for (cur, next) in [
+        ("intro_10", "intro_15"),
+        ("intro_15", "intro_17"),
+        ("intro_17", "intro_20"),
+        ("intro_20", "menu_00"),
+        ("menu_00", "sk8_00"),
+        ("sk8_00", "wood_11"),
+    ] {
+        save.record_stage_completed(cur, Some(next), false);
+    }
+    assert_eq!(save.continue_level(), "wood_11");
+    assert_eq!(save.furthest_env(), 2);
+    assert!(save.is_world_unlocked(2));
+    assert!(!save.is_world_unlocked(3));
+
+    // Replaying World 1 must keep wood_11 as continue_level & furthest_level.
+    save.record_stage_entered("intro_10", true);
+    save.record_stage_completed("intro_10", Some("intro_15"), true);
+    assert_eq!(save.continue_level(), "wood_11");
+    assert_eq!(save.furthest_level.as_deref(), Some("wood_11"));
+
+    // Completing lept_15 -> staff sets end_of_game and unlocks all 9 worlds.
+    save.record_stage_completed("lept_15", Some("staff"), false);
+    assert!(save.end_of_game);
+    assert!((save.completion_fraction() - 1.0).abs() < 1e-6);
+    for env in 1..=9 {
+        assert!(save.is_world_unlocked(env), "World {env} should be unlocked after finishing campaign");
+    }
+
+    // 2. When R3_DATA is present, verify every single stage in the 9-world chain exists in Gamedatabin.
+    if let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from) {
+        let lvl = r3_data::level::Level::load(&dir, "intro_10").unwrap();
+        for st in campaign::all_stages() {
+            assert!(
+                lvl.fix.levels.iter().any(|l| l.eq_ignore_ascii_case(st.id)),
+                "Campaign stage `{}` missing from Gamedatabin Fix.lvl",
+                st.id
+            );
+        }
+    }
+}

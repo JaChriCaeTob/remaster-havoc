@@ -465,7 +465,18 @@ impl World {
                 }),
                 _ => Value::Int(0),
             },
-            "PS2_MagicBox" => Value::Int(magic_box(arg(0).int())),
+            "PS2_MagicBox" => {
+                let what = arg(0).int();
+                let ans = match what {
+                    6001 => {
+                        self.game_flow.revisit_env = 0;
+                        0
+                    }
+                    6002 => self.game_flow.revisit_env,
+                    _ => magic_box(what),
+                };
+                Value::Int(ans)
+            }
             "GetBooleanInArray" => {
                 let b = match (arg(0), usize::try_from(arg(1).int())) {
                     (Value::Array(items), Ok(idx)) => match items.first() {

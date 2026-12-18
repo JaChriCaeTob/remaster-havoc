@@ -5,6 +5,7 @@
 
 mod builtins;
 pub mod camera;
+pub mod campaign;
 pub mod cheap;
 pub mod cine;
 pub mod collide;
