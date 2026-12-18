@@ -700,7 +700,7 @@ impl World {
             || p.forced_position.is_some()
             || p.forced_target.is_some();
         let lift_above_ground = |collision: &crate::collide::CollisionWorld, pos: &mut Vec3| {
-            if let Some(hit) = collision.ray_where(
+            if let Some(hit) = collision.ray_static_where(
                 *pos + Vec3::Z * 1.6,
                 *pos - Vec3::Z * 0.6,
                 true,

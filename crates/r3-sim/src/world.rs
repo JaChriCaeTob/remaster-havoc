@@ -1875,6 +1875,13 @@ impl World {
             return;
         }
         let root_z = self.actors[mc].position().z;
+        let arena_ref_z = self.actors[mc]
+            .mind
+            .as_ref()
+            .and_then(|m| m.vars.get(134))
+            .map(Value::float)
+            .filter(|z| z.is_finite() && *z < -0.5)
+            .unwrap_or(-3.2);
         let foot5 = self.channel_transform(mc, 5).map(|m| m.w_axis.truncate());
         let foot6 = self.channel_transform(mc, 6).map(|m| m.w_axis.truncate());
         let mut max_penetration = 0.0f32;
@@ -1882,15 +1889,18 @@ impl World {
         let mut probed = false;
         for foot in [foot5, foot6].into_iter().flatten() {
             let sole_z = foot.z - BOOT_SOLE_BELOW_ANKLE;
-            let probe_top = root_z + 1.35;
-            let probe_bot = (sole_z - 3.0).min(root_z - 3.5);
-            if let Some(hit) = self.collision.ray_where(
+            // Probe ONLY static level terrain (never moving actor colliders
+            // such as `Mastercag`'s own `Perso_4`/`Perso_5` foot meshes, which
+            // otherwise create a self-lifting feedback loop into the sky!).
+            let probe_top = arena_ref_z + 1.8;
+            let probe_bot = arena_ref_z - 2.0;
+            if let Some(hit) = self.collision.ray_static_where(
                 Vec3::new(foot.x, foot.y, probe_top),
                 Vec3::new(foot.x, foot.y, probe_bot),
                 true,
                 |f| f & (r3_data::level::collision::flags::NO_COLLISION | r3_data::level::collision::flags::WATER) == 0,
             ) {
-                if hit.normal.z > 0.70 && hit.point.z <= root_z + 1.35 && hit.point.z >= root_z - 2.0 {
+                if hit.normal.z > 0.70 && hit.point.z <= arena_ref_z + 1.25 && hit.point.z >= arena_ref_z - 1.5 {
                     probed = true;
                     let pen = hit.point.z - sole_z;
                     if pen > max_penetration {
@@ -1904,7 +1914,11 @@ impl World {
             return;
         }
         if max_penetration > 0.002 {
-            self.actors[mc].transform.w_axis.z += max_penetration;
+            // Never lift root higher than `arena_ref_z + 1.35` from grounding.
+            let target_z = (root_z + max_penetration).min(arena_ref_z + 1.35);
+            if target_z > root_z {
+                self.actors[mc].transform.w_axis.z = target_z;
+            }
             if self.actors[mc].speed.z < 0.0 {
                 self.actors[mc].speed.z = 0.0;
             }

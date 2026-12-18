@@ -480,6 +480,32 @@ impl CollisionWorld {
         self.ray_where_in_sectors(None, from, to, front_only, keep)
     }
 
+    /// Ray against static level terrain only (excluding moving SPOs and
+    /// dynamic actor colliders such as `Perso_4`/`Perso_5` foot meshes).
+    pub fn ray_static_where(&self, from: Vec3, to: Vec3, front_only: bool, keep: impl Fn(u16) -> bool) -> Option<RayHit> {
+        let d = to - from;
+        let length = d.length();
+        if length < 1e-6 {
+            return None;
+        }
+        let dir = d / length;
+        let mut best: Option<RayHit> = None;
+        let mut near = Vec::new();
+        self.walk(from, to, &mut near);
+        for i in near {
+            let s = &self.surfaces[i as usize];
+            if !keep(s.flags) {
+                continue;
+            }
+            if let Some(t) = hit_triangle(s, from, dir, length, front_only) {
+                if best.as_ref().is_none_or(|b| t < b.distance) {
+                    best = Some(RayHit { point: from + dir * t, normal: s.normal, distance: t, flags: s.flags, ai_type: s.ai_type, spo: s.spo });
+                }
+            }
+        }
+        best
+    }
+
     pub fn ray_where_in_sectors(&self, allowed_sectors: Option<&[NodeId]>, from: Vec3, to: Vec3, front_only: bool, keep: impl Fn(u16) -> bool) -> Option<RayHit> {
         let d = to - from;
         let length = d.length();

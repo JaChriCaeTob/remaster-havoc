@@ -2477,34 +2477,63 @@ fn wood_50_mastercag_turn_rate_and_foot_grounding() {
     w.input.world_stick = right_dir;
 
     let mut worst_clip = 0.0f32;
-    for _ in 0..30 {
+    let mut max_root_z = f32::NEG_INFINITY;
+    for tick in 0..120 {
         w.step(1.0 / 60.0);
         let root_z = w.actors[mc].position().z;
+        max_root_z = max_root_z.max(root_z);
         for ch in [5_i16, 6_i16] {
             if let Some(m) = w.channel_transform(mc, ch) {
                 let foot = m.w_axis.truncate();
                 let sole_z = foot.z - 2.05;
-                if let Some(hit) = w.collision.ray_where(
-                    Vec3::new(foot.x, foot.y, root_z + 1.35),
-                    Vec3::new(foot.x, foot.y, root_z - 3.5),
+                if let Some(hit) = w.collision.ray_static_where(
+                    Vec3::new(foot.x, foot.y, -1.4),
+                    Vec3::new(foot.x, foot.y, -5.2),
                     true,
                     |f| f & (r3_data::level::collision::flags::NO_COLLISION | r3_data::level::collision::flags::WATER) == 0,
                 ) {
-                    if hit.normal.z > 0.70 && hit.point.z <= root_z + 1.35 {
+                    if hit.normal.z > 0.70 {
                         worst_clip = worst_clip.max(hit.point.z - sole_z);
                     }
                 }
             }
         }
+        if tick == 29 {
+            let end_fwd = w.actors[mc].sighting().truncate().normalize_or(Vec3::Y.truncate());
+            let turned_deg = init_fwd.dot(end_fwd).clamp(-1.0, 1.0).acos().to_degrees();
+            assert!(
+                (25.0..=85.0).contains(&turned_deg),
+                "Master Kaag 0.5s full-stick turn should be controllable (~35-70 deg), got {turned_deg:.1} deg"
+            );
+        }
     }
-    let end_fwd = w.actors[mc].sighting().truncate().normalize_or(Vec3::Y.truncate());
-    let turned_deg = init_fwd.dot(end_fwd).clamp(-1.0, 1.0).acos().to_degrees();
-    assert!(
-        (25.0..=85.0).contains(&turned_deg),
-        "Master Kaag 0.5s full-stick turn should be controllable (~35-70 deg), got {turned_deg:.1} deg"
-    );
     assert!(
         worst_clip < 0.06,
         "Master Kaag feet must not clip through the arena floor during state26 walk (worst_clip={worst_clip:.3}u)"
+    );
+    assert!(
+        max_root_z < -2.0,
+        "Master Kaag must stay grounded on the arena floor and never self-lift into the sky (max_root_z={max_root_z:.2})"
+    );
+
+    // Also verify Phase-1 boss rules (`rule[6]` with `Perso_4`/`Perso_5` foot actors active)
+    // stay solidly grounded on the arena floor for 2 full seconds without flying up!
+    let rule6 = ai.model(mc_model).unwrap().rules[6].at;
+    w.actors[mc].set_position(Vec3::new(9.5, -0.8, -3.22));
+    w.actors[mc].prev_transform = w.actors[mc].transform;
+    if let Some(m) = w.actors[mc].mind.as_mut() {
+        m.rule = Some(rule6);
+        if let Some(v) = m.vars.get_mut(134) {
+            *v = Value::Float(-3.22);
+        }
+    }
+    let mut phase1_max_z = f32::NEG_INFINITY;
+    for _ in 0..120 {
+        w.step(1.0 / 60.0);
+        phase1_max_z = phase1_max_z.max(w.actors[mc].position().z);
+    }
+    assert!(
+        phase1_max_z < -1.8,
+        "Master Kaag Phase-1 boss must never self-lift off its own foot colliders (phase1_max_z={phase1_max_z:.2})"
     );
 }
