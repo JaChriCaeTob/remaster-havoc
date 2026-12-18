@@ -7,6 +7,7 @@ mod capture;
 mod climate;
 mod data;
 mod fonts;
+mod gamepad;
 mod gpu;
 mod hud;
 mod logging;
@@ -74,6 +75,10 @@ struct App {
     dev: DevOptions,
     /// The cursor is captured for playing (raw mouse motion turns the camera).
     mouse_locked: bool,
+    /// Cross-platform controller / gamepad manager (`gilrs`).
+    gamepad: gamepad::GamepadManager,
+    /// Timestamp of last gamepad poll for menu/nav repeat timing.
+    last_pad_poll: Option<std::time::Instant>,
 }
 
 impl App {
@@ -146,9 +151,13 @@ impl App {
                     Some(v) => v.request_photo_mode(),
                     None => log::warn!("--photo-mode goes after --view"),
                 },
-                // after `--view`: open paused (optionally with Settings or sample save toast)
-                "--pause" | "--pause-saved" | "--pause-settings" => match &mut view {
-                    Some(v) => v.request_pause(arg == "--pause-settings", arg == "--pause-saved"),
+                // after `--view`: open paused (optionally with Settings / Controls or sample save toast)
+                "--pause" | "--pause-saved" | "--pause-settings" | "--pause-controls" => match &mut view {
+                    Some(v) => v.request_pause(
+                        arg == "--pause-settings" || arg == "--pause-controls",
+                        arg == "--pause-saved",
+                        if arg == "--pause-controls" { 2 } else { 0 },
+                    ),
                     None => log::warn!("{arg} goes after --view"),
                 },
                 // after `--view`: hold the stick while playing, `--stick 0,1` forward
@@ -188,7 +197,20 @@ impl App {
                 other => log::warn!("unknown option {other}"),
             }
         }
-        Self { settings, assets, fonts_installed: None, data, saves, menu, view, running: None, dev, mouse_locked: false }
+        Self {
+            settings,
+            assets,
+            fonts_installed: None,
+            data,
+            saves,
+            menu,
+            view,
+            running: None,
+            dev,
+            mouse_locked: false,
+            gamepad: gamepad::GamepadManager::new(),
+            last_pad_poll: None,
+        }
     }
 
     fn apply_display(&mut self) {
@@ -217,6 +239,12 @@ impl App {
                 }
             }
         }
+        let now_pad = std::time::Instant::now();
+        let pad_dt = self.last_pad_poll.map_or(1.0 / 60.0, |t| (now_pad - t).as_secs_f32()).min(0.1);
+        self.last_pad_poll = Some(now_pad);
+        let pad = self.gamepad.poll(pad_dt, &self.settings.controller);
+        let controller_name = self.gamepad.connected_name().map(str::to_owned);
+
         let raw_input = r.egui_input.take_egui_input(&r.window);
         let mut actions = Vec::new();
         let mut view_action = None;
@@ -225,11 +253,11 @@ impl App {
         let (settings, data, saves, menu, view) = (&mut self.settings, &self.data, &self.saves, &mut self.menu, &mut self.view);
         let mut output = r.egui.run_ui(raw_input, |ui| match view {
             Some(view) => {
-                let (act, changed) = view.ui(ui, settings);
+                let (act, changed) = view.ui(ui, settings, pad, controller_name.as_deref());
                 view_action = act;
                 view_settings_changed = changed;
             }
-            None => actions = menu.show(ui, settings, data, &assets, saves, &gpu_name),
+            None => actions = menu.show(ui, settings, data, &assets, saves, &gpu_name, pad, controller_name.as_deref()),
         });
         if let Some(view) = &mut self.view {
             if let Some((slot, state)) = view.take_saved_sync() {

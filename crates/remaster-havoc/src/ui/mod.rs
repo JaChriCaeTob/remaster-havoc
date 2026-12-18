@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::assets::Assets;
 use crate::data::GameData;
 use crate::fonts::{Role, Source};
+use crate::gamepad::{ControllerKind, GamepadFrame};
 use crate::save::{self, SaveBank, SLOT_COUNT};
 use crate::settings::{LightShadows, Settings};
 
@@ -110,8 +111,12 @@ impl Menu {
             "textures" => Page::Textures,
             "fonts" => Page::Fonts,
             "options" => Page::Options,
-            "data" => {
+            "controls" => {
                 self.options_tab = 2;
+                Page::Options
+            }
+            "data" => {
+                self.options_tab = 3;
                 Page::Options
             }
             _ => Page::Home,
@@ -159,6 +164,8 @@ impl Menu {
         assets: &Arc<Assets>,
         saves: &SaveBank,
         gpu_name: &str,
+        pad: GamepadFrame,
+        controller_name: Option<&str>,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         let screen = ui.max_rect();
@@ -193,10 +200,17 @@ impl Menu {
             ACCENT,
         );
 
-        // keyboard: arrows move, Enter opens, Esc goes back
-        let (up, down, enter, esc) = ui.input(|i| {
+        // keyboard + controller: arrows/D-Pad/stick move, Enter/Cross/A opens, Esc/Circle/B goes back
+        let (kb_up, kb_down, kb_enter, kb_esc) = ui.input(|i| {
             (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Enter), i.key_pressed(Key::Escape))
         });
+        let up = kb_up || pad.nav_up;
+        let down = kb_down || pad.nav_down;
+        let enter = kb_enter || pad.south_pressed;
+        let esc = kb_esc || pad.east_pressed;
+        if pad.connected {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        }
         if esc && self.page != Page::Home {
             self.page = Page::Home;
         }
@@ -294,7 +308,13 @@ impl Menu {
             }
             Page::Fonts => fonts_page(ui, assets),
             Page::Options => {
-                if let Some(a) = self.options(ui, settings, data) {
+                if pad.l1_pressed || pad.nav_left {
+                    self.options_tab = (self.options_tab + 3) % 4;
+                }
+                if pad.r1_pressed || pad.nav_right {
+                    self.options_tab = (self.options_tab + 1) % 4;
+                }
+                if let Some(a) = self.options(ui, settings, data, pad.kind, controller_name) {
                     actions.push(a);
                 }
             }
@@ -325,11 +345,18 @@ impl Menu {
         actions
     }
 
-    fn options(&mut self, ui: &mut egui::Ui, settings: &mut Settings, data: &Result<GameData, String>) -> Option<Action> {
+    fn options(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &mut Settings,
+        data: &Result<GameData, String>,
+        pad_kind: ControllerKind,
+        controller_name: Option<&str>,
+    ) -> Option<Action> {
         let mut action = None;
         ui.add_space(100.0);
         ui.horizontal(|ui| {
-            for (i, name) in ["Display", "Sound", "Game data"].iter().enumerate() {
+            for (i, name) in ["Display", "Sound", "Controls", "Game data"].iter().enumerate() {
                 let sel = self.options_tab == i;
                 let text = egui::RichText::new(*name).font(display(32.0)).color(if sel { MIST } else { LILAC });
                 let resp = ui.add(egui::Button::new(text).frame(false));
@@ -423,6 +450,116 @@ impl Menu {
                 });
                 setting(ui, "Voices", "Character dialogue and Murfy's tips.", |ui| {
                     ui.add(egui::Slider::new(&mut settings.audio.voice, 0.0..=1.0).show_value(false));
+                });
+            }
+            2 => {
+                let status = match controller_name {
+                    Some(name) => format!("Connected: {name}"),
+                    None => "No controller detected — plug in via USB or Bluetooth anytime.".to_owned(),
+                };
+                ui.label(
+                    egui::RichText::new(status)
+                        .font(semibold(16.0))
+                        .color(if controller_name.is_some() { ACCENT } else { LILAC }),
+                );
+                ui.add_space(10.0);
+                setting(
+                    ui,
+                    "Camera & rocket speed",
+                    "Right Stick orbit, First-Person Look, and Shock Rocket steering (no inversion).",
+                    |ui| {
+                        ui.add(egui::Slider::new(&mut settings.controller.camera_sensitivity, 0.4..=2.2).show_value(false));
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(format!("{:.0}%", settings.controller.camera_sensitivity * 100.0))
+                                .font(semibold(14.0))
+                                .color(LILAC),
+                        );
+                    },
+                );
+                setting(ui, "Stick deadzone", "Radial deadzone for Left and Right Sticks.", |ui| {
+                    ui.add(egui::Slider::new(&mut settings.controller.deadzone, 0.05..=0.35).show_value(false));
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(format!("{:.0}%", settings.controller.deadzone * 100.0))
+                            .font(semibold(14.0))
+                            .color(LILAC),
+                    );
+                });
+                ui.add_space(12.0);
+                let ps = pad_kind == ControllerKind::PlayStation
+                    || controller_name.is_some_and(|n| ControllerKind::from_name(n) == ControllerKind::PlayStation);
+                let binds: [(&str, &str, &str); 11] = if ps {
+                    [
+                        ("Move / Sneak", "Left Stick (tilt lightly to sneak)", "W A S D · Alt sneak"),
+                        ("Camera (no invert)", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
+                        ("Shock Rocket (no invert)", "Left or Right Stick", "Mouse / W A S D"),
+                        ("Jump / Helicopter", "Cross", "Space"),
+                        ("Shoot / Charge Fist", "Square", "Left Click / K"),
+                        ("Strafe / Lock-on / Align", "R1 / R2", "Right Click / Shift"),
+                        ("Crouch / Roll / Dive", "L1 / L2", "C / Ctrl"),
+                        ("Grimace (Black Lums)", "Circle", "G / V"),
+                        ("Look Mode & Zoom", "Triangle · L1/L2 & R1/R2", "Middle Click + Scroll"),
+                        ("Photo / Freeze Mode", "Create / Select", "F2"),
+                        ("Pause Menu", "Options / Start", "Esc"),
+                    ]
+                } else {
+                    [
+                        ("Move / Sneak", "Left Stick (tilt lightly to sneak)", "W A S D · Alt sneak"),
+                        ("Camera (no invert)", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
+                        ("Shock Rocket (no invert)", "Left or Right Stick", "Mouse / W A S D"),
+                        ("Jump / Helicopter", "A / Cross", "Space"),
+                        ("Shoot / Charge Fist", "X / Square", "Left Click / K"),
+                        ("Strafe / Lock-on / Align", "RB / RT (R1 / R2)", "Right Click / Shift"),
+                        ("Crouch / Roll / Dive", "LB / LT (L1 / L2)", "C / Ctrl"),
+                        ("Grimace (Black Lums)", "B / Circle", "G / V"),
+                        ("Look Mode & Zoom", "Y / Triangle · LB/LT & RB/RT", "Middle Click + Scroll"),
+                        ("Photo / Freeze Mode", "View / Select", "F2"),
+                        ("Pause Menu", "Menu / Start", "Esc"),
+                    ]
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt("options_controls_scroll")
+                    .max_height(310.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let full_w = ui.available_width().min(820.0);
+                        ui.set_width(full_w);
+                        let w = (full_w - 18.0).max(300.0);
+                    for (label, pad_bind, kb_bind) in binds {
+                        let row = Rect::from_min_size(ui.cursor().min, Vec2::new(w, 34.0));
+                        ui.painter().line_segment(
+                            [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
+                            egui::Stroke::new(1.0, DUSK.gamma_multiply(0.75)),
+                        );
+                        let c1 = row.min.x + row.width() * 0.36;
+                        let c2 = row.min.x + row.width() * 0.72;
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(Rect::from_min_max(row.min, Pos2::new(c1 - 8.0, row.max.y)))
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            |ui| {
+                                ui.label(egui::RichText::new(label).font(body(14.5)).color(MIST));
+                            },
+                        );
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(Rect::from_min_max(Pos2::new(c1, row.min.y), Pos2::new(c2 - 8.0, row.max.y)))
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            |ui| {
+                                ui.label(egui::RichText::new(pad_bind).font(semibold(14.0)).color(ACCENT));
+                            },
+                        );
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(Rect::from_min_max(Pos2::new(c2, row.min.y), row.max))
+                                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                            |ui| {
+                                ui.label(egui::RichText::new(kb_bind).font(body(13.5)).color(LILAC));
+                            },
+                        );
+                        ui.advance_cursor_after_rect(row);
+                    }
                 });
             }
             _ => {

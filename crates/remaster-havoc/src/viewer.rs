@@ -27,6 +27,7 @@ use crate::assets::Assets;
 use crate::audio::{AudioEngine, AudioEnvironment};
 use crate::climate::Climates;
 use crate::data::GameData;
+use crate::gamepad::{ControllerKind, GamepadFrame};
 use crate::modern::ModernMaterials;
 use crate::render::water::WaterInput;
 use crate::render::lighting::Lighting;
@@ -208,6 +209,10 @@ pub struct LevelView {
     pause_settings_open: bool,
     /// Active tab inside Pause Settings: `0` = Display, `1` = Audio, `2` = Controls.
     pause_settings_tab: usize,
+    /// Focused button index inside the Pause Menu for controller D-Pad/stick navigation.
+    pause_focus: usize,
+    /// True when the most recent gameplay/menu input came from a controller (switches HUD hints & pause focus border).
+    using_gamepad: bool,
     /// Brief feedback message inside the pause menu (e.g. `"Saved to Slot 1!"`).
     pause_note: Option<(String, Instant)>,
     /// Last time progress was saved to disk (for the brief HUD toast).
@@ -293,6 +298,8 @@ impl LevelView {
             pause_requested: false,
             pause_settings_open: false,
             pause_settings_tab: 0,
+            pause_focus: 0,
+            using_gamepad: false,
             pause_note: None,
             last_saved: None,
             pending_action: None,
@@ -348,10 +355,11 @@ impl LevelView {
     }
 
     /// Opens the Pause Menu (and optionally Settings) right after Play starts (`--pause`, `--pause-settings`).
-    pub fn request_pause(&mut self, open_settings: bool, sample_saved_note: bool) {
+    pub fn request_pause(&mut self, open_settings: bool, sample_saved_note: bool, settings_tab: usize) {
         self.play_requested = true;
         self.pause_requested = true;
         self.pause_settings_open = open_settings;
+        self.pause_settings_tab = settings_tab;
         if sample_saved_note {
             self.pause_note = Some(("Saved to Slot 1!".to_owned(), Instant::now()));
         }
@@ -833,7 +841,7 @@ impl LevelView {
     }
 
     /// Camera controls and the overlay. Returns `(action, settings_changed)`.
-    pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings) -> (Option<ViewAction>, bool) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings, pad: GamepadFrame, controller_name: Option<&str>) -> (Option<ViewAction>, bool) {
         let now = Instant::now();
         let dt = self.last_frame.map_or(0.0, |t| (now - t).as_secs_f32()).min(0.1);
         self.last_frame = Some(now);
@@ -845,6 +853,12 @@ impl LevelView {
         let response = ui.interact(screen, ui.scope_id().with("view"), egui::Sense::click_and_drag());
         let mut action = None;
         let mut settings_changed = false;
+
+        if pad.active_this_frame {
+            self.using_gamepad = true;
+        } else if ui.input(|i| !i.keys_down.is_empty() || i.pointer.any_down()) {
+            self.using_gamepad = false;
+        }
 
         // Global in-game Classic (2003) ↔ Remastered graphics toggle (`F1`) works
         // seamlessly in Play mode, Free camera mode, and Photo Mode.
@@ -880,6 +894,21 @@ impl LevelView {
             (keys, i.key_pressed(Key::P), i.modifiers.shift)
         });
         let (mut keys, play_key, shift) = (keys.0, keys.1, keys.2);
+        if pad.connected {
+            let kb_len = keys.move_axis[0].hypot(keys.move_axis[1]);
+            let pad_len = pad.left_stick[0].hypot(pad.left_stick[1]);
+            if pad_len > kb_len {
+                keys.move_axis = pad.left_stick;
+            }
+            keys.jump |= pad.jump;
+            keys.shoot |= pad.shoot;
+            keys.strafe |= pad.strafe;
+            keys.crouch |= pad.crouch;
+            keys.grimace |= pad.grimace;
+            keys.look |= pad.look;
+            keys.confirm |= pad.south_pressed;
+            keys.back |= pad.east_pressed;
+        }
         if let Some(stick) = self.held_stick {
             keys.move_axis = stick;
         }
@@ -898,11 +927,12 @@ impl LevelView {
         keys.walk |= walk;
         keys.grimace |= grimace;
         let f2_pressed = ui.input(|i| i.key_pressed(Key::F2));
-        if matches!(self.state, State::Ready(_)) && (f2_pressed || std::mem::take(&mut self.photo.requested)) {
+        let pad_photo = !self.paused && pad.select_pressed;
+        if matches!(self.state, State::Ready(_)) && (f2_pressed || pad_photo || std::mem::take(&mut self.photo.requested)) {
             self.toggle_photo_mode();
         }
         if self.photo.active {
-            let (photo_action, photo_display_changed) = self.photo_frame(ui, dt, response, &mut settings.display);
+            let (photo_action, photo_display_changed) = self.photo_frame(ui, dt, response, &mut settings.display, pad, settings.controller.camera_sensitivity);
             return (photo_action, settings_changed || photo_display_changed);
         }
         let requested = matches!(self.state, State::Ready(_)) && std::mem::take(&mut self.play_requested);
@@ -918,10 +948,10 @@ impl LevelView {
             self.stop_playing("pressed P");
         }
         if self.play.is_some() {
-            let (play_action, play_settings_changed) = self.play_frame(ui, dt, keys, settings);
+            let (play_action, play_settings_changed) = self.play_frame(ui, dt, keys, settings, pad, controller_name);
             return (play_action, settings_changed || play_settings_changed);
         }
-        let (input, fast, wheel, esc, splash_key, gust_key) = ui.input(|i| {
+        let (mut input, fast, wheel, esc, splash_key, gust_key) = ui.input(|i| {
             let axis = |pos: &[Key], neg: &[Key]| {
                 let down = |ks: &[Key]| ks.iter().any(|k| i.key_down(*k));
                 down(pos) as i32 as f32 - down(neg) as i32 as f32
@@ -933,7 +963,22 @@ impl LevelView {
             );
             (input, i.modifiers.shift, i.smooth_scroll_delta().y, i.key_pressed(Key::Escape), i.key_pressed(Key::F), i.key_pressed(Key::G))
         });
-        self.camera.fly(input, dt, fast);
+        if pad.connected {
+            if input.x == 0.0 {
+                input.x = pad.left_stick[0];
+            }
+            if input.y == 0.0 {
+                input.y = pad.left_stick[1];
+            }
+            if input.z == 0.0 {
+                input.z = pad.zoom_in - pad.zoom_out;
+            }
+            if pad.right_stick != [0.0, 0.0] {
+                let sens = 680.0 * settings.controller.camera_sensitivity.clamp(0.4, 2.2) * dt;
+                self.camera.look(pad.right_stick[0] * sens, -pad.right_stick[1] * sens);
+            }
+        }
+        self.camera.fly(input, dt, fast || pad.shoot);
         if let State::Ready(scene) = &mut self.state {
             let splash = std::mem::take(&mut self.splash) || splash_key;
             if let Some(hit) = self.water.update(scene, self.camera.position, self.camera.forward(), dt, splash, self.ambient_ripples, false) {
@@ -946,7 +991,7 @@ impl LevelView {
                 wind.gust_now(self.camera.position);
             }
         }
-        if esc {
+        if esc || pad.start_pressed || pad.east_pressed {
             let close_save = if let PlaySession::Campaign { slot, .. } = self.session {
                 if let State::Ready(scene) = &mut self.state {
                     if let Some(world) = scene.world_mut() {
@@ -1064,7 +1109,15 @@ impl LevelView {
     }
 
     /// A frame of playing: the keys go to the game, the camera follows Rayman.
-    fn play_frame(&mut self, ui: &mut egui::Ui, dt: f32, keys: Keys, settings: &mut Settings) -> (Option<ViewAction>, bool) {
+    fn play_frame(
+        &mut self,
+        ui: &mut egui::Ui,
+        dt: f32,
+        keys: Keys,
+        settings: &mut Settings,
+        pad: GamepadFrame,
+        controller_name: Option<&str>,
+    ) -> (Option<ViewAction>, bool) {
         let (esc, wheel, splash_key, skip_key, rmb_down) = ui.input(|i| {
             (
                 i.key_pressed(Key::Escape),
@@ -1075,7 +1128,7 @@ impl LevelView {
             )
         });
         if self.paused {
-            if esc {
+            if esc || pad.start_pressed || pad.east_pressed {
                 if self.pause_settings_open {
                     self.pause_settings_open = false;
                     return (self.pending_action.take(), false);
@@ -1083,12 +1136,13 @@ impl LevelView {
                 self.paused = false;
                 return (self.pending_action.take(), false);
             }
-            return self.pause_menu_frame(ui, settings);
+            return self.pause_menu_frame(ui, settings, pad, controller_name);
         }
-        if esc {
+        if esc || pad.start_pressed {
             self.paused = true;
             self.pause_settings_open = false;
             self.pause_note = None;
+            self.pause_focus = 0;
             return (self.pending_action.take(), false);
         }
         if let Some(at) = self.teleport.take() {
@@ -1110,16 +1164,45 @@ impl LevelView {
         let is_credits = self.name.eq_ignore_ascii_case("staff");
         let was_fp = play.is_first_person();
         play.update_look_button(keys.look, dt, facing, !is_scripted);
+        if play.is_first_person() && pad.east_pressed {
+            play.exit_first_person();
+        }
         let now_fp = play.is_first_person();
         if wheel != 0.0 {
             play.zoom(wheel);
         }
+        if pad.connected {
+            let cam_sens = settings.controller.camera_sensitivity;
+            if now_fp {
+                // First-person Look Mode: both Right Stick and Left Stick look around (non-inverted),
+                // and R1/R2 zooms in while L1/L2 zooms out (matching original Rayman 3).
+                let lx = (pad.right_stick[0] + pad.left_stick[0]).clamp(-1.0, 1.0);
+                let ly = (pad.right_stick[1] + pad.left_stick[1]).clamp(-1.0, 1.0);
+                play.stick_look(lx, ly, dt, cam_sens);
+                let zoom_delta = (pad.zoom_in - pad.zoom_out) * 1.8 * dt;
+                if zoom_delta != 0.0 {
+                    play.zoom_first_person(zoom_delta);
+                }
+            } else if !is_scripted {
+                // Updated modern non-inverted 360° Right Stick orbit camera + R3 recenter.
+                play.stick_look(pad.right_stick[0], pad.right_stick[1], dt, cam_sens);
+                if pad.r3_pressed {
+                    play.recenter_behind(facing);
+                }
+            }
+        }
         let fp_zoom = play.fp_zoom();
         // When a scripted camera (such as Bégoniax's cauldron camera for Frog
-        // Rayman) drives the view, orient WASD relative to the live scripted
+        // Rayman) drives the view, orient movement relative to the live scripted
         // camera yaw so Left/Right smoothly orbits the arena.
         let scripted_yaw = (is_scripted && !now_fp).then_some(self.camera.yaw);
         let mut input = play.input(keys, scripted_yaw);
+        if is_shock_rocket {
+            // Let `steer_shock_rocket` handle all stick + mouse steering cleanly
+            // (zero roll, strictly non-inverted) without `YAM_Poing` double-steering.
+            input.stick = [0.0, 0.0];
+            input.world_stick = Vec3::ZERO;
+        }
         if is_credits && (keys.confirm || keys.jump) {
             // `staff` checks `JustPressedBut(Button_Start)` (Pad 0 btn 23) to skip credits to `endgame`.
             input.pad_buttons.insert(23);
@@ -1130,12 +1213,17 @@ impl LevelView {
         };
         world.input = input;
         if is_shock_rocket {
-            // Direct non-inverted mouse steering for Shock Rocket (left = left,
-            // right = right, up = up, down = down).
-            world.steer_shock_rocket(mouse_dx, mouse_dy);
-        } else if rmb_down && !now_fp && !is_scripted && world.lock_target_position().is_none() {
-            // Holding right-click orients Rayman along the camera's horizontal aim
-            // so navigating narrow ledges and tight spaces is effortless.
+            // Updated direct non-inverted steering for Shock Rocket (mouse, Left Stick,
+            // Right Stick, or WASD: left = left, right = right, up = up, down = down).
+            let sx = (keys.move_axis[0] + pad.right_stick[0]).clamp(-1.0, 1.0);
+            let sy = (keys.move_axis[1] + pad.right_stick[1]).clamp(-1.0, 1.0);
+            let sens = settings.controller.camera_sensitivity.clamp(0.4, 2.2);
+            let rocket_dx = mouse_dx + sx * 790.0 * sens * dt;
+            let rocket_dy = mouse_dy - sy * 625.0 * sens * dt;
+            world.steer_shock_rocket(rocket_dx, rocket_dy);
+        } else if (rmb_down || pad.strafe) && !now_fp && !is_scripted && world.lock_target_position().is_none() {
+            // Holding RMB or R1/R2 (Strafe/Lock-on) without a target orients Rayman
+            // along the camera's horizontal aim so navigating narrow ledges is effortless.
             let cam_fwd = Vec3::new(self.camera.yaw.cos(), self.camera.yaw.sin(), 0.0);
             world.orient_player_to(cam_fwd, dt);
         }
@@ -1275,18 +1363,43 @@ impl LevelView {
             panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 64.0), top);
         }
         if !cinemascope {
-            let pad = 14.0;
-            let hint = if is_credits {
+            let pad_margin = 14.0;
+            let ps = pad.kind == ControllerKind::PlayStation;
+            let hint = if self.using_gamepad {
+                if is_credits {
+                    if ps {
+                        "End Credits · Cross Finish · Options Pause"
+                    } else {
+                        "End Credits · A Finish · Start Pause"
+                    }
+                } else if is_shock_rocket {
+                    if ps {
+                        "Shock Rocket · Stick steer (no invert) · Square Fire · Options Pause"
+                    } else {
+                        "Shock Rocket · Stick steer (no invert) · X Fire · Start Pause"
+                    }
+                } else if now_fp {
+                    if ps {
+                        "Look Mode · Stick look · R1/R2 Zoom in · L1/L2 Zoom out · Triangle/Circle Exit"
+                    } else {
+                        "Look Mode · Stick look · RB/RT Zoom in · LB/LT Zoom out · Y/B Exit"
+                    }
+                } else if ps {
+                    "L-Stick Move/Sneak · R-Stick Camera · Cross Jump · Square Shoot · R1/R2 Lock · L1/L2 Roll · Circle Grimace · Triangle Look · Create Photo · Options Pause"
+                } else {
+                    "L-Stick Move/Sneak · R-Stick Camera · A Jump · X Shoot · RB/RT Lock · LB/LT Roll · B Grimace · Y Look · View Photo · Menu Pause"
+                }
+            } else if is_credits {
                 "End Credits · Enter or Space to finish · Esc pause"
             } else if is_shock_rocket {
-                "Shock Rocket · Mouse aim & steer · LMB fire · F1 graphics · Esc pause"
+                "Shock Rocket · Mouse / WASD steer · LMB fire · F1 graphics · Esc pause"
             } else if now_fp {
                 "First-person look · Mouse look · Scroll zoom · MClick exit · F1 graphics · Esc pause"
             } else {
                 "WASD move · Alt sneak · Space jump · Click shoot · RMB strafe · C crouch · G grimace · MClick look · F1 graphics · F2 photo · Esc pause"
             };
             let hint = painter.layout_no_wrap(hint.to_owned(), body(13.0), LILAC.gamma_multiply(0.85));
-            let at = screen.left_bottom() + egui::vec2(pad + 10.0, -pad - 6.0 - hint.size().y);
+            let at = screen.left_bottom() + egui::vec2(pad_margin + 10.0, -pad_margin - 6.0 - hint.size().y);
             let rect = egui::Rect::from_min_size(at, hint.size()).expand2(egui::vec2(10.0, 5.0));
             painter.rect_filled(rect, 8.0, NIGHT.gamma_multiply(0.55));
             painter.galley(at, hint, MIST);
@@ -1295,23 +1408,31 @@ impl LevelView {
         (self.pending_action.take(), false)
     }
 
-    /// In-game Pause Menu overlay (`Esc` while playing): freezes simulation,
+    /// In-game Pause Menu overlay (`Esc` / `Start` while playing): freezes simulation,
     /// unlocks mouse cursor, auto-sizes to fit dynamic status notes without
-    /// ever overflowing its frame, and offers Resume, Save Progress, Settings,
+    /// ever overflowing its frame, supports both mouse and controller D-Pad/stick
+    /// navigation, and offers Resume, Save Progress, Settings, Skip Cutscene,
     /// Restart Stage, Free Camera, and Save & Return to Menu.
-    fn pause_menu_frame(&mut self, ui: &mut egui::Ui, settings: &mut Settings) -> (Option<ViewAction>, bool) {
+    fn pause_menu_frame(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &mut Settings,
+        pad: GamepadFrame,
+        controller_name: Option<&str>,
+    ) -> (Option<ViewAction>, bool) {
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
         painter.rect_filled(screen, 0.0, NIGHT.gamma_multiply(0.62));
 
         if self.pause_settings_open {
-            let changed = self.pause_settings_frame(ui, screen, settings);
+            let changed = self.pause_settings_frame(ui, screen, settings, pad, controller_name);
             self.draw_graphics_toast(&painter, screen);
             return (self.pending_action.take(), changed);
         }
 
         let stage_label = r3_sim::campaign::display_stage_label(&self.name);
         let is_credits = self.name.eq_ignore_ascii_case("staff");
+        let is_skippable = self.scene().and_then(|s| s.world()).is_some_and(|w| w.is_cutscene_skippable());
         let (score, cages, play_time) = self
             .scene()
             .and_then(|s| s.world())
@@ -1321,16 +1442,44 @@ impl LevelView {
             })
             .unwrap_or((0, 0, 0.0));
 
-        let card_inner_w = (360.0f32.min(screen.width() - 92.0)).max(240.0);
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PauseItem {
+            Resume,
+            SkipCutscene,
+            Save,
+            Settings,
+            SkipCredits,
+            Restart,
+            FreeCam,
+            QuitMenu,
+        }
+        let mut items = vec![PauseItem::Resume];
+        if is_skippable {
+            items.push(PauseItem::SkipCutscene);
+        }
+        if self.session.campaign_slot().is_some() {
+            items.push(PauseItem::Save);
+        }
+        items.push(PauseItem::Settings);
+        if is_credits {
+            items.push(PauseItem::SkipCredits);
+        }
+        items.push(PauseItem::Restart);
+        items.push(PauseItem::FreeCam);
+        items.push(PauseItem::QuitMenu);
 
+        let count = items.len();
+        self.pause_focus = self.pause_focus.min(count.saturating_sub(1));
+        if pad.nav_down {
+            self.pause_focus = (self.pause_focus + 1) % count;
+        }
+        if pad.nav_up {
+            self.pause_focus = (self.pause_focus + count - 1) % count;
+        }
+        let mut chosen: Option<PauseItem> = pad.south_pressed.then(|| items[self.pause_focus]);
+
+        let card_inner_w = (360.0f32.min(screen.width() - 92.0)).max(240.0);
         let mut action = None;
-        let mut do_resume = false;
-        let mut do_save = false;
-        let mut do_settings = false;
-        let mut do_restart = false;
-        let mut do_skip_credits = false;
-        let mut do_free_cam = false;
-        let mut do_quit_menu = false;
 
         let active_note = self
             .pause_note
@@ -1377,179 +1526,132 @@ impl LevelView {
                             }
 
                             let btn_size = egui::vec2(card_inner_w, 38.0);
-                            if ui
-                                .add_sized(
-                                    btn_size,
-                                    egui::Button::new(egui::RichText::new("Resume").font(semibold(16.0)).color(NIGHT))
-                                        .fill(ACCENT)
-                                        .corner_radius(8.0),
-                                )
-                                .clicked()
-                            {
-                                do_resume = true;
-                            }
-                            ui.add_space(8.0);
-
-                            if let PlaySession::Campaign { slot, .. } = self.session {
-                                let save_label = format!("Save Progress (Slot {})", slot + 1);
-                                if ui
-                                    .add_sized(
-                                        btn_size,
-                                        egui::Button::new(egui::RichText::new(save_label).font(semibold(15.0)).color(MIST))
-                                            .fill(DUSK)
-                                            .corner_radius(8.0),
-                                    )
-                                    .clicked()
-                                {
-                                    do_save = true;
+                            for (idx, &item) in items.iter().enumerate() {
+                                let focused = self.using_gamepad && idx == self.pause_focus;
+                                let (label, text_col, fill, font_sz) = match item {
+                                    PauseItem::Resume => ("Resume".to_owned(), NIGHT, ACCENT, 16.0),
+                                    PauseItem::SkipCutscene => ("Skip Cutscene".to_owned(), MIST, DUSK, 15.0),
+                                    PauseItem::Save => {
+                                        let slot = self.session.campaign_slot().unwrap_or(0);
+                                        (format!("Save Progress (Slot {})", slot + 1), MIST, DUSK, 15.0)
+                                    }
+                                    PauseItem::Settings => ("Settings".to_owned(), MIST, DUSK, 15.0),
+                                    PauseItem::SkipCredits => ("Finish Credits".to_owned(), MIST, DUSK, 15.0),
+                                    PauseItem::Restart => ("Restart Stage".to_owned(), MIST, DUSK, 15.0),
+                                    PauseItem::FreeCam => ("Free Camera (P)".to_owned(), LILAC, NIGHT_DEEP, 15.0),
+                                    PauseItem::QuitMenu => {
+                                        let q = if self.session.campaign_slot().is_some() {
+                                            "Save & Return to Menu"
+                                        } else {
+                                            "Return to Menu"
+                                        };
+                                        (q.to_owned(), BERRY, NIGHT_DEEP, 15.0)
+                                    }
+                                };
+                                let mut btn = egui::Button::new(egui::RichText::new(label).font(semibold(font_sz)).color(text_col))
+                                    .fill(fill)
+                                    .corner_radius(8.0);
+                                if focused {
+                                    btn = btn.stroke(egui::Stroke::new(2.0, MIST));
                                 }
-                                ui.add_space(8.0);
-                            }
-
-                            if ui
-                                .add_sized(
-                                    btn_size,
-                                    egui::Button::new(egui::RichText::new("Settings").font(semibold(15.0)).color(MIST))
-                                        .fill(DUSK)
-                                        .corner_radius(8.0),
-                                )
-                                .clicked()
-                            {
-                                do_settings = true;
-                            }
-                            ui.add_space(8.0);
-
-                            if is_credits {
-                                if ui
-                                    .add_sized(
-                                        btn_size,
-                                        egui::Button::new(egui::RichText::new("Finish Credits").font(semibold(15.0)).color(MIST))
-                                            .fill(DUSK)
-                                            .corner_radius(8.0),
-                                    )
-                                    .clicked()
-                                {
-                                    do_skip_credits = true;
+                                let resp = ui.add_sized(btn_size, btn);
+                                if resp.hovered() {
+                                    self.pause_focus = idx;
                                 }
-                                ui.add_space(8.0);
-                            }
-
-                            if ui
-                                .add_sized(
-                                    btn_size,
-                                    egui::Button::new(egui::RichText::new("Restart Stage").font(semibold(15.0)).color(MIST))
-                                        .fill(DUSK)
-                                        .corner_radius(8.0),
-                                )
-                                .clicked()
-                            {
-                                do_restart = true;
-                            }
-                            ui.add_space(8.0);
-
-                            if ui
-                                .add_sized(
-                                    btn_size,
-                                    egui::Button::new(egui::RichText::new("Free Camera (P)").font(semibold(15.0)).color(LILAC))
-                                        .fill(NIGHT_DEEP)
-                                        .corner_radius(8.0),
-                                )
-                                .clicked()
-                            {
-                                do_free_cam = true;
-                            }
-                            ui.add_space(8.0);
-
-                            let quit_label = if self.session.campaign_slot().is_some() {
-                                "Save & Return to Menu"
-                            } else {
-                                "Return to Menu"
-                            };
-                            if ui
-                                .add_sized(
-                                    btn_size,
-                                    egui::Button::new(egui::RichText::new(quit_label).font(semibold(15.0)).color(BERRY))
-                                        .fill(NIGHT_DEEP)
-                                        .corner_radius(8.0),
-                                )
-                                .clicked()
-                            {
-                                do_quit_menu = true;
+                                if resp.clicked() {
+                                    chosen = Some(item);
+                                }
+                                if idx + 1 < count {
+                                    ui.add_space(8.0);
+                                }
                             }
                         });
                     });
             });
 
-        if do_resume {
-            self.paused = false;
-        } else if do_settings {
-            self.pause_settings_open = true;
-        } else if do_save {
-            if let PlaySession::Campaign { slot, .. } = self.session {
-                if let State::Ready(scene) = &mut self.state {
-                    if let Some(world) = scene.world_mut() {
-                        let is_revisit = world.game_flow.revisit_env != 0;
-                        world.sync_live_progress_to_save();
-                        world.game_flow.save.record_stage_entered(&self.name, is_revisit);
-                        if crate::save::write_slot_state(slot, &world.game_flow.save) {
-                            self.last_saved = Some(Instant::now());
-                            self.saved_sync = Some((slot, world.game_flow.save.clone()));
-                            self.pause_note = Some((format!("Saved to Slot {}!", slot + 1), Instant::now()));
-                        } else {
-                            self.pause_note = Some(("Could not write save file.".to_owned(), Instant::now()));
+        match chosen {
+            Some(PauseItem::Resume) => {
+                self.paused = false;
+            }
+            Some(PauseItem::SkipCutscene) => {
+                self.paused = false;
+                self.skipping_cutscene = true;
+            }
+            Some(PauseItem::Settings) => {
+                self.pause_settings_open = true;
+            }
+            Some(PauseItem::Save) => {
+                if let PlaySession::Campaign { slot, .. } = self.session {
+                    if let State::Ready(scene) = &mut self.state {
+                        if let Some(world) = scene.world_mut() {
+                            let is_revisit = world.game_flow.revisit_env != 0;
+                            world.sync_live_progress_to_save();
+                            world.game_flow.save.record_stage_entered(&self.name, is_revisit);
+                            if crate::save::write_slot_state(slot, &world.game_flow.save) {
+                                self.last_saved = Some(Instant::now());
+                                self.saved_sync = Some((slot, world.game_flow.save.clone()));
+                                self.pause_note = Some((format!("Saved to Slot {}!", slot + 1), Instant::now()));
+                            } else {
+                                self.pause_note = Some(("Could not write save file.".to_owned(), Instant::now()));
+                            }
                         }
                     }
                 }
             }
-        } else if do_skip_credits {
-            let save = if let State::Ready(scene) = &mut self.state {
-                if let Some(world) = scene.world_mut() {
-                    world.sync_live_progress_to_save();
-                    if self.session.campaign_slot().is_some() {
-                        world.game_flow.save.record_stage_completed("staff", Some("endgame"), false);
+            Some(PauseItem::SkipCredits) => {
+                let save = if let State::Ready(scene) = &mut self.state {
+                    if let Some(world) = scene.world_mut() {
+                        world.sync_live_progress_to_save();
+                        if self.session.campaign_slot().is_some() {
+                            world.game_flow.save.record_stage_completed("staff", Some("endgame"), false);
+                        }
+                        world.save_state().clone()
+                    } else {
+                        SaveState::default()
                     }
-                    world.save_state().clone()
                 } else {
                     SaveState::default()
-                }
-            } else {
-                SaveState::default()
-            };
-            action = Some(ViewAction::Close {
-                save: self.session.campaign_slot().map(|slot| (slot, save)),
-            });
-        } else if do_restart {
-            let save = self
-                .scene()
-                .and_then(|s| s.world())
-                .map(|w| w.save_state().clone())
-                .unwrap_or_default();
-            action = Some(ViewAction::ChangeLevel {
-                name: self.name.clone(),
-                play: true,
-                save,
-                session: self.session,
-            });
-        } else if do_free_cam {
-            self.stop_playing("switched to free camera from pause menu");
-        } else if do_quit_menu {
-            let close_save = if let PlaySession::Campaign { slot, .. } = self.session {
-                if let State::Ready(scene) = &mut self.state {
-                    if let Some(world) = scene.world_mut() {
-                        let is_revisit = world.game_flow.revisit_env != 0;
-                        world.sync_live_progress_to_save();
-                        world.game_flow.save.record_stage_entered(&self.name, is_revisit);
-                        Some((slot, world.save_state().clone()))
+                };
+                action = Some(ViewAction::Close {
+                    save: self.session.campaign_slot().map(|slot| (slot, save)),
+                });
+            }
+            Some(PauseItem::Restart) => {
+                let save = self
+                    .scene()
+                    .and_then(|s| s.world())
+                    .map(|w| w.save_state().clone())
+                    .unwrap_or_default();
+                action = Some(ViewAction::ChangeLevel {
+                    name: self.name.clone(),
+                    play: true,
+                    save,
+                    session: self.session,
+                });
+            }
+            Some(PauseItem::FreeCam) => {
+                self.stop_playing("switched to free camera from pause menu");
+            }
+            Some(PauseItem::QuitMenu) => {
+                let close_save = if let PlaySession::Campaign { slot, .. } = self.session {
+                    if let State::Ready(scene) = &mut self.state {
+                        if let Some(world) = scene.world_mut() {
+                            let is_revisit = world.game_flow.revisit_env != 0;
+                            world.sync_live_progress_to_save();
+                            world.game_flow.save.record_stage_entered(&self.name, is_revisit);
+                            Some((slot, world.save_state().clone()))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
-            action = Some(ViewAction::Close { save: close_save });
+                };
+                action = Some(ViewAction::Close { save: close_save });
+            }
+            None => {}
         }
 
         self.draw_graphics_toast(&painter, screen);
@@ -1558,9 +1660,22 @@ impl LevelView {
 
     /// Embedded in-game Settings overlay opened from the Pause Menu (Display, Audio, Controls).
     /// Returns `true` when any setting changed so `App` persists and applies it live.
-    fn pause_settings_frame(&mut self, ui: &mut egui::Ui, screen: egui::Rect, settings: &mut Settings) -> bool {
+    fn pause_settings_frame(
+        &mut self,
+        ui: &mut egui::Ui,
+        screen: egui::Rect,
+        settings: &mut Settings,
+        pad: GamepadFrame,
+        controller_name: Option<&str>,
+    ) -> bool {
         const MENU_SIZES: [(&str, f32); 4] = [("Small", 0.85), ("Normal", 1.0), ("Large", 1.2), ("Larger", 1.4)];
-        let card_inner_w = (680.0f32.min(screen.width() - 84.0)).max(380.0);
+        if pad.l1_pressed || pad.nav_left {
+            self.pause_settings_tab = (self.pause_settings_tab + 2) % 3;
+        }
+        if pad.r1_pressed || pad.nav_right {
+            self.pause_settings_tab = (self.pause_settings_tab + 1) % 3;
+        }
+        let card_inner_w = (720.0f32.min(screen.width() - 84.0)).max(380.0);
         let body_max_h = (screen.height() - 210.0).clamp(280.0, 500.0);
         let before = settings.clone();
         let mut go_back = false;
@@ -1701,23 +1816,69 @@ impl LevelView {
                                         pause_slider_row(ui, row_w, "Voices", "Character dialogue and Murfy's tips.", &mut settings.audio.voice);
                                     }
                                     _ => {
-                                        const BINDS: [(&str, &str); 13] = [
-                                            ("Move", "W A S D / Arrows"),
-                                            ("Walk / Sneak (Tribelles)", "Hold Alt + Move"),
-                                            ("Jump / Helicopter", "Space"),
-                                            ("Shoot / Charge Fist", "Left Click / K"),
-                                            ("Strafe / Lock-on / Align", "Right Click / Shift"),
-                                            ("Crouch / Roll", "C / Ctrl"),
-                                            ("Grimace (Black Lums)", "G / V"),
-                                            ("First-Person Look & Zoom", "Middle Click + Scroll"),
-                                            ("Classic / Remastered Graphics", "F1"),
-                                            ("Photo Mode", "F2"),
-                                            ("Debug Telemetry", "F3"),
-                                            ("Free Camera", "P"),
-                                            ("Pause Menu", "Esc"),
-                                        ];
-                                        for (label, binding) in BINDS {
-                                            pause_control_row(ui, row_w, label, binding);
+                                        let status = match controller_name {
+                                            Some(name) => format!("Controller connected: {name}"),
+                                            None => "No controller detected (plug in via USB or Bluetooth)".to_owned(),
+                                        };
+                                        let status_col = if controller_name.is_some() { ACCENT } else { LILAC };
+                                        ui.label(egui::RichText::new(status).font(semibold(14.0)).color(status_col));
+                                        ui.add_space(6.0);
+                                        pause_range_slider_row(
+                                            ui,
+                                            row_w,
+                                            "Controller camera & rocket speed",
+                                            "Right Stick orbit, Look Mode & Shock Rocket (non-inverted).",
+                                            &mut settings.controller.camera_sensitivity,
+                                            0.4..=2.2,
+                                        );
+                                        pause_range_slider_row(
+                                            ui,
+                                            row_w,
+                                            "Stick deadzone",
+                                            "Radial deadzone for Left & Right Sticks.",
+                                            &mut settings.controller.deadzone,
+                                            0.05..=0.35,
+                                        );
+                                        ui.add_space(6.0);
+                                        let ps = pad.kind == ControllerKind::PlayStation
+                                            || controller_name.is_some_and(|n| ControllerKind::from_name(n) == ControllerKind::PlayStation);
+                                        let binds: [(&str, &str, &str); 14] = if ps {
+                                            [
+                                                ("Move / Walk / Sneak", "Left Stick (tilt to sneak)", "W A S D · Alt sneak"),
+                                                ("Camera (non-inverted)", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
+                                                ("Shock Rocket (non-inverted)", "Left or Right Stick", "Mouse / W A S D"),
+                                                ("Jump / Helicopter", "Cross", "Space"),
+                                                ("Shoot / Charge Fist", "Square", "Left Click / K"),
+                                                ("Strafe / Lock-on / Align", "R1 / R2", "Right Click / Shift"),
+                                                ("Crouch / Roll / Dive", "L1 / L2", "C / Ctrl"),
+                                                ("Grimace (Black Lums)", "Circle", "G / V"),
+                                                ("First-Person Look & Zoom", "Triangle · L1/L2 & R1/R2", "Middle Click + Scroll"),
+                                                ("Photo / Freeze Mode", "Create / Select", "F2"),
+                                                ("Pause Menu", "Options / Start", "Esc"),
+                                                ("Classic / Remastered Graphics", "—", "F1"),
+                                                ("Debug Telemetry", "—", "F3"),
+                                                ("Free Camera", "—", "P"),
+                                            ]
+                                        } else {
+                                            [
+                                                ("Move / Walk / Sneak", "Left Stick (tilt to sneak)", "W A S D · Alt sneak"),
+                                                ("Camera (non-inverted)", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
+                                                ("Shock Rocket (non-inverted)", "Left or Right Stick", "Mouse / W A S D"),
+                                                ("Jump / Helicopter", "A / Cross", "Space"),
+                                                ("Shoot / Charge Fist", "X / Square", "Left Click / K"),
+                                                ("Strafe / Lock-on / Align", "RB / RT (R1 / R2)", "Right Click / Shift"),
+                                                ("Crouch / Roll / Dive", "LB / LT (L1 / L2)", "C / Ctrl"),
+                                                ("Grimace (Black Lums)", "B / Circle", "G / V"),
+                                                ("First-Person Look & Zoom", "Y / Triangle · LB/LT & RB/RT", "Middle Click + Scroll"),
+                                                ("Photo / Freeze Mode", "View / Select", "F2"),
+                                                ("Pause Menu", "Menu / Start", "Esc"),
+                                                ("Classic / Remastered Graphics", "—", "F1"),
+                                                ("Debug Telemetry", "—", "F3"),
+                                                ("Free Camera", "—", "P"),
+                                            ]
+                                        };
+                                        for (label, pad_bind, kb_bind) in binds {
+                                            pause_control_row(ui, row_w, label, pad_bind, kb_bind);
                                         }
                                     }
                                 }
@@ -1731,11 +1892,19 @@ impl LevelView {
         *settings != before
     }
 
-    /// A frame of interactive Photo Mode (`F2`): free-fly camera, frozen sim,
+    /// A frame of interactive Photo Mode (`F2` / `Select`): free-fly camera, frozen sim,
     /// live FOV / Bokeh DoF / Sun Angle / Classic graphics controls, `H` hide HUD, `F12` save PNG.
-    fn photo_frame(&mut self, ui: &mut egui::Ui, dt: f32, response: egui::Response, display: &mut Display) -> (Option<ViewAction>, bool) {
+    fn photo_frame(
+        &mut self,
+        ui: &mut egui::Ui,
+        dt: f32,
+        response: egui::Response,
+        display: &mut Display,
+        pad: GamepadFrame,
+        cam_sens: f32,
+    ) -> (Option<ViewAction>, bool) {
         let mut display_changed = false;
-        let (input, fast, wheel, esc, hide_key, freeze_key, shot_key) = ui.input(|i| {
+        let (mut input, fast, wheel, esc, hide_key, freeze_key, shot_key) = ui.input(|i| {
             let axis = |pos: &[Key], neg: &[Key]| {
                 let down = |ks: &[Key]| ks.iter().any(|k| i.key_down(*k));
                 down(pos) as i32 as f32 - down(neg) as i32 as f32
@@ -1755,23 +1924,38 @@ impl LevelView {
                 i.key_pressed(Key::F12),
             )
         });
-        if esc {
+        if esc || pad.east_pressed || pad.start_pressed {
             self.toggle_photo_mode();
             return (None, display_changed);
         }
-        if hide_key {
+        if hide_key || pad.west_pressed {
             self.photo.hide_hud = !self.photo.hide_hud;
         }
-        if freeze_key {
+        if freeze_key || pad.south_pressed {
             self.photo.frozen = !self.photo.frozen;
             if self.photo.frozen {
                 self.photo.frozen_time = self.shown.elapsed().as_secs_f32();
             }
         }
-        if shot_key {
+        if shot_key || pad.north_pressed {
             self.queue_photo_capture();
         }
-        self.camera.fly(input, dt, fast);
+        if pad.connected {
+            if input.x == 0.0 {
+                input.x = pad.left_stick[0];
+            }
+            if input.y == 0.0 {
+                input.y = pad.left_stick[1];
+            }
+            if input.z == 0.0 {
+                input.z = pad.zoom_in - pad.zoom_out;
+            }
+            if pad.right_stick != [0.0, 0.0] {
+                let sens = 680.0 * cam_sens.clamp(0.4, 2.2) * dt;
+                self.camera.look(pad.right_stick[0] * sens, -pad.right_stick[1] * sens);
+            }
+        }
+        self.camera.fly(input, dt, fast || pad.strafe);
         if response.dragged() && !ui.ctx().is_pointer_over_egui() {
             let d = response.drag_delta();
             self.camera.look(d.x, d.y);
@@ -2053,33 +2237,61 @@ fn pause_setting_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, con
 }
 
 fn pause_slider_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, value: &mut f32) {
+    pause_range_slider_row(ui, row_w, label, note, value, 0.0..=1.0);
+}
+
+fn pause_range_slider_row(
+    ui: &mut egui::Ui,
+    row_w: f32,
+    label: &str,
+    note: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) {
     pause_setting_row(ui, row_w, label, note, |ui| {
-        ui.add(egui::Slider::new(value, 0.0..=1.0).show_value(false));
+        ui.add(egui::Slider::new(value, range).show_value(false));
         ui.add_space(8.0);
         let pct = (*value * 100.0).round() as i32;
         ui.label(egui::RichText::new(format!("{pct:>3}%")).font(semibold(13.0)).color(LILAC));
     });
 }
 
-fn pause_control_row(ui: &mut egui::Ui, row_w: f32, label: &str, binding: &str) {
+fn pause_control_row(ui: &mut egui::Ui, row_w: f32, label: &str, pad_binding: &str, kb_binding: &str) {
     let row_h = 34.0;
     let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
     ui.painter().line_segment(
         [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
         egui::Stroke::new(1.0, DUSK.gamma_multiply(0.75)),
     );
-    let left = egui::Rect::from_min_max(row.min, egui::pos2(row.center().x + 20.0, row.max.y));
+    let col1 = row.min.x + row.width() * 0.42;
+    let col2 = row.min.x + row.width() * 0.72;
+    let left = egui::Rect::from_min_max(row.min, egui::pos2(col1 - 8.0, row.max.y));
     ui.scope_builder(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-        ui.label(egui::RichText::new(label).font(body(14.0)).color(MIST));
+        ui.label(egui::RichText::new(label).font(body(13.5)).color(MIST));
     });
-    let right = egui::Rect::from_min_max(egui::pos2(row.center().x + 20.0, row.min.y), row.max);
+    let mid = egui::Rect::from_min_max(egui::pos2(col1, row.min.y), egui::pos2(col2 - 8.0, row.max.y));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(mid).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        if pad_binding == "—" {
+            ui.label(egui::RichText::new("—").font(body(13.0)).color(LILAC.gamma_multiply(0.5)));
+        } else {
+            egui::Frame::NONE
+                .fill(DUSK)
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(pad_binding).font(semibold(12.5)).color(ACCENT));
+                });
+        }
+    });
+    let right = egui::Rect::from_min_max(egui::pos2(col2, row.min.y), row.max);
     ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         egui::Frame::NONE
-            .fill(DUSK)
+            .fill(NIGHT_DEEP)
+            .stroke(egui::Stroke::new(1.0, DUSK))
             .corner_radius(6.0)
-            .inner_margin(egui::Margin::symmetric(10, 3))
+            .inner_margin(egui::Margin::symmetric(8, 3))
             .show(ui, |ui| {
-                ui.label(egui::RichText::new(binding).font(semibold(13.0)).color(ACCENT));
+                ui.label(egui::RichText::new(kb_binding).font(semibold(12.5)).color(LILAC));
             });
     });
     ui.advance_cursor_after_rect(row);

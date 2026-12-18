@@ -75,6 +75,22 @@ pub struct Settings {
     pub language: Language,
     pub display: Display,
     pub audio: AudioSettings,
+    pub controller: ControllerSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControllerSettings {
+    /// Right-stick camera and Shock Rocket look sensitivity multiplier (`0.4..=2.2`).
+    pub camera_sensitivity: f32,
+    /// Radial stick deadzone (`0.05..=0.35`).
+    pub deadzone: f32,
+}
+
+impl Default for ControllerSettings {
+    fn default() -> Self {
+        Self { camera_sensitivity: 1.0, deadzone: 0.15 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -149,6 +165,7 @@ impl Default for Settings {
             language: Language::default(),
             display: Display::default(),
             audio: AudioSettings::default(),
+            controller: ControllerSettings::default(),
         }
     }
 }

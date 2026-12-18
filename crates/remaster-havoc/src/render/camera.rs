@@ -44,8 +44,13 @@ impl FlyCamera {
     }
 
     /// Moves by `input` (x right, y forward, z up), scaled by speed and time.
+    /// Analog magnitudes `< 1.0` glide smoothly without snapping to full speed.
     pub fn fly(&mut self, input: Vec3, dt: f32, fast: bool) {
-        let speed = self.speed * if fast { 4.0 } else { 1.0 };
+        let mag = input.length().min(1.0);
+        if mag <= 1e-5 {
+            return;
+        }
+        let speed = self.speed * mag * if fast { 4.0 } else { 1.0 };
         let delta = self.right() * input.x + self.forward() * input.y + Vec3::Z * input.z;
         self.position += delta.normalize_or_zero() * speed * dt;
     }

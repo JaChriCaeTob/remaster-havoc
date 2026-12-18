@@ -22,6 +22,9 @@ use crate::render::FlyCamera;
 
 /// Radians per count of raw mouse motion.
 const MOUSE_SENSITIVITY: f32 = 0.0022;
+/// Base orbit-camera angular rates (radians/sec) at full Right Stick deflection.
+const STICK_YAW_RATE: f32 = 2.65;
+const STICK_PITCH_RATE: f32 = 1.95;
 /// How long the mouse rests before the camera drifts behind Rayman.
 const RECENTER_AFTER: f32 = 1.2;
 /// How quickly it drifts back (share of the way per second).
@@ -213,12 +216,41 @@ impl Play {
         }
     }
 
+    /// Controller stick camera look (`rx > 0` turns right, `ry > 0` pitches up —
+    /// strictly non-inverted in both third-person orbit and first-person Look Mode).
+    pub fn stick_look(&mut self, rx: f32, ry: f32, dt: f32, sensitivity: f32) {
+        if rx == 0.0 && ry == 0.0 {
+            return;
+        }
+        let scale = sensitivity.clamp(0.4, 2.2) * if self.first_person { 1.0 / self.fp_zoom.sqrt() } else { 1.0 };
+        let pitch_lim = if self.first_person { (-1.2, 1.2) } else { (-1.2, 0.9) };
+        self.yaw -= rx * STICK_YAW_RATE * scale * dt;
+        self.pitch = (self.pitch + ry * STICK_PITCH_RATE * scale * dt).clamp(pitch_lim.0, pitch_lim.1);
+        self.idle = 0.0;
+    }
+
+    /// Snaps the orbit camera directly behind Rayman's current facing (e.g. R3 click).
+    pub fn recenter_behind(&mut self, facing: Vec3) {
+        if !self.first_person {
+            self.yaw = facing.y.atan2(facing.x);
+            self.pitch = -0.25;
+            self.idle = 0.0;
+        }
+    }
+
     /// The mouse wheel moves the orbit camera in and out, or zooms in first-person look mode.
     pub fn zoom(&mut self, wheel: f32) {
         if self.first_person {
             self.fp_zoom = (self.fp_zoom * (1.0 + wheel * 0.004)).clamp(FIRST_PERSON_ZOOM_RANGE.0, FIRST_PERSON_ZOOM_RANGE.1);
         } else {
             self.distance = (self.distance * (1.0 - wheel * 0.002)).clamp(DISTANCE.0, DISTANCE.2);
+        }
+    }
+
+    /// Smooth trigger-driven zoom in first-person look mode (`rate > 0` zooms in, `< 0` zooms out).
+    pub fn zoom_first_person(&mut self, delta: f32) {
+        if self.first_person && delta != 0.0 {
+            self.fp_zoom = (self.fp_zoom * (1.0 + delta)).clamp(FIRST_PERSON_ZOOM_RANGE.0, FIRST_PERSON_ZOOM_RANGE.1);
         }
     }
 
@@ -272,14 +304,28 @@ impl Play {
         let right = forward.cross(Vec3::Z);
         let held = [keys.jump, keys.shoot, keys.strafe, keys.crouch, false, keys.grimace, keys.walk];
         let mut key_set: HashSet<u16> = held.iter().zip(&self.game_keys).filter(|(on, _)| **on).filter_map(|(_, k)| *k).collect();
-        // Minigame menus (`ZHT_BonusInterface`) check `EngineMenu_Enter` (DIK_RETURN = 28 or
-        // pad 0 btn 14 = Jump) and `EngineMenu_CloseSubMenu` (DIK_BACK = 14 or pad 0 btn 12 = Look).
+        // Mirror gameplay actions onto authentic CPA Pad 0 button indices (`fix.lvl`):
+        // 14 = Cross/A (Jump / EngineMenu_Enter), 15 = Square/X (Shoot),
+        // 13 = Circle/B (Grimace / Action_Menu_Annuler), 12 = Triangle/Y (Look / CloseSubMenu),
+        // 16 = L1/LB (Crouch/Roll), 17 = R1/RB (Strafe/Lock-on).
         let mut pad_buttons = HashSet::new();
         if keys.jump {
             pad_buttons.insert(14);
         }
+        if keys.shoot {
+            pad_buttons.insert(15);
+        }
+        if keys.grimace {
+            pad_buttons.insert(13);
+        }
         if keys.look {
             pad_buttons.insert(12);
+        }
+        if keys.crouch {
+            pad_buttons.insert(16);
+        }
+        if keys.strafe {
+            pad_buttons.insert(17);
         }
         if keys.confirm {
             key_set.insert(28);
@@ -417,5 +463,25 @@ mod tests {
         let cam = play.update(0.016, Vec3::ZERO, Vec3::X, false, None, &world);
         // behind (−X) and above the character, looking at it
         assert!(cam.position.x < -4.0 && cam.position.z > LOOK_HEIGHT);
+    }
+
+    #[test]
+    fn controller_stick_look_is_non_inverted_and_recenter_aligns_behind_rayman() {
+        let mut play = Play::new(Vec3::Y, &Controls::default());
+        let world = CollisionWorld::default();
+        let base_yaw = play.yaw;
+        let base_pitch = play.pitch;
+        // Pushing Right Stick right (+X) and up (+Y) must turn right (yaw decreases) and look up (pitch increases)
+        play.stick_look(1.0, 1.0, 0.1, 1.0);
+        assert!(play.yaw < base_yaw - 0.15, "right stick right must turn camera right");
+        assert!(play.pitch > base_pitch + 0.10, "right stick up must pitch camera up (non-inverted)");
+        // Pushing Right Stick down (-Y) must pitch down
+        let high_pitch = play.pitch;
+        play.stick_look(0.0, -1.0, 0.2, 1.0);
+        assert!(play.pitch < high_pitch - 0.20, "right stick down must pitch camera down (non-inverted)");
+        // Recenter snaps cleanly behind Rayman's current facing (-X -> pi)
+        play.recenter_behind(Vec3::NEG_X);
+        let cam = play.update(0.016, Vec3::ZERO, Vec3::NEG_X, false, None, &world);
+        assert!(cam.forward().x < -0.9, "recenter must align camera along Rayman's facing (-X), got {:?}", cam.forward());
     }
 }
