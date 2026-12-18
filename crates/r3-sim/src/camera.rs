@@ -419,19 +419,34 @@ impl World {
         let oda_forced = oda_mind.and_then(|m| m.vars.get(123)).is_some_and(Value::truthy);
 
         if !oda_forced {
+            // Regular corridor waypoint/rail cameras (`ODA_Director.rule[3]` /
+            // `rule[6]`) also put `StdCamer` into `rule[1]` (`UByte_64 == 17`,
+            // `Boolean_29 && Boolean_30`) with `Cam_ForcePosition` only (never
+            // forcing target) and flicker `ODA_Director.Boolean_123` off at
+            // waypoint boundaries (e.g. `Wood_50` tunnel & exit hill). Never let
+            // them hijack free orbit when no boss is active nearby.
+            let oda_in_corridor = oda_mind
+                .and_then(|m| m.rule)
+                .and_then(|r| self.ai.behavior_ref(r))
+                .is_some_and(|b| !b.reflex && matches!(b.index, 3 | 6));
+            let has_boss = self.has_active_boss();
+            if oda_in_corridor && !has_boss {
+                return false;
+            }
+            let both_forced = self.camera.forced_position_active && self.camera.forced_target_active;
             if let Some(cam_id) = self.find("StdCamer") {
                 if let Some(mind) = self.actors[cam_id].mind.as_ref() {
                     let cam_mode = mind.vars.get(64).map_or(0, Value::int);
                     let b25 = mind.vars.get(25).is_some_and(Value::truthy);
                     let b29 = mind.vars.get(29).is_some_and(Value::truthy);
                     let b30 = mind.vars.get(30).is_some_and(Value::truthy);
-                    if cam_mode == 17 && self.camera.is_forced() {
+                    if cam_mode == 17 && (both_forced || (self.camera.is_forced() && has_boss)) {
                         return true;
                     }
-                    if b29 && b30 && (self.camera.is_forced() || self.has_active_boss()) {
+                    if b29 && b30 && (both_forced || has_boss) {
                         return true;
                     }
-                    if b25 && self.camera.forced_position_active && self.camera.forced_target_active {
+                    if b25 && both_forced {
                         return true;
                     }
                 }
@@ -684,11 +699,33 @@ impl World {
         let skip_collision_ray = (p.flags & (cam_flags::NO_OBSTACLE | cam_flags::NO_VISIBILITY)) != 0
             || p.forced_position.is_some()
             || p.forced_target.is_some();
+        let lift_above_ground = |collision: &crate::collide::CollisionWorld, pos: &mut Vec3| {
+            if let Some(hit) = collision.ray_where(
+                *pos + Vec3::Z * 1.6,
+                *pos - Vec3::Z * 0.6,
+                true,
+                |f| f & (r3_data::level::collision::flags::NO_COLLISION | r3_data::level::collision::flags::WATER) == 0,
+            ) {
+                if hit.normal.z > 0.55
+                    && hit.point.z > pos.z - 0.45
+                    && hit.point.z <= desired_target.z + 2.5
+                {
+                    pos.z = pos.z.max(hit.point.z + 0.55);
+                }
+            }
+        };
+        let keep_above_ground = !self.cinemascope && self.cine.active_camera.is_none();
         if !skip_collision_ray {
             if let Some(hit) = self.collision.ray(desired_target, desired_pos, true) {
                 let dir = (desired_pos - desired_target).normalize_or_zero();
                 desired_pos = desired_target + dir * (hit.distance - 0.35).max(0.4);
             }
+        } else if keep_above_ground {
+            // Even when `NO_VISIBILITY` / `Cam_ForcePosition` skips the target->cam
+            // wall ray, keep non-cutscene gameplay cameras clear of solid ground
+            // directly overhead (e.g. sloped hill waypoints like `Wood_50`'s exit
+            // corridor forcing `z = 1.83` underneath ground at `z = 1.98..2.20`).
+            lift_above_ground(&self.collision, &mut desired_pos);
         }
 
         if !self.camera.updated {
@@ -712,6 +749,9 @@ impl World {
                     self.camera.position += diff.normalize() * max_move;
                 }
             }
+        }
+        if skip_collision_ray && keep_above_ground {
+            lift_above_ground(&self.collision, &mut self.camera.position);
         }
         self.camera.forced_position_active = p.forced_position.is_some();
         self.camera.forced_target_active = p.forced_target.is_some();
@@ -1182,5 +1222,81 @@ mod tests {
             prev_cam = cur_cam;
         }
         assert!(max_jump < 3.0, "orbiting Céloche must never teleport the camera (max_jump={max_jump:.2}u)");
+    }
+
+    #[test]
+    fn wood_50_exit_hill_keeps_orbit_camera_and_stays_above_ground() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = r3_data::level::Level::load(&dir, "wood_50").unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+        let mut world = World::new(&level, ai, &chars);
+        for tick in 0..2400 {
+            world.set_sound_playback_status(false, false);
+            world.step(1.0 / 60.0);
+            if tick > 30 && !world.cinemascope && world.cine.active_camera.is_none() {
+                break;
+            }
+        }
+        let ray = world.find("Rayman").unwrap();
+        for pos in [
+            Vec3::new(-80.1, 24.0, 2.72),
+            Vec3::new(-81.4, 24.1, 2.72),
+            Vec3::new(-76.9, 23.8, 2.72),
+        ] {
+            world.actors[ray].set_position(pos);
+            world.actors[ray].prev_transform = world.actors[ray].transform;
+            world.sync_camera(Vec3::new(-73.5, 23.5, 4.5), (pos - Vec3::new(-73.5, 23.5, 4.5)).normalize());
+            for _ in 0..60 {
+                world.step(1.0 / 60.0);
+                // Even if `ODA_Director.Boolean_123` flickers off while `StdCamer`
+                // stays in `rule[1]` (`UByte_64 == 17`), the non-boss exit corridor
+                // must never hijack the free orbit camera.
+                assert!(
+                    !world.is_boss_camera_active(),
+                    "Wood_50 exit hill at {pos:?} must not trigger boss camera"
+                );
+                assert!(
+                    !world.is_camera_scripted(),
+                    "Wood_50 exit hill at {pos:?} must keep free orbit camera"
+                );
+                // And `StdCamer` itself must stay strictly above the hillside ground.
+                if let Some((cam_pos, _, _)) = world.camera_view() {
+                    if let Some(hit) = world.collision.ray_where(
+                        cam_pos + Vec3::Z * 1.6,
+                        cam_pos - Vec3::Z * 0.6,
+                        true,
+                        |f| f & (r3_data::level::collision::flags::NO_COLLISION | r3_data::level::collision::flags::WATER) == 0,
+                    ) {
+                        if hit.normal.z > 0.55 {
+                            assert!(
+                                cam_pos.z >= hit.point.z + 0.45,
+                                "StdCamer sank underground at {cam_pos:.2} (ground={:.2})",
+                                hit.point.z,
+                            );
+                        }
+                    }
+                }
+            }
+            // Simulate `ODA_Director.Boolean_123` turning off for a frame while
+            // `StdCamer` still holds `UByte_64 == 17` and `forced_position`.
+            if let Some(oda) = world.find("ODA_Director") {
+                if let Some(mind) = world.actors[oda].mind.as_mut() {
+                    if let Some(v) = mind.vars.get_mut(123) {
+                        *v = Value::Bool(false);
+                    }
+                }
+            }
+            assert!(
+                !world.is_boss_camera_active() && !world.is_camera_scripted(),
+                "transient Boolean_123=false on Wood_50 exit hill must not hijack orbit camera"
+            );
+        }
     }
 }

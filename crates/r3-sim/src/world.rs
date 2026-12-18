@@ -1682,9 +1682,10 @@ impl World {
             }
         }
         if frozen_by.is_none() {
+            self.fix_mastercag_squish_recovery();
             // Improve player-controlled Stomper (`Wood_50` `LAU_mMastercagSnipe`)
             // turning radius ("Wendekreis"): `rule[23]` restricts turns to one-foot
-            // half-stride windows with sluggish 0.96 smoothing. Allow crisp turning
+            // half-stride windows with sluggish 0.96 smoothing. Allow smooth turning
             // toward the stick throughout player-controlled movement rules (`19/23/27`).
             if self.pad.force > 10.0 {
                 let dir = Vec3::new(self.pad.global.x, self.pad.global.y, 0.0);
@@ -1704,10 +1705,21 @@ impl World {
                                 .and_then(|r| self.ai.behavior_ref(r))
                                 .is_some_and(|b| !b.reflex && matches!(b.index, 19 | 23 | 27))
                         {
+                            // Bridge the off-foot half-stride (`!Boolean_35`) so the
+                            // contraption keeps a tight, predictable turning circle
+                            // without stacking extra spin on top of `rule[23]`'s own
+                            // stride-window `TemporalVectorCombination` turn.
+                            let stride_turn_active = self.actors[a]
+                                .mind
+                                .as_ref()
+                                .and_then(|m| m.vars.get(35))
+                                .is_some_and(Value::truthy);
+                            let stick_mag = (self.pad.force / 100.0).clamp(0.0, 1.0);
+                            let rate = if stride_turn_active { 0.40 } else { 1.55 };
                             self.actors[a].transform = crate::dynamics::turn_toward(
                                 self.actors[a].transform,
                                 dir,
-                                3.6 * dt,
+                                rate * stick_mag * dt,
                             );
                         }
                     }
@@ -1718,6 +1730,7 @@ impl World {
             for a in 0..self.actors.len() {
                 self.move_actor(a, dt);
             }
+            self.ground_mastercag_feet(dt);
             self.update_sector_audio();
             self.apply_cine_camera();
             self.separate_bodies();
@@ -1763,6 +1776,148 @@ impl World {
         self.held_now = self.controls.validated(&self.input, &self.input_before, &self.held_before);
         self.input_before = self.input.clone();
         self.sync_global_progression_to_save();
+    }
+
+    /// Guard against `Wood_50` `LAU_mMastercagSnipe.rule[17]` leaving `Rayman`
+    /// stranded with `NO_AI` (bit 17) when exiting its stomp-finisher sequence
+    /// via `rule[7]` (blue switch triggered), `rule[9]`, or `rule[6]` (only
+    /// the `rule[14]` taunt branch clears `Boolean_49` and `MainActor` bit 17).
+    /// Also stops uncontrolled `state174` drift while `NO_AI` holds Rayman
+    /// under Master Kaag's foot and lets Jump-mashing (`Action_Sauter`) count
+    /// toward `YLT_RaymanModel.rule[12]`'s `Int_186` squish recovery.
+    fn fix_mastercag_squish_recovery(&mut self) {
+        let Some(main) = self.main_actor else { return };
+        let ray_squished = self.actors[main]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| self.ai.behavior_ref(r))
+            .is_some_and(|b| !b.reflex && b.index == 12);
+        let Some(mc) = self.actors.iter().position(|a| {
+            a.active && a.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("LAU_mMastercagSnipe"))
+        }) else {
+            return;
+        };
+        let mc_rule = self.actors[mc]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| self.ai.behavior_ref(r))
+            .filter(|b| !b.reflex)
+            .map(|b| b.index);
+        // Phase-1 active rules outside the 2-hop stomp finisher (`rule[10/17/22]`)
+        // and outside Phase-2 cockpit riding (`rule[12/18/19/20/23..27/30/31/33]`).
+        let phase1_non_stomp = matches!(mc_rule, Some(2 | 5 | 6 | 7 | 9 | 13 | 14 | 16 | 21 | 28 | 29));
+        if phase1_non_stomp {
+            if let Some(mind) = self.actors[mc].mind.as_mut() {
+                if mind.vars.get(49).is_some_and(Value::truthy) {
+                    mind.vars[49] = Value::Bool(false);
+                }
+            }
+            if ray_squished && (self.actors[main].custom_bits & custom_bits::NO_AI != 0) {
+                self.actors[main].custom_bits &= !custom_bits::NO_AI;
+            }
+        }
+        // While Master Kaag legitimately holds `NO_AI` on squished Rayman during
+        // `rule[10/17/22]`, prevent `state174` animation root motion from blindly
+        // gliding Rayman away without steering and count Jump taps (`Int_186`) so
+        // recovery triggers promptly once the stomp finishes.
+        if ray_squished && (self.actors[main].custom_bits & custom_bits::NO_AI != 0) {
+            self.actors[main].speed.x = 0.0;
+            self.actors[main].speed.y = 0.0;
+            if let Some(anim) = &mut self.actors[main].motion.animated {
+                anim.x = 0.0;
+                anim.y = 0.0;
+            }
+            let jump_tapped = self.controls.find("Action_Sauter").is_some_and(|p| {
+                self.held_now.contains(&p) && !self.held_before.contains(&p)
+            });
+            if jump_tapped {
+                if let Some(mind) = self.actors[main].mind.as_mut() {
+                    if let Some(slot) = mind.vars.get_mut(186) {
+                        *slot = Value::Int(slot.int() + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keep `Wood_50`'s Master Kaag contraption (`LAU_mMastercagSnipe`) feet
+    /// flush on the arena floor instead of clipping through it.
+    ///
+    /// Two mechanisms otherwise push its boots underground:
+    /// 1. Walk states (`state12/15/16/26`, `mech = 0x2825`) enable `GRAVITY`
+    ///    while `macro@lvl:0x151dfc` moves ZDM `sphere[0]` up with `Module(0x5)`
+    ///    (`+5.6u` when Foot 1 lifts!). Since `dynamics::Move` only resolves
+    ///    `body.spheres[0]`, gravity drops the contraption into the floor while
+    ///    Foot 2 is planted, and even with both feet down `sphere[0].z - radius`
+    ///    sits `0.29u` above the boot soles.
+    /// 2. The arena floor rises up to `0.8u` around its perimeter relative to
+    ///    center `Float_134`, while non-gravity states pin root Z to `Float_134`.
+    fn ground_mastercag_feet(&mut self, dt: f32) {
+        const BOOT_SOLE_BELOW_ANKLE: f32 = 2.05;
+        let Some(mc) = self.actors.iter().position(|a| {
+            a.active
+                && a.cine_anim.is_none()
+                && a.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("LAU_mMastercagSnipe"))
+        }) else {
+            return;
+        };
+        let mc_rule = self.actors[mc]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| self.ai.behavior_ref(r))
+            .filter(|b| !b.reflex)
+            .map(|b| b.index);
+        // Skip intro/defeat/flight cutscenes where the contraption is lifted or falling.
+        if matches!(mc_rule, Some(0..=4 | 11 | 12 | 15 | 25 | 26 | 33 | 34)) {
+            return;
+        }
+        let root_z = self.actors[mc].position().z;
+        let foot5 = self.channel_transform(mc, 5).map(|m| m.w_axis.truncate());
+        let foot6 = self.channel_transform(mc, 6).map(|m| m.w_axis.truncate());
+        let mut max_penetration = 0.0f32;
+        let mut min_clearance = f32::INFINITY;
+        let mut probed = false;
+        for foot in [foot5, foot6].into_iter().flatten() {
+            let sole_z = foot.z - BOOT_SOLE_BELOW_ANKLE;
+            let probe_top = root_z + 1.35;
+            let probe_bot = (sole_z - 3.0).min(root_z - 3.5);
+            if let Some(hit) = self.collision.ray_where(
+                Vec3::new(foot.x, foot.y, probe_top),
+                Vec3::new(foot.x, foot.y, probe_bot),
+                true,
+                |f| f & (r3_data::level::collision::flags::NO_COLLISION | r3_data::level::collision::flags::WATER) == 0,
+            ) {
+                if hit.normal.z > 0.70 && hit.point.z <= root_z + 1.35 && hit.point.z >= root_z - 2.0 {
+                    probed = true;
+                    let pen = hit.point.z - sole_z;
+                    if pen > max_penetration {
+                        max_penetration = pen;
+                    }
+                    min_clearance = min_clearance.min(sole_z - hit.point.z);
+                }
+            }
+        }
+        if !probed {
+            return;
+        }
+        if max_penetration > 0.002 {
+            self.actors[mc].transform.w_axis.z += max_penetration;
+            if self.actors[mc].speed.z < 0.0 {
+                self.actors[mc].speed.z = 0.0;
+            }
+            self.actors[mc].motion.on_ground = true;
+        } else if min_clearance > 0.03
+            && !matches!(mc_rule, Some(9 | 10 | 22 | 24))
+            && self.actors[mc].speed.z <= 0.05
+        {
+            // Gently settle back onto lower terrain (e.g. stepping down from an
+            // outer dirt rise back to the central hatch) without snapping jumps.
+            let drop = min_clearance.min(10.0 * dt);
+            self.actors[mc].transform.w_axis.z -= drop;
+        }
     }
 
     /// Persist cage-freed counts and completed 6-cage max-HP extensions from

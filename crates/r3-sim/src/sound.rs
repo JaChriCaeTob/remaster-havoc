@@ -108,10 +108,13 @@ pub struct SoundState {
     last_voice_event: Option<u32>,
     /// DARE bank metadata supplied by the host audio engine on level load:
     /// `Stop_*` event IDs (never clobber `current_music`/`current_ambiance`),
-    /// `Play_A*` ambiance event IDs, and `Play_MJ_*` jingle event IDs.
+    /// `Play_A*` ambiance event IDs, `Play_MJ_*` jingle event IDs, and
+    /// `Play_VD_*`/`Play_VDr_*` dialogue event IDs (promoted to `Voice` even
+    /// when scripts invoke `SND_SendSoundRequest`).
     stop_events: HashSet<u32>,
     ambiance_events: HashSet<u32>,
     jingle_events: HashSet<u32>,
+    dialogue_events: HashSet<u32>,
     /// Initial music/ambiance event from the level header, emitted on first tick.
     pub(crate) pending_initial_sound: Option<u32>,
     pending: Vec<SoundCommand>,
@@ -148,6 +151,7 @@ impl Default for SoundState {
             stop_events: HashSet::new(),
             ambiance_events: HashSet::new(),
             jingle_events: HashSet::new(),
+            dialogue_events: HashSet::new(),
             pending_initial_sound: None,
             pending: Vec::new(),
             events_emitted: 0,
@@ -242,17 +246,20 @@ impl SoundState {
     }
 
     /// Supply DARE bank metadata so `Stop_*` events never overwrite
-    /// `current_music`/`current_ambiance` and level/sector/cutscene theme
-    /// events route to the right bus (`Ambiance` vs `Jingle` vs `Music`).
+    /// `current_music`/`current_ambiance`, level/sector/cutscene theme events
+    /// route to the right bus (`Ambiance` vs `Jingle` vs `Music`), and
+    /// `Play_VD_*`/`Play_VDr_*` dialogue events route onto the `Voice` bus.
     pub fn set_bank_info(
         &mut self,
         stop_events: HashSet<u32>,
         ambiance_events: HashSet<u32>,
         jingle_events: HashSet<u32>,
+        dialogue_events: HashSet<u32>,
     ) {
         self.stop_events = stop_events;
         self.ambiance_events = ambiance_events;
         self.jingle_events = jingle_events;
+        self.dialogue_events = dialogue_events;
     }
 
     /// Emit a level-header, sector-transition, or cutscene theme event on its
@@ -279,6 +286,11 @@ impl SoundState {
         if !is_valid_event_id(event_id) {
             return 0;
         }
+        let category = if category == SoundCategory::Sound && self.dialogue_events.contains(&event_id) {
+            SoundCategory::Voice
+        } else {
+            category
+        };
         let handle = self.alloc_handle();
         let is_stop = self.stop_events.contains(&event_id);
         if !is_stop {
@@ -382,16 +394,19 @@ impl World {
         self.sound.set_playback_state(voice_playing, music_playing, active_events, active_handles);
     }
 
-    /// Supply DARE bank metadata (`Stop_*`, ambiance, and jingle event IDs)
-    /// once on level load so `Stop_*` events never clobber `current_music` /
-    /// `current_ambiance` and level/sector/cutscene themes route to the right bus.
+    /// Supply DARE bank metadata (`Stop_*`, ambiance, jingle, and dialogue event
+    /// IDs) once on level load so `Stop_*` events never clobber `current_music`
+    /// / `current_ambiance`, level/sector/cutscene themes route to the right
+    /// bus, and `Play_VD_*` dialogue events fired via `SND_SendSoundRequest`
+    /// route onto `SoundCategory::Voice`.
     pub fn set_sound_bank_info(
         &mut self,
         stop_events: HashSet<u32>,
         ambiance_events: HashSet<u32>,
         jingle_events: HashSet<u32>,
+        dialogue_events: HashSet<u32>,
     ) {
-        self.sound.set_bank_info(stop_events, ambiance_events, jingle_events);
+        self.sound.set_bank_info(stop_events, ambiance_events, jingle_events, dialogue_events);
     }
 
     pub(crate) fn sound_condition(&self, name: &str, args: &[Value]) -> Option<bool> {

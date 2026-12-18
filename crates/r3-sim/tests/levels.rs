@@ -2964,8 +2964,9 @@ fn wood_50_boss_rocket_hitbox_stomper_qol_and_wave2_progression() {
         cur_rule_idx(&world, mgr)
     );
 
-    // 4. Verify player-controlled Stomper turns crisply (tightened "Wendekreis")
-    //    even on a 180° reversal!
+    // 4. Verify player-controlled Stomper turns smoothly & controllably
+    //    (improved "Wendekreis" without twitchy overspinning): a 180° reversal
+    //    must NOT snap past 120° in 0.5s, yet completes cleanly within ~2s.
     let boss_model = world.actors[boss].mind.as_ref().unwrap().model;
     let walk_rule = ai.models[&boss_model].rules[23].at;
     world.change_comport(boss, Some(Some(walk_rule)), None);
@@ -2973,13 +2974,22 @@ fn wood_50_boss_rocket_hitbox_stomper_qol_and_wave2_progression() {
     let target_dir = -init_dir; // full 180° reversal
     world.input.stick = [0.0, 1.0];
     world.input.world_stick = target_dir.extend(0.0);
-    for _ in 0..60 {
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+    }
+    let mid_dir = world.actors[boss].sighting().truncate().normalize();
+    let mid_deg = init_dir.dot(mid_dir).clamp(-1.0, 1.0).acos().to_degrees();
+    assert!(
+        (25.0..=110.0).contains(&mid_deg),
+        "Player-controlled Stomper 0.5s turn should feel weighty and controllable, got {mid_deg:.1}°"
+    );
+    for _ in 0..105 {
         world.step(1.0 / 60.0);
     }
     let after_dir = world.actors[boss].sighting().truncate().normalize();
     assert!(
         after_dir.dot(target_dir) > 0.9,
-        "Player-controlled Stomper must complete a 180° reversal within 1s (dot={:.2})",
+        "Player-controlled Stomper must complete a 180° reversal within ~2.2s (dot={:.2})",
         after_dir.dot(target_dir)
     );
 }

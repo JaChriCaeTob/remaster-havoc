@@ -401,18 +401,7 @@ impl World {
                 Value::Float(f(0) * k + f(2) * (1.0 - k))
             }
             "TemporalVectorCombination" => {
-                // Tighten player-controlled Stomper (`LAU_mMastercagSnipe`)
-                // turning radius ("Wendekreis") from sluggish 0.96 -> 0.72.
-                let mut factor = f(1).clamp(0.0, 1.0);
-                if factor > 0.85
-                    && self.actors[me]
-                        .model
-                        .as_deref()
-                        .is_some_and(|m| m.eq_ignore_ascii_case("LAU_mMastercagSnipe"))
-                {
-                    factor = factor.min(0.72);
-                }
-                let k = factor.powf(self.clock.delta_ms as f32 / (1000.0 / 60.0));
+                let k = f(1).clamp(0.0, 1.0).powf(self.clock.delta_ms as f32 / (1000.0 / 60.0));
                 Value::Vector(arg(0).vector() * k + arg(2).vector() * (1.0 - k))
             }
             "VectorCombination" => Value::Vector(arg(0).vector() * f(1) + arg(2).vector() * (1.0 - f(1))),

@@ -272,6 +272,26 @@ impl SoundBank {
             .collect()
     }
 
+    /// All `Play_VD_*` / `Play_VDr_*` voice dialogue event IDs in this bank
+    /// (Ubisoft DARE's *Voix Dialogue* prefix, distinct from `Play_VO_*` /
+    /// `Play_VOr_*` short character effort grunts). Scripts such as `Wood_50`'s
+    /// stage-2 announcer (`LAU_mGestionSnipers_Wood50`) fire `Play_VD_*` via
+    /// `SND_SendSoundRequest` while gating on `!SND_IsVoicePlaying()`, so
+    /// routing these onto the `Voice` bus keeps `SND_IsVoicePlaying()` accurate
+    /// and prevents overlapping dialogue lines.
+    pub fn dialogue_event_ids(&self) -> std::collections::HashSet<u32> {
+        self.events
+            .iter()
+            .filter_map(|(&id, ev)| {
+                let n = ev.name.as_bytes();
+                let is_dialogue = ev.action == EventAction::Play
+                    && ((n.len() >= 8 && n[..8].eq_ignore_ascii_case(b"play_vd_"))
+                        || (n.len() >= 9 && n[..9].eq_ignore_ascii_case(b"play_vdr_")));
+                is_dialogue.then_some(id)
+            })
+            .collect()
+    }
+
     /// Parse and merge an `.HXC` file into this bank. Returns the number of
     /// directory records parsed.
     pub fn merge_hxc_file(&mut self, path: &Path) -> Result<usize> {

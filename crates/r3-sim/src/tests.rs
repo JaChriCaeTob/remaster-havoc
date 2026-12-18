@@ -2271,3 +2271,240 @@ fn custom_bit_18_destroys_actor_on_anim_end_and_spawns_swamp_83_grapple_hook() {
     assert!(!sw.actors[cagg].active, "FRG_Caggarde_A must die via KILL_ON_ANIM_END after state12 finishes");
     assert!(sw.actors[lum].visible(), "FRG_LumGrappin_C LockJaw flying hook must appear after FRG_Caggarde_A dies");
 }
+
+#[test]
+fn wood_50_squished_rayman_never_loses_controls_after_stomp() {
+    let Some(dir) = std::env::var_os("R3_DATA")
+        .map(std::path::PathBuf::from)
+        .or_else(r3_data::install::guess)
+        .and_then(|d| r3_data::install::data_dir(&d))
+    else {
+        return;
+    };
+    let level = r3_data::level::Level::load(&dir, "wood_50").unwrap();
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+    let mut w = World::new(&level, ai.clone(), &chars);
+    for tick in 0..2400 {
+        w.set_sound_playback_status(false, false);
+        w.step(1.0 / 60.0);
+        if tick > 30 && !w.cinemascope && w.cine.active_camera.is_none() {
+            break;
+        }
+    }
+    let ray = w.find("Rayman").unwrap();
+    let mc = w.find("LAU_mMastercagSnipe_I1").unwrap();
+    let ray_model = w.actors[ray].mind.as_ref().unwrap().model;
+    let mc_model = w.actors[mc].mind.as_ref().unwrap().model;
+    let rule12 = ai.model(ray_model).unwrap().rules[12].at;
+    let reflex9 = ai.model(ray_model).unwrap().reflexes[9].at;
+    let mc_rule17 = ai.model(mc_model).unwrap().rules[17].at;
+    let mc_rule7 = ai.model(mc_model).unwrap().rules[7].at;
+
+    // Put Rayman into squished `rule[12]` with `state174` (walk) and `NO_AI`
+    // while Master Kaag is in `rule[17]` (`Boolean_49 = true`), reproducing
+    // Master Kaag's stomp finisher.
+    w.actors[ray].set_position(Vec3::new(12.0, -1.8, -3.0));
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    if let Some(st174) = chars
+        .characters
+        .iter()
+        .find(|c| c.node == w.actors[ray].node)
+        .and_then(|c| c.states.values().find(|s| s.index == 174))
+        .map(|s| s.at)
+    {
+        w.actors[ray].state = Some(st174);
+    }
+    if let Some(m) = w.actors[ray].mind.as_mut() {
+        m.rule = Some(rule12);
+        m.reflex = Some(reflex9);
+        if let Some(v) = m.vars.get_mut(174) {
+            *v = Value::Int(w.clock.time_ms as i32);
+        }
+        if let Some(v) = m.vars.get_mut(186) {
+            *v = Value::Int(0);
+        }
+    }
+    w.actors[ray].custom_bits |= crate::world::custom_bits::NO_AI;
+    if let Some(m) = w.actors[mc].mind.as_mut() {
+        m.rule = Some(mc_rule17);
+        if let Some(v) = m.vars.get_mut(49) {
+            *v = Value::Bool(true);
+        }
+    }
+
+    // While `NO_AI` holds Rayman during `rule[17]`, he must NOT drift blindly
+    // away in `state174`, AND Jump presses must still count toward `Int_186`.
+    let start_pos = w.actors[ray].position();
+    let jump_key = w.controls.key_for("Action_Sauter").expect("Action_Sauter key");
+    for i in 0..10 {
+        w.input.keys.clear();
+        if i % 2 == 0 {
+            w.input.keys.insert(jump_key);
+        }
+        w.step(1.0 / 60.0);
+    }
+    let drift = (w.actors[ray].position() - start_pos).truncate().length();
+    assert!(drift < 0.25, "squished Rayman under NO_AI must not drift blindly (drift={drift:.2}u)");
+    let taps = w.actors[ray].mind.as_ref().unwrap().vars.get(186).map_or(0, Value::int);
+    assert!(taps >= 4, "Jump taps during NO_AI squish must count toward Int_186 (got {taps})");
+
+    // When Master Kaag exits `rule[17]` via `rule[7]` (the blue-switch branch
+    // that forgets to clear `Boolean_49` and `MainActor` bit 17!), Rayman's
+    // `NO_AI` and `Boolean_49` must clear immediately so he recovers right away.
+    w.input.keys.clear();
+    if let Some(m) = w.actors[mc].mind.as_mut() {
+        m.rule = Some(mc_rule7);
+    }
+    w.step(1.0 / 60.0);
+    assert_eq!(
+        w.actors[ray].custom_bits & crate::world::custom_bits::NO_AI,
+        0,
+        "Rayman NO_AI must clear immediately once Master Kaag leaves stomp rule[10/17/22]"
+    );
+    assert!(
+        !w.actors[mc].mind.as_ref().unwrap().vars.get(49).is_some_and(Value::truthy),
+        "Master Kaag Boolean_49 must clear when leaving stomp rule[10/17/22]"
+    );
+    // Tap Jump once more: with `Int_186 >= 4` already accumulated, Rayman pops right back to `rule[1]`.
+    w.input.keys.insert(jump_key);
+    w.step(1.0 / 60.0);
+    w.input.keys.clear();
+    w.step(1.0 / 60.0);
+    let final_rule = w.actors[ray]
+        .mind
+        .as_ref()
+        .and_then(|m| m.rule)
+        .and_then(|r| ai.behavior_ref(r))
+        .map(|b| b.index);
+    assert_eq!(final_rule, Some(1), "Rayman must promptly recover from squish rule[12] to rule[1]");
+}
+
+#[test]
+fn wood_50_announcer_dialogue_routes_to_voice_and_prevents_overlap() {
+    let Some(dir) = std::env::var_os("R3_DATA")
+        .map(std::path::PathBuf::from)
+        .or_else(r3_data::install::guess)
+        .and_then(|d| r3_data::install::data_dir(&d))
+    else {
+        return;
+    };
+    let bank = r3_data::sound::SoundBank::load_for_level(&dir, "wood_50").unwrap();
+    let dialogue = bank.dialogue_event_ids();
+    // Wood_50 stage-2 Teensie sports announcer lines (`Play_VD_WO50_PtzS_*`) must be classified as dialogue.
+    for ev in [0x0051_0007_u32, 0x0051_0009, 0x0051_000a, 0x0051_0011, 0x0051_005a] {
+        assert!(dialogue.contains(&ev), "expected announcer line {ev:#x} in dialogue_event_ids");
+    }
+    // Short vocalization grunts (`Play_VOr_RmAttack01`) and SFX must stay on the Sound bus.
+    assert!(!dialogue.contains(&0x000d_0006), "Play_VOr_RmAttack01 grunt must not be classified as Voice dialogue");
+    assert!(!dialogue.contains(&0x002a_00cf), "Play_BDr_LogoOn01 switch SFX must not be classified as Voice dialogue");
+
+    let level = r3_data::level::Level::load(&dir, "wood_50").unwrap();
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+    let mut w = World::new(&level, ai, &chars);
+    w.set_sound_bank_info(
+        bank.stop_event_ids(),
+        bank.ambiance_event_ids(),
+        bank.jingle_event_ids(),
+        dialogue,
+    );
+    let _ = w.take_sound_commands();
+    let stdcam = w.find("StdCamer").unwrap();
+    assert!(!w.sound.is_voice_playing());
+    // Firing `Play_VD_WO50_PtzS_02_01` via `SND_SendSoundRequest` (as `LAU_mGestionSnipers_Wood50` does)
+    // must route onto `SoundCategory::Voice` and immediately set `SND_IsVoicePlaying() == true`.
+    assert!(w.sound_procedure("SND_SendSoundRequest", &[Value::Int(0x0051_0007)], stdcam));
+    assert!(w.sound.is_voice_playing(), "SND_IsVoicePlaying() must become true immediately for Play_VD_* announcer line");
+    let cmds = w.take_sound_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(c, crate::SoundCommand::Play { category: crate::SoundCategory::Voice, event_id: 0x0051_0007, .. })),
+        "expected announcer line to emit on SoundCategory::Voice, got {cmds:?}"
+    );
+}
+
+#[test]
+fn wood_50_mastercag_turn_rate_and_foot_grounding() {
+    let Some(dir) = std::env::var_os("R3_DATA")
+        .map(std::path::PathBuf::from)
+        .or_else(r3_data::install::guess)
+        .and_then(|d| r3_data::install::data_dir(&d))
+    else {
+        return;
+    };
+    let level = r3_data::level::Level::load(&dir, "wood_50").unwrap();
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+    let mut w = World::new(&level, ai.clone(), &chars);
+    for tick in 0..2400 {
+        w.set_sound_playback_status(false, false);
+        w.step(1.0 / 60.0);
+        if tick > 30 && !w.cinemascope && w.cine.active_camera.is_none() {
+            break;
+        }
+    }
+    let mc = w.find("LAU_mMastercagSnipe_I1").unwrap();
+    let mc_model = w.actors[mc].mind.as_ref().unwrap().model;
+    let rule23 = ai.model(mc_model).unwrap().rules[23].at;
+    let st26 = chars
+        .characters
+        .iter()
+        .find(|c| c.node == w.actors[mc].node)
+        .and_then(|c| c.states.values().find(|s| s.index == 26))
+        .unwrap()
+        .at;
+
+    // Activate Phase 2 wave manager (`Perso_8` custom bit 17 = 0, just as `rule[25]` does)
+    // so `macro@lvl:0x151e04()` does not immediately end Phase 2 on tick 1.
+    if let Some(gs) = w.find("LAU_mGestionSnipers_GestionCRS") {
+        w.actors[gs].custom_bits &= !crate::world::custom_bits::NO_AI;
+    }
+    // Place Master Kaag on the arena floor in player-controlled walk (`rule[23]`, `state26`, `mech = 0x2825` GRAVITY).
+    w.actors[mc].set_position(Vec3::new(15.0, 8.0, -3.10));
+    w.actors[mc].prev_transform = w.actors[mc].transform;
+    w.actors[mc].state = Some(st26);
+    w.actors[mc].frame = 0.0;
+    if let Some(m) = w.actors[mc].mind.as_mut() {
+        m.rule = Some(rule23);
+    }
+
+    // Hold full right stick (90 deg right of current facing) for 0.5s (30 ticks):
+    // turning should be smooth & controllable (~35-75 deg in 0.5s, never >110 deg twitchy spin),
+    // and neither foot sole may sink below the arena floor during the lifted-foot walk cycle.
+    let init_fwd = w.actors[mc].sighting().truncate().normalize_or(Vec3::Y.truncate());
+    let right_dir = Vec3::new(init_fwd.y, -init_fwd.x, 0.0);
+    w.input.stick = [1.0, 0.0];
+    w.input.world_stick = right_dir;
+
+    let mut worst_clip = 0.0f32;
+    for _ in 0..30 {
+        w.step(1.0 / 60.0);
+        let root_z = w.actors[mc].position().z;
+        for ch in [5_i16, 6_i16] {
+            if let Some(m) = w.channel_transform(mc, ch) {
+                let foot = m.w_axis.truncate();
+                let sole_z = foot.z - 2.05;
+                if let Some(hit) = w.collision.ray_where(
+                    Vec3::new(foot.x, foot.y, root_z + 1.35),
+                    Vec3::new(foot.x, foot.y, root_z - 3.5),
+                    true,
+                    |f| f & (r3_data::level::collision::flags::NO_COLLISION | r3_data::level::collision::flags::WATER) == 0,
+                ) {
+                    if hit.normal.z > 0.70 && hit.point.z <= root_z + 1.35 {
+                        worst_clip = worst_clip.max(hit.point.z - sole_z);
+                    }
+                }
+            }
+        }
+    }
+    let end_fwd = w.actors[mc].sighting().truncate().normalize_or(Vec3::Y.truncate());
+    let turned_deg = init_fwd.dot(end_fwd).clamp(-1.0, 1.0).acos().to_degrees();
+    assert!(
+        (25.0..=85.0).contains(&turned_deg),
+        "Master Kaag 0.5s full-stick turn should be controllable (~35-70 deg), got {turned_deg:.1} deg"
+    );
+    assert!(
+        worst_clip < 0.06,
+        "Master Kaag feet must not clip through the arena floor during state26 walk (worst_clip={worst_clip:.3}u)"
+    );
+}

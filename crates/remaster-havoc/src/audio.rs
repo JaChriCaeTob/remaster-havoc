@@ -325,6 +325,7 @@ enum MixerOp {
     UpdateFrame {
         listener_pos: Vec3,
         listener_right: Vec3,
+        player_pos: Option<Vec3>,
         fast_forward: bool,
         actor_positions: Vec<(ActorId, Vec3)>,
     },
@@ -335,6 +336,10 @@ struct MixerState {
     voices: Vec<Voice>,
     listener_pos: Vec3,
     listener_right: Vec3,
+    /// Player world position (`Rayman` / main actor), used alongside
+    /// `listener_pos` for 3D distance rolloff so fixed overhead boss cameras
+    /// (50+ units away, e.g. `Wood_50`) still hear arena SFX near Rayman clearly.
+    player_pos: Option<Vec3>,
     /// Per-category script volumes (`0.0..=1.0`): `[Sound, Voice, Music, Ambiance, Menu]`.
     script_volumes: [f32; 5],
     script_volume_targets: [f32; 5],
@@ -365,6 +370,7 @@ impl MixerState {
             voices: Vec::with_capacity(MAX_VOICES),
             listener_pos: Vec3::ZERO,
             listener_right: Vec3::X,
+            player_pos: None,
             script_volumes: [1.0; 5],
             script_volume_targets: [1.0; 5],
             script_volume_rates: [0.0; 5],
@@ -479,6 +485,7 @@ impl MixerState {
             MixerOp::UpdateFrame {
                 listener_pos,
                 listener_right,
+                player_pos,
                 fast_forward,
                 actor_positions,
             } => {
@@ -488,6 +495,7 @@ impl MixerState {
                 }
                 self.listener_pos = listener_pos;
                 self.listener_right = listener_right.normalize_or(Vec3::X);
+                self.player_pos = player_pos;
                 for v in &mut self.voices {
                     if v.position.is_some() {
                         if let Some(a) = v.actor {
@@ -685,10 +693,17 @@ impl MixerState {
                     continue;
                 }
 
-                // Compute 3D attenuation and stereo panning.
+                // Compute 3D attenuation and stereo panning. Use the closer of
+                // the camera and the player for distance rolloff (so distant
+                // overhead boss cameras never mute arena floor SFX near Rayman),
+                // while keeping stereo pan aligned with the camera's view.
                 let (gain_l, gain_r) = if let Some(pos) = v.position {
                     let delta = pos - self.listener_pos;
-                    let dist = delta.length();
+                    let cam_dist = delta.length();
+                    let dist = match self.player_pos {
+                        Some(pp) => cam_dist.min(pos.distance(pp)),
+                        None => cam_dist,
+                    };
                     let (near, far) = v.rolloff;
                     let atten = if dist <= near {
                         1.0
@@ -700,8 +715,8 @@ impl MixerState {
                     };
                     if atten <= 0.0 {
                         (0.0, 0.0)
-                    } else if self.stereo && dist > 0.05 {
-                        let pan = (delta / dist).dot(self.listener_right).clamp(-1.0, 1.0);
+                    } else if self.stereo && cam_dist > 0.05 {
+                        let pan = (delta / cam_dist).dot(self.listener_right).clamp(-1.0, 1.0);
                         let angle = (pan + 1.0) * FRAC_PI_4;
                         (atten * angle.cos(), atten * angle.sin())
                     } else {
@@ -1003,12 +1018,14 @@ impl AudioEngine {
         }
     }
 
-    /// Sync DARE event metadata (`Stop_*`, ambiance, and jingle IDs) into `world`.
+    /// Sync DARE event metadata (`Stop_*`, ambiance, jingle, and dialogue IDs)
+    /// into `world`.
     pub fn sync_bank_info(&self, world: &mut World) {
         world.set_sound_bank_info(
             self.bank.stop_event_ids(),
             self.bank.ambiance_event_ids(),
             self.bank.jingle_event_ids(),
+            self.bank.dialogue_event_ids(),
         );
     }
 
@@ -1035,13 +1052,17 @@ impl AudioEngine {
             .map(|(i, a)| (i, a.position()))
             .collect();
 
+        let player_pos = world.main_actor.map(|id| world.actors[id].position());
+
         self.send_op(MixerOp::UpdateFrame {
             listener_pos,
             listener_right,
+            player_pos,
             fast_forward,
             actor_positions,
         });
 
+        let mut loaded_bank = false;
         for cmd in commands {
             if fast_forward
                 && matches!(
@@ -1054,7 +1075,13 @@ impl AudioEngine {
             {
                 continue;
             }
-            self.handle_command(cmd, listener_pos);
+            if matches!(cmd, SoundCommand::LoadBank(_)) {
+                loaded_bank = true;
+            }
+            self.handle_command(cmd, listener_pos, player_pos);
+        }
+        if loaded_bank {
+            self.sync_bank_info(world);
         }
 
         if fast_forward {
@@ -1105,7 +1132,7 @@ impl AudioEngine {
         false
     }
 
-    fn handle_command(&mut self, cmd: SoundCommand, listener_pos: Vec3) {
+    fn handle_command(&mut self, cmd: SoundCommand, listener_pos: Vec3, player_pos: Option<Vec3>) {
         match cmd {
             SoundCommand::Play { handle, category, event_id, actor, position, rolloff } => {
                 // Check if this event is a Stop_* event in the DARE bank.
@@ -1142,6 +1169,11 @@ impl AudioEngine {
                 let is_hud_2d_sfx = matches!(
                     event_id,
                     0x000b_0046 // Play_RSb_TimerOffAlert01 (suit expiry alert)
+                    | 0x002a_00ce // Play_BDr_LogoOff01 (Wood_50 Master Kaag arena switch cue)
+                    | 0x002a_00cf // Play_BDr_LogoOn01 (Wood_50 Master Kaag blue light cue)
+                    | 0x002a_00d0 // Play_BDr_SwitchActive01 (Wood_50 blue switch active)
+                    | 0x002a_00d1 // Play_BDr_SignOn01 (Wood_50 arena sign cue)
+                    | 0x002a_00d2 // Play_BDr_SwitchAlert01 (Wood_50 blue switch alert)
                     | 0x0055_0000 // Play_OI_PickUp01 (generic pickup)
                     | 0x0055_0014 // Play_OIr_Locket01 (cage medallion lock-in)
                     | 0x0055_0015 // Play_OI_Diamond01 (yellow/red/green gem)
@@ -1173,7 +1205,11 @@ impl AudioEngine {
                 };
                 if (category == SoundCategory::Sound && !is_hud_2d_sfx) || is_knaaren_banter {
                     if let Some(pos) = position {
-                        if pos.distance(listener_pos) > rolloff.1 * 1.15 {
+                        let dist = player_pos.map_or_else(
+                            || pos.distance(listener_pos),
+                            |pp| pos.distance(listener_pos).min(pos.distance(pp)),
+                        );
+                        if dist > rolloff.1 * 1.15 {
                             return;
                         }
                     }
@@ -1751,5 +1787,64 @@ mod tests {
         assert!(uw_lo > 0.45, "underwater LPF must preserve warm 180 Hz bass: {uw_lo}");
         // Classic mode must always stay completely dry
         assert_eq!(AudioEnvironment::for_level("Knaar_10", true, false), AudioEnvironment::DRY);
+    }
+
+    #[test]
+    fn boss_camera_uses_player_distance_for_3d_rolloff() {
+        let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
+        let in_flight = Arc::new(Mutex::new(HashMap::new()));
+        let mut mixer = MixerState::new(48_000.0, AudioSettings::default(), snap, in_flight);
+        // Simulate `Wood_50` overhead boss camera 55u away from arena center `(7.7, 1.2, -3.2)`
+        // while Rayman stands near `(10.0, 0.0, -3.0)` (only 2.6u away!).
+        let emitter = Vec3::new(7.7, 1.2, -3.2);
+        let boss_cam = Vec3::new(48.0, 32.0, 18.0);
+        let player = Vec3::new(10.0, 0.0, -3.0);
+        assert!(emitter.distance(boss_cam) > DEFAULT_ROLLOFF.1);
+
+        let make_voice = || Voice {
+            handle: 1,
+            event_id: 0x0012_0001,
+            target_uuid: (3, 0x0012_0001),
+            category: SoundCategory::Sound,
+            actor: Some(1),
+            position: Some(emitter),
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment { wav_uuid: (3, 0x0012_0001), audio: test_tone(48_000, 1024, 20_000), gain_linear: 1.0, looping: false }],
+            segment_idx: 0,
+            loop_playlist: false,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 300.0,
+            paused: false,
+        };
+
+        // Without player position, 55u camera distance silences the emitter past far=50u.
+        mixer.apply_op(MixerOp::UpdateFrame {
+            listener_pos: boss_cam,
+            listener_right: Vec3::X,
+            player_pos: None,
+            fast_forward: false,
+            actor_positions: Vec::new(),
+        });
+        mixer.add_voice(make_voice());
+        let mut buf_far = vec![0.0f32; 128 * 2];
+        mixer.mix_into(&mut buf_far, 2);
+        let peak_far = buf_far.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(peak_far < 1e-4, "without player_pos, 55u distant sound should attenuate to 0 (got {peak_far})");
+
+        // With player_pos near the emitter, distance rolloff uses min(cam_dist, player_dist)
+        // so arena SFX ring out clearly at full near-field level.
+        mixer.apply_op(MixerOp::UpdateFrame {
+            listener_pos: boss_cam,
+            listener_right: Vec3::X,
+            player_pos: Some(player),
+            fast_forward: false,
+            actor_positions: Vec::new(),
+        });
+        let mut buf_near = vec![0.0f32; 128 * 2];
+        mixer.mix_into(&mut buf_near, 2);
+        let peak_near = buf_near.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(peak_near > 0.25, "with player_pos near emitter, distant boss cam must still hear arena SFX clearly (got {peak_near})");
     }
 }
