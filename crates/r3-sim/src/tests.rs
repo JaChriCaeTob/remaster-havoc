@@ -2281,7 +2281,8 @@ fn custom_bit_18_destroys_actor_on_anim_end_and_spawns_swamp_83_grapple_hook() {
     let chars = r3_data::level::character::Characters::read(&level).unwrap();
     let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
     let mut sw = World::new(&level, ai, &chars);
-    ticks(&mut sw, 20);
+    // Let the arrival cutscene finish so `ODA_GenArrival` does not snap Rayman back to spawn.
+    ticks(&mut sw, 200);
     let cagg = sw.find("FRG_Caggarde_A").unwrap();
     let lum = sw.find("FRG_LumGrappin_C").unwrap();
     assert!(!sw.actors[lum].visible(), "FRG_LumGrappin_C starts hidden before FRG_Caggarde_A dies");

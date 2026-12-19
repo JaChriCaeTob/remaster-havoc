@@ -20,7 +20,8 @@ const CLASSIC_OVERLIGHT_STRENGTH: f32 = 0.13;
 /// Maximum simultaneous screen-space heat-haze emitters (lava/cauldron/flames/rocket).
 pub const MAX_HEAT_EMITTERS: usize = 12;
 
-/// Optional per-frame cinematic overrides (Photo Mode, Matuvu look zoom, cutscenes).
+/// Optional per-frame cinematic overrides (Photo Mode, Matuvu look zoom, cutscenes,
+/// and Teensie Highway music-reactive screen pulse).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PostOverrides {
     /// Bokeh DoF focus distance in world units (`<= 0` auto-focuses center pixel).
@@ -29,6 +30,12 @@ pub struct PostOverrides {
     pub dof_aperture: f32,
     /// Optional custom sun direction override from Photo Mode (normalized vector TOWARD sun).
     pub sun_override: Option<Vec3>,
+    /// Beat-synced kick/transient pulse (`0.0..=1.0`, drives bloom & chroma surge).
+    pub music_beat: f32,
+    /// Continuous low-end groove energy (`0.0..=1.0`, drives ambient disco glow).
+    pub music_bass: f32,
+    /// Overall music-reactive post-FX intensity (`0.0` off on normal levels, `0.0..=1.0` on Teensie Highway).
+    pub music_fx: f32,
 }
 
 #[repr(C)]
@@ -44,6 +51,8 @@ struct TonemapExtras {
     eye_time: [f32; 4],
     dof_heat: [f32; 4],
     screen: [f32; 4],
+    /// `x = beat_pulse`, `y = bass_energy`, `z = chroma_strength`, `w = radial_zoom`
+    music_fx: [f32; 4],
     heat_emitters: [[f32; 4]; MAX_HEAT_EMITTERS],
 }
 
@@ -402,11 +411,19 @@ impl PostPass {
         }
 
         // 4. Tonemap + heat haze + optional bokeh DoF + bloom composite (or Classic 2003 Overlight composite)
+        let m_fx = overrides.music_fx.clamp(0.0, 1.0);
+        let m_beat = overrides.music_beat.clamp(0.0, 1.0) * m_fx;
+        let m_bass = overrides.music_bass.clamp(0.0, 1.0) * m_fx;
+        let bloom_strength = if modern {
+            BLOOM_STRENGTH * (1.0 + m_bass * 0.45 + m_beat * 0.95)
+        } else {
+            CLASSIC_OVERLIGHT_STRENGTH * (1.0 + m_bass * 0.30 + m_beat * 0.75)
+        };
         let u = PostUniform {
             params: [
                 1.0 / size.0 as f32,
                 1.0 / size.1 as f32,
-                if modern { BLOOM_STRENGTH } else { CLASSIC_OVERLIGHT_STRENGTH },
+                bloom_strength,
                 if modern { 1.0 } else { 0.0 },
             ],
         };
@@ -429,6 +446,7 @@ impl PostPass {
                 heat_count as f32,
             ],
             screen: [size.0 as f32, size.1 as f32, size.0 as f32 / size.1.max(1) as f32, 0.0],
+            music_fx: [m_beat, m_bass, m_fx, (m_beat * 0.011 + m_bass * 0.0035) * m_fx],
             heat_emitters: emitters,
         };
         queue.write_buffer(&self.extras_u, 0, bytemuck::bytes_of(&extras));
@@ -500,6 +518,6 @@ mod tests {
     #[test]
     fn post_uniform_matches_shader_size() {
         assert_eq!(std::mem::size_of::<PostUniform>(), 16);
-        assert_eq!(std::mem::size_of::<TonemapExtras>(), 64 + 16 * 3 + 16 * MAX_HEAT_EMITTERS);
+        assert_eq!(std::mem::size_of::<TonemapExtras>(), 64 + 16 * 4 + 16 * MAX_HEAT_EMITTERS);
     }
 }

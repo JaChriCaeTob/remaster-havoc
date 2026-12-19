@@ -1322,8 +1322,13 @@ fn moor_00_globox_bubbles_courtyard_enemies_and_powerup_audio() {
     let mut world = World::new(&level, ai, &chars);
     let ray = world.main_actor.expect("Rayman");
 
-    for _ in 0..30 {
+    // Let the opening intro cutscene finish at spawn so the spawn-sector
+    // intro controller clears Rayman's `NO_AI` before we teleport him away.
+    for t in 0..900 {
         world.step(1.0 / 60.0);
+        if t > 30 && !world.cinemascope && world.cine.active_names().is_empty() && (world.actors[ray].custom_bits & (1u64 << 16)) == 0 {
+            break;
+        }
     }
 
     // 1. Props with `perso->dynam == NULL` (`XAP_GlobAccessoire_Alcool`, `Prune`)
@@ -1496,8 +1501,13 @@ fn moor_00_red_powerup_progression_shoe_kart_and_plum() {
     let mut world = World::new(&level, ai, &chars);
     let ray = world.main_actor.expect("Rayman");
 
-    for _ in 0..30 {
+    // End the opening intro cutscene so `LevelMoor_00.rule[0]` finishes hiding
+    // locked actors and Rayman stays where we place him.
+    for t in 0..300 {
         world.step(1.0 / 60.0);
+        if t > 30 && !world.cinemascope && world.cine.active_names().is_empty() {
+            break;
+        }
     }
 
     // 1. Check XAP_PasDeVis_01 (Vortex mushroom): hitting it with Green Vortex
@@ -1506,6 +1516,9 @@ fn moor_00_red_powerup_progression_shoe_kart_and_plum() {
     // `XAP_TeensyGhost_02`.
     let pas = world.find("XAP_PasDeVis_01").expect("XAP_PasDeVis_01");
     let ghost2 = world.find("XAP_TeensyGhost_02").expect("XAP_TeensyGhost_02");
+    // Stand in `XAP_PasDeVis_01`'s sector so the mushroom is active.
+    let pas_pos = world.actors[pas].position();
+    world.actors[ray].set_position(pas_pos + glam::Vec3::new(3.0, 0.0, 0.5));
     let w_id = world.find("World").expect("World");
     let rule4_ptr = {
         let model = world.actors[w_id].mind.as_ref().unwrap().model;
@@ -1530,10 +1543,11 @@ fn moor_00_red_powerup_progression_shoe_kart_and_plum() {
     assert!(!world.actors[kart].visible(), "XAP_Mic_mRayKart_I1 starts hidden until TeensyGhost_02 wakes it");
     assert!(!world.actors[powerz].visible(), "XAP_Powerz_Force starts hidden until Shoe Kart duel is won");
 
-    // End the opening intro cutscene so Rayman stays where we place him.
-    for _ in 0..300 {
+    // End the opening intro cutscene so `LevelMoor_00.rule[0]` finishes hiding
+    // locked actors and Rayman stays where we place him.
+    for t in 0..300 {
         world.step(1.0 / 60.0);
-        if !world.cinemascope && world.cine.active_names().is_empty() {
+        if t > 30 && !world.cinemascope && world.cine.active_names().is_empty() {
             break;
         }
     }
@@ -3318,6 +3332,127 @@ fn sk8_00_hidden_planks_unhide_and_register_perso_landing() {
         "BEN_TonyHawk should ride smoothly across hidden planks without falling through (end={end_p:?}, p1={p1:?})"
     );
 }
+
+#[test]
+fn sk8_end_of_level_triggers_changemap() {
+    let Some(dir) = data() else { return };
+    for (name, expected_next) in [("sk8_00", "Wood_11"), ("sk8_10", "Swamp_60"), ("sk8_20", "Knaar_10")] {
+        let level = Level::load(&dir, name).unwrap();
+        let ai = Arc::new(Ai::read(&level).unwrap());
+        let characters = Characters::read(&level).unwrap();
+        let mut world = World::new(&level, ai.clone(), &characters);
+        let surfer = world.find("BEN_TonyHawk").expect("BEN_TonyHawk");
+        let end_trig = world.find("BEN_gen_end_1").expect("BEN_gen_end_1");
+
+        for _ in 0..120 {
+            world.step(1.0 / 60.0);
+        }
+        let ep = world.actors[end_trig].position();
+        world.actors[surfer].set_position(glam::Vec3::new(ep.x - 15.0, ep.y, ep.z + 1.5));
+        world.actors[surfer].face(glam::Vec3::X);
+        world.actors[surfer].prev_transform = world.actors[surfer].transform;
+
+        let mut next_level: Option<String> = None;
+        for _ in 0..900 {
+            world.step(1.0 / 60.0);
+            if let Some(target) = world.game_flow.take_pending_map() {
+                next_level = Some(target);
+                break;
+            }
+        }
+        assert!(
+            next_level.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(expected_next)),
+            "{name}: reaching BEN_gen_end_1 must finish the level and trigger ChangeMap({expected_next}), got {next_level:?}"
+        );
+    }
+}
+
+#[test]
+fn sk8_upward_slopes_keep_board_grounded() {
+    let Some(dir) = data() else { return };
+    // Verify `BEN_TonyHawk` stays smoothly grounded on upward-sloped rails across
+    // `sk8_00`, `sk8_10`, and `sk8_20` instead of launching upward into the air.
+    let level = Level::load(&dir, "sk8_00").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let characters = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &characters);
+    let surfer = world.find("BEN_TonyHawk").expect("BEN_TonyHawk");
+    for _ in 0..160 {
+        world.step(1.0 / 60.0);
+    }
+    let start_hit = world
+        .collision
+        .ray(glam::Vec3::new(4830.0, 738.4, -350.0), glam::Vec3::new(4830.0, 738.4, -380.0), true)
+        .expect("sk8_00 upward ramp at x=4830");
+    assert!(start_hit.normal.x < -0.10 && start_hit.normal.z > 0.90, "expected upward ramp normal, got {:?}", start_hit.normal);
+    world.actors[surfer].set_position(glam::Vec3::new(start_hit.point.x, start_hit.point.y, start_hit.point.z + 0.05));
+    world.actors[surfer].face(glam::Vec3::X);
+    world.actors[surfer].prev_transform = world.actors[surfer].transform;
+
+    let mut climbed_frames = 0usize;
+    let mut max_gap = 0.0f32;
+    let mut max_vz = 0.0f32;
+    for _ in 0..60 {
+        world.step(1.0 / 60.0);
+        let a = &world.actors[surfer];
+        let p = a.position();
+        let Some(below) = world.collision.ray(p + glam::Vec3::Z * 2.0, p - glam::Vec3::Z * 10.0, true) else {
+            // Reached the actual end of the ramp (x ~ 4854) where the jump gap begins.
+            break;
+        };
+        climbed_frames += 1;
+        let gap = (p.z - below.point.z).abs();
+        max_gap = max_gap.max(gap);
+        max_vz = max_vz.max(a.speed.z);
+        assert!(
+            a.motion.on_ground && gap < 0.25,
+            "BEN_TonyHawk must stay grounded climbing upward ramp (x={:.2}, gap={gap:.3}, v={:?}, on={})",
+            p.x,
+            a.speed,
+            a.motion.on_ground
+        );
+    }
+    assert!(climbed_frames >= 40, "expected at least 40 grounded frames climbing x=4830..4853 ramp, got {climbed_frames}");
+    assert!(max_vz < 8.0, "upward slope must not compound vertical velocity into a rocket launch (max_vz={max_vz:.2})");
+    assert!(max_gap < 0.20, "board must hug upward slope tightly (max_gap={max_gap:.3})");
+}
+
+#[test]
+fn sk8_music_markers_and_post_fx_activate() {
+    let Some(dir) = data() else { return };
+    for name in ["sk8_00", "sk8_10", "sk8_20"] {
+        let level = Level::load(&dir, name).unwrap();
+        let ai = Arc::new(Ai::read(&level).unwrap());
+        let characters = Characters::read(&level).unwrap();
+        let mut world = World::new(&level, ai, &characters);
+        let world_actor = world.find("World").expect("World");
+        let mut saw_ring_pulse_bit = false;
+        let mut max_pulse = 0.0f32;
+        let mut max_fx = 0.0f32;
+        for _ in 0..180 {
+            world.step(1.0 / 60.0);
+            if world.actors[world_actor].custom_bits & (1u64 << 27) != 0 {
+                saw_ring_pulse_bit = true;
+            }
+            let (beat, _) = world.sound.music_reactive_pulse();
+            max_pulse = max_pulse.max(beat);
+            max_fx = max_fx.max(world.effects.music_fx_strength);
+        }
+        assert!(
+            saw_ring_pulse_bit,
+            "{name}: World reflex[1] must receive SND_GetMusicMarker(1) beat markers and set bit 28"
+        );
+        assert!(
+            max_pulse > 0.5,
+            "{name}: Teensie Highway music must drive music_reactive_pulse() (got {max_pulse:.2})"
+        );
+        assert!(
+            max_fx > 0.5,
+            "{name}: LaunchAGO(5011/5001) must enable music_fx_strength (got {max_fx:.2})"
+        );
+    }
+}
+
 
 
 

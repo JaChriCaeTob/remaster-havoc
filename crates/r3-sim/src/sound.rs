@@ -90,12 +90,24 @@ pub struct SoundState {
     pub saved_themes: Vec<(Option<u32>, Option<u32>)>,
     pub event_slots: HashMap<i32, u32>,
     pub music_markers: HashMap<i32, String>,
-    /// Beat-marker clock driven by `SND_SendMusicRequestWithMarkers` so rhythm-synced
-    /// actors (`menu_00` `Mic_mDJ`, `sk8_00` `LevelSk8_00`) receive regular beat
-    /// markers (`~103.45 BPM`, 8 beats = `4640 ms` matching `Mic_mDJ.rule[0]`).
+    /// Beat-marker clock driven by `SND_SendMusicRequestWithMarkers` (or
+    /// music-reactive levels like Teensie Highway `sk8_*`) so rhythm-synced
+    /// actors (`menu_00` `Mic_mDJ`, `sk8_00/10/20` `LevelSk8_*`) receive
+    /// regular beat/bar markers and screen FX stay synced to the beat.
     music_marker_active: bool,
+    /// True when the active track was launched via `SND_SendMusicRequestWithMarkers`
+    /// (e.g. `menu_00` `Mic_mDJ`) which expects a steady embedded marker tempo
+    /// even during quiet intros rather than live PCM onset detection.
+    music_marker_explicit: bool,
     music_marker_timer: f32,
+    music_marker_period: f32,
     music_marker_beat: u32,
+    /// Real-time audio-driven (or fallback beat-clock) pulse envelopes in `0..=1`.
+    music_beat_pulse: f32,
+    music_bass_energy: f32,
+    /// True once the host audio mixer has delivered live beat/energy samples.
+    live_beat_active: bool,
+    last_audio_beat_count: u32,
     pub semaphores: HashMap<i32, i32>,
     pub mecha_actor: Option<ActorId>,
     pub last_handle: i32,
@@ -144,8 +156,14 @@ impl Default for SoundState {
             event_slots: HashMap::new(),
             music_markers: HashMap::new(),
             music_marker_active: false,
+            music_marker_explicit: false,
             music_marker_timer: 0.0,
+            music_marker_period: 0.58,
             music_marker_beat: 0,
+            music_beat_pulse: 0.0,
+            music_bass_energy: 0.0,
+            live_beat_active: false,
+            last_audio_beat_count: 0,
             semaphores: HashMap::new(),
             mecha_actor: None,
             last_handle: 0,
@@ -217,6 +235,37 @@ impl SoundState {
         self.music_playing
     }
 
+    /// Feed live PCM-derived beat/bass analysis from the host audio mixer.
+    /// Each newly detected kick/beat onset triggers `SND_GetMusicMarker(1)`
+    /// (and `2` on every 4th beat) so Teensie Highway's disco rings and screen
+    /// post-FX stay locked to the actual music track.
+    pub fn set_music_beat_envelope(&mut self, beat_pulse: f32, bass_energy: f32, beat_count: u32, live_audio: bool) {
+        self.live_beat_active = live_audio;
+        if live_audio {
+            self.music_beat_pulse = beat_pulse.clamp(0.0, 1.0);
+            self.music_bass_energy = bass_energy.clamp(0.0, 1.0);
+            if beat_count != self.last_audio_beat_count {
+                let delta = beat_count.wrapping_sub(self.last_audio_beat_count);
+                self.last_audio_beat_count = beat_count;
+                if !self.music_marker_explicit && delta > 0 && delta < 16 {
+                    self.music_marker_beat = self.music_marker_beat.wrapping_add(1);
+                    self.music_markers.insert(1, "beat".to_owned());
+                    if self.music_marker_beat % 4 == 0 {
+                        self.music_markers.insert(2, "bar".to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Current `(beat_pulse, bass_energy)` in `0.0..=1.0` for music-reactive FX.
+    pub fn music_reactive_pulse(&self) -> (f32, f32) {
+        if !self.music_playing || self.paused[SoundCategory::Music as usize] {
+            return (0.0, 0.0);
+        }
+        (self.music_beat_pulse, self.music_bass_energy)
+    }
+
     pub fn is_event_playing(&self, event_id: u32) -> bool {
         is_valid_event_id(event_id)
             && (self.active_events.contains_key(&event_id)
@@ -225,18 +274,34 @@ impl SoundState {
     }
 
     pub(crate) fn tick(&mut self, dt: f32) {
-        if self.music_marker_active && self.music_playing && !self.paused[SoundCategory::Music as usize] {
-            // 103.45 BPM -> 0.58s/beat, 8 beats = 4640ms (matches `menu_00` `Mic_mDJ.rule[0]`).
-            const BEAT_SECS: f32 = 0.58;
-            self.music_marker_timer += dt;
-            while self.music_marker_timer >= BEAT_SECS {
-                self.music_marker_timer -= BEAT_SECS;
-                self.music_marker_beat = self.music_marker_beat.wrapping_add(1);
-                self.music_markers.insert(1, "beat".to_owned());
-                if self.music_marker_beat % 4 == 0 {
-                    self.music_markers.insert(2, "bar".to_owned());
+        if self.music_playing && !self.paused[SoundCategory::Music as usize] {
+            let period = self.music_marker_period.max(0.25);
+            if self.music_marker_active && (self.music_marker_explicit || !self.live_beat_active) {
+                self.music_marker_timer += dt;
+                while self.music_marker_timer >= period {
+                    self.music_marker_timer -= period;
+                    self.music_marker_beat = self.music_marker_beat.wrapping_add(1);
+                    if !self.live_beat_active {
+                        self.music_beat_pulse = 1.0;
+                    }
+                    self.music_markers.insert(1, "beat".to_owned());
+                    if self.music_marker_beat % 4 == 0 {
+                        self.music_markers.insert(2, "bar".to_owned());
+                    }
                 }
+            } else if !self.live_beat_active {
+                self.music_marker_timer = (self.music_marker_timer + dt) % period;
             }
+            if !self.live_beat_active {
+                let decay = (-6.5 * dt).exp();
+                self.music_beat_pulse *= decay;
+                let phase = (self.music_marker_timer / period) * std::f32::consts::TAU;
+                let groove = 0.35 + 0.35 * (0.5 - 0.5 * phase.cos());
+                self.music_bass_energy = (self.music_bass_energy + (groove - self.music_bass_energy) * (dt * 8.0).min(1.0)).clamp(0.0, 1.0);
+            }
+        } else {
+            self.music_beat_pulse = 0.0;
+            self.music_bass_energy = 0.0;
         }
         if !self.external_driver {
             if self.voice_fallback_timer > 0.0 {
@@ -295,6 +360,18 @@ impl SoundState {
         } else {
             SoundCategory::Music
         };
+        if cat == SoundCategory::Music && !self.stop_events.contains(&event_id) {
+            // Level/sector theme tracks (such as Teensie Highway `sk8_00/10/20`,
+            // whose `LevelSk8_*.reflex[1]` queries `SND_GetMusicMarker(1/2)`
+            // without calling `SND_SendMusicRequestWithMarkers`) carry embedded
+            // beat markers (~124 BPM = 0.484s/beat fallback when headless).
+            self.music_marker_active = true;
+            self.music_marker_explicit = false;
+            self.music_marker_period = 0.484;
+            self.music_marker_timer = 0.0;
+            self.music_beat_pulse = 0.85;
+            self.music_bass_energy = 0.55;
+        }
         self.emit_play(cat, event_id, None, None)
     }
 
@@ -500,12 +577,30 @@ impl World {
                 self.sound.emit_play(SoundCategory::Voice, arg_ev(0), Some(me), pos);
             }
             "SND_SendMusicRequest" | "SND_SendMusicRequestSemaphore" => {
-                self.sound.music_marker_active = false;
+                let ev = arg_ev(0);
                 self.sound.music_markers.clear();
-                self.sound.emit_play(SoundCategory::Music, arg_ev(0), None, None);
+                if self.sound.stop_events.contains(&ev) {
+                    self.sound.music_marker_active = false;
+                    self.sound.music_marker_explicit = false;
+                } else if is_valid_event_id(ev) {
+                    // Teensie Highway (`sk8_00/10/20`) starts its tracks via
+                    // `SND_SendMusicRequest` (`Mic_mCheckPointSk8`) and then
+                    // polls `SND_GetMusicMarker(1/2)` in `LevelSk8_*.reflex[1]`
+                    // to pulse its disco rings, so keep the beat clock active.
+                    self.sound.music_marker_active = true;
+                    self.sound.music_marker_explicit = false;
+                    self.sound.music_marker_period = 0.484;
+                    self.sound.music_marker_timer = 0.0;
+                    self.sound.music_marker_beat = 0;
+                    self.sound.music_beat_pulse = 0.85;
+                    self.sound.music_bass_energy = 0.55;
+                }
+                self.sound.emit_play(SoundCategory::Music, ev, None, None);
             }
             "SND_SendMusicRequestWithMarkers" => {
                 self.sound.music_marker_active = true;
+                self.sound.music_marker_explicit = true;
+                self.sound.music_marker_period = 0.58;
                 self.sound.music_marker_timer = 0.0;
                 self.sound.music_marker_beat = 0;
                 self.sound.music_markers.clear();
@@ -566,6 +661,7 @@ impl World {
             "SND_StopMusic" => {
                 self.sound.music_playing = false;
                 self.sound.music_marker_active = false;
+                self.sound.music_marker_explicit = false;
                 self.sound.music_markers.clear();
                 if let Some(ev) = self.sound.current_music.take() {
                     self.sound.active_events.remove(&ev);
@@ -583,6 +679,7 @@ impl World {
                 self.sound.voice_playing = false;
                 self.sound.music_playing = false;
                 self.sound.music_marker_active = false;
+                self.sound.music_marker_explicit = false;
                 self.sound.music_markers.clear();
                 self.sound.voice_fallback_timer = 0.0;
                 self.sound.current_music = None;

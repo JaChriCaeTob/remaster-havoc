@@ -675,6 +675,9 @@ pub struct World {
     pub(crate) by_data: HashMap<Ptr, ActorId>,
     /// The character the player plays (what scripts call `MainActor`).
     pub main_actor: Option<ActorId>,
+    /// Queued `SetMainActor` target applied at the start of the next frame right
+    /// before active sectors refresh (`Rayman3.exe` `0x451ee4..0x451f23`).
+    pub(crate) pending_main_actor: Option<ActorId>,
     pub(crate) states: HashMap<Ptr, StateInfo>,
     /// What the animations of states do at their frames (only states whose
     /// animation has events).
@@ -770,6 +773,10 @@ pub struct World {
     pub(crate) sectors: Vec<r3_data::level::sector::Sector>,
     /// Current non-virtual sector containing `main_actor`.
     pub(crate) current_sector: Option<NodeId>,
+    /// Non-virtual sectors whose actors are active for the current frame
+    /// (`{current_sector} ∪ current_sector.activity_sectors`, `Rayman3.exe`
+    /// `0x452850` / `0x4529f0..0x452a65`).
+    pub(crate) active_sectors: HashSet<NodeId>,
     /// World transforms of all scene-graph SuperObjects (including static IPOs
     /// not in `spos`), so `GetSPOCoordinates` / `GetSPOSighting` resolve
     /// `GetSPO_GetCollidedSPO` for static level ledges as well as moving SPOs.
@@ -995,6 +1002,7 @@ impl World {
             world.actors[a].current_sector = world.sector_at(pos);
         }
         world.current_sector = world.main_actor.and_then(|m| world.actors[m].current_sector);
+        world.rebuild_active_sectors();
         world.sound.pending_initial_sound = level.header.initial_sound_event;
         let fam_by_idx: HashMap<u32, Ptr> = level.families.iter().map(|f| (f.index, f.at)).collect();
         for actor in &mut world.actors {
@@ -1325,6 +1333,7 @@ impl World {
             actors,
             by_data,
             main_actor,
+            pending_main_actor: None,
             states,
             state_events: HashMap::new(),
             transitions: HashMap::new(),
@@ -1372,6 +1381,7 @@ impl World {
             engine_frozen_by: None,
             sectors: Vec::new(),
             current_sector: None,
+            active_sectors: HashSet::new(),
             static_spos: HashMap::new(),
             deferred_minds: Vec::new(),
             ladder_mantle_assist: 0.0,
@@ -1559,8 +1569,46 @@ impl World {
         }
     }
 
+    /// Whether `a` lives in a sector activated by `current_sector`'s
+    /// `activity_sectors` list (`Rayman3.exe` `0x452850` -> `0x452ab0` -> `0x451a37`).
+    /// Fix/always-active/pool/root/cutscene actors remain active across all sectors,
+    /// and every actor is allowed its initial `turns == 0` setup tick so hidden
+    /// triggers/props (e.g. `swamp_83` `FRG_LumGrappin_C`) run their init `rule[0]`.
+    fn in_active_sector(&self, a: ActorId) -> bool {
+        if self.active_sectors.is_empty() || self.main_actor == Some(a) {
+            return true;
+        }
+        let actor = &self.actors[a];
+        if actor.always_active
+            || actor.slot.is_some()
+            || actor.data.file == r3_data::level::memory::FileId::Fix
+            || actor.custom_bits & (custom_bits::ALWAYS_UPDATE | custom_bits::IN_CINE) != 0
+            || actor.cine_anim.is_some()
+            || actor.name.eq_ignore_ascii_case("World")
+            || actor.mind.as_ref().is_some_and(|m| m.turns == 0)
+        {
+            return true;
+        }
+        match actor.current_sector {
+            Some(sec) if self.active_sectors.contains(&sec) => true,
+            Some(_) => {
+                // If an actor was teleported directly (e.g. via `Actor::set_position`
+                // in tests or cine tracks) without updating `current_sector`, check
+                // whether its current world position lies inside any active sector.
+                let p = actor.position();
+                let pt = [p.x, p.y, p.z];
+                self.sectors
+                    .iter()
+                    .any(|s| !s.is_virtual && self.active_sectors.contains(&s.node) && s.contains(pt))
+            }
+            None => true,
+        }
+    }
+
     /// Whether a character's mind runs this tick, matching `Rayman3.exe`
-    /// (`0x45d89a..0x45d8c2`):
+    /// (`0x45d89a..0x45d8c2` and `0x451a37`):
+    /// - actors in inactive sectors (outside `current_sector` + `activity_sectors`)
+    ///   stay asleep until the player enters a linked sector;
     /// - bit 17 (`NO_AI`) or both bits 12+13 (`FROZEN_PAIR`) always stop the mind;
     /// - bit 20 (`NO_AI_TOO_FAR`) puts the mind to sleep beyond `too_far`
     ///   (unless `always_active` / `ALWAYS_UPDATE`);
@@ -1568,6 +1616,9 @@ impl World {
     ///   `YAM_GenGratificator_I1`, pickups, and enemies run their init `rule[0]`
     ///   at level start before setting `NO_AI_TOO_FAR` themselves).
     pub fn awake(&self, a: ActorId) -> bool {
+        if !self.in_active_sector(a) {
+            return false;
+        }
         let actor = &self.actors[a];
         let bits = actor.custom_bits;
         if bits & custom_bits::NO_AI != 0 || (bits & custom_bits::FROZEN_PAIR) == custom_bits::FROZEN_PAIR {
@@ -1664,6 +1715,15 @@ impl World {
         if frozen_by.is_none() {
             self.step_cines(dt);
         }
+        if let Some(next_main) = self.pending_main_actor.take() {
+            self.main_actor = Some(next_main);
+        }
+        // Match `Rayman3.exe` (`0x451ee4..0x451f23`): apply any pending
+        // `SetMainActor` and refresh the active sector set from `main_actor`
+        // BEFORE minds run (and before `prev_transform` is overwritten for this
+        // tick so teleports via `FixePositionPerso` or `set_position` are
+        // detected as non-continuous jumps into the destination sector).
+        self.refresh_active_sectors();
         for a in 0..self.actors.len() {
             self.actors[a].prev_transform = self.actors[a].transform;
             self.actors[a].position_fixed = false;
@@ -2878,6 +2938,28 @@ impl World {
         next
     }
 
+    fn rebuild_active_sectors(&mut self) {
+        self.active_sectors.clear();
+        let Some(cur) = self.current_sector else { return };
+        self.active_sectors.insert(cur);
+        if let Some(sec) = self.sectors.iter().find(|s| s.node == cur) {
+            for &other in &sec.activity_sectors {
+                self.active_sectors.insert(other);
+            }
+        }
+    }
+
+    fn refresh_active_sectors(&mut self) {
+        if self.sectors.is_empty() {
+            return;
+        }
+        let Some(main) = self.main_actor else { return };
+        let prev_pos = self.actors[main].prev_transform.w_axis.truncate();
+        self.update_actor_sector(main, prev_pos);
+        self.update_sector_audio();
+        self.rebuild_active_sectors();
+    }
+
     fn update_sector_audio(&mut self) {
         let Some(main) = self.main_actor else { return };
         let Some(cur) = self.actors[main].current_sector.or_else(|| self.sector_at(self.actors[main].position())) else { return };
@@ -2886,6 +2968,7 @@ impl World {
             return;
         }
         self.current_sector = Some(cur);
+        self.rebuild_active_sectors();
         let Some(prev_node) = prev else { return };
         let events: Vec<u32> = self
             .sectors

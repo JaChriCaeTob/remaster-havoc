@@ -137,6 +137,9 @@ pub struct Sector {
     /// Adjacent sectors whose static geometry collides with actors in this
     /// sector (`list@0x30`, `Rayman3.exe` `0x590620..0x5906f0`).
     pub collision_sectors: Vec<NodeId>,
+    /// Adjacent sectors whose actors remain active when the player is in this
+    /// sector (`list@0x3C`, `Rayman3.exe` `0x4529f0..0x452a65`).
+    pub activity_sectors: Vec<NodeId>,
     /// DARE sound/music transition events fired on entering this sector (`list@0x54`):
     /// `(from_sector, event_id)` where `from_sector == None` matches any previous sector.
     pub sound_transitions: Vec<(Option<NodeId>, u32)>,
@@ -158,7 +161,7 @@ impl Sector {
         c.list()?; // 0x18 dynamic lights
         let graphic_list = c.list()?; // 0x24 graphic sectors
         let collision_list = c.list()?; // 0x30 collision sectors
-        c.list()?; // 0x3C activity sectors
+        let activity_list = c.list()?; // 0x3C activity sectors
         c.list()?; // 0x48 sound sectors
         let sound_trans_list = c.list()?; // 0x54 sound/music transition events
         let border = ([c.f32()?, c.f32()?, c.f32()?], [c.f32()?, c.f32()?, c.f32()?]);
@@ -217,6 +220,24 @@ impl Sector {
             c_entry = next;
         }
 
+        // Activity sectors (`list@0x3C`): entries `[ptr sector_spo, ptr next]` (`Rayman3.exe` `0x452a10`/`0x452a50`).
+        let mut activity_sectors = Vec::new();
+        let mut a_entry = activity_list.head;
+        for _ in 0..activity_list.count.min(256) {
+            let Some(e) = a_entry else { break };
+            let mut ec = mem.cursor(e);
+            let Ok(target_spo) = ec.ptr() else { break };
+            let Ok(next) = ec.ptr() else { break };
+            if let Some(spo) = target_spo {
+                if let Some(&target_node) = by_spo.get(&spo) {
+                    if !activity_sectors.contains(&target_node) {
+                        activity_sectors.push(target_node);
+                    }
+                }
+            }
+            a_entry = next;
+        }
+
         // Sound/music transition events (`list@0x54`): entries `[ptr from_sector_spo, u32 event_id, ptr next]`.
         let mut sound_transitions = Vec::new();
         let mut s_entry = sound_trans_list.head;
@@ -235,7 +256,7 @@ impl Sector {
             s_entry = next;
         }
 
-        Ok(Sector { node, lights, graphic_sectors, collision_sectors, sound_transitions, border, priority, is_virtual })
+        Ok(Sector { node, lights, graphic_sectors, collision_sectors, activity_sectors, sound_transitions, border, priority, is_virtual })
     }
 
     /// Every sector in the scene graph.

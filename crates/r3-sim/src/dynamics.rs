@@ -304,12 +304,30 @@ impl Move<'_> {
         let proposal = if motion.proposed.is_empty() { animated } else { Some(motion.proposed.apply(animated.unwrap_or(Vec3::ZERO), rotation)) };
         match proposal {
             Some(p) => {
-                for k in 0..2 {
-                    v[k] = if flag(mech::INERTIA) { p[k] + (v[k] - p[k]) * inertia(k).powf(ticks) } else { p[k] };
-                }
                 let vertical = p.z != 0.0 || (animated.is_some() && !flag(mech::GRAVITY));
-                if vertical && !flag(mech::KEEP_Z_SPEED) {
-                    v.z = if flag(mech::INERTIA) { p.z + (v.z - p.z) * inertia(2).powf(ticks) } else { p.z };
+                if !vertical && rotation.z_axis.z < 0.999 {
+                    // Actor is pitched/banked (e.g. Teensie Highway `BEN_TonyHawk`
+                    // riding a sloped rail): replace local XY velocity while keeping
+                    // local Z (`z_axis`) velocity, so the previous tick's slope
+                    // tangent `v.z` does not leak into `local_z` and compound into
+                    // an upward launch when `ImposeSpeedY` runs next.
+                    let mut v_loc = rotation.transpose() * v;
+                    let p_loc = rotation.transpose() * p;
+                    for k in 0..2 {
+                        v_loc[k] = if flag(mech::INERTIA) {
+                            p_loc[k] + (v_loc[k] - p_loc[k]) * inertia(k).powf(ticks)
+                        } else {
+                            p_loc[k]
+                        };
+                    }
+                    v = rotation * v_loc;
+                } else {
+                    for k in 0..2 {
+                        v[k] = if flag(mech::INERTIA) { p[k] + (v[k] - p[k]) * inertia(k).powf(ticks) } else { p[k] };
+                    }
+                    if vertical && !flag(mech::KEEP_Z_SPEED) {
+                        v.z = if flag(mech::INERTIA) { p.z + (v.z - p.z) * inertia(2).powf(ticks) } else { p.z };
+                    }
                 }
             }
             None if prev_slide_ground.is_some() => {
@@ -329,8 +347,16 @@ impl Move<'_> {
             // nothing carries the speed over (except ballistic SHOOT projectiles)
             None if flag(mech::SHOOT) => {}
             None => {
-                v.x = 0.0;
-                v.y = 0.0;
+                // Zero non-gravity speed along the character's local XY plane
+                // while preserving its local Z (banking-normal) component. For
+                // upright characters (`z_axis == Vec3::Z`) this is identical to
+                // `v.x = 0; v.y = 0`, while for pitched actors (e.g. Teensie
+                // Highway `BEN_TonyHawk` climbing an upward rail with
+                // `ImposeSpeedY(-28)` and no `INERTIA`) it prevents the previous
+                // tick's upward tangent `v.z` from feeding back into `local_z`
+                // and launching the board into the air.
+                let z_axis = rotation.z_axis;
+                v = z_axis * v.dot(z_axis);
             }
         }
         // without gravity, inertia or ballistic SHOOT nothing carries vertical speed either
@@ -430,7 +456,10 @@ impl Move<'_> {
                     resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
                 }
             }
-        } else if (motion.on_ground || (flag(mech::ON_GROUND) && !flag(mech::GRAVITY))) && report.ground.is_none() && v.z <= 0.15 {
+        } else if (motion.on_ground || (flag(mech::ON_GROUND) && !flag(mech::GRAVITY)))
+            && report.ground.is_none()
+            && (v.z <= 0.15 || (motion.on_ground && flag(mech::ON_GROUND) && v.dot(rotation.z_axis) <= 0.15))
+        {
             let reach = STEP_DOWN + Vec3::new(delta.x, delta.y, 0.0).length() * STEP_DOWN_SLOPE;
             let probe_ground = |p: Vec3| {
                 self.collision

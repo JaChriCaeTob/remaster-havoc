@@ -199,6 +199,9 @@ pub struct Effects {
     pub screen_fade: f32,
     pub screen_fade_target: f32,
     pub screen_fade_speed: f32,
+    /// Music-reactive screen post-FX strength (`0.0..=1.0`), driven by Teensie
+    /// Highway's `LaunchAGO(5011, ...)` / `LaunchAGO(5001, vec(_, _, strength), ...)`.
+    pub music_fx_strength: f32,
     pub last_handle: i32,
     next_handle: i32,
     /// Launches of kinds not done yet, by kind.
@@ -219,6 +222,7 @@ impl Default for Effects {
             screen_fade: 0.0,
             screen_fade_target: 0.0,
             screen_fade_speed: 2.0,
+            music_fx_strength: 0.0,
             last_handle: 0,
             next_handle: 1,
             missed: Default::default(),
@@ -393,6 +397,21 @@ impl Effects {
         // HDR bloom, SSAO/SSGI, godrays, FXAA, and compute atmospheric particles),
         // and global HUD companions (`4608` paired with `4606`).
         if is_controller_ago(kind) {
+            match kind {
+                // Teensie Highway `LevelSk8_00` / `LevelSk8_20` music-reactive screen pulse.
+                5011 => {
+                    self.music_fx_strength = if value > 0.0 { 1.0 } else { 0.0 };
+                }
+                // Teensie Highway `Levelsk8_10` remanence/bloom pulse (`position.z` = `Float_3` in `0.0..=0.25`).
+                5001 => {
+                    self.music_fx_strength = if value > 0.0 {
+                        (position.z / 0.25).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+                _ => {}
+            }
             self.alloc_handle();
             return true;
         }

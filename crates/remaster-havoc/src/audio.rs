@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_4;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -80,6 +80,108 @@ struct AudioSnapshot {
     music_playing: bool,
     /// Non-fading active `(event_id, handle, category)` entries.
     active: Vec<(u32, i32, SoundCategory)>,
+}
+
+/// Lock-free real-time music beat/bass telemetry shared between the audio
+/// callback and the viewer/simulation thread.
+#[derive(Default)]
+struct MusicBeatShared {
+    beat_pulse_bits: AtomicU32,
+    bass_energy_bits: AtomicU32,
+    beat_count: AtomicU32,
+    active: AtomicBool,
+}
+
+impl MusicBeatShared {
+    fn store(&self, beat_pulse: f32, bass_energy: f32, beat_count: u32, active: bool) {
+        self.beat_pulse_bits.store(beat_pulse.to_bits(), Ordering::Relaxed);
+        self.bass_energy_bits.store(bass_energy.to_bits(), Ordering::Relaxed);
+        self.beat_count.store(beat_count, Ordering::Relaxed);
+        self.active.store(active, Ordering::Relaxed);
+    }
+
+    fn load(&self) -> (f32, f32, u32, bool) {
+        (
+            f32::from_bits(self.beat_pulse_bits.load(Ordering::Relaxed)),
+            f32::from_bits(self.bass_energy_bits.load(Ordering::Relaxed)),
+            self.beat_count.load(Ordering::Relaxed),
+            self.active.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Zero-allocation low-pass bass envelope + kick onset detector run on
+/// `SoundCategory::Music` samples inside the audio mixer callback.
+struct MusicBeatTracker {
+    lp1: f32,
+    lp2: f32,
+    lp_alpha: f32,
+    fast_env: f32,
+    slow_env: f32,
+    beat_pulse: f32,
+    bass_energy: f32,
+    cooldown: f32,
+    beat_count: u32,
+    warmup: f32,
+}
+
+impl MusicBeatTracker {
+    fn new(sample_rate: f32) -> Self {
+        let sr = sample_rate.max(8000.0);
+        // 2-pole ~165 Hz low-pass isolates disco kick drums and bassline.
+        let lp_alpha = 1.0 - (-2.0 * std::f32::consts::PI * 165.0 / sr).exp();
+        Self {
+            lp1: 0.0,
+            lp2: 0.0,
+            lp_alpha,
+            fast_env: 0.0,
+            slow_env: 0.05,
+            beat_pulse: 0.0,
+            bass_energy: 0.0,
+            cooldown: 0.0,
+            beat_count: 0,
+            warmup: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process_sample(&mut self, music_mono: f32, has_music: bool, dt: f32) {
+        if !has_music {
+            self.lp1 = 0.0;
+            self.lp2 = 0.0;
+            self.fast_env *= (1.0 - dt * 10.0).max(0.0);
+            self.beat_pulse *= (1.0 - dt * 8.0).max(0.0);
+            self.bass_energy *= (1.0 - dt * 8.0).max(0.0);
+            self.cooldown = (self.cooldown - dt).max(0.0);
+            self.warmup = 0.0;
+            return;
+        }
+        self.lp1 += (music_mono - self.lp1) * self.lp_alpha;
+        self.lp2 += (self.lp1 - self.lp2) * self.lp_alpha;
+        // Blend heavy low-pass bass (82%) with subtle full-band transient (18%)
+        // so both kick drums and punchy funky snares register crisply.
+        let level = self.lp2.abs() * 0.82 + music_mono.abs() * 0.18;
+        let fast_coeff = if level > self.fast_env { dt * 65.0 } else { dt * 12.0 }.min(1.0);
+        self.fast_env += (level - self.fast_env) * fast_coeff;
+
+        self.warmup = (self.warmup + dt).min(1.0);
+        let slow_rate = if self.warmup < 0.35 { 6.0 } else { 1.45 };
+        self.slow_env += (self.fast_env - self.slow_env) * (dt * slow_rate).min(1.0);
+
+        self.cooldown = (self.cooldown - dt).max(0.0);
+        let baseline = self.slow_env.max(0.022);
+        if self.fast_env > baseline * 1.36 && self.fast_env > 0.026 && self.cooldown <= 0.0 {
+            self.beat_pulse = 1.0;
+            self.beat_count = self.beat_count.wrapping_add(1);
+            // 240 ms refractory guard cleanly tracks 110..145 BPM disco beats without double-triggering.
+            self.cooldown = 0.24;
+        } else {
+            self.beat_pulse *= (1.0 - dt * 6.8).max(0.0);
+        }
+
+        let target_bass = ((self.fast_env / baseline - 0.50) * 0.68).clamp(0.0, 1.0);
+        self.bass_energy += (target_bass - self.bass_energy) * (dt * 14.0).min(1.0);
+    }
 }
 
 struct InFlightEntry {
@@ -351,6 +453,9 @@ struct MixerState {
     fast_forward_muted: bool,
     /// Environmental stereo Schroeder reverb + underwater low-pass filter.
     env_dsp: EnvDsp,
+    /// Real-time music bass/beat analyzer for music-reactive screen effects.
+    beat_tracker: MusicBeatTracker,
+    beat_shared: Arc<MusicBeatShared>,
     /// Shared status snapshot updated via non-blocking `try_lock`.
     snapshot: Arc<Mutex<AudioSnapshot>>,
     /// Shared in-flight decode map; handles are removed only once the voice is
@@ -364,6 +469,7 @@ impl MixerState {
         user: AudioSettings,
         snapshot: Arc<Mutex<AudioSnapshot>>,
         in_flight: Arc<Mutex<HashMap<i32, InFlightEntry>>>,
+        beat_shared: Arc<MusicBeatShared>,
     ) -> Self {
         Self {
             sample_rate,
@@ -379,6 +485,8 @@ impl MixerState {
             user,
             fast_forward_muted: false,
             env_dsp: EnvDsp::new(sample_rate),
+            beat_tracker: MusicBeatTracker::new(sample_rate),
+            beat_shared,
             snapshot,
             in_flight,
         }
@@ -648,6 +756,9 @@ impl MixerState {
         let dt = 1.0 / self.sample_rate;
         let jingle_active = self.voices.iter().any(|v| v.category == SoundCategory::Jingle && !v.is_fading_out() && !v.paused);
 
+        let mut had_music_any = false;
+        let music_audible = !self.user.muted && !self.fast_forward_muted && self.user.music > 0.005;
+
         for f in 0..frames {
             for idx in 0..5 {
                 let rate = self.script_volume_rates[idx];
@@ -670,6 +781,8 @@ impl MixerState {
             let mut sum_r = 0.0f32;
             let mut rev_l = 0.0f32;
             let mut rev_r = 0.0f32;
+            let mut music_mono = 0.0f32;
+            let mut has_music_frame = false;
 
             let mut i = 0;
             while i < self.voices.len() {
@@ -766,6 +879,14 @@ impl MixerState {
                     idx0
                 };
                 let scale = bus_gain * duck * v.fade_gain * seg.gain_linear * (1.0 / 32768.0);
+                let is_music = v.category == SoundCategory::Music;
+                // Keep beat analysis volume-normalized against the user's Music slider
+                // so lowering music volume still pulses smoothly unless muted.
+                let music_norm_scale = if is_music && music_audible {
+                    v.fade_gain * seg.gain_linear * (1.0 / 32768.0)
+                } else {
+                    0.0
+                };
                 // 3D world SFX send full signal to biome reverb; dialogue gets a subtle room glue;
                 // stereo music, jingles, and crisp menu clicks stay dry.
                 let rev_send = match v.category {
@@ -775,37 +896,52 @@ impl MixerState {
                     SoundCategory::Voice => 0.48,
                     SoundCategory::Music | SoundCategory::Ambiance | SoundCategory::Jingle | SoundCategory::Menu => 0.0,
                 };
-                if scale > 1e-6 && (gain_l > 0.0 || gain_r > 0.0) {
+                if (scale > 1e-6 && (gain_l > 0.0 || gain_r > 0.0)) || music_norm_scale > 1e-6 {
                     if src_ch == 1 {
                         let s0 = seg.audio.samples[idx0] as f32;
                         let s1 = seg.audio.samples[idx1] as f32;
-                        let s = (s0 + (s1 - s0) * frac) * scale;
-                        let vl = s * gain_l;
-                        let vr = s * gain_r;
-                        sum_l += vl;
-                        sum_r += vr;
-                        rev_l += vl * rev_send;
-                        rev_r += vr * rev_send;
+                        let raw = s0 + (s1 - s0) * frac;
+                        if music_norm_scale > 1e-6 {
+                            music_mono += raw * music_norm_scale;
+                            has_music_frame = true;
+                        }
+                        if scale > 1e-6 && (gain_l > 0.0 || gain_r > 0.0) {
+                            let s = raw * scale;
+                            let vl = s * gain_l;
+                            let vr = s * gain_r;
+                            sum_l += vl;
+                            sum_r += vr;
+                            rev_l += vl * rev_send;
+                            rev_r += vr * rev_send;
+                        }
                     } else {
                         let l0 = seg.audio.samples[idx0 * 2] as f32;
                         let r0 = seg.audio.samples[idx0 * 2 + 1] as f32;
                         let l1 = seg.audio.samples[idx1 * 2] as f32;
                         let r1 = seg.audio.samples[idx1 * 2 + 1] as f32;
-                        let sl = (l0 + (l1 - l0) * frac) * scale;
-                        let sr = (r0 + (r1 - r0) * frac) * scale;
-                        let (vl, vr) = if v.position.is_some() {
-                            let mono = 0.5 * (sl + sr);
-                            (mono * gain_l, mono * gain_r)
-                        } else if self.stereo {
-                            (sl, sr)
-                        } else {
-                            let mono = 0.5 * (sl + sr);
-                            (mono, mono)
-                        };
-                        sum_l += vl;
-                        sum_r += vr;
-                        rev_l += vl * rev_send;
-                        rev_r += vr * rev_send;
+                        let raw_l = l0 + (l1 - l0) * frac;
+                        let raw_r = r0 + (r1 - r0) * frac;
+                        if music_norm_scale > 1e-6 {
+                            music_mono += 0.5 * (raw_l + raw_r) * music_norm_scale;
+                            has_music_frame = true;
+                        }
+                        if scale > 1e-6 && (gain_l > 0.0 || gain_r > 0.0) {
+                            let sl = raw_l * scale;
+                            let sr = raw_r * scale;
+                            let (vl, vr) = if v.position.is_some() {
+                                let mono = 0.5 * (sl + sr);
+                                (mono * gain_l, mono * gain_r)
+                            } else if self.stereo {
+                                (sl, sr)
+                            } else {
+                                let mono = 0.5 * (sl + sr);
+                                (mono, mono)
+                            };
+                            sum_l += vl;
+                            sum_r += vr;
+                            rev_l += vl * rev_send;
+                            rev_r += vr * rev_send;
+                        }
                     }
                 }
 
@@ -827,6 +963,11 @@ impl MixerState {
                 i += 1;
             }
 
+            if has_music_frame {
+                had_music_any = true;
+            }
+            self.beat_tracker.process_sample(music_mono, has_music_frame, dt);
+
             // Apply biome environmental Schroeder reverb + underwater low-pass filter,
             // then gentle soft-limiter to prevent digital clipping on loud mixes.
             let (fx_l, fx_r) = self.env_dsp.process_frame(sum_l, sum_r, rev_l, rev_r, dt);
@@ -845,6 +986,12 @@ impl MixerState {
             }
         }
 
+        self.beat_shared.store(
+            self.beat_tracker.beat_pulse,
+            self.beat_tracker.bass_energy,
+            self.beat_tracker.beat_count,
+            had_music_any,
+        );
         self.publish_snapshot();
     }
 }
@@ -883,6 +1030,7 @@ pub struct AudioEngine {
     cache: Arc<Mutex<HashMap<WaveKey, Arc<DecodedAudio>>>>,
     op_tx: Option<Sender<MixerOp>>,
     snapshot: Arc<Mutex<AudioSnapshot>>,
+    beat_shared: Arc<MusicBeatShared>,
     /// Sounds currently queued/decoding on the background thread or awaiting
     /// mixer pickup.
     in_flight: Arc<Mutex<HashMap<i32, InFlightEntry>>>,
@@ -909,13 +1057,14 @@ impl AudioEngine {
         let snapshot = Arc::new(Mutex::new(AudioSnapshot::default()));
         let in_flight = Arc::new(Mutex::new(HashMap::<i32, InFlightEntry>::new()));
         let voice_gen = Arc::new(AtomicU64::new(0));
+        let beat_shared = Arc::new(MusicBeatShared::default());
 
         let (op_tx, op_rx) = mpsc::channel::<MixerOp>();
         let (stream, sample_rate) = if std::env::var_os("RH_NO_AUDIO").is_some() {
             log::info!("audio: disabled via RH_NO_AUDIO");
             (None, 44100.0f32)
         } else {
-            open_output_stream(user, snapshot.clone(), in_flight.clone(), op_rx)
+            open_output_stream(user, snapshot.clone(), in_flight.clone(), beat_shared.clone(), op_rx)
         };
 
         let op_tx = stream.as_ref().map(|_| op_tx);
@@ -985,6 +1134,7 @@ impl AudioEngine {
             cache,
             op_tx,
             snapshot,
+            beat_shared,
             in_flight,
             voice_gen,
             decode_tx,
@@ -1085,12 +1235,14 @@ impl AudioEngine {
         }
 
         if fast_forward {
-            world.set_sound_playback_state(false, false, &[], &[]);
+            let music_active = world.sound.current_music.is_some();
+            world.set_sound_playback_state(false, music_active, &[], &[]);
+            world.sound.set_music_beat_envelope(0.0, 0.0, 0, false);
         } else if self._stream.is_some() {
             // Only drive World's live playback state when we actually have a live
             // audio stream (otherwise keep World's headless fallback timers so
             // headless runs advance through voice-gated cutscenes!).
-            let (mut vp, mp, mut events, mut handles) = match self.snapshot.lock() {
+            let (mut vp, mut mp, mut events, mut handles) = match self.snapshot.lock() {
                 Ok(s) => {
                     let evs: Vec<u32> = s.active.iter().map(|&(e, _, _)| e).collect();
                     let hs: Vec<i32> = s.active.iter().map(|&(_, h, _)| h).collect();
@@ -1106,12 +1258,18 @@ impl AudioEngine {
                     }
                     if e.category == SoundCategory::Voice {
                         vp = true;
+                    } else if e.category == SoundCategory::Music {
+                        mp = true;
                     }
                     events.push(e.event_id);
                     handles.push(h);
                 }
             }
             world.set_sound_playback_state(vp, mp, &events, &handles);
+            let (beat_pulse, bass_energy, beat_count, live_beat) = self.beat_shared.load();
+            world.sound.set_music_beat_envelope(beat_pulse, bass_energy, beat_count, live_beat && mp);
+        } else {
+            world.sound.set_music_beat_envelope(0.0, 0.0, 0, false);
         }
     }
 
@@ -1415,6 +1573,7 @@ fn open_output_stream(
     user: AudioSettings,
     snapshot: Arc<Mutex<AudioSnapshot>>,
     in_flight: Arc<Mutex<HashMap<i32, InFlightEntry>>>,
+    beat_shared: Arc<MusicBeatShared>,
     op_rx: Receiver<MixerOp>,
 ) -> (Option<cpal::Stream>, f32) {
     let host = cpal::default_host();
@@ -1431,7 +1590,7 @@ fn open_output_stream(
     };
     let sample_rate = config.sample_rate() as f32;
     let channels = config.channels() as usize;
-    let mut mixer = MixerState::new(sample_rate, user, snapshot, in_flight);
+    let mut mixer = MixerState::new(sample_rate, user, snapshot, in_flight, beat_shared);
     let err_fn = |err| log::warn!("audio stream error: {err}");
 
     let stream = match config.sample_format() {
@@ -1519,7 +1678,8 @@ mod tests {
     fn spatial_panning_and_rolloff() {
         let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
         let inflight = Arc::new(Mutex::new(HashMap::new()));
-        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap, inflight);
+        let beat = Arc::new(MusicBeatShared::default());
+        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap, inflight, beat);
         mixer.listener_pos = Vec3::ZERO;
         mixer.listener_right = Vec3::X;
 
@@ -1561,7 +1721,8 @@ mod tests {
     fn music_crossfade_and_status_flags() {
         let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
         let inflight = Arc::new(Mutex::new(HashMap::new()));
-        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap.clone(), inflight);
+        let beat = Arc::new(MusicBeatShared::default());
+        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap.clone(), inflight, beat);
         mixer.prev_music_fade_out = 0.2;
 
         let make_music = |id: u32| Voice {
@@ -1601,7 +1762,8 @@ mod tests {
     fn duplicate_voice_and_looping_sfx_do_not_stutter_or_stack() {
         let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
         let inflight = Arc::new(Mutex::new(HashMap::new()));
-        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap.clone(), inflight);
+        let beat = Arc::new(MusicBeatShared::default());
+        let mut mixer = MixerState::new(48000.0, AudioSettings::default(), snap.clone(), inflight, beat);
 
         let make_voice = |handle: i32, ev: u32| Voice {
             handle,
@@ -1793,7 +1955,8 @@ mod tests {
     fn boss_camera_uses_player_distance_for_3d_rolloff() {
         let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
         let in_flight = Arc::new(Mutex::new(HashMap::new()));
-        let mut mixer = MixerState::new(48_000.0, AudioSettings::default(), snap, in_flight);
+        let beat = Arc::new(MusicBeatShared::default());
+        let mut mixer = MixerState::new(48_000.0, AudioSettings::default(), snap, in_flight, beat);
         // Simulate `Wood_50` overhead boss camera 55u away from arena center `(7.7, 1.2, -3.2)`
         // while Rayman stands near `(10.0, 0.0, -3.0)` (only 2.6u away!).
         let emitter = Vec3::new(7.7, 1.2, -3.2);
@@ -1846,5 +2009,70 @@ mod tests {
         mixer.mix_into(&mut buf_near, 2);
         let peak_near = buf_near.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
         assert!(peak_near > 0.25, "with player_pos near emitter, distant boss cam must still hear arena SFX clearly (got {peak_near})");
+    }
+
+    #[test]
+    fn music_beat_tracker_locks_onto_disco_kicks() {
+        let sr = 48_000.0f32;
+        let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
+        let in_flight = Arc::new(Mutex::new(HashMap::new()));
+        let beat = Arc::new(MusicBeatShared::default());
+        let mut mixer = MixerState::new(sr, AudioSettings::default(), snap, in_flight, beat.clone());
+
+        // Synthesize 2.5 seconds of 125 BPM (0.48s/beat) 75 Hz bass kicks over a soft pad.
+        let total = (sr * 2.5) as usize;
+        let mut pcm = Vec::with_capacity(total);
+        for i in 0..total {
+            let t = i as f32 / sr;
+            let phase = t % 0.48;
+            let kick_env = (-phase * 28.0).exp();
+            let kick = (2.0 * std::f32::consts::PI * 75.0 * t).sin() * kick_env * 0.72;
+            let pad = (2.0 * std::f32::consts::PI * 110.0 * t).sin() * 0.08;
+            pcm.push(((kick + pad).clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+        let decoded = Arc::new(DecodedAudio { sample_rate: sr as u32, channels: 1, samples: pcm });
+        mixer.add_voice(Voice {
+            handle: 1,
+            event_id: 0x004b_0001,
+            target_uuid: (3, 1),
+            category: SoundCategory::Music,
+            actor: None,
+            position: None,
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment { wav_uuid: (3, 1), audio: decoded, gain_linear: 1.0, looping: false }],
+            segment_idx: 0,
+            loop_playlist: false,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 100.0,
+            paused: false,
+        });
+
+        let mut max_pulse = 0.0f32;
+        let mut max_bass = 0.0f32;
+        let mut buf = vec![0.0f32; 480 * 2]; // 10 ms chunks
+        for _ in 0..245 {
+            mixer.mix_into(&mut buf, 2);
+            let (p, b, _, active) = beat.load();
+            if active {
+                max_pulse = max_pulse.max(p);
+                max_bass = max_bass.max(b);
+            }
+        }
+        let (_, _, count, _) = beat.load();
+        assert!(
+            (4..=6).contains(&count),
+            "2.5s of 125 BPM kicks should trigger ~5 beats, got {count}"
+        );
+        assert!(max_pulse > 0.75, "beat pulse must peak crisply on kicks (max_pulse={max_pulse:.2})");
+        assert!(max_bass > 0.35, "bass energy must track low-end groove (max_bass={max_bass:.2})");
+
+        // After the track ends, silence must decay beat_pulse and clear active.
+        for _ in 0..60 {
+            mixer.mix_into(&mut buf, 2);
+        }
+        let (p_end, _, _, active_end) = beat.load();
+        assert!(!active_end && p_end < 0.05, "silence must clear beat tracker (active={active_end}, pulse={p_end:.3})");
     }
 }

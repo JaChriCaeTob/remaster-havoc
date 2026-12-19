@@ -22,6 +22,8 @@ struct TonemapExtras {
     dof_heat: vec4<f32>,
     // x = full width, y = full height, z = aspect, w = unused
     screen: vec4<f32>,
+    // x = beat pulse (0..1), y = bass groove (0..1), z = music FX strength (0..1), w = radial zoom
+    music_fx: vec4<f32>,
     // Each heat emitter: xy = screen UV, z = screen radius, w = shimmer strength
     heat_emitters: array<vec4<f32>, 12>,
 };
@@ -225,12 +227,41 @@ fn auto_focus_dist() -> f32 {
 
 @fragment
 fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
+    let m_beat = extras.music_fx.x;
+    let m_bass = extras.music_fx.y;
+    let m_fx = extras.music_fx.z;
+    let m_zoom = extras.music_fx.w;
+
     if (post.params.w < 0.5) {
         // Authentic Classic 2003 display pass: subtle hardware Overlight glow on
-        // overbright lamps/windows/gems + hue-preserving highlight shoulder, with
-        // zero modern ACES desaturation, vignette, heat haze, DoF, or FXAA.
-        let raw_classic = max(textureSampleLevel(src_tex, linear_clamp, in.uv, 0.0).rgb, vec3<f32>(0.0));
-        let overlight = textureSampleLevel(bloom_tex, linear_clamp, in.uv, 0.0).rgb;
+        // overbright lamps/windows/gems + hue-preserving highlight shoulder, plus
+        // subtle beat-reactive Overlight & edge dispersion on Teensie Highway.
+        var classic_uv = in.uv;
+        var raw_classic: vec3<f32>;
+        var overlight: vec3<f32>;
+        if (m_fx > 0.001) {
+            classic_uv = clamp((in.uv - vec2<f32>(0.5)) * (1.0 - m_zoom * 0.55) + vec2<f32>(0.5), vec2<f32>(0.001), vec2<f32>(0.999));
+            let pc = classic_uv - vec2<f32>(0.5);
+            let rad = length(pc);
+            let edge = smoothstep(0.18, 0.72, rad);
+            let ca_dir = select(vec2<f32>(0.0), pc / rad, rad > 1e-4);
+            let ca_mag = (0.0003 + 0.0024 * m_beat + 0.0006 * m_bass) * m_fx * edge;
+            let uv_r = clamp(classic_uv + ca_dir * ca_mag, vec2<f32>(0.001), vec2<f32>(0.999));
+            let uv_b = clamp(classic_uv - ca_dir * ca_mag, vec2<f32>(0.001), vec2<f32>(0.999));
+            raw_classic = max(vec3<f32>(
+                textureSampleLevel(src_tex, linear_clamp, uv_r, 0.0).r,
+                textureSampleLevel(src_tex, linear_clamp, classic_uv, 0.0).g,
+                textureSampleLevel(src_tex, linear_clamp, uv_b, 0.0).b,
+            ), vec3<f32>(0.0));
+            overlight = vec3<f32>(
+                textureSampleLevel(bloom_tex, linear_clamp, uv_r, 0.0).r,
+                textureSampleLevel(bloom_tex, linear_clamp, classic_uv, 0.0).g,
+                textureSampleLevel(bloom_tex, linear_clamp, uv_b, 0.0).b,
+            );
+        } else {
+            raw_classic = max(textureSampleLevel(src_tex, linear_clamp, classic_uv, 0.0).rgb, vec3<f32>(0.0));
+            overlight = textureSampleLevel(bloom_tex, linear_clamp, classic_uv, 0.0).rgb;
+        }
         var col_lin = to_linear(raw_classic) + overlight * post.params.z;
         let peak = max(col_lin.r, max(col_lin.g, col_lin.b));
         if (peak > 0.80) {
@@ -241,10 +272,32 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // 1. Optional rising thermal heat shimmer (zero cost when no nearby heat emitters)
-    let haze_uv = clamp(in.uv + heat_haze_offset(in.uv), vec2<f32>(0.001), vec2<f32>(0.999));
+    var haze_uv = clamp(in.uv + heat_haze_offset(in.uv), vec2<f32>(0.001), vec2<f32>(0.999));
+    if (m_zoom > 0.0001) {
+        haze_uv = clamp((haze_uv - vec2<f32>(0.5)) * (1.0 - m_zoom) + vec2<f32>(0.5), vec2<f32>(0.001), vec2<f32>(0.999));
+    }
 
     // 2. Optional 12-tap Golden-Angle Vogel-disk bokeh DoF (zero cost during normal play)
-    var scene_lin = to_linear(textureSampleLevel(src_tex, linear_clamp, haze_uv, 0.0).rgb);
+    //    and optional radial beat chromatic aberration on Teensie Highway (zero cost elsewhere).
+    var scene_lin: vec3<f32>;
+    var ca_vec = vec2<f32>(0.0);
+    if (m_fx > 0.001) {
+        let pc = haze_uv - vec2<f32>(0.5);
+        let rad = length(pc);
+        let edge = smoothstep(0.16, 0.72, rad);
+        let ca_dir = select(vec2<f32>(0.0), pc / rad, rad > 1e-4);
+        let ca_mag = (0.0005 + 0.0046 * m_beat + 0.0011 * m_bass) * m_fx * edge;
+        ca_vec = ca_dir * ca_mag;
+        let uv_r = clamp(haze_uv + ca_vec, vec2<f32>(0.001), vec2<f32>(0.999));
+        let uv_b = clamp(haze_uv - ca_vec, vec2<f32>(0.001), vec2<f32>(0.999));
+        scene_lin = to_linear(vec3<f32>(
+            textureSampleLevel(src_tex, linear_clamp, uv_r, 0.0).r,
+            textureSampleLevel(src_tex, linear_clamp, haze_uv, 0.0).g,
+            textureSampleLevel(src_tex, linear_clamp, uv_b, 0.0).b,
+        ));
+    } else {
+        scene_lin = to_linear(textureSampleLevel(src_tex, linear_clamp, haze_uv, 0.0).rgb);
+    }
     if (extras.dof_heat.z > 0.5 && extras.dof_heat.y > 0.001) {
         let focus = select(extras.dof_heat.x, auto_focus_dist(), extras.dof_heat.x <= 0.01);
         let aperture = extras.dof_heat.y;
@@ -276,7 +329,18 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let bloom_raw = textureSampleLevel(bloom_tex, linear_clamp, haze_uv, 0.0).rgb;
+    var bloom_raw: vec3<f32>;
+    if (m_fx > 0.001) {
+        let buv_r = clamp(haze_uv + ca_vec * 1.35, vec2<f32>(0.001), vec2<f32>(0.999));
+        let buv_b = clamp(haze_uv - ca_vec * 1.35, vec2<f32>(0.001), vec2<f32>(0.999));
+        bloom_raw = vec3<f32>(
+            textureSampleLevel(bloom_tex, linear_clamp, buv_r, 0.0).r,
+            textureSampleLevel(bloom_tex, linear_clamp, haze_uv, 0.0).g,
+            textureSampleLevel(bloom_tex, linear_clamp, buv_b, 0.0).b,
+        );
+    } else {
+        bloom_raw = textureSampleLevel(bloom_tex, linear_clamp, haze_uv, 0.0).rgb;
+    }
     // Compress extreme multi-mip bloom accumulation (large screen-filling additive
     // areas) while keeping localized torch/lum/glint halos untouched.
     let bloom_lin = bloom_raw / (1.0 + luma(bloom_raw) * 0.65);
@@ -287,7 +351,8 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
     // Filmic tone mapping with hue-preserving highlight chroma recovery so
     // vibrant neon/magic highlights (Teensie Highway rails, energy beams, gems)
     // keep their rich color instead of desaturating toward milky white under ACES.
-    let exp_col = col * 1.12;
+    let exp_mul = 1.12 * (1.0 + m_beat * 0.09 + m_bass * 0.03);
+    let exp_col = col * exp_mul;
     let aces_col = aces_filmic(exp_col);
     let hdr_peak = max(exp_col.r, max(exp_col.g, exp_col.b));
     if (hdr_peak > 0.75) {
@@ -302,7 +367,7 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
     // Gentle vibrance boost (lifts muted colours slightly without clipping vivid ones)
     let y = luma(col);
     let sat = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));
-    let vib = 1.0 + 0.14 * (1.0 - clamp(sat, 0.0, 1.0));
+    let vib = 1.0 + (0.14 + m_beat * 0.09 + m_bass * 0.03) * (1.0 - clamp(sat, 0.0, 1.0));
     col = max(mix(vec3<f32>(y), col, vib), vec3<f32>(0.0));
 
     // Subtle cinematic edge vignette

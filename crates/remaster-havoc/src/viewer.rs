@@ -519,13 +519,35 @@ impl LevelView {
     }
 
     /// Post-processing overrides for this frame (Photo Mode DoF/sun, Matuvu telephoto
-    /// auto-focus bokeh, or subtle cutscene background bokeh; zero GPU cost otherwise).
+    /// auto-focus bokeh, subtle cutscene background bokeh, and Teensie Highway
+    /// music-reactive bloom + radial chromatic aberration; zero GPU cost otherwise).
     pub fn post_overrides(&self) -> PostOverrides {
+        let (music_beat, music_bass, music_fx) = self
+            .scene()
+            .and_then(|s| s.world())
+            .filter(|_| self.name.to_ascii_lowercase().starts_with("sk8_"))
+            .map(|w| {
+                let (beat, bass) = w.sound.music_reactive_pulse();
+                // Honor `LevelSk8_00/20` `LaunchAGO(5011)` and `Levelsk8_10`
+                // `LaunchAGO(5001)` modulation while keeping a vibrant baseline
+                // whenever Teensie Highway's disco theme is playing.
+                let fx = if w.sound.is_music_playing() {
+                    w.effects.music_fx_strength.max(0.85)
+                } else {
+                    0.0
+                };
+                (beat, bass, fx)
+            })
+            .unwrap_or((0.0, 0.0, 0.0));
+
         if self.photo.active {
             return PostOverrides {
                 dof_focus: self.photo.dof_focus,
                 dof_aperture: if self.photo.dof_enabled { self.photo.dof_aperture } else { 0.0 },
                 sun_override: self.photo.sun_dir(),
+                music_beat,
+                music_bass,
+                music_fx,
             };
         }
         let Some(scene) = self.scene() else {
@@ -534,16 +556,35 @@ impl LevelView {
         if let Some(play) = &self.play {
             if play.is_first_person() && play.fp_zoom() > 1.25 {
                 let ap = ((play.fp_zoom() - 1.20) * 0.26).clamp(0.0, 0.55);
-                return PostOverrides { dof_focus: 0.0, dof_aperture: ap, sun_override: None };
+                return PostOverrides {
+                    dof_focus: 0.0,
+                    dof_aperture: ap,
+                    sun_override: None,
+                    music_beat,
+                    music_bass,
+                    music_fx,
+                };
             }
         }
         if scene.world().is_some_and(|w| w.cinemascope) {
             // Auto-focus (`dof_focus = 0.0`) on the framed center subject using the
             // GPU depth cross so shots of André, Globox, Teensies, or the Heart of
             // the World stay razor-sharp instead of blurring onto an off-camera Rayman.
-            return PostOverrides { dof_focus: 0.0, dof_aperture: 0.11, sun_override: None };
+            return PostOverrides {
+                dof_focus: 0.0,
+                dof_aperture: 0.11,
+                sun_override: None,
+                music_beat,
+                music_bass,
+                music_fx,
+            };
         }
-        PostOverrides::default()
+        PostOverrides {
+            music_beat,
+            music_bass,
+            music_fx,
+            ..PostOverrides::default()
+        }
     }
 
     fn start_playing(&mut self) {

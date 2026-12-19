@@ -304,14 +304,20 @@ impl World {
                 let pivot = arg(1).vector();
                 self.edit_transform(me, |m| turned_about(m, axis, angle, pivot));
             }
-            "SetPersoAbsolutePosition" => self.actors[me].set_position(arg(0).vector()),
+            "SetPersoAbsolutePosition" => {
+                let prev = self.actors[me].position();
+                self.actors[me].set_position(arg(0).vector());
+                self.update_actor_sector(me, prev);
+            }
             "RelativeMovePerso" => {
                 let by = arg(0).vector();
                 let world_space = arg(1).truthy();
+                let prev = self.actors[me].position();
                 let a = &mut self.actors[me];
                 let delta = if world_space { by } else { a.rotation() * by };
-                let p = a.position() + delta;
+                let p = prev + delta;
                 a.set_position(p);
+                self.update_actor_sector(me, prev);
             }
             "ZoomPerso" => self.actors[me].scale = arg(0).vector(),
             "ChangePersoSighting" => {

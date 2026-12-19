@@ -357,6 +357,7 @@ mod tests {
             ],
             graphic_sectors: Vec::new(),
             collision_sectors: Vec::new(),
+            activity_sectors: Vec::new(),
             sound_transitions: Vec::new(),
             border: ([-50.0; 3], [50.0; 3]),
             priority: 1,

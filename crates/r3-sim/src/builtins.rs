@@ -706,8 +706,11 @@ impl World {
             }
             "SetLightComputeFrequency" => {}
             "SetMainActor" => {
+                // `Rayman3.exe` (`0x451ee4..0x451f23`): `SetMainActor` queues
+                // the change to take effect at the start of the next frame
+                // right before active sectors update.
                 if let Some(a) = self.arg_actor(&args, 0) {
-                    self.main_actor = Some(a);
+                    self.pending_main_actor = Some(a);
                 }
             }
             // the top 32 custom bits, with the mask and values like the lower ones
@@ -763,9 +766,11 @@ impl World {
             // collision push-back doesn't fight a scripted path
             "FixePositionPerso" | "FixePositionPersoWithInterpol" => {
                 if let Some(a) = self.arg_actor(&args, 0) {
+                    let prev_pos = self.actors[a].position();
                     self.actors[a].set_position(arg(1).vector());
                     self.actors[a].speed = Vec3::ZERO;
                     self.actors[a].position_fixed = true;
+                    self.update_actor_sector(a, prev_pos);
                 }
             }
             "KillPerso" | "KillPersoAndClearVariable" | "DeletePersoFromGame" => {
@@ -785,10 +790,12 @@ impl World {
             }
             "BatchSetPersoAtPerso" => {
                 if let Some(other) = self.arg_actor(&args, 0) {
+                    let prev = self.actors[me].position();
                     let tf = self.actors[other].transform;
                     self.actors[me].transform = tf;
                     self.actors[me].prev_transform = tf;
                     self.actors[me].speed = Vec3::ZERO;
+                    self.update_actor_sector(me, prev);
                 }
             }
             "SetCapabilities" => self.actors[me].way.capabilities = arg(0).int() as u32,
