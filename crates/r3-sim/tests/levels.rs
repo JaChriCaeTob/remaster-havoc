@@ -3453,6 +3453,407 @@ fn sk8_music_markers_and_post_fx_activate() {
     }
 }
 
+#[test]
+fn wood_11_waterfall_camera_up_preserves_downward_banking() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "wood_11").expect("load wood_11");
+    let ai = Arc::new(Ai::read(&level).expect("ai"));
+    let characters = Characters::read(&level).expect("chars");
+    let mut world = World::new(&level, ai, &characters);
+    let cam_id = world.find("StdCamer").expect("StdCamer");
+    // Simulate `Mic_mGlobWaterfall.rule[1]`'s downward-looking orientation:
+    // `SetFullPersoOrientation(-Vector_10 - 0.1 * Vector_11, Vector_11, 0)` where
+    // `Vector_10 = (0, 0, 1)` and `Vector_11 = (0, 1, 0)` (waterfall up-stream).
+    let look = glam::Vec3::new(0.0, -0.1, -1.0).normalize();
+    let bank = glam::Vec3::new(0.0, 1.0, 0.0);
+    let right = look.cross(bank).normalize();
+    let up = right.cross(look).normalize();
+    world.actors[cam_id].transform = glam::Mat4::from_cols(
+        (-right).extend(0.0),
+        (-look).extend(0.0),
+        up.extend(0.0),
+        glam::Vec3::new(0.0, 0.0, 20.0).extend(1.0),
+    );
+    world.actors[cam_id].custom_bits |= 1u64 << 16; // custom_bits::NO_AI (bit 17)
+    let cam_up = world.camera_up();
+    // With `cam_up` honoring `StdCamer`'s banking, screen-right (`look x cam_up`)
+    // aligns with `+X` (the same sign as `right`), NOT inverted `-X` (which
+    // happened when FlyCamera hardcoded `Vec3::Z` as up!).
+    let screen_right = look.cross(cam_up).normalize();
+    assert!(
+        screen_right.dot(right) > 0.99,
+        "waterfall downward camera screen_right must match StdCamer banking right (got {screen_right:?} vs {right:?}, cam_up={cam_up:?})"
+    );
+}
+
+#[test]
+fn wood_10_bridge_step_up_walks_onto_wooden_planks() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Wood_10").expect("load Wood_10");
+    let ai = Arc::new(Ai::read(&level).expect("ai"));
+    let characters = Characters::read(&level).expect("chars");
+    let mut world = World::new(&level, ai, &characters);
+    let ray = world.main_actor.expect("Rayman");
+
+    // Step past Wood_10's ~8s entry cutscene so Rayman is in normal player control.
+    for _ in 0..560 {
+        world.step(1.0 / 60.0);
+        if !world.cinemascope && world.clock.time_ms > 1500 {
+            break;
+        }
+    }
+    assert!(!world.cinemascope, "Wood_10 intro cutscene must finish before bridge walk");
+
+    // Both raised wooden bridge lips in `Wood_10`:
+    // Bridge 1: grass (~-27.46) -> wooden planks (~-27.03, +0.43u step)
+    // Bridge 2: grass (~-28.14) -> wooden planks (~-27.58, +0.56u step)
+    let cases = [
+        ("Bridge 1", glam::Vec3::new(37.4, -153.5, -27.42), glam::Vec3::new(40.8, -153.5, -27.03), -27.15),
+        ("Bridge 2", glam::Vec3::new(123.5, -166.3, -28.10), glam::Vec3::new(126.4, -164.4, -27.58), -27.72),
+    ];
+    for (label, start, target, min_plank_z) in cases {
+        let dir_xy = glam::Vec3::new(target.x - start.x, target.y - start.y, 0.0).normalize();
+        let right = dir_xy.cross(glam::Vec3::Z).normalize();
+        world.actors[ray].transform = glam::Mat4::from_cols(
+            (-right).extend(0.0),
+            (-dir_xy).extend(0.0),
+            glam::Vec3::Z.extend(0.0),
+            start.extend(1.0),
+        );
+        world.actors[ray].prev_transform = world.actors[ray].transform;
+        world.actors[ray].speed = glam::Vec3::ZERO;
+        world.actors[ray].motion.on_ground = true;
+
+        // Walk forward along `dir_xy` WITHOUT jumping (feeding real stick input
+        // so Rayman's own YLT_RaymanModel runs his authentic walk physics).
+        let mut max_z = start.z;
+        let mut max_along = 0.0f32;
+        let mut trace = Vec::new();
+        for t in 0..75 {
+            // Point the camera straight along `dir_xy` and push forward stick.
+            let p = world.actors[ray].position();
+            world.sync_camera(p - dir_xy * 6.0 + glam::Vec3::Z * 2.5, dir_xy);
+            world.input.stick = [0.0, 1.0];
+            world.step(1.0 / 60.0);
+            let p = world.actors[ray].position();
+            max_z = max_z.max(p.z);
+            max_along = max_along.max((p - start).dot(dir_xy));
+            if t % 10 == 0 {
+                let g = world.actors[ray].motion.report.ground.map(|g| (g.point.z, g.spo.is_some()));
+                let w = world.actors[ray].motion.report.wall.map(|w| (w.normal, w.spo.is_some()));
+                trace.push(format!("t={t}: pos={p:.2} on={} g={g:?} w={w:?}", world.actors[ray].motion.on_ground));
+            }
+        }
+        world.input.stick = [0.0, 0.0];
+        assert!(
+            max_z >= min_plank_z && max_along >= 2.0,
+            "{label}: Rayman must walk smoothly onto wooden planks without jumping (start={start:.2}, end={:.2}, max_z={max_z:.2}, max_along={max_along:.2})\n{}",
+            world.actors[ray].position(),
+            trace.join("\n")
+        );
+    }
+}
+
+#[test]
+fn wood_10_dirigible_boards_and_delivers_elber_via_parented_waypoint() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Wood_10").expect("load Wood_10");
+    let ai = Arc::new(Ai::read(&level).expect("ai"));
+    let characters = Characters::read(&level).expect("chars");
+    let mut world = World::new(&level, ai, &characters);
+    let ray = world.main_actor.expect("Rayman");
+    let diri = world.find("BEN_Diricanyon").expect("BEN_Diricanyon");
+    let elber = world.find("BEN_Elber").expect("BEN_Elber");
+    let deathcheck = world.find("BEN_Gen_deathcheck_elber").expect("BEN_Gen_deathcheck_elber");
+    let grappin = world.find("BEN_grappin_elber").expect("BEN_grappin_elber");
+
+    // 1. Verify parented boarding waypoint (`lvl:0x491528`) resolves in `BEN_Diricanyon`'s
+    //    live world transform (NOT world origin `(0.74, -1.0, 0.06)`!).
+    let board_wp = *world
+        .waypoints
+        .keys()
+        .find(|p| p.offset == 0x491528)
+        .expect("boarding waypoint 0x491528");
+    let diri_pos0 = world.actors[diri].position();
+    let wp_world0 = world.wp_position(board_wp).expect("wp_position");
+    assert!(
+        wp_world0.distance(diri_pos0) < 3.0,
+        "parented boarding waypoint must sit inside BEN_Diricanyon (diri={diri_pos0:.2}, wp={wp_world0:.2})"
+    );
+
+    // Step past Wood_10's ~8s entry cutscene first so triggers & actors run normally.
+    for _ in 0..560 {
+        world.step(1.0 / 60.0);
+        if !world.cinemascope && world.clock.time_ms > 1500 {
+            break;
+        }
+    }
+
+    // 2. Trigger the canyon dirigible (`BEN_Gen_ou_diricanyon`, which is `BEN_Diricanyon`'s
+    //    `Perso_1` gate driven by `BEN_Gen_inter_diricanyon` / `_2`) and place Rayman
+    //    at the canyon edge to watch `BEN_Elber` board `BEN_Diricanyon` and ride across.
+    let gate = world.find("BEN_Gen_ou_diricanyon").expect("BEN_Gen_ou_diricanyon");
+    world.actors[gate].custom_bits |= 1u64 << 32; // custom bit 33 (1-based)
+    let lookout = glam::Vec3::new(35.8, -154.3, -27.4);
+    world.actors[ray].set_position(lookout);
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[ray].custom_bits &= !(1u64 << 28);
+
+    let disembark_wp = glam::Vec3::new(76.73, -166.94, -26.46);
+    let mut boarded_close = false;
+    let mut disembarked_ok = false;
+    let mut max_ride_offset = 0.0f32;
+    let mut trace_log = Vec::new();
+    for tick in 0..1500 {
+        // Keep Rayman near the active zone so neither actor falls asleep to `too_far`.
+        let follow = if world.actors[diri].position().x > 55.0 {
+            glam::Vec3::new(72.0, -162.0, -26.5)
+        } else {
+            lookout
+        };
+        world.actors[ray].set_position(follow);
+        world.actors[ray].prev_transform = world.actors[ray].transform;
+        world.actors[ray].speed = glam::Vec3::ZERO;
+        world.step(1.0 / 60.0);
+
+        let dp = world.actors[diri].position();
+        let ep = world.actors[elber].position();
+        let d_de = dp.distance(ep);
+        let d_rule = world.describe(diri);
+        let e_rule = world.describe(elber);
+        if tick % 20 == 0 {
+            trace_log.push(format!("t={tick}: diri={dp:.1} ({d_rule}) elber={ep:.1} ({e_rule}) dist={d_de:.1} active={} ebits={:#x}", world.actors[elber].active, world.actors[elber].custom_bits));
+        }
+        if d_rule.contains("rule[2]") && dp.x > 49.0 && d_de < 4.5 {
+            boarded_close = true;
+        }
+        if boarded_close && d_rule.contains("rule[2]") && dp.x > 49.0 && dp.x < 81.0 {
+            max_ride_offset = max_ride_offset.max(d_de);
+        }
+        if boarded_close && ep.distance(disembark_wp) < 14.0 && dp.x > 84.0 && world.actors[elber].active {
+            disembarked_ok = true;
+            break;
+        }
+    }
+    assert!(
+        boarded_close && disembarked_ok && max_ride_offset < 2.5,
+        "BEN_Elber must board BEN_Diricanyon tightly and disembark alive near {disembark_wp:.1} (boarded={boarded_close}, disembarked={disembarked_ok}, max_ride_offset={max_ride_offset:.2})\n{}",
+        trace_log.join("\n")
+    );
+
+    // 3. Defeating BEN_Elber after disembarkation via a lethal fist collider hit
+    //    must trigger `BEN_Gen_deathcheck_elber` to spawn/reveal `BEN_grappin_elber`!
+    world.actors[elber].collider = Some(r3_sim::Collider {
+        hit: true,
+        priority: 250,
+        kind: 0,
+        reals: [0.0, 50.0, 0.0, 0.0],
+        vectors: [glam::Vec3::X; 4],
+        actors: [Some(ray), None, None, None],
+    });
+    let mut grappin_ready = false;
+    for _ in 0..420 {
+        let ep = world.actors[elber].position();
+        world.actors[ray].set_position(ep + glam::Vec3::new(-4.0, 0.0, 0.0));
+        world.actors[ray].prev_transform = world.actors[ray].transform;
+        world.actors[ray].speed = glam::Vec3::ZERO;
+        world.step(1.0 / 60.0);
+        if (world.actors[grappin].spo_flags & r3_sim::Spo::INVISIBLE) == 0 && world.actors[grappin].active {
+            grappin_ready = true;
+            break;
+        }
+    }
+    assert!(
+        grappin_ready,
+        "killing BEN_Elber must make BEN_Gen_deathcheck_elber spawn/reveal BEN_grappin_elber (dc={}, elber={}, grappin={} flags={:#x} bits={:#x})",
+        world.describe(deathcheck),
+        world.describe(elber),
+        world.describe(grappin),
+        world.actors[grappin].spo_flags,
+        world.actors[grappin].custom_bits,
+    );
+}
+
+#[test]
+fn sk8_10_falling_plank_does_not_drag_rayman_down_and_reaches_next_rail() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "sk8_10").expect("load sk8_10");
+    let ai = Arc::new(Ai::read(&level).expect("ai"));
+    let characters = Characters::read(&level).expect("chars");
+    let mut world = World::new(&level, ai, &characters);
+
+    // Let BEN_TonyHawk finish rule[0] intro and jump naturally (`rule[2] -> rule[1]`)
+    // via real jump input so `action_root` switches to `railsurf.state13` (not `state1`).
+    let jump_key = world.controls.key_for("Action_Sauter").expect("Action_Sauter");
+    for t in 0..160 {
+        if t == 145 {
+            world.input.keys.insert(jump_key);
+        } else if t == 148 {
+            world.input.keys.remove(&jump_key);
+        }
+        world.step(1.0 / 60.0);
+    }
+    let tony = world.find("BEN_TonyHawk").expect("BEN_TonyHawk");
+    let fp = world.find("BEN_Mic_mFallingPlank_I22").expect("BEN_Mic_mFallingPlank_I22");
+    let fp_pos = world.actors[fp].position();
+    assert!(world.describe(tony).contains("rule[1]"), "BEN_TonyHawk should be airborne after jumping");
+
+    // Place airborne BEN_TonyHawk descending onto `BEN_Mic_mFallingPlank_I22` (`x = 509.6..517.6`).
+    let land_start = glam::Vec3::new(fp_pos.x - 3.0, fp_pos.y, fp_pos.z + 0.8);
+    world.actors[tony].transform = glam::Mat4::from_cols(
+        glam::Vec4::new(0.0, 1.0, 0.0, 0.0),
+        glam::Vec4::new(-1.0, 0.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, 0.0, 1.0, 0.0),
+        land_start.extend(1.0),
+    );
+    world.actors[tony].prev_transform = world.actors[tony].transform;
+    world.actors[tony].speed = glam::Vec3::new(28.0, 0.0, -10.0);
+    world.actors[tony].motion.on_ground = false;
+    world.actors[tony].motion.report = Default::default();
+
+    let mut plank_fell = false;
+    let mut min_z_before_jump = f32::INFINITY;
+    let mut jumped_x = 0.0f32;
+    let mut jumped_z = f32::NEG_INFINITY;
+    let mut reached_next_rail = false;
+    let mut trace = Vec::new();
+    for tick in 0..70 {
+        world.step(1.0 / 60.0);
+        let tp = world.actors[tony].position();
+        let fpp = world.actors[fp].position();
+        let desc = world.describe(tony);
+        if fpp.z < fp_pos.z - 1.0 {
+            plank_fell = true;
+        }
+        if desc.contains("rule[2]") {
+            min_z_before_jump = min_z_before_jump.min(tp.z);
+        }
+        if plank_fell && jumped_x == 0.0 && desc.contains("rule[1]") {
+            jumped_x = tp.x;
+            jumped_z = tp.z;
+        }
+        // Next static rail starts at `x = 529.0, z = -181.49` (y ≈ 726..736).
+        if tp.x >= 528.8 && tp.z >= -181.7 {
+            reached_next_rail = true;
+        }
+        if tick % 3 == 0 {
+            trace.push(format!("t={tick:2}: tony={tp:.2} v={:.1} ({desc}) | fp={fpp:.2}", world.actors[tony].speed));
+        }
+    }
+    assert!(plank_fell, "falling plank must trigger and drop away after contact");
+    assert!(
+        min_z_before_jump > fp_pos.z - 0.8,
+        "falling plank must not drag Rayman down with STEP_DOWN before auto-jump (min_z={min_z_before_jump:.2} vs plank_z={:.2})\n{}",
+        fp_pos.z,
+        trace.join("\n")
+    );
+    assert!(
+        reached_next_rail,
+        "Rayman must clear the gap off BEN_Mic_mFallingPlank_I22 and reach the next rail at x=529, z=-181.5 (jumped=({jumped_x:.2}, {jumped_z:.2}))\n{}",
+        trace.join("\n")
+    );
+}
+
+#[test]
+fn fix_video_table_and_menu_10_doctor_otto_cutscene() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "menu_10").expect("load menu_10");
+    assert!(
+        level.fix.videos.len() >= 18,
+        "fix.lvl must decode the Bink video table (got {} entries: {:?})",
+        level.fix.videos.len(),
+        level.fix.videos
+    );
+    let ai = Arc::new(Ai::read(&level).expect("ai"));
+    let characters = Characters::read(&level).expect("chars");
+    let mut world = World::new(&level, ai, &characters);
+    assert_eq!(world.resolve_video_filename("video3").to_ascii_lowercase(), "menu10.bik");
+    assert_eq!(world.resolve_video_filename("video4").to_ascii_lowercase(), "menu20.bik");
+    assert_eq!(world.resolve_video_filename("video5").to_ascii_lowercase(), "menu30.bik");
+    assert_eq!(world.resolve_video_filename("video7").to_ascii_lowercase(), "swamp51.bik");
+    assert_eq!(world.resolve_video_filename("video10").to_ascii_lowercase(), "outro.bik");
+
+    // Move Globox to clinic door waypoint `0x258714` and Rayman to exit `0x27dda0`
+    // so `LevelMenu_10` transitions cleanly into Doctor Otto's video (`menu10.bik`) -> `sk8_10`.
+    let wp_glob = *world.waypoints.keys().find(|p| p.offset == 0x258714).expect("globox wp");
+    let wp_ray = *world.waypoints.keys().find(|p| p.offset == 0x27dda0).expect("rayman wp");
+    let glob_pos = world.wp_position(wp_glob).unwrap();
+    let ray_pos = world.wp_position(wp_ray).unwrap();
+    let glob = world.find("FRG_Globox").expect("FRG_Globox");
+    let ray = world.main_actor.expect("Rayman");
+    for _ in 0..220 {
+        world.actors[glob].set_position(glob_pos);
+        world.actors[ray].set_position(ray_pos);
+        world.step(1.0 / 60.0);
+        if world.game_flow.pending_map.is_some() {
+            break;
+        }
+    }
+    let next = world.game_flow.take_pending_map().expect("menu_10 must request ChangeMap(sk8_10)");
+    assert!(next.eq_ignore_ascii_case("sk8_10"), "expected sk8_10, got {next}");
+    let vids = world.game_flow.take_videos_for_transition();
+    assert_eq!(vids.len(), 1, "menu_10 must queue Doctor Otto video before sk8_10 (got {vids:?})");
+    assert_eq!(vids[0].filename.to_ascii_lowercase(), "menu10.bik");
+}
+
+#[test]
+fn sk8_10_ten_fails_prompts_skip_and_awards_full_score() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "sk8_10").expect("load sk8_10");
+    let ai = Arc::new(Ai::read(&level).expect("ai"));
+    let characters = Characters::read(&level).expect("chars");
+    let mut world = World::new(&level, ai, &characters);
+    // Step past BEN_TonyHawk's rule[0] intro wait before simulating wipeouts.
+    for _ in 0..140 {
+        world.step(1.0 / 60.0);
+    }
+    let tony = world.find("BEN_TonyHawk").expect("BEN_TonyHawk");
+    assert_eq!(world.sk8_full_score(), 8000);
+    world.sk8_fails = 0;
+    world.sk8_skip_prompt_pending = false;
+
+    // Simulate 9 wipeouts (bit 30 rising then clearing on respawn): must NOT prompt yet.
+    for _ in 0..9 {
+        world.actors[tony].custom_bits |= 1u64 << 29;
+        world.step(1.0 / 60.0);
+        world.actors[tony].custom_bits &= !(1u64 << 29);
+        world.step(1.0 / 60.0);
+    }
+    assert_eq!(world.sk8_fails, 9);
+    assert!(!world.sk8_skip_prompt_pending);
+
+    // 10th wipeout -> prompt opens once respawn settles.
+    world.actors[tony].custom_bits |= 1u64 << 29;
+    world.step(1.0 / 60.0);
+    assert_eq!(world.sk8_fails, 10);
+    assert!(!world.sk8_skip_prompt_pending, "must wait for respawn before showing prompt");
+    world.actors[tony].custom_bits &= !(1u64 << 29);
+    world.step(1.0 / 60.0);
+    assert!(world.sk8_skip_prompt_pending, "10th wipeout must trigger Teensie Highway skip prompt");
+
+    // Clicking "No" clears prompt and gives 10 more attempts (no prompt on 11..19, prompts again on 20).
+    world.sk8_skip_prompt_pending = false;
+    for i in 11..=20 {
+        world.actors[tony].custom_bits |= 1u64 << 29;
+        world.step(1.0 / 60.0);
+        world.actors[tony].custom_bits &= !(1u64 << 29);
+        world.step(1.0 / 60.0);
+        assert_eq!(world.sk8_skip_prompt_pending, i == 20, "prompt should fire only at fail 20 (i={i})");
+    }
+
+    // Clicking "Yes" awards full score (+8000) and transitions to Swamp_60!
+    let prev_total = world.game_flow.save.scores[0];
+    let target = world.skip_teensie_highway_with_full_score().expect("skip target");
+    assert!(target.eq_ignore_ascii_case("Swamp_60"), "expected Swamp_60, got {target}");
+    assert_eq!(world.game_flow.pending_map.as_deref(), Some("Swamp_60"));
+    assert!(
+        world.game_flow.save.scores[0] >= prev_total + 8000,
+        "skipping sk8_10 must add full 8000 score (before={prev_total}, after={})",
+        world.game_flow.save.scores[0]
+    );
+}
+
+
 
 
 

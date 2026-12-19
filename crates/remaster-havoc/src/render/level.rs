@@ -466,6 +466,7 @@ impl LevelSceneData {
         // per draw: a mirrored copy (reflection built into the level)
         let mut mirrored: Vec<bool> = Vec::new();
         let mut legacy_cauldrons: Vec<(NodeId, Option<NodeId>, [f32; 2], f32, f32)> = Vec::new();
+        let mut portal_parts: Vec<(Vec3, Vec3, u32, Option<NodeId>)> = Vec::new();
 
         // Map each sector to its authored fog override so outdoor sectors (e.g.
         // `flash_10` Sector 288 sea/rocks/ship) use their own daylight mist
@@ -728,6 +729,13 @@ impl LevelSceneData {
                     let layer0_path = out.textures[out.materials[index].layers[0].texture].path.as_str();
                     let flame_pal = super::flame::flame_palette(layer0_path);
                     let is_torch_flame = !initially_hidden && !flipped && flame_pal.is_some() && box_w < 6.0 && box_h > 0.12 && box_h < 12.0;
+                    let portal_pal = (!initially_hidden && !flipped && !is_torch_flame)
+                        .then(|| super::flame::portal_palette(&out.level_name, layer0_path, box_w, box_h, mesh.look_at))
+                        .flatten();
+                    if let Some(palette) = portal_pal {
+                        portal_parts.push((lo, hi, palette, sector));
+                    }
+                    let is_volumetric_fx = is_torch_flame || portal_pal.is_some();
                     if let (true, Some(palette)) = (is_torch_flame, flame_pal) {
                         let (c, half_height, radius) = if box_h > 5.5 {
                             // Tall outdoor campfire billboards (e.g. `Wood_10` nodes 259/296, h≈9.4u):
@@ -770,7 +778,7 @@ impl LevelSceneData {
                             look_at: mesh.look_at,
                             material: index,
                             sector,
-                            is_flame: is_torch_flame,
+                            is_flame: is_volumetric_fx,
                         });
                         continue;
                     }
@@ -874,7 +882,7 @@ impl LevelSceneData {
                         plane: plane.map(|(n, d)| (n.into(), d)),
                         initially_hidden,
                         double_sided,
-                        is_flame: is_torch_flame,
+                        is_flame: is_volumetric_fx,
                         is_cauldron_legacy: is_cauldron_potion,
                         modern_only: false,
                         reflection_only: is_flash30_refl,
@@ -990,6 +998,46 @@ impl LevelSceneData {
             glitch_wall: false,
         });
         out.build_custom_cauldrons(&legacy_cauldrons, &mut mirrored);
+        // Merge co-located flat 2D portal layers (sparkle clouds + shootingstar
+        // ribbons + rainbow crown) into one cohesive 3D volumetric portal instance.
+        let mut portal_clusters: Vec<(Vec3, Vec3, u32, Option<NodeId>)> = Vec::new();
+        for (lo, hi, pal, sec) in portal_parts {
+            let c = (lo + hi) * 0.5;
+            if let Some(cl) = portal_clusters.iter_mut().find(|(clo, chi, _, csec)| {
+                let cc = (*clo + *chi) * 0.5;
+                (*csec == sec || csec.is_none() || sec.is_none())
+                    && (cc.x - c.x).hypot(cc.y - c.y) < 9.0
+                    && hi.z >= clo.z - 10.0
+                    && lo.z <= chi.z + 10.0
+            }) {
+                cl.0 = cl.0.min(lo);
+                cl.1 = cl.1.max(hi);
+                if pal == 3 {
+                    cl.2 = 3;
+                }
+                if cl.3.is_none() {
+                    cl.3 = sec;
+                }
+            } else {
+                portal_clusters.push((lo, hi, pal, sec));
+            }
+        }
+        for (lo, hi, palette, sector) in portal_clusters {
+            let c = (lo + hi) * 0.5;
+            let span_xy = (hi.x - lo.x).max(hi.y - lo.y);
+            let span_z = (hi.z - lo.z).max(2.0);
+            let radius = (span_xy * 0.52).clamp(2.2, 11.5);
+            let half_height = (span_z * 0.54).clamp(2.2, 11.0);
+            let seed = (c.x * 1.37 + c.y * 2.13 + c.z * 0.79).sin() * 100.0;
+            out.flames.push(super::flame::FlameInstance {
+                center: c,
+                radius,
+                half_height,
+                palette,
+                seed,
+                sector,
+            });
+        }
         // Only allocate the lightweight radial water-droplet material in levels that have water.
         let has_real_water = out.materials.iter().any(|m| m.water().is_some_and(|w| !w.lava && !w.portal));
         if has_real_water {
@@ -2038,6 +2086,9 @@ pub struct LevelScene {
     rayman_wetness: f32,
     /// True during ticks when Rayman is currently submerged/wading in water.
     rayman_in_water: bool,
+    /// Continuous seconds Rayman has been out of water (hysteresis so shallow
+    /// wading/pivoting direction changes never spam entry plunge splashes).
+    rayman_dry_time: f32,
     /// Previous frame's player position for water-entry & waterfall-curtain crossing detection.
     prev_player_pos: Option<Vec3>,
     /// Cooldown timers preventing duplicate splash bursts across adjacent frames.
@@ -2142,6 +2193,8 @@ struct MoverPart {
     is_bird: bool,
     /// True when this SPO part is a legacy cauldron potion cap hidden in modern mode.
     is_cauldron_legacy: bool,
+    /// True when this SPO part is a legacy flame/portal mesh replaced volumetrically in modern mode.
+    is_flame: bool,
 }
 
 impl Mover {
@@ -2150,7 +2203,7 @@ impl Mover {
     /// squeezed to a point, which nothing draws.
     fn place(&mut self, queue: &wgpu::Queue, buffer: &wgpu::Buffer, draws: &mut [GpuDraw], delta: Mat4, visible: bool, bird_time: Option<f32>, modern: bool) {
         for part in &self.parts {
-            let show = visible && !(modern && part.is_cauldron_legacy);
+            let show = visible && !(modern && (part.is_cauldron_legacy || part.is_flame));
             let (dst_range, src_rest) = match (&part.modern, modern) {
                 (Some((m_range, m_rest)), true) => (m_range, m_rest.as_slice()),
                 _ => (&part.vertices, part.rest.as_slice()),
@@ -2845,6 +2898,7 @@ impl LevelScene {
             last_dt: 1.0 / 60.0,
             rayman_wetness: 0.0,
             rayman_in_water: false,
+            rayman_dry_time: 1.0,
             prev_player_pos: None,
             water_splash_cooldown: 0.0,
             curtain_splash_cooldown: 0.0,
@@ -2894,6 +2948,7 @@ impl LevelScene {
                 hi: Vec3::from(d.hi),
                 is_bird,
                 is_cauldron_legacy: d.is_cauldron_legacy,
+                is_flame: d.is_flame,
             });
         }
         let mut movers: Vec<Mover> = by_spo
@@ -3457,11 +3512,28 @@ impl LevelScene {
         // horizontal water entry or vertical waterfall curtain breakthroughs.
         let player_now = self.player().map(|(p, _, _)| p);
         let was_in_water = self.rayman_in_water;
+        let was_dry_time = self.rayman_dry_time;
+        // Find the closest horizontal water plane vertically near Rayman so
+        // walking in a canyon/bank below an upstream river never mis-triggers.
+        let nearest_surf = player_now.and_then(|pos| {
+            self.water_surfaces()
+                .filter_map(|((n, d), lo, hi)| {
+                    if pos.x >= lo.x && pos.x <= hi.x && pos.y >= lo.y && pos.y <= hi.y {
+                        let z = (d - n.x * pos.x - n.y * pos.y) / n.z;
+                        let dz = (pos.z - z).abs();
+                        (dz < 3.5).then_some((dz, n, z))
+                    } else {
+                        None
+                    }
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, n, z)| (n, z))
+        });
         let in_water = if let (Some(pos), Some(world)) = (player_now, self.world.as_ref()) {
             let touch_water = world.main_actor.is_some_and(|a| world.actors[a].motion.report.water.is_some());
-            let under_plane = self.water_surfaces().any(|((n, d), lo, hi)| {
-                pos.x >= lo.x && pos.x <= hi.x && pos.y >= lo.y && pos.y <= hi.y && pos.z < (d - n.x * pos.x - n.y * pos.y) / n.z + 0.35
-            });
+            // Require genuine ankle/waist immersion below the water plane (not standing
+            // on dry riverbank rocks 0.2..0.35u above water) when collision didn't report water.
+            let under_plane = nearest_surf.is_some_and(|(_, z)| pos.z <= z - 0.12 && pos.z >= z - 3.5);
             touch_water || under_plane
         } else {
             false
@@ -3469,19 +3541,21 @@ impl LevelScene {
         if let (Some(prev), Some(pos)) = (self.prev_player_pos, player_now) {
             if dt > 1e-4 && pos.distance_squared(prev) < 12.0 * 12.0 {
                 let vel = (pos - prev) / dt;
+                let horiz_speed = vel.truncate().length();
+                let plunge_down = (-vel.z).max(0.0);
                 // 1. Horizontal pool entry / plunge splash + GPU ripple drop.
-                let surf = self.water_surfaces().find_map(|((n, d), lo, hi)| {
-                    (pos.x >= lo.x && pos.x <= hi.x && pos.y >= lo.y && pos.y <= hi.y)
-                        .then(|| (n, (d - n.x * pos.x - n.y * pos.y) / n.z))
-                });
-                let crossed_surface = surf.is_some_and(|(_, z)| prev.z > z + 0.35 && pos.z <= z + 0.35);
-                if self.water_splash_cooldown <= 0.0 && ((!was_in_water && in_water) || crossed_surface) {
-                    let (origin, normal) = match surf {
+                // Require genuine dry-to-wet transition (`was_dry_time >= 0.55s`) plus real
+                // downward plunge or brisk run-in speed so changing direction while wading
+                // or pivoting near a riverbank never spams splashes.
+                let crossed_surface = nearest_surf.is_some_and(|(_, z)| prev.z > z + 0.12 && pos.z <= z + 0.12 && plunge_down > 2.2);
+                let entered_briskly = !was_in_water && in_water && (plunge_down > 2.0 || horiz_speed > 4.5);
+                if self.water_splash_cooldown <= 0.0 && was_dry_time >= 0.55 && (entered_briskly || crossed_surface) {
+                    let (origin, normal) = match nearest_surf {
                         Some((n, z)) => (Vec3::new(pos.x, pos.y, z + 0.06), n),
                         None => (pos + Vec3::Z * 0.15, Vec3::Z),
                     };
-                    let impact = (-vel.z).max(0.0) + vel.truncate().length() * 0.35;
-                    let intensity = (0.90 + impact * 0.065).clamp(0.90, 1.85);
+                    let impact = plunge_down + horiz_speed * 0.30;
+                    let intensity = (0.65 + impact * 0.07).clamp(0.65, 1.75);
                     self.trigger_water_splash(origin, Vec3::new(vel.x * 0.35, vel.y * 0.35, 0.0), normal, intensity, false);
                     if self.splash_drops.len() < 8 {
                         self.splash_drops.push(super::water::Drop {
@@ -3491,14 +3565,14 @@ impl LevelScene {
                         });
                     }
                     self.rayman_wetness = 1.0;
-                    self.water_splash_cooldown = 0.45;
+                    self.water_splash_cooldown = 0.85;
                 }
                 // 2. Vertical waterfall curtain pass-through spray (e.g. `wood_10` intro stream).
                 if self.curtain_splash_cooldown <= 0.0 && !self.data.water_curtains.is_empty() {
                     let prev_mid = prev + Vec3::Z * 0.95;
                     let mid = pos + Vec3::Z * 0.95;
                     let speed = vel.length();
-                    let pad = Vec3::splat(0.85);
+                    let pad = Vec3::splat(0.75);
                     let hit = self.data.water_curtains.iter().find_map(|&(lo, hi, center, normal)| {
                         let exp_lo = lo - pad;
                         let exp_hi = hi + pad;
@@ -3515,8 +3589,11 @@ impl LevelScene {
                         }
                         let d0 = (prev_mid - center).dot(normal);
                         let d1 = (mid - center).dot(normal);
-                        let crossed = (d0 <= 0.0 && d1 > 0.0) || (d0 >= 0.0 && d1 < 0.0);
-                        let inside_fast = speed > 2.2
+                        let crossed = ((d0 <= 0.0 && d1 > 0.0) || (d0 >= 0.0 && d1 < 0.0)) && speed > 1.8;
+                        // Must actually touch the curtain sheet (not merely walk inside a
+                        // diagonal waterfall's wide 3D AABB).
+                        let inside_fast = d1.abs() < 0.55
+                            && speed > 5.0
                             && mid.x >= exp_lo.x
                             && mid.x <= exp_hi.x
                             && mid.y >= exp_lo.y
@@ -3537,10 +3614,10 @@ impl LevelScene {
                         }
                     });
                     if let Some((hit_pos, out_n)) = hit {
-                        let intensity = (1.10 + speed * 0.045).clamp(1.10, 1.85);
+                        let intensity = (1.05 + speed * 0.045).clamp(1.05, 1.80);
                         self.trigger_water_splash(hit_pos, vel * 0.55, out_n, intensity, true);
                         self.rayman_wetness = 1.0;
-                        self.curtain_splash_cooldown = 0.35;
+                        self.curtain_splash_cooldown = 0.65;
                     }
                 }
             }
@@ -3548,8 +3625,10 @@ impl LevelScene {
         self.prev_player_pos = player_now;
         self.rayman_in_water = in_water;
         if in_water {
+            self.rayman_dry_time = 0.0;
             self.rayman_wetness = (self.rayman_wetness + dt * 4.5).min(1.0);
         } else {
+            self.rayman_dry_time = (self.rayman_dry_time + dt).min(10.0);
             self.rayman_wetness = (self.rayman_wetness - dt / 7.5).max(0.0);
         }
         let eye = camera.position;
@@ -4421,7 +4500,8 @@ impl LevelScene {
             .iter()
             .copied()
             .filter(|f| {
-                f.center.distance_squared(eye) < 180.0 * 180.0
+                let max_dist = if f.palette >= 3 { 260.0 } else { 180.0 };
+                f.center.distance_squared(eye) < max_dist * max_dist
                     && match (&vis, f.sector) {
                         (Some(set), Some(sec)) => set.contains(&sec),
                         _ => true,
@@ -4495,8 +4575,11 @@ impl LevelScene {
                 push_world(mid + Vec3::Z * 0.5, 5.2, 0.78, 46.0);
             }
         }
-        // 4. Nearby visible volumetric torch/brazier flames
+        // 4. Nearby visible volumetric torch/brazier flames (skip cosmic portals/stardust)
         for f in &self.data.flames {
+            if f.palette >= 3 {
+                continue;
+            }
             if let (Some(set), Some(sec)) = (&vis, f.sector) {
                 if !set.contains(&sec) {
                     continue;
@@ -5763,5 +5846,39 @@ mod tests {
                 assert!(has_flower, "sk8_00 sk8_flower1 additive flowers must render with visible alpha");
             }
         }
+    }
+
+    #[test]
+    fn wood_11_entry_portal_replaces_flat_sprites_with_volumetric_vortex() {
+        let Some(dir) = r3_data::install::guess().and_then(|d| r3_data::install::data_dir(&d)) else { return };
+        let level = r3_data::level::Level::load(&dir, "wood_11").unwrap();
+        let geo = StaticGeometry::read(&level).unwrap();
+        let modern = ModernMaterials::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modern").as_path());
+        let mut lookup = |_path: &str| TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![255, 255, 255, 255] }]),
+        };
+        let data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+
+        let portal_vortexes: Vec<_> = data.flames.iter().filter(|f| f.palette == 3).collect();
+        assert_eq!(portal_vortexes.len(), 1, "wood_11 entry portal must merge into 1 volumetric vortex (got {portal_vortexes:?})");
+        let v = portal_vortexes[0];
+        assert!(
+            (v.center.x - 871.6).abs() < 4.0 && (v.center.y - -423.4).abs() < 4.0,
+            "wood_11 volumetric portal must center on the entry dais, got {:?}",
+            v.center
+        );
+        let unreplaced_portal_draws = data
+            .draws
+            .iter()
+            .filter(|d| {
+                !d.is_flame
+                    && data.materials[d.material].layers.first().is_some_and(|l| {
+                        let p = data.textures[l.texture].path.as_str();
+                        p.contains("ptz_sparkle") || p.contains("game_shootingstar")
+                    })
+            })
+            .count();
+        assert_eq!(unreplaced_portal_draws, 0, "all flat 2D entry portal draws in wood_11 must be flagged is_flame for Modern replacement");
     }
 }

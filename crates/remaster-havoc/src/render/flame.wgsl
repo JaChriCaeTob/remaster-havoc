@@ -1,8 +1,8 @@
-// 3D volumetric raymarched torch and brazier flames.
-// Renders back faces of per-torch bounding boxes in normalized [-1, 1]^3 local
+// 3D volumetric raymarched torch/brazier flames and Teensie portal vortexes.
+// Renders back faces of per-effect bounding boxes in normalized [-1, 1]^3 local
 // space, intersecting the view ray against both the box and the opaque scene
-// depth buffer so flames nestle smoothly inside stone braziers and look 3D
-// from every viewing angle (including straight down).
+// depth buffer so flames & portals nestle smoothly into stone geometry and look
+// genuinely 3D from every viewing angle (including straight down).
 
 struct Wind {
     direction: vec4<f32>,
@@ -64,6 +64,68 @@ fn pcg(v: u32) -> u32 {
 fn hash3(p: vec3<i32>) -> f32 {
     let h = pcg(bitcast<u32>(p.x) ^ pcg(bitcast<u32>(p.y) ^ pcg(bitcast<u32>(p.z) + 0x9e3779b9u)));
     return f32(h) * (1.0 / 4294967296.0);
+}
+
+fn hash33(p: vec3<i32>) -> vec3<f32> {
+    let hx = pcg(bitcast<u32>(p.x) ^ pcg(bitcast<u32>(p.y) ^ pcg(bitcast<u32>(p.z) + 0x9e3779b9u)));
+    let hy = pcg(hx ^ 0x85ebca6bu);
+    let hz = pcg(hy ^ 0xc2b2ae35u);
+    return vec3<f32>(f32(hx), f32(hy), f32(hz)) * (1.0 / 4294967296.0);
+}
+
+fn wrap_pi(a: f32) -> f32 {
+    return fract((a + 3.14159265) * (1.0 / 6.2831853)) * 6.2831853 - 3.14159265;
+}
+
+// Analytic 3D glowing volumetric orb contribution along world ray `(ro, rd)`
+// within `[t_near, t_far]`. Because every orb is evaluated analytically in true
+// 3D world space (never slice-sampled), orbs stay perfectly spherical, crisp,
+// and artifact-free from every viewing angle (ground, side, or straight down).
+fn eval_analytic_orb(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    t_near: f32,
+    t_far: f32,
+    orb_pos: vec3<f32>,
+    orb_r: f32,
+    is_gold: bool,
+    twinkle: f32,
+) -> vec3<f32> {
+    let to_orb = orb_pos - ro;
+    let t_c = dot(to_orb, rd);
+    if (t_c < t_near || t_c > t_far) {
+        return vec3<f32>(0.0);
+    }
+    let perp = ro + rd * t_c - orb_pos;
+    let d2 = dot(perp, perp);
+    let r2 = max(orb_r * orb_r, 1e-4);
+    if (d2 > r2 * 9.5) {
+        return vec3<f32>(0.0);
+    }
+    // Smooth near-camera fade so walking right through an orb never pops.
+    let near_fade = smoothstep(0.65, 2.2, t_c);
+    // Soft depth-edge fade when orb sits right against opaque scene geometry.
+    let occ_fade = smoothstep(0.0, orb_r * 1.4, t_far - t_c);
+    let core = exp(-d2 / (r2 * 0.22));
+    let mid = exp(-d2 / (r2 * 0.95));
+    let halo = exp(-d2 / (r2 * 3.10));
+
+    let gold_col = vec3<f32>(2.40, 2.18, 1.15) * core * 1.35
+        + vec3<f32>(1.65, 1.20, 0.14) * mid * 0.62
+        + vec3<f32>(0.95, 0.62, 0.05) * halo * 0.22;
+    let viol_col = vec3<f32>(1.85, 1.45, 2.55) * core * 1.25
+        + vec3<f32>(0.88, 0.24, 1.75) * mid * 0.58
+        + vec3<f32>(0.24, 0.72, 1.25) * halo * 0.22;
+    return select(viol_col, gold_col, is_gold) * (twinkle * near_fade * occ_fade);
+}
+
+// Iridescent Teensie portal hue ramp (emerald -> cyan -> royal violet -> magenta -> gold).
+fn portal_iridescence(t: f32) -> vec3<f32> {
+    let a = vec3<f32>(0.48, 0.42, 0.62);
+    let b = vec3<f32>(0.46, 0.40, 0.36);
+    let c = vec3<f32>(1.0, 1.0, 1.0);
+    let d = vec3<f32>(0.76, 0.24, 0.06);
+    return max(a + b * cos(6.2831853 * (c * t + d)), vec3<f32>(0.04));
 }
 
 // Smooth 3D value noise in [0, 1].
@@ -197,10 +259,151 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     let time = camera.time.x;
+    let jitter = ign(in.clip.xy);
+
+    // Palettes 3 & 4: true 3D volumetric Teensie level-entry portal vortex & stardust orbs.
+    if (palette >= 2.5) {
+        let is_vortex = palette < 3.5;
+        var p_accum = vec3<f32>(0.0);
+
+        if (is_vortex) {
+            // Lean 18-step analytic raymarch (zero 3D noise calls): crisp, clear-air
+            // helical energy streams + iridescent top crown ring + subtle dais halo.
+            let p_steps = 18;
+            let dt = (t_far - t_near) / f32(p_steps);
+            let local_ds = length(ld * dt);
+            var p_trans = 1.0;
+
+            for (var i = 0; i < p_steps; i++) {
+                let t_ray = t_near + (f32(i) + jitter) * dt;
+                let p = lo + ld * t_ray; // normalized [-1, 1]^3
+                let r = length(p.xy);
+                let y_up = p.z * 0.5 + 0.5;
+                if (r > 0.96 || y_up < 0.01 || y_up > 0.99) {
+                    continue;
+                }
+                let edge_fade = smoothstep(0.96, 0.72, r) * smoothstep(0.01, 0.08, y_up) * smoothstep(0.99, 0.88, y_up);
+                if (edge_fade < 0.004) {
+                    continue;
+                }
+
+                let theta = atan2(p.y, p.x);
+                // Graceful funnel widening from the stone dais rim up to the floating portal crown.
+                let funnel_r = mix(0.36, 0.68, pow(y_up, 0.78));
+                var em = vec3<f32>(0.0);
+                var dens = 0.0;
+
+                // Four distinct, crisp 3D helical energy ribbons spiralling smoothly upward.
+                for (var k = 0; k < 4; k++) {
+                    let fk = f32(k);
+                    let twist_dir = select(1.0, -0.78, k == 3);
+                    let wobble = 0.14 * sin(y_up * 7.5 - time * 1.8 + fk * 1.9);
+                    let ang_k = y_up * 8.2 * twist_dir - time * (1.25 + 0.18 * fk) + fk * 1.5707963 + wobble + seed * 0.15;
+                    let rk = funnel_r * (0.86 + 0.14 * sin(y_up * 5.2 + fk * 1.7 - time * 1.1));
+                    let d_arc = wrap_pi(theta - ang_k) * max(r, 0.16);
+                    let d_rad = r - rk;
+                    let d_tube2 = d_arc * d_arc + d_rad * d_rad;
+                    if (d_tube2 < 0.045) {
+                        let pulse = 0.68 + 0.32 * sin(y_up * 10.5 - time * 3.1 + fk * 2.1);
+                        let tube_core = exp(-d_tube2 / 0.0020);
+                        let tube_glow = exp(-d_tube2 / 0.0105);
+                        let stream_col = select(
+                            select(
+                                select(
+                                    vec3<f32>(0.88, 0.16, 1.95), // royal violet
+                                    vec3<f32>(0.12, 1.18, 1.85), // luminous cyan-emerald
+                                    k == 1,
+                                ),
+                                vec3<f32>(1.45, 0.22, 1.48),     // electric magenta
+                                k == 2,
+                            ),
+                            vec3<f32>(1.65, 1.18, 0.22),         // counter-spiralling astral gold
+                            k == 3,
+                        );
+                        let hot_core = mix(stream_col, vec3<f32>(2.10, 1.95, 2.30), 0.55);
+                        let s_w = pulse * smoothstep(0.03, 0.16, y_up) * smoothstep(0.97, 0.80, y_up);
+                        em += (stream_col * tube_glow * 0.52 + hot_core * tube_core * 1.45) * s_w;
+                        dens += (tube_core * 0.55 + tube_glow * 0.14) * s_w;
+                    }
+                }
+
+                // Crisp overhead iridescent Teensie portal crown torus right beneath the sky ring.
+                if (y_up > 0.72) {
+                    let z_ring = (y_up - 0.88) * 7.2;
+                    let r_wobble = 0.42 + 0.035 * sin(theta * 3.0 - time * 1.5);
+                    let d_torus2 = (r - r_wobble) * (r - r_wobble) + z_ring * z_ring;
+                    if (d_torus2 < 0.14) {
+                        let ring_core = exp(-d_torus2 / 0.012);
+                        let ring_halo = exp(-d_torus2 / 0.055);
+                        let iris = portal_iridescence(r * 0.9 + theta * (1.0 / 6.2831853) - time * 0.22);
+                        em += iris * (ring_core * 1.35 + ring_halo * 0.42);
+                        dens += ring_core * 0.40 + ring_halo * 0.12;
+                    }
+                }
+
+                // Delicate arcane rim ring hugging the carved stone dais medallion (open center).
+                if (y_up < 0.16) {
+                    let z_dais = (y_up - 0.05) * 9.0;
+                    let d_rim2 = (r - 0.34) * (r - 0.34) + z_dais * z_dais;
+                    if (d_rim2 < 0.06) {
+                        let rim_w = exp(-d_rim2 / 0.012) * smoothstep(0.0, 0.04, y_up);
+                        let dais_col = mix(vec3<f32>(0.95, 0.28, 1.75), vec3<f32>(1.55, 1.15, 0.28), 0.5 + 0.5 * sin(theta * 2.0 + time * 1.2));
+                        em += dais_col * rim_w * 0.65;
+                        dens += rim_w * 0.22;
+                    }
+                }
+
+                if (dens > 0.002) {
+                    let step_w = local_ds * edge_fade * 1.25;
+                    p_accum += em * step_w * p_trans;
+                    p_trans *= exp(-dens * step_w * 0.48);
+                    if (p_trans < 0.08) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Exact analytic 3D volumetric orbiting stardust orbs (true 3D world-space spheres,
+        // razor-crisp from ground level, side views, and straight top-down).
+        let orb_count = select(16, 28, is_vortex);
+        let base_orb_r = clamp(min(radius, half_h) * 0.026, 0.11, 0.28);
+        for (var oi = 0; oi < orb_count; oi++) {
+            let rnd = hash33(vec3<i32>(oi * 17 + 3, i32(seed * 13.0) + oi, oi * 31 + 11));
+            let rise_speed = 0.045 + rnd.x * 0.055;
+            let y_cycle = fract(rnd.y + time * rise_speed);
+            // Smooth fade-in at bottom and fade-out at top so orbs never pop in/out.
+            let life_fade = smoothstep(0.0, 0.14, y_cycle) * smoothstep(1.0, 0.84, y_cycle);
+            let spin_dir = select(-1.0, 1.0, (oi & 1) == 0);
+            let ang = rnd.z * 6.2831853 + time * (0.28 + rnd.x * 0.34) * spin_dir + y_cycle * 3.4 * spin_dir;
+            var local_p: vec3<f32>;
+            if (is_vortex) {
+                let funnel_r = mix(0.32, 0.74, pow(y_cycle, 0.72));
+                let orb_rad_xy = funnel_r * (0.76 + 0.38 * rnd.x) + 0.04 * sin(time * 1.4 + rnd.z * 12.0);
+                local_p = vec3<f32>(cos(ang) * orb_rad_xy, sin(ang) * orb_rad_xy, y_cycle * 1.76 - 0.88);
+            } else {
+                let shell_r = 0.22 + 0.62 * pow(rnd.x, 0.65);
+                let z_bob = (y_cycle * 1.6 - 0.8) * sqrt(max(1.0 - shell_r * shell_r * 0.5, 0.1));
+                local_p = vec3<f32>(cos(ang) * shell_r, sin(ang) * shell_r, z_bob);
+            }
+            let orb_world = center + local_p * scale;
+            let twinkle = (0.64 + 0.36 * sin(time * (2.4 + rnd.x * 3.0) + rnd.z * 19.0)) * life_fade;
+            let orb_r = base_orb_r * mix(0.68, 1.38, rnd.z);
+            let is_gold = rnd.y > 0.32;
+            p_accum += eval_analytic_orb(ro, rd, t_near, t_far, orb_world, orb_r, is_gold, twinkle);
+        }
+
+        let fog = fog_amount(center);
+        p_accum *= (1.0 - fog * 0.55);
+        if (dot(p_accum, vec3<f32>(1.0)) < 0.002) {
+            discard;
+        }
+        return vec4<f32>(p_accum, 1.0);
+    }
+
     let wind_xy = camera.wind.direction.xy * (camera.wind.direction.z * 0.22);
     let steps = 20;
     let dt = (t_far - t_near) / f32(steps);
-    let jitter = ign(in.clip.xy);
 
     // Normalize integration step so torches of different sizes have consistent brightness.
     let norm_step = dt / max(radius * 1.45, 0.25);

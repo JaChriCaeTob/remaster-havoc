@@ -636,6 +636,26 @@ impl World {
         self.camera.updated.then_some((self.camera.position, self.camera.target, self.camera.layers[1].focal))
     }
 
+    /// Screen-up (`banking` / local `+Z`) axis of the active scripted camera.
+    /// Honoring `StdCamer`'s explicit banking keeps steep downward scripted
+    /// cameras (like `wood_11`'s `Mic_mGlobWaterfall` ascent) right-side-up so
+    /// screen left/right matches `PadHorizontalAxis` instead of rolling 180°.
+    pub fn camera_up(&self) -> Vec3 {
+        if self.cine.active_camera.is_some() {
+            return Vec3::Z;
+        }
+        if let Some(a) = self.find("StdCamer") {
+            let cam = &self.actors[a];
+            if cam.custom_bits & crate::world::custom_bits::NO_AI != 0 {
+                let up = cam.rotation().z_axis;
+                if up.length_squared() > 0.25 {
+                    return up.normalize();
+                }
+            }
+        }
+        Vec3::Z
+    }
+
     /// Target point computed from the camera's target actor and `shift_target`.
     fn compute_cam_target(&self) -> Vec3 {
         let p = &self.camera.layers[1];

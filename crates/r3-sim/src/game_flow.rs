@@ -452,6 +452,17 @@ pub struct HudSnapshot {
 }
 
 /// Per-level game flow & HUD text runtime stored inside [`World`].
+/// One Bink (`.bik`) video cutscene queued by script `EnqueueVideo(name, skippable, ...)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoRequest {
+    /// Logical key passed by the script (e.g. `"video3"`).
+    pub name: String,
+    /// Resolved filename in `<install>/videos/` (e.g. `"menu10.bik"`).
+    pub filename: String,
+    /// Hint from the script's second argument (`PS2_MagicBox(6002)` replay skip flag).
+    pub skippable: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct GameFlow {
     pub save: SaveState,
@@ -467,6 +478,10 @@ pub struct GameFlow {
     /// 2D menu transition requested by `Begin2DMenu*`.
     pub menu_request: Option<MenuRequest>,
     pub play_video_after_level: bool,
+    /// Immediate inline video playback requested by `PlayVideo()`.
+    pub play_video_now: bool,
+    /// Bink videos queued by `EnqueueVideo(name, ...)`.
+    pub queued_videos: Vec<VideoRequest>,
     /// Active on-screen `JffTxt` slots.
     pub texts: BTreeMap<i32, HudText>,
     /// Per-slot text RGB colours (`JffTxt_SetColor`).
@@ -485,6 +500,8 @@ impl Default for GameFlow {
             reload_requested: false,
             menu_request: None,
             play_video_after_level: false,
+            play_video_now: false,
+            queued_videos: Vec::new(),
             texts: BTreeMap::new(),
             text_colors: BTreeMap::new(),
             default_text_color: [255, 255, 255],
@@ -528,6 +545,27 @@ impl GameFlow {
 
     pub fn take_menu_request(&mut self) -> Option<MenuRequest> {
         self.menu_request.take()
+    }
+
+    /// Takes queued `.bik` videos to play before loading the next map when
+    /// `PlayVideoAfterLevel()` was requested by scripts (e.g. Doctor Otto
+    /// `menu10.bik` between `menu_10` and `sk8_10`).
+    pub fn take_videos_for_transition(&mut self) -> Vec<VideoRequest> {
+        if std::mem::take(&mut self.play_video_after_level) {
+            std::mem::take(&mut self.queued_videos)
+        } else {
+            self.queued_videos.clear();
+            Vec::new()
+        }
+    }
+
+    /// Takes queued `.bik` videos requested for immediate playback (`PlayVideo()`).
+    pub fn take_inline_videos(&mut self) -> Vec<VideoRequest> {
+        if std::mem::take(&mut self.play_video_now) {
+            std::mem::take(&mut self.queued_videos)
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -1140,6 +1178,25 @@ impl World {
             "PlayerIsDead" | "PlayerIsDeadWithPlacement" => {
                 self.game_flow.reload_requested = true;
             }
+            "EnqueueVideo" => {
+                let name = text_of(&arg(0)).trim().to_string();
+                let skippable = arg(1).int() != 0;
+                if !name.is_empty() {
+                    let filename = self.resolve_video_filename(&name);
+                    if let Some(existing) = self
+                        .game_flow
+                        .queued_videos
+                        .iter_mut()
+                        .find(|v| v.name.eq_ignore_ascii_case(&name))
+                    {
+                        existing.filename = filename;
+                        existing.skippable = existing.skippable || skippable;
+                    } else {
+                        self.game_flow.queued_videos.push(VideoRequest { name, filename, skippable });
+                    }
+                }
+            }
+            "PlayVideo" => self.game_flow.play_video_now = true,
             "PlayVideoAfterLevel" => self.game_flow.play_video_after_level = true,
             "StartCine" => {
                 let name = text_of(&arg(0));

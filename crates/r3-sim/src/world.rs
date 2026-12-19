@@ -40,7 +40,7 @@ pub struct Cheats {
     pub infinite_helicopter: bool,
     /// Increases Rayman's movement speed by ~1.55x.
     pub super_speed: bool,
-    /// Reduces gravity on Rayman to ~42% (Moon Mode).
+    /// Reduces gravity on Rayman to 70% (applied once at physics integration).
     pub low_gravity: bool,
     /// Every punch fires at full golden max charge without holding Shoot.
     pub instant_charge_fist: bool,
@@ -114,6 +114,10 @@ pub struct StateInfo {
 pub struct Waypoint {
     pub position: Vec3,
     pub radius: f32,
+    /// Optional parent `SuperObject` pointer (`GAM_tdstWayPoint+0x10`). When
+    /// present, `position` is local to that actor/SPO and resolved to world
+    /// space on demand by [`World::wp_position`].
+    pub parent: Option<Ptr>,
 }
 
 /// Engine-read bits of `stdGame.customBits` (lower 32 bits, 0-based; scripts
@@ -708,6 +712,15 @@ pub struct World {
     pub(crate) language_tables: Vec<(String, Vec<Arc<str>>)>,
     /// Active index into `language_tables`.
     pub(crate) language_index: usize,
+    /// Video table from `fix.lvl`: `(logical_name, bik_filename)`.
+    pub(crate) videos: Vec<(String, String)>,
+    /// Number of wipeouts (`BEN_TonyHawk` fall/respawn) on the current Teensie Highway.
+    pub sk8_fails: u32,
+    /// Set to `true` after every 10th wipeout (once respawn settles) so the UI can
+    /// offer skipping the Teensie Highway with full score.
+    pub sk8_skip_prompt_pending: bool,
+    prev_sk8_wipeout: bool,
+    sk8_wait_respawn: bool,
     pub clock: Clock,
     pub input: Input,
     pub pad: PadReading,
@@ -973,6 +986,20 @@ impl World {
         let mut world = World::from_parts(Parts { ai, actors, states, waypoints, graphs, spos, texts, seed });
         world.language_tables = language_tables;
         world.language_index = language_index;
+        world.videos = level.fix.videos.clone();
+        // Resolve waypoints parented to static (non-actor, non-mover) SuperObjects
+        // once into world space; dynamic actor/SPO parents stay live in `wp_position`.
+        for w in world.waypoints.values_mut() {
+            if let Some(parent) = w.parent {
+                if !world.by_data.contains_key(&parent) && !world.spo_by_at.contains_key(&parent) {
+                    if let Some(node) = level.scene.nodes.iter().position(|n| n.at == parent) {
+                        let mat = Mat4::from_cols_array_2d(&level.scene.world_transform(node));
+                        w.position = mat.transform_point3(w.position);
+                        w.parent = None;
+                    }
+                }
+            }
+        }
         // Record scene-tree descendant `Spo` indices for `SPO_ChangeFlagRecursively`.
         for i in 0..world.spos.len() {
             let root = world.spos[i].node;
@@ -1349,6 +1376,11 @@ impl World {
             texts,
             language_tables: Vec::new(),
             language_index: 0,
+            videos: Vec::new(),
+            sk8_fails: 0,
+            sk8_skip_prompt_pending: false,
+            prev_sk8_wipeout: false,
+            sk8_wait_respawn: false,
             clock: Clock { time_ms: 0, delta_ms: 0, frame: 0, seconds: 0.0 },
             input: Input::default(),
             pad: PadReading::default(),
@@ -1869,6 +1901,113 @@ impl World {
         self.effects.update(dt);
         self.sound.tick(dt);
         self.game_flow.tick(dt);
+        self.track_teensie_highway_fails();
+    }
+
+    /// Resolves a script video key (e.g. `"video3"`) via `fix.lvl`'s video table
+    /// to its `.bik` filename (e.g. `"menu10.bik"`).
+    pub fn resolve_video_filename(&self, key: &str) -> String {
+        if let Some((_, file)) = self.videos.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            return file.clone();
+        }
+        if key.to_ascii_lowercase().ends_with(".bik") {
+            key.to_string()
+        } else {
+            format!("{key}.bik")
+        }
+    }
+
+    /// Counts wipeouts on Teensie Highway levels (`BEN_TonyHawk` custom bit 30
+    /// rising edge when hitting the void) and raises `sk8_skip_prompt_pending`
+    /// right after respawn on every 10th failure (10, 20, 30, ...).
+    fn track_teensie_highway_fails(&mut self) {
+        let Some(tony) = self.find("BEN_TonyHawk") else { return };
+        let wiping_out = (self.actors[tony].custom_bits & (1u64 << 29)) != 0;
+        if wiping_out && !self.prev_sk8_wipeout {
+            self.sk8_fails = self.sk8_fails.saturating_add(1);
+            if self.sk8_fails > 0 && self.sk8_fails % 10 == 0 {
+                self.sk8_wait_respawn = true;
+            }
+        } else if !wiping_out && self.prev_sk8_wipeout && self.sk8_wait_respawn {
+            self.sk8_wait_respawn = false;
+            self.sk8_skip_prompt_pending = true;
+        }
+        self.prev_sk8_wipeout = wiping_out;
+    }
+
+    /// Full target/bonus score for the active Teensie Highway (`6000` for `sk8_00`,
+    /// `8000` for `sk8_10`, `16000` for `sk8_20`, read from `"global".Int_121`).
+    pub fn sk8_full_score(&self) -> i32 {
+        let par = self
+            .actors
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("global") || a.model.as_deref() == Some("GlobalActorModel"))
+            .and_then(|g| g.mind.as_ref())
+            .and_then(|m| m.vars.get(121))
+            .map(Value::int)
+            .unwrap_or(0);
+        if par > 0 { par } else { 8000 }
+    }
+
+    /// Awards the active Teensie Highway's full score and queues the level's
+    /// authentic exit transition (`BEN_Changemap_1` -> `Wood_11` / `Swamp_60` / `Knaar_10`).
+    pub fn skip_teensie_highway_with_full_score(&mut self) -> Option<String> {
+        let bonus = self.sk8_full_score();
+        // Add full highway score to live Gratificator stage score and save totals.
+        if let Some(grat) = self
+            .actors
+            .iter_mut()
+            .find(|a| a.model.as_deref() == Some("YAM_GenGratificator") || a.name.starts_with("YAM_GenGratificator"))
+        {
+            if let Some(mind) = grat.mind.as_mut() {
+                if let Some(slot) = mind.vars.get_mut(36) {
+                    *slot = Value::Int(slot.int().saturating_add(bonus));
+                }
+            }
+        }
+        let mut live_env: Option<usize> = None;
+        if let Some(g) = self
+            .actors
+            .iter_mut()
+            .find(|a| a.name.eq_ignore_ascii_case("global") || a.model.as_deref() == Some("GlobalActorModel"))
+        {
+            if let Some(mind) = g.mind.as_mut() {
+                let env_num = mind.vars.get(123).map_or(0, Value::int);
+                if (1..=9).contains(&env_num) {
+                    live_env = Some(env_num as usize);
+                }
+                if let Some(slot) = mind.vars.get_mut(125) {
+                    *slot = Value::Int(slot.int().saturating_add(bonus));
+                }
+            }
+        }
+        let env_idx = live_env.unwrap_or_else(|| self.game_flow.save.current_env.clamp(1, 9) as usize);
+        self.game_flow.save.scores[env_idx] = self.game_flow.save.scores[env_idx].saturating_add(bonus);
+        let sum_scores: i32 = self.game_flow.save.scores[1..=9].iter().sum();
+        self.game_flow.save.scores[0] = self.game_flow.save.scores[0].saturating_add(bonus).max(sum_scores);
+        self.sync_live_progress_to_save();
+        self.game_flow.save.dirty = true;
+
+        // Read exit map target directly from `BEN_Changemap_1` (DSG `Text_0`), with fallback.
+        let target = self
+            .find("BEN_Changemap_1")
+            .or_else(|| self.find("ODA_NIN_m_ChangeMap_I1"))
+            .and_then(|id| self.actors[id].mind.as_ref())
+            .and_then(|m| m.vars.first())
+            .and_then(|v| match v {
+                Value::Text(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                _ => None,
+            })
+            .or_else(|| match env_idx {
+                1 => Some("Wood_11".to_string()),
+                2 => Some("Swamp_60".to_string()),
+                4 => Some("Knaar_10".to_string()),
+                _ => None,
+            })?;
+        self.sk8_skip_prompt_pending = false;
+        self.sk8_wait_respawn = false;
+        self.game_flow.pending_map = Some(target.clone());
+        Some(target)
     }
 
     /// Which input actions are validated, from what the player holds, and
@@ -2512,9 +2651,9 @@ impl World {
         let mut in_speed = actor.speed;
         if Some(a) == self.main_actor && !self.is_camera_scripted() {
             if self.cheats.low_gravity {
-                mechanics.gravity *= 0.42;
+                mechanics.gravity *= 0.70;
                 if let Some(g) = &mut motion.overrides.gravity {
-                    *g *= 0.42;
+                    *g *= 0.70;
                 }
             }
             if self.cheats.super_speed {
@@ -3139,6 +3278,21 @@ impl World {
         }
     }
 
+    /// Resolves a waypoint's current world-space position, transforming local
+    /// coordinates through its parent actor or moving SPO (`WayPoint+0x10`)
+    /// when attached (e.g. `Wood_10`'s `BEN_Diricanyon` boarding waypoint).
+    pub fn wp_position(&self, wp: Ptr) -> Option<Vec3> {
+        let w = self.waypoints.get(&wp)?;
+        let Some(parent) = w.parent else { return Some(w.position) };
+        if let Some(&a) = self.by_data.get(&parent) {
+            return Some(self.actors[a].transform.transform_point3(w.position));
+        }
+        if let Some(&s) = self.spo_by_at.get(&parent) {
+            return Some(self.spos[s].world.transform_point3(w.position));
+        }
+        Some(w.position)
+    }
+
     /// What a mind runs, with the names of the behaviours, for a debug view.
     pub fn describe(&self, a: ActorId) -> String {
         let actor = &self.actors[a];
@@ -3148,14 +3302,16 @@ impl World {
     }
 }
 
-/// What is at the places of waypoints: a position, then the radius.
+/// What is at the places of waypoints: a position, radius, and optional parent
+/// `SuperObject` pointer (`+0x10`) for waypoints attached to moving actors/SPOs.
 fn read_waypoints(level: &Level, at: std::collections::HashSet<Ptr>) -> HashMap<Ptr, Waypoint> {
     at.into_iter()
         .filter_map(|p| {
             let mut c = level.memory.cursor(p);
             let position = Vec3::new(c.f32().ok()?, c.f32().ok()?, c.f32().ok()?);
             let radius = c.f32().ok()?;
-            (position.is_finite() && radius.is_finite()).then_some((p, Waypoint { position, radius }))
+            let parent = c.ptr().ok().flatten();
+            (position.is_finite() && radius.is_finite()).then_some((p, Waypoint { position, radius, parent }))
         })
         .collect()
 }

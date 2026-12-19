@@ -50,21 +50,24 @@ impl WindUniform {
 }
 
 impl WindUniform {
-    /// The wind at a point, the same as `wind_at` in `level.wgsl` (keep the two
-    /// in step): xy is the push, z how hard it blows. Things that move on the
-    /// CPU (cloth) feel the wind the plants feel.
+    /// The wind at a point, matching `wind_at` in `level.wgsl`, `scatter.wgsl`,
+    /// and `shells.wgsl` (keep all four in step): xy is the push, z how hard it
+    /// blows. Plants, 3D grass tufts, shell grass, and cloth all move in unison.
     pub fn at(&self, p: Vec2, time: f32) -> Vec3 {
         let dir = Vec2::new(self.steady[0], self.steady[1]);
         let side = Vec2::new(-dir.y, dir.x);
         let steady = self.steady[2];
         let turbulence = self.extra[0];
-        let gustiness = 0.45 + 1.1 * noise2((p - dir * time * 7.0) * 0.011);
-        let mut push = dir * (steady * gustiness);
-        let along = noise2(Vec2::new(p.dot(dir) * 0.045 - time * 0.9, p.dot(side) * 0.06 + 11.3)) - 0.5;
-        let across = noise2(Vec2::new(p.dot(side) * 0.05 + time * 0.7, p.dot(dir) * 0.05 + 47.1)) - 0.5;
-        push += dir * (along * 0.5 * (0.25 + steady) * (0.3 + 1.4 * turbulence));
-        push += side * (across * (0.25 + steady) * (0.1 + 1.0 * turbulence));
-        let mut blow = steady * gustiness;
+        let along = p.dot(dir);
+        let across = p.dot(side);
+        let breeze = 0.68 + 0.64 * noise2((p - dir * time * 4.5) * 0.014);
+        let swell_phase = along * 0.085 - time * 1.35 + across * 0.025;
+        let swell = 0.94 + 0.28 * (swell_phase.sin() * 0.68 + (swell_phase * 1.73 + 1.4).sin() * 0.32);
+        let mut push = dir * (steady * breeze * swell);
+        let cross_wave = (across * 0.075 + along * 0.03 - time * 0.85).sin() * 0.65
+            + (along * 0.055 - time * 0.52 + 2.1).sin() * 0.35;
+        push += side * (cross_wave * steady * (0.08 + 0.22 * turbulence));
+        let mut blow = steady * breeze * swell;
         for pair in self.gusts.chunks_exact(2) {
             let (a, b) = (pair[0], pair[1]);
             if a[2] <= 0.0 {
@@ -73,21 +76,21 @@ impl WindUniform {
             let d = p - Vec2::new(a[0], a[1]);
             let gdir = Vec2::new(a[3].cos(), a[3].sin());
             let gside = Vec2::new(-gdir.y, gdir.x);
-            let u = -d.dot(gdir) / b[0];
-            let c = d.dot(gside) / b[1];
-            let rag = 0.55 + 0.9 * noise2(Vec2::new(c * 2.2 + b[2], b[2] * 0.7));
-            let across = (-c * c).exp() * rag;
-            let qa = u / 0.12;
-            let ahead = 0.18 * (-qa * qa).exp();
-            let rise = (1.0 - (-u.max(0.0) / 0.07).exp()) * (-u.max(0.0) / 0.5).exp();
-            let qr = (u - 0.95) / 0.3;
-            let rebound = -0.4 * (-qr * qr).exp();
+            let u = -d.dot(gdir) / b[0].max(0.1);
+            let c = d.dot(gside) / b[1].max(0.1);
+            let rag = 0.65 + 0.55 * noise2(Vec2::new(c * 1.8 + b[2], b[2] * 0.7));
+            let across_env = (-c * c).exp() * rag;
+            let qa = u / 0.14;
+            let ahead = 0.16 * (-qa * qa).exp();
+            let rise = (1.0 - (-u.max(0.0) / 0.09).exp()) * (-u.max(0.0) / 0.55).exp();
+            let qr = (u - 0.95) / 0.34;
+            let rebound = -0.28 * (-qr * qr).exp();
             let profile = if u >= 0.0 { rise + rebound } else { ahead };
-            push += gdir * (a[2] * across * profile);
-            blow += a[2] * across * (ahead + rise);
+            push += gdir * (a[2] * across_env * profile);
+            blow += a[2] * across_env * (ahead + rise);
         }
         let soft = push / (1.0 + 0.55 * push.length());
-        soft.extend(blow.clamp(0.0, 1.6))
+        soft.extend(blow.clamp(0.0, 1.5))
     }
 }
 

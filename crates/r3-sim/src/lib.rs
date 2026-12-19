@@ -35,7 +35,7 @@ pub use cine::CinePlayer;
 pub use collider::Collider;
 pub use controls::Controls;
 pub use effects::{CineComboHud, Effects, HudSprite, ParticleEffect, ScorePopup};
-pub use game_flow::{GameFlow, HudSnapshot, HudText, MenuRequest, SaveState, TextAlign};
+pub use game_flow::{GameFlow, HudSnapshot, HudText, MenuRequest, SaveState, TextAlign, VideoRequest};
 pub use sound::{SoundCategory, SoundCommand, SoundState};
 pub use subanim::{SubAnim, SubAnimInfo};
 pub use value::Value;

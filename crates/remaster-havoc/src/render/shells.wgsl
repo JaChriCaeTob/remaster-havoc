@@ -102,38 +102,70 @@ fn noise2(p: vec2<f32>) -> f32 {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
+fn pcg_w(v: u32) -> u32 {
+    let s = v * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+fn wind_hash2(p: vec2<i32>) -> f32 {
+    return f32(pcg_w(u32(p.x) + pcg_w(u32(p.y)))) / 4294967295.0;
+}
+
+fn wind_noise2(p: vec2<f32>) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(wind_hash2(i), wind_hash2(i + vec2<i32>(1, 0)), u.x),
+        mix(wind_hash2(i + vec2<i32>(0, 1)), wind_hash2(i + vec2<i32>(1, 1)), u.x),
+        u.y,
+    );
+}
+
+// Unified coherent wind push matching `level.wgsl`, `scatter.wgsl`, and `wind.rs`.
 fn wind_push(xy: vec2<f32>, time: f32) -> vec2<f32> {
-    var push = vec2<f32>(0.0);
-    if (camera.wind_steady.w > 0.0) {
-        let dir = camera.wind_steady.xy;
-        let perp = vec2<f32>(-dir.y, dir.x);
-        let along = dot(xy, dir);
-        let across = dot(xy, perp);
-        let s = camera.wind_steady.z;
-        let swell = sin(along * 0.14 - time * 1.9 + noise2(xy * 0.08) * 2.5) * 0.5 + 0.5;
-        let wave = (0.35 + 0.65 * swell) * s;
-        push += dir * wave + perp * (sin(across * 0.22 + time * 1.4) * 0.22 * s);
-        for (var i = 0; i < 8; i = i + 1) {
-            let a = camera.wind_gusts[i * 2];
-            if (a.z <= 0.0) {
-                continue;
-            }
-            let b = camera.wind_gusts[i * 2 + 1];
-            let gdir = vec2<f32>(cos(a.w), sin(a.w));
-            let gperp = vec2<f32>(-gdir.y, gdir.x);
-            let rel = xy - a.xy;
-            let u = -dot(rel, gdir) / max(b.x, 1.0);
-            let c = dot(rel, gperp) / max(b.y, 1.0);
-            let env = exp(-c * c) * exp(-max(u, 0.0) * 2.0) * step(-0.25, u);
-            push += gdir * (a.z * env * 0.85);
-        }
-    } else {
-        push = vec2<f32>(
-            sin(time * 1.1 + xy.x * 0.25 + xy.y * 0.18),
-            cos(time * 0.95 + xy.y * 0.22 - xy.x * 0.16),
-        ) * 0.16;
+    if (camera.wind_steady.w <= 0.0) {
+        return vec2<f32>(
+            sin(time * 1.1 + xy.x * 0.14 + xy.y * 0.11),
+            cos(time * 0.95 + xy.y * 0.12 - xy.x * 0.10),
+        ) * 0.07;
     }
-    return push / (1.0 + 0.45 * length(push));
+    let dir = camera.wind_steady.xy;
+    let side = vec2<f32>(-dir.y, dir.x);
+    let steady = camera.wind_steady.z;
+    let turbulence = camera.wind_extra.x;
+    let along = dot(xy, dir);
+    let across = dot(xy, side);
+    let breeze = 0.68 + 0.64 * wind_noise2((xy - dir * time * 4.5) * 0.014);
+    let swell_phase = along * 0.085 - time * 1.35 + across * 0.025;
+    let swell = 0.94 + 0.28 * (sin(swell_phase) * 0.68 + sin(swell_phase * 1.73 + 1.4) * 0.32);
+    var push = dir * (steady * breeze * swell);
+    let cross_wave = sin(across * 0.075 + along * 0.03 - time * 0.85) * 0.65
+        + sin(along * 0.055 - time * 0.52 + 2.1) * 0.35;
+    push += side * (cross_wave * steady * (0.08 + 0.22 * turbulence));
+    for (var i = 0; i < 8; i = i + 1) {
+        let a = camera.wind_gusts[i * 2];
+        if (a.z <= 0.0) {
+            continue;
+        }
+        let b = camera.wind_gusts[i * 2 + 1];
+        let gdir = vec2<f32>(cos(a.w), sin(a.w));
+        let gside = vec2<f32>(-gdir.y, gdir.x);
+        let d = xy - a.xy;
+        let u = -dot(d, gdir) / max(b.x, 0.1);
+        let c = dot(d, gside) / max(b.y, 0.1);
+        let rag = 0.65 + 0.55 * wind_noise2(vec2<f32>(c * 1.8 + b.z, b.z * 0.7));
+        let across_env = exp(-c * c) * rag;
+        let qa = u / 0.14;
+        let ahead = 0.16 * exp(-qa * qa);
+        let rise = (1.0 - exp(-max(u, 0.0) / 0.09)) * exp(-max(u, 0.0) / 0.55);
+        let qr = (u - 0.95) / 0.34;
+        let rebound = -0.28 * exp(-qr * qr);
+        let profile = select(ahead, rise + rebound, u >= 0.0);
+        push += gdir * (a.z * across_env * profile);
+    }
+    return push / (1.0 + 0.55 * length(push));
 }
 
 fn fog_amount(world: vec3<f32>) -> f32 {
@@ -201,10 +233,10 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     if (!is_velvet && dist_fade > 0.001) {
         let wp = wind_push(v.position.xy, time);
         let flutter = vec2<f32>(
-            sin(time * 2.6 + v.position.x * 1.05 + v.position.y * 0.72),
-            cos(time * 2.2 + v.position.y * 0.95 - v.position.x * 0.82),
-        ) * 0.065;
-        bend += (wp + flutter) * (sway * h * h * max_height * 1.75);
+            sin(time * 1.75 + v.position.x * 0.55 + v.position.y * 0.42),
+            cos(time * 1.55 + v.position.y * 0.52 - v.position.x * 0.45),
+        ) * 0.024;
+        bend += (wp + flutter) * (sway * h * h * max_height * 1.65);
     }
 
     let lift = max_height * h * dist_fade * slope_w;
@@ -220,46 +252,64 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     return out;
 }
 
-// Evaluates one anti-aliased curved anisotropic blade layer at world-space `xy`.
-// Returns `vec2(smooth_coverage, clump_hue_seed)` so blades curve cohesively across
-// shells and never stair-step or shimmer at mid-distance.
-fn blade_layer_aa(xy: vec2<f32>, h: f32, taper: f32, scale: f32, fp: f32, grazing: f32) -> vec2<f32> {
+// Evaluates one anti-aliased curved anisotropic blade layer at world-space `xy`
+// using a 2×2 Voronoi-style neighborhood so blades sit anywhere in each cell
+// without clipping or forming a uniform polka-dot grid.
+// Returns `vec2(smooth_coverage, clump_hue_seed)`.
+fn blade_layer_aa(xy: vec2<f32>, h: f32, taper: f32, scale: f32, fp: f32, grazing: f32, clump: f32) -> vec2<f32> {
     let p = xy * scale;
-    let cell = floor(p);
-    let f = fract(p);
-    let rnd = hash22(cell);
-    let hue = hash21(cell + vec2<f32>(19.7, 7.3));
-
-    // Per-blade random lean direction + curved parabolic stalk drift across slices
-    let ang = rnd.x * 6.2831853;
-    let lean = vec2<f32>(cos(ang), sin(ang));
-    let perp = vec2<f32>(-lean.y, lean.x);
-    let center = vec2<f32>(0.24, 0.24) + rnd * 0.52 + lean * (h * h * 0.24);
-    let rel = f - center;
-
-    // Anisotropic ribbon cross-section (slender blade profile instead of round pillar)
-    let along = dot(rel, lean) * 0.78;
-    let across = dot(rel, perp) * 1.48;
-    let d = length(vec2<f32>(along, across));
-
-    let max_h = 0.42 + 0.58 * hue;
-    let h_frac = clamp(h / max(max_h, 0.05), 0.0, 1.0);
-    // Broaden slightly at low grazing angles to seal horizontal gaps between slices
-    let grazing_fill = grazing * (1.0 - h_frac) * 0.14;
-    let radius = mix(0.52, 0.04, pow(h_frac, taper)) + grazing_fill;
-
-    // Analytical screen-space AA width + Nyquist distance transition (eliminates shimmer!)
+    let base = floor(p - vec2<f32>(0.5));
     let cell_fp = fp * scale;
     let aa = max(cell_fp * 0.72, 0.065);
-    let radial_cov = 1.0 - smoothstep(radius - aa, radius + aa, d);
-    let tip_cov = 1.0 - smoothstep(max_h - 0.14, max_h + 0.04, h);
-    let blade_cov = radial_cov * tip_cov;
+
+    var best_cov = 0.0;
+    var best_hue = 0.5;
+    // Sparse organic occupancy modulated by macro meadow clump density so tufts
+    // cluster naturally instead of dotting every square cell uniformly.
+    let occ_cut = clamp(0.30 - (clump - 0.75) * 0.42, 0.10, 0.44);
+
+    for (var oy = 0; oy < 2; oy++) {
+        for (var ox = 0; ox < 2; ox++) {
+            let cell = base + vec2<f32>(f32(ox), f32(oy));
+            let occ = hash21(cell + vec2<f32>(37.1, 11.9));
+            if (occ < occ_cut) {
+                continue;
+            }
+            let rnd = hash22(cell);
+            let hue = hash21(cell + vec2<f32>(19.7, 7.3));
+
+            // Wide organic jitter across the full cell + curved parabolic stalk drift
+            let ang = rnd.x * 6.2831853 + hue * 1.9;
+            let lean = vec2<f32>(cos(ang), sin(ang));
+            let perp = vec2<f32>(-lean.y, lean.x);
+            let center = cell + vec2<f32>(0.08, 0.08) + rnd * 0.84 + lean * (h * h * 0.24);
+            let rel = p - center;
+
+            // Anisotropic ribbon cross-section (slender blade profile)
+            let along = dot(rel, lean) * 0.76;
+            let across = dot(rel, perp) * 1.46;
+            let d = length(vec2<f32>(along, across));
+
+            let max_h = 0.36 + 0.64 * hue;
+            let h_frac = clamp(h / max(max_h, 0.05), 0.0, 1.0);
+            let grazing_fill = grazing * (1.0 - h_frac) * 0.14;
+            let radius = mix(0.46, 0.035, pow(h_frac, taper)) + grazing_fill;
+
+            let radial_cov = 1.0 - smoothstep(radius - aa, radius + aa, d);
+            let tip_cov = 1.0 - smoothstep(max_h - 0.14, max_h + 0.04, h);
+            let cov = radial_cov * tip_cov;
+            if (cov > best_cov) {
+                best_cov = cov;
+                best_hue = hue;
+            }
+        }
+    }
 
     // When individual blades become sub-pixel in the distance, smoothly filter into
     // a soft continuous lush turf cover instead of high-frequency flickering dots.
     let nyq = smoothstep(0.32, 1.15, cell_fp);
-    let avg_cov = clamp((1.0 - h * 0.88) * 0.78, 0.0, 1.0);
-    return vec2<f32>(mix(blade_cov, avg_cov, nyq), hue);
+    let avg_cov = clamp((1.0 - h * 0.88) * 0.68, 0.0, 1.0);
+    return vec2<f32>(mix(best_cov, avg_cov, nyq), best_hue);
 }
 
 @fragment
@@ -342,18 +392,28 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
         // Modulate grass height naturally by texture greenery & soft macro meadow clumps
         let turf_mask = clamp((tex.g - max(tex.r, tex.b) * 0.68) * 2.8 + 0.58, 0.36, 1.08);
-        let clump = 0.74 + 0.36 * noise2(sample_xy * 0.44);
-        let h_eff = h / clamp(turf_mask * clump * h_scale, 0.03, 1.16);
+        let clump_lo = noise2(sample_xy * 0.31 + vec2<f32>(4.7, 9.2));
+        let clump_hi = noise2(sample_xy * 0.83 + vec2<f32>(15.1, 3.8));
+        let clump = 0.64 + 0.34 * clump_lo + 0.18 * clump_hi;
+        let h_eff = h / clamp(turf_mask * clump * h_scale, 0.03, 1.18);
 
-        // Two rotated overlapping anti-aliased curved blade layers
-        let b1 = blade_layer_aa(sample_xy, h_eff, taper, density * 0.54, fp, grazing);
-        let rot = vec2<f32>(sample_xy.x * 0.8 - sample_xy.y * 0.6, sample_xy.x * 0.6 + sample_xy.y * 0.8);
-        let b2 = blade_layer_aa(rot + vec2<f32>(11.3, 5.7), h_eff, taper, density * 0.82, fp, grazing);
+        // Smooth low-frequency organic domain warp + two irrational-angle rotations
+        // so grass clumps flow naturally over hillsides with zero square-grid regularity.
+        let warp = vec2<f32>(
+            noise2(sample_xy * 0.62 + vec2<f32>(3.1, 7.4)) - 0.5,
+            noise2(sample_xy * 0.62 + vec2<f32>(11.7, 2.3)) - 0.5,
+        ) * 0.78;
+        let p_org = sample_xy + warp;
+        let rot1 = vec2<f32>(p_org.x * 0.8746 - p_org.y * 0.4848, p_org.x * 0.4848 + p_org.y * 0.8746);
+        let rot2 = vec2<f32>(p_org.x * 0.2924 - p_org.y * 0.9563, p_org.x * 0.9563 + p_org.y * 0.2924);
 
-        let blades = max(b1.x, b2.x * 0.94);
-        blade_hue = select(b2.y, b1.y, b1.x >= b2.x * 0.94);
-        // Subtle moss/turf undercoat on the lowest shell prevents sparse "floating stripe" gaps
-        let undercoat = (1.0 - smoothstep(0.12, 0.34, h_eff)) * (0.48 + 0.32 * grazing);
+        let b1 = blade_layer_aa(rot1, h_eff, taper, density * 0.58, fp, grazing, clump);
+        let b2 = blade_layer_aa(rot2 + vec2<f32>(17.3, 29.1), h_eff, taper, density * 0.91, fp, grazing, clump);
+
+        let blades = max(b1.x, b2.x * 0.92);
+        blade_hue = select(b2.y, b1.y, b1.x >= b2.x * 0.92);
+        // Soft moss/turf undercoat on the lowest shell prevents isolated dark spots
+        let undercoat = (1.0 - smoothstep(0.10, 0.32, h_eff)) * (0.42 + 0.28 * grazing) * (0.65 + 0.35 * clump_lo);
         alpha = max(blades, undercoat) * turf_keep * dist_fade;
     }
 
@@ -365,8 +425,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let baked_luma = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let shadow_vis = shadow_at(in.world, baked_luma);
 
-    // Rich velvety root-to-tip AO & painterly warm/cool per-blade tinting
-    let root_ao = mix(0.54, 1.24, pow(h, 0.68));
+    // Soft velvety root-to-tip AO (gentle base grounding without harsh dark polka dots)
+    let root_ao = mix(0.76, 1.22, pow(h, 0.72));
     let baked = max(in.color.rgb, vec3<f32>(0.22));
     var rgb = tex.rgb * baked * root_ao;
 

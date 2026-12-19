@@ -1480,9 +1480,9 @@ fn intro_10_flight_primitives_frame_length_bit_array_and_connected_wp_mode2() {
     let mut w = simple(vec![behavior(1, vec![body])], &vars);
     w.actors[0].mind.as_mut().unwrap().vars[1] = Value::Array(vec![Value::Int(0); 8]);
     w.actors[0].set_position(Vec3::new(10.0, 0.0, 0.0)); // right on top of wp1
-    w.waypoints.insert(wp0, crate::Waypoint { position: Vec3::new(0.0, 0.0, 0.0), radius: 1.0 });
-    w.waypoints.insert(wp1, crate::Waypoint { position: Vec3::new(10.0, 0.0, 0.0), radius: 1.0 });
-    w.waypoints.insert(wp2, crate::Waypoint { position: Vec3::new(25.0, 0.0, 0.0), radius: 1.0 });
+    w.waypoints.insert(wp0, crate::Waypoint { position: Vec3::new(0.0, 0.0, 0.0), radius: 1.0, parent: None });
+    w.waypoints.insert(wp1, crate::Waypoint { position: Vec3::new(10.0, 0.0, 0.0), radius: 1.0, parent: None });
+    w.waypoints.insert(wp2, crate::Waypoint { position: Vec3::new(25.0, 0.0, 0.0), radius: 1.0, parent: None });
     w.graphs.insert(
         g,
         Graph {
@@ -3072,8 +3072,49 @@ fn cheats_super_jump_super_speed_and_low_gravity() {
     assert!((base_g - 25.0).abs() < 1e-4);
 
     w.cheats.low_gravity = true;
-    let moon_g = w.physics_function("GetMechanicGravityFactor", &[], 0).unwrap().float();
-    assert!((moon_g - 25.0 * 0.42).abs() < 1e-3, "Low Gravity must scale player gravity by 0.42");
+    // `GetMechanicGravityFactor()` must stay unscaled so Rayman's air macros
+    // (`Float_172 = GetMechanicGravityFactor(); SetMechanicGravityFactor(Float_172);`)
+    // never compound gravity toward 0G across ticks!
+    for _ in 0..5 {
+        let g = w.physics_function("GetMechanicGravityFactor", &[], 0).unwrap().float();
+        w.physics_procedure("SetMechanicGravityFactor", &[Value::Float(g)], 0);
+    }
+    let after_roundtrip = w.physics_function("GetMechanicGravityFactor", &[], 0).unwrap().float();
+    assert!((after_roundtrip - 25.0).abs() < 1e-4, "Low Gravity must not compound Get/SetMechanicGravityFactor to 0G (got {after_roundtrip})");
+    // Verify physics integration applies the 0.70x factor cleanly once per step.
+    let st = ptr(0x700);
+    w.states.insert(
+        st,
+        crate::StateInfo {
+            frames: 0.0,
+            speed: 0.0,
+            next: None,
+            custom_bits: 0,
+            mechanics: Some(r3_data::level::character::Mechanics {
+                kind: 1,
+                flags: crate::dynamics::mech::GRAVITY,
+                gravity: 25.0,
+                max_rebound: 0.0,
+                slope_limit: 1.0,
+                inertia: [0.0; 3],
+                tilt_intensity: 0.0,
+                tilt_inertia: 0.0,
+                tilt_origin: 0.0,
+                max_inertia: [40.0; 3],
+            }),
+            animation: None,
+        },
+    );
+    w.actors[0].state = Some(st);
+    w.actors[0].speed = Vec3::ZERO;
+    w.step(0.1);
+    let low_g_vz = w.actors[0].speed.z;
+    assert!(
+        (low_g_vz - (-25.0 * 0.70 * 0.1)).abs() < 0.05,
+        "Low Gravity must integrate falling speed at 0.70x gravity (~-1.75), got {low_g_vz:.3}"
+    );
+    w.actors[0].state = None;
+    w.actors[0].speed = Vec3::ZERO;
 
     w.cheats.super_jump = true;
     w.cheats.super_speed = true;

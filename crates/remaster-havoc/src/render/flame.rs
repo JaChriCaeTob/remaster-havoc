@@ -1,4 +1,4 @@
-//! 3D volumetric raymarched torch and brazier flames (`flame.wgsl`).
+//! 3D volumetric raymarched torch/brazier flames and Teensie portal vortexes (`flame.wgsl`).
 
 use egui_wgpu::wgpu;
 use egui_wgpu::wgpu::util::DeviceExt;
@@ -13,7 +13,9 @@ pub struct FlameInstance {
     pub center: Vec3,
     pub radius: f32,
     pub half_height: f32,
-    /// `0` = fiery orange, `1` = mystic blue, `2` = toxic green.
+    /// `0` = fiery orange, `1` = mystic blue, `2` = toxic green,
+    /// `3` = Teensie level-entry portal vortex (swirling aurora + 3D helical energy + 3D stardust orbs),
+    /// `4` = standalone 3D volumetric stardust orb cluster (e.g. `ship_map`).
     pub palette: u32,
     pub seed: f32,
     pub sector: Option<NodeId>,
@@ -292,6 +294,29 @@ pub fn flame_palette(tex_path: &str) -> Option<u32> {
         || tex_path.contains("fac_flame")
     {
         Some(0)
+    } else {
+        None
+    }
+}
+
+/// Identifies flat 2D Teensie portal vortex & stardust sprite textures that
+/// should be upgraded to true 3D volumetric raymarched portal vortexes (`3`)
+/// or volumetric stardust orb clusters (`4`) in Modern mode.
+///
+/// Excludes Teensie Highway track tunnel walls (`sk8_*`), tall lightning
+/// columns (`box_h > 45.0`, e.g. `moor_60`), giant skyboxes (`box_w > 36.0`),
+/// and small `look_at != 0` billboards.
+pub fn portal_palette(level_name: &str, tex_path: &str, box_w: f32, box_h: f32, look_at: u32) -> Option<u32> {
+    if level_name.to_ascii_lowercase().starts_with("sk8") || look_at != 0 || box_w > 36.0 || box_h > 45.0 || box_w < 2.0 {
+        return None;
+    }
+    if tex_path.contains("game_shootingstar1") || tex_path.contains("game_shootingstar2") {
+        Some(3)
+    } else if tex_path.contains("ptz_sparkle_spritegen")
+        || tex_path.contains("ptz_sparkle2_spritegen")
+        || tex_path.contains("astro_sparkle_spritegen")
+    {
+        Some(4)
     } else {
         None
     }

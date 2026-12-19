@@ -3,6 +3,7 @@
 
 mod assets;
 mod audio;
+mod video;
 mod capture;
 mod climate;
 mod data;

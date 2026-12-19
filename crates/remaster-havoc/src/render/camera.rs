@@ -13,17 +13,30 @@ pub struct FlyCamera {
     pub fov_y: f32,
     /// Units per second.
     pub speed: f32,
+    /// Screen-up reference axis (defaults to world `+Z`, overridden by scripted
+    /// cameras that author an explicit banking vector such as top-down waterfalls).
+    pub up: Vec3,
 }
 
 impl FlyCamera {
     pub fn new(position: Vec3, yaw: f32, pitch: f32) -> Self {
-        Self { position, yaw, pitch, fov_y: 65f32.to_radians(), speed: 12.0 }
+        Self { position, yaw, pitch, fov_y: 65f32.to_radians(), speed: 12.0, up: Vec3::Z }
     }
 
     /// Placed at `eye`, looking at `target`.
     pub fn looking_at(eye: Vec3, target: Vec3) -> Self {
+        Self::looking_at_with_up(eye, target, Vec3::Z)
+    }
+
+    /// Placed at `eye`, looking at `target` with explicit screen-up reference `up`.
+    pub fn looking_at_with_up(eye: Vec3, target: Vec3, up: Vec3) -> Self {
         let d = (target - eye).normalize_or(Vec3::X);
-        Self::new(eye, d.y.atan2(d.x), d.z.clamp(-1.0, 1.0).asin())
+        let mut cam = Self::new(eye, d.y.atan2(d.x), d.z.clamp(-1.0, 1.0).asin());
+        let up_n = up.normalize_or(Vec3::Z);
+        if d.cross(up_n).length_squared() > 1e-6 {
+            cam.up = up_n;
+        }
+        cam
     }
 
     pub fn forward(&self) -> Vec3 {
@@ -33,7 +46,9 @@ impl FlyCamera {
     }
 
     pub fn right(&self) -> Vec3 {
-        self.forward().cross(Vec3::Z).normalize_or(Vec3::Y)
+        let f = self.forward();
+        let r = f.cross(self.up);
+        if r.length_squared() > 1e-6 { r.normalize() } else { f.cross(Vec3::Z).normalize_or(Vec3::Y) }
     }
 
     /// Turns by mouse movement in pixels.
@@ -56,7 +71,9 @@ impl FlyCamera {
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let view = view::look_to_mat4(self.position, self.forward(), Vec3::Z);
+        let f = self.forward();
+        let up = if f.cross(self.up).length_squared() > 1e-6 { self.up } else { Vec3::Z };
+        let view = view::look_to_mat4(self.position, f, up);
         // WebGPU takes the DirectX conventions: depth 0 to 1, Y up
         let proj = directx::perspective_infinite_reverse(self.fov_y, aspect, 0.1);
         proj * view
@@ -75,5 +92,20 @@ mod tests {
         let p = c.view_proj(1.0) * glam::Vec4::new(20.0, 20.0, 10.0, 1.0);
         let z = p.z / p.w;
         assert!(p.w > 0.0 && z > 0.0 && z < 1.0, "{p:?}");
+    }
+
+    #[test]
+    fn looking_at_with_up_honors_explicit_downward_banking() {
+        // Matches `wood_11` `Mic_mGlobWaterfall`'s downward camera: looking down
+        // `-Z - 0.1*Y` with explicit banking `+Y` must map `+X` to screen right
+        // (not inverted `-X` as hardcoded `Vec3::Z` up did).
+        let eye = Vec3::new(0.0, 0.0, 20.0);
+        let look = Vec3::new(0.0, -0.1, -1.0).normalize();
+        let bank = Vec3::Y;
+        let c = FlyCamera::looking_at_with_up(eye, eye + look * 5.0, bank);
+        assert!(c.right().dot(Vec3::X) > 0.99, "expected +X right, got {:?}", c.right());
+        let vp = c.view_proj(1.0);
+        let pt_right = vp * glam::Vec4::new(2.0, -0.5, 15.0, 1.0);
+        assert!(pt_right.x / pt_right.w > 0.0, "world +X must project to screen right (+NDC X), got {pt_right:?}");
     }
 }

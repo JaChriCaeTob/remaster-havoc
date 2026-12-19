@@ -70,6 +70,8 @@ pub struct Fix {
     pub animation_bank: Option<Ptr>,
     /// The game's input actions (what scripts test with `PressedBut` and co).
     pub entry_actions: Vec<EntryAction>,
+    /// Bink video lookup table (`(logical_name, filename)`, e.g. `("Video3", "menu10.bik")`).
+    pub videos: Vec<(String, String)>,
 }
 
 /// An input action (0x1C bytes): u32 keyword count, ptr keywords (the
@@ -182,7 +184,26 @@ impl Fix {
             c.ptr()?;
         }
 
-        c.skip(0x18)?; // videos
+        // 0x18 video table: u32 count, u32 capacity, u32 pad, ptr entries, u32 pad, u32 pad.
+        let num_videos = c.u32()? as usize;
+        c.skip(8)?;
+        let videos_at = c.ptr()?;
+        c.skip(8)?;
+        let mut videos = Vec::new();
+        if let Some(at) = videos_at {
+            let mut vc = mem.cursor(at);
+            for _ in 0..num_videos.min(128) {
+                let name_p = vc.ptr()?;
+                let file_p = vc.ptr()?;
+                if let (Some(np), Some(fp)) = (name_p, file_p) {
+                    if let (Ok(name), Ok(file)) = (mem.cursor(np).c_str(), mem.cursor(fp).c_str()) {
+                        if !name.is_empty() && !file.is_empty() {
+                            videos.push((name, file));
+                        }
+                    }
+                }
+            }
+        }
         let num_music_markers = c.u32()? as usize;
         c.skip(num_music_markers * 0x28 + 0x20C)?;
         for _ in 0..4 {
@@ -210,7 +231,7 @@ impl Fix {
             None => TextTable::default(),
         };
 
-        Ok(Fix { timestamp, levels, first_level, languages, misc_texts, textures, characters, font_count, menu_pages, animation_bank, entry_actions })
+        Ok(Fix { timestamp, levels, first_level, languages, misc_texts, textures, characters, font_count, menu_pages, animation_bank, entry_actions, videos })
     }
 }
 

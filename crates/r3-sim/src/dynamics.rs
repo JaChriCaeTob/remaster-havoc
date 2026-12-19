@@ -240,6 +240,9 @@ const SKIN: f32 = 0.02;
 /// slope drops over the distance walked.
 const STEP_DOWN: f32 = 0.24;
 const STEP_DOWN_SLOPE: f32 = 1.25;
+/// Maximum vertical lip a grounded walking body can automatically step up onto
+/// (e.g. raised wooden bridge planks in `Wood_10` at +0.43..+0.56u above turf).
+const STEP_UP: f32 = 0.65;
 
 /// One move of one body: new speed and position from the requests and the
 /// mechanics, then out of the level's surfaces.
@@ -428,6 +431,7 @@ impl Move<'_> {
         let offset = transform.transform_vector3(sphere.centre * scale);
         let prev_centre = position + offset;
         let mut centre = prev_centre;
+        let v_before_col = v;
         let delta = v * self.dt;
         let steps = ((delta.length() / (radius * 0.5)).ceil() as usize).clamp(1, 32);
         let mut report = CollisionReport::default();
@@ -435,6 +439,76 @@ impl Move<'_> {
             let step_prev = centre;
             centre += delta / steps as f32;
             resolve(self.collision, self.exclude_actor, self.allowed_sectors, step_prev, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
+        }
+        // Low step-up for grounded walking (e.g. stepping from grass onto raised
+        // wooden bridge planks in `Wood_10`): when a horizontal step hits a low
+        // lip (`<= STEP_UP`), sweep UP -> ACROSS -> DOWN and accept the stepped
+        // pose only if it makes strictly more horizontal progress onto genuinely
+        // walkable, non-slide, non-water ground without clipping a ceiling.
+        if motion.on_ground
+            && prev_slide_ground.is_none()
+            && v_before_col.z <= 0.5
+            && report.wall.is_some_and(|w| w.actor.is_none() && w.normal.z >= 0.70)
+            && !flag(mech::CLIMBING)
+            && !flag(mech::SWIM)
+            && !flag(mech::GYMNASTICS)
+            && !flag(mech::SHOOT)
+        {
+            let delta_xy = Vec3::new(delta.x, delta.y, 0.0);
+            let want_sq = delta_xy.length_squared();
+            let blocked_prog = (centre - prev_centre).truncate().dot(delta_xy.truncate());
+            if want_sq > 1e-6 && blocked_prog < want_sq * 0.85 {
+                let mut sc = prev_centre;
+                let mut sv = Vec3::new(0.0, 0.0, 1.0);
+                let mut srep = CollisionReport::default();
+                let up_steps = 2;
+                for _ in 0..up_steps {
+                    let prev_s = sc;
+                    sc.z += STEP_UP / up_steps as f32;
+                    resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, &mut sv, &mut srep);
+                }
+                let lifted = sc.z - prev_centre.z;
+                if lifted > 0.06 {
+                    sv = Vec3::new(v_before_col.x, v_before_col.y, 0.0);
+                    let mut across_rep = CollisionReport::default();
+                    for _ in 0..steps {
+                        let prev_s = sc;
+                        sc += delta_xy / steps as f32;
+                        resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, &mut sv, &mut across_rep);
+                    }
+                    let down_steps = 3;
+                    let mut down_rep = CollisionReport::default();
+                    let mut down_v = Vec3::new(0.0, 0.0, -1.0);
+                    for _ in 0..down_steps {
+                        let prev_s = sc;
+                        sc.z -= lifted / down_steps as f32;
+                        resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, &mut down_v, &mut down_rep);
+                        if down_rep.ground.is_some() {
+                            break;
+                        }
+                    }
+                    let step_prog = (sc - prev_centre).truncate().dot(delta_xy.truncate());
+                    let stepped_dz = sc.z - prev_centre.z;
+                    let walkable_step = down_rep.ground.is_some_and(|g| {
+                        g.actor.is_none()
+                            && g.flags & (surface::WATER | surface::SLIDE) == 0
+                            && g.normal.z >= 0.85
+                    });
+                    if walkable_step
+                        && stepped_dz > 0.02
+                        && stepped_dz <= STEP_UP + 0.02
+                        && step_prog > blocked_prog + 1e-4
+                    {
+                        centre = sc;
+                        v.x = sv.x;
+                        v.y = sv.y;
+                        v.z = v.z.max(0.0);
+                        report.ground = down_rep.ground;
+                        report.wall = across_rep.wall;
+                        report.ceiling = report.ceiling.or(srep.ceiling).or(across_rep.ceiling);
+                    }
+                }
+            }
         }
         // walking down a slope or off a small step: stay on the ground.
         // On `SLIDE` chutes, also probe along the previous slope normal `-n` so
@@ -460,15 +534,23 @@ impl Move<'_> {
             && report.ground.is_none()
             && (v.z <= 0.15 || (motion.on_ground && flag(mech::ON_GROUND) && v.dot(rotation.z_axis) <= 0.15))
         {
+            let prev_n = motion.report.ground.map_or(Vec3::Z, |g| g.normal.normalize_or(Vec3::Z));
             let reach = STEP_DOWN + Vec3::new(delta.x, delta.y, 0.0).length() * STEP_DOWN_SLOPE;
             let probe_ground = |p: Vec3| {
                 self.collision
                     .ray_in_sectors_excluding(self.exclude_actor, self.allowed_sectors, p, p - Vec3::Z * (radius + reach), true)
                     .filter(|hit| {
+                        let drop = (centre.z - radius) - hit.point.z;
+                        // On flat horizontal dynamic actors (e.g. `Mic_mFallingPlank` in
+                        // `sk8_10`/`sk8_20` plummeting at `-0.52u/tick`), cap snap-down at
+                        // `STEP_DOWN` (0.24u) instead of `STEP_DOWN_SLOPE` so a falling rail
+                        // never glues and drags Rayman downward before he can jump.
+                        let flat_drop_ok = hit.actor.is_none() || prev_n.z < 0.96 || hit.normal.z < 0.96 || drop <= STEP_DOWN;
                         Kind::of_surface(hit.normal, hit.flags) == Kind::Ground
                             && !ignored_surface(hit.flags, pass_grate)
                             && hit.flags & surface::WATER == 0
                             && hit.point.z + radius <= centre.z + 0.05
+                            && flat_drop_ok
                     })
             };
             // Probe center first; if a zero-radius ray slips through a narrow

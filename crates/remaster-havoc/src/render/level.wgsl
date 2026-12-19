@@ -161,24 +161,26 @@ fn noise2(p: vec2<f32>) -> f32 {
     return mix(mix(hash2(i), hash2(i + vec2<i32>(1, 0)), u.x), mix(hash2(i + vec2<i32>(0, 1)), hash2(i + vec2<i32>(1, 1)), u.x), u.y);
 }
 
-// How the wind pushes plants at `p`: xy is the push (its direction is the way
-// they lean, its length how far; opposite to a gust while they swing back),
-// z how hard it blows there (for the rustling).
+// How the wind pushes plants & grass at `p` (shared identically with `scatter.wgsl`,
+// `shells.wgsl`, and `wind.rs` so foliage, grass tufts, shell turf, and cloth move in unison):
+// xy is the horizontal push, z is local wind speed for gentle leaf rustle.
 fn wind_at(p: vec2<f32>, time: f32) -> vec3<f32> {
     let dir = camera.wind_steady.xy;
     let side = vec2<f32>(-dir.y, dir.x);
     let steady = camera.wind_steady.z;
     let turbulence = camera.wind_extra.x;
-    // steady wind in patches that drift along with it, stronger here, calmer there
-    let gustiness = 0.45 + 1.1 * noise2((p - dir * time * 7.0) * 0.011);
-    var push = dir * (steady * gustiness);
-    // eddies: wobbles that travel with the wind, a second or two long; in
-    // turbulent wind they are bigger and push sideways too
-    let along = noise2(vec2<f32>(dot(p, dir) * 0.045 - time * 0.9, dot(p, side) * 0.06 + 11.3)) - 0.5;
-    let across = noise2(vec2<f32>(dot(p, side) * 0.05 + time * 0.7, dot(p, dir) * 0.05 + 47.1)) - 0.5;
-    push += dir * (along * 0.5 * (0.25 + steady) * (0.3 + 1.4 * turbulence));
-    push += side * (across * (0.25 + steady) * (0.1 + 1.0 * turbulence));
-    var blow = steady * gustiness;
+    let along = dot(p, dir);
+    let across = dot(p, side);
+    // Broad slowly drifting wind-field patches + smooth travelling breeze swell
+    let breeze = 0.68 + 0.64 * noise2((p - dir * time * 4.5) * 0.014);
+    let swell_phase = along * 0.085 - time * 1.35 + across * 0.025;
+    let swell = 0.94 + 0.28 * (sin(swell_phase) * 0.68 + sin(swell_phase * 1.73 + 1.4) * 0.32);
+    var push = dir * (steady * breeze * swell);
+    // Gentle C-infinity cross-breeze weave (no jerky value-noise corners)
+    let cross_wave = sin(across * 0.075 + along * 0.03 - time * 0.85) * 0.65
+        + sin(along * 0.055 - time * 0.52 + 2.1) * 0.35;
+    push += side * (cross_wave * steady * (0.08 + 0.22 * turbulence));
+    var blow = steady * breeze * swell;
     for (var i = 0u; i < 8u; i++) {
         let a = camera.wind_gusts[i * 2u];
         let b = camera.wind_gusts[i * 2u + 1u];
@@ -186,29 +188,23 @@ fn wind_at(p: vec2<f32>, time: f32) -> vec3<f32> {
             continue;
         }
         let d = p - a.xy;
-        // each gust travels in its own direction
         let gdir = vec2<f32>(cos(a.w), sin(a.w));
         let gside = vec2<f32>(-gdir.y, gdir.x);
-        // u: how far behind the gust's front this point is (negative: ahead of it)
-        let u = -dot(d, gdir) / b.x;
-        let c = dot(d, gside) / b.y;
-        // the front is ragged across its width
-        let rag = 0.55 + 0.9 * noise2(vec2<f32>(c * 2.2 + b.z, b.z * 0.7));
-        let across = exp(-c * c) * rag;
-        // a short push ahead of the front, then a steep rise and a long fade
-        // behind it, then a rebound: plants swing back past upright
-        let qa = u / 0.12;
-        let ahead = 0.18 * exp(-qa * qa);
-        let rise = (1.0 - exp(-max(u, 0.0) / 0.07)) * exp(-max(u, 0.0) / 0.5);
-        let qr = (u - 0.95) / 0.3;
-        let rebound = -0.4 * exp(-qr * qr);
+        let u = -dot(d, gdir) / max(b.x, 0.1);
+        let c = dot(d, gside) / max(b.y, 0.1);
+        let rag = 0.65 + 0.55 * noise2(vec2<f32>(c * 1.8 + b.z, b.z * 0.7));
+        let across_env = exp(-c * c) * rag;
+        let qa = u / 0.14;
+        let ahead = 0.16 * exp(-qa * qa);
+        let rise = (1.0 - exp(-max(u, 0.0) / 0.09)) * exp(-max(u, 0.0) / 0.55);
+        let qr = (u - 0.95) / 0.34;
+        let rebound = -0.28 * exp(-qr * qr);
         let profile = select(ahead, rise + rebound, u >= 0.0);
-        push += gdir * (a.z * across * profile);
-        blow += a.z * across * (ahead + rise);
+        push += gdir * (a.z * across_env * profile);
+        blow += a.z * across_env * (ahead + rise);
     }
-    // calm stays gentle, strong wind doesn't snap plants
     let soft = push / (1.0 + 0.55 * length(push));
-    return vec3<f32>(soft, clamp(blow, 0.0, 1.6));
+    return vec3<f32>(soft, clamp(blow, 0.0, 1.5));
 }
 
 fn wind_offset(pos: vec3<f32>, wind: vec4<f32>) -> vec3<f32> {
@@ -218,25 +214,29 @@ fn wind_offset(pos: vec3<f32>, wind: vec4<f32>) -> vec3<f32> {
     let strength = length(push);
     let lean = select(vec2<f32>(0.0), push / strength, strength > 1e-5);
     let side = vec2<f32>(-lean.y, lean.x);
-    let t = pow(wind.x, 1.5);
-    // the plant bends as a whole: a bend of angle theta about its base
-    let theta = strength * material.wind.x * 0.9 * t;
-    // the lever is negative for plants that hang from above
-    let along = abs(wind.y) * sin(theta);
-    // and sways a little across, not in step with the push
-    let across = abs(wind.y) * t * material.wind.x * 0.16 * (noise2(pos.xy * 0.03 + vec2<f32>(time * 0.45, 3.7)) - 0.5) * (0.3 + strength);
-    var offset = vec3<f32>(lean * along + side * across, wind.y * (cos(theta) - 1.0));
-    // leaves flutter harder and quicker as the wind rises, each piece in its
-    // own time: the wind picks between a slow flutter and a quicker one, each
-    // at a fixed rate. (A rate that followed the wind, time × rate, would race
-    // whenever the wind changed, the faster the longer the level has run.)
-    let k = wind.z * 91.7;
-    let ts = time * 0.8 + k;
-    let tq = time * 1.9 + k;
-    let slow = vec3<f32>(noise2(vec2<f32>(ts, k)), noise2(vec2<f32>(ts + 17.0, k)), noise2(vec2<f32>(ts + 41.0, k)));
-    let quick = vec3<f32>(noise2(vec2<f32>(tq, k + 5.3)), noise2(vec2<f32>(tq + 17.0, k + 5.3)), noise2(vec2<f32>(tq + 41.0, k + 5.3)));
-    let shake = mix(slow, quick, smoothstep(0.4, 1.4, w.z)) - 0.5;
-    offset += shake * 2.0 * material.wind.y * pow(w.z, 1.4) * wind.w * 0.2;
+    let t = pow(clamp(wind.x, 0.0, 1.0), 1.6);
+    // Smooth arc bend rooted strictly at the base (`wind.x == 0 -> offset == 0`),
+    // synced directly to the unified meadow wind wave & gusts.
+    let lever = min(abs(wind.y), 10.0);
+    let theta = min(strength * material.wind.x * 0.52 * t, 0.85);
+    let along = lever * sin(theta);
+    let across = lever * t * material.wind.x * 0.06
+        * sin(dot(pos.xy, side) * 0.11 - time * 1.05 + wind.z * 6.2831853)
+        * (0.25 + strength);
+    var offset = vec3<f32>(
+        lean * along + side * across,
+        select(lever, -lever, wind.y < 0.0) * (cos(theta) - 1.0),
+    );
+    // Gentle smooth leaf-tip rustle — weighted by `t` so roots stay planted and
+    // driven by smooth harmonic waves instead of jerky 3D random noise.
+    let phase = wind.z * 6.2831853 + dot(pos.xy, lean) * 0.18;
+    let rustle_a = sin(time * 2.1 + phase);
+    let rustle_b = sin(time * 3.3 + phase * 1.41 + 1.2);
+    let rustle_amp = material.wind.y * clamp(w.z, 0.0, 1.3) * min(wind.w, 2.0) * t * 0.032;
+    offset += vec3<f32>(
+        lean * (rustle_a * 0.7 + rustle_b * 0.3) + side * (rustle_b * 0.55),
+        rustle_a * 0.25,
+    ) * rustle_amp;
     return offset;
 }
 

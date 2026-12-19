@@ -119,8 +119,8 @@ impl World {
             // standing in its zone: close enough, as the waypoint's radius tells
             "CollisionWP" => {
                 let who = args.first().and_then(|v| self.actor_of_value(v));
-                let wp = args.get(1).and_then(|v| v.ptr()).and_then(|p| self.waypoints.get(&p));
-                matches!((who, wp), (Some(a), Some(w)) if (self.actors[a].position() - w.position).length() <= w.radius)
+                let wp = args.get(1).and_then(|v| v.ptr()).and_then(|p| Some((self.wp_position(p)?, self.waypoints.get(&p)?.radius)));
+                matches!((who, wp), (Some(a), Some((pos, radius))) if (self.actors[a].position() - pos).length() <= radius)
             }
             _ => return None,
         })
@@ -141,8 +141,9 @@ impl World {
             if leave_out.contains(&Some(wp)) || !fits {
                 continue;
             }
+            let Some(pos) = self.wp_position(wp) else { continue };
             let Some(w) = self.waypoints.get(&wp) else { continue };
-            let to = w.position - at;
+            let to = pos - at;
             let d = to.length();
             if must_collide && d > w.radius {
                 continue;
@@ -167,8 +168,8 @@ impl World {
             if leave_out.contains(&Some(wp)) || n.kind & kind != kind {
                 continue;
             }
-            let Some(w) = self.waypoints.get(&wp) else { continue };
-            let to = w.position - at;
+            let Some(pos) = self.wp_position(wp) else { continue };
+            let to = pos - at;
             let cos = if axis == Vec3::ZERO { 1.0 } else { to.normalize_or_zero().dot(axis) };
             let d = to.length();
             if best.is_none_or(|(bc, bd, _)| cos > bc + 1e-4 || ((cos - bc).abs() <= 1e-4 && d < bd)) {
@@ -479,6 +480,7 @@ impl World {
             "SetPositionAbsWP" => {
                 if let Some(w) = arg(0).ptr().and_then(|p| self.waypoints.get_mut(&p)) {
                     w.position = arg(1).vector();
+                    w.parent = None;
                 }
             }
             _ => return false,

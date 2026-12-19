@@ -89,7 +89,6 @@ const IGNORED: &[&str] = &[
     "SetFogColor",
     "SetFogNearFarInf",
     "DrawSegment",
-    "EnqueueVideo",
     "PlayAutoDemo",
     "InitKeyBoardDirections",
     "PadSetCenterposition",
@@ -352,9 +351,9 @@ impl World {
                 }
                 None => Value::Float(0.0),
             },
-            "GetWPAbsolutePosition" => arg(0).ptr().and_then(|p| self.waypoints.get(&p)).map_or(Value::Vector(Vec3::ZERO), |w| Value::Vector(w.position)),
+            "GetWPAbsolutePosition" => arg(0).ptr().and_then(|p| self.wp_position(p)).map_or(Value::Vector(Vec3::ZERO), Value::Vector),
             "GetRadiusWP" => arg(0).ptr().and_then(|p| self.waypoints.get(&p)).map_or(Value::Float(0.0), |w| Value::Float(w.radius)),
-            "DistanceToWP" => arg(0).ptr().and_then(|p| self.waypoints.get(&p)).map_or(Value::Float(1.0e6), |w| Value::Float((w.position - self.actors[me].position()).length())),
+            "DistanceToWP" => arg(0).ptr().and_then(|p| self.wp_position(p)).map_or(Value::Float(1.0e6), |pos| Value::Float((pos - self.actors[me].position()).length())),
             "GenerateObject" => match self.arg_actor(&args, 0) {
                 Some(template) => match self.generate(template, arg(1).vector()) {
                     Some(a) => Value::Ptr(Some(self.actors[a].data)),

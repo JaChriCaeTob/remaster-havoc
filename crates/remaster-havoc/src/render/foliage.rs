@@ -20,14 +20,16 @@ use std::collections::HashMap;
 
 use glam::Vec3;
 
-/// Plants closer than this (horizontally) bend as one.
-const NEIGHBOURHOOD: f32 = 4.0;
+/// Separate small pieces closer than this horizontally (e.g. stacked leaves of
+/// one tree crown) share a root; wider hillside spacing keeps each bush rooted
+/// to its own base so uphill plants never detach or over-lever.
+const STACK_CELL: f32 = 1.6;
 /// A plant's bend lever never counts more than this height.
-const MAX_LEVER: f32 = 30.0;
+const MAX_LEVER: f32 = 12.0;
 /// Flat things still have some height to bend over.
 const MIN_HEIGHT: f32 = 2.0;
 /// The flutter lever never counts more than this distance from the centre.
-const MAX_FLUTTER_LEVER: f32 = 6.0;
+const MAX_FLUTTER_LEVER: f32 = 2.5;
 
 /// Wind data for each corner of a part. `corners` gives each corner's mesh
 /// vertex index and world position.
@@ -57,31 +59,46 @@ pub fn wind_data(corners: &[(u16, Vec3)], hanging: bool) -> Vec<[f32; 4]> {
     }
     let piece_of: Vec<u16> = corners.iter().map(|c| find(&mut parent, c.0)).collect();
     let mut sums: HashMap<u16, (Vec3, u32)> = HashMap::new();
-    for (&(_, p), piece) in corners.iter().zip(&piece_of) {
-        let e = sums.entry(*piece).or_insert((Vec3::ZERO, 0));
+    let mut piece_z: HashMap<u16, (f32, f32)> = HashMap::new();
+    for (&(_, p), &piece) in corners.iter().zip(&piece_of) {
+        let e = sums.entry(piece).or_insert((Vec3::ZERO, 0));
         e.0 += p;
         e.1 += 1;
+        let zb = piece_z.entry(piece).or_insert((f32::MAX, f32::MIN));
+        zb.0 = zb.0.min(p.z);
+        zb.1 = zb.1.max(p.z);
     }
     let centre = |piece: u16| {
         let (sum, n) = sums[&piece];
         sum / n as f32
     };
 
-    // the plants around: lowest and highest point in each cell
-    let cell = |p: Vec3| ((p.x / NEIGHBOURHOOD).floor() as i32, (p.y / NEIGHBOURHOOD).floor() as i32);
+    // Tight vertical column cells: only merge root/top across directly stacked
+    // detached leaf cards (same tree/fern column), never across separate hillside
+    // bushes sitting metres apart at different ground elevations.
+    let cell = |p: Vec3| ((p.x / STACK_CELL).floor() as i32, (p.y / STACK_CELL).floor() as i32);
     let mut cells: HashMap<(i32, i32), (f32, f32)> = HashMap::new();
     for &(_, p) in corners {
         let e = cells.entry(cell(p)).or_insert((f32::MAX, f32::MIN));
         e.0 = e.0.min(p.z);
         e.1 = e.1.max(p.z);
     }
-    let around = |p: Vec3| {
+    let range_for = |p: Vec3, piece: u16| {
+        let (plo, phi) = piece_z[&piece];
+        // A connected plant/bush/fern with its own vertical span stays strictly
+        // anchored at its own base (or top when hanging).
+        if phi - plo >= 0.75 {
+            return (plo, phi);
+        }
         let (cx, cy) = cell(p);
-        let mut range = (f32::MAX, f32::MIN);
+        let mut range = (plo, phi);
         for dx in -1..=1 {
             for dy in -1..=1 {
                 if let Some(&(lo, hi)) = cells.get(&(cx + dx, cy + dy)) {
-                    range = (range.0.min(lo), range.1.max(hi));
+                    // Only absorb closely stacked canopy leaves, not far terrain below.
+                    if (plo - lo).abs() < 6.0 && (hi - phi).abs() < 6.0 {
+                        range = (range.0.min(lo), range.1.max(hi));
+                    }
                 }
             }
         }
@@ -92,7 +109,7 @@ pub fn wind_data(corners: &[(u16, Vec3)], hanging: bool) -> Vec<[f32; 4]> {
         .iter()
         .zip(&piece_of)
         .map(|(&(_, p), &piece)| {
-            let (base, top) = around(p);
+            let (base, top) = range_for(p, piece);
             // standing plants are rooted at their lowest point, hanging ones at their highest
             let height = if hanging { top - p.z } else { p.z - base };
             let t = (height / (top - base).max(MIN_HEIGHT)).clamp(0.0, 1.0);
@@ -174,5 +191,17 @@ mod tests {
         let data = wind_data(&corners, false);
         assert_eq!(data[8][0], 1.0);
         assert_eq!(data[6][0], 0.0);
+    }
+
+    #[test]
+    fn hillside_bushes_stay_rooted_at_their_own_base() {
+        // Two 2-unit bushes 3.5u apart horizontally and 4u apart vertically on a hillside:
+        // the uphill bush must remain anchored (t == 0, lever == 0) at its own base.
+        let mut corners = quad(0, 0.0).into_iter().map(|(i, p)| (i, Vec3::new(p.x, p.y, p.z * 0.5))).collect::<Vec<_>>();
+        corners.extend(quad(10, 3.5).into_iter().map(|(i, p)| (i, Vec3::new(p.x, p.y, p.z * 0.5 + 4.0))));
+        let data = wind_data(&corners, false);
+        assert_eq!(data[6][0], 0.0, "uphill bush root must stay anchored (t == 0)");
+        assert_eq!(data[6][1], 0.0, "uphill bush root must have zero lever");
+        assert!((data[8][1] - 2.0).abs() < 1e-4, "uphill bush top lever must match its own height (2.0)");
     }
 }

@@ -5,7 +5,7 @@
 //! Loading runs on a worker thread: reading the level, building its geometry
 //! and decoding its textures. Only the upload happens on the main thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use r3_data::level::geometry::{Material, StaticGeometry};
 use r3_data::level::ai::Ai;
 use r3_data::level::character::Characters;
 use r3_data::sound::{AudioArchives, SoundBank};
-use r3_sim::{MenuRequest, SaveState, World};
+use r3_sim::{MenuRequest, SaveState, VideoRequest, World};
 use r3_data::level::sector::Sector;
 use r3_data::level::Level;
 
@@ -148,6 +148,16 @@ impl PhotoMode {
     }
 }
 
+struct ActiveVideo {
+    player: crate::video::VideoPlayer,
+    queue: VecDeque<VideoRequest>,
+    after_action: Option<ViewAction>,
+    started: Instant,
+    hint_until: Instant,
+    master_volume: f32,
+    language_index: usize,
+}
+
 pub struct LevelView {
     pub name: String,
     state: State,
@@ -241,6 +251,11 @@ pub struct LevelView {
     photo: PhotoMode,
     /// Brief top-center toast shown after toggling Classic ↔ Remastered graphics (`F1`).
     graphics_toast: Option<(bool, Instant)>,
+    /// Active fullscreen Bink (`.bik`) video cutscene (Doctor interludes, world FMVs).
+    active_video: Option<ActiveVideo>,
+    /// Teensie Highway skip prompt shown every 10 wipeouts (offering full score skip or 10 more tries).
+    sk8_skip_prompt: bool,
+    sk8_skip_focus: usize,
 }
 
 impl LevelView {
@@ -322,6 +337,9 @@ impl LevelView {
             language,
             photo: PhotoMode::default(),
             graphics_toast: None,
+            active_video: None,
+            sk8_skip_prompt: false,
+            sk8_skip_focus: 0,
         }
     }
 
@@ -467,7 +485,7 @@ impl LevelView {
 
     /// Raw mouse motion, in counts.
     pub fn mouse_motion(&mut self, dx: f32, dy: f32) {
-        if self.photo.active || self.paused {
+        if self.photo.active || self.paused || self.sk8_skip_prompt || self.active_video.is_some() {
             return;
         }
         if let Some(play) = &mut self.play {
@@ -475,9 +493,9 @@ impl LevelView {
         }
     }
 
-    /// Whether the cursor should be captured (while playing, never inside Photo Mode or Pause Menu).
+    /// Whether the cursor should be captured (while playing, never inside Photo Mode, Pause Menu, prompts, or FMVs).
     pub fn wants_mouse_lock(&self) -> bool {
-        self.play.is_some() && !self.photo.active && !self.paused
+        self.play.is_some() && !self.photo.active && !self.paused && !self.sk8_skip_prompt && self.active_video.is_none()
     }
 
     fn toggle_photo_mode(&mut self) {
@@ -680,8 +698,18 @@ impl LevelView {
             scene.set_shadows(display.effective_character_shadows());
             scene.set_lights(queue, display.effective_dynamic_lights(), display.effective_light_shadow_slots());
             scene.set_character_ai(display.character_ai);
-            let sim_dt = if self.paused || (self.photo.active && self.photo.frozen) { 0.0 } else { dt };
+            let sim_dt = if self.paused
+                || self.sk8_skip_prompt
+                || self.active_video.is_some()
+                || (self.photo.active && self.photo.frozen)
+            {
+                0.0
+            } else {
+                dt
+            };
             let fast_forward = !self.paused
+                && !self.sk8_skip_prompt
+                && self.active_video.is_none()
                 && !self.photo.active
                 && self.skipping_cutscene
                 && scene.world().is_some_and(|w| w.is_cutscene_skippable());
@@ -697,9 +725,16 @@ impl LevelView {
                 audio.set_environment(env_audio);
                 audio.update(world, self.camera.position, self.camera.right(), self.skipping_cutscene);
             }
+            let mut start_videos: Option<(Vec<VideoRequest>, Option<ViewAction>, usize)> = None;
             if let Some(world) = scene.world_mut() {
                 if matches!(self.session, PlaySession::Campaign { .. }) && self.play.is_some() && sim_dt > 0.0 {
                     world.game_flow.save.play_time_secs += sim_dt as f64;
+                }
+                if world.sk8_skip_prompt_pending && self.play.is_some() && !self.sk8_skip_prompt && self.active_video.is_none() {
+                    world.sk8_skip_prompt_pending = false;
+                    self.sk8_skip_prompt = true;
+                    self.sk8_skip_focus = 0;
+                    log::info!("{}: Teensie Highway skip prompt opened after {} fails", self.name, world.sk8_fails);
                 }
                 // Persist save state when scripts update progress or request autosave (campaign mode only).
                 if world.game_flow.save.dirty {
@@ -714,9 +749,11 @@ impl LevelView {
                         }
                     }
                 }
-                // Check for script-driven map transitions (`ChangeMap`) or 2D menu calls.
-                if self.pending_action.is_none() {
+                // Check for script-driven map transitions (`ChangeMap`), Bink FMVs, or 2D menu calls.
+                if self.pending_action.is_none() && self.active_video.is_none() {
                     if let Some(target) = world.game_flow.take_pending_map() {
+                        let videos = world.game_flow.take_videos_for_transition();
+                        let lang_idx = world.language_index();
                         world.sync_live_progress_to_save();
                         let matched = self
                             .available_levels
@@ -724,7 +761,7 @@ impl LevelView {
                             .find(|l| l.eq_ignore_ascii_case(&target))
                             .cloned();
                         let is_menu = r3_sim::campaign::is_return_to_menu_map(&target);
-                        if is_menu {
+                        let next_action = if is_menu {
                             log::info!("{}: script requested menu map `{target}` -> returning to menu", self.name);
                             let close_save = if let PlaySession::Campaign { slot, .. } = self.session {
                                 if self.name.eq_ignore_ascii_case("endgame") || self.name.eq_ignore_ascii_case("staff") {
@@ -734,7 +771,7 @@ impl LevelView {
                             } else {
                                 None
                             };
-                            self.pending_action = Some(ViewAction::Close { save: close_save });
+                            Some(ViewAction::Close { save: close_save })
                         } else if let Some(next_name) = matched {
                             let next_session = match self.session {
                                 PlaySession::Campaign { slot, .. } => {
@@ -745,40 +782,77 @@ impl LevelView {
                                 PlaySession::Sandbox => PlaySession::Sandbox,
                             };
                             let save = world.save_state().clone();
-                            log::info!("{}: script ChangeMap -> `{next_name}` (session={next_session:?})", self.name);
-                            self.pending_action = Some(ViewAction::ChangeLevel {
+                            log::info!("{}: script ChangeMap -> `{next_name}` (session={next_session:?}, videos={})", self.name, videos.len());
+                            Some(ViewAction::ChangeLevel {
                                 name: next_name,
                                 play: self.play.is_some(),
                                 save,
                                 session: next_session,
-                            });
+                            })
                         } else {
                             log::warn!("{}: script ChangeMap target `{target}` not found in game data", self.name);
+                            None
+                        };
+                        if !videos.is_empty() {
+                            start_videos = Some((videos, next_action, lang_idx));
+                        } else {
+                            self.pending_action = next_action;
                         }
-                    } else if world.game_flow.take_reload_requested() {
-                        let save = world.save_state().clone();
-                        log::info!("{}: script PlayerIsDead -> reloading `{}`", self.name, self.name);
-                        self.pending_action = Some(ViewAction::ChangeLevel {
-                            name: self.name.clone(),
-                            play: self.play.is_some(),
-                            save,
-                            session: self.session,
-                        });
-                    } else if let Some(req) = world.game_flow.take_menu_request() {
-                        if matches!(req, MenuRequest::Main | MenuRequest::BonusExit) {
-                            log::info!("{}: script requested {req:?} -> returning to menu", self.name);
-                            world.sync_live_progress_to_save();
-                            let close_save = if let PlaySession::Campaign { slot, .. } = self.session {
-                                if self.name.eq_ignore_ascii_case("endgame") || self.name.eq_ignore_ascii_case("staff") {
-                                    world.game_flow.save.record_stage_completed(&self.name, None, false);
-                                }
-                                Some((slot, world.save_state().clone()))
-                            } else {
-                                None
-                            };
-                            self.pending_action = Some(ViewAction::Close { save: close_save });
+                    } else {
+                        let inline_vids = world.game_flow.take_inline_videos();
+                        if !inline_vids.is_empty() {
+                            start_videos = Some((inline_vids, None, world.language_index()));
+                        } else if world.game_flow.take_reload_requested() {
+                            let save = world.save_state().clone();
+                            log::info!("{}: script PlayerIsDead -> reloading `{}`", self.name, self.name);
+                            self.pending_action = Some(ViewAction::ChangeLevel {
+                                name: self.name.clone(),
+                                play: self.play.is_some(),
+                                save,
+                                session: self.session,
+                            });
+                        } else if let Some(req) = world.game_flow.take_menu_request() {
+                            if matches!(req, MenuRequest::Main | MenuRequest::BonusExit) {
+                                log::info!("{}: script requested {req:?} -> returning to menu", self.name);
+                                world.sync_live_progress_to_save();
+                                let close_save = if let PlaySession::Campaign { slot, .. } = self.session {
+                                    if self.name.eq_ignore_ascii_case("endgame") || self.name.eq_ignore_ascii_case("staff") {
+                                        world.game_flow.save.record_stage_completed(&self.name, None, false);
+                                    }
+                                    Some((slot, world.save_state().clone()))
+                                } else {
+                                    None
+                                };
+                                self.pending_action = Some(ViewAction::Close { save: close_save });
+                            }
                         }
                     }
+                }
+            }
+            if let Some((vids, after_action, lang_idx)) = start_videos {
+                let mut queue: VecDeque<VideoRequest> = vids.into_iter().collect();
+                let mut opened = None;
+                while let Some(req) = queue.pop_front() {
+                    if let Some(player) = crate::video::VideoPlayer::open(&self.data_dir, &req.filename, lang_idx, audio_settings.master) {
+                        opened = Some(player);
+                        break;
+                    }
+                }
+                if let Some(player) = opened {
+                    // Stop level audio so Bink FMV audio plays cleanly with zero overlap.
+                    self.audio = None;
+                    let now = Instant::now();
+                    self.active_video = Some(ActiveVideo {
+                        player,
+                        queue,
+                        after_action,
+                        started: now,
+                        hint_until: now + Duration::from_secs(4),
+                        master_volume: audio_settings.master,
+                        language_index: lang_idx,
+                    });
+                } else {
+                    self.pending_action = after_action;
                 }
             }
             if sim_dt > 0.0 {
@@ -938,6 +1012,12 @@ impl LevelView {
             self.using_gamepad = true;
         } else if ui.input(|i| !i.keys_down.is_empty() || i.pointer.any_down()) {
             self.using_gamepad = false;
+        }
+
+        // Fullscreen Bink (`.bik`) video cutscene playback (Doctor Otto/Roméo/Art Rytus, world FMVs).
+        if self.active_video.is_some() {
+            let vid_action = self.video_cutscene_frame(ui, pad, controller_name);
+            return (vid_action, settings_changed);
         }
 
         // Global in-game Classic (2003) ↔ Remastered graphics toggle (`F1`) works
@@ -1207,6 +1287,9 @@ impl LevelView {
                 i.pointer.secondary_down(),
             )
         });
+        if self.sk8_skip_prompt {
+            return self.sk8_skip_prompt_frame(ui, pad, controller_name);
+        }
         if self.paused {
             if esc || pad.start_pressed || pad.east_pressed {
                 if self.pause_settings_open {
@@ -1343,7 +1426,8 @@ impl LevelView {
             self.scripted_camera = now_scripted;
         }
         if let Some((cam_pos, cam_target, _)) = scripted {
-            let cam = FlyCamera::looking_at(cam_pos, cam_target);
+            let cam_up = scene.world().map_or(Vec3::Z, |w| w.camera_up());
+            let cam = FlyCamera::looking_at_with_up(cam_pos, cam_target, cam_up);
             self.camera = FlyCamera { speed: self.camera.speed, fov_y: self.camera.fov_y, ..cam };
             play.sync_yaw(self.camera.yaw);
         } else {
@@ -1500,6 +1584,228 @@ impl LevelView {
             painter.galley(at, hint, MIST);
         }
         self.draw_graphics_toast(&painter, screen);
+        (self.pending_action.take(), false)
+    }
+
+    /// Fullscreen Bink (`.bik`) video cutscene overlay: renders the decoded 4:3
+    /// frame letterboxed on pure black, allows skipping with keyboard or gamepad
+    /// after a brief grace window, and fires the queued level transition on EOF.
+    fn video_cutscene_frame(&mut self, ui: &mut egui::Ui, pad: GamepadFrame, controller_name: Option<&str>) -> Option<ViewAction> {
+        let screen = ui.max_rect();
+        let painter = ui.painter().clone();
+        painter.rect_filled(screen, 0.0, egui::Color32::BLACK);
+
+        let (skip_key, any_key) = ui.input(|i| {
+            let skip = i.key_pressed(Key::Escape)
+                || i.key_pressed(Key::Enter)
+                || i.key_pressed(Key::Space)
+                || i.key_pressed(Key::Tab);
+            let any = !i.keys_down.is_empty() || i.pointer.any_click();
+            (skip, any)
+        });
+        let skip_pad = pad.start_pressed || pad.south_pressed || pad.east_pressed;
+
+        let mut advance = false;
+        if let Some(vid) = self.active_video.as_mut() {
+            if any_key || pad.active_this_frame {
+                vid.hint_until = Instant::now() + Duration::from_secs(3);
+            }
+            let can_skip = vid.started.elapsed().as_secs_f32() > 0.45;
+            if can_skip && (skip_key || skip_pad) {
+                log::info!("{}: user skipped video cutscene `{}`", self.name, vid.player.filename);
+                advance = true;
+            } else if let Some(tex) = vid.player.poll(ui.ctx()) {
+                // Rayman 3 PC `.bik` files are stored at 320x400 (anamorphic 4:3);
+                // stretch cleanly to 4:3 letterboxed inside the viewport.
+                let target_aspect = 4.0f32 / 3.0f32;
+                let (w, h) = if screen.width() / screen.height().max(1.0) > target_aspect {
+                    let h = screen.height();
+                    (h * target_aspect, h)
+                } else {
+                    let w = screen.width();
+                    (w, w / target_aspect)
+                };
+                let dst = egui::Rect::from_center_size(screen.center(), egui::vec2(w, h));
+                painter.image(
+                    tex.id(),
+                    dst,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            } else if vid.player.is_finished() {
+                log::info!("{}: video cutscene `{}` finished", self.name, vid.player.filename);
+                advance = true;
+            }
+
+            // Subtle translucent skip hint in the bottom-right corner.
+            let rem = vid.hint_until.saturating_duration_since(Instant::now()).as_secs_f32();
+            if rem > 0.0 {
+                let alpha = (rem / 0.6).clamp(0.0, 1.0);
+                let hint_text = if self.using_gamepad {
+                    let ps = controller_name.is_some_and(|n| ControllerKind::from_name(n) == ControllerKind::PlayStation);
+                    if ps { "Cross / Options — Skip Cutscene" } else { "A / Start — Skip Cutscene" }
+                } else {
+                    "Enter / Space / Esc — Skip Cutscene"
+                };
+                let galley = painter.layout_no_wrap(hint_text.to_owned(), semibold(14.0), MIST.gamma_multiply(alpha));
+                let pos = screen.right_bottom() - galley.size() - egui::vec2(26.0, 22.0);
+                let bg = egui::Rect::from_min_size(pos, galley.size()).expand2(egui::vec2(12.0, 7.0));
+                painter.rect_filled(bg, 8.0, NIGHT.gamma_multiply(0.68 * alpha));
+                painter.galley(pos, galley, MIST.gamma_multiply(alpha));
+            }
+        }
+
+        if advance {
+            if let Some(mut vid) = self.active_video.take() {
+                while let Some(next_req) = vid.queue.pop_front() {
+                    if let Some(next_player) = crate::video::VideoPlayer::open(
+                        &self.data_dir,
+                        &next_req.filename,
+                        vid.language_index,
+                        vid.master_volume,
+                    ) {
+                        let now = Instant::now();
+                        vid.player = next_player;
+                        vid.started = now;
+                        vid.hint_until = now + Duration::from_secs(4);
+                        self.active_video = Some(vid);
+                        return None;
+                    }
+                }
+                return vid.after_action.take();
+            }
+        }
+        None
+    }
+
+    /// Modal prompt shown after every 10th Teensie Highway wipeout (`sk8_00`,
+    /// `sk8_10`, `sk8_20`), offering to skip ahead with the full highway score
+    /// or take 10 more attempts before asking again.
+    fn sk8_skip_prompt_frame(
+        &mut self,
+        ui: &mut egui::Ui,
+        pad: GamepadFrame,
+        _controller_name: Option<&str>,
+    ) -> (Option<ViewAction>, bool) {
+        let screen = ui.max_rect();
+        let painter = ui.painter().clone();
+        painter.rect_filled(screen, 0.0, NIGHT_DEEP.gamma_multiply(0.66));
+
+        let (fails, full_score) = self
+            .scene()
+            .and_then(|s| s.world())
+            .map(|w| (w.sk8_fails, w.sk8_full_score()))
+            .unwrap_or((10, 8000));
+
+        let (kb_up, kb_down, kb_ok, kb_cancel) = ui.input(|i| {
+            (
+                i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::W) || i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::A),
+                i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::S) || i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::D),
+                i.key_pressed(Key::Enter) || i.key_pressed(Key::Space),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        if pad.nav_down || pad.nav_right || kb_down {
+            self.sk8_skip_focus = (self.sk8_skip_focus + 1) % 2;
+        }
+        if pad.nav_up || pad.nav_left || kb_up {
+            self.sk8_skip_focus = (self.sk8_skip_focus + 1) % 2;
+        }
+
+        // `Some(true)` = Skip with full score; `Some(false)` = Keep trying (10 more attempts).
+        let mut decision: Option<bool> = if kb_cancel || pad.east_pressed || pad.start_pressed {
+            Some(false)
+        } else if pad.south_pressed || kb_ok {
+            Some(self.sk8_skip_focus == 1)
+        } else {
+            None
+        };
+
+        let card_inner_w = (440.0f32.min(screen.width() - 84.0)).max(280.0);
+        egui::Area::new(egui::Id::unique("sk8_skip_prompt_card"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE
+                    .fill(NIGHT.gamma_multiply(0.96))
+                    .stroke(egui::Stroke::new(1.5, ACCENT.gamma_multiply(0.75)))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(28, 24))
+                    .show(ui, |ui| {
+                        ui.set_width(card_inner_w);
+                        ui.vertical_centered(|ui| {
+                            ui.label(egui::RichText::new("Skip Teensie Highway?").font(display(34.0)).color(MIST));
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(format!("You've wiped out {fails} times on this highway."))
+                                    .font(semibold(16.0))
+                                    .color(ACCENT),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Skip ahead to the next stage with the full +{} bonus score, or keep trying for 10 more attempts?",
+                                    group_digits(full_score.max(0) as usize)
+                                ))
+                                .font(body(14.0))
+                                .color(LILAC),
+                            );
+                            ui.add_space(18.0);
+
+                            let btn_size = egui::vec2(card_inner_w, 42.0);
+                            let options = [
+                                (false, "No — Keep Trying (10 More Attempts)".to_owned(), MIST, DUSK),
+                                (
+                                    true,
+                                    format!("Yes — Skip Highway (+{} Full Score)", group_digits(full_score.max(0) as usize)),
+                                    NIGHT,
+                                    ACCENT,
+                                ),
+                            ];
+                            for (idx, (is_skip, label, text_col, fill)) in options.into_iter().enumerate() {
+                                let focused = idx == self.sk8_skip_focus;
+                                let mut btn = egui::Button::new(egui::RichText::new(label).font(semibold(16.0)).color(text_col))
+                                    .fill(fill)
+                                    .corner_radius(8.0);
+                                if focused {
+                                    btn = btn.stroke(egui::Stroke::new(2.0, MIST));
+                                }
+                                let resp = ui.add_sized(btn_size, btn);
+                                if resp.hovered() {
+                                    self.sk8_skip_focus = idx;
+                                }
+                                if resp.clicked() {
+                                    decision = Some(is_skip);
+                                }
+                                if idx == 0 {
+                                    ui.add_space(10.0);
+                                }
+                            }
+                        });
+                    });
+            });
+
+        match decision {
+            Some(false) => {
+                self.sk8_skip_prompt = false;
+                log::info!("{}: player declined Teensie Highway skip at {fails} fails (+10 more attempts)", self.name);
+            }
+            Some(true) => {
+                self.sk8_skip_prompt = false;
+                if let State::Ready(scene) = &mut self.state {
+                    if let Some(world) = scene.world_mut() {
+                        if let Some(target) = world.skip_teensie_highway_with_full_score() {
+                            log::info!(
+                                "{}: player skipped Teensie Highway (+{} full score) -> `{target}`",
+                                self.name,
+                                full_score
+                            );
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
         (self.pending_action.take(), false)
     }
 
@@ -2188,7 +2494,7 @@ impl LevelView {
                                     ),
                                     (
                                         "Low Gravity (Moon Mode)",
-                                        "Reduces gravity on Rayman to 42% for floaty leaps.",
+                                        "Reduces gravity on Rayman to 70% for lighter leaps.",
                                         &mut cheats.low_gravity,
                                     ),
                                     (

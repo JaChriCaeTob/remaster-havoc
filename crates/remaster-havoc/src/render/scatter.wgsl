@@ -90,6 +90,69 @@ struct VertexOut {
     @location(3) params: vec4<f32>,
 };
 
+fn pcg_w(v: u32) -> u32 {
+    let s = v * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+fn wind_hash2(p: vec2<i32>) -> f32 {
+    return f32(pcg_w(u32(p.x) + pcg_w(u32(p.y)))) / 4294967295.0;
+}
+
+fn wind_noise2(p: vec2<f32>) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(wind_hash2(i), wind_hash2(i + vec2<i32>(1, 0)), u.x),
+        mix(wind_hash2(i + vec2<i32>(0, 1)), wind_hash2(i + vec2<i32>(1, 1)), u.x),
+        u.y,
+    );
+}
+
+// Unified coherent wind field matching `level.wgsl`, `shells.wgsl`, and `wind.rs`.
+fn wind_at(p: vec2<f32>, time: f32) -> vec3<f32> {
+    let dir = camera.wind_steady.xy;
+    let side = vec2<f32>(-dir.y, dir.x);
+    let steady = camera.wind_steady.z;
+    let turbulence = camera.wind_extra.x;
+    let along = dot(p, dir);
+    let across = dot(p, side);
+    let breeze = 0.68 + 0.64 * wind_noise2((p - dir * time * 4.5) * 0.014);
+    let swell_phase = along * 0.085 - time * 1.35 + across * 0.025;
+    let swell = 0.94 + 0.28 * (sin(swell_phase) * 0.68 + sin(swell_phase * 1.73 + 1.4) * 0.32);
+    var push = dir * (steady * breeze * swell);
+    let cross_wave = sin(across * 0.075 + along * 0.03 - time * 0.85) * 0.65
+        + sin(along * 0.055 - time * 0.52 + 2.1) * 0.35;
+    push += side * (cross_wave * steady * (0.08 + 0.22 * turbulence));
+    var blow = steady * breeze * swell;
+    for (var gi = 0u; gi < 8u; gi++) {
+        let a = camera.wind_gusts[gi * 2u];
+        if (a.z <= 0.0) {
+            continue;
+        }
+        let b = camera.wind_gusts[gi * 2u + 1u];
+        let d = p - a.xy;
+        let gdir = vec2<f32>(cos(a.w), sin(a.w));
+        let gside = vec2<f32>(-gdir.y, gdir.x);
+        let u = -dot(d, gdir) / max(b.x, 0.1);
+        let c = dot(d, gside) / max(b.y, 0.1);
+        let rag = 0.65 + 0.55 * wind_noise2(vec2<f32>(c * 1.8 + b.z, b.z * 0.7));
+        let across_env = exp(-c * c) * rag;
+        let qa = u / 0.14;
+        let ahead = 0.16 * exp(-qa * qa);
+        let rise = (1.0 - exp(-max(u, 0.0) / 0.09)) * exp(-max(u, 0.0) / 0.55);
+        let qr = (u - 0.95) / 0.34;
+        let rebound = -0.28 * exp(-qr * qr);
+        let profile = select(ahead, rise + rebound, u >= 0.0);
+        push += gdir * (a.z * across_env * profile);
+        blow += a.z * across_env * (ahead + rise);
+    }
+    let soft = push / (1.0 + 0.55 * length(push));
+    return vec3<f32>(soft, clamp(blow, 0.0, 1.5));
+}
+
 fn build_basis(up_in: vec3<f32>, yaw: f32) -> mat3x3<f32> {
     let up = normalize(up_in);
     let ref_v = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(up.z) > 0.94);
@@ -121,31 +184,19 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VertexOut {
     if (flex > 0.01 && fade > 0.01) {
         let t = camera.time.x;
         let phase = inst.base_color.a * 6.283185;
-        let wind_dir = select(vec2<f32>(0.85, 0.52), camera.wind_steady.xy, camera.wind_steady.w > 0.5 && length(camera.wind_steady.xy) > 0.01);
-        let wind_amp = select(0.16, 0.14 + camera.wind_steady.z * 0.34, camera.wind_steady.w > 0.5);
-        let sway = sin(t * 2.15 + phase + anchor.x * 0.31 + anchor.y * 0.27) * 0.65
-            + sin(t * 4.10 + phase * 1.7 + anchor.y * 0.43) * 0.35;
-        var push_xy = wind_dir * (sway * wind_amp);
-
-        // Rolling wind gusts across meadows (matches level trees/plants)
+        var push_xy = vec2<f32>(0.0);
         if (camera.wind_steady.w > 0.5) {
-            for (var gi = 0u; gi < 8u; gi++) {
-                let a = camera.wind_gusts[gi * 2u];
-                if (a.z <= 0.0) {
-                    continue;
-                }
-                let b = camera.wind_gusts[gi * 2u + 1u];
-                let d = anchor.xy - a.xy;
-                let gdir = vec2<f32>(cos(a.w), sin(a.w));
-                let gside = vec2<f32>(-gdir.y, gdir.x);
-                let u = -dot(d, gdir) / max(b.x, 0.1);
-                let c = dot(d, gside) / max(b.y, 0.1);
-                if (u > -0.6 && u < 2.2 && abs(c) < 2.5) {
-                    let across = exp(-c * c);
-                    let wave = (1.0 - exp(-max(u, 0.0) / 0.12)) * exp(-max(u, 0.0) / 0.55);
-                    push_xy += gdir * (a.z * across * wave * 0.45);
-                }
-            }
+            // Exact same wind wave & rolling gusts as level plants (`level.wgsl`)
+            // and shell turf (`shells.wgsl`), plus subtle per-tuft organic breath.
+            let w = wind_at(anchor.xy, t);
+            let dir = camera.wind_steady.xy;
+            let side = vec2<f32>(-dir.y, dir.x);
+            let micro = sin(t * 1.85 + phase * 0.45 + dot(anchor.xy, dir) * 0.12) * 0.045;
+            let micro_side = cos(t * 1.45 + phase * 0.65) * 0.025;
+            push_xy = w.xy * 0.88 + (dir * micro + side * micro_side) * (0.25 + w.z);
+        } else {
+            let calm_sway = sin(t * 1.15 + phase + anchor.x * 0.14 + anchor.y * 0.11) * 0.06;
+            push_xy = vec2<f32>(0.85, 0.52) * calm_sway;
         }
 
         // Blend anchor + vertex XY so individual blades of a 9-blade tuft split

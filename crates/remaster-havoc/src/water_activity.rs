@@ -65,9 +65,10 @@ impl WaterActivity {
         if self.wake_in <= 0.0 {
             if let Some(h) = height_at(eye.truncate()) {
                 let speed = velocity.length();
-                if (eye.z - h).abs() < 1.0 && speed > 0.5 {
-                    self.wake_in = 0.09;
-                    self.push(Drop { position: eye.truncate(), radius: 0.80, depth: (speed * 0.012).min(0.11) });
+                let dz = eye.z - h;
+                if dz > -0.75 && dz < 0.50 && speed > 1.2 {
+                    self.wake_in = 0.11;
+                    self.push(Drop { position: eye.truncate(), radius: 0.75, depth: (speed * 0.011).min(0.10) });
                 }
             }
         }
