@@ -8,10 +8,11 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use egui_wgpu::wgpu;
 use egui_wgpu::wgpu::util::DeviceExt;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use r3_data::gf::Image;
 use r3_data::level::geometry::{transform_point, Material, StaticGeometry, Wrap, ANIMATION_TIME_UNIT};
 use r3_data::level::memory::Ptr;
@@ -41,6 +42,139 @@ use super::{Blend, Renderer};
 
 /// Front faces wind counter-clockwise in the engine's right-handed space.
 pub const FRONT_FACE: wgpu::FrontFace = wgpu::FrontFace::Ccw;
+
+/// Process-wide monotonic ID for dynamically allocated GPU character/tessellation
+/// buffers. Prevents `Renderer::tessellator`'s bind-group cache from colliding
+/// across level transitions when a newly loaded `LevelScene` allocates fresh buffers.
+static NEXT_GPU_BUF_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_gpu_buf_gen() -> u64 {
+    NEXT_GPU_BUF_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Closest point on triangle `(a, b, c)` to point `p` (Christer Ericson).
+fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a + ab * v;
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a + ac * w;
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + (c - b) * w;
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    a + ab * v + ac * w
+}
+
+/// True when 2D point `p` lies inside (or within `eps` of) triangle `(a, b, c)` in XY.
+fn point_in_tri_xy(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
+    let v0 = b - a;
+    let v1 = c - a;
+    let v2 = p - a;
+    let denom = v0.x * v1.y - v1.x * v0.y;
+    if denom.abs() < 1e-6 {
+        return false;
+    }
+    let inv = 1.0 / denom;
+    let u = (v2.x * v1.y - v1.x * v2.y) * inv;
+    let v = (v0.x * v2.y - v2.x * v0.y) * inv;
+    const EPS: f32 = 1e-3;
+    u >= -EPS && v >= -EPS && (u + v) <= 1.0 + EPS
+}
+
+/// A steep / vertical waterfall curtain mesh whose actual triangles are tested
+/// for pass-through splashes so dry ground inside a wide multi-waterfall IPO
+/// bounding box (e.g. `wood_10` `node=393`) never triggers false splashes.
+#[derive(Debug, Clone)]
+pub struct WaterCurtain {
+    pub lo: Vec3,
+    pub hi: Vec3,
+    /// Steep curtain triangles `([a, b, c], unit_normal)`.
+    pub tris: Vec<([Vec3; 3], Vec3)>,
+}
+
+impl WaterCurtain {
+    /// Returns `(hit_point, outward_normal)` if the player movement segment
+    /// `prev -> curr` actually crosses or grazes a real waterfall curtain
+    /// triangle within `radius`.
+    pub fn hit_segment(&self, prev: Vec3, curr: Vec3, vel: Vec3, radius: f32) -> Option<(Vec3, Vec3)> {
+        let pad = Vec3::splat(radius + 0.15);
+        let seg_lo = prev.min(curr);
+        let seg_hi = prev.max(curr);
+        if seg_hi.x < self.lo.x - pad.x
+            || seg_lo.x > self.hi.x + pad.x
+            || seg_hi.y < self.lo.y - pad.y
+            || seg_lo.y > self.hi.y + pad.y
+            || seg_hi.z < self.lo.z - pad.z
+            || seg_lo.z > self.hi.z + pad.z
+        {
+            return None;
+        }
+        let speed = vel.length();
+        let r2 = radius * radius;
+        let mut best: Option<(f32, Vec3, Vec3)> = None;
+        for &(tri, n) in &self.tris {
+            let t_lo = tri[0].min(tri[1]).min(tri[2]) - pad;
+            let t_hi = tri[0].max(tri[1]).max(tri[2]) + pad;
+            if seg_hi.x < t_lo.x
+                || seg_lo.x > t_hi.x
+                || seg_hi.y < t_lo.y
+                || seg_lo.y > t_hi.y
+                || seg_hi.z < t_lo.z
+                || seg_lo.z > t_hi.z
+            {
+                continue;
+            }
+            let d0 = (prev - tri[0]).dot(n);
+            let d1 = (curr - tri[0]).dot(n);
+            let crossed = ((d0 <= 0.0 && d1 > 0.0) || (d0 >= 0.0 && d1 < 0.0)) && speed > 1.8;
+            let probe = if crossed && (d1 - d0).abs() > 1e-4 {
+                let frac = (-d0 / (d1 - d0)).clamp(0.0, 1.0);
+                prev.lerp(curr, frac)
+            } else if speed > 4.5 && d1.abs() <= radius {
+                curr
+            } else {
+                continue;
+            };
+            let closest = closest_point_on_triangle(probe, tri[0], tri[1], tri[2]);
+            let dist2 = closest.distance_squared(probe);
+            if dist2 <= r2 && best.is_none_or(|(bd, _, _)| dist2 < bd) {
+                let out_n = if vel.dot(n) < 0.0 { -n } else { n };
+                best = Some((dist2, closest, out_n));
+            }
+        }
+        best.map(|(_, pt, n)| (pt, n))
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -388,6 +522,9 @@ pub struct LevelSceneData {
     /// Synthetic iridescent refractive bubble material for Hoodsorcerer
     /// protection domes, cast orbs, and conduits (`LaunchAGO(2021)`).
     pub sorcerer_shield_material: usize,
+    /// Synthetic unlit HDR additive material for freed Teensie 3D arcane lightning
+    /// bolts, spiralling plasma streams, and conjuration halo rings (`LaunchAGO(2026/3500)`).
+    pub teensie_magic_material: usize,
     /// Volumetric 3D torch/brazier flames extracted from level fire IPOs.
     pub flames: Vec<super::flame::FlameInstance>,
     /// Static `look_at != 0` billboard IPOs oriented toward the camera per frame.
@@ -401,9 +538,9 @@ pub struct LevelSceneData {
     pub cauldron_steam_material: Option<usize>,
     /// Procedural soft translucent droplet material for Rayman's post-swim drips & water splashes.
     pub water_droplet_material: Option<usize>,
-    /// Vertical/steep modern waterfall curtains (`(lo, hi, center, normal)`) such as
-    /// `wood_10`'s intro water stream (`node=320`), used to trigger 3D jump-through splashes.
-    pub water_curtains: Vec<(Vec3, Vec3, Vec3, Vec3)>,
+    /// Vertical/steep modern waterfall curtains such as `wood_10`'s intro water
+    /// stream (`node=320`), storing actual triangles for exact pass-through splash checks.
+    pub water_curtains: Vec<WaterCurtain>,
     /// Lowercase level name (`wood_10`, `fact_55`, `mount_4x`, ...) for biome atmosphere presets.
     pub level_name: String,
 }
@@ -452,6 +589,7 @@ impl LevelSceneData {
             world: None,
             effect_materials: HashMap::new(),
             sorcerer_shield_material: 0,
+            teensie_magic_material: 0,
             flames: Vec::new(),
             static_billboards: Vec::new(),
             boiling_surfaces: Vec::new(),
@@ -801,14 +939,28 @@ impl LevelSceneData {
                         && !flipped
                         && plane.is_none()
                         && m.water().is_some_and(|w| !w.lava && !w.acid && !w.portal)
+                        && (hi.z - lo.z) > 1.5
                     {
-                        let n_sum: Vec3 = out.vertices[start as usize..end as usize]
-                            .iter()
-                            .map(|v| Vec3::from(v.normal))
-                            .sum();
-                        let avg_n = n_sum.normalize_or(Vec3::X);
-                        if avg_n.z.abs() < 0.65 && (hi.z - lo.z) > 1.5 {
-                            out.water_curtains.push((lo, hi, (lo + hi) * 0.5, avg_n));
+                        let mut tris = Vec::new();
+                        let mut c_lo = Vec3::splat(f32::INFINITY);
+                        let mut c_hi = Vec3::splat(f32::NEG_INFINITY);
+                        for tri in out.vertices[start as usize..end as usize].chunks_exact(3) {
+                            let a = Vec3::from(tri[0].position);
+                            let b = Vec3::from(tri[1].position);
+                            let c = Vec3::from(tri[2].position);
+                            let n = (b - a).cross(c - a);
+                            let len = n.length();
+                            if len > 1e-4 {
+                                let unit_n = n / len;
+                                if unit_n.z.abs() < 0.72 {
+                                    c_lo = c_lo.min(a).min(b).min(c);
+                                    c_hi = c_hi.max(a).max(b).max(c);
+                                    tris.push(([a, b, c], unit_n));
+                                }
+                            }
+                        }
+                        if !tris.is_empty() {
+                            out.water_curtains.push(WaterCurtain { lo: c_lo, hi: c_hi, tris });
                         }
                     }
                     let is_cauldron_potion = !initially_hidden
@@ -992,6 +1144,22 @@ impl LevelSceneData {
                 specular: 1.85,
                 arcane: true,
             })),
+            receives_shadow: false,
+            source: None,
+            sector_fog: SectorFogOverride::Inherit,
+            glitch_wall: false,
+        });
+        out.teensie_magic_material = out.materials.len();
+        out.materials.push(MaterialData {
+            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+            layer0_op: 2,
+            operation: 0,
+            additive: true,
+            weighted: false,
+            cull: false,
+            animation: Vec::new(),
+            skin_textures: Vec::new(),
+            modern: None,
             receives_shadow: false,
             source: None,
             sector_fog: SectorFogOverride::Inherit,
@@ -3513,22 +3681,9 @@ impl LevelScene {
         let player_now = self.player().map(|(p, _, _)| p);
         let was_in_water = self.rayman_in_water;
         let was_dry_time = self.rayman_dry_time;
-        // Find the closest horizontal water plane vertically near Rayman so
-        // walking in a canyon/bank below an upstream river never mis-triggers.
-        let nearest_surf = player_now.and_then(|pos| {
-            self.water_surfaces()
-                .filter_map(|((n, d), lo, hi)| {
-                    if pos.x >= lo.x && pos.x <= hi.x && pos.y >= lo.y && pos.y <= hi.y {
-                        let z = (d - n.x * pos.x - n.y * pos.y) / n.z;
-                        let dz = (pos.z - z).abs();
-                        (dz < 3.5).then_some((dz, n, z))
-                    } else {
-                        None
-                    }
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, n, z)| (n, z))
-        });
+        // Find the closest real horizontal water triangle vertically near Rayman so
+        // walking on dry riverbanks inside a curved river's AABB never false-triggers.
+        let nearest_surf = player_now.and_then(|pos| self.water_surface_at(pos, 3.5));
         let in_water = if let (Some(pos), Some(world)) = (player_now, self.world.as_ref()) {
             let touch_water = world.main_actor.is_some_and(|a| world.actors[a].motion.report.water.is_some());
             // Require genuine ankle/waist immersion below the water plane (not standing
@@ -3567,52 +3722,17 @@ impl LevelScene {
                     self.rayman_wetness = 1.0;
                     self.water_splash_cooldown = 0.85;
                 }
-                // 2. Vertical waterfall curtain pass-through spray (e.g. `wood_10` intro stream).
+                // 2. Vertical waterfall curtain pass-through spray (e.g. `wood_10` intro stream),
+                // tested against actual curtain triangles so dry ground inside wide waterfall AABBs never splashes.
                 if self.curtain_splash_cooldown <= 0.0 && !self.data.water_curtains.is_empty() {
                     let prev_mid = prev + Vec3::Z * 0.95;
                     let mid = pos + Vec3::Z * 0.95;
                     let speed = vel.length();
-                    let pad = Vec3::splat(0.75);
-                    let hit = self.data.water_curtains.iter().find_map(|&(lo, hi, center, normal)| {
-                        let exp_lo = lo - pad;
-                        let exp_hi = hi + pad;
-                        let seg_lo = prev_mid.min(mid);
-                        let seg_hi = prev_mid.max(mid);
-                        if seg_hi.x < exp_lo.x
-                            || seg_lo.x > exp_hi.x
-                            || seg_hi.y < exp_lo.y
-                            || seg_lo.y > exp_hi.y
-                            || seg_hi.z < exp_lo.z
-                            || seg_lo.z > exp_hi.z
-                        {
-                            return None;
-                        }
-                        let d0 = (prev_mid - center).dot(normal);
-                        let d1 = (mid - center).dot(normal);
-                        let crossed = ((d0 <= 0.0 && d1 > 0.0) || (d0 >= 0.0 && d1 < 0.0)) && speed > 1.8;
-                        // Must actually touch the curtain sheet (not merely walk inside a
-                        // diagonal waterfall's wide 3D AABB).
-                        let inside_fast = d1.abs() < 0.55
-                            && speed > 5.0
-                            && mid.x >= exp_lo.x
-                            && mid.x <= exp_hi.x
-                            && mid.y >= exp_lo.y
-                            && mid.y <= exp_hi.y
-                            && mid.z >= exp_lo.z
-                            && mid.z <= exp_hi.z;
-                        if crossed || inside_fast {
-                            let hit_pos = if crossed && (d1 - d0).abs() > 1e-4 {
-                                let frac = (-d0 / (d1 - d0)).clamp(0.0, 1.0);
-                                prev_mid.lerp(mid, frac)
-                            } else {
-                                mid
-                            };
-                            let out_n = if vel.dot(normal) < 0.0 { -normal } else { normal };
-                            Some((hit_pos, out_n))
-                        } else {
-                            None
-                        }
-                    });
+                    let hit = self
+                        .data
+                        .water_curtains
+                        .iter()
+                        .find_map(|c| c.hit_segment(prev_mid, mid, vel, 0.48));
                     if let Some((hit_pos, out_n)) = hit {
                         let intensity = (1.05 + speed * 0.045).clamp(1.05, 1.80);
                         self.trigger_water_splash(hit_pos, vel * 0.55, out_n, intensity, true);
@@ -3743,6 +3863,16 @@ impl LevelScene {
                     &mut posed,
                 );
             }
+            if self.modern && (!world.effects.beams.is_empty() || !world.effects.magic_bursts.is_empty()) {
+                super::effects::teensie_magic(
+                    &world.effects.beams,
+                    &world.effects.magic_bursts,
+                    world.effects.elapsed,
+                    self.data.teensie_magic_material,
+                    &mut vertices,
+                    &mut posed,
+                );
+            }
         }
         // Glistening water droplets dripping off Rayman after climbing out of water.
         if self.modern && !self.rayman_in_water && self.rayman_wetness > 0.12 {
@@ -3840,7 +3970,7 @@ impl LevelScene {
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
-            self.dynamic_buf_gen = self.dynamic_buf_gen.wrapping_add(1);
+            self.dynamic_buf_gen = next_gpu_buf_gen();
         }
         if !vertices.is_empty() {
             queue.write_buffer(self.dynamic_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&vertices));
@@ -3861,7 +3991,7 @@ impl LevelScene {
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
-                self.tess_buf_gen = self.tess_buf_gen.wrapping_add(1);
+                self.tess_buf_gen = next_gpu_buf_gen();
             }
             queue.write_buffer(self.tess_input_buffer.as_ref().unwrap(), 0, tess_bytes);
             self.tess_tri_count = tess_tris.len() as u32;
@@ -4027,6 +4157,50 @@ impl LevelScene {
             .iter()
             .filter(|d| d.blend == Blend::Water && !self.data.materials[d.material].water().is_some_and(|w| w.lava || w.portal))
             .filter_map(|d| d.plane.filter(|(n, _)| n.z > 0.7).map(|p| (p, d.lo, d.hi)))
+    }
+
+    /// Exact triangle-tested horizontal water surface lookup at `pos`: returns
+    /// `(normal, surface_z)` for the closest non-lava, non-portal water triangle
+    /// covering `(pos.x, pos.y)` within `max_dz` vertically. Prevents dry ground
+    /// inside a curved river's bounding box from falsely reporting water.
+    pub fn water_surface_at(&self, pos: Vec3, max_dz: f32) -> Option<(Vec3, f32)> {
+        let p2 = pos.truncate();
+        let mut best: Option<(f32, Vec3, f32)> = None;
+        for (idx, d) in self.draws.iter().enumerate() {
+            if idx >= self.static_draws || d.dynamic || d.vertices.is_empty() || d.blend != Blend::Water {
+                continue;
+            }
+            if self.data.materials[d.material].water().is_some_and(|w| w.lava || w.portal) {
+                continue;
+            }
+            let Some((n, dist)) = d.plane.filter(|(n, _)| n.z > 0.7) else { continue };
+            if p2.x < d.lo.x || p2.x > d.hi.x || p2.y < d.lo.y || p2.y > d.hi.y {
+                continue;
+            }
+            let z = (dist - n.x * p2.x - n.y * p2.y) / n.z;
+            let dz = (pos.z - z).abs();
+            if dz > max_dz || best.is_some_and(|(bd, _, _)| dz >= bd) {
+                continue;
+            }
+            let range = self.data.draws.get(idx).map(|sd| sd.vertices.clone()).unwrap_or_else(|| d.vertices.clone());
+            let end = (range.end as usize).min(self.data.vertices.len());
+            let start = (range.start as usize).min(end);
+            let inside_tri = self.data.vertices[start..end].chunks_exact(3).any(|tri| {
+                let a = Vec2::new(tri[0].position[0], tri[0].position[1]);
+                let b = Vec2::new(tri[1].position[0], tri[1].position[1]);
+                let c = Vec2::new(tri[2].position[0], tri[2].position[1]);
+                point_in_tri_xy(p2, a, b, c)
+            });
+            if inside_tri {
+                best = Some((dz, n, z));
+            }
+        }
+        best.map(|(_, n, z)| (n, z))
+    }
+
+    /// Exact triangle-tested water surface height at XY point `p` closest to `ref_z`.
+    pub fn water_height_at(&self, p: Vec2, ref_z: f32) -> Option<f32> {
+        self.water_surface_at(p.extend(ref_z), f32::INFINITY).map(|(_, z)| z)
     }
 
     /// Whether draw `index` is a refractive glass surface (`ModernLook::Glass`)
@@ -4487,15 +4661,16 @@ impl LevelScene {
         (center, stamps)
     }
 
-    /// Visible 3D volumetric torch flames for the current camera (empty when
-    /// modern materials are disabled).
+    /// Visible 3D volumetric torch flames, Teensie entry portals, and dynamic
+    /// freed-Teensie conjuration orbs/vortexes (empty when modern mode is disabled).
     pub fn visible_flames(&self, eye: Vec3) -> Vec<super::flame::FlameInstance> {
-        if !self.modern || self.data.flames.is_empty() {
+        if !self.modern {
             return Vec::new();
         }
         let player_pos = self.player().map(|(p, _, _)| p);
         let vis = self.data.environment.visible_sectors(eye, player_pos);
-        self.data
+        let mut out: Vec<super::flame::FlameInstance> = self
+            .data
             .flames
             .iter()
             .copied()
@@ -4507,7 +4682,53 @@ impl LevelScene {
                         _ => true,
                     }
             })
-            .collect()
+            .collect();
+        // Dynamic volumetric glowing Teensie cage magic orbs & conjuration vortexes (Palette 5).
+        if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
+            for b in &world.effects.beams {
+                if !matches!(b.kind, 2022 | 2026) {
+                    continue;
+                }
+                let ramp = (b.age / 0.16).clamp(0.35, 1.0);
+                let seed = b.handle as f32 * 1.37;
+                if b.start.distance_squared(eye) < 160.0 * 160.0 {
+                    out.push(super::flame::FlameInstance {
+                        center: b.start,
+                        radius: 0.72 * ramp,
+                        half_height: 0.72 * ramp,
+                        palette: 5,
+                        seed,
+                        sector: None,
+                    });
+                }
+                if b.end.distance_squared(eye) < 160.0 * 160.0 {
+                    out.push(super::flame::FlameInstance {
+                        center: b.end,
+                        radius: 1.65 * ramp,
+                        half_height: 1.65 * ramp,
+                        palette: 5,
+                        seed: seed + 5.1,
+                        sector: None,
+                    });
+                }
+            }
+            for burst in &world.effects.magic_bursts {
+                let t = (burst.age / burst.duration.max(0.1)).clamp(0.0, 1.0);
+                let env = (1.0 - t).powf(0.85) * (t / 0.08).clamp(0.0, 1.0);
+                if env > 0.04 && burst.position.distance_squared(eye) < 160.0 * 160.0 {
+                    let r = (0.85 + 1.55 * (1.0 - (1.0 - t).powi(2))) * env.max(0.25);
+                    out.push(super::flame::FlameInstance {
+                        center: burst.position,
+                        radius: r,
+                        half_height: r,
+                        palette: 5,
+                        seed: burst.seed,
+                        sector: None,
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// Screen-space heat-haze emitters `[uv_x, uv_y, screen_radius, strength]` for
@@ -5744,20 +5965,41 @@ mod tests {
         let data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
         assert!(data.water_droplet_material.is_some(), "wood_10 must allocate the water droplet / splash material");
         let rayman_leap_pt = Vec3::new(-45.3, 90.0, 26.8);
-        let hits_intro_stream = data.water_curtains.iter().any(|&(lo, hi, _, _)| {
-            rayman_leap_pt.x >= lo.x - 1.0
-                && rayman_leap_pt.x <= hi.x + 1.0
-                && rayman_leap_pt.y >= lo.y - 1.0
-                && rayman_leap_pt.y <= hi.y + 1.0
-                && rayman_leap_pt.z >= lo.z - 1.0
-                && rayman_leap_pt.z <= hi.z + 1.0
+        let hits_intro_stream = data.water_curtains.iter().any(|c| {
+            c.hit_segment(
+                rayman_leap_pt - Vec3::new(0.8, 0.8, 0.0),
+                rayman_leap_pt + Vec3::new(0.8, 0.8, 0.0),
+                Vec3::new(6.0, 6.0, 0.0),
+                0.55,
+            )
+            .is_some()
         });
         assert!(
             hits_intro_stream,
-            "wood_10 must register the intro waterfall stream around {:?} in water_curtains (got {:?})",
+            "wood_10 must hit the intro waterfall curtain triangles around {:?} (curtains: {})",
             rayman_leap_pt,
-            data.water_curtains
+            data.water_curtains.len()
         );
+        // Solid dry canyon floor inside `node=393`'s wide 47×31×57 AABB must NEVER false-trigger a curtain splash!
+        let dry_canyon_pt = Vec3::new(-37.1, -99.3, -13.3);
+        let false_hit_on_dry_land = data.water_curtains.iter().any(|c| {
+            c.hit_segment(
+                dry_canyon_pt - Vec3::new(0.8, 0.0, 0.0),
+                dry_canyon_pt + Vec3::new(0.8, 0.0, 0.0),
+                Vec3::new(8.0, 0.0, 0.0),
+                0.48,
+            )
+            .is_some()
+        });
+        assert!(
+            !false_hit_on_dry_land,
+            "wood_10 dry ground at {:?} inside a wide waterfall AABB must not trigger a waterfall splash",
+            dry_canyon_pt
+        );
+        // Globally unique GPU buffer generation IDs must never collide across levels.
+        let g1 = next_gpu_buf_gen();
+        let g2 = next_gpu_buf_gen();
+        assert_ne!(g1, g2, "GPU buffer generation IDs must be globally unique across level loads");
     }
 
     #[test]

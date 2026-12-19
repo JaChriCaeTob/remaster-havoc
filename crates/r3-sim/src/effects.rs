@@ -124,6 +124,19 @@ pub struct BeamEffect {
     pub material: Option<Ptr>,
     pub width: f32,
     pub ttl: f32,
+    /// Elapsed seconds this beam has been continuously channelled.
+    pub age: f32,
+}
+
+/// A volumetric glowing Teensie conjuration burst (`LaunchAGO(3500)` from freed
+/// cage Teensies `ODA_mTeenWoodCage` / `SET_mTeensy` / `SET_mTeensyGhost` when
+/// materializing a gift/item).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MagicBurst {
+    pub position: Vec3,
+    pub age: f32,
+    pub duration: f32,
+    pub seed: f32,
 }
 
 /// A 2D HUD sprite launched via `LaunchAGO(125, min_pct, max_pct_alpha, mat, slot)`.
@@ -183,8 +196,10 @@ pub struct Effects {
     /// Short-lived and handle-tracked 3D billboard effects (swirls, lock-on
     /// crosshairs, sparks, impact puffs).
     pub particles: Vec<ParticleEffect>,
-    /// Short-lived 3D energy beams (`LaunchAGO(2021 / 2026 / 10020)`).
+    /// Short-lived 3D energy beams (`LaunchAGO(2021 / 2022 / 2026 / 10020)`).
     pub beams: Vec<BeamEffect>,
+    /// Expanding 3D volumetric Teensie conjuration bursts (`LaunchAGO(3500)`).
+    pub magic_bursts: Vec<MagicBurst>,
     /// Elapsed effect animation time in seconds (drives beam UV scroll & pulse).
     pub elapsed: f32,
     /// Floating 3D world-space score popups (`LaunchAGO(10027)`).
@@ -214,6 +229,7 @@ impl Default for Effects {
             trail_classes: [TrailClass::new(10012, TrailLook::Across, 1.0 / 60.0), TrailClass::new(10014, TrailLook::Facing, 1.0 / 135.0)],
             particles: Vec::new(),
             beams: Vec::new(),
+            magic_bursts: Vec::new(),
             elapsed: 0.0,
             score_popups: Vec::new(),
             hud_sprites: Vec::new(),
@@ -360,20 +376,18 @@ impl Effects {
                     material,
                     width: if left_hand { -0.22 } else { 0.22 },
                     ttl: 0.055,
+                    age: 0.0,
                 });
             }
             return true;
         }
         if matches!(kind, 2021 | 2022 | 2025 | 2026 | 10020) {
-            let handle = self.alloc_handle();
-            // Reflux/storm lightning (`2025`) and Teensy spirit beams (`2022`) occasionally
-            // pass zeroed reset vectors on init; only emit a beam when endpoints are distinct.
+            // Reflux/storm lightning (`2025`) and Teensy spirit/cage beams (`2022`/`2026`)
+            // occasionally pass zeroed reset vectors on init; only emit a beam when endpoints are distinct.
             let dist_sq = position.distance_squared(direction);
-            if matches!(kind, 2022 | 2025) && (dist_sq < 0.04 || dist_sq > 160_000.0) {
+            if matches!(kind, 2022 | 2025 | 2026) && (dist_sq < 0.04 || dist_sq > 160_000.0) {
+                self.alloc_handle();
                 return true;
-            }
-            if self.beams.len() >= 96 {
-                self.beams.remove(0);
             }
             let width = match kind {
                 2021 => (0.34 * value.abs().clamp(0.6, 2.5) * 0.55).clamp(0.22, 0.55),
@@ -381,6 +395,29 @@ impl Effects {
                 2025 => (0.36 * value.abs().clamp(0.6, 2.5) * 0.55).clamp(0.22, 0.60),
                 _ => 0.16,
             };
+            // Deduplicate per-frame freed-Teensie magic beams (`2022`/`2026`) in place so
+            // they channel continuously with a stable handle instead of stacking 3-4 flickering copies.
+            if matches!(kind, 2022 | 2026) {
+                if let Some(existing) = self.beams.iter_mut().find(|b| {
+                    b.kind == kind
+                        && b.start.distance_squared(position) < 12.25
+                        && b.end.distance_squared(direction) < 12.25
+                }) {
+                    existing.start = position;
+                    existing.end = direction;
+                    existing.width = width;
+                    existing.ttl = 0.065;
+                    if material.is_some() {
+                        existing.material = material;
+                    }
+                    self.last_handle = existing.handle;
+                    return true;
+                }
+            }
+            let handle = self.alloc_handle();
+            if self.beams.len() >= 96 {
+                self.beams.remove(0);
+            }
             self.beams.push(BeamEffect {
                 handle,
                 kind,
@@ -388,7 +425,8 @@ impl Effects {
                 end: direction,
                 material,
                 width,
-                ttl: 0.055,
+                ttl: if matches!(kind, 2022 | 2026) { 0.065 } else { 0.055 },
+                age: 0.0,
             });
             return true;
         }
@@ -937,6 +975,28 @@ impl Effects {
             return true;
         }
 
+        // Freed Teensie conjuration starburst (`LaunchAGO(3500, gift_pos, vec(ms, 1, count), mat, scale)`):
+        // track as a volumetric 3D magic burst for Modern mode while still emitting the
+        // legacy billboard for Classic mode.
+        if kind == 3500 && direction.x >= 500.0 {
+            if self.magic_bursts.len() >= 16 {
+                self.magic_bursts.remove(0);
+            }
+            let seed = (position.x * 1.73 + position.y * 2.41 + position.z * 0.97 + self.elapsed * 3.1).sin() * 100.0;
+            self.magic_bursts.push(MagicBurst {
+                position: position + Vec3::Z * 0.55,
+                age: 0.0,
+                duration: (direction.x / 1000.0).clamp(1.0, 2.2),
+                seed,
+            });
+        }
+        // `ODA_mTeenWoodCage` / `SET_mTeensy` passes parameter vectors `(1, 2, 0)` with
+        // zero direction to `LaunchAGO(50)` — not a world position.
+        if kind == 50 && position.length_squared() < 16.0 && direction.length_squared() < 1e-4 {
+            self.alloc_handle();
+            return true;
+        }
+
         // 3D billboard particles: arrival swirls (55, 68, 105), sparkles/auras
         // (0, 2, 7, 30, 50, 60, 69, 10021, 10025), explosions/sparks/dust/fire jets.
         if let Some((size, lifetime, color)) = particle_spec(kind, value) {
@@ -1059,8 +1119,13 @@ impl Effects {
         self.hud_sprites.retain(|s| s.ttl > 0.0);
         for b in &mut self.beams {
             b.ttl -= dt;
+            b.age += dt;
         }
         self.beams.retain(|b| b.ttl > 0.0);
+        for burst in &mut self.magic_bursts {
+            burst.age += dt;
+        }
+        self.magic_bursts.retain(|b| b.age < b.duration);
         if let Some(hud) = &mut self.cine_combo_hud {
             hud.flash = (hud.flash - dt).max(0.0);
             if hud.combo_active && hud.combo_fill > 0.15 {
@@ -1146,9 +1211,9 @@ impl Effects {
             }
         }
         // 3D energy beams (`LaunchAGO(2021)` Hoodsorcerer protection beam + target shield,
-        // `LaunchAGO(2026)` Teensy Ghost beam, `LaunchAGO(10020)` LockJaw lightning tether).
+        // `LaunchAGO(2022/2026)` freed Teensie cage/ghost magic beams, `LaunchAGO(10020)` LockJaw tether).
         for b in &self.beams {
-            if modern_sorcerer_3d && b.kind == 2021 {
+            if modern_sorcerer_3d && matches!(b.kind, 2021 | 2022 | 2026) {
                 continue;
             }
             let delta = b.end - b.start;
@@ -1737,5 +1802,29 @@ mod tests {
             assert!(e.launch(3014, Vec3::new(10.0, 5.0, 3.0), Vec3::ZERO, None, 1.0));
         }
         assert_eq!(e.particles.iter().filter(|p| p.kind == 3014).count(), 1);
+    }
+
+    #[test]
+    fn teensie_cage_magic_2026_and_3500_deduplicate_and_suppress_legacy_in_modern() {
+        let mut e = Effects::default();
+        let mat = Ptr::new(r3_data::level::memory::FileId::Fix, 0x14b7a4);
+        // Repeated per-frame `LaunchAGO(2026)` from a freed Teensie must deduplicate
+        // into a single continuously aged beam instead of stacking 4 flickering copies.
+        for _ in 0..10 {
+            assert!(e.launch(2026, Vec3::new(10.0, 2.0, 4.0), Vec3::new(14.0, 2.0, 4.5), Some(mat), 2.0));
+            e.update(1.0 / 60.0);
+        }
+        assert_eq!(e.beams.len(), 1, "per-frame Teensie magic 2026 must deduplicate in place");
+        assert!(e.beams[0].age > 0.12, "deduplicated Teensie beam must accumulate channel age");
+        // Classic mode still draws legacy beam ribbons; Modern mode suppresses them for our 3D lightning/volumetric pass.
+        assert!(e.sprites_with_options(false).iter().any(|s| s.look == TrailLook::Beam));
+        assert!(e.sprites_with_options(true).iter().all(|s| s.look != TrailLook::Beam));
+        // Teensie gift conjuration starburst (`LaunchAGO(3500)` with `direction.x >= 500`) creates a volumetric MagicBurst.
+        assert!(e.launch(3500, Vec3::new(14.0, 2.0, 4.0), Vec3::new(2500.0, 1.0, 20.0), Some(mat), 2.0));
+        assert_eq!(e.magic_bursts.len(), 1);
+        // Non-spatial `LaunchAGO(50, (1, 2, 0), ZERO)` parameter call must not spawn stray world billboards.
+        let before = e.particles.len();
+        assert!(e.launch(50, Vec3::new(1.0, 2.0, 0.0), Vec3::ZERO, Some(mat), 0.0));
+        assert_eq!(e.particles.len(), before);
     }
 }

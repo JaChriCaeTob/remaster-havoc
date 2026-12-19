@@ -93,9 +93,7 @@ impl World {
 
     /// The gravity pulling a character now: what a script set, else its
     /// state's card's (25, the jumping and falling cards', for a state
-    /// without one). Never scales by `cheats.low_gravity` here because
-    /// Rayman's air scripts save/restore `GetMechanicGravityFactor()` every
-    /// frame via `SetMechanicGravityFactor`, which would compound to 0G!
+    /// without one).
     fn gravity_of(&self, a: ActorId) -> f32 {
         let card = self.actors[a].state.and_then(|s| self.states.get(&s)).and_then(|s| s.mechanics).map_or(25.0, |m| m.gravity);
         self.actors[a].motion.overrides.gravity.unwrap_or(card)

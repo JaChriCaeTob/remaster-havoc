@@ -25,8 +25,11 @@ use super::{Blend, DEPTH_FORMAT, HDR_FORMAT, SAMPLES};
 /// Maximum total 3D scatter instances per level (keeps VRAM < 1.5 MB and frame time < 0.25 ms).
 const MAX_SCATTER_INSTANCES: usize = 20_000;
 
-/// Minimum spatial spacing cell size (game units) preventing overlapping clumps.
+/// Minimum spatial spacing cell size (game units) preventing overlapping rock/mushroom/crystal clumps.
 const CELL_SIZE: f32 = 0.62;
+/// Tighter organic cluster spacing for 3D grass tufts so blades naturally bunch
+/// into irregular meadow drifts rather than locking onto a uniform grid.
+const GRASS_CELL_SIZE: f32 = 0.24;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -487,6 +490,43 @@ fn hash_f32(seed: u32) -> f32 {
     (hash_u32(seed) & 0x00ff_ffff) as f32 / 16_777_215.0
 }
 
+#[inline]
+fn smooth_noise2(x: f32, y: f32, salt: u32) -> f32 {
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let h = |gx: i32, gy: i32| {
+        hash_f32(
+            (gx as u32).wrapping_mul(374_761_393)
+                ^ (gy as u32).wrapping_mul(668_265_263)
+                ^ salt,
+        )
+    };
+    let a = h(ix, iy);
+    let b = h(ix + 1, iy);
+    let c = h(ix, iy + 1);
+    let d = h(ix + 1, iy + 1);
+    let ab = a + (b - a) * ux;
+    let cd = c + (d - c) * ux;
+    ab + (cd - ab) * uy
+}
+
+/// Multi-octave rotated world-space meadow clump field (`0..1`) so 3D grass tufts
+/// form wild, organic patches and natural mossy clearings instead of uniform grids.
+fn meadow_clump(x: f32, y: f32) -> f32 {
+    // Two irrational rotations eliminate any axis-aligned noise rows
+    let r1x = x * 0.8746 - y * 0.4848;
+    let r1y = x * 0.4848 + y * 0.8746;
+    let r2x = x * 0.2924 - y * 0.9563;
+    let r2y = x * 0.9563 + y * 0.2924;
+    let macro_n = smooth_noise2(r1x * 0.21 + 3.7, r1y * 0.21 + 9.1, 0x51a7_33c1);
+    let mid_n = smooth_noise2(r2x * 0.56 + 17.3, r2y * 0.56 - 5.4, 0x9b31_e827);
+    (macro_n * 0.64 + mid_n * 0.36).clamp(0.0, 1.0)
+}
+
 fn sample_tex_rgb(tex: &TextureData, uv: Vec2, wrap: Wrap) -> Vec3 {
     let Some(bytes) = tex.mips.first() else { return Vec3::ONE };
     if tex.width == 0 || tex.height == 0 || bytes.len() < (tex.width * tex.height * 4) as usize {
@@ -569,9 +609,9 @@ fn scatter_rules_for(path: &str, is_shell_grass: bool) -> [Option<ScatterRule>; 
         return [
             Some(ScatterRule {
                 kind: ScatterKind::GrassTuft,
-                density: 0.48,
-                min_scale: 0.68,
-                max_scale: 1.32,
+                density: 0.92,
+                min_scale: 0.48,
+                max_scale: 1.36,
                 min_nz: 0.68,
                 ceiling: false,
             }),
@@ -747,7 +787,7 @@ pub fn build_scatter_batches(device: &wgpu::Device, data: &LevelSceneData) -> (O
                 let base_n = expected.floor() as u32;
                 let frac = expected - base_n as f32;
                 let extra = if hash_f32(tri_seed ^ ((ri as u32 + 1) * 0x9e37_79b9)) < frac { 1 } else { 0 };
-                let max_per_tri = if rule.kind == ScatterKind::GrassTuft { 14 } else { 6 };
+                let max_per_tri = if rule.kind == ScatterKind::GrassTuft { 18 } else { 6 };
                 let count = (base_n + extra).min(max_per_tri);
 
                 for k in 0..count {
@@ -757,20 +797,41 @@ pub fn build_scatter_batches(device: &wgpu::Device, data: &LevelSceneData) -> (O
                     let s0 = hash_u32(tri_seed ^ ((ri as u32) << 16) ^ (k.wrapping_mul(2_654_435_761)));
                     let r1 = hash_f32(s0 ^ 0x1357_9bdf);
                     let r2 = hash_f32(s0 ^ 0x2468_ace0);
-                    // Inset barycentrics (`>= 0.14`) so props stay cleanly inside the face, never overhanging ledges!
                     let (raw_u, raw_v) = if r1 + r2 > 1.0 { (1.0 - r1, 1.0 - r2) } else { (r1, r2) };
-                    let u = 0.14 + raw_u * 0.58;
-                    let v = 0.14 + raw_v * 0.58;
-                    let w = 1.0 - u - v;
-                    if w < 0.12 {
+                    // Grass tufts scatter freely across the whole triangle (tiny 0.03 margin)
+                    // so they never lock onto the centroids of subdivided terrain triangles;
+                    // rocks/mushrooms/crystals keep a slightly larger margin from ledge edges.
+                    let (u, v, w) = if rule.kind == ScatterKind::GrassTuft {
+                        let u = 0.03 + raw_u * 0.91;
+                        let v = 0.03 + raw_v * 0.91;
+                        (u, v, 1.0 - u - v)
+                    } else {
+                        let u = 0.14 + raw_u * 0.58;
+                        let v = 0.14 + raw_v * 0.58;
+                        (u, v, 1.0 - u - v)
+                    };
+                    if w < if rule.kind == ScatterKind::GrassTuft { 0.03 } else { 0.12 } {
                         continue;
                     }
 
                     let pos = p0 * u + p1 * v + p2 * w;
+                    let grass_clump = if rule.kind == ScatterKind::GrassTuft {
+                        let c = meadow_clump(pos.x, pos.y);
+                        // Smooth organic meadow clumping: bare mossy clearings + lush bunched drifts.
+                        let t = ((c - 0.30) / 0.44).clamp(0.0, 1.0);
+                        let keep_prob = t * t * (3.0 - 2.0 * t);
+                        if keep_prob < 0.04 || hash_f32(s0 ^ 0x71c3_95a1) > keep_prob {
+                            continue;
+                        }
+                        c
+                    } else {
+                        0.5
+                    };
+                    let cell_size = if rule.kind == ScatterKind::GrassTuft { GRASS_CELL_SIZE } else { CELL_SIZE };
                     let cell = [
-                        (pos.x / CELL_SIZE).floor() as i32,
-                        (pos.y / CELL_SIZE).floor() as i32,
-                        (pos.z / CELL_SIZE).floor() as i32,
+                        (pos.x / cell_size).floor() as i32,
+                        (pos.y / cell_size).floor() as i32,
+                        (pos.z / cell_size).floor() as i32,
                     ];
                     if !occupied.insert(cell) {
                         continue;
@@ -795,7 +856,10 @@ pub fn build_scatter_batches(device: &wgpu::Device, data: &LevelSceneData) -> (O
                     let host_rgb = (tex_rgb * vcol).clamp(Vec3::splat(0.05), Vec3::splat(1.25));
 
                     let yaw = hash_f32(s0 ^ 0x517c_c1b7) * std::f32::consts::TAU;
-                    let scale = rule.min_scale + hash_f32(s0 ^ 0x6a09_e667) * (rule.max_scale - rule.min_scale);
+                    let mut scale = rule.min_scale + hash_f32(s0 ^ 0x6a09_e667) * (rule.max_scale - rule.min_scale);
+                    if rule.kind == ScatterKind::GrassTuft {
+                        scale *= 0.78 + 0.36 * grass_clump;
+                    }
                     let phase = hash_f32(s0 ^ 0xbb67_ae85);
 
                     let (up, base_rgb, tip_rgb, emissive) = match rule.kind {

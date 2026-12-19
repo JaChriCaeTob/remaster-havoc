@@ -261,6 +261,93 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
     let time = camera.time.x;
     let jitter = ign(in.clip.xy);
 
+    // Palette 5: true 3D volumetric glowing Teensie cage conjuration orb / vortex.
+    if (palette >= 4.5) {
+        let p_steps = 16;
+        let dt = (t_far - t_near) / f32(p_steps);
+        let local_ds = length(ld * dt);
+        var p_accum = vec3<f32>(0.0);
+        var p_trans = 1.0;
+
+        for (var i = 0; i < p_steps; i++) {
+            let t_ray = t_near + (f32(i) + jitter) * dt;
+            let p = lo + ld * t_ray; // normalized [-1, 1]^3
+            let d = length(p);
+            if (d > 0.98) {
+                continue;
+            }
+            let env = smoothstep(0.98, 0.35, d);
+            let r_xy = length(p.xy);
+            let theta = atan2(p.y, p.x);
+            let y_up = p.z * 0.5 + 0.5;
+
+            // Radiant breathing white-cyan / amethyst inner plasma core
+            let pulse = 0.84 + 0.16 * sin(time * 9.0 + seed);
+            let core_g = exp(-(d * d) / 0.085) * pulse;
+            let aura_g = exp(-(d * d) / 0.28) * env;
+            let core_col = vec3<f32>(2.30, 2.75, 3.10) * core_g * 1.15
+                + mix(vec3<f32>(0.20, 1.15, 2.20), vec3<f32>(1.10, 0.28, 2.05), 0.5 + 0.5 * sin(time * 2.4 + d * 4.5 + seed)) * aura_g * 0.48;
+            var em = core_col;
+            var dens = core_g * 0.45 + aura_g * 0.14;
+
+            // Three rapid counter-spinning 3D arcane ribbons hugging the conjuration sphere
+            for (var k = 0; k < 3; k++) {
+                let fk = f32(k);
+                let dir_k = select(1.0, -1.25, k == 1);
+                let ang_k = y_up * 7.8 * dir_k - time * (3.6 + fk * 0.9) + fk * 2.0943951 + seed;
+                let shell_r = (0.52 + 0.10 * sin(y_up * 6.0 - time * 3.0 + fk)) * sqrt(max(1.0 - p.z * p.z * 0.72, 0.06));
+                let d_arc = wrap_pi(theta - ang_k) * max(r_xy, 0.12);
+                let d_rad = r_xy - shell_r;
+                let d2 = d_arc * d_arc + d_rad * d_rad;
+                if (d2 < 0.05) {
+                    let ribbon_core = exp(-d2 / 0.0028);
+                    let ribbon_glow = exp(-d2 / 0.015);
+                    let r_col = select(
+                        select(
+                            vec3<f32>(0.24, 1.55, 2.45), // electric cyan
+                            vec3<f32>(1.65, 0.36, 2.35), // royal orchid-violet
+                            k == 1,
+                        ),
+                        vec3<f32>(2.35, 1.72, 0.34),     // astral gold
+                        k == 2,
+                    );
+                    em += (r_col * ribbon_glow * 0.55 + vec3<f32>(2.2, 2.4, 2.7) * ribbon_core * 1.25) * env;
+                    dens += (ribbon_core * 0.42 + ribbon_glow * 0.12) * env;
+                }
+            }
+
+            if (dens > 0.002) {
+                let step_w = local_ds * 1.15;
+                p_accum += em * step_w * p_trans;
+                p_trans *= exp(-dens * step_w * 0.42);
+                if (p_trans < 0.08) {
+                    break;
+                }
+            }
+        }
+
+        // 14 crisp analytic 3D electric/stardust sparks orbiting rapidly in 3D space
+        let base_r = clamp(min(radius, half_h) * 0.075, 0.055, 0.14);
+        for (var oi = 0; oi < 14; oi++) {
+            let rnd = hash33(vec3<i32>(oi * 23 + 7, i32(seed * 17.0) + oi, oi * 41 + 5));
+            let spin = select(-1.0, 1.0, (oi & 1) == 0);
+            let ang = rnd.z * 6.2831853 + time * (1.8 + rnd.x * 2.2) * spin;
+            let elev = sin(time * (1.4 + rnd.y * 1.9) + rnd.x * 12.0) * 0.72;
+            let rad_xy = (0.32 + 0.58 * rnd.x) * sqrt(max(1.0 - elev * elev * 0.65, 0.15));
+            let orb_world = center + vec3<f32>(cos(ang) * rad_xy, sin(ang) * rad_xy, elev) * scale;
+            let twinkle = 0.62 + 0.38 * sin(time * (6.5 + rnd.y * 5.0) + rnd.z * 21.0);
+            let orb_r = base_r * mix(0.65, 1.35, rnd.y);
+            p_accum += eval_analytic_orb(ro, rd, t_near, t_far, orb_world, orb_r, rnd.y > 0.42, twinkle);
+        }
+
+        let fog = fog_amount(center);
+        p_accum *= (1.0 - fog * 0.45);
+        if (dot(p_accum, vec3<f32>(1.0)) < 0.002) {
+            discard;
+        }
+        return vec4<f32>(p_accum, 1.0);
+    }
+
     // Palettes 3 & 4: true 3D volumetric Teensie level-entry portal vortex & stardust orbs.
     if (palette >= 2.5) {
         let is_vortex = palette < 3.5;

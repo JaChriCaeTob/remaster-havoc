@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use glam::Vec3;
 use r3_data::level::memory::Ptr;
-use r3_sim::effects::{BeamEffect, Sprite, TrailLook};
+use r3_sim::effects::{BeamEffect, MagicBurst, Sprite, TrailLook};
 
 use super::characters::{PosedDraw, smooth_ellipsoid};
 use super::level::Vertex;
@@ -238,6 +238,323 @@ pub fn sorcerer_bubbles(
                 });
             }
         }
+    }
+}
+
+/// Emits true 3D HDR additive volumetric arcane lightning, forked plasma arcs,
+/// counter-spiralling luminous energy streams, and conjuration halo rings for
+/// freed cage Teensies (`LaunchAGO(2026)` / `2022`) and their gift-spawn
+/// conjuration bursts (`LaunchAGO(3500)`).
+///
+/// Works together with Palette 5 volumetric glowing spell orbs in `flame.wgsl`
+/// (emitted at the Teensie's hands and conjuring item via `visible_flames`) so
+/// the magic reads as crisp, crackling, genuinely 3D glowing energy from every
+/// viewing angle instead of wonky flat 2D sprite ribbons.
+pub fn teensie_magic(
+    beams: &[BeamEffect],
+    bursts: &[MagicBurst],
+    elapsed: f32,
+    magic_material: usize,
+    vertices: &mut Vec<Vertex>,
+    draws: &mut Vec<PosedDraw>,
+) {
+    let start_v = vertices.len() as u32;
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+
+    #[inline]
+    fn hash_f(mut x: u32) -> f32 {
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x7feb_352d);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x846c_a68b);
+        x ^= x >> 16;
+        (x & 0x00ff_ffff) as f32 / 16_777_215.0
+    }
+
+    // Emits a smooth 6-sided 3D glowing tube along `pts` with per-point radii and HDR color.
+    fn push_tube(
+        pts: &[Vec3],
+        radii: &[f32],
+        color: [f32; 4],
+        vertices: &mut Vec<Vertex>,
+        lo: &mut Vec3,
+        hi: &mut Vec3,
+    ) {
+        if pts.len() < 2 || pts.len() != radii.len() {
+            return;
+        }
+        const SIDES: usize = 6;
+        let segs = pts.len() - 1;
+        let first_dir = (pts[1] - pts[0]).normalize_or(Vec3::X);
+        let ref_up = if first_dir.z.abs() > 0.90 { Vec3::X } else { Vec3::Z };
+        let mut prev_u = ref_up.cross(first_dir).normalize_or(Vec3::Y);
+        let mut rings: Vec<[Vec3; SIDES]> = Vec::with_capacity(pts.len());
+        for i in 0..pts.len() {
+            let tan = if i == 0 {
+                (pts[1] - pts[0]).normalize_or(first_dir)
+            } else if i == segs {
+                (pts[segs] - pts[segs - 1]).normalize_or(first_dir)
+            } else {
+                (pts[i + 1] - pts[i - 1]).normalize_or(first_dir)
+            };
+            let u = (prev_u - tan * prev_u.dot(tan)).normalize_or_zero();
+            let u = if u.length_squared() > 1e-4 {
+                u
+            } else {
+                let alt = if tan.z.abs() > 0.90 { Vec3::X } else { Vec3::Z };
+                alt.cross(tan).normalize_or(Vec3::Y)
+            };
+            let v = tan.cross(u).normalize_or(Vec3::Z);
+            prev_u = u;
+            let r = radii[i];
+            let mut ring = [Vec3::ZERO; SIDES];
+            for s in 0..SIDES {
+                let ang = (s as f32 / SIDES as f32) * std::f32::consts::TAU;
+                let (sn, cs) = ang.sin_cos();
+                let p = pts[i] + (u * cs + v * sn) * r;
+                *lo = lo.min(p);
+                *hi = hi.max(p);
+                ring[s] = p;
+            }
+            rings.push(ring);
+        }
+        let mk = |p: Vec3| Vertex {
+            position: p.into(),
+            color,
+            uv0: [0.5, 0.5],
+            uv1: [0.5, 0.5],
+            weights: [1.0; 2],
+            wind: [0.0; 4],
+            normal: [0.0; 3],
+        };
+        for i in 0..segs {
+            for s in 0..SIDES {
+                let sn = (s + 1) % SIDES;
+                let (a, b, c, d) = (rings[i][s], rings[i][sn], rings[i + 1][sn], rings[i + 1][s]);
+                vertices.extend([mk(a), mk(b), mk(c), mk(a), mk(c), mk(d)]);
+            }
+        }
+    }
+
+    // Emits a closed 3D glowing conjuration halo ring at `center` in plane `(u, v)`.
+    fn push_ring(
+        center: Vec3,
+        u: Vec3,
+        v: Vec3,
+        ring_r: f32,
+        tube_r: f32,
+        color: [f32; 4],
+        vertices: &mut Vec<Vertex>,
+        lo: &mut Vec3,
+        hi: &mut Vec3,
+    ) {
+        const SEG: usize = 20;
+        let mut pts = Vec::with_capacity(SEG + 1);
+        let mut rads = Vec::with_capacity(SEG + 1);
+        for i in 0..=SEG {
+            let a = (i as f32 / SEG as f32) * std::f32::consts::TAU;
+            let (sn, cs) = a.sin_cos();
+            pts.push(center + (u * cs + v * sn) * ring_r);
+            rads.push(tube_r);
+        }
+        push_tube(&pts, &rads, color, vertices, lo, hi);
+    }
+
+    // 1. Active freed-Teensie casting beams (`2022` / `2026`): crackling 3D forked
+    //    lightning conduit + counter-spiralling glowing arcane energy ribbons + target rings.
+    for b in beams {
+        if !matches!(b.kind, 2022 | 2026) {
+            continue;
+        }
+        let delta = b.end - b.start;
+        let dist = delta.length();
+        if dist < 0.08 {
+            continue;
+        }
+        let dir = delta / dist;
+        let up_ref = if dir.z.abs() > 0.90 { Vec3::X } else { Vec3::Z };
+        let perp_a = up_ref.cross(dir).normalize_or(Vec3::X);
+        let perp_b = dir.cross(perp_a).normalize_or(Vec3::Y);
+        let ramp = (b.age / 0.16).clamp(0.35, 1.0);
+        let phase = b.handle as f32 * 1.37;
+
+        // Snappy ~18 Hz stepped seed gives authentic electric crackle without chaotic flicker.
+        let tick = (elapsed * 18.0).floor() as u32;
+        let segs = (dist / 0.55).ceil().clamp(8.0, 22.0) as usize;
+        let jag_amp = (dist * 0.075).clamp(0.18, 0.55) * ramp;
+
+        // Primary 3D crackling lightning bolt (bright white-cyan HDR core + electric plasma sheath)
+        let mut bolt_pts = Vec::with_capacity(segs + 1);
+        let mut core_r = Vec::with_capacity(segs + 1);
+        let mut sheath_r = Vec::with_capacity(segs + 1);
+        for i in 0..=segs {
+            let frac = i as f32 / segs as f32;
+            let mut p = b.start.lerp(b.end, frac);
+            let env = (frac * std::f32::consts::PI).sin();
+            if i > 0 && i < segs {
+                let s = tick.wrapping_mul(73_856_093) ^ (i as u32).wrapping_mul(19_349_663) ^ (b.handle as u32).wrapping_mul(83_492_791);
+                let jx = (hash_f(s) - 0.5) * 2.0 * jag_amp * env;
+                let jy = (hash_f(s ^ 0x51a7_33c1) - 0.5) * 2.0 * jag_amp * env;
+                // Gentle underlying arcane curve + sharp electric kink
+                let sway = (elapsed * 8.0 - frac * 6.0 + phase).sin() * 0.14 * env;
+                p += perp_a * (jx + sway) + perp_b * jy;
+            }
+            let pulse = 0.78 + 0.32 * (frac * 14.0 - elapsed * 22.0 + phase).sin().max(0.0);
+            bolt_pts.push(p);
+            core_r.push((0.036 + 0.018 * env) * pulse * ramp);
+            sheath_r.push((0.105 + 0.055 * env) * pulse * ramp);
+        }
+        push_tube(&bolt_pts, &sheath_r, [0.24, 0.92, 2.35, 0.36 * ramp], vertices, &mut lo, &mut hi);
+        push_tube(&bolt_pts, &core_r, [2.45, 3.05, 3.60, 0.96 * ramp], vertices, &mut lo, &mut hi);
+
+        // Two forked jagged secondary lightning arcs (royal violet & astral gold) + mid-air sparks
+        for arc_idx in 0..2u32 {
+            let arc_tick = ((elapsed * if arc_idx == 0 { 14.0 } else { 21.0 }).floor() as u32).wrapping_add(arc_idx * 977);
+            let arc_segs = (segs * 3 / 4).max(6);
+            let mut arc_pts = Vec::with_capacity(arc_segs + 1);
+            let mut arc_r = Vec::with_capacity(arc_segs + 1);
+            let side_bias = if arc_idx == 0 { 1.0 } else { -1.0 };
+            for i in 0..=arc_segs {
+                let frac = i as f32 / arc_segs as f32;
+                let mut p = b.start.lerp(b.end, frac);
+                let env = (frac * std::f32::consts::PI).sin();
+                if i > 0 && i < arc_segs {
+                    let s = arc_tick.wrapping_mul(265_443_5761) ^ (i as u32).wrapping_mul(374_761_393) ^ (b.handle as u32);
+                    let ang = frac * 5.2 * side_bias + elapsed * 5.5 * side_bias + arc_idx as f32 * 2.1;
+                    let orbit = (perp_a * ang.cos() + perp_b * ang.sin()) * (0.28 + 0.14 * env) * env;
+                    let jit = (perp_a * (hash_f(s) - 0.5) + perp_b * (hash_f(s ^ 0x9b31_e827) - 0.5)) * (jag_amp * 1.45 * env);
+                    p += orbit + jit;
+                }
+                arc_pts.push(p);
+                arc_r.push((0.024 + 0.016 * env) * ramp);
+            }
+            let col = if arc_idx == 0 {
+                [1.85, 0.38, 2.75, 0.72 * ramp] // crackling royal violet-magenta
+            } else {
+                [2.50, 1.80, 0.38, 0.65 * ramp] // luminous astral gold
+            };
+            push_tube(&arc_pts, &arc_r, col, vertices, &mut lo, &mut hi);
+
+            // Short crackling branch fork snapping off mid-bolt into thin air
+            let fork_i = (arc_segs / 2 + (arc_tick as usize % 3)).min(arc_segs - 1);
+            let fork_base = arc_pts[fork_i];
+            let fs = arc_tick.wrapping_mul(668_265_263) ^ (arc_idx * 4099);
+            let f_dir = (dir * 0.45
+                + perp_a * (hash_f(fs) - 0.5) * 1.6
+                + perp_b * (hash_f(fs ^ 0x1357_9bdf) - 0.5) * 1.6)
+                .normalize_or(perp_a);
+            let fork_len = (dist * 0.16).clamp(0.45, 1.25);
+            let f_mid = fork_base + f_dir * (fork_len * 0.52) + perp_b * ((hash_f(fs ^ 0x2468_ace0) - 0.5) * 0.35);
+            let f_tip = fork_base + f_dir * fork_len;
+            push_tube(&[fork_base, f_mid, f_tip], &[0.028 * ramp, 0.018 * ramp, 0.004], col, vertices, &mut lo, &mut hi);
+        }
+
+        // Two smooth counter-spiralling 3D arcane plasma helices rushing from Teensie -> gift
+        let h_segs = (dist / 0.40).ceil().clamp(10.0, 26.0) as usize;
+        for hi_idx in 0..2u32 {
+            let spin = if hi_idx == 0 { 1.0 } else { -1.0 };
+            let mut h_pts = Vec::with_capacity(h_segs + 1);
+            let mut h_r = Vec::with_capacity(h_segs + 1);
+            for i in 0..=h_segs {
+                let frac = i as f32 / h_segs as f32;
+                let env = (frac * std::f32::consts::PI).sin().powf(0.75);
+                let ang = frac * dist * 1.35 * spin - elapsed * 7.2 * spin + phase + hi_idx as f32 * std::f32::consts::PI;
+                let rad = (0.14 + 0.24 * env) * (0.85 + 0.15 * (frac * 8.0 - elapsed * 9.0).sin());
+                let p = b.start.lerp(b.end, frac) + (perp_a * ang.cos() + perp_b * ang.sin()) * rad;
+                let bead = ((frac * 4.5 - elapsed * 3.8 + hi_idx as f32 * 0.5).sin().max(0.0)).powi(3);
+                h_pts.push(p);
+                h_r.push((0.022 + 0.036 * bead) * env.max(0.20) * ramp);
+            }
+            let h_col = if hi_idx == 0 {
+                [0.32, 1.65, 2.45, 0.58 * ramp]
+            } else {
+                [1.45, 0.45, 2.30, 0.54 * ramp]
+            };
+            push_tube(&h_pts, &h_r, h_col, vertices, &mut lo, &mut hi);
+        }
+
+        // Two counter-tilted glowing 3D conjuration halo rings orbiting the materializing item
+        let spin1 = elapsed * 3.2 + phase;
+        let r1_u = (Vec3::new(spin1.cos(), spin1.sin(), 0.38 * (spin1 * 0.7).sin())).normalize_or(Vec3::X);
+        let r1_v = r1_u.cross(Vec3::new(-spin1.sin(), spin1.cos(), 0.65)).normalize_or(Vec3::Y);
+        let r1 = (0.78 + 0.14 * (elapsed * 6.0 + phase).sin()) * ramp;
+        push_ring(b.end, r1_u, r1_v, r1, 0.034 * ramp, [0.38, 1.68, 2.55, 0.68 * ramp], vertices, &mut lo, &mut hi);
+
+        let spin2 = -elapsed * 2.5 + phase * 1.4;
+        let r2_u = (Vec3::new(spin2.cos(), 0.45 * spin2.sin(), spin2.sin())).normalize_or(Vec3::Y);
+        let r2_v = r2_u.cross(Vec3::new(0.55, -spin2.cos(), 0.35)).normalize_or(Vec3::Z);
+        let r2 = (0.98 + 0.12 * (elapsed * 5.0 - phase).cos()) * ramp;
+        push_ring(b.end, r2_u, r2_v, r2, 0.028 * ramp, [1.85, 0.55, 2.45, 0.58 * ramp], vertices, &mut lo, &mut hi);
+    }
+
+    // 2. Final item-spawn conjuration bursts (`LaunchAGO(3500)`): expanding glowing 3D
+    //    shockwave rings + radial crackling lightning tendrils fading cleanly over `duration`.
+    for burst in bursts {
+        let t = (burst.age / burst.duration.max(0.1)).clamp(0.0, 1.0);
+        let fade = (1.0 - t).powf(1.4) * (t / 0.08).clamp(0.0, 1.0);
+        if fade < 0.02 {
+            continue;
+        }
+        let expand = 0.45 + 2.35 * (1.0 - (1.0 - t).powi(3));
+        // Expanding horizontal arcane shockwave ring + tilted golden-violet halo
+        push_ring(
+            burst.position,
+            Vec3::X,
+            Vec3::Y,
+            expand,
+            0.052 * fade,
+            [0.45, 1.85, 2.75, 0.80 * fade],
+            vertices,
+            &mut lo,
+            &mut hi,
+        );
+        let tilt_a = elapsed * 2.8 + burst.seed;
+        let tu = Vec3::new(tilt_a.cos(), tilt_a.sin(), 0.55).normalize();
+        let tv = tu.cross(Vec3::new(-tilt_a.sin(), tilt_a.cos(), 0.35)).normalize_or(Vec3::Z);
+        push_ring(
+            burst.position,
+            tu,
+            tv,
+            expand * 0.78,
+            0.040 * fade,
+            [2.45, 1.75, 0.45, 0.72 * fade],
+            vertices,
+            &mut lo,
+            &mut hi,
+        );
+
+        // 6 radial crackling lightning needles bursting outward from the conjured item
+        let b_tick = (elapsed * 16.0).floor() as u32;
+        for k in 0..6u32 {
+            let s = b_tick.wrapping_mul(19_349_663) ^ k.wrapping_mul(73_856_093) ^ (burst.seed.to_bits());
+            let az = (k as f32 / 6.0) * std::f32::consts::TAU + burst.seed * 0.3 + (hash_f(s) - 0.5) * 0.4;
+            let el = (hash_f(s ^ 0x51a7_33c1) - 0.35) * 1.25;
+            let dir = Vec3::new(az.cos() * el.cos(), az.sin() * el.cos(), el.sin()).normalize_or(Vec3::Z);
+            let side = dir.cross(Vec3::Z).normalize_or(Vec3::X);
+            let len = expand * (0.75 + 0.45 * hash_f(s ^ 0x9b31_e827));
+            let p0 = burst.position + dir * (expand * 0.16);
+            let p1 = burst.position + dir * (len * 0.55) + side * ((hash_f(s ^ 0x1357_9bdf) - 0.5) * 0.42);
+            let p2 = burst.position + dir * len;
+            let col = if k % 2 == 0 {
+                [2.20, 2.75, 3.30, 0.85 * fade]
+            } else {
+                [1.95, 0.52, 2.70, 0.75 * fade]
+            };
+            push_tube(&[p0, p1, p2], &[0.036 * fade, 0.022 * fade, 0.005], col, vertices, &mut lo, &mut hi);
+        }
+    }
+
+    let end_v = vertices.len() as u32;
+    if end_v > start_v {
+        draws.push(PosedDraw {
+            material: magic_material,
+            vertices: start_v..end_v,
+            center: (lo + hi) * 0.5,
+            lo,
+            hi,
+            force_double_sided: true,
+        });
     }
 }
 
@@ -735,6 +1052,7 @@ mod tests {
                 material: None,
                 width: 0.3,
                 ttl: 0.1,
+                age: 0.0,
             },
             // Non-2021 beams (e.g. LockJaw lightning) must not generate sorcerer domes.
             BeamEffect {
@@ -745,6 +1063,7 @@ mod tests {
                 material: None,
                 width: 0.2,
                 ttl: 0.1,
+                age: 0.0,
             },
         ];
         let (mut vertices, mut draws) = (Vec::new(), Vec::new());
@@ -821,5 +1140,31 @@ mod tests {
         assert_eq!(draws.len(), 1, "active water splashes should batch into one draw");
         assert_eq!(draws[0].material, 99);
         assert!(vertices.len() >= 180, "expected mist + ballistic droplets, got {} verts", vertices.len());
+    }
+
+    #[test]
+    fn teensie_magic_emits_3d_lightning_helices_and_conjuration_bursts() {
+        let beams = [BeamEffect {
+            handle: 11,
+            kind: 2026,
+            start: Vec3::new(75.5, -51.8, 5.2),
+            end: Vec3::new(75.5, -50.3, 3.7),
+            material: None,
+            width: 0.3,
+            ttl: 0.06,
+            age: 0.35,
+        }];
+        let bursts = [MagicBurst {
+            position: Vec3::new(75.5, -50.3, 3.7),
+            age: 0.25,
+            duration: 1.8,
+            seed: 4.2,
+        }];
+        let (mut vertices, mut draws) = (Vec::new(), Vec::new());
+        teensie_magic(&beams, &bursts, 1.4, 88, &mut vertices, &mut draws);
+        assert_eq!(draws.len(), 1, "all 3D Teensie lightning arcs, helices & rings batch into one additive HDR draw");
+        assert_eq!(draws[0].material, 88);
+        assert!(vertices.len() >= 1000, "expected dense 3D tubular lightning + helices + burst rings, got {} verts", vertices.len());
+        assert!(vertices.iter().any(|v| v.color[2] > 2.0), "lightning core must emit HDR intensity > 2.0 for bloom");
     }
 }

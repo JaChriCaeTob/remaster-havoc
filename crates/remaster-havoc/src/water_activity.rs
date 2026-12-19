@@ -53,12 +53,7 @@ impl WaterActivity {
         let velocity = self.last_eye.map_or(Vec3::ZERO, |last| (eye - last) / dt.max(1e-3));
         self.last_eye = Some(eye);
         let surfaces: Vec<_> = scene.water_surfaces().collect();
-        let height_at = |p: Vec2| {
-            surfaces.iter().find_map(|&((n, d), lo, hi)| {
-                let inside = p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y;
-                inside.then(|| (d - n.x * p.x - n.y * p.y) / n.z)
-            })
-        };
+        let height_at = |p: Vec2| scene.water_height_at(p, eye.z);
 
         // the camera or Rayman moving through or just above the surface
         self.wake_in = (self.wake_in - dt).max(0.0);

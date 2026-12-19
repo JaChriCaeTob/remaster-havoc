@@ -1278,11 +1278,10 @@ impl LevelView {
         pad: GamepadFrame,
         controller_name: Option<&str>,
     ) -> (Option<ViewAction>, bool) {
-        let (esc, wheel, splash_key, skip_key, rmb_down) = ui.input(|i| {
+        let (esc, wheel, skip_key, rmb_down) = ui.input(|i| {
             (
                 i.key_pressed(Key::Escape),
                 i.smooth_scroll_delta().y,
-                i.key_pressed(Key::F),
                 i.key_pressed(Key::Enter) || i.key_pressed(Key::Tab),
                 i.pointer.secondary_down(),
             )
@@ -1465,8 +1464,8 @@ impl LevelView {
             }
         }
         self.last_play_pos = Some((position, self.camera.position));
-        // Rayman wading leaves a wake; hovering with helicopter hair ripples water within fixed height; F splashes
-        let splash = std::mem::take(&mut self.splash) || splash_key;
+        // Rayman wading leaves a wake; hovering with helicopter hair ripples water within fixed height
+        let splash = std::mem::take(&mut self.splash);
         let helicoptering = scene.world().is_some_and(|w| w.is_player_helicoptering());
         if let Some(hit) = self.water.update(scene, position + Vec3::Z * 0.4, self.camera.forward(), dt, splash, self.ambient_ripples, helicoptering) {
             scene.trigger_water_splash(hit, Vec3::ZERO, Vec3::Z, 1.15, false);
@@ -2317,11 +2316,11 @@ impl LevelView {
 
     /// Embedded in-game Cheats overlay opened from the Pause Menu:
     /// toggles (God Mode, One-Hit Kill, Infinite Suit Time, Super Jump, Infinite
-    /// Helicopter, Super Speed, Low Gravity, Always Max Charge Fist, Infinite
-    /// Combo Timer), Powerup Suit quick-equip, and instant refill/unlock actions.
+    /// Helicopter, Super Speed, Always Max Charge Fist, Infinite Combo Timer),
+    /// Powerup Suit quick-equip, and instant refill/unlock actions.
     fn pause_cheats_frame(&mut self, ui: &mut egui::Ui, screen: egui::Rect, pad: GamepadFrame) {
-        // 9 toggles + 1 suit selector row + 3 instant action buttons = 13 focus slots
-        const TOGGLE_COUNT: usize = 9;
+        // 8 toggles + 1 suit selector row + 3 instant action buttons = 12 focus slots
+        const TOGGLE_COUNT: usize = 8;
         const ROW_COUNT: usize = TOGGLE_COUNT + 4;
         if pad.nav_down {
             self.pause_cheats_focus = (self.pause_cheats_focus + 1) % ROW_COUNT;
@@ -2355,10 +2354,9 @@ impl LevelView {
                 3 if pad_toggle => cheats.super_jump = !cheats.super_jump,
                 4 if pad_toggle => cheats.infinite_helicopter = !cheats.infinite_helicopter,
                 5 if pad_toggle => cheats.super_speed = !cheats.super_speed,
-                6 if pad_toggle => cheats.low_gravity = !cheats.low_gravity,
-                7 if pad_toggle => cheats.instant_charge_fist = !cheats.instant_charge_fist,
-                8 if pad_toggle => cheats.infinite_combo = !cheats.infinite_combo,
-                9 if pad.nav_left || pad.nav_right || pad.south_pressed => {
+                6 if pad_toggle => cheats.instant_charge_fist = !cheats.instant_charge_fist,
+                7 if pad_toggle => cheats.infinite_combo = !cheats.infinite_combo,
+                8 if pad.nav_left || pad.nav_right || pad.south_pressed => {
                     let order: [Option<u8>; 6] = [None, Some(0), Some(1), Some(2), Some(3), Some(4)];
                     let cur = order.iter().position(|&s| s == active_suit).unwrap_or(0);
                     let next = if pad.nav_left {
@@ -2368,9 +2366,9 @@ impl LevelView {
                     };
                     pending_suit = Some(order[next]);
                 }
-                10 if pad.south_pressed => do_max_hp = true,
-                11 if pad.south_pressed => do_grimace = true,
-                12 if pad.south_pressed => do_score = true,
+                9 if pad.south_pressed => do_max_hp = true,
+                10 if pad.south_pressed => do_grimace = true,
+                11 if pad.south_pressed => do_score = true,
                 _ => {}
             }
         }
@@ -2493,11 +2491,6 @@ impl LevelView {
                                         &mut cheats.super_speed,
                                     ),
                                     (
-                                        "Low Gravity (Moon Mode)",
-                                        "Reduces gravity on Rayman to 70% for lighter leaps.",
-                                        &mut cheats.low_gravity,
-                                    ),
-                                    (
                                         "Always Max Charge Fist",
                                         "Every punch fires at full golden max charge immediately.",
                                         &mut cheats.instant_charge_fist,
@@ -2516,7 +2509,7 @@ impl LevelView {
                                 }
 
                                 ui.add_space(10.0);
-                                let suit_focused = self.using_gamepad && self.pause_cheats_focus == 9;
+                                let suit_focused = self.using_gamepad && self.pause_cheats_focus == 8;
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         egui::RichText::new("Equip Laser-Washing Powder Suit")
@@ -2553,7 +2546,7 @@ impl LevelView {
                                         }
                                         let r = ui.add(btn);
                                         if r.hovered() {
-                                            self.pause_cheats_focus = 9;
+                                            self.pause_cheats_focus = 8;
                                         }
                                         if r.clicked() {
                                             pending_suit = Some(s_kind);
@@ -2568,9 +2561,9 @@ impl LevelView {
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     let actions: [(usize, String, bool); 3] = [
-                                        (10, "Full & Max Health".to_owned(), false),
+                                        (9, "Full & Max Health".to_owned(), false),
                                         (
-                                            11,
+                                            10,
                                             if grimace_unlocked {
                                                 "Grimace Unlocked".to_owned()
                                             } else {
@@ -2578,7 +2571,7 @@ impl LevelView {
                                             },
                                             grimace_unlocked,
                                         ),
-                                        (12, "+10,000 Score".to_owned(), false),
+                                        (11, "+10,000 Score".to_owned(), false),
                                     ];
                                     for (idx, lbl, done) in actions {
                                         let focused = self.using_gamepad && self.pause_cheats_focus == idx;
@@ -2601,9 +2594,9 @@ impl LevelView {
                                         }
                                         if r.clicked() {
                                             match idx {
-                                                10 => do_max_hp = true,
-                                                11 => do_grimace = true,
-                                                12 => do_score = true,
+                                                9 => do_max_hp = true,
+                                                10 => do_grimace = true,
+                                                11 => do_score = true,
                                                 _ => {}
                                             }
                                         }

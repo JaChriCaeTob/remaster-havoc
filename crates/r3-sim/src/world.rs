@@ -40,8 +40,6 @@ pub struct Cheats {
     pub infinite_helicopter: bool,
     /// Increases Rayman's movement speed by ~1.55x.
     pub super_speed: bool,
-    /// Reduces gravity on Rayman to 70% (applied once at physics integration).
-    pub low_gravity: bool,
     /// Every punch fires at full golden max charge without holding Shoot.
     pub instant_charge_fist: bool,
     /// Keeps an active combo gauge from expiring while chaining points.
@@ -61,7 +59,6 @@ impl Cheats {
             self.super_jump,
             self.infinite_helicopter,
             self.super_speed,
-            self.low_gravity,
             self.instant_charge_fist,
             self.infinite_combo,
         ]
@@ -2645,17 +2642,10 @@ impl World {
         let allowed_sectors = self.collision.allowed_sectors(cur_sector);
         let actor = &self.actors[a];
         let body = actor.body.as_ref().unwrap_or(&empty_body);
-        let mut mechanics = mechanics;
         let (active_zdm, primary_off) = actor.zones.as_ref().map_or((1, false), |z| (z.active_mask(ZoneKind::Zdm), z.is_forced_off(ZoneKind::Zdm, 0)));
         let mut motion = actor.motion.clone();
         let mut in_speed = actor.speed;
         if Some(a) == self.main_actor && !self.is_camera_scripted() {
-            if self.cheats.low_gravity {
-                mechanics.gravity *= 0.70;
-                if let Some(g) = &mut motion.overrides.gravity {
-                    *g *= 0.70;
-                }
-            }
             if self.cheats.super_speed {
                 if let Some(sm) = &mut motion.overrides.speed_max {
                     sm.x *= 1.55;
