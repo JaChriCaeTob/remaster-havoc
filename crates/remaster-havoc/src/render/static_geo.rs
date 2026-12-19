@@ -1555,6 +1555,7 @@ mod tests {
             height: 8,
             mips: vec![rgba],
             alpha: super::super::texture::AlphaUse::None,
+            max_alpha: 255,
         };
         let hm = HeightMap::from_texture(&tex).expect("heightmap must build");
         let wrap = Wrap { repeat_u: true, repeat_v: true, mirror_u: false, mirror_v: false };

@@ -9,9 +9,9 @@ use crate::value::Value;
 use crate::world::{ActorId, World};
 
 /// The touch a CPA collision kind names (`GetCollideMaterialType2`,
-/// `GetCollidePoint2`, `GetNormalCollideVector2`):
+/// `GetCollidePoint2`, `GetNormalCollideVector2`, `GetScrollSpeed`):
 /// 0 ground/any, 1 ground, 2 wall, 3 perso (actor collision), 4 water, 5 ceiling.
-fn touch_of(world: &World, me: ActorId, report: &CollisionReport, kind: i32) -> Option<Touch> {
+pub(crate) fn touch_of(world: &World, me: ActorId, report: &CollisionReport, kind: i32) -> Option<Touch> {
     match kind {
         0 => report.ground.or_else(|| report.any()).or(report.water),
         1 => report.ground,
@@ -19,6 +19,18 @@ fn touch_of(world: &World, me: ActorId, report: &CollisionReport, kind: i32) -> 
         3 => {
             let a = &world.actors[me];
             let p_me = a.position();
+            if let Some((point, normal)) = a.frame_collision_point.or(a.last_collision_point) {
+                return Some(Touch {
+                    point,
+                    normal,
+                    flags: 0,
+                    ai_type: 0,
+                    zdm_flags: 0,
+                    mover: None,
+                    spo: None,
+                    actor: a.frame_collision_actor.or(a.last_collision_actor),
+                });
+            }
             if let Some(other_id) = a.frame_collision_actor.or(a.last_collision_actor) {
                 if let Some(b) = world.actors.get(other_id).filter(|act| act.active) {
                     let p_other = b.position();
@@ -39,6 +51,7 @@ fn touch_of(world: &World, me: ActorId, report: &CollisionReport, kind: i32) -> 
                         zdm_flags: 0,
                         mover: None,
                         spo: None,
+                        actor: Some(other_id),
                     });
                 }
             }
@@ -50,6 +63,7 @@ fn touch_of(world: &World, me: ActorId, report: &CollisionReport, kind: i32) -> 
                 zdm_flags: 0,
                 mover: None,
                 spo: None,
+                actor: None,
             })
         }
         4 => report.water,
@@ -369,7 +383,10 @@ impl World {
             "MecSetSlideFactorXYZ" => motion.overrides.slide_factor = [Some(f(0)), Some(f(1)), Some(f(2))],
             "MecSetHangingOff" | "MecSetHangingLimit" | "MecSetClimbSpeedLimit" | "MecSetBaseCoeff" | "MecSetWalkCoeff" | "SetMechanicRebound" | "SetGoThroughMechanicsHandling" | "StopMoveLimitXYZ" => {}
             "ClearCollisionReport" => motion.report = CollisionReport::default(),
-            "ResetLastCollisionActor" => actor.last_collision_actor = None,
+            "ResetLastCollisionActor" => {
+                actor.last_collision_actor = None;
+                actor.last_collision_point = None;
+            }
             _ => return false,
         }
         true

@@ -24,8 +24,13 @@ use glam::camera::rh::{proj::directx, view};
 use glam::{Mat4, Vec3};
 use r3_data::level::sector::{LightKind, Sector};
 
-/// Lights that reach farther (units) than this don't light the level.
+/// Lights that reach farther (units) than this don't light the level
+/// (character-only sky fill).
 pub const MAX_RANGE: f32 = 40.0;
+/// Static-geometry spherical lights (`object_lighted & 0x01`, such as the
+/// vibrant `far = 44..77` disco tunnel lights in `sk8_00`/`sk8_10`/`sk8_20`)
+/// are kept up to this radius so large glowing chambers stay richly lit.
+pub const MAX_STATIC_RANGE: f32 = 80.0;
 /// How wide the grid's cells are, in units (wider when the level is big).
 const CELL: f32 = 4.0;
 /// The grid has at most this many cells.
@@ -132,7 +137,8 @@ impl LevelLights {
                 if color == Vec3::ZERO || far < 0.1 {
                     continue;
                 }
-                if far > MAX_RANGE {
+                let max_range = if l.object_lighted & 0x01 != 0 { MAX_STATIC_RANGE } else { MAX_RANGE };
+                if far > max_range {
                     too_far += 1;
                     continue;
                 }

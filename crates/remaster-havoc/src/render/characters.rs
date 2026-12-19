@@ -28,6 +28,12 @@ use crate::modern::ModernMaterials;
 struct MeshPart {
     material: usize,
     diffuse: [f32; 4],
+    /// Self-illumination (`Material.ambient`, mapped to `D3DMATERIAL8.Emissive`
+    /// in `Rayman3.exe` `0x4950ca..0x4950fd`).
+    ambient: [f32; 4],
+    /// True when CPA layer 0 uses `operation == 1` (additive `D3DTOP_SELECTARG1`
+    /// of `D3DTA_TEXTURE` in `Rayman3.exe` `0x47f2ef`, unmodulated by lighting).
+    unlit_additive: bool,
     /// Per triangle corner: vertex index, texture coordinates of both layers.
     corners: Vec<(u16, [f32; 2], [f32; 2])>,
     /// True for opaque organic parts eligible for GPU adaptive PN-Triangle smoothing.
@@ -57,6 +63,8 @@ struct SmoothBubbleMesh {
 struct ReworkedCharPart {
     material: usize,
     diffuse: [f32; 4],
+    ambient: [f32; 4],
+    unlit_additive: bool,
     corners: Vec<(u32, [f32; 2])>,
     is_liquid_glass: bool,
 }
@@ -293,7 +301,9 @@ impl CharacterSceneData {
                     // in CPA so only their reflection layer drew; keep them visible.
                     if d[0] + d[1] + d[2] < 1e-4 { [1.0; 4] } else { d }
                 });
+                let ambient = material.map_or([0.0; 4], |m| m.ambient);
                 let mat_data = &scene.materials[index];
+                let unlit_additive = mat_data.layer0_op == 1 && mat_data.bubble().is_none();
                 let is_liquid_glass = mat_data.liquid_glass().is_some();
                 let smoothable = eligible_tess
                     && !mat_data.additive
@@ -303,7 +313,7 @@ impl CharacterSceneData {
                     && !is_liquid_glass
                     && super::level::blend_of(mat_data, &scene.textures, true) == super::Blend::Opaque
                     && !part.triangles.is_empty();
-                parts.push(MeshPart { material: index, diffuse, corners, smoothable, is_liquid_glass });
+                parts.push(MeshPart { material: index, diffuse, ambient, unlit_additive, corners, smoothable, is_liquid_glass });
             }
             let (bones, weights) = match &mesh.deform {
                 Some(d) => (d.bones.iter().map(Mat4::from_cols_array_2d).collect(), d.weights.clone()),
@@ -415,6 +425,8 @@ impl CharacterSceneData {
                                 ReworkedCharPart {
                                     material: base.material,
                                     diffuse: base.diffuse,
+                                    ambient: base.ambient,
+                                    unlit_additive: base.unlit_additive,
                                     corners: rp.corners,
                                     is_liquid_glass: base.is_liquid_glass,
                                 }
@@ -761,6 +773,17 @@ impl CharacterSceneData {
                                 let Some(&(p, n)) = posed.get(vi as usize) else { continue };
                                 let light = lit.shade(p, n);
                                 let d = part.diffuse;
+                                let a = part.ambient;
+                                let color = if part.unlit_additive {
+                                    [1.0, 1.0, 1.0, d[3]]
+                                } else {
+                                    [
+                                        (d[0] * light.x + a[0]).min(1.45),
+                                        (d[1] * light.y + a[1]).min(1.45),
+                                        (d[2] * light.z + a[2]).min(1.45),
+                                        d[3],
+                                    ]
+                                };
                                 let v_wind = if let Some((vc, half_h, wob, agi)) = liquid_frame {
                                     let h_norm = ((p.z - vc.z) / half_h).clamp(-1.0, 1.0);
                                     let slosh_dz = ((p.x - vc.x) * wob[0] + (p.y - vc.y) * wob[1]) / half_h;
@@ -770,7 +793,7 @@ impl CharacterSceneData {
                                 };
                                 vertices.push(Vertex {
                                     position: p.into(),
-                                    color: [d[0] * light.x, d[1] * light.y, d[2] * light.z, d[3]],
+                                    color,
                                     uv0,
                                     uv1: uv0,
                                     weights: [1.0; 2],
@@ -869,6 +892,17 @@ impl CharacterSceneData {
                             let Some(&(p, n)) = posed.get(vi as usize) else { continue };
                             let light = lit.shade(p, n);
                             let d = part.diffuse;
+                            let a = part.ambient;
+                            let color = if part.unlit_additive {
+                                [dim, dim, dim, d[3]]
+                            } else {
+                                [
+                                    (d[0] * light.x + a[0]).min(1.45) * dim,
+                                    (d[1] * light.y + a[1]).min(1.45) * dim,
+                                    (d[2] * light.z + a[2]).min(1.45) * dim,
+                                    d[3],
+                                ]
+                            };
                             let v_wind = if let Some((vc, half_h, wob, agi)) = liquid_frame {
                                 let h_norm = ((p.z - vc.z) / half_h).clamp(-1.0, 1.0);
                                 let slosh_dz = ((p.x - vc.x) * wob[0] + (p.y - vc.y) * wob[1]) / half_h;
@@ -878,7 +912,7 @@ impl CharacterSceneData {
                             };
                             vertices.push(Vertex {
                                 position: p.into(),
-                                color: [d[0] * light.x * dim, d[1] * light.y * dim, d[2] * light.z * dim, d[3]],
+                                color,
                                 uv0,
                                 uv1,
                                 weights: [1.0; 2],
@@ -1082,6 +1116,7 @@ fn queue_tess_part(
 ) {
     let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
     let d = part.diffuse;
+    let a = part.ambient;
     let out_per_tri = subdiv * subdiv * 3;
     let shade_n = |an: Vec3, wn: Vec3| -> Vec3 {
         let blend = smoothstep(0.45, 0.72, an.dot(wn));
@@ -1124,9 +1159,9 @@ fn queue_tess_part(
             sn0: [sn0.x, sn0.y, sn0.z, 0.0],
             sn1: [sn1.x, sn1.y, sn1.z, 0.0],
             sn2: [sn2.x, sn2.y, sn2.z, 0.0],
-            col0: [d[0] * l0.x, d[1] * l0.y, d[2] * l0.z, d[3]],
-            col1: [d[0] * l1.x, d[1] * l1.y, d[2] * l1.z, d[3]],
-            col2: [d[0] * l2.x, d[1] * l2.y, d[2] * l2.z, d[3]],
+            col0: [(d[0] * l0.x + a[0]).min(1.45), (d[1] * l0.y + a[1]).min(1.45), (d[2] * l0.z + a[2]).min(1.45), d[3]],
+            col1: [(d[0] * l1.x + a[0]).min(1.45), (d[1] * l1.y + a[1]).min(1.45), (d[2] * l1.z + a[2]).min(1.45), d[3]],
+            col2: [(d[0] * l2.x + a[0]).min(1.45), (d[1] * l2.y + a[1]).min(1.45), (d[2] * l2.z + a[2]).min(1.45), d[3]],
             uv01_0: [uv0_0[0], uv0_0[1], uv1_0[0], uv1_0[1]],
             uv01_1: [uv0_1[0], uv0_1[1], uv1_1[0], uv1_1[1]],
             uv01_2: [uv0_2[0], uv0_2[1], uv1_2[0], uv1_2[1]],
@@ -1478,6 +1513,8 @@ mod tests {
         let part = MeshPart {
             material: 0,
             diffuse: [1.0; 4],
+            ambient: [0.0; 4],
+            unlit_additive: false,
             corners: vec![
                 (0, [0.0, 0.0], [0.0, 0.0]),
                 (1, [1.0, 0.0], [0.0, 0.0]),

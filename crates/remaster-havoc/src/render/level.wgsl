@@ -289,7 +289,22 @@ struct Shaded {
 
 fn shade(in: VertexOut, t0: vec4<f32>, color: vec4<f32>) -> Shaded {
     let t1 = textureSample(tex1, samp1, in.uv1);
-    var c = mix(vec4<f32>(0.0), color * t0, in.weights.x);
+    let base = color * t0;
+    // Avoid squaring `in.weights.x` (`w²`) on blended/additive draws:
+    // - additive (`params.z == 1`): premultiply layer 0 once (`rgb * a * w0`) so
+    //   additive layer 1 (`t1.rgb * t1.a * w1`) contributes independently even
+    //   where `w0 == 0` (e.g. `sk8_00` `node 241` warp/galaxy nebula).
+    // - single-layer alpha (`params.z == 2, params.x <= 1`): scale only alpha by
+    //   `w0` because the final premultiply (`rgb * c.a`) applies alpha once.
+    // - opaque / multi-layer blended: preserve original `mix(0, base, w0)`.
+    var c: vec4<f32>;
+    if (material.params.z == 1u) {
+        c = vec4<f32>(base.rgb * (base.a * in.weights.x), 1.0);
+    } else if (material.params.z == 2u && material.params.x <= 1u) {
+        c = vec4<f32>(base.rgb, base.a * in.weights.x);
+    } else {
+        c = mix(vec4<f32>(0.0), base, in.weights.x);
+    }
     var reflection = vec4<f32>(0.0);
     if (material.params.x > 1u) {
         let w = in.weights.y;
@@ -1352,10 +1367,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let fog = fog_amount(in.world);
     let fog_rgb = fog_tint(in.world);
     switch material.params.z {
-        // additive: the blend state adds rgb; alpha scales it; boost cleanly into HDR when modern is on
+        // additive: `shade()` already scaled each layer once by its alpha & weight;
+        // `Rayman3.exe` (`0x47f42e`) disables fog (`D3DRS_FOGENABLE = 0`) on additive
+        // passes so distant stars, galaxies, flames, and neon highway rails glow cleanly.
         case 1u: {
-            let boost = select(1.0, 1.55, modern);
-            return vec4<f32>(c.rgb * c.a * boost * (1.0 - fog), 1.0);
+            return vec4<f32>(c.rgb, 1.0);
         }
         // alpha: premultiplied for the blend state
         case 2u: {

@@ -3196,5 +3196,129 @@ fn sk8_levels_spawn_and_surf_on_rail_without_void_teleport() {
     }
 }
 
+#[test]
+fn sk8_scroll_speed_stops_sideways_drift_and_mid_rail_auto_jump() {
+    let Some(dir) = data() else { return };
+    // 1. sk8_00: jump mid-rail, steer right briefly in mid-air, release stick,
+    //    and land back on the rail. `GetScrollSpeed(0)` must realign heading
+    //    immediately on landing so Rayman rides dead-straight without lingering
+    //    sideways drift or a false mid-rail auto-jump.
+    let level = Level::load(&dir, "sk8_00").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let characters = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai, &characters);
+    let surfer = world.find("BEN_TonyHawk").expect("BEN_TonyHawk");
+    let jump_key = world.controls.key_for("Key_Sauter").expect("Key_Sauter");
+
+    let mut landed_y: Option<f32> = None;
+    let mut max_y_drift = 0.0f32;
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    for tick in 0..360 {
+        if tick == 251 {
+            world.input.keys.insert(jump_key);
+        } else if tick == 258 {
+            world.input.keys.remove(&jump_key);
+        }
+        if tick == 255 {
+            world.input.stick = [1.0, 0.0];
+        } else if tick == 264 {
+            world.input.stick = [0.0, 0.0];
+        }
+        world.step(1.0 / 60.0);
+        // After landing back on the rail (~tick 285, x ≈ 4488), verify zero sideways
+        // drift and zero false mid-rail auto-jumps all the way to the real split (x ≈ 4522).
+        let p = world.actors[surfer].position();
+        if tick >= 288 && p.x >= 4488.0 && p.x <= 4522.0 {
+            let y0 = *landed_y.get_or_insert(p.y);
+            max_y_drift = max_y_drift.max((p.y - y0).abs());
+            min_z = min_z.min(p.z);
+            max_z = max_z.max(p.z);
+        }
+    }
+    assert!(landed_y.is_some(), "BEN_TonyHawk should land back on sk8_00 rail after air-steer");
+    assert!(
+        max_y_drift < 0.05,
+        "GetScrollSpeed(0) must eliminate sideways drift after releasing steer (max_y_drift={max_y_drift:.4})"
+    );
+    assert!(
+        max_z - min_z < 0.25,
+        "BEN_TonyHawk must not falsely auto-jump mid-rail (z range {min_z:.2}..{max_z:.2})"
+    );
+
+    // 2. sk8_10 & sk8_20: verify scrolling rail velocity is non-zero along forward +X.
+    for name in ["sk8_10", "sk8_20"] {
+        let lvl = Level::load(&dir, name).unwrap();
+        let ai = Arc::new(Ai::read(&lvl).unwrap());
+        let chars = Characters::read(&lvl).unwrap();
+        let mut w = World::new(&lvl, ai, &chars);
+        let s = w.find("BEN_TonyHawk").expect("BEN_TonyHawk");
+        for _ in 0..90 {
+            w.step(1.0 / 60.0);
+        }
+        let g = w.actors[s].motion.report.ground.expect("surfer on rail");
+        let spo = g.spo.expect("rail surface must carry spo");
+        let scroll = w.collision.scroll_at(spo, g.mover, g.point);
+        assert!(
+            scroll.x > 1.0,
+            "{name}: rail GetScrollSpeed should point forward along +X (got {scroll:?})"
+        );
+    }
+}
+
+#[test]
+fn sk8_00_hidden_planks_unhide_and_register_perso_landing() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "sk8_00").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let characters = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai, &characters);
+    let surfer = world.find("BEN_TonyHawk").expect("BEN_TonyHawk");
+    let plank1 = world.find("BEN_hidden_1").expect("BEN_hidden_1");
+
+    // Finish initial setup (sets BEN_TonyHawk as main_actor and clears intro).
+    for _ in 0..120 {
+        world.step(1.0 / 60.0);
+    }
+    assert!(!world.actors[plank1].visible(), "BEN_hidden_1 starts hidden while far away");
+
+    // Place BEN_TonyHawk approaching BEN_hidden_1 from slightly behind & above.
+    let p1 = world.actors[plank1].position();
+    world.actors[surfer].set_position(glam::Vec3::new(p1.x - 10.0, p1.y, p1.z + 2.5));
+    world.actors[surfer].face(glam::Vec3::X);
+    world.actors[surfer].prev_transform = world.actors[surfer].transform;
+
+    let mut plank_visible = false;
+    let mut landed_on_plank = false;
+    let mut min_x_after_landing = f32::INFINITY;
+    let mut x_at_landing = 0.0f32;
+    for _ in 0..90 {
+        world.step(1.0 / 60.0);
+        if world.actors[plank1].visible() {
+            plank_visible = true;
+        }
+        let sp = world.actors[surfer].position();
+        if world.actors[surfer].last_collision_actor == Some(plank1) {
+            if !landed_on_plank {
+                landed_on_plank = true;
+                x_at_landing = sp.x;
+            }
+            min_x_after_landing = min_x_after_landing.min(sp.x);
+        }
+    }
+    assert!(plank_visible, "BEN_hidden_1 must unhide when BEN_TonyHawk comes within too_far=30");
+    assert!(landed_on_plank, "Landing on BEN_hidden_1 ZDR must register actor collision (CollideWithPerso)");
+    assert!(
+        min_x_after_landing >= x_at_landing - 0.6,
+        "GetCollidePoint2(3) must land near contact point instead of teleporting backward to plank origin (landing x={x_at_landing:.2}, min_x={min_x_after_landing:.2})"
+    );
+    let end_p = world.actors[surfer].position();
+    assert!(
+        end_p.x > p1.x + 15.0 && end_p.z > p1.z - 4.0,
+        "BEN_TonyHawk should ride smoothly across hidden planks without falling through (end={end_p:?}, p1={p1:?})"
+    );
+}
+
+
 
 

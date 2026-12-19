@@ -236,11 +236,15 @@ impl World {
             "CollideWithThisPerso" => self.arg_actor(&args, 0).is_some_and(|other| self.actors_touching(me, other)),
             "CollideWithPerso" => {
                 if let Some(other) = self.actors[me].frame_collision_actor {
-                    if self.can_collide_actor(me) && self.can_collide_actor(other) {
+                    let zdr_hit = self.actors[me].frame_collision_point.is_some()
+                        && self.actors[other].active
+                        && !self.actors[other].template;
+                    if zdr_hit || (self.can_collide_actor(me) && self.can_collide_actor(other)) {
                         self.actors[me].last_collision_actor = Some(other);
                         true
                     } else {
                         self.actors[me].frame_collision_actor = None;
+                        self.actors[me].frame_collision_point = None;
                         false
                     }
                 } else {
@@ -457,7 +461,18 @@ impl World {
                     .unwrap_or_else(|| Arc::from("English"));
                 Value::Text(name)
             }
-            "GetScrollSpeed" => Value::Vector(Vec3::ZERO),
+            // World-space UV scroll velocity on the collided IPO (`Rayman3.exe`
+            // `0x45d310` → `0x4fcfe0`), transformed into `me`'s local axes.
+            // `Mic_mRailsurf` calls `ChangePersoAnySighting(VecteurLocalToGlobal(666 * GetScrollSpeed(0)))`
+            // to lock Rayman's heading strictly along Teensie Highway rails.
+            "GetScrollSpeed" | "MTGetScrollSpeed" => {
+                let kind = arg(0).int();
+                let report = self.actors[me].motion.report;
+                let world_scroll = crate::physics::touch_of(self, me, &report, kind)
+                    .and_then(|t| t.spo.map(|spo| self.collision.scroll_at(spo, t.mover, t.point)))
+                    .unwrap_or(Vec3::ZERO);
+                Value::Vector(self.actors[me].rotation().transpose() * world_scroll)
+            }
             "MonitoringSetVariable" | "FFBCreateAndLaunchConstantEffect" => Value::Int(0),
             // how many of the kind of this character are playing
             "CountGeneratedObjects" => match self.arg_actor(&args, 0) {

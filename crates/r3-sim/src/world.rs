@@ -528,6 +528,10 @@ pub struct Actor {
     pub last_collision_actor: Option<ActorId>,
     /// Actor this character collided with during the current tick (`CollideWithPerso`).
     pub frame_collision_actor: Option<ActorId>,
+    /// Exact contact `(point, normal)` from an actor-backed `ZDR` (`actor_movers`)
+    /// collision this tick / last collision (`GetCollidePoint2(3)` on planks/crates).
+    pub last_collision_point: Option<(Vec3, Vec3)>,
+    pub frame_collision_point: Option<(Vec3, Vec3)>,
     /// Parent actor in CPA's actor hierarchy (`HierSetFather` / `HierFreeFather`
     /// / `HierGetFather` / `HierIsSonOfActor`, or a platform actor stood on).
     pub father: Option<ActorId>,
@@ -1023,6 +1027,9 @@ impl World {
         match Collision::read(level) {
             Ok(c) => {
                 self.collision = CollisionWorld::new(&c, &self.spo_of_node, &node_spo, &sector_of_node, &self.sectors);
+                if let Ok(geo) = r3_data::level::geometry::StaticGeometry::read(level) {
+                    self.collision.attach_scroll_surfaces(&geo, &node_spo);
+                }
                 let actor_of_node: HashMap<NodeId, usize> = self
                     .actors
                     .iter()
@@ -1274,6 +1281,8 @@ impl World {
                 no_collision_with_second_charact: false,
                 last_collision_actor: None,
                 frame_collision_actor: None,
+                last_collision_point: None,
+                frame_collision_point: None,
                 father: None,
                 platform_type: 0,
                 hier_control_link: false,
@@ -1517,6 +1526,8 @@ impl World {
         a.collider = None;
         a.last_collision_actor = None;
         a.frame_collision_actor = None;
+        a.last_collision_point = None;
+        a.frame_collision_point = None;
         if let Some(z) = a.zones.as_mut() {
             *z = crate::zones::Zones::new(z.set.clone());
         }
@@ -1783,6 +1794,10 @@ impl World {
             }
             self.collision.follow(&self.spos);
             self.collision.follow_actors(&self.actors);
+            for actor in &mut self.actors {
+                actor.frame_collision_actor = None;
+                actor.frame_collision_point = None;
+            }
             for a in 0..self.actors.len() {
                 self.move_actor(a, dt);
             }
@@ -2304,9 +2319,6 @@ impl World {
     /// characters without collision + gravity).
     fn separate_bodies(&mut self) {
         use crate::dynamics::mech;
-        for actor in &mut self.actors {
-            actor.frame_collision_actor = None;
-        }
         let mut solid: Vec<(ActorId, Vec3, f32)> = Vec::new();
         for a in 0..self.actors.len() {
             if !self.dynamics_enabled(a) {
@@ -2522,19 +2534,39 @@ impl World {
                     ai_type: 0,
                     mover: None,
                     spo: None,
+                    actor: landed_on_platform,
                 });
             }
         }
+
+        let zdr_actor_hit = motion
+            .report
+            .ground
+            .or(motion.report.wall)
+            .or(motion.report.ceiling)
+            .and_then(|t| t.actor.map(|other| (other, t.point, t.normal)));
 
         let actor = &mut self.actors[a];
         actor.transform = transform;
         actor.speed = speed;
         actor.motion = motion;
+        if let Some((other, pt, n)) = zdr_actor_hit {
+            actor.frame_collision_actor = Some(other);
+            actor.last_collision_actor = Some(other);
+            actor.frame_collision_point = Some((pt, n));
+            actor.last_collision_point = Some((pt, n));
+        }
         if let Some(p_id) = landed_on_platform {
             actor.father = Some(p_id);
         } else if let Some(p) = prev_father {
             if self.actors[p].platform_type != 0 {
                 self.actors[a].father = None;
+            }
+        }
+        if let Some((other, _, _)) = zdr_actor_hit {
+            if let Some(o) = self.actors.get_mut(other) {
+                o.frame_collision_actor = Some(a);
+                o.last_collision_actor = Some(a);
             }
         }
         let moved_from = start_transform.w_axis.truncate();

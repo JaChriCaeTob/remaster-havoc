@@ -67,7 +67,15 @@ fn soft_threshold(c: vec3<f32>, threshold: f32, knee: f32) -> vec3<f32> {
     let soft = clamp(br - threshold + knee, 0.0, 2.0 * knee);
     let soft_w = (soft * soft) / max(4.0 * knee, 1e-4);
     let contrib = max(soft_w, br - threshold) / max(br, 1e-4);
-    return min(c * contrib, vec3<f32>(8.0));
+    var out = c * contrib;
+    // Hue-preserving cap prevents stacked full-bright additive layers (e.g.
+    // Teensie Highway rails & disco flowers) from flooding the 5-mip bloom
+    // pyramid into white glare while leaving normal torches/sun glints untouched.
+    let peak = max(out.r, max(out.g, out.b));
+    if (peak > 1.4) {
+        out *= 1.4 / peak;
+    }
+    return out;
 }
 
 @fragment
@@ -268,13 +276,28 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let bloom_lin = textureSampleLevel(bloom_tex, linear_clamp, haze_uv, 0.0).rgb;
+    let bloom_raw = textureSampleLevel(bloom_tex, linear_clamp, haze_uv, 0.0).rgb;
+    // Compress extreme multi-mip bloom accumulation (large screen-filling additive
+    // areas) while keeping localized torch/lum/glint halos untouched.
+    let bloom_lin = bloom_raw / (1.0 + luma(bloom_raw) * 0.65);
 
     // Combine HDR scene + soft multi-scale bloom
     var col = scene_lin + bloom_lin * post.params.z;
 
-    // Filmic tone mapping with slightly lifted exposure so shadows remain legible
-    col = aces_filmic(col * 1.12);
+    // Filmic tone mapping with hue-preserving highlight chroma recovery so
+    // vibrant neon/magic highlights (Teensie Highway rails, energy beams, gems)
+    // keep their rich color instead of desaturating toward milky white under ACES.
+    let exp_col = col * 1.12;
+    let aces_col = aces_filmic(exp_col);
+    let hdr_peak = max(exp_col.r, max(exp_col.g, exp_col.b));
+    if (hdr_peak > 0.75) {
+        let rolled = 0.75 + 0.25 * tanh((hdr_peak - 0.75) / 0.95);
+        let hue_col = exp_col * (rolled / hdr_peak);
+        let hi_blend = smoothstep(0.75, 2.2, hdr_peak) * 0.42;
+        col = mix(aces_col, hue_col, hi_blend);
+    } else {
+        col = aces_col;
+    }
 
     // Gentle vibrance boost (lifts muted colours slightly without clipping vivid ones)
     let y = luma(col);

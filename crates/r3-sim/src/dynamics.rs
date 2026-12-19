@@ -100,11 +100,13 @@ pub struct Touch {
     pub mover: Option<usize>,
     /// Scene SuperObject pointer of the surface's owner (static or moving).
     pub spo: Option<Ptr>,
+    /// Owning actor when the surface came from an actor-backed `ZDR` (`actor_movers`).
+    pub actor: Option<usize>,
 }
 
 impl Touch {
     fn of(c: &Contact, zdm_flags: u16) -> Touch {
-        Touch { point: c.point, normal: c.face, flags: c.flags, zdm_flags, ai_type: c.ai_type, mover: c.mover, spo: c.spo }
+        Touch { point: c.point, normal: c.face, flags: c.flags, zdm_flags, ai_type: c.ai_type, mover: c.mover, spo: c.spo, actor: c.actor }
     }
 }
 
@@ -424,7 +426,7 @@ impl Move<'_> {
             if let Some(hit) = probe {
                 if Kind::of_surface(hit.normal, hit.flags) == Kind::Ground && !ignored_surface(hit.flags, pass_grate) && hit.flags & surface::WATER == 0 {
                     centre = hit.point + hit.normal.normalize_or(Vec3::Z) * radius;
-                    report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None, spo: hit.spo });
+                    report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None, spo: hit.spo, actor: hit.actor });
                     resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
                 }
             }
@@ -457,7 +459,7 @@ impl Move<'_> {
             });
             if let Some(hit) = hit {
                 centre.z = hit.point.z + radius;
-                report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: hit.mover, spo: hit.spo });
+                report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: hit.mover, spo: hit.spo, actor: hit.actor });
                 resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
             }
         }
@@ -478,7 +480,7 @@ impl Move<'_> {
                 v.y = 0.0;
                 if let Some(hit) = ground_under(centre) {
                     centre.z = hit.point.z + radius;
-                    report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None, spo: hit.spo });
+                    report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None, spo: hit.spo, actor: hit.actor });
                 }
             }
         }

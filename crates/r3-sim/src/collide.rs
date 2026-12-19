@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use glam::{Mat4, Vec3};
 use r3_data::level::collision::{flags, Collision};
+use r3_data::level::geometry::StaticGeometry;
 use r3_data::level::memory::Ptr;
 use r3_data::level::scene::NodeId;
 
@@ -98,6 +99,9 @@ pub struct Contact {
     pub mover: Option<usize>,
     /// Scene SuperObject pointer of the surface's owner (`GetSPO_GetCollidedSPO`).
     pub spo: Option<Ptr>,
+    /// Owning dynamic actor when the surface came from an actor-backed `ZDR`
+    /// (`BEN_hidden_*`, `BEN_turning_*`, crates, barrels).
+    pub actor: Option<usize>,
 }
 
 impl Contact {
@@ -121,6 +125,18 @@ pub struct RayHit {
     pub spo: Option<Ptr>,
     /// Moving SPO index (`CollisionWorld::movers`) when the ray hit a scripted mover.
     pub mover: Option<usize>,
+    /// Owning actor when the ray hit an actor-backed `ZDR` (`actor_movers`).
+    pub actor: Option<usize>,
+}
+
+/// Visual triangle carrying an authored UV scroll velocity, converted into
+/// world-space velocity via `Rayman3.exe` `0x4fcfe0` for `GetScrollSpeed`.
+#[derive(Debug, Clone, Copy)]
+struct ScrollTri {
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    scroll: Vec3,
 }
 
 #[derive(Debug)]
@@ -159,6 +175,9 @@ pub struct CollisionWorld {
     big: Vec<u32>,
     movers: Vec<Mover>,
     actor_movers: Vec<ActorMover>,
+    /// Per static/moving IPO SuperObject pointer: scrolling visual triangles
+    /// used by `GetScrollSpeed` / `MTGetScrollSpeed` (`Rayman3.exe` `0x45d310`).
+    scroll_by_spo: HashMap<Ptr, Vec<ScrollTri>>,
 }
 
 fn cell_of(p: Vec3) -> [i32; 3] {
@@ -280,6 +299,91 @@ impl CollisionWorld {
 
     pub fn triangle_count(&self) -> usize {
         self.surfaces.len() + self.movers.iter().map(|m| m.surfaces.len()).sum::<usize>()
+    }
+
+    /// Indexes static visual triangles whose layer-0 texture scrolls (`scroll != [0, 0]`)
+    /// so `GetScrollSpeed` / `MTGetScrollSpeed` (`Rayman3.exe` `0x45d310` → `0x4fcfe0`)
+    /// can compute the exact world-space scroll tangent at any contact point.
+    pub fn attach_scroll_surfaces(&mut self, geo: &StaticGeometry, spo_of_node: &HashMap<NodeId, Ptr>) {
+        self.scroll_by_spo.clear();
+        for inst in &geo.instances {
+            let Some(&spo_ptr) = spo_of_node.get(&inst.node) else { continue };
+            let Some(mesh) = geo.meshes.get(&inst.mesh) else { continue };
+            let m = Mat4::from_cols_array_2d(&inst.transform);
+            for part in &mesh.parts {
+                let Some(mat) = part.material.and_then(|p| geo.materials.get(&p)) else { continue };
+                let Some(layer) = mat.layers.first() else { continue };
+                let [su, sv] = layer.scroll;
+                if su.abs() < 1e-9 && sv.abs() < 1e-9 {
+                    continue;
+                }
+                if part.uv_maps.is_empty() {
+                    continue;
+                }
+                let uv_map = &part.uv_maps[layer.uv_map as usize % part.uv_maps.len()];
+                // Exact `Rayman3.exe` `0x4fd07d..0x4fd0ae`: negate scroll speed and scale by 60.0.
+                let du = -su * 60.0;
+                let dv = -sv * 60.0;
+                let list = self.scroll_by_spo.entry(spo_ptr).or_default();
+                for (t_idx, tri) in part.triangles.iter().enumerate() {
+                    let (Some(&p0), Some(&p1), Some(&p2)) = (
+                        mesh.vertices.get(tri[0] as usize),
+                        mesh.vertices.get(tri[1] as usize),
+                        mesh.vertices.get(tri[2] as usize),
+                    ) else {
+                        continue;
+                    };
+                    let Some(uv_tri) = uv_map.get(t_idx) else { continue };
+                    let (Some(&uv0), Some(&uv1), Some(&uv2)) = (
+                        part.uvs.get(uv_tri[0] as usize),
+                        part.uvs.get(uv_tri[1] as usize),
+                        part.uvs.get(uv_tri[2] as usize),
+                    ) else {
+                        continue;
+                    };
+                    let u10 = uv1[0] - uv0[0];
+                    let v10 = uv1[1] - uv0[1];
+                    let u20 = uv2[0] - uv0[0];
+                    let v20 = uv2[1] - uv0[1];
+                    let det = u10 * v20 - v10 * u20;
+                    if det.abs() < 1e-10 {
+                        continue;
+                    }
+                    let inv_det = 1.0 / det;
+                    let b1 = (v20 * du - u20 * dv) * inv_det;
+                    let b2 = (-v10 * du + u10 * dv) * inv_det;
+                    let a = m.transform_point3(Vec3::from(p0));
+                    let b = m.transform_point3(Vec3::from(p1));
+                    let c = m.transform_point3(Vec3::from(p2));
+                    let scroll = (b - a) * b1 + (c - a) * b2;
+                    if scroll.is_finite() && scroll.length_squared() > 1e-12 {
+                        list.push(ScrollTri { a, b, c, scroll });
+                    }
+                }
+            }
+        }
+    }
+
+    /// World-space texture scroll velocity on `spo` at world contact `point`.
+    pub fn scroll_at(&self, spo: Ptr, mover: Option<usize>, point: Vec3) -> Vec3 {
+        let Some(tris) = self.scroll_by_spo.get(&spo) else { return Vec3::ZERO };
+        let mover_ref = mover.and_then(|i| self.movers.iter().find(|m| m.spo == i));
+        let query = mover_ref.map_or(point, |m| m.inverse.transform_point3(point));
+        let mut best_d2 = f32::INFINITY;
+        let mut best_scroll = Vec3::ZERO;
+        for t in tris {
+            let cp = closest_point(query, t.a, t.b, t.c);
+            let d2 = (query - cp).length_squared();
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_scroll = t.scroll;
+            }
+        }
+        if let Some(m) = mover_ref {
+            m.delta.transform_vector3(best_scroll)
+        } else {
+            best_scroll
+        }
     }
 
     /// Attaches solid character `ZDR` meshes (`Mic_mCrateToBreak`, `Mic_mBarrel`, etc.)
@@ -416,7 +520,7 @@ impl CollisionWorld {
             }
             let s = &self.surfaces[i as usize];
             if let Some(c) = touch(s, centre, radius, skin) {
-                out.push(Contact { mover: None, ..c });
+                out.push(Contact { mover: None, actor: None, ..c });
             }
         }
         for m in &self.movers {
@@ -439,6 +543,7 @@ impl CollisionWorld {
                         push: m.delta.transform_vector3(c.push).normalize_or_zero(),
                         face: m.delta.transform_vector3(c.face).normalize_or_zero(),
                         mover: Some(m.spo),
+                        actor: None,
                         ..c
                     });
                 }
@@ -459,6 +564,7 @@ impl CollisionWorld {
                         push: m.delta.transform_vector3(c.push).normalize_or_zero(),
                         face: m.delta.transform_vector3(c.face).normalize_or_zero(),
                         mover: None,
+                        actor: Some(m.actor),
                         ..c
                     });
                 }
@@ -515,7 +621,7 @@ impl CollisionWorld {
             }
             if let Some(t) = hit_triangle(s, from, dir, length, front_only) {
                 if best.as_ref().is_none_or(|b| t < b.distance) {
-                    best = Some(RayHit { point: from + dir * t, normal: s.normal, distance: t, flags: s.flags, ai_type: s.ai_type, spo: s.spo, mover: None });
+                    best = Some(RayHit { point: from + dir * t, normal: s.normal, distance: t, flags: s.flags, ai_type: s.ai_type, spo: s.spo, mover: None, actor: None });
                 }
             }
         }
@@ -540,16 +646,16 @@ impl CollisionWorld {
         if length < 1e-6 {
             return None;
         }
-        let dir = d / length;
+        let world_dir = d / length;
         let mut best: Option<RayHit> = None;
-        let consider = |s: &Surface, origin: Vec3, dir: Vec3, mover: Option<usize>, back: &dyn Fn(Vec3) -> Vec3, best: &mut Option<RayHit>| {
+        let consider = |s: &Surface, origin: Vec3, ray_dir: Vec3, mover: Option<usize>, actor: Option<usize>, back: &dyn Fn(Vec3) -> Vec3, best: &mut Option<RayHit>| {
             if !keep(s.flags) {
                 return;
             }
-            if let Some(t) = hit_triangle(s, origin, dir, length, front_only) {
+            if let Some(t) = hit_triangle(s, origin, ray_dir, length, front_only) {
                 if best.as_ref().is_none_or(|b| t < b.distance) {
                     let normal = back(s.normal);
-                    *best = Some(RayHit { point: from + dir * t, normal, distance: t, flags: s.flags, ai_type: s.ai_type, spo: s.spo, mover });
+                    *best = Some(RayHit { point: from + world_dir * t, normal, distance: t, flags: s.flags, ai_type: s.ai_type, spo: s.spo, mover, actor });
                 }
             }
         };
@@ -563,7 +669,7 @@ impl CollisionWorld {
                     }
                 }
             }
-            consider(&self.surfaces[i as usize], from, dir, None, &|n| n, &mut best);
+            consider(&self.surfaces[i as usize], from, world_dir, None, None, &|n| n, &mut best);
         }
         for m in &self.movers {
             if !m.solid {
@@ -587,7 +693,7 @@ impl CollisionWorld {
             }
             let delta = m.delta;
             for s in &m.surfaces {
-                consider(s, o, local_dir, Some(m.spo), &|n| delta.transform_vector3(n).normalize_or_zero(), &mut best);
+                consider(s, o, local_dir, Some(m.spo), None, &|n| delta.transform_vector3(n).normalize_or_zero(), &mut best);
             }
         }
         for m in &self.actor_movers {
@@ -606,7 +712,7 @@ impl CollisionWorld {
             }
             let delta = m.delta;
             for s in &m.surfaces {
-                consider(s, o, local_dir, None, &|n| delta.transform_vector3(n).normalize_or_zero(), &mut best);
+                consider(s, o, local_dir, None, Some(m.actor), &|n| delta.transform_vector3(n).normalize_or_zero(), &mut best);
             }
         }
         best
@@ -717,7 +823,7 @@ fn touch(s: &Surface, centre: Vec3, radius: f32, skin: f32) -> Option<Contact> {
         return None;
     }
     let push = if distance > 1e-5 && side >= 0.0 { to / distance } else { s.normal };
-    Some(Contact { point: closest, push, face: s.normal, depth: radius - distance, flags: s.flags, ai_type: s.ai_type, mover: None, spo: s.spo })
+    Some(Contact { point: closest, push, face: s.normal, depth: radius - distance, flags: s.flags, ai_type: s.ai_type, mover: None, spo: s.spo, actor: None })
 }
 
 /// Distance along the ray to the triangle (Möller–Trumbore).

@@ -16,6 +16,9 @@ pub struct TextureData {
     pub mips: Vec<Vec<u8>>,
     /// How the texture's alpha is used, from its pixels.
     pub alpha: AlphaUse,
+    /// Maximum alpha byte across all texels of mip 0 (used to apply
+    /// `Rayman3.exe`'s `op=8` `D3DRS_ALPHAREF = 0xC0` discard cleanly).
+    pub max_alpha: u8,
 }
 
 /// What a texture's alpha channel holds.
@@ -37,7 +40,7 @@ impl TextureData {
         if width == 0 || height == 0 {
             return None;
         }
-        let alpha = alpha_use(first);
+        let (alpha, max_alpha) = alpha_use(first);
         let full_chain = 32 - width.max(height).leading_zeros() as usize;
         // a chain whose sizes don't halve correctly is rebuilt from the first level
         let consistent = images.iter().enumerate().all(|(i, m)| m.width == (width >> i).max(1) && m.height == (height >> i).max(1));
@@ -54,12 +57,13 @@ impl TextureData {
             height,
             mips: images.into_iter().map(|m| m.rgba).collect(),
             alpha,
+            max_alpha,
         })
     }
 
     /// A 1×1 texture of one colour.
     pub fn solid(rgba: [u8; 4]) -> TextureData {
-        TextureData { format: wgpu::TextureFormat::Rgba8Unorm, width: 1, height: 1, mips: vec![rgba.to_vec()], alpha: AlphaUse::None }
+        TextureData { format: wgpu::TextureFormat::Rgba8Unorm, width: 1, height: 1, mips: vec![rgba.to_vec()], alpha: AlphaUse::None, max_alpha: rgba[3] }
     }
 
     /// The texture's average colour (over its full-size level), for RGBA data.
@@ -135,10 +139,14 @@ fn downsample(src: &Image) -> Image {
     Image { width: w, height: h, rgba }
 }
 
-fn alpha_use(image: &Image) -> AlphaUse {
+fn alpha_use(image: &Image) -> (AlphaUse, u8) {
     let (mut partial, mut transparent, mut total) = (0usize, 0usize, 0usize);
-    for a in image.rgba.iter().skip(3).step_by(4) {
+    let mut max_alpha = 0u8;
+    for &a in image.rgba.iter().skip(3).step_by(4) {
         total += 1;
+        if a > max_alpha {
+            max_alpha = a;
+        }
         match a {
             255 => {}
             0..=15 => transparent += 1,
@@ -146,14 +154,15 @@ fn alpha_use(image: &Image) -> AlphaUse {
             _ => partial += 1,
         }
     }
-    if partial == 0 && transparent == 0 {
+    let use_kind = if partial == 0 && transparent == 0 {
         AlphaUse::None
     } else if partial * 10 < total.max(1) {
         // edges of cut-outs are partly transparent too; mostly hard alpha means cut-out
         AlphaUse::Cutout
     } else {
         AlphaUse::Blend
-    }
+    };
+    (use_kind, max_alpha)
 }
 
 #[cfg(test)]

@@ -1154,6 +1154,7 @@ fn zdm_conditions_hands_point_and_climbing_stick_work() {
         ai_type: 0,
         mover: Some(0),
         spo: None,
+        actor: None,
     });
     w.actors[0].motion.report.wall = Some(Touch {
         point: Vec3::ZERO,
@@ -1163,6 +1164,7 @@ fn zdm_conditions_hands_point_and_climbing_stick_work() {
         ai_type: 0,
         mover: None,
         spo: None,
+        actor: None,
     });
     w.actors[0].motion.report.ceiling = Some(Touch {
         point: Vec3::ZERO,
@@ -1172,6 +1174,7 @@ fn zdm_conditions_hands_point_and_climbing_stick_work() {
         ai_type: 0,
         mover: None,
         spo: None,
+        actor: None,
     });
     w.input.stick = [0.0, 1.0];
     ticks(&mut w, 1);

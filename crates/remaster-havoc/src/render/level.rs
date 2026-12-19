@@ -622,7 +622,26 @@ impl LevelSceneData {
                 } else {
                     None
                 };
+                let mat_ref = &out.materials[index];
+                // In `Rayman3.exe` (`0x47edf3` + `0x4977c8`), layer-0 `operation == 8`
+                // enables `D3DRS_ALPHATESTENABLE` with `D3DRS_ALPHAREF = 0xC0` (192)
+                // and disables alpha blending. Invisible scroll-carrier meshes such as
+                // `templeptz/ptz_sk8_special.gf` (alpha 101..125 < 192) discard 100%
+                // of their pixels in the original game and exist solely for `GetScrollSpeed`.
+                if mat_ref.layer0_op == 8 {
+                    let t0 = &out.textures[mat_ref.layers[0].texture];
+                    if t0.transparent && t0.data.max_alpha < 192 {
+                        continue;
+                    }
+                }
                 let diffuse = material.map_or([1.0; 4], |m| m.diffuse);
+                let ambient = material.map_or([0.0; 4], |m| m.ambient);
+                // In `Rayman3.exe` (`0x47f2ef` / `0x47dd58`), additive layer 0
+                // (`operation == 1`) sets `D3DTSS_COLOROP = D3DTOP_SELECTARG1`
+                // with `D3DTA_TEXTURE` (ignoring baked RLI RGB and RLI alpha == 0
+                // so neon highway rails, flowers, stars, and disco rings stay bright
+                // even when baked RLI is 0.01 or negative; fading comes from `blend_weights`).
+                let unlit_additive = mat_ref.layer0_op == 1 && mat_ref.bubble().is_none();
                 let layers: Vec<_> = material.map(|m| m.layers.iter().take(MAX_LAYERS).collect()).unwrap_or_default();
                 let start = out.vertices.len() as u32;
                 let mut center = Vec3::ZERO;
@@ -663,7 +682,16 @@ impl LevelSceneData {
                             let c = c[vi];
                             [soft(c[0]), soft(c[1]), soft(c[2]), c[3].clamp(0.0, 1.0)]
                         });
-                        let color = std::array::from_fn(|k| light[k] * diffuse[k]);
+                        let color = if unlit_additive {
+                            [1.0, 1.0, 1.0, diffuse[3]]
+                        } else {
+                            [
+                                (light[0] * diffuse[0]).max(ambient[0]),
+                                (light[1] * diffuse[1]).max(ambient[1]),
+                                (light[2] * diffuse[2]).max(ambient[2]),
+                                light[3] * diffuse[3],
+                            ]
+                        };
                         let mut uv = [[0.0; 2]; MAX_LAYERS];
                         let mut weights = [1.0; MAX_LAYERS];
                         for (k, layer) in layers.iter().enumerate() {
@@ -806,7 +834,16 @@ impl LevelSceneData {
                                     let wn = normal_mat * ln;
                                     let normal = if wn.length_squared() > 1e-8 { wn.normalize().into() } else { [0.0; 3] };
                                     let light = rcols.get(idx).copied().unwrap_or([1.0; 4]);
-                                    let color = std::array::from_fn(|k| light[k] * diffuse[k]);
+                                    let color = if unlit_additive {
+                            [1.0, 1.0, 1.0, diffuse[3]]
+                        } else {
+                            [
+                                (light[0] * diffuse[0]).max(ambient[0]),
+                                (light[1] * diffuse[1]).max(ambient[1]),
+                                (light[2] * diffuse[2]).max(ambient[2]),
+                                light[3] * diffuse[3],
+                            ]
+                        };
                                     out.vertices.push(Vertex {
                                         position,
                                         color,
@@ -844,6 +881,88 @@ impl LevelSceneData {
                         no_reflection: inst.no_reflection,
                         diamond_material: draw_diamond_mat,
                     });
+                    // Emit companion additive draws for 3+ layer materials (e.g.
+                    // `sk8_00` `node 241` & `sk8_20` `node 277` 3-layer warp/galaxy nebulae)
+                    // without inflating `Vertex` for the rest of the engine.
+                    if let Some(m) = material.filter(|m| m.layers.len() > MAX_LAYERS) {
+                        for extra_layer in &m.layers[MAX_LAYERS..] {
+                            if extra_layer.operation != 1 {
+                                continue;
+                            }
+                            let extra_tex = match TextureInfo::read(&level.memory, extra_layer.texture) {
+                                Ok(info) if !info.name.is_empty() => out.texture(&info, &mut texture_slots, resolve),
+                                _ => continue,
+                            };
+                            let [su, sv] = extra_layer.scroll_speed();
+                            let extra_mat = out.materials.len();
+                            out.materials.push(MaterialData {
+                                layers: vec![LayerData { texture: extra_tex, wrap: extra_layer.wrap(), scroll: [su * 60.0, -sv * 60.0] }],
+                                layer0_op: 1,
+                                operation: 0,
+                                additive: true,
+                                weighted: false,
+                                cull: false,
+                                animation: Vec::new(),
+                                skin_textures: Vec::new(),
+                                modern: None,
+                                receives_shadow: false,
+                                source: Some(m.at),
+                                sector_fog,
+                                glitch_wall: false,
+                            });
+                            let e_start = out.vertices.len() as u32;
+                            for (t, tri) in part.triangles.iter().enumerate() {
+                                for corner in corner_order {
+                                    let vi = tri[corner] as usize;
+                                    let position = transform_point(&inst.transform, mesh.vertices[vi]);
+                                    let uv0 = if !part.uv_maps.is_empty() {
+                                        let map = &part.uv_maps[extra_layer.uv_map as usize % part.uv_maps.len()];
+                                        let [u, v] = part.uvs[map[t][corner] as usize];
+                                        [u, 1.0 - v]
+                                    } else {
+                                        [0.0; 2]
+                                    };
+                                    let w0 = mesh
+                                        .blend_weights
+                                        .get(extra_layer.blend_index as usize)
+                                        .and_then(|w| w.as_ref())
+                                        .map_or(1.0, |w| w[vi]);
+                                    out.vertices.push(Vertex {
+                                        position,
+                                        color: [1.0, 1.0, 1.0, diffuse[3]],
+                                        uv0,
+                                        uv1: [0.0; 2],
+                                        weights: [w0, 1.0],
+                                        wind: [0.0; 4],
+                                        normal: [0.0; 3],
+                                    });
+                                }
+                            }
+                            let e_end = out.vertices.len() as u32;
+                            if e_end > e_start {
+                                mirrored.push(flipped);
+                                out.draws.push(DrawData {
+                                    vertices: e_start..e_end,
+                                    modern_vertices: None,
+                                    node: inst.node,
+                                    sector,
+                                    material: extra_mat,
+                                    center: (center / (end - start) as f32).into(),
+                                    lo: lo.into(),
+                                    hi: hi.into(),
+                                    plane: None,
+                                    initially_hidden,
+                                    double_sided: true,
+                                    is_flame: false,
+                                    is_cauldron_legacy: false,
+                                    modern_only: false,
+                                    reflection_only: is_flash30_refl,
+                                    no_reflection: inst.no_reflection,
+                                    diamond_material: None,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4003,8 +4122,12 @@ impl LevelScene {
         self.data.characters.sun_at(pos)
     }
 
-    pub fn shadows_enabled(&self) -> bool {
-        self.shadows_on
+    /// True when the outdoor directional world/foliage sun shadow cascade should
+    /// run: disabled on Teensie Highway (`sk8_*`) closed psychedelic tunnels so
+    /// tunnel ceilings never project dark sun shadow bands onto inner walls or
+    /// giant floating letters (`LOVE`), while characters still cast rail shadows.
+    pub fn world_shadows_enabled(&self) -> bool {
+        self.shadows_on && !self.data.level_name.starts_with("sk8_")
     }
 
     pub fn static_draw_slice(&self) -> &[GpuDraw] {
@@ -4552,6 +4675,15 @@ pub(crate) fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool)
     // than screen transparency.
     if m.layer0_op == 2 {
         return if first.transparent && first.data.alpha == AlphaUse::Cutout {
+            Blend::Cutout
+        } else {
+            Blend::Opaque
+        };
+    }
+    // In `Rayman3.exe` (`0x47edf3`), layer 0 `operation == 8` enables alpha test
+    // (`D3DRS_ALPHATESTENABLE = 1`) and disables alpha blending (`ALPHABLEND = 0`).
+    if m.layer0_op == 8 {
+        return if first.transparent && first.data.alpha != AlphaUse::None {
             Blend::Cutout
         } else {
             Blend::Opaque
@@ -5543,5 +5675,93 @@ mod tests {
             rayman_leap_pt,
             data.water_curtains
         );
+    }
+
+    #[test]
+    fn sk8_teensie_highway_rendering_culls_scroll_carriers_lights_rails_and_retains_disco_lights() {
+        let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from) else { return };
+        let modern = ModernMaterials::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modern").as_path());
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(tex) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(tex.mips) };
+                        }
+                    }
+                }
+            }
+            let alpha = if path.to_ascii_lowercase().contains("ptz_sk8_special") { 101 } else { 255 };
+            TextureLookup {
+                source: None,
+                images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, alpha] }]),
+            }
+        };
+
+        for (name, rail_tex, min_lights) in [
+            ("sk8_00", "sk8_wayd2", 12usize),
+            ("sk8_10", "sk8_way", 8usize),
+            ("sk8_20", "sk8_way", 15usize),
+        ] {
+            let level = r3_data::level::Level::load(&dir, name).unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+
+            // 1. `ptz_sk8_special.gf` (`op=8`, max_alpha < 192) must be culled (never rendered as dark navy slabs).
+            let special_draws = data.draws.iter().filter(|d| {
+                let m = &data.materials[d.material];
+                m.layers.first().is_some_and(|l| data.textures[l.texture].path.contains("ptz_sk8_special"))
+            }).count();
+            assert_eq!(special_draws, 0, "{name}: ptz_sk8_special.gf scroll-carrier slabs must be alpha-test culled");
+
+            // 2. Additive neon rails must emit full-bright [1,1,1] RGB (never 0.01 invisible rails).
+            let mut rail_verts = 0usize;
+            for d in &data.draws {
+                let m = &data.materials[d.material];
+                if m.layers.first().is_some_and(|l| data.textures[l.texture].path.contains(rail_tex)) {
+                    for v in &data.vertices[d.vertices.start as usize..d.vertices.end as usize] {
+                        rail_verts += 1;
+                        assert!(
+                            v.color[0] >= 0.99 && v.color[1] >= 0.99 && v.color[2] >= 0.99 && v.color[3] >= 0.99,
+                            "{name}: additive neon rail {rail_tex} must stay full bright, got {:?}",
+                            v.color
+                        );
+                    }
+                }
+            }
+            assert!(rail_verts > 0, "{name}: expected additive neon rail vertices for {rail_tex}");
+
+            // 3. Wide disco tunnel spherical lights (`far = 44..77`) must be retained.
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            let lights = LevelLights::new(&sectors);
+            assert!(
+                lights.lights.len() >= min_lights,
+                "{name}: expected at least {min_lights} disco lights, got {}",
+                lights.lights.len()
+            );
+
+            // 4. `sk8_00` 3-layer warp nebula (`node 241`) must emit its 3rd layer (`ptz_galaxy.gf`).
+            if name == "sk8_00" {
+                let has_galaxy = data.draws.iter().any(|d| {
+                    data.materials[d.material]
+                        .layers
+                        .iter()
+                        .any(|l| data.textures[l.texture].path.ends_with("ptz_galaxy.gf"))
+                });
+                assert!(has_galaxy, "sk8_00 must emit 3rd additive nebula layer ptz_galaxy.gf");
+                let has_flower = data.draws.iter().any(|d| {
+                    let m = &data.materials[d.material];
+                    m.layers.first().is_some_and(|l| data.textures[l.texture].path.contains("sk8_flower1"))
+                        && data.vertices[d.vertices.start as usize..d.vertices.end as usize]
+                            .iter()
+                            .any(|v| v.color[3] >= 0.99)
+                });
+                assert!(has_flower, "sk8_00 sk8_flower1 additive flowers must render with visible alpha");
+            }
+        }
     }
 }

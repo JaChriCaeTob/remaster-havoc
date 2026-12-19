@@ -243,7 +243,7 @@ impl ShadowMap {
         // 1. Fit & render static world + wind-swaying foliage cascade in Modern mode
         let world_focus = scene.shadow_focus(eye);
         let world_sun = scene.sun_at(world_focus);
-        let world_fit = if scene.modern() && scene.shadows_enabled() {
+        let world_fit = if scene.modern() && scene.world_shadows_enabled() {
             fit_world(world_focus, world_sun)
         } else {
             None
