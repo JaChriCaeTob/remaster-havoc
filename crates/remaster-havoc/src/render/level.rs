@@ -851,8 +851,13 @@ impl LevelSceneData {
                 }
                 if moves {
                     out.plant_triangles += part.triangles.len();
-                    let corners: Vec<(u16, Vec3)> =
-                        part.triangles.iter().flatten().zip(&out.vertices[start as usize..]).map(|(&vi, v)| (vi, Vec3::from(v.position))).collect();
+                    let corners: Vec<(u16, Vec3)> = part
+                        .triangles
+                        .iter()
+                        .flat_map(|tri| corner_order.into_iter().map(|c| tri[c]))
+                        .zip(&out.vertices[start as usize..])
+                        .map(|(vi, v)| (vi, Vec3::from(v.position)))
+                        .collect();
                     let hanging = out.materials[index].foliage().is_some_and(|f| f.hanging);
                     for (v, w) in out.vertices[start as usize..].iter_mut().zip(super::foliage::wind_data(&corners, hanging)) {
                         v.wind = w;

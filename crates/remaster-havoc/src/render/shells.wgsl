@@ -129,21 +129,27 @@ fn wind_push(xy: vec2<f32>, time: f32) -> vec2<f32> {
         return vec2<f32>(
             sin(time * 1.1 + xy.x * 0.14 + xy.y * 0.11),
             cos(time * 0.95 + xy.y * 0.12 - xy.x * 0.10),
-        ) * 0.07;
+        ) * 0.06;
     }
     let dir = camera.wind_steady.xy;
     let side = vec2<f32>(-dir.y, dir.x);
     let steady = camera.wind_steady.z;
     let turbulence = camera.wind_extra.x;
-    let along = dot(xy, dir);
-    let across = dot(xy, side);
-    let breeze = 0.68 + 0.64 * wind_noise2((xy - dir * time * 4.5) * 0.014);
-    let swell_phase = along * 0.085 - time * 1.35 + across * 0.025;
-    let swell = 0.94 + 0.28 * (sin(swell_phase) * 0.68 + sin(swell_phase * 1.73 + 1.4) * 0.32);
+    let travel = camera.wind_extra.yz;
+    let mean_angle = camera.wind_extra.w;
+    let md = vec2<f32>(cos(mean_angle), sin(mean_angle));
+    let ms = vec2<f32>(-md.y, md.x);
+    let q = xy - travel;
+    let along_q = dot(q, md);
+    let across_q = dot(q, ms);
+    let breeze = 0.74 + 0.52 * wind_noise2(q * 0.011);
+    let swell_a = sin(along_q * 0.085 + across_q * 0.022 - time * 0.65);
+    let swell_b = sin(along_q * 0.145 - across_q * 0.045 - time * 1.05 + 1.4);
+    let swell = 0.92 + 0.34 * (swell_a * 0.68 + swell_b * 0.32);
     var push = dir * (steady * breeze * swell);
-    let cross_wave = sin(across * 0.075 + along * 0.03 - time * 0.85) * 0.65
-        + sin(along * 0.055 - time * 0.52 + 2.1) * 0.35;
-    push += side * (cross_wave * steady * (0.08 + 0.22 * turbulence));
+    let cross_wave = sin(across_q * 0.065 + along_q * 0.025 - time * 0.52) * 0.65
+        + sin(along_q * 0.045 - time * 0.34 + 2.1) * 0.35;
+    push += side * (cross_wave * steady * (0.05 + 0.14 * turbulence));
     for (var i = 0; i < 8; i = i + 1) {
         let a = camera.wind_gusts[i * 2];
         if (a.z <= 0.0) {
@@ -154,15 +160,14 @@ fn wind_push(xy: vec2<f32>, time: f32) -> vec2<f32> {
         let gside = vec2<f32>(-gdir.y, gdir.x);
         let d = xy - a.xy;
         let u = -dot(d, gdir) / max(b.x, 0.1);
+        if (u <= -0.50 || u >= 6.0) {
+            continue;
+        }
         let c = dot(d, gside) / max(b.y, 0.1);
-        let rag = 0.65 + 0.55 * wind_noise2(vec2<f32>(c * 1.8 + b.z, b.z * 0.7));
+        let rag = 0.80 + 0.32 * wind_noise2(vec2<f32>(c * 0.9 + b.z, b.z * 0.7));
         let across_env = exp(-c * c) * rag;
-        let qa = u / 0.14;
-        let ahead = 0.16 * exp(-qa * qa);
-        let rise = (1.0 - exp(-max(u, 0.0) / 0.09)) * exp(-max(u, 0.0) / 0.55);
-        let qr = (u - 0.95) / 0.34;
-        let rebound = -0.28 * exp(-qr * qr);
-        let profile = select(ahead, rise + rebound, u >= 0.0);
+        let s = clamp((u + 0.50) / 0.28, 0.0, 24.0);
+        let profile = (s * s * s / 27.0) * exp(3.0 - s);
         push += gdir * (a.z * across_env * profile);
     }
     return push / (1.0 + 0.55 * length(push));
@@ -232,10 +237,15 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
 
     if (!is_velvet && dist_fade > 0.001) {
         let wp = wind_push(v.position.xy, time);
+        let wp_mag = length(wp);
+        let mean_angle = camera.wind_extra.w;
+        let md = vec2<f32>(cos(mean_angle), sin(mean_angle));
+        let ms = vec2<f32>(-md.y, md.x);
+        let q = v.position.xy - camera.wind_extra.yz;
         let flutter = vec2<f32>(
-            sin(time * 1.75 + v.position.x * 0.55 + v.position.y * 0.42),
-            cos(time * 1.55 + v.position.y * 0.52 - v.position.x * 0.45),
-        ) * 0.024;
+            sin(dot(q, md) * 0.25 - time * 1.15),
+            cos(dot(q, ms) * 0.22 - time * 0.95),
+        ) * (0.015 * (0.20 + wp_mag));
         bend += (wp + flutter) * (sway * h * h * max_height * 1.65);
     }
 

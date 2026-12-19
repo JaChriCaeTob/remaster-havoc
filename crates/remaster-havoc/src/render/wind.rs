@@ -35,9 +35,9 @@ pub const MAX_GUSTS: usize = 8;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct WindUniform {
-    /// xy: wind direction (unit), z: steady strength 0..1, w: 1 when the wind blows
+    /// xy: smoothed live wind direction (unit), z: smoothed steady strength 0..1, w: 1 when the wind blows
     pub steady: [f32; 4],
-    /// x: turbulence 0..1
+    /// x: turbulence 0..1, yz: CPU-integrated wind advection travel (world units), w: constant mean wind angle (rad)
     pub extra: [f32; 4],
     /// Per gust two vectors. First: xy centre of the front, z amplitude, w the
     /// direction it travels in (radians). Second: x length (along its travel),
@@ -53,20 +53,30 @@ impl WindUniform {
     /// The wind at a point, matching `wind_at` in `level.wgsl`, `scatter.wgsl`,
     /// and `shells.wgsl` (keep all four in step): xy is the push, z how hard it
     /// blows. Plants, 3D grass tufts, shell grass, and cloth all move in unison.
+    ///
+    /// Uses constant per-level mean axes (`extra[3]`) and CPU-integrated smooth
+    /// advection (`extra[1..3]`) for all spatial phases — never `dot(p, live_dir)`
+    /// or `live_dir * time`, which would whip phases violently far from origin.
     pub fn at(&self, p: Vec2, time: f32) -> Vec3 {
         let dir = Vec2::new(self.steady[0], self.steady[1]);
         let side = Vec2::new(-dir.y, dir.x);
         let steady = self.steady[2];
         let turbulence = self.extra[0];
-        let along = p.dot(dir);
-        let across = p.dot(side);
-        let breeze = 0.68 + 0.64 * noise2((p - dir * time * 4.5) * 0.014);
-        let swell_phase = along * 0.085 - time * 1.35 + across * 0.025;
-        let swell = 0.94 + 0.28 * (swell_phase.sin() * 0.68 + (swell_phase * 1.73 + 1.4).sin() * 0.32);
+        let travel = Vec2::new(self.extra[1], self.extra[2]);
+        let mean_angle = self.extra[3];
+        let md = Vec2::new(mean_angle.cos(), mean_angle.sin());
+        let ms = Vec2::new(-md.y, md.x);
+        let q = p - travel;
+        let along_q = q.dot(md);
+        let across_q = q.dot(ms);
+        let breeze = 0.74 + 0.52 * noise2(q * 0.011);
+        let swell_a = (along_q * 0.085 + across_q * 0.022 - time * 0.65).sin();
+        let swell_b = (along_q * 0.145 - across_q * 0.045 - time * 1.05 + 1.4).sin();
+        let swell = 0.92 + 0.34 * (swell_a * 0.68 + swell_b * 0.32);
         let mut push = dir * (steady * breeze * swell);
-        let cross_wave = (across * 0.075 + along * 0.03 - time * 0.85).sin() * 0.65
-            + (along * 0.055 - time * 0.52 + 2.1).sin() * 0.35;
-        push += side * (cross_wave * steady * (0.08 + 0.22 * turbulence));
+        let cross_wave = (across_q * 0.065 + along_q * 0.025 - time * 0.52).sin() * 0.65
+            + (along_q * 0.045 - time * 0.34 + 2.1).sin() * 0.35;
+        push += side * (cross_wave * steady * (0.05 + 0.14 * turbulence));
         let mut blow = steady * breeze * swell;
         for pair in self.gusts.chunks_exact(2) {
             let (a, b) = (pair[0], pair[1]);
@@ -77,17 +87,19 @@ impl WindUniform {
             let gdir = Vec2::new(a[3].cos(), a[3].sin());
             let gside = Vec2::new(-gdir.y, gdir.x);
             let u = -d.dot(gdir) / b[0].max(0.1);
+            if u <= -0.50 || u >= 6.0 {
+                continue;
+            }
             let c = d.dot(gside) / b[1].max(0.1);
-            let rag = 0.65 + 0.55 * noise2(Vec2::new(c * 1.8 + b[2], b[2] * 0.7));
+            let rag = 0.80 + 0.32 * noise2(Vec2::new(c * 0.9 + b[2], b[2] * 0.7));
             let across_env = (-c * c).exp() * rag;
-            let qa = u / 0.14;
-            let ahead = 0.16 * (-qa * qa).exp();
-            let rise = (1.0 - (-u.max(0.0) / 0.09).exp()) * (-u.max(0.0) / 0.55).exp();
-            let qr = (u - 0.95) / 0.34;
-            let rebound = -0.28 * (-qr * qr).exp();
-            let profile = if u >= 0.0 { rise + rebound } else { ahead };
-            push += gdir * (a[2] * across_env * profile);
-            blow += a[2] * across_env * (ahead + rise);
+            // C^2-continuous asymmetric Erlang-3 gust pulse: zero value, slope,
+            // and curvature at u = -0.5; smooth peak of 1.0 at u = 0.34; long soft tail.
+            let s = ((u + 0.50) / 0.28).clamp(0.0, 24.0);
+            let profile = (s * s * s / 27.0) * (3.0 - s).exp();
+            let g = a[2] * across_env * profile;
+            push += gdir * g;
+            blow += g;
         }
         let soft = push / (1.0 + 0.55 * push.length());
         soft.extend(blow.clamp(0.0, 1.5))
@@ -131,11 +143,17 @@ struct Gust {
 pub struct Wind {
     climate: Climate,
     rng: Rng,
-    /// Direction in radians, and the direction it wanders around.
+    /// Two-pole smoothed live wind direction (C1 continuous, zero per-frame Brownian jitter).
+    angle_target: f32,
+    angle_mid: f32,
     angle: f32,
     mean_angle: f32,
-    /// Steady strength 0..1.
+    /// Two-pole smoothed steady strength 0..1.
+    strength_target: f32,
+    strength_mid: f32,
     strength: f32,
+    /// Smoothly integrated world-space breeze advection along live wind direction.
+    travel: Vec2,
     gusts: Vec<Gust>,
     next_gust: f32,
     /// Seconds since the start.
@@ -153,11 +171,17 @@ impl Wind {
     pub fn new(seed: u64, around: Vec3, climate: Climate) -> Wind {
         let mut rng = Rng(seed | 1);
         let mean_angle = rng.next_f32() * std::f32::consts::TAU;
+        let init_strength = climate.strength * (0.8 + 0.4 * rng.next_f32());
         let mut wind = Wind {
             climate,
+            angle_target: mean_angle,
+            angle_mid: mean_angle,
             angle: mean_angle,
             mean_angle,
-            strength: climate.strength * (0.8 + 0.4 * rng.next_f32()),
+            strength_target: init_strength,
+            strength_mid: init_strength,
+            strength: init_strength,
+            travel: Vec2::ZERO,
             gusts: Vec::new(),
             next_gust: 0.0,
             time: 0.0,
@@ -174,15 +198,25 @@ impl Wind {
         let dt = dt.min(0.25);
         self.time += dt;
         let Climate { strength: mean, turbulence } = self.climate;
-        // direction: wanders around its mean, a few degrees in steady wind,
-        // tens of degrees in turbulent wind
-        let pull = -(self.angle - self.mean_angle) / 70.0;
+        // Weather targets wander slowly via Ornstein-Uhlenbeck; a 2-pole low-pass
+        // filter smooths them into C1-continuous live angle & strength so foliage
+        // never suffers per-frame Brownian jitter.
+        let pull = -(self.angle_target - self.mean_angle) / 70.0;
         let wander = 0.02 + 0.11 * turbulence;
-        self.angle += (pull + wander * self.rng.normal() / dt.max(1e-3).sqrt()) * dt;
-        // strength: drifts around the level's strength, with lulls and stronger spells
-        let pull = (mean - self.strength) / 18.0;
+        self.angle_target += (pull + wander * self.rng.normal() / dt.max(1e-3).sqrt()) * dt;
+        let pull = (mean - self.strength_target) / 18.0;
         let drift = (0.01 + 0.05 * turbulence) * (0.5 + mean);
-        self.strength = (self.strength + (pull + drift * self.rng.normal() / dt.max(1e-3).sqrt()) * dt).clamp(0.0, 1.0);
+        self.strength_target = (self.strength_target + (pull + drift * self.rng.normal() / dt.max(1e-3).sqrt()) * dt).clamp(0.0, 1.0);
+
+        let smooth_a = 1.0 - (-dt / 3.0).exp();
+        self.angle_mid += (self.angle_target - self.angle_mid) * smooth_a;
+        self.angle += (self.angle_mid - self.angle) * smooth_a;
+        let smooth_s = 1.0 - (-dt / 2.2).exp();
+        self.strength_mid += (self.strength_target - self.strength_mid) * smooth_s;
+        self.strength = (self.strength + (self.strength_mid - self.strength) * smooth_s).clamp(0.0, 1.0);
+
+        // Continuously integrate breeze advection along the live wind direction.
+        self.travel += self.direction() * (3.2 * dt);
 
         for g in &mut self.gusts {
             g.centre += Vec2::new(g.angle.cos(), g.angle.sin()) * g.speed * dt;
@@ -191,17 +225,17 @@ impl Wind {
         let around = around.truncate();
         self.gusts.retain(|g| g.travelled < GUST_RANGE && g.centre.distance(around) < GUST_RANGE * 1.2);
 
-        // new gusts: more often when it blows harder, never in a regular beat
+        // new gusts: broad coherent fronts rolling across the level, never choppy or frantic
         self.next_gust -= dt;
         if self.next_gust <= 0.0 {
             if self.gusts.len() < MAX_GUSTS {
                 let strong = self.rng.next_f32().powf(1.6);
-                let distance = UPWIND * (0.4 + 0.6 * self.rng.next_f32());
-                let g = self.make_gust(around, distance, 0.45 + 0.55 * strong);
+                let distance = UPWIND * (0.45 + 0.55 * self.rng.next_f32());
+                let g = self.make_gust(around, distance, 0.35 + 0.48 * strong);
                 self.gusts.push(g);
             }
             // turbulent wind throws gusts more often
-            let wait = (1.2 + 5.5 * self.rng.next_f32() * (1.3 - self.strength)) * (1.3 - 0.6 * turbulence);
+            let wait = (2.6 + 6.5 * self.rng.next_f32() * (1.35 - self.strength)) * (1.3 - 0.45 * turbulence);
             self.next_gust = wait;
         }
     }
@@ -216,19 +250,19 @@ impl Wind {
     }
 
     fn make_gust(&mut self, around: Vec2, distance: f32, strength: f32) -> Gust {
-        // a gust mostly follows the wind, but turbulent wind throws them in other directions
-        let angle = self.angle + (self.rng.next_f32() - 0.5) * 1.8 * self.climate.turbulence;
+        // Keep gusts aligned closely with the prevailing wind so trees, bushes & grass sway in unison.
+        let angle = self.angle + (self.rng.next_f32() - 0.5) * 0.35 * self.climate.turbulence;
         let dir = Vec2::new(angle.cos(), angle.sin());
         let side = Vec2::new(-dir.y, dir.x);
-        let across = (self.rng.next_f32() - 0.5) * 380.0;
-        let speed = 16.0 + 26.0 * strength * (0.7 + 0.6 * self.rng.next_f32());
+        let across = (self.rng.next_f32() - 0.5) * 320.0;
+        let speed = 10.0 + 14.0 * strength * (0.8 + 0.4 * self.rng.next_f32());
         Gust {
             centre: around - dir * distance + side * across,
             angle,
             speed,
-            amplitude: strength * (0.7 + 0.6 * self.strength),
-            length: 45.0 + 80.0 * self.rng.next_f32(),
-            width: 35.0 + 70.0 * self.rng.next_f32(),
+            amplitude: strength * (0.55 + 0.50 * self.strength),
+            length: 70.0 + 95.0 * self.rng.next_f32(),
+            width: 65.0 + 95.0 * self.rng.next_f32(),
             seed: self.rng.next_f32() * 100.0,
             travelled: 0.0,
         }
@@ -244,9 +278,13 @@ impl Wind {
         // no wind in a level with strength 0 (indoors, caves, machines)
         let blows = self.blows();
         u.steady = [dir.x, dir.y, if blows { self.strength } else { 0.0 }, blows as u32 as f32];
-        u.extra = [self.climate.turbulence, 0.0, 0.0, 0.0];
+        u.extra = [self.climate.turbulence, self.travel.x, self.travel.y, self.mean_angle];
         for (i, g) in self.gusts.iter().enumerate() {
-            u.gusts[i * 2] = [g.centre.x, g.centre.y, g.amplitude, g.angle];
+            // Smooth fade-in and fade-out over the gust's life so gusts never pop when spawning or expiring.
+            let fade_in = (g.travelled / 75.0).clamp(0.0, 1.0);
+            let fade_out = ((GUST_RANGE - g.travelled) / 110.0).clamp(0.0, 1.0);
+            let env = fade_in * fade_in * (3.0 - 2.0 * fade_in) * fade_out * fade_out * (3.0 - 2.0 * fade_out);
+            u.gusts[i * 2] = [g.centre.x, g.centre.y, g.amplitude * env, g.angle];
             u.gusts[i * 2 + 1] = [g.length, g.width, g.seed, 0.0];
         }
         u
@@ -397,5 +435,43 @@ mod tests {
     #[test]
     fn the_uniform_has_the_layout_the_shader_expects() {
         assert_eq!(std::mem::size_of::<WindUniform>(), 32 + 16 * 2 * MAX_GUSTS);
+    }
+
+    #[test]
+    fn wind_stays_silky_smooth_far_from_origin_and_at_large_time() {
+        // Regression test: in levels like `wood_11` (p ~ (900, -450)) or after
+        // minutes of play (t = 300s), Brownian angle noise and the old discontinuous
+        // u=0 gust step used to whip plant phases and snap leaves wildly on single frames.
+        let p = Vec2::new(900.0, -450.0);
+        let mut w = Wind::new(seed_of("wood_11"), p.extend(1000.0), Climate { strength: 0.35, turbulence: 0.65 });
+        // Also drive a strong gust straight through `p` so its entire leading edge & peak are tested.
+        w.gust_now(p.extend(1000.0));
+        let dt = 1.0 / 60.0;
+        let mut t = 300.0f32;
+        let mut prev2 = w.uniform().at(p, t).truncate();
+        w.update(dt, p.extend(1000.0));
+        t += dt;
+        let mut prev1 = w.uniform().at(p, t).truncate();
+        let mut max_step = (prev1 - prev2).length();
+        let mut max_jerk = 0.0f32;
+        for _ in 0..900 {
+            w.update(dt, p.extend(1000.0));
+            t += dt;
+            let cur = w.uniform().at(p, t).truncate();
+            let step = (cur - prev1).length();
+            let accel = ((cur - prev1) - (prev1 - prev2)).length();
+            max_step = max_step.max(step);
+            max_jerk = max_jerk.max(accel);
+            prev2 = prev1;
+            prev1 = cur;
+        }
+        assert!(
+            max_step < 0.008,
+            "wind push at far world coords must vary smoothly frame-to-frame (max 60fps step = {max_step:.5})"
+        );
+        assert!(
+            max_jerk < 0.001,
+            "wind push must be C^1-smooth with zero gust-edge snaps (max 60fps 2nd diff = {max_jerk:.5})"
+        );
     }
 }

@@ -38,16 +38,20 @@ struct VertexOut {
 @vertex
 fn vs_shadow(v: VertexIn) -> VertexOut {
     var pos = v.position;
-    // Live breeze sway on overhead tree canopies & foliage casting dappled sun shadows
+    // Smooth wind-aligned sway on overhead tree canopies & foliage casting dappled sun shadows
+    // (matches `level.wgsl::wind_offset` without per-card seed shear or phase-whip).
     if (light.params.w > 0.5 && material.wind.x > 0.0 && v.wind.x > 0.001) {
         let t = light.params.z;
-        let phase = v.wind.z * 91.7 + pos.x * 0.17 + pos.y * 0.13;
-        let sway = sin(t * 1.35 + phase) * 0.65 + sin(t * 2.55 + phase * 1.4) * 0.35;
-        let amp = abs(v.wind.y) * v.wind.x * material.wind.x * 0.24;
+        let wxy = light.params.xy;
+        let strength = length(wxy);
+        let dir = select(vec2<f32>(1.0, 0.0), wxy / strength, strength > 1e-4);
+        let swell = 0.92 + 0.30 * sin(pos.x * 0.075 + pos.y * 0.055 - t * 0.90);
+        let bend_t = pow(clamp(v.wind.x, 0.0, 1.0), 1.65);
+        let lever = min(abs(v.wind.y), 5.8);
+        let theta = min(strength * swell * material.wind.x * 0.44 * bend_t, 0.70);
         pos += vec3<f32>(
-            (light.params.x + 0.35) * sway * amp,
-            (light.params.y + 0.20) * sway * amp,
-            0.0,
+            dir * (lever * sin(theta)),
+            select(lever, -lever, v.wind.y < 0.0) * (cos(theta) - 1.0),
         );
     }
     var out: VertexOut;

@@ -117,15 +117,21 @@ fn wind_at(p: vec2<f32>, time: f32) -> vec3<f32> {
     let side = vec2<f32>(-dir.y, dir.x);
     let steady = camera.wind_steady.z;
     let turbulence = camera.wind_extra.x;
-    let along = dot(p, dir);
-    let across = dot(p, side);
-    let breeze = 0.68 + 0.64 * wind_noise2((p - dir * time * 4.5) * 0.014);
-    let swell_phase = along * 0.085 - time * 1.35 + across * 0.025;
-    let swell = 0.94 + 0.28 * (sin(swell_phase) * 0.68 + sin(swell_phase * 1.73 + 1.4) * 0.32);
+    let travel = camera.wind_extra.yz;
+    let mean_angle = camera.wind_extra.w;
+    let md = vec2<f32>(cos(mean_angle), sin(mean_angle));
+    let ms = vec2<f32>(-md.y, md.x);
+    let q = p - travel;
+    let along_q = dot(q, md);
+    let across_q = dot(q, ms);
+    let breeze = 0.74 + 0.52 * wind_noise2(q * 0.011);
+    let swell_a = sin(along_q * 0.085 + across_q * 0.022 - time * 0.65);
+    let swell_b = sin(along_q * 0.145 - across_q * 0.045 - time * 1.05 + 1.4);
+    let swell = 0.92 + 0.34 * (swell_a * 0.68 + swell_b * 0.32);
     var push = dir * (steady * breeze * swell);
-    let cross_wave = sin(across * 0.075 + along * 0.03 - time * 0.85) * 0.65
-        + sin(along * 0.055 - time * 0.52 + 2.1) * 0.35;
-    push += side * (cross_wave * steady * (0.08 + 0.22 * turbulence));
+    let cross_wave = sin(across_q * 0.065 + along_q * 0.025 - time * 0.52) * 0.65
+        + sin(along_q * 0.045 - time * 0.34 + 2.1) * 0.35;
+    push += side * (cross_wave * steady * (0.05 + 0.14 * turbulence));
     var blow = steady * breeze * swell;
     for (var gi = 0u; gi < 8u; gi++) {
         let a = camera.wind_gusts[gi * 2u];
@@ -137,17 +143,17 @@ fn wind_at(p: vec2<f32>, time: f32) -> vec3<f32> {
         let gdir = vec2<f32>(cos(a.w), sin(a.w));
         let gside = vec2<f32>(-gdir.y, gdir.x);
         let u = -dot(d, gdir) / max(b.x, 0.1);
+        if (u <= -0.50 || u >= 6.0) {
+            continue;
+        }
         let c = dot(d, gside) / max(b.y, 0.1);
-        let rag = 0.65 + 0.55 * wind_noise2(vec2<f32>(c * 1.8 + b.z, b.z * 0.7));
+        let rag = 0.80 + 0.32 * wind_noise2(vec2<f32>(c * 0.9 + b.z, b.z * 0.7));
         let across_env = exp(-c * c) * rag;
-        let qa = u / 0.14;
-        let ahead = 0.16 * exp(-qa * qa);
-        let rise = (1.0 - exp(-max(u, 0.0) / 0.09)) * exp(-max(u, 0.0) / 0.55);
-        let qr = (u - 0.95) / 0.34;
-        let rebound = -0.28 * exp(-qr * qr);
-        let profile = select(ahead, rise + rebound, u >= 0.0);
-        push += gdir * (a.z * across_env * profile);
-        blow += a.z * across_env * (ahead + rise);
+        let s = clamp((u + 0.50) / 0.28, 0.0, 24.0);
+        let profile = (s * s * s / 27.0) * exp(3.0 - s);
+        let g = a.z * across_env * profile;
+        push += gdir * g;
+        blow += g;
     }
     let soft = push / (1.0 + 0.55 * length(push));
     return vec3<f32>(soft, clamp(blow, 0.0, 1.5));
@@ -191,9 +197,13 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VertexOut {
             let w = wind_at(anchor.xy, t);
             let dir = camera.wind_steady.xy;
             let side = vec2<f32>(-dir.y, dir.x);
-            let micro = sin(t * 1.85 + phase * 0.45 + dot(anchor.xy, dir) * 0.12) * 0.045;
-            let micro_side = cos(t * 1.45 + phase * 0.65) * 0.025;
-            push_xy = w.xy * 0.88 + (dir * micro + side * micro_side) * (0.25 + w.z);
+            let mean_angle = camera.wind_extra.w;
+            let md = vec2<f32>(cos(mean_angle), sin(mean_angle));
+            let ms = vec2<f32>(-md.y, md.x);
+            let q = anchor.xy - camera.wind_extra.yz;
+            let micro = sin(dot(q, md) * 0.12 - t * 0.95 + phase * 0.35) * 0.024;
+            let micro_side = cos(dot(q, ms) * 0.10 - t * 0.78 + phase * 0.45) * 0.015;
+            push_xy = w.xy * 0.82 + (dir * micro + side * micro_side) * (0.14 + w.z * 0.55);
         } else {
             let calm_sway = sin(t * 1.15 + phase + anchor.x * 0.14 + anchor.y * 0.11) * 0.06;
             push_xy = vec2<f32>(0.85, 0.52) * calm_sway;

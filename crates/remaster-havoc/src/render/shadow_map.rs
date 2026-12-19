@@ -25,10 +25,9 @@ pub struct ShadowMap {
     receive_groups: [wgpu::BindGroup; 2],
     casters: Casters,
     /// Cached scene ID & world shadow cascade matrix so static world depth only
-    /// re-renders when the texel-snapped cascade moves or on alternating wind frames.
+    /// re-renders when the texel-snapped cascade moves or wind sways foliage.
     last_world_scene: u64,
     last_world_vp: [[f32; 4]; 4],
-    world_tick: u32,
 }
 
 /// The pipelines that draw casters into a depth map (the sun's and the
@@ -225,7 +224,6 @@ impl ShadowMap {
             casters,
             last_world_scene: 0,
             last_world_vp: [[0.0; 4]; 4],
-            world_tick: 0,
         }
     }
 
@@ -254,13 +252,13 @@ impl ShadowMap {
             if uniform.params[0] <= 0.0 {
                 uniform.sun = [world_sun.travel.x, world_sun.travel.y, world_sun.travel.z, w_params[3]];
             }
-            self.world_tick = self.world_tick.wrapping_add(1);
             let scene_id = scene.lights.id;
             let wind_active = camera.wind.steady[3] > 0.5;
             let moved = scene_id != self.last_world_scene || w_vp != self.last_world_vp;
-            // Re-render immediately whenever the level or snapped cascade box moves,
-            // and every 2nd frame when wind sways overhead canopies (~60-80 Hz smooth).
-            if moved || (wind_active && (self.world_tick & 1) == 0) {
+            // Re-render whenever the level or snapped cascade box moves, and smoothly
+            // every frame when wind sways overhead canopies so foliage shadows never
+            // stutter at half frame rate relative to the swaying leaves.
+            if moved || wind_active {
                 self.last_world_scene = scene_id;
                 self.last_world_vp = w_vp;
                 let pass_u = WorldShadowPassUniform {
