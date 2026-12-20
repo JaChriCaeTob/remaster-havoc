@@ -6472,8 +6472,8 @@ mod tests {
 
         for (name, rail_tex, min_lights) in [
             ("sk8_00", "sk8_wayd2", 12usize),
-            ("sk8_10", "sk8_way", 8usize),
-            ("sk8_20", "sk8_way", 15usize),
+            ("sk8_10", "sk8_way", 6usize),  // 6 unique far<=80 disco lights (deduplicated across sectors)
+            ("sk8_20", "sk8_way", 13usize), // 13 unique far<=80 disco lights (deduplicated across sectors)
         ] {
             let level = r3_data::level::Level::load(&dir, name).unwrap();
             let geo = StaticGeometry::read(&level).unwrap();

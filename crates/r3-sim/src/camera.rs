@@ -19,6 +19,15 @@ use glam::{Mat3, Mat4, Vec3};
 use crate::value::Value;
 use crate::world::{ActorId, World};
 
+/// Current player-visible phase of an active Shock Rocket (`YAM_Poing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShockRocketState {
+    /// Crosshair aiming mode (`YAM_Poing.rule[6]`) before launch.
+    Aiming,
+    /// In-flight steering (`YAM_Poing.rule[4]`), with whether speed boost is currently active.
+    Flying { boosting: bool },
+}
+
 /// One layer of camera constants (0 = persistent base, 1 = working frame).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CameraParams {
@@ -242,6 +251,34 @@ impl World {
                     self.camera.mode = 0;
                 }
             }
+        }
+    }
+
+    /// Returns the active Shock Rocket's player-facing phase (`Aiming` or `Flying`), if any.
+    pub fn shock_rocket_state(&self) -> Option<ShockRocketState> {
+        let rid = self.shock_rocket_actor()?;
+        let rule_idx = self.actors[rid]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| self.ai.behavior_ref(r))
+            .filter(|b| !b.reflex)
+            .map(|b| b.index);
+        match rule_idx {
+            Some(6) => Some(ShockRocketState::Aiming),
+            Some(4) => {
+                let shoot_held = self.input.pad_buttons.contains(&15) || self.input.mouse_buttons.contains(&0);
+                let launch_ms = self.actors[rid]
+                    .mind
+                    .as_ref()
+                    .and_then(|m| m.vars.get(17))
+                    .map_or(0, Value::int)
+                    .max(0) as u32;
+                let elapsed_ms = self.clock.time_ms.saturating_sub(launch_ms);
+                let boosting = shoot_held && (self.shock_rocket_boost_armed || elapsed_ms >= 160);
+                Some(ShockRocketState::Flying { boosting })
+            }
+            _ => None,
         }
     }
 

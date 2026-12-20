@@ -1564,6 +1564,47 @@ impl LevelView {
             top.extend(lines.into_iter().map(|l| (painter.layout_no_wrap(l, body(14.0), LILAC), 2.0)));
             panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 64.0), top);
         }
+        if let Some(rocket_state) = scene.world().and_then(|w| w.shock_rocket_state()) {
+            let ps = pad.kind == ControllerKind::PlayStation;
+            let btn = if self.using_gamepad {
+                if ps { "Square" } else { "X" }
+            } else {
+                "Left Click"
+            };
+            let (tag, detail, active) = match rocket_state {
+                r3_sim::ShockRocketState::Aiming => (
+                    "SHOCK ROCKET",
+                    format!("{btn} Fire  ·  Hold {btn} in flight to Boost"),
+                    false,
+                ),
+                r3_sim::ShockRocketState::Flying { boosting: false } => (
+                    "ROCKET BOOST",
+                    format!("Hold {btn} to fly faster"),
+                    false,
+                ),
+                r3_sim::ShockRocketState::Flying { boosting: true } => (
+                    "BOOSTING",
+                    format!("Hold {btn}  ·  1.85× Rocket Speed"),
+                    true,
+                ),
+            };
+            let tag_g = painter.layout_no_wrap(tag.to_owned(), semibold(15.0), if active { NIGHT } else { ACCENT });
+            let det_g = painter.layout_no_wrap(detail, semibold(15.0), if active { NIGHT } else { MIST });
+            let tag_size = tag_g.size();
+            let det_size = det_g.size();
+            let gap = 14.0;
+            let total_w = tag_size.x + gap + det_size.x;
+            let total_h = tag_size.y.max(det_size.y);
+            let center = egui::pos2(screen.center().x, screen.max.y - 72.0);
+            let inner = egui::Rect::from_center_size(center, egui::vec2(total_w, total_h));
+            let pill = inner.expand2(egui::vec2(18.0, 8.0));
+            let fill = if active { ACCENT.gamma_multiply(0.94) } else { NIGHT.gamma_multiply(0.84) };
+            let stroke_col = if active { MIST.gamma_multiply(0.90) } else { ACCENT.gamma_multiply(0.82) };
+            painter.rect_filled(pill, 10.0, fill);
+            painter.rect_stroke(pill, 10.0, egui::Stroke::new(1.5, stroke_col), egui::StrokeKind::Inside);
+            painter.galley(egui::pos2(inner.min.x, center.y - tag_size.y * 0.5), tag_g, MIST);
+            painter.galley(egui::pos2(inner.min.x + tag_size.x + gap, center.y - det_size.y * 0.5), det_g, MIST);
+        }
         if !cinemascope {
             let pad_margin = 14.0;
             let ps = pad.kind == ControllerKind::PlayStation;
@@ -2314,11 +2355,12 @@ impl LevelView {
                                         ui.add_space(6.0);
                                         let ps = pad.kind == ControllerKind::PlayStation
                                             || controller_name.is_some_and(|n| ControllerKind::from_name(n) == ControllerKind::PlayStation);
-                                        let binds: [(&str, &str, &str); 15] = if ps {
+                                        let binds: [(&str, &str, &str); 16] = if ps {
                                             [
                                                 ("Move / Walk / Sneak", "Left Stick (tilt to sneak)", "W A S D · Alt sneak"),
                                                 ("Camera (non-inverted)", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
                                                 ("Shock Rocket (non-inverted)", "Left or Right Stick", "Mouse / W A S D"),
+                                                ("Shock Rocket Boost", "Square (Hold in flight)", "Left Click (Hold in flight)"),
                                                 ("Jump / Helicopter", "Cross", "Space"),
                                                 ("Shoot / Charge Fist", "Square", "Left Click / K"),
                                                 ("Strafe / Lock-on / Align", "R1 / R2", "Right Click / Shift"),
@@ -2337,6 +2379,7 @@ impl LevelView {
                                                 ("Move / Walk / Sneak", "Left Stick (tilt to sneak)", "W A S D · Alt sneak"),
                                                 ("Camera (non-inverted)", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
                                                 ("Shock Rocket (non-inverted)", "Left or Right Stick", "Mouse / W A S D"),
+                                                ("Shock Rocket Boost", "X / Square (Hold in flight)", "Left Click (Hold in flight)"),
                                                 ("Jump / Helicopter", "A / Cross", "Space"),
                                                 ("Shoot / Charge Fist", "X / Square", "Left Click / K"),
                                                 ("Strafe / Lock-on / Align", "RB / RT (R1 / R2)", "Right Click / Shift"),

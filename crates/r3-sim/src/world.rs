@@ -746,7 +746,7 @@ pub struct World {
     tony_hawk_actor: Option<ActorId>,
     /// True once the Shock Rocket launch click has been released (so re-pressing
     /// Left Click / Square / X immediately engages speed boost in flight).
-    shock_rocket_boost_armed: bool,
+    pub(crate) shock_rocket_boost_armed: bool,
     /// Live viewer camera `(position, forward)` pushed by the renderer each frame so
     /// `NOT_ON_SCREEN` (custom bit 12) matches what the player actually sees on screen
     /// in orbit, scripted, first-person, and free-camera modes.

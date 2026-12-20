@@ -121,13 +121,21 @@ pub struct LevelLights {
 
 impl LevelLights {
     pub fn new(sectors: &[Sector]) -> LevelLights {
-        let mut lights = Vec::new();
+        let mut lights: Vec<GpuLight> = Vec::new();
+        let mut by_ptr: HashMap<r3_data::level::memory::Ptr, usize> = HashMap::new();
         let mut too_far = 0;
         for s in sectors {
+            // Skip virtual graphic/sky backdrop sectors (they duplicate real-room
+            // lights, e.g. 82/83 duplicates in `Flash_20` sector 4 & 434 in `Wood_10`).
+            if s.is_virtual {
+                continue;
+            }
             let (lo, hi) = (Vec3::from(s.border.0), Vec3::from(s.border.1));
             if !lo.cmple(hi).all() {
                 continue;
             }
+            // the sector's box is only roughly the room: a unit more
+            let (s_lo, s_hi) = (lo - Vec3::ONE, hi + Vec3::ONE);
             for l in &s.lights {
                 if !matches!(l.kind, LightKind::Spherical | LightKind::Hotspot | LightKind::Other(7)) {
                     continue;
@@ -142,14 +150,28 @@ impl LevelLights {
                     too_far += 1;
                     continue;
                 }
+                // Deduplicate CPA lights shared across adjacent real sectors by unioning
+                // their sector boxes so overlapping doorways are never double-lit.
+                if let Some(&idx) = by_ptr.get(&l.at) {
+                    let g = &mut lights[idx];
+                    g.lo_intensity[0] = g.lo_intensity[0].min(s_lo.x);
+                    g.lo_intensity[1] = g.lo_intensity[1].min(s_lo.y);
+                    g.lo_intensity[2] = g.lo_intensity[2].min(s_lo.z);
+                    if l.on {
+                        g.lo_intensity[3] = 1.0;
+                    }
+                    g.hi[0] = g.hi[0].max(s_hi.x);
+                    g.hi[1] = g.hi[1].max(s_hi.y);
+                    g.hi[2] = g.hi[2].max(s_hi.z);
+                    continue;
+                }
                 let p = l.transform.position();
-                // the sector's box is only roughly the room: a unit more
-                let (lo, hi) = (lo - Vec3::ONE, hi + Vec3::ONE);
+                by_ptr.insert(l.at, lights.len());
                 lights.push(GpuLight {
                     position_near: [p[0], p[1], p[2], l.near.max(0.0)],
                     color_far: [color.x, color.y, color.z, far],
-                    lo_intensity: [lo.x, lo.y, lo.z, if l.on { 1.0 } else { 0.0 }],
-                    hi: [hi.x, hi.y, hi.z, 0.0],
+                    lo_intensity: [s_lo.x, s_lo.y, s_lo.z, if l.on { 1.0 } else { 0.0 }],
+                    hi: [s_hi.x, s_hi.y, s_hi.z, 0.0],
                 });
             }
         }
@@ -530,5 +552,32 @@ mod tests {
             worst.cells = worst.cells.max(s.cells);
         }
         eprintln!("most cells {}, most entries {}", worst.cells, worst.entries);
+    }
+
+    #[test]
+    fn flash_20_excludes_virtual_sector_duplicates_and_keeps_tower_room_bright() {
+        let Some(dir) = std::env::var_os("R3_DATA").map(std::path::PathBuf::from).or_else(r3_data::install::guess).and_then(|d| r3_data::install::data_dir(&d)) else {
+            return;
+        };
+        let level = r3_data::level::Level::load(&dir, "Flash_20").unwrap();
+        let sectors = Sector::read_all(&level.memory, &level.scene).unwrap();
+        let ll = LevelLights::new(&sectors);
+        let raw_point_lights: usize = sectors
+            .iter()
+            .flat_map(|s| &s.lights)
+            .filter(|l| matches!(l.kind, LightKind::Spherical | LightKind::Hotspot | LightKind::Other(7)))
+            .count();
+        assert!(
+            ll.lights.len() + 80 < raw_point_lights,
+            "virtual/duplicate lights must be excluded in Flash_20 (deduped={}, raw={raw_point_lights})",
+            ll.lights.len()
+        );
+        let char_lighting = super::super::lighting::Lighting::new(&sectors);
+        let at_ray = char_lighting.at(Vec3::new(124.0, -201.0, -105.5));
+        let top = at_ray.shade(Vec3::new(124.0, -201.0, -105.5), Vec3::Z);
+        let side = at_ray.shade(Vec3::new(124.0, -201.0, -105.5), Vec3::X);
+        assert!(top.x > 0.85 && side.x > 0.25, "Flash_20 tower room must light Rayman properly (top={top:?}, side={side:?})");
+        let sun = super::super::lighting::sun_of(&at_ray);
+        assert!(sun.travel.z < -0.90, "Flash_20 tower room sun must shine downward from overhead key light (sun={:?})", sun.travel);
     }
 }

@@ -521,11 +521,12 @@ impl Menu {
                 ui.add_space(12.0);
                 let ps = pad_kind == ControllerKind::PlayStation
                     || controller_name.is_some_and(|n| ControllerKind::from_name(n) == ControllerKind::PlayStation);
-                let binds: [(&str, &str, &str); 12] = if ps {
+                let binds: [(&str, &str, &str); 13] = if ps {
                     [
                         ("Move / Sneak", "Left Stick (tilt lightly to sneak)", "W A S D · Alt sneak"),
                         ("Camera (no invert)", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
                         ("Shock Rocket (no invert)", "Left or Right Stick", "Mouse / W A S D"),
+                        ("Shock Rocket Boost", "Square (Hold in flight)", "Left Click (Hold in flight)"),
                         ("Jump / Helicopter", "Cross", "Space"),
                         ("Shoot / Charge Fist", "Square", "Left Click / K"),
                         ("Strafe / Lock-on / Align", "R1 / R2", "Right Click / Shift"),
@@ -541,6 +542,7 @@ impl Menu {
                         ("Move / Sneak", "Left Stick (tilt lightly to sneak)", "W A S D · Alt sneak"),
                         ("Camera (no invert)", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
                         ("Shock Rocket (no invert)", "Left or Right Stick", "Mouse / W A S D"),
+                        ("Shock Rocket Boost", "X / Square (Hold in flight)", "Left Click (Hold in flight)"),
                         ("Jump / Helicopter", "A / Cross", "Space"),
                         ("Shoot / Charge Fist", "X / Square", "Left Click / K"),
                         ("Strafe / Lock-on / Align", "RB / RT (R1 / R2)", "Right Click / Shift"),

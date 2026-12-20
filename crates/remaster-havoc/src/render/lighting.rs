@@ -92,8 +92,12 @@ impl SectorLights {
 /// character's shoes, this still produces a gently angled grounded shadow so
 /// characters always stay visually anchored to the terrain.
 pub fn sun_of(lit: &Lit) -> Sun {
+    // Only consider downward-shining parallel lights (`travels.z < -0.05`) as the
+    // shadow-casting sun; upward bounce fill lights (e.g. floor bounce `(0, 0, +1)`
+    // or `(0, -0.57, +0.82)` in `Flash_20`) must never cast inverted or grazing shadows.
     let strongest = lit.parallel[..lit.parallel_len]
         .iter()
+        .filter(|&&(travels, _)| travels.z < -0.05)
         .max_by(|a, b| a.1.element_sum().total_cmp(&b.1.element_sum()));
     let Some(&(mut travels, color)) = strongest else {
         return Sun::new(Vec3::new(-0.22, -0.18, -0.96), 0.42);
@@ -182,7 +186,11 @@ impl Lighting {
     pub fn new(sectors: &[Sector]) -> Lighting {
         let sectors = sectors
             .iter()
-            .filter(|s| s.border.0.iter().zip(&s.border.1).all(|(lo, hi)| lo <= hi))
+            // Virtual sectors are graphic/sky backdrop containers (never spatial
+            // gameplay rooms in CPA); excluding them matches `environment.rs` &
+            // `r3-sim` and prevents smaller overlapping virtual sectors (like
+            // `Flash_20` sector 4) from stealing room lighting from characters.
+            .filter(|s| !s.is_virtual && s.border.0.iter().zip(&s.border.1).all(|(lo, hi)| lo <= hi))
             .map(|s| {
                 let lo = Vec3::from(s.border.0);
                 let hi = Vec3::from(s.border.1);
@@ -473,5 +481,75 @@ mod tests {
         let top = lit.shade(Vec3::ZERO, Vec3::Z);
         let bottom = lit.shade(Vec3::ZERO, -Vec3::Z);
         assert!(top.z > bottom.z + 0.3, "character lighting must preserve crisp directional shading (top={top:?}, bottom={bottom:?})");
+    }
+
+    #[test]
+    fn virtual_sectors_never_steal_character_lighting_and_upward_bounce_is_not_sun() {
+        use r3_data::level::memory::{FileId, Ptr, Transform};
+        use r3_data::level::sector::Light;
+
+        let make_light = |kind: LightKind, color: [f32; 3], z_dir: [f32; 3], object_lighted: u8| Light {
+            at: Ptr { file: FileId::Lvl, offset: 0 },
+            on: true,
+            kind,
+            near: 0.0,
+            far: 0.0,
+            fog_blend_near: 0.0,
+            fog_blend_far: 0.0,
+            fog_infinite: 0.0,
+            transform: Transform {
+                kind: 0,
+                columns: [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [z_dir[0], z_dir[1], z_dir[2], 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                scale: [1.0, 1.0, 1.0, 1.0],
+            },
+            color: [color[0], color[1], color[2], 1.0],
+            paint_light: true,
+            object_lighted,
+            background_color: [0.0; 4],
+        };
+        let real_room = Sector {
+            node: 0,
+            lights: vec![
+                make_light(LightKind::Ambient, [0.20, 0.15, 0.20], [0.0, 0.0, 1.0], 0x02),
+                make_light(LightKind::Parallel, [1.12, 0.92, 1.04], [0.0, 0.0, -1.0], 0x02),
+                make_light(LightKind::Parallel, [0.40, 0.40, 0.40], [0.0, 0.0, 1.0], 0x02),
+            ],
+            graphic_sectors: vec![1],
+            collision_sectors: Vec::new(),
+            activity_sectors: Vec::new(),
+            sound_transitions: Vec::new(),
+            border: ([-60.0; 3], [60.0; 3]),
+            priority: 64,
+            is_virtual: false,
+        };
+        // Smaller overlapping virtual sector (mirrors `Flash_20` sector 4) must be ignored.
+        let virtual_overlay = Sector {
+            node: 1,
+            lights: vec![make_light(LightKind::Parallel, [0.27, 0.30, 0.23], [0.0, -0.57, 0.82], 0x02)],
+            graphic_sectors: Vec::new(),
+            collision_sectors: Vec::new(),
+            activity_sectors: Vec::new(),
+            sound_transitions: Vec::new(),
+            border: ([-50.0; 3], [50.0; 3]),
+            priority: 64,
+            is_virtual: true,
+        };
+        let lighting = Lighting::new(&[real_room, virtual_overlay]);
+        let l = lighting.at(Vec3::ZERO);
+        assert!(l.ambient.x > 0.24, "real room ambient must not be stolen by virtual sector (got {:?})", l.ambient);
+        let top = l.shade(Vec3::ZERO, Vec3::Z);
+        assert!(top.x > 0.95 && top.y > 0.85, "character top must receive real room key light (got {top:?})");
+        let s = sun_of(&l);
+        assert!(s.travel.z < -0.90, "sun must pick overhead key light, not upward bounce (got {:?})", s.travel);
+
+        // Even a sector with ONLY an upward floor-bounce parallel light must fall back to an overhead sun.
+        let bounce_only = lit(0.3, &[(Vec3::new(0.0, -0.57, 0.82), 0.8)], vec![]);
+        let s_bounce = sun_of(&bounce_only);
+        assert!(s_bounce.travel.z < -0.90, "upward bounce light must never cast horizon shadows (got {:?})", s_bounce.travel);
     }
 }
