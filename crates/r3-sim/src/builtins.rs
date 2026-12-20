@@ -301,7 +301,10 @@ impl World {
         match name {
             "GetTime" => Value::Int(self.clock.time_ms as i32),
             "GetElapsedTime" => Value::Int(self.clock.time_ms as i32 - arg(0).int()),
-            "GetDeltaT" => Value::Int(self.clock.delta_ms as i32),
+            // CPA's `GetDeltaT()` returns milliseconds as a Real (`f32`), so scripts
+            // like `FRG_SwitchPafAccu.rule[2]` (`Float_1 += GetDeltaT() / 100`) do
+            // float division instead of integer `16 / 100 == 0`.
+            "GetDeltaT" => Value::Float(self.clock.delta_ms as f32),
             "GetFrameLength" => Value::Float(1.0 / 60.0),
             "GetPersoAbsolutePosition" | "GetMyAbsolutePosition" => Value::Vector(self.actors[me].position()),
             // where a module (a channel of its animation, by id) is: Rayman's
@@ -675,6 +678,10 @@ impl World {
             }
             "LaunchAGO" => {
                 let kind = arg(0).int();
+                let pos = arg(1).vector();
+                let dir = arg(2).vector();
+                let mat = arg(3).ptr();
+                let val = arg(4).float();
                 // Lock-on reticle effects (`10005` outer ring, `10033` inner
                 // crosshair): Rayman's script also emits them for passive
                 // pre-targets (`Perso_152`). Gate to active strafe lock-on
@@ -686,8 +693,48 @@ impl World {
                 {
                     return Value::Void;
                 }
-                if !self.effects.launch(kind, arg(1).vector(), arg(2).vector(), arg(3).ptr(), arg(4).float()) {
+                // `Mic_mGenBonus` emits floating `sfx\ago_bonus.tga` (`4012`)
+                // indicators above enemies that drop a powerup can on death.
+                // Suppress the icon while the carrying enemy (`Perso_0`) is
+                // still unspawned/invisible (e.g. `PSY_YAM_M_CagouSnipeBase_checkpoint`
+                // parked hidden out of bounds in `mount_50` until `rule[11]` spawns it).
+                if kind == 4012
+                    && self.actors[me].model.as_deref() == Some("Mic_mGenBonus")
+                {
+                    let hidden_owner = self.actors[me]
+                        .mind
+                        .as_ref()
+                        .and_then(|m| m.vars.first())
+                        .and_then(|v| self.actor_of_value(v))
+                        .is_some_and(|owner| !self.actors[owner].visible());
+                    if hidden_owner {
+                        self.effects.alloc_handle();
+                        return Value::Void;
+                    }
+                }
+                // Track LockJaw electric shock materials (`YAM_Poing.macro[23]`) and
+                // emit crackling 3D electric lightning & sparks along the grappled
+                // chain whenever `Boolean_8` (active electric shock) is set.
+                let is_fist = self.actors[me].model.as_deref() == Some("YAM_Poing");
+                if is_fist {
+                    if kind == 50 && pos.length_squared() < 1e-4 && dir.length_squared() < 1e-4 && mat.is_some() {
+                        self.effects.lockjaw_lightning_mat = mat;
+                    } else if kind == 10017 && mat.is_some() {
+                        self.effects.lockjaw_spark_mat = mat;
+                    }
+                }
+                if !self.effects.launch(kind, pos, dir, mat, val) {
                     self.missing("Procedure", "LaunchAGO (other kinds)");
+                }
+                if is_fist && kind == 10999 && dir.length_squared() >= 1e-4 {
+                    let shocking = self.actors[me]
+                        .mind
+                        .as_ref()
+                        .and_then(|m| m.vars.get(8))
+                        .is_some_and(Value::truthy);
+                    if shocking {
+                        self.effects.emit_lockjaw_lightning(pos, dir, val < 0.0);
+                    }
                 }
             }
             "AGO_Kill" => self.effects.kill(arg(0).int()),
@@ -781,9 +828,23 @@ impl World {
             "FixePositionPerso" | "FixePositionPersoWithInterpol" => {
                 if let Some(a) = self.arg_actor(&args, 0) {
                     let prev_pos = self.actors[a].position();
-                    self.actors[a].set_position(arg(1).vector());
+                    let new_pos = arg(1).vector();
+                    self.actors[a].set_position(new_pos);
                     self.actors[a].speed = Vec3::ZERO;
                     self.actors[a].position_fixed = true;
+                    // Clear stale wall/ceiling/ground contacts on large teleports
+                    // (> 1.5u) so post-crash/post-cutscene transitions (e.g.
+                    // `Mic_mSnowSurf.rule[3]` -> `FixePositionPerso(+3u)` -> `rule[5]`)
+                    // never re-trigger on a wall from before the relocation.
+                    // Preserve contacts on small snaps (<= 1.5u) used by ladder
+                    // climbs/mantles (`FixePositionPerso`) and snowboard ground
+                    // snaps (`FixePositionPersoWithInterpol`).
+                    let moved_sq = prev_pos.distance_squared(new_pos);
+                    if moved_sq > 2.25 {
+                        self.actors[a].motion.report.wall = None;
+                        self.actors[a].motion.report.ceiling = None;
+                        self.actors[a].motion.report.ground = None;
+                    }
                     self.update_actor_sector(a, prev_pos);
                 }
             }

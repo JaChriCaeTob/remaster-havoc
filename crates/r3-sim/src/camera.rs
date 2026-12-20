@@ -610,6 +610,31 @@ impl World {
             .is_some_and(|a| self.actors[a].custom_bits & crate::world::custom_bits::NO_AI != 0)
     }
 
+    /// True when the player is freely controlling Rayman on foot and may enter
+    /// first-person look mode (via middle-click or scroll zoom-in). Disallowed
+    /// during cutscenes, Shock Rocket flight, vehicles/minigames (`Mic_mSnowSurf`,
+    /// `Mic_mRailsurf`, `Mic_mRayKart`, cannons, boats), or whenever Rayman is
+    /// hidden or input-locked (`NO_AI` / `NO_MECHANICS` / `UByte_4 > 0`).
+    pub fn can_first_person_look(&self) -> bool {
+        if self.is_camera_scripted() || self.shock_rocket_actor().is_some() {
+            return false;
+        }
+        let Some(a) = self.main_actor else { return false };
+        let actor = &self.actors[a];
+        if !actor.visible() {
+            return false;
+        }
+        let blocked_bits = crate::world::custom_bits::NO_AI | crate::world::custom_bits::NO_MECHANICS;
+        if actor.custom_bits & blocked_bits != 0 {
+            return false;
+        }
+        let locked = actor.mind.as_ref().and_then(|m| m.vars.get(4)).is_some_and(|v| v.int() > 0);
+        if locked {
+            return false;
+        }
+        true
+    }
+
     /// True when the current scripted camera is a cutscene (not active gameplay
     /// like Shock Rocket steering or a playable bossfight) and may offer the
     /// skip prompt.

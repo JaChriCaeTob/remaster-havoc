@@ -1352,15 +1352,16 @@ impl LevelView {
         };
         let is_scripted = scene.world().is_some_and(|w| w.is_camera_scripted());
         let is_shock_rocket = scene.world().is_some_and(|w| w.shock_rocket_actor().is_some());
+        let can_first_person = scene.world().is_some_and(|w| w.can_first_person_look());
         let is_skippable = scene.world().is_some_and(|w| w.is_cutscene_skippable());
         let is_credits = self.name.eq_ignore_ascii_case("staff");
         let was_fp = play.is_first_person();
-        play.update_look_button(keys.look, dt, facing, !is_scripted);
-        if play.is_first_person() && pad.east_pressed {
+        play.update_look_button(keys.look, dt, facing, can_first_person);
+        if play.is_first_person() && (pad.east_pressed || keys.jump || keys.shoot) {
             play.exit_first_person();
         }
         if wheel != 0.0 {
-            play.zoom(wheel, !is_scripted && !is_shock_rocket);
+            play.zoom(wheel, can_first_person);
         }
         let now_fp = play.is_first_person();
         if pad.connected {

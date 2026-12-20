@@ -6,7 +6,7 @@
 //! positions and texture coordinates separately. Static objects are placed in
 //! world space while building, so the whole level is one vertex buffer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -527,6 +527,8 @@ pub struct LevelSceneData {
     /// Synthetic unlit HDR additive material for freed Teensie 3D arcane lightning
     /// bolts, spiralling plasma streams, and conjuration halo rings (`LaunchAGO(2026/3500)`).
     pub teensie_magic_material: usize,
+    /// Alpha-blended torn-rubber flake material for popped balloons (`LaunchAGO(3500)`).
+    pub balloon_shred_material: usize,
     /// Volumetric 3D torch/brazier flames extracted from level fire IPOs.
     pub flames: Vec<super::flame::FlameInstance>,
     /// Static `look_at != 0` billboard IPOs oriented toward the camera per frame.
@@ -594,6 +596,7 @@ impl LevelSceneData {
             effect_materials: HashMap::new(),
             sorcerer_shield_material: 0,
             teensie_magic_material: 0,
+            balloon_shred_material: 0,
             flames: Vec::new(),
             static_billboards: Vec::new(),
             boiling_surfaces: Vec::new(),
@@ -724,6 +727,7 @@ impl LevelSceneData {
                             acid: false,
                             lava: false,
                             portal: true,
+                            glacier: false,
                         }));
                         out.materials.push(data);
                         out.materials.len() - 1
@@ -1006,7 +1010,7 @@ impl LevelSceneData {
                     if !initially_hidden
                         && !flipped
                         && plane.is_none()
-                        && m.water().is_some_and(|w| !w.lava && !w.acid && !w.portal)
+                        && m.water().is_some_and(|w| !w.lava && !w.acid && !w.portal && !w.glacier)
                         && (hi.z - lo.z) > 1.5
                     {
                         let mut tris = Vec::new();
@@ -1233,6 +1237,63 @@ impl LevelSceneData {
             sector_fog: SectorFogOverride::Inherit,
             glitch_wall: false,
         });
+        // Procedural 16x16 soft torn-rubber flake alpha texture for balloon pops (`LaunchAGO(3500)`):
+        // guarantees smooth alpha transparency with zero black square corners.
+        let shred_tex = {
+            let mut rgba = vec![0u8; 16 * 16 * 4];
+            for y in 0..16usize {
+                for x in 0..16usize {
+                    let fx = (x as f32 + 0.5) / 8.0 - 1.0;
+                    let fy = (y as f32 + 0.5) / 8.0 - 1.0;
+                    let ang = fy.atan2(fx);
+                    let r = (fx * fx + fy * fy).sqrt();
+                    // Slightly jagged torn-rubber silhouette inside the unit circle.
+                    let edge = 0.72 + 0.14 * (ang * 3.0 + 0.6).sin() + 0.08 * (ang * 5.0 - 0.4).cos();
+                    let a = ((edge - r) / 0.16).clamp(0.0, 1.0);
+                    let shade = (220.0 + 35.0 * (1.0 - r.min(1.0))).round() as u8;
+                    let i = (y * 16 + x) * 4;
+                    rgba[i] = shade;
+                    rgba[i + 1] = shade;
+                    rgba[i + 2] = shade;
+                    rgba[i + 3] = (a * 255.0).round() as u8;
+                }
+            }
+            let data = TextureData::from_images(vec![Image {
+                width: 16,
+                height: 16,
+                rgba,
+            }])
+            .expect("16x16 procedural balloon shred texture");
+            let idx = out.textures.len();
+            out.textures.push(TextureSlot {
+                data,
+                transparent: true,
+                light: false,
+                source: None,
+                path: "<procedural:balloon_shred>".into(),
+            });
+            idx
+        };
+        out.balloon_shred_material = out.materials.len();
+        out.materials.push(MaterialData {
+            layers: vec![LayerData {
+                texture: shred_tex,
+                wrap: Wrap { repeat_u: false, repeat_v: false, mirror_u: false, mirror_v: false },
+                scroll: [0.0; 2],
+            }],
+            layer0_op: 3,
+            operation: 0,
+            additive: false,
+            weighted: false,
+            cull: false,
+            animation: Vec::new(),
+            skin_textures: Vec::new(),
+            modern: None,
+            receives_shadow: false,
+            source: None,
+            sector_fog: SectorFogOverride::Inherit,
+            glitch_wall: false,
+        });
         out.build_custom_cauldrons(&legacy_cauldrons, &mut mirrored);
         // Merge co-located flat 2D portal layers (sparkle clouds + shootingstar
         // ribbons + rainbow crown) into one cohesive 3D volumetric portal instance.
@@ -1281,7 +1342,7 @@ impl LevelSceneData {
         let has_real_water = out
             .materials
             .iter()
-            .any(|m| m.water().is_some_and(|w| !w.lava && !(w.portal && w.waves < 0.01)));
+            .any(|m| m.water().is_some_and(|w| !w.lava && !w.glacier && !(w.portal && w.waves < 0.01)));
         if has_real_water {
             let drop_tex = out.textures.len();
             out.textures.push(TextureSlot {
@@ -1321,7 +1382,91 @@ impl LevelSceneData {
             out.sky_height_map = super::rain::SkyHeightMap::build(&out);
         }
         super::static_geo::refine_static_geometry(&mut out);
+        out.pin_deform_boundaries();
         out
+    }
+
+    /// Computes a watertight per-vertex snow deformation mask in `v.wind[3]`
+    /// (`0.0` = pinned seam/boundary vertex, `1.0` = interior deformable snow)
+    /// across ALL static draws so footprint & snowball vertex depression in
+    /// `level.wgsl` never tears open gaps along snow-to-ice, snow-to-wood,
+    /// snow-to-wall, or sector boundaries (e.g. `mount_50` ice cave floors).
+    fn pin_deform_boundaries(&mut self) {
+        let has_any_deform = self.draws.iter().any(|d| {
+            !d.is_flame
+                && !d.reflection_only
+                && self.materials[d.material].surface().is_some_and(|sf| sf.deform > 0.01)
+        });
+        if !has_any_deform {
+            return;
+        }
+        #[inline]
+        fn vkey(p: [f32; 3]) -> [i32; 3] {
+            [(p[0] * 100.0).round() as i32, (p[1] * 100.0).round() as i32, (p[2] * 100.0).round() as i32]
+        }
+        let mut pinned: HashSet<[i32; 3]> = HashSet::new();
+        let mut deform_edges: HashMap<([i32; 3], [i32; 3]), u16> = HashMap::new();
+        let mut deform_draw_indices = Vec::new();
+        for (di, d) in self.draws.iter().enumerate() {
+            if d.is_flame || d.reflection_only {
+                continue;
+            }
+            let m = &self.materials[d.material];
+            let is_deform = m.surface().is_some_and(|sf| sf.deform > 0.01)
+                && blend_of(m, &self.textures, true) == Blend::Opaque
+                && !m.weighted
+                && !m.additive
+                && m.foliage().is_none()
+                && m.water().is_none();
+            let verts = match &d.modern_vertices {
+                Some(r) => &self.vertices[r.start as usize..r.end as usize],
+                None => &self.vertices[d.vertices.start as usize..d.vertices.end as usize],
+            };
+            if is_deform {
+                deform_draw_indices.push(di);
+                for tri in verts.chunks_exact(3) {
+                    let ks = [vkey(tri[0].position), vkey(tri[1].position), vkey(tri[2].position)];
+                    let p0 = Vec3::from(tri[0].position);
+                    let p1 = Vec3::from(tri[1].position);
+                    let p2 = Vec3::from(tri[2].position);
+                    let fn_z = (p1 - p0).cross(p2 - p0).normalize_or_zero().z;
+                    for j in 0..3 {
+                        if fn_z <= 0.54 || tri[j].normal[2] <= 0.54 {
+                            pinned.insert(ks[j]);
+                        }
+                    }
+                    for &(a, b) in &[(0, 1), (1, 2), (2, 0)] {
+                        if ks[a] == ks[b] {
+                            continue;
+                        }
+                        let ekey = if ks[a] < ks[b] { (ks[a], ks[b]) } else { (ks[b], ks[a]) };
+                        *deform_edges.entry(ekey).or_insert(0) += 1;
+                    }
+                }
+            } else {
+                for v in verts {
+                    pinned.insert(vkey(v.position));
+                }
+            }
+        }
+        // Any open/boundary edge of the deformable snow sheet (count != 2) must stay pinned.
+        for ((ka, kb), count) in deform_edges {
+            if count != 2 {
+                pinned.insert(ka);
+                pinned.insert(kb);
+            }
+        }
+        for di in deform_draw_indices {
+            let d = &self.draws[di];
+            if let Some(r) = &d.modern_vertices {
+                for v in &mut self.vertices[r.start as usize..r.end as usize] {
+                    v.wind[3] = if pinned.contains(&vkey(v.position)) { 0.0 } else { 1.0 };
+                }
+            }
+            for v in &mut self.vertices[d.vertices.start as usize..d.vertices.end as usize] {
+                v.wind[3] = if pinned.contains(&vkey(v.position)) { 0.0 } else { 1.0 };
+            }
+        }
     }
 
     /// Replaces coarse legacy cauldron potion meshes (e.g. `Swamp_60` `node=213`)
@@ -1375,6 +1520,7 @@ impl LevelSceneData {
                 acid: true,
                 portal: false,
                 lava: false,
+                glacier: false,
             })),
             receives_shadow: false,
             source: None,
@@ -3365,7 +3511,12 @@ impl LevelScene {
                         let c = w.color.or_else(|| texture.average_color()).unwrap_or([0.2, 0.3, 0.3]);
                         (
                             [c[0], c[1], c[2], w.clarity],
-                            [w.waves, if w.acid { 1.0 } else { 0.0 }, if w.portal { 1.0 } else { 0.0 }, if w.lava { 1.0 } else { 0.0 }],
+                            [
+                                w.waves,
+                                if w.acid { 1.0 } else { 0.0 },
+                                if w.glacier { 2.0 } else if w.portal { 1.0 } else { 0.0 },
+                                if w.lava { 1.0 } else { 0.0 },
+                            ],
                             None,
                         )
                     }
@@ -3609,18 +3760,18 @@ impl LevelScene {
                     if is_solid_mirror {
                         self.any_solid_mirror_draws = true;
                     }
-                    if !is_solid_mirror && (!w.portal || d.plane.is_some_and(|(n, _)| n.z.abs() > 0.7)) {
+                    if !is_solid_mirror && !w.glacier && (!w.portal || d.plane.is_some_and(|(n, _)| n.z.abs() > 0.7)) {
                         self.has_real_water_draws = true;
                     }
                     if w.lava {
                         self.lava_draws.push(i);
                     }
-                    if !w.lava && !is_solid_mirror {
+                    if !w.lava && !is_solid_mirror && !w.glacier {
                         if let Some((n, plane_d)) = d.plane.filter(|(n, _)| n.z > 0.7) {
                             self.water_planes_cache.push(([d.lo.x, d.lo.y, d.hi.x, d.hi.y], plane_d / n.z));
                         }
                     }
-                    if !w.lava && !w.acid && !is_solid_mirror && d.plane.is_some_and(|(n, _)| n.z.abs() > 0.7) {
+                    if !w.lava && !w.acid && !is_solid_mirror && !w.glacier && d.plane.is_some_and(|(n, _)| n.z.abs() > 0.7) {
                         self.water_volume_draws.push(i);
                     }
                     if !w.acid && !w.lava && d.plane.is_some() {
@@ -4160,7 +4311,17 @@ impl LevelScene {
                     &mut tess_out_verts,
                 );
             }
-            super::effects::squares_with_water(&sprites, &self.data.effect_materials, &self.water_planes_cache, eye, right, up, &mut vertices, &mut posed);
+            super::effects::squares_with_water(
+                &sprites,
+                &self.data.effect_materials,
+                Some(self.data.balloon_shred_material),
+                &self.water_planes_cache,
+                eye,
+                right,
+                up,
+                &mut vertices,
+                &mut posed,
+            );
             if self.modern && !world.effects.beams.is_empty() {
                 super::effects::sorcerer_bubbles(
                     &world.effects.beams,
@@ -4507,7 +4668,7 @@ impl LevelScene {
                 d.blend == Blend::Water
                     && !self.data.materials[d.material]
                         .water()
-                        .is_some_and(|w| w.lava || (w.portal && w.waves < 0.01))
+                        .is_some_and(|w| w.lava || w.glacier || (w.portal && w.waves < 0.01))
             })
             .filter_map(|d| d.plane.filter(|(n, _)| n.z > 0.7).map(|p| (p, d.lo, d.hi)))
     }
@@ -4525,7 +4686,7 @@ impl LevelScene {
             }
             if self.data.materials[d.material]
                 .water()
-                .is_some_and(|w| w.lava || (w.portal && w.waves < 0.01))
+                .is_some_and(|w| w.lava || w.glacier || (w.portal && w.waves < 0.01))
             {
                 continue;
             }
@@ -5033,12 +5194,48 @@ impl LevelScene {
                     }
                 }
             }
-            // Nearby active grounded characters, barrels, and snowballs also leave trails
+            // Rolling snowballs (`SET_mSmallSnowBall` / `SnowBall` family, excluding
+            // stationary spawners `SET_mGenSnowBall`) carve deep continuous snow trenches
+            // scaled to their live world size, prioritized ahead of generic actors.
             for (idx, a) in world.actors.iter().enumerate() {
                 if stamps.len() >= MAX_STAMPS {
                     break;
                 }
                 if Some(idx) == world.main_actor || !a.active || !a.visible() {
+                    continue;
+                }
+                let is_snowball = a.model.as_deref() == Some("SET_mSmallSnowBall")
+                    || (a.family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("SnowBall"))
+                        && !a.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("SET_mGenSnowBall")));
+                if !is_snowball {
+                    continue;
+                }
+                let p = a.position();
+                if p.truncate().distance_squared(center) > 15.5 * 15.5 {
+                    continue;
+                }
+                let grounded = a.motion.on_ground || a.motion.report.ground.is_some() || a.speed.z.abs() < 6.0;
+                if !grounded {
+                    continue;
+                }
+                let s = a.scale.x.max(a.scale.y).max(a.scale.z).max(0.6);
+                let radius = (0.78 * s).clamp(0.68, 2.35);
+                let cur_xy = p.truncate();
+                let prev_xy = a.prev_transform.w_axis.truncate().truncate();
+                if cur_xy.distance_squared(prev_xy) > 0.35 * 0.35 && cur_xy.distance_squared(prev_xy) < 9.0 && stamps.len() + 1 < MAX_STAMPS {
+                    stamps.push(DeformStamp { xy: (cur_xy + prev_xy) * 0.5, radius, strength: 1.0 });
+                }
+                stamps.push(DeformStamp { xy: cur_xy, radius, strength: 1.0 });
+            }
+            // Nearby active grounded characters and barrels also leave trails
+            for (idx, a) in world.actors.iter().enumerate() {
+                if stamps.len() >= MAX_STAMPS {
+                    break;
+                }
+                if Some(idx) == world.main_actor || !a.active || !a.visible() {
+                    continue;
+                }
+                if a.model.as_deref() == Some("SET_mSmallSnowBall") {
                     continue;
                 }
                 let p = a.position();
@@ -5099,13 +5296,13 @@ impl LevelScene {
         // Dynamic volumetric glowing Teensie cage magic orbs & storm strike flashes (Palette 5).
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
             for b in &world.effects.beams {
-                if !matches!(b.kind, 2025 | 2026) {
+                if !matches!(b.kind, 2025 | 2026 | 10998) {
                     continue;
                 }
-                let ramp = (b.age / 0.16).clamp(0.35, 1.0);
+                let ramp = if b.kind == 10998 { 1.0 } else { (b.age / 0.16).clamp(0.35, 1.0) };
                 let seed = b.handle as f32 * 1.37;
-                if b.kind == 2026 && b.start.distance_squared(eye) < 160.0 * 160.0 {
-                    let r = 0.72 * ramp;
+                if matches!(b.kind, 2026 | 10998) && b.start.distance_squared(eye) < 160.0 * 160.0 {
+                    let r = if b.kind == 10998 { 0.42 } else { 0.72 * ramp };
                     if frustum.is_none_or(|fr| fr.intersects_sphere(b.start, r * 1.45)) {
                         out.push(super::flame::FlameInstance {
                             center: b.start,
@@ -5119,7 +5316,13 @@ impl LevelScene {
                     }
                 }
                 if b.end.distance_squared(eye) < 160.0 * 160.0 {
-                    let r = if b.kind == 2025 { 1.15 } else { 1.65 } * ramp;
+                    let r = if b.kind == 10998 {
+                        0.92
+                    } else if b.kind == 2025 {
+                        1.15
+                    } else {
+                        1.65
+                    } * ramp;
                     if frustum.is_none_or(|fr| fr.intersects_sphere(b.end, r * 1.45)) {
                         out.push(super::flame::FlameInstance {
                             center: b.end,
@@ -6696,7 +6899,7 @@ mod tests {
             ];
             let mut verts = Vec::new();
             let mut draws = Vec::new();
-            crate::render::effects::squares_with_water(&sprites, &mats, &water_planes, Vec3::new(-16.9, -81.0, 4.3), Vec3::X, Vec3::Z, &mut verts, &mut draws);
+            crate::render::effects::squares_with_water(&sprites, &mats, None, &water_planes, Vec3::new(-16.9, -81.0, 4.3), Vec3::X, Vec3::Z, &mut verts, &mut draws);
             assert_eq!(draws.len(), 2, "above-water and submerged gem auras must split into separate draws");
             assert!(draws[0].lo.z > -1.44, "above-water aura draw must stay above water plane");
             assert!(draws[1].hi.z < -1.44, "submerged aura draw must lie strictly below water plane");
@@ -6786,5 +6989,76 @@ mod tests {
             || scene.flames.iter().any(|f| f.node == Some(280))
             || scene.draws.iter().any(|d| d.node == 280);
         assert!(has_node_280, "swamp_83 lantern node 280 must preserve its NodeId for SPO transform tracking");
+    }
+
+    #[test]
+    fn mount_50_glacier_ice_and_pinned_snow_deform_boundaries() {
+        let Some(dir) = r3_data::install::guess() else { return };
+        let modern = ModernMaterials::load(&dir);
+        let level = Level::load(&dir, "mount_50").unwrap();
+        let geo = StaticGeometry::read(&level).unwrap();
+        let dummy = || TextureLookup {
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![200, 220, 240, 255] }]),
+            source: None,
+        };
+        let scene = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+
+        // 1. Frozen river & cascade textures (`mo_waterbis.gf`, `mo_icewater3.gf`) use the
+        //    custom alpine glacier shader (`glacier == true`), render in the water pass, and
+        //    are excluded from liquid `water_surfaces()` so walking on ice never splashes.
+        let mut saw_waterbis = false;
+        let mut saw_icewater = false;
+        for m in &scene.materials {
+            let has_waterbis = m.layers.iter().any(|l| scene.textures[l.texture].path == "mountain/mo_waterbis.gf");
+            let has_icewater = m.layers.iter().any(|l| scene.textures[l.texture].path == "mountain/mo_icewater3.gf");
+            if has_waterbis {
+                saw_waterbis = true;
+                assert!(m.water().is_some_and(|w| w.glacier), "mo_waterbis.gf must use glacier shader");
+                assert_eq!(blend_of(m, &scene.textures, true), Blend::Water);
+            }
+            if has_icewater {
+                saw_icewater = true;
+                assert!(m.water().is_some_and(|w| w.glacier), "mo_icewater3.gf must use glacier shader");
+                assert_eq!(blend_of(m, &scene.textures, true), Blend::Water);
+            }
+        }
+        assert!(
+            saw_waterbis && saw_icewater,
+            "mount_50 must contain both mo_waterbis.gf and mo_icewater3.gf (waterbis={saw_waterbis}, icewater={saw_icewater}; water/ice texs={:?})",
+            scene
+                .textures
+                .iter()
+                .filter(|t| t.path.contains("water") || t.path.contains("ice"))
+                .map(|t| t.path.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            scene.draws.iter().all(|d| !scene.materials[d.material].water().is_some_and(|w| !w.glacier)),
+            "mount_50 frozen glacier draws must not be classified as liquid water"
+        );
+
+        // 2. Deformable snow (`mo_snoway1.gf`) must pin boundary vertices (`v.wind[3] == 0.0`)
+        //    so footsteps/snowballs never tear open orange skybox seams along snow-to-ice edges,
+        //    while keeping interior snow deformable (`v.wind[3] == 1.0`).
+        let mut pinned_verts = 0usize;
+        let mut interior_verts = 0usize;
+        for d in &scene.draws {
+            let m = &scene.materials[d.material];
+            if m.surface().is_some_and(|sf| sf.deform > 0.01)
+                && blend_of(m, &scene.textures, true) == Blend::Opaque
+                && !m.weighted
+            {
+                let range = d.modern_vertices.as_ref().unwrap_or(&d.vertices);
+                for v in &scene.vertices[range.start as usize..range.end as usize] {
+                    if v.wind[3] < 0.01 {
+                        pinned_verts += 1;
+                    } else if v.wind[3] > 0.99 {
+                        interior_verts += 1;
+                    }
+                }
+            }
+        }
+        assert!(pinned_verts > 100, "mount_50 snow borders must have pinned vertices (got {pinned_verts})");
+        assert!(interior_verts > 100, "mount_50 snow interior must remain deformable (got {interior_verts})");
     }
 }

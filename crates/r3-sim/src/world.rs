@@ -1058,6 +1058,15 @@ impl World {
             let pos = world.actors[a].position();
             world.actors[a].current_sector = world.sector_at(pos);
         }
+        // `mount_50` ships an unreferenced stray `PSY_YAM_mPowerz_I8` powerup can
+        // floating out of bounds against the cliff wall at `[104.8, 265.5, 159.3]`
+        // (no ground beneath it, never referenced by any script). Hide it cleanly.
+        if level.name.eq_ignore_ascii_case("mount_50") {
+            if let Some(a) = world.actors.iter_mut().find(|a| a.name == "PSY_YAM_mPowerz_I8") {
+                a.active = false;
+                a.spo_flags |= Spo::INVISIBLE;
+            }
+        }
         world.current_sector = world.main_actor.and_then(|m| world.actors[m].current_sector);
         world.rebuild_active_sectors();
         world.sound.pending_initial_sound = level.header.initial_sound_event;

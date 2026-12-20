@@ -21,7 +21,7 @@ struct Material {
     params: vec4<u32>,
     // rgb: the water's colour, a: clarity (units seen into the water)
     water: vec4<f32>,
-    // x: wave strength, y: 1.0 acid, z: 1.0 vertical magic mirror portal, w: 1.0 glowing molten lava
+    // x: wave strength, y: 1.0 acid, z: 1.0 magic mirror portal / 2.0 alpine glacier ice, w: 1.0 glowing molten lava
     water2: vec4<f32>,
     wind: vec4<f32>,
     offset: vec4<f32>,
@@ -827,6 +827,190 @@ fn fs_solid_mirror(in: VertexOut) -> @location(0) vec4<f32> {
     return shade_mirror_portal(in, t, n_smooth, view, screen_uv);
 }
 
+// Voronoi cell edge-distance fracture helper for alpine glacier ice (`F2 - F1`, cell hash).
+fn glacier_cracks(p: vec2<f32>) -> vec2<f32> {
+    let fl = floor(p);
+    let ip = vec2<i32>(fl);
+    let f = p - fl;
+    var f1 = 8.0;
+    var f2 = 8.0;
+    var id = 0.0;
+    for (var j: i32 = -1; j <= 1; j = j + 1) {
+        for (var i: i32 = -1; i <= 1; i = i + 1) {
+            let cell = ip + vec2<i32>(i, j);
+            let h = pcg(bitcast<u32>(cell.x) * 374761393u ^ pcg(bitcast<u32>(cell.y) * 668265263u + 0x9e3779b9u));
+            let ox = f32(h & 0xffffu) / 65535.0;
+            let oy = f32((h >> 16u) & 0xffffu) / 65535.0;
+            let jitter = vec2<f32>(0.12 + ox * 0.76, 0.12 + oy * 0.76);
+            let dvec = vec2<f32>(f32(i), f32(j)) + jitter - f;
+            let d = length(dvec);
+            if (d < f1) {
+                f2 = f1;
+                f1 = d;
+                id = ox;
+            } else if (d < f2) {
+                f2 = d;
+            }
+        }
+    }
+    return vec2<f32>(f2 - f1, id);
+}
+
+// Solid translucent alpine glacier ice (`mount_50` frozen river & icefall cascade):
+// - Real ice IOR 1.31 3-layer parallax-refracted internal stress fractures & deep rifts
+// - Suspended trapped air micro-bubbles & milky glacial frost pockets at depth
+// - Depth-accurate Arctic cyan-sapphire Beer-Lambert absorption over the rocky riverbed
+// - Frosted ice/snow contact collar where submerged rocks & snowbanks break the ice
+// - Smooth glassy Fresnel reflections, dual-lobe specular, and ice-crystal micro-glints
+fn shade_glacier(
+    in: VertexOut,
+    n_geo: vec3<f32>,
+    n_smooth: vec3<f32>,
+    view: vec3<f32>,
+    screen_uv: vec2<f32>,
+    original: vec3<f32>,
+    below: f32,
+    thickness: f32,
+    edge_mask: f32,
+) -> vec4<f32> {
+    // Seamless world-space tangent frame for both flat frozen rivers and sloped icefalls.
+    let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_smooth.z) > 0.92);
+    let tan_u = normalize(cross(up_ref, n_smooth));
+    let tan_v = normalize(cross(n_smooth, tan_u));
+    let slope_factor = 1.0 - smoothstep(0.55, 0.90, abs(n_smooth.z));
+
+    // Seamless planar UV coordinate (triplanar blend between XY and slope projection so
+    // horizontal lakes AND steep cascades stay 100% free of triangle crease seams).
+    let flat_p = in.world.xy;
+    let slope_p = vec2<f32>(dot(in.world, tan_u), dot(in.world, tan_v) * 0.52);
+    let ice_p = mix(flat_p, slope_p, slope_factor);
+
+    // Subtle hand-polished glacial melt undulation + fine crystalline micro-bump.
+    let n1 = noised(ice_p * 0.24);
+    let n2 = noised(ice_p * 0.85 + vec2<f32>(13.7, -7.3));
+    let n3 = noised(ice_p * 2.9 + vec2<f32>(-4.2, 19.1));
+    let relief_u = (n1.y * 0.045 + n2.y * 0.028 + n3.y * 0.012);
+    let relief_v = (n1.z * 0.045 + n2.z * 0.028 + n3.z * 0.012);
+    let normal = normalize(n_smooth - tan_u * relief_u - tan_v * relief_v);
+
+    // Real ice optical refraction vector (`IOR = 1.31`) projected onto the ice tangent plane
+    // for genuine multi-layer parallax depth inside the glacier sheet.
+    let refr = refract(-view, normal, 1.0 / 1.31);
+    let refr_n = max(-dot(refr, n_smooth), 0.28);
+    let parallax_dir = vec2<f32>(dot(refr, tan_u), dot(refr, tan_v)) / refr_n;
+
+    // Organic glacial stress field so crystal-clear solid ice windows alternate naturally
+    // with dramatic branching fracture bands instead of a uniform Voronoi web everywhere.
+    let stress_a = noised(ice_p * 0.16 + vec2<f32>(3.1, -6.4)).x * 0.5 + 0.5;
+    let stress_b = noised(ice_p * 0.34 + vec2<f32>(-8.2, 4.7)).x * 0.5 + 0.5;
+    let stress_mask = smoothstep(0.28, 0.74, stress_a * 0.65 + stress_b * 0.35);
+
+    // Layer 1 (shallow surface stress fractures, depth = 0.09u)
+    let p1 = ice_p * 0.36 + parallax_dir * 0.09;
+    let c1 = glacier_cracks(p1 + vec2<f32>(n2.x * 0.14, n3.x * 0.10));
+    let crack1 = (1.0 - smoothstep(0.0, 0.042, c1.x)) * (0.35 + 0.65 * c1.y) * (0.18 + 0.82 * stress_mask);
+
+    // Layer 2 (mid-depth refracted glacial shear planes, depth = 0.36u)
+    let p2 = ice_p * 0.22 + parallax_dir * 0.36 + vec2<f32>(5.3, -9.1);
+    let c2 = glacier_cracks(p2 + vec2<f32>(n1.x * 0.22, -n2.x * 0.16));
+    let crack2 = (1.0 - smoothstep(0.0, 0.072, c2.x)) * (0.35 + 0.65 * smoothstep(0.20, 0.85, c2.y)) * (0.25 + 0.75 * stress_mask);
+
+    // Layer 3 (deep blue internal rifts & suspended trapped air-bubble clouds, depth = 0.78u)
+    let p3 = ice_p * 0.15 + parallax_dir * 0.78 + vec2<f32>(-11.4, 3.8);
+    let c3 = glacier_cracks(p3);
+    let crack3 = (1.0 - smoothstep(0.0, 0.10, c3.x)) * 0.55;
+    let bubble_cloud = smoothstep(0.20, 0.72, noised(ice_p * 0.46 + parallax_dir * 0.48).x * 0.5 + 0.5);
+    let bubbles_hi = pow(clamp(noised(ice_p * 3.6 + parallax_dir * 0.22).x * 0.5 + 0.5, 0.0, 1.0), 5.0);
+    let bubbles_mid = pow(clamp(noised(ice_p * 2.1 + parallax_dir * 0.55 + vec2<f32>(7.1, 2.9)).x * 0.5 + 0.5, 0.0, 1.0), 4.2);
+    let trapped_air = clamp(bubble_cloud * 0.38 + bubbles_hi * 0.55 + bubbles_mid * 0.45, 0.0, 1.0);
+
+    // Steep frozen waterfall cascade striations (vertical frozen icicle ribs & milky frost veins).
+    let cascade_ribs = (0.5 + 0.5 * noised(vec2<f32>(dot(in.world, tan_u) * 1.9, dot(in.world, tan_v) * 0.22)).x) * slope_factor;
+    let cascade_frost = smoothstep(0.32, 0.80, cascade_ribs) * slope_factor * 0.58;
+
+    // Depth-accurate Arctic glacial absorption over the submerged rocky riverbed.
+    let clarity = max(material.water.a, 1.2);
+    let eff_depth = min(thickness, 12.0);
+    let transmit = exp(-eff_depth / clarity);
+    let deep_factor = clamp(1.0 - transmit, 0.0, 1.0);
+    // Contact frost collar where submerged boulders & snow edges emerge through the ice.
+    let contact_frost = (1.0 - smoothstep(0.02, 0.44, below)) * smoothstep(0.0, 0.03, below + 0.02);
+    let rim_noise = noised(ice_p * 1.15).x * 0.5 + 0.5;
+    let shore_frost = contact_frost * smoothstep(0.22, 0.78, rim_noise) * 0.72;
+
+    // Preserve a gentle hint of the original frosty white glaze streaks (`mo_icewater3` / `mo_waterbis`)
+    // without hard polygon borders.
+    let orig_lum = dot(original, vec3<f32>(0.333));
+    let orig_frost = smoothstep(0.45, 0.92, orig_lum) * 0.16;
+
+    // Glacial palette: translucent crystalline cyan over shallow rocks -> deep Arctic sapphire
+    // over deep pockets, illuminated by cool alpine skylight & warm level vertex lighting.
+    let light = max(in.color.rgb, vec3<f32>(0.42, 0.54, 0.68));
+    let shallow_ice = material.water.rgb * vec3<f32>(0.92, 1.08, 1.14) + vec3<f32>(0.08, 0.18, 0.24);
+    let deep_ice = vec3<f32>(0.05, 0.28, 0.48) * (0.7 + 0.5 * material.water.rgb);
+    let crack_col_shallow = vec3<f32>(0.84, 0.96, 1.00);
+    let crack_col_deep = vec3<f32>(0.24, 0.78, 0.96);
+
+    var ice_body = mix(shallow_ice, deep_ice, deep_factor) * light;
+    // Layer in internal fractures (deep blue-cyan rifts + crisp frost-white surface stress lines).
+    ice_body += crack_col_deep * (crack3 * 0.55 + crack2 * 0.45) * light;
+    ice_body = mix(ice_body, crack_col_shallow * max(light, vec3<f32>(0.78, 0.88, 0.96)), clamp(crack1 * 0.82 + crack2 * 0.34, 0.0, 0.92));
+    // Layer in trapped air-bubble clouds, frozen cascade veins, and rock-contact frost rim.
+    let frost_col = vec3<f32>(0.82, 0.94, 1.0) * max(light, vec3<f32>(0.72, 0.82, 0.92));
+    let frost_amt = clamp(trapped_air * 0.36 + shore_frost + cascade_frost + orig_frost, 0.0, 0.88);
+    ice_body = mix(ice_body, frost_col, frost_amt * 0.72);
+
+    // Physical ice Fresnel (`IOR = 1.31`, `F0 = 0.025..0.85`) + live planar cavern reflection.
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+    let fresnel = clamp(0.032 + 0.818 * pow(1.0 - ndv, 4.0), 0.032, 0.85);
+    let refl_dir = reflect(-view, normal);
+    let sky_low = vec3<f32>(0.36, 0.58, 0.78);
+    let sky_high = vec3<f32>(0.68, 0.86, 1.00);
+    var reflected = mix(sky_low, sky_high, clamp(refl_dir.z * 0.75 + 0.25, 0.0, 1.0)) * max(light, vec3<f32>(0.55));
+    let plane = water.reflect_plane;
+    if (water.screen.z > 0.0 && slope_factor < 0.65) {
+        let plane_dist = abs(dot(plane.xyz, in.world) - plane.w);
+        if (plane_dist < 2.8) {
+            let distortion = (normal.xy - n_geo.xy) * 0.045;
+            let ruv = clamp(screen_uv + distortion, vec2<f32>(0.001), vec2<f32>(0.999));
+            let sampled = textureSampleLevel(reflection, linear_clamp, ruv, 0.0).rgb;
+            let plane_w = (1.0 - smoothstep(0.35, 2.8, plane_dist)) * (1.0 - slope_factor);
+            reflected = mix(reflected, sampled, plane_w * 0.78);
+        }
+    }
+
+    // Crisp dual-lobe glassy specular + fine pinpoint circular ice-crystal micro-glints
+    // (radial Gaussian dots inside jittered sub-cells — zero square grid artifacts).
+    let light_dir = normalize(vec3<f32>(0.26, 0.24, 0.93));
+    let half_v = normalize(light_dir + view);
+    let ndh = max(dot(normal, half_v), 0.0);
+    let spec_sharp = pow(ndh, 240.0) * 1.15;
+    let spec_satin = pow(ndh, 28.0) * 0.20;
+    let gp = ice_p * 6.0;
+    let glint_cell = vec2<i32>(floor(gp));
+    let glint_f = fract(gp);
+    let gh = pcg(bitcast<u32>(glint_cell.x) * 2654435761u ^ pcg(bitcast<u32>(glint_cell.y) * 2246822519u));
+    let g_off = vec2<f32>(f32(gh & 0xffu) / 255.0, f32((gh >> 8u) & 0xffu) / 255.0) * 0.64 + vec2<f32>(0.18);
+    let g_phase = f32((gh >> 16u) & 0xffu) / 255.0 * 6.283185;
+    let g_shimmer = pow(0.5 + 0.5 * cos(dot(view.xy, vec2<f32>(cos(g_phase), sin(g_phase))) * 7.5 + g_phase), 16.0);
+    let g_dist2 = dot(glint_f - g_off, glint_f - g_off);
+    let g_dot = exp(-g_dist2 * 220.0);
+    let crystal_glint = g_dot * g_shimmer * (0.45 + 0.55 * pow(ndh, 4.0)) * 1.35;
+    let spec_col = vec3<f32>(0.88, 0.97, 1.00);
+
+    // Keep shallow ice transparent enough that the submerged riverbed boulders read clearly,
+    // while cracks, trapped frost bubbles, cascades, and deep pockets build luminous icy opacity.
+    let crack_opacity = clamp(crack1 * 0.68 + crack2 * 0.38 + crack3 * 0.22, 0.0, 0.84);
+    let base_opacity = clamp(0.18 + deep_factor * 0.52 + frost_amt * 0.48 + crack_opacity * 0.52 + slope_factor * 0.24, 0.18, 0.94);
+    let through = (1.0 - base_opacity) * (1.0 - fresnel * 0.78);
+    let alpha = clamp(1.0 - through, 0.0, 1.0);
+    var rgb = ice_body * base_opacity * (1.0 - fresnel * 0.65)
+        + reflected * fresnel * (1.0 - frost_amt * 0.45)
+        + spec_col * (spec_sharp + spec_satin + crystal_glint);
+    rgb = mix(rgb, fog_tint(in.world) * alpha, fog_amount(in.world));
+    return vec4<f32>(rgb, alpha) * edge_mask;
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let t = camera.time.x;
@@ -869,7 +1053,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
     // Solid polished temple mirrors (`Flash_30` mirror floors & walls: `portal && waves == 0.0`):
     // always 100% opaque regardless of horizontal vs vertical orientation or `in.weights.x`.
-    if (material.water2.w <= 0.5 && material.water2.y <= 0.5 && material.water2.z > 0.5 && material.water2.x < 0.01) {
+    if (material.water2.w <= 0.5 && material.water2.y <= 0.5 && material.water2.z < 1.5 && material.water2.z > 0.5 && material.water2.x < 0.01) {
         return shade_mirror_portal(in, t, n_smooth, view, screen_uv);
     }
     let edge_mask = smoothstep(0.01, 0.96, in.weights.x);
@@ -878,7 +1062,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
     // Vertical magic mirror portal (`Swamp_60` Bégoniax's mirror): live planar reflection
     // + liquid-glass ripples instead of falling waterfall streaks.
-    if (material.water2.w <= 0.5 && material.water2.y <= 0.5 && material.water2.z > 0.5 && abs(n_smooth.z) < 0.45) {
+    if (material.water2.w <= 0.5 && material.water2.y <= 0.5 && material.water2.z > 0.5 && material.water2.z < 1.5 && abs(n_smooth.z) < 0.45) {
         return shade_mirror_portal(in, t, n_smooth, view, screen_uv) * edge_mask;
     }
 
@@ -900,6 +1084,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             thickness = distance(behind, in.world);
             below = max(dot(n_geo, in.world - behind), 0.0);
         }
+    }
+    // Translucent alpine glacier ice (`mount_50` frozen river & cascade: `glacier = true` -> `water2.z = 2.0`).
+    if (material.water2.z > 1.5) {
+        return shade_glacier(in, n_geo, n_smooth, view, screen_uv, original, below, thickness, edge_mask);
     }
     let footprint = max(length(dpx), length(dpy));
     let fall_blend = 1.0 - smoothstep(0.32, 0.68, abs(n_smooth.z));

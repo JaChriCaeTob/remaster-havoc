@@ -23,6 +23,8 @@ pub struct WaterLook {
     pub lava: bool,
     /// Vertical enchanted liquid-mirror portal (e.g. Bégoniax's mirror in `Swamp_60`).
     pub portal: bool,
+    /// Solid translucent alpine glacier ice (e.g. `mount_50` frozen river & icefall).
+    pub glacier: bool,
 }
 
 /// A plant that moves in the wind.
@@ -216,6 +218,7 @@ struct Entry {
     acid: Option<bool>,
     lava: Option<bool>,
     portal: Option<bool>,
+    glacier: Option<bool>,
     sway: Option<f32>,
     flutter: Option<f32>,
     hanging: Option<bool>,
@@ -282,6 +285,7 @@ impl ModernMaterials {
                     acid: e.acid.unwrap_or(false),
                     lava: e.lava.unwrap_or(false),
                     portal: e.portal.unwrap_or(false),
+                    glacier: e.glacier.unwrap_or(false),
                 }),
                 "foliage" => ModernLook::Foliage(FoliageLook {
                     sway: e.sway.unwrap_or(0.6).clamp(0.0, 2.0),

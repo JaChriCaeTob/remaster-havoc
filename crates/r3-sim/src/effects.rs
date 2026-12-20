@@ -217,6 +217,9 @@ pub struct Effects {
     /// Music-reactive screen post-FX strength (`0.0..=1.0`), driven by Teensie
     /// Highway's `LaunchAGO(5011, ...)` / `LaunchAGO(5001, vec(_, _, strength), ...)`.
     pub music_fx_strength: f32,
+    /// Visual materials captured from `YAM_Poing.macro[23]` for LockJaw electric shock.
+    pub lockjaw_lightning_mat: Option<Ptr>,
+    pub lockjaw_spark_mat: Option<Ptr>,
     pub last_handle: i32,
     next_handle: i32,
     /// Launches of kinds not done yet, by kind.
@@ -239,6 +242,8 @@ impl Default for Effects {
             screen_fade_target: 0.0,
             screen_fade_speed: 2.0,
             music_fx_strength: 0.0,
+            lockjaw_lightning_mat: None,
+            lockjaw_spark_mat: None,
             last_handle: 0,
             next_handle: 1,
             missed: Default::default(),
@@ -274,7 +279,7 @@ fn across(d: Vec3) -> [Vec3; 2] {
 }
 
 impl Effects {
-    fn alloc_handle(&mut self) -> i32 {
+    pub(crate) fn alloc_handle(&mut self) -> i32 {
         let h = self.next_handle;
         self.next_handle = self.next_handle.wrapping_add(1).max(1);
         self.last_handle = h;
@@ -1032,6 +1037,53 @@ impl Effects {
                 duration: (direction.x / 1000.0).clamp(1.0, 2.2),
                 seed,
             });
+        } else if kind == 3500 {
+            // Balloon / prop shatter burst (`NIN_m_BallonManager` passes `vec(150, 1.5, 10)`
+            // with opaque `op=2` `charact\cag_ballon.tga` whose unused corners are solid black).
+            // Emit tumbling, gravity-falling golden-yellow rubber shreds (`material: None`,
+            // rendered via the alpha-blended torn-flake material with zero black background).
+            let first_handle = self.alloc_handle();
+            let count = (direction.z.round() as usize).clamp(8, 16);
+            let scale_mul = value.abs().clamp(0.4, 2.0);
+            let base_seed = (first_handle as u32).wrapping_mul(2_654_435_761)
+                ^ position.x.to_bits().wrapping_mul(2_246_822_519)
+                ^ position.y.to_bits().wrapping_mul(3_266_489_917);
+            for i in 0..count {
+                let s = base_seed.wrapping_add((i as u32).wrapping_mul(1_013_904_223));
+                let f0 = ((s & 0xffff) as f32) / 65535.0;
+                let f1 = (((s >> 16) & 0xffff) as f32) / 65535.0;
+                let s2 = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let f2 = ((s2 & 0xffff) as f32) / 65535.0;
+                let az = (i as f32 / count as f32) * std::f32::consts::TAU + (f0 - 0.5) * 0.55;
+                let speed_xy = (2.1 + f1 * 3.1) * scale_mul;
+                let speed_z = (1.4 + f2 * 2.8) * scale_mul;
+                let vel = Vec3::new(az.cos() * speed_xy, az.sin() * speed_xy, speed_z);
+                let jitter = Vec3::new(az.cos(), az.sin(), (f2 - 0.35) * 1.1) * (0.18 * scale_mul);
+                let color = match i % 3 {
+                    0 => [1.0, 0.80, 0.22, 0.96],
+                    1 => [0.98, 0.66, 0.16, 0.94],
+                    _ => [1.0, 0.91, 0.52, 0.92],
+                };
+                if self.particles.len() >= 256 {
+                    self.particles.remove(0);
+                }
+                let h = if i == 0 { first_handle } else { self.alloc_handle() };
+                self.particles.push(ParticleEffect {
+                    handle: h,
+                    kind: 3500,
+                    position: position + jitter,
+                    velocity: vel,
+                    material: None,
+                    size: (0.11 + f0 * 0.11) * scale_mul,
+                    color,
+                    age: 0.0,
+                    total_age: 0.0,
+                    lifetime: 0.48 + f1 * 0.36,
+                    persistent: false,
+                });
+            }
+            self.last_handle = first_handle;
+            return true;
         }
         // `ODA_mTeenWoodCage` / `SET_mTeensy` passes parameter vectors `(1, 2, 0)` with
         // zero direction to `LaunchAGO(50)` — not a world position.
@@ -1134,6 +1186,81 @@ impl Effects {
         });
     }
 
+    /// Emits crackling LockJaw electric shock lightning (`kind = 10998`) and
+    /// radial electric sparks along an active grappled chain (`YAM_Poing.rule[8]`
+    /// with `Boolean_8 == true`).
+    pub fn emit_lockjaw_lightning(&mut self, start: Vec3, end: Vec3, left_hand: bool) {
+        let handle = self.alloc_handle();
+        let prev_age = self
+            .beams
+            .iter()
+            .find(|b| b.kind == 10998 && (b.width < 0.0) == left_hand)
+            .map_or(0.0, |b| b.age);
+        self.beams.retain(|b| !(b.kind == 10998 && (b.width < 0.0) == left_hand));
+        if self.beams.len() >= 96 {
+            self.beams.remove(0);
+        }
+        self.beams.push(BeamEffect {
+            handle,
+            kind: 10998,
+            start,
+            end,
+            material: self.lockjaw_lightning_mat,
+            width: if left_hand { -0.24 } else { 0.24 },
+            ttl: 0.07,
+            age: prev_age,
+        });
+        // Throttle electric spark bursts (~25 Hz) so sparks crackle richly around
+        // the electrocuted enemy and along the chain without flooding the pool.
+        let recent_spark = self
+            .particles
+            .iter()
+            .any(|p| p.kind == 10998 && p.age < 0.04 && p.position.distance_squared(end) < 9.0);
+        if !recent_spark {
+            let base_seed = self.elapsed.to_bits().wrapping_mul(2_654_435_761)
+                ^ (handle as u32).wrapping_mul(374_761_393);
+            for k in 0..3u32 {
+                let s = base_seed.wrapping_add(k.wrapping_mul(1_013_904_223));
+                let f0 = ((s & 0xffff) as f32) / 65535.0;
+                let f1 = (((s >> 16) & 0xffff) as f32) / 65535.0;
+                let s2 = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let f2 = ((s2 & 0xffff) as f32) / 65535.0;
+                let az = f0 * std::f32::consts::TAU;
+                let elev = (f1 - 0.30) * 1.9;
+                let dir = Vec3::new(az.cos() * elev.cos(), az.sin() * elev.cos(), elev.sin()).normalize_or(Vec3::Z);
+                // 2 sparks burst directly off the shocked enemy, 1 snaps mid-chain.
+                let origin = if k < 2 {
+                    end + dir * 0.35
+                } else {
+                    start.lerp(end, 0.25 + f2 * 0.60)
+                };
+                let speed = 2.6 + f2 * 3.4;
+                let color = if k == 0 {
+                    [0.92, 0.99, 1.0, 0.98]
+                } else {
+                    [0.32, 0.88, 1.0, 0.95]
+                };
+                if self.particles.len() >= 256 {
+                    self.particles.remove(0);
+                }
+                let sh = self.alloc_handle();
+                self.particles.push(ParticleEffect {
+                    handle: sh,
+                    kind: 10998,
+                    position: origin,
+                    velocity: dir * speed,
+                    material: self.lockjaw_spark_mat,
+                    size: 0.16 + f0 * 0.14,
+                    color,
+                    age: 0.0,
+                    total_age: 0.0,
+                    lifetime: 0.20 + f1 * 0.18,
+                    persistent: false,
+                });
+            }
+        }
+    }
+
     /// `AGO_Kill(handle)`: removes a tracked effect immediately.
     pub fn kill(&mut self, handle: i32) {
         self.particles.retain(|p| p.handle != handle);
@@ -1188,6 +1315,14 @@ impl Effects {
         for p in &mut self.particles {
             p.age += dt;
             p.total_age += dt;
+            if p.kind == 3500 && p.material.is_none() {
+                // Popped balloon rubber shreds decelerate and flutter down under gravity.
+                p.velocity.z -= 8.5 * dt;
+                p.velocity *= (1.0 - 1.6 * dt).max(0.0);
+            } else if p.kind == 10998 {
+                // LockJaw electric sparks snap outward then decelerate briskly.
+                p.velocity *= (1.0 - 3.8 * dt).max(0.0);
+            }
             p.position += p.velocity * dt;
         }
         self.particles.retain(|p| p.persistent || p.age < p.lifetime);
@@ -1257,7 +1392,7 @@ impl Effects {
         // `LaunchAGO(2025)` storm lightning, `LaunchAGO(2026)` freed Teensie magic beam,
         // `LaunchAGO(10020)` LockJaw tether).
         for b in &self.beams {
-            if modern_sorcerer_3d && matches!(b.kind, 2021 | 2025 | 2026) {
+            if modern_sorcerer_3d && matches!(b.kind, 2021 | 2025 | 2026 | 10998) {
                 continue;
             }
             let delta = b.end - b.start;
@@ -1268,6 +1403,38 @@ impl Effects {
             let dir = delta / dist;
             let [perp_a, perp_b] = across(dir);
             let width = b.width.abs();
+            if b.kind == 10998 {
+                // Classic-mode LockJaw electric lightning along the chain.
+                let segs = (dist / 0.85).ceil().clamp(5.0, 18.0) as usize;
+                let tick = (self.elapsed * 22.0).floor() as u32;
+                let mut pts = Vec::with_capacity(segs + 1);
+                for i in 0..=segs {
+                    let frac = i as f32 / segs as f32;
+                    let mut p = b.start.lerp(b.end, frac);
+                    if i > 0 && i < segs {
+                        let env = (frac * std::f32::consts::PI).sin();
+                        let s = tick.wrapping_mul(73_856_093) ^ (i as u32).wrapping_mul(19_349_663) ^ (b.handle as u32);
+                        let jx = (((s & 0xffff) as f32 / 65535.0) - 0.5) * 0.65 * env;
+                        let jy = ((((s >> 16) & 0xffff) as f32 / 65535.0) - 0.5) * 0.65 * env;
+                        p += perp_a * jx + perp_b * jy;
+                    }
+                    pts.push(p);
+                }
+                for i in 0..segs {
+                    let mid = (pts[i] + pts[i + 1]) * 0.5;
+                    let half = (pts[i + 1] - pts[i]) * 0.56;
+                    out.push(Sprite {
+                        material: b.material,
+                        look: TrailLook::Beam,
+                        position: mid,
+                        size: width.max(0.24),
+                        axes: [half, perp_a],
+                        color: [0.55, 0.94, 1.0, 0.95],
+                        uv: FULL_UV,
+                    });
+                }
+                continue;
+            }
             if b.kind == 10999 {
                 // Blue-suit LockJaw flying fist chain (`YAM_Poing` `macro@fix:0x0f9068`):
                 // `VisualMaterial(0xfc644)` (`sfx/ray_chain.gf`) is a single 32x32
@@ -1563,14 +1730,26 @@ impl Effects {
             } else {
                 p.position
             };
-            let look = if p.kind == 7005 { TrailLook::Across } else { TrailLook::Facing };
+            let (look, axes) = if p.kind == 7005 {
+                (TrailLook::Across, [Vec3::X, Vec3::Y])
+            } else if p.kind == 3500 && p.material.is_none() {
+                // Tumbling 3D torn balloon-rubber shreds spinning as they flutter down.
+                let spin = p.age * 11.5 + p.handle as f32 * 1.73;
+                let tilt = p.age * 7.3 + p.handle as f32 * 0.91;
+                let u = Vec3::new(spin.cos() * tilt.cos(), spin.sin() * tilt.cos(), tilt.sin()).normalize_or(Vec3::X);
+                let ref_v = if u.z.abs() > 0.9 { Vec3::X } else { Vec3::Z };
+                let v = u.cross(ref_v).normalize_or(Vec3::Y);
+                (TrailLook::Across, [u * 1.25, v * 0.78])
+            } else {
+                (TrailLook::Facing, [Vec3::X, Vec3::Y])
+            };
             if alpha > 0.01 && scale > 0.005 {
                 out.push(Sprite {
                     material: p.material,
                     look,
                     position: pos,
                     size: scale,
-                    axes: [Vec3::X, Vec3::Y],
+                    axes,
                     color: [p.color[0], p.color[1], p.color[2], alpha],
                     uv: FULL_UV,
                 });
@@ -1880,5 +2059,38 @@ mod tests {
         let before = e.particles.len();
         assert!(e.launch(50, Vec3::new(1.0, 2.0, 0.0), Vec3::ZERO, Some(mat), 0.0));
         assert_eq!(e.particles.len(), before);
+    }
+
+    #[test]
+    fn balloon_pop_3500_emits_tumbling_shreds_and_lockjaw_emits_lightning_10998() {
+        let mut e = Effects::default();
+        let opaque_balloon_mat = Ptr::new(r3_data::level::memory::FileId::Fix, 0x123456);
+        let pop_pos = Vec3::new(12.0, 24.0, 88.0);
+        // `NIN_m_BallonManager` pops balloons with `LaunchAGO(3500, pos, vec(150, 1.5, 10), cag_ballon.tga, 0)`.
+        assert!(e.launch(3500, pop_pos, Vec3::new(150.0, 1.5, 10.0), Some(opaque_balloon_mat), 0.0));
+        assert!(e.magic_bursts.is_empty(), "balloon pop must not spawn a Teensie magic burst");
+        assert!(e.particles.len() >= 8, "balloon pop must emit a burst of torn rubber shreds");
+        assert!(
+            e.particles.iter().all(|p| p.kind == 3500 && p.material.is_none()),
+            "balloon pop shreds must use procedural alpha material (`None`), never opaque `cag_ballon.tga`"
+        );
+        let sp = e.sprites_with_options(true);
+        assert!(sp.iter().any(|s| s.material.is_none() && s.look == TrailLook::Across));
+
+        // LockJaw electric shock (`emit_lockjaw_lightning`) emits `kind == 10998` beam + sparks.
+        let hand = Vec3::new(1.0, 2.0, 3.0);
+        let enemy = Vec3::new(7.0, 2.0, 3.5);
+        e.emit_lockjaw_lightning(hand, enemy, false);
+        assert!(
+            e.beams.iter().any(|b| b.kind == 10998 && b.start == hand && b.end == enemy),
+            "LockJaw electric shock must emit a 10998 lightning beam between hand and enemy"
+        );
+        assert!(
+            e.particles.iter().any(|p| p.kind == 10998),
+            "LockJaw electric shock must burst crackling 10998 electric sparks"
+        );
+        // Classic mode draws segmented zigzag lightning beams; Modern mode upgrades them in `teensie_magic`.
+        assert!(e.sprites_with_options(false).iter().any(|s| s.look == TrailLook::Beam));
+        assert!(e.sprites_with_options(true).iter().all(|s| s.look != TrailLook::Beam));
     }
 }

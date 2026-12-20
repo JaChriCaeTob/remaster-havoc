@@ -4754,6 +4754,335 @@ fn knaar_45_shaky_floors_respect_egg_and_script_triggers_without_sound_spam() {
     );
 }
 
+#[test]
+fn mount_50_snowmen_break_on_charged_fist_and_oob_bonus_and_can_are_hidden() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "mount_50").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai.clone(), &chars);
+    let ray = w.main_actor.unwrap();
+
+    // 1. Unreferenced stray OOB red can `PSY_YAM_mPowerz_I8` must be deactivated and hidden.
+    let oob_can = w.find("PSY_YAM_mPowerz_I8").expect("PSY_YAM_mPowerz_I8");
+    assert!(!w.actors[oob_can].active, "OOB stray PSY_YAM_mPowerz_I8 must be inactive");
+    assert!(!w.actors[oob_can].visible(), "OOB stray PSY_YAM_mPowerz_I8 must be hidden");
+
+    // 2. `PSY_Mic_mGenBonus_checkpoint` must NOT emit a floating yellow `$` icon (`4012`)
+    //    above the unspawned hidden `PSY_YAM_M_CagouSnipeBase_checkpoint` at `[87.7, 254.1, 175.0]`.
+    let checkpoint_enemy = w.find("PSY_YAM_M_CagouSnipeBase_checkpoint").expect("checkpoint sniper");
+    let enemy_pos = w.actors[checkpoint_enemy].position();
+    // Wait until level-entry arrival finishes (`rule[0|1|2]`)!
+    for _ in 0..360 {
+        w.step(1.0 / 60.0);
+        if w.clock.frame > 40
+            && w.cine.active_names().is_empty()
+            && w.actors[ray]
+                .mind
+                .as_ref()
+                .and_then(|m| m.rule)
+                .and_then(|r| ai.behavior_ref(r))
+                .is_some_and(|b| !b.reflex && matches!(b.index, 0 | 1 | 2))
+        {
+            break;
+        }
+    }
+    assert!(!w.actors[checkpoint_enemy].visible(), "checkpoint sniper starts hidden");
+    assert!(
+        w.effects.sprites().iter().all(|s| s.position.distance(enemy_pos) > 5.0),
+        "Mic_mGenBonus must suppress floating $ icon while Perso_0 is hidden"
+    );
+
+    // 3. `mount_50` breakable snowmen (`PSY_NIK_mSpoBreakable_I1 -> I2 -> bonhomme02`):
+    //    stand right on the snow terrace in front of `I1` (near `(-4.5, 43.0)` looking at the snowmen)
+    //    and verify a charged punch breaks `I1` and activates stage 2 (`I2`).
+    let sn1 = w.find("PSY_NIK_mSpoBreakable_I1").expect("PSY_NIK_mSpoBreakable_I1");
+    let sn2 = w.find("PSY_NIK_mSpoBreakable_I2").expect("PSY_NIK_mSpoBreakable_I2");
+    let sn1_pos = w.actors[sn1].position();
+    let hit = [
+        glam::Vec3::new(-4.5, 43.0, 91.0),
+        glam::Vec3::new(sn1_pos.x + 4.0, sn1_pos.y - 4.0, sn1_pos.z + 4.0),
+    ]
+    .into_iter()
+    .find_map(|p| w.collision.ray(p, p - glam::Vec3::Z * 15.0, true))
+    .expect("terrace ground in front of snowman");
+    w.actors[ray].set_position(hit.point + glam::Vec3::Z * 0.05);
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    w.actors[ray].speed = glam::Vec3::ZERO;
+    let to_sn1 = glam::Vec3::new(sn1_pos.x - hit.point.x, sn1_pos.y - hit.point.y, 0.0).normalize();
+    w.actors[ray].face(to_sn1);
+    for _ in 0..20 {
+        w.actors[ray].face(to_sn1);
+        w.sync_camera(hit.point - to_sn1 * 5.0 + glam::Vec3::Z * 2.0, to_sn1);
+        w.step(1.0 / 60.0);
+    }
+    assert!(w.actors[sn1].active && w.actors[sn1].visible(), "snowman I1 starts active & visible");
+    assert!(!w.actors[sn2].active, "snowman stage 2 (I2) starts inactive");
+
+    let shoot_key = w.controls.key_for("Key_Tirer").or_else(|| w.controls.key_for("Action_Tirer")).unwrap();
+    let strafe_key = w.controls.key_for("Key_Strafe").expect("Key_Strafe");
+    let ray_pos = w.actors[ray].position();
+    let mut min_fist_dist = f32::INFINITY;
+    let mut closest_fist_pos = glam::Vec3::ZERO;
+    let mut saw_lock = None;
+    let mut fist_trace = Vec::new();
+    // Hold strafe + charge fist for 140 ticks (full charge), then release to throw!
+    for f in 0..240 {
+        w.input.keys.clear();
+        w.input.pad_buttons.clear();
+        w.input.keys.insert(strafe_key);
+        if f < 140 {
+            w.input.keys.insert(shoot_key);
+        }
+        w.sync_camera(ray_pos - to_sn1 * 5.0 + glam::Vec3::Z * 2.0, to_sn1);
+        w.step(1.0 / 60.0);
+        if let Some(p147) = w.actors[ray].mind.as_ref().and_then(|m| m.vars.get(147)).and_then(|v| v.ptr()) {
+            if let Some(t) = w.actors.iter().find(|a| a.data == p147) {
+                saw_lock = Some(t.name.clone());
+            }
+        }
+        for (i, a) in w.actors.iter().enumerate() {
+            if a.active && !a.template && a.name.contains("Poing") {
+                let fp = a.position();
+                let d = fp.distance(sn1_pos);
+                if d < min_fist_dist {
+                    min_fist_dist = d;
+                    closest_fist_pos = fp;
+                }
+                if (139..=156).contains(&f) && fist_trace.len() < 12 {
+                    fist_trace.push((f, fp, w.describe(i)));
+                }
+            }
+        }
+        if w.actors[sn2].active {
+            break;
+        }
+    }
+    let sn1_bits = w.actors[sn1].custom_bits;
+    let ray_sight = w.actors[ray].sighting();
+    let cam_sight = w.find("StdCamer").map(|c| (w.actors[c].position(), w.actors[c].sighting(), w.is_camera_scripted()));
+    let sn1_zde = w.actors[sn1].zones.as_ref().map(|z| z.active_mask(r3_data::level::collision::ZoneKind::Zde));
+    assert!(
+        w.actors[sn2].active,
+        "charged punch must break PSY_NIK_mSpoBreakable_I1 and reveal I2 (ray={:.2?}, sight={ray_sight:.2?}, cam={cam_sight:?}, to_sn1={to_sn1:.2?}, sn1={:.2?}, sn1_bits={sn1_bits:#x}, sn1_zde={sn1_zde:?}, sn1_desc={}, lock={saw_lock:?}, min_fist_dist={min_fist_dist:.2} @ {closest_fist_pos:.2?}, trace={fist_trace:?})",
+        w.actors[ray].position(),
+        sn1_pos,
+        w.describe(sn1),
+    );
+}
+
+#[test]
+fn mount_4x_snowboard_crash_recovers_without_loop_and_blocks_first_person() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "mount_4x").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai.clone(), &chars);
+    let ray = w.main_actor.unwrap();
+    let board = w
+        .actors
+        .iter()
+        .position(|a| a.model.as_deref() == Some("Mic_mSnowSurf"))
+        .expect("mount_4x Mic_mSnowSurf snowboard actor");
+
+    // Step past initial setup, move Rayman onto the snowboard (`DistanceToPerso < 8`),
+    // and let `Mic_mSnowSurf` mount (`rule[4]`) and drop into downhill riding (`rule[5]`).
+    for _ in 0..40 {
+        w.step(1.0 / 60.0);
+    }
+    let bpos = w.actors[board].position();
+    w.actors[ray].set_position(bpos);
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    for _ in 0..480 {
+        w.step(1.0 / 60.0);
+        if w.describe(board).contains("rule[5]") {
+            break;
+        }
+    }
+    assert!(
+        w.describe(board).contains("rule[5]"),
+        "board should reach riding rule[5], got {} (ray={})",
+        w.describe(board),
+        w.describe(ray)
+    );
+    assert!(!w.can_first_person_look(), "first-person look must be blocked while riding the mount_4x snowboard");
+
+    // Find a downhill-facing `0x0040` barrier wall (`n.y > 0.3`, blocking `-Y` descent)
+    // that has rideable snow ground directly uphill of it.
+    let col = r3_data::level::collision::Collision::read(&level).unwrap();
+    let mut launch_spot = None;
+    'outer: for inst in &col.instances {
+        let Some(mesh) = col.meshes.get(&inst.mesh) else { continue };
+        let m = glam::Mat4::from_cols_array_2d(&inst.transform);
+        for g in &mesh.triangles {
+            let flags = g.material.and_then(|p| col.materials.get(&p)).and_then(|mt| mt.collide).map_or(0, |c| c.flags);
+            if flags & 0x0040 == 0 {
+                continue;
+            }
+            for (ti, t) in g.triangles.iter().enumerate() {
+                let a = m.transform_point3(glam::Vec3::from(mesh.vertices[t[0] as usize]));
+                let b = m.transform_point3(glam::Vec3::from(mesh.vertices[t[1] as usize]));
+                let c = m.transform_point3(glam::Vec3::from(mesh.vertices[t[2] as usize]));
+                let n = g
+                    .normals
+                    .get(ti)
+                    .map(|v| m.transform_vector3(glam::Vec3::from(*v)).normalize_or_zero())
+                    .unwrap_or_else(|| (b - a).cross(c - a).normalize_or_zero());
+                if n.z.abs() < 0.3 && n.y > 0.25 {
+                    let mid = (a + b + c) / 3.0;
+                    let n2 = glam::Vec3::new(n.x, n.y, 0.0).normalize();
+                    let probe = mid + n2 * 5.0 + glam::Vec3::Z * 5.0;
+                    if let Some(ghit) = w.collision.ray(probe, probe - glam::Vec3::Z * 20.0, true) {
+                        if (ghit.point.z - mid.z).abs() < 4.0 {
+                            launch_spot = Some((ghit.point, n2));
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (ground_pt, barrier_normal) = launch_spot.expect("mount_4x must have a rideable approach to a 0x0040 barrier wall");
+    w.actors[board].set_position(ground_pt + glam::Vec3::Z * 0.2);
+    w.actors[board].prev_transform = w.actors[board].transform;
+    w.actors[board].speed = -barrier_normal * 28.0;
+    w.actors[board].face(-barrier_normal);
+
+    let mut rule3_entries = 0usize;
+    let mut was_in_rule3 = false;
+    let mut recovered_to_rule5 = false;
+    let mut ticks_since_rule3_exit = 999usize;
+    let mut min_gap_between_rule3 = usize::MAX;
+    let mut max_z_above = 0.0f32;
+    let base_z = ground_pt.z;
+    for _ in 0..240 {
+        w.step(1.0 / 60.0);
+        let desc = w.describe(board);
+        let in_r3 = desc.contains("rule[3]");
+        if in_r3 && !was_in_rule3 {
+            rule3_entries += 1;
+            if rule3_entries > 1 {
+                min_gap_between_rule3 = min_gap_between_rule3.min(ticks_since_rule3_exit);
+            }
+        }
+        if was_in_rule3 && !in_r3 {
+            ticks_since_rule3_exit = 0;
+            if desc.contains("rule[5]") {
+                recovered_to_rule5 = true;
+            }
+        } else if !in_r3 {
+            ticks_since_rule3_exit += 1;
+        }
+        was_in_rule3 = in_r3;
+        max_z_above = max_z_above.max(w.actors[board].position().z - base_z);
+    }
+    assert!(
+        rule3_entries >= 1 && rule3_entries <= 4 && min_gap_between_rule3 >= 10,
+        "snowboard barrier impact must recover cleanly without re-entering rule[3] on a stale wall (entries={rule3_entries}, min_gap={min_gap_between_rule3}, end_pos={:.2?}, desc={})",
+        w.actors[board].position(),
+        w.describe(board)
+    );
+    assert!(recovered_to_rule5 && w.describe(board).contains("rule[5]"), "snowboard must recover cleanly back into riding rule[5] (desc={})", w.describe(board));
+    assert!(max_z_above < 10.0, "snowboard recovery must not launch Rayman out of bounds into the sky (max_z_above={max_z_above:.2})");
+}
+
+#[test]
+fn flash_10_secret_switch_opens_secret_door_on_charged_fist() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "flash_10").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai.clone(), &chars);
+    let ray = w.main_actor.unwrap();
+    let sw = w.find("FRG_SwitchPafAccu").expect("FRG_SwitchPafAccu");
+    let door = w.find("FRG_SecretDoor").expect("FRG_SecretDoor");
+    let sw_pos = w.actors[sw].position();
+    // Wait until level-entry intro cutscene & arrival completes (`rule[0|1|2]`)!
+    for f in 0..900 {
+        w.input.keys.clear();
+        if f > 20 && f % 10 == 0 {
+            w.input.keys.insert(28);
+        }
+        w.step(1.0 / 60.0);
+        if w.clock.frame > 40
+            && w.cine.active_names().is_empty()
+            && w.actors[ray]
+                .mind
+                .as_ref()
+                .and_then(|m| m.rule)
+                .and_then(|r| ai.behavior_ref(r))
+                .is_some_and(|b| !b.reflex && matches!(b.index, 0 | 1 | 2))
+        {
+            break;
+        }
+    }
+    w.input.keys.clear();
+    // Stand at the edge of the elevated walkway (`~[333.5, -305.0, -114.8]`, right across
+    // the shaft from the hanging circular medallion switch `FRG_SwitchPafAccu` at
+    // `[333.8, -313.5, -110.8]`), charge the fist (no strafe — `FRG_SwitchPafAccu` clears
+    // lock-on bit 38!), jump to medallion height, and release the charged punch!
+    let ledge_probe = glam::Vec3::new(333.5, -305.0, -108.0);
+    let stand_pt = w
+        .collision
+        .ray(ledge_probe, ledge_probe - glam::Vec3::Z * 12.0, true)
+        .expect("walkway edge facing FRG_SwitchPafAccu")
+        .point;
+    w.actors[ray].set_position(stand_pt + glam::Vec3::Z * 0.05);
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    w.actors[ray].speed = glam::Vec3::ZERO;
+    let to_sw = glam::Vec3::new(sw_pos.x - stand_pt.x, sw_pos.y - stand_pt.y, 0.0).normalize_or(glam::Vec3::NEG_Y);
+    for _ in 0..20 {
+        w.actors[ray].face(to_sw);
+        w.sync_camera(stand_pt - to_sw * 5.0 + glam::Vec3::Z * 2.0, to_sw);
+        w.step(1.0 / 60.0);
+    }
+    let door_start_desc = w.describe(door);
+    let sw_start_desc = w.describe(sw);
+    let shoot_key = w.controls.key_for("Key_Tirer").or_else(|| w.controls.key_for("Action_Tirer")).unwrap();
+    let jump_key = w.controls.key_for("Key_Sauter").or_else(|| w.controls.key_for("Action_Sauter")).unwrap_or(46);
+    let mut saw_sw_spin = false;
+    let mut saw_door_open = false;
+    // Charge fist for 140 ticks, jump at tick 125 so Rayman reaches medallion height,
+    // and release the charged fist at jump apex (tick 140); then step long enough for
+    // `FRG_SwitchPafAccu.rule[2]` to finish spinning (`Float_1 > 36`) and open `FRG_SecretDoor`.
+    for f in 0..500 {
+        w.input.keys.clear();
+        w.input.pad_buttons.clear();
+        if f < 140 {
+            w.input.keys.insert(shoot_key);
+        }
+        if (125..=142).contains(&f) {
+            w.input.keys.insert(jump_key);
+        }
+        let rp = w.actors[ray].position();
+        w.sync_camera(rp - to_sw * 5.0 + glam::Vec3::Z * 2.0, to_sw);
+        w.step(1.0 / 60.0);
+        if w.describe(sw) != sw_start_desc || !w.actors[sw].active {
+            saw_sw_spin = true;
+        }
+        if w.describe(door) != door_start_desc {
+            saw_door_open = true;
+        }
+        if saw_sw_spin && saw_door_open {
+            break;
+        }
+    }
+    assert!(
+        saw_sw_spin,
+        "charged jump-punch must trigger FRG_SwitchPafAccu (stand={stand_pt:.2?}, ray={:.2?}, ray_desc={}, sw={sw_pos:.2?}, sw_desc={}, door_desc={})",
+        w.actors[ray].position(),
+        w.describe(ray),
+        w.describe(sw),
+        w.describe(door)
+    );
+    assert!(
+        saw_door_open,
+        "triggering FRG_SwitchPafAccu must open FRG_SecretDoor (sw_desc={}, door_desc={})",
+        w.describe(sw),
+        w.describe(door)
+    );
+}
+
 
 
 

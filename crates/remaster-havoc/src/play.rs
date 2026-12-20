@@ -338,9 +338,6 @@ impl Play {
         if keys.grimace {
             pad_buttons.insert(13);
         }
-        if keys.look {
-            pad_buttons.insert(12);
-        }
         if keys.crouch {
             pad_buttons.insert(16);
         }

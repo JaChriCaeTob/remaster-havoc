@@ -127,8 +127,18 @@ waves = 0.45
 [[material]]
 texture = "mountain/mo_waterbis.gf"
 kind = "water"
-clarity = 4.5
-waves = 0.45
+glacier = true
+clarity = 6.2
+waves = 0.0
+color = "#4ac6ee"
+
+[[material]]
+texture = "mountain/mo_icewater3.gf"
+kind = "water"
+glacier = true
+clarity = 5.6
+waves = 0.0
+color = "#68dcff"
 
 [[material]]
 texture = "templeptz/ptz_eau.gf"

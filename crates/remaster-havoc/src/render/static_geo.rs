@@ -308,6 +308,11 @@ fn disp_spec_for(mat: &MaterialData, tex_path: &str) -> DispSpec {
         return DispSpec::NONE;
     }
 
+    if file.contains("glace") || file.contains("ice") {
+        // Keep alpine ice cave floors glass-smooth so ice-to-ice and snow-to-ice seams stay flush.
+        return DispSpec::NONE;
+    }
+
     if file.contains("rock")
         || file.contains("roc")
         || file.contains("falaise")
@@ -326,8 +331,6 @@ fn disp_spec_for(mat: &MaterialData, tex_path: &str) -> DispSpec {
         || file.contains("trunk")
         || file.contains("root")
         || file.contains("racine")
-        || file.contains("glace")
-        || file.contains("ice")
         || file.contains("snow")
         || file.contains("neige")
     {

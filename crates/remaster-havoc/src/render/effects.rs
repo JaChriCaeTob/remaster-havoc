@@ -17,17 +17,20 @@ use super::level::Vertex;
 /// Squares whose material wasn't loaded are left out.
 #[cfg(test)]
 pub fn squares(sprites: &[Sprite], materials: &HashMap<Ptr, usize>, eye: Vec3, right: Vec3, up: Vec3, vertices: &mut Vec<Vertex>, draws: &mut Vec<PosedDraw>) {
-    squares_with_water(sprites, materials, &[], eye, right, up, vertices, draws);
+    squares_with_water(sprites, materials, None, &[], eye, right, up, vertices, draws);
 }
 
 /// Like [`squares`], additionally splitting sprites submerged beneath a
 /// horizontal water surface (`water_planes`: `([lo.x, lo.y, hi.x, hi.y], z)`)
 /// into their own `PosedDraw` runs so `draw_order` places submerged gem auras
 /// and underwater effects strictly behind `Blend::Water` instead of glowing on
-/// top of opaque swamp water.
+/// top of opaque swamp water. When `fallback_alpha_material` is provided,
+/// procedural particles with `material: None` (such as popped balloon shreds)
+/// draw with that alpha-blended material instead of being skipped.
 pub fn squares_with_water(
     sprites: &[Sprite],
     materials: &HashMap<Ptr, usize>,
+    fallback_alpha_material: Option<usize>,
     water_planes: &[([f32; 4], f32)],
     eye: Vec3,
     right: Vec3,
@@ -66,7 +69,13 @@ pub fn squares_with_water(
         best.map(|(wi, _)| wi)
     };
     for s in sprites {
-        let Some(&material) = s.material.and_then(|m| materials.get(&m)) else { continue };
+        let Some(material) = s
+            .material
+            .and_then(|m| materials.get(&m).copied())
+            .or_else(|| s.material.is_none().then_some(fallback_alpha_material).flatten())
+        else {
+            continue;
+        };
         if s.size <= 0.0 || s.color[3] <= 0.0 {
             continue;
         }
@@ -392,14 +401,17 @@ pub fn teensie_magic(
         push_tube(&pts, &rads, color, vertices, lo, hi);
     }
 
-    // 1. Active freed-Teensie casting beams (`2026`) and Ghost-summoned storm
-    //    lightning bolts (`2025`): crackling 3D forked lightning conduit; `2026`
-    //    also wraps counter-spiralling arcane energy ribbons + target halo rings.
+    // 1. Active freed-Teensie casting beams (`2026`), Ghost-summoned storm
+    //    lightning bolts (`2025`), and LockJaw electric shock bolts (`10998`):
+    //    crackling 3D forked lightning conduit; `2026` also wraps counter-
+    //    spiralling arcane energy ribbons + target halo rings; `10998` wraps
+    //    crackling high-voltage arcs directly around the shocked enemy.
     for b in beams {
-        if !matches!(b.kind, 2025 | 2026) {
+        if !matches!(b.kind, 2025 | 2026 | 10998) {
             continue;
         }
         let is_storm = b.kind == 2025;
+        let is_lockjaw = b.kind == 10998;
         let delta = b.end - b.start;
         let dist = delta.length();
         if dist < 0.08 {
@@ -409,7 +421,9 @@ pub fn teensie_magic(
         let up_ref = if dir.z.abs() > 0.90 { Vec3::X } else { Vec3::Z };
         let perp_a = up_ref.cross(dir).normalize_or(Vec3::X);
         let perp_b = dir.cross(perp_a).normalize_or(Vec3::Y);
-        let ramp = if is_storm {
+        let ramp = if is_lockjaw {
+            1.0
+        } else if is_storm {
             (b.age / 0.06).clamp(0.65, 1.0)
         } else {
             (b.age / 0.16).clamp(0.35, 1.0)
@@ -417,13 +431,17 @@ pub fn teensie_magic(
         let phase = b.handle as f32 * 1.37;
 
         // Snappy stepped seed gives authentic electric crackle without chaotic flicker.
-        let tick = (elapsed * if is_storm { 24.0 } else { 18.0 }).floor() as u32;
-        let segs = if is_storm {
+        let tick = (elapsed * if is_lockjaw { 28.0 } else if is_storm { 24.0 } else { 18.0 }).floor() as u32;
+        let segs = if is_lockjaw {
+            (dist / 0.48).ceil().clamp(8.0, 26.0) as usize
+        } else if is_storm {
             (dist / 0.85).ceil().clamp(10.0, 28.0) as usize
         } else {
             (dist / 0.55).ceil().clamp(8.0, 22.0) as usize
         };
-        let jag_amp = if is_storm {
+        let jag_amp = if is_lockjaw {
+            (dist * 0.065).clamp(0.16, 0.42)
+        } else if is_storm {
             (dist * 0.085).clamp(0.32, 1.15) * ramp
         } else {
             (dist * 0.075).clamp(0.18, 0.55) * ramp
@@ -445,17 +463,21 @@ pub fn teensie_magic(
                 p += perp_a * (jx + sway) + perp_b * jy;
             }
             let pulse = 0.78 + 0.32 * (frac * 14.0 - elapsed * 22.0 + phase).sin().max(0.0);
-            let w_scale = if is_storm { 1.35 } else { 1.0 };
+            let w_scale = if is_storm { 1.35 } else if is_lockjaw { 0.88 } else { 1.0 };
             bolt_pts.push(p);
             core_r.push((0.036 + 0.018 * env) * pulse * ramp * w_scale);
             sheath_r.push((0.105 + 0.055 * env) * pulse * ramp * w_scale);
         }
-        let sheath_col = if is_storm {
+        let sheath_col = if is_lockjaw {
+            [0.20, 1.05, 3.15, 0.44]
+        } else if is_storm {
             [0.32, 0.85, 2.75, 0.38 * ramp]
         } else {
             [0.24, 0.92, 2.35, 0.36 * ramp]
         };
-        let core_col = if is_storm {
+        let core_col = if is_lockjaw {
+            [2.95, 3.60, 4.45, 0.99]
+        } else if is_storm {
             [3.10, 3.45, 4.20, 0.98 * ramp]
         } else {
             [2.45, 3.05, 3.60, 0.96 * ramp]
@@ -465,7 +487,7 @@ pub fn teensie_magic(
 
         // Two forked jagged secondary lightning arcs + dramatic branching forks
         for arc_idx in 0..2u32 {
-            let arc_tick = ((elapsed * if arc_idx == 0 { 14.0 } else { 21.0 }).floor() as u32).wrapping_add(arc_idx * 977);
+            let arc_tick = ((elapsed * if is_lockjaw { if arc_idx == 0 { 22.0 } else { 31.0 } } else if arc_idx == 0 { 14.0 } else { 21.0 }).floor() as u32).wrapping_add(arc_idx * 977);
             let arc_segs = (segs * 3 / 4).max(6);
             let mut arc_pts = Vec::with_capacity(arc_segs + 1);
             let mut arc_r = Vec::with_capacity(arc_segs + 1);
@@ -477,14 +499,21 @@ pub fn teensie_magic(
                 if i > 0 && i < arc_segs {
                     let s = arc_tick.wrapping_mul(265_443_5761) ^ (i as u32).wrapping_mul(374_761_393) ^ (b.handle as u32);
                     let ang = frac * 5.2 * side_bias + elapsed * 5.5 * side_bias + arc_idx as f32 * 2.1;
-                    let orbit = (perp_a * ang.cos() + perp_b * ang.sin()) * (0.28 + 0.14 * env) * env;
+                    let orbit_r = if is_lockjaw { 0.19 + 0.12 * env } else { 0.28 + 0.14 * env };
+                    let orbit = (perp_a * ang.cos() + perp_b * ang.sin()) * orbit_r * env;
                     let jit = (perp_a * (hash_f(s) - 0.5) + perp_b * (hash_f(s ^ 0x9b31_e827) - 0.5)) * (jag_amp * 1.45 * env);
                     p += orbit + jit;
                 }
                 arc_pts.push(p);
-                arc_r.push((0.024 + 0.016 * env) * ramp);
+                arc_r.push((0.022 + 0.014 * env) * ramp);
             }
-            let col = if is_storm {
+            let col = if is_lockjaw {
+                if arc_idx == 0 {
+                    [0.55, 1.95, 3.65, 0.85] // crackling high-voltage cyan-blue
+                } else {
+                    [2.50, 3.10, 4.05, 0.78] // hot white-cyan fork
+                }
+            } else if is_storm {
                 if arc_idx == 0 {
                     [0.95, 1.85, 3.40, 0.78 * ramp] // crisp electric storm-blue
                 } else {
@@ -498,7 +527,7 @@ pub fn teensie_magic(
             push_tube(&arc_pts, &arc_r, col, vertices, &mut lo, &mut hi);
 
             // Crackling branch forks snapping off mid-bolt into thin air
-            let fork_count = if is_storm { 2 } else { 1 };
+            let fork_count = if is_storm || is_lockjaw { 2 } else { 1 };
             for fk in 0..fork_count {
                 let fork_i = ((arc_segs * (fk + 1)) / (fork_count + 1) + (arc_tick as usize % 3)).min(arc_segs - 1);
                 let fork_base = arc_pts[fork_i];
@@ -507,11 +536,43 @@ pub fn teensie_magic(
                     + perp_a * (hash_f(fs) - 0.5) * 1.7
                     + perp_b * (hash_f(fs ^ 0x1357_9bdf) - 0.5) * 1.7)
                     .normalize_or(perp_a);
-                let fork_len = (dist * if is_storm { 0.18 } else { 0.16 }).clamp(0.45, if is_storm { 2.4 } else { 1.25 });
+                let fork_len = (dist * if is_storm { 0.18 } else if is_lockjaw { 0.14 } else { 0.16 }).clamp(0.35, if is_storm { 2.4 } else if is_lockjaw { 1.05 } else { 1.25 });
                 let f_mid = fork_base + f_dir * (fork_len * 0.52) + perp_b * ((hash_f(fs ^ 0x2468_ace0) - 0.5) * 0.45);
                 let f_tip = fork_base + f_dir * fork_len;
-                push_tube(&[fork_base, f_mid, f_tip], &[0.030 * ramp, 0.018 * ramp, 0.004], col, vertices, &mut lo, &mut hi);
+                push_tube(&[fork_base, f_mid, f_tip], &[0.028 * ramp, 0.016 * ramp, 0.004], col, vertices, &mut lo, &mut hi);
             }
+        }
+
+        if is_lockjaw {
+            // Crackling high-voltage electric arcs snapping directly around the shocked enemy!
+            for cage_idx in 0..3u32 {
+                let cs = tick.wrapping_mul(41_943_041) ^ cage_idx.wrapping_mul(83_492_791) ^ (b.handle as u32);
+                let c_segs = 7usize;
+                let mut c_pts = Vec::with_capacity(c_segs + 1);
+                let mut c_r = Vec::with_capacity(c_segs + 1);
+                let az0 = hash_f(cs) * std::f32::consts::TAU;
+                let el0 = (hash_f(cs ^ 0x51a7_33c1) - 0.5) * 1.4;
+                let span = 1.65 + hash_f(cs ^ 0x9b31_e827) * 1.3;
+                let rad = 0.58 + hash_f(cs ^ 0x1357_9bdf) * 0.42;
+                for i in 0..=c_segs {
+                    let frac = i as f32 / c_segs as f32;
+                    let az = az0 + frac * span;
+                    let el = el0 + (frac - 0.5) * 1.1;
+                    let s = cs ^ (i as u32).wrapping_mul(19_349_663);
+                    let jitter = (hash_f(s) - 0.5) * 0.24;
+                    let off = Vec3::new(az.cos() * el.cos(), az.sin() * el.cos(), el.sin()) * (rad + jitter);
+                    c_pts.push(b.end + off);
+                    let env = (frac * std::f32::consts::PI).sin().max(0.25);
+                    c_r.push(0.024 * env);
+                }
+                let c_col = if cage_idx == 0 {
+                    [2.80, 3.45, 4.35, 0.94]
+                } else {
+                    [0.45, 1.85, 3.55, 0.82]
+                };
+                push_tube(&c_pts, &c_r, c_col, vertices, &mut lo, &mut hi);
+            }
+            continue;
         }
 
         if is_storm {

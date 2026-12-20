@@ -279,13 +279,15 @@ fn vs_main(v: VertexIn) -> VertexOut {
             + sin(t * 1.75 + position.y * 0.27 - position.x * 0.11) * 0.35;
         let cross_w = cos(t * 0.72 + position.x * 0.15 - position.z * 0.18);
         position += vec3<f32>(gust * 0.18 * sway_w, cross_w * 0.14 * sway_w, sin(t * 1.3 + position.x * 0.2) * 0.05 * sway_w);
-    } else if (camera.time.y > 0.5 && material.water.w > 0.01 && deform_info.rect.w > 0.5 && v.normal.z > 0.48) {
-        // Physical snow / sand / mud vertex depression into carved footprint tracks + raised displaced rim
+    } else if (camera.time.y > 0.5 && material.water.w > 0.01 && deform_info.rect.w > 0.5 && v.normal.z > 0.48 && v.wind.w > 0.01) {
+        // Physical snow / sand / mud vertex depression into carved footprint tracks + raised displaced rim.
+        // `v.wind.w` is pinned to 0.0 along non-deformable material/sector/wall boundaries so snow
+        // footprints never tear open seams next to ice floors or cliffs.
         let duv = (position.xy - deform_info.rect.xy) / max(deform_info.rect.z, 1.0);
         if (duv.x > 0.02 && duv.x < 0.98 && duv.y > 0.02 && duv.y < 0.98) {
             let def = textureSampleLevel(deform_tex, deform_samp, duv, 0.0);
             let edge = smoothstep(0.02, 0.10, min(min(duv.x, 1.0 - duv.x), min(duv.y, 1.0 - duv.y)));
-            let dz = (-def.r * 0.24 + def.g * 0.08) * material.water.w * edge;
+            let dz = (-def.r * 0.24 + def.g * 0.08) * material.water.w * edge * v.wind.w;
             position.z += dz;
         }
     }
