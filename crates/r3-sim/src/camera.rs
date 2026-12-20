@@ -591,6 +591,13 @@ impl World {
             let is_playable_vehicle = actor.model.as_deref().is_some_and(|m| {
                 m.eq_ignore_ascii_case("Mic_mRailsurf")
                     || m.eq_ignore_ascii_case("Mic_mSnowSurf")
+                    || m.eq_ignore_ascii_case("Mic_mRayKart")
+                    || m.eq_ignore_ascii_case("Mic_mFabShuttle")
+                    || m.eq_ignore_ascii_case("Mic_mGlobWaterfall")
+                    || m.eq_ignore_ascii_case("Mic_mRazorFly")
+                    || m.eq_ignore_ascii_case("SET_mRaymanToad")
+                    || m.eq_ignore_ascii_case("ZHT_Sentinel")
+                    || m.eq_ignore_ascii_case("NIN_m_SpaceFight")
                     || m.eq_ignore_ascii_case("LAU_mMastercagSnipe")
             });
             if is_playable_vehicle {

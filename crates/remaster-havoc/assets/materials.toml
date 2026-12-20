@@ -979,11 +979,11 @@ imperfections = 0.40
 [[material]]
 texture = 'charact/cagbomb_bottle.gf'
 kind = 'liquid_glass'
-color = '#58ff3a'
-foam_color = '#ddff9e'
-fill = 0.62
-ior = 1.48
-wobble = 1.35
+color = '#b638ff'
+foam_color = '#ffd6ff'
+fill = 0.64
+ior = 1.52
+wobble = 1.45
 
 [[material]]
 texture = 'charact/cagoufiole.gf'

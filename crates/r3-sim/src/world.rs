@@ -728,6 +728,10 @@ pub struct World {
     pub sk8_skip_prompt_pending: bool,
     prev_sk8_wipeout: bool,
     sk8_wait_respawn: bool,
+    /// Live viewer camera `(position, forward)` pushed by the renderer each frame so
+    /// `NOT_ON_SCREEN` (custom bit 12) matches what the player actually sees on screen
+    /// in orbit, scripted, first-person, and free-camera modes.
+    view_camera: Option<(Vec3, Vec3)>,
     pub clock: Clock,
     pub input: Input,
     pub pad: PadReading,
@@ -1390,6 +1394,7 @@ impl World {
             sk8_skip_prompt_pending: false,
             prev_sk8_wipeout: false,
             sk8_wait_respawn: false,
+            view_camera: None,
             clock: Clock { time_ms: 0, delta_ms: 0, frame: 0, seconds: 0.0 },
             input: Input::default(),
             pad: PadReading::default(),
@@ -1796,6 +1801,22 @@ impl World {
             // stale head rotations.
             if self.actors[a].active {
                 self.actors[a].channel_overrides.clear();
+            }
+            // `LAU_mFioleCag_Sht` (Hoodboomer thrown potion bottles): when thrown along a
+            // waypoint bounce path (`rule[3]`, e.g. `XAP_CagArtiDonkeyKong` on `moor_60`'s
+            // tower stairs) with `Boolean_7 == false`, `rule[1]` sets `NO_ANIM` while
+            // `macro@lvl:0x33f254` skips `RotatePersoAroundY` whenever `WayPoint_0` is valid,
+            // leaving the bottle rigidly upright. Re-enabling its authored 16-frame tumbling
+            // animation (`FioleCag_Sht.state1`, `anim[0]`) lets waypoint-bouncing bottles spin.
+            if self.actors[a].active
+                && self.actors[a].custom_bits & custom_bits::NO_ANIM != 0
+                && self.actors[a].model.as_deref() == Some("LAU_mFioleCag_Sht")
+                && self.actors[a].mind.as_ref().is_some_and(|m| {
+                    m.vars.first().is_some_and(|v| v.ptr().is_some())
+                        && !m.vars.get(7).is_some_and(|v| v.truthy())
+                })
+            {
+                self.actors[a].custom_bits &= !custom_bits::NO_ANIM;
             }
             if self.actors[a].active && self.actors[a].cine_anim.is_none() && self.anim_enabled(a) {
                 self.advance_animation(a, dt);
@@ -2806,14 +2827,22 @@ impl World {
         self.update_actor_sector(a, moved_from);
     }
 
+    /// Updates the live viewer camera `(position, forward)` used for screen-frustum
+    /// visibility (`NOT_ON_SCREEN`, custom bit 12).
+    pub fn set_view_camera(&mut self, position: Vec3, forward: Vec3) {
+        self.view_camera = Some((position, forward.normalize_or(Vec3::Y)));
+    }
+
     /// Updates custom bit 12 (`NOT_ON_SCREEN`, `1 << 11`) from the active camera
     /// frustum so off-screen actors with bit 13 (`NO_AI_IF_NOT_ON_SCREEN`,
     /// e.g. `YAM_mPowerz`) wake up as soon as they come on-screen or near the
     /// player, and off-screen projectiles / Black Lums despawn cleanly.
     fn update_screen_visibility(&mut self) {
-        let cam = self.find("StdCamer").map(|c| {
-            let a = &self.actors[c];
-            (a.position(), a.sighting().normalize_or(Vec3::Y))
+        let cam = self.view_camera.or_else(|| {
+            self.find("StdCamer").map(|c| {
+                let a = &self.actors[c];
+                (a.position(), a.sighting().normalize_or(Vec3::Y))
+            })
         }).or_else(|| {
             self.camera.updated.then(|| {
                 let fwd = (self.camera.target - self.camera.position).normalize_or(Vec3::Y);
@@ -2844,7 +2873,7 @@ impl World {
                 true
             } else {
                 let cos = (d / dist).dot(cam_fwd);
-                cos < 0.25
+                cos < 0.12
             };
             if off_screen {
                 a.custom_bits |= custom_bits::NOT_ON_SCREEN;

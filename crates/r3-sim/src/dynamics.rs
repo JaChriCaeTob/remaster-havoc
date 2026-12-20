@@ -693,7 +693,7 @@ impl Move<'_> {
                         }
                         continue;
                     }
-                    match Kind::of_surface(c.push, c.flags) {
+                    match contact_kind(c, sc, sr) {
                         Kind::Ground => {
                             if report.ground.is_none() && (c.flags & (surface::GRABBABLE_LEDGE | surface::TRAMPOLINE) != 0 || s.flags & 0x0008 != 0) {
                                 report.ground = Some(Touch::of(c, s.flags));
@@ -770,6 +770,29 @@ fn merge_wall_touch(slot: &mut Option<Touch>, c: &Contact, zdm_flags: u16) {
     }
 }
 
+/// Classifies a sphere-triangle contact as Ground, Wall, or Ceiling.
+/// When a sphere rolls over a convex ramp crest or curved stair seam between
+/// walkable floor triangles (`c.face` is Ground), the closest point lies on the
+/// shared triangle edge beneath the sphere's equator, tilting `c.push` below
+/// `GROUND_COS`. Classifying those foot-level floor-edge contacts as Ground
+/// stops small-radius vehicles like `Mic_mRayKart` (`radius = 0.30`) from
+/// triggering false wall bounces/crashes on ramps and stairs while keeping
+/// genuine raised step lips (`point.z > foot_z + radius * 0.50`, e.g. `Wood_10`
+/// wooden bridge planks) routed through `STEP_UP`.
+fn contact_kind(c: &Contact, centre: Vec3, radius: f32) -> Kind {
+    let by_push = Kind::of_surface(c.push, c.flags);
+    if by_push == Kind::Ground {
+        return Kind::Ground;
+    }
+    if Kind::of_surface(c.face, c.flags) == Kind::Ground && c.push.z > 0.15 {
+        let foot_z = centre.z - radius;
+        if c.point.z <= foot_z + radius * 0.50 {
+            return Kind::Ground;
+        }
+    }
+    by_push
+}
+
 /// Pushes a sphere out of what it is in, takes away the speed into those
 /// surfaces and notes what it touches.
 fn resolve(
@@ -809,7 +832,7 @@ fn resolve(
             if prev_side < -0.02 || (prev_side < radius * 0.75 && moving_out) {
                 continue;
             }
-            match Kind::of_surface(c.push, c.flags) {
+            match contact_kind(c, *centre, radius) {
                 Kind::Ground => {
                     if report.ground.is_none()
                         || (c.flags & surface::SLIDE != 0 && report.ground.is_some_and(|t| t.flags & surface::SLIDE == 0))
@@ -830,15 +853,21 @@ fn resolve(
             }
         }
         let Some(c) = deepest else { break };
-        match Kind::of_surface(c.push, c.flags) {
+        match contact_kind(&c, *centre, radius) {
             Kind::Ground => {
                 if c.flags & surface::SLIDE != 0 || c.push.z < GROUND_COS {
-                    // `SLIDE` chute: push out along the chute normal and keep
-                    // tangent downhill velocity intact across all slope angles.
+                    // `SLIDE` chute or convex floor/ramp seam: push along the
+                    // contact push vector so we never divide by a small `push.z`.
                     *centre += c.push * c.depth;
-                    let into = v.dot(c.push);
-                    if into < 0.0 {
-                        *v -= c.push * into;
+                    if c.flags & surface::SLIDE != 0 || c.face.z < GROUND_COS {
+                        // Preserve tangent downhill velocity along steep `SLIDE` chutes.
+                        let into = v.dot(c.push);
+                        if into < 0.0 {
+                            *v -= c.push * into;
+                        }
+                    } else if v.z < 0.0 {
+                        // Walkable floor/ramp convex edge: keep horizontal drive speed.
+                        v.z = 0.0;
                     }
                 } else {
                     // ground holds the body up without letting it slide down a slope

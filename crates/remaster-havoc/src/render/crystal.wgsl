@@ -756,10 +756,14 @@ fn shade_gold(in: VertexOut, view: vec3<f32>, n_geo: vec3<f32>, n_smooth: vec3<f
     return vec4<f32>(rgb, 1.0);
 }
 
-// Half-Life: Alyx–style Sloshing Liquid-in-Glass Shader (`material.water2.x >= 3.5`):
-// Driven by per-actor spring-damped pendulum physics packed into `in.liquid` (`Vertex::wind`),
-// rendering interior top meniscus & glowing liquid volume on back faces, and refracted
-// liquid + rising fizzing micro-bubbles + frothy meniscus ring + glossy glass on front faces.
+// Blown Optical Glass + Volumetric Sloshing Alchemical Liquid Shader (`material.water2.x >= 3.5`):
+// - Preserves opaque bottle trim (leather X-straps, cork stopper, braided rope collar)
+//   with tactile PBR matte shading so fittings never turn into glass or liquid.
+// - Renders the empty upper vessel as crystal-clear refractive blown optical glass with
+//   chromatic dispersion, wall-thickness rim tint, studio reflections, and crisp specular glints.
+// - Renders the gravity-aligned sloshing interior liquid with Beer-Lambert depth absorption,
+//   swirling animated alchemical plasma currents, internal caustic bounce, multi-octave
+//   rising effervescent bubbles, luminous frothy meniscus, and back-face liquid top surface.
 fn shade_liquid_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>, is_front: bool) -> vec4<f32> {
     let t = camera.time.x;
     let tex_sample = textureSample(tex0, samp0, in.uv0);
@@ -767,9 +771,17 @@ fn shade_liquid_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<
         discard;
     }
 
+    // Separate warm tan/ochre opaque fittings (leather X-straps, cork stopper, braided rope
+    // on `charact/cagbomb_bottle.gf`) from the glass/liquid body (violet/green/clear).
+    let warm_rb = tex_sample.r - tex_sample.b;
+    let warm_gb = tex_sample.g - tex_sample.b;
+    let trim_mask = smoothstep(0.11, 0.24, warm_rb)
+        * smoothstep(0.03, 0.14, warm_gb)
+        * smoothstep(0.20, 0.36, tex_sample.r);
+
     let fill_frac = clamp(material.water2.y, 0.1, 0.95);
     let wobble_mul = material.water2.z;
-    let ior = max(material.crystal.w, 1.25);
+    let ior = max(material.crystal.w, 1.32);
 
     // Compute normalized local height (-1 = vessel base, +1 = vessel top) + tilted slosh plane.
     var h_norm: f32;
@@ -778,20 +790,19 @@ fn shade_liquid_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<
     if (in.liquid.w > 0.5) {
         h_norm = in.liquid.x;
         slosh_dz = in.liquid.y * wobble_mul;
-        agitation = clamp(in.liquid.z * wobble_mul, 0.0, 1.2);
+        agitation = clamp(in.liquid.z * wobble_mul, 0.0, 1.35);
     } else {
         h_norm = (1.0 - clamp(in.uv0.y, 0.0, 1.0)) * 2.0 - 1.0;
         slosh_dz = (0.045 * wobble_mul) * sin(t * 2.1 + in.world.x * 1.7 + in.world.y * 1.3);
-        agitation = 0.18;
+        agitation = 0.22;
     }
-    let fill_line = mix(-0.82, 0.82, fill_frac);
-    let ripple = (0.016 + 0.042 * agitation)
-        * sin(in.world.x * 10.5 + t * 5.6)
-        * cos(in.world.y * 10.5 - t * 4.7);
+    let fill_line = mix(-0.80, 0.80, fill_frac);
+    let ripple = (0.018 + 0.048 * agitation)
+        * sin(in.world.x * 11.5 + t * 5.8)
+        * cos(in.world.y * 11.5 - t * 4.9);
     let level_diff = (h_norm + slosh_dz + ripple) - fill_line;
 
-    // Liquid colour: explicit `materials.toml` tint, or vivid hue auto-extracted from `tex0`
-    // so every Laser-Washing Powder can keeps its exact iconic green/orange/blue/yellow hue!
+    // Liquid colour: explicit `materials.toml` tint, or vivid hue auto-extracted from `tex0`.
     var liq_color = material.crystal.rgb;
     if (dot(liq_color, vec3<f32>(1.0)) < 0.05) {
         let tc = tex_sample.rgb;
@@ -800,16 +811,31 @@ fn shade_liquid_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<
         let sat = clamp(mix(vec3<f32>(luma), tc, 1.65), vec3<f32>(0.08), vec3<f32>(1.2));
         liq_color = select(vec3<f32>(0.28, 0.88, 0.96), sat / max(max_c, 0.25), max_c > 0.18);
     }
-    let foam_color = select(mix(liq_color, vec3<f32>(1.0), 0.72), material.wind.rgb, dot(material.wind.rgb, vec3<f32>(1.0)) > 0.05);
+    let foam_color = select(
+        mix(liq_color, vec3<f32>(1.0), 0.72),
+        material.wind.rgb,
+        dot(material.wind.rgb, vec3<f32>(1.0)) > 0.05,
+    );
 
-    // Back faces render ONLY the glowing interior liquid surface & top meniscus seen from above.
+    // Animated 3D alchemical liquid swirl pattern (reacts to flight/motion agitation).
+    let flow_t = t * (1.85 + 2.1 * agitation);
+    let sw_p = in.world * 7.5 + vec3<f32>(sin(in.world.y * 4.0 + flow_t), cos(in.world.x * 4.0 - flow_t), -flow_t * 0.65);
+    let swirl_a = 0.5 + 0.5 * sin(sw_p.x + sin(sw_p.y * 1.3 + sw_p.z));
+    let swirl_b = 0.5 + 0.5 * cos(sw_p.y * 1.4 - sw_p.z * 1.1 + swirl_a * 2.2);
+    let swirl = clamp(swirl_a * 0.55 + swirl_b * 0.45, 0.0, 1.0);
+
+    // Back faces render ONLY the glowing interior liquid volume & sloshing top meniscus.
     if (!is_front) {
-        if (level_diff > 0.04) {
+        if (trim_mask > 0.55 || level_diff > 0.04) {
             discard;
         }
-        let surface_band = smoothstep(-0.22, 0.02, level_diff);
-        let swirl = 0.5 + 0.5 * sin(in.world.x * 14.0 + in.world.y * 11.0 - t * 3.4);
-        var top_rgb = mix(liq_color * 0.72, foam_color * 1.18, surface_band * (0.48 + 0.25 * swirl + 0.25 * agitation));
+        let ndv_back = clamp(dot(n_smooth, view), 0.0, 1.0);
+        let surface_band = smoothstep(-0.24, 0.02, level_diff);
+        let top_sheen = pow(1.0 - ndv_back, 2.2) * 0.42;
+        let deep_pool = liq_color * (0.58 + 0.38 * swirl);
+        let bright_meniscus = mix(liq_color * 1.25, foam_color * 1.35, 0.62 + 0.26 * agitation);
+        var top_rgb = mix(deep_pool, bright_meniscus, surface_band * (0.52 + 0.30 * swirl + 0.18 * agitation))
+            + foam_color * (top_sheen * surface_band);
         top_rgb = mix(top_rgb, fog_tint(in.world), fog_amount(in.world));
         return vec4<f32>(top_rgb, 1.0);
     }
@@ -818,11 +844,11 @@ fn shade_liquid_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<
     let ndv = clamp(dot(normal, view), 0.0, 1.0);
     let r0 = (ior - 1.0) / (ior + 1.0);
     let f0 = r0 * r0;
-    let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - ndv, 4.0), f0, 0.84);
+    let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - ndv, 3.8), f0, 0.90);
 
-    // Screen-space refraction through the curved glass bottle wall (stronger bend inside liquid).
+    // Screen-space refraction through the curved optical glass wall (stronger bending in liquid).
     let in_liquid = 1.0 - smoothstep(-0.02, 0.03, level_diff);
-    let eff_ior = mix(ior, ior + 0.12, in_liquid);
+    let eff_ior = mix(ior, ior + 0.16, in_liquid);
     let refr_dir = refract(-view, normal, 1.0 / eff_ior);
     let bend = refr_dir + view;
     let screen_uv = in.clip.xy * pass_data.screen.zw;
@@ -830,57 +856,93 @@ fn shade_liquid_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<
         dot(bend, pass_data.view_right.xyz),
         -dot(bend, pass_data.view_up.xyz),
     );
-    let dist_scale = clamp(0.085 / clamp(dist * 0.12, 0.45, 3.8), 0.008, 0.068);
-    let offset = bend_screen * dist_scale * (0.75 + 0.45 * in_liquid);
-    let disp = 0.12 + 0.14 * in_liquid;
+    let dist_scale = clamp(0.115 / clamp(dist * 0.10, 0.42, 3.8), 0.010, 0.088);
+    let offset = bend_screen * dist_scale * (0.85 + 0.55 * in_liquid);
+    let disp = 0.15 + 0.18 * in_liquid;
     let bg_r = textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).r;
     let bg_g = textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).g;
     let bg_b = textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).b;
     let bg = vec3<f32>(bg_r, bg_g, bg_b);
 
-    // Empty upper glass chamber: clear curved refraction + subtle label/glass detail.
+    // High-contrast curved glass reflection dome + glass wall edge tint.
     let sky_base = mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5);
-    let env_refl = glass_env(reflect(-view, normal), sky_base);
-    let empty_glass = mix(bg * vec3<f32>(0.94, 0.98, 1.0), tex_sample.rgb * max(in.color.rgb, vec3<f32>(0.45)), 0.22);
+    let refl_dir = reflect(-view, normal);
+    let env_refl = mix(glass_env(refl_dir, sky_base), studio_env(refl_dir, sky_base), 0.65);
 
-    // Glowing liquid interior: Beer-Lambert depth absorption + rising fizzing micro-bubbles!
-    let depth_in_liq = clamp(-level_diff * 0.75 + (1.0 - ndv) * 0.65, 0.05, 1.35);
-    let sigma = (vec3<f32>(1.0) - clamp(liq_color, vec3<f32>(0.04), vec3<f32>(1.0))) * 2.1 + vec3<f32>(0.08);
+    // Crystal-clear blown glass upper chamber: clean optical transmission + subtle rim wall tint.
+    let glass_wall_tint = mix(vec3<f32>(0.95, 0.98, 1.0), mix(vec3<f32>(1.0), liq_color, 0.28), pow(1.0 - ndv, 2.1));
+    let empty_glass = bg * glass_wall_tint;
+
+    // Volumetric alchemical liquid interior: Beer-Lambert depth absorption + swirling luminescence
+    // + internal bottom caustic focus + two octaves of rising effervescent fizz micro-bubbles.
+    let depth_in_liq = clamp(-level_diff * 0.85 + (1.0 - ndv) * 0.72, 0.06, 1.55);
+    let sigma = (vec3<f32>(1.0) - clamp(liq_color, vec3<f32>(0.04), vec3<f32>(1.0))) * 2.35 + vec3<f32>(0.06);
     let beer = exp(-sigma * depth_in_liq);
 
-    // Animated rising fizz bubbles drifting upward toward the tilted meniscus
-    let rise_speed = 1.45 + 1.8 * agitation;
-    let bp = vec3<f32>(in.world.x * 9.0, in.world.y * 9.0, in.world.z * 9.0 - t * rise_speed);
-    let bcell = floor(bp);
-    let bfrac = fract(bp);
-    let bh = fract(sin(vec3<f32>(
-        dot(bcell, vec3<f32>(127.1, 311.7, 74.7)),
-        dot(bcell, vec3<f32>(269.5, 183.3, 246.1)),
-        dot(bcell, vec3<f32>(113.5, 271.9, 124.6)),
+    // Two octaves of animated rising fizz bubbles drifting upward toward the sloshing meniscus
+    let rise_speed = 1.65 + 2.2 * agitation;
+    let bp1 = vec3<f32>(in.world.x * 10.5, in.world.y * 10.5, in.world.z * 10.5 - t * rise_speed);
+    let bc1 = floor(bp1);
+    let bf1 = fract(bp1);
+    let bh1 = fract(sin(vec3<f32>(
+        dot(bc1, vec3<f32>(127.1, 311.7, 74.7)),
+        dot(bc1, vec3<f32>(269.5, 183.3, 246.1)),
+        dot(bc1, vec3<f32>(113.5, 271.9, 124.6)),
     )) * 43758.5453);
-    let b_present = step(0.58 - 0.26 * agitation, fract(bh.x * 13.7 + bh.z * 5.3));
-    let fizz = (1.0 - smoothstep(0.08, 0.24, length(bfrac - (vec3<f32>(0.2) + bh * 0.6)))) * b_present * in_liquid;
+    let b_present1 = step(0.54 - 0.26 * agitation, fract(bh1.x * 13.7 + bh1.z * 5.3));
+    let fizz1 = (1.0 - smoothstep(0.07, 0.22, length(bf1 - (vec3<f32>(0.2) + bh1 * 0.6)))) * b_present1;
 
-    // Internal glowing core + transmitted background + sparkling fizz bubbles
-    let glow_core = liq_color * (0.48 + 0.42 * ndv + 0.18 * (1.0 - depth_in_liq * 0.5));
-    var liquid_body = bg * beer * 0.55 + glow_core + foam_color * (fizz * 0.95);
+    let bp2 = vec3<f32>(in.world.x * 19.0 + 3.1, in.world.y * 19.0 - 1.7, in.world.z * 19.0 - t * rise_speed * 1.45);
+    let bc2 = floor(bp2);
+    let bf2 = fract(bp2);
+    let bh2 = fract(sin(vec3<f32>(
+        dot(bc2, vec3<f32>(127.1, 311.7, 74.7)),
+        dot(bc2, vec3<f32>(269.5, 183.3, 246.1)),
+        dot(bc2, vec3<f32>(113.5, 271.9, 124.6)),
+    )) * 43758.5453);
+    let b_present2 = step(0.62 - 0.22 * agitation, fract(bh2.y * 17.3 + bh2.x * 7.1));
+    let fizz2 = (1.0 - smoothstep(0.06, 0.20, length(bf2 - (vec3<f32>(0.22) + bh2 * 0.56)))) * b_present2;
+    let fizz = clamp((fizz1 + fizz2 * 0.72) * in_liquid, 0.0, 1.35);
 
-    // Signature Half-Life: Alyx bright frothy meniscus ring right at the sloshing liquid line!
-    let meniscus_w = 0.068 + 0.055 * agitation;
+    // Translucent liquid body: refracted background tinted by Beer-Lambert absorption +
+    // swirling bioluminescent alchemical currents + caustic belly glow + sparkling bubbles.
+    let belly_caustic = smoothstep(-0.95, -0.15, h_norm) * (1.0 - smoothstep(-0.15, 0.45, h_norm)) * pow(ndv, 1.4);
+    let swirl_glow = mix(liq_color * 0.42, mix(liq_color, foam_color, 0.32) * 0.92, swirl);
+    let core_glow = swirl_glow * (0.52 + 0.42 * ndv) + foam_color * (belly_caustic * 0.24 * (0.6 + 0.4 * swirl));
+    var liquid_body = bg * beer * 0.64 + core_glow + foam_color * (fizz * 1.15);
+
+    // Luminous frothy meniscus ring right along the tilted sloshing liquid plane
+    let meniscus_w = 0.062 + 0.052 * agitation;
     let meniscus = exp(-pow(level_diff / meniscus_w, 2.0));
-    let meniscus_froth = 0.72 + 0.28 * sin(in.world.x * 26.0 + in.world.y * 22.0 + t * 6.0);
-    liquid_body = mix(liquid_body, foam_color * (1.28 + 0.35 * agitation), clamp(meniscus * meniscus_froth * 0.88, 0.0, 0.92));
+    let meniscus_froth = 0.74 + 0.26 * sin(in.world.x * 28.0 + in.world.y * 24.0 + t * 6.5);
+    liquid_body = mix(liquid_body, foam_color * (1.42 + 0.40 * agitation), clamp(meniscus * meniscus_froth * 0.92, 0.0, 0.96));
 
     var body = mix(empty_glass, liquid_body, in_liquid);
 
-    // Curved glass rim Fresnel + sharp HDR dual-lobe specular highlights
-    let key_dir = normalize(vec3<f32>(0.34, -0.22, 0.91));
-    let cam_glint = normalize(view + pass_data.view_up.xyz * 0.46 + pass_data.view_right.xyz * 0.32);
-    let spec1 = pow(max(dot(normal, normalize(key_dir + view)), 0.0), 140.0) * 2.2;
-    let spec2 = pow(max(dot(normal, normalize(cam_glint + view)), 0.0), 64.0) * 1.15;
-    let spec = vec3<f32>(0.96, 0.99, 1.0) * (spec1 + spec2);
+    // Curved optical glass Fresnel reflection + razor-sharp dual-lobe HDR specular highlights
+    let key_dir = normalize(vec3<f32>(0.36, -0.24, 0.90));
+    let cam_glint1 = normalize(view + pass_data.view_up.xyz * 0.50 + pass_data.view_right.xyz * 0.36);
+    let cam_glint2 = normalize(view - pass_data.view_up.xyz * 0.28 - pass_data.view_right.xyz * 0.54);
+    let spec_sharp = pow(max(dot(normal, normalize(key_dir + view)), 0.0), 260.0) * 3.4
+        + pow(max(dot(normal, normalize(cam_glint1 + view)), 0.0), 160.0) * 1.85
+        + pow(max(dot(normal, normalize(cam_glint2 + view)), 0.0), 96.0) * 0.95;
+    let spec_broad = pow(max(dot(normal, normalize(cam_glint1 + view)), 0.0), 28.0) * 0.18;
+    let spec = vec3<f32>(0.97, 0.99, 1.0) * (spec_sharp + spec_broad);
 
-    var rgb = mix(body, env_refl, clamp(fresnel * 0.62, 0.0, 0.72)) + spec + liq_color * (pow(1.0 - ndv, 3.0) * 0.28 * in_liquid);
+    // Delicate refractive glass rim glow (clear cyan-white on empty top, vibrant potion hue on liquid)
+    let rim_col = mix(vec3<f32>(0.78, 0.92, 1.0) * 0.22, liq_color * 0.52, in_liquid);
+    let glass_rgb = mix(body, env_refl, clamp(fresnel * 0.68 + 0.04, 0.0, 0.80))
+        + spec
+        + rim_col * pow(1.0 - ndv, 2.75);
+
+    // Opaque bottle fittings (leather X-straps, cork stopper, braided rope) get crisp matte PBR shading.
+    let ndl_trim = max(dot(normal, key_dir), 0.0);
+    let wrap_trim = clamp(dot(normal, key_dir) * 0.45 + 0.55, 0.28, 1.0);
+    let trim_sheen = pow(max(dot(normal, normalize(cam_glint1 + view)), 0.0), 18.0) * 0.14;
+    let trim_rgb = tex_sample.rgb * max(in.color.rgb, vec3<f32>(0.55)) * (0.48 + 0.68 * wrap_trim + 0.22 * ndl_trim)
+        + vec3<f32>(1.0, 0.92, 0.80) * trim_sheen;
+
+    var rgb = mix(glass_rgb, trim_rgb, trim_mask);
     rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
     return vec4<f32>(rgb, 1.0);
 }

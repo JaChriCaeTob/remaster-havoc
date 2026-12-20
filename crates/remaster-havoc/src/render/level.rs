@@ -3289,6 +3289,24 @@ impl LevelScene {
                 if self.modern && m.glitch_wall && blend != Blend::Water && blend != Blend::Crystal {
                     water2[0] = 2.0;
                 }
+                if self.modern && blend == Blend::Additive {
+                    let p0 = self.data.textures[m.layers[0].texture].path.as_str();
+                    if p0 == "lande/lan_effetour02.gf" {
+                        // Procedural twinkling spectral starfield/spirit-lights (`moor_60` ghost chamber).
+                        water2[0] = 5.0;
+                        water2[1] = if m.layers[0].scroll[1].is_sign_negative() || m.layers[0].scroll[0].is_sign_negative() {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                    } else if p0 == "lande/lan_tourchrome.gf" {
+                        // Procedural ectoplasmic spectral crystal stairs, pillars & walls (`moor_60`).
+                        water2[0] = 6.0;
+                    } else if p0 == "templeptz/game_shootingstar1.gf" {
+                        // Smooth volumetric shimmering light shafts (`moor_60` ghost chamber & portals).
+                        water2[0] = 7.0;
+                    }
+                }
                 let wind = if let Some(foam) = liquid_foam {
                     foam
                 } else {
@@ -3732,6 +3750,9 @@ impl LevelScene {
     pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32, camera: &FlyCamera, fast_forward: bool) {
         self.elapsed += dt;
         self.last_dt = dt;
+        if let Some(world) = self.world.as_mut() {
+            world.set_view_camera(camera.position, camera.forward());
+        }
         self.simulate(queue, dt, fast_forward);
         if !self.ai_on {
             self.update_movers(queue);
@@ -4118,7 +4139,9 @@ impl LevelScene {
                 vertices: d.vertices,
                 material: d.material,
                 blend: self.materials[d.material].blend,
-                cull: !d.force_double_sided && (self.data.materials[d.material].cull || (self.modern && self.data.materials[d.material].bubble().is_some())),
+                cull: !d.force_double_sided
+                    && !(self.modern && self.data.materials[d.material].liquid_glass().is_some())
+                    && (self.data.materials[d.material].cull || (self.modern && self.data.materials[d.material].bubble().is_some())),
                 dynamic: true,
                 sector: None,
                 center: d.center,
@@ -4827,15 +4850,15 @@ impl LevelScene {
                 (in_range && in_sector).then_some(f)
             })
             .collect();
-        // Dynamic volumetric glowing Teensie cage magic orbs & conjuration vortexes (Palette 5).
+        // Dynamic volumetric glowing Teensie cage magic orbs & storm strike flashes (Palette 5).
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
             for b in &world.effects.beams {
-                if !matches!(b.kind, 2022 | 2026) {
+                if !matches!(b.kind, 2025 | 2026) {
                     continue;
                 }
                 let ramp = (b.age / 0.16).clamp(0.35, 1.0);
                 let seed = b.handle as f32 * 1.37;
-                if b.start.distance_squared(eye) < 160.0 * 160.0 {
+                if b.kind == 2026 && b.start.distance_squared(eye) < 160.0 * 160.0 {
                     out.push(super::flame::FlameInstance {
                         center: b.start,
                         radius: 0.72 * ramp,
@@ -4847,10 +4870,11 @@ impl LevelScene {
                     });
                 }
                 if b.end.distance_squared(eye) < 160.0 * 160.0 {
+                    let r = if b.kind == 2025 { 1.15 } else { 1.65 } * ramp;
                     out.push(super::flame::FlameInstance {
                         center: b.end,
-                        radius: 1.65 * ramp,
-                        half_height: 1.65 * ramp,
+                        radius: r,
+                        half_height: r,
                         palette: 5,
                         seed: seed + 5.1,
                         sector: None,

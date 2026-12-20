@@ -381,27 +381,70 @@ impl Effects {
             }
             return true;
         }
-        if matches!(kind, 2021 | 2022 | 2025 | 2026 | 10020) {
-            // Reflux/storm lightning (`2025`) and Teensy spirit/cage beams (`2022`/`2026`)
+        // Ghost Teensie storm-summoning spirit aura (`LaunchAGO(2022, pos, vec(id, 0, 0), mat, radius)`):
+        // In `Rayman3.exe` (`0x4a5a7d`), AGO `2022` spawns localized glowing sparkles (`0x04010000`)
+        // jittered around `position` — `direction.x` is an integer emitter tag, NOT a beam target!
+        if kind == 2022 {
+            let handle = self.alloc_handle();
+            let radius = value.abs().clamp(0.4, 2.5) * 0.55;
+            let too_soon = self.particles.iter().any(|p| {
+                p.kind == 2022 && p.age < 0.045 && p.position.distance_squared(position) < 4.0
+            });
+            if !too_soon {
+                let seed = self.elapsed.to_bits().wrapping_mul(265_443_5761) ^ (handle as u32).wrapping_mul(374_761_393);
+                for k in 0..2u32 {
+                    let s = seed.wrapping_add(k.wrapping_mul(1_013_904_223));
+                    let ang = ((s & 0xFFFF) as f32 / 65535.0) * std::f32::consts::TAU;
+                    let elev = (((s >> 16) & 0xFF) as f32 / 255.0 - 0.35) * 1.4;
+                    let r = radius * (0.45 + 0.55 * (((s >> 24) & 0xFF) as f32 / 255.0));
+                    let offset = Vec3::new(ang.cos() * r, ang.sin() * r, elev * r);
+                    if self.particles.len() >= 256 {
+                        self.particles.remove(0);
+                    }
+                    let col = if k == 0 {
+                        [0.62, 0.94, 1.0, 0.92]
+                    } else {
+                        [0.84, 0.68, 1.0, 0.85]
+                    };
+                    self.particles.push(ParticleEffect {
+                        handle,
+                        kind: 2022,
+                        position: position + offset,
+                        velocity: Vec3::new(offset.x * 0.6, offset.y * 0.6, 0.85 + 0.4 * k as f32),
+                        material,
+                        size: 0.20 + 0.08 * k as f32,
+                        color: col,
+                        age: 0.0,
+                        lifetime: 0.36,
+                        total_age: 0.0,
+                        persistent: false,
+                    });
+                }
+            }
+            return true;
+        }
+        if matches!(kind, 2021 | 2025 | 2026 | 10020) {
+            // Reflux/storm lightning (`2025`) and Teensy spirit/cage beams (`2026`)
             // occasionally pass zeroed reset vectors on init; only emit a beam when endpoints are distinct.
             let dist_sq = position.distance_squared(direction);
-            if matches!(kind, 2022 | 2025 | 2026) && (dist_sq < 0.04 || dist_sq > 160_000.0) {
+            if matches!(kind, 2025 | 2026) && (dist_sq < 0.04 || dist_sq > 160_000.0) {
                 self.alloc_handle();
                 return true;
             }
             let width = match kind {
                 2021 => (0.34 * value.abs().clamp(0.6, 2.5) * 0.55).clamp(0.22, 0.55),
-                2022 | 2026 => (0.28 * value.abs().clamp(0.6, 2.5) * 0.55).clamp(0.18, 0.48),
+                2026 => (0.28 * value.abs().clamp(0.6, 2.5) * 0.55).clamp(0.18, 0.48),
                 2025 => (0.36 * value.abs().clamp(0.6, 2.5) * 0.55).clamp(0.22, 0.60),
                 _ => 0.16,
             };
-            // Deduplicate per-frame freed-Teensie magic beams (`2022`/`2026`) in place so
-            // they channel continuously with a stable handle instead of stacking 3-4 flickering copies.
-            if matches!(kind, 2022 | 2026) {
+            // Deduplicate per-frame storm lightning (`2025`) and freed-Teensie magic beams (`2026`)
+            // in place so each segment channels cleanly with a stable handle instead of stacking copies.
+            if matches!(kind, 2025 | 2026) {
+                let merge_r2 = if kind == 2025 { 2.25 } else { 12.25 };
                 if let Some(existing) = self.beams.iter_mut().find(|b| {
                     b.kind == kind
-                        && b.start.distance_squared(position) < 12.25
-                        && b.end.distance_squared(direction) < 12.25
+                        && b.start.distance_squared(position) < merge_r2
+                        && b.end.distance_squared(direction) < merge_r2
                 }) {
                     existing.start = position;
                     existing.end = direction;
@@ -425,7 +468,7 @@ impl Effects {
                 end: direction,
                 material,
                 width,
-                ttl: if matches!(kind, 2022 | 2026) { 0.065 } else { 0.055 },
+                ttl: if matches!(kind, 2025 | 2026) { 0.065 } else { 0.055 },
                 age: 0.0,
             });
             return true;
@@ -1211,9 +1254,10 @@ impl Effects {
             }
         }
         // 3D energy beams (`LaunchAGO(2021)` Hoodsorcerer protection beam + target shield,
-        // `LaunchAGO(2022/2026)` freed Teensie cage/ghost magic beams, `LaunchAGO(10020)` LockJaw tether).
+        // `LaunchAGO(2025)` storm lightning, `LaunchAGO(2026)` freed Teensie magic beam,
+        // `LaunchAGO(10020)` LockJaw tether).
         for b in &self.beams {
-            if modern_sorcerer_3d && matches!(b.kind, 2021 | 2022 | 2026) {
+            if modern_sorcerer_3d && matches!(b.kind, 2021 | 2025 | 2026) {
                 continue;
             }
             let delta = b.end - b.start;
@@ -1792,10 +1836,20 @@ mod tests {
         assert!(e.particles.is_empty(), "controller AGOs must never spawn stray 3D billboards");
         assert!(e.beams.is_empty());
 
-        // Reflux/storm lightning (2025) & Teensy ghost beam (2022) emit 3D beams when endpoints differ.
+        // Reflux/storm lightning (2025) emits a 3D beam; Ghost Teensie casting aura (2022,
+        // called as `LaunchAGO(2022, ghost_pos, vec(1, 0, 0), mat, 1.5)` in `SET_mTeensyGhost.rule[3]`)
+        // emits localized spirit sparkles around `ghost_pos` and NEVER a beam toward `(1, 0, 0)`.
         assert!(e.launch(2025, Vec3::new(0.0, 0.0, 10.0), Vec3::new(4.0, 0.0, 0.0), None, 1.5));
-        assert!(e.launch(2022, Vec3::new(1.0, 0.0, 2.0), Vec3::new(6.0, 0.0, 2.0), None, 1.0));
-        assert_eq!(e.beams.len(), 2);
+        assert_eq!(e.beams.len(), 1);
+        let ghost_pos = Vec3::new(98.65, -82.19, 4.99);
+        assert!(e.launch(2022, ghost_pos, Vec3::X, None, 1.5));
+        assert_eq!(e.beams.len(), 1, "AGO 2022 must never create a beam toward direction=(1,0,0)");
+        let aura_2022: Vec<_> = e.particles.iter().filter(|p| p.kind == 2022).collect();
+        assert!(!aura_2022.is_empty(), "AGO 2022 must spawn localized spirit sparkles around the ghost");
+        assert!(
+            aura_2022.iter().all(|p| p.position.distance(ghost_pos) < 2.0),
+            "AGO 2022 sparkles must stay anchored around the ghost, not fly toward (1,0,0)"
+        );
 
         // Continuous fairy motes (3014) throttle per emitter instead of flooding the particle pool.
         for _ in 0..20 {

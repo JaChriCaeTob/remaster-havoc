@@ -4164,6 +4164,216 @@ fn moor_30_tribelle_sneak_collection_awards_score_and_despawns() {
     assert!(!world.actors[trib].active, "Tribelle must fly off-screen behind the camera and despawn cleanly");
 }
 
+#[test]
+fn moor_60_raykart_not_skippable_and_smooth_on_ramps_and_stairs() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "moor_60").expect("load moor_60");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+
+    let board_kart = || -> (World, usize) {
+        let mut w = World::new(&level, std::sync::Arc::clone(&ai), &chars);
+        let k = w.find("XAP_Mic_mRayKart_I1").expect("XAP_Mic_mRayKart_I1");
+        let r = w.find("Rayman").expect("Rayman");
+        // Let moor_60's opening cutscene finish cleanly (just like real play) so ODA_Director.Int_190 == 0.
+        for _ in 0..1800 {
+            w.set_sound_playback_status(false, false);
+            w.step(1.0 / 60.0);
+            if !w.is_cutscene_skippable() && !w.cinemascope {
+                break;
+            }
+        }
+        let p0 = w.actors[k].position();
+        w.actors[r].set_position(p0);
+        w.sync_camera(p0 + glam::Vec3::new(0.0, -5.0, 2.0), glam::Vec3::Y);
+        // Fast-forward through any cutscene, then board the kart (clearing tower-gate NO_AI)!
+        for _ in 0..900 {
+            w.set_sound_playback_status(false, false);
+            w.actors[k].custom_bits &= !(1u64 << 16);
+            if w.main_actor != Some(k) && !w.is_cutscene_skippable() {
+                let p = w.actors[k].position();
+                w.actors[r].set_position(p);
+                w.actors[r].speed = glam::Vec3::ZERO;
+                w.sync_camera(p + glam::Vec3::new(0.0, -5.0, 2.0), glam::Vec3::Y);
+            }
+            w.step(1.0 / 60.0);
+            if w.main_actor == Some(k) && w.describe(k).contains("rule[1]") {
+                w.step(1.0 / 60.0);
+                w.step(1.0 / 60.0);
+                assert!(
+                    !w.is_cutscene_skippable(),
+                    "Mic_mRayKart driving (rule[1]) must never be flagged as a skippable cutscene (cine={}, state={})",
+                    w.cinemascope,
+                    w.describe(k)
+                );
+                assert!(w.is_camera_scripted(), "Mic_mRayKart keeps its scripted chase camera");
+                break;
+            }
+        }
+        assert_eq!(w.main_actor, Some(k), "Rayman must board XAP_Mic_mRayKart_I1");
+        assert!(w.describe(k).contains("rule[1]"), "XAP_Mic_mRayKart_I1 must reach driving rule[1]");
+        (w, k)
+    };
+
+    // 1. Driving down the moor_60 tower ramp (27.5, 419.4, 13.9) while boosting must NOT
+    //    register false floor-edge wall hits or crash/flip into rule[4].
+    {
+        let (mut w, k) = board_kart();
+        let start = glam::Vec3::new(28.5, 418.8, 10.7);
+        let dir_xy = glam::Vec3::new(-0.80, -0.60, 0.0).normalize();
+        let floor_z = w
+            .collision
+            .ray_in_sectors_excluding(Some(k), None, start + glam::Vec3::Z * 2.0, start - glam::Vec3::Z * 4.0, true)
+            .map_or(start.z, |h| h.point.z + 0.18);
+        let sp = glam::Vec3::new(start.x, start.y, floor_z);
+        let y = -dir_xy;
+        let x = y.cross(glam::Vec3::Z).normalize();
+        let z = x.cross(y).normalize();
+        w.actors[k].transform = glam::Mat4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), sp.extend(1.0));
+        w.actors[k].speed = glam::Vec3::ZERO;
+        if let Some(m) = &mut w.actors[k].mind {
+            if let Some(v) = m.vars.get_mut(6) {
+                *v = r3_sim::Value::Vector(glam::Vec3::ZERO);
+            }
+            if let Some(v) = m.vars.get_mut(8) {
+                *v = r3_sim::Value::Float(0.0);
+            }
+        }
+        for _ in 0..5 {
+            w.step(1.0 / 60.0);
+        }
+        if let Some(m) = &mut w.actors[k].mind {
+            if let Some(v) = m.vars.get_mut(11) {
+                *v = r3_sim::Value::Int(10000);
+            }
+        }
+        let mut floor_wall_hits = 0;
+        let mut crash_ticks = 0;
+        for _ in 0..140 {
+            w.input.world_stick = dir_xy;
+            w.input.stick = [0.0, 1.0];
+            w.step(1.0 / 60.0);
+            if let Some(wt) = w.actors[k].motion.report.wall {
+                if wt.normal.z >= 0.70 {
+                    floor_wall_hits += 1;
+                }
+            }
+            if w.describe(k).contains("rule[4]") {
+                crash_ticks += 1;
+            }
+        }
+        let end = w.actors[k].position();
+        assert_eq!(floor_wall_hits, 0, "RayKart boosting down ramp must never classify floor/ramp edges as walls");
+        assert_eq!(crash_ticks, 0, "RayKart boosting down ramp must not crash into rule[4]");
+        assert!(end.z < sp.z - 3.5 && sp.distance(end) > 10.0, "RayKart must descend ramp cleanly ({sp:.2?} -> {end:.2?})");
+    }
+
+    // 2. Driving both UP and DOWN the moor_60 curved stairs (41.1, 352.7, -2.5) must
+    //    never report walkable stair faces as walls or stall mid-staircase.
+    for (label, start, dir_xy, want_dz_sign) in [
+        ("up", glam::Vec3::new(41.1, 351.0, -7.2), glam::Vec3::new(-0.14, 0.99, 0.0).normalize(), 1.0f32),
+        ("down", glam::Vec3::new(39.3, 365.2, -3.6), glam::Vec3::new(0.14, -0.99, 0.0).normalize(), -1.0f32),
+    ] {
+        let (mut w, k) = board_kart();
+        let floor_z = w
+            .collision
+            .ray_in_sectors_excluding(Some(k), None, start + glam::Vec3::Z * 0.4, start - glam::Vec3::Z * 4.0, true)
+            .map_or(start.z, |h| h.point.z + 0.18);
+        let sp = glam::Vec3::new(start.x, start.y, floor_z);
+        let y = -dir_xy;
+        let x = y.cross(glam::Vec3::Z).normalize();
+        let z = x.cross(y).normalize();
+        w.actors[k].transform = glam::Mat4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), sp.extend(1.0));
+        w.actors[k].speed = glam::Vec3::ZERO;
+        if let Some(m) = &mut w.actors[k].mind {
+            if let Some(v) = m.vars.get_mut(6) {
+                *v = r3_sim::Value::Vector(glam::Vec3::ZERO);
+            }
+            if let Some(v) = m.vars.get_mut(8) {
+                *v = r3_sim::Value::Float(0.0);
+            }
+        }
+        for _ in 0..5 {
+            w.step(1.0 / 60.0);
+        }
+        let mut floor_wall_hits = 0;
+        let mut air_ticks = 0;
+        for _ in 0..160 {
+            w.input.world_stick = dir_xy;
+            w.input.stick = [0.0, 1.0];
+            w.step(1.0 / 60.0);
+            if let Some(wt) = w.actors[k].motion.report.wall {
+                if wt.normal.z >= 0.70 {
+                    floor_wall_hits += 1;
+                }
+            }
+            if w.actors[k].motion.report.ground.is_none() {
+                air_ticks += 1;
+            }
+        }
+        let end = w.actors[k].position();
+        let dz = end.z - sp.z;
+        assert_eq!(floor_wall_hits, 0, "RayKart driving {label} stairs must never report walkable stair faces as walls");
+        assert!(
+            dz * want_dz_sign > 3.5 && sp.distance(end) > 12.0,
+            "RayKart driving {label} stairs must traverse smoothly without getting stuck ({sp:.2?} -> {end:.2?}, dz={dz:.2}, air={air_ticks})"
+        );
+        assert!(air_ticks < 20, "RayKart driving {label} stairs should hug the staircase instead of bouncing (air={air_ticks})");
+    }
+}
+
+#[test]
+fn moor_60_thrown_potion_bottles_rotate_in_flight() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "moor_60").expect("load moor_60");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut w = World::new(&level, ai, &chars);
+    let arti = w.find("XAP_CagArtiDonkeyKong").expect("XAP_CagArtiDonkeyKong");
+    let ray = w.find("Rayman").expect("Rayman");
+    let apos = w.actors[arti].position();
+    w.cinemascope = false;
+    w.actors[ray].set_position(apos + glam::Vec3::new(-18.0, 0.0, 0.0));
+    w.actors[ray].custom_bits &= !((1u64 << 16) | (1u64 << 54));
+    w.actors[arti].custom_bits &= !(1u64 << 16);
+    w.actors[arti].custom_bits |= 1u64 << 20;
+
+    let cam_pos = apos + glam::Vec3::new(-18.0, -10.0, 4.0);
+    let cam_fwd = (apos - cam_pos).normalize();
+    let mut spawned: Option<usize> = None;
+    let mut first_x: Option<glam::Vec3> = None;
+    let mut max_rot_diff = 0.0f32;
+    let mut max_frame_diff = 0.0f32;
+    let mut first_frame: Option<f32> = None;
+    for _ in 0..320 {
+        w.set_view_camera(cam_pos, cam_fwd);
+        w.step(1.0 / 60.0);
+        if spawned.is_none() {
+            for (id, a) in w.actors.iter().enumerate() {
+                if a.active && !a.template && a.model.as_deref() == Some("LAU_mFioleCag_Sht") {
+                    spawned = Some(id);
+                    break;
+                }
+            }
+        } else if let Some(id) = spawned {
+            let a = &w.actors[id];
+            if !a.active {
+                break;
+            }
+            let x = a.transform.x_axis.truncate();
+            let fx = *first_x.get_or_insert(x);
+            max_rot_diff = max_rot_diff.max(fx.distance(x));
+            let ff = *first_frame.get_or_insert(a.frame);
+            max_frame_diff = max_frame_diff.max((a.frame - ff).abs());
+        }
+    }
+    assert!(spawned.is_some(), "XAP_CagArtiDonkeyKong must throw ALW_mFioleCag_Sht_I1");
+    assert!(
+        max_rot_diff > 0.5 || max_frame_diff > 2.0,
+        "thrown potion bottle must actively rotate in flight (max_rot_diff={max_rot_diff:.3}, max_frame_diff={max_frame_diff:.2})"
+    );
+}
+
 
 
 

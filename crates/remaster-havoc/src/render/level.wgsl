@@ -269,7 +269,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     var position = v.position;
     if (material.wind.x > 0.0 && camera.wind_steady.w > 0.0) {
         position += wind_offset(position, v.wind);
-    } else if (material.water2.x > 3.5 && material.water.y > 0.0) {
+    } else if (material.params.z != 1u && material.water2.x > 3.5 && material.water.y > 0.0) {
         // Gentle cave-draft billow on hanging cobweb curtains: top edge (uv0.y == 0)
         // stays anchored to the rock vault while lower tattered drapes drift softly.
         let t = camera.time.x;
@@ -1171,6 +1171,201 @@ fn rain_ripple_normal(xy: vec2<f32>, time: f32, dist_eye: f32) -> vec2<f32> {
     return (a + b * 0.85) * (0.24 * fade);
 }
 
+// ---- Moor_60 spectral chamber shaders (blinking lights, ghost architecture, light shafts) ----
+
+fn hash33(p: vec3<f32>) -> vec3<f32> {
+    let q = vec3<f32>(
+        dot(p, vec3<f32>(127.1, 311.7, 74.7)),
+        dot(p, vec3<f32>(269.5, 183.3, 246.1)),
+        dot(p, vec3<f32>(113.5, 271.9, 124.6)),
+    );
+    return fract(sin(q) * 43758.5453123);
+}
+
+fn spectral_star_layer(wp: vec3<f32>, cell_size: f32, t: f32, drift: f32, seed_off: vec3<f32>, star_rad: f32, density: f32) -> vec3<f32> {
+    let p = (wp + vec3<f32>(0.0, 0.0, -t * drift)) / cell_size + seed_off;
+    let cell = floor(p);
+    let f = fract(p);
+    let rnd = hash33(cell);
+    // Keep star centers safely inside [0.22..0.78] so bokeh glows never clip at cell boundaries.
+    let present = smoothstep(density, density + 0.06, fract(rnd.x * 19.37 + rnd.y * 7.13 + rnd.z * 3.91));
+    if (present < 0.001) {
+        return vec3<f32>(0.0);
+    }
+    let center = vec3<f32>(0.22) + rnd * 0.56;
+    let delta = f - center;
+    let d = length(delta);
+
+    // Individual organic twinkling / blinking phase & speed per light
+    let freq = 0.75 + rnd.y * 2.45;
+    let phase = rnd.x * 6.2831853 + rnd.z * 11.7;
+    let blink_wave = 0.5 + 0.5 * sin(t * freq + phase);
+    let twinkle = mix(0.14, 1.0, pow(blink_wave, 2.35));
+
+    // Crisp incandescent core + silky Gaussian bokeh halo
+    let core = exp(-pow(d / max(star_rad * 0.22, 0.012), 2.0));
+    let halo = exp(-pow(d / max(star_rad * 0.78, 0.035), 2.0)) * 0.46;
+    let edge_fade = 1.0 - smoothstep(star_rad * 1.12, 0.215, d);
+
+    // Delicate 4-point star flare on the brightest twinkling stars
+    let cross_x = exp(-abs(delta.x) * 48.0) * exp(-length(delta.yz) * 14.0);
+    let cross_z = exp(-abs(delta.z) * 48.0) * exp(-length(delta.xy) * 14.0);
+    let spike = (cross_x + cross_z) * smoothstep(0.60, 0.94, rnd.z) * pow(blink_wave, 2.6) * 0.75;
+
+    // Ethereal celestial color variety: icy starlight cyan, moonlight silver, soft spirit-violet, rare pale gold
+    let hue_sel = fract(rnd.x * 5.7 + rnd.z * 2.3);
+    var col = vec3<f32>(0.42, 0.86, 1.0); // ethereal cyan-blue
+    if (hue_sel > 0.78) {
+        col = vec3<f32>(1.0, 0.90, 0.68); // rare warm moonlight gold
+    } else if (hue_sel > 0.48) {
+        col = vec3<f32>(0.74, 0.54, 1.0); // astral spirit-violet
+    } else if (hue_sel > 0.26) {
+        col = vec3<f32>(0.88, 0.96, 1.0); // starlight silver-white
+    }
+
+    let bright = (core * 1.85 + halo + spike) * edge_fade * twinkle * present;
+    let hot_core = vec3<f32>(1.0, 0.99, 1.0) * (core * twinkle * present * 0.85);
+    return col * bright + hot_core;
+}
+
+// Mode 5 (`lande/lan_effetour02.gf`, additive): multi-layer 3D world-space twinkling celestial lights
+// replacing pixelated 128x128 tiled blinking dot textures in `moor_60`'s ghost chamber.
+fn shade_ghost_lights(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dist_eye: f32) -> vec4<f32> {
+    let t = camera.time.x;
+    let shell_id = material.water2.y;
+    let seed_base = select(vec3<f32>(1.3, 4.7, 2.1), vec3<f32>(19.7, 8.3, 13.5), shell_id > 0.5);
+    let drift_mul = select(1.0, 1.45, shell_id > 0.5);
+
+    // Gentle parallax sway so the two chamber shells drift gracefully past one another
+    let sway = vec3<f32>(sin(t * 0.28 + in.world.z * 0.04) * 0.35, cos(t * 0.23 + in.world.z * 0.03) * 0.35, 0.0);
+    let wp = in.world + sway * select(1.0, -1.25, shell_id > 0.5);
+
+    // 3 scales of crisp twinkling stars & luminous spirit motes (zero UV tiling seams!)
+    let s_fine = spectral_star_layer(wp, 2.25, t, 0.42 * drift_mul, seed_base, 0.140, 0.42);
+    let s_med = spectral_star_layer(wp, 4.35, t, 0.78 * drift_mul, seed_base + vec3<f32>(7.1, 3.3, 5.9), 0.172, 0.50);
+    let s_hero = spectral_star_layer(wp, 8.00, t, 0.26 * drift_mul, seed_base + vec3<f32>(14.2, 11.8, 2.4), 0.192, 0.62);
+
+    // Subtle deep twilight shimmer only at grazing vault curves (keeps star contrast razor-sharp)
+    let veil_a = sin(wp.x * 0.07 + wp.z * 0.06 - t * 0.32) * cos(wp.y * 0.08 - wp.z * 0.04 + t * 0.25);
+    let ndv = clamp(abs(dot(n_geo, view)), 0.0, 1.0);
+    let aurora = vec3<f32>(0.10, 0.22, 0.46) * (smoothstep(0.0, 0.9, veil_a) * 0.022 * pow(1.0 - ndv, 1.8));
+
+    // Respect authored chamber vertex light gradient while preserving vivid jewel-like star contrast
+    let chamber_mask = clamp(in.color.rgb, vec3<f32>(0.24), vec3<f32>(1.15));
+    let dist_soft = smoothstep(0.6, 3.2, dist_eye);
+    let stars = (s_fine * 0.88 + s_med * 1.12 + s_hero * 1.40) * (0.72 + 0.28 * dist_soft);
+    let rgb = (stars + aurora) * chamber_mask * select(0.95, 0.78, shell_id > 0.5);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// Mode 6 (`lande/lan_tourchrome.gf`, additive): luminous ectoplasmic spectral-crystal shader
+// replacing flat translucent ghost stairs, pillars & ghost walls in `moor_60`.
+fn shade_ghost_arch(
+    in: VertexOut,
+    luma: f32,
+    n_geo: vec3<f32>,
+    n_edge: f32,
+    view: vec3<f32>,
+    dx: vec3<f32>,
+    dy: vec3<f32>,
+    dhx: f32,
+    dhy: f32,
+    duvx: vec2<f32>,
+    duvy: vec2<f32>,
+    dist_eye: f32,
+) -> vec4<f32> {
+    let t = camera.time.x;
+
+    // Derive crisp etched architectural stone & gothic border relief from tex0 gradients
+    let eps = max(max(length(duvx), length(duvy)) * 1.25, 0.0025);
+    let hu = dot(textureSampleGrad(tex0, samp0, in.uv0 + vec2<f32>(eps, 0.0), duvx, duvy).rgb, vec3<f32>(0.299, 0.587, 0.114)) - luma;
+    let hv = dot(textureSampleGrad(tex0, samp0, in.uv0 + vec2<f32>(0.0, eps), duvx, duvy).rgb, vec3<f32>(0.299, 0.587, 0.114)) - luma;
+    let etch_edge = clamp(length(vec2<f32>(hu, hv)) * 5.8, 0.0, 1.0);
+
+    // Subtle procedural spectral surface normal so ghost crystal facets catch specular glints
+    let n_etched = perturb_normal(n_geo, dx, dy, dhx, dhy, dist_eye);
+    let ndv = clamp(abs(dot(n_etched, view)), 0.0, 1.0);
+    let fresnel = pow(1.0 - ndv, 2.25);
+
+    // Sharp geometric edge highlight picks out every floating stair tread edge, step riser & pillar cornice
+    let geom_edge = smoothstep(0.030, 0.22, n_edge);
+    let is_tread = smoothstep(0.55, 0.85, abs(n_geo.z));
+
+    // Smooth, silky volumetric ectoplasmic mist waves drifting gently upward (no thin iso-contour lines)
+    let wp = in.world;
+    let w1 = 0.5 + 0.5 * sin(wp.z * 0.24 - t * 0.85 + sin(wp.x * 0.14 + wp.y * 0.12 + t * 0.30) * 1.6);
+    let w2 = 0.5 + 0.5 * cos((wp.x - wp.y) * 0.18 + wp.z * 0.36 - t * 1.15);
+    let wisp = smoothstep(0.10, 0.92, w1 * 0.58 + w2 * 0.42);
+
+    // Spectral palette: crystalline ice-cyan treads & rims, deep ethereal sapphire-violet walls
+    let ice_cyan = vec3<f32>(0.34, 0.86, 1.00);
+    let spirit_violet = vec3<f32>(0.54, 0.42, 0.98);
+    let frost_white = vec3<f32>(0.90, 0.97, 1.00);
+
+    let tint_mix = clamp(0.32 + 0.52 * wisp - 0.30 * is_tread, 0.0, 1.0);
+    let body_hue = mix(ice_cyan, spirit_violet, tint_mix);
+
+    // Keep distant chamber walls delicately gossamer-translucent so the night sky & twinkling
+    // stars shine cleanly through, while foreground ghost stairs & carved stone blocks gleam crisply!
+    let far_wall = smoothstep(22.0, 68.0, dist_eye) * (1.0 - is_tread);
+    let stone_pattern = mix(0.24, 0.92, smoothstep(0.08, 0.54, luma));
+    let interior_gain = mix(0.085, 0.032, far_wall);
+    let interior_glow = body_hue * (interior_gain + 0.082 * stone_pattern * mix(1.0, 0.45, far_wall) + 0.075 * is_tread) * (0.65 + 0.45 * wisp);
+    let rim_glow = mix(ice_cyan, frost_white, 0.45) * (fresnel * mix(0.48, 0.22, far_wall) * (0.78 + 0.26 * wisp));
+    let etch_glow = mix(ice_cyan, frost_white, 0.28) * (etch_edge * (0.24 + 0.18 * (1.0 - ndv)) * mix(1.0, 0.65, far_wall));
+    let step_edge_glow = frost_white * (geom_edge * (0.34 + 0.32 * is_tread));
+
+    // Crisp crystalline specular shimmer across faceted spectral stonework & stair treads
+    let key_dir = normalize(vec3<f32>(0.28, 0.20, 0.94));
+    let h_key = normalize(key_dir + view);
+    let spec = frost_white * pow(max(abs(dot(n_etched, h_key)), 0.0), 68.0) * (0.32 + 0.24 * is_tread) * mix(1.0, 0.45, far_wall);
+
+    let v_lit = clamp(in.color.rgb, vec3<f32>(0.30), vec3<f32>(0.94));
+    let rgb = (interior_glow + rim_glow + etch_glow + step_edge_glow + spec) * v_lit;
+    return vec4<f32>(rgb, 1.0);
+}
+
+// Mode 7 (`templeptz/game_shootingstar1.gf`, additive): razor-smooth volumetric shimmering light
+// shafts replacing pixelated 128x128 streaked beams in `moor_60`'s ghost chamber & portals.
+fn shade_light_shaft(in: VertexOut, tex_luma: f32, n_geo: vec3<f32>, view: vec3<f32>, dist_eye: f32) -> vec4<f32> {
+    let t = camera.time.x;
+
+    // `game_shootingstar1.gf` packs violet shaft in u in [0, 0.5) and warm amber-gold shaft in [0.5, 1.0)
+    let u_wrap = fract(in.uv0.x);
+    let is_gold = u_wrap >= 0.5;
+    let u_local = fract(u_wrap * 2.0);
+    let r = abs(u_local - 0.5) * 2.0; // 0 at beam axis, 1 at quad edge
+    let v_clamped = clamp(in.uv0.y, 0.0, 1.0);
+
+    // Smooth dual-Gaussian volumetric column + soft starburst crown near the top
+    let core = exp(-r * r * 54.0);
+    let aura = exp(-r * r * 6.8) * 0.44;
+    let edge_cut = 1.0 - smoothstep(0.72, 0.99, r);
+    let v_fade = smoothstep(0.0, 0.06, v_clamped) * (1.0 - smoothstep(0.86, 1.0, v_clamped));
+
+    // Gentle upward-flowing volumetric light shimmer + sparkling dust motes inside the shaft
+    let flow = 0.84 + 0.16 * sin(in.world.z * 0.35 - t * 2.4 + r * 3.5);
+    let mote_p = vec3<f32>(in.world.x * 1.4, in.world.y * 1.4, in.world.z * 0.9 - t * 3.8);
+    let mc = floor(mote_p);
+    let mf = fract(mote_p);
+    let mr = hash33(mc);
+    let md = length(mf - (vec3<f32>(0.25) + mr * 0.5));
+    let mote = (1.0 - smoothstep(0.04, 0.16, md)) * step(0.62, mr.x) * exp(-r * r * 14.0) * 0.75;
+
+    let core_col = select(vec3<f32>(0.90, 0.92, 1.0), vec3<f32>(1.0, 0.97, 0.88), is_gold);
+    let aura_col = select(vec3<f32>(0.42, 0.24, 1.0), vec3<f32>(1.0, 0.46, 0.12), is_gold);
+
+    // Preserve top flare accent when UV maps near the starburst cap while keeping the beam smooth
+    let cap_flare = smoothstep(0.18, 0.02, v_clamped) * tex_luma * 0.85;
+    // Softly fade ultra-grazing crossed cards so intersecting beam quads have no hard seam
+    let ndv = clamp(abs(dot(n_geo, view)), 0.0, 1.0);
+    let card_soft = smoothstep(0.06, 0.32, ndv) * smoothstep(0.5, 2.5, dist_eye);
+
+    let shaft_rgb = (core_col * (core * 1.05 + mote) + aura_col * (aura * flow + cap_flare)) * edge_cut * v_fade * card_soft;
+    let rgb = shaft_rgb * clamp(in.color.rgb, vec3<f32>(0.35), vec3<f32>(1.15));
+    return vec4<f32>(rgb, 1.0);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // derivatives need every pixel of a quad: before anything is discarded
@@ -1182,6 +1377,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let h0 = dot(t0_raw.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let dhx = dpdx(h0);
     let dhy = dpdy(h0);
+    let n_edge = length(fwidth(in.normal));
     if (dot(camera.clip.xyz, in.world) < camera.clip.w) {
         discard;
     }
@@ -1189,7 +1385,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let modern = camera.time.y > 0.5;
     let is_character = material.params.w != 0u;
     let is_additive = material.params.z == 1u;
-    let is_cobweb = material.water2.x > 3.5;
+    let is_cobweb = !is_additive && material.water2.x > 3.5;
     let is_glitch_wall = modern && !is_character && !is_additive && material.water2.x > 1.5 && material.water2.x < 2.5;
     let to_eye = camera.eye.xyz - in.world;
     let dist_eye = length(to_eye);
@@ -1214,6 +1410,18 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if (dot(n_geo, view) < 0.0) {
             n_geo = -n_geo;
         }
+    }
+
+    // Modern procedural spectral shaders for `moor_60` ghost chamber (blinking lights,
+    // ghost stairs & ghost walls, and volumetric light shafts).
+    if (modern && is_additive && material.water2.x > 4.5) {
+        if (material.water2.x < 5.5) {
+            return shade_ghost_lights(in, n_geo, view, dist_eye);
+        }
+        if (material.water2.x < 6.5) {
+            return shade_ghost_arch(in, h0, n_geo, n_edge, view, dx, dy, dhx, dhy, duvx, duvy, dist_eye);
+        }
+        return shade_light_shaft(in, h0, n_geo, view, dist_eye);
     }
 
     // Glitchy chromatic aberration effect for no-collision illusory jump-through walls
