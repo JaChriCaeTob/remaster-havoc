@@ -365,11 +365,15 @@ impl ChannelOverride {
     /// `RotateModuleAroundX` + upward `+Z` `RelativeMoveModule`) lift the kart
     /// into the air instead of slamming it underground when upside-down.
     pub fn apply(&self, base: Mat4) -> Mat4 {
+        let base_scale = Vec3::new(
+            base.x_axis.truncate().length(),
+            base.y_axis.truncate().length(),
+            base.z_axis.truncate().length(),
+        );
         let base_rot = self.world_rotation.unwrap_or_else(|| crate::spatial::rot_of(&base));
         let mut rot = base_rot * self.extra_rotation;
-        if let Some(s) = self.scale {
-            rot = Mat3::from_cols(rot.x_axis * s.x, rot.y_axis * s.y, rot.z_axis * s.z);
-        }
+        let s = self.scale.unwrap_or(base_scale);
+        rot = Mat3::from_cols(rot.x_axis * s.x, rot.y_axis * s.y, rot.z_axis * s.z);
         let mut pos = self.world_position.unwrap_or_else(|| base.w_axis.truncate());
         if self.local_offset != Vec3::ZERO {
             pos += base_rot * self.local_offset;
@@ -546,6 +550,8 @@ pub struct Actor {
     pub template: bool,
     /// The always pool's slot a copy of a template is in.
     pub slot: Option<usize>,
+    /// The actor that spawned this copy via `GenerateObject` (for `CountGeneratedObjects(Me)`).
+    pub generated_by: Option<ActorId>,
     pub mind: Option<MindState>,
     /// What of it touches the level, and how it moves.
     pub body: Option<Body>,
@@ -571,6 +577,10 @@ pub struct Actor {
     /// Current non-virtual sector tracking this actor continuously across
     /// overlapping sector AABBs (`Rayman3.exe` `0x59067b..0x5906f0`).
     pub current_sector: Option<NodeId>,
+    /// Whether the most recent incoming damage collider came from a player
+    /// attack source (Rayman, fists, vehicles), preserved across `ReinitCollider`
+    /// so `one_hit_kill` never leaks onto enemy-vs-enemy fights (e.g. `Swamp_81` intro).
+    pub(crate) last_collider_from_player: bool,
     /// `StdGame+0x11 == 1`: non-always actors reset to `start` on `KillPerso`
     /// instead of becoming inactive (`Wood_50` `LAU_CagouSnipeCRS_01..06`).
     pub reinit_on_kill: bool,
@@ -1321,6 +1331,7 @@ impl World {
                 active: init.active && !init.template,
                 template: init.template,
                 slot: None,
+                generated_by: None,
                 reinit_on_kill: init.game.reinit_on_kill,
                 start: Start {
                     state: init.state,
@@ -1338,6 +1349,7 @@ impl World {
                 brain_freq: 1,
                 brain_tick: 0,
                 current_sector: None,
+                last_collider_from_player: false,
             });
         }
         let main_actor = actors.iter().position(|a| a.name.eq_ignore_ascii_case("rayman")).or_else(|| actors.iter().position(|a| a.family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("rayman"))));
@@ -1486,19 +1498,28 @@ impl World {
     /// Brings a character of the pool of `template`'s kind into the level at
     /// a place, as if it had just started. `None` when none is free.
     pub fn generate(&mut self, template: ActorId, at: Vec3) -> Option<ActorId> {
-        if self.actors[template].template {
-            return self.generate_copy(template, at);
-        }
-        let (model, family) = {
-            let t = &self.actors[template];
-            (t.mind.as_ref().map(|m| m.model), t.family.clone())
+        self.generate_by(None, template, at)
+    }
+
+    /// Like [`World::generate`], recording the `generator` actor that invoked
+    /// `GenerateObject` so `CountGeneratedObjects(Me)` counts its live children.
+    pub fn generate_by(&mut self, generator: Option<ActorId>, template: ActorId, at: Vec3) -> Option<ActorId> {
+        let spawned = if self.actors[template].template {
+            self.generate_copy(template, at)?
+        } else {
+            let (model, family) = {
+                let t = &self.actors[template];
+                (t.mind.as_ref().map(|m| m.model), t.family.clone())
+            };
+            let free = (0..self.actors.len()).find(|&i| {
+                let a = &self.actors[i];
+                !a.active && !a.template && a.family == family && a.mind.as_ref().map(|m| m.model) == model
+            })?;
+            self.restart(free, at);
+            free
         };
-        let free = (0..self.actors.len()).find(|&i| {
-            let a = &self.actors[i];
-            !a.active && !a.template && a.family == family && a.mind.as_ref().map(|m| m.model) == model
-        })?;
-        self.restart(free, at);
-        Some(free)
+        self.actors[spawned].generated_by = generator;
+        Some(spawned)
     }
 
     /// A copy of an always template in a slot of the pool: one of its
@@ -1538,6 +1559,7 @@ impl World {
         self.clear_sub_animations(i);
         let a = &mut self.actors[i];
         a.active = true;
+        a.generated_by = None;
         a.set_position(at);
         a.speed = Vec3::ZERO;
         a.scale = Vec3::ONE;
@@ -1563,6 +1585,7 @@ impl World {
         a.father = None;
         a.motion = Motion::default();
         a.collider = None;
+        a.last_collider_from_player = false;
         a.last_collision_actor = None;
         a.frame_collision_actor = None;
         a.last_collision_point = None;
@@ -1589,11 +1612,15 @@ impl World {
         }
     }
 
-    /// Farther from the main character than its too-far limit.
+    /// Farther from the main character than its too-far limit (`Rayman3.exe`
+    /// `0x451bd0`, which sums `|dx| + |dy| + |dz|` — Manhattan / L1 distance).
     pub fn too_far(&self, a: ActorId) -> bool {
         let actor = &self.actors[a];
         match self.main_actor {
-            Some(m) if actor.too_far > 0.0 && m != a => actor.position().distance(self.actors[m].position()) > actor.too_far,
+            Some(m) if actor.too_far > 0.0 && m != a => {
+                let d = (actor.position() - self.actors[m].position()).abs();
+                d.x + d.y + d.z >= actor.too_far
+            }
             _ => false,
         }
     }
@@ -1693,6 +1720,7 @@ impl World {
         self.clear_camera_target_if(a);
         self.clear_sub_animations(a);
         self.actors[a].active = false;
+        self.actors[a].generated_by = None;
         self.sound.stop_actor(a);
     }
 
@@ -1714,6 +1742,7 @@ impl World {
             self.restart(a, pos);
         } else {
             self.actors[a].active = false;
+            self.actors[a].generated_by = None;
         }
     }
 
@@ -2268,6 +2297,27 @@ impl World {
             || self.actors[a].family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("Rayman"))
     }
 
+    /// True when `a` is an attack originating from the player (Rayman's melee
+    /// kick, `YAM_Poing` fists/rockets, bit-52 player projectiles/weapons,
+    /// player-generated objects, or player-driven vehicles like RayKart/stomper).
+    pub(crate) fn is_player_attack_source(&self, a: ActorId) -> bool {
+        if self.is_player_actor(a) {
+            return true;
+        }
+        let act = &self.actors[a];
+        if act.custom_bits & (1u64 << 51) != 0 {
+            return true;
+        }
+        if act.generated_by.is_some_and(|g| self.is_player_actor(g)) {
+            return true;
+        }
+        act.model.as_deref().is_some_and(|m| {
+            m.eq_ignore_ascii_case("YAM_Poing")
+                || m.eq_ignore_ascii_case("Mic_mRayKart")
+                || m.eq_ignore_ascii_case("MIC_mMaitreCag")
+        })
+    }
+
     pub(crate) fn is_player_or_global(&self, a: ActorId) -> bool {
         self.is_player_actor(a)
             || self.actors[a].name.eq_ignore_ascii_case("global")
@@ -2645,16 +2695,10 @@ impl World {
         let (active_zdm, primary_off) = actor.zones.as_ref().map_or((1, false), |z| (z.active_mask(ZoneKind::Zdm), z.is_forced_off(ZoneKind::Zdm, 0)));
         let mut motion = actor.motion.clone();
         let mut in_speed = actor.speed;
+        let mut horiz_speed_scale = 1.0;
         if Some(a) == self.main_actor && !self.is_camera_scripted() {
             if self.cheats.super_speed {
-                if let Some(sm) = &mut motion.overrides.speed_max {
-                    sm.x *= 1.55;
-                    sm.y *= 1.55;
-                }
-                if let Some(anim) = &mut motion.animated {
-                    anim.x *= 1.55;
-                    anim.y *= 1.55;
-                }
+                horiz_speed_scale = 1.55;
             }
             if self.cheats.infinite_helicopter && self.is_player_helicoptering() {
                 let target_z = if self.active_suit() == Some(1) { 8.0 } else { 4.5 };
@@ -2663,7 +2707,7 @@ impl World {
                 in_speed.z = in_speed.z.max(target_z);
             }
         }
-        let mv = Move { collision: &self.collision, mechanics, dt, exclude_actor: Some(a), allowed_sectors };
+        let mv = Move { collision: &self.collision, mechanics, dt, exclude_actor: Some(a), allowed_sectors, horiz_speed_scale };
         let (mut transform, mut speed) = mv.run(start_transform, actor.scale, in_speed, body, active_zdm, primary_off, &mut motion);
         motion.clear_requests();
 
@@ -2782,21 +2826,25 @@ impl World {
             if !a.active || a.template {
                 continue;
             }
-            // Keep actors close to the player awake even if they are slightly
-            // behind or right on top of the camera (e.g. standing inside a
-            // powerup can or next to a pickup).
-            let near_player = player_pos.is_some_and(|p| a.position().distance_squared(p) <= 10.0 * 10.0);
+            // Keep actors that freeze AI off-screen (bit 13, `NO_AI_IF_NOT_ON_SCREEN`,
+            // e.g. `YAM_mPowerz` powerup cans) awake when close to the player even if
+            // Rayman stands right inside or behind the camera; actors that query
+            // `NOT_ON_SCREEN` directly (like `NIK_mTribelle` flying past `StdCamer` to
+            // despawn) must see the true camera frustum even within 10u of Rayman.
+            let freezes_offscreen = (a.custom_bits & (1u64 << 12)) != 0;
+            let near_player = freezes_offscreen
+                && player_pos.is_some_and(|p| a.position().distance_squared(p) <= 10.0 * 10.0);
             let d = a.position() - cam_pos;
             let dist = d.length();
             let off_screen = if near_player {
                 false
-            } else if dist < 0.25 {
+            } else if dist < 0.45 {
                 true
             } else if dist > 180.0 {
                 true
             } else {
                 let cos = (d / dist).dot(cam_fwd);
-                cos < 0.20
+                cos < 0.25
             };
             if off_screen {
                 a.custom_bits |= custom_bits::NOT_ON_SCREEN;

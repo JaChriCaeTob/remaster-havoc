@@ -7,7 +7,18 @@ use crate::value::Value;
 use crate::world::{ActorId, World};
 
 impl World {
-    pub(crate) fn hit_points_procedure(&mut self, name: &str, args: &[Value]) -> bool {
+    fn ohk_applies(&self, target: ActorId, caller: ActorId) -> bool {
+        if !self.cheats.one_hit_kill || self.is_player_or_global(target) || self.is_system_actor(target) {
+            return false;
+        }
+        if caller != target {
+            self.is_player_attack_source(caller)
+        } else {
+            self.actors[target].last_collider_from_player
+        }
+    }
+
+    pub(crate) fn hit_points_procedure(&mut self, name: &str, args: &[Value], caller: ActorId) -> bool {
         let known = matches!(
             name,
             "SetHitPoints"
@@ -28,7 +39,7 @@ impl World {
         let n = byte(args.get(1));
         if let Some(a_id) = args.first().and_then(|v| self.actor_of_value(v)) {
             let protect = self.cheats.god_mode && self.is_player_or_global(a_id);
-            let ohk = self.cheats.one_hit_kill && !self.is_player_or_global(a_id);
+            let ohk = self.ohk_applies(a_id, caller);
             let a = &mut self.actors[a_id];
             match name {
                 "SetHitPoints" => {
@@ -69,7 +80,7 @@ impl World {
         true
     }
 
-    pub(crate) fn hit_points_function(&mut self, name: &str, args: &[Value]) -> Option<Value> {
+    pub(crate) fn hit_points_function(&mut self, name: &str, args: &[Value], caller: ActorId) -> Option<Value> {
         let a: Option<ActorId> = args.first().and_then(|v| self.actor_of_value(v));
         let n = byte(args.get(1));
         let value = match (name, a) {
@@ -81,7 +92,7 @@ impl World {
             }
             ("SubAndGetHitPoints", Some(a_id)) => {
                 let protect = self.cheats.god_mode && self.is_player_or_global(a_id);
-                let ohk = self.cheats.one_hit_kill && !self.is_player_or_global(a_id);
+                let ohk = self.ohk_applies(a_id, caller);
                 let a = &mut self.actors[a_id];
                 if !protect {
                     if ohk && n > 0 {

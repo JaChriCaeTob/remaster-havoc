@@ -29,7 +29,7 @@ const MAX_SCATTER_INSTANCES: usize = 20_000;
 const CELL_SIZE: f32 = 0.62;
 /// Tighter organic cluster spacing for 3D grass tufts so blades naturally bunch
 /// into irregular meadow drifts rather than locking onto a uniform grid.
-const GRASS_CELL_SIZE: f32 = 0.24;
+const GRASS_CELL_SIZE: f32 = 0.13;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -514,17 +514,51 @@ fn smooth_noise2(x: f32, y: f32, salt: u32) -> f32 {
     ab + (cd - ab) * uy
 }
 
-/// Multi-octave rotated world-space meadow clump field (`0..1`) so 3D grass tufts
-/// form wild, organic patches and natural mossy clearings instead of uniform grids.
+/// Domain-warped multi-octave rotated world-space meadow clump field (`0..1`) so
+/// 3D grass tufts form wild, organic drifts and natural mossy clearings with zero
+/// regular lattice periodicity.
 fn meadow_clump(x: f32, y: f32) -> f32 {
+    // Low-frequency rotated domain warp breaks up any residual grid structure.
+    let w1x = x * 0.9397 - y * 0.3420;
+    let w1y = x * 0.3420 + y * 0.9397;
+    let wx = (smooth_noise2(w1x * 0.15 + 4.3, w1y * 0.15 - 8.1, 0x3a91_c4e5) - 0.5) * 3.4;
+    let wy = (smooth_noise2(w1x * 0.15 - 11.2, w1y * 0.15 + 6.7, 0x7c2e_91b3) - 0.5) * 3.4;
+    let px = x + wx;
+    let py = y + wy;
     // Two irrational rotations eliminate any axis-aligned noise rows
-    let r1x = x * 0.8746 - y * 0.4848;
-    let r1y = x * 0.4848 + y * 0.8746;
-    let r2x = x * 0.2924 - y * 0.9563;
-    let r2y = x * 0.9563 + y * 0.2924;
-    let macro_n = smooth_noise2(r1x * 0.21 + 3.7, r1y * 0.21 + 9.1, 0x51a7_33c1);
-    let mid_n = smooth_noise2(r2x * 0.56 + 17.3, r2y * 0.56 - 5.4, 0x9b31_e827);
-    (macro_n * 0.64 + mid_n * 0.36).clamp(0.0, 1.0)
+    let r1x = px * 0.8746 - py * 0.4848;
+    let r1y = px * 0.4848 + py * 0.8746;
+    let r2x = px * 0.2924 - py * 0.9563;
+    let r2y = px * 0.9563 + py * 0.2924;
+    let macro_n = smooth_noise2(r1x * 0.22 + 3.7, r1y * 0.22 + 9.1, 0x51a7_33c1);
+    let mid_n = smooth_noise2(r2x * 0.59 + 17.3, r2y * 0.59 - 5.4, 0x9b31_e827);
+    let raw = macro_n * 0.68 + mid_n * 0.32;
+    // Contrast-stretch the narrow average (`~0.24..0.76`) to full `0..1` so meadows
+    // clearly alternate between open mossy clearings and dense wild clumps.
+    let t = ((raw - 0.26) / 0.48).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Samples a true Poisson count with mean `lambda` (capped at `max_n`), so uniform
+/// subdivided terrain triangles naturally receive `0, 1, 2, 3, ...` tufts instead of
+/// a stratified 0-or-1 grid.
+fn sample_poisson(lambda: f32, max_n: u32, mut seed: u32) -> u32 {
+    if lambda <= 1e-4 || max_n == 0 {
+        return 0;
+    }
+    let l = (-lambda.min(12.0)).exp();
+    let mut k = 0u32;
+    let mut p = 1.0f32;
+    while k < max_n {
+        seed = hash_u32(seed.wrapping_add(0x9e37_79b9));
+        let u = hash_f32(seed).max(1e-6);
+        p *= u;
+        if p <= l {
+            break;
+        }
+        k += 1;
+    }
+    k
 }
 
 fn sample_tex_rgb(tex: &TextureData, uv: Vec2, wrap: Wrap) -> Vec3 {
@@ -609,9 +643,9 @@ fn scatter_rules_for(path: &str, is_shell_grass: bool) -> [Option<ScatterRule>; 
         return [
             Some(ScatterRule {
                 kind: ScatterKind::GrassTuft,
-                density: 0.92,
-                min_scale: 0.48,
-                max_scale: 1.36,
+                density: 0.72,
+                min_scale: 0.38,
+                max_scale: 1.38,
                 min_nz: 0.68,
                 ceiling: false,
             }),
@@ -730,6 +764,7 @@ fn scatter_rules_for(path: &str, is_shell_grass: bool) -> [Option<ScatterRule>; 
 /// Builds GPU-instanced 3D surface scatter batches from static level geometry.
 pub fn build_scatter_batches(device: &wgpu::Device, data: &LevelSceneData) -> (Option<wgpu::Buffer>, Vec<ScatterBatch>) {
     let mut occupied: HashSet<[i32; 3]> = HashSet::with_capacity(4096);
+    let mut grass_occupied: HashSet<[i32; 3]> = HashSet::with_capacity(8192);
     let mut grouped: HashMap<(ScatterKind, Option<NodeId>), Vec<ScatterInstance>> = HashMap::new();
     let mut total_count = 0usize;
 
@@ -784,11 +819,21 @@ pub fn build_scatter_batches(device: &wgpu::Device, data: &LevelSceneData) -> (O
                 }
 
                 let expected = area * rule.density;
-                let base_n = expected.floor() as u32;
-                let frac = expected - base_n as f32;
-                let extra = if hash_f32(tri_seed ^ ((ri as u32 + 1) * 0x9e37_79b9)) < frac { 1 } else { 0 };
-                let max_per_tri = if rule.kind == ScatterKind::GrassTuft { 18 } else { 6 };
-                let count = (base_n + extra).min(max_per_tri);
+                let max_per_tri = if rule.kind == ScatterKind::GrassTuft { 20 } else { 6 };
+                let count = if rule.kind == ScatterKind::GrassTuft {
+                    // True Poisson count (0, 1, 2, 3, ...) so uniform subdivided
+                    // terrain triangles never lock into a 1-per-tile stratified grid.
+                    let tri_center = (p0 + p1 + p2) * (1.0 / 3.0);
+                    let tri_clump = meadow_clump(tri_center.x, tri_center.y);
+                    // Amplify dense clumps and thin bare clearings into organic drifts.
+                    let local_lambda = expected * (0.15 + 1.85 * tri_clump);
+                    sample_poisson(local_lambda, max_per_tri, tri_seed ^ ((ri as u32 + 1) * 0x9e37_79b9))
+                } else {
+                    let base_n = expected.floor() as u32;
+                    let frac = expected - base_n as f32;
+                    let extra = if hash_f32(tri_seed ^ ((ri as u32 + 1) * 0x9e37_79b9)) < frac { 1 } else { 0 };
+                    (base_n + extra).min(max_per_tri)
+                };
 
                 for k in 0..count {
                     if total_count >= MAX_SCATTER_INSTANCES {
@@ -798,114 +843,172 @@ pub fn build_scatter_batches(device: &wgpu::Device, data: &LevelSceneData) -> (O
                     let r1 = hash_f32(s0 ^ 0x1357_9bdf);
                     let r2 = hash_f32(s0 ^ 0x2468_ace0);
                     let (raw_u, raw_v) = if r1 + r2 > 1.0 { (1.0 - r1, 1.0 - r2) } else { (r1, r2) };
-                    // Grass tufts scatter freely across the whole triangle (tiny 0.03 margin)
+                    // Grass tufts scatter freely across the whole triangle (tiny 0.02 margin)
                     // so they never lock onto the centroids of subdivided terrain triangles;
                     // rocks/mushrooms/crystals keep a slightly larger margin from ledge edges.
-                    let (u, v, w) = if rule.kind == ScatterKind::GrassTuft {
-                        let u = 0.03 + raw_u * 0.91;
-                        let v = 0.03 + raw_v * 0.91;
+                    let (base_u, base_v, base_w) = if rule.kind == ScatterKind::GrassTuft {
+                        let u = 0.02 + raw_u * 0.94;
+                        let v = 0.02 + raw_v * 0.94;
                         (u, v, 1.0 - u - v)
                     } else {
                         let u = 0.14 + raw_u * 0.58;
                         let v = 0.14 + raw_v * 0.58;
                         (u, v, 1.0 - u - v)
                     };
-                    if w < if rule.kind == ScatterKind::GrassTuft { 0.03 } else { 0.12 } {
+                    if base_w < if rule.kind == ScatterKind::GrassTuft { 0.02 } else { 0.12 } {
                         continue;
                     }
 
-                    let pos = p0 * u + p1 * v + p2 * w;
+                    let seed_pos = p0 * base_u + p1 * base_v + p2 * base_w;
                     let grass_clump = if rule.kind == ScatterKind::GrassTuft {
-                        let c = meadow_clump(pos.x, pos.y);
-                        // Smooth organic meadow clumping: bare mossy clearings + lush bunched drifts.
-                        let t = ((c - 0.30) / 0.44).clamp(0.0, 1.0);
-                        let keep_prob = t * t * (3.0 - 2.0 * t);
-                        if keep_prob < 0.04 || hash_f32(s0 ^ 0x71c3_95a1) > keep_prob {
+                        let c = meadow_clump(seed_pos.x, seed_pos.y);
+                        // High-contrast organic meadow clumping: ~45% clean mossy clearings,
+                        // ~55% irregular multi-tuft meadow bunches.
+                        let keep_prob = ((c - 0.14) / 0.86).clamp(0.0, 1.0);
+                        if keep_prob < 0.06 || hash_f32(s0 ^ 0x71c3_95a1) > keep_prob {
                             continue;
                         }
                         c
                     } else {
                         0.5
                     };
-                    let cell_size = if rule.kind == ScatterKind::GrassTuft { GRASS_CELL_SIZE } else { CELL_SIZE };
-                    let cell = [
-                        (pos.x / cell_size).floor() as i32,
-                        (pos.y / cell_size).floor() as i32,
-                        (pos.z / cell_size).floor() as i32,
-                    ];
-                    if !occupied.insert(cell) {
-                        continue;
-                    }
 
-                    let uv = Vec2::from(tri[0].uv0) * u + Vec2::from(tri[1].uv0) * v + Vec2::from(tri[2].uv0) * w;
-                    let tex_rgb = sample_tex_rgb(&tex.data, uv, layer0.wrap);
-                    // Only sprout 3D grass tufts & forest mushrooms on genuinely green/mossy texels,
-                    // never poking straight through grey flagstones or wooden boards.
-                    if matches!(rule.kind, ScatterKind::GrassTuft | ScatterKind::MushroomCluster) {
-                        let green_excess = tex_rgb.y - tex_rgb.x.max(tex_rgb.z) * 0.94;
-                        if green_excess < 0.01 || tex_rgb.y < 0.14 {
-                            continue;
+                    // Neyman-Scott organic mini-bunches for grass: dense clump seeds sprout
+                    // 1..=3 tightly grouped shoots of varied scale right next to each other
+                    // instead of isolated singletons spaced across a lattice.
+                    let bunch_count = if rule.kind == ScatterKind::GrassTuft {
+                        let b_roll = hash_f32(s0 ^ 0x4f1b_bcdc);
+                        if grass_clump > 0.62 && b_roll < 0.55 {
+                            3u32
+                        } else if grass_clump > 0.36 && b_roll < 0.68 {
+                            2u32
+                        } else {
+                            1u32
                         }
-                    }
-                    let vcol = Vec3::new(
-                        tri[0].color[0] * u + tri[1].color[0] * v + tri[2].color[0] * w,
-                        tri[0].color[1] * u + tri[1].color[1] * v + tri[2].color[1] * w,
-                        tri[0].color[2] * u + tri[1].color[2] * v + tri[2].color[2] * w,
-                    )
-                    .clamp(Vec3::splat(0.18), Vec3::splat(1.35));
-                    let host_rgb = (tex_rgb * vcol).clamp(Vec3::splat(0.05), Vec3::splat(1.25));
-
-                    let yaw = hash_f32(s0 ^ 0x517c_c1b7) * std::f32::consts::TAU;
-                    let mut scale = rule.min_scale + hash_f32(s0 ^ 0x6a09_e667) * (rule.max_scale - rule.min_scale);
-                    if rule.kind == ScatterKind::GrassTuft {
-                        scale *= 0.78 + 0.36 * grass_clump;
-                    }
-                    let phase = hash_f32(s0 ^ 0xbb67_ae85);
-
-                    let (up, base_rgb, tip_rgb, emissive) = match rule.kind {
-                        ScatterKind::GrassTuft => {
-                            let up = Vec3::Z.lerp(face_n, 0.48).normalize_or(Vec3::Z);
-                            let base = host_rgb * Vec3::new(0.82, 0.92, 0.78);
-                            let tip = (host_rgb * Vec3::new(1.18, 1.32, 0.96) + Vec3::new(0.06, 0.10, 0.02)).min(Vec3::splat(1.35));
-                            (up, base, tip, 0.0)
-                        }
-                        ScatterKind::RockCluster => {
-                            let up = face_n;
-                            let shade = 0.76 + 0.30 * hash_f32(s0 ^ 0x3c6e_f372);
-                            let base = host_rgb * (0.72 * shade);
-                            let tip = (host_rgb * (1.08 * shade) + Vec3::splat(0.04)).min(Vec3::splat(1.2));
-                            (up, base, tip, 0.0)
-                        }
-                        ScatterKind::MushroomCluster => {
-                            let up = Vec3::Z.lerp(face_n, 0.30).normalize_or(Vec3::Z);
-                            let stem = (vcol * Vec3::new(0.86, 0.80, 0.66)).clamp(Vec3::splat(0.14), Vec3::splat(1.15));
-                            // Harmonized Rayman 3 toadstool cap accents (warm amber, rust-red, or twilight plum)
-                            let pal_pick = hash_f32(s0 ^ 0xa54f_f53a);
-                            let cap_tint = if pal_pick < 0.45 {
-                                Vec3::new(0.84, 0.42, 0.24)
-                            } else if pal_pick < 0.78 {
-                                Vec3::new(0.76, 0.56, 0.24)
-                            } else {
-                                Vec3::new(0.62, 0.34, 0.66)
-                            };
-                            let cap = (vcol * cap_tint.lerp(host_rgb, 0.28)).clamp(Vec3::splat(0.12), Vec3::splat(1.25));
-                            (up, stem, cap, 0.0)
-                        }
-                        ScatterKind::CrystalCluster => {
-                            let up = face_n;
-                            let base = host_rgb.lerp(Vec3::new(0.32, 0.62, 0.88) * vcol, 0.45);
-                            let tip = (base * 1.45 + Vec3::new(0.18, 0.28, 0.36)).min(Vec3::splat(1.45));
-                            (up, base, tip, 0.65)
-                        }
+                    } else {
+                        1u32
                     };
 
-                    grouped.entry((rule.kind, d.sector)).or_default().push(ScatterInstance {
-                        pos_scale: [pos.x, pos.y, pos.z, scale],
-                        up_yaw: [up.x, up.y, up.z, yaw],
-                        base_color: [base_rgb.x, base_rgb.y, base_rgb.z, phase],
-                        tip_color: [tip_rgb.x, tip_rgb.y, tip_rgb.z, emissive],
-                    });
-                    total_count += 1;
+                    for bi in 0..bunch_count {
+                        if total_count >= MAX_SCATTER_INSTANCES {
+                            break;
+                        }
+                        let sb = if bi == 0 {
+                            s0
+                        } else {
+                            hash_u32(s0 ^ (bi.wrapping_mul(0x85eb_ca6b)))
+                        };
+                        let (u, v, w) = if bi == 0 {
+                            (base_u, base_v, base_w)
+                        } else {
+                            // Small irregular barycentric jitter around the parent tuft
+                            // (~0.18..0.55u companion shoot), strictly staying inside triangle.
+                            let du = (hash_f32(sb ^ 0x1b87_3593) - 0.5) * 0.36;
+                            let dv = (hash_f32(sb ^ 0x27d4_eb2f) - 0.5) * 0.36;
+                            let nu = (base_u + du).clamp(0.02, 0.96);
+                            let nv = (base_v + dv).clamp(0.02, 0.96);
+                            let nw = 1.0 - nu - nv;
+                            if nw < 0.02 {
+                                continue;
+                            }
+                            (nu, nv, nw)
+                        };
+
+                        let pos = p0 * u + p1 * v + p2 * w;
+                        if rule.kind == ScatterKind::GrassTuft {
+                            let cell = [
+                                (pos.x / GRASS_CELL_SIZE).floor() as i32,
+                                (pos.y / GRASS_CELL_SIZE).floor() as i32,
+                                (pos.z / GRASS_CELL_SIZE).floor() as i32,
+                            ];
+                            if !grass_occupied.insert(cell) {
+                                continue;
+                            }
+                        } else {
+                            let cell = [
+                                (pos.x / CELL_SIZE).floor() as i32,
+                                (pos.y / CELL_SIZE).floor() as i32,
+                                (pos.z / CELL_SIZE).floor() as i32,
+                            ];
+                            if !occupied.insert(cell) {
+                                continue;
+                            }
+                        }
+
+                        let uv = Vec2::from(tri[0].uv0) * u + Vec2::from(tri[1].uv0) * v + Vec2::from(tri[2].uv0) * w;
+                        let tex_rgb = sample_tex_rgb(&tex.data, uv, layer0.wrap);
+                        // Only sprout 3D grass tufts & forest mushrooms on genuinely green/mossy texels,
+                        // never poking straight through grey flagstones or wooden boards.
+                        if matches!(rule.kind, ScatterKind::GrassTuft | ScatterKind::MushroomCluster) {
+                            let green_excess = tex_rgb.y - tex_rgb.x.max(tex_rgb.z) * 0.94;
+                            if green_excess < 0.01 || tex_rgb.y < 0.14 {
+                                continue;
+                            }
+                        }
+                        let vcol = Vec3::new(
+                            tri[0].color[0] * u + tri[1].color[0] * v + tri[2].color[0] * w,
+                            tri[0].color[1] * u + tri[1].color[1] * v + tri[2].color[1] * w,
+                            tri[0].color[2] * u + tri[1].color[2] * v + tri[2].color[2] * w,
+                        )
+                        .clamp(Vec3::splat(0.18), Vec3::splat(1.35));
+                        let host_rgb = (tex_rgb * vcol).clamp(Vec3::splat(0.05), Vec3::splat(1.25));
+
+                        let yaw = hash_f32(sb ^ 0x517c_c1b7) * std::f32::consts::TAU;
+                        let mut scale = rule.min_scale + hash_f32(sb ^ 0x6a09_e667) * (rule.max_scale - rule.min_scale);
+                        if rule.kind == ScatterKind::GrassTuft {
+                            scale *= 0.72 + 0.42 * grass_clump;
+                            if bi > 0 {
+                                // Companion shoots in a bunch vary naturally in height
+                                scale *= 0.52 + 0.36 * hash_f32(sb ^ 0x94d0_49bb);
+                            }
+                        }
+                        let phase = hash_f32(sb ^ 0xbb67_ae85);
+
+                        let (up, base_rgb, tip_rgb, emissive) = match rule.kind {
+                            ScatterKind::GrassTuft => {
+                                let up = Vec3::Z.lerp(face_n, 0.48).normalize_or(Vec3::Z);
+                                let base = host_rgb * Vec3::new(0.82, 0.92, 0.78);
+                                let tip = (host_rgb * Vec3::new(1.18, 1.32, 0.96) + Vec3::new(0.06, 0.10, 0.02)).min(Vec3::splat(1.35));
+                                (up, base, tip, 0.0)
+                            }
+                            ScatterKind::RockCluster => {
+                                let up = face_n;
+                                let shade = 0.76 + 0.30 * hash_f32(sb ^ 0x3c6e_f372);
+                                let base = host_rgb * (0.72 * shade);
+                                let tip = (host_rgb * (1.08 * shade) + Vec3::splat(0.04)).min(Vec3::splat(1.2));
+                                (up, base, tip, 0.0)
+                            }
+                            ScatterKind::MushroomCluster => {
+                                let up = Vec3::Z.lerp(face_n, 0.30).normalize_or(Vec3::Z);
+                                let stem = (vcol * Vec3::new(0.86, 0.80, 0.66)).clamp(Vec3::splat(0.14), Vec3::splat(1.15));
+                                // Harmonized Rayman 3 toadstool cap accents (warm amber, rust-red, or twilight plum)
+                                let pal_pick = hash_f32(sb ^ 0xa54f_f53a);
+                                let cap_tint = if pal_pick < 0.45 {
+                                    Vec3::new(0.84, 0.42, 0.24)
+                                } else if pal_pick < 0.78 {
+                                    Vec3::new(0.76, 0.56, 0.24)
+                                } else {
+                                    Vec3::new(0.62, 0.34, 0.66)
+                                };
+                                let cap = (vcol * cap_tint.lerp(host_rgb, 0.28)).clamp(Vec3::splat(0.12), Vec3::splat(1.25));
+                                (up, stem, cap, 0.0)
+                            }
+                            ScatterKind::CrystalCluster => {
+                                let up = face_n;
+                                let base = host_rgb.lerp(Vec3::new(0.32, 0.62, 0.88) * vcol, 0.45);
+                                let tip = (base * 1.45 + Vec3::new(0.18, 0.28, 0.36)).min(Vec3::splat(1.45));
+                                (up, base, tip, 0.65)
+                            }
+                        };
+
+                        grouped.entry((rule.kind, d.sector)).or_default().push(ScatterInstance {
+                            pos_scale: [pos.x, pos.y, pos.z, scale],
+                            up_yaw: [up.x, up.y, up.z, yaw],
+                            base_color: [base_rgb.x, base_rgb.y, base_rgb.z, phase],
+                            tip_color: [tip_rgb.x, tip_rgb.y, tip_rgb.z, emissive],
+                        });
+                        total_count += 1;
+                    }
                 }
             }
         }

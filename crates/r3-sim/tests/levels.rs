@@ -1590,6 +1590,65 @@ fn moor_00_red_powerup_progression_shoe_kart_and_plum() {
     let bad_ptr = world.actors[kart].mind.as_ref().and_then(|m| m.vars.get(17)).and_then(|v| v.ptr());
     let bad = bad_ptr.and_then(|p| world.actors.iter().position(|a| a.data == p)).expect("kart must spawn ALW_BadKart");
 
+    // 3b. While driving the Shoe Kart (`Mic_mRayKart` applies `ChannelOverride`
+    // rotations onto the shoe & Rayman's miniature channels), `apply_channel_overrides`
+    // must preserve every channel's animated scale (shoe ~1.0x, miniature Rayman ~0.28x).
+    world.input.stick = [1.0, 1.0];
+    world.input.world_stick = glam::Vec3::X;
+    let mut checked_kart_scale = false;
+    let mut saw_miniature_rayman = false;
+    let kart_ch = chars.characters.iter().find(|c| c.node == world.actors[kart].node).expect("kart character");
+    let kart_bank = &chars.banks[kart_ch.bank];
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+        if !world.actors[kart].channel_overrides.is_empty() {
+            if let Some(st_ptr) = world.actors[kart].state {
+                if let Some(anim) = kart_ch.states.get(&st_ptr).and_then(|s| s.animation) {
+                    if let Ok(pose) = kart_bank.pose(anim as usize, world.actors[kart].frame) {
+                        let base_worlds = r3_sim::apply_channel_overrides(
+                            world.actors[kart].render_transform(),
+                            &pose,
+                            None,
+                        );
+                        let worlds = r3_sim::apply_channel_overrides(
+                            world.actors[kart].render_transform(),
+                            &pose,
+                            Some(&world.actors[kart].channel_overrides),
+                        );
+                        for (ci, ch) in pose.channels.iter().enumerate() {
+                            let bs = glam::Vec3::new(
+                                base_worlds[ci].x_axis.truncate().length(),
+                                base_worlds[ci].y_axis.truncate().length(),
+                                base_worlds[ci].z_axis.truncate().length(),
+                            );
+                            let es = glam::Vec3::new(
+                                worlds[ci].x_axis.truncate().length(),
+                                worlds[ci].y_axis.truncate().length(),
+                                worlds[ci].z_axis.truncate().length(),
+                            );
+                            assert!(
+                                (es - bs).length() < 1e-3,
+                                "RayKart channel {} scale drifted under override: base={bs:?} eff={es:?}",
+                                ch.id
+                            );
+                            if bs.x < 0.45 && world.actors[kart].channel_overrides.contains_key(&ch.id) {
+                                saw_miniature_rayman = true;
+                            }
+                            if world.actors[kart].channel_overrides.contains_key(&ch.id) {
+                                checked_kart_scale = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if checked_kart_scale && saw_miniature_rayman {
+            break;
+        }
+    }
+    assert!(checked_kart_scale, "expected Mic_mRayKart to apply channel_overrides while driving");
+    assert!(saw_miniature_rayman, "expected RayKart to preserve miniature ~0.28x scale on overridden Rayman channels");
+
     // 4. Drive straight into ALW_BadKart with boost active (`Int_11 > 0` for >400ms)
     // and verify `separate_bodies()` does NOT prevent closing < 0.70u, damaging it,
     // and spawning `XAP_Powerz_Force`!
@@ -3851,6 +3910,258 @@ fn sk8_10_ten_fails_prompts_skip_and_awards_full_score() {
         "skipping sk8_10 must add full 8000 score (before={prev_total}, after={})",
         world.game_flow.save.scores[0]
     );
+}
+
+#[test]
+fn swamp_82_piranha_generator_respects_cap_and_cage_spawns_lockjaw() {
+    let Some(dir) = data() else { return };
+    let lvl = Level::load(&dir, "swamp_82").expect("load swamp_82");
+    let chars = Characters::read(&lvl).expect("read characters");
+    let ai = Arc::new(Ai::read(&lvl).expect("read ai"));
+    let mut world = World::new(&lvl, ai, &chars);
+
+    let ray = world.find("Rayman").expect("Rayman");
+    let cage = world.find("FRG_TeenWoodCage_A").expect("FRG_TeenWoodCage_A");
+    let lockjaw = world.find("FRG_Powerz_Grappin_A").expect("FRG_Powerz_Grappin_A");
+    let piranha_gen = world.find("OLP_GenPiranhaSolo_1").expect("OLP_GenPiranhaSolo_1");
+
+    // Step 1200 ticks (20s) while Rayman is in the main swamp sector: piranha generator
+    // must respect `CountGeneratedObjects(Me) <= 10` instead of exhausting all 40 always_slots.
+    for _ in 0..1200 {
+        world.step(1.0 / 60.0);
+    }
+    let alive_piranhas = world
+        .actors
+        .iter()
+        .filter(|a| a.active && a.generated_by == Some(piranha_gen))
+        .count();
+    assert!(
+        alive_piranhas <= 11,
+        "OLP_GenPiranhaSolo_1 must respect CountGeneratedObjects(Me) <= 10 cap, got {alive_piranhas}"
+    );
+    let active_pool = world.actors.iter().filter(|a| a.active && a.slot.is_some()).count();
+    assert!(
+        active_pool <= 20,
+        "always_slots pool must retain plenty of free slots for cage Teensies ({active_pool} active slots used)"
+    );
+
+    // Stand right beside the shack cage (on the wooden platform) and break `FRG_TeenWoodCage_A`:
+    // it must spawn `ALW_mTeensyWood_I1` with zero missing `GenerateObject` calls and unhide
+    // `FRG_Powerz_Grappin_A` (Lockjaw powerup).
+    world.actors[ray].set_position(glam::Vec3::new(-98.0, -28.1, 4.5));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[cage].hit_points = 1;
+    world.actors[cage].custom_bits &= !(1u64 << 16);
+    world.actors[cage].collider = Some(r3_sim::Collider {
+        hit: true,
+        priority: 250,
+        kind: 0,
+        reals: [0.0, 255.0, 0.0, 0.0],
+        vectors: [glam::Vec3::ZERO; 4],
+        actors: [Some(ray), None, None, None],
+    });
+    let mut spawned_teensie = None;
+    let mut lockjaw_visible = false;
+    for _ in 0..1200 {
+        // Keep Rayman standing near the shack so `NO_ANIM_TOO_FAR` doesn't pause the Teensie.
+        world.actors[ray].set_position(glam::Vec3::new(-98.0, -28.1, 4.5));
+        world.actors[ray].prev_transform = world.actors[ray].transform;
+        world.step(1.0 / 60.0);
+        if spawned_teensie.is_none() {
+            spawned_teensie = world.actors.iter().position(|a| a.active && !a.template && a.name.contains("TeensyWood"));
+        }
+        if world.actors[lockjaw].visible() {
+            lockjaw_visible = true;
+            break;
+        }
+    }
+    assert!(spawned_teensie.is_some(), "breaking FRG_TeenWoodCage_A must spawn ALW_mTeensyWood_I1");
+    assert!(
+        lockjaw_visible,
+        "freed Teensie from FRG_TeenWoodCage_A must unhide FRG_Powerz_Grappin_A (Lockjaw); teensie={} active={} bits={:#x} pos={:.1?} cage={} lockjaw={} spo_flags={:#x} lbits={:#x}",
+        world.describe(spawned_teensie.unwrap()),
+        world.actors[spawned_teensie.unwrap()].active,
+        world.actors[spawned_teensie.unwrap()].custom_bits,
+        world.actors[spawned_teensie.unwrap()].position(),
+        world.describe(cage),
+        world.describe(lockjaw),
+        world.actors[lockjaw].spo_flags,
+        world.actors[lockjaw].custom_bits,
+    );
+    assert!(
+        !world.unimplemented.iter().any(|((k, _), _)| *k == "GenerateObject"),
+        "swamp_82 must not run out of always_slots for GenerateObject: {:?}",
+        world.unimplemented
+    );
+}
+
+#[test]
+fn swamp_81_intro_cutscene_and_boat_passengers() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "swamp_81").expect("load swamp_81");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+
+    // 1. Intro cutscene: `FRG_CagouSnipeBase_Mudster` must still be alive and fighting
+    //    when `JEJ_ODA_DemonStrator_I1` arrives at the clearing (`t ≈ 3.3..6.5s`),
+    //    and then get killed on-camera during the cutscene — BOTH with cheats OFF
+    //    and with One-Hit Kill enabled!
+    for ohk in [false, true] {
+        let mut world = World::new(&level, ai.clone(), &chars);
+        world.cheats.one_hit_kill = ohk;
+        let mudster = world.find("FRG_CagouSnipeBase_Mudster").expect("Mudster");
+        let demo = world.find("JEJ_ODA_DemonStrator_I1").expect("DemonStrator");
+        let mut alive_during_cutscene_ticks = 0u32;
+        let mut died_on_camera = false;
+        for tick in 0..540 {
+            world.step(1.0 / 60.0);
+            let demo_active = (world.actors[demo].custom_bits & (1u64 << 32)) != 0;
+            let mudster_alive = world.actors[mudster].active && world.actors[mudster].hit_points > 0;
+            if demo_active && mudster_alive {
+                alive_during_cutscene_ticks += 1;
+            }
+            if demo_active && !mudster_alive && alive_during_cutscene_ticks > 60 {
+                died_on_camera = true;
+            }
+            if tick == 240 {
+                assert!(
+                    mudster_alive,
+                    "ohk={ohk}: Mudster must still be alive at t=4.0s when DemonStrator camera watches the fight (hp={}, active={}, desc={})",
+                    world.actors[mudster].hit_points,
+                    world.actors[mudster].active,
+                    world.describe(mudster)
+                );
+            }
+        }
+        assert!(
+            alive_during_cutscene_ticks >= 120,
+            "ohk={ohk}: Mudster must be alive on-camera for at least 2s during the intro cutscene (got {alive_during_cutscene_ticks} ticks)"
+        );
+        assert!(died_on_camera, "ohk={ohk}: Muddies must finish off Mudster on-camera during the intro cutscene");
+    }
+
+    // 2. Boat enemies (`FRG_Barque_A` / `FRG_SnipeBarque_A` and `FRG_Barque_B` / `FRG_SnipeBarque_B1..B2`):
+    //    moving and rotating the boat SPO via `ChangeSPOAnySightingType1` / `SetSPOCoordinatesAndMoveType1`
+    //    must carry every passenger in `PersoArray_3` right along with the boat until disembark.
+    let mut world = World::new(&level, ai, &chars);
+    let ray = world.main_actor.expect("Rayman");
+    let barque_a = world.find("FRG_Barque_A").expect("FRG_Barque_A");
+    let snipe_a = world.find("FRG_SnipeBarque_A").expect("FRG_SnipeBarque_A");
+    let barque_b = world.find("FRG_Barque_B").expect("FRG_Barque_B");
+    let snipe_b1 = world.find("FRG_SnipeBarque_B1").expect("FRG_SnipeBarque_B1");
+    let snipe_b2 = world.find("FRG_SnipeBarque_B2").expect("FRG_SnipeBarque_B2");
+
+    // Place Rayman on the boat dock (Sector 199) and trigger both barges.
+    world.actors[ray].set_position(glam::Vec3::new(-401.1, 139.9, -23.7));
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[barque_a].custom_bits &= !(1u64 << 16);
+    world.actors[barque_b].custom_bits &= !(1u64 << 16);
+    world.actors[snipe_a].custom_bits &= !((1u64 << 16) | (1u64 << 15));
+    world.actors[snipe_b1].custom_bits &= !((1u64 << 16) | (1u64 << 15));
+    world.actors[snipe_b2].custom_bits &= !((1u64 << 16) | (1u64 << 15));
+    for barge in [barque_a, barque_b] {
+        if let Some(p2) = world.actors[barge].mind.as_ref().and_then(|m| m.vars.get(2)).and_then(|v| v.ptr()) {
+            if let Some(trig) = world.actors.iter().position(|a| a.data == p2) {
+                world.actors[trig].custom_bits |= 1u64 << 32;
+            }
+        }
+    }
+    let start_a = world.actors[barque_a].position();
+    let start_b = world.actors[barque_b].position();
+    let mut moved_a = false;
+    let mut moved_b = false;
+    for _ in 0..180 {
+        world.actors[ray].set_position(glam::Vec3::new(-401.1, 139.9, -23.7));
+        world.actors[ray].prev_transform = world.actors[ray].transform;
+        world.step(1.0 / 60.0);
+        // While still in `PersoArray_3` (before disembark), each passenger must ride on its boat!
+        let check_rider = |barge: usize, rider: usize, label: &str| {
+            let still_aboard = world.actors[barge]
+                .mind
+                .as_ref()
+                .and_then(|m| m.vars.get(3))
+                .is_some_and(|v| match v {
+                    r3_sim::Value::Array(items) => items.iter().any(|x| x.ptr() == Some(world.actors[rider].data)),
+                    _ => false,
+                });
+            if still_aboard {
+                let d = world.actors[rider].position().distance(world.actors[barge].position());
+                assert!(
+                    d < 6.0,
+                    "{label} must ride on its boat instead of floating at spawn (dist={d:.2}, boat={:.1?}, rider={:.1?})",
+                    world.actors[barge].position(),
+                    world.actors[rider].position()
+                );
+            }
+        };
+        if world.actors[barque_a].position().distance(start_a) > 4.0 {
+            moved_a = true;
+            check_rider(barque_a, snipe_a, "FRG_SnipeBarque_A");
+        }
+        if world.actors[barque_b].position().distance(start_b) > 4.0 {
+            moved_b = true;
+            check_rider(barque_b, snipe_b1, "FRG_SnipeBarque_B1");
+            check_rider(barque_b, snipe_b2, "FRG_SnipeBarque_B2");
+        }
+    }
+    assert!(moved_a && moved_b, "both FRG_Barque_A and FRG_Barque_B must sail when triggered (moved_a={moved_a}, moved_b={moved_b})");
+}
+
+#[test]
+fn moor_30_tribelle_sneak_collection_awards_score_and_despawns() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "moor_30").expect("load moor_30");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut world = World::new(&level, ai, &chars);
+    let ray = world.main_actor.expect("Rayman");
+    let trib = world.find("XAP_NIK_mTribelle_I2").expect("XAP_NIK_mTribelle_I2");
+    let grat = world.find("YAM_GenGratificator_I1").expect("YAM_GenGratificator_I1");
+
+    // Let level intro cutscene finish first.
+    for _ in 0..540 {
+        world.step(1.0 / 60.0);
+    }
+    let score_before = world.actors[grat].mind.as_ref().and_then(|m| m.vars.get(36)).map(|v| v.int()).unwrap_or(0);
+    let tpos = world.actors[trib].position();
+    // Place Rayman standing quietly 2.5u from the Tribelle with orbit camera 5.4u behind Rayman
+    // (real PlayCamera distance, where flying 4u past the camera is still < 10u from Rayman!).
+    let ray_pos = tpos + glam::Vec3::new(0.0, -2.5, 0.0);
+    let cam_pos = ray_pos + glam::Vec3::new(0.0, -5.0, 2.0);
+    let cam_fwd = (tpos - cam_pos).normalize();
+    world.actors[ray].set_position(ray_pos);
+    world.actors[ray].speed = glam::Vec3::ZERO;
+
+    let mut saw_rule3 = false;
+    let mut saw_rule4 = false;
+    let mut saw_score = false;
+    for tick in 0..360 {
+        if tick > 0 {
+            world.actors[ray].set_position(ray_pos);
+            world.actors[ray].prev_transform = world.actors[ray].transform;
+            world.actors[ray].speed = glam::Vec3::ZERO;
+        }
+        world.sync_camera(cam_pos, cam_fwd);
+        world.step(1.0 / 60.0);
+        let desc = world.describe(trib);
+        if desc.contains("rule[3]") {
+            saw_rule3 = true;
+        }
+        if desc.contains("rule[4]") {
+            saw_rule4 = true;
+        }
+        let sc = world.actors[grat].mind.as_ref().and_then(|m| m.vars.get(36)).map(|v| v.int()).unwrap_or(0);
+        if sc > score_before {
+            saw_score = true;
+        }
+        if !world.actors[trib].active {
+            break;
+        }
+    }
+    assert!(saw_rule3, "sneaking up to Tribelle must enter rule[3] celebration");
+    assert!(saw_rule4, "Tribelle must finish state4 and enter rule[4] camera fly-past");
+    assert!(saw_score, "collecting Tribelle must award score via YAM_GenGratificator_I1");
+    assert!(!world.actors[trib].active, "Tribelle must fly off-screen behind the camera and despawn cleanly");
 }
 
 

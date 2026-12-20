@@ -400,19 +400,21 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             }
         }
 
-        // Modulate grass height naturally by texture greenery & soft macro meadow clumps
+        // Modulate grass height naturally by texture greenery & rotated macro meadow clumps
         let turf_mask = clamp((tex.g - max(tex.r, tex.b) * 0.68) * 2.8 + 0.58, 0.36, 1.08);
-        let clump_lo = noise2(sample_xy * 0.31 + vec2<f32>(4.7, 9.2));
-        let clump_hi = noise2(sample_xy * 0.83 + vec2<f32>(15.1, 3.8));
+        let c_rot1 = vec2<f32>(sample_xy.x * 0.8746 - sample_xy.y * 0.4848, sample_xy.x * 0.4848 + sample_xy.y * 0.8746);
+        let c_rot2 = vec2<f32>(sample_xy.x * 0.2924 - sample_xy.y * 0.9563, sample_xy.x * 0.9563 + sample_xy.y * 0.2924);
+        let clump_lo = noise2(c_rot1 * 0.31 + vec2<f32>(4.7, 9.2));
+        let clump_hi = noise2(c_rot2 * 0.77 + vec2<f32>(15.1, 3.8));
         let clump = 0.64 + 0.34 * clump_lo + 0.18 * clump_hi;
         let h_eff = h / clamp(turf_mask * clump * h_scale, 0.03, 1.18);
 
-        // Smooth low-frequency organic domain warp + two irrational-angle rotations
+        // Smooth rotated organic domain warp + two irrational-angle rotations
         // so grass clumps flow naturally over hillsides with zero square-grid regularity.
         let warp = vec2<f32>(
-            noise2(sample_xy * 0.62 + vec2<f32>(3.1, 7.4)) - 0.5,
-            noise2(sample_xy * 0.62 + vec2<f32>(11.7, 2.3)) - 0.5,
-        ) * 0.78;
+            noise2(c_rot1 * 0.58 + vec2<f32>(3.1, 7.4)) - 0.5,
+            noise2(c_rot2 * 0.58 + vec2<f32>(11.7, 2.3)) - 0.5,
+        ) * 0.95;
         let p_org = sample_xy + warp;
         let rot1 = vec2<f32>(p_org.x * 0.8746 - p_org.y * 0.4848, p_org.x * 0.4848 + p_org.y * 0.8746);
         let rot2 = vec2<f32>(p_org.x * 0.2924 - p_org.y * 0.9563, p_org.x * 0.9563 + p_org.y * 0.2924);
@@ -435,8 +437,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let baked_luma = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let shadow_vis = shadow_at(in.world, baked_luma);
 
-    // Soft velvety root-to-tip AO (gentle base grounding without harsh dark polka dots)
-    let root_ao = mix(0.76, 1.22, pow(h, 0.72));
+    // Soft velvety root-to-tip AO (gentle base grounding without overhead dark stippling)
+    let root_ao = mix(0.86, 1.18, pow(h, 0.72));
     let baked = max(in.color.rgb, vec3<f32>(0.22));
     var rgb = tex.rgb * baked * root_ao;
 

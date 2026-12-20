@@ -479,6 +479,7 @@ pub struct StaticBillboard {
     pub look_at: u32,
     pub material: usize,
     pub sector: Option<NodeId>,
+    pub node: NodeId,
     pub is_flame: bool,
 }
 
@@ -729,6 +730,13 @@ impl LevelSceneData {
                         data.sector_fog = sector_fog;
                         data.glitch_wall = is_illusory_wall;
                         data.modern = out.resolve_modern_look(&data, modern);
+                        // Virtual water sectors without their own fog light (e.g. `Swamp_82`
+                        // Sector 132 swamp ocean) must inherit the active camera sector's fog
+                        // so distant water dissolves smoothly into horizon mist instead of
+                        // cutting off un-fogged at the world border.
+                        if data.sector_fog == SectorFogOverride::None && data.water().is_some() {
+                            data.sector_fog = SectorFogOverride::Inherit;
+                        }
                         out.materials.push(data);
                         out.materials.len() - 1
                     })
@@ -771,6 +779,33 @@ impl LevelSceneData {
                     let t0 = &out.textures[mat_ref.layers[0].texture];
                     if t0.transparent && t0.data.max_alpha < 192 {
                         continue;
+                    }
+                }
+                // Dead zero-alpha quarter-UV additive remnants (e.g. `Swamp_60` node 173
+                // `mar_cocon_light2.gf` whose baked RLI alpha is 0.0 — invisible under
+                // `Rayman3.exe`'s `D3DBLEND_SRCALPHA` — and whose UVs crop `[0..0.5, 0..0.5]`
+                // across the ring halo, producing floating sharp-edged white rectangles).
+                if mat_ref.layer0_op == 1
+                    && !mat_ref.weighted
+                    && mat_ref.bubble().is_none()
+                    && !part.triangles.is_empty()
+                    && !part.uv_maps.is_empty()
+                    && mat_ref.layers.first().is_some_and(|l| !l.wrap.repeat_u && !l.wrap.repeat_v && !l.wrap.mirror_u && !l.wrap.mirror_v)
+                {
+                    let all_zero_alpha = inst.colors.as_ref().is_some_and(|cols| {
+                        part.triangles.iter().all(|tri| tri.iter().all(|&vi| cols[vi as usize][3] <= 1e-3))
+                    });
+                    if all_zero_alpha {
+                        let map = &part.uv_maps[0];
+                        let quarter_uv = part.triangles.iter().enumerate().all(|(t, _)| {
+                            map[t].iter().all(|&ui| {
+                                let [u, v] = part.uvs[ui as usize];
+                                (0.0..=0.501).contains(&u) && (0.0..=0.501).contains(&v)
+                            })
+                        });
+                        if quarter_uv {
+                            continue;
+                        }
                     }
                 }
                 let diffuse = material.map_or([1.0; 4], |m| m.diffuse);
@@ -902,6 +937,7 @@ impl LevelSceneData {
                             palette,
                             seed,
                             sector,
+                            node: Some(inst.node),
                         });
                     }
                     if mesh.look_at != 0 && !initially_hidden && !flipped {
@@ -921,6 +957,7 @@ impl LevelSceneData {
                             look_at: mesh.look_at,
                             material: index,
                             sector,
+                            node: inst.node,
                             is_flame: is_volumetric_fx,
                         });
                         continue;
@@ -1209,10 +1246,16 @@ impl LevelSceneData {
                 palette,
                 seed,
                 sector,
+                node: None,
             });
         }
-        // Only allocate the lightweight radial water-droplet material in levels that have water.
-        let has_real_water = out.materials.iter().any(|m| m.water().is_some_and(|w| !w.lava && !w.portal));
+        // Only allocate the lightweight radial water-droplet material in levels that have liquid water
+        // (horizontal swamp oceans using `mar_eau2.gf` + `mar_eau3_reflect` still carry `portal = true`
+        // for vertical mirrors like Bégoniax's, so only exclude lava and dry solid mirrors `waves < 0.01`).
+        let has_real_water = out
+            .materials
+            .iter()
+            .any(|m| m.water().is_some_and(|w| !w.lava && !(w.portal && w.waves < 0.01)));
         if has_real_water {
             let drop_tex = out.textures.len();
             out.textures.push(TextureSlot {
@@ -1953,6 +1996,7 @@ impl LevelSceneData {
         // single-sided portal frame meshes (`knagrott/kna_door*`) double-sided so
         // walking through archways doesn't expose missing back faces.
         let blended_op = first.is_some_and(|l| matches!(l.operation, 0 | 1 | 3 | 5));
+        let first_light = layers.first().is_some_and(|l| self.textures[l.texture].light);
         let double_sided_portal = layers.iter().any(|l| self.textures[l.texture].path.contains("kna_door"));
         MaterialData {
             modern: None,
@@ -1965,7 +2009,7 @@ impl LevelSceneData {
             layers,
             additive,
             weighted,
-            cull: m.culls_back_faces() && !blended_op && !additive && !double_sided_portal,
+            cull: m.culls_back_faces() && !blended_op && !additive && !first_light && !double_sided_portal,
             sector_fog: SectorFogOverride::Inherit,
             glitch_wall: false,
         }
@@ -1985,7 +2029,11 @@ impl LevelSceneData {
                     source: resolved.source,
                     data,
                     transparent: info.flags & (1 << 3) != 0,
-                    light: info.flags & (1 << 5) != 0,
+                    // Bit 5 (`0x20`): light sprite. Bit 19 (`0x80000`): CPA `*_reflect2`
+                    // black-background reflection glow cards (`lan_reflect2.gf`,
+                    // `mar_moon_reflect2.gf`, etc.) that blend additively so their pure
+                    // black edges disappear instead of rendering as opaque dark 2D cards.
+                    light: info.flags & ((1 << 5) | (1 << 19)) != 0,
                 });
                 self.textures.len() - 1
             }
@@ -2067,8 +2115,11 @@ fn horizontal_plane(positions: &[Vec3]) -> Option<(Vec3, f32)> {
     }
     let (lo, hi) = positions.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
     let d = positions.iter().map(|&p| n.dot(p)).sum::<f32>() / positions.len() as f32;
-    // flat: no vertex further from the plane than 2% of the surface's size
-    let flat = positions.iter().all(|&p| (n.dot(p) - d).abs() <= 0.02 * (hi - lo).length());
+    // Flat: no vertex further from the plane than min(2% of surface diagonal, 1.0u).
+    // Capping at 1.0u prevents huge perimeter skirts (e.g. `Swamp_82` node 133 rising
+    // from z=-1.26 to z=+4.08 across 1300u) from masquerading as an elevated water plane.
+    let tol = (0.02 * (hi - lo).length()).min(1.0);
+    let flat = positions.iter().all(|&p| (n.dot(p) - d).abs() <= tol);
     flat.then_some((n, d))
 }
 
@@ -2103,7 +2154,8 @@ struct MaterialUniform {
     /// the material doesn't move
     wind: [f32; 4],
     /// xy: where a script put layer 0's texture (`FixeDecalageTexture`), in
-    /// texture widths, V already turned the way the rows are
+    /// texture widths, V already turned the way the rows are;
+    /// z: snow/ice sparkle strength; w: Modern reflection-mask scale (`1.0` default, `< 1.0` rough stone).
     offset: [f32; 4],
     /// Per-sector fog override (`a = 0.0` inherit camera fog, `1.0` sector fog, `-1.0` no fog).
     fog_color: [f32; 4],
@@ -3215,12 +3267,18 @@ impl LevelScene {
                     // Foliage automatically receives lush warm-green backlit subsurface scattering.
                     (None, None, None, None, None, None, None, None, Some(_)) => ([0.0, 0.72, 0.0, 0.0], [0.0, 0.68, 0.96, 0.26], None),
                     (None, None, None, None, None, None, None, None, None) => match m.shell() {
-                        Some(sh) if !sh.velvet => ([0.014, 0.35, 0.0, 0.0], [0.0, 0.68, 0.96, 0.28], None),
+                        Some(sh) if !sh.velvet => {
+                            let p0 = self.data.textures[m.layers[0].texture].path.as_str();
+                            let is_stone_moss = p0.contains("road") || p0.contains("stone") || p0.contains("pave") || p0.contains("dalle");
+                            let pom = if is_stone_moss { 0.034 } else { 0.014 };
+                            ([pom, 0.35, 0.0, 0.0], [0.0, 0.68, 0.96, 0.28], None)
+                        }
                         Some(_) => ([0.016, 0.0, 0.0, 0.0], [0.0; 4], None),
                         None => ([0.0; 4], [0.0; 4], None),
                     },
                 };
                 let sparkle = m.surface().map_or(0.0, |sf| sf.sparkle);
+                let refl_scale = reflection_scale(m, &self.data.textures);
                 let mut water2 = water2;
                 if self.modern && m.glitch_wall && blend != Blend::Water && blend != Blend::Crystal {
                     water2[0] = 2.0;
@@ -3240,7 +3298,7 @@ impl LevelScene {
                     water,
                     water2,
                     wind,
-                    offset: [offset[0], -offset[1], sparkle, 0.0],
+                    offset: [offset[0], -offset[1], sparkle, refl_scale],
                     fog_color,
                     fog_params,
                 };
@@ -3637,8 +3695,9 @@ impl LevelScene {
                 if self.offsets[i] != [u, v] {
                     self.offsets[i] = [u, v];
                     let sparkle = self.data.materials[i].surface().map_or(0.0, |s| s.sparkle);
+                    let refl_scale = reflection_scale(&self.data.materials[i], &self.data.textures);
                     // V runs the other way after the row flip
-                    queue.write_buffer(&self.uniforms[i], std::mem::offset_of!(MaterialUniform, offset) as u64, bytemuck::bytes_of(&[u, -v, sparkle, 0.0]));
+                    queue.write_buffer(&self.uniforms[i], std::mem::offset_of!(MaterialUniform, offset) as u64, bytemuck::bytes_of(&[u, -v, sparkle, refl_scale]));
                 }
             }
         }
@@ -3689,12 +3748,22 @@ impl LevelScene {
         // Find the closest real horizontal water triangle vertically near Rayman so
         // walking on dry riverbanks inside a curved river's AABB never false-triggers.
         let nearest_surf = player_now.and_then(|pos| self.water_surface_at(pos, 3.5));
+        let mut touch_hazard_water = false;
         let in_water = if let (Some(pos), Some(world)) = (player_now, self.world.as_ref()) {
             let touch_water = world.main_actor.is_some_and(|a| world.actors[a].motion.report.water.is_some());
+            // Deadly swamp water (e.g. `Swamp_60` node 205 at z=0.37) uses collision flags
+            // `LAVA_DEATH | DEATH` right beneath a real `Blend::Water` surface (`z=0.42`)
+            // rather than `WATER`, stopping Rayman at `z=0.37` before he can sink below `z-0.12`.
+            touch_hazard_water = nearest_surf.is_some_and(|(_, z)| pos.z <= z + 0.25 && pos.z >= z - 2.0)
+                && world.main_actor.is_some_and(|a| {
+                    world.actors[a].motion.report.ground.is_some_and(|g| {
+                        g.flags & (r3_data::level::collision::flags::LAVA_DEATH | r3_data::level::collision::flags::DEATH) != 0
+                    })
+                });
             // Require genuine ankle/waist immersion below the water plane (not standing
             // on dry riverbank rocks 0.2..0.35u above water) when collision didn't report water.
             let under_plane = nearest_surf.is_some_and(|(_, z)| pos.z <= z - 0.12 && pos.z >= z - 3.5);
-            touch_water || under_plane
+            touch_water || touch_hazard_water || under_plane
         } else {
             false
         };
@@ -3704,12 +3773,15 @@ impl LevelScene {
                 let horiz_speed = vel.truncate().length();
                 let plunge_down = (-vel.z).max(0.0);
                 // 1. Horizontal pool entry / plunge splash + GPU ripple drop.
-                // Require genuine dry-to-wet transition (`was_dry_time >= 0.55s`) plus real
-                // downward plunge or brisk run-in speed so changing direction while wading
-                // or pivoting near a riverbank never spams splashes.
-                let crossed_surface = nearest_surf.is_some_and(|(_, z)| prev.z > z + 0.12 && pos.z <= z + 0.12 && plunge_down > 2.2);
-                let entered_briskly = !was_in_water && in_water && (plunge_down > 2.0 || horiz_speed > 4.5);
-                if self.water_splash_cooldown <= 0.0 && was_dry_time >= 0.55 && (entered_briskly || crossed_surface) {
+                // Require genuine dry-to-wet transition (`was_dry_time >= 0.35s`) plus real
+                // downward plunge, brisk run-in speed, or deadly swamp-water impact so
+                // changing direction while wading never spams splashes, while hopping from
+                // mushrooms into `Swamp_60` water always splashes cleanly.
+                let crossed_surface = nearest_surf.is_some_and(|(_, z)| {
+                    prev.z > z + 0.16 && pos.z <= z + 0.16 && (plunge_down > 1.6 || (touch_hazard_water && plunge_down > 0.3))
+                });
+                let entered_briskly = !was_in_water && in_water && (plunge_down > 1.6 || horiz_speed > 3.8 || touch_hazard_water);
+                if self.water_splash_cooldown <= 0.0 && was_dry_time >= 0.35 && (entered_briskly || crossed_surface) {
                     let (origin, normal) = match nearest_surf {
                         Some((n, z)) => (Vec3::new(pos.x, pos.y, z + 0.06), n),
                         None => (pos + Vec3::Z * 0.15, Vec3::Z),
@@ -3858,7 +3930,11 @@ impl LevelScene {
                     &mut tess_out_verts,
                 );
             }
-            super::effects::squares(&sprites, &self.data.effect_materials, eye, right, up, &mut vertices, &mut posed);
+            let water_planes: Vec<([f32; 4], f32)> = self
+                .water_surfaces()
+                .map(|((n, d), lo, hi)| ([lo.x, lo.y, hi.x, hi.y], d / n.z))
+                .collect();
+            super::effects::squares_with_water(&sprites, &self.data.effect_materials, &water_planes, eye, right, up, &mut vertices, &mut posed);
             if self.modern && !world.effects.beams.is_empty() {
                 super::effects::sorcerer_bubbles(
                     &world.effects.beams,
@@ -3930,12 +4006,20 @@ impl LevelScene {
             if sb.is_flame && self.modern {
                 continue;
             }
-            if let (Some(Some(vis)), Some(sec)) = (&sb_vis, sb.sector) {
-                if !vis.contains(&sec) {
-                    continue;
+            let spo = self.world.as_ref().and_then(|w| w.spo_for_node(sb.node).map(|s| &w.spos[s]));
+            if spo.is_some_and(|s| !s.visible()) {
+                continue;
+            }
+            let moved = spo.is_some_and(|s| s.version > 0);
+            if !moved {
+                if let (Some(Some(vis)), Some(sec)) = (&sb_vis, sb.sector) {
+                    if !vis.contains(&sec) {
+                        continue;
+                    }
                 }
             }
-            let m = super::characters::billboard_matrix(sb.transform, sb.look_at, eye, up);
+            let base_tf = spo.map_or(sb.transform, |s| s.delta() * sb.transform);
+            let m = super::characters::billboard_matrix(base_tf, sb.look_at, eye, up);
             let start = vertices.len() as u32;
             let mut center = Vec3::ZERO;
             let mut lo = Vec3::splat(f32::INFINITY);
@@ -4110,10 +4194,19 @@ impl LevelScene {
             solid.extend_from_slice(&others);
             return solid;
         }
+        let is_sky_backdrop = |i: &usize| {
+            let d = &self.draws[*i];
+            !d.dynamic
+                && d.blend != Blend::Water
+                && (d.hi.x - d.lo.x) > 200.0
+                && (d.hi.y - d.lo.y) > 200.0
+                && (d.hi.z - d.lo.z) > 20.0
+        };
         let under_a_surface = |i: &usize| {
-            surfaces
-                .iter()
-                .any(|&s| self.draws[s].plane.is_some_and(|(n, _)| n.z > 0.7) && self.draws[*i].behind(&self.draws[s], eye))
+            is_sky_backdrop(i)
+                || surfaces
+                    .iter()
+                    .any(|&s| self.draws[s].plane.is_some_and(|(n, _)| n.z > 0.7) && self.draws[*i].behind(&self.draws[s], eye))
         };
         let (mut under, mut rest): (Vec<usize>, Vec<usize>) = others.into_iter().partition(under_a_surface);
         for group in [&mut under, &mut surfaces, &mut rest] {
@@ -4155,17 +4248,24 @@ impl LevelScene {
         }
     }
 
-    /// Flat horizontal modern water surfaces (excluding molten lava and vertical
-    /// magic mirrors): plane (normal up, distance) and XY extent (min, max).
+    /// Flat horizontal modern water surfaces (excluding molten lava and dry
+    /// solid mirrors `portal && waves < 0.01`; horizontal wavy swamp water that
+    /// shares `mar_eau2.gf` + `mar_eau3_reflect` with vertical magic mirrors
+    /// still counts as real water): plane (normal up, distance) and XY extent.
     pub fn water_surfaces(&self) -> impl Iterator<Item = ((Vec3, f32), Vec3, Vec3)> + '_ {
         self.draws
             .iter()
-            .filter(|d| d.blend == Blend::Water && !self.data.materials[d.material].water().is_some_and(|w| w.lava || w.portal))
+            .filter(|d| {
+                d.blend == Blend::Water
+                    && !self.data.materials[d.material]
+                        .water()
+                        .is_some_and(|w| w.lava || (w.portal && w.waves < 0.01))
+            })
             .filter_map(|d| d.plane.filter(|(n, _)| n.z > 0.7).map(|p| (p, d.lo, d.hi)))
     }
 
     /// Exact triangle-tested horizontal water surface lookup at `pos`: returns
-    /// `(normal, surface_z)` for the closest non-lava, non-portal water triangle
+    /// `(normal, surface_z)` for the closest non-lava, non-mirror water triangle
     /// covering `(pos.x, pos.y)` within `max_dz` vertically. Prevents dry ground
     /// inside a curved river's bounding box from falsely reporting water.
     pub fn water_surface_at(&self, pos: Vec3, max_dz: f32) -> Option<(Vec3, f32)> {
@@ -4175,7 +4275,10 @@ impl LevelScene {
             if idx >= self.static_draws || d.dynamic || d.vertices.is_empty() || d.blend != Blend::Water {
                 continue;
             }
-            if self.data.materials[d.material].water().is_some_and(|w| w.lava || w.portal) {
+            if self.data.materials[d.material]
+                .water()
+                .is_some_and(|w| w.lava || (w.portal && w.waves < 0.01))
+            {
                 continue;
             }
             let Some((n, dist)) = d.plane.filter(|(n, _)| n.z > 0.7) else { continue };
@@ -4230,13 +4333,16 @@ impl LevelScene {
         })
     }
 
-    /// True when the level has at least one non-portal water/lava/acid surface
-    /// that needs the GPU ripple simulation compute pass.
+    /// True when the level has at least one real liquid water/lava/acid surface
+    /// that needs the GPU ripple simulation compute pass (excludes dry solid
+    /// mirrors and vertical-only magic mirror portals).
     pub fn has_real_water(&self) -> bool {
         self.draws.iter().any(|d| {
             !d.vertices.is_empty()
                 && d.blend == Blend::Water
-                && self.data.materials[d.material].water().is_some_and(|w| !w.portal)
+                && self.data.materials[d.material].water().is_some_and(|w| {
+                    !(w.portal && w.waves < 0.01) && (!w.portal || d.plane.is_some_and(|(n, _)| n.z.abs() > 0.7))
+                })
         })
     }
 
@@ -4254,7 +4360,7 @@ impl LevelScene {
                 continue;
             }
             let Some(w) = self.data.materials[d.material].water() else { continue };
-            if w.lava || w.portal || w.acid {
+            if w.lava || w.acid || (w.portal && w.waves < 0.01) {
                 continue;
             }
             if let (Some(set), Some(sec)) = (&vis, d.sector) {
@@ -4429,7 +4535,7 @@ impl LevelScene {
         };
         if has(&["mo_ice", "lep_glace", "con_sol", "con_floor", "raz_sol", "raz_floor"]) {
             0.46
-        } else if has(&["kna_", "mar_", "fac_", "tow_", "lan_"]) {
+        } else if has(&["kna_", "mar_", "fac_", "tow_"]) {
             0.28
         } else {
             0.14
@@ -4678,14 +4784,24 @@ impl LevelScene {
             .data
             .flames
             .iter()
-            .copied()
-            .filter(|f| {
+            .filter_map(|&f| {
+                let mut f = f;
+                let spo = f.node.and_then(|n| self.world.as_ref().and_then(|w| w.spo_for_node(n).map(|s| &w.spos[s])));
+                if spo.is_some_and(|s| !s.visible()) {
+                    return None;
+                }
+                let moved = spo.is_some_and(|s| s.version > 0);
+                if let Some(s) = spo {
+                    f.center = s.delta().transform_point3(f.center);
+                }
                 let max_dist = if f.palette >= 3 { 260.0 } else { 180.0 };
-                f.center.distance_squared(eye) < max_dist * max_dist
-                    && match (&vis, f.sector) {
+                let in_range = f.center.distance_squared(eye) < max_dist * max_dist;
+                let in_sector = moved
+                    || match (&vis, f.sector) {
                         (Some(set), Some(sec)) => set.contains(&sec),
                         _ => true,
-                    }
+                    };
+                (in_range && in_sector).then_some(f)
             })
             .collect();
         // Dynamic volumetric glowing Teensie cage magic orbs & conjuration vortexes (Palette 5).
@@ -4704,6 +4820,7 @@ impl LevelScene {
                         palette: 5,
                         seed,
                         sector: None,
+                        node: None,
                     });
                 }
                 if b.end.distance_squared(eye) < 160.0 * 160.0 {
@@ -4714,6 +4831,7 @@ impl LevelScene {
                         palette: 5,
                         seed: seed + 5.1,
                         sector: None,
+                        node: None,
                     });
                 }
             }
@@ -4729,6 +4847,7 @@ impl LevelScene {
                         palette: 5,
                         seed: burst.seed,
                         sector: None,
+                        node: None,
                     });
                 }
             }
@@ -4806,12 +4925,20 @@ impl LevelScene {
             if f.palette >= 3 {
                 continue;
             }
-            if let (Some(set), Some(sec)) = (&vis, f.sector) {
-                if !set.contains(&sec) {
-                    continue;
+            let spo = f.node.and_then(|n| self.world.as_ref().and_then(|w| w.spo_for_node(n).map(|s| &w.spos[s])));
+            if spo.is_some_and(|s| !s.visible()) {
+                continue;
+            }
+            let moved = spo.is_some_and(|s| s.version > 0);
+            if !moved {
+                if let (Some(set), Some(sec)) = (&vis, f.sector) {
+                    if !set.contains(&sec) {
+                        continue;
+                    }
                 }
             }
-            push_world(f.center + Vec3::Z * (f.half_height * 0.4), f.radius * 2.5, 0.65, 22.0);
+            let center = spo.map_or(f.center, |s| s.delta().transform_point3(f.center));
+            push_world(center + Vec3::Z * (f.half_height * 0.4), f.radius * 2.5, 0.65, 22.0);
         }
 
         raw.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -4954,6 +5081,22 @@ fn build_shell_batches(device: &wgpu::Device, data: &LevelSceneData) -> (Option<
         usage: wgpu::BufferUsages::VERTEX,
     });
     (Some(buffer), shell_draws)
+}
+
+/// Scales layer-1 reflection-mask (`REFLECTION_MASK`) intensity in Modern mode:
+/// polished indoor marble/tile (`raz_floor1.gf`) keeps `1.0`, while rough outdoor
+/// mossy cobblestones (`lande/lan_road30.gf`) step down to subtle damp roughness
+/// instead of reading as a 60%-transparent mirror over the skybox.
+pub(crate) fn reflection_scale(m: &MaterialData, textures: &[TextureSlot]) -> f32 {
+    if !m.reflective() {
+        return 1.0;
+    }
+    let p = m.layers.first().map(|l| textures[l.texture].path.as_str()).unwrap_or("");
+    if m.shell().is_some() || p.contains("lan_road") || p.contains("lan_sol") || p.contains("cobble") || p.contains("pave") {
+        0.20
+    } else {
+        1.0
+    }
 }
 
 pub(crate) fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
@@ -6127,5 +6270,191 @@ mod tests {
             })
             .count();
         assert_eq!(unreplaced_portal_draws, 0, "all flat 2D entry portal draws in wood_11 must be flagged is_flame for Modern replacement");
+    }
+
+    #[test]
+    fn swamp_60_and_82_water_fog_sky_and_submerged_auras() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let modern = ModernMaterials::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modern").as_path());
+        let mut lookup = |_path: &str| TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+
+        // 1. Swamp_60: `mar_eau.gf` sky cloud ceiling is NOT water, and dead zero-alpha
+        // quarter-UV `mar_cocon_light2.gf` node 173 is culled (no floating white rectangles).
+        {
+            let level = r3_data::level::Level::load(&dir, "swamp_60").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let node173_draws = data.draws.iter().filter(|d| d.node == 173).count();
+            assert_eq!(node173_draws, 0, "swamp_60 node 173 quarter-UV zero-alpha remnant must be skipped");
+            for d in &data.draws {
+                let m = &data.materials[d.material];
+                if m.layers.first().is_some_and(|l| data.textures[l.texture].path == "maraisbego/mar_eau.gf") {
+                    assert!(m.water().is_none(), "mar_eau.gf sky cloud ceiling must NOT be classified as water");
+                }
+            }
+        }
+
+        // 2. Swamp_82: `mar_eau.gf` overhead cloud dome is NOT water, outer skirt node 133
+        // (`z = -1.26..4.08`) has `plane == None` (never puts dry islands underwater),
+        // flat swamp ocean node 134 has `plane_z ≈ -1.44`, and Sector 132 water inherits
+        // camera fog (`SectorFogOverride::Inherit`) instead of disabling fog.
+        {
+            let level = r3_data::level::Level::load(&dir, "swamp_82").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let mut saw_ocean_plane = false;
+            for d in &data.draws {
+                let m = &data.materials[d.material];
+                if m.layers.first().is_some_and(|l| data.textures[l.texture].path == "maraisbego/mar_eau.gf") {
+                    assert!(m.water().is_none(), "swamp_82 mar_eau.gf overhead cloud ceiling must NOT be water");
+                }
+                if d.sector == Some(132) && m.water().is_some() {
+                    assert_eq!(
+                        m.sector_fog,
+                        SectorFogOverride::Inherit,
+                        "swamp_82 Sector 132 water must inherit camera sector fog (never SectorFogOverride::None)"
+                    );
+                }
+                if d.node == 133 {
+                    assert!(d.plane.is_none(), "swamp_82 node 133 sloped perimeter skirt must not produce a horizontal water plane");
+                }
+                if d.node == 134 {
+                    let (n, dist) = d.plane.expect("swamp_82 node 134 ocean must produce a flat horizontal water plane");
+                    let wz = dist / n[2];
+                    assert!((-2.0..=-1.0).contains(&wz), "swamp_82 ocean plane must be near z=-1.44, got {wz}");
+                    saw_ocean_plane = true;
+                }
+            }
+            assert!(saw_ocean_plane, "swamp_82 must contain flat water plane node 134");
+        }
+
+        // 3. `squares_with_water` splits submerged sprites strictly below the water plane
+        // from above-water sprites so submerged gem auras sort behind `Blend::Water`.
+        {
+            let mat_ptr = r3_data::level::memory::Ptr::new(r3_data::level::memory::FileId::Lvl, 0x100);
+            let mut mats = HashMap::new();
+            mats.insert(mat_ptr, 0usize);
+            let water_planes = [([-420.0, -405.0, 445.0, 449.0], -1.44f32)];
+            let sprites = vec![
+                r3_sim::effects::Sprite {
+                    material: Some(mat_ptr),
+                    look: r3_sim::effects::TrailLook::Facing,
+                    position: Vec3::new(-8.0, -118.0, 5.0),
+                    size: 1.0,
+                    axes: [Vec3::X, Vec3::Z],
+                    color: [1.0; 4],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                },
+                r3_sim::effects::Sprite {
+                    material: Some(mat_ptr),
+                    look: r3_sim::effects::TrailLook::Facing,
+                    position: Vec3::new(-8.0, -118.0, -8.5),
+                    size: 1.0,
+                    axes: [Vec3::X, Vec3::Z],
+                    color: [1.0; 4],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                },
+            ];
+            let mut verts = Vec::new();
+            let mut draws = Vec::new();
+            crate::render::effects::squares_with_water(&sprites, &mats, &water_planes, Vec3::new(-16.9, -81.0, 4.3), Vec3::X, Vec3::Z, &mut verts, &mut draws);
+            assert_eq!(draws.len(), 2, "above-water and submerged gem auras must split into separate draws");
+            assert!(draws[0].lo.z > -1.44, "above-water aura draw must stay above water plane");
+            assert!(draws[1].hi.z < -1.44, "submerged aura draw must lie strictly below water plane");
+        }
+    }
+
+    #[test]
+    fn moor_60_reflect2_cards_are_additive_and_cobble_is_rough_moss() {
+        let Some(dir) = r3_data::install::guess() else { return };
+        let modern = ModernMaterials::load(&dir);
+        let dummy = || TextureLookup {
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![255, 255, 255, 255] }]),
+            source: None,
+        };
+        let load_scene = |lvl: &str| {
+            let level = Level::load(&dir, lvl).unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy())
+        };
+
+        // 1. `moor_60`: all `lande/lan_reflect2.gf` lantern reflection cards (`ti_flags & (1<<19)`)
+        //    must render additively (never opaque black 2D rectangles) and double-sided.
+        let moor60 = load_scene("moor_60");
+        let r2_draws: Vec<_> = moor60
+            .draws
+            .iter()
+            .filter(|d| {
+                let m = &moor60.materials[d.material];
+                m.layers.first().is_some_and(|l| moor60.textures[l.texture].path == "lande/lan_reflect2.gf")
+            })
+            .collect();
+        assert!(!r2_draws.is_empty(), "moor_60 must contain lan_reflect2.gf draws");
+        for d in &r2_draws {
+            let m = &moor60.materials[d.material];
+            assert!(moor60.textures[m.layers[0].texture].light, "lan_reflect2.gf must be flagged as light");
+            assert_eq!(blend_of(m, &moor60.textures, true), Blend::Additive, "lan_reflect2.gf must blend additively in Modern mode");
+            assert_eq!(blend_of(m, &moor60.textures, false), Blend::Additive, "lan_reflect2.gf must blend additively in Classic mode");
+            assert!(!m.cull, "lan_reflect2.gf cards must be double-sided");
+        }
+
+        // 2. `moor_60`: mossy cobblestone (`lande/lan_road30.gf` + `lan_reflect1.gf`) must get
+        //    3D moss shell material and attenuated rough-stone reflection scale (< 0.30).
+        let road_mat = moor60
+            .materials
+            .iter()
+            .find(|m| m.reflective() && m.layers.first().is_some_and(|l| moor60.textures[l.texture].path == "lande/lan_road30.gf"))
+            .expect("moor_60 reflective lan_road30.gf material");
+        assert!(road_mat.shell().is_some(), "lande/lan_road30.gf should sprout 3D moss shells in green seams");
+        assert!(reflection_scale(road_mat, &moor60.textures) <= 0.25, "rough mossy cobblestone must not be mirror-reflective");
+
+        // 3. `swamp_82`: `maraisbego/mar_moon_reflect2.gf` (`ti_flags & (1<<19)`) must also be additive.
+        let swamp82 = load_scene("swamp_82");
+        let moon_mat = swamp82
+            .materials
+            .iter()
+            .find(|m| m.layers.first().is_some_and(|l| swamp82.textures[l.texture].path == "maraisbego/mar_moon_reflect2.gf"))
+            .expect("swamp_82 mar_moon_reflect2.gf material");
+        assert_eq!(blend_of(moon_mat, &swamp82.textures, true), Blend::Additive);
+
+        // 4. `swamp_50`: Razoff's polished marble hall (`raz_floor1.gf`) retains full `1.0` reflection scale.
+        let swamp50 = load_scene("swamp_50");
+        let raz_mat = swamp50
+            .materials
+            .iter()
+            .find(|m| m.reflective() && m.layers.first().is_some_and(|l| swamp50.textures[l.texture].path == "maraisbego/raz_floor1.gf"))
+            .expect("swamp_50 reflective raz_floor1.gf material");
+        assert_eq!(reflection_scale(raz_mat, &swamp50.textures), 1.0);
+    }
+
+    #[test]
+    fn swamp_83_boat_lantern_tracks_parent_spo() {
+        let Some(dir) = r3_data::install::guess() else { return };
+        let modern = ModernMaterials::load(&dir);
+        let level = Level::load(&dir, "swamp_83").unwrap();
+        let geo = StaticGeometry::read(&level).unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+        let dummy = || TextureLookup {
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![255, 255, 255, 255] }]),
+            source: None,
+        };
+        let scene = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        let world = r3_sim::World::new(&level, ai, &chars);
+        // `FRG_Barque_C` (`node=279`) owns the lantern glow child `node=280`.
+        assert!(world.spo_for_node(280).is_some(), "swamp_83 lantern node 280 must map to its parent boat SPO");
+        let has_node_280 = scene.static_billboards.iter().any(|b| b.node == 280)
+            || scene.flames.iter().any(|f| f.node == Some(280))
+            || scene.draws.iter().any(|d| d.node == 280);
+        assert!(has_node_280, "swamp_83 lantern node 280 must preserve its NodeId for SPO transform tracking");
     }
 }

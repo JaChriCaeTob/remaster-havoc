@@ -28,7 +28,7 @@
 [[material]]
 texture = "maraisbego/mar_eau2.gf"
 kind = "water"
-clarity = 1.5
+clarity = 0.90
 waves = 0.35
 
 # ponds and the lake in the moor (moor_00, moor_19, moor_30)
@@ -103,13 +103,8 @@ kind = "water"
 clarity = 4.5
 waves = 0.45
 
-# Bégoniax's bayou (extra water variants)
-[[material]]
-texture = "maraisbego/mar_eau.gf"
-kind = "water"
-clarity = 1.8
-waves = 0.35
-
+# Bégoniax's bayou (extra water variants; note `mar_eau.gf` is a semi-transparent
+# sky-cloud ceiling texture in swamp_60/81/82/83, NOT horizontal water)
 [[material]]
 texture = "maraisbego/mar_water.gf"
 kind = "water"
@@ -1062,6 +1057,17 @@ density = 22.0
 taper = 1.22
 sway = 0.36
 color = '#98dc5e'
+
+# Land of the Livid Dead mossy cobblestones (`moor_60`, `moor_00`, `moor_30`):
+# short fuzzy cushion moss strictly in the green moss crevices between rough stones
+[[material]]
+texture = 'lande/lan_road30.gf'
+kind = 'shell'
+height = 0.24
+density = 30.0
+taper = 1.32
+sway = 0.10
+color = '#98d856'
 
 [[material]]
 texture = 'maraisbego/mar_moss.gf'

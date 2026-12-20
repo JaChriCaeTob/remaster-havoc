@@ -38,7 +38,8 @@ struct Material {
     water2: vec4<f32>,
     // plants: x how far they bend, y how much the leaves shake; 0 = still
     wind: vec4<f32>,
-    // xy: where a script put layer 0's texture (FixeDecalageTexture), z: snow sparkle
+    // xy: where a script put layer 0's texture (FixeDecalageTexture),
+    // z: snow sparkle, w: Modern reflection-mask scale (`1.0` default, `< 1.0` rough stone)
     offset: vec4<f32>,
     // Per-sector fog override: rgb = sector fog colour,
     // a = 0.0 inherit camera fog, > 0.5 use this sector's fog, < -0.5 disable fog (virtual skybox).
@@ -1237,17 +1238,29 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let n_var = clamp(dot(dn_x, dn_x) + dot(dn_y, dn_y), 0.0, 1.0);
     let spec_aa = 1.0 / (1.0 + n_var * 10.0);
 
+    // Green moss mask on world surfaces (matches `shells.wgsl`): moss stays velvety
+    // and matte with zero mirror reflection, zero wet plastic sheen, and low specular.
+    let moss_excess = t0_eff.g - max(t0_eff.r * 0.96, t0_eff.b * 0.94);
+    let moss_mask = select(
+        0.0,
+        smoothstep(0.015, 0.085, moss_excess) * smoothstep(0.14, 0.30, t0_eff.g),
+        modern && !is_character && !is_additive && !is_cobweb,
+    );
+    let refl_scale = select(1.0, material.offset.w, material.offset.w > 0.001);
+    let is_rough_stone = modern && !is_character && !is_additive && !is_cobweb && refl_scale < 0.99;
+
     // Capillary shoreline wetness strictly along the XY banks of nearby water pools.
     var shore_wet = 0.0;
     if (modern && !is_character && !is_additive && !is_cobweb && camera.time.w > 0.5) {
         shore_wet = shoreline_wetness(in.world, n_geo);
     }
-    let wetness = select(clamp(max(mat_wet, shore_wet), 0.0, 1.0), clamp(in.extra.x, 0.0, 1.0), is_character);
+    let raw_wetness = select(clamp(max(mat_wet, shore_wet), 0.0, 1.0), clamp(in.extra.x, 0.0, 1.0), is_character);
+    let wetness = raw_wetness * (1.0 - moss_mask * 0.92);
 
-    // surface gloss boosted smoothly by wetness and albedo brightness
+    // surface gloss boosted smoothly by wetness and albedo brightness; kept matte on moss & rough stone
     let h_eff = dot(t0_eff.rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let base_gloss = clamp(0.16 + 0.34 * h_eff, 0.14, 0.48);
-    let gloss = select(0.0, clamp(base_gloss + wetness * 0.48, 0.14, 0.95), modern && !is_additive);
+    let base_gloss = clamp(0.16 + 0.34 * h_eff, 0.14, 0.48) * select(1.0, 0.52, is_rough_stone);
+    let gloss = select(0.0, clamp(base_gloss + wetness * 0.48, 0.10, 0.95) * (1.0 - moss_mask * 0.86), modern && !is_additive);
 
     let has_lights = light_grid.look.x > 0.0 && light_grid.dims.x > 0u;
     var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
@@ -1346,8 +1359,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                 );
             } else {
                 // Tactile micro-relief from POM/bump + deform cavity shading + point-light specular + wet sheen + backlit SSS + snow sparkle
-                let relief = dot(n - n_geo, key_dir) * 0.34;
-                let relief_scale = clamp(1.0 + relief, 0.72, 1.28);
+                let relief_gain = select(0.34, 0.48, is_rough_stone);
+                let relief = dot(n - n_geo, key_dir) * relief_gain;
+                let relief_scale = clamp(1.0 + relief, 0.68, 1.32);
                 // Inside depressed snow tracks shift slightly icy-blue shadowed; sand/mud darkens warmly
                 let is_snow_track = mat_sparkle > 0.25;
                 let track_tint = select(
@@ -1358,21 +1372,28 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                 let rim_lift = 1.0 + def_detail.rim * 0.14;
                 let half_k = normalize(key_dir + view);
                 let wet_pow = mix(46.0, 14.0, clamp(n_var * 3.2, 0.0, 1.0));
-                let wet_spec = pow(max(dot(n, half_k), 0.0), wet_pow) * (0.34 * wetness + 0.12 * def_detail.rim) * spec_aa * shadow_vis;
-                let grazing = sky_tint * (fresnel * 0.085 + wet_fresnel * 0.34) * clamp(dot(in.color.rgb, vec3<f32>(0.333)) + 0.25, 0.0, 1.0);
+                let wet_spec = pow(max(dot(n, half_k), 0.0), wet_pow) * (0.34 * wetness + 0.12 * def_detail.rim) * spec_aa * shadow_vis * (1.0 - moss_mask);
+                let rough_grazing = select(1.0, 0.42, is_rough_stone) * (1.0 - moss_mask * 0.88);
+                let grazing = sky_tint * (fresnel * 0.085 + wet_fresnel * 0.34) * clamp(dot(in.color.rgb, vec3<f32>(0.333)) + 0.25, 0.0, 1.0) * rough_grazing;
+                // Soft velvety matte micro-fuzz grazing on green moss seams (organic moss, never glassy)
+                let moss_velvet = c.rgb * moss_mask * pow(1.0 - ndv, 2.2) * 0.14;
                 // Micro-facet diamond crystal glints across snowbanks & ice
                 let sparkle = snow_sparkle(in.world, n, view, key_dir, dist_eye, mat_sparkle) * shadow_vis;
-                // Backlit subsurface translucency for swamp mushrooms, forest foliage, slimes, and alpine snow
+                // Backlit subsurface translucency for swamp mushrooms, forest foliage, slimes, and alpine snow;
+                // on stone-with-moss paths (`pom_depth > 0.025` with green moss SSS tint), restrict SSS to moss seams.
                 var sss_contrib = vec3<f32>(0.0);
-                if (mat_sss > 0.01) {
+                let green_moss_sss = pom_depth > 0.025 && sss_tint.g > sss_tint.r;
+                let eff_sss = select(mat_sss, mat_sss * moss_mask, is_rough_stone || green_moss_sss);
+                if (eff_sss > 0.01) {
                     let back_sun = pow(clamp(dot(view, normalize(-key_dir + n * 0.45)), 0.0, 1.0), 3.0) * shadow_vis;
                     let wrap_sun = clamp((dot(n, key_dir) + 0.55) / 1.55, 0.0, 1.0) * 0.35;
                     let torch_trans = dl.diffuse * (0.38 + 0.45 * fresnel);
                     let tint = select(vec3<f32>(0.75, 0.95, 0.30), sss_tint, dot(sss_tint, vec3<f32>(1.0)) > 0.01);
-                    sss_contrib = c.rgb * tint * mat_sss * (back_sun * 0.55 + wrap_sun * 0.22 + dot(torch_trans, vec3<f32>(0.333)) * 0.65);
+                    sss_contrib = c.rgb * tint * eff_sss * (back_sun * 0.55 + wrap_sun * 0.22 + dot(torch_trans, vec3<f32>(0.333)) * 0.65);
                 }
+                let rough_spec_mul = select(1.0, 0.45, is_rough_stone) * (1.0 - moss_mask * 0.85);
                 c = vec4<f32>(
-                    c.rgb * (relief_scale * wet_darken * rim_lift * micro_albedo) * track_tint + (c.rgb * 0.85 + vec3<f32>(0.12, 0.20, 0.24)) * caustics + sss_contrib + sparkle + dl.specular * (shadow_vis * spec_aa * (1.0 + 0.75 * wetness)) + vec3<f32>(wet_spec) + grazing,
+                    c.rgb * (relief_scale * wet_darken * rim_lift * micro_albedo) * track_tint + (c.rgb * 0.85 + vec3<f32>(0.12, 0.20, 0.24)) * caustics + sss_contrib + moss_velvet + sparkle + dl.specular * (shadow_vis * spec_aa * rough_spec_mul * (1.0 + 0.75 * wetness)) + vec3<f32>(wet_spec) + grazing,
                     c.a
                 );
             }
@@ -1390,7 +1411,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
         // alpha: premultiplied for the blend state
         case 2u: {
-            let r = s.reflection;
+            var r = s.reflection;
+            if (modern && r.a > 0.001) {
+                let ndv_r = clamp(dot(n, view), 0.0, 1.0);
+                let fres_r = pow(1.0 - ndv_r, 3.0);
+                let rough_fres = select(1.0, mix(0.50, 1.35, fres_r), is_rough_stone);
+                r.a = clamp(r.a * refl_scale * rough_fres * (1.0 - moss_mask), 0.0, 1.0);
+            }
             let rgb = mix(mix(c.rgb, r.rgb, r.a), fog_rgb, fog);
             return vec4<f32>(rgb * c.a, c.a * (1.0 - r.a));
         }

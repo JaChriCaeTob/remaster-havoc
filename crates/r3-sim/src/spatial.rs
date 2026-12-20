@@ -162,13 +162,77 @@ impl World {
         args.get(i).and_then(|v| v.ptr()).and_then(|p| self.spo_by_at.get(&p).copied())
     }
 
-    /// Changes where an object is, noting that it changed.
-    fn spo_edit(&mut self, i: usize, f: impl FnOnce(&Mat4) -> Mat4) {
-        let spo = &mut self.spos[i];
-        let new = f(&spo.world);
-        if new != spo.world {
-            spo.world = new;
-            spo.version = spo.version.wrapping_add(1);
+    /// Changes where an object is, propagating the delta transform to any
+    /// descendant SPOs and returning `Some(delta)` when the transform changed.
+    fn spo_edit(&mut self, i: usize, f: impl FnOnce(&Mat4) -> Mat4) -> Option<Mat4> {
+        let old = self.spos[i].world;
+        let new = f(&old);
+        if new == old {
+            return None;
+        }
+        let delta = new * old.inverse();
+        self.spos[i].world = new;
+        self.spos[i].version = self.spos[i].version.wrapping_add(1);
+        let children = self.spos[i].children.clone();
+        for c in children {
+            let child = &mut self.spos[c];
+            child.world = delta * child.world;
+            child.version = child.version.wrapping_add(1);
+        }
+        Some(delta)
+    }
+
+    /// Carries the passengers (`PersoArray` or single `Perso`) listed by the
+    /// `…Type1` / `…Type2` SPO transform procedures along with `delta`, plus any
+    /// attached waypoints passed as a 4th argument to `…Type2`.
+    fn spo_move_passengers(&mut self, delta: Mat4, riders: Option<&Value>, wps: Option<&Value>) {
+        let rot = Mat3::from_mat4(delta);
+        let pure_translation = (rot.x_axis - Vec3::X).length_squared() < 1e-10
+            && (rot.y_axis - Vec3::Y).length_squared() < 1e-10
+            && (rot.z_axis - Vec3::Z).length_squared() < 1e-10;
+        let mut actors = Vec::new();
+        match riders {
+            Some(Value::Array(items)) => {
+                for item in items {
+                    if let Some(a) = self.actor_of_value(item) {
+                        if !actors.contains(&a) {
+                            actors.push(a);
+                        }
+                    }
+                }
+            }
+            Some(v) => {
+                if let Some(a) = self.actor_of_value(v) {
+                    actors.push(a);
+                }
+            }
+            None => {}
+        }
+        for a in actors {
+            if !self.actors[a].active || self.actors[a].template {
+                continue;
+            }
+            let prev = self.actors[a].position();
+            let new_pos = delta.transform_point3(prev);
+            if pure_translation {
+                self.actors[a].set_position(new_pos);
+            } else {
+                let new_fwd = delta.transform_vector3(self.actors[a].sighting());
+                let base = compose(self.actors[a].rotation(), new_pos);
+                self.actors[a].transform = facing(&base, new_fwd, true);
+            }
+            self.update_actor_sector(a, prev);
+        }
+        if let Some(Value::Array(items)) = wps {
+            for item in items {
+                if let Some(p) = item.ptr() {
+                    if let Some(w) = self.waypoints.get_mut(&p) {
+                        if w.parent.is_none() {
+                            w.position = delta.transform_point3(w.position);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -359,13 +423,36 @@ impl World {
                 });
             }
             // objects of the level
-            "SetSPOCoordinates" | "SetSPOCoordinatesAndMoveType1" | "SetSPOCoordinatesAndMoveType2" | "SetSPOCoordsAndMoveType1NoInt" => {
+            "SetSPOCoordinates"
+            | "SetSPOCoordinatesAndMoveType1"
+            | "SetSPOCoordinatesAndMoveType2"
+            | "SetSPOCoordinatesAndMoveType3"
+            | "SetSPOCoordinatesAndMoveType4"
+            | "SetSPOCoordsAndMoveType1NoInt" => {
                 if let Some(i) = self.spo_arg(args, 0) {
                     let to = arg(1).vector();
-                    self.spo_edit(i, |m| compose(rot_of(m), to));
+                    if let Some(delta) = self.spo_edit(i, |m| compose(rot_of(m), to)) {
+                        if name.contains("Type") {
+                            self.spo_move_passengers(delta, args.get(2), args.get(3));
+                        }
+                    }
                 }
             }
-            "RotateSPOAroundX" | "RotateSPOAroundXType1" | "RotateSPOAroundY" | "RotateSPOAroundYType1" | "RotateSPOAroundZ" | "RotateSPOAroundZType1" => {
+            "RotateSPOAroundX"
+            | "RotateSPOAroundXType1"
+            | "RotateSPOAroundXType2"
+            | "RotateSPOAroundXType3"
+            | "RotateSPOAroundXType4"
+            | "RotateSPOAroundY"
+            | "RotateSPOAroundYType1"
+            | "RotateSPOAroundYType2"
+            | "RotateSPOAroundYType3"
+            | "RotateSPOAroundYType4"
+            | "RotateSPOAroundZ"
+            | "RotateSPOAroundZType1"
+            | "RotateSPOAroundZType2"
+            | "RotateSPOAroundZType3"
+            | "RotateSPOAroundZType4" => {
                 if let Some(i) = self.spo_arg(args, 0) {
                     let axis = match name.as_bytes()[15] {
                         b'X' => Vec3::X,
@@ -373,21 +460,46 @@ impl World {
                         _ => Vec3::Z,
                     };
                     let angle = arg(1).float().to_radians();
-                    self.spo_edit(i, |m| turned(m, axis, angle));
+                    if let Some(delta) = self.spo_edit(i, |m| turned(m, axis, angle)) {
+                        if name.contains("Type") {
+                            self.spo_move_passengers(delta, args.get(2), args.get(3));
+                        }
+                    }
                 }
             }
-            "RotateSPOAroundAxis" => {
+            "RotateSPOAroundAxis"
+            | "RotateSPOAroundAxisType1"
+            | "RotateSPOAroundAxisType2"
+            | "RotateSPOAroundAxisType3"
+            | "RotateSPOAroundAxisType4" => {
                 if let Some(i) = self.spo_arg(args, 0) {
                     let (angle, axis) = (arg(1).float().to_radians(), arg(2).vector());
                     // the axis is given in the world's frame
-                    self.spo_edit(i, |m| turned(m, rot_of(m).transpose() * axis, angle));
+                    if let Some(delta) = self.spo_edit(i, |m| turned(m, rot_of(m).transpose() * axis, angle)) {
+                        if name.contains("Type") {
+                            self.spo_move_passengers(delta, args.get(3), args.get(4));
+                        }
+                    }
                 }
             }
-            "ChangeSPOSighting" | "ChangeSPOSightingType1" | "ChangeSPOAnySighting" | "ChangeSPOAnySightingType1" => {
+            "ChangeSPOSighting"
+            | "ChangeSPOSightingType1"
+            | "ChangeSPOSightingType2"
+            | "ChangeSPOSightingType3"
+            | "ChangeSPOSightingType4"
+            | "ChangeSPOAnySighting"
+            | "ChangeSPOAnySightingType1"
+            | "ChangeSPOAnySightingType2"
+            | "ChangeSPOAnySightingType3"
+            | "ChangeSPOAnySightingType4" => {
                 if let Some(i) = self.spo_arg(args, 0) {
                     let forward = arg(1).vector();
                     let upright = !name.contains("Any");
-                    self.spo_edit(i, |m| facing(m, forward, upright));
+                    if let Some(delta) = self.spo_edit(i, |m| facing(m, forward, upright)) {
+                        if name.contains("Type") {
+                            self.spo_move_passengers(delta, args.get(2), args.get(3));
+                        }
+                    }
                 }
             }
             "RotateSPOToIdentity" => {

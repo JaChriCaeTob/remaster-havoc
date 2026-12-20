@@ -106,26 +106,35 @@ impl World {
         })
     }
 
-    pub(crate) fn collider_procedure(&mut self, name: &str, args: &[Value], me: ActorId) -> bool {
+    pub(crate) fn collider_procedure(&mut self, name: &str, args: &[Value], me: ActorId, caller: ActorId) -> bool {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
         let priority = arg(0).int();
+        let caller_is_player = self.is_player_attack_source(caller);
+        let can_ohk_target = self.cheats.one_hit_kill
+            && !self.is_player_or_global(me)
+            && !self.is_system_actor(me);
         match name {
             "SetColliderType" => {
                 let kind = arg(1).int();
                 if let Some(m) = self.collider_to_fill(me, priority) {
                     m.kind = kind;
+                    if kind == 0 {
+                        self.actors[me].last_collider_from_player = caller_is_player;
+                    }
                 }
             }
             "SetColliderReal" => {
                 if let Some(i) = slot(&arg(1)) {
                     let mut value = arg(2).float();
-                    let ohk_target = self.cheats.one_hit_kill
-                        && i == 0
-                        && value > 0.0
-                        && !self.is_player_or_global(me)
-                        && !self.is_system_actor(me);
+                    let from_player = caller_is_player || self.actors[me].last_collider_from_player;
                     if let Some(m) = self.collider_to_fill(me, priority) {
-                        if ohk_target && m.kind == 0 {
+                        // In Rayman 3, kind-0 damage colliders pass attack type in slot 0
+                        // (`0` = normal punch/melee kick, `7` = fire, `32` = rocket) and
+                        // damage amount in slot 1 (`YLT_RaymanModel.rule[35]` kick = `4f`,
+                        // `YAM_Poing` punch = `4f`..`255f`). Boost slot 1 only for player
+                        // attacks so melee kicks and punches one-hit kill while preserving
+                        // elemental attack types in slot 0 and never boosting enemy-on-enemy hits.
+                        if can_ohk_target && from_player && m.kind == 0 && i == 1 && value > 0.0 {
                             value = value.max(255.0);
                         }
                         m.reals[i] = value;
@@ -143,8 +152,20 @@ impl World {
             "SetColliderActor" => {
                 if let Some(i) = slot(&arg(1)) {
                     let who = self.actor_of_value(&arg(2));
+                    let who_is_player = who.is_some_and(|w| self.is_player_attack_source(w));
+                    let mut set_from_player = None;
                     if let Some(m) = self.collider_to_fill(me, priority) {
                         m.actors[i] = who;
+                        if i == 0 && m.kind == 0 {
+                            let from_player = caller_is_player || who_is_player;
+                            set_from_player = Some(from_player);
+                            if can_ohk_target && from_player && m.reals[1] > 0.0 {
+                                m.reals[1] = m.reals[1].max(255.0);
+                            }
+                        }
+                    }
+                    if let Some(fp) = set_from_player {
+                        self.actors[me].last_collider_from_player = fp;
                     }
                 }
             }

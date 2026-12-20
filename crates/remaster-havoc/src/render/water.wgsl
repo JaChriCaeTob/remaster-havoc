@@ -826,7 +826,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             below = max(dot(n_geo, in.world - behind), 0.0);
         }
     }
-    let edge_mask = smoothstep(0.02, 0.35, in.weights.x);
+    let edge_mask = smoothstep(0.01, 0.96, in.weights.x);
     if (edge_mask <= 0.002) {
         discard;
     }
@@ -863,14 +863,24 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let fresnel = clamp(0.055 + 0.865 * pow(1.0 - ndv, 4.0), 0.055, 0.92) * edge_soft;
     let refl_dir = reflect(-view, normal);
     let use_mat_fog = material.fog_color.a > 0.5;
+    let has_fog = use_mat_fog || camera.fog_color.a > 0.5;
     let eff_fog_rgb = select(camera.fog_color.rgb, material.fog_color.rgb, use_mat_fog);
     let env_dark = select(
         mix(camera.background.rgb, eff_fog_rgb, camera.fog_color.a * 0.5),
         eff_fog_rgb,
         use_mat_fog,
     ) * 0.65;
-    let sky_base = max(env_dark, material.water.rgb * 0.42 + vec3<f32>(0.04, 0.08, 0.14));
-    let sky_zenith = sky_base * 0.92 + vec3<f32>(0.08, 0.14, 0.24);
+    let ambient_sky = select(
+        vec3<f32>(0.06, 0.11, 0.18),
+        eff_fog_rgb * 0.55 + vec3<f32>(0.02, 0.025, 0.02),
+        has_fog,
+    );
+    let sky_base = max(env_dark, material.water.rgb * 0.40 + ambient_sky * 0.42);
+    let sky_zenith = select(
+        sky_base * 0.92 + ambient_sky * 0.65,
+        sky_base * 0.96 + ambient_sky * 0.12,
+        has_fog,
+    );
     var reflected = mix(sky_base, sky_zenith, clamp(refl_dir.z * 0.75 + 0.25, 0.0, 1.0));
     let plane = water.reflect_plane;
     if (water.screen.z > 0.0) {

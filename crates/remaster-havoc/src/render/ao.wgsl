@@ -393,6 +393,10 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
     if (ndv > 0.88) {
         return vec4<f32>(0.0);
     }
+    // Suppress floor SSR on green moss / grass pixels so organic turf stays matte.
+    let floor_col = textureSampleLevel(aux_tex, linear_clamp, in.uv, 0.0).rgb;
+    let moss_excess = floor_col.g - max(floor_col.r * 0.96, floor_col.b * 0.94);
+    let moss_mask = smoothstep(0.015, 0.085, moss_excess) * smoothstep(0.10, 0.28, floor_col.g);
     // Boost glossiness automatically in the capillary wet zone right next to waterlines
     var eff_strength = base_strength;
     if (ao.ssr.z > 0.5) {
@@ -400,6 +404,10 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
         if (above_w > -0.25 && above_w < 1.15) {
             eff_strength = max(eff_strength, 0.58 * (1.0 - smoothstep(0.05, 1.15, above_w)));
         }
+    }
+    eff_strength *= (1.0 - moss_mask);
+    if (eff_strength <= 0.01) {
+        return vec4<f32>(0.0);
     }
     let refl = reflect(-view, n);
     if (refl.z < -0.05) {

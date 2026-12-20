@@ -297,7 +297,6 @@ impl World {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
         let f = |i: usize| args.get(i).map_or(0.0, |v| v.float());
         let super_jump = self.cheats.super_jump && Some(me) == self.main_actor && !self.is_camera_scripted();
-        let super_speed = self.cheats.super_speed && Some(me) == self.main_actor && !self.is_camera_scripted();
         let actor = &mut self.actors[me];
         let motion = &mut actor.motion;
         // `ProposeSpeed…` and `ImposeSpeed…`: along the character's own axes,
@@ -328,14 +327,6 @@ impl World {
                     if *z >= 6.0 && *z <= 32.0 {
                         *z *= 1.65;
                     }
-                }
-            }
-            if super_speed {
-                if let Some(x) = &mut axes[0] {
-                    *x *= 1.55;
-                }
-                if let Some(y) = &mut axes[1] {
-                    *y *= 1.55;
                 }
             }
             if impose { &mut motion.imposed } else { &mut motion.proposed }.ask(axes, own);

@@ -2983,37 +2983,76 @@ fn cheats_god_mode_and_one_hit_kill() {
     // God Mode blocks player/global HP loss and kind-0 damage colliders,
     // while preserving benign colliders (e.g. kind 14 level walk-in).
     w.cheats.god_mode = true;
-    w.hit_points_procedure("SubHitPoints", &[Value::Ptr(Some(w.actors[1].data)), Value::Int(15)]);
+    w.hit_points_procedure("SubHitPoints", &[Value::Ptr(Some(w.actors[1].data)), Value::Int(15)], 2);
     assert_eq!(w.actors[1].hit_points, 40, "God Mode must block SubHitPoints on global");
-    w.hit_points_procedure("SetHitPoints", &[Value::Ptr(Some(w.actors[1].data)), Value::Int(10)]);
+    w.hit_points_procedure("SetHitPoints", &[Value::Ptr(Some(w.actors[1].data)), Value::Int(10)], 2);
     assert_eq!(w.actors[1].hit_points, 40, "God Mode must block SetHitPoints decrease on global");
 
-    w.collider_procedure("SetColliderType", &[Value::Int(50), Value::Int(0)], 0);
-    w.collider_procedure("SetColliderReal", &[Value::Int(50), Value::Int(0), Value::Float(10.0)], 0);
+    w.collider_procedure("SetColliderType", &[Value::Int(50), Value::Int(0)], 0, 2);
+    w.collider_procedure("SetColliderReal", &[Value::Int(50), Value::Int(1), Value::Float(10.0)], 0, 2);
     assert_eq!(w.collider_condition("HitByCollider", 0), Some(false), "God Mode must ignore damage collider kind 0 on Rayman");
 
-    w.collider_procedure("SetColliderType", &[Value::Int(50), Value::Int(14)], 0);
+    w.collider_procedure("SetColliderType", &[Value::Int(50), Value::Int(14)], 0, 2);
     assert_eq!(w.collider_condition("HitByCollider", 0), Some(true), "God Mode must not block non-damage collider kind 14");
 
-    // One-Hit Kill drops enemy HP to 0 on any hit and boosts kind-0 damage collider reals,
-    // while never altering system actors like StdCamer.
+    // One-Hit Kill drops enemy HP to 0 on player attacks (including Rayman's melee kick
+    // which sends attack type 0 in slot 0 and damage 4.0 in slot 1), while never altering
+    // system actors like StdCamer or boosting enemy-vs-enemy hits (e.g. Swamp_81 intro).
     w.cheats.one_hit_kill = true;
-    w.hit_points_procedure("SubHitPoints", &[Value::Ptr(Some(w.actors[2].data)), Value::Int(4)]);
-    assert_eq!(w.actors[2].hit_points, 0, "One-Hit Kill must reduce enemy HP to 0 on any hit");
+    w.hit_points_procedure("SubHitPoints", &[Value::Ptr(Some(w.actors[2].data)), Value::Int(4)], 0);
+    assert_eq!(w.actors[2].hit_points, 0, "One-Hit Kill must reduce enemy HP to 0 on player hit");
 
-    w.collider_procedure("SetColliderType", &[Value::Int(10), Value::Int(0)], 2);
-    w.collider_procedure("SetColliderReal", &[Value::Int(10), Value::Int(0), Value::Float(4.0)], 2);
+    // Rayman's melee kick (`YLT_RaymanModel.rule[35]`): kind 0, reals[0]=0 (type), reals[1]=4 (damage).
+    w.collider_procedure("SetColliderType", &[Value::Int(255), Value::Int(0)], 2, 0);
+    w.collider_procedure("SetColliderReal", &[Value::Int(255), Value::Int(0), Value::Float(0.0)], 2, 0);
+    w.collider_procedure("SetColliderReal", &[Value::Int(255), Value::Int(1), Value::Float(4.0)], 2, 0);
+    w.collider_procedure("SetColliderActor", &[Value::Int(255), Value::Int(0), Value::Ptr(Some(w.actors[0].data))], 2, 0);
+    assert_eq!(w.actors[2].collider.unwrap().reals[0], 0.0, "One-Hit Kill must preserve attack type in slot 0");
     assert!(
-        w.actors[2].collider.unwrap().reals[0] >= 255.0,
-        "One-Hit Kill must boost kind-0 damage collider real on enemies"
+        w.actors[2].collider.unwrap().reals[1] >= 255.0,
+        "One-Hit Kill must boost melee kick damage (slot 1) on enemies"
     );
 
-    w.collider_procedure("SetColliderType", &[Value::Int(10), Value::Int(0)], 3);
-    w.collider_procedure("SetColliderReal", &[Value::Int(10), Value::Int(0), Value::Float(3.0)], 3);
+    // Enemy-vs-enemy hit (non-player caller 3 hitting enemy 2): must NOT be boosted by One-Hit Kill.
+    w.actors[2].hit_points = 12;
+    w.actors[2].collider = None;
+    w.collider_procedure("SetColliderType", &[Value::Int(1000), Value::Int(0)], 2, 3);
+    w.collider_procedure("SetColliderReal", &[Value::Int(1000), Value::Int(0), Value::Float(0.0)], 2, 3);
+    w.collider_procedure("SetColliderReal", &[Value::Int(1000), Value::Int(1), Value::Float(10.0)], 2, 3);
     assert!(
-        (w.actors[3].collider.unwrap().reals[0] - 3.0).abs() < 1e-4,
+        (w.actors[2].collider.unwrap().reals[1] - 10.0).abs() < 1e-4,
+        "One-Hit Kill must not boost enemy-vs-enemy damage colliders"
+    );
+    w.hit_points_procedure("SubHitPoints", &[Value::Ptr(Some(w.actors[2].data)), Value::Int(10)], 2);
+    assert_eq!(w.actors[2].hit_points, 2, "One-Hit Kill must not turn enemy-vs-enemy SubHitPoints into an instant kill");
+
+    w.collider_procedure("SetColliderType", &[Value::Int(10), Value::Int(0)], 3, 0);
+    w.collider_procedure("SetColliderReal", &[Value::Int(10), Value::Int(1), Value::Float(3.0)], 3, 0);
+    assert!(
+        (w.actors[3].collider.unwrap().reals[1] - 3.0).abs() < 1e-4,
         "One-Hit Kill must not alter system actor colliders"
     );
+}
+
+#[test]
+fn channel_override_preserves_animated_scale() {
+    // Regression test for RayKart (`Mic_mRayKart`): Rayman's channels are scaled
+    // to 0.28125x in anim 90/91 while scripts rotate channels 0/1/2 every frame.
+    let base = Mat4::from_scale_rotation_translation(
+        Vec3::splat(0.28125),
+        glam::Quat::from_rotation_z(0.5),
+        Vec3::new(1.0, 2.0, 3.0),
+    );
+    let ov = crate::ChannelOverride {
+        extra_rotation: glam::Mat3::from_rotation_z(0.35),
+        ..Default::default()
+    };
+    let out = ov.apply(base);
+    let sx = out.x_axis.truncate().length();
+    let sy = out.y_axis.truncate().length();
+    let sz = out.z_axis.truncate().length();
+    assert!((sx - 0.28125).abs() < 1e-4 && (sy - 0.28125).abs() < 1e-4 && (sz - 0.28125).abs() < 1e-4,
+        "RotateModule override must preserve base channel scale 0.28125, got ({sx}, {sy}, {sz})");
 }
 
 #[test]
@@ -3066,13 +3105,66 @@ fn cheats_super_jump_and_super_speed() {
     let mut w = simple(vec![behavior(1, vec![vec![]])], &vars);
     w.actors[0].name = "Rayman".to_owned();
     w.main_actor = Some(0);
+    w.actors[0].body = Some(crate::dynamics::Body {
+        spheres: vec![crate::dynamics::BodySphere { centre: Vec3::new(0.0, 0.0, 0.8), radius: 0.8, flags: 0x4001 }],
+    });
 
     w.cheats.super_jump = true;
     w.cheats.super_speed = true;
     w.physics_procedure("ImposeSpeedXYZ", &[Value::Float(4.0), Value::Float(10.0), Value::Float(12.0)], 0);
     let imp = w.actors[0].motion.imposed;
-    assert!((imp.axes[0].unwrap() - 4.0 * 1.55).abs() < 1e-3, "Super Speed must scale X speed by 1.55");
-    assert!((imp.axes[1].unwrap() - 10.0 * 1.55).abs() < 1e-3, "Super Speed must scale Y speed by 1.55");
+    // Super Speed must NOT mutate imposed velocity (which would compound 1.55^N per tick in helicopter hair).
+    assert!((imp.axes[0].unwrap() - 4.0).abs() < 1e-3, "Super Speed must keep stored X velocity unmutated");
+    assert!((imp.axes[1].unwrap() - 10.0).abs() < 1e-3, "Super Speed must keep stored Y velocity unmutated");
     assert!((imp.axes[2].unwrap() - 12.0 * 1.65).abs() < 1e-3, "Super Jump must scale upward Z jump impulse by 1.65");
+
+    // Simulate 120 ticks of helicopter-hair feedback loop (`ImposeAbsoluteSpeed(GetSpeed)` every tick)
+    // with Super Speed enabled: displacement is 1.55× faster, while stored speed NEVER compounds.
+    w.actors[0].set_position(Vec3::ZERO);
+    w.actors[0].speed = Vec3::new(6.0, 0.0, 0.0);
+    let dt = 1.0 / 60.0;
+    for _ in 0..120 {
+        let cur = w.actors[0].speed;
+        w.physics_procedure("ImposeAbsoluteSpeed", &[Value::Vector(Vec3::new(cur.x, cur.y, -1.5))], 0);
+        w.step(dt);
+    }
+    let pos = w.actors[0].position();
+    assert!(pos.is_finite() && w.actors[0].speed.is_finite(), "position and speed must remain finite");
+    assert!(
+        (w.actors[0].speed.x - 6.0).abs() < 1e-2,
+        "Super Speed helicopter loop must not compound speed: got {:?}",
+        w.actors[0].speed
+    );
+    assert!(
+        (pos.x - 6.0 * 1.55 * 2.0).abs() < 0.15,
+        "Super Speed must scale horizontal displacement by 1.55× without exploding: got x={}",
+        pos.x
+    );
+}
+
+#[test]
+fn count_generated_objects_counts_live_children_per_generator() {
+    // Actor 0 (`generator`) spawns copies of template actor 1 only while CountGeneratedObjects(Me) < 3.
+    let template = pointer(NodeKind::PersoRef, ptr(0x1100));
+    let guard = cond("Cond_Lesser", vec![func("CountGeneratedObjects", vec![keyword("Me", vec![])]), int(3)]);
+    let spawn = set(var(0), func("GenerateObject", vec![template, vec3(1.0, 2.0, 3.0)]));
+    let body = branch("If", guard, vec![spawn], None);
+    let vars = [DsgType::Perso];
+    let mut w = world(model(vec![behavior(1, vec![body]), behavior(2, vec![vec![]])], vec![], &vars), 1, 2, &vars, HashMap::new());
+    w.actors[1].mind.as_mut().unwrap().rule = Some(ptr(2));
+    w.actors[1].mind.as_mut().unwrap().start.0 = Some(ptr(2));
+    w.actors[1].template = true;
+    w.actors[1].active = false;
+    w.always_slots = (0..8).map(|i| ptr(0x9000 + i * 0x80)).collect();
+
+    ticks(&mut w, 20);
+    let alive_children = w.actors.iter().filter(|a| a.active && a.generated_by == Some(0)).count();
+    assert_eq!(alive_children, 3, "generator must stop at 3 children instead of flooding all 8 always_slots");
+    // Killing one child lets the generator spawn exactly one replacement.
+    let victim = w.actors.iter().position(|a| a.active && a.generated_by == Some(0)).unwrap();
+    w.kill_actor(victim);
+    ticks(&mut w, 5);
+    let alive_after = w.actors.iter().filter(|a| a.active && a.generated_by == Some(0)).count();
+    assert_eq!(alive_after, 3, "killing one generated child should allow exactly one respawn");
 }
 

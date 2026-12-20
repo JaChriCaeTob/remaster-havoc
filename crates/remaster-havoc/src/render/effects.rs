@@ -15,10 +15,29 @@ use super::level::Vertex;
 /// Adds the squares to `vertices` and `draws`, one draw for each run of the
 /// same material. `right` and `up` are the camera's; `eye` is where it is.
 /// Squares whose material wasn't loaded are left out.
+#[cfg(test)]
 pub fn squares(sprites: &[Sprite], materials: &HashMap<Ptr, usize>, eye: Vec3, right: Vec3, up: Vec3, vertices: &mut Vec<Vertex>, draws: &mut Vec<PosedDraw>) {
-    let mut run: Option<(usize, u32)> = None;
-    let close = |run: Option<(usize, u32)>, vertices: &[Vertex], draws: &mut Vec<PosedDraw>| {
-        if let Some((material, start)) = run {
+    squares_with_water(sprites, materials, &[], eye, right, up, vertices, draws);
+}
+
+/// Like [`squares`], additionally splitting sprites submerged beneath a
+/// horizontal water surface (`water_planes`: `([lo.x, lo.y, hi.x, hi.y], z)`)
+/// into their own `PosedDraw` runs so `draw_order` places submerged gem auras
+/// and underwater effects strictly behind `Blend::Water` instead of glowing on
+/// top of opaque swamp water.
+pub fn squares_with_water(
+    sprites: &[Sprite],
+    materials: &HashMap<Ptr, usize>,
+    water_planes: &[([f32; 4], f32)],
+    eye: Vec3,
+    right: Vec3,
+    up: Vec3,
+    vertices: &mut Vec<Vertex>,
+    draws: &mut Vec<PosedDraw>,
+) {
+    let mut run: Option<(usize, Option<usize>, u32)> = None;
+    let close = |run: Option<(usize, Option<usize>, u32)>, vertices: &[Vertex], draws: &mut Vec<PosedDraw>| {
+        if let Some((material, _, start)) = run {
             let end = vertices.len() as u32;
             if end > start {
                 let mut sum = Vec3::ZERO;
@@ -35,14 +54,26 @@ pub fn squares(sprites: &[Sprite], materials: &HashMap<Ptr, usize>, eye: Vec3, r
             }
         }
     };
+    let water_bucket = |pos: Vec3, radius: f32| -> Option<usize> {
+        let mut best: Option<(usize, f32)> = None;
+        for (wi, &(b, wz)) in water_planes.iter().enumerate() {
+            if pos.x >= b[0] && pos.x <= b[2] && pos.y >= b[1] && pos.y <= b[3] && pos.z + radius < wz {
+                if best.is_none_or(|(_, bz)| wz < bz) {
+                    best = Some((wi, wz));
+                }
+            }
+        }
+        best.map(|(wi, _)| wi)
+    };
     for s in sprites {
         let Some(&material) = s.material.and_then(|m| materials.get(&m)) else { continue };
         if s.size <= 0.0 || s.color[3] <= 0.0 {
             continue;
         }
-        if run.is_none_or(|(m, _)| m != material) {
+        let bucket = water_bucket(s.position, s.size);
+        if run.is_none_or(|(m, b, _)| m != material || b != bucket) {
             close(run, vertices, draws);
-            run = Some((material, vertices.len() as u32));
+            run = Some((material, bucket, vertices.len() as u32));
         }
         let (mut a, mut b) = match s.look {
             TrailLook::Facing => (right * s.size, up * s.size),

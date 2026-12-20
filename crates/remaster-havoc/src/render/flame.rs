@@ -19,6 +19,10 @@ pub struct FlameInstance {
     pub palette: u32,
     pub seed: f32,
     pub sector: Option<NodeId>,
+    /// Scene node this flame originated from so moving SPO lanterns (e.g.
+    /// `Swamp_83` `FRG_Barque_C` child `node=280`) track their parent boat's
+    /// live `spo.delta()` and visibility instead of floating over empty water.
+    pub node: Option<NodeId>,
 }
 
 #[repr(C)]
