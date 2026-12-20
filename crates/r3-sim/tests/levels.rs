@@ -4374,6 +4374,386 @@ fn moor_60_thrown_potion_bottles_rotate_in_flight() {
     );
 }
 
+#[test]
+fn menu_20_shock_rocket_ceiling_switch_and_boost() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "menu_20").expect("load menu_20");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut w = World::new(&level, ai, &chars);
+    for t in 0..300 {
+        w.step(1.0 / 60.0);
+        if t > 30 && !w.cinemascope && w.cine.active_names().is_empty() {
+            break;
+        }
+    }
+    w.end_cine("");
+    w.cinemascope = false;
+    let ray = w.main_actor.expect("Rayman");
+    let sw = w.find("FRG_Switch_Mural_02").expect("FRG_Switch_Mural_02");
+    let sw_pos = w.actors[sw].position();
+
+    // Stand directly along the 61° angled ceiling shaft axis (`(156.5, -279.3, -98.9)` -> `sw_pos`),
+    // settle into grounded playable `rule[2]`, equip Shock Rocket (`suit = 3`), and verify altitude cap `global.vars[3]`.
+    let launch_pos = glam::Vec3::new(151.5, -284.7, -112.0);
+    w.actors[ray].set_position(launch_pos);
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    w.actors[ray].speed = glam::Vec3::ZERO;
+    for _ in 0..160 {
+        w.step(1.0 / 60.0);
+        if w.describe(ray).contains("rule[2]") && w.actors[ray].motion.report.ground.is_some() {
+            break;
+        }
+    }
+    w.equip_suit(Some(3));
+    for _ in 0..10 {
+        w.step(1.0 / 60.0);
+    }
+    let ray_z = w.actors[ray].position().z;
+    let global_id = w.find("global").expect("global");
+    let alt_cap = w.actors[global_id].mind.as_ref().and_then(|m| m.vars.get(3)).map_or(0.0, |v| v.float());
+    assert!(
+        alt_cap > ray_z + 20.0,
+        "equip_suit(Some(3)) must populate global.vars[3] altitude cap above Rayman (got {alt_cap}, ray_z={ray_z})"
+    );
+
+    // Fire Shock Rocket via Shoot (`Key_Tirer` + mouse 0 + `pad_buttons(15)`) and verify:
+    // 1. Holding Shoot while flying in `YAM_Poing.rule[4]` boosts flight speed (~1.85×).
+    // 2. Steering up the ceiling shaft reliably triggers `FRG_Switch_Mural_02` (bit 33 = 1).
+    let aim_xy = glam::Vec3::new(sw_pos.x - launch_pos.x, sw_pos.y - launch_pos.y, 0.0).normalize();
+    w.actors[ray].transform = {
+        let mut m = w.actors[ray].transform;
+        let x = aim_xy.cross(glam::Vec3::Z).normalize();
+        m.x_axis = x.extend(0.0);
+        m.y_axis = (-aim_xy).extend(0.0);
+        m.z_axis = glam::Vec3::Z.extend(0.0);
+        m
+    };
+
+    let shoot_key = w.controls.key_for("Key_Tirer").expect("Key_Tirer");
+    let mut rocket_id: Option<usize> = None;
+    let mut aim_ticks = 0u32;
+    let mut base_speed = 0.0f32;
+    let mut boosted_speed = 0.0f32;
+    let mut flight_ticks = 0u32;
+
+    for t in 0..420 {
+        let in_rule6_now = rocket_id.is_some_and(|p| w.describe(p).contains("rule[6]"));
+        let in_rule4_now = rocket_id.is_some_and(|p| w.describe(p).contains("rule[4]"));
+        if !in_rule6_now && !in_rule4_now {
+            // 1st Shoot press enters Shock Rocket aiming mode (`YAM_Poing.rule[6]`)
+            let press = (2..8).contains(&t);
+            if press {
+                w.input.keys.insert(shoot_key);
+                w.input.mouse_buttons.insert(0);
+                w.input.pad_buttons.insert(15);
+            } else {
+                w.input.keys.remove(&shoot_key);
+                w.input.mouse_buttons.remove(&0);
+                w.input.pad_buttons.remove(&15);
+            }
+        } else if in_rule6_now {
+            // Aim directly up the angled ceiling shaft toward `sw_pos`, then 2nd Shoot press fires into flight (`rule[4]`)!
+            aim_ticks += 1;
+            if let Some(poing) = rocket_id {
+                let dir = (sw_pos - w.actors[poing].position()).normalize_or(glam::Vec3::Z);
+                w.actors[poing].transform = {
+                    let pos = w.actors[poing].position();
+                    let up_ref = if dir.z.abs() > 0.95 { glam::Vec3::Y } else { glam::Vec3::Z };
+                    let x = dir.cross(up_ref).normalize();
+                    let z = x.cross(dir).normalize();
+                    glam::Mat4::from_cols(x.extend(0.0), (-dir).extend(0.0), z.extend(0.0), pos.extend(1.0))
+                };
+            }
+            let fire = (8..13).contains(&aim_ticks);
+            if fire {
+                w.input.keys.insert(shoot_key);
+                w.input.mouse_buttons.insert(0);
+                w.input.pad_buttons.insert(15);
+            } else {
+                w.input.keys.remove(&shoot_key);
+                w.input.mouse_buttons.remove(&0);
+                w.input.pad_buttons.remove(&15);
+            }
+        } else if rocket_id.is_some() {
+            flight_ticks += 1;
+            // Release for first 5 ticks in rule[4] to measure baseline speed (~15 u/s) and arm boost,
+            // then hold Shoot to verify boosted flight (~27.75 u/s)!
+            let boost = flight_ticks >= 6;
+            if boost {
+                w.input.keys.insert(shoot_key);
+                w.input.mouse_buttons.insert(0);
+                w.input.pad_buttons.insert(15);
+            } else {
+                w.input.keys.remove(&shoot_key);
+                w.input.mouse_buttons.remove(&0);
+                w.input.pad_buttons.remove(&15);
+            }
+            // Keep stick neutral so the rocket flies straight along the aimed 61° shaft axis into `FRG_Switch_Mural_02`
+            w.input.stick = [0.0, 0.0];
+        }
+        w.step(1.0 / 60.0);
+        if rocket_id.is_none() {
+            rocket_id = w.shock_rocket_actor();
+        }
+        if let Some(poing) = rocket_id {
+            if w.describe(poing).contains("rule[4]") {
+                let spd = w.actors[poing].speed.length();
+                if flight_ticks == 4 {
+                    base_speed = spd;
+                } else if flight_ticks >= 8 {
+                    boosted_speed = boosted_speed.max(spd);
+                }
+            }
+        }
+        if w.actors[sw].custom_bits & (1u64 << 32) != 0 {
+            break;
+        }
+    }
+    assert!(rocket_id.is_some(), "Shock Rocket must launch and enter flight rule[4] (ray={})", w.describe(ray));
+    assert!(
+        base_speed > 10.0 && boosted_speed > base_speed * 1.45 && boosted_speed > 22.0,
+        "holding Shoot while flying Shock Rocket must boost speed (ticks={flight_ticks}, base={base_speed:.2}, boosted={boosted_speed:.2}, poing={:?})",
+        rocket_id.map(|p| (w.describe(p), w.actors[p].position()))
+    );
+    assert!(
+        w.actors[sw].custom_bits & (1u64 << 32) != 0,
+        "Shock Rocket flying into the menu_20 ceiling shaft must trigger FRG_Switch_Mural_02 (sw={}, poing={:?}, dist={:?})",
+        w.describe(sw),
+        rocket_id.map(|p| (w.describe(p), w.actors[p].position())),
+        rocket_id.map(|p| w.actors[p].position().distance(sw_pos))
+    );
+}
+
+#[test]
+fn menu_30_staircase_red_gems_stay_awake_and_collectible() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "menu_30").expect("load menu_30");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut w = World::new(&level, ai, &chars);
+    for t in 0..300 {
+        w.step(1.0 / 60.0);
+        if t > 30 && !w.cinemascope && w.cine.active_names().is_empty() {
+            break;
+        }
+    }
+    w.end_cine("");
+    w.cinemascope = false;
+    let ray = w.main_actor.expect("Rayman");
+    let mgr = w.find("FRG_Pickup_Manager_Red").expect("FRG_Pickup_Manager_Red");
+    let mgr_pos = w.actors[mgr].position();
+
+    // Stand briefly near `FRG_Pickup_Manager_Red` in sector 51 so it initializes its 11 red gems.
+    w.actors[ray].set_position(mgr_pos + glam::Vec3::new(0.0, 0.0, 1.0));
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    for _ in 0..35 {
+        w.step(1.0 / 60.0);
+    }
+    let list_idx = w.cheap_lists.iter().position(|l| l.owner == mgr).expect("FRG_Pickup_Manager_Red cheap list");
+    let initial_active = w.cheap_lists[list_idx].items.iter().filter(|i| i.active).count();
+    assert!(initial_active >= 10, "FRG_Pickup_Manager_Red should have active red gems (got {initial_active}, mgr={})", w.describe(mgr));
+
+    // Move Rayman up onto the spiral stairs in sector 105 (outside manager's sector 51)
+    // near item 2 `(163.85, -290.11, -137.22)` and verify gems continue rotating and collecting!
+    let target_pos = w.cheap_lists[list_idx].items[2].position;
+    w.actors[ray].set_position(target_pos + glam::Vec3::new(0.0, 0.0, 2.8));
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    let axis0 = w.actors[mgr].transform.x_axis.truncate();
+    for _ in 0..20 {
+        w.step(1.0 / 60.0);
+    }
+    let axis1 = w.actors[mgr].transform.x_axis.truncate();
+    assert!(
+        axis0.distance(axis1) > 0.01,
+        "staircase red gems in sector 105 must stay awake and rotate while manager sits in sector 51 (axis {axis0:?} -> {axis1:?})"
+    );
+
+    // Touch item 2 directly: must collect cleanly.
+    w.actors[ray].set_position(target_pos);
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    for _ in 0..15 {
+        w.step(1.0 / 60.0);
+    }
+    assert!(
+        !w.cheap_lists[list_idx].items[2].active,
+        "touching an upper-staircase red gem in menu_30 must collect it"
+    );
+}
+
+#[test]
+fn knaar_30_knaaren_patrol_turns_cleanly_and_stays_upright() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Knaar_30").expect("load Knaar_30");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut w = World::new(&level, ai, &chars);
+    let ray = w.main_actor.expect("Rayman");
+    w.cheats.god_mode = true;
+    w.cinemascope = false;
+
+    let k2 = w.find("OLP_Knaaren_2").expect("OLP_Knaaren_2");
+    // Stand in the corridor sector near `OLP_Knaaren_2` and `OLP_Knaaren_1` + followers
+    // and let them patrol & turn at dead-end waypoints for 10 seconds.
+    w.actors[ray].set_position(glam::Vec3::new(-193.0, 96.0, 5.5));
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    let mut min_k2_y = f32::INFINITY;
+    let mut max_k2_y = f32::NEG_INFINITY;
+    for _ in 0..600 {
+        w.step(1.0 / 60.0);
+        let p2 = w.actors[k2].position();
+        min_k2_y = min_k2_y.min(p2.y);
+        max_k2_y = max_k2_y.max(p2.y);
+        for a in &w.actors {
+            if a.active && matches!(a.model.as_deref(), Some("EbK_Knaaren_Simple" | "ODA_NewFollower")) {
+                let up_z = a.transform.z_axis.truncate().normalize_or(glam::Vec3::Z).z;
+                assert!(
+                    up_z > 0.90,
+                    "Knaaren {} must stay upright without tipping into walls (up_z={up_z:.3}, pos={:.1?})",
+                    a.name,
+                    a.position()
+                );
+            }
+        }
+    }
+    assert!(
+        min_k2_y > 78.0 && max_k2_y < 126.0,
+        "OLP_Knaaren_2 must turn cleanly at dead-end waypoints instead of walking through corridor walls (y in {min_k2_y:.1}..{max_k2_y:.1})"
+    );
+}
+
+#[test]
+fn knaar_45_shaky_floors_respect_egg_and_script_triggers_without_sound_spam() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Knaar_45").expect("load Knaar_45");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut w = World::new(&level, ai, &chars);
+    for _ in 0..30 {
+        w.step(1.0 / 60.0);
+    }
+    w.end_cine("");
+    let ray = w.main_actor.expect("Rayman");
+    w.cinemascope = false;
+    w.cheats.god_mode = true;
+
+    let gross = w.find("GST_SPODalle_GrosseDalle_01").expect("GST_SPODalle_GrosseDalle_01");
+    let fall1 = w.find("YBA_Gen_fall_1").expect("YBA_Gen_fall_1");
+
+    // 1. Walking on `GST_SPODalle_GrosseDalle_01` (`UByte_0 = 4`, scripted-only collapse)
+    // must NOT shake prematurely or spam rock-grinding Play/Stop audio every tick.
+    w.actors[ray].set_position(glam::Vec3::new(-47.3, -218.87, -53.2));
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    w.actors[ray].speed = glam::Vec3::ZERO;
+    for _ in 0..30 {
+        w.step(1.0 / 60.0);
+    }
+    let _ = w.take_sound_commands();
+    let mut gross_plays = 0usize;
+    for _ in 0..90 {
+        w.input.stick = [0.0, 0.5];
+        w.input.world_stick = glam::Vec3::Y;
+        w.step(1.0 / 60.0);
+        for cmd in w.take_sound_commands() {
+            if matches!(cmd, r3_sim::SoundCommand::Play { actor: Some(a), .. } if a == gross) {
+                gross_plays += 1;
+            }
+        }
+    }
+    assert_eq!(gross_plays, 0, "GST_SPODalle_GrosseDalle_01 must not emit rock-shake audio spam before scripted trigger");
+    assert!(w.describe(gross).contains("rule[1]"), "GST_SPODalle_GrosseDalle_01 must stay intact until scripted trigger ({})", w.describe(gross));
+
+    // 2. Walking on `YBA_Gen_fall_1` (`UByte_0 = 2`, egg-triggered slab) WITHOUT an egg
+    // must NOT shake or collapse; carrying an egg (`Rayman.UByte_0 == 5`) MUST collapse it reliably.
+    let f1_pos = w.actors[fall1].position();
+    w.actors[ray].set_position(f1_pos + glam::Vec3::new(0.0, 0.0, 1.2));
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    for _ in 0..15 {
+        w.step(1.0 / 60.0);
+    }
+    let _ = w.take_sound_commands();
+    let mut fall1_no_egg_plays = 0usize;
+    for _ in 0..60 {
+        w.input.stick = [0.0, 0.0];
+        w.step(1.0 / 60.0);
+        for cmd in w.take_sound_commands() {
+            if matches!(cmd, r3_sim::SoundCommand::Play { actor: Some(a), .. } if a == fall1) {
+                fall1_no_egg_plays += 1;
+            }
+        }
+    }
+    assert_eq!(fall1_no_egg_plays, 0, "egg-triggered slab YBA_Gen_fall_1 must not shake/spam sound without an egg");
+    assert!(w.describe(fall1).contains("rule[1]"), "YBA_Gen_fall_1 must stay intact without an egg ({})", w.describe(fall1));
+
+    // Stand on `YBA_Gen_fall_1`'s actual floor SPO (`SuperObjectArray_1[0]`) and verify
+    // carrying an egg (`Rayman.UByte_0 == 5`) collapses it reliably!
+    let f1_spo_ptr = w.actors[fall1]
+        .mind
+        .as_ref()
+        .and_then(|m| m.vars.get(1))
+        .and_then(|v| match v {
+            r3_sim::Value::Array(items) => items.first().and_then(|x| x.ptr()),
+            _ => None,
+        })
+        .expect("YBA_Gen_fall_1 SuperObjectArray_1[0]");
+    let f1_spo_pos = w.actors[fall1].position();
+    w.actors[ray].set_position(f1_spo_pos + glam::Vec3::new(0.0, 0.0, 1.5));
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    w.actors[ray].speed = glam::Vec3::ZERO;
+    for _ in 0..20 {
+        w.step(1.0 / 60.0);
+    }
+    // Hold Rayman's AI briefly with synthetic egg state (`UByte_0 = 5`) and ground contact
+    // on `YBA_Gen_fall_1`'s SPO (`f1_spo_ptr`), verifying `NIN_m_SPODalle.rule[1]` enters `rule[2]`!
+    w.actors[ray].custom_bits |= 1u64 << 16;
+    if let Some(m) = w.actors[ray].mind.as_mut() {
+        m.vars[0] = r3_sim::Value::Int(5);
+    }
+    if let Some(g) = w.actors[ray].motion.report.ground.as_mut() {
+        g.spo = Some(f1_spo_ptr);
+        g.mover = w.spos.iter().position(|s| s.at == f1_spo_ptr);
+    }
+    let mut fell_with_egg = false;
+    for _ in 0..150 {
+        if let Some(g) = w.actors[ray].motion.report.ground.as_mut() {
+            g.spo = Some(f1_spo_ptr);
+            g.mover = w.spos.iter().position(|s| s.at == f1_spo_ptr);
+        }
+        w.step(1.0 / 60.0);
+        if !w.describe(fall1).contains("rule[1]") {
+            fell_with_egg = true;
+            break;
+        }
+    }
+    w.actors[ray].custom_bits &= !(1u64 << 16);
+    assert!(
+        fell_with_egg,
+        "YBA_Gen_fall_1 must shake and collapse reliably when carrying an egg (ray_gnd={:?}, fall1={})",
+        w.actors[ray].motion.report.ground.as_ref().and_then(|g| g.spo),
+        w.describe(fall1)
+    );
+
+    // 3. Scripted trigger (`Perso_2` sets bit 33) on `GST_SPODalle_GrosseDalle_01` must collapse it reliably.
+    let trig_ptr = w.actors[gross].mind.as_ref().and_then(|m| m.vars.get(2)).and_then(|v| v.ptr()).expect("Perso_2 trigger");
+    let trig = w.actors.iter().position(|a| a.data == trig_ptr).expect("trigger actor");
+    w.actors[ray].set_position(glam::Vec3::new(-47.3, -218.87, -53.2));
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    w.actors[trig].custom_bits |= 1u64 << 32;
+    let mut gross_collapsed = false;
+    for _ in 0..150 {
+        w.step(1.0 / 60.0);
+        if !w.describe(gross).contains("rule[1]") {
+            gross_collapsed = true;
+            break;
+        }
+    }
+    assert!(
+        gross_collapsed,
+        "GST_SPODalle_GrosseDalle_01 must collapse reliably once its scripted trigger sets bit 33 ({})",
+        w.describe(gross)
+    );
+}
+
 
 
 

@@ -258,16 +258,36 @@ impl SoundBank {
             .collect()
     }
 
-    /// All `Play_MJ_*` jingle event IDs in this bank.
+    /// All one-shot jingle and short music-stinger event IDs in this bank:
+    /// `Play_MJ_*` jingles (riddle solved `TrickB/C`, cage dance, gems, death),
+    /// `Play_MVt_Rm_*` suit pickup fanfares, and single-segment non-looping
+    /// `Play_M*` stingers/outros under 8s (e.g. `Knaar_10`'s `Play_MKt_Kn_01Yell`
+    /// on entering the Gong room). Keeping these off the looping `Music` bus
+    /// prevents them from looping infinitely or overwriting `current_music`.
     pub fn jingle_event_ids(&self) -> std::collections::HashSet<u32> {
+        let lang = *b"en\0\0";
         self.events
             .iter()
             .filter_map(|(&id, ev)| {
-                let n = ev.name.as_bytes();
-                let is_jingle = ev.action == EventAction::Play
-                    && n.len() >= 8
-                    && n[..8].eq_ignore_ascii_case(b"play_mj_");
-                is_jingle.then_some(id)
+                if ev.action != EventAction::Play {
+                    return None;
+                }
+                let lower = ev.name.to_ascii_lowercase();
+                if lower.starts_with("play_mj_") || lower.starts_with("play_mvt_rm_") {
+                    return Some(id);
+                }
+                if lower.starts_with("play_m") {
+                    if let Some(res) = self.resolve(id, lang, 1) {
+                        let single_non_loop = res.segments.len() == 1 && !res.segments[0].looping;
+                        if single_non_loop
+                            && (res.segments[0].wave.duration_secs() < 8.0
+                                || is_outro_segment(&lower))
+                        {
+                            return Some(id);
+                        }
+                    }
+                }
+                None
             })
             .collect()
     }

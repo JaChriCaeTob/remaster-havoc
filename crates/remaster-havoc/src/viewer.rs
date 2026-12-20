@@ -1576,9 +1576,9 @@ impl LevelView {
                     }
                 } else if is_shock_rocket {
                     if ps {
-                        "Shock Rocket · Stick steer (no invert) · Square Fire · Options Pause"
+                        "Shock Rocket · Stick steer · Square Fire / Hold Boost · Options Pause"
                     } else {
-                        "Shock Rocket · Stick steer (no invert) · X Fire · Start Pause"
+                        "Shock Rocket · Stick steer · X Fire / Hold Boost · Start Pause"
                     }
                 } else if now_fp {
                     if ps {
@@ -1594,7 +1594,7 @@ impl LevelView {
             } else if is_credits {
                 "End Credits · Enter or Space to finish · Esc pause"
             } else if is_shock_rocket {
-                "Shock Rocket · Mouse / WASD steer · LMB fire · F1 graphics · Esc pause"
+                "Shock Rocket · Mouse / WASD steer · LMB fire / hold boost · F1 graphics · Esc pause"
             } else if now_fp {
                 "First-person look · Mouse look · Scroll zoom · MClick exit · F1 graphics · Esc pause"
             } else {

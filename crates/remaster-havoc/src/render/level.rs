@@ -5287,8 +5287,6 @@ fn default_surface_look(tex_path: &str) -> Option<SurfaceLook> {
     };
     let deform = if p.contains("snow") || p.contains("neige") {
         0.95
-    } else if p.contains("sand") || p.contains("sable") || p.contains("mud") || p.contains("boue") {
-        0.72
     } else {
         0.0
     };

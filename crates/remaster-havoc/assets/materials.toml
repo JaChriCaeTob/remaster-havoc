@@ -688,32 +688,33 @@ hold = 0.25
 wind = 1.0
 
 # Collectible gems / jewels (yellow, red, green across all levels):
-# cut-gem internal pavilion facets, deep Beer-Lambert jewel colour, chromatic
-# dispersion fire, screen-space refraction, and pinpoint diamond specular glints.
+# bespoke high-poly lapidary cuts, ultra-clear glass transparency, high-IOR
+# 5-band screen-space refraction & chromatic dispersion, rich Beer-Lambert bevel
+# depth, crisp Fresnel clear-coat reflection, and pinpoint diamond fire.
 
 [[material]]
 texture = 'sfx/gold_txy_reflect.gf'
 kind = 'crystal'
-ior = 1.78
-transparency = 0.34
-dispersion = 0.42
-specular = 1.55
+ior = 1.84
+transparency = 0.92
+dispersion = 0.78
+specular = 1.65
 
 [[material]]
 texture = 'sfx/gold_txy_reflect02.gf'
 kind = 'crystal'
-ior = 1.84
-transparency = 0.30
-dispersion = 0.48
-specular = 1.65
+ior = 1.88
+transparency = 0.90
+dispersion = 0.84
+specular = 1.75
 
 [[material]]
 texture = 'sfx/gold_txy_reflect03.gf'
 kind = 'crystal'
-ior = 1.80
-transparency = 0.32
-dispersion = 0.45
-specular = 1.60
+ior = 1.82
+transparency = 0.91
+dispersion = 0.80
+specular = 1.70
 
 # Stained-glass & architectural church windows:
 # smooth vertex normals, texture-derived leaded-glass bevels, optical refraction
@@ -1267,14 +1268,14 @@ wetness = 0.72
 deform = 0.0
 sparkle = 0.68
 
-# Phase 5: Deformable Sand & Swamp Mud (persistent footprints & Funkyboard trenches)
+# Phase 5: Sand & Swamp Mud (relief & wetness only — terrain deformation kept snow-only)
 [[material]]
 texture = 'maraisbego/raz_sand.gf'
 kind = 'surface'
 pom = 0.022
 sss = 0.0
 wetness = 0.06
-deform = 0.75
+deform = 0.0
 sparkle = 0.12
 
 [[material]]
@@ -1283,7 +1284,7 @@ kind = 'surface'
 pom = 0.026
 sss = 0.0
 wetness = 0.55
-deform = 0.85
+deform = 0.0
 sparkle = 0.0
 
 [[material]]
@@ -1292,7 +1293,7 @@ kind = 'surface'
 pom = 0.026
 sss = 0.0
 wetness = 0.55
-deform = 0.85
+deform = 0.0
 sparkle = 0.0
 
 [[material]]
@@ -1301,7 +1302,7 @@ kind = 'surface'
 pom = 0.022
 sss = 0.0
 wetness = 0.06
-deform = 0.72
+deform = 0.0
 sparkle = 0.10
 
 [[material]]
@@ -1310,7 +1311,7 @@ kind = 'surface'
 pom = 0.028
 sss = 0.0
 wetness = 0.06
-deform = 0.68
+deform = 0.0
 sparkle = 0.08
 
 [[material]]
@@ -1319,7 +1320,7 @@ kind = 'surface'
 pom = 0.028
 sss = 0.0
 wetness = 0.06
-deform = 0.68
+deform = 0.0
 sparkle = 0.08
 
 [[material]]
@@ -1328,7 +1329,7 @@ kind = 'surface'
 pom = 0.028
 sss = 0.0
 wetness = 0.06
-deform = 0.68
+deform = 0.0
 sparkle = 0.08
 
 [[material]]
@@ -1337,7 +1338,7 @@ kind = 'surface'
 pom = 0.028
 sss = 0.0
 wetness = 0.06
-deform = 0.68
+deform = 0.0
 sparkle = 0.08
 
 [[material]]
@@ -1346,7 +1347,7 @@ kind = 'surface'
 pom = 0.028
 sss = 0.0
 wetness = 0.06
-deform = 0.68
+deform = 0.0
 sparkle = 0.08
 
 [[material]]
@@ -1355,7 +1356,7 @@ kind = 'surface'
 pom = 0.028
 sss = 0.0
 wetness = 0.06
-deform = 0.68
+deform = 0.0
 sparkle = 0.08
 
 [[material]]
@@ -1364,7 +1365,7 @@ kind = 'surface'
 pom = 0.028
 sss = 0.0
 wetness = 0.06
-deform = 0.68
+deform = 0.0
 sparkle = 0.08
 
 [[material]]
@@ -1373,7 +1374,7 @@ kind = 'surface'
 pom = 0.028
 sss = 0.0
 wetness = 0.06
-deform = 0.68
+deform = 0.0
 sparkle = 0.08
 
 [[material]]
@@ -1382,7 +1383,7 @@ kind = 'surface'
 pom = 0.028
 sss = 0.0
 wetness = 0.06
-deform = 0.68
+deform = 0.0
 sparkle = 0.08
 
 [[material]]
@@ -1391,5 +1392,5 @@ kind = 'surface'
 pom = 0.028
 sss = 0.0
 wetness = 0.06
-deform = 0.68
+deform = 0.0
 sparkle = 0.08

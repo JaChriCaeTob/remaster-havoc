@@ -22,6 +22,7 @@ pub mod deform;
 pub mod dlss;
 pub mod flame;
 pub mod foliage;
+pub mod gems;
 pub mod godrays;
 pub mod light_pass;
 pub mod lighting;

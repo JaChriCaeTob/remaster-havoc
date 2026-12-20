@@ -497,4 +497,27 @@ mod tests {
         assert!(matches!(builtin.get("mountain/mo_snow.gf"), Some(ModernLook::Surface(sf)) if sf.deform > 0.8 && sf.sparkle > 0.8));
         assert!(matches!(builtin.get("lande/lan_waterfx.gf"), Some(ModernLook::Water(_))), "moor waterfall pool should use water shader");
     }
+
+    #[test]
+    fn terrain_deformation_is_enabled_exclusively_for_snow() {
+        let builtin = ModernMaterials::load(Path::new("/nonexistent"));
+        let mut snow_deform_count = 0usize;
+        for (tex, look) in &builtin.by_texture {
+            if let ModernLook::Surface(sf) = look {
+                let is_snow = tex.contains("snow") || tex.contains("neige");
+                if is_snow {
+                    if sf.deform > 0.0 {
+                        snow_deform_count += 1;
+                    }
+                } else {
+                    assert!(
+                        sf.deform == 0.0,
+                        "non-snow material {tex} must not enable terrain deformation (deform={})",
+                        sf.deform
+                    );
+                }
+            }
+        }
+        assert!(snow_deform_count >= 4, "snow materials must retain terrain deformation, found {snow_deform_count}");
+    }
 }

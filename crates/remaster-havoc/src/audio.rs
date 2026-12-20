@@ -1023,6 +1023,43 @@ fn is_knaaren_banter_voice(event_id: u32) -> bool {
     matches!(event_id, 0x0063_0028..=0x0063_002d | 0x0063_0043..=0x0063_0046)
 }
 
+/// Repetitive ambient Globox laughs, giggles, and drunk chuckles emitted from
+/// `Mic_mGlobox` idle/float loops (`rule[1]` 64-tick timer, `rule[12]` per-tick
+/// `RandomInt(1, 5)`, and looping `globox.state32/34/36/39` animation events).
+/// Excludes all story/cutscene Globox dialogue (`Play_VD_*`).
+fn is_globox_ambient_laugh(event_id: u32) -> bool {
+    matches!(
+        event_id,
+        0x0039_0004 // Play_VOr_GloCrazy01
+            | 0x0039_0005 // Play_VOr_GloDrunk01
+            | 0x0039_0008 // Play_VOr_GloHappy01
+            | 0x0039_0012 // Play_VO_GloDrunk01
+            | 0x0039_0013 // Play_VOr_GloSuperHappy01
+            | 0x0040_00d7 // Play_VDr_GENE_Glob_00_03 (drunk idle babble/laugh)
+            | 0x0040_00dc // Play_VDr_GENE_Glob_00_07 (drunk float laugh)
+    )
+}
+
+/// Returns true for one-shot music jingles, powerup pickup fanfares, and short
+/// non-looping stingers/outros that must play once rather than loop infinitely.
+fn is_one_shot_music(category: SoundCategory, event_name: &str, playlist: &[PlaylistSegment]) -> bool {
+    if category == SoundCategory::Jingle {
+        return true;
+    }
+    let lower = event_name.to_ascii_lowercase();
+    if lower.starts_with("play_mj_")
+        || lower.starts_with("play_mvt_rm_")
+        || lower.ends_with("_ou")
+        || lower.ends_with("_outro")
+    {
+        return true;
+    }
+    if category == SoundCategory::Music && playlist.len() == 1 && !playlist[0].looping {
+        return playlist[0].audio.duration_secs() < 8.0;
+    }
+    false
+}
+
 /// Level-scoped native audio engine driven by `r3_sim::SoundCommand`s.
 pub struct AudioEngine {
     bank: SoundBank,
@@ -1046,6 +1083,9 @@ pub struct AudioEngine {
     /// (`Play_VD_KN30_Kna2_07_01..10`) so multiple Knaaren never chain taunts
     /// back-to-back across rooms with zero silence.
     last_knaaren_banter: Option<std::time::Instant>,
+    /// Cooldown timestamp for repetitive ambient Globox laughs/giggles so
+    /// `Mic_mGlobox` idle/drunk loops don't laugh incessantly every second.
+    last_globox_laugh: Option<std::time::Instant>,
     /// Last pushed acoustic environment (only sends `MixerOp` on change).
     last_env: AudioEnvironment,
 }
@@ -1143,6 +1183,7 @@ impl AudioEngine {
             data_dir: data_dir.to_path_buf(),
             lang,
             last_knaaren_banter: None,
+            last_globox_laugh: None,
             last_env: AudioEnvironment::DRY,
         }
     }
@@ -1212,8 +1253,40 @@ impl AudioEngine {
             actor_positions,
         });
 
+        // Coalesce same-frame Play + Stop pairs targeting the exact same
+        // `(target_uuid, actor)` (e.g. `Knaar_45` `NIN_m_SPODalle`'s 3-SPO loop
+        // emitting `Play_BCb_StoneMoving01` on iteration 0 and `Stop_BCb_StoneMoving01`
+        // on iteration 1 of the same tick), preventing 60Hz stutter-pop spam.
+        let mut cancelled_plays = vec![false; commands.len()];
+        for i in 0..commands.len() {
+            let SoundCommand::Play { event_id: play_ev, actor: play_actor, .. } = commands[i] else {
+                continue;
+            };
+            let Some(pev) = self.bank.event(play_ev) else { continue };
+            if pev.action != EventAction::Play {
+                continue;
+            }
+            let target = pev.target;
+            for later in &commands[i + 1..] {
+                if let SoundCommand::Play { event_id: stop_ev, actor: stop_actor, .. } = *later {
+                    if let Some(sev) = self.bank.event(stop_ev) {
+                        if sev.action == EventAction::Stop
+                            && sev.target == target
+                            && (stop_actor.is_none() || stop_actor == play_actor)
+                        {
+                            cancelled_plays[i] = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         let mut loaded_bank = false;
-        for cmd in commands {
+        for (idx, cmd) in commands.into_iter().enumerate() {
+            if cancelled_plays[idx] {
+                continue;
+            }
             if fast_forward
                 && matches!(
                     cmd,
@@ -1355,6 +1428,19 @@ impl AudioEngine {
                     }
                 }
 
+                // Rate-limit repetitive ambient Globox laughs/giggles (drunk idle/float
+                // loops & looping anim events) so he doesn't laugh back-to-back every
+                // second, while leaving all scripted story dialogue untouched.
+                let is_globox_laugh = matches!(category, SoundCategory::Sound | SoundCategory::Voice)
+                    && is_globox_ambient_laugh(event_id);
+                if is_globox_laugh {
+                    if let Some(prev) = self.last_globox_laugh {
+                        if prev.elapsed() < std::time::Duration::from_secs(10) {
+                            return;
+                        }
+                    }
+                }
+
                 // Skip faraway 3D one-shot SFX (and distant Knaaren banter) before decoding.
                 let rolloff = if is_knaaren_banter {
                     (7.0, 36.0)
@@ -1379,6 +1465,9 @@ impl AudioEngine {
                 };
                 if is_knaaren_banter {
                     self.last_knaaren_banter = Some(std::time::Instant::now());
+                }
+                if is_globox_laugh {
+                    self.last_globox_laugh = Some(std::time::Instant::now());
                 }
 
                 let voice_gen = if category == SoundCategory::Voice {
@@ -1542,7 +1631,7 @@ fn build_voice(
         return None;
     }
 
-    let is_jingle = req.category == SoundCategory::Jingle || req.resolved.event_name.starts_with("Play_MJ");
+    let is_jingle = is_one_shot_music(req.category, &req.resolved.event_name, &playlist);
     let loop_playlist = !is_jingle
         && req.category != SoundCategory::Voice
         && (matches!(req.category, SoundCategory::Music | SoundCategory::Ambiance)
@@ -2074,5 +2163,31 @@ mod tests {
         }
         let (p_end, _, _, active_end) = beat.load();
         assert!(!active_end && p_end < 0.05, "silence must clear beat tracker (active={active_end}, pulse={p_end:.3})");
+    }
+
+    #[test]
+    fn one_shot_music_stingers_and_globox_ambient_laughs_classify_cleanly() {
+        let short_audio = Arc::new(DecodedAudio { sample_rate: 48_000, channels: 1, samples: vec![0; 48_000 * 3] });
+        let long_audio = Arc::new(DecodedAudio { sample_rate: 48_000, channels: 1, samples: vec![0; 48_000 * 30] });
+        let seg_short = vec![PlaylistSegment { wav_uuid: (1, 1), audio: short_audio.clone(), gain_linear: 1.0, looping: false }];
+        let seg_long_loop = vec![PlaylistSegment { wav_uuid: (1, 2), audio: long_audio.clone(), gain_linear: 1.0, looping: true }];
+        let seg_long_once = vec![PlaylistSegment { wav_uuid: (1, 3), audio: long_audio, gain_linear: 1.0, looping: false }];
+
+        // Riddle solved (`Play_MJ_*`), suit pickup (`Play_MVt_Rm_*`), outros (`*_Ou`),
+        // and short (< 8s) single-segment stingers like Knaar_10's Gong Room yell must never loop.
+        assert!(is_one_shot_music(SoundCategory::Music, "Play_MJ_Rm_01TrickB", &seg_long_loop));
+        assert!(is_one_shot_music(SoundCategory::Music, "Play_MVt_Rm_01SnipeB", &seg_long_loop));
+        assert!(is_one_shot_music(SoundCategory::Music, "Play_MKt_Kn_01Yell", &seg_short));
+        assert!(is_one_shot_music(SoundCategory::Music, "Play_MM_Area_Ou", &seg_long_loop));
+        assert!(is_one_shot_music(SoundCategory::Jingle, "Play_Any", &seg_long_loop));
+        // Full ambient/exploration music tracks must continue looping normally.
+        assert!(!is_one_shot_music(SoundCategory::Music, "Play_MM_Kn_01Explo", &seg_long_loop));
+        assert!(!is_one_shot_music(SoundCategory::Music, "Play_MM_Kn_01Explo", &seg_long_once));
+
+        // Globox ambient/drunk laugh lines are throttled while story dialogue (`Play_VD_*`) is untouched.
+        assert!(is_globox_ambient_laugh(0x0039_0004));
+        assert!(is_globox_ambient_laugh(0x0039_0013));
+        assert!(is_globox_ambient_laugh(0x0040_00d7));
+        assert!(!is_globox_ambient_laugh(0x0040_0001));
     }
 }

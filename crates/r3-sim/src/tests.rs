@@ -3168,3 +3168,22 @@ fn count_generated_objects_counts_live_children_per_generator() {
     assert_eq!(alive_after, 3, "killing one generated child should allow exactly one respawn");
 }
 
+#[test]
+fn change_sighting_according_time_turns_180_degrees_crisply() {
+    // Regression test for Knaaren dead-end turnaround (`ChangeSightingAccordingTime(target, 0.01f)`):
+    // when turning 180° from `-Y` to `+Y` with `tau = 0.01f`, shortest-arc angular rotation must
+    // complete cleanly within a few 60Hz ticks instead of cancelling near zero and stalling.
+    let turn = proc("ChangeSightingAccordingTime", vec![vec3(0.0, 1.0, 0.0), real(0.01)]);
+    let mut w = world(model(vec![behavior(1, vec![vec![turn]])], vec![], &[]), 1, 1, &[], HashMap::new());
+    // Default actor starts facing `-Y` (`sighting() = (0, -1, 0)`).
+    assert!(w.actors[0].sighting().y < -0.99);
+    for _ in 0..5 {
+        w.step(1.0 / 60.0);
+    }
+    let s = w.actors[0].sighting();
+    assert!(
+        s.y > 0.99,
+        "180° ChangeSightingAccordingTime(tau=0.01s) must complete within 5 ticks (got {s:?})"
+    );
+}
+

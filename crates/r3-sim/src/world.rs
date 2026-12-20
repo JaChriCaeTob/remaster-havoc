@@ -744,6 +744,9 @@ pub struct World {
     prev_sk8_wipeout: bool,
     sk8_wait_respawn: bool,
     tony_hawk_actor: Option<ActorId>,
+    /// True once the Shock Rocket launch click has been released (so re-pressing
+    /// Left Click / Square / X immediately engages speed boost in flight).
+    shock_rocket_boost_armed: bool,
     /// Live viewer camera `(position, forward)` pushed by the renderer each frame so
     /// `NOT_ON_SCREEN` (custom bit 12) matches what the player actually sees on screen
     /// in orbit, scripted, first-person, and free-camera modes.
@@ -1412,6 +1415,7 @@ impl World {
             prev_sk8_wipeout: false,
             sk8_wait_respawn: false,
             tony_hawk_actor,
+            shock_rocket_boost_armed: false,
             view_camera: None,
             clock: Clock { time_ms: 0, delta_ms: 0, frame: 0, seconds: 0.0 },
             input: Input::default(),
@@ -1671,6 +1675,30 @@ impl World {
         match actor.current_sector {
             Some(sec) if self.active_sectors.contains(&sec) => true,
             Some(_) => {
+                // Keep actors awake when they just received an incoming hit
+                // collider (e.g. a distant ceiling switch struck by a Shock Rocket).
+                if actor.collider.as_ref().is_some_and(|c| c.hit) {
+                    return true;
+                }
+                // Keep cheap-character list owners (`NIK_mPickup` gem managers)
+                // awake whenever any active gem/item in their list sits inside
+                // an active sector (e.g. `menu_30` `FRG_Pickup_Manager_Red`
+                // parked in sector 51 while its spiral-stair red gems extend
+                // into sector 105).
+                if self.cheap_lists.iter().any(|list| {
+                    list.owner == a
+                        && list.items.iter().any(|item| {
+                            if !item.active {
+                                return false;
+                            }
+                            let pt = item.position.to_array();
+                            self.sectors.iter().any(|s| {
+                                !s.is_virtual && self.active_sectors.contains(&s.node) && s.contains(pt)
+                            })
+                        })
+                }) {
+                    return true;
+                }
                 // Only re-scan all sectors if the actor actually moved (e.g. direct
                 // teleport via `Actor::set_position` in tests or cine tracks).
                 let p = actor.position();
@@ -1908,6 +1936,7 @@ impl World {
         }
         if frozen_by.is_none() {
             self.apply_cheats_after_minds();
+            self.assist_shock_rocket();
             self.fix_mastercag_squish_recovery();
             // Improve player-controlled Stomper (`Wood_50` `LAU_mMastercagSnipe`)
             // turning radius ("Wendekreis"): `rule[23]` restricts turns to one-foot
@@ -1960,6 +1989,7 @@ impl World {
             for a in 0..self.actors.len() {
                 self.move_actor(a, dt);
             }
+            self.stabilize_knaaren_and_floors();
             self.ground_mastercag_feet(dt);
             self.update_sector_audio();
             self.apply_cine_camera();
@@ -1984,7 +2014,77 @@ impl World {
         }
     }
 
-    /// Counts wipeouts on Teensie Highway levels (`BEN_TonyHawk` custom bit 30
+    /// Keeps collisionless Knaaren (`EbK_Knaaren_Simple` and `ODA_NewFollower`,
+    /// both `body == None`) upright and inside corridor walls, and keeps
+    /// `NIN_m_SPODalle` collapse tremor intervals smooth even at high player speed.
+    fn stabilize_knaaren_and_floors(&mut self) {
+        for a in 0..self.actors.len() {
+            if !self.actors[a].active || self.actors[a].template {
+                continue;
+            }
+            let Some(model) = self.actors[a].model.as_deref() else { continue };
+            if model.eq_ignore_ascii_case("EbK_Knaaren_Simple") || model.eq_ignore_ascii_case("ODA_NewFollower") {
+                let is_follower = model.eq_ignore_ascii_case("ODA_NewFollower");
+                let rule_idx = self.actors[a]
+                    .mind
+                    .as_ref()
+                    .and_then(|m| m.rule)
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .filter(|b| !b.reflex)
+                    .map(|b| b.index);
+                // Keep walking/chasing Knaaren upright (max gentle slope pitch ±18°)
+                // so `ChangePersoAnySighting` never tips them sideways/upside-down.
+                if is_follower || !matches!(rule_idx, Some(8 | 9)) {
+                    let sight = self.actors[a].sighting();
+                    let horiz_len = Vec3::new(sight.x, sight.y, 0.0).length();
+                    if horiz_len > 1e-3 {
+                        let max_z = horiz_len * 0.32;
+                        if sight.z.abs() > max_z || self.actors[a].rotation().z_axis.z < 0.92 {
+                            let clamped = Vec3::new(sight.x, sight.y, sight.z.clamp(-max_z, max_z)).normalize();
+                            self.actors[a].transform = crate::spatial::facing(&self.actors[a].transform, clamped, false);
+                        }
+                    }
+                }
+                // `ODA_NewFollower` walks at a fixed ±2..3u lateral offset from its
+                // leader `Perso_0` with `body = None`; clamp that lateral offset
+                // inside corridor walls so followers never clip into stone walls.
+                if is_follower {
+                    let leader = self.actors[a]
+                        .mind
+                        .as_ref()
+                        .and_then(|m| m.vars.first())
+                        .and_then(|v| v.ptr())
+                        .and_then(|p| self.actor_of(p));
+                    if let Some(lid) = leader.filter(|&l| self.actors[l].active) {
+                        let lpos = self.actors[lid].position();
+                        let fpos = self.actors[a].position();
+                        let from = lpos + Vec3::Z * 1.8;
+                        let to = Vec3::new(fpos.x, fpos.y, lpos.z + 1.8);
+                        if from.distance_squared(to) > 0.25 {
+                            if let Some(hit) = self.collision.ray(from, to, false) {
+                                if hit.normal.z.abs() < 0.55 {
+                                    let dir = (to - from).normalize_or_zero();
+                                    let safe_dist = (hit.distance - 0.95).max(0.0);
+                                    let clamped = from + dir * safe_dist;
+                                    self.actors[a].set_position(Vec3::new(clamped.x, clamped.y, fpos.z));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if model.eq_ignore_ascii_case("NIN_m_SPODalle") {
+                // Clamp pre-fall tremor interval `Int_20 >= 35ms` so Super Speed cheat
+                // cannot push `Int_20 = (15 - speed) * 5` negative.
+                if let Some(m) = self.actors[a].mind.as_mut() {
+                    if let Some(v) = m.vars.get_mut(20) {
+                        if v.int() < 35 {
+                            *v = Value::Int(35);
+                        }
+                    }
+                }
+            }
+        }
+    }
     /// rising edge when hitting the void) and raises `sk8_skip_prompt_pending`
     /// right after respawn on every 10th failure (10, 20, 30, ...).
     fn track_teensie_highway_fails(&mut self) {
@@ -2398,6 +2498,7 @@ impl World {
     /// `YLT_RaymanModel`'s reflex watches `global.Int_0 != Int_2` and automatically
     /// switches Rayman's visual costume, gear, and capabilities on the next tick.
     pub fn equip_suit(&mut self, kind: Option<u8>) {
+        let ray_z = self.main_actor.map_or(0.0, |m| self.actors[m].position().z);
         let Some(g) = self.find_global() else { return };
         let Some(mind) = self.actors[g].mind.as_mut() else { return };
         if mind.vars.len() < 3 {
@@ -2415,10 +2516,177 @@ impl World {
                 mind.vars[0] = Value::Int(k as i32);
                 mind.vars[1] = Value::Int(self.clock.time_ms as i32);
                 mind.vars[2] = Value::Int(dur_ms);
+                if k == 3 {
+                    // Populate Shock Rocket altitude cap (`global.Float_3`) and
+                    // explosion camera hold duration (`global.Int_4`) matching
+                    // `YAM_mPowerz.rule[4]` so cheat-equipped rockets climb freely.
+                    if let Some(v) = mind.vars.get_mut(3) {
+                        *v = Value::Float(ray_z + 45.0);
+                    }
+                    if let Some(v) = mind.vars.get_mut(4) {
+                        *v = Value::Int(1000);
+                    }
+                }
             }
             None => {
                 mind.vars[0] = Value::Int(5);
                 mind.vars[2] = Value::Int(-1);
+            }
+        }
+    }
+
+    /// Assists active Shock Rockets (`YAM_Poing` with `Boolean_3 == true`):
+    /// 1. Boosts forward flight speed (`1.85x`) while Shoot (Left Click / PS5 Square /
+    ///    Xbox X, CPA pad button 15) is held in flight (`rule[4]`).
+    /// 2. Fixes `YAM_Poing.rule[4]`'s homing aim onto recessed wall/ceiling switches
+    ///    (`MAT_Gen_Switch_Mural`, e.g. `menu_20`'s angled ceiling shaft) where the
+    ///    script transforms `GetCenterZDEType(Perso_21, 1)` by the rocket's own
+    ///    pitched matrix instead of the switch's matrix, bending rockets into the
+    ///    upper shaft wall.
+    /// 3. Delivers the Shock Rocket impact hit onto any nearby un-triggered
+    ///    `MAT_Gen_Switch_Mural` when a rocket strikes the switch's SPO or
+    ///    detonates right beside it (`rule[4]` / `rule[10]`).
+    fn assist_shock_rocket(&mut self) {
+        let Some(rid) = self.shock_rocket_actor() else {
+            self.shock_rocket_boost_armed = false;
+            return;
+        };
+        let rule_idx = self.actors[rid]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| self.ai.behavior_ref(r))
+            .filter(|b| !b.reflex)
+            .map(|b| b.index);
+        let shoot_held = self.input.pad_buttons.contains(&15) || self.input.mouse_buttons.contains(&0);
+
+        if rule_idx != Some(4) {
+            self.shock_rocket_boost_armed = false;
+            self.actors[rid].motion.overrides.speed_max = None;
+        }
+
+        // 1. Flight boost on Left Click / Square (PS5) / X (Xbox) during `YAM_Poing.rule[4]`.
+        if rule_idx == Some(4) {
+            if !shoot_held {
+                self.shock_rocket_boost_armed = true;
+            }
+            let launch_ms = self.actors[rid]
+                .mind
+                .as_ref()
+                .and_then(|m| m.vars.get(17))
+                .map_or(0, Value::int)
+                .max(0) as u32;
+            let elapsed_ms = self.clock.time_ms.saturating_sub(launch_ms);
+            if shoot_held && (self.shock_rocket_boost_armed || elapsed_ms >= 160) {
+                const BOOST_MULT: f32 = 1.85;
+                for axis in &mut self.actors[rid].motion.imposed.axes {
+                    if let Some(v) = axis.as_mut() {
+                        *v *= BOOST_MULT;
+                    }
+                }
+                self.actors[rid].motion.overrides.speed_max = Some(Vec3::splat(40.0));
+            } else {
+                self.actors[rid].motion.overrides.speed_max = None;
+            }
+
+            // 2. Correct `MAT_Gen_Switch_Mural` homing vector to target the switch's
+            //    world-space ZDE center instead of rotating by the rocket's own pitch.
+            let target_id = self.actors[rid]
+                .mind
+                .as_ref()
+                .and_then(|m| m.vars.get(21))
+                .and_then(|v| v.ptr())
+                .and_then(|p| self.actor_of(p));
+            if let Some(sw_id) = target_id {
+                if self.actors[sw_id]
+                    .model
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("MAT_Gen_Switch_Mural"))
+                {
+                    let sw_pos = self.actors[sw_id].position();
+                    let local_center = self.actors[sw_id]
+                        .zones
+                        .as_ref()
+                        .and_then(|z| {
+                            z.on(r3_data::level::collision::ZoneKind::Zde)
+                                .flat_map(|(_, shapes)| shapes.iter())
+                                .next()
+                                .map(|s| s.centre() * self.actors[sw_id].scale)
+                        })
+                        .unwrap_or(Vec3::ZERO);
+                    let world_target = sw_pos + self.actors[sw_id].rotation() * local_center;
+                    let rocket_pos = self.actors[rid].position();
+                    let to_target = world_target - rocket_pos;
+                    if to_target.length_squared() > 1e-4 {
+                        let dir = to_target.normalize();
+                        self.actors[rid].transform = crate::spatial::facing(&self.actors[rid].transform, dir, false);
+                        let speed = self.actors[rid]
+                            .motion
+                            .imposed
+                            .apply(Vec3::ZERO, self.actors[rid].rotation())
+                            .length()
+                            .max(15.0);
+                        self.actors[rid].motion.imposed = crate::dynamics::Request::world(dir * speed);
+                    }
+                }
+            }
+        }
+
+        // 3. Blast/SPO impact hit delivery onto `MAT_Gen_Switch_Mural` switches
+        //    when a flying/exploding rocket hits the switch panel SPO or detonates
+        //    within splash range (handles narrow angled shafts like `menu_20`).
+        let impacted = rule_idx == Some(10) || !self.actors[rid].motion.report.nothing();
+        let in_flight_or_impact = matches!(rule_idx, Some(4 | 10));
+        if in_flight_or_impact && impacted {
+            let rpos = self.actors[rid].position();
+            let hit_spos: [Option<Ptr>; 3] = [
+                self.actors[rid].motion.report.wall.and_then(|t| t.mover.map(|i| self.spos[i].at).or(t.spo)),
+                self.actors[rid].motion.report.ceiling.and_then(|t| t.mover.map(|i| self.spos[i].at).or(t.spo)),
+                self.actors[rid].motion.report.ground.and_then(|t| t.mover.map(|i| self.spos[i].at).or(t.spo)),
+            ];
+            let mut best_sw: Option<(ActorId, f32)> = None;
+            for sw_id in 0..self.actors.len() {
+                let sw = &self.actors[sw_id];
+                if !sw.active || sw.template {
+                    continue;
+                }
+                if !sw.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("MAT_Gen_Switch_Mural")) {
+                    continue;
+                }
+                // Already triggered (`bit 33`) or no longer a target (`extended bit 13` = bit 45).
+                if sw.custom_bits & (1u64 << 32) != 0 || sw.custom_bits & (1u64 << 45) == 0 {
+                    continue;
+                }
+                let sw_spo1 = sw.mind.as_ref().and_then(|m| m.vars.get(1)).and_then(|v| v.ptr());
+                let direct_spo_hit = sw_spo1.is_some() && hit_spos.contains(&sw_spo1);
+                let local_center = sw
+                    .zones
+                    .as_ref()
+                    .and_then(|z| {
+                        z.on(r3_data::level::collision::ZoneKind::Zde)
+                            .flat_map(|(_, shapes)| shapes.iter())
+                            .next()
+                            .map(|s| s.centre() * sw.scale)
+                    })
+                    .unwrap_or(Vec3::ZERO);
+                let world_center = sw.position() + sw.rotation() * local_center;
+                let dist = rpos.distance(world_center).min(rpos.distance(sw.position()));
+                if (direct_spo_hit || dist <= 3.2) && best_sw.is_none_or(|(_, bd)| dist < bd) {
+                    best_sw = Some((sw_id, dist));
+                }
+            }
+            if let Some((sw_id, _)) = best_sw {
+                // Deliver the exact Shock Rocket hit collider (`YAM_Poing.rule[4]` script 1).
+                self.actors[sw_id].custom_bits &= !custom_bits::NO_AI;
+                self.actors[sw_id].last_collider_from_player = true;
+                self.actors[sw_id].collider = Some(crate::Collider {
+                    hit: true,
+                    priority: 250,
+                    kind: 0,
+                    reals: [32.0, 255.0, 0.0, 0.0],
+                    vectors: [Vec3::ZERO; 4],
+                    actors: [Some(rid), None, None, None],
+                });
             }
         }
     }

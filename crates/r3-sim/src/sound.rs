@@ -387,6 +387,8 @@ impl SoundState {
         }
         let category = if category == SoundCategory::Sound && self.dialogue_events.contains(&event_id) {
             SoundCategory::Voice
+        } else if matches!(category, SoundCategory::Music | SoundCategory::Sound) && self.jingle_events.contains(&event_id) {
+            SoundCategory::Jingle
         } else {
             category
         };

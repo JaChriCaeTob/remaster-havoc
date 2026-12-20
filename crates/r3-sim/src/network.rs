@@ -159,24 +159,39 @@ impl World {
     }
 
     /// The waypoint of a graph most in line with `axis` from the character:
-    /// the smallest angle wins, nearer breaks ties.
+    /// the smallest angle wins, nearer breaks ties. When `leave_out[0]` is a
+    /// node in `graph` that has connected outgoing neighbours matching `kind`,
+    /// prefer those connected neighbours so corridor patrollers (like
+    /// `EbK_Knaaren_Simple.rule[0]`) follow graph arcs instead of cutting
+    /// across walls to a distant unconnected waypoint.
     fn waypoint_in_axis(&self, at: Vec3, axis: Vec3, graph: &Graph, kind: u32, leave_out: [Option<Ptr>; 2]) -> Value {
         let axis = axis.normalize_or_zero();
-        let mut best: Option<(f32, f32, Ptr)> = None;
-        for n in &graph.nodes {
-            let Some(wp) = n.waypoint else { continue };
-            if leave_out.contains(&Some(wp)) || n.kind & kind != kind {
-                continue;
+        let search_indices = |indices: &[usize]| -> Option<Ptr> {
+            let mut best: Option<(f32, f32, Ptr)> = None;
+            for &idx in indices {
+                let n = &graph.nodes[idx];
+                let Some(wp) = n.waypoint else { continue };
+                if leave_out.contains(&Some(wp)) || n.kind & kind != kind {
+                    continue;
+                }
+                let Some(pos) = self.wp_position(wp) else { continue };
+                let to = pos - at;
+                let cos = if axis == Vec3::ZERO { 1.0 } else { to.normalize_or_zero().dot(axis) };
+                let d = to.length();
+                if best.is_none_or(|(bc, bd, _)| cos > bc + 1e-4 || ((cos - bc).abs() <= 1e-4 && d < bd)) {
+                    best = Some((cos, d, wp));
+                }
             }
-            let Some(pos) = self.wp_position(wp) else { continue };
-            let to = pos - at;
-            let cos = if axis == Vec3::ZERO { 1.0 } else { to.normalize_or_zero().dot(axis) };
-            let d = to.length();
-            if best.is_none_or(|(bc, bd, _)| cos > bc + 1e-4 || ((cos - bc).abs() <= 1e-4 && d < bd)) {
-                best = Some((cos, d, wp));
+            best.map(|(_, _, p)| p)
+        };
+        if let Some(from_idx) = leave_out[0].and_then(|w| node_of(graph, w)) {
+            let connected: Vec<usize> = graph.nodes[from_idx].arcs.iter().map(|a| a.to).collect();
+            if let Some(wp) = search_indices(&connected) {
+                return Value::Ptr(Some(wp));
             }
         }
-        Value::Ptr(best.map(|(_, _, p)| p))
+        let all: Vec<usize> = (0..graph.nodes.len()).collect();
+        Value::Ptr(search_indices(&all))
     }
 
     /// The waypoint an arc from `wp` leads to whose target has (or whose arc

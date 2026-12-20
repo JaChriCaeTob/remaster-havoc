@@ -392,18 +392,25 @@ impl World {
                 let forward = arg(0).vector();
                 self.edit_transform(me, |m| facing(m, forward, false));
             }
-            // turns towards a direction a part of the way each tick
+            // Turns horizontally towards `target` with time constant `tau` seconds
+            // (e.g. `0.01f` for Knaaren dead-end 180° turnarounds in `rule[18]`,
+            // `0.05f`–`0.3f` for smooth turns). Uses shortest-arc angular rotation
+            // so 180° reversals never stall near zero and walk through walls.
             "ChangeSightingAccordingTime" => {
-                let (target, speed) = (arg(0).vector(), arg(1).float().clamp(0.0, 1.0));
-                let k = 1.0 - (1.0 - speed).powf(self.clock.delta_ms as f32 / (1000.0 / 60.0));
+                let (target, tau) = (arg(0).vector(), arg(1).float().max(0.0));
+                let dt_sec = (self.clock.delta_ms as f32 * 0.001).max(1.0 / 240.0);
+                let frac = if tau <= 1e-4 { 1.0 } else { (1.0 - (-dt_sec / tau).exp()).clamp(0.0, 1.0) };
                 let now = self.actors[me].sighting();
                 let toward = Vec3::new(target.x, target.y, 0.0).normalize_or_zero();
                 if toward != Vec3::ZERO {
                     let flat = Vec3::new(now.x, now.y, 0.0).normalize_or(toward);
-                    // the shorter way round, and never through the opposite
-                    let mixed = flat.lerp(toward, k);
-                    let mixed = if mixed.length_squared() < 1e-6 { toward } else { mixed };
-                    self.edit_transform(me, |m| facing(m, mixed, true));
+                    let dot = flat.dot(toward).clamp(-1.0, 1.0);
+                    let cross_z = flat.x * toward.y - flat.y * toward.x;
+                    let delta = if dot < -0.9999 { std::f32::consts::PI } else { cross_z.atan2(dot) };
+                    let step = delta * frac;
+                    let (s, c) = step.sin_cos();
+                    let rotated = Vec3::new(flat.x * c - flat.y * s, flat.x * s + flat.y * c, 0.0);
+                    self.edit_transform(me, |m| facing(m, rotated, true));
                 }
             }
             // Axis-pair orientation: mode 0 = (sighting, banking),

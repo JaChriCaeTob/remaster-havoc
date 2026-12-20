@@ -149,7 +149,31 @@ impl World {
                 let mut next_wait = None;
                 self.running_reflex = reflex;
                 let mut ended = false;
+                let skip_spodalle_premature_shake = !reflex
+                    && self.actors[a]
+                        .model
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("NIN_m_SPODalle"))
+                    && ai.behavior_ref(b).is_some_and(|br| !br.reflex && br.index == 1)
+                    && {
+                        let m = self.actors[a].mind.as_ref().unwrap();
+                        let kind = m.vars.first().map_or(0, Value::int);
+                        let force_fall = m.vars.get(15).is_some_and(Value::truthy);
+                        let ray_u0 = self
+                            .main_actor
+                            .and_then(|r| self.actors[r].mind.as_ref())
+                            .and_then(|rm| rm.vars.first())
+                            .map_or(0, Value::int);
+                        // Suppress premature shaking & 3-SPO Play/Stop sound spam on
+                        // scripted-only slabs (`UByte_0 >= 3`, e.g. `GST_SPODalle_GrosseDalle_01`)
+                        // and egg-triggered slabs (`UByte_0 == 2`, `YBA_Gen_fall_1..8`) when
+                        // Rayman is not carrying an egg (`Rayman.UByte_0 != 5`).
+                        !force_fall && (kind >= 3 || (kind == 2 && ray_u0 != 5))
+                    };
                 for (i, trees) in program.iter().enumerate().skip(start_idx) {
+                    if skip_spodalle_premature_shake && i == 1 {
+                        continue;
+                    }
                     let resume = resume_wait.take();
                     match self.exec_list(ai, trees, Cx::of(a), resume.as_ref().map(|w| (w, 0)), 0) {
                         Flow::Suspend(w) => {

@@ -116,11 +116,15 @@ impl World {
             }
             let d = self.actors[a].position().distance(from);
             // Generous Shock Rocket homing attract radius onto Master Kaag's
-            // cockpit lock (`LAU_mGenLockMastercag`), doubling its 6u lock range
-            // to 12u so steered rockets reliably snap onto the boss instead of
-            // sailing past and wasting a cycle.
+            // cockpit lock (`LAU_mGenLockMastercag`) and recessed ceiling/wall
+            // switches (`MAT_Gen_Switch_Mural`, e.g. `menu_20`'s shaft switch),
+            // doubling their 6u lock range to 12u so steered rockets reliably
+            // snap onto the target instead of clipping narrow shaft walls.
             let range_d = if is_fist
-                && self.actors[a].model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("LAU_mGenLockMastercag"))
+                && self.actors[a].model.as_deref().is_some_and(|m| {
+                    m.eq_ignore_ascii_case("LAU_mGenLockMastercag")
+                        || m.eq_ignore_ascii_case("MAT_Gen_Switch_Mural")
+                })
             {
                 d * 0.5
             } else {

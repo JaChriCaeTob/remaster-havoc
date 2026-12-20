@@ -53,7 +53,7 @@ struct UnitSphere {
 }
 
 #[derive(Debug, Clone)]
-struct SmoothBubbleMesh {
+struct ProceduralModernMesh {
     vertices: Vec<Vec3>,
     normals: Vec<Vec3>,
     corners: Vec<(u16, [f32; 2], [f32; 2])>,
@@ -101,10 +101,11 @@ struct CharacterMesh {
     /// Volumetric 3D Red Lum upgrade `(half_radius, hot_core_uv)` for legacy
     /// cylindrical `look_at == 1` Lum quads (`charact/newredlum.gf`, `lum_red.gf`).
     volumetric_lum: Option<(f32, [f32; 2])>,
-    /// Smooth 1,280-triangle geodesic replacement for low-poly rigid bubble
-    /// spheres in modern mode (keeping the original 2003 polygon mesh intact
-    /// for Classic mode).
-    smooth_bubble: Option<SmoothBubbleMesh>,
+    /// High-poly procedural replacement for rigid bubbles (1,280-tri geodesic
+    /// ellipsoid) and collectible gemstones (bespoke emerald step-cut, royal
+    /// cushion-brilliant ruby, and celestial sunburst marquise cuts) in Modern
+    /// mode, keeping the exact original 2003 polygon mesh intact for Classic mode.
+    modern_mesh: Option<ProceduralModernMesh>,
     /// Optional external reworked `.obj` mesh loaded from `rework/meshes/`
     /// (with automatic K-NN skin-weight transfer onto the CPA skeleton).
     rework: Option<ReworkedCharacterMesh>,
@@ -413,29 +414,40 @@ impl CharacterSceneData {
                 };
                 (v, n)
             };
-            // Build a smooth 1280-tri subdivided ellipsoid alongside low-poly rigid
-            // bubble spheres (e.g. Globox's 168-triangle plum-juice bubble
-            // `sfx/pink_txy_reflect.gf`) so modern mode renders a genuinely round
-            // silhouette while Classic 2003 mode preserves the original low-poly mesh.
-            let smooth_bubble = if bones.is_empty()
-                && parts.len() == 1
-                && scene.materials[parts[0].material].bubble().is_some()
-                && verts.len() >= 12
-                && parts[0].corners.len() / 3 < 600
-            {
+            // Build high-poly procedural replacements alongside low-poly rigid
+            // collectible gems and bubble spheres so Modern mode renders genuine
+            // faceted jewelry cuts and silky-round bubbles while Classic 2003 mode
+            // preserves the exact original 2003 meshes.
+            let modern_mesh = if bones.is_empty() && parts.len() == 1 && verts.len() >= 4 {
+                let mat0 = &scene.materials[parts[0].material];
+                let tex0_path = mat0
+                    .layers
+                    .first()
+                    .and_then(|l| scene.textures.get(l.texture))
+                    .map(|t| t.path.as_str())
+                    .unwrap_or("");
                 let mut lo = Vec3::splat(f32::INFINITY);
                 let mut hi = Vec3::splat(f32::NEG_INFINITY);
                 for &p in &verts {
                     lo = lo.min(p);
                     hi = hi.max(p);
                 }
-                let center = (lo + hi) * 0.5;
-                let radii = (hi - lo) * 0.5;
-                let min_r = radii.min_element();
-                let max_r = radii.max_element();
-                if min_r > 0.05 && max_r / min_r < 3.0 {
-                    let (sv, sn, sc) = smooth_ellipsoid(center, radii, 3);
-                    Some(SmoothBubbleMesh { vertices: sv, normals: sn, corners: sc })
+                if mat0.crystal().is_some() {
+                    super::gems::GemCut::for_texture(tex0_path).map(|cut| {
+                        let (gv, gn, gc) = super::gems::build_gem_mesh(cut, lo, hi);
+                        ProceduralModernMesh { vertices: gv, normals: gn, corners: gc }
+                    })
+                } else if mat0.bubble().is_some() && verts.len() >= 12 && parts[0].corners.len() / 3 < 600 {
+                    let center = (lo + hi) * 0.5;
+                    let radii = (hi - lo) * 0.5;
+                    let min_r = radii.min_element();
+                    let max_r = radii.max_element();
+                    if min_r > 0.05 && max_r / min_r < 3.0 {
+                        let (sv, sn, sc) = smooth_ellipsoid(center, radii, 3);
+                        Some(ProceduralModernMesh { vertices: sv, normals: sn, corners: sc })
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -534,7 +546,7 @@ impl CharacterSceneData {
                     weld_count,
                     is_rayman: is_rayman_mesh,
                     volumetric_lum,
-                    smooth_bubble,
+                    modern_mesh,
                     rework,
                 },
             );
@@ -787,14 +799,14 @@ impl CharacterSceneData {
                     }
                 }
                 let use_rework = modern.then_some(()).and_then(|()| mesh.rework.as_ref());
-                let use_smooth_bubble = (use_rework.is_none() && modern).then_some(()).and_then(|()| mesh.smooth_bubble.as_ref());
-                let has_morphs = use_rework.is_none() && use_smooth_bubble.is_none() && !channel.morphs.is_empty();
+                let use_modern_mesh = (use_rework.is_none() && modern).then_some(()).and_then(|()| mesh.modern_mesh.as_ref());
+                let has_morphs = use_rework.is_none() && use_modern_mesh.is_none() && !channel.morphs.is_empty();
                 if has_morphs {
                     morph_into(entry.mesh, &mesh.vertices, &channel.morphs, morph_targets, &mut scratch.morphed);
                 }
-                let (source, source_normals, active_weights): (&[Vec3], &[Vec3], &[Vec<(u8, f32)>]) = match (use_rework, use_smooth_bubble) {
+                let (source, source_normals, active_weights): (&[Vec3], &[Vec3], &[Vec<(u8, f32)>]) = match (use_rework, use_modern_mesh) {
                     (Some(rw), _) => (&rw.vertices, &rw.normals, &rw.weights),
-                    (None, Some(sb)) => (&sb.vertices, &sb.normals, &[]),
+                    (None, Some(pm)) => (&pm.vertices, &pm.normals, &[]),
                     (None, None) => (if has_morphs { &scratch.morphed } else { &mesh.vertices }, &mesh.normals, &mesh.weights),
                 };
                 scratch.posed.clear();
@@ -997,7 +1009,7 @@ impl CharacterSceneData {
                         let (wob, agi) = slosh_by_rt.and_then(|m| m.get(&rt_idx).copied()).unwrap_or(([0.0, 0.0], 0.12));
                         (c, half_h, wob, agi)
                     });
-                    let corners = use_smooth_bubble.map_or(part.corners.as_slice(), |sb| sb.corners.as_slice());
+                    let corners = use_modern_mesh.map_or(part.corners.as_slice(), |pm| pm.corners.as_slice());
                     vertices.reserve(corners.len());
                     let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
                     let d = part.diffuse;
