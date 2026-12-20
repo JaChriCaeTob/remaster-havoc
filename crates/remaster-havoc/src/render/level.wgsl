@@ -1503,14 +1503,15 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
         }
     }
 
-    // Translucent `Blend::Crystal` soap bubbles and clear glass rendered inside the
-    // planar water reflection pass (`params.z == 3`): preserve transparent rainbow
-    // iridescence and glass Fresnel instead of solid opaque purple chrome blobs.
+    // Translucent `Blend::Crystal` soap bubbles and clear diamond glass rendered inside the
+    // planar reflection pass (`params.z == 3`): preserve transparent rainbow iridescence
+    // and Fresnel instead of solid blobs, while stained-glass windows (`water2.x == 1.0`)
+    // fall through to solid opaque stained-glass shading so exterior void never bleeds through.
     if (modern && is_crystal_refl) {
         if (material.water2.x > 1.5 && material.water2.x < 2.5) {
             return shade_bubble_reflection(in, n_geo, view, dist_eye);
         }
-        if ((material.water2.x > 0.5 && material.water2.x < 1.5) || material.water2.x > 4.5) {
+        if (material.water2.x > 4.5) {
             return shade_glass_reflection(in, n_geo, view, dist_eye);
         }
     }

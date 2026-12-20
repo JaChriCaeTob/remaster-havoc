@@ -904,6 +904,28 @@ impl LevelSceneData {
                 }
                 let end = out.vertices.len() as u32;
                 if end > start {
+                    // Seal tiny ~0.10u authored perimeter gaps between `Flash_30`'s horizontal
+                    // `Ipo2` mirror floors (`nodes 93, 120, 142`) and their surrounding opaque
+                    // room walls so the level's `#000080` clear color never peeks through as a
+                    // hairline blue seam along the baseboards.
+                    if is_planar_mirror {
+                        let (mut mlo, mut mhi) = (Vec3::MAX, Vec3::MIN);
+                        for v in &out.vertices[start as usize..end as usize] {
+                            let p = Vec3::from(v.position);
+                            mlo = mlo.min(p);
+                            mhi = mhi.max(p);
+                        }
+                        if (mhi.z - mlo.z) < 0.25 && (mhi.x - mlo.x) > 4.0 && (mhi.y - mlo.y) > 4.0 {
+                            let cx = 0.5 * (mlo.x + mhi.x);
+                            let cy = 0.5 * (mlo.y + mhi.y);
+                            let sx = 1.0 + 0.36 / (mhi.x - mlo.x);
+                            let sy = 1.0 + 0.36 / (mhi.y - mlo.y);
+                            for v in &mut out.vertices[start as usize..end as usize] {
+                                v.position[0] = cx + (v.position[0] - cx) * sx;
+                                v.position[1] = cy + (v.position[1] - cy) * sy;
+                            }
+                        }
+                    }
                     let positions: Vec<Vec3> = out.vertices[start as usize..].iter().map(|v| Vec3::from(v.position)).collect();
                     let (lo, hi) = positions.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
                     let box_w = (hi.x - lo.x).max(hi.y - lo.y);
@@ -4548,11 +4570,13 @@ impl LevelScene {
     }
 
     /// True for `Blend::Crystal` materials that are transparent shells (soap bubbles,
-    /// clear glass, refractive diamond platforms) so planar reflections blend them
-    /// translucently with `Blend::Alpha` instead of solid opaque fallback shading.
+    /// refractive diamond platforms) so planar reflections blend them translucently with
+    /// `Blend::Alpha` instead of solid opaque fallback shading. Exterior stained-glass
+    /// windows (`Glass`) stay `Blend::Opaque` in reflections so their artwork reflects
+    /// cleanly instead of revealing empty void clear color behind window frames.
     pub fn is_translucent_crystal_material(&self, mat_idx: usize) -> bool {
         self.data.materials.get(mat_idx).is_some_and(|m| {
-            m.bubble().is_some() || m.glass().is_some() || m.crystal().is_some_and(|c| c.diamond)
+            m.bubble().is_some() || m.crystal().is_some_and(|c| c.diamond)
         })
     }
 
@@ -6287,6 +6311,17 @@ mod tests {
                 assert_eq!(blend_of(m, &data.textures, false), Blend::Water, "Classic mode must also render Flash_30 planar mirrors");
             }
             assert!(data.draws.iter().any(|d| d.plane.is_some()), "Flash_30 must register horizontal planar mirrors");
+            // Solid planar mirrors (`portal && waves == 0.0`) must use the opaque depth-writing
+            // `fs_solid_mirror` entry point and bypass `edge_mask` / `abs(n_smooth.z) < 0.45`
+            // so horizontal floors (`nodes 93, 120, 142`) and walls (`node 103`) never bleed
+            // Sector 123's `#000080` clear color through CPA's `blend_weights = 0.3`.
+            let water_wgsl = include_str!("water.wgsl");
+            assert!(water_wgsl.contains("fn fs_solid_mirror("), "water.wgsl must define opaque fs_solid_mirror entry point");
+            let solid_gate = water_wgsl
+                .find("material.water2.z > 0.5 && material.water2.x < 0.01")
+                .expect("fs_main must gate solid mirrors before edge_mask");
+            let edge_mask_pos = water_wgsl.find("let edge_mask = smoothstep").expect("edge_mask in fs_main");
+            assert!(solid_gate < edge_mask_pos, "solid mirror dispatch must precede edge_mask discard/fade");
         }
     }
 

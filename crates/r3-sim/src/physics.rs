@@ -222,12 +222,30 @@ impl World {
         let mode = args.get(5).map_or(0, |v| v.int());
         let Some(main) = self.main_actor else { return };
         if mode == 2 {
-            // climbing wall mode (rule[48], rule[69]): stick up/down maps to +Z/-Z
-            // and stick left/right maps along Rayman's horizontal right axis
+            // climbing wall mode (rule[48], rule[69]): stick up/down maps along
+            // the climbable surface's actual tangent up vector (not pure world +Z,
+            // which pulls Rayman straight off angled ropes/rigging such as `Sea_10`'s
+            // ~19° ship shrouds), and stick left/right maps along the climb plane's
+            // horizontal right axis.
             let [sx, sy] = self.input.stick;
-            let facing = self.actors[main].sighting();
-            let right = Vec3::new(facing.y, -facing.x, 0.0).normalize_or(Vec3::X);
-            self.pad.global = (right * sx + Vec3::Z * sy) * 100.0;
+            let climb_normal = self.actors[main]
+                .motion
+                .report
+                .wall
+                .filter(|w| w.flags & r3_data::level::collision::flags::CLIMBABLE_WALL != 0)
+                .map(|w| w.normal.normalize_or_zero())
+                .filter(|&n| n.length_squared() > 0.5);
+            let (up, right) = if let Some(n) = climb_normal {
+                let up = (Vec3::Z - n * Vec3::Z.dot(n)).normalize_or(Vec3::Z);
+                let right = (-n).cross(up).normalize_or(Vec3::X);
+                (up, right)
+            } else {
+                let up = self.actors[main].transform.z_axis.truncate().normalize_or(Vec3::Z);
+                let facing = self.actors[main].sighting();
+                let right = facing.cross(up).normalize_or(Vec3::new(facing.y, -facing.x, 0.0).normalize_or(Vec3::X));
+                (up, right)
+            };
+            self.pad.global = (right * sx + up * sy) * 100.0;
             return;
         }
         let direction = Vec3::new(self.pad.global.x, self.pad.global.y, 0.0);

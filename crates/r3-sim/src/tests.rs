@@ -3187,3 +3187,94 @@ fn change_sighting_according_time_turns_180_degrees_crisply() {
     );
 }
 
+#[test]
+fn angled_rope_climbing_maps_stick_along_slope_tangent() {
+    // 1. Unit check: on a tilted CLIMBABLE_WALL (`n = [0.95, 0, 0.32]`, matching
+    //    `Sea_10`'s ship shrouds), `ReadAnalogJoystick(..., mode=2)` must project
+    //    stick-up along the rope's inward-upward tangent `[-0.32, 0, 0.95]` rather
+    //    than world `+Z` (which previously pulled Rayman outward off the rope).
+    let read = proc("ReadAnalogJoystick", vec![int(0), real(25.0), real(1.0), real(0.0), real(0.0), int(2), int(0), int(0)]);
+    let body = vec![read, set(var(0), field("PadGlobalVector"))];
+    let mut w = simple(vec![behavior(1, vec![body])], &[DsgType::Vector]);
+    w.main_actor = Some(0);
+    let slope_n = Vec3::new(0.95, 0.0, 0.32).normalize();
+    w.actors[0].motion.report.wall = Some(crate::dynamics::Touch {
+        point: Vec3::ZERO,
+        normal: slope_n,
+        flags: r3_data::level::collision::flags::CLIMBABLE_WALL,
+        ai_type: 0,
+        zdm_flags: 0,
+        mover: None,
+        spo: None,
+        actor: None,
+    });
+    w.input.stick = [0.0, 1.0];
+    ticks(&mut w, 1);
+    let pad_v = match v(&w, 0, 0) {
+        Value::Vector(v) => v,
+        other => panic!("expected vector, got {other:?}"),
+    };
+    assert!(pad_v.dot(slope_n).abs() < 1e-3, "climb stick must be tangent to sloped rope, got dot={}", pad_v.dot(slope_n));
+    assert!(pad_v.z > 90.0 && pad_v.x < -25.0, "climb stick up must follow rope slope up-and-inward, got {pad_v:?}");
+
+    // 2. Live `Sea_10` integration check: place Rayman onto the ship's angled rope
+    //    net (`node=57`, `n ≈ [0.95, 0, 0.32]`) and hold stick UP; Rayman must climb
+    //    smoothly up-and-inward along the slope without detaching or falling back.
+    let Ok(dir) = std::env::var("R3_DATA") else { return };
+    let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), "sea_10").unwrap();
+    let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+    let mut sw = World::new(&lvl, ai, &chars);
+    for _ in 0..30 {
+        sw.step(1.0 / 60.0);
+    }
+    let ray = sw.main_actor.expect("Rayman in sea_10");
+    // Place Rayman against the angled rope net (`p0=[15.9,2.6,81.9]..[11.3,10.7,95.4]`),
+    // facing `-X` into the netting (`x = 15.6, y = 6.5, z = 83.2` sits right against the net).
+    let start_pos = Vec3::new(15.6, 6.5, 83.2);
+    sw.actors[ray].transform = crate::spatial::facing(&Mat4::from_translation(start_pos), Vec3::NEG_X, true);
+    sw.actors[ray].speed = Vec3::ZERO;
+    // Jump into the rope net to engage climbing, then hold stick UP continuously.
+    let jump_key = sw.controls.key_for("Key_Sauter");
+    for tick in 0..180 {
+        sw.input.stick = if tick < 12 { [-1.0, 0.0] } else { [0.0, 1.0] };
+        sw.input.world_stick = if tick < 12 { Vec3::NEG_X } else { Vec3::NEG_X };
+        sw.input.keys.clear();
+        if tick < 4 {
+            if let Some(k) = jump_key {
+                sw.input.keys.insert(k);
+            }
+        }
+        sw.step(1.0 / 60.0);
+    }
+    let end_pos = sw.actors[ray].position();
+    assert!(
+        end_pos.z > start_pos.z + 4.0 && end_pos.x < start_pos.x - 1.2,
+        "Rayman must climb up-and-inward along Sea_10 angled rope net without falling off (start={start_pos:?}, end={end_pos:?})"
+    );
+}
+
+#[test]
+fn sea_10_skip_boat_level_awards_full_score_and_restores_hp() {
+    let Ok(dir) = std::env::var("R3_DATA") else { return };
+    let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), "sea_10").unwrap();
+    let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+    let mut save = crate::SaveState::default();
+    save.scalars.insert("save current life".to_owned(), 32);
+    save.scalars.insert("save max life".to_owned(), 40);
+    let mut sw = World::new(&lvl, ai, &chars);
+    sw.load_save(save);
+    for _ in 0..10 {
+        sw.step(1.0 / 60.0);
+    }
+    assert!(sw.is_boat_level(), "sea_10 must be detected as the boat level");
+    assert_eq!(sw.sea_10_full_score(), 3600, "sea_10 full score must match Levelsea_10 global.Int_121 = 3600");
+    let target = sw.skip_sea_10_with_full_score().expect("skip_sea_10_with_full_score must return target map");
+    assert_eq!(target, "mount_50");
+    assert_eq!(sw.game_flow.save.scores[7], 3600);
+    assert!(sw.game_flow.save.scores[0] >= 3600);
+    assert_eq!(sw.game_flow.save.scalars.get("save current life").copied(), Some(32), "skipping sea_10 must restore Rayman's real HP instead of boat's 100 HP");
+    assert_eq!(sw.game_flow.save.scalars.get("save max life").copied(), Some(40), "skipping sea_10 must restore Rayman's max HP instead of boat's 100 HP");
+}
+

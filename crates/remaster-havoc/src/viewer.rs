@@ -1359,10 +1359,10 @@ impl LevelView {
         if play.is_first_person() && pad.east_pressed {
             play.exit_first_person();
         }
-        let now_fp = play.is_first_person();
         if wheel != 0.0 {
-            play.zoom(wheel);
+            play.zoom(wheel, !is_scripted && !is_shock_rocket);
         }
+        let now_fp = play.is_first_person();
         if pad.connected {
             let cam_sens = settings.controller.camera_sensitivity;
             if now_fp {
@@ -1808,7 +1808,7 @@ impl LevelView {
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "Skip ahead to the next stage with the full +{} bonus score, or keep trying for 10 more attempts?",
+                                    "Skip ahead to the next stage with the full +{} bonus score, or keep trying?",
                                     group_digits(full_score.max(0) as usize)
                                 ))
                                 .font(body(14.0))
@@ -1818,7 +1818,7 @@ impl LevelView {
 
                             let btn_size = egui::vec2(card_inner_w, 42.0);
                             let options = [
-                                (false, "No — Keep Trying (10 More Attempts)".to_owned(), MIST, DUSK),
+                                (false, "Ask again later".to_owned(), MIST, DUSK),
                                 (
                                     true,
                                     format!("Yes — Skip Highway (+{} Full Score)", group_digits(full_score.max(0) as usize)),
@@ -1913,10 +1913,19 @@ impl LevelView {
             })
             .unwrap_or((0, 0, 0.0));
 
+        let is_boat_level = self.name.eq_ignore_ascii_case("sea_10")
+            || self.scene().and_then(|s| s.world()).is_some_and(|w| w.is_boat_level());
+        let boat_full_score = self
+            .scene()
+            .and_then(|s| s.world())
+            .map(|w| w.sea_10_full_score())
+            .unwrap_or(3600);
+
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum PauseItem {
             Resume,
             SkipCutscene,
+            SkipBoat,
             Save,
             Settings,
             Cheats,
@@ -1928,6 +1937,9 @@ impl LevelView {
         let mut items = vec![PauseItem::Resume];
         if is_skippable {
             items.push(PauseItem::SkipCutscene);
+        }
+        if is_boat_level {
+            items.push(PauseItem::SkipBoat);
         }
         if self.session.campaign_slot().is_some() {
             items.push(PauseItem::Save);
@@ -2004,6 +2016,12 @@ impl LevelView {
                                 let (label, text_col, fill, font_sz) = match item {
                                     PauseItem::Resume => ("Resume".to_owned(), NIGHT, ACCENT, 16.0),
                                     PauseItem::SkipCutscene => ("Skip Cutscene".to_owned(), MIST, DUSK, 15.0),
+                                    PauseItem::SkipBoat => (
+                                        format!("Skip Boat Level (+{} Full Score)", group_digits(boat_full_score.max(0) as usize)),
+                                        ACCENT,
+                                        DUSK,
+                                        15.0,
+                                    ),
                                     PauseItem::Save => {
                                         let slot = self.session.campaign_slot().unwrap_or(0);
                                         (format!("Save Progress (Slot {})", slot + 1), MIST, DUSK, 15.0)
@@ -2057,6 +2075,20 @@ impl LevelView {
             Some(PauseItem::SkipCutscene) => {
                 self.paused = false;
                 self.skipping_cutscene = true;
+            }
+            Some(PauseItem::SkipBoat) => {
+                self.paused = false;
+                if let State::Ready(scene) = &mut self.state {
+                    if let Some(world) = scene.world_mut() {
+                        if let Some(target) = world.skip_sea_10_with_full_score() {
+                            log::info!(
+                                "{}: player skipped Boat Level (+{} full score) -> `{target}`",
+                                self.name,
+                                boat_full_score
+                            );
+                        }
+                    }
+                }
             }
             Some(PauseItem::Settings) => {
                 self.pause_settings_open = true;

@@ -239,11 +239,31 @@ impl Play {
     }
 
     /// The mouse wheel moves the orbit camera in and out, or zooms in first-person look mode.
-    pub fn zoom(&mut self, wheel: f32) {
+    /// Scrolling in past the closest third-person distance seamlessly enters first-person look
+    /// mode (just like middle-clicking the mouse wheel), and scrolling out past 1× exits back.
+    pub fn zoom(&mut self, wheel: f32, allow_first_person: bool) {
+        if wheel == 0.0 {
+            return;
+        }
         if self.first_person {
-            self.fp_zoom = (self.fp_zoom * (1.0 + wheel * 0.004)).clamp(FIRST_PERSON_ZOOM_RANGE.0, FIRST_PERSON_ZOOM_RANGE.1);
+            if wheel < 0.0 && self.fp_zoom <= FIRST_PERSON_ZOOM_RANGE.0 + 0.02 {
+                self.exit_first_person();
+                self.distance = (DISTANCE.0 * (1.0 - wheel * 0.002)).clamp(DISTANCE.0, DISTANCE.2);
+                self.idle = 0.0;
+            } else {
+                self.fp_zoom = (self.fp_zoom * (1.0 + wheel * 0.004)).clamp(FIRST_PERSON_ZOOM_RANGE.0, FIRST_PERSON_ZOOM_RANGE.1);
+            }
         } else {
-            self.distance = (self.distance * (1.0 - wheel * 0.002)).clamp(DISTANCE.0, DISTANCE.2);
+            let next = self.distance * (1.0 - wheel * 0.002);
+            if wheel > 0.0 && allow_first_person && (self.distance <= DISTANCE.0 + 0.01 || next < DISTANCE.0) {
+                self.distance = DISTANCE.0;
+                self.first_person = true;
+                self.fp_zoom = FIRST_PERSON_ZOOM_RANGE.0;
+                self.pitch = self.pitch.clamp(-1.2, 1.2);
+                self.idle = 0.0;
+            } else {
+                self.distance = next.clamp(DISTANCE.0, DISTANCE.2);
+            }
         }
     }
 
@@ -483,5 +503,34 @@ mod tests {
         play.recenter_behind(Vec3::NEG_X);
         let cam = play.update(0.016, Vec3::ZERO, Vec3::NEG_X, false, None, &world);
         assert!(cam.forward().x < -0.9, "recenter must align camera along Rayman's facing (-X), got {:?}", cam.forward());
+    }
+
+    #[test]
+    fn scroll_zoom_past_min_enters_first_person_and_scroll_out_exits() {
+        let mut play = Play::new(Vec3::X, &Controls::default());
+        assert!(!play.is_first_person());
+        // Scrolling in repeatedly hits minimum 3rd-person distance and jumps into 1st-person.
+        for _ in 0..20 {
+            play.zoom(50.0, true);
+            if play.is_first_person() {
+                break;
+            }
+        }
+        assert!(play.is_first_person(), "scrolling in to maximum zoom must jump to first-person look mode");
+        assert!((play.fp_zoom() - 1.0).abs() < 1e-4, "entering 1st person via scroll starts at 1x zoom");
+        // Scrolling further in zooms telephoto cleanly.
+        play.zoom(100.0, true);
+        assert!(play.fp_zoom() > 1.2);
+        // Scrolling out returns to 1x first, then pops back out to 3rd person.
+        play.zoom(-500.0, true);
+        assert!(play.is_first_person(), "first scroll out from telephoto stops at 1x");
+        assert!((play.fp_zoom() - 1.0).abs() < 1e-4);
+        play.zoom(-50.0, true);
+        assert!(!play.is_first_person(), "scrolling out at 1x returns to third-person orbit camera");
+        // When disallowed (e.g. scripted cutscene / Shock Rocket), scroll stays clamped in 3rd person.
+        for _ in 0..30 {
+            play.zoom(50.0, false);
+        }
+        assert!(!play.is_first_person());
     }
 }

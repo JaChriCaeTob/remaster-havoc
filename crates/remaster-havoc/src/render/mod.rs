@@ -881,7 +881,7 @@ impl Renderer {
             self.water.prepare_bind_group(device, queue, &cam, plane, render_size, &targets.depth, targets.gen, samples);
         }
         if has_solid_mirror {
-            if let Some(group) = self.water.active_bind_group() {
+            if let Some(group) = self.water.active_mirror_bind_group() {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("level planar mirrors"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -892,7 +892,7 @@ impl Renderer {
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &targets.depth,
-                        depth_ops: None,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
                         stencil_ops: None,
                     }),
                     timestamp_writes: None,
@@ -913,7 +913,7 @@ impl Renderer {
                         continue;
                     }
                     if current_cull != Some(d.cull) {
-                        pass.set_pipeline(self.water.pipeline(d.cull, samples));
+                        pass.set_pipeline(self.water.mirror_pipeline(d.cull, samples));
                         current_cull = Some(d.cull);
                     }
                     if current_mat != Some(d.material) {

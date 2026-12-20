@@ -2177,6 +2177,112 @@ impl World {
         Some(target)
     }
 
+    /// True when the active level is the boat battle stage (`Sea_10` — "The Looming Sea").
+    pub fn is_boat_level(&self) -> bool {
+        self.actors.iter().any(|a| a.model.as_deref() == Some("Levelsea_10"))
+            || self.find("PSY_NIN_m_ChangeMap_To_mount_50").is_some()
+    }
+
+    /// Full target score for `Sea_10` ("The Looming Sea", authored as `3600` in
+    /// `Levelsea_10.rule[0]` → `"global".Int_121`).
+    pub fn sea_10_full_score(&self) -> i32 {
+        let par = self
+            .actors
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("global") || a.model.as_deref() == Some("GlobalActorModel"))
+            .and_then(|g| g.mind.as_ref())
+            .and_then(|m| m.vars.get(121))
+            .map(Value::int)
+            .unwrap_or(0);
+        if par > 0 && par < 10_000 { par } else { 3600 }
+    }
+
+    /// Skips the boat level (`Sea_10` — "The Looming Sea") with its full score
+    /// (`+3,600`), restores Rayman's saved HP from `Levelsea_10` (so the ship's
+    /// 100-HP hull bar does not overwrite Rayman's real health), and queues the
+    /// authentic exit transition to `mount_50` ("Snowy Slopes").
+    pub fn skip_sea_10_with_full_score(&mut self) -> Option<String> {
+        if !self.is_boat_level() {
+            return None;
+        }
+        let bonus = self.sea_10_full_score();
+
+        // Restore Rayman's real HP saved in `Levelsea_10` (`Int_42` = current, `Int_43` = max)
+        // before syncing save state, matching `Levelsea_10.rule[8]`.
+        let saved_hp = self
+            .actors
+            .iter()
+            .find(|a| a.model.as_deref() == Some("Levelsea_10"))
+            .and_then(|w| w.mind.as_ref())
+            .and_then(|m| {
+                let cur = m.vars.get(42).map(Value::int).unwrap_or(0);
+                let max = m.vars.get(43).map(Value::int).unwrap_or(0);
+                (cur > 0 && max > 0 && max < 100).then_some((cur, max))
+            });
+        if let Some((cur, max)) = saved_hp {
+            if let Some(g) = self
+                .actors
+                .iter_mut()
+                .find(|a| a.name.eq_ignore_ascii_case("global") || a.model.as_deref() == Some("GlobalActorModel"))
+            {
+                g.hit_points = cur;
+                g.hit_points_max = max;
+                if let Some(mind) = g.mind.as_mut() {
+                    if let Some(v) = mind.vars.get_mut(59) {
+                        *v = Value::Int(cur);
+                    }
+                    if let Some(v) = mind.vars.get_mut(60) {
+                        *v = Value::Int(cur);
+                    }
+                    if let Some(v) = mind.vars.get_mut(61) {
+                        *v = Value::Int(max);
+                    }
+                }
+            }
+            self.game_flow.save.scalars.insert("save current life".to_owned(), cur);
+            self.game_flow.save.scalars.insert("save max life".to_owned(), max);
+        }
+
+        // Add full boat-level score to live Gratificator stage score and save totals.
+        if let Some(grat) = self
+            .actors
+            .iter_mut()
+            .find(|a| a.model.as_deref() == Some("YAM_GenGratificator") || a.name.starts_with("YAM_GenGratificator"))
+        {
+            if let Some(mind) = grat.mind.as_mut() {
+                if let Some(slot) = mind.vars.get_mut(36) {
+                    *slot = Value::Int(slot.int().saturating_add(bonus));
+                }
+            }
+        }
+        let mut live_env: Option<usize> = None;
+        if let Some(g) = self
+            .actors
+            .iter_mut()
+            .find(|a| a.name.eq_ignore_ascii_case("global") || a.model.as_deref() == Some("GlobalActorModel"))
+        {
+            if let Some(mind) = g.mind.as_mut() {
+                let env_num = mind.vars.get(123).map_or(0, Value::int);
+                if (1..=9).contains(&env_num) {
+                    live_env = Some(env_num as usize);
+                }
+                if let Some(slot) = mind.vars.get_mut(125) {
+                    *slot = Value::Int(slot.int().saturating_add(bonus));
+                }
+            }
+        }
+        let env_idx = live_env.unwrap_or(7);
+        self.game_flow.save.scores[env_idx] = self.game_flow.save.scores[env_idx].saturating_add(bonus);
+        let sum_scores: i32 = self.game_flow.save.scores[1..=9].iter().sum();
+        self.game_flow.save.scores[0] = self.game_flow.save.scores[0].saturating_add(bonus).max(sum_scores);
+        self.sync_live_progress_to_save();
+        self.game_flow.save.dirty = true;
+
+        let target = "mount_50".to_string();
+        self.game_flow.pending_map = Some(target.clone());
+        Some(target)
+    }
+
     /// Which input actions are validated, from what the player holds, and
     /// where the stick is.
     fn read_input(&mut self, dt: f32) {

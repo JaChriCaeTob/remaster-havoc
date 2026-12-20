@@ -94,13 +94,16 @@ struct Reflection {
 pub struct Water {
     layout: wgpu::BindGroupLayout,
     layout_1x: wgpu::BindGroupLayout,
+    mirror_layout: wgpu::BindGroupLayout,
     pipelines: HashMap<(bool, u32), wgpu::RenderPipeline>,
+    mirror_pipelines: HashMap<(bool, u32), wgpu::RenderPipeline>,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     ripples: Ripples,
     reflection: Option<Reflection>,
     refl_gen: u64,
     cached_bg: Option<(u64, u64, usize, u32, wgpu::BindGroup)>,
+    cached_mirror_bg: Option<(u64, wgpu::BindGroup)>,
     /// Whether the reflection target holds this frame's reflection.
     reflected: bool,
     format: wgpu::TextureFormat,
@@ -143,6 +146,24 @@ impl Water {
         };
         let layout = make_layout("water", true);
         let layout_1x = make_layout("water 1x", false);
+        let mirror_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("solid mirror"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: fragment,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: fragment,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 4, visibility: fragment, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        });
         let src_wgsl = include_str!("water.wgsl");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("water"), source: wgpu::ShaderSource::Wgsl(src_wgsl.into()) });
         let src_wgsl_1x = src_wgsl
@@ -159,8 +180,14 @@ impl Water {
             bind_group_layouts: &[Some(camera_layout), Some(material_layout), Some(&layout_1x)],
             immediate_size: 0,
         });
+        let mirror_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("solid mirror"),
+            bind_group_layouts: &[Some(camera_layout), Some(material_layout), Some(&mirror_layout)],
+            immediate_size: 0,
+        });
         let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2, 3 => Float32x2, 4 => Float32x2, 5 => Float32x4, 6 => Float32x3];
         let mut pipelines = HashMap::new();
+        let mut mirror_pipelines = HashMap::new();
         for samples in [1, SAMPLES] {
             let (sh, pl) = if samples == 1 { (&shader_1x, &pipeline_layout_1x) } else { (&shader, &pipeline_layout) };
             for cull in [false, true] {
@@ -201,6 +228,44 @@ impl Water {
                     cache: None,
                 });
                 pipelines.insert((cull, samples), pipeline);
+
+                let mirror_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(if samples == 1 { "solid mirror 1x" } else { "solid mirror" }),
+                    layout: Some(&mirror_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<Vertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &attributes,
+                        })],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: super::level::FRONT_FACE,
+                        cull_mode: cull.then_some(wgpu::Face::Back),
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_solid_mirror"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                });
+                mirror_pipelines.insert((cull, samples), mirror_pipeline);
             }
         }
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -215,11 +280,30 @@ impl Water {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Water { layout, layout_1x, pipelines, uniform, sampler, ripples: Ripples::new(device), reflection: None, refl_gen: 0, cached_bg: None, reflected: false, format }
+        Water {
+            layout,
+            layout_1x,
+            mirror_layout,
+            pipelines,
+            mirror_pipelines,
+            uniform,
+            sampler,
+            ripples: Ripples::new(device),
+            reflection: None,
+            refl_gen: 0,
+            cached_bg: None,
+            cached_mirror_bg: None,
+            reflected: false,
+            format,
+        }
     }
 
     pub fn pipeline(&self, cull: bool, samples: u32) -> &wgpu::RenderPipeline {
         &self.pipelines[&(cull, samples)]
+    }
+
+    pub fn mirror_pipeline(&self, cull: bool, samples: u32) -> &wgpu::RenderPipeline {
+        &self.mirror_pipelines[&(cull, samples)]
     }
 
     /// Steps the ripples by the frame's time and applies its drops.
@@ -319,10 +403,27 @@ impl Water {
             });
             self.cached_bg = Some((key.0, key.1, key.2, key.3, bg));
         }
+        if self.cached_mirror_bg.as_ref().is_none_or(|(rg, _)| *rg != self.refl_gen) {
+            let reflection = &self.reflection.as_ref().unwrap().resolved;
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("solid mirror"),
+                layout: &self.mirror_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(reflection) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            });
+            self.cached_mirror_bg = Some((self.refl_gen, bg));
+        }
     }
 
     pub fn active_bind_group(&self) -> Option<&wgpu::BindGroup> {
         self.cached_bg.as_ref().map(|(_, _, _, _, bg)| bg)
+    }
+
+    pub fn active_mirror_bind_group(&self) -> Option<&wgpu::BindGroup> {
+        self.cached_mirror_bg.as_ref().map(|(_, bg)| bg)
     }
 }
 

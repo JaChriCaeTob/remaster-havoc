@@ -800,6 +800,33 @@ fn fog_tint(world: vec3<f32>) -> vec3<f32> {
     return base_rgb;
 }
 
+// Opaque depth-writing fragment entry point for solid polished planar mirrors
+// (`Flash_30` mirror floors & walls: `portal && waves == 0.0`). Does not read
+// `scene_depth` or `ripples`, allowing `depth_write_enabled = true` so DLSS
+// motion vectors, Bokeh DoF auto-focus, godrays, and particles receive true
+// floor/wall depth, and never multiplies by `edge_mask` (CPA's `blend_weights = 0.3`
+// on `Ipo2` mirrors means 30% stone tile over 70% reflection, not 70% void!).
+@fragment
+fn fs_solid_mirror(in: VertexOut) -> @location(0) vec4<f32> {
+    let t = camera.time.x;
+    let dpx = dpdx(in.world);
+    let dpy = dpdy(in.world);
+    var n_geo = normalize(cross(dpx, dpy));
+    let view = normalize(camera.eye.xyz - in.world);
+    if (dot(n_geo, view) < 0.0) {
+        n_geo = -n_geo;
+    }
+    var n_smooth = n_geo;
+    if (dot(in.normal, in.normal) > 0.001) {
+        n_smooth = normalize(in.normal);
+        if (dot(n_smooth, view) < 0.0) {
+            n_smooth = -n_smooth;
+        }
+    }
+    let screen_uv = in.clip.xy / water.screen.xy;
+    return shade_mirror_portal(in, t, n_smooth, view, screen_uv);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let t = camera.time.x;
@@ -830,12 +857,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Gate vertical mirrors & waterfalls BEFORE `flowing_slope` + `ripple_field`
-    // so mirrors and waterfalls never waste 8× `noised` + 5 ripple fetches.
-    let edge_mask = smoothstep(0.01, 0.96, in.weights.x);
-    if (edge_mask <= 0.002) {
-        discard;
-    }
+    // Gate solid polished planar mirrors, vertical mirrors & waterfalls BEFORE
+    // `flowing_slope` + `ripple_field` so they never waste 8× `noised` + 5 ripple fetches.
     let screen_uv = in.clip.xy / water.screen.xy;
     var n_smooth = n_geo;
     if (dot(in.normal, in.normal) > 0.001) {
@@ -843,6 +866,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if (dot(n_smooth, view) < 0.0) {
             n_smooth = -n_smooth;
         }
+    }
+    // Solid polished temple mirrors (`Flash_30` mirror floors & walls: `portal && waves == 0.0`):
+    // always 100% opaque regardless of horizontal vs vertical orientation or `in.weights.x`.
+    if (material.water2.w <= 0.5 && material.water2.y <= 0.5 && material.water2.z > 0.5 && material.water2.x < 0.01) {
+        return shade_mirror_portal(in, t, n_smooth, view, screen_uv);
+    }
+    let edge_mask = smoothstep(0.01, 0.96, in.weights.x);
+    if (edge_mask <= 0.002) {
+        discard;
     }
     // Vertical magic mirror portal (`Swamp_60` Bégoniax's mirror): live planar reflection
     // + liquid-glass ripples instead of falling waterfall streaks.
