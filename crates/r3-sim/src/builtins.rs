@@ -337,6 +337,22 @@ impl World {
                             local.y
                         } else if name.contains("DistanceZ") {
                             local.z
+                        } else if name == "DistanceToPerso"
+                            && Some(other) == self.main_actor
+                            && self.actors[other].model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("Mic_mSnowSurf"))
+                            && self.actors[me].model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("NIK_mPickup"))
+                        {
+                            // Widen standalone gem pickup envelope (e.g. green gems) during
+                            // `mount_4x` high-speed snowboarding where the tight behind-the-back
+                            // camera makes depth hard to judge; sweep from `prev_transform` so
+                            // 32 u/s motion never skips past a gem between ticks.
+                            let a = self.actors[other].prev_transform.w_axis.truncate();
+                            let b = self.actors[other].position();
+                            let ab = b - a;
+                            let len_sq = ab.length_squared();
+                            let t = if len_sq > 1e-6 { (self.actors[me].position() - a).dot(ab).clamp(0.0, len_sq) / len_sq } else { 1.0 };
+                            let seg_d = self.actors[me].position().distance(a + ab * t);
+                            (seg_d - 2.4).max(0.0)
                         } else {
                             d.length()
                         };
@@ -824,13 +840,19 @@ impl World {
             }
             // the engine (0x50ab40) also stops the character: its speed is
             // zeroed and dynamics are suppressed for the tick so gravity or
-            // collision push-back doesn't fight a scripted path
+            // collision push-back doesn't fight a scripted path.
+            // `FixePositionPersoWithInterpol` preserves existing momentum on
+            // small positional constraints (<= 1.5u, e.g. `Mic_mSnowSurf.rule[6]`
+            // centering onto the snow trough right before `ProposeSpeedY(-32)`).
             "FixePositionPerso" | "FixePositionPersoWithInterpol" => {
                 if let Some(a) = self.arg_actor(&args, 0) {
                     let prev_pos = self.actors[a].position();
                     let new_pos = arg(1).vector();
+                    let moved_sq = prev_pos.distance_squared(new_pos);
                     self.actors[a].set_position(new_pos);
-                    self.actors[a].speed = Vec3::ZERO;
+                    if name == "FixePositionPerso" || moved_sq > 2.25 {
+                        self.actors[a].speed = Vec3::ZERO;
+                    }
                     self.actors[a].position_fixed = true;
                     // Clear stale wall/ceiling/ground contacts on large teleports
                     // (> 1.5u) so post-crash/post-cutscene transitions (e.g.
@@ -839,7 +861,6 @@ impl World {
                     // Preserve contacts on small snaps (<= 1.5u) used by ladder
                     // climbs/mantles (`FixePositionPerso`) and snowboard ground
                     // snaps (`FixePositionPersoWithInterpol`).
-                    let moved_sq = prev_pos.distance_squared(new_pos);
                     if moved_sq > 2.25 {
                         self.actors[a].motion.report.wall = None;
                         self.actors[a].motion.report.ceiling = None;

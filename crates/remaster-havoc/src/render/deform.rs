@@ -1,16 +1,17 @@
 //! Interactive snow, sand, and mud heightfield deformation (`deform.wgsl`).
 //!
-//! Maintains a sliding 256×256 `Rgba16Float` world-space window anchored around
+//! Maintains a sliding 512×512 `Rgba16Float` world-space window anchored around
 //! Rayman (or the camera in fly mode) covering `FIELD_SPAN × FIELD_SPAN` units
-//! (~12.5 cm/texel). Only dispatched in levels that actually contain deformable
-//! snow/sand/mud surfaces; zero GPU cost everywhere else.
+//! (~18.75 cm/texel over `±48u`) so rolling snowballs carve visible trenches far
+//! ahead up the slope. Only dispatched in levels that actually contain deformable
+//! snow surfaces; zero GPU cost everywhere else.
 
 use egui_wgpu::wgpu;
 use glam::Vec2;
 
-pub const FIELD_TEXELS: u32 = 256;
-pub const FIELD_SPAN: f32 = 32.0;
-pub const MAX_STAMPS: usize = 16;
+pub const FIELD_TEXELS: u32 = 512;
+pub const FIELD_SPAN: f32 = 96.0;
+pub const MAX_STAMPS: usize = 32;
 
 /// One footprint / contact stamp in world XY.
 #[derive(Debug, Clone, Copy)]
@@ -242,7 +243,7 @@ mod tests {
 
     #[test]
     fn deform_uniform_layouts_match_wgsl() {
-        assert_eq!(std::mem::size_of::<DeformStepUniform>(), 16 + 16 + 16 * 16);
+        assert_eq!(std::mem::size_of::<DeformStepUniform>(), 16 + 16 + MAX_STAMPS * 16);
         assert_eq!(std::mem::size_of::<DeformInfoUniform>(), 16);
     }
 }

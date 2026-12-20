@@ -5083,6 +5083,296 @@ fn flash_10_secret_switch_opens_secret_door_on_charged_fist() {
     );
 }
 
+#[test]
+fn angled_climbing_hugs_slanted_and_overhanging_walls_globally() {
+    let Some(dir) = data() else { return };
+    use r3_data::level::collision::flags as surface;
+
+    // Test three distinct angled climbable walls across the game:
+    // - `mount_50`: slanted climbing wall (`n.z` up to ~0.463)
+    // - `wood_19`: ~35°-slanted climbable mesh (`n.z` up to ~0.581)
+    // - `tower_10`: overhanging climbable mesh (`n.z` down to ~-0.247)
+    let cases = [
+        ("mount_50", 0.14f32, 0.50f32),
+        ("wood_19", 0.40f32, 0.65f32),
+        ("tower_10", -0.35f32, -0.10f32),
+    ];
+
+    for (lvl_name, min_nz, max_nz) in cases {
+        let level = Level::load(&dir, lvl_name).unwrap();
+        let ai = Arc::new(Ai::read(&level).unwrap());
+        let chars = Characters::read(&level).unwrap();
+        let mut w = World::new(&level, ai.clone(), &chars);
+        let ray = w.main_actor.unwrap();
+
+        // Pick a real angled `CLIMBABLE_WALL` triangle from the level collision mesh.
+        let col_data = r3_data::level::collision::Collision::read(&level).unwrap();
+        let mut target_tri: Option<(glam::Vec3, glam::Vec3)> = None;
+        let mut best_area = 0.0f32;
+        for inst in &col_data.instances {
+            let Some(cmesh) = col_data.meshes.get(&inst.mesh) else { continue };
+            let m = glam::Mat4::from_cols_array_2d(&inst.transform);
+            for group in &cmesh.triangles {
+                let Some(mat) = group.material.and_then(|p| col_data.materials.get(&p)) else { continue };
+                if mat.flags() & surface::CLIMBABLE_WALL == 0 {
+                    continue;
+                }
+                for tri in &group.triangles {
+                    let a = m.transform_point3(glam::Vec3::from_array(cmesh.vertices[tri[0] as usize]));
+                    let b = m.transform_point3(glam::Vec3::from_array(cmesh.vertices[tri[1] as usize]));
+                    let c = m.transform_point3(glam::Vec3::from_array(cmesh.vertices[tri[2] as usize]));
+                    let cr = (b - a).cross(c - a);
+                    let len = cr.length();
+                    if len < 1e-4 {
+                        continue;
+                    }
+                    let normal = cr / len;
+                    if normal.z < min_nz || normal.z > max_nz {
+                        continue;
+                    }
+                    let area = len * 0.5;
+                    if area > best_area {
+                        best_area = area;
+                        target_tri = Some(((a + b + c) / 3.0, normal));
+                    }
+                }
+            }
+        }
+        let (tri_c, tri_n) = target_tri.unwrap_or_else(|| panic!("{lvl_name}: no angled CLIMBABLE_WALL tri in [{min_nz}, {max_nz}]"));
+        let tangent_up = (glam::Vec3::Z - tri_n * glam::Vec3::Z.dot(tri_n)).normalize();
+        // Wait for any level-start arrival script (`ODA_GenArrival`) to release Rayman,
+        // or step a few ticks so initial setup finishes cleanly.
+        for a in &mut w.actors {
+            if a.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("ODA_GenArrival")) {
+                a.active = false;
+            }
+        }
+        for _ in 0..10 {
+            w.step(1.0 / 60.0);
+        }
+        // Start slightly below triangle center, pressed onto the climbable face in `rule[69]`.
+        let start_pos = tri_c - tangent_up * 0.6 + tri_n * 0.42;
+        let ray_model = w.actors[ray].mind.as_ref().unwrap().model;
+        let r69 = ai.model(ray_model).unwrap().rules[69].at;
+        w.actors[ray].set_position(start_pos);
+        w.actors[ray].prev_transform = w.actors[ray].transform;
+        w.actors[ray].speed = glam::Vec3::ZERO;
+        w.actors[ray].face(-tri_n);
+        if let Some(m) = w.actors[ray].mind.as_mut() {
+            m.rule = Some(r69);
+            m.reflex = None;
+            m.vars[111] = r3_sim::Value::Bool(false); // Boolean_111: allow free climb
+        }
+        w.actors[ray].motion.overrides.set_flag(r3_sim::dynamics::mech::GRAVITY, false);
+        w.actors[ray].motion.overrides.set_flag(r3_sim::dynamics::mech::CLIMBING, true);
+        w.actors[ray].motion.overrides.set_flag(r3_sim::dynamics::mech::COLLISION, true);
+        let horiz_n = glam::Vec3::new(tri_n.x, tri_n.y, 0.0).normalize();
+        // Horizontal direction of the slant as you climb upward:
+        // positive `n.z` leans back (`-horiz_n`), negative overhang leans out (`+horiz_n`).
+        let expected_horiz_dir = glam::Vec3::new(tangent_up.x, tangent_up.y, 0.0).normalize();
+
+        let p0 = w.actors[ray].position();
+        let mut max_normal_gap = 0.0f32;
+        for _ in 0..25 {
+            w.input.stick = [0.0, 1.0];
+            w.sync_camera(w.actors[ray].position() + horiz_n * 6.0, -horiz_n);
+            w.step(1.0 / 60.0);
+            let dp = w.actors[ray].position() - tri_c;
+            max_normal_gap = max_normal_gap.max(dp.dot(tri_n).abs());
+        }
+        let p1 = w.actors[ray].position();
+        let delta = p1 - p0;
+        let horiz_prog = glam::Vec3::new(delta.x, delta.y, 0.0).dot(expected_horiz_dir);
+        assert!(
+            delta.z > 0.25 && horiz_prog > 0.05 && max_normal_gap < 1.35,
+            "{lvl_name}: angled climb (n={tri_n:.2?}) must follow 3D tangent (dz={:.2}, horiz_prog={:.2}, max_gap={:.2}, rule={})",
+            delta.z,
+            horiz_prog,
+            max_normal_gap,
+            w.describe(ray)
+        );
+    }
+}
+
+#[test]
+fn mount_4x_trough_rule6_unstick_and_widened_gem_pickup() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "mount_4x").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai.clone(), &chars);
+
+    // Let `ODA_GenArrival` release `StdCamer`, then mount the `mount_4x` snowboard (`Mic_mSnowSurf`)
+    // and let it reach riding `rule[5]`.
+    let ray = w.main_actor.unwrap();
+    let surf = w
+        .actors
+        .iter()
+        .position(|a| a.model.as_deref() == Some("Mic_mSnowSurf"))
+        .expect("mount_4x Mic_mSnowSurf snowboard actor");
+    for a in &mut w.actors {
+        if a.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("ODA_GenArrival")) {
+            a.active = false;
+        }
+    }
+    for _ in 0..40 {
+        w.step(1.0 / 60.0);
+    }
+    let bpos = w.actors[surf].position();
+    w.actors[ray].set_position(bpos);
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    for _ in 0..480 {
+        w.step(1.0 / 60.0);
+        if w.describe(surf).contains("rule[5]") && w.main_actor == Some(surf) {
+            break;
+        }
+    }
+    assert_eq!(w.main_actor, Some(surf), "Mic_mSnowSurf must become main actor in mount_4x");
+
+    // 1. Place `Mic_mSnowSurf` right at the exact trough spot `(1034.28, -243.27, -253.21)`
+    //    in `Mic_mSnowSurf.rule[6]` where `FixePositionPersoWithInterpol` + `ProposeSpeedY`
+    //    previously deadlocked Rayman motionless forever.
+    let surf_model = w.actors[surf].mind.as_ref().unwrap().model;
+    let r6 = ai.model(surf_model).unwrap().rules[6].at;
+    let start_pos = glam::Vec3::new(1034.28, -243.27, -253.21);
+    w.actors[surf].set_position(start_pos);
+    w.actors[surf].prev_transform = w.actors[surf].transform;
+    if let Some(m) = w.actors[surf].mind.as_mut() {
+        m.rule = Some(r6);
+        m.vars[10] = r3_sim::Value::Float(-24.0);
+        m.vars[23] = r3_sim::Value::Float(1.0);
+        // Set `Vector_9` (track tangent along the trough at `(1034,-243,-253)` -> `+X`).
+        m.vars[9] = r3_sim::Value::Vector(glam::Vec3::X);
+    }
+    if let Some(cam) = w.find("StdCamer") {
+        let cam_pos = start_pos + glam::Vec3::new(-4.0, 0.0, 2.0);
+        w.actors[cam].set_position(cam_pos);
+        w.actors[cam].face(glam::Vec3::X);
+        w.camera.position = cam_pos;
+        w.camera.target = start_pos + glam::Vec3::new(4.0, 0.0, 1.0);
+    }
+    // Hands-off (`stick = [0, 0]`): in the curving half-pipe `Float_23` throttles to 0.2
+    // (~6.4 u/s) unless the player leans into the turn, so 180 ticks (3s) travels ~18-20u
+    // instead of stalling dead at 0.00u as before.
+    for _ in 0..180 {
+        w.step(1.0 / 60.0);
+    }
+    let end_pos = w.actors[surf].position();
+    let traveled = end_pos.distance(start_pos);
+    assert!(
+        traveled > 15.0,
+        "Mic_mSnowSurf.rule[6] must glide smoothly through the snow trough instead of stalling at (1034,-243,-253) (traveled={traveled:.2}, end={end_pos:.2?}, state={})",
+        w.describe(surf)
+    );
+
+    // 2. Widened gem collection hitbox in `mount_4x`:
+    //    Switch back to `rule[5]` (regular riding, not `rule[6]`'s trough snap) and place
+    //    `Mic_mSnowSurf` 3.8u laterally from an active CheapList gem (beyond original 2.0u).
+    let r5 = ai.model(surf_model).unwrap().rules[5].at;
+    w.actors[surf].mind.as_mut().unwrap().rule = Some(r5);
+    let list_idx = w
+        .cheap_lists
+        .iter()
+        .position(|l| l.items.iter().any(|it| it.active))
+        .expect("mount_4x must have active CheapList gems");
+    let gem_idx = w.cheap_lists[list_idx].items.iter().position(|it| it.active).unwrap();
+    let gem_pos = w.cheap_lists[list_idx].items[gem_idx].position;
+    w.actors[surf].set_position(gem_pos + glam::Vec3::new(0.0, 3.8, 0.0));
+    w.actors[surf].prev_transform = w.actors[surf].transform;
+    w.actors[surf].speed = glam::Vec3::ZERO;
+    for _ in 0..10 {
+        w.step(1.0 / 60.0);
+        if !w.cheap_lists[list_idx].items[gem_idx].active {
+            break;
+        }
+    }
+    assert!(
+        !w.cheap_lists[list_idx].items[gem_idx].active,
+        "mount_4x CheapList gem at 3.8u lateral offset must be collected with widened hitbox"
+    );
+
+    // 3. Standalone `Mic_pickup_green` (`NIK_mPickup`) at 3.8u offset must also collect cleanly.
+    if let Some(green) = w.find("Mic_pickup_green") {
+        let gp = w.actors[green].position();
+        w.actors[surf].set_position(gp + glam::Vec3::new(0.0, 3.8, 0.0));
+        w.actors[surf].prev_transform = w.actors[surf].transform;
+        w.actors[surf].speed = glam::Vec3::ZERO;
+        for _ in 0..10 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(
+            w.describe(green).contains("rule[8]") || (w.actors[green].custom_bits & (1u64 << 32)) != 0,
+            "mount_4x Mic_pickup_green at 3.8u offset must be collected (desc={})",
+            w.describe(green)
+        );
+    }
+}
+
+#[test]
+fn mount_50_courtyard_enemies_spawn_and_sequence_cannot_stall() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "mount_50").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai.clone(), &chars);
+
+    let seq = w.find("PSY_SequenceMount50_I1").expect("PSY_SequenceMount50_I1");
+    let ray = w.main_actor.unwrap();
+    let courtyard_wave1 = [
+        "PSY_YAM_M_CagouSnipeBase_endword01",
+        "PSY_YAM_M_CagouSnipeBase_96",
+        "PSY_LAU_mCagArtilleur_I1_dogdick",
+        "PSY_LAU_mCagArtilleur_dogdik2",
+        "PSY_YAM_mBombarde_01",
+    ];
+
+    // Step 1 second so `PSY_SequenceMount50.rule[0]` hides all courtyard enemies.
+    for _ in 0..60 {
+        w.step(1.0 / 60.0);
+    }
+    for name in courtyard_wave1 {
+        let id = w.find(name).unwrap();
+        assert!(!w.actors[id].visible(), "{name} starts hidden by PSY_SequenceMount50.rule[0]");
+    }
+
+    // 1. Verify `rule[13]` (waiting on `ShowBossFly`) never stalls once TwinBF is dead (`bit 34`).
+    let seq_model = w.actors[seq].mind.as_ref().unwrap().model;
+    let r13 = ai.model(seq_model).unwrap().rules[13].at;
+    w.actors[seq].mind.as_mut().unwrap().rule = Some(r13);
+    let t1 = w.find("PSY_SET_mTwinBF_I1").unwrap();
+    w.actors[t1].custom_bits |= 1u64 << 33;
+    w.step(1.0 / 60.0);
+    assert!(
+        w.describe(seq).contains("rule[5]"),
+        "PSY_SequenceMount50.rule[13] must advance to rule[5] once TwinBF is dead/fighting (got {})",
+        w.describe(seq)
+    );
+
+    // 2. Verify entering the courtyard (`155, 215, 150`, inside `AHO_mGenSoundFightMulti_10Sn01`)
+    //    while `mongolfiere` is still alive immediately unhides all 5 Wave-1 courtyard enemies
+    //    and advances `PSY_SequenceMount50` to `rule[12]`.
+    let r7 = ai.model(seq_model).unwrap().rules[7].at;
+    w.actors[seq].mind.as_mut().unwrap().rule = Some(r7);
+    w.actors[ray].set_position(glam::Vec3::new(155.0, 215.0, 150.0));
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    for _ in 0..10 {
+        w.step(1.0 / 60.0);
+    }
+    assert!(
+        w.describe(seq).contains("rule[12]"),
+        "entering mount_50 courtyard must advance PSY_SequenceMount50 to rule[12] (got {})",
+        w.describe(seq)
+    );
+    for name in courtyard_wave1 {
+        let id = w.find(name).unwrap();
+        assert!(
+            w.actors[id].visible() && (w.actors[id].custom_bits & (1u64 << 16)) == 0,
+            "{name} must be visible and awake when Rayman enters the mount_50 courtyard"
+        );
+    }
+}
+
+
 
 
 

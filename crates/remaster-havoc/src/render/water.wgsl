@@ -49,6 +49,18 @@ struct Water {
 @group(2) @binding(2) var reflection: texture_2d<f32>;
 @group(2) @binding(3) var ripple_field: texture_2d<f32>;
 @group(2) @binding(4) var linear_clamp: sampler;
+@group(2) @binding(5) var scene_color: texture_2d<f32>;
+
+// Farthest reverse-Z sample at pixel `px` (handles 4x MSAA and 1x DLSS identically).
+fn load_scene_depth(px: vec2<i32>) -> f32 {
+    let dims = vec2<i32>(water.screen.xy);
+    let cpx = clamp(px, vec2<i32>(0), dims - vec2<i32>(1));
+    var d = textureLoad(scene_depth, cpx, 0);
+    for (var i = 1; i < 4; i++) {
+        d = min(d, textureLoad(scene_depth, cpx, i));
+    }
+    return d;
+}
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -856,11 +868,184 @@ fn glacier_cracks(p: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(f2 - f1, id);
 }
 
-// Solid translucent alpine glacier ice (`mount_50` frozen river & icefall cascade):
-// - Real ice IOR 1.31 3-layer parallax-refracted internal stress fractures & deep rifts
+// Procedural 3D parallax-refracted inclusions embedded inside flat glacier ice sheets
+// (`mount_50` frozen river & `mount_4x` glacier tunnel):
+// - Sparse, organic frozen alpine fish (trout, golden perch, sapphire ice-fish, Arctic char)
+// - Lake Baikal-style stacked frozen air-bubble columns suspended at multiple depths
+// Returns `(rgb, alpha)`.
+fn glacier_frozen_fish(ice_p: vec2<f32>, parallax_dir: vec2<f32>) -> vec4<f32> {
+    let cell_s = 4.6;
+    // Base parallax shift places inclusions ~0.44u underneath the ice surface
+    // (below surface fractures so cracks visibly pass over them as the camera moves).
+    let base_p = ice_p + parallax_dir * 0.44;
+    let cell_f = base_p / cell_s;
+    let cid = vec2<i32>(floor(cell_f));
+    let h0 = pcg(bitcast<u32>(cid.x) * 374761393u ^ pcg(bitcast<u32>(cid.y) * 668265263u + 0x27d4eb2du));
+    let roll = h0 & 255u;
+    let h1 = pcg(h0 ^ 0x9e3779b9u);
+    let h2 = pcg(h1 ^ 0x85ebca6bu);
+
+    // ~24% of cells hold a stacked Lake Baikal-style frozen trapped-air bubble column at 3 depths.
+    if (roll >= 104u && roll < 166u) {
+        let jitter = vec2<f32>(
+            f32((h0 >> 8u) & 255u) / 255.0,
+            f32((h0 >> 16u) & 255u) / 255.0,
+        ) * 0.44 + vec2<f32>(0.28);
+        let center = (vec2<f32>(cid) + jitter) * cell_s;
+        var b_alpha = 0.0;
+        var b_col = vec3<f32>(0.0);
+        // Three vertically stacked frozen gas pockets at increasing depth inside the slab
+        for (var k = 0; k < 3; k = k + 1) {
+            let kf = f32(k);
+            let kh = pcg(h1 + u32(k) * 0x45d9f3bu);
+            let wob = vec2<f32>(
+                f32(kh & 255u) / 255.0 - 0.5,
+                f32((kh >> 8u) & 255u) / 255.0 - 0.5,
+            ) * 0.34;
+            let depth_k = 0.22 + kf * 0.26;
+            let bp = (ice_p + parallax_dir * depth_k) - (center + wob);
+            let rad = (0.14 + 0.14 * (f32((kh >> 16u) & 255u) / 255.0)) * (1.0 - kf * 0.18);
+            let dist = length(bp);
+            let disc = 1.0 - smoothstep(rad * 0.55, rad, dist);
+            let rim = smoothstep(rad * 0.45, rad * 0.85, dist) * (1.0 - smoothstep(rad * 0.85, rad * 1.12, dist));
+            let layer_a = (disc * 0.48 + rim * 0.52) * (0.78 - kf * 0.18);
+            let tint_k = mix(vec3<f32>(0.90, 0.97, 1.00), vec3<f32>(0.42, 0.82, 0.96), kf * 0.42);
+            b_col += tint_k * layer_a;
+            b_alpha = max(b_alpha, layer_a);
+        }
+        return vec4<f32>(b_col / max(b_alpha, 0.001), clamp(b_alpha, 0.0, 0.72));
+    }
+
+    // ~40% of cells hold a frozen alpine fish; the rest stay clear crystal glacier ice.
+    if (roll >= 104u) {
+        return vec4<f32>(0.0);
+    }
+
+    // Keep fish center well inside cell [0.33..0.67] so fish silhouettes never touch cell borders.
+    let jitter = vec2<f32>(
+        f32((h0 >> 8u) & 255u) / 255.0,
+        f32((h0 >> 16u) & 255u) / 255.0,
+    ) * 0.34 + vec2<f32>(0.33);
+    let center = (vec2<f32>(cid) + jitter) * cell_s;
+    // Slight per-fish extra depth variation (±0.14u) for multi-depth frozen layering.
+    let depth_var = (f32((h0 >> 24u) & 255u) / 255.0 - 0.5) * 0.28;
+    let q = (base_p + parallax_dir * depth_var) - center;
+
+    // Random 360° swim direction + varied length (0.88..1.46u) + natural S-curve swim posture.
+    let ang = f32(h1 & 1023u) / 1023.0 * 6.283185;
+    let ca = cos(ang);
+    let sa = sin(ang);
+    let sc = 0.88 + f32((h1 >> 10u) & 255u) / 255.0 * 0.58;
+    let rot = vec2<f32>(q.x * ca + q.y * sa, -q.x * sa + q.y * ca) / sc;
+    if (dot(rot, rot) > 0.74) {
+        return vec4<f32>(0.0);
+    }
+    let bend = (f32((h1 >> 18u) & 255u) / 255.0 - 0.5) * 0.34;
+    let lx = rot.x;
+    let ly = rot.y - bend * lx * (lx + 0.16);
+    let aly = abs(ly);
+
+    // 1. Sleek fusiform alpine trout body (`lx in [-0.46..+0.50]`, streamlined shoulders & narrow peduncle).
+    let u = clamp((lx + 0.46) / 0.96, 0.0, 1.0);
+    let body_w = 0.175 * pow(max(sin(u * 3.14159265), 0.0), 0.72) * (0.56 + 0.70 * smoothstep(0.0, 0.72, u));
+    let in_x = smoothstep(-0.48, -0.43, lx) * (1.0 - smoothstep(0.48, 0.52, lx));
+    let body_mask = (1.0 - smoothstep(body_w - 0.018, body_w + 0.018, aly)) * in_x;
+
+    // 2. Classic forked V-notch caudal (tail) fin (`lx in [-0.78..-0.42]`).
+    let tv = clamp((-0.42 - lx) / 0.35, 0.0, 1.0);
+    let tail_outer = 0.036 + tv * 0.215;
+    let tail_notch = max(0.0, (tv - 0.34) * 0.28);
+    let tail_x = smoothstep(-0.78, -0.72, lx) * (1.0 - smoothstep(-0.44, -0.39, lx));
+    let tail_mask = tail_x
+        * (1.0 - smoothstep(tail_outer - 0.018, tail_outer + 0.018, aly))
+        * smoothstep(tail_notch - 0.022, tail_notch + 0.022, aly);
+
+    // 3. Swept-back pectoral side fins (`lx in [-0.08..+0.20]`) for crisp natural silhouette.
+    let pv = clamp((0.20 - lx) / 0.28, 0.0, 1.0);
+    let pec_outer = body_w + sin(pv * 3.14159265) * 0.165 * (0.45 + 0.55 * pv);
+    let pec_inner = max(body_w - 0.025, 0.05);
+    let pec_x = smoothstep(-0.09, -0.04, lx) * (1.0 - smoothstep(0.17, 0.22, lx));
+    let pec_mask = pec_x
+        * (1.0 - smoothstep(pec_outer - 0.018, pec_outer + 0.018, aly))
+        * smoothstep(pec_inner - 0.022, pec_inner + 0.022, aly);
+
+    let fin_mask = clamp(max(tail_mask, pec_mask) * (1.0 - body_mask * 0.85), 0.0, 1.0);
+    let sil = clamp(max(body_mask, fin_mask), 0.0, 1.0);
+
+    // Delicate frosty trapped-air halo hugging the frozen fish outline.
+    let halo_w = body_w + 0.048;
+    let halo_body = (1.0 - smoothstep(halo_w - 0.025, halo_w + 0.035, aly)) * smoothstep(-0.52, -0.43, lx) * (1.0 - smoothstep(0.50, 0.57, lx));
+    let frost_rim = clamp(halo_body - body_mask, 0.0, 1.0) * 0.30;
+    if (sil <= 0.004 && frost_rim <= 0.004) {
+        return vec4<f32>(0.0);
+    }
+
+    // 3D cylindrical dorsal rounding + subtle diamond scales + dorsal spine highlight.
+    let r_norm = clamp(aly / max(body_w, 0.04), 0.0, 1.0);
+    let dome = sqrt(max(1.0 - r_norm * r_norm, 0.0));
+    let spine = exp(-r_norm * r_norm * 7.5);
+    let scales = 0.94 + 0.06 * sin(lx * 44.0 + sin(ly * 38.0));
+
+    // Alpine species palettes so frozen fish feel varied and natural.
+    let species = (h2 & 3u);
+    var back_col = vec3<f32>(0.11, 0.42, 0.52);
+    var flank_col = vec3<f32>(0.64, 0.84, 0.90);
+    var fin_col = vec3<f32>(0.92, 0.46, 0.30);
+    var stripe = 0.0;
+    if (species == 1u) {
+        // Golden alpine perch with subtle tiger bars & warm amber fins
+        back_col = vec3<f32>(0.14, 0.46, 0.38);
+        flank_col = vec3<f32>(0.88, 0.74, 0.36);
+        fin_col = vec3<f32>(0.90, 0.52, 0.22);
+        stripe = smoothstep(0.35, 0.85, sin(lx * 30.0)) * smoothstep(0.15, 0.80, u) * (1.0 - smoothstep(0.75, 0.92, u)) * 0.28;
+    } else if (species == 2u) {
+        // Sapphire glacier ice-fish: cobalt dorsal ridge & silvery-cyan flanks
+        back_col = vec3<f32>(0.15, 0.34, 0.78);
+        flank_col = vec3<f32>(0.76, 0.92, 1.00);
+        fin_col = vec3<f32>(0.46, 0.84, 0.98);
+    } else if (species == 3u) {
+        // Ruby-fin Arctic char: slate-teal back & vivid coral-orange belly/fins
+        back_col = vec3<f32>(0.10, 0.36, 0.48);
+        flank_col = vec3<f32>(0.84, 0.56, 0.42);
+        fin_col = vec3<f32>(0.96, 0.40, 0.24);
+    }
+
+    var col = mix(flank_col, back_col, clamp(spine * 0.78 + stripe, 0.0, 1.0)) * scales;
+    // Lateral iridescent sheen along mid-flank + gentle gill arc + glossy dark eyes.
+    let lateral = exp(-pow((r_norm - 0.42) * 5.0, 2.0)) * smoothstep(0.15, 0.75, u);
+    col += mix(fin_col, vec3<f32>(0.85, 0.96, 1.0), 0.45) * lateral * 0.22;
+    let gill_d = abs(lx - 0.21 + aly * aly * 0.55);
+    let gill = (1.0 - smoothstep(0.007, 0.019, gill_d)) * (1.0 - smoothstep(0.11, 0.16, aly));
+    col *= (1.0 - gill * 0.42);
+    // Curved 3D lighting across the rounded frozen body
+    col *= (0.58 + 0.52 * dome);
+
+    // Pair of refined dark eyes near head (`lx = 0.35, |ly| = 0.068`) with tiny crisp specular dot.
+    let eye_d = length(vec2<f32>(lx - 0.35, aly - 0.068));
+    let eye = 1.0 - smoothstep(0.017, 0.028, eye_d);
+    let eye_glint = 1.0 - smoothstep(0.005, 0.012, length(vec2<f32>(lx - 0.358, aly - 0.072)));
+    col = mix(col, vec3<f32>(0.03, 0.05, 0.08), eye * 0.92);
+    col += vec3<f32>(0.92, 0.98, 1.0) * eye_glint * 0.85;
+
+    // Translucent tinted fins with faint radial fin rays.
+    let fin_rays = 0.82 + 0.18 * sin(aly * 55.0 + lx * 14.0);
+    let fin_shaded = fin_col * fin_rays * 0.88;
+    let fish_rgb = mix(fin_shaded, col, smoothstep(0.15, 0.65, body_mask));
+    let fish_a = clamp(body_mask * 0.90 + fin_mask * 0.66, 0.0, 0.92);
+
+    // Composite delicate frost halo around the silhouette.
+    let halo_col = vec3<f32>(0.82, 0.95, 1.0);
+    let out_a = clamp(max(fish_a, frost_rim), 0.0, 0.94);
+    let out_rgb = mix(halo_col, fish_rgb, smoothstep(0.05, 0.45, fish_a));
+    return vec4<f32>(out_rgb, out_a);
+}
+
+// Solid translucent alpine glacier ice (`mount_50` frozen river & cascade, `mount_4x` ice tunnel):
+// - Real IOR 1.31 screen-space optical scene refraction with chromatic RGB dispersion & depth guard
+// - 3-layer parallax-refracted internal stress fractures & deep Arctic rifts
+// - Embedded 3D parallax-refracted frozen alpine fish suspended beneath surface cracks
 // - Suspended trapped air micro-bubbles & milky glacial frost pockets at depth
 // - Depth-accurate Arctic cyan-sapphire Beer-Lambert absorption over the rocky riverbed
-// - Frosted ice/snow contact collar where submerged rocks & snowbanks break the ice
 // - Smooth glassy Fresnel reflections, dual-lobe specular, and ice-crystal micro-glints
 fn shade_glacier(
     in: VertexOut,
@@ -943,6 +1128,36 @@ fn shade_glacier(
     let orig_lum = dot(original, vec3<f32>(0.333));
     let orig_frost = smoothstep(0.45, 0.92, orig_lum) * 0.16;
 
+    // Real 3D-projected screen-space optical scene refraction through the glacier sheet:
+    // bends submerged rocks, riverbed, and tunnel walls according to the local melt-undulation
+    // normal + fracture bevels, with subtle RGB dispersion and a reverse-Z depth guard so
+    // foreground objects (Rayman, snowboard, overhanging cliffs) never bleed into the ice.
+    let refr_strength = clamp(0.18 + 0.82 * smoothstep(0.10, 2.2, thickness), 0.18, 1.0);
+    let facet_tilt = (normal - n_smooth) * 2.25
+        + (tan_u * n2.y + tan_v * n2.z) * (0.46 + 1.35 * (crack1 + crack2 * 0.65));
+    let refr_world = in.world + facet_tilt * (0.62 * refr_strength);
+    let refr_clip = camera.view_proj * vec4<f32>(refr_world, 1.0);
+    let refr_ndc = refr_clip.xy / max(abs(refr_clip.w), 1e-4);
+    let refr_uv_raw = vec2<f32>(refr_ndc.x * 0.5 + 0.5, 0.5 - refr_ndc.y * 0.5);
+    let refr_off = clamp(refr_uv_raw - screen_uv, vec2<f32>(-0.034), vec2<f32>(0.034));
+    let disp = refr_off * (0.18 + 0.16 * crack1);
+    let uv_r = clamp(screen_uv + refr_off + disp, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen_uv + refr_off, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen_uv + refr_off - disp, vec2<f32>(0.002), vec2<f32>(0.998));
+    let px_r = vec2<i32>(uv_r * water.screen.xy);
+    let px_g = vec2<i32>(uv_g * water.screen.xy);
+    let px_b = vec2<i32>(uv_b * water.screen.xy);
+    let z_guard = in.clip.z - 0.00015;
+    let safe_r = select(screen_uv, uv_r, load_scene_depth(px_r) < z_guard);
+    let safe_g = select(screen_uv, uv_g, load_scene_depth(px_g) < z_guard);
+    let safe_b = select(screen_uv, uv_b, load_scene_depth(px_b) < z_guard);
+    let refracted_bg = vec3<f32>(
+        textureSampleLevel(scene_color, linear_clamp, safe_r, 0.0).r,
+        textureSampleLevel(scene_color, linear_clamp, safe_g, 0.0).g,
+        textureSampleLevel(scene_color, linear_clamp, safe_b, 0.0).b,
+    );
+    let absorb_tint = mix(vec3<f32>(0.88, 0.96, 1.00), vec3<f32>(0.34, 0.76, 0.94), deep_factor * 0.72);
+
     // Glacial palette: translucent crystalline cyan over shallow rocks -> deep Arctic sapphire
     // over deep pockets, illuminated by cool alpine skylight & warm level vertex lighting.
     let light = max(in.color.rgb, vec3<f32>(0.42, 0.54, 0.68));
@@ -951,14 +1166,30 @@ fn shade_glacier(
     let crack_col_shallow = vec3<f32>(0.84, 0.96, 1.00);
     let crack_col_deep = vec3<f32>(0.24, 0.78, 0.96);
 
+    // Embedded frozen alpine fish suspended inside thick flat glacier ice, veiled subtly
+    // by ice clarity and layered *under* shallow surface cracks so fractures pass over them!
+    let fish_mask_env = (1.0 - slope_factor) * smoothstep(0.16, 0.55, below);
+    var fish_sample = vec4<f32>(0.0);
+    if (fish_mask_env > 0.02) {
+        fish_sample = glacier_frozen_fish(ice_p, parallax_dir);
+        fish_sample.a *= fish_mask_env * (1.0 - shore_frost * 0.85);
+    }
+
+    var under_ice = refracted_bg * absorb_tint;
+    if (fish_sample.a > 0.004) {
+        let fish_lit = fish_sample.rgb * max(light, vec3<f32>(0.68, 0.78, 0.88));
+        let fish_veiled = mix(fish_lit, shallow_ice * light, 0.12);
+        under_ice = mix(under_ice, fish_veiled, fish_sample.a * 0.94);
+    }
+
     var ice_body = mix(shallow_ice, deep_ice, deep_factor) * light;
     // Layer in internal fractures (deep blue-cyan rifts + crisp frost-white surface stress lines).
     ice_body += crack_col_deep * (crack3 * 0.55 + crack2 * 0.45) * light;
     ice_body = mix(ice_body, crack_col_shallow * max(light, vec3<f32>(0.78, 0.88, 0.96)), clamp(crack1 * 0.82 + crack2 * 0.34, 0.0, 0.92));
     // Layer in trapped air-bubble clouds, frozen cascade veins, and rock-contact frost rim.
     let frost_col = vec3<f32>(0.82, 0.94, 1.0) * max(light, vec3<f32>(0.72, 0.82, 0.92));
-    let frost_amt = clamp(trapped_air * 0.36 + shore_frost + cascade_frost + orig_frost, 0.0, 0.88);
-    ice_body = mix(ice_body, frost_col, frost_amt * 0.72);
+    let frost_amt = clamp(trapped_air * 0.34 + shore_frost + cascade_frost + orig_frost, 0.0, 0.88);
+    ice_body = mix(ice_body, frost_col, frost_amt * 0.70);
 
     // Physical ice Fresnel (`IOR = 1.31`, `F0 = 0.025..0.85`) + live planar cavern reflection.
     let ndv = clamp(dot(normal, view), 0.0, 1.0);
@@ -998,17 +1229,21 @@ fn shade_glacier(
     let crystal_glint = g_dot * g_shimmer * (0.45 + 0.55 * pow(ndh, 4.0)) * 1.35;
     let spec_col = vec3<f32>(0.88, 0.97, 1.00);
 
-    // Keep shallow ice transparent enough that the submerged riverbed boulders read clearly,
-    // while cracks, trapped frost bubbles, cascades, and deep pockets build luminous icy opacity.
+    // Combine genuinely refracted background (+ embedded frozen fish) with glacial ice body,
+    // Fresnel reflections, and specular highlights; return premultiplied alpha = edge_mask so
+    // the refracted backdrop cleanly replaces the unrefracted pixels underneath.
     let crack_opacity = clamp(crack1 * 0.68 + crack2 * 0.38 + crack3 * 0.22, 0.0, 0.84);
-    let base_opacity = clamp(0.18 + deep_factor * 0.52 + frost_amt * 0.48 + crack_opacity * 0.52 + slope_factor * 0.24, 0.18, 0.94);
-    let through = (1.0 - base_opacity) * (1.0 - fresnel * 0.78);
-    let alpha = clamp(1.0 - through, 0.0, 1.0);
-    var rgb = ice_body * base_opacity * (1.0 - fresnel * 0.65)
+    let base_opacity = clamp(0.16 + deep_factor * 0.48 + frost_amt * 0.45 + crack_opacity * 0.48 + slope_factor * 0.24, 0.16, 0.92);
+    let through = (1.0 - base_opacity) * (1.0 - fresnel * 0.72);
+    var rgb = under_ice * through
+        + ice_body * base_opacity * (1.0 - fresnel * 0.65)
         + reflected * fresnel * (1.0 - frost_amt * 0.45)
         + spec_col * (spec_sharp + spec_satin + crystal_glint);
-    rgb = mix(rgb, fog_tint(in.world) * alpha, fog_amount(in.world));
-    return vec4<f32>(rgb, alpha) * edge_mask;
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
+    // Feather cleanly over the final 8cm where the glacier sheet intersects snowbanks
+    // so polygon edges dissolve into frost without hard sawtooth cuts.
+    let shore_feather = smoothstep(0.0, 0.08, below);
+    return vec4<f32>(rgb, 1.0) * (edge_mask * shore_feather);
 }
 
 @fragment
@@ -1070,10 +1305,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // the farthest of the pixel's samples: at the edge of something in front
     // of the water, the samples it covers would read as no depth at all
     let px = vec2<i32>(in.clip.xy);
-    var depth = textureLoad(scene_depth, px, 0);
-    for (var i = 1; i < 4; i++) {
-        depth = min(depth, textureLoad(scene_depth, px, i));
-    }
+    let depth = load_scene_depth(px);
     var thickness = 1.0e4;
     var below = 1.0e4;
     if (depth > 0.0) {

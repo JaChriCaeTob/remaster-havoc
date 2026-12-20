@@ -433,6 +433,13 @@ impl Move<'_> {
             return (transform, v);
         };
         let pass_grate = flag(mech::SPIDER) || flag(mech::SHOOT);
+        // Zero-gravity climbing (`YLT_RaymanModel.rule[48]`/`rule[69]`) glides along
+        // angled/overhanging climbable meshes in full 3D; flattening `Kind::Wall`
+        // normals to horizontal strips inward tangent velocity and pulls Rayman
+        // straight up into thin air off slanted ropes/nets (`mount_50`, `wood_19`,
+        // `sea_10`, `tower_10`, `knaar_30`, `flash_10`, `moor_30`).
+        let no_gravity = !flag(mech::GRAVITY);
+        let on_climb_wall = no_gravity && (flag(mech::CLIMBING) || motion.report.wall.is_some_and(|w| w.flags & surface::CLIMBABLE_WALL != 0));
         let radius = sphere.radius * scale.max_element().max(1e-3);
         let offset = transform.transform_vector3(sphere.centre * scale);
         let prev_centre = position + offset;
@@ -445,7 +452,7 @@ impl Move<'_> {
         for _ in 0..steps {
             let step_prev = centre;
             centre += delta / steps as f32;
-            resolve(self.collision, self.exclude_actor, self.allowed_sectors, step_prev, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
+            resolve(self.collision, self.exclude_actor, self.allowed_sectors, step_prev, &mut centre, radius, sphere.flags, pass_grate, no_gravity, on_climb_wall, &mut v, &mut report);
         }
         // Low step-up for grounded walking (e.g. stepping from grass onto raised
         // wooden bridge planks in `Wood_10`): when a horizontal step hits a low
@@ -472,7 +479,7 @@ impl Move<'_> {
                 for _ in 0..up_steps {
                     let prev_s = sc;
                     sc.z += STEP_UP / up_steps as f32;
-                    resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, &mut sv, &mut srep);
+                    resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, false, false, &mut sv, &mut srep);
                 }
                 let lifted = sc.z - prev_centre.z;
                 if lifted > 0.06 {
@@ -481,7 +488,7 @@ impl Move<'_> {
                     for _ in 0..steps {
                         let prev_s = sc;
                         sc += delta_xy / steps as f32;
-                        resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, &mut sv, &mut across_rep);
+                        resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, false, false, &mut sv, &mut across_rep);
                     }
                     let down_steps = 3;
                     let mut down_rep = CollisionReport::default();
@@ -489,7 +496,7 @@ impl Move<'_> {
                     for _ in 0..down_steps {
                         let prev_s = sc;
                         sc.z -= lifted / down_steps as f32;
-                        resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, &mut down_v, &mut down_rep);
+                        resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, false, false, &mut down_v, &mut down_rep);
                         if down_rep.ground.is_some() {
                             break;
                         }
@@ -534,7 +541,7 @@ impl Move<'_> {
                 if Kind::of_surface(hit.normal, hit.flags) == Kind::Ground && !ignored_surface(hit.flags, pass_grate) && hit.flags & surface::WATER == 0 {
                     centre = hit.point + hit.normal.normalize_or(Vec3::Z) * radius;
                     report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None, spo: hit.spo, actor: hit.actor });
-                    resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
+                    resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, no_gravity, on_climb_wall, &mut v, &mut report);
                 }
             }
         } else if (motion.on_ground || (flag(mech::ON_GROUND) && !flag(mech::GRAVITY)))
@@ -578,7 +585,7 @@ impl Move<'_> {
             if let Some(hit) = hit {
                 centre.z = hit.point.z + radius;
                 report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: hit.mover, spo: hit.spo, actor: hit.actor });
-                resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, &mut v, &mut report);
+                resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, no_gravity, on_climb_wall, &mut v, &mut report);
             }
         }
         // NeverFall (exe 0x515a42): if the character was on the ground and this
@@ -804,6 +811,8 @@ fn resolve(
     radius: f32,
     zdm_flags: u16,
     pass_grate: bool,
+    no_gravity: bool,
+    on_climb_wall: bool,
     v: &mut Vec3,
     report: &mut CollisionReport,
 ) {
@@ -885,6 +894,19 @@ fn resolve(
                 }
             }
             Kind::Wall => {
+                if on_climb_wall || (no_gravity && c.flags & surface::CLIMBABLE_WALL != 0) {
+                    // Climbing an angled or overhanging wall (`CLIMBABLE_WALL` or flush
+                    // cliff backing behind a climbable net): resolve along the true 3D
+                    // contact normal so tangent velocity glides cleanly up/down the slant
+                    // instead of stripping horizontal motion and pushing Rayman vertically
+                    // off the surface.
+                    *centre += c.push * c.depth;
+                    let into = v.dot(c.push);
+                    if into < 0.0 {
+                        *v -= c.push * into;
+                    }
+                    continue;
+                }
                 // a wall (or a slope too steep to stand on) stops the body
                 // across, never lifts it: out along the level, and only the
                 // speed into it goes, so gravity slides it down a steep slope

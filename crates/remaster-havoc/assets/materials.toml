@@ -141,6 +141,14 @@ waves = 0.0
 color = "#68dcff"
 
 [[material]]
+texture = "mountain/mo_icewatertest1.gf"
+kind = "water"
+glacier = true
+clarity = 6.4
+waves = 0.0
+color = "#54d2ff"
+
+[[material]]
 texture = "templeptz/ptz_eau.gf"
 kind = "water"
 clarity = 3.5

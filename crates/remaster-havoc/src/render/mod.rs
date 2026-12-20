@@ -803,6 +803,7 @@ impl Renderer {
             }
         }
         let has_crystal = has_non_glass_crystal || has_glass;
+        let need_scene_refract = has_crystal || has_water;
         let sun_to_light = post_overrides.sun_override.unwrap_or_else(|| scene.sun_to_light(eye));
         self.shells.prepare(queue, scene, eye, sun_to_light, vis_opt, &main_frustum);
         self.scatter.prepare(queue, scene, eye);
@@ -847,7 +848,8 @@ impl Renderer {
 
         // screen-space ambient occlusion, contact shadows, and glossy floor SSR
         // over the opaque scene before crystals/blended/water/glows; also resolves
-        // `targets.color` into `targets.opaque_resolved` when crystals need refraction.
+        // `targets.color` into `targets.opaque_resolved` when crystals or refractive
+        // glacier/water surfaces need the opaque backdrop.
         if scene.modern() {
             let ssr_strength = scene.ssr_strength();
             self.ao.render(
@@ -864,9 +866,9 @@ impl Renderer {
                 &self.rain,
                 targets.gen,
                 samples,
-                has_crystal,
+                need_scene_refract,
             );
-            if has_crystal && samples == 1 {
+            if need_scene_refract && samples == 1 {
                 encoder.copy_texture_to_texture(
                     targets.color_tex.as_image_copy(),
                     targets.opaque_resolved_tex.as_image_copy(),
@@ -878,7 +880,7 @@ impl Renderer {
 
         // Prepare cached water bind group once for both solid planar mirrors and regular water draws.
         if has_water {
-            self.water.prepare_bind_group(device, queue, &cam, plane, render_size, &targets.depth, targets.gen, samples);
+            self.water.prepare_bind_group(device, queue, &cam, plane, render_size, &targets.depth, &targets.opaque_resolved, targets.gen, samples);
         }
         if has_solid_mirror {
             if let Some(group) = self.water.active_mirror_bind_group() {
@@ -887,7 +889,7 @@ impl Renderer {
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &targets.color,
                         depth_slice: None,
-                        resolve_target: (has_crystal && samples > 1).then_some(&targets.opaque_resolved),
+                        resolve_target: (need_scene_refract && samples > 1).then_some(&targets.opaque_resolved),
                         ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -923,7 +925,7 @@ impl Renderer {
                     pass.draw(d.vertices.clone(), 0..1);
                 }
             }
-            if has_crystal && samples == 1 {
+            if need_scene_refract && samples == 1 {
                 encoder.copy_texture_to_texture(
                     targets.color_tex.as_image_copy(),
                     targets.opaque_resolved_tex.as_image_copy(),

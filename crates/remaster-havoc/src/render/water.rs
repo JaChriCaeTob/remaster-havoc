@@ -141,6 +141,12 @@ impl Water {
                         count: None,
                     },
                     wgpu::BindGroupLayoutEntry { binding: 4, visibility: fragment, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: fragment,
+                        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                        count: None,
+                    },
                 ],
             })
         };
@@ -168,7 +174,7 @@ impl Water {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("water"), source: wgpu::ShaderSource::Wgsl(src_wgsl.into()) });
         let src_wgsl_1x = src_wgsl
             .replace("texture_depth_multisampled_2d", "texture_depth_2d")
-            .replace("for (var i = 1; i < 4; i++) {\n        depth = min(depth, textureLoad(scene_depth, px, i));\n    }", "");
+            .replace("for (var i = 1; i < 4; i++) {\n        d = min(d, textureLoad(scene_depth, cpx, i));\n    }", "");
         let shader_1x = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("water 1x"), source: wgpu::ShaderSource::Wgsl(src_wgsl_1x.into()) });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("water"),
@@ -366,6 +372,7 @@ impl Water {
         plane: Option<(Vec3, f32)>,
         size: (u32, u32),
         scene_depth: &wgpu::TextureView,
+        scene_color: &wgpu::TextureView,
         targets_gen: u64,
         samples: u32,
     ) {
@@ -399,6 +406,7 @@ impl Water {
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(reflection) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.ripples.textures[self.ripples.current]) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(scene_color) },
                 ],
             });
             self.cached_bg = Some((key.0, key.1, key.2, key.3, bg));
@@ -594,9 +602,17 @@ mod tests {
             return;
         };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let src_wgsl = include_str!("water.wgsl");
         let _water = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("water test"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("water.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(src_wgsl.into()),
+        });
+        let src_wgsl_1x = src_wgsl
+            .replace("texture_depth_multisampled_2d", "texture_depth_2d")
+            .replace("for (var i = 1; i < 4; i++) {\n        d = min(d, textureLoad(scene_depth, cpx, i));\n    }", "");
+        let _water_1x = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("water 1x test"),
+            source: wgpu::ShaderSource::Wgsl(src_wgsl_1x.into()),
         });
         let _ripples = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ripples test"),

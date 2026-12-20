@@ -139,6 +139,8 @@ impl World {
                     return Some(Value::Int(0));
                 };
                 let target_pos = self.actors[target].position();
+                let prev_pos = self.actors[target].prev_transform.w_axis.truncate();
+                let snowsurf_wide = self.actors[target].model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("Mic_mSnowSurf"));
                 let now = self.clock.time_ms;
                 let list = &mut self.cheap_lists[id];
                 // 1. timer reactivation (0x4c9690): returns 1 if one item woke up
@@ -159,7 +161,13 @@ impl World {
                         }
                     }
                 }
-                // 2. distance scan (0x4c9530): returns 2 if an item crossed the threshold
+                // 2. distance scan (0x4c9530): returns 2 if an item crossed the threshold.
+                // In `mount_4x` (SnowSurf), sweep the `[prev_pos, target_pos]` motion
+                // segment and widen the catch radius so the tight chase camera and
+                // 32 u/s speed never cause frustrating near-misses on gem lines.
+                let eff_min_sq = if snowsurf_wide { list.min_dist_sq.max(5.0 * 5.0) } else { list.min_dist_sq };
+                let seg = target_pos - prev_pos;
+                let seg_len_sq = seg.length_squared();
                 list.closest = MAX_ITEMS;
                 list.furthest = MAX_ITEMS;
                 let mut min_sq = f32::MAX;
@@ -168,7 +176,12 @@ impl World {
                     if !item.active {
                         continue;
                     }
-                    let d2 = item.position.distance_squared(target_pos);
+                    let d2 = if snowsurf_wide && seg_len_sq > 1e-6 && seg_len_sq < 400.0 {
+                        let t = (item.position - prev_pos).dot(seg).clamp(0.0, seg_len_sq) / seg_len_sq;
+                        item.position.distance_squared(prev_pos + seg * t)
+                    } else {
+                        item.position.distance_squared(target_pos)
+                    };
                     if d2 <= min_sq {
                         min_sq = d2;
                         list.closest = i;
@@ -179,7 +192,7 @@ impl World {
                     }
                 }
                 let mut hit = 0;
-                if list.mode & 1 != 0 && list.closest < list.items.len() && min_sq <= list.min_dist_sq {
+                if list.mode & 1 != 0 && list.closest < list.items.len() && min_sq <= eff_min_sq {
                     let i = list.closest;
                     list.items[i].active = false;
                     list.items[i].deactivated_at = Some(now);

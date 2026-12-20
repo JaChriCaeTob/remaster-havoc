@@ -234,7 +234,21 @@ impl World {
                 .wall
                 .filter(|w| w.flags & r3_data::level::collision::flags::CLIMBABLE_WALL != 0)
                 .map(|w| w.normal.normalize_or_zero())
-                .filter(|&n| n.length_squared() > 0.5);
+                .filter(|&n| n.length_squared() > 0.5)
+                .or_else(|| {
+                    // If `report.wall` transiently drops while crossing a convex
+                    // crease between angled climbable triangles, probe along
+                    // Rayman's current climb facing into the surface.
+                    let pos = self.actors[main].position();
+                    let up = self.actors[main].transform.z_axis.truncate().normalize_or(Vec3::Z);
+                    let into = self.actors[main].sighting();
+                    self.collision
+                        .ray_where(pos + up, pos + up + into * 3.0, true, |f| {
+                            f & r3_data::level::collision::flags::CLIMBABLE_WALL != 0
+                        })
+                        .map(|h| h.normal.normalize_or_zero())
+                        .filter(|&n| n.length_squared() > 0.5)
+                });
             let (up, right) = if let Some(n) = climb_normal {
                 let up = (Vec3::Z - n * Vec3::Z.dot(n)).normalize_or(Vec3::Z);
                 let right = (-n).cross(up).normalize_or(Vec3::X);
@@ -348,11 +362,13 @@ impl World {
                 }
             }
             if impose { &mut motion.imposed } else { &mut motion.proposed }.ask(axes, own);
-            // If an actor was pinned by `FixePositionPerso` earlier on the same
-            // tick (e.g. Rayman releasing a carried plum in `rule[32]` right
-            // before `NIK_mPlum.reflex[1]` calls `ImposeAbsoluteSpeed(JumpImpulsion)`),
-            // a non-zero imposed launch speed releases the pin so the throw fires.
-            if impose && axes.iter().any(|a| a.is_some_and(|v| v.abs() > 1e-4)) {
+            // If an actor was pinned by `FixePositionPerso` or
+            // `FixePositionPersoWithInterpol` earlier on the same tick (e.g.
+            // Rayman releasing a carried plum in `rule[32]` before `ImposeAbsoluteSpeed`,
+            // or `Mic_mSnowSurf.rule[6]` centering onto the snow trough floor with
+            // `FixePositionPersoWithInterpol` right before `ProposeSpeedY(-32)`),
+            // a non-zero speed request releases the pin so dynamics advance.
+            if axes.iter().any(|a| a.is_some_and(|v| v.abs() > 1e-4)) {
                 actor.position_fixed = false;
             }
             return true;

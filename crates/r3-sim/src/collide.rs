@@ -69,11 +69,17 @@ impl Kind {
         }
     }
 
-    /// Classifies a surface taking its material flags into account: authored
-    /// `SLIDE` chutes (e.g. `Flash_30`, ~65°, `normal.z ≈ 0.41`) still count as
-    /// ground so Rayman enters his slide behaviour instead of hitting a wall.
+    /// Classifies a surface taking its material flags into account:
+    /// - Authored `CLIMBABLE_WALL` surfaces (even slanted ones up to ~65°, e.g.
+    ///   `wood_19` `n.z ≈ 0.581` or `mount_50` `n.z ≈ 0.463` whose triangle edges
+    ///   can push `c.push.z >= GROUND_COS`) always stay `Kind::Wall` so climbing
+    ///   never falsely snaps to ground.
+    /// - Authored `SLIDE` chutes (e.g. `Flash_30`, ~65°, `normal.z ≈ 0.41`) still
+    ///   count as ground so Rayman enters his slide behaviour instead of hitting a wall.
     pub fn of_surface(normal: Vec3, flags: u16) -> Kind {
-        if normal.z >= GROUND_COS || (flags & flags::SLIDE != 0 && normal.z > 0.15) {
+        if flags & flags::CLIMBABLE_WALL != 0 && normal.z.abs() < 0.92 {
+            Kind::Wall
+        } else if normal.z >= GROUND_COS || (flags & flags::SLIDE != 0 && normal.z > 0.15) {
             Kind::Ground
         } else if normal.z <= -GROUND_COS {
             Kind::Ceiling

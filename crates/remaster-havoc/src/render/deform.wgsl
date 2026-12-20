@@ -1,5 +1,5 @@
-// Sliding 256x256 GPU heightfield for interactive snow, sand, and mud footprints
-// & trails (`render/deform.rs`).
+// Sliding 512x512 GPU heightfield for interactive snow footprints & snowball
+// trails (`render/deform.rs`).
 //
 // Channels stored in rgba16float:
 //   r = carved trough depression (0..1)
@@ -13,7 +13,7 @@ struct DeformStep {
     // xy = integer texel shift from previous frame, z = stamp count, w = reset (1 = clear)
     shift_count: vec4<i32>,
     // xyz = world x, world y, stamp radius; w = depth strength (0..1)
-    stamps: array<vec4<f32>, 16>,
+    stamps: array<vec4<f32>, 32>,
 };
 
 @group(0) @binding(0) var<uniform> step_u: DeformStep;
@@ -48,7 +48,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let span = step_u.origin_span_dt.z;
     let world_xy = step_u.origin_span_dt.xy + ((vec2<f32>(id.xy) + vec2<f32>(0.5)) / vec2<f32>(dims)) * span;
-    let count = clamp(step_u.shift_count.z, 0, 16);
+    let count = clamp(step_u.shift_count.z, 0, 32);
 
     for (var i = 0; i < count; i = i + 1) {
         let s = step_u.stamps[i];

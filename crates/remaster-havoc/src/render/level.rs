@@ -5196,7 +5196,10 @@ impl LevelScene {
             }
             // Rolling snowballs (`SET_mSmallSnowBall` / `SnowBall` family, excluding
             // stationary spawners `SET_mGenSnowBall`) carve deep continuous snow trenches
-            // scaled to their live world size, prioritized ahead of generic actors.
+            // scaled to their live world size across the full 96×96u deformation window,
+            // prioritized ahead of generic actors.
+            let snowball_max_r = super::deform::FIELD_SPAN * 0.48;
+            let snowball_max_r2 = snowball_max_r * snowball_max_r;
             for (idx, a) in world.actors.iter().enumerate() {
                 if stamps.len() >= MAX_STAMPS {
                     break;
@@ -5211,7 +5214,7 @@ impl LevelScene {
                     continue;
                 }
                 let p = a.position();
-                if p.truncate().distance_squared(center) > 15.5 * 15.5 {
+                if p.truncate().distance_squared(center) > snowball_max_r2 {
                     continue;
                 }
                 let grounded = a.motion.on_ground || a.motion.report.ground.is_some() || a.speed.z.abs() < 6.0;
@@ -5222,8 +5225,16 @@ impl LevelScene {
                 let radius = (0.78 * s).clamp(0.68, 2.35);
                 let cur_xy = p.truncate();
                 let prev_xy = a.prev_transform.w_axis.truncate().truncate();
-                if cur_xy.distance_squared(prev_xy) > 0.35 * 0.35 && cur_xy.distance_squared(prev_xy) < 9.0 && stamps.len() + 1 < MAX_STAMPS {
-                    stamps.push(DeformStamp { xy: (cur_xy + prev_xy) * 0.5, radius, strength: 1.0 });
+                let step_d2 = cur_xy.distance_squared(prev_xy);
+                if step_d2 > 0.35 * 0.35 && step_d2 < 36.0 {
+                    let sub = ((step_d2.sqrt() / (radius * 0.65)).floor() as usize).clamp(1, 2);
+                    for k in 1..=sub {
+                        if stamps.len() + 1 >= MAX_STAMPS {
+                            break;
+                        }
+                        let t = k as f32 / (sub + 1) as f32;
+                        stamps.push(DeformStamp { xy: prev_xy.lerp(cur_xy, t), radius, strength: 1.0 });
+                    }
                 }
                 stamps.push(DeformStamp { xy: cur_xy, radius, strength: 1.0 });
             }
@@ -5239,7 +5250,7 @@ impl LevelScene {
                     continue;
                 }
                 let p = a.position();
-                if p.truncate().distance_squared(center) > 14.5 * 14.5 {
+                if p.truncate().distance_squared(center) > 36.0 * 36.0 {
                     continue;
                 }
                 if a.motion.on_ground || a.motion.report.ground.is_some() {
@@ -7060,5 +7071,32 @@ mod tests {
         }
         assert!(pinned_verts > 100, "mount_50 snow borders must have pinned vertices (got {pinned_verts})");
         assert!(interior_verts > 100, "mount_50 snow interior must remain deformable (got {interior_verts})");
+    }
+
+    #[test]
+    fn mount_4x_glacier_ice_and_wide_snowball_deform_window() {
+        assert!(super::super::deform::FIELD_SPAN >= 96.0, "snow deformation span must cover distant rolling snowballs");
+        assert!(super::super::deform::FIELD_TEXELS >= 512, "snow deformation field must be at least 512x512");
+        assert!(super::super::deform::MAX_STAMPS >= 32, "snow deformation must support >= 32 concurrent stamps");
+
+        let Some(dir) = r3_data::install::guess() else { return };
+        let modern = ModernMaterials::load(&dir);
+        let level = Level::load(&dir, "mount_4x").unwrap();
+        let geo = StaticGeometry::read(&level).unwrap();
+        let dummy = || TextureLookup {
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![200, 220, 240, 255] }]),
+            source: None,
+        };
+        let scene = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+
+        let mut saw_icewatertest1 = false;
+        for m in &scene.materials {
+            if m.layers.iter().any(|l| scene.textures[l.texture].path == "mountain/mo_icewatertest1.gf") {
+                saw_icewatertest1 = true;
+                assert!(m.water().is_some_and(|w| w.glacier), "mo_icewatertest1.gf must use glacier shader");
+                assert_eq!(blend_of(m, &scene.textures, true), Blend::Water);
+            }
+        }
+        assert!(saw_icewatertest1, "mount_4x must contain mountain/mo_icewatertest1.gf");
     }
 }

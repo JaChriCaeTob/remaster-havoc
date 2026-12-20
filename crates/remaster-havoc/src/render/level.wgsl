@@ -1094,11 +1094,11 @@ struct DeformDetail {
     rim: f32,
 };
 
-// High-resolution finite-difference footprint normal + recess AO from the sliding
-// 256x256 deform heightfield so footprints stay razor-sharp even on large quads.
+// High-resolution finite-difference footprint & snowball-trench normal + recess AO
+// from the sliding 512x512 deform heightfield so trails stay crisp across the full slope.
 fn eval_deform_detail(world: vec3<f32>, n_in: vec3<f32>, deform_strength: f32, dist_eye: f32) -> DeformDetail {
     var res = DeformDetail(n_in, 0.0, 0.0);
-    if (deform_strength <= 0.01 || deform_info.rect.w < 0.5 || dist_eye >= 28.0) {
+    if (deform_strength <= 0.01 || deform_info.rect.w < 0.5 || dist_eye >= 72.0) {
         return res;
     }
     let span = max(deform_info.rect.z, 1.0);
@@ -1106,11 +1106,11 @@ fn eval_deform_detail(world: vec3<f32>, n_in: vec3<f32>, deform_strength: f32, d
     if (duv.x <= 0.02 || duv.x >= 0.98 || duv.y <= 0.02 || duv.y >= 0.98) {
         return res;
     }
-    let edge = smoothstep(0.02, 0.09, min(min(duv.x, 1.0 - duv.x), min(duv.y, 1.0 - duv.y)));
-    let dist_fade = 1.0 - smoothstep(18.0, 28.0, dist_eye);
+    let edge = smoothstep(0.02, 0.08, min(min(duv.x, 1.0 - duv.x), min(duv.y, 1.0 - duv.y)));
+    let dist_fade = 1.0 - smoothstep(50.0, 72.0, dist_eye);
     let w = edge * dist_fade * deform_strength;
     let c = textureSampleLevel(deform_tex, deform_samp, duv, 0.0);
-    let e = 1.25 / 256.0;
+    let e = 1.25 / f32(textureDimensions(deform_tex).x);
     let xp = textureSampleLevel(deform_tex, deform_samp, duv + vec2<f32>(e, 0.0), 0.0);
     let xm = textureSampleLevel(deform_tex, deform_samp, duv - vec2<f32>(e, 0.0), 0.0);
     let yp = textureSampleLevel(deform_tex, deform_samp, duv + vec2<f32>(0.0, e), 0.0);

@@ -1999,6 +1999,7 @@ impl World {
                 self.move_actor(a, dt);
             }
             self.stabilize_knaaren_and_floors();
+            self.guard_mount_50_sequence();
             self.ground_mastercag_feet(dt);
             self.update_sector_audio();
             self.apply_cine_camera();
@@ -2094,6 +2095,92 @@ impl World {
             }
         }
     }
+
+    /// Prevents `mount_50`'s linear wave controller (`PSY_SequenceMount50_I1`)
+    /// from stalling before the courtyard encounter (`148..216, 184..225, 143..208`)
+    /// where `AHO_mGenSoundFightMulti_10Sn01` / `13SnE02` play fight music:
+    /// 1. `rule[13]` waits on `"PSY_ODA_GenCamera_ShowBossFly".(IsCustomBitSet(33))`,
+    ///    which can be missed when `ShowBossFly` ranks #4..#7 in `ODA_Director`'s
+    ///    3-nearest-camera query (e.g. near `Ball04`/`Ball07`/`ForceGI`) or skipped
+    ///    between `SetBrainComputeFrequency(8)` ticks. Once either TwinBF boss is
+    ///    fighting or defeated, advance straight to `rule[5]`.
+    /// 2. If Rayman enters the courtyard past `PSY_NIK_mSpoBreakDoor_sorcier`
+    ///    (`x > 118, y in 170..260, z > 130`) while `PSY_SequenceMount50_I1` is
+    ///    still in a pre-courtyard rule (e.g. player ran past `mongolfiere` after
+    ///    smashing the door or skipped an optional early enemy), unhide Wave 1
+    ///    (`endword01`, `96`, `dogdick`, `dogdik2`, `Bombarde_01`) via `rule[7]`'s
+    ///    exact `macro@lvl:0x47c4b4` masks and advance to `rule[12]` so Waves 2..4
+    ///    spawn naturally in order.
+    fn guard_mount_50_sequence(&mut self) {
+        let Some(seq) = self.find("PSY_SequenceMount50_I1") else { return };
+        let Some(main) = self.main_actor else { return };
+        let (model_ptr, rule_idx) = {
+            let Some(mind) = self.actors[seq].mind.as_ref() else { return };
+            let Some(cur_rule) = mind.rule else { return };
+            let Some(b) = self.ai.behavior_ref(cur_rule) else { return };
+            if b.reflex {
+                return;
+            }
+            (mind.model, b.index)
+        };
+        let rule_ptr = |idx: usize| -> Option<Ptr> {
+            self.ai.model(model_ptr)?.rules.get(idx).map(|r| r.at)
+        };
+        // 1. Unstick `rule[13]` (waiting for `ShowBossFly` bit 33) if TwinBF bosses
+        //    are already awake in combat or defeated (`bit 34`).
+        if rule_idx == 13 {
+            let t1_dead_or_fighting = self.find("PSY_SET_mTwinBF_I1").is_some_and(|id| {
+                let a = &self.actors[id];
+                let bit34 = a.custom_bits & (1u64 << 33) != 0;
+                let fighting = a.mind.as_ref().and_then(|m| m.rule).and_then(|r| self.ai.behavior_ref(r))
+                    .is_some_and(|b| !b.reflex && matches!(b.index, 1..=7 | 10..=14));
+                bit34 || fighting
+            });
+            let t2_dead = self.find("PSY_SET_mTwinBF_I2").is_some_and(|id| self.actors[id].custom_bits & (1u64 << 33) != 0);
+            if t1_dead_or_fighting || t2_dead {
+                if let Some(r5) = rule_ptr(5) {
+                    if let Some(m) = self.actors[seq].mind.as_mut() {
+                        m.rule = Some(r5);
+                        m.rule_wait = None;
+                    }
+                }
+                return;
+            }
+        }
+        // 2. Rayman entered the courtyard past `PSY_NIK_mSpoBreakDoor_sorcier`:
+        //    ensure Wave 1 courtyard enemies are unhidden so fight music matches live enemies.
+        let p = self.actors[main].position();
+        if matches!(rule_idx, 6 | 1 | 2 | 3 | 4 | 13 | 14 | 5 | 7)
+            && p.x > 118.0
+            && p.y > 170.0
+            && p.y < 260.0
+            && p.z > 130.0
+        {
+            // Exact `macro@lvl:0x47c4b4` unmask: clear custom bits 17 (`NO_AI`), 14, 16 (`NO_MECHANICS`),
+            // and SPO flags 0 (invisible) & 1 (no collide).
+            const UNHIDE_CUSTOM_MASK: u64 = (1u64 << 16) | (1u64 << 13) | (1u64 << 15);
+            for name in [
+                "PSY_YAM_M_CagouSnipeBase_endword01",
+                "PSY_YAM_M_CagouSnipeBase_96",
+                "PSY_LAU_mCagArtilleur_I1_dogdick",
+                "PSY_LAU_mCagArtilleur_dogdik2",
+                "PSY_YAM_mBombarde_01",
+            ] {
+                if let Some(id) = self.find(name) {
+                    let a = &mut self.actors[id];
+                    a.custom_bits &= !UNHIDE_CUSTOM_MASK;
+                    a.spo_flags &= !(Spo::INVISIBLE | (1 << 1));
+                }
+            }
+            if let Some(r12) = rule_ptr(12) {
+                if let Some(m) = self.actors[seq].mind.as_mut() {
+                    m.rule = Some(r12);
+                    m.rule_wait = None;
+                }
+            }
+        }
+    }
+
     /// rising edge when hitting the void) and raises `sk8_skip_prompt_pending`
     /// right after respawn on every 10th failure (10, 20, 30, ...).
     fn track_teensie_highway_fails(&mut self) {
