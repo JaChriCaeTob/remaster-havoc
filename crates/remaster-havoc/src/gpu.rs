@@ -32,15 +32,17 @@ impl Gpu {
         .map_err(|e| format!("no suitable GPU: {e}"))?;
         let info = adapter.get_info();
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("remaster-havoc"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-            experimental_features: Default::default(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: Default::default(),
-        }))
-        .map_err(|e| format!("device: {e}"))?;
+        let (device, queue) = crate::render::dlss::request_device_with_ngx(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                label: Some("remaster-havoc"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                experimental_features: Default::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: Default::default(),
+            },
+        )?;
 
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);

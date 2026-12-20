@@ -9,7 +9,8 @@
 //    filmic tone mapping, gentle vibrance, subtle vignette, and gamma encoding.
 
 struct PostUniform {
-    // xy: source texture texel size (1/w, 1/h), z: bloom radius / strength, w: modern (1 or 0)
+    // xy: source texture texel size (1/w, 1/h), z: bloom radius / strength,
+    // w: 0 = classic gamma HDR, 1 = modern gamma HDR, 2 = modern already-linear HDR (DLSS)
     params: vec4<f32>,
 };
 
@@ -36,6 +37,9 @@ struct TonemapExtras {
 @group(1) @binding(0) var bloom_tex: texture_2d<f32>;
 @group(1) @binding(1) var scene_depth: texture_depth_multisampled_2d;
 @group(1) @binding(2) var<uniform> extras: TonemapExtras;
+
+// Cinematic Classic ↔ Remastered era-transition bindings (group 0 when running `fs_era_transition`)
+@group(0) @binding(3) var era_curr_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -80,13 +84,20 @@ fn soft_threshold(c: vec3<f32>, threshold: f32, knee: f32) -> vec3<f32> {
     return out;
 }
 
+fn decode_scene_lin(c: vec3<f32>) -> vec3<f32> {
+    if (post.params.w >= 1.5) {
+        return max(c, vec3<f32>(0.0));
+    }
+    return to_linear(c);
+}
+
 @fragment
 fn fs_bright(in: VsOut) -> @location(0) vec4<f32> {
     let d = post.params.xy * 0.5;
-    let c0 = to_linear(textureSampleLevel(src_tex, linear_clamp, in.uv + vec2<f32>(-d.x, -d.y), 0.0).rgb);
-    let c1 = to_linear(textureSampleLevel(src_tex, linear_clamp, in.uv + vec2<f32>( d.x, -d.y), 0.0).rgb);
-    let c2 = to_linear(textureSampleLevel(src_tex, linear_clamp, in.uv + vec2<f32>(-d.x,  d.y), 0.0).rgb);
-    let c3 = to_linear(textureSampleLevel(src_tex, linear_clamp, in.uv + vec2<f32>( d.x,  d.y), 0.0).rgb);
+    let c0 = decode_scene_lin(textureSampleLevel(src_tex, linear_clamp, in.uv + vec2<f32>(-d.x, -d.y), 0.0).rgb);
+    let c1 = decode_scene_lin(textureSampleLevel(src_tex, linear_clamp, in.uv + vec2<f32>( d.x, -d.y), 0.0).rgb);
+    let c2 = decode_scene_lin(textureSampleLevel(src_tex, linear_clamp, in.uv + vec2<f32>(-d.x,  d.y), 0.0).rgb);
+    let c3 = decode_scene_lin(textureSampleLevel(src_tex, linear_clamp, in.uv + vec2<f32>( d.x,  d.y), 0.0).rgb);
 
     // Karis weighting prevents bright single-pixel fireflies from pulsing in bloom
     let w0 = 1.0 / (1.0 + luma(c0));
@@ -290,13 +301,13 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
         ca_vec = ca_dir * ca_mag;
         let uv_r = clamp(haze_uv + ca_vec, vec2<f32>(0.001), vec2<f32>(0.999));
         let uv_b = clamp(haze_uv - ca_vec, vec2<f32>(0.001), vec2<f32>(0.999));
-        scene_lin = to_linear(vec3<f32>(
+        scene_lin = decode_scene_lin(vec3<f32>(
             textureSampleLevel(src_tex, linear_clamp, uv_r, 0.0).r,
             textureSampleLevel(src_tex, linear_clamp, haze_uv, 0.0).g,
             textureSampleLevel(src_tex, linear_clamp, uv_b, 0.0).b,
         ));
     } else {
-        scene_lin = to_linear(textureSampleLevel(src_tex, linear_clamp, haze_uv, 0.0).rgb);
+        scene_lin = decode_scene_lin(textureSampleLevel(src_tex, linear_clamp, haze_uv, 0.0).rgb);
     }
     if (extras.dof_heat.z > 0.5 && extras.dof_heat.y > 0.001) {
         let focus = select(extras.dof_heat.x, auto_focus_dist(), extras.dof_heat.x <= 0.01);
@@ -318,7 +329,7 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
                 let scoc = eval_coc(sd, focus, aperture);
                 // Prevent sharp foreground characters from bleeding into blurred backgrounds
                 let bg_ok = select(smoothstep(0.0, coc, scoc), 1.0, sd >= d_center - 0.9);
-                let s_col = to_linear(textureSampleLevel(src_tex, linear_clamp, suv, 0.0).rgb);
+                let s_col = decode_scene_lin(textureSampleLevel(src_tex, linear_clamp, suv, 0.0).rgb);
                 // Mild HDR bokeh highlight boost creates lush luminous bokeh circles
                 let hi_w = 1.0 + clamp(luma(s_col) - 0.85, 0.0, 2.0) * 0.45;
                 let w = (0.15 + 0.85 * bg_ok) * hi_w;
@@ -485,4 +496,86 @@ fn fs_fxaa(in: VsOut) -> @location(0) vec4<f32> {
     }
     let rgb = textureSampleLevel(src_tex, linear_clamp, final_uv, 0.0).rgb;
     return vec4<f32>(rgb, 1.0);
+}
+
+// Cinematic Classic 2003 ↔ Remastered graphics transition shader.
+// Blends `src_tex` (captured previous era) into `era_curr_tex` (live new era)
+// via a sleek organic expanding energy ribbon with linear-light crossfade,
+// subtle glass-like refraction along the thin wavefront, and crisp era-themed
+// luminous shimmer (azure-violet Lums sheen toward Remastered, warm golden
+// 2003 sheen toward Classic) without washing out dark scene contrast.
+// `post.params`: x = progress (0..1), y = to_modern (1 or 0), z = aspect (w/h), w = time.
+@fragment
+fn fs_era_transition(in: VsOut) -> @location(0) vec4<f32> {
+    let t = clamp(post.params.x, 0.0, 1.0);
+    let to_modern = post.params.y;
+    let aspect = max(post.params.z, 0.5);
+    let uv = in.uv;
+
+    // Quintic smootherstep keeps both launch and landing completely weightless
+    let ease = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+
+    // Sleek organic radial sweep centered softly around the screen focal point
+    let p = (uv - vec2<f32>(0.5, 0.52)) * vec2<f32>(aspect, 1.0);
+    let r = length(p);
+    let ang = atan2(p.y, p.x);
+    let organic = (sin(ang * 3.0 + t * 2.8) * 0.52
+        + cos(ang * 5.0 - t * 3.6 + r * 3.0) * 0.30
+        + sin(ang * 9.0 + r * 6.2) * 0.18) * 0.026;
+    let max_r = length(vec2<f32>(0.5 * aspect, 0.54)) + 0.08;
+    let r_norm = clamp((r + organic) / max_r, 0.0, 1.0);
+
+    // Clean, readable soft-feathered reveal + gentle cross-dissolve finish
+    let feather = 0.12;
+    let front = mix(-feather, 1.0 + feather, ease);
+    let wave_mask = 1.0 - smoothstep(front - feather, front + feather, r_norm);
+    let global_dissolve = smoothstep(0.18, 0.96, ease);
+    let blend = clamp(mix(wave_mask, global_dissolve, 0.16), 0.0, 1.0);
+
+    // Crisp, thin luminous filament (vanishes smoothly to exact 0 at t=0 and t=1)
+    let env = sin(t * 3.14159265);
+    let dist_front = r_norm - front;
+    let d2 = dist_front * dist_front;
+    let filament = exp(-d2 / 0.00038) * env;
+    let halo = exp(-d2 / 0.0032) * env;
+
+    // Subtle glass-ripple refraction and micro chromatic split tightly bound to the filament
+    let dir = select(vec2<f32>(0.0), normalize(p) / vec2<f32>(aspect, 1.0), r > 1e-4);
+    let warp = dir * (filament * 0.0065 + halo * 0.0022);
+    let ca = dir * (filament * 0.0038);
+
+    let uv_prev = clamp(uv - warp * 0.55, vec2<f32>(0.001), vec2<f32>(0.999));
+    let uv_curr = clamp(uv + warp * 0.45, vec2<f32>(0.001), vec2<f32>(0.999));
+
+    let prev_rgb = vec3<f32>(
+        textureSampleLevel(src_tex, linear_clamp, clamp(uv_prev + ca, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).r,
+        textureSampleLevel(src_tex, linear_clamp, uv_prev, 0.0).g,
+        textureSampleLevel(src_tex, linear_clamp, clamp(uv_prev - ca, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).b,
+    );
+    let curr_rgb = vec3<f32>(
+        textureSampleLevel(era_curr_tex, linear_clamp, clamp(uv_curr + ca, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).r,
+        textureSampleLevel(era_curr_tex, linear_clamp, uv_curr, 0.0).g,
+        textureSampleLevel(era_curr_tex, linear_clamp, clamp(uv_curr - ca, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).b,
+    );
+
+    // Linear-light crossfade avoids muddy dark midpoints
+    var col_lin = mix(to_linear(prev_rgb), to_linear(curr_rgb), blend);
+
+    // Subtle, crystalline energy sheen along the thin ribbon (scene-adaptive so dark
+    // shadows stay rich instead of turning milky)
+    let modern_rim = mix(vec3<f32>(0.36, 0.88, 1.08), vec3<f32>(0.78, 0.54, 1.12), r_norm);
+    let classic_rim = mix(vec3<f32>(1.08, 0.78, 0.34), vec3<f32>(0.96, 0.56, 0.24), r_norm);
+    let rim_col = mix(classic_rim, modern_rim, to_modern);
+    let shimmer = 0.72 + 0.28 * sin(ang * 16.0 - t * 22.0 + r * 28.0);
+    let scene_luma = clamp(luma(col_lin), 0.04, 1.0);
+    let glow_boost = (0.35 + 0.65 * sqrt(scene_luma));
+    col_lin *= 1.0 + halo * 0.14;
+    col_lin += rim_col * (filament * 0.24 * shimmer * glow_boost + halo * 0.022 * glow_boost);
+
+    let peak = max(col_lin.r, max(col_lin.g, col_lin.b));
+    if (peak > 0.94) {
+        let rolled = 0.94 + 0.06 * tanh((peak - 0.94) / 0.30);
+        col_lin *= rolled / peak;
+    }
+    return vec4<f32>(to_gamma(col_lin), 1.0);
 }

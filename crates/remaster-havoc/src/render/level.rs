@@ -3455,6 +3455,9 @@ impl LevelScene {
                 GpuMaterial { bind_groups, frame_ends, skin_groups, active_skin: self.skins[i], blend }
             })
             .collect();
+        if let Some(s) = &mut self.shadow {
+            s.casters.clear();
+        }
         let mover_draws: std::collections::HashSet<usize> = self.movers.iter().flat_map(|m| m.parts.iter().map(|p| p.draw)).collect();
         self.draws = self
             .data

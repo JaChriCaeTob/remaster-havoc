@@ -33,7 +33,7 @@ use crate::render::water::WaterInput;
 use crate::render::lighting::Lighting;
 use crate::render::lights::LevelLights;
 use crate::render::wind::{self, Wind, WindUniform};
-use crate::settings::{AudioSettings, Display, Language, LightShadows, Settings};
+use crate::settings::{AudioSettings, Display, DlssMode, Language, LightShadows, Settings};
 use crate::play::{Keys, Play};
 use crate::water_activity::WaterActivity;
 use crate::render::characters::CharacterSceneData;
@@ -936,24 +936,46 @@ impl LevelView {
         scene.update_cloth(queue, 0.0, self.shown.elapsed().as_secs_f32(), &wind, self.camera.position);
     }
 
-    /// Draws the brief top-center badge after toggling Classic ↔ Remastered graphics (`F1`).
+    /// True when Photo Mode is hiding overlays or taking a clean PNG screenshot.
+    pub fn hide_global_hud(&self) -> bool {
+        self.photo.active && (self.photo.hide_hud || self.photo.pending_capture.is_some())
+    }
+
+    /// Draws the brief top-center badge after toggling Classic ↔ Remastered graphics (`F1`),
+    /// animated in sync with the GPU cinematic era transition.
     fn draw_graphics_toast(&self, painter: &egui::Painter, screen: egui::Rect) {
         let Some((classic, at)) = self.graphics_toast else { return };
         let elapsed = at.elapsed().as_secs_f32();
-        if elapsed >= 2.0 {
+        if elapsed >= 2.2 {
             return;
         }
-        let alpha = (1.0 - ((elapsed - 1.35).max(0.0) / 0.65)).clamp(0.0, 1.0);
+        let fade_in = (elapsed / 0.22).clamp(0.0, 1.0);
+        let fade_in_ease = 1.0 - (1.0 - fade_in).powi(3);
+        let fade_out = (1.0 - ((elapsed - 1.50).max(0.0) / 0.70)).clamp(0.0, 1.0);
+        let alpha = fade_in_ease * fade_out;
+        let slide_y = (1.0 - fade_in_ease) * -10.0;
         let (label, accent) = if classic {
-            ("Classic Graphics (2003)  ·  F1", egui::Color32::from_rgb(245, 198, 118))
+            ("Classic Graphics (2003)  ·  F1", egui::Color32::from_rgb(248, 202, 118))
         } else {
-            ("Remastered Graphics  ·  F1", egui::Color32::from_rgb(138, 224, 255))
+            ("Remastered Graphics  ·  F1", egui::Color32::from_rgb(132, 228, 255))
         };
         let galley = painter.layout_no_wrap(label.to_owned(), semibold(15.0), accent.gamma_multiply(alpha));
-        let pos = egui::pos2(screen.center().x - galley.size().x * 0.5, screen.min.y + 18.0);
-        let rect = egui::Rect::from_min_size(pos, galley.size()).expand2(egui::vec2(14.0, 7.0));
-        painter.rect_filled(rect, 10.0, NIGHT.gamma_multiply(0.82 * alpha));
-        painter.rect_stroke(rect, 10.0, egui::Stroke::new(1.0, accent.gamma_multiply(0.55 * alpha)), egui::StrokeKind::Inside);
+        let pos = egui::pos2(screen.center().x - galley.size().x * 0.5, screen.min.y + 18.0 + slide_y);
+        let rect = egui::Rect::from_min_size(pos, galley.size()).expand2(egui::vec2(16.0, 8.0));
+        painter.rect_filled(rect, 10.0, NIGHT.gamma_multiply(0.84 * alpha));
+        painter.rect_stroke(rect, 10.0, egui::Stroke::new(1.1, accent.gamma_multiply(0.62 * alpha)), egui::StrokeKind::Inside);
+        // Subtle luminous transition sweep accent along the pill's bottom rim during the 0.85s morph
+        let sweep = (elapsed / 0.85).clamp(0.0, 1.0);
+        if sweep < 1.0 {
+            let ease_s = sweep * sweep * (3.0 - 2.0 * sweep);
+            let bar_w = (rect.width() - 16.0) * ease_s;
+            let bar_y = rect.max.y - 2.5;
+            let bar_rect = egui::Rect::from_min_max(
+                egui::pos2(rect.center().x - bar_w * 0.5, bar_y - 1.0),
+                egui::pos2(rect.center().x + bar_w * 0.5, bar_y + 1.0),
+            );
+            painter.rect_filled(bar_rect, 1.0, accent.gamma_multiply(0.9 * (1.0 - ease_s * 0.45) * alpha));
+        }
         painter.galley(pos, galley, accent.gamma_multiply(alpha));
     }
 
@@ -995,7 +1017,7 @@ impl LevelView {
     }
 
     /// Camera controls and the overlay. Returns `(action, settings_changed)`.
-    pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings, pad: GamepadFrame, controller_name: Option<&str>) -> (Option<ViewAction>, bool) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings, dlss_available: bool, pad: GamepadFrame, controller_name: Option<&str>) -> (Option<ViewAction>, bool) {
         let now = Instant::now();
         let dt = self.last_frame.map_or(0.0, |t| (now - t).as_secs_f32()).min(0.1);
         self.last_frame = Some(now);
@@ -1108,7 +1130,7 @@ impl LevelView {
             self.stop_playing("pressed P");
         }
         if self.play.is_some() {
-            let (play_action, play_settings_changed) = self.play_frame(ui, dt, keys, settings, pad, controller_name);
+            let (play_action, play_settings_changed) = self.play_frame(ui, dt, keys, settings, dlss_available, pad, controller_name);
             return (play_action, settings_changed || play_settings_changed);
         }
         let (mut input, fast, wheel, esc, splash_key, gust_key) = ui.input(|i| {
@@ -1269,12 +1291,14 @@ impl LevelView {
     }
 
     /// A frame of playing: the keys go to the game, the camera follows Rayman.
+    #[allow(clippy::too_many_arguments)]
     fn play_frame(
         &mut self,
         ui: &mut egui::Ui,
         dt: f32,
         keys: Keys,
         settings: &mut Settings,
+        dlss_available: bool,
         pad: GamepadFrame,
         controller_name: Option<&str>,
     ) -> (Option<ViewAction>, bool) {
@@ -1302,7 +1326,7 @@ impl LevelView {
                 self.paused = false;
                 return (self.pending_action.take(), false);
             }
-            return self.pause_menu_frame(ui, settings, pad, controller_name);
+            return self.pause_menu_frame(ui, settings, dlss_available, pad, controller_name);
         }
         if esc || pad.start_pressed {
             self.paused = true;
@@ -1817,6 +1841,7 @@ impl LevelView {
         &mut self,
         ui: &mut egui::Ui,
         settings: &mut Settings,
+        dlss_available: bool,
         pad: GamepadFrame,
         controller_name: Option<&str>,
     ) -> (Option<ViewAction>, bool) {
@@ -1825,7 +1850,7 @@ impl LevelView {
         painter.rect_filled(screen, 0.0, NIGHT.gamma_multiply(0.62));
 
         if self.pause_settings_open {
-            let changed = self.pause_settings_frame(ui, screen, settings, pad, controller_name);
+            let changed = self.pause_settings_frame(ui, screen, settings, dlss_available, pad, controller_name);
             self.draw_graphics_toast(&painter, screen);
             return (self.pending_action.take(), changed);
         }
@@ -2085,6 +2110,7 @@ impl LevelView {
         ui: &mut egui::Ui,
         screen: egui::Rect,
         settings: &mut Settings,
+        dlss_available: bool,
         pad: GamepadFrame,
         controller_name: Option<&str>,
     ) -> bool {
@@ -2186,6 +2212,30 @@ impl LevelView {
                                         pause_setting_row(ui, row_w, "Vertical sync", "Match display refresh rate.", |ui| {
                                             toggle(ui, &mut settings.display.vsync);
                                         });
+                                        pause_setting_row(ui, row_w, "Framerate counter", "Lightweight FPS & frame-time HUD (F3).", |ui| {
+                                            toggle(ui, &mut settings.display.show_fps);
+                                        });
+                                        let dlss_note = if dlss_available {
+                                            "NVIDIA DLSS 4 AI upscaling / DLAA (Off = 4× MSAA)."
+                                        } else {
+                                            "Unavailable on this GPU/driver (using 4× MSAA)."
+                                        };
+                                        ui.add_enabled_ui(dlss_available && !settings.display.classic_graphics, |ui| {
+                                            pause_setting_row(ui, row_w, "NVIDIA DLSS", dlss_note, |ui| {
+                                                segmented(
+                                                    ui,
+                                                    &mut settings.display.dlss,
+                                                    &[
+                                                        ("Off", DlssMode::Off),
+                                                        ("DLAA", DlssMode::Dlaa),
+                                                        ("Quality", DlssMode::Quality),
+                                                        ("Bal", DlssMode::Balanced),
+                                                        ("Perf", DlssMode::Performance),
+                                                        ("Ultra", DlssMode::UltraPerformance),
+                                                    ],
+                                                );
+                                            });
+                                        });
                                         pause_setting_row(ui, row_w, "Menu size", "Scale of menus and text.", |ui| {
                                             let mut size = MENU_SIZES
                                                 .iter()
@@ -2197,7 +2247,9 @@ impl LevelView {
                                             }
                                         });
                                         pause_setting_row(ui, row_w, "Classic 2003 graphics", "Authentic 2003 look (F1 anytime).", |ui| {
-                                            toggle(ui, &mut settings.display.classic_graphics);
+                                            if toggle(ui, &mut settings.display.classic_graphics).changed() {
+                                                self.graphics_toast = Some((settings.display.classic_graphics, Instant::now()));
+                                            }
                                         });
                                         ui.add_enabled_ui(!settings.display.classic_graphics, |ui| {
                                             pause_setting_row(ui, row_w, "Modern materials", "Refractive water, swaying plants & PBR surfaces.", |ui| {

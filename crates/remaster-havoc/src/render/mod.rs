@@ -19,6 +19,7 @@ pub mod environment;
 pub mod cloth;
 pub mod crystal;
 pub mod deform;
+pub mod dlss;
 pub mod flame;
 pub mod foliage;
 pub mod godrays;
@@ -43,6 +44,8 @@ use std::collections::HashMap;
 
 use egui_wgpu::wgpu;
 use r3_data::level::geometry::Wrap;
+
+use crate::settings::DlssMode;
 
 pub use camera::FlyCamera;
 pub use level::{LevelScene, LevelSceneData};
@@ -128,12 +131,17 @@ impl CameraUniform {
 
 struct Targets {
     size: (u32, u32),
+    samples: u32,
     gen: u64,
+    color_tex: wgpu::Texture,
     color: wgpu::TextureView,
     /// Opaque + AO scene resolved before crystals/blended passes, sampled by
     /// `crystal.wgsl` for screen-space refraction.
+    opaque_resolved_tex: wgpu::Texture,
     opaque_resolved: wgpu::TextureView,
+    _resolved_tex: Option<wgpu::Texture>,
     resolved: wgpu::TextureView,
+    depth_tex: wgpu::Texture,
     depth: wgpu::TextureView,
 }
 
@@ -185,11 +193,12 @@ pub const GPU_STAGES: &[&str] = &[
     "mirrors+crystal",
     "blended+water+fx",
     "godrays",
+    "dlss",
     "post+bloom+fxaa",
 ];
 
 impl GpuProfiler {
-    pub const QUERY_COUNT: u32 = 13;
+    pub const QUERY_COUNT: u32 = 14;
 
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -228,7 +237,7 @@ impl GpuProfiler {
     }
 
     /// Reads the resolved stage durations in microseconds after `device.poll(Wait)`.
-    pub fn read_us(&self, device: &wgpu::Device) -> [f64; 12] {
+    pub fn read_us(&self, device: &wgpu::Device) -> [f64; 13] {
         let slice = self.readback_buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -239,8 +248,8 @@ impl GpuProfiler {
         let data = slice.get_mapped_range().expect("gpu profiler buffer map");
         let ticks: &[u64] = bytemuck::cast_slice(&data);
         let scale = self.period_ns as f64 / 1000.0;
-        let mut out = [0.0; 12];
-        for i in 0..12 {
+        let mut out = [0.0; 13];
+        for i in 0..13 {
             out[i] = ticks[i + 1].saturating_sub(ticks[i]) as f64 * scale;
         }
         drop(data);
@@ -272,6 +281,8 @@ pub struct Renderer {
     particles: particles::AtmosphericParticles,
     rain: rain::RainSystem,
     tessellator: tessellate::Tessellator,
+    dlss: dlss::DlssPass,
+    dlss_mode: DlssMode,
     post: post::PostPass,
     targets: Option<Targets>,
     targets_gen: u64,
@@ -350,6 +361,7 @@ impl Renderer {
         let godrays = godrays::GodRayPass::new(device);
         let particles = particles::AtmosphericParticles::new(device);
         let tessellator = tessellate::Tessellator::new(device);
+        let dlss = dlss::DlssPass::new(device);
         let post = post::PostPass::new(device, format);
         Self {
             material_layout,
@@ -372,6 +384,8 @@ impl Renderer {
             particles,
             rain,
             tessellator,
+            dlss,
+            dlss_mode: DlssMode::Off,
             post,
             targets: None,
             targets_gen: 0,
@@ -416,37 +430,172 @@ impl Renderer {
             .clone()
     }
 
-    fn targets(&mut self, device: &wgpu::Device, size: (u32, u32)) {
-        if self.targets.as_ref().is_none_or(|t| t.size != size) {
-            let make = |format, samples, usage, label| {
-                device
-                    .create_texture(&wgpu::TextureDescriptor {
-                        label: Some(label),
-                        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-                        mip_level_count: 1,
-                        sample_count: samples,
-                        dimension: wgpu::TextureDimension::D2,
-                        format,
-                        usage,
-                        view_formats: &[],
-                    })
-                    .create_view(&Default::default())
+    /// True if hardware NVIDIA DLSS (Vulkan NGX) initialized cleanly on this GPU.
+    pub fn dlss_available(&self) -> bool {
+        self.dlss.available()
+    }
+
+    pub fn set_dlss_mode(&mut self, mode: DlssMode) {
+        if self.dlss_mode != mode {
+            self.dlss_mode = mode;
+            self.dlss.request_reset();
+        }
+    }
+
+    /// Returns the currently active DLSS mode (or `None` when off, unavailable, or in Classic 2003 mode).
+    pub fn active_dlss_mode(&self, modern: bool) -> Option<DlssMode> {
+        if modern && self.dlss_mode.is_enabled() && self.dlss.available() {
+            Some(self.dlss_mode)
+        } else {
+            None
+        }
+    }
+
+    pub fn reset_dlss(&mut self) {
+        self.dlss.request_reset();
+    }
+
+    pub fn era_transition_active(&self) -> bool {
+        self.post.era_transition_active()
+    }
+
+    pub fn cancel_era_transition(&mut self) {
+        self.post.cancel_era_transition();
+    }
+
+    /// Snapshots the outgoing graphics era off-screen before `scene.set_modern(to_modern)`
+    /// mutates meshes/materials, arming the smooth 0.85s cinematic transition shader.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_era_snapshot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+        scene: &LevelScene,
+        camera: &CameraUniform,
+        water_input: &water::WaterInput,
+        post_overrides: post::PostOverrides,
+        to_modern: bool,
+        fixed_t: Option<f32>,
+    ) {
+        let (snap_view, copy_blend_to_prev) = self.post.prepare_era_snapshot(device, size);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("era transition snapshot"),
+        });
+        let pre_cmds = self.draw(device, queue, &mut encoder, &snap_view, size, scene, camera, water_input, post_overrides);
+        self.post.commit_era_snapshot(&mut encoder, copy_blend_to_prev, to_modern, fixed_t);
+        self.dlss.request_reset();
+        queue.submit(pre_cmds.into_iter().chain(std::iter::once(encoder.finish())));
+    }
+
+    fn ensure_main_pipelines(&mut self, device: &wgpu::Device, samples: u32) {
+        if !self.pipelines.contains_key(&(Blend::Opaque, false, false, samples)) {
+            for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
+                for cull in [false, true] {
+                    self.pipelines.insert(
+                        (blend, cull, false, samples),
+                        pipeline(device, &self.level_layout, &self.level_shader, HDR_FORMAT, blend, cull, false, samples),
+                    );
+                }
+            }
+        }
+    }
+
+    fn targets(&mut self, device: &wgpu::Device, size: (u32, u32), samples: u32) {
+        if self.targets.as_ref().is_none_or(|t| t.size != size || t.samples != samples) {
+            let make_tex = |format, sample_count, usage, label| {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&Default::default());
+                (tex, view)
             };
             let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
             self.targets_gen = self.targets_gen.wrapping_add(1);
-            self.targets = Some(Targets {
-                size,
-                gen: self.targets_gen,
-                color: make(HDR_FORMAT, SAMPLES, attachment, "scene hdr color"),
-                opaque_resolved: make(HDR_FORMAT, 1, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "scene hdr opaque resolved"),
-                resolved: make(HDR_FORMAT, 1, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "scene hdr resolved"),
+            if samples == 1 {
+                // Single-sample (DLSS/DLAA) path: `color_tex` doubles directly as `resolved`
+                // with zero extra MSAA resolve target and 4× lower color/depth VRAM.
+                let (color_tex, color) = make_tex(
+                    HDR_FORMAT,
+                    1,
+                    attachment | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                    "scene hdr color 1x",
+                );
+                let resolved = color_tex.create_view(&Default::default());
+                let (opaque_resolved_tex, opaque_resolved) = make_tex(
+                    HDR_FORMAT,
+                    1,
+                    attachment | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    "scene hdr opaque 1x",
+                );
+                let (depth_tex, depth) = make_tex(
+                    DEPTH_FORMAT,
+                    1,
+                    attachment | wgpu::TextureUsages::TEXTURE_BINDING,
+                    "scene depth 1x",
+                );
+                self.targets = Some(Targets {
+                    size,
+                    samples,
+                    gen: self.targets_gen,
+                    color_tex,
+                    color,
+                    opaque_resolved_tex,
+                    opaque_resolved,
+                    _resolved_tex: None,
+                    resolved,
+                    depth_tex,
+                    depth,
+                });
+            } else {
+                let (color_tex, color) = make_tex(HDR_FORMAT, samples, attachment, "scene hdr color");
+                let (opaque_resolved_tex, opaque_resolved) = make_tex(
+                    HDR_FORMAT,
+                    1,
+                    attachment | wgpu::TextureUsages::TEXTURE_BINDING,
+                    "scene hdr opaque resolved",
+                );
+                let (resolved_tex, resolved) = make_tex(
+                    HDR_FORMAT,
+                    1,
+                    attachment | wgpu::TextureUsages::TEXTURE_BINDING,
+                    "scene hdr resolved",
+                );
                 // the water and SSAO read it to see scene depth
-                depth: make(DEPTH_FORMAT, SAMPLES, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "scene depth"),
-            });
+                let (depth_tex, depth) = make_tex(
+                    DEPTH_FORMAT,
+                    samples,
+                    attachment | wgpu::TextureUsages::TEXTURE_BINDING,
+                    "scene depth",
+                );
+                self.targets = Some(Targets {
+                    size,
+                    samples,
+                    gen: self.targets_gen,
+                    color_tex,
+                    color,
+                    opaque_resolved_tex,
+                    opaque_resolved,
+                    _resolved_tex: Some(resolved_tex),
+                    resolved,
+                    depth_tex,
+                    depth,
+                });
+            }
         }
     }
 
     /// Draws a level into `target` (the window's frame).
+    /// Returns any preceding command buffers that must be submitted immediately
+    /// before `encoder.finish()` in the same `queue.submit` call (non-empty when
+    /// hardware Vulkan NGX DLSS executes on a dedicated raw command buffer).
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -459,15 +608,32 @@ impl Renderer {
         camera: &CameraUniform,
         water_input: &water::WaterInput,
         post_overrides: post::PostOverrides,
-    ) {
-        self.targets(device, size);
+    ) -> Vec<wgpu::CommandBuffer> {
+        let mut extra_cmds = Vec::new();
+        let dlss_active_mode = self.active_dlss_mode(scene.modern());
+        let (render_size, samples, jitter_px, mip_bias) = if let Some(mode) = dlss_active_mode {
+            let rsz = self.dlss.optimal_render_size(size, mode);
+            let (j, bias) = self.dlss.next_jitter(rsz, size);
+            (rsz, 1u32, j, bias)
+        } else {
+            (size, SAMPLES, [0.0, 0.0], 0.0)
+        };
+        self.ensure_main_pipelines(device, samples);
+        self.targets(device, render_size, samples);
+
         let mut cam = *camera;
         let eye = glam::Vec3::from_slice(&cam.eye[..3]);
-        let main_vp = glam::Mat4::from_cols_array_2d(&cam.view_proj);
-        let main_frustum = camera::Frustum::from_view_proj(main_vp);
+        let unjittered_vp = glam::Mat4::from_cols_array_2d(&cam.view_proj);
+        let jittered_vp = if dlss_active_mode.is_some() {
+            dlss::apply_projection_jitter(unjittered_vp, render_size, jitter_px)
+        } else {
+            unjittered_vp
+        };
+        let main_frustum = camera::Frustum::from_view_proj(unjittered_vp);
         let has_vis = scene.visible_sectors_into(eye, &mut self.vis_sectors);
         let vis_opt = has_vis.then_some(&self.vis_sectors);
         cam.time[1] = if scene.modern() { 1.0 } else { 0.0 };
+        cam.eye[3] = mip_bias;
         let mut underwater = false;
         cam.water_boxes = [[0.0; 4]; 4];
         cam.water_zs = [-1.0e9; 4];
@@ -493,6 +659,8 @@ impl Renderer {
                 cam.time[3] = 0.0;
             }
         }
+        let unjittered_cam = CameraUniform { view_proj: unjittered_vp.to_cols_array_2d(), eye: [cam.eye[0], cam.eye[1], cam.eye[2], 0.0], ..cam };
+        cam.view_proj = jittered_vp.to_cols_array_2d();
         queue.write_buffer(&self.camera.buffer, 0, bytemuck::bytes_of(&cam));
         let particle_preset = scene.particle_preset(underwater);
         let godray_preset = scene.godray_preset(underwater);
@@ -532,7 +700,7 @@ impl Renderer {
         let has_water = scene.has_water_draws();
         let plane = if has_water { scene.reflection_plane_fast(eye, vis_opt) } else { None };
         let any_solid_mirror = has_water && scene.any_solid_mirror_draws();
-        let mirrored_cam = plane.map(|p| water::mirrored_camera(&cam, p));
+        let mirrored_cam = plane.map(|p| water::mirrored_camera(&unjittered_cam, p));
         let refl_frustum = mirrored_cam.map(|mc| camera::Frustum::from_view_proj(glam::Mat4::from_cols_array_2d(&mc.view_proj)));
 
         // characters' + static world/foliage sun shadows first: every pass below reads the maps
@@ -575,7 +743,7 @@ impl Renderer {
                     &mut self.order_under,
                     &mut self.order_rest,
                 );
-                let (color, resolved, depth) = self.water.reflection_target(device, size, any_solid_mirror);
+                let (color, resolved, depth) = self.water.reflection_target(device, render_size, any_solid_mirror);
                 let store_op = if resolved.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store };
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("reflection"),
@@ -638,18 +806,19 @@ impl Renderer {
         self.shells.prepare(queue, scene, eye, sun_to_light, vis_opt, &main_frustum);
         self.scatter.prepare(queue, scene, eye);
         let targets = self.targets.as_ref().unwrap();
+        let render_extent = wgpu::Extent3d { width: render_size.0.max(1), height: render_size.1.max(1), depth_or_array_layers: 1 };
 
         // opaque and cut-out geometry (+ 3D instanced shell grass/moss/velvet in the same pass);
         // the depth is kept for SSAO, SSGI, SSR, water, and depth-based effects.
-        // In modern mode, resolve `targets.color` into `targets.opaque_resolved` right on the
-        // opaque pass end (hardware tile resolve) so half-res SSGI & SSR read it with zero extra copy.
+        // In modern 4× MSAA mode, resolve `targets.color` into `targets.opaque_resolved` right on the
+        // opaque pass end; in 1× DLSS mode, copy `color_tex -> opaque_resolved_tex` once for half-res SSGI/SSR.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("level opaque"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &targets.color,
                     depth_slice: None,
-                    resolve_target: scene.modern().then_some(&targets.opaque_resolved),
+                    resolve_target: (scene.modern() && samples > 1).then_some(&targets.opaque_resolved),
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -662,9 +831,16 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.camera.group, &[]);
-            draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &self.order[..split], false, SAMPLES, time);
-            self.shells.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, time);
-            self.scatter.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, eye, vis_opt, &main_frustum);
+            draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &self.order[..split], false, samples, time);
+            self.shells.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, samples, time);
+            self.scatter.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, eye, vis_opt, &main_frustum, samples);
+        }
+        if scene.modern() && samples == 1 {
+            encoder.copy_texture_to_texture(
+                targets.color_tex.as_image_copy(),
+                targets.opaque_resolved_tex.as_image_copy(),
+                render_extent,
+            );
         }
         ts!(7);
 
@@ -677,7 +853,7 @@ impl Renderer {
                 device,
                 queue,
                 encoder,
-                size,
+                render_size,
                 &cam,
                 sun_to_light,
                 ssr_strength,
@@ -686,14 +862,22 @@ impl Renderer {
                 &targets.opaque_resolved,
                 &self.rain,
                 targets.gen,
+                samples,
                 has_crystal,
             );
+            if has_crystal && samples == 1 {
+                encoder.copy_texture_to_texture(
+                    targets.color_tex.as_image_copy(),
+                    targets.opaque_resolved_tex.as_image_copy(),
+                    render_extent,
+                );
+            }
         }
         ts!(8);
 
         // Prepare cached water bind group once for both solid planar mirrors and regular water draws.
         if has_water {
-            self.water.prepare_bind_group(device, queue, &cam, plane, size, &targets.depth, targets.gen);
+            self.water.prepare_bind_group(device, queue, &cam, plane, render_size, &targets.depth, targets.gen, samples);
         }
         if has_solid_mirror {
             if let Some(group) = self.water.active_bind_group() {
@@ -702,7 +886,7 @@ impl Renderer {
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &targets.color,
                         depth_slice: None,
-                        resolve_target: has_crystal.then_some(&targets.opaque_resolved),
+                        resolve_target: (has_crystal && samples > 1).then_some(&targets.opaque_resolved),
                         ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -728,7 +912,7 @@ impl Renderer {
                         continue;
                     }
                     if current_cull != Some(d.cull) {
-                        pass.set_pipeline(self.water.pipeline(d.cull));
+                        pass.set_pipeline(self.water.pipeline(d.cull, samples));
                         current_cull = Some(d.cull);
                     }
                     if current_mat != Some(d.material) {
@@ -737,6 +921,13 @@ impl Renderer {
                     }
                     pass.draw(d.vertices.clone(), 0..1);
                 }
+            }
+            if has_crystal && samples == 1 {
+                encoder.copy_texture_to_texture(
+                    targets.color_tex.as_image_copy(),
+                    targets.opaque_resolved_tex.as_image_copy(),
+                    render_extent,
+                );
             }
         }
 
@@ -754,10 +945,11 @@ impl Renderer {
                 encoder,
                 &self.camera.group,
                 &cam,
-                size,
+                render_size,
                 &targets.depth,
                 half_depth,
                 targets.gen,
+                samples,
                 &self.flames_buf,
             )
         } else {
@@ -777,7 +969,7 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.flame.composite_bg(&mut pass, false);
+            self.flame.composite_bg(&mut pass, false, samples);
         }
 
         // Two-stage crystal/glass refraction:
@@ -787,7 +979,7 @@ impl Renderer {
         //    instead of overwriting them (e.g. yellow gems inside `Fact_22` tubes).
         // 2. Refractive glass windows & factory tubes draw second reading the updated backdrop.
         if has_non_glass_crystal {
-            self.crystal.prepare(device, queue, &cam, size, &targets.opaque_resolved, targets.gen);
+            self.crystal.prepare(device, queue, &cam, render_size, &targets.opaque_resolved, targets.gen);
             if let Some(crystal_group) = self.crystal.active_bind_group() {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("level crystal"),
@@ -820,7 +1012,7 @@ impl Renderer {
                         continue;
                     }
                     if current_cull != Some(d.cull) {
-                        pass.set_pipeline(self.crystal.pipeline(d.cull));
+                        pass.set_pipeline(self.crystal.pipeline(d.cull, samples));
                         current_cull = Some(d.cull);
                     }
                     if current_mat != Some(d.material) {
@@ -833,9 +1025,9 @@ impl Renderer {
         }
         if has_glass {
             if has_non_glass_crystal {
-                // Separate hardware MSAA resolve pass so `targets.opaque_resolved` is
-                // never simultaneously sampled (RESOURCE) and resolved into (COLOR_TARGET).
-                {
+                // Separate resolve/copy so `targets.opaque_resolved` is never simultaneously
+                // sampled (RESOURCE) and resolved into (COLOR_TARGET).
+                if samples > 1 {
                     let _resolve = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("level crystal->glass resolve"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -849,6 +1041,12 @@ impl Renderer {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
+                } else {
+                    encoder.copy_texture_to_texture(
+                        targets.color_tex.as_image_copy(),
+                        targets.opaque_resolved_tex.as_image_copy(),
+                        render_extent,
+                    );
                 }
                 if has_flames {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -864,10 +1062,10 @@ impl Renderer {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    self.flame.composite_bg(&mut pass, true);
+                    self.flame.composite_bg(&mut pass, true, samples);
                 }
             }
-            self.crystal.prepare(device, queue, &cam, size, &targets.opaque_resolved, targets.gen);
+            self.crystal.prepare(device, queue, &cam, render_size, &targets.opaque_resolved, targets.gen);
             if let Some(glass_group) = self.crystal.active_bind_group() {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("level glass"),
@@ -900,7 +1098,7 @@ impl Renderer {
                         continue;
                     }
                     if current_cull != Some(d.cull) {
-                        pass.set_pipeline(self.crystal.pipeline(d.cull));
+                        pass.set_pipeline(self.crystal.pipeline(d.cull, samples));
                         current_cull = Some(d.cull);
                     }
                     if current_mat != Some(d.material) {
@@ -920,8 +1118,11 @@ impl Renderer {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &targets.color,
                     depth_slice: None,
-                    resolve_target: Some(&targets.resolved),
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard },
+                    resolve_target: (samples > 1).then_some(&targets.resolved),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: if samples > 1 { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                    },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &targets.depth, depth_ops: None, stencil_ops: None }),
                 timestamp_writes: None,
@@ -942,11 +1143,11 @@ impl Renderer {
                 }
                 if d.blend == Blend::Water {
                     let Some(group) = self.water.active_bind_group() else { continue };
-                    pass.set_pipeline(self.water.pipeline(d.cull));
+                    pass.set_pipeline(self.water.pipeline(d.cull, samples));
                     pass.set_bind_group(2, group, &[]);
                     current = None;
                 } else {
-                    let key = (d.blend, d.cull, false, SAMPLES);
+                    let key = (d.blend, d.cull, false, samples);
                     if current != Some(key) {
                         pass.set_pipeline(&self.pipelines[&key]);
                         // group 2 is the water's after a water draw: the shadow map again
@@ -962,10 +1163,10 @@ impl Renderer {
                 pass.draw(d.vertices.clone(), 0..1);
             }
             if has_flames {
-                self.flame.composite_msaa(&mut pass, has_crystal);
+                self.flame.composite_scene(&mut pass, has_crystal, samples);
             }
-            self.particles.draw(&mut pass, particle_preset);
-            self.rain.draw(&mut pass);
+            self.particles.draw(&mut pass, particle_preset, samples);
+            self.rain.draw(&mut pass, samples);
         }
         ts!(10);
 
@@ -977,7 +1178,7 @@ impl Renderer {
                     device,
                     queue,
                     encoder,
-                    size,
+                    render_size,
                     &cam,
                     sun_to_light,
                     godray_preset,
@@ -985,31 +1186,66 @@ impl Renderer {
                     half_depth,
                     &targets.resolved,
                     targets.gen,
+                    samples,
                 );
             }
         }
         ts!(11);
 
+        // Optional NVIDIA DLSS Super Resolution / DLAA (linear HDR + jitter-free MVs -> display-res linear HDR)
+        let dlss_out = if let Some(mode) = dlss_active_mode {
+            self.dlss.evaluate(
+                device,
+                queue,
+                encoder,
+                &mut extra_cmds,
+                mode,
+                render_size,
+                size,
+                &targets.resolved,
+                &targets.depth_tex,
+                &targets.depth,
+                targets.gen,
+                unjittered_vp,
+                jittered_vp,
+                eye,
+                jitter_px,
+                scene.last_dt(),
+            )
+        } else {
+            None
+        };
+        ts!(12);
+
         // HDR heat haze + optional bokeh DoF + bloom + ACES filmic tone mapping into the window target
-        scene.heat_emitters_into(eye, main_vp, vis_opt, &mut self.heat_buf);
+        let (post_hdr, post_linear, post_skip_fxaa, post_gen) = match dlss_out {
+            Some(view) => (view, true, true, targets.gen.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1),
+            None => (&targets.resolved, false, false, targets.gen),
+        };
+        scene.heat_emitters_into(eye, unjittered_vp, vis_opt, &mut self.heat_buf);
         self.post.render(
             device,
             queue,
             encoder,
             size,
+            render_size,
+            samples > 1,
+            post_linear,
+            post_skip_fxaa,
             &cam,
             &targets.depth,
-            &targets.resolved,
-            targets.gen,
+            post_hdr,
+            post_gen,
             target,
             scene.modern(),
             post_overrides,
             &self.heat_buf,
         );
-        ts!(12);
+        ts!(13);
         if let Some(p) = self.profiler.as_ref() {
             p.resolve(encoder);
         }
+        extra_cmds
     }
 }
 

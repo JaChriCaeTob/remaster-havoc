@@ -9,6 +9,7 @@ mod capture;
 mod climate;
 mod data;
 mod fonts;
+mod fps;
 mod gamepad;
 mod gpu;
 mod hud;
@@ -38,12 +39,14 @@ use data::GameData;
 use settings::Settings;
 
 struct Running {
-    window: Arc<Window>,
-    gpu: gpu::Gpu,
-    egui: egui::Context,
-    egui_input: egui_winit::State,
-    egui_renderer: egui_wgpu::Renderer,
+    // Drop `renderer` (which shuts down NVIDIA NGX on the Vulkan device) and
+    // `egui_renderer` BEFORE `gpu` drops the underlying `wgpu::Device`.
     renderer: render::Renderer,
+    egui_renderer: egui_wgpu::Renderer,
+    egui_input: egui_winit::State,
+    egui: egui::Context,
+    gpu: gpu::Gpu,
+    window: Arc<Window>,
 }
 
 /// Developer options from the command line.
@@ -53,6 +56,9 @@ struct DevOptions {
     screenshot: Option<std::path::PathBuf>,
     /// `--wait <seconds>`: when to take the screenshot (default 2).
     wait: Option<f64>,
+    /// `--era-transition <0.0..1.0>`: freeze a Classic ↔ Remastered transition frame for inspection.
+    era_transition: Option<f32>,
+    era_transition_armed: bool,
     started: Option<std::time::Instant>,
 }
 
@@ -83,6 +89,8 @@ struct App {
     last_pad_poll: Option<std::time::Instant>,
     /// Active gameplay cheats persisted across stage transitions (Pause → Cheats).
     cheats: r3_sim::Cheats,
+    /// Ultra-lightweight rolling framerate counter HUD (`F3` anytime).
+    fps: fps::FpsCounter,
 }
 
 impl App {
@@ -204,6 +212,18 @@ impl App {
                 // start directly in Classic 2003 or Remastered graphics mode (same as pressing F1 in-game)
                 "--classic" => settings.display.classic_graphics = true,
                 "--modern" => settings.display.classic_graphics = false,
+                "--dlss" => {
+                    if let Some(m) = args.next().as_deref().and_then(settings::DlssMode::from_cli) {
+                        settings.display.dlss = m;
+                    } else {
+                        log::warn!("--dlss wants off|dlaa|quality|balanced|performance|ultra");
+                    }
+                }
+                "--fps" => settings.display.show_fps = true,
+                "--no-fps" => settings.display.show_fps = false,
+                "--era-transition" => {
+                    dev.era_transition = args.next().and_then(|s| s.parse::<f32>().ok()).map(|t| t.clamp(0.0, 1.0));
+                }
                 other => log::warn!("unknown option {other}"),
             }
         }
@@ -221,6 +241,7 @@ impl App {
             gamepad: gamepad::GamepadManager::new(),
             last_pad_poll: None,
             cheats: r3_sim::Cheats::default(),
+            fps: fps::FpsCounter::new(),
         }
     }
 
@@ -232,6 +253,7 @@ impl App {
             r.window.set_fullscreen(want_fullscreen.then_some(Fullscreen::Borderless(None)));
         }
         r.egui.set_zoom_factor(self.settings.display.ui_scale);
+        r.renderer.set_dlss_mode(self.settings.display.dlss);
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
@@ -250,9 +272,10 @@ impl App {
                 }
             }
         }
-        let now_pad = std::time::Instant::now();
-        let pad_dt = self.last_pad_poll.map_or(1.0 / 60.0, |t| (now_pad - t).as_secs_f32()).min(0.1);
-        self.last_pad_poll = Some(now_pad);
+        let now_frame = std::time::Instant::now();
+        self.fps.tick(now_frame);
+        let pad_dt = self.last_pad_poll.map_or(1.0 / 60.0, |t| (now_frame - t).as_secs_f32()).min(0.1);
+        self.last_pad_poll = Some(now_frame);
         let pad = self.gamepad.poll(pad_dt, &self.settings.controller);
         let controller_name = self.gamepad.connected_name().map(str::to_owned);
 
@@ -260,16 +283,33 @@ impl App {
         let mut actions = Vec::new();
         let mut view_action = None;
         let mut view_settings_changed = false;
+        let mut fps_toggled = false;
         let gpu_name = r.gpu.adapter_name.clone();
-        let (settings, data, saves, menu, view) = (&mut self.settings, &self.data, &self.saves, &mut self.menu, &mut self.view);
-        let mut output = r.egui.run_ui(raw_input, |ui| match view {
-            Some(view) => {
-                let (act, changed) = view.ui(ui, settings, pad, controller_name.as_deref());
-                view_action = act;
-                view_settings_changed = changed;
+        let dlss_available = r.renderer.dlss_available();
+        let active_dlss = r.renderer.active_dlss_mode(self.settings.display.effective_modern());
+        let (settings, data, saves, menu, view, fps) =
+            (&mut self.settings, &self.data, &self.saves, &mut self.menu, &mut self.view, &mut self.fps);
+        let mut output = r.egui.run_ui(raw_input, |ui| {
+            if ui.input(|i| i.key_pressed(egui::Key::F3)) {
+                settings.display.show_fps = !settings.display.show_fps;
+                fps_toggled = true;
             }
-            None => actions = menu.show(ui, settings, data, &assets, saves, &gpu_name, pad, controller_name.as_deref()),
+            match view {
+                Some(view) => {
+                    let (act, changed) = view.ui(ui, settings, dlss_available, pad, controller_name.as_deref());
+                    view_action = act;
+                    view_settings_changed = changed;
+                }
+                None => actions = menu.show(ui, settings, data, &assets, saves, &gpu_name, dlss_available, pad, controller_name.as_deref()),
+            }
+            let hide_fps = view.as_ref().is_some_and(|v| v.hide_global_hud());
+            if settings.display.show_fps && !hide_fps {
+                fps.draw(ui.ctx(), now_frame, active_dlss);
+            }
         });
+        if fps_toggled {
+            self.settings.save();
+        }
         if let Some(view) = &mut self.view {
             self.cheats = view.cheats();
             if let Some((slot, state)) = view.take_saved_sync() {
@@ -286,8 +326,69 @@ impl App {
                 r.window.set_fullscreen(want_fullscreen.then_some(Fullscreen::Borderless(None)));
             }
             r.egui.set_zoom_factor(self.settings.display.ui_scale);
+            r.renderer.set_dlss_mode(self.settings.display.dlss);
             if let Some(view) = &mut self.view {
+                let want_modern = self.settings.display.effective_modern();
+                let was_modern = view.scene().map(|s| s.modern());
+                if was_modern == Some(!want_modern) {
+                    let size = (r.gpu.config.width, r.gpu.config.height);
+                    let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
+                    let water_input = view.water_input();
+                    let overrides = view.post_overrides();
+                    if let Some(scene) = view.scene() {
+                        r.renderer.capture_era_snapshot(
+                            &r.gpu.device,
+                            &r.gpu.queue,
+                            size,
+                            scene,
+                            &camera,
+                            &water_input,
+                            overrides,
+                            want_modern,
+                            None,
+                        );
+                    }
+                }
                 view.sync_display(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &self.settings.display);
+            }
+        }
+        // Optional deterministic dev transition capture (`--era-transition <0..1>`): once the
+        // scene finishes loading, snapshot the opposite era and lock transition progress at `t`.
+        if let Some(fixed_t) = self.dev.era_transition {
+            if !self.dev.era_transition_armed {
+                if let Some(view) = &mut self.view {
+                    if view.scene().is_some() {
+                        let size = (r.gpu.config.width, r.gpu.config.height);
+                        let target_modern = self.settings.display.effective_modern();
+                        let mut prev_display = self.settings.display.clone();
+                        prev_display.classic_graphics = target_modern;
+                        if target_modern {
+                            prev_display.modern_materials = false;
+                        } else {
+                            prev_display.classic_graphics = false;
+                            prev_display.modern_materials = true;
+                        }
+                        view.sync_display(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &prev_display);
+                        let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
+                        let water_input = view.water_input();
+                        let overrides = view.post_overrides();
+                        if let Some(scene) = view.scene() {
+                            r.renderer.capture_era_snapshot(
+                                &r.gpu.device,
+                                &r.gpu.queue,
+                                size,
+                                scene,
+                                &camera,
+                                &water_input,
+                                overrides,
+                                target_modern,
+                                Some(fixed_t),
+                            );
+                        }
+                        view.sync_display(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &self.settings.display);
+                        self.dev.era_transition_armed = true;
+                    }
+                }
             }
         }
         r.egui_input.handle_platform_output(&r.window, output.platform_output);
@@ -310,10 +411,11 @@ impl App {
             let water_input = self.view.as_mut().map(|v| v.water_input()).unwrap_or_default();
             let photo_capture = self.view.as_mut().and_then(|v| v.take_photo_capture());
             let scene = self.view.as_ref().and_then(|v| Some((v, v.scene()?)));
+            let mut render_cmds = Vec::new();
             if let Some((view, scene)) = scene {
                 let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
                 let overrides = view.post_overrides();
-                r.renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &target, size, scene, &camera, &water_input, overrides);
+                render_cmds = r.renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &target, size, scene, &camera, &water_input, overrides);
             }
             // the UI goes over the level, when one was drawn
             let load = if scene.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
@@ -334,7 +436,7 @@ impl App {
                 let mut pass = pass.forget_lifetime();
                 r.egui_renderer.render(&mut pass, &primitives, &screen);
             }
-            r.gpu.queue.submit(extra.into_iter().chain([encoder.finish()]));
+            r.gpu.queue.submit(extra.into_iter().chain(render_cmds).chain([encoder.finish()]));
             if let Some(path) = photo_capture {
                 match capture::save_png(&r.gpu.device, &r.gpu.queue, &frame.texture, &path) {
                     Ok(()) => {
@@ -368,7 +470,7 @@ impl App {
             r.egui_renderer.free_texture(&id);
         }
         let repaint = output.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay);
-        if repaint.is_some_and(|d| d.is_zero()) || self.dev.screenshot.is_some() {
+        if repaint.is_some_and(|d| d.is_zero()) || self.dev.screenshot.is_some() || r.renderer.era_transition_active() {
             r.window.request_redraw();
         } else if let Some(d) = repaint.filter(|d| *d < std::time::Duration::from_secs(10)) {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::wait_duration(d));
@@ -379,11 +481,19 @@ impl App {
                 if let Some((slot, s)) = latest_save {
                     self.saves.save_slot(slot, s);
                 }
+                if let Some(r) = &mut self.running {
+                    r.renderer.cancel_era_transition();
+                    r.renderer.reset_dlss();
+                }
                 self.view = None;
             }
             Some(viewer::ViewAction::ChangeLevel { name, play, save: next_save, session }) => {
                 if let viewer::PlaySession::Campaign { slot, .. } = session {
                     self.saves.save_slot(slot, next_save.clone());
+                }
+                if let Some(r) = &mut self.running {
+                    r.renderer.cancel_era_transition();
+                    r.renderer.reset_dlss();
                 }
                 if let Ok(d) = &self.data {
                     let mut next = viewer::LevelView::open_session(&name, d, assets.clone(), next_save, session, self.settings.language);
@@ -576,8 +686,9 @@ impl ApplicationHandler for App {
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
         let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, gpu.config.format, egui_wgpu::RendererOptions::default());
-        let renderer = render::Renderer::new(&gpu.device, gpu.config.format);
-        self.running = Some(Running { window, gpu, egui, egui_input, egui_renderer, renderer });
+        let mut renderer = render::Renderer::new(&gpu.device, gpu.config.format);
+        renderer.set_dlss_mode(self.settings.display.dlss);
+        self.running = Some(Running { renderer, egui_renderer, egui_input, egui, gpu, window });
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -688,6 +799,23 @@ fn main() {
             .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
             .unwrap_or((1920, 1080));
         let modern = !raw_args.iter().any(|a| a == "--classic");
+        let dlss_mode = raw_args
+            .iter()
+            .position(|a| a == "--dlss")
+            .and_then(|i| raw_args.get(i + 1))
+            .and_then(|s| settings::DlssMode::from_cli(s))
+            .unwrap_or(settings::DlssMode::Off);
+        let screenshot_path = raw_args
+            .iter()
+            .position(|a| a == "--screenshot")
+            .and_then(|i| raw_args.get(i + 1))
+            .map(std::path::PathBuf::from);
+        let era_transition = raw_args
+            .iter()
+            .position(|a| a == "--era-transition")
+            .and_then(|i| raw_args.get(i + 1))
+            .and_then(|s| s.parse::<f32>().ok())
+            .map(|t| t.clamp(0.0, 1.0));
         let mut settings = Settings::load();
         if settings.game_dir.is_none() {
             settings.game_dir = r3_data::install::guess();
@@ -699,7 +827,18 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        if let Err(e) = bench::run(&settings, &data, level_name, cam_override, size, frames, modern) {
+        if let Err(e) = bench::run(
+            &settings,
+            &data,
+            level_name,
+            cam_override,
+            size,
+            frames,
+            modern,
+            dlss_mode,
+            screenshot_path.as_deref(),
+            era_transition,
+        ) {
             eprintln!("bench failed: {e}");
             std::process::exit(1);
         }

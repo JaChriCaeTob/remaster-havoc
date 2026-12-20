@@ -48,6 +48,7 @@ struct ParticleUniform {
 pub struct AtmosphericParticles {
     compute_pipeline: wgpu::ComputePipeline,
     render_pipeline: wgpu::RenderPipeline,
+    render_pipeline_1x: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     compute_group: wgpu::BindGroup,
     render_group: wgpu::BindGroup,
@@ -144,43 +145,48 @@ impl AtmosphericParticles {
             bind_group_layouts: &[Some(&render_layout)],
             immediate_size: 0,
         });
-        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("particles render"),
-            layout: Some(&render_pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_render"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_render"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    // Premultiplied alpha: alpha=0 gives pure additive HDR glow (fireflies/embers),
-                    // alpha>0 gives crisp soft snow flurries even against bright alpine skies.
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_pipe = |label, samples| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&render_pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_render"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_render"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        // Premultiplied alpha: alpha=0 gives pure additive HDR glow (fireflies/embers),
+                        // alpha>0 gives crisp soft snow flurries even against bright alpine skies.
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let render_pipeline = make_pipe("particles render", SAMPLES);
+        let render_pipeline_1x = make_pipe("particles render 1x", 1);
 
         Self {
             compute_pipeline,
             render_pipeline,
+            render_pipeline_1x,
             uniform,
             compute_group,
             render_group,
@@ -242,8 +248,8 @@ impl AtmosphericParticles {
         pass.dispatch_workgroups(PARTICLE_COUNT.div_ceil(64), 1, 1);
     }
 
-    /// Draws the simulated atmospheric particles inside the active MSAA blended pass.
-    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, preset: ParticlePreset) {
+    /// Draws the simulated atmospheric particles inside the active blended pass.
+    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, preset: ParticlePreset, samples: u32) {
         if !self.initialized || preset.intensity <= 0.001 || preset.density <= 0.001 {
             return;
         }
@@ -251,7 +257,7 @@ impl AtmosphericParticles {
         if count == 0 {
             return;
         }
-        pass.set_pipeline(&self.render_pipeline);
+        pass.set_pipeline(if samples == 1 { &self.render_pipeline_1x } else { &self.render_pipeline });
         pass.set_bind_group(0, &self.render_group, &[]);
         pass.draw(0..6, 0..count.min(PARTICLE_COUNT));
     }

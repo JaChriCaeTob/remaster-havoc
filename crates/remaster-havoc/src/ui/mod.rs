@@ -16,7 +16,7 @@ use crate::data::GameData;
 use crate::fonts::{Role, Source};
 use crate::gamepad::{ControllerKind, GamepadFrame};
 use crate::save::{self, SaveBank, SLOT_COUNT};
-use crate::settings::{LightShadows, Settings};
+use crate::settings::{DlssMode, LightShadows, Settings};
 
 const EMERALD: egui::Color32 = egui::Color32::from_rgb(0x63, 0xd4, 0x9b);
 
@@ -156,6 +156,7 @@ impl Menu {
         self.levels = None;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -164,6 +165,7 @@ impl Menu {
         assets: &Arc<Assets>,
         saves: &SaveBank,
         gpu_name: &str,
+        dlss_available: bool,
         pad: GamepadFrame,
         controller_name: Option<&str>,
     ) -> Vec<Action> {
@@ -314,7 +316,7 @@ impl Menu {
                 if pad.r1_pressed || pad.nav_right {
                     self.options_tab = (self.options_tab + 1) % 4;
                 }
-                if let Some(a) = self.options(ui, settings, data, pad.kind, controller_name) {
+                if let Some(a) = self.options(ui, settings, data, dlss_available, pad.kind, controller_name) {
                     actions.push(a);
                 }
             }
@@ -350,11 +352,12 @@ impl Menu {
         ui: &mut egui::Ui,
         settings: &mut Settings,
         data: &Result<GameData, String>,
+        dlss_available: bool,
         pad_kind: ControllerKind,
         controller_name: Option<&str>,
     ) -> Option<Action> {
         let mut action = None;
-        ui.add_space(100.0);
+        ui.add_space(48.0);
         ui.horizontal(|ui| {
             for (i, name) in ["Display", "Sound", "Controls", "Game data"].iter().enumerate() {
                 let sel = self.options_tab == i;
@@ -378,62 +381,91 @@ impl Menu {
         let before = settings.clone();
         match self.options_tab {
             0 => {
-                let lang_note = format!("Subtitles, texts and spoken voices ({}).", settings.language.label());
-                setting(ui, "Language", &lang_note, |ui| {
-                    segmented(
-                        ui,
-                        &mut settings.language,
-                        &[
-                            ("EN", crate::settings::Language::English),
-                            ("FR", crate::settings::Language::French),
-                            ("ES", crate::settings::Language::Spanish),
-                            ("IT", crate::settings::Language::Italian),
-                            ("DE", crate::settings::Language::German),
-                        ],
-                    );
-                });
-                setting(ui, "Fullscreen", "Borderless, at the desktop resolution.", |ui| {
-                    toggle(ui, &mut settings.display.fullscreen);
-                });
-                setting(ui, "Vertical sync", "Matches the frame rate to the display. Off can tear.", |ui| {
-                    toggle(ui, &mut settings.display.vsync);
-                });
-                setting(ui, "Menu size", "Scale of menus and text.", |ui| {
-                    // snap older free-form values to the nearest choice
-                    let mut size = MENU_SIZES
-                        .iter()
-                        .map(|(_, v)| *v)
-                        .min_by(|a, b| (a - settings.display.ui_scale).abs().total_cmp(&(b - settings.display.ui_scale).abs()))
-                        .unwrap_or(1.0);
-                    if segmented(ui, &mut size, &MENU_SIZES).changed() {
-                        settings.display.ui_scale = size;
-                    }
-                });
-                setting(ui, "Classic 2003 graphics", "Authentic 2003 rendering: original meshes & textures, baked RLI + dynamic character shadows & Overlight glow. Toggle anytime in-game with F1.", |ui| {
-                    toggle(ui, &mut settings.display.classic_graphics);
-                });
-                ui.add_enabled_ui(!settings.display.classic_graphics, |ui| {
-                    setting(ui, "Modern materials", "Water with real reflections, depth and ripples; plants and cloth that move in the wind. Off shows the original textures.", |ui| {
-                        toggle(ui, &mut settings.display.modern_materials);
-                    });
-                    setting(ui, "Character shadows", "Characters cast soft shadows on the level, from the level's own light.", |ui| {
-                        toggle(ui, &mut settings.display.character_shadows);
-                    });
-                    setting(ui, "Level lights", "The lights of the level shine on it for real, in every pixel, instead of only what is baked into the level.", |ui| {
-                        toggle(ui, &mut settings.display.dynamic_lights);
-                    });
-                    if settings.display.dynamic_lights {
-                        setting(ui, "Light shadows", "How many of the lights nearest to you cast shadows.", |ui| {
-                            segmented(ui, &mut settings.display.light_shadows, &[("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)]);
+                egui::ScrollArea::vertical()
+                    .id_salt("options_display_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let lang_note = format!("Subtitles, texts and spoken voices ({}).", settings.language.label());
+                        setting(ui, "Language", &lang_note, |ui| {
+                            segmented(
+                                ui,
+                                &mut settings.language,
+                                &[
+                                    ("EN", crate::settings::Language::English),
+                                    ("FR", crate::settings::Language::French),
+                                    ("ES", crate::settings::Language::Spanish),
+                                    ("IT", crate::settings::Language::Italian),
+                                    ("DE", crate::settings::Language::German),
+                                ],
+                            );
                         });
-                    }
-                    setting(ui, "Ambient ripples", "Small ripples now and then on modern water.", |ui| {
-                        toggle(ui, &mut settings.display.ambient_ripples);
+                        setting(ui, "Fullscreen", "Borderless, at the desktop resolution.", |ui| {
+                            toggle(ui, &mut settings.display.fullscreen);
+                        });
+                        setting(ui, "Vertical sync", "Matches the frame rate to the display. Off can tear.", |ui| {
+                            toggle(ui, &mut settings.display.vsync);
+                        });
+                        setting(ui, "Framerate counter", "Lightweight top-right FPS & frame-time display (F3 anytime).", |ui| {
+                            toggle(ui, &mut settings.display.show_fps);
+                        });
+                        let dlss_note = if dlss_available {
+                            "NVIDIA DLSS 4 AI super resolution & DLAA anti-aliasing. Off uses native 4× MSAA + FXAA."
+                        } else {
+                            "Unavailable on this GPU or driver — using native 4× MSAA + FXAA."
+                        };
+                        ui.add_enabled_ui(dlss_available && !settings.display.classic_graphics, |ui| {
+                            setting(ui, "NVIDIA DLSS", dlss_note, |ui| {
+                                segmented(
+                                    ui,
+                                    &mut settings.display.dlss,
+                                    &[
+                                        ("Off", DlssMode::Off),
+                                        ("DLAA", DlssMode::Dlaa),
+                                        ("Quality", DlssMode::Quality),
+                                        ("Bal", DlssMode::Balanced),
+                                        ("Perf", DlssMode::Performance),
+                                        ("Ultra", DlssMode::UltraPerformance),
+                                    ],
+                                );
+                            });
+                        });
+                        setting(ui, "Menu size", "Scale of menus and text.", |ui| {
+                            // snap older free-form values to the nearest choice
+                            let mut size = MENU_SIZES
+                                .iter()
+                                .map(|(_, v)| *v)
+                                .min_by(|a, b| (a - settings.display.ui_scale).abs().total_cmp(&(b - settings.display.ui_scale).abs()))
+                                .unwrap_or(1.0);
+                            if segmented(ui, &mut size, &MENU_SIZES).changed() {
+                                settings.display.ui_scale = size;
+                            }
+                        });
+                        setting(ui, "Classic 2003 graphics", "Authentic 2003 rendering: original meshes & textures, baked RLI + dynamic character shadows & Overlight glow. Toggle anytime in-game with F1.", |ui| {
+                            toggle(ui, &mut settings.display.classic_graphics);
+                        });
+                        ui.add_enabled_ui(!settings.display.classic_graphics, |ui| {
+                            setting(ui, "Modern materials", "Water with real reflections, depth and ripples; plants and cloth that move in the wind. Off shows the original textures.", |ui| {
+                                toggle(ui, &mut settings.display.modern_materials);
+                            });
+                            setting(ui, "Character shadows", "Characters cast soft shadows on the level, from the level's own light.", |ui| {
+                                toggle(ui, &mut settings.display.character_shadows);
+                            });
+                            setting(ui, "Level lights", "The lights of the level shine on it for real, in every pixel, instead of only what is baked into the level.", |ui| {
+                                toggle(ui, &mut settings.display.dynamic_lights);
+                            });
+                            if settings.display.dynamic_lights {
+                                setting(ui, "Light shadows", "How many of the lights nearest to you cast shadows.", |ui| {
+                                    segmented(ui, &mut settings.display.light_shadows, &[("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)]);
+                                });
+                            }
+                            setting(ui, "Ambient ripples", "Small ripples now and then on modern water.", |ui| {
+                                toggle(ui, &mut settings.display.ambient_ripples);
+                            });
+                        });
+                        setting(ui, "Character scripts", "Characters follow the scripts of the game: they pick behaviours and animations by themselves. Off plays each one's starting animation and the ones that follow it.", |ui| {
+                            toggle(ui, &mut settings.display.character_ai);
+                        });
                     });
-                });
-                setting(ui, "Character scripts", "Characters follow the scripts of the game: they pick behaviours and animations by themselves. Off plays each one's starting animation and the ones that follow it.", |ui| {
-                    toggle(ui, &mut settings.display.character_ai);
-                });
             }
             1 => {
                 setting(ui, "Mute all", "Silence music, voices and sound effects.", |ui| {

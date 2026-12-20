@@ -34,20 +34,27 @@ struct GodRayUniform {
 pub struct GodRayPass {
     ray_layout: wgpu::BindGroupLayout,
     comp_layout: wgpu::BindGroupLayout,
+    comp_layout_1x: wgpu::BindGroupLayout,
     ray_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
+    composite_pipeline_1x: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     half_size: (u32, u32),
     half_view: Option<wgpu::TextureView>,
-    cached_bgs: Option<(u64, wgpu::BindGroup, wgpu::BindGroup)>,
+    cached_bgs: Option<(u64, u32, wgpu::BindGroup, wgpu::BindGroup)>,
 }
 
 impl GodRayPass {
     pub fn new(device: &wgpu::Device) -> Self {
+        let src_wgsl = include_str!("godrays.wgsl");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("godrays"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("godrays.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(src_wgsl.into()),
+        });
+        let shader_1x = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("godrays 1x"),
+            source: wgpu::ShaderSource::Wgsl(src_wgsl.replace("texture_depth_multisampled_2d", "texture_depth_2d").into()),
         });
         let ray_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("godrays ray"),
@@ -70,43 +77,47 @@ impl GodRayPass {
                 },
             ],
         });
-        let comp_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("godrays composite"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: true,
+        let make_comp_layout = |label, multisampled| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            })
+        };
+        let comp_layout = make_comp_layout("godrays composite", true);
+        let comp_layout_1x = make_comp_layout("godrays composite 1x", false);
         let ray_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("godrays ray"),
             bind_group_layouts: &[Some(&ray_layout)],
@@ -115,6 +126,11 @@ impl GodRayPass {
         let comp_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("godrays composite"),
             bind_group_layouts: &[Some(&comp_layout)],
+            immediate_size: 0,
+        });
+        let comp_pipe_layout_1x = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("godrays composite 1x"),
+            bind_group_layouts: &[Some(&comp_layout_1x)],
             immediate_size: 0,
         });
         let ray_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -142,42 +158,46 @@ impl GodRayPass {
             multiview_mask: None,
             cache: None,
         });
-        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("godrays composite"),
-            layout: Some(&comp_pipe_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_full"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_composite"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_comp_pipe = |label, module: &wgpu::ShaderModule, pl: &wgpu::PipelineLayout| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(pl),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some("vs_full"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some("fs_composite"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::Zero,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let composite_pipeline = make_comp_pipe("godrays composite", &shader, &comp_pipe_layout);
+        let composite_pipeline_1x = make_comp_pipe("godrays composite 1x", &shader_1x, &comp_pipe_layout_1x);
 
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("godrays uniform"),
@@ -197,8 +217,10 @@ impl GodRayPass {
         Self {
             ray_layout,
             comp_layout,
+            comp_layout_1x,
             ray_pipeline,
             composite_pipeline,
+            composite_pipeline_1x,
             uniform,
             sampler,
             half_size: (0, 0),
@@ -214,6 +236,7 @@ impl GodRayPass {
         scene_depth: &wgpu::TextureView,
         half_depth: &wgpu::TextureView,
         targets_gen: u64,
+        samples: u32,
     ) {
         // Volumetric light shafts are low-frequency and bilinearly upsampled; quarter-res
         // cuts raymarch GPU work and VRAM by 4× with smooth, noise-free shafts.
@@ -236,7 +259,7 @@ impl GodRayPass {
             );
             self.cached_bgs = None;
         }
-        if self.cached_bgs.as_ref().is_none_or(|(g, _, _)| *g != targets_gen) {
+        if self.cached_bgs.as_ref().is_none_or(|(g, s, _, _)| *g != targets_gen || *s != samples) {
             let half_view = self.half_view.as_ref().unwrap();
             let ray_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("godrays half"),
@@ -248,7 +271,7 @@ impl GodRayPass {
             });
             let comp_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("godrays composite"),
-                layout: &self.comp_layout,
+                layout: if samples == 1 { &self.comp_layout_1x } else { &self.comp_layout },
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
@@ -256,7 +279,7 @@ impl GodRayPass {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
-            self.cached_bgs = Some((targets_gen, ray_group, comp_group));
+            self.cached_bgs = Some((targets_gen, samples, ray_group, comp_group));
         }
     }
 
@@ -276,13 +299,14 @@ impl GodRayPass {
         half_depth: &wgpu::TextureView,
         hdr_resolved: &wgpu::TextureView,
         targets_gen: u64,
+        samples: u32,
     ) {
         if preset.strength <= 0.001 {
             return;
         }
-        self.ensure_target(device, size, scene_depth, half_depth, targets_gen);
+        self.ensure_target(device, size, scene_depth, half_depth, targets_gen, samples);
         let half_view = self.half_view.as_ref().unwrap();
-        let (_, ray_group, comp_group) = self.cached_bgs.as_ref().unwrap();
+        let (_, _, ray_group, comp_group) = self.cached_bgs.as_ref().unwrap();
         let vp = Mat4::from_cols_array_2d(&camera.view_proj);
         let u = GodRayUniform {
             view_proj: camera.view_proj,
@@ -333,7 +357,7 @@ impl GodRayPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.composite_pipeline);
+            pass.set_pipeline(if samples == 1 { &self.composite_pipeline_1x } else { &self.composite_pipeline });
             pass.set_bind_group(0, comp_group, &[]);
             pass.draw(0..3, 0..1);
         }

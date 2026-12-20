@@ -134,6 +134,104 @@ pub struct Display {
     pub light_shadows: LightShadows,
     /// Characters follow their scripts (their AI) instead of just playing one animation.
     pub character_ai: bool,
+    /// Lightweight top-right framerate & frame-time HUD counter (`F3` anytime).
+    pub show_fps: bool,
+    /// NVIDIA DLSS Super Resolution / DLAA mode (auto-falls back to native 4× MSAA + FXAA if unavailable).
+    pub dlss: DlssMode,
+}
+
+/// NVIDIA DLSS Super Resolution / DLAA quality preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DlssMode {
+    /// Native resolution 4× MSAA + FXAA (no temporal upscaling).
+    Off,
+    /// Native resolution NVIDIA DLAA (AI anti-aliasing, highest clarity).
+    Dlaa,
+    /// 67% render scale (1.5× upscale) — crispest upscaled image quality.
+    #[default]
+    Quality,
+    /// 58% render scale (1.72× upscale) — balanced clarity and speed.
+    Balanced,
+    /// 50% render scale (2.0× upscale) — high performance.
+    Performance,
+    /// 33% render scale (3.0× upscale) — maximum performance.
+    UltraPerformance,
+}
+
+impl DlssMode {
+    pub fn from_cli(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "0" => Some(Self::Off),
+            "dlaa" | "native" => Some(Self::Dlaa),
+            "quality" | "q" => Some(Self::Quality),
+            "balanced" | "bal" | "b" => Some(Self::Balanced),
+            "performance" | "perf" | "p" => Some(Self::Performance),
+            "ultra" | "ultraperformance" | "ultra_performance" | "ultra-performance" | "up" => {
+                Some(Self::UltraPerformance)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Dlaa => "DLAA",
+            Self::Quality => "Quality",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+            Self::UltraPerformance => "Ultra Perf",
+        }
+    }
+
+    /// Standard DLSS render scale factor relative to display resolution.
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Off | Self::Dlaa => 1.0,
+            Self::Quality => 2.0 / 3.0,
+            Self::Balanced => 0.58,
+            Self::Performance => 0.5,
+            Self::UltraPerformance => 1.0 / 3.0,
+        }
+    }
+
+    /// NGX `NVSDK_NGX_PerfQuality_Value` enum integer.
+    pub fn ngx_perf_quality(self) -> i32 {
+        match self {
+            Self::Off | Self::Dlaa => 5,          // NVSDK_NGX_PerfQuality_Value_DLAA
+            Self::Quality => 2,                    // NVSDK_NGX_PerfQuality_Value_MaxQuality
+            Self::Balanced => 1,                   // NVSDK_NGX_PerfQuality_Value_Balanced
+            Self::Performance => 0,                // NVSDK_NGX_PerfQuality_Value_MaxPerf
+            Self::UltraPerformance => 3,           // NVSDK_NGX_PerfQuality_Value_UltraPerformance
+        }
+    }
+
+    /// Recommended DLSS 4 Transformer render preset (`NVSDK_NGX_DLSS_Hint_Render_Preset`).
+    /// Preset K for DLAA/Quality/Balanced, Preset M for Performance, Preset L for Ultra Performance.
+    pub fn ngx_preset(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Dlaa | Self::Quality | Self::Balanced => 11, // Preset K (Transformer)
+            Self::Performance => 13,                            // Preset M (Transformer Perf)
+            Self::UltraPerformance => 12,                       // Preset L (Transformer Ultra Perf)
+        }
+    }
+
+    /// Fallback render dimensions (even dimensions, minimum 32×32) if NGX optimal-settings query isn't used.
+    pub fn fallback_render_size(self, output: (u32, u32)) -> (u32, u32) {
+        if !self.is_enabled() || matches!(self, Self::Dlaa) {
+            return (output.0.max(1), output.1.max(1));
+        }
+        let s = self.scale();
+        let rw = (((output.0 as f32 * s).round() as u32) & !1).clamp(32, output.0.max(32));
+        let rh = (((output.1 as f32 * s).round() as u32) & !1).clamp(32, output.1.max(32));
+        (rw, rh)
+    }
 }
 
 /// How many lights cast shadows.
@@ -213,6 +311,8 @@ impl Default for Display {
             dynamic_lights: true,
             light_shadows: LightShadows::default(),
             character_ai: true,
+            show_fps: true,
+            dlss: DlssMode::default(),
         }
     }
 }
@@ -287,5 +387,20 @@ mod tests {
         assert!(d.effective_character_shadows());
         assert!(d.effective_dynamic_lights());
         assert_eq!(d.effective_light_shadow_slots(), d.light_shadows.slots());
+    }
+
+    #[test]
+    fn dlss_modes_parse_and_scale_sensibly() {
+        assert_eq!(DlssMode::from_cli("off"), Some(DlssMode::Off));
+        assert_eq!(DlssMode::from_cli("dlaa"), Some(DlssMode::Dlaa));
+        assert_eq!(DlssMode::from_cli("quality"), Some(DlssMode::Quality));
+        assert_eq!(DlssMode::from_cli("balanced"), Some(DlssMode::Balanced));
+        assert_eq!(DlssMode::from_cli("perf"), Some(DlssMode::Performance));
+        assert_eq!(DlssMode::from_cli("ultra"), Some(DlssMode::UltraPerformance));
+        assert_eq!(DlssMode::from_cli("bogus"), None);
+
+        assert_eq!(DlssMode::Dlaa.fallback_render_size((2560, 1440)), (2560, 1440));
+        assert_eq!(DlssMode::Quality.fallback_render_size((2560, 1440)), (1706, 960));
+        assert_eq!(DlssMode::Performance.fallback_render_size((2560, 1440)), (1280, 720));
     }
 }

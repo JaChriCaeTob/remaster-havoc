@@ -65,6 +65,7 @@ pub(crate) fn compute_world_ray_basis(vp: Mat4, _eye: Vec3) -> (Vec3, Vec3, Vec3
 
 struct Target {
     size: (u32, u32),
+    samples: u32,
     targets_gen: u64,
     half_normal_view: wgpu::TextureView,
     half_depth_view: wgpu::TextureView,
@@ -81,13 +82,16 @@ struct Target {
 
 pub struct AoPass {
     depth_layout: wgpu::BindGroupLayout,
+    depth_layout_1x: wgpu::BindGroupLayout,
     half_gbuf_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
     composite_tex_layout: wgpu::BindGroupLayout,
     half_gbuf_pipeline: wgpu::RenderPipeline,
+    half_gbuf_pipeline_1x: wgpu::RenderPipeline,
     ao_ssgi_pipeline: wgpu::RenderPipeline,
     ssr_pipeline: wgpu::RenderPipeline,
     combined_composite_pipeline: wgpu::RenderPipeline,
+    combined_composite_pipeline_1x: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     target: Option<Target>,
@@ -95,28 +99,37 @@ pub struct AoPass {
 
 impl AoPass {
     pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> AoPass {
+        let src_wgsl = include_str!("ao.wgsl");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ssao"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("ao.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(src_wgsl.into()),
+        });
+        let shader_1x = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ssao 1x"),
+            source: wgpu::ShaderSource::Wgsl(src_wgsl.replace("texture_depth_multisampled_2d", "texture_depth_2d").into()),
         });
 
-        let depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ssao depth"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: true },
-                    count: None,
-                },
-            ],
-        });
+        let make_depth_layout = |label, multisampled| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled },
+                        count: None,
+                    },
+                ],
+            })
+        };
+        let depth_layout = make_depth_layout("ssao depth", true);
+        let depth_layout_1x = make_depth_layout("ssao depth 1x", false);
 
         let half_gbuf_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ssao half gbuf"),
@@ -224,31 +237,35 @@ impl AoPass {
             ],
         });
 
-        let gbuf_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ssao half gbuf"),
-            bind_group_layouts: &[Some(&depth_layout), Some(&tex_layout)],
-            immediate_size: 0,
-        });
-        let half_gbuf_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ssao half gbuf"),
-            layout: Some(&gbuf_pipe_layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_half_gbuf"),
-                compilation_options: Default::default(),
-                targets: &[
-                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Float, blend: None, write_mask: wgpu::ColorWrites::RED }),
-                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-                ],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_gbuf_pipe = |label, sh: &wgpu::ShaderModule, d_layout: &wgpu::BindGroupLayout| {
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(d_layout), Some(&tex_layout)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module: sh, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: sh,
+                    entry_point: Some("fs_half_gbuf"),
+                    compilation_options: Default::default(),
+                    targets: &[
+                        Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                        Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Float, blend: None, write_mask: wgpu::ColorWrites::RED }),
+                        Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                    ],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let half_gbuf_pipeline = make_gbuf_pipe("ssao half gbuf", &shader, &depth_layout);
+        let half_gbuf_pipeline_1x = make_gbuf_pipe("ssao half gbuf 1x", &shader_1x, &depth_layout_1x);
 
         let dual_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ssao+ssgi / ssr half"),
@@ -293,31 +310,35 @@ impl AoPass {
             cache: None,
         });
 
-        let combined_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ssao+ssgi+ssr composite"),
-            bind_group_layouts: &[Some(&depth_layout), Some(&composite_tex_layout)],
-            immediate_size: 0,
-        });
-        let combined_composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ssao+ssgi+ssr composite"),
-            layout: Some(&combined_pipe_layout),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_combined_composite"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::COLOR,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_comp_pipe = |label, sh: &wgpu::ShaderModule, d_layout: &wgpu::BindGroupLayout, samples| {
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(d_layout), Some(&composite_tex_layout)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module: sh, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+                fragment: Some(wgpu::FragmentState {
+                    module: sh,
+                    entry_point: Some("fs_combined_composite"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::COLOR,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let combined_composite_pipeline = make_comp_pipe("ssao+ssgi+ssr composite", &shader, &depth_layout, SAMPLES);
+        let combined_composite_pipeline_1x = make_comp_pipe("ssao+ssgi+ssr composite 1x", &shader_1x, &depth_layout_1x, 1);
 
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ssao"),
@@ -336,13 +357,16 @@ impl AoPass {
 
         AoPass {
             depth_layout,
+            depth_layout_1x,
             half_gbuf_layout,
             tex_layout,
             composite_tex_layout,
             half_gbuf_pipeline,
+            half_gbuf_pipeline_1x,
             ao_ssgi_pipeline,
             ssr_pipeline,
             combined_composite_pipeline,
+            combined_composite_pipeline_1x,
             uniform,
             sampler,
             target: None,
@@ -371,10 +395,11 @@ impl AoPass {
         opaque_resolved: &wgpu::TextureView,
         rain: &super::rain::RainSystem,
         targets_gen: u64,
+        samples: u32,
         need_opaque_resolve: bool,
     ) {
         let half = ((size.0 / 2).max(1), (size.1 / 2).max(1));
-        if self.target.as_ref().is_none_or(|t| t.size != half || t.targets_gen != targets_gen) {
+        if self.target.as_ref().is_none_or(|t| t.size != half || t.samples != samples || t.targets_gen != targets_gen) {
             let make_half = |label, format| {
                 device
                     .create_texture(&wgpu::TextureDescriptor {
@@ -397,7 +422,7 @@ impl AoPass {
             let ssr_view = make_half("ssr half", HDR_FORMAT);
             let depth_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ssao depth"),
-                layout: &self.depth_layout,
+                layout: if samples == 1 { &self.depth_layout_1x } else { &self.depth_layout },
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
@@ -443,6 +468,7 @@ impl AoPass {
             });
             self.target = Some(Target {
                 size: half,
+                samples,
                 targets_gen,
                 half_normal_view,
                 half_depth_view,
@@ -506,7 +532,7 @@ impl AoPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.half_gbuf_pipeline);
+            pass.set_pipeline(if samples == 1 { &self.half_gbuf_pipeline_1x } else { &self.half_gbuf_pipeline });
             pass.set_bind_group(0, &target.depth_group, &[]);
             pass.set_bind_group(1, &target.bg_group, &[]);
             pass.draw(0..3, 0..1);
@@ -562,14 +588,14 @@ impl AoPass {
             pass.draw(0..3, 0..1);
         }
 
-        // 4. Single unified full-res bilateral composite (AO + SSGI + SSR in one 4× MSAA pass)
+        // 4. Single unified full-res bilateral composite (AO + SSGI + SSR in one pass)
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ssao+ssgi+ssr composite"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: scene_color,
                     depth_slice: None,
-                    resolve_target: need_opaque_resolve.then_some(opaque_resolved),
+                    resolve_target: (samples > 1 && need_opaque_resolve).then_some(opaque_resolved),
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
@@ -577,7 +603,7 @@ impl AoPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.combined_composite_pipeline);
+            pass.set_pipeline(if samples == 1 { &self.combined_composite_pipeline_1x } else { &self.combined_composite_pipeline });
             pass.set_bind_group(0, &target.depth_group, &[]);
             pass.set_bind_group(1, &target.composite_group, &[]);
             pass.draw(0..3, 0..1);

@@ -4,10 +4,15 @@
 //! When *Modern materials* is switched off, the final pass becomes a pure
 //! passthrough blit so the classic renderer output stays unchanged.
 
+use std::time::Instant;
+
 use egui_wgpu::wgpu;
 use glam::{Mat4, Vec3};
 
 use super::{CameraUniform, HDR_FORMAT};
+
+/// Duration of the cinematic Classic 2003 ↔ Remastered visual morph.
+pub const ERA_TRANSITION_SECS: f32 = 0.85;
 
 /// Number of bloom mip levels (half-res down to 1/32-res).
 const MIPS: usize = 5;
@@ -63,6 +68,7 @@ struct Mip {
 
 struct Chain {
     full_size: (u32, u32),
+    depth_msaa: bool,
     targets_gen: u64,
     mips: Vec<Mip>,
     ldr_view: wgpu::TextureView,
@@ -74,15 +80,51 @@ struct Chain {
     fxaa_group: wgpu::BindGroup,
 }
 
+/// Active Classic 2003 ↔ Remastered cinematic reveal state.
+#[derive(Debug, Clone, Copy)]
+pub struct EraTransition {
+    pub started: Instant,
+    pub to_modern: bool,
+    pub duration: f32,
+    /// Optional frozen progress (`0.0..=1.0`) for deterministic dev screenshots (`--era-transition`).
+    pub fixed_t: Option<f32>,
+}
+
+impl EraTransition {
+    pub fn progress(&self, now: Instant) -> f32 {
+        if let Some(t) = self.fixed_t {
+            return t.clamp(0.0, 1.0);
+        }
+        (now.saturating_duration_since(self.started).as_secs_f32() / self.duration.max(0.05)).clamp(0.0, 1.0)
+    }
+}
+
+struct EraTargets {
+    size: (u32, u32),
+    prev_tex: wgpu::Texture,
+    prev_view: wgpu::TextureView,
+    _curr_tex: wgpu::Texture,
+    curr_view: wgpu::TextureView,
+    blend_tex: wgpu::Texture,
+    blend_view: wgpu::TextureView,
+    group: wgpu::BindGroup,
+}
+
 pub struct PostPass {
+    surface_format: wgpu::TextureFormat,
     src_layout: wgpu::BindGroupLayout,
     bloom_layout: wgpu::BindGroupLayout,
+    bloom_layout_1x: wgpu::BindGroupLayout,
+    era_layout: wgpu::BindGroupLayout,
     bright_pipeline: wgpu::RenderPipeline,
     down_pipeline: wgpu::RenderPipeline,
     up_pipeline: wgpu::RenderPipeline,
     tonemap_pipeline: wgpu::RenderPipeline,
     tonemap_ldr_pipeline: wgpu::RenderPipeline,
+    tonemap_pipeline_1x: wgpu::RenderPipeline,
+    tonemap_ldr_pipeline_1x: wgpu::RenderPipeline,
     fxaa_pipeline: wgpu::RenderPipeline,
+    era_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     /// Per-pass uniform buffers so queued draws within one command buffer do
     /// not overwrite each other's parameters before execution.
@@ -90,15 +132,23 @@ pub struct PostPass {
     down_u: Vec<wgpu::Buffer>,
     up_u: Vec<wgpu::Buffer>,
     tonemap_u: wgpu::Buffer,
+    era_u: wgpu::Buffer,
     extras_u: wgpu::Buffer,
     chain: Option<Chain>,
+    era_targets: Option<EraTargets>,
+    era_transition: Option<EraTransition>,
 }
 
 impl PostPass {
     pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> PostPass {
+        let src_wgsl = include_str!("post.wgsl");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("post"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("post.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(src_wgsl.into()),
+        });
+        let shader_1x = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("post 1x"),
+            source: wgpu::ShaderSource::Wgsl(src_wgsl.replace("texture_depth_multisampled_2d", "texture_depth_2d").into()),
         });
 
         let src_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -125,25 +175,59 @@ impl PostPass {
             ],
         });
 
-        let bloom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("post bloom"),
+        let make_bloom_layout = |label, multisampled| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                ],
+            })
+        };
+        let bloom_layout = make_bloom_layout("post bloom", true);
+        let bloom_layout_1x = make_bloom_layout("post bloom 1x", false);
+
+        let era_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("post era transition"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: true },
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
             ],
@@ -159,17 +243,27 @@ impl PostPass {
             bind_group_layouts: &[Some(&src_layout), Some(&bloom_layout)],
             immediate_size: 0,
         });
+        let composite_layout_1x = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("post tonemap 1x"),
+            bind_group_layouts: &[Some(&src_layout), Some(&bloom_layout_1x)],
+            immediate_size: 0,
+        });
+        let era_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("post era transition"),
+            bind_group_layouts: &[Some(&era_layout)],
+            immediate_size: 0,
+        });
 
-        let make_pipe = |label, layout: &wgpu::PipelineLayout, entry, format, blend| {
+        let make_pipe = |label, module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, entry, format, blend| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
-                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+                vertex: wgpu::VertexState { module, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
-                    module: &shader,
+                    module,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
@@ -184,12 +278,15 @@ impl PostPass {
             alpha: wgpu::BlendComponent::OVER,
         });
 
-        let bright_pipeline = make_pipe("post bright", &single_layout, "fs_bright", HDR_FORMAT, None);
-        let down_pipeline = make_pipe("post down", &single_layout, "fs_down", HDR_FORMAT, None);
-        let up_pipeline = make_pipe("post up", &single_layout, "fs_up", HDR_FORMAT, additive);
-        let tonemap_pipeline = make_pipe("post tonemap classic", &composite_layout, "fs_tonemap", surface_format, None);
-        let tonemap_ldr_pipeline = make_pipe("post tonemap ldr", &composite_layout, "fs_tonemap", wgpu::TextureFormat::Rgba8Unorm, None);
-        let fxaa_pipeline = make_pipe("post fxaa", &single_layout, "fs_fxaa", surface_format, None);
+        let bright_pipeline = make_pipe("post bright", &shader, &single_layout, "fs_bright", HDR_FORMAT, None);
+        let down_pipeline = make_pipe("post down", &shader, &single_layout, "fs_down", HDR_FORMAT, None);
+        let up_pipeline = make_pipe("post up", &shader, &single_layout, "fs_up", HDR_FORMAT, additive);
+        let tonemap_pipeline = make_pipe("post tonemap direct", &shader, &composite_layout, "fs_tonemap", surface_format, None);
+        let tonemap_ldr_pipeline = make_pipe("post tonemap ldr", &shader, &composite_layout, "fs_tonemap", wgpu::TextureFormat::Rgba8Unorm, None);
+        let tonemap_pipeline_1x = make_pipe("post tonemap direct 1x", &shader_1x, &composite_layout_1x, "fs_tonemap", surface_format, None);
+        let tonemap_ldr_pipeline_1x = make_pipe("post tonemap ldr 1x", &shader_1x, &composite_layout_1x, "fs_tonemap", wgpu::TextureFormat::Rgba8Unorm, None);
+        let fxaa_pipeline = make_pipe("post fxaa", &shader, &single_layout, "fs_fxaa", surface_format, None);
+        let era_pipeline = make_pipe("post era transition", &shader, &era_pipe_layout, "fs_era_transition", surface_format, None);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("post linear"),
@@ -217,33 +314,145 @@ impl PostPass {
         });
 
         PostPass {
+            surface_format,
             src_layout,
             bloom_layout,
+            bloom_layout_1x,
+            era_layout,
             bright_pipeline,
             down_pipeline,
             up_pipeline,
             tonemap_pipeline,
             tonemap_ldr_pipeline,
+            tonemap_pipeline_1x,
+            tonemap_ldr_pipeline_1x,
             fxaa_pipeline,
+            era_pipeline,
             sampler,
             bright_u: make_u("post bright u"),
             down_u: (0..MIPS - 1).map(|_| make_u("post down u")).collect(),
             up_u: (0..MIPS - 1).map(|_| make_u("post up u")).collect(),
             tonemap_u: make_u("post tonemap u"),
+            era_u: make_u("post era u"),
             extras_u,
             chain: None,
+            era_targets: None,
+            era_transition: None,
         }
+    }
+
+    fn ensure_era_targets(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        if self.era_targets.as_ref().is_some_and(|e| e.size == size) {
+            return;
+        }
+        let make = |label, usage| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.surface_format,
+                usage,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            (tex, view)
+        };
+        let (prev_tex, prev_view) = make(
+            "era transition prev",
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        let (curr_tex, curr_view) = make(
+            "era transition curr",
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let (blend_tex, blend_view) = make(
+            "era transition blend",
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post era transition"),
+            layout: &self.era_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.era_u.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&prev_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&curr_view) },
+            ],
+        });
+        self.era_targets = Some(EraTargets {
+            size,
+            prev_tex,
+            prev_view,
+            _curr_tex: curr_tex,
+            curr_view,
+            blend_tex,
+            blend_view,
+            group,
+        });
+    }
+
+    /// Returns whether a cinematic Classic ↔ Remastered transition is currently running.
+    pub fn era_transition_active(&self) -> bool {
+        self.era_transition.is_some()
+    }
+
+    /// Prepares the snapshot target view for capturing the outgoing graphics era
+    /// right before `scene.set_modern(to_modern)` flips materials/meshes.
+    /// Returns `(target_view, copy_blend_to_prev)` — when a previous transition was
+    /// already mid-flight, rendering into `blend_view` captures the exact blended
+    /// in-between frame so reversing mid-transition never pops.
+    pub fn prepare_era_snapshot(&mut self, device: &wgpu::Device, size: (u32, u32)) -> (wgpu::TextureView, bool) {
+        self.ensure_era_targets(device, size);
+        let et = self.era_targets.as_ref().unwrap();
+        if self.era_transition.is_some() {
+            (et.blend_view.clone(), true)
+        } else {
+            (et.prev_view.clone(), false)
+        }
+    }
+
+    /// Finalizes a mid-transition snapshot by copying `blend_tex -> prev_tex` and
+    /// arms the new cinematic transition toward `to_modern`.
+    pub fn commit_era_snapshot(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        copy_blend_to_prev: bool,
+        to_modern: bool,
+        fixed_t: Option<f32>,
+    ) {
+        if copy_blend_to_prev {
+            if let Some(et) = self.era_targets.as_ref() {
+                encoder.copy_texture_to_texture(
+                    et.blend_tex.as_image_copy(),
+                    et.prev_tex.as_image_copy(),
+                    wgpu::Extent3d { width: et.size.0.max(1), height: et.size.1.max(1), depth_or_array_layers: 1 },
+                );
+            }
+        }
+        self.era_transition = Some(EraTransition {
+            started: Instant::now(),
+            to_modern,
+            duration: ERA_TRANSITION_SECS,
+            fixed_t,
+        });
+    }
+
+    pub fn cancel_era_transition(&mut self) {
+        self.era_transition = None;
     }
 
     fn ensure_chain(
         &mut self,
         device: &wgpu::Device,
         size: (u32, u32),
+        depth_msaa: bool,
         scene_depth: &wgpu::TextureView,
         hdr_scene: &wgpu::TextureView,
         targets_gen: u64,
     ) {
-        if self.chain.as_ref().is_some_and(|c| c.full_size == size && c.targets_gen == targets_gen) {
+        if self.chain.as_ref().is_some_and(|c| c.full_size == size && c.depth_msaa == depth_msaa && c.targets_gen == targets_gen) {
             return;
         }
         let mut mips = Vec::with_capacity(MIPS);
@@ -285,7 +494,7 @@ impl PostPass {
         let fxaa_group = self.src_group(device, &self.tonemap_u, &ldr_view);
         let bloom_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("post bloom"),
-            layout: &self.bloom_layout,
+            layout: if depth_msaa { &self.bloom_layout } else { &self.bloom_layout_1x },
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&mips[0].view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
@@ -294,6 +503,7 @@ impl PostPass {
         });
         self.chain = Some(Chain {
             full_size: size,
+            depth_msaa,
             targets_gen,
             mips,
             ldr_view,
@@ -325,6 +535,10 @@ impl PostPass {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         size: (u32, u32),
+        depth_size: (u32, u32),
+        depth_msaa: bool,
+        linear_input: bool,
+        skip_fxaa: bool,
         camera: &CameraUniform,
         scene_depth: &wgpu::TextureView,
         hdr_scene: &wgpu::TextureView,
@@ -334,15 +548,40 @@ impl PostPass {
         overrides: PostOverrides,
         heat_emitters: &[[f32; 4]],
     ) {
-        self.ensure_chain(device, size, scene_depth, hdr_scene, targets_gen);
+        self.ensure_chain(device, size, depth_msaa, scene_depth, hdr_scene, targets_gen);
+
+        // Evaluate active cinematic Classic ↔ Remastered transition (zero cost when idle).
+        let era_step = if let Some(tr) = self.era_transition {
+            let t = tr.progress(Instant::now());
+            if t >= 1.0 && tr.fixed_t.is_none() {
+                self.era_transition = None;
+                None
+            } else if self.era_targets.as_ref().is_some_and(|e| e.size == size) {
+                Some((t, tr.to_modern))
+            } else {
+                // Window resized mid-transition: cancel cleanly rather than stretching a stale snapshot.
+                self.era_transition = None;
+                None
+            }
+        } else {
+            None
+        };
+
         let chain = self.chain.as_ref().unwrap();
         let mips = &chain.mips;
+        let mode_flag = if !modern {
+            0.0
+        } else if linear_input {
+            2.0
+        } else {
+            1.0
+        };
 
         // Run bloom mip chain for both Modern bloom and Classic 2003 Overlight glow
         // (Classic uses a strictly higher overbright threshold in `fs_bright`).
         {
             // 1. Bright-pass extraction into mip 0
-            let u = PostUniform { params: [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, if modern { 1.0 } else { 0.0 }] };
+            let u = PostUniform { params: [1.0 / size.0 as f32, 1.0 / size.1 as f32, 0.0, mode_flag] };
             queue.write_buffer(&self.bright_u, 0, bytemuck::bytes_of(&u));
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -424,7 +663,7 @@ impl PostPass {
                 1.0 / size.0 as f32,
                 1.0 / size.1 as f32,
                 bloom_strength,
-                if modern { 1.0 } else { 0.0 },
+                mode_flag,
             ],
         };
         queue.write_buffer(&self.tonemap_u, 0, bytemuck::bytes_of(&u));
@@ -445,13 +684,22 @@ impl PostPass {
                 if dof_active { 1.0 } else { 0.0 },
                 heat_count as f32,
             ],
-            screen: [size.0 as f32, size.1 as f32, size.0 as f32 / size.1.max(1) as f32, 0.0],
+            // `screen.xy` gives depth buffer pixel dimensions (render size under DLSS, display size otherwise)
+            screen: [depth_size.0 as f32, depth_size.1 as f32, size.0 as f32 / size.1.max(1) as f32, 0.0],
             music_fx: [m_beat, m_bass, m_fx, (m_beat * 0.011 + m_bass * 0.0035) * m_fx],
             heat_emitters: emitters,
         };
         queue.write_buffer(&self.extras_u, 0, bytemuck::bytes_of(&extras));
 
-        if modern {
+        let final_dest = if era_step.is_some() {
+            &self.era_targets.as_ref().unwrap().curr_view
+        } else {
+            target
+        };
+        let tonemap_direct = if depth_msaa { &self.tonemap_pipeline } else { &self.tonemap_pipeline_1x };
+        let tonemap_ldr = if depth_msaa { &self.tonemap_ldr_pipeline } else { &self.tonemap_ldr_pipeline_1x };
+
+        if modern && !skip_fxaa {
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("tonemap ldr"),
@@ -466,7 +714,7 @@ impl PostPass {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&self.tonemap_ldr_pipeline);
+                pass.set_pipeline(tonemap_ldr);
                 pass.set_bind_group(0, &chain.tonemap_src_group, &[]);
                 pass.set_bind_group(1, &chain.bloom_group, &[]);
                 pass.draw(0..3, 0..1);
@@ -475,7 +723,7 @@ impl PostPass {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("fxaa"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target,
+                        view: final_dest,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
@@ -491,7 +739,38 @@ impl PostPass {
             }
         } else {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("tonemap classic"),
+                label: Some(if modern { "tonemap dlss" } else { "tonemap classic" }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: final_dest,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(tonemap_direct);
+            pass.set_bind_group(0, &chain.tonemap_src_group, &[]);
+            pass.set_bind_group(1, &chain.bloom_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 5. Optional cinematic Classic ↔ Remastered energy-wave crossfade
+        if let Some((t, to_modern)) = era_step {
+            let et = self.era_targets.as_ref().unwrap();
+            let era_u = PostUniform {
+                params: [
+                    t,
+                    if to_modern { 1.0 } else { 0.0 },
+                    size.0 as f32 / size.1.max(1) as f32,
+                    camera.time[0],
+                ],
+            };
+            queue.write_buffer(&self.era_u, 0, bytemuck::bytes_of(&era_u));
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("era transition"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     depth_slice: None,
@@ -503,9 +782,8 @@ impl PostPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.tonemap_pipeline);
-            pass.set_bind_group(0, &chain.tonemap_src_group, &[]);
-            pass.set_bind_group(1, &chain.bloom_group, &[]);
+            pass.set_pipeline(&self.era_pipeline);
+            pass.set_bind_group(0, &et.group, &[]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -519,5 +797,14 @@ mod tests {
     fn post_uniform_matches_shader_size() {
         assert_eq!(std::mem::size_of::<PostUniform>(), 16);
         assert_eq!(std::mem::size_of::<TonemapExtras>(), 64 + 16 * 4 + 16 * MAX_HEAT_EMITTERS);
+    }
+
+    #[test]
+    fn era_transition_progress_clamps_and_honors_fixed_override() {
+        let now = Instant::now();
+        let fixed = EraTransition { started: now, to_modern: true, duration: ERA_TRANSITION_SECS, fixed_t: Some(0.42) };
+        assert!((fixed.progress(now) - 0.42).abs() < 1e-6);
+        let live = EraTransition { started: now, to_modern: false, duration: 0.85, fixed_t: None };
+        assert!(live.progress(now) >= 0.0 && live.progress(now) <= 0.1);
     }
 }

@@ -1454,16 +1454,18 @@ fn shade_glass_reflection(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dist
 
 fn shade_fragment(in: VertexOut) -> vec4<f32> {
     // derivatives need every pixel of a quad: before anything is discarded
+    let mip_bias = camera.eye.w;
+    let grad_scale = exp2(mip_bias);
     let dx = dpdx(in.world);
     let dy = dpdy(in.world);
-    let duvx = dpdx(in.uv0);
-    let duvy = dpdy(in.uv0);
-    let t0_raw = textureSample(tex0, samp0, in.uv0);
+    let duvx = dpdx(in.uv0) * grad_scale;
+    let duvy = dpdy(in.uv0) * grad_scale;
+    let t0_raw = textureSampleBias(tex0, samp0, in.uv0, mip_bias);
     // Gate layer-1 texture fetch under uniform `material.params.x > 1u` (skips tex1 on ~85% of draws
     // and eliminates the duplicate moss-detection sample later in `shade_fragment`).
     var t1_raw = vec4<f32>(0.0);
     if (material.params.x > 1u) {
-        t1_raw = textureSample(tex1, samp1, in.uv1);
+        t1_raw = textureSampleBias(tex1, samp1, in.uv1, mip_bias);
     }
     let h0 = dot(t0_raw.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let dhx = dpdx(h0);

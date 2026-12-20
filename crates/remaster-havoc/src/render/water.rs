@@ -93,13 +93,14 @@ struct Reflection {
 
 pub struct Water {
     layout: wgpu::BindGroupLayout,
-    pipelines: HashMap<bool, wgpu::RenderPipeline>,
+    layout_1x: wgpu::BindGroupLayout,
+    pipelines: HashMap<(bool, u32), wgpu::RenderPipeline>,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     ripples: Ripples,
     reflection: Option<Reflection>,
     refl_gen: u64,
-    cached_bg: Option<(u64, u64, usize, wgpu::BindGroup)>,
+    cached_bg: Option<(u64, u64, usize, u32, wgpu::BindGroup)>,
     /// Whether the reflection target holds this frame's reflection.
     reflected: bool,
     format: wgpu::TextureFormat,
@@ -108,82 +109,99 @@ pub struct Water {
 impl Water {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, camera_layout: &wgpu::BindGroupLayout, material_layout: &wgpu::BindGroupLayout) -> Water {
         let fragment = wgpu::ShaderStages::FRAGMENT;
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("water"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: fragment,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: fragment,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: true },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: fragment,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: fragment,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry { binding: 4, visibility: fragment, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
-            ],
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("water"), source: wgpu::ShaderSource::Wgsl(include_str!("water.wgsl").into()) });
+        let make_layout = |label, multisampled| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: fragment,
+                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: fragment,
+                        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: fragment,
+                        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: fragment,
+                        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry { binding: 4, visibility: fragment, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                ],
+            })
+        };
+        let layout = make_layout("water", true);
+        let layout_1x = make_layout("water 1x", false);
+        let src_wgsl = include_str!("water.wgsl");
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("water"), source: wgpu::ShaderSource::Wgsl(src_wgsl.into()) });
+        let src_wgsl_1x = src_wgsl
+            .replace("texture_depth_multisampled_2d", "texture_depth_2d")
+            .replace("for (var i = 1; i < 4; i++) {\n        depth = min(depth, textureLoad(scene_depth, px, i));\n    }", "");
+        let shader_1x = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("water 1x"), source: wgpu::ShaderSource::Wgsl(src_wgsl_1x.into()) });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("water"),
             bind_group_layouts: &[Some(camera_layout), Some(material_layout), Some(&layout)],
             immediate_size: 0,
         });
+        let pipeline_layout_1x = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("water 1x"),
+            bind_group_layouts: &[Some(camera_layout), Some(material_layout), Some(&layout_1x)],
+            immediate_size: 0,
+        });
         let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2, 3 => Float32x2, 4 => Float32x2, 5 => Float32x4, 6 => Float32x3];
         let mut pipelines = HashMap::new();
-        for cull in [false, true] {
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("water"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<Vertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &attributes,
-                    })],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: super::level::FRONT_FACE,
-                    cull_mode: cull.then_some(wgpu::Face::Back),
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-            pipelines.insert(cull, pipeline);
+        for samples in [1, SAMPLES] {
+            let (sh, pl) = if samples == 1 { (&shader_1x, &pipeline_layout_1x) } else { (&shader, &pipeline_layout) };
+            for cull in [false, true] {
+                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(if samples == 1 { "water 1x" } else { "water" }),
+                    layout: Some(pl),
+                    vertex: wgpu::VertexState {
+                        module: sh,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<Vertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &attributes,
+                        })],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: super::level::FRONT_FACE,
+                        cull_mode: cull.then_some(wgpu::Face::Back),
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+                    fragment: Some(wgpu::FragmentState {
+                        module: sh,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                });
+                pipelines.insert((cull, samples), pipeline);
+            }
         }
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("water"),
@@ -197,11 +215,11 @@ impl Water {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Water { layout, pipelines, uniform, sampler, ripples: Ripples::new(device), reflection: None, refl_gen: 0, cached_bg: None, reflected: false, format }
+        Water { layout, layout_1x, pipelines, uniform, sampler, ripples: Ripples::new(device), reflection: None, refl_gen: 0, cached_bg: None, reflected: false, format }
     }
 
-    pub fn pipeline(&self, cull: bool) -> &wgpu::RenderPipeline {
-        &self.pipelines[&cull]
+    pub fn pipeline(&self, cull: bool, samples: u32) -> &wgpu::RenderPipeline {
+        &self.pipelines[&(cull, samples)]
     }
 
     /// Steps the ripples by the frame's time and applies its drops.
@@ -265,6 +283,7 @@ impl Water {
         size: (u32, u32),
         scene_depth: &wgpu::TextureView,
         targets_gen: u64,
+        samples: u32,
     ) {
         let view_proj = Mat4::from_cols_array_2d(&camera.view_proj);
         let field = self.ripples.field_rect();
@@ -284,12 +303,12 @@ impl Water {
             self.reflection_target(device, (2, 2), true);
             self.reflected = false;
         }
-        let key = (targets_gen, self.refl_gen, self.ripples.current);
-        if self.cached_bg.as_ref().is_none_or(|(tg, rg, rc, _)| (*tg, *rg, *rc) != key) {
+        let key = (targets_gen, self.refl_gen, self.ripples.current, samples);
+        if self.cached_bg.as_ref().is_none_or(|(tg, rg, rc, sm, _)| (*tg, *rg, *rc, *sm) != key) {
             let reflection = &self.reflection.as_ref().unwrap().resolved;
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("water"),
-                layout: &self.layout,
+                layout: if samples == 1 { &self.layout_1x } else { &self.layout },
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
@@ -298,12 +317,12 @@ impl Water {
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
-            self.cached_bg = Some((key.0, key.1, key.2, bg));
+            self.cached_bg = Some((key.0, key.1, key.2, key.3, bg));
         }
     }
 
     pub fn active_bind_group(&self) -> Option<&wgpu::BindGroup> {
-        self.cached_bg.as_ref().map(|(_, _, _, bg)| bg)
+        self.cached_bg.as_ref().map(|(_, _, _, _, bg)| bg)
     }
 }
 

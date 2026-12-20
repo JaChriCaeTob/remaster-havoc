@@ -359,8 +359,7 @@ fn blade_layer_aa(xy: vec2<f32>, h: f32, taper: f32, scale: f32, fp: f32, grazin
     return vec2<f32>(mix(best_cov, avg_cov, nyq), best_hue);
 }
 
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+fn shade_shell(in: VertexOut) -> vec4<f32> {
     // Compute derivatives and texture samples BEFORE any control flow or discard
     let fp = max(length(dpdx(in.base_xy)), length(dpdy(in.base_xy)));
     let t0 = textureSample(tex0, samp0, in.uv0);
@@ -561,4 +560,25 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     rgb = mix(rgb, camera.fog_color.rgb, fog);
     // Output smooth anti-aliased coverage in `alpha` for 4× MSAA alpha-to-coverage
     return vec4<f32>(rgb, clamp(alpha, 0.0, 1.0));
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return shade_shell(in);
+}
+
+// Single-sample (1× DLSS/DLAA) entry point: spatio-temporal Interleaved Gradient
+// Noise stochastic coverage so DLSS temporally resolves smooth sub-pixel grass blades
+// without requiring 4× MSAA alpha-to-coverage.
+@fragment
+fn fs_main_1x(in: VertexOut) -> @location(0) vec4<f32> {
+    let c = shade_shell(in);
+    let ign = fract(52.9829189 * fract(dot(
+        in.clip.xy + vec2<f32>(fract(camera.time.x * 1.73) * 19.0, fract(camera.time.x * 2.41) * 11.0),
+        vec2<f32>(0.06711056, 0.00583715),
+    )));
+    if (c.a < 0.14 + 0.72 * ign) {
+        discard;
+    }
+    return vec4<f32>(c.rgb, 1.0);
 }

@@ -82,6 +82,7 @@ fn unit_cube_vertices() -> [[f32; 3]; 36] {
 
 struct FlameTarget {
     size: (u32, u32),
+    samples: u32,
     targets_gen: u64,
     half_view: wgpu::TextureView,
     scene_bg: wgpu::BindGroup,
@@ -94,11 +95,15 @@ pub struct FlamePass {
     half_pipeline: wgpu::RenderPipeline,
     comp_bg_plain_pipeline: wgpu::RenderPipeline,
     comp_bg_depth_pipeline: wgpu::RenderPipeline,
+    comp_bg_depth_pipeline_1x: wgpu::RenderPipeline,
     comp_msaa_plain_pipeline: wgpu::RenderPipeline,
     comp_msaa_depth_pipeline: wgpu::RenderPipeline,
+    comp_1x_plain_pipeline: wgpu::RenderPipeline,
+    comp_1x_depth_pipeline: wgpu::RenderPipeline,
     scene_layout: wgpu::BindGroupLayout,
     comp_plain_layout: wgpu::BindGroupLayout,
     comp_depth_layout: wgpu::BindGroupLayout,
+    comp_depth_layout_1x: wgpu::BindGroupLayout,
     scene_buffer: wgpu::Buffer,
     sampler: wgpu::Sampler,
     cube_buffer: wgpu::Buffer,
@@ -110,9 +115,14 @@ pub struct FlamePass {
 
 impl FlamePass {
     pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat, camera_layout: &wgpu::BindGroupLayout) -> Self {
+        let src_wgsl = include_str!("flame.wgsl");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("flame"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("flame.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(src_wgsl.into()),
+        });
+        let shader_1x = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("flame 1x"),
+            source: wgpu::ShaderSource::Wgsl(src_wgsl.replace("texture_depth_multisampled_2d", "texture_depth_2d").into()),
         });
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("flame scene"),
@@ -160,37 +170,41 @@ impl FlamePass {
                 },
             ],
         });
-        let comp_depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("flame comp depth"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+        let make_comp_depth_layout = |label, multisampled| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: true,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
                     },
-                    count: None,
-                },
-            ],
-        });
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled,
+                        },
+                        count: None,
+                    },
+                ],
+            })
+        };
+        let comp_depth_layout = make_comp_depth_layout("flame comp depth", true);
+        let comp_depth_layout_1x = make_comp_depth_layout("flame comp depth 1x", false);
 
         let half_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("flame half"),
@@ -265,12 +279,17 @@ impl FlamePass {
             bind_group_layouts: &[Some(&comp_depth_layout)],
             immediate_size: 0,
         });
-        let make_comp = |label: &str, pipe_layout: &wgpu::PipelineLayout, entry: &str, samples: u32, with_depth: bool| {
+        let comp_depth_pipe_layout_1x = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("flame comp depth 1x"),
+            bind_group_layouts: &[Some(&comp_depth_layout_1x)],
+            immediate_size: 0,
+        });
+        let make_comp = |label: &str, module: &wgpu::ShaderModule, pipe_layout: &wgpu::PipelineLayout, entry: &str, samples: u32, with_depth: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(pipe_layout),
                 vertex: wgpu::VertexState {
-                    module: &shader,
+                    module,
                     entry_point: Some("vs_full"),
                     compilation_options: Default::default(),
                     buffers: &[],
@@ -285,7 +304,7 @@ impl FlamePass {
                 }),
                 multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
                 fragment: Some(wgpu::FragmentState {
-                    module: &shader,
+                    module,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
@@ -309,10 +328,13 @@ impl FlamePass {
                 cache: None,
             })
         };
-        let comp_bg_plain_pipeline = make_comp("flame comp bg plain", &comp_plain_pipe_layout, "fs_flame_comp_plain", 1, false);
-        let comp_bg_depth_pipeline = make_comp("flame comp bg depth", &comp_depth_pipe_layout, "fs_flame_comp_depth", 1, false);
-        let comp_msaa_plain_pipeline = make_comp("flame comp msaa plain", &comp_plain_pipe_layout, "fs_flame_comp_plain", SAMPLES, true);
-        let comp_msaa_depth_pipeline = make_comp("flame comp msaa depth", &comp_depth_pipe_layout, "fs_flame_comp_depth", SAMPLES, true);
+        let comp_bg_plain_pipeline = make_comp("flame comp bg plain", &shader, &comp_plain_pipe_layout, "fs_flame_comp_plain", 1, false);
+        let comp_bg_depth_pipeline = make_comp("flame comp bg depth", &shader, &comp_depth_pipe_layout, "fs_flame_comp_depth", 1, false);
+        let comp_bg_depth_pipeline_1x = make_comp("flame comp bg depth 1x", &shader_1x, &comp_depth_pipe_layout_1x, "fs_flame_comp_depth", 1, false);
+        let comp_msaa_plain_pipeline = make_comp("flame comp msaa plain", &shader, &comp_plain_pipe_layout, "fs_flame_comp_plain", SAMPLES, true);
+        let comp_msaa_depth_pipeline = make_comp("flame comp msaa depth", &shader, &comp_depth_pipe_layout, "fs_flame_comp_depth", SAMPLES, true);
+        let comp_1x_plain_pipeline = make_comp("flame comp 1x plain", &shader_1x, &comp_plain_pipe_layout, "fs_flame_comp_plain", 1, true);
+        let comp_1x_depth_pipeline = make_comp("flame comp 1x depth", &shader_1x, &comp_depth_pipe_layout_1x, "fs_flame_comp_depth", 1, true);
 
         let scene_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("flame scene uniform"),
@@ -339,11 +361,15 @@ impl FlamePass {
             half_pipeline,
             comp_bg_plain_pipeline,
             comp_bg_depth_pipeline,
+            comp_bg_depth_pipeline_1x,
             comp_msaa_plain_pipeline,
             comp_msaa_depth_pipeline,
+            comp_1x_plain_pipeline,
+            comp_1x_depth_pipeline,
             scene_layout,
             comp_plain_layout,
             comp_depth_layout,
+            comp_depth_layout_1x,
             scene_buffer,
             sampler,
             cube_buffer,
@@ -369,6 +395,7 @@ impl FlamePass {
         scene_depth: &wgpu::TextureView,
         half_depth: &wgpu::TextureView,
         targets_gen: u64,
+        samples: u32,
         flames: &[FlameInstance],
     ) -> bool {
         if flames.is_empty() {
@@ -403,7 +430,7 @@ impl FlamePass {
         }
         queue.write_buffer(self.instance_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&self.staging));
 
-        if self.target.as_ref().is_none_or(|t| t.size != half || t.targets_gen != targets_gen) {
+        if self.target.as_ref().is_none_or(|t| t.size != half || t.samples != samples || t.targets_gen != targets_gen) {
             let half_view = device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some("flame half"),
@@ -434,7 +461,7 @@ impl FlamePass {
             });
             let comp_depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("flame comp depth"),
-                layout: &self.comp_depth_layout,
+                layout: if samples == 1 { &self.comp_depth_layout_1x } else { &self.comp_depth_layout },
                 entries: &[
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&half_view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
@@ -443,6 +470,7 @@ impl FlamePass {
             });
             self.target = Some(FlameTarget {
                 size: half,
+                samples,
                 targets_gen,
                 half_view,
                 scene_bg,
@@ -477,10 +505,10 @@ impl FlamePass {
 
     /// Cheaply composites the pre-rendered half-res flame buffer additively into
     /// a 1× single-sample HDR backdrop (`targets.opaque_resolved` for crystal/glass refraction).
-    pub fn composite_bg<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, depth_clip: bool) {
+    pub fn composite_bg<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, depth_clip: bool, samples: u32) {
         let Some(t) = self.target.as_ref() else { return };
         if depth_clip {
-            pass.set_pipeline(&self.comp_bg_depth_pipeline);
+            pass.set_pipeline(if samples == 1 { &self.comp_bg_depth_pipeline_1x } else { &self.comp_bg_depth_pipeline });
             pass.set_bind_group(0, &t.comp_depth_bg, &[]);
         } else {
             pass.set_pipeline(&self.comp_bg_plain_pipeline);
@@ -490,15 +518,15 @@ impl FlamePass {
     }
 
     /// Cheaply composites the pre-rendered half-res flame buffer additively into
-    /// the 4× MSAA `level blended` color target (depth-clipped against crystal front depth
-    /// when `depth_clip == true`).
-    pub fn composite_msaa<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, depth_clip: bool) {
+    /// the `level blended` color target (`samples == 1` or `SAMPLES`, depth-clipped
+    /// against crystal front depth when `depth_clip == true`).
+    pub fn composite_scene<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, depth_clip: bool, samples: u32) {
         let Some(t) = self.target.as_ref() else { return };
         if depth_clip {
-            pass.set_pipeline(&self.comp_msaa_depth_pipeline);
+            pass.set_pipeline(if samples == 1 { &self.comp_1x_depth_pipeline } else { &self.comp_msaa_depth_pipeline });
             pass.set_bind_group(0, &t.comp_depth_bg, &[]);
         } else {
-            pass.set_pipeline(&self.comp_msaa_plain_pipeline);
+            pass.set_pipeline(if samples == 1 { &self.comp_1x_plain_pipeline } else { &self.comp_msaa_plain_pipeline });
             pass.set_bind_group(0, &t.comp_plain_bg, &[]);
         }
         pass.draw(0..3, 0..1);

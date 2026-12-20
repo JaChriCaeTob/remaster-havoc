@@ -2499,6 +2499,7 @@ name = "remaster-havoc"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "ash",
  "bytemuck",
  "cpal",
  "dirs",

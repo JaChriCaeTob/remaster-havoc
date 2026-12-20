@@ -89,6 +89,7 @@ pub struct ScatterBatch {
 
 pub struct ScatterPass {
     pipeline: wgpu::RenderPipeline,
+    pipeline_1x: wgpu::RenderPipeline,
     mesh_buf: wgpu::Buffer,
     mesh_ranges: [Range<u32>; 4],
     uniform_buf: wgpu::Buffer,
@@ -140,52 +141,56 @@ impl ScatterPass {
             5 => Float32x4,
             6 => Float32x4,
         ];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scatter"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<ScatterVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &vert_attrs,
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<ScatterInstance>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &inst_attrs,
-                    }),
-                ],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_pipe = |label, samples| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<ScatterVertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &vert_attrs,
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<ScatterInstance>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &inst_attrs,
+                        }),
+                    ],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = make_pipe("scatter", SAMPLES);
+        let pipeline_1x = make_pipe("scatter 1x", 1);
 
         let (mesh_verts, mesh_ranges) = build_archetype_meshes();
         let mesh_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -204,7 +209,7 @@ impl ScatterPass {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() }],
         });
 
-        Self { pipeline, mesh_buf, mesh_ranges, uniform_buf, uniform_group }
+        Self { pipeline, pipeline_1x, mesh_buf, mesh_ranges, uniform_buf, uniform_group }
     }
 
     /// Uploads Rayman's live position, velocity, helicopter downdraft, and nearby
@@ -217,7 +222,8 @@ impl ScatterPass {
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
     }
 
-    /// Draws all visible nearby frustum-culled 3D scatter batches inside the active opaque MSAA pass.
+    /// Draws all visible nearby frustum-culled 3D scatter batches inside the active opaque pass.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
@@ -226,6 +232,7 @@ impl ScatterPass {
         eye: Vec3,
         vis: Option<&VisibleSectors>,
         frustum: &Frustum,
+        samples: u32,
     ) {
         if !scene.modern() || scene.scatter_batches.is_empty() {
             return;
@@ -250,7 +257,7 @@ impl ScatterPass {
                 continue;
             }
             if !bound {
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(if samples == 1 { &self.pipeline_1x } else { &self.pipeline });
                 pass.set_bind_group(1, shadow_group, &[]);
                 pass.set_bind_group(2, &scene.lights.bind_group, &[]);
                 pass.set_bind_group(3, &self.uniform_group, &[]);

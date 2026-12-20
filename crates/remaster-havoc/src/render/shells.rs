@@ -39,6 +39,7 @@ struct ShellUniform {
 
 pub struct ShellPass {
     pipeline: wgpu::RenderPipeline,
+    pipeline_1x: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     uniform_group: wgpu::BindGroup,
     staging: Vec<u8>,
@@ -88,45 +89,49 @@ impl ShellPass {
             5 => Float32x4,
             6 => Float32x3,
         ];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("shells"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &attributes,
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: true },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_pipe = |label, samples, a2c, frag_entry| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &attributes,
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: a2c },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(frag_entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = make_pipe("shells", SAMPLES, true, "fs_main");
+        let pipeline_1x = make_pipe("shells 1x", 1, false, "fs_main_1x");
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shell uniforms"),
@@ -149,6 +154,7 @@ impl ShellPass {
 
         Self {
             pipeline,
+            pipeline_1x,
             uniform_buf,
             uniform_group,
             staging: vec![0u8; MAX_DRAWS * UNIFORM_STRIDE],
@@ -233,19 +239,20 @@ impl ShellPass {
         queue.write_buffer(&self.uniform_buf, 0, &self.staging[..self.prepared.len() * UNIFORM_STRIDE]);
     }
 
-    /// Draws all prepared shell grass/moss/velvet batches inside the active opaque MSAA pass.
+    /// Draws all prepared shell grass/moss/velvet batches inside the active opaque pass.
     pub fn draw<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         shadow_group: &'a wgpu::BindGroup,
         scene: &'a LevelScene,
+        samples: u32,
         time: f32,
     ) {
         let Some(vb) = scene.shell_buffer.as_ref() else { return };
         if self.prepared.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(if samples == 1 { &self.pipeline_1x } else { &self.pipeline });
         pass.set_bind_group(2, shadow_group, &[]);
         pass.set_vertex_buffer(0, vb.slice(..));
         let mut current_mat = None;
