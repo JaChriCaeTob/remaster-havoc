@@ -53,6 +53,8 @@ struct ShellUniform {
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var tex0: texture_2d<f32>;
 @group(1) @binding(2) var samp0: sampler;
+@group(1) @binding(3) var tex1: texture_2d<f32>;
+@group(1) @binding(4) var samp1: sampler;
 @group(2) @binding(0) var<uniform> shadow: Shadow;
 @group(2) @binding(1) var shadow_map: texture_depth_2d;
 @group(2) @binding(2) var shadow_sampler: sampler_comparison;
@@ -76,8 +78,10 @@ struct VertexOut {
     @location(2) world: vec3<f32>,
     @location(3) base_xy: vec2<f32>,
     @location(4) normal: vec3<f32>,
-    // x = normalized shell height h (0..1), y = unextruded terrain base Z, z = dist_fade (0..1)
+    // x = normalized shell height h (0..1), y = unextruded terrain base Z, z = eye distance
     @location(5) shell_info: vec3<f32>,
+    @location(6) uv1: vec2<f32>,
+    @location(7) weights: vec2<f32>,
 };
 
 fn hash21(p: vec2<f32>) -> f32 {
@@ -229,13 +233,13 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     let nlen = length(v.normal);
     let n = select(vec3<f32>(0.0, 0.0, 1.0), v.normal / max(nlen, 1e-5), nlen > 1e-4);
     let dist_eye = length(camera.eye.xyz - v.position);
-    let dist_fade = 1.0 - smoothstep(20.0, 34.0, dist_eye);
-    let slope_w = select(smoothstep(0.68, 0.90, n.z), 1.0, is_velvet);
+    let dist_lift = 1.0 - smoothstep(18.0, 35.0, dist_eye);
+    let slope_w = select(smoothstep(0.50, 0.86, n.z), 1.0, is_velvet);
 
     var bend = vec2<f32>(0.0);
     let time = camera.time.x;
 
-    if (!is_velvet && dist_fade > 0.001) {
+    if (!is_velvet && dist_lift > 0.001) {
         let wp = wind_push(v.position.xy, time);
         let wp_mag = length(wp);
         let mean_angle = camera.wind_extra.w;
@@ -249,16 +253,18 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
         bend += (wp + flutter) * (sway * h * h * max_height * 1.65);
     }
 
-    let lift = max_height * h * dist_fade * slope_w;
+    let lift = max_height * h * dist_lift * slope_w;
     let pos = v.position + n * lift + vec3<f32>(bend, 0.0);
 
     out.clip = camera.view_proj * vec4<f32>(pos, 1.0);
     out.color = v.color;
-    out.uv0 = v.uv0 + material.offset.xy;
+    out.uv0 = v.uv0 + material.scroll.xy * time + material.offset.xy;
+    out.uv1 = v.uv1 + material.scroll.zw * time;
+    out.weights = v.weights;
     out.world = pos;
     out.base_xy = v.position.xy;
     out.normal = n;
-    out.shell_info = vec3<f32>(h, v.position.z, dist_fade);
+    out.shell_info = vec3<f32>(h, v.position.z, dist_eye);
     return out;
 }
 
@@ -324,16 +330,27 @@ fn blade_layer_aa(xy: vec2<f32>, h: f32, taper: f32, scale: f32, fp: f32, grazin
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    // Compute derivatives BEFORE any control flow or discard for clean uniform quads
+    // Compute derivatives and texture samples BEFORE any control flow or discard
     let fp = max(length(dpdx(in.base_xy)), length(dpdy(in.base_xy)));
-    let tex = textureSample(tex0, samp0, in.uv0);
+    let t0 = textureSample(tex0, samp0, in.uv0);
+    let t1 = textureSample(tex1, samp1, in.uv1);
+    // Match `level.wgsl::shade` multi-layer vertex blending (e.g. `lan_moss30` ->
+    // `lan_road30` cobblestones or `lan_roch30` cliffs) so grass shells never bleed
+    // across blended rock/stone polygons or form hard seam lines.
+    var tex = t0;
+    if (material.params.x > 1u) {
+        let w = clamp(in.weights.y, 0.0, 1.0);
+        switch material.params.y {
+            case 1u, 6u, 9u: {}
+            case 3u: { tex = vec4<f32>(mix(tex.rgb, t1.rgb, t1.a * w), tex.a); }
+            case 4u: { tex = tex * mix(vec4<f32>(1.0), vec4<f32>(t1.rgb, 1.0), t1.a * w); }
+            default: { tex = mix(tex, t1, w); }
+        }
+    }
 
     let h = in.shell_info.x;
     let base_z = in.shell_info.y;
-    let dist_fade = in.shell_info.z;
-    if (dist_fade < 0.02) {
-        discard;
-    }
+    let dist_eye = in.shell_info.z;
 
     let view = normalize(camera.eye.xyz - in.world);
     let n = normalize(in.normal);
@@ -348,6 +365,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var blade_hue = 0.5;
 
     if (is_velvet) {
+        let dist_fade = 1.0 - smoothstep(20.0, 34.0, dist_eye);
+        if (dist_fade < 0.02) {
+            discard;
+        }
         let p = in.base_xy * density;
         let cell = floor(p);
         let f = fract(p) - vec2<f32>(0.5);
@@ -358,17 +379,35 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let nyq = smoothstep(0.35, 1.1, fp * density);
         alpha = mix(cov, 1.0 - h * 0.65, nyq) * dist_fade;
     } else {
-        // Strict greenery mask: keep lush moss/turf ONLY on genuinely green texels so
-        // stone flagstones, dirt paths, and wooden planks stay razor-sharp with zero fuzzy ghosting.
+        // Multi-scale rotated organic world-space noise breaks up straight polygon,
+        // greenery, slope, and distance borders into ragged natural grass drifts.
+        let b_rot1 = vec2<f32>(in.base_xy.x * 0.8746 - in.base_xy.y * 0.4848, in.base_xy.x * 0.4848 + in.base_xy.y * 0.8746);
+        let b_rot2 = vec2<f32>(in.base_xy.x * 0.2924 - in.base_xy.y * 0.9563, in.base_xy.x * 0.9563 + in.base_xy.y * 0.2924);
+        let edge_lo = noise2(b_rot1 * 0.31 + vec2<f32>(4.7, 9.2));
+        let edge_hi = noise2(b_rot2 * 0.89 + vec2<f32>(15.1, 3.8));
+
+        let dist_noise = (edge_lo - 0.5) * 8.5 + (edge_hi - 0.5) * 4.0;
+        let dist_fade = 1.0 - smoothstep(18.0, 34.0, dist_eye + dist_noise);
+        let slope_noise = (edge_lo - 0.5) * 0.14 + (edge_hi - 0.5) * 0.06;
+        let slope_fade = smoothstep(0.54 + slope_noise, 0.86 + slope_noise, n.z);
+
+        // Strict greenery mask on the *blended* surface albedo, perturbed by organic
+        // edge noise so grass softens naturally against cobblestones and cliff walls.
         let green_excess = tex.g - max(tex.r * 0.96, tex.b * 0.94);
-        let turf_keep = smoothstep(0.015, 0.085, green_excess) * smoothstep(0.14, 0.30, tex.g);
-        if (turf_keep < 0.05) {
+        let edge_noise = (edge_lo - 0.5) * 0.048 + (edge_hi - 0.5) * 0.024;
+        let turf_keep = smoothstep(0.016 + edge_noise, 0.098 + edge_noise, green_excess)
+            * smoothstep(0.12, 0.28, tex.g);
+        let edge_fade = turf_keep * slope_fade * dist_fade;
+        if (edge_fade < 0.04) {
             discard;
         }
 
         // Exact per-pixel circular Rayman footstep parting + helicopter-hair downdraft
         var sample_xy = in.base_xy;
-        var h_scale = 1.0;
+        var h_scale = mix(0.26, 1.0, edge_fade);
+        if (material.params.x > 1u && material.params.y != 1u && material.params.y != 6u && material.params.y != 9u) {
+            h_scale *= mix(1.0, 0.62, clamp(in.weights.y, 0.0, 1.0));
+        }
         if (shell_u.flags.x > 0.5) {
             let d_xy = in.base_xy - shell_u.player.xy;
             let r2 = dot(d_xy, d_xy);
@@ -426,7 +465,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         blade_hue = select(b2.y, b1.y, b1.x >= b2.x * 0.92);
         // Soft moss/turf undercoat on the lowest shell prevents isolated dark spots
         let undercoat = (1.0 - smoothstep(0.10, 0.32, h_eff)) * (0.42 + 0.28 * grazing) * (0.65 + 0.35 * clump_lo);
-        alpha = max(blades, undercoat) * turf_keep * dist_fade;
+        alpha = max(blades, undercoat) * edge_fade;
     }
 
     if (alpha < 0.05) {
@@ -437,9 +476,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let baked_luma = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let shadow_vis = shadow_at(in.world, baked_luma);
 
-    // Soft velvety root-to-tip AO (gentle base grounding without overhead dark stippling)
-    let root_ao = mix(0.86, 1.18, pow(h, 0.72));
-    let baked = max(in.color.rgb, vec3<f32>(0.22));
+    // Soft velvety root-to-tip AO (matching dark cave shadows without frosty bright floor clamping)
+    let root_ao = mix(0.86, 1.16, pow(h, 0.72));
+    let baked = max(in.color.rgb, vec3<f32>(0.05));
     var rgb = tex.rgb * baked * root_ao;
 
     if (is_velvet) {

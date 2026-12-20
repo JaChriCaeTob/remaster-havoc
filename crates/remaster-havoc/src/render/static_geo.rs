@@ -56,6 +56,7 @@ struct WeldAccum {
     first_mat: usize,
     multi_mat: bool,
     touches_boundary: bool,
+    decal_pinned: bool,
     convex_creases: u16,
     concave_creases: u16,
     min_edge_len: f32,
@@ -1037,6 +1038,58 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
 
     // Pass 1: Global spatial welding, incident face list (CSR), and undirected edge topology.
     let est_verts: usize = eligible.iter().map(|&i| data.draws[i].vertices.len()).sum();
+    struct DecalTri {
+        lo: Vec3,
+        hi: Vec3,
+        normal: Vec3,
+        plane_d: f32,
+    }
+    const DECAL_CELL: f32 = 4.0;
+    let mut decal_tris: Vec<DecalTri> = Vec::new();
+    let mut decal_grid: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+    for d in &data.draws {
+        if d.initially_hidden || d.is_flame || d.is_cauldron_legacy || d.modern_only || d.reflection_only {
+            continue;
+        }
+        let Some(mat) = data.materials.get(d.material) else { continue };
+        if mat.sector_fog == SectorFogOverride::None || mat.water().is_some() || mat.reflective() || mat.foliage().is_some() {
+            continue;
+        }
+        let blend = blend_of(mat, &data.textures, true);
+        if !matches!(blend, Blend::Additive | Blend::Alpha) {
+            continue;
+        }
+        let ext = Vec3::from(d.hi) - Vec3::from(d.lo);
+        if ext.max_element() > 65.0 {
+            continue;
+        }
+        let slice = &data.vertices[d.vertices.start as usize..d.vertices.end as usize];
+        for tri in slice.chunks_exact(3) {
+            let p0 = Vec3::from(tri[0].position);
+            let p1 = Vec3::from(tri[1].position);
+            let p2 = Vec3::from(tri[2].position);
+            let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+            if n.length_squared() < 0.5 {
+                continue;
+            }
+            let lo = p0.min(p1).min(p2) - Vec3::splat(0.16);
+            let hi = p0.max(p1).max(p2) + Vec3::splat(0.16);
+            let idx = decal_tris.len();
+            decal_tris.push(DecalTri { lo, hi, normal: n, plane_d: n.dot(p0) });
+            let c0 = (lo / DECAL_CELL).floor().as_ivec3();
+            let c1 = (hi / DECAL_CELL).floor().as_ivec3();
+            if (c1.x - c0.x) <= 6 && (c1.y - c0.y) <= 6 && (c1.z - c0.z) <= 6 {
+                for gz in c0.z..=c1.z {
+                    for gy in c0.y..=c1.y {
+                        for gx in c0.x..=c1.x {
+                            decal_grid.entry([gx, gy, gz]).or_default().push(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut weld_map: HashMap<[i32; 3], u32> = HashMap::with_capacity(est_verts / 2);
     let mut weld_acc: Vec<WeldAccum> = Vec::with_capacity(est_verts / 2);
     let mut weld_face_counts: Vec<u32> = Vec::with_capacity(est_verts / 2);
@@ -1046,6 +1099,7 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
         g: [u32; 3],
         fn_area: Vec3,
         fn_unit: Vec3,
+        decal_pinned: bool,
     }
     let mut draw_tris: Vec<Vec<CachedTri>> = Vec::with_capacity(eligible.len());
 
@@ -1064,6 +1118,38 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
             let area2 = fn_area.length();
             let fn_unit = if area2 > 1e-7 { fn_area / area2 } else { Vec3::Z };
 
+            // Pin opaque triangles that sit directly behind a coplanar additive/alpha
+            // overlay decal (e.g. `moor_60` `lan_balconad.gf` glowing runes over
+            // `lan_balcon01.gf` stone) so displacement/bevels never poke through them.
+            let mut tri_decal_pinned = false;
+            if area2 > 1e-7 && !decal_grid.is_empty() {
+                let tlo = p0.min(p1).min(p2);
+                let thi = p0.max(p1).max(p2);
+                let c0 = (tlo / DECAL_CELL).floor().as_ivec3();
+                let c1 = (thi / DECAL_CELL).floor().as_ivec3();
+                'decal_search: for gz in c0.z..=c1.z {
+                    for gy in c0.y..=c1.y {
+                        for gx in c0.x..=c1.x {
+                            if let Some(list) = decal_grid.get(&[gx, gy, gz]) {
+                                for &didx in list {
+                                    let dt = &decal_tris[didx];
+                                    if thi.x < dt.lo.x || tlo.x > dt.hi.x || thi.y < dt.lo.y || tlo.y > dt.hi.y || thi.z < dt.lo.z || tlo.z > dt.hi.z {
+                                        continue;
+                                    }
+                                    if fn_unit.dot(dt.normal).abs() > 0.88 {
+                                        let centroid = (p0 + p1 + p2) * (1.0 / 3.0);
+                                        if (dt.normal.dot(centroid) - dt.plane_d).abs() < 0.18 {
+                                            tri_decal_pinned = true;
+                                            break 'decal_search;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let mut g = [0u32; 3];
             let ps = [p0, p1, p2];
             for k in 0..3 {
@@ -1076,6 +1162,7 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
                         first_mat: mi,
                         multi_mat: false,
                         touches_boundary: false,
+                        decal_pinned: false,
                         convex_creases: 0,
                         concave_creases: 0,
                         min_edge_len: f32::INFINITY,
@@ -1087,6 +1174,10 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
                 let w = &mut weld_acc[id as usize];
                 if w.first_mat != mi {
                     w.multi_mat = true;
+                }
+                if tri_decal_pinned {
+                    w.touches_boundary = true;
+                    w.decal_pinned = true;
                 }
                 if area2 > 1e-7 {
                     w.normal_sum += fn_area;
@@ -1109,7 +1200,7 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
                     let len = (pb - pa).length();
                     weld_acc[ga as usize].min_edge_len = weld_acc[ga as usize].min_edge_len.min(len);
                     weld_acc[gb as usize].min_edge_len = weld_acc[gb as usize].min_edge_len.min(len);
-                    let req_disp_subdiv = if dspec.amplitude > 0.0 && (0.4..=32.0).contains(&len) {
+                    let req_disp_subdiv = if !tri_decal_pinned && dspec.amplitude > 0.0 && (0.4..=32.0).contains(&len) {
                         ((len / dspec.target_edge).ceil() as u8).clamp(1, dspec.max_subdiv)
                     } else {
                         1
@@ -1147,7 +1238,7 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
                 }
             }
 
-            tris.push(CachedTri { g, fn_area, fn_unit });
+            tris.push(CachedTri { g, fn_area, fn_unit, decal_pinned: tri_decal_pinned });
         }
         draw_tris.push(tris);
     }
@@ -1236,7 +1327,9 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
         } else {
             topo.first_n
         };
-        let disp_locked = is_boundary || is_crease || topo.uv_or_mat_seam;
+        let edge_decal_pinned = weld_acc[ga as usize].decal_pinned || weld_acc[gb as usize].decal_pinned;
+        let both_decal_pinned = weld_acc[ga as usize].decal_pinned && weld_acc[gb as usize].decal_pinned;
+        let disp_locked = is_boundary || is_crease || topo.uv_or_mat_seam || edge_decal_pinned;
         if disp_locked {
             weld_disp_locked[ga as usize] = true;
             weld_disp_locked[gb as usize] = true;
@@ -1244,7 +1337,7 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
 
         let p_lo = topo.p_lo + weld_bevel_shift[ga as usize];
         let p_hi = topo.p_hi + weld_bevel_shift[gb as usize];
-        let can_curve = !is_boundary && topo.min_dot > CREASE_COS && topo.min_dot < 0.9985 && (0.08..=45.0).contains(&len);
+        let can_curve = !is_boundary && !edge_decal_pinned && topo.min_dot > CREASE_COS && topo.min_dot < 0.9985 && (0.08..=45.0).contains(&len);
 
         let (k, b_lo_hi, b_hi_lo, curve_subdiv) = if can_curve {
             let na = weld_wn[ga as usize];
@@ -1274,7 +1367,7 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
             (0.0, (p_lo * 2.0 + p_hi) * (1.0 / 3.0), (p_hi * 2.0 + p_lo) * (1.0 / 3.0), 1)
         };
 
-        let disp_subdiv = if is_boundary { 1 } else { topo.max_disp_subdiv };
+        let disp_subdiv = if is_boundary || both_decal_pinned { 1 } else { topo.max_disp_subdiv };
         let subdiv = curve_subdiv.max(disp_subdiv);
 
         edge_plans.insert(
@@ -1393,7 +1486,7 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
                     .max((p_orig[2] - p_orig[1]).length())
                     .max((p_orig[0] - p_orig[2]).length());
                 let min_alt = if max_edge > 1e-4 { area2 / max_edge } else { 0.0 };
-                let can_bevel_ring = (has_crease || has_corner_shift) && min_alt >= 0.22;
+                let can_bevel_ring = !cached.decal_pinned && (has_crease || has_corner_shift) && min_alt >= 0.22;
 
                 if can_bevel_ring {
                     any_changed = true;
@@ -1415,11 +1508,12 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
                 continue;
             }
 
+            let tri_dspec = if cached.decal_pinned { DispSpec::NONE } else { dspec };
             any_changed = true;
-            if dspec.amplitude > 1e-4 {
+            if tri_dspec.amplitude > 1e-4 {
                 any_displaced = true;
             }
-            let patch = TriPatch::new(v, p_outer, g, sn, wn, bevel_corner_n, v_locked, e01, e12, e20, dspec, hm, wrap0);
+            let patch = TriPatch::new(v, p_outer, g, sn, wn, bevel_corner_n, v_locked, e01, e12, e20, tri_dspec, hm, wrap0);
             tessellate_barycentric(e01.subdiv, e12.subdiv, e20.subdiv, |ba, bb, bc| {
                 draw_out.push(patch.sample(ba[0], ba[1], ba[2]));
                 draw_out.push(patch.sample(bb[0], bb[1], bb[2]));
@@ -1623,5 +1717,84 @@ mod tests {
                 .cross(Vec3::from(tri[2].position) - Vec3::from(tri[0].position));
             assert!(n.z > 1e-4, "bevel ring sub-triangle must preserve CCW winding, got n={n:?}");
         }
+    }
+
+    #[test]
+    fn moor_60_coplanar_glow_decals_pin_host_stone_without_zfighting() {
+        let Some(dir) = r3_data::install::guess() else { return };
+        let level = r3_data::level::Level::load(&dir, "moor_60").unwrap();
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let modern = crate::modern::ModernMaterials::load(&dir);
+        let dummy = || crate::render::level::TextureLookup {
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![255, 255, 255, 255] }]),
+            source: None,
+        };
+        let scene = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        // Node 458/459's glowing cyan rune overlay (`lande/lan_balconad.gf`, Blend::Additive)
+        // sits coplanar on `lande/lan_balcon01.gf`: verify that refined modern vertices on
+        // the host stone behind the decal stay strictly flat on the decal's plane (< 1e-3u)
+        // instead of displacing outward through the glow.
+        let decal_draw = scene
+            .draws
+            .iter()
+            .find(|d| d.node == 458 && scene.materials[d.material].layers.first().is_some_and(|l| scene.textures[l.texture].path == "lande/lan_balconad.gf"))
+            .expect("node 458 lan_balconad.gf glow decal");
+        let host_draw = scene
+            .draws
+            .iter()
+            .find(|d| d.node == 458 && scene.materials[d.material].layers.first().is_some_and(|l| scene.textures[l.texture].path == "lande/lan_balcon01.gf"))
+            .expect("node 458 lan_balcon01.gf stone host");
+        let d_verts = &scene.vertices[decal_draw.vertices.start as usize..decal_draw.vertices.end as usize];
+        let o_verts = &scene.vertices[host_draw.vertices.start as usize..host_draw.vertices.end as usize];
+        let h_range = host_draw.modern_vertices.as_ref().unwrap_or(&host_draw.vertices);
+        let h_verts = &scene.vertices[h_range.start as usize..h_range.end as usize];
+        let mut checked = 0usize;
+        for dtri in d_verts.chunks_exact(3) {
+            let dp0 = Vec3::from(dtri[0].position);
+            let dn = (Vec3::from(dtri[1].position) - dp0).cross(Vec3::from(dtri[2].position) - dp0).normalize_or_zero();
+            if dn.length_squared() < 0.5 {
+                continue;
+            }
+            let dlo = dp0.min(Vec3::from(dtri[1].position)).min(Vec3::from(dtri[2].position)) - Vec3::splat(0.05);
+            let dhi = dp0.max(Vec3::from(dtri[1].position)).max(Vec3::from(dtri[2].position)) + Vec3::splat(0.05);
+            // Measure max original protrusion of host triangles matching the same face (same normal sign)
+            let mut orig_max = f32::NEG_INFINITY;
+            for otri in o_verts.chunks_exact(3) {
+                let op = [Vec3::from(otri[0].position), Vec3::from(otri[1].position), Vec3::from(otri[2].position)];
+                let oc = (op[0] + op[1] + op[2]) * (1.0 / 3.0);
+                if oc.cmplt(dlo).any() || oc.cmpgt(dhi).any() {
+                    continue;
+                }
+                let on = (op[1] - op[0]).cross(op[2] - op[0]).normalize_or_zero();
+                if on.dot(dn) > 0.95 && (dn.dot(oc) - dn.dot(dp0)).abs() < 0.10 {
+                    for p in op {
+                        orig_max = orig_max.max(dn.dot(p - dp0));
+                    }
+                }
+            }
+            if orig_max == f32::NEG_INFINITY {
+                continue;
+            }
+            for htri in h_verts.chunks_exact(3) {
+                let hp = [Vec3::from(htri[0].position), Vec3::from(htri[1].position), Vec3::from(htri[2].position)];
+                let hc = (hp[0] + hp[1] + hp[2]) * (1.0 / 3.0);
+                if hc.cmplt(dlo).any() || hc.cmpgt(dhi).any() {
+                    continue;
+                }
+                let hn = (hp[1] - hp[0]).cross(hp[2] - hp[0]).normalize_or_zero();
+                if hn.dot(dn) > 0.95 && (dn.dot(hc) - dn.dot(dp0)).abs() < 0.10 {
+                    // Refined host stone behind the decal must not displace outward past original plane.
+                    for p in hp {
+                        let signed = dn.dot(p - dp0);
+                        assert!(
+                            signed <= orig_max + 0.002,
+                            "host stone vertex behind lan_balconad.gf protruded +{signed:.4}u (orig_max={orig_max:.4}u)"
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0, "expected to verify coplanar host stone triangles behind node 458 lan_balconad.gf");
     }
 }

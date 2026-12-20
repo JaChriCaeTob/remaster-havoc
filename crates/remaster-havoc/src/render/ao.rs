@@ -85,6 +85,22 @@ impl AoPass {
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: true },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -266,6 +282,7 @@ impl AoPass {
         scene_depth: &wgpu::TextureView,
         scene_color: &wgpu::TextureView,
         opaque_resolved: &wgpu::TextureView,
+        rain: &super::rain::RainSystem,
         targets_gen: u64,
         need_opaque_resolve: bool,
     ) {
@@ -294,6 +311,8 @@ impl AoPass {
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
+                    wgpu::BindGroupEntry { binding: 2, resource: rain.info_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&rain.rain_map_view) },
                 ],
             });
             let bg_group = device.create_bind_group(&wgpu::BindGroupDescriptor {

@@ -8,6 +8,7 @@ use egui_wgpu::wgpu;
 use glam::Vec3;
 
 use super::deform::DeformField;
+use super::rain::RainSystem;
 use super::shadow::{fit_world, ShadowUniform, WorldShadowPassUniform, MAP_SIZE, WORLD_BOX_SIZE, WORLD_MAP_SIZE};
 use super::{level, Blend, CameraUniform, LevelScene, DEPTH_FORMAT};
 
@@ -94,6 +95,7 @@ impl ShadowMap {
         camera_layout: &wgpu::BindGroupLayout,
         material_layout: &wgpu::BindGroupLayout,
         deform: &DeformField,
+        rain: &RainSystem,
     ) -> ShadowMap {
         let make_depth = |label, sz| {
             device
@@ -183,6 +185,22 @@ impl ShadowMap {
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -206,6 +224,8 @@ impl ShadowMap {
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&deform.views[idx]) },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&deform.sampler) },
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&world_view) },
+                    wgpu::BindGroupEntry { binding: 7, resource: rain.info_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&rain.rain_map_view) },
                 ],
             })
         };

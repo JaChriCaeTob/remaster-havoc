@@ -936,12 +936,28 @@ pub fn build_scatter_batches(device: &wgpu::Device, data: &LevelSceneData) -> (O
                         }
 
                         let uv = Vec2::from(tri[0].uv0) * u + Vec2::from(tri[1].uv0) * v + Vec2::from(tri[2].uv0) * w;
-                        let tex_rgb = sample_tex_rgb(&tex.data, uv, layer0.wrap);
+                        let mut tex_rgb = sample_tex_rgb(&tex.data, uv, layer0.wrap);
+                        // Honor layer-1 vertex blending (`lan_moss30` -> `lan_road30` / `lan_roch30`)
+                        // so 3D grass tufts & mushrooms never sprout onto blended rock or stone tiles.
+                        if let Some(layer1) = mat.layers.get(1) {
+                            if !matches!(mat.operation, 1 | 6 | 9) {
+                                let w1 = (tri[0].weights[1] * u + tri[1].weights[1] * v + tri[2].weights[1] * w).clamp(0.0, 1.0);
+                                if w1 > 0.001 {
+                                    let uv1 = Vec2::from(tri[0].uv1) * u + Vec2::from(tri[1].uv1) * v + Vec2::from(tri[2].uv1) * w;
+                                    let t1_rgb = sample_tex_rgb(&data.textures[layer1.texture].data, uv1, layer1.wrap);
+                                    tex_rgb = match mat.operation {
+                                        4 => tex_rgb * Vec3::ONE.lerp(t1_rgb, w1),
+                                        _ => tex_rgb.lerp(t1_rgb, w1),
+                                    };
+                                }
+                            }
+                        }
                         // Only sprout 3D grass tufts & forest mushrooms on genuinely green/mossy texels,
-                        // never poking straight through grey flagstones or wooden boards.
+                        // with gentle clump-noise edge softening at rock/cobble borders.
                         if matches!(rule.kind, ScatterKind::GrassTuft | ScatterKind::MushroomCluster) {
                             let green_excess = tex_rgb.y - tex_rgb.x.max(tex_rgb.z) * 0.94;
-                            if green_excess < 0.01 || tex_rgb.y < 0.14 {
+                            let edge_cut = 0.018 + (0.5 - grass_clump) * 0.025;
+                            if green_excess < edge_cut || tex_rgb.y < 0.14 {
                                 continue;
                             }
                         }

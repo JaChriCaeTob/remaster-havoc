@@ -544,6 +544,8 @@ pub struct LevelSceneData {
     pub water_curtains: Vec<WaterCurtain>,
     /// Lowercase level name (`wood_10`, `fact_55`, `mount_4x`, ...) for biome atmosphere presets.
     pub level_name: String,
+    /// CPU-baked world-space sky-exposure ceiling heightmap for sky-occluded rain & puddles.
+    pub sky_height_map: Option<super::rain::SkyHeightMap>,
 }
 
 /// At most this many texture layers are drawn per material.
@@ -599,6 +601,7 @@ impl LevelSceneData {
             water_droplet_material: None,
             water_curtains: Vec::new(),
             level_name: level.name.to_ascii_lowercase(),
+            sky_height_map: None,
         };
         let mut texture_slots = std::mem::take(&mut out.texture_slots);
         let mut material_slots: HashMap<(Option<Ptr>, SectorFogOverride, bool), usize> = HashMap::new();
@@ -1291,6 +1294,9 @@ impl LevelSceneData {
         out.recess_coplanar_riverbeds();
         out.build_cloth(&mirrored);
         out.camera_collision = out.solid_surfaces();
+        if super::rain::rain_preset_for_level(&out.level_name).active() {
+            out.sky_height_map = super::rain::SkyHeightMap::build(&out);
+        }
         super::static_geo::refine_static_geometry(&mut out);
         out
     }
@@ -4587,6 +4593,23 @@ impl LevelScene {
         }
     }
 
+    /// Biome-tuned sky-occluded atmospheric rain & puddle preset (dry when modern is off).
+    pub fn rain_preset(&self) -> super::rain::RainPreset {
+        if !self.modern {
+            return super::rain::RainPreset::DRY;
+        }
+        super::rain::rain_preset_for_level(&self.data.level_name)
+    }
+
+    /// World-space sky-exposure ceiling heightmap for rain & puddle occlusion.
+    pub fn sky_height_map(&self) -> Option<&super::rain::SkyHeightMap> {
+        self.data.sky_height_map.as_ref()
+    }
+
+    pub fn scene_id(&self) -> u64 {
+        self.lights.id
+    }
+
     /// Biome-tuned GPU Compute Atmospheric Particle preset (off when modern materials are disabled).
     /// Each Rayman 3 world gets its own distinct silhouette, motion physics, density, and palette
     /// instead of repeating green fireflies across every outdoor biome.
@@ -5026,7 +5049,9 @@ fn build_shell_batches(device: &wgpu::Device, data: &LevelSceneData) -> (Option<
             continue;
         }
         let Some(spec) = data.materials[d.material].shell() else { continue };
-        let min_nz = if spec.velvet { 0.40 } else { 0.66 };
+        // Keep a generous slope margin (`0.48`) here so `shells.wgsl` handles the
+        // organic noise-faded slope roll-off (`0.54..0.86`) without polygon-edge cuts.
+        let min_nz = if spec.velvet { 0.40 } else { 0.48 };
         let range = d.modern_vertices.as_ref().unwrap_or(&d.vertices);
         let src = &data.vertices[range.start as usize..range.end as usize];
         let start = shell_verts.len() as u32;

@@ -26,6 +26,7 @@ pub mod light_pass;
 pub mod lighting;
 pub mod lights;
 pub mod particles;
+pub mod rain;
 pub mod scatter;
 pub mod shadow;
 pub mod shadow_map;
@@ -182,6 +183,7 @@ pub struct Renderer {
     ao: ao::AoPass,
     godrays: godrays::GodRayPass,
     particles: particles::AtmosphericParticles,
+    rain: rain::RainSystem,
     tessellator: tessellate::Tessellator,
     post: post::PostPass,
     targets: Option<Targets>,
@@ -226,7 +228,8 @@ impl Renderer {
             entries: &[uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT), texture(1), sampler(2), texture(3), sampler(4)],
         });
         let deform = deform::DeformField::new(device);
-        let shadow = shadow_map::ShadowMap::new(device, &camera_layout, &material_layout, &deform);
+        let rain = rain::RainSystem::new(device);
+        let shadow = shadow_map::ShadowMap::new(device, &camera_layout, &material_layout, &deform, &rain);
         let shells = shells::ShellPass::new(device, &camera_layout, &material_layout, &shadow.receive_layout);
         let lights = light_pass::LightPass::new(device, &camera_layout, &material_layout);
         let scatter = scatter::ScatterPass::new(device, &camera_layout, &shadow.receive_layout, &lights.layout);
@@ -269,6 +272,7 @@ impl Renderer {
             ao,
             godrays,
             particles,
+            rain,
             tessellator,
             post,
             targets: None,
@@ -399,8 +403,9 @@ impl Renderer {
         }
         let shadow_receive_idx = self.deform.current_index();
 
-        // GPU compute atmospheric particles (fireflies, dust motes, molten embers, snow flurries)
+        // GPU compute atmospheric particles + sky-occluded rain streaks & ground splashes
         self.particles.step(queue, encoder, &cam, scene.last_dt(), particle_preset);
+        self.rain.prepare(queue, encoder, scene, &cam, scene.last_dt(), underwater);
 
         // characters' + static world/foliage sun shadows first: every pass below reads the maps
         self.shadow.render(queue, encoder, scene, &cam, eye, time);
@@ -525,6 +530,7 @@ impl Renderer {
                 &targets.depth,
                 &targets.color,
                 &targets.opaque_resolved,
+                &self.rain,
                 targets.gen,
                 has_crystal,
             );
@@ -775,6 +781,7 @@ impl Renderer {
                 self.flame.draw(&mut pass, &self.camera.group, count);
             }
             self.particles.draw(&mut pass, particle_preset);
+            self.rain.draw(&mut pass);
         }
 
         // Half-resolution volumetric god rays & biome light shafts bilaterally composited onto HDR resolved
@@ -913,7 +920,13 @@ fn pipeline(
             depth_write_enabled: Some(depth_write),
             depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
             stencil: Default::default(),
-            bias: Default::default(),
+            // Positive reverse-Z bias prevents coplanar additive glow overlays
+            // (e.g. `moor_60` `lan_balconad.gf` runes) from z-fighting their host stone.
+            bias: if blend == Blend::Additive {
+                wgpu::DepthBiasState { constant: 4, slope_scale: 1.5, clamp: 0.0 }
+            } else {
+                Default::default()
+            },
         }),
         multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: blend == Blend::Cutout },
         fragment: Some(wgpu::FragmentState {

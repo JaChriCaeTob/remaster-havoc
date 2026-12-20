@@ -24,8 +24,15 @@ struct AoUniform {
     ssr: vec4<f32>,
 };
 
+struct RainInfo {
+    rect: vec4<f32>,
+    params: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> ao: AoUniform;
 @group(0) @binding(1) var scene_depth: texture_depth_multisampled_2d;
+@group(0) @binding(2) var<uniform> rain_info: RainInfo;
+@group(0) @binding(3) var rain_map: texture_2d<f32>;
 
 // Auxiliary bindings:
 // - `fs_ssgi` / `fs_ssr`: binding 0 = opaque_resolved, binding 1 = linear_clamp
@@ -362,14 +369,72 @@ fn fs_ssgi_composite(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(sum / max(wsum, 1e-4), 1.0);
 }
 
-// ---- Glossy Floor Screen-Space Reflections (Half-Resolution) ---------------
+// ---- Glossy Floor & Rain-Puddle Screen-Space Reflections (Half-Resolution) --
 // Strictly gated to upward-facing floor pixels (`n.z > 0.82`) within 38 units
 // so walls, ceilings, characters, and sky exit immediately with zero raymarch cost.
+
+fn ao_pcg(v: u32) -> u32 {
+    let s = v * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+fn ao_hash2(p: vec2<i32>) -> f32 {
+    return f32(ao_pcg(u32(p.x) + ao_pcg(u32(p.y)))) / 4294967295.0;
+}
+
+fn ao_noise2(p: vec2<f32>) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(ao_hash2(i), ao_hash2(i + vec2<i32>(1, 0)), u.x),
+        mix(ao_hash2(i + vec2<i32>(0, 1)), ao_hash2(i + vec2<i32>(1, 1)), u.x),
+        u.y,
+    );
+}
+
+fn ao_sky_z_at(xy: vec2<f32>) -> f32 {
+    let u = (xy.x - rain_info.rect.x) * rain_info.rect.z;
+    let v = (xy.y - rain_info.rect.y) * rain_info.rect.w;
+    if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
+        return -1.0e6;
+    }
+    let sz = i32(round(rain_info.params.z));
+    let px = clamp(vec2<i32>(i32(u * rain_info.params.z), i32(v * rain_info.params.z)), vec2<i32>(0), vec2<i32>(sz - 1));
+    return textureLoad(rain_map, px, 0).r;
+}
+
+fn ao_puddle_mask(p: vec3<f32>, moss_mask: f32) -> f32 {
+    if (rain_info.params.y <= 0.005 || moss_mask > 0.95) {
+        return 0.0;
+    }
+    let e0 = 1.0 - smoothstep(0.38, 1.35, ao_sky_z_at(p.xy) - p.z);
+    let e1 = 1.0 - smoothstep(0.38, 1.35, ao_sky_z_at(p.xy + vec2<f32>(0.65, 0.0)) - p.z);
+    let e2 = 1.0 - smoothstep(0.38, 1.35, ao_sky_z_at(p.xy - vec2<f32>(0.65, 0.0)) - p.z);
+    let e3 = 1.0 - smoothstep(0.38, 1.35, ao_sky_z_at(p.xy + vec2<f32>(0.0, 0.65)) - p.z);
+    let e4 = 1.0 - smoothstep(0.38, 1.35, ao_sky_z_at(p.xy - vec2<f32>(0.0, 0.65)) - p.z);
+    let sky_exp = e0 * 0.40 + (e1 + e2 + e3 + e4) * 0.15;
+    if (sky_exp <= 0.02) {
+        return 0.0;
+    }
+    let r1 = vec2<f32>(p.x * 0.8746 - p.y * 0.4848, p.x * 0.4848 + p.y * 0.8746);
+    let r2 = vec2<f32>(p.x * 0.2924 - p.y * 0.9563, p.x * 0.9563 + p.y * 0.2924);
+    let warp = vec2<f32>(ao_noise2(r1 * 0.11 + vec2<f32>(2.3, 6.7)) - 0.5, ao_noise2(r2 * 0.11 + vec2<f32>(9.1, 1.4)) - 0.5) * 2.2;
+    let q = p.xy + warp;
+    let q1 = vec2<f32>(q.x * 0.8746 - q.y * 0.4848, q.x * 0.4848 + q.y * 0.8746);
+    let q2 = vec2<f32>(q.x * 0.2924 - q.y * 0.9563, q.x * 0.9563 + q.y * 0.2924);
+    let macro_n = ao_noise2(q1 * 0.135 + vec2<f32>(4.1, 11.7));
+    let mid_n = ao_noise2(q2 * 0.34 + vec2<f32>(17.3, 5.2));
+    let fine_n = ao_noise2(q1 * 0.82 + vec2<f32>(23.8, 19.4));
+    let pfield = macro_n * 0.56 + mid_n * 0.31 + fine_n * 0.13;
+    return smoothstep(0.51, 0.60, pfield) * sky_exp * (1.0 - moss_mask) * rain_info.params.y;
+}
 
 @fragment
 fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
     let base_strength = ao.ssr.x;
-    if (base_strength <= 0.01) {
+    if (base_strength <= 0.01 && rain_info.params.y <= 0.01) {
         return vec4<f32>(0.0);
     }
     let full_px = vec2<i32>(in.uv * ao.screen.xy);
@@ -384,20 +449,21 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let n = reconstruct_normal(full_px, p, d);
-    // Only glossy upward-facing floors (stone, marble, tiles, wet banks, ice)
+    // Only glossy upward-facing floors (stone, marble, tiles, wet banks, ice, puddles)
     if (n.z < 0.82) {
         return vec4<f32>(0.0);
     }
     let view = to_eye / dist_eye;
     let ndv = clamp(dot(n, view), 0.0, 1.0);
-    if (ndv > 0.88) {
-        return vec4<f32>(0.0);
-    }
     // Suppress floor SSR on green moss / grass pixels so organic turf stays matte.
     let floor_col = textureSampleLevel(aux_tex, linear_clamp, in.uv, 0.0).rgb;
     let moss_excess = floor_col.g - max(floor_col.r * 0.96, floor_col.b * 0.94);
     let moss_mask = smoothstep(0.015, 0.085, moss_excess) * smoothstep(0.10, 0.28, floor_col.g);
-    // Boost glossiness automatically in the capillary wet zone right next to waterlines
+    let puddle = ao_puddle_mask(p, moss_mask);
+    if (ndv > 0.88 && puddle < 0.10) {
+        return vec4<f32>(0.0);
+    }
+    // Boost glossiness automatically in the capillary wet zone right next to waterlines & rain puddles
     var eff_strength = base_strength;
     if (ao.ssr.z > 0.5) {
         let above_w = p.z - ao.ssr.y;
@@ -405,11 +471,12 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
             eff_strength = max(eff_strength, 0.58 * (1.0 - smoothstep(0.05, 1.15, above_w)));
         }
     }
-    eff_strength *= (1.0 - moss_mask);
+    eff_strength = max(eff_strength * (1.0 - moss_mask), puddle * 0.86);
     if (eff_strength <= 0.01) {
         return vec4<f32>(0.0);
     }
-    let refl = reflect(-view, n);
+    let refl_n = normalize(mix(n, vec3<f32>(0.0, 0.0, 1.0), puddle * 0.90));
+    let refl = reflect(-view, refl_n);
     if (refl.z < -0.05) {
         return vec4<f32>(0.0);
     }
@@ -480,9 +547,10 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
     let edge_fade = smoothstep(0.01, 0.14, edge);
     let ray_fade = 1.0 - smoothstep(max_ray * 0.45, max_ray, hit_t);
     let dist_fade = 1.0 - smoothstep(24.0, 38.0, dist_eye);
-    let fresnel = pow(1.0 - ndv, 3.2);
+    let fresnel = mix(pow(1.0 - ndv, 3.2), 0.14 + 0.86 * pow(1.0 - ndv, 2.8), puddle);
     let floor_mask = smoothstep(0.82, 0.94, n.z);
-    let alpha = clamp(eff_strength * fresnel * edge_fade * ray_fade * dist_fade * floor_mask * 0.72, 0.0, 0.44);
+    let max_alpha = mix(0.44, 0.66, puddle);
+    let alpha = clamp(eff_strength * fresnel * edge_fade * ray_fade * dist_fade * floor_mask * mix(0.72, 1.05, puddle), 0.0, max_alpha);
     // Clamp fireflies so HDR blooms stay smooth and satin-glossy
     let safe_col = hit_col / (vec3<f32>(1.0) + max(hit_col - vec3<f32>(1.8), vec3<f32>(0.0)) * 0.5);
     return vec4<f32>(safe_col * alpha, alpha);

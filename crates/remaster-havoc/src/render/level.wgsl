@@ -79,6 +79,13 @@ struct DeformInfo {
 @group(2) @binding(4) var deform_tex: texture_2d<f32>;
 @group(2) @binding(5) var deform_samp: sampler;
 @group(2) @binding(6) var world_shadow_map: texture_depth_2d;
+// World-space CPU-baked sky-exposure heightmap for sky-occluded rain puddles & wet stone (rain.rs)
+struct RainInfo {
+    rect: vec4<f32>,
+    params: vec4<f32>,
+};
+@group(2) @binding(7) var<uniform> rain_info: RainInfo;
+@group(2) @binding(8) var rain_map: texture_2d<f32>;
 
 // The levels' point lights (lights.rs): a grid of cells that list the lights
 // reaching them, and the shadow maps of the nearest few (light_pass.rs)
@@ -1095,6 +1102,75 @@ fn eval_deform_detail(world: vec3<f32>, n_in: vec3<f32>, deform_strength: f32, d
     return res;
 }
 
+fn rain_sky_z_at(xy: vec2<f32>) -> f32 {
+    let u = (xy.x - rain_info.rect.x) * rain_info.rect.z;
+    let v = (xy.y - rain_info.rect.y) * rain_info.rect.w;
+    if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
+        return -1.0e6;
+    }
+    let sz = i32(round(rain_info.params.z));
+    let px = clamp(vec2<i32>(i32(u * rain_info.params.z), i32(v * rain_info.params.z)), vec2<i32>(0), vec2<i32>(sz - 1));
+    return textureLoad(rain_map, px, 0).r;
+}
+
+// Smooth 5-tap sky exposure (`0` under cave ceilings/roofs/scaffolds, `1` open to sky)
+// so rain puddles and wetness dry naturally across cave mouths and roof eaves.
+fn rain_sky_exposure(world: vec3<f32>) -> f32 {
+    if (rain_info.params.x <= 0.005 && rain_info.params.y <= 0.005) {
+        return 0.0;
+    }
+    let e0 = 1.0 - smoothstep(0.38, 1.35, rain_sky_z_at(world.xy) - world.z);
+    let e1 = 1.0 - smoothstep(0.38, 1.35, rain_sky_z_at(world.xy + vec2<f32>(0.65, 0.0)) - world.z);
+    let e2 = 1.0 - smoothstep(0.38, 1.35, rain_sky_z_at(world.xy - vec2<f32>(0.65, 0.0)) - world.z);
+    let e3 = 1.0 - smoothstep(0.38, 1.35, rain_sky_z_at(world.xy + vec2<f32>(0.0, 0.65)) - world.z);
+    let e4 = 1.0 - smoothstep(0.38, 1.35, rain_sky_z_at(world.xy - vec2<f32>(0.0, 0.65)) - world.z);
+    return e0 * 0.40 + (e1 + e2 + e3 + e4) * 0.15;
+}
+
+// Organic rotated multi-octave rain puddle basin field (`0..1`, matched in `ao.wgsl`).
+fn rain_puddle_field(xy: vec2<f32>) -> f32 {
+    let r1 = vec2<f32>(xy.x * 0.8746 - xy.y * 0.4848, xy.x * 0.4848 + xy.y * 0.8746);
+    let r2 = vec2<f32>(xy.x * 0.2924 - xy.y * 0.9563, xy.x * 0.9563 + xy.y * 0.2924);
+    let warp = vec2<f32>(noise2(r1 * 0.11 + vec2<f32>(2.3, 6.7)) - 0.5, noise2(r2 * 0.11 + vec2<f32>(9.1, 1.4)) - 0.5) * 2.2;
+    let p = xy + warp;
+    let q1 = vec2<f32>(p.x * 0.8746 - p.y * 0.4848, p.x * 0.4848 + p.y * 0.8746);
+    let q2 = vec2<f32>(p.x * 0.2924 - p.y * 0.9563, p.x * 0.9563 + p.y * 0.2924);
+    let macro_n = noise2(q1 * 0.135 + vec2<f32>(4.1, 11.7));
+    let mid_n = noise2(q2 * 0.34 + vec2<f32>(17.3, 5.2));
+    let fine_n = noise2(q1 * 0.82 + vec2<f32>(23.8, 19.4));
+    return macro_n * 0.56 + mid_n * 0.31 + fine_n * 0.13;
+}
+
+// Concentric animated raindrop ripples perturbing flat puddle water normals.
+fn rain_ripple_layer(xy: vec2<f32>, time: f32, scale: f32, seed_off: vec2<i32>) -> vec2<f32> {
+    let p = xy * scale;
+    let cell = vec2<i32>(floor(p));
+    let f = fract(p);
+    let h0 = hash2(cell + seed_off);
+    let h1 = hash2(cell + seed_off + vec2<i32>(37, 91));
+    let h2 = hash2(cell + seed_off + vec2<i32>(73, 19));
+    let center = vec2<f32>(0.22 + 0.56 * h0, 0.22 + 0.56 * h1);
+    let age = fract(time * (0.78 + 0.32 * h2) + h0 * 3.7 + h1 * 1.9);
+    let rel = f - center;
+    let d = length(rel);
+    let r = age * 0.46;
+    let dist_ring = d - r;
+    let wave = sin(dist_ring * 36.0) * exp(-abs(dist_ring) * 15.0);
+    let env = smoothstep(0.0, 0.08, age) * (1.0 - smoothstep(0.35, 1.0, age)) * smoothstep(0.48, 0.12, d);
+    let dir = rel / max(d, 1e-3);
+    return dir * (wave * env);
+}
+
+fn rain_ripple_normal(xy: vec2<f32>, time: f32, dist_eye: f32) -> vec2<f32> {
+    let fade = 1.0 - smoothstep(14.0, 28.0, dist_eye);
+    if (fade <= 0.01) {
+        return vec2<f32>(0.0);
+    }
+    let a = rain_ripple_layer(xy, time, 0.85, vec2<i32>(11, 29));
+    let b = rain_ripple_layer(xy + vec2<f32>(0.41, 0.67), time * 1.13 + 1.7, 1.32, vec2<i32>(53, 87));
+    return (a + b * 0.85) * (0.24 * fade);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // derivatives need every pixel of a quad: before anything is discarded
@@ -1238,29 +1314,70 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let n_var = clamp(dot(dn_x, dn_x) + dot(dn_y, dn_y), 0.0, 1.0);
     let spec_aa = 1.0 / (1.0 + n_var * 10.0);
 
+    // Evaluate blended surface albedo (layer 0 + layer 1 vertex blend) for green-moss detection
+    // so multi-layer grass->cobblestone/rock seams (`lan_moss30` + `lan_road30`/`lan_roch30`)
+    // classify stone vs moss accurately for roughness, puddles, and reflections.
+    var albedo_eff = t0_eff.rgb;
+    if (modern && !is_character && !is_additive && !is_cobweb && material.params.x > 1u) {
+        let t1_m = textureSampleLevel(tex1, samp1, in.uv1, 0.0);
+        let w1 = clamp(in.weights.y, 0.0, 1.0);
+        switch material.params.y {
+            case 1u, 6u, 9u: {}
+            case 3u: { albedo_eff = mix(albedo_eff, t1_m.rgb, t1_m.a * w1); }
+            case 4u: { albedo_eff = albedo_eff * mix(vec3<f32>(1.0), t1_m.rgb, t1_m.a * w1); }
+            default: { albedo_eff = mix(albedo_eff, t1_m.rgb, w1); }
+        }
+    }
+
     // Green moss mask on world surfaces (matches `shells.wgsl`): moss stays velvety
-    // and matte with zero mirror reflection, zero wet plastic sheen, and low specular.
-    let moss_excess = t0_eff.g - max(t0_eff.r * 0.96, t0_eff.b * 0.94);
+    // and matte with zero mirror reflection, zero puddles, zero wet plastic sheen, and low specular.
+    let moss_excess = albedo_eff.g - max(albedo_eff.r * 0.96, albedo_eff.b * 0.94);
     let moss_mask = select(
         0.0,
-        smoothstep(0.015, 0.085, moss_excess) * smoothstep(0.14, 0.30, t0_eff.g),
+        smoothstep(0.015, 0.085, moss_excess) * smoothstep(0.14, 0.30, albedo_eff.g),
         modern && !is_character && !is_additive && !is_cobweb,
     );
     let refl_scale = select(1.0, material.offset.w, material.offset.w > 0.001);
     let is_rough_stone = modern && !is_character && !is_additive && !is_cobweb && refl_scale < 0.99;
+    let h_eff = dot(albedo_eff, vec3<f32>(0.299, 0.587, 0.114));
+
+    // Sky-occluded atmospheric rain wetness, organic rain puddles, and concentric rain ripples
+    // strictly on open-sky upward-facing non-moss surfaces (completely dry inside caves & under roofs).
+    var puddle = 0.0;
+    var puddle_apron = 0.0;
+    var rain_damp = 0.0;
+    if (modern && !is_character && !is_additive && !is_cobweb && (rain_info.params.x > 0.005 || rain_info.params.y > 0.005)) {
+        let sky_exp = rain_sky_exposure(in.world);
+        if (sky_exp > 0.01) {
+            let non_moss = 1.0 - moss_mask;
+            rain_damp = sky_exp * rain_info.params.x * smoothstep(0.22, 0.84, n_geo.z) * non_moss;
+            let flat_w = smoothstep(0.80, 0.94, n_geo.z);
+            if (rain_info.params.y > 0.005 && flat_w > 0.01 && non_moss > 0.02) {
+                // Pool naturally in slightly lower/darker stone hollows
+                let pfield = rain_puddle_field(in.world.xy) + (0.52 - h_eff) * 0.16;
+                puddle = smoothstep(0.51, 0.60, pfield) * sky_exp * flat_w * non_moss * rain_info.params.y;
+                puddle_apron = smoothstep(0.39, 0.56, pfield) * sky_exp * flat_w * non_moss * rain_info.params.y;
+                if (puddle > 0.03) {
+                    let rip = rain_ripple_normal(in.world.xy, camera.time.x, dist_eye) * rain_info.params.x;
+                    let water_n = normalize(vec3<f32>(rip.x, rip.y, 1.0));
+                    n = normalize(mix(n, water_n, puddle * 0.95));
+                }
+            }
+        }
+    }
 
     // Capillary shoreline wetness strictly along the XY banks of nearby water pools.
     var shore_wet = 0.0;
     if (modern && !is_character && !is_additive && !is_cobweb && camera.time.w > 0.5) {
         shore_wet = shoreline_wetness(in.world, n_geo);
     }
-    let raw_wetness = select(clamp(max(mat_wet, shore_wet), 0.0, 1.0), clamp(in.extra.x, 0.0, 1.0), is_character);
+    let rain_wet = clamp(rain_damp * 0.24 + puddle_apron * 0.46 + puddle * 0.96, 0.0, 1.0);
+    let raw_wetness = select(clamp(max(max(mat_wet, shore_wet), rain_wet), 0.0, 1.0), clamp(in.extra.x, 0.0, 1.0), is_character);
     let wetness = raw_wetness * (1.0 - moss_mask * 0.92);
 
-    // surface gloss boosted smoothly by wetness and albedo brightness; kept matte on moss & rough stone
-    let h_eff = dot(t0_eff.rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let base_gloss = clamp(0.16 + 0.34 * h_eff, 0.14, 0.48) * select(1.0, 0.52, is_rough_stone);
-    let gloss = select(0.0, clamp(base_gloss + wetness * 0.48, 0.10, 0.95) * (1.0 - moss_mask * 0.86), modern && !is_additive);
+    // surface gloss boosted smoothly by wetness and puddles; kept matte on moss & rough raised stone
+    let base_gloss = clamp(0.16 + 0.34 * h_eff, 0.14, 0.48) * select(1.0, mix(0.52, 1.0, puddle), is_rough_stone);
+    let gloss = select(0.0, clamp(base_gloss + wetness * 0.52, 0.10, 0.96) * (1.0 - moss_mask * 0.86), modern && !is_additive);
 
     let has_lights = light_grid.look.x > 0.0 && light_grid.dims.x > 0u;
     var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
@@ -1391,11 +1508,23 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                     let tint = select(vec3<f32>(0.75, 0.95, 0.30), sss_tint, dot(sss_tint, vec3<f32>(1.0)) > 0.01);
                     sss_contrib = c.rgb * tint * eff_sss * (back_sun * 0.55 + wrap_sun * 0.22 + dot(torch_trans, vec3<f32>(0.333)) * 0.65);
                 }
-                let rough_spec_mul = select(1.0, 0.45, is_rough_stone) * (1.0 - moss_mask * 0.85);
-                c = vec4<f32>(
-                    c.rgb * (relief_scale * wet_darken * rim_lift * micro_albedo) * track_tint + (c.rgb * 0.85 + vec3<f32>(0.12, 0.20, 0.24)) * caustics + sss_contrib + moss_velvet + sparkle + dl.specular * (shadow_vis * spec_aa * rough_spec_mul * (1.0 + 0.75 * wetness)) + vec3<f32>(wet_spec) + grazing,
-                    c.a
-                );
+                let rough_spec_mul = select(1.0, mix(0.45, 1.35, puddle), is_rough_stone) * (1.0 - moss_mask * 0.85);
+                var lit_rgb = c.rgb * (relief_scale * wet_darken * mix(1.0, 0.64, puddle) * rim_lift * mix(micro_albedo, 1.0, puddle)) * track_tint
+                    + (c.rgb * 0.85 + vec3<f32>(0.12, 0.20, 0.24)) * caustics
+                    + sss_contrib
+                    + moss_velvet
+                    + sparkle
+                    + dl.specular * (shadow_vis * spec_aa * rough_spec_mul * (1.0 + 0.85 * wetness + 0.95 * puddle))
+                    + vec3<f32>(wet_spec)
+                    + grazing;
+                if (puddle > 0.01) {
+                    // Rain puddle glassy Fresnel overcast-sky reflection + crisp rain-ripple specular glints
+                    let puddle_fres = 0.08 + 0.92 * pow(1.0 - ndv, 3.4);
+                    let puddle_sky = sky_tint * (0.62 + 0.48 * shadow_vis);
+                    let ripple_glint = pow(max(dot(n, half_k), 0.0), 78.0) * puddle * 0.78 * spec_aa * (0.55 + 0.45 * shadow_vis);
+                    lit_rgb = mix(lit_rgb, puddle_sky, puddle * puddle_fres * 0.74) + vec3<f32>(ripple_glint);
+                }
+                c = vec4<f32>(lit_rgb, c.a);
             }
         }
     }
@@ -1416,7 +1545,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                 let ndv_r = clamp(dot(n, view), 0.0, 1.0);
                 let fres_r = pow(1.0 - ndv_r, 3.0);
                 let rough_fres = select(1.0, mix(0.50, 1.35, fres_r), is_rough_stone);
-                r.a = clamp(r.a * refl_scale * rough_fres * (1.0 - moss_mask), 0.0, 1.0);
+                let r_base = r.a * refl_scale * rough_fres;
+                // Open-sky rain puddles on rough cobblestone catch stronger lantern/sky reflections
+                let r_puddle = max(r_base, r.a * (0.58 + 0.26 * fres_r));
+                r.a = clamp(mix(r_base, r_puddle, puddle) * (1.0 - moss_mask), 0.0, 1.0);
             }
             let rgb = mix(mix(c.rgb, r.rgb, r.a), fog_rgb, fog);
             return vec4<f32>(rgb * c.a, c.a * (1.0 - r.a));
