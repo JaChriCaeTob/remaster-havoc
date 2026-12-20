@@ -4,6 +4,7 @@
 //! applies to everything drawn, and its background colour fills the screen
 //! behind the level (raymap does the same with this field).
 
+#[cfg(test)]
 use std::collections::HashSet;
 
 use glam::Vec3;
@@ -22,10 +23,47 @@ pub struct Fog {
     pub blend_far: f32,
 }
 
+/// Zero-allocation sector visibility set (O(1) bitset for NodeId < 1024, overflow fallback above).
+#[derive(Default, Clone)]
+pub struct VisibleSectors {
+    bits: [u64; 16],
+    overflow: Vec<NodeId>,
+}
+
+impl VisibleSectors {
+    #[inline]
+    pub fn clear(&mut self) {
+        self.bits = [0; 16];
+        self.overflow.clear();
+    }
+
+    #[inline]
+    pub fn insert(&mut self, node: NodeId) {
+        let word = node >> 6;
+        if word < self.bits.len() {
+            self.bits[word] |= 1u64 << (node & 63);
+        } else if !self.overflow.contains(&node) {
+            self.overflow.push(node);
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, node: NodeId) -> bool {
+        let word = node >> 6;
+        if word < self.bits.len() {
+            (self.bits[word] & (1u64 << (node & 63))) != 0
+        } else {
+            self.overflow.contains(&node)
+        }
+    }
+}
+
 struct SectorFog {
     node: NodeId,
     lo: Vec3,
     hi: Vec3,
+    center: Vec3,
+    volume: f32,
     priority: u8,
     is_virtual: bool,
     graphic_sectors: Vec<NodeId>,
@@ -35,69 +73,92 @@ struct SectorFog {
 #[derive(Default)]
 pub struct Environment {
     sectors: Vec<SectorFog>,
+    virtual_sectors: Vec<NodeId>,
+    level_links_virtual: bool,
+    fallback_fog: Option<Fog>,
 }
 
 impl Environment {
     pub fn new(sectors: &[Sector]) -> Environment {
-        let sectors = sectors
+        let sectors: Vec<SectorFog> = sectors
             .iter()
             .filter(|s| s.border.0.iter().zip(&s.border.1).all(|(lo, hi)| lo <= hi))
-            .map(|s| SectorFog {
-                node: s.node,
-                lo: Vec3::from(s.border.0),
-                hi: Vec3::from(s.border.1),
-                priority: s.priority,
-                is_virtual: s.is_virtual,
-                graphic_sectors: s.graphic_sectors.clone(),
-                fog: s.fog().map(|l| Fog {
-                    color: [l.color[0], l.color[1], l.color[2]].map(|c| c.clamp(0.0, 1.0)),
-                    background: [l.background_color[0], l.background_color[1], l.background_color[2]].map(|c| c.clamp(0.0, 1.0)),
-                    near: l.near,
-                    far: l.far,
-                    // stored as 0..255
-                    blend_near: (l.fog_blend_near / 255.0).clamp(0.0, 1.0),
-                    blend_far: (l.fog_blend_far / 255.0).clamp(0.0, 1.0),
-                }),
+            .map(|s| {
+                let lo = Vec3::from(s.border.0);
+                let hi = Vec3::from(s.border.1);
+                SectorFog {
+                    node: s.node,
+                    lo,
+                    hi,
+                    center: (lo + hi) * 0.5,
+                    volume: (hi - lo).max(Vec3::ZERO).element_product(),
+                    priority: s.priority,
+                    is_virtual: s.is_virtual,
+                    graphic_sectors: s.graphic_sectors.clone(),
+                    fog: s.fog().map(|l| Fog {
+                        color: [l.color[0], l.color[1], l.color[2]].map(|c| c.clamp(0.0, 1.0)),
+                        background: [l.background_color[0], l.background_color[1], l.background_color[2]].map(|c| c.clamp(0.0, 1.0)),
+                        near: l.near,
+                        far: l.far,
+                        // stored as 0..255
+                        blend_near: (l.fog_blend_near / 255.0).clamp(0.0, 1.0),
+                        blend_far: (l.fog_blend_far / 255.0).clamp(0.0, 1.0),
+                    }),
+                }
             })
             .collect();
-        Environment { sectors }
+        let virtual_sectors: Vec<NodeId> = sectors.iter().filter(|s| s.is_virtual).map(|s| s.node).collect();
+        let level_links_virtual = sectors.iter().any(|s| {
+            !s.is_virtual && s.graphic_sectors.iter().any(|g| virtual_sectors.contains(g))
+        });
+        let fallback_fog = sectors
+            .iter()
+            .filter(|s| s.fog.is_some())
+            .max_by(|a, b| a.volume.total_cmp(&b.volume))
+            .and_then(|s| s.fog);
+        Environment { sectors, virtual_sectors, level_links_virtual, fallback_fog }
     }
 
     fn sector_at(&self, p: Vec3) -> Option<&SectorFog> {
         // Matches `Rayman3.exe` `0x4fff40` (`SECT_fn_p_stFindSectorOfPoint`):
         // highest priority among containing non-virtual sectors, breaking ties
         // by minimum distance from `p` to the sector AABB centre `(lo + hi) * 0.5`.
-        let center_dist_sq = |s: &SectorFog| p.distance_squared((s.lo + s.hi) * 0.5);
-        let inside = |s: &&SectorFog| !s.is_virtual && p.cmpge(s.lo).all() && p.cmple(s.hi).all();
-        self.sectors
-            .iter()
-            .filter(inside)
-            .max_by(|a, b| a.priority.cmp(&b.priority).then(center_dist_sq(b).total_cmp(&center_dist_sq(a))))
+        let mut best: Option<(&SectorFog, f32)> = None;
+        for s in &self.sectors {
+            if s.is_virtual || !p.cmpge(s.lo).all() || !p.cmple(s.hi).all() {
+                continue;
+            }
+            let d2 = p.distance_squared(s.center);
+            let better = match best {
+                None => true,
+                Some((b, bd2)) => s.priority > b.priority || (s.priority == b.priority && d2 < bd2),
+            };
+            if better {
+                best = Some((s, d2));
+            }
+        }
+        best.map(|(s, _)| s)
     }
 
-    /// True when `p` sits inside a sector in `vis`, or outside all non-virtual sectors.
-    pub fn is_point_visible(&self, vis: &HashSet<NodeId>, p: Vec3) -> bool {
+    /// Zero-allocation visibility check for [`VisibleSectors`].
+    #[inline]
+    pub fn is_point_visible_fast(&self, vis: &VisibleSectors, p: Vec3) -> bool {
         match self.sector_at(p) {
-            Some(sec) => vis.contains(&sec.node),
+            Some(sec) => vis.contains(sec.node),
             None => true,
         }
     }
 
-    /// Set of sector `NodeId`s visible from `eye` (optionally anchored to the
-    /// nearby `player` position when the 3rd-person camera clips slightly outside
-    /// a smaller enclosed interior sector's border, e.g. `Swamp_60` Sector 117 cellar).
-    /// Matches `Rayman3.exe` `0x4d05eb..0x4d0668`: draws the active sector and
-    /// its authored `graphic_sectors` without unioning unrelated overlapping
-    /// sectors (such as `moor_19` Sector 98 slicing into underwater tunnel Sector 66).
-    /// Returns `None` when outside every sector (free camera high in the sky).
-    pub fn visible_sectors(&self, eye: Vec3, player: Option<Vec3>) -> Option<HashSet<NodeId>> {
+    /// Populates `out` with the visible sector set and returns `true`, or returns
+    /// `false` when outside every sector (meaning all sectors are visible).
+    pub fn visible_sectors_into(&self, eye: Vec3, player: Option<Vec3>, out: &mut VisibleSectors) -> bool {
         let strictly_contains = |outer: &SectorFog, inner: &SectorFog| {
             inner.lo.cmpge(outer.lo).all() && inner.hi.cmple(outer.hi).all()
         };
         let contains = |s: &SectorFog, p: Vec3| p.cmpge(s.lo).all() && p.cmple(s.hi).all();
         let eye_sec = self.sector_at(eye);
         let active = match (eye_sec, player) {
-            (Some(es), Some(pp)) if eye.distance(pp) < 18.0 => {
+            (Some(es), Some(pp)) if eye.distance_squared(pp) < 18.0 * 18.0 => {
                 if let Some(ps) = self.sector_at(pp) {
                     if ps.node != es.node && (ps.priority > es.priority || (ps.priority == es.priority && strictly_contains(es, ps))) {
                         ps
@@ -109,46 +170,59 @@ impl Environment {
                 }
             }
             (Some(es), _) => es,
-            (None, Some(pp)) if eye.distance(pp) < 18.0 => self.sector_at(pp)?,
-            (None, _) => return None,
+            (None, Some(pp)) if eye.distance_squared(pp) < 18.0 * 18.0 => match self.sector_at(pp) {
+                Some(ps) => ps,
+                None => return false,
+            },
+            (None, _) => return false,
         };
-        let mut vis = HashSet::with_capacity(active.graphic_sectors.len() + 8);
-        let add_sector = |vis: &mut HashSet<NodeId>, s: &SectorFog| {
+        out.clear();
+        let add_sector = |vis: &mut VisibleSectors, s: &SectorFog| {
             vis.insert(s.node);
             for &g in &s.graphic_sectors {
                 vis.insert(g);
             }
         };
-        add_sector(&mut vis, active);
-        // If the nearby player has already stepped outside `active` into an
-        // adjacent equal-priority sector that does not strictly enclose
-        // `active`, keep the player's sector visible so the ground beneath
-        // Rayman never vanishes across a doorway threshold.
-        if let Some(pp) = player.filter(|pp| eye.distance(*pp) < 18.0 && !contains(active, *pp)) {
+        add_sector(out, active);
+        if let Some(pp) = player.filter(|pp| eye.distance_squared(*pp) < 18.0 * 18.0 && !contains(active, *pp)) {
             if let Some(ps) = self.sector_at(pp) {
                 if ps.node != active.node && ps.priority == active.priority && !strictly_contains(ps, active) {
-                    add_sector(&mut vis, ps);
+                    add_sector(out, ps);
                 }
             }
         }
-        // Respect each sector's authored `graphic_sectors` when the level
-        // explicitly links virtual sectors (so zone-specific backdrop domes
-        // like `moor_19`'s underwater Céloche dome `lvl:0x27f818` do not slice
-        // into unrelated areas). Fall back to keeping all virtual sectors
-        // visible only if no real sector in the level lists any virtual sector
-        // or the active sector has an empty `graphic_sectors` list.
-        let level_links_virtual = self.sectors.iter().any(|s| {
-            !s.is_virtual
-                && s.graphic_sectors
-                    .iter()
-                    .any(|g| self.sectors.iter().any(|v| v.is_virtual && v.node == *g))
-        });
-        if active.graphic_sectors.is_empty() || !level_links_virtual {
-            for s in &self.sectors {
-                if s.is_virtual {
-                    vis.insert(s.node);
-                }
+        if active.graphic_sectors.is_empty() || !self.level_links_virtual {
+            for &v in &self.virtual_sectors {
+                out.insert(v);
             }
+        }
+        true
+    }
+
+    /// Set of sector `NodeId`s visible from `eye` (optionally anchored to the
+    /// nearby `player` position when the 3rd-person camera clips slightly outside
+    /// a smaller enclosed interior sector's border, e.g. `Swamp_60` Sector 117 cellar).
+    /// Matches `Rayman3.exe` `0x4d05eb..0x4d0668`: draws the active sector and
+    /// its authored `graphic_sectors` without unioning unrelated overlapping
+    /// sectors (such as `moor_19` Sector 98 slicing into underwater tunnel Sector 66).
+    /// Returns `None` when outside every sector (free camera high in the sky).
+    #[cfg(test)]
+    pub fn visible_sectors(&self, eye: Vec3, player: Option<Vec3>) -> Option<HashSet<NodeId>> {
+        let mut fast = VisibleSectors::default();
+        if !self.visible_sectors_into(eye, player, &mut fast) {
+            return None;
+        }
+        let mut vis = HashSet::new();
+        for (wi, &word) in fast.bits.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let b = w.trailing_zeros() as usize;
+                vis.insert((wi << 6) + b);
+                w &= w - 1;
+            }
+        }
+        for &n in &fast.overflow {
+            vis.insert(n);
         }
         Some(vis)
     }
@@ -157,15 +231,21 @@ impl Environment {
     /// priority and then closest to sector centre (`0x4fff40`). Outside every
     /// sector with fog, the fog of the largest sector (the level's outdoors).
     pub fn fog_at(&self, eye: Vec3) -> Option<Fog> {
-        let volume = |s: &SectorFog| (s.hi - s.lo).max(Vec3::ZERO).element_product();
-        let center_dist_sq = |s: &SectorFog| eye.distance_squared((s.lo + s.hi) * 0.5);
-        let inside = |s: &&SectorFog| !s.is_virtual && s.fog.is_some() && eye.cmpge(s.lo).all() && eye.cmple(s.hi).all();
-        let best = self
-            .sectors
-            .iter()
-            .filter(inside)
-            .max_by(|a, b| a.priority.cmp(&b.priority).then(center_dist_sq(b).total_cmp(&center_dist_sq(a))));
-        best.or_else(|| self.sectors.iter().filter(|s| s.fog.is_some()).max_by(|a, b| volume(a).total_cmp(&volume(b)))).and_then(|s| s.fog)
+        let mut best: Option<(&SectorFog, f32)> = None;
+        for s in &self.sectors {
+            if s.is_virtual || s.fog.is_none() || !eye.cmpge(s.lo).all() || !eye.cmple(s.hi).all() {
+                continue;
+            }
+            let d2 = eye.distance_squared(s.center);
+            let better = match best {
+                None => true,
+                Some((b, bd2)) => s.priority > b.priority || (s.priority == b.priority && d2 < bd2),
+            };
+            if better {
+                best = Some((s, d2));
+            }
+        }
+        best.and_then(|(s, _)| s.fog).or(self.fallback_fog)
     }
 }
 
@@ -251,5 +331,29 @@ mod tests {
             .expect("moor_19 tunnel eye must be in a sector");
         assert!(vis.contains(&66), "underwater tunnel Sector 66 must be visible");
         assert!(!vis.contains(&98), "Céloche arena Sector 98 must NOT clip into underwater tunnel Sector 66");
+    }
+
+    #[test]
+    fn visible_sectors_bitset_handles_inline_and_overflow_ids() {
+        let mut vis = VisibleSectors::default();
+        assert!(!vis.contains(0));
+        assert!(!vis.contains(1500));
+        vis.insert(0);
+        vis.insert(63);
+        vis.insert(64);
+        vis.insert(1023);
+        vis.insert(1500);
+        vis.insert(1500);
+        assert!(vis.contains(0));
+        assert!(vis.contains(63));
+        assert!(vis.contains(64));
+        assert!(vis.contains(1023));
+        assert!(vis.contains(1500));
+        assert!(!vis.contains(65));
+        assert!(!vis.contains(1501));
+        vis.clear();
+        assert!(!vis.contains(0));
+        assert!(!vis.contains(1023));
+        assert!(!vis.contains(1500));
     }
 }

@@ -387,12 +387,28 @@ impl ChannelOverride {
 /// rotating a parent bone (such as Rayman's palm during ledge grab) carries
 /// its child bones (fingers) rigidly with it.
 pub fn apply_channel_overrides(character: Mat4, pose: &r3_data::level::anim::Pose, overrides: Option<&HashMap<i16, ChannelOverride>>) -> Vec<Mat4> {
+    let mut out = Vec::with_capacity(pose.channels.len());
+    apply_channel_overrides_into(character, pose, overrides, &mut out);
+    out
+}
+
+/// Zero-allocation counterpart of [`apply_channel_overrides`] when `overrides` is empty.
+pub fn apply_channel_overrides_into(
+    character: Mat4,
+    pose: &r3_data::level::anim::Pose,
+    overrides: Option<&HashMap<i16, ChannelOverride>>,
+    out: &mut Vec<Mat4>,
+) {
     let n = pose.channels.len();
-    let bases: Vec<Mat4> = pose.channels.iter().map(|c| character * Mat4::from_cols_array_2d(&c.world)).collect();
+    out.clear();
+    out.reserve(n);
+    for c in &pose.channels {
+        out.push(character * Mat4::from_cols_array_2d(&c.world));
+    }
     let Some(overrides) = overrides.filter(|m| !m.is_empty()) else {
-        return bases;
+        return;
     };
-    let mut eff = bases.clone();
+    let bases = out.clone();
     let mut delta = vec![Mat4::IDENTITY; n];
     let mut done = vec![false; n];
 
@@ -433,9 +449,8 @@ pub fn apply_channel_overrides(character: Mat4, pose: &r3_data::level::anim::Pos
     }
 
     for i in 0..n {
-        resolve_ch(i, pose, &bases, overrides, &mut eff, &mut delta, &mut done, 0);
+        resolve_ch(i, pose, &bases, overrides, out, &mut delta, &mut done, 0);
     }
-    eff
 }
 
 /// Active cutscene animation override driven by [`crate::CinePlayer`].
@@ -728,6 +743,7 @@ pub struct World {
     pub sk8_skip_prompt_pending: bool,
     prev_sk8_wipeout: bool,
     sk8_wait_respawn: bool,
+    tony_hawk_actor: Option<ActorId>,
     /// Live viewer camera `(position, forward)` pushed by the renderer each frame so
     /// `NOT_ON_SCREEN` (custom bit 12) matches what the player actually sees on screen
     /// in orbit, scripted, first-person, and free-camera modes.
@@ -1356,6 +1372,7 @@ impl World {
                 last_collider_from_player: false,
             });
         }
+        let tony_hawk_actor = actors.iter().position(|a| a.name == "BEN_TonyHawk");
         let main_actor = actors.iter().position(|a| a.name.eq_ignore_ascii_case("rayman")).or_else(|| actors.iter().position(|a| a.family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("rayman"))));
         let mut spos = Vec::with_capacity(spo_inits.len());
         let mut spo_by_at = HashMap::new();
@@ -1394,6 +1411,7 @@ impl World {
             sk8_skip_prompt_pending: false,
             prev_sk8_wipeout: false,
             sk8_wait_respawn: false,
+            tony_hawk_actor,
             view_camera: None,
             clock: Clock { time_ms: 0, delta_ms: 0, frame: 0, seconds: 0.0 },
             input: Input::default(),
@@ -1653,10 +1671,12 @@ impl World {
         match actor.current_sector {
             Some(sec) if self.active_sectors.contains(&sec) => true,
             Some(_) => {
-                // If an actor was teleported directly (e.g. via `Actor::set_position`
-                // in tests or cine tracks) without updating `current_sector`, check
-                // whether its current world position lies inside any active sector.
+                // Only re-scan all sectors if the actor actually moved (e.g. direct
+                // teleport via `Actor::set_position` in tests or cine tracks).
                 let p = actor.position();
+                if p == actor.prev_transform.w_axis.truncate() {
+                    return false;
+                }
                 let pt = [p.x, p.y, p.z];
                 self.sectors
                     .iter()
@@ -1968,7 +1988,7 @@ impl World {
     /// rising edge when hitting the void) and raises `sk8_skip_prompt_pending`
     /// right after respawn on every 10th failure (10, 20, 30, ...).
     fn track_teensie_highway_fails(&mut self) {
-        let Some(tony) = self.find("BEN_TonyHawk") else { return };
+        let Some(tony) = self.tony_hawk_actor else { return };
         let wiping_out = (self.actors[tony].custom_bits & (1u64 << 29)) != 0;
         if wiping_out && !self.prev_sk8_wipeout {
             self.sk8_fails = self.sk8_fails.saturating_add(1);

@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use glam::{Mat4, Vec3};
-use r3_data::level::anim::AnimBank;
+use glam::{Affine3A, Mat4, Vec3};
+use r3_data::level::anim::{AnimBank, Pose, PoseScratch};
 use r3_data::level::character::{CharacterModel, Characters, MorphTarget};
 use r3_data::level::memory::Ptr;
 use r3_data::level::scene::NodeId;
@@ -201,6 +201,62 @@ impl CharacterRuntime {
         };
     }
 
+    /// Like [`Self::set`], but reuses existing `Arc` snapshots for
+    /// `hidden_channels`, `channel_overrides`, and `object_swaps` when
+    /// unchanged so steady-state simulation performs zero heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_reusing(
+        &mut self,
+        state: Option<Ptr>,
+        frame: f32,
+        transform: Mat4,
+        visible: bool,
+        internal_light: Option<(Vec3, Vec3, Vec3)>,
+        sub_animations: &[(u16, f32, f32)],
+        blend_from: Option<(u16, f32, f32)>,
+        hidden_channels: &HashSet<i16>,
+        channel_overrides: &HashMap<i16, ChannelOverride>,
+        object_table: Option<Ptr>,
+        object_swaps: &[(u16, u16)],
+        cine_anim: Option<(usize, u16, f32)>,
+    ) {
+        let hidden = if hidden_channels.is_empty() {
+            None
+        } else if self.hidden_channels.as_deref() == Some(hidden_channels) {
+            self.hidden_channels.take()
+        } else {
+            Some(Arc::new(hidden_channels.clone()))
+        };
+        let overrides = if channel_overrides.is_empty() {
+            None
+        } else if self.channel_overrides.as_deref() == Some(channel_overrides) {
+            self.channel_overrides.take()
+        } else {
+            Some(Arc::new(channel_overrides.clone()))
+        };
+        let swaps = if object_swaps.is_empty() {
+            None
+        } else if self.object_swaps.as_deref().map(Vec::as_slice) == Some(object_swaps) {
+            self.object_swaps.take()
+        } else {
+            Some(Arc::new(object_swaps.to_vec()))
+        };
+        self.set(
+            state,
+            frame,
+            transform,
+            visible,
+            internal_light,
+            sub_animations,
+            blend_from,
+            hidden,
+            overrides,
+            object_table,
+            swaps,
+            cine_anim,
+        );
+    }
+
     /// The scene node it stands for.
     pub fn node(&self) -> NodeId {
         self.node
@@ -211,6 +267,22 @@ impl CharacterRuntime {
     pub fn at(&self, transform: Mat4) -> CharacterRuntime {
         CharacterRuntime { transform: Some(transform), visible: true, ..self.clone() }
     }
+}
+
+/// Reusable per-frame scratch buffers for [`CharacterSceneData::pose_into_gpu`]
+/// so posing hundreds of characters incurs zero per-frame heap allocations.
+#[derive(Default)]
+pub struct CharacterPoseScratch {
+    pose: Pose,
+    anim_scratch: PoseScratch,
+    channel_worlds: Vec<Mat4>,
+    weld_scratch: Vec<(Vec3, f32)>,
+    skin: Vec<Affine3A>,
+    posed: Vec<(Vec3, Vec3)>,
+    posed_lit: Vec<Vec3>,
+    tess_sn_lit: Vec<(Vec3, Vec3)>,
+    morphed: Vec<Vec3>,
+    overlays: Vec<(usize, f32, f32)>,
 }
 
 /// A posed character draw: material, vertex range, centre, world AABB, and
@@ -574,7 +646,8 @@ impl CharacterSceneData {
         let mut tess_tris = Vec::new();
         let mut tess_draws = Vec::new();
         let mut tess_out_verts = 0u32;
-        self.pose_into_gpu(runtime, eye, cam_up, modern, rayman_wetness, None, None, vertices, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
+        let mut scratch = CharacterPoseScratch::default();
+        self.pose_into_gpu(runtime, eye, cam_up, modern, rayman_wetness, None, None, None, &mut scratch, vertices, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
         if tess_out_verts > 0 {
             let base = vertices.len() as u32;
             vertices.resize(
@@ -612,17 +685,15 @@ impl CharacterSceneData {
         modern: bool,
         rayman_wetness: f32,
         slosh_by_rt: Option<&HashMap<usize, ([f32; 2], f32)>>,
-        visibility: Option<(&super::environment::Environment, &std::collections::HashSet<r3_data::level::scene::NodeId>)>,
+        visibility: Option<(&super::environment::Environment, &super::environment::VisibleSectors)>,
+        cull_frustums: Option<(&super::camera::Frustum, Option<&super::camera::Frustum>)>,
+        scratch: &mut CharacterPoseScratch,
         vertices: &mut Vec<Vertex>,
         draws: &mut Vec<PosedDraw>,
         tess_tris: &mut Vec<TessInputTri>,
         tess_draws: &mut Vec<PosedDraw>,
         tess_out_verts: &mut u32,
     ) {
-        let mut weld_scratch: Vec<(Vec3, f32)> = Vec::new();
-        let mut skin: Vec<Mat4> = Vec::new();
-        let mut posed: Vec<(Vec3, Vec3)> = Vec::new();
-        let mut overlays: Vec<(usize, f32, f32)> = Vec::new();
         for (rt_idx, rt) in runtime.iter().enumerate() {
             if !rt.visible {
                 continue;
@@ -630,41 +701,55 @@ impl CharacterSceneData {
             let Some(model) = rt.model.map(|m| &self.characters[m]) else { continue };
             let character = rt.transform.unwrap_or_else(|| Mat4::from_cols_array_2d(&model.transform));
             let char_pos = character.w_axis.truncate();
-            let char_dist = char_pos.distance(eye);
+            let char_dist_sq = char_pos.distance_squared(eye);
             // Skip skeletal posing, CPU skinning, and GPU uploads for distant characters
-            // sitting inside culled sectors (keeps all nearby / shadow-casting actors).
-            if char_dist > 45.0 {
-                if let Some((env, vis)) = visibility {
-                    if !env.is_point_visible(vis, char_pos) {
+            // sitting inside culled sectors or completely behind both main and reflection frustums
+            // (keeps all nearby actors within 24u for close point-light & sun shadows).
+            if char_dist_sq > 24.0 * 24.0 {
+                if let Some((main_f, refl_f)) = cull_frustums {
+                    if !main_f.intersects_sphere(char_pos, 28.0) && !refl_f.is_some_and(|rf| rf.intersects_sphere(char_pos, 28.0)) {
                         continue;
                     }
                 }
             }
-            let pose = if let Some((bank_idx, a3d, frame)) = rt.cine_anim {
+            if char_dist_sq > 45.0 * 45.0 {
+                if let Some((env, vis)) = visibility {
+                    if !env.is_point_visible_fast(vis, char_pos) {
+                        continue;
+                    }
+                }
+            }
+            let char_dist = char_dist_sq.sqrt();
+            if let Some((bank_idx, a3d, frame)) = rt.cine_anim {
                 let Some(bank) = self.banks.get(bank_idx) else { continue };
-                let Ok(pose) = bank.pose(a3d as usize, frame) else { continue };
-                pose
+                if bank.pose_with_into(a3d as usize, frame, &[], None, &mut scratch.pose, &mut scratch.anim_scratch).is_err() {
+                    continue;
+                }
             } else {
                 let bank = &self.banks[model.bank];
                 let Some(state) = rt.state.and_then(|s| model.states.get(&s)) else { continue };
                 let Some(animation) = state.animation.map(|a| a as usize) else { continue };
-                overlays.clear();
-                overlays.extend(rt.sub_animations.iter().flatten().map(|&(a, f, w)| (a as usize, f, w)));
+                scratch.overlays.clear();
+                scratch.overlays.extend(rt.sub_animations.iter().flatten().map(|&(a, f, w)| (a as usize, f, w)));
                 let from = rt.blend_from.map(|(a, f, w)| (a as usize, f, w));
-                let Ok(pose) = bank.pose_with(animation, rt.frame, &overlays, from) else { continue };
-                pose
-            };
+                if bank
+                    .pose_with_into(animation, rt.frame, &scratch.overlays, from, &mut scratch.pose, &mut scratch.anim_scratch)
+                    .is_err()
+                {
+                    continue;
+                }
+            }
             let mut lit = self.lighting.at(char_pos);
             if let Some((ambient, direction, color)) = rt.internal_light {
                 lit.add_own_light(ambient, direction, color);
             }
-            let channel_worlds = r3_sim::apply_channel_overrides(character, &pose, rt.channel_overrides.as_deref());
+            r3_sim::apply_channel_overrides_into(character, &scratch.pose, rt.channel_overrides.as_deref(), &mut scratch.channel_worlds);
             let (objects, morph_targets) = rt
                 .object_table
                 .and_then(|p| model.object_tables.get(&p))
                 .map(|t| (&t.objects, &t.morph_targets))
                 .unwrap_or((&model.objects, &model.morph_targets));
-            for (ci, channel) in pose.channels.iter().enumerate() {
+            for (ci, channel) in scratch.pose.channels.iter().enumerate() {
                 if rt.hidden_channels.as_deref().is_some_and(|h| h.contains(&channel.id)) {
                     continue;
                 }
@@ -682,58 +767,63 @@ impl CharacterSceneData {
                 });
                 let Some(entry) = slot.and_then(|o| objects.get(o as usize).copied().flatten()) else { continue };
                 let Some(mesh) = self.meshes.get(&entry.mesh) else { continue };
-                let raw_object = channel_worlds[ci] * Mat4::from_scale(Vec3::from(entry.scale));
-                // In modern mode, upgrade cylindrical Red Lum billboards (`look_at = 1`)
-                // to full spherical orientation (`2`) AND layer a 3D multi-shell
-                // volumetric glowing orb so they never flatten to a thin line from above.
+                let raw_object = scratch.channel_worlds[ci] * Mat4::from_scale(Vec3::from(entry.scale));
                 let effective_look_at = if modern && mesh.volumetric_lum.is_some() { 2 } else { mesh.look_at };
                 let object = if effective_look_at != 0 {
                     billboard_matrix(raw_object, effective_look_at, eye, cam_up)
                 } else {
                     raw_object
                 };
-                // per bone: mesh space to world (reusing scratch buffer)
-                skin.clear();
-                if mesh.bones.is_empty() {
-                    skin.push(object);
-                } else {
-                    skin.resize(mesh.bones.len(), object);
-                    for &(mesh_channel, bone, link) in &pose.bone_links {
+                // per bone: mesh space to world (reusing scratch buffer of compact Affine3A)
+                scratch.skin.clear();
+                let aff = Affine3A::from_mat4(object);
+                let is_skinned = !mesh.bones.is_empty();
+                if is_skinned {
+                    scratch.skin.resize(mesh.bones.len(), aff);
+                    for &(mesh_channel, bone, link) in &scratch.pose.bone_links {
                         if mesh_channel == ci && bone < mesh.bones.len() {
-                            skin[bone] = channel_worlds[link] * mesh.bones[bone];
+                            scratch.skin[bone] = Affine3A::from_mat4(scratch.channel_worlds[link] * mesh.bones[bone]);
                         }
                     }
                 }
                 let use_rework = modern.then_some(()).and_then(|()| mesh.rework.as_ref());
                 let use_smooth_bubble = (use_rework.is_none() && modern).then_some(()).and_then(|()| mesh.smooth_bubble.as_ref());
-                // morphing (faces, mouths): only apply targets authored for this
-                // exact base mesh so swapped suit/helmet meshes never receive
-                // bare-head facial vertex offsets (which caused idle spikes).
-                let morphed = (use_rework.is_none() && use_smooth_bubble.is_none() && !channel.morphs.is_empty())
-                    .then(|| morph(entry.mesh, &mesh.vertices, &channel.morphs, morph_targets));
+                let has_morphs = use_rework.is_none() && use_smooth_bubble.is_none() && !channel.morphs.is_empty();
+                if has_morphs {
+                    morph_into(entry.mesh, &mesh.vertices, &channel.morphs, morph_targets, &mut scratch.morphed);
+                }
                 let (source, source_normals, active_weights): (&[Vec3], &[Vec3], &[Vec<(u8, f32)>]) = match (use_rework, use_smooth_bubble) {
                     (Some(rw), _) => (&rw.vertices, &rw.normals, &rw.weights),
                     (None, Some(sb)) => (&sb.vertices, &sb.normals, &[]),
-                    (None, None) => (morphed.as_deref().unwrap_or(&mesh.vertices), &mesh.normals, &mesh.weights),
+                    (None, None) => (if has_morphs { &scratch.morphed } else { &mesh.vertices }, &mesh.normals, &mesh.weights),
                 };
-                posed.clear();
-                posed.reserve(source.len());
-                for i in 0..source.len() {
-                    let v = source[i];
-                    let n = source_normals.get(i).copied().unwrap_or(Vec3::Z);
-                    let pair = match active_weights.get(i) {
-                        Some(ws) if !mesh.bones.is_empty() && !ws.is_empty() => {
-                            let (mut p, mut nn) = (Vec3::ZERO, Vec3::ZERO);
-                            for &(b, w) in ws {
-                                let m = skin[(b as usize).min(skin.len() - 1)];
-                                p += m.transform_point3(v) * w;
-                                nn += m.transform_vector3(n) * w;
+                scratch.posed.clear();
+                scratch.posed.reserve(source.len());
+                if !is_skinned || active_weights.is_empty() {
+                    for i in 0..source.len() {
+                        let v = source[i];
+                        let n = source_normals.get(i).copied().unwrap_or(Vec3::Z);
+                        scratch.posed.push((aff.transform_point3(v), aff.transform_vector3(n).normalize_or(Vec3::Z)));
+                    }
+                } else {
+                    let skin_max = scratch.skin.len() - 1;
+                    for i in 0..source.len() {
+                        let v = source[i];
+                        let n = source_normals.get(i).copied().unwrap_or(Vec3::Z);
+                        let pair = match active_weights.get(i) {
+                            Some(ws) if !ws.is_empty() => {
+                                let (mut p, mut nn) = (Vec3::ZERO, Vec3::ZERO);
+                                for &(b, w) in ws {
+                                    let m = scratch.skin[(b as usize).min(skin_max)];
+                                    p += m.transform_point3(v) * w;
+                                    nn += m.transform_vector3(n) * w;
+                                }
+                                (p, nn.normalize_or(Vec3::Z))
                             }
-                            (p, nn.normalize_or(Vec3::Z))
-                        }
-                        _ => (object.transform_point3(v), object.transform_vector3(n).normalize_or(Vec3::Z)),
-                    };
-                    posed.push(pair);
+                            _ => (aff.transform_point3(v), aff.transform_vector3(n).normalize_or(Vec3::Z)),
+                        };
+                        scratch.posed.push(pair);
+                    }
                 }
                 // a mirrored object (negative scale) winds the other way
                 let mirrored = object.determinant() < 0.0;
@@ -747,6 +837,9 @@ impl CharacterSceneData {
                     [0.0; 4]
                 };
                 if let Some(rw) = use_rework {
+                    // Precompute vertex lighting ONCE per unique vertex instead of 4-6× per triangle corner.
+                    scratch.posed_lit.clear();
+                    scratch.posed_lit.extend(scratch.posed.iter().map(|&(p, n)| lit.shade(p, n)));
                     for part in &rw.parts {
                         let start = vertices.len() as u32;
                         let mut center = Vec3::ZERO;
@@ -756,7 +849,7 @@ impl CharacterSceneData {
                             let mut p_lo = Vec3::splat(f32::INFINITY);
                             let mut p_hi = Vec3::splat(f32::NEG_INFINITY);
                             for &(vi, _) in &part.corners {
-                                if let Some(&(p, _)) = posed.get(vi as usize) {
+                                if let Some(&(p, _)) = scratch.posed.get(vi as usize) {
                                     p_lo = p_lo.min(p);
                                     p_hi = p_hi.max(p);
                                 }
@@ -766,17 +859,18 @@ impl CharacterSceneData {
                             let (wob, agi) = slosh_by_rt.and_then(|m| m.get(&rt_idx).copied()).unwrap_or(([0.0, 0.0], 0.12));
                             (c, half_h, wob, agi)
                         });
+                        vertices.reserve(part.corners.len());
+                        let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
+                        let d = part.diffuse;
+                        let a = part.ambient;
                         for tri in part.corners.chunks_exact(3) {
-                            let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
                             for k in order {
                                 let (vi, uv0) = tri[k];
-                                let Some(&(p, n)) = posed.get(vi as usize) else { continue };
-                                let light = lit.shade(p, n);
-                                let d = part.diffuse;
-                                let a = part.ambient;
+                                let Some(&(p, n)) = scratch.posed.get(vi as usize) else { continue };
                                 let color = if part.unlit_additive {
                                     [1.0, 1.0, 1.0, d[3]]
                                 } else {
+                                    let light = scratch.posed_lit[vi as usize];
                                     [
                                         (d[0] * light.x + a[0]).min(1.45),
                                         (d[1] * light.y + a[1]).min(1.45),
@@ -824,8 +918,24 @@ impl CharacterSceneData {
                 //   - subdiv 2 (4× tris): mid-range 18..42u
                 //   - subdiv 1 (pass-through): far characters >= 42u (zero GPU tessellation cost)
                 let subdiv = tessellation_lod(modern && mesh.can_tessellate, mesh.is_rayman, char_dist);
+                let mut plain_lit_ready = false;
                 if subdiv > 1 {
-                    compute_welded_normals_fast(&posed, &mesh.parts, &mesh.weld_of, mesh.weld_count, mirrored, &mut weld_scratch);
+                    compute_welded_normals_fast(&scratch.posed, &mesh.parts, &mesh.weld_of, mesh.weld_count, mirrored, &mut scratch.weld_scratch);
+                    // Precompute crease-aware shading normal & lighting ONCE per unique vertex.
+                    scratch.tess_sn_lit.clear();
+                    scratch.tess_sn_lit.reserve(scratch.posed.len());
+                    for (vi, &(p, an)) in scratch.posed.iter().enumerate() {
+                        let wn = mesh
+                            .weld_of
+                            .get(vi)
+                            .and_then(|&g| scratch.weld_scratch.get(g as usize))
+                            .copied()
+                            .filter(|&(_, c)| c > 0.0)
+                            .map_or(an, |(w, _)| w);
+                        let blend = smoothstep(0.45, 0.72, an.dot(wn));
+                        let sn = an.lerp(wn, blend).normalize_or(an);
+                        scratch.tess_sn_lit.push((sn, lit.shade(p, sn)));
+                    }
                 }
                 for part in &mesh.parts {
                     if subdiv > 1 && part.smoothable {
@@ -836,12 +946,12 @@ impl CharacterSceneData {
                         let mut hi = Vec3::splat(f32::NEG_INFINITY);
                         queue_tess_part(
                             part,
-                            &posed,
+                            &scratch.posed,
                             &mesh.weld_of,
-                            &weld_scratch,
+                            &scratch.weld_scratch,
+                            &scratch.tess_sn_lit,
                             mirrored,
                             subdiv,
-                            &lit,
                             char_extra,
                             tess_tris,
                             tess_out_verts,
@@ -863,18 +973,21 @@ impl CharacterSceneData {
                         }
                         continue;
                     }
+                    if !plain_lit_ready && !part.unlit_additive {
+                        scratch.posed_lit.clear();
+                        scratch.posed_lit.extend(scratch.posed.iter().map(|&(p, n)| lit.shade(p, n)));
+                        plain_lit_ready = true;
+                    }
                     let start = vertices.len() as u32;
                     let mut center = Vec3::ZERO;
                     let mut lo = Vec3::splat(f32::INFINITY);
                     let mut hi = Vec3::splat(f32::NEG_INFINITY);
                     let dim = if modern && mesh.volumetric_lum.is_some() { 0.55 } else { 1.0 };
-                    // For Half-Life: Alyx liquid-in-glass parts, compute vessel local bounds
-                    // so every vertex packs normalized height + linear tilted slosh plane dz.
                     let liquid_frame = (modern && part.is_liquid_glass).then(|| {
                         let mut p_lo = Vec3::splat(f32::INFINITY);
                         let mut p_hi = Vec3::splat(f32::NEG_INFINITY);
                         for &(vi, _, _) in &part.corners {
-                            if let Some(&(p, _)) = posed.get(vi as usize) {
+                            if let Some(&(p, _)) = scratch.posed.get(vi as usize) {
                                 p_lo = p_lo.min(p);
                                 p_hi = p_hi.max(p);
                             }
@@ -885,17 +998,18 @@ impl CharacterSceneData {
                         (c, half_h, wob, agi)
                     });
                     let corners = use_smooth_bubble.map_or(part.corners.as_slice(), |sb| sb.corners.as_slice());
+                    vertices.reserve(corners.len());
+                    let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
+                    let d = part.diffuse;
+                    let a = part.ambient;
                     for tri in corners.chunks_exact(3) {
-                        let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
                         for k in order {
                             let (vi, uv0, uv1) = tri[k];
-                            let Some(&(p, n)) = posed.get(vi as usize) else { continue };
-                            let light = lit.shade(p, n);
-                            let d = part.diffuse;
-                            let a = part.ambient;
+                            let Some(&(p, n)) = scratch.posed.get(vi as usize) else { continue };
                             let color = if part.unlit_additive {
                                 [dim, dim, dim, d[3]]
                             } else {
+                                let light = scratch.posed_lit[vi as usize];
                                 [
                                     (d[0] * light.x + a[0]).min(1.45) * dim,
                                     (d[1] * light.y + a[1]).min(1.45) * dim,
@@ -999,8 +1113,9 @@ pub(crate) fn billboard_matrix(object: Mat4, look_at: u32, eye: Vec3, cam_up: Ve
 /// how far it is morphed, are added — ONLY when `target.mesh == mesh` so
 /// swapped suit/helmet meshes never inherit facial morphs authored for Rayman's
 /// bare head mesh.
-fn morph(mesh: Ptr, vertices: &[Vec3], morphs: &[(u16, f32)], targets: &HashMap<u16, MorphTarget>) -> Vec<Vec3> {
-    let mut out = vertices.to_vec();
+fn morph_into(mesh: Ptr, vertices: &[Vec3], morphs: &[(u16, f32)], targets: &HashMap<u16, MorphTarget>, out: &mut Vec<Vec3>) {
+    out.clear();
+    out.extend_from_slice(vertices);
     for &(object, progress) in morphs {
         let Some(target) = targets.get(&object) else { continue };
         if target.mesh != mesh {
@@ -1012,7 +1127,6 @@ fn morph(mesh: Ptr, vertices: &[Vec3], morphs: &[(u16, f32)], targets: &HashMap<
             }
         }
     }
-    out
 }
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -1103,9 +1217,9 @@ fn queue_tess_part(
     posed: &[(Vec3, Vec3)],
     weld_of: &[u16],
     welded_groups: &[(Vec3, f32)],
+    tess_sn_lit: &[(Vec3, Vec3)],
     mirrored: bool,
     subdiv: u32,
-    lit: &super::lighting::Lit,
     char_extra: [f32; 4],
     tess_tris: &mut Vec<TessInputTri>,
     tess_out_verts: &mut u32,
@@ -1118,10 +1232,6 @@ fn queue_tess_part(
     let d = part.diffuse;
     let a = part.ambient;
     let out_per_tri = subdiv * subdiv * 3;
-    let shade_n = |an: Vec3, wn: Vec3| -> Vec3 {
-        let blend = smoothstep(0.45, 0.72, an.dot(wn));
-        an.lerp(wn, blend).normalize_or(an)
-    };
     tess_tris.reserve(part.corners.len() / 3);
     for tri in part.corners.chunks_exact(3) {
         let (i0, uv0_0, uv1_0) = tri[order[0]];
@@ -1141,12 +1251,9 @@ fn queue_tess_part(
         let (wn0, c0) = welded_at(i0, an0);
         let (wn1, c1) = welded_at(i1, an1);
         let (wn2, c2) = welded_at(i2, an2);
-        let sn0 = shade_n(an0, wn0);
-        let sn1 = shade_n(an1, wn1);
-        let sn2 = shade_n(an2, wn2);
-        let l0 = lit.shade(p0, sn0);
-        let l1 = lit.shade(p1, sn1);
-        let l2 = lit.shade(p2, sn2);
+        let (sn0, l0) = tess_sn_lit[i0 as usize];
+        let (sn1, l1) = tess_sn_lit[i1 as usize];
+        let (sn2, l2) = tess_sn_lit[i2 as usize];
         let out_base = *tess_out_verts;
         *tess_out_verts += out_per_tri;
         tess_tris.push(TessInputTri {
@@ -1442,6 +1549,12 @@ pub(crate) fn smooth_ellipsoid(center: Vec3, radii: Vec3, subdivisions: u32) -> 
 mod tests {
     use super::*;
 
+    fn morph(mesh: Ptr, vertices: &[Vec3], morphs: &[(u16, f32)], targets: &HashMap<u16, MorphTarget>) -> Vec<Vec3> {
+        let mut out = Vec::new();
+        morph_into(mesh, vertices, morphs, targets, &mut out);
+        out
+    }
+
     fn targets() -> HashMap<u16, MorphTarget> {
         let at = Ptr::new(r3_data::level::memory::FileId::Lvl, 0);
         HashMap::from([
@@ -1534,13 +1647,21 @@ mod tests {
         compute_welded_normals_fast(&posed, &[part.clone()], &weld_of, weld_count, false, &mut welded);
 
         let lit = Lighting::default().at(Vec3::ZERO);
+        let tess_sn_lit: Vec<(Vec3, Vec3)> = posed
+            .iter()
+            .enumerate()
+            .map(|(vi, &(p, n))| {
+                let sn = welded[weld_of[vi] as usize].0.normalize_or(n);
+                (sn, lit.shade(p, sn))
+            })
+            .collect();
         let mut tess_tris = Vec::new();
         let mut out_verts = 0u32;
         let mut center = Vec3::ZERO;
         let mut count = 0u32;
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
-        queue_tess_part(&part, &posed, &weld_of, &welded, false, 3, &lit, [0.0; 4], &mut tess_tris, &mut out_verts, &mut center, &mut count, &mut lo, &mut hi);
+        queue_tess_part(&part, &posed, &weld_of, &welded, &tess_sn_lit, false, 3, [0.0; 4], &mut tess_tris, &mut out_verts, &mut center, &mut count, &mut lo, &mut hi);
         assert_eq!(out_verts, 2 * 9 * 3, "2 triangles × 9 sub-tris × 3 verts");
         let mut verts = vec![Vertex { position: [0.0; 3], color: [1.0; 4], uv0: [0.0; 2], uv1: [0.0; 2], weights: [1.0; 2], wind: [0.0; 4], normal: [0.0, 0.0, 1.0] }; out_verts as usize];
         for t in &tess_tris {

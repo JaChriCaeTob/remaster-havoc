@@ -1,8 +1,9 @@
-// 3D volumetric raymarched torch/brazier flames and Teensie portal vortexes.
-// Renders back faces of per-effect bounding boxes in normalized [-1, 1]^3 local
-// space, intersecting the view ray against both the box and the opaque scene
-// depth buffer so flames & portals nestle smoothly into stone geometry and look
-// genuinely 3D from every viewing angle (including straight down).
+// Half-resolution single-pass 3D volumetric raymarched torch/brazier flames
+// and Teensie portal vortexes + fast full-res additive composite.
+//
+// Renders back faces of per-effect bounding boxes ONCE into a half-resolution
+// Rgba16Float buffer (rgb = additive HDR radiance, a = front reverse-Z depth
+// via BlendOperation::Max), reading the shared L2-hot half-res R32Float depth.
 
 struct Wind {
     direction: vec4<f32>,
@@ -21,14 +22,20 @@ struct Camera {
 };
 
 struct FlameScene {
-    inv_view_proj: mat4x4<f32>,
-    // xy: viewport size in pixels
+    ray_tl: vec4<f32>,
+    ray_dx: vec4<f32>,
+    ray_dy: vec4<f32>,
+    // xy: full viewport (px), zw: half-res flame target (px)
     screen: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
+@group(0) @binding(1) var flame_half_tex: texture_2d<f32>;
+@group(0) @binding(2) var flame_lin_samp: sampler;
+@group(0) @binding(3) var scene_depth_msaa: texture_depth_multisampled_2d;
+
 @group(1) @binding(0) var<uniform> flame_scene: FlameScene;
-@group(1) @binding(1) var scene_depth: texture_depth_multisampled_2d;
+@group(1) @binding(1) var half_depth: texture_2d<f32>;
 
 struct VertexIn {
     @location(0) local_pos: vec3<f32>,
@@ -42,6 +49,50 @@ struct VertexOut {
     @location(1) center_radius: vec4<f32>,
     @location(2) height_seed_palette: vec4<f32>,
 };
+
+struct FullVsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_full(@builtin(vertex_index) idx: u32) -> FullVsOut {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    var out: FullVsOut;
+    out.clip = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_flame_comp_plain(in: FullVsOut) -> @location(0) vec4<f32> {
+    let f = textureSampleLevel(flame_half_tex, flame_lin_samp, in.uv, 0.0);
+    if (f.r + f.g + f.b < 0.0005) {
+        discard;
+    }
+    return vec4<f32>(f.rgb, 0.0);
+}
+
+@fragment
+fn fs_flame_comp_depth(in: FullVsOut) -> @location(0) vec4<f32> {
+    let f = textureSampleLevel(flame_half_tex, flame_lin_samp, in.uv, 0.0);
+    if (f.r + f.g + f.b < 0.0005) {
+        discard;
+    }
+    // Use hardware GATHER4 max across the 2×2 bilinear footprint so half-res edges
+    // never dilute the flame's front reverse-Z depth toward 0.0.
+    let gz = textureGather(3, flame_half_tex, flame_lin_samp, in.uv);
+    let flame_z = max(max(gz.x, gz.y), max(gz.z, gz.w));
+    let px = vec2<i32>(in.clip.xy);
+    let sd = textureLoad(scene_depth_msaa, px, 0);
+    // Reverse-Z: sd > flame_z means a crystal/bubble surface was written in front of
+    // this flame (which already refracted it via opaque_resolved) -> skip double-add.
+    if (sd > flame_z + 0.0004) {
+        discard;
+    }
+    return vec4<f32>(f.rgb, 0.0);
+}
 
 @vertex
 fn vs_flame(v: VertexIn) -> VertexOut {
@@ -77,10 +128,6 @@ fn wrap_pi(a: f32) -> f32 {
     return fract((a + 3.14159265) * (1.0 / 6.2831853)) * 6.2831853 - 3.14159265;
 }
 
-// Analytic 3D glowing volumetric orb contribution along world ray `(ro, rd)`
-// within `[t_near, t_far]`. Because every orb is evaluated analytically in true
-// 3D world space (never slice-sampled), orbs stay perfectly spherical, crisp,
-// and artifact-free from every viewing angle (ground, side, or straight down).
 fn eval_analytic_orb(
     ro: vec3<f32>,
     rd: vec3<f32>,
@@ -96,19 +143,19 @@ fn eval_analytic_orb(
     if (t_c < t_near || t_c > t_far) {
         return vec3<f32>(0.0);
     }
-    let perp = ro + rd * t_c - orb_pos;
+    let perp = rd * t_c - to_orb;
     let d2 = dot(perp, perp);
     let r2 = max(orb_r * orb_r, 1e-4);
     if (d2 > r2 * 9.5) {
         return vec3<f32>(0.0);
     }
-    // Smooth near-camera fade so walking right through an orb never pops.
     let near_fade = smoothstep(0.65, 2.2, t_c);
-    // Soft depth-edge fade when orb sits right against opaque scene geometry.
     let occ_fade = smoothstep(0.0, orb_r * 1.4, t_far - t_c);
-    let core = exp(-d2 / (r2 * 0.22));
-    let mid = exp(-d2 / (r2 * 0.95));
-    let halo = exp(-d2 / (r2 * 3.10));
+    let inv_r2 = 1.0 / r2;
+    let u = d2 * inv_r2;
+    let core = exp(-u * 4.54545);
+    let mid = exp(-u * 1.05263);
+    let halo = exp(-u * 0.32258);
 
     let gold_col = vec3<f32>(2.40, 2.18, 1.15) * core * 1.35
         + vec3<f32>(1.65, 1.20, 0.14) * mid * 0.62
@@ -119,7 +166,6 @@ fn eval_analytic_orb(
     return select(viol_col, gold_col, is_gold) * (twinkle * near_fade * occ_fade);
 }
 
-// Iridescent Teensie portal hue ramp (emerald -> cyan -> royal violet -> magenta -> gold).
 fn portal_iridescence(t: f32) -> vec3<f32> {
     let a = vec3<f32>(0.48, 0.42, 0.62);
     let b = vec3<f32>(0.46, 0.40, 0.36);
@@ -128,7 +174,6 @@ fn portal_iridescence(t: f32) -> vec3<f32> {
     return max(a + b * cos(6.2831853 * (c * t + d)), vec3<f32>(0.04));
 }
 
-// Smooth 3D value noise in [0, 1].
 fn noise3(p: vec3<f32>) -> f32 {
     let fl = floor(p);
     let i = vec3<i32>(fl);
@@ -159,7 +204,6 @@ fn fbm3(p: vec3<f32>) -> f32 {
     return v;
 }
 
-// Interleaved gradient noise for banding-free raymarch jitter.
 fn ign(px: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
 }
@@ -167,47 +211,48 @@ fn ign(px: vec2<f32>) -> f32 {
 fn flame_color(temp: f32, palette: f32) -> vec3<f32> {
     let x = clamp(temp, 0.0, 1.0);
     if (palette > 1.5) {
-        // Palette 2: toxic emerald / chartreuse flame
         let dark = vec3<f32>(0.04, 0.35, 0.05);
         let mid = vec3<f32>(0.24, 1.05, 0.14);
         let hot = vec3<f32>(0.78, 1.65, 0.42);
         let core = vec3<f32>(1.55, 2.00, 1.25);
-        if (x < 0.35) { return mix(dark, mid, x / 0.35); }
-        if (x < 0.72) { return mix(mid, hot, (x - 0.35) / 0.37); }
-        return mix(hot, core, (x - 0.72) / 0.28);
+        if (x < 0.35) { return mix(dark, mid, x * (1.0 / 0.35)); }
+        if (x < 0.72) { return mix(mid, hot, (x - 0.35) * (1.0 / 0.37)); }
+        return mix(hot, core, (x - 0.72) * (1.0 / 0.28));
     } else if (palette > 0.5) {
-        // Palette 1: mystic Knaaren blue / cyan flame
         let dark = vec3<f32>(0.06, 0.14, 0.75);
         let mid = vec3<f32>(0.16, 0.58, 1.45);
         let hot = vec3<f32>(0.55, 1.35, 1.95);
         let core = vec3<f32>(1.55, 1.95, 2.20);
-        if (x < 0.35) { return mix(dark, mid, x / 0.35); }
-        if (x < 0.72) { return mix(mid, hot, (x - 0.35) / 0.37); }
-        return mix(hot, core, (x - 0.72) / 0.28);
+        if (x < 0.35) { return mix(dark, mid, x * (1.0 / 0.35)); }
+        if (x < 0.72) { return mix(mid, hot, (x - 0.35) * (1.0 / 0.37)); }
+        return mix(hot, core, (x - 0.72) * (1.0 / 0.28));
     } else {
-        // Palette 0: fiery torch crimson -> orange -> golden -> incandescent white-gold
         let dark = vec3<f32>(0.78, 0.10, 0.01);
         let mid = vec3<f32>(1.35, 0.44, 0.03);
         let hot = vec3<f32>(1.85, 1.18, 0.18);
         let core = vec3<f32>(2.30, 2.05, 1.25);
-        if (x < 0.35) { return mix(dark, mid, x / 0.35); }
-        if (x < 0.72) { return mix(mid, hot, (x - 0.35) / 0.37); }
-        return mix(hot, core, (x - 0.72) / 0.28);
+        if (x < 0.35) { return mix(dark, mid, x * (1.0 / 0.35)); }
+        if (x < 0.72) { return mix(mid, hot, (x - 0.35) * (1.0 / 0.37)); }
+        return mix(hot, core, (x - 0.72) * (1.0 / 0.28));
     }
 }
 
-fn fog_amount(world: vec3<f32>) -> f32 {
+fn fog_amount(dist: f32) -> f32 {
     if (camera.fog_color.a == 0.0) {
         return 0.0;
     }
-    let to_pt = world - camera.eye.xyz;
-    let d = length(to_pt);
     let f = camera.fog;
-    var t = select(0.0, 1.0, d >= f.x);
+    var t = select(0.0, 1.0, dist >= f.x);
     if (f.y > f.x) {
-        t = clamp((d - f.x) / (f.y - f.x), 0.0, 1.0);
+        t = clamp((dist - f.x) / (f.y - f.x), 0.0, 1.0);
     }
     return mix(f.z, f.w, t);
+}
+
+fn front_reverse_z(ro: vec3<f32>, rd: vec3<f32>, t_near: f32, t_far: f32) -> f32 {
+    let p_front = ro + rd * (t_near + (t_far - t_near) * 0.22);
+    let c = camera.view_proj * vec4<f32>(p_front, 1.0);
+    return clamp(c.z / max(c.w, 1e-4), 0.0, 1.0);
 }
 
 @fragment
@@ -238,19 +283,13 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
     let t_near = max(max(max(tmin.x, tmin.y), tmin.z), 0.0);
     var t_far = min(min(tmax.x, tmax.y), tmax.z);
 
-    // Clip ray cleanly against opaque scene depth (so brazier rims & Rayman
-    // occlude the volumetric flame smoothly without polygonal seams).
-    let px = vec2<i32>(in.clip.xy);
-    var depth = textureLoad(scene_depth, px, 0);
-    for (var s = 1; s < 4; s++) {
-        depth = max(depth, textureLoad(scene_depth, px, s));
-    }
+    // Clip ray cleanly against L2-hot single-sample half-res opaque scene depth.
+    let hpx = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0), vec2<i32>(flame_scene.screen.zw) - vec2<i32>(1));
+    let depth = textureLoad(half_depth, hpx, 0).r;
     if (depth > 0.0) {
-        let screen_uv = in.clip.xy / flame_scene.screen.xy;
-        let ndc = vec4<f32>(screen_uv.x * 2.0 - 1.0, 1.0 - screen_uv.y * 2.0, depth, 1.0);
-        let h = flame_scene.inv_view_proj * ndc;
-        let scene_world = h.xyz / h.w;
-        let t_scene = distance(scene_world, ro);
+        let screen_uv = in.clip.xy / flame_scene.screen.zw;
+        let ray = flame_scene.ray_tl.xyz + screen_uv.x * flame_scene.ray_dx.xyz + screen_uv.y * flame_scene.ray_dy.xyz;
+        let t_scene = length(ray) / depth;
         t_far = min(t_far, t_scene);
     }
 
@@ -260,10 +299,11 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
 
     let time = camera.time.x;
     let jitter = ign(in.clip.xy);
+    let center_dist = distance(center, ro);
 
     // Palette 5: true 3D volumetric glowing Teensie cage conjuration orb / vortex.
     if (palette >= 4.5) {
-        let p_steps = 16;
+        let p_steps = select(14, 10, center_dist > 36.0);
         let dt = (t_far - t_near) / f32(p_steps);
         let local_ds = length(ld * dt);
         var p_accum = vec3<f32>(0.0);
@@ -271,26 +311,25 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
 
         for (var i = 0; i < p_steps; i++) {
             let t_ray = t_near + (f32(i) + jitter) * dt;
-            let p = lo + ld * t_ray; // normalized [-1, 1]^3
-            let d = length(p);
-            if (d > 0.98) {
+            let p = lo + ld * t_ray;
+            let d2_p = dot(p, p);
+            if (d2_p > 0.9604) {
                 continue;
             }
+            let d = sqrt(d2_p);
             let env = smoothstep(0.98, 0.35, d);
             let r_xy = length(p.xy);
             let theta = atan2(p.y, p.x);
             let y_up = p.z * 0.5 + 0.5;
 
-            // Radiant breathing white-cyan / amethyst inner plasma core
             let pulse = 0.84 + 0.16 * sin(time * 9.0 + seed);
-            let core_g = exp(-(d * d) / 0.085) * pulse;
-            let aura_g = exp(-(d * d) / 0.28) * env;
+            let core_g = exp(-d2_p * 11.7647) * pulse;
+            let aura_g = exp(-d2_p * 3.5714) * env;
             let core_col = vec3<f32>(2.30, 2.75, 3.10) * core_g * 1.15
                 + mix(vec3<f32>(0.20, 1.15, 2.20), vec3<f32>(1.10, 0.28, 2.05), 0.5 + 0.5 * sin(time * 2.4 + d * 4.5 + seed)) * aura_g * 0.48;
             var em = core_col;
             var dens = core_g * 0.45 + aura_g * 0.14;
 
-            // Three rapid counter-spinning 3D arcane ribbons hugging the conjuration sphere
             for (var k = 0; k < 3; k++) {
                 let fk = f32(k);
                 let dir_k = select(1.0, -1.25, k == 1);
@@ -300,15 +339,15 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
                 let d_rad = r_xy - shell_r;
                 let d2 = d_arc * d_arc + d_rad * d_rad;
                 if (d2 < 0.05) {
-                    let ribbon_core = exp(-d2 / 0.0028);
-                    let ribbon_glow = exp(-d2 / 0.015);
+                    let ribbon_core = exp(-d2 * 357.14);
+                    let ribbon_glow = exp(-d2 * 66.667);
                     let r_col = select(
                         select(
-                            vec3<f32>(0.24, 1.55, 2.45), // electric cyan
-                            vec3<f32>(1.65, 0.36, 2.35), // royal orchid-violet
+                            vec3<f32>(0.24, 1.55, 2.45),
+                            vec3<f32>(1.65, 0.36, 2.35),
                             k == 1,
                         ),
-                        vec3<f32>(2.35, 1.72, 0.34),     // astral gold
+                        vec3<f32>(2.35, 1.72, 0.34),
                         k == 2,
                     );
                     em += (r_col * ribbon_glow * 0.55 + vec3<f32>(2.2, 2.4, 2.7) * ribbon_core * 1.25) * env;
@@ -326,9 +365,9 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
             }
         }
 
-        // 14 crisp analytic 3D electric/stardust sparks orbiting rapidly in 3D space
         let base_r = clamp(min(radius, half_h) * 0.075, 0.055, 0.14);
-        for (var oi = 0; oi < 14; oi++) {
+        let orb_n = select(12, 8, center_dist > 40.0);
+        for (var oi = 0; oi < orb_n; oi++) {
             let rnd = hash33(vec3<i32>(oi * 23 + 7, i32(seed * 17.0) + oi, oi * 41 + 5));
             let spin = select(-1.0, 1.0, (oi & 1) == 0);
             let ang = rnd.z * 6.2831853 + time * (1.8 + rnd.x * 2.2) * spin;
@@ -340,12 +379,12 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
             p_accum += eval_analytic_orb(ro, rd, t_near, t_far, orb_world, orb_r, rnd.y > 0.42, twinkle);
         }
 
-        let fog = fog_amount(center);
+        let fog = fog_amount(center_dist);
         p_accum *= (1.0 - fog * 0.45);
         if (dot(p_accum, vec3<f32>(1.0)) < 0.002) {
             discard;
         }
-        return vec4<f32>(p_accum, 1.0);
+        return vec4<f32>(p_accum, front_reverse_z(ro, rd, t_near, t_far));
     }
 
     // Palettes 3 & 4: true 3D volumetric Teensie level-entry portal vortex & stardust orbs.
@@ -354,57 +393,58 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
         var p_accum = vec3<f32>(0.0);
 
         if (is_vortex) {
-            // Lean 18-step analytic raymarch (zero 3D noise calls): crisp, clear-air
-            // helical energy streams + iridescent top crown ring + subtle dais halo.
-            let p_steps = 18;
+            let p_steps = select(14, 10, center_dist > 42.0);
             let dt = (t_far - t_near) / f32(p_steps);
             let local_ds = length(ld * dt);
             var p_trans = 1.0;
 
             for (var i = 0; i < p_steps; i++) {
                 let t_ray = t_near + (f32(i) + jitter) * dt;
-                let p = lo + ld * t_ray; // normalized [-1, 1]^3
-                let r = length(p.xy);
+                let p = lo + ld * t_ray;
+                let r2 = dot(p.xy, p.xy);
                 let y_up = p.z * 0.5 + 0.5;
-                if (r > 0.96 || y_up < 0.01 || y_up > 0.99) {
+                if (r2 > 0.9216 || y_up < 0.01 || y_up > 0.99) {
                     continue;
                 }
+                let r = sqrt(r2);
                 let edge_fade = smoothstep(0.96, 0.72, r) * smoothstep(0.01, 0.08, y_up) * smoothstep(0.99, 0.88, y_up);
                 if (edge_fade < 0.004) {
                     continue;
                 }
 
                 let theta = atan2(p.y, p.x);
-                // Graceful funnel widening from the stone dais rim up to the floating portal crown.
-                let funnel_r = mix(0.36, 0.68, pow(y_up, 0.78));
+                let sy = sqrt(y_up);
+                let funnel_r = mix(0.36, 0.68, sy * mix(1.0, y_up, 0.56));
                 var em = vec3<f32>(0.0);
                 var dens = 0.0;
 
-                // Four distinct, crisp 3D helical energy ribbons spiralling smoothly upward.
                 for (var k = 0; k < 4; k++) {
                     let fk = f32(k);
                     let twist_dir = select(1.0, -0.78, k == 3);
                     let wobble = 0.14 * sin(y_up * 7.5 - time * 1.8 + fk * 1.9);
                     let ang_k = y_up * 8.2 * twist_dir - time * (1.25 + 0.18 * fk) + fk * 1.5707963 + wobble + seed * 0.15;
                     let rk = funnel_r * (0.86 + 0.14 * sin(y_up * 5.2 + fk * 1.7 - time * 1.1));
-                    let d_arc = wrap_pi(theta - ang_k) * max(r, 0.16);
                     let d_rad = r - rk;
+                    if (d_rad * d_rad >= 0.045) {
+                        continue;
+                    }
+                    let d_arc = wrap_pi(theta - ang_k) * max(r, 0.16);
                     let d_tube2 = d_arc * d_arc + d_rad * d_rad;
                     if (d_tube2 < 0.045) {
                         let pulse = 0.68 + 0.32 * sin(y_up * 10.5 - time * 3.1 + fk * 2.1);
-                        let tube_core = exp(-d_tube2 / 0.0020);
-                        let tube_glow = exp(-d_tube2 / 0.0105);
+                        let tube_core = exp(-d_tube2 * 500.0);
+                        let tube_glow = exp(-d_tube2 * 95.238);
                         let stream_col = select(
                             select(
                                 select(
-                                    vec3<f32>(0.88, 0.16, 1.95), // royal violet
-                                    vec3<f32>(0.12, 1.18, 1.85), // luminous cyan-emerald
+                                    vec3<f32>(0.88, 0.16, 1.95),
+                                    vec3<f32>(0.12, 1.18, 1.85),
                                     k == 1,
                                 ),
-                                vec3<f32>(1.45, 0.22, 1.48),     // electric magenta
+                                vec3<f32>(1.45, 0.22, 1.48),
                                 k == 2,
                             ),
-                            vec3<f32>(1.65, 1.18, 0.22),         // counter-spiralling astral gold
+                            vec3<f32>(1.65, 1.18, 0.22),
                             k == 3,
                         );
                         let hot_core = mix(stream_col, vec3<f32>(2.10, 1.95, 2.30), 0.55);
@@ -414,26 +454,24 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
                     }
                 }
 
-                // Crisp overhead iridescent Teensie portal crown torus right beneath the sky ring.
                 if (y_up > 0.72) {
                     let z_ring = (y_up - 0.88) * 7.2;
                     let r_wobble = 0.42 + 0.035 * sin(theta * 3.0 - time * 1.5);
                     let d_torus2 = (r - r_wobble) * (r - r_wobble) + z_ring * z_ring;
                     if (d_torus2 < 0.14) {
-                        let ring_core = exp(-d_torus2 / 0.012);
-                        let ring_halo = exp(-d_torus2 / 0.055);
+                        let ring_core = exp(-d_torus2 * 83.333);
+                        let ring_halo = exp(-d_torus2 * 18.182);
                         let iris = portal_iridescence(r * 0.9 + theta * (1.0 / 6.2831853) - time * 0.22);
                         em += iris * (ring_core * 1.35 + ring_halo * 0.42);
                         dens += ring_core * 0.40 + ring_halo * 0.12;
                     }
                 }
 
-                // Delicate arcane rim ring hugging the carved stone dais medallion (open center).
                 if (y_up < 0.16) {
                     let z_dais = (y_up - 0.05) * 9.0;
                     let d_rim2 = (r - 0.34) * (r - 0.34) + z_dais * z_dais;
                     if (d_rim2 < 0.06) {
-                        let rim_w = exp(-d_rim2 / 0.012) * smoothstep(0.0, 0.04, y_up);
+                        let rim_w = exp(-d_rim2 * 83.333) * smoothstep(0.0, 0.04, y_up);
                         let dais_col = mix(vec3<f32>(0.95, 0.28, 1.75), vec3<f32>(1.55, 1.15, 0.28), 0.5 + 0.5 * sin(theta * 2.0 + time * 1.2));
                         em += dais_col * rim_w * 0.65;
                         dens += rim_w * 0.22;
@@ -451,25 +489,25 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
             }
         }
 
-        // Exact analytic 3D volumetric orbiting stardust orbs (true 3D world-space spheres,
-        // razor-crisp from ground level, side views, and straight top-down).
-        let orb_count = select(16, 28, is_vortex);
+        // Exact analytic 3D volumetric orbiting stardust orbs
+        let orb_count = select(select(14, 24, is_vortex), 12, center_dist > 55.0);
         let base_orb_r = clamp(min(radius, half_h) * 0.026, 0.11, 0.28);
         for (var oi = 0; oi < orb_count; oi++) {
             let rnd = hash33(vec3<i32>(oi * 17 + 3, i32(seed * 13.0) + oi, oi * 31 + 11));
             let rise_speed = 0.045 + rnd.x * 0.055;
             let y_cycle = fract(rnd.y + time * rise_speed);
-            // Smooth fade-in at bottom and fade-out at top so orbs never pop in/out.
             let life_fade = smoothstep(0.0, 0.14, y_cycle) * smoothstep(1.0, 0.84, y_cycle);
             let spin_dir = select(-1.0, 1.0, (oi & 1) == 0);
             let ang = rnd.z * 6.2831853 + time * (0.28 + rnd.x * 0.34) * spin_dir + y_cycle * 3.4 * spin_dir;
             var local_p: vec3<f32>;
             if (is_vortex) {
-                let funnel_r = mix(0.32, 0.74, pow(y_cycle, 0.72));
+                let sy = sqrt(y_cycle);
+                let funnel_r = mix(0.32, 0.74, sy * mix(1.0, y_cycle, 0.44));
                 let orb_rad_xy = funnel_r * (0.76 + 0.38 * rnd.x) + 0.04 * sin(time * 1.4 + rnd.z * 12.0);
                 local_p = vec3<f32>(cos(ang) * orb_rad_xy, sin(ang) * orb_rad_xy, y_cycle * 1.76 - 0.88);
             } else {
-                let shell_r = 0.22 + 0.62 * pow(rnd.x, 0.65);
+                let sx = sqrt(rnd.x);
+                let shell_r = 0.22 + 0.62 * (sx * mix(1.0, rnd.x, 0.30));
                 let z_bob = (y_cycle * 1.6 - 0.8) * sqrt(max(1.0 - shell_r * shell_r * 0.5, 0.1));
                 local_p = vec3<f32>(cos(ang) * shell_r, sin(ang) * shell_r, z_bob);
             }
@@ -480,19 +518,18 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
             p_accum += eval_analytic_orb(ro, rd, t_near, t_far, orb_world, orb_r, is_gold, twinkle);
         }
 
-        let fog = fog_amount(center);
+        let fog = fog_amount(center_dist);
         p_accum *= (1.0 - fog * 0.55);
         if (dot(p_accum, vec3<f32>(1.0)) < 0.002) {
             discard;
         }
-        return vec4<f32>(p_accum, 1.0);
+        return vec4<f32>(p_accum, front_reverse_z(ro, rd, t_near, t_far));
     }
 
+    // Torch / brazier volumetric flame (distance-adaptive steps + early radial reject)
     let wind_xy = camera.wind.direction.xy * (camera.wind.direction.z * 0.22);
-    let steps = 20;
+    let steps = select(select(16, 12, center_dist > 22.0), 8, center_dist > 55.0);
     let dt = (t_far - t_near) / f32(steps);
-
-    // Normalize integration step so torches of different sizes have consistent brightness.
     let norm_step = dt / max(radius * 1.45, 0.25);
 
     var accum = vec3<f32>(0.0);
@@ -500,27 +537,30 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
 
     for (var i = 0; i < steps; i++) {
         let t_ray = t_near + (f32(i) + jitter) * dt;
-        let p = lo + ld * t_ray; // in [-1, 1]^3
-        let y_up = p.z * 0.5 + 0.5; // 0 = base of brazier, 1 = tip of flame
+        let p = lo + ld * t_ray;
+        let y_up = p.z * 0.5 + 0.5;
+        let p_r2 = dot(p.xy, p.xy);
+        if (p_r2 > 0.94 || y_up < 0.01 || y_up > 0.99) {
+            continue;
+        }
 
-        // Dynamic flame sway + gentle wind lean toward the tip.
+        let y2 = y_up * y_up;
         let sway = vec2<f32>(
             sin(time * 5.6 + seed + y_up * 3.8) * 0.11 + cos(time * 8.9 + seed * 1.7) * 0.04,
             cos(time * 4.9 + seed * 1.3 + y_up * 3.4) * 0.11 + sin(time * 7.7 + seed * 0.8) * 0.04,
-        ) * (y_up * y_up) + wind_xy * (y_up * y_up);
+        ) * y2 + wind_xy * y2;
 
-        // Rising 3D turbulence sample coordinates.
+        // Rising 3D turbulence (1 fbm3 + 1 offset noise3 = 3 noise3 vs 4 previously)
         let n_coord = vec3<f32>(p.x * 2.1 + seed * 3.1, p.y * 2.1 - seed * 2.3, y_up * 2.8 - time * 3.8);
         let n_a = fbm3(n_coord);
-        let n_b = fbm3(n_coord * 1.45 + vec3<f32>(5.3, -4.1, -time * 1.6));
+        let n_b = noise3(n_coord * 1.45 + vec3<f32>(5.3, -4.1, -time * 1.6));
 
-        // Displace cross-section laterally by rising turbulence to form licking tongues.
         let disp = (vec2<f32>(n_a, n_b) - vec2<f32>(0.5)) * (0.35 + 0.62 * y_up);
         let q_xy = p.xy - sway + disp;
         let r = length(q_xy);
 
-        // Teardrop torch profile: full round belly at base, tapering into flickering tongues.
-        let belly = sin(pow(clamp(y_up, 0.0, 1.0), 0.68) * 3.14159265);
+        let sy = sqrt(clamp(y_up, 0.0, 1.0));
+        let belly = sin(sy * mix(1.0, y_up, 0.36) * 3.14159265);
         let profile = belly * (0.76 - 0.28 * y_up) * (0.78 + 0.44 * n_a);
 
         let radial = smoothstep(profile, profile * 0.12, r);
@@ -528,16 +568,15 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
         let tongue = smoothstep(0.24, 0.78, n_a * 0.68 + n_b * 0.32 + (1.0 - y_up) * 0.28);
         var density = radial * vertical * tongue;
 
-        // Rising tiny ember sparks dancing above the main tongues.
-        if (y_up > 0.32) {
+        // Rising tiny ember sparks dancing above the main tongues (skip when far or outside core)
+        if (y_up > 0.32 && center_dist < 40.0 && p_r2 < 0.72) {
             let sp = vec3<f32>(p.xy * 4.2 + sway * 1.8, y_up * 4.2 - time * 5.2 + seed * 7.0);
             let sn = noise3(sp);
-            let spark = smoothstep(0.86, 0.96, sn) * smoothstep(0.85, 0.18, length(p.xy)) * smoothstep(1.0, 0.72, y_up);
+            let spark = smoothstep(0.86, 0.96, sn) * smoothstep(0.85, 0.18, sqrt(p_r2)) * smoothstep(1.0, 0.72, y_up);
             density += spark * 0.95;
         }
 
         if (density > 0.005) {
-            // Core near the bottom-center burns hottest (white-gold), outer tongues cooler (crimson/orange).
             let core_heat = (1.0 - smoothstep(0.0, 0.55, r)) * (1.0 - smoothstep(0.05, 0.62, y_up));
             let temp = clamp(density * 0.85 + core_heat * 0.68, 0.0, 1.0);
             let col = flame_color(temp, palette);
@@ -550,10 +589,10 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let fog = fog_amount(center);
+    let fog = fog_amount(center_dist);
     accum *= (1.0 - fog * 0.85);
     if (dot(accum, vec3<f32>(1.0)) < 0.002) {
         discard;
     }
-    return vec4<f32>(accum, 1.0);
+    return vec4<f32>(accum, front_reverse_z(ro, rd, t_near, t_far));
 }

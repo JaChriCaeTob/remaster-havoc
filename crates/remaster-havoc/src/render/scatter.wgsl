@@ -86,8 +86,10 @@ struct VertexOut {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) albedo: vec3<f32>,
-    // x: root AO, y: crystal sheen, z: emissive hint, w: distance visibility
+    // x: root AO, y: crystal sheen, z: emissive hint, w: precomputed fog amount
     @location(3) params: vec4<f32>,
+    // rgb: precomputed dynamic point light, a: precomputed directional shadow visibility
+    @location(4) light_sh: vec4<f32>,
 };
 
 fn pcg_w(v: u32) -> u32 {
@@ -176,8 +178,12 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VertexOut {
     var out: VertexOut;
     let anchor = inst.pos_scale.xyz;
     let dist = distance(anchor, camera.eye.xyz);
-    // Smooth scale-in from 52u -> 36u so distant scatter dissolves cleanly without popping.
+    // Smooth scale-in from 52u -> 36u; early-cull invisible tufts before basis/wind/light work.
     let fade = 1.0 - smoothstep(36.0, 52.0, dist);
+    if (fade < 0.02) {
+        out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
     let scale = inst.pos_scale.w * fade;
 
     let basis = build_basis(inst.up_yaw.xyz, inst.up_yaw.w);
@@ -292,11 +298,18 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VertexOut {
 
     let world = anchor + local_p;
 
+    // Evaluate directional shadow, tiled point lights, and fog per vertex (scatter props
+    // are < 0.65u tall, cutting 4× MSAA fragment texture/storage reads by ~3×).
+    let sh = directional_shadow(world, wn);
+    let pt_light = select(vec3<f32>(0.0), eval_point_lights(world, wn), dist < 38.0);
+    let fog = fog_amount(dist);
+
     out.clip = camera.view_proj * vec4<f32>(world, 1.0);
     out.world = world;
     out.normal = wn;
     out.albedo = mix(inst.base_color.rgb, inst.tip_color.rgb, v.props.x);
-    out.params = vec4<f32>(v.props.y, v.props.w, inst.tip_color.a, fade);
+    out.params = vec4<f32>(v.props.y, v.props.w, inst.tip_color.a, fog);
+    out.light_sh = vec4<f32>(pt_light, sh);
     return out;
 }
 
@@ -343,25 +356,28 @@ fn eval_point_lights(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     for (var i = 0u; i < n_lights; i++) {
         let li = light_indices[span.x + i];
         let l = point_lights[li];
-        let to_l = l.position_near.xyz - world;
-        let dist = length(to_l);
-        if (dist >= l.color_far.w) {
+        if (l.lo_intensity.w <= 0.0) {
             continue;
         }
+        let to_l = l.position_near.xyz - world;
+        let d2 = dot(to_l, to_l);
+        let far = l.color_far.w;
+        if (d2 >= far * far) {
+            continue;
+        }
+        let dist = sqrt(d2);
         let ldir = to_l / max(dist, 1e-4);
         let ndl = max(dot(n, ldir), 0.15);
-        let att = 1.0 - smoothstep(l.position_near.w, l.color_far.w, dist);
+        let att = 1.0 - smoothstep(l.position_near.w, far, dist);
         acc += l.color_far.rgb * (att * att * l.lo_intensity.w * ndl * 0.45);
     }
     return acc * light_grid.look.x;
 }
 
-fn fog_amount(world: vec3<f32>) -> f32 {
+fn fog_amount(d: f32) -> f32 {
     if (camera.fog_color.a == 0.0) {
         return 0.0;
     }
-    let to_pt = world - camera.eye.xyz;
-    let d = length(to_pt);
     let f = camera.fog;
     var t = select(0.0, 1.0, d >= f.x);
     if (f.y > f.x) {
@@ -372,13 +388,6 @@ fn fog_amount(world: vec3<f32>) -> f32 {
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    if (in.params.w < 0.02) {
-        discard;
-    }
-    if (dot(camera.clip.xyz, camera.clip.xyz) > 0.0 && dot(camera.clip.xyz, in.world) < camera.clip.w) {
-        discard;
-    }
-
     var n = normalize(in.normal);
     if (!front) {
         n = -n;
@@ -388,19 +397,19 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     // Stylized wrap-Lambert directional + hemisphere shading matching Rayman 3's warm/cool balance.
     let ndl = dot(n, sun_dir);
-    let wrap = clamp((ndl + 0.42) / 1.42, 0.0, 1.0);
+    let wrap = clamp((ndl + 0.42) * (1.0 / 1.42), 0.0, 1.0);
     let hemi = mix(0.76, 1.12, n.z * 0.5 + 0.5);
-    let sh = directional_shadow(in.world, n);
-    let pt_light = eval_point_lights(in.world, n);
+    let sh = in.light_sh.a;
 
-    var lit = in.albedo * in.params.x * (hemi * (0.72 + 0.36 * wrap * sh) + pt_light);
+    var lit = in.albedo * in.params.x * (hemi * (0.72 + 0.36 * wrap * sh) + in.light_sh.rgb);
 
     // Specular / fresnel glaze on crystal & ice shards (`params.y > 0.5`) or subtle organic rim.
     let ndv = clamp(dot(n, view), 0.0, 1.0);
-    let fres = pow(1.0 - ndv, 3.0);
-    let half_v = normalize(sun_dir + view);
+    let om = 1.0 - ndv;
+    let fres = om * om * om;
     let crystal = in.params.y;
     if (crystal > 0.1) {
+        let half_v = normalize(sun_dir + view);
         let spec = pow(max(dot(n, half_v), 0.0), 42.0) * 0.85 * sh;
         let rim = fres * 0.55;
         lit += (in.albedo * 0.35 + vec3<f32>(0.65, 0.82, 1.0) * 0.65) * (spec + rim) * crystal;
@@ -411,7 +420,6 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         lit += in.albedo * rim;
     }
 
-    let fog = fog_amount(in.world);
-    let rgb = mix(lit, camera.fog_color.rgb, fog);
+    let rgb = mix(lit, camera.fog_color.rgb, in.params.w);
     return vec4<f32>(rgb, 1.0);
 }

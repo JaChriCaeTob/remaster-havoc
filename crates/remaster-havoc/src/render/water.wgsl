@@ -87,12 +87,30 @@ fn pcg(v: u32) -> u32 {
     return (w >> 22u) ^ w;
 }
 
-// Integer-based 2D gradient hash: immune to float32 precision collapse at large
-// world coordinates (unlike polynomial float hashes which degrade into square grids).
+const GRAD16 = array<vec2<f32>, 16>(
+    vec2<f32>( 1.000000,  0.000000),
+    vec2<f32>( 0.923880,  0.382683),
+    vec2<f32>( 0.707107,  0.707107),
+    vec2<f32>( 0.382683,  0.923880),
+    vec2<f32>( 0.000000,  1.000000),
+    vec2<f32>(-0.382683,  0.923880),
+    vec2<f32>(-0.707107,  0.707107),
+    vec2<f32>(-0.923880,  0.382683),
+    vec2<f32>(-1.000000,  0.000000),
+    vec2<f32>(-0.923880, -0.382683),
+    vec2<f32>(-0.707107, -0.707107),
+    vec2<f32>(-0.382683, -0.923880),
+    vec2<f32>( 0.000000, -1.000000),
+    vec2<f32>( 0.382683, -0.923880),
+    vec2<f32>( 0.707107, -0.707107),
+    vec2<f32>( 0.923880, -0.382683),
+);
+
+// Integer-based 2D gradient hash with 16-entry unit-circle LUT: zero trig per corner
+// (eliminates 64 cos/sin per water pixel) and immune to float32 precision collapse.
 fn hash2(p: vec2<i32>) -> vec2<f32> {
     let h = pcg(bitcast<u32>(p.x) ^ pcg(bitcast<u32>(p.y) + 0x9e3779b9u));
-    let angle = f32(h) * (6.28318530718 / 4294967296.0);
-    return vec2<f32>(cos(angle), sin(angle));
+    return GRAD16[h & 15u];
 }
 
 // Gradient noise with its derivatives: (value, d/dx, d/dy).
@@ -134,11 +152,14 @@ fn wave_slope(p: vec2<f32>, t: f32, footprint: f32) -> vec2<f32> {
     var cos_a = array<f32, 4>(1.0, 0.8, 0.28, -0.352);
     var sin_a = array<f32, 4>(0.0, 0.6, 0.96, 0.936);
     for (var i = 0; i < 4; i++) {
+        let visible = 1.0 - smoothstep(0.12, 0.42, freqs[i] * footprint);
+        if (visible <= 0.001) {
+            break;
+        }
         let c = cos_a[i];
         let s = sin_a[i];
         let pr = vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y);
         let n = noised(pr * freqs[i] + drift[i] * t * freqs[i] * 1.45 + vec2<f32>(f32(i) * 19.7, f32(i) * 7.3));
-        let visible = 1.0 - smoothstep(0.12, 0.42, freqs[i] * footprint);
         // rotate gradient back into world XY
         let g = vec2<f32>(c * n.y + s * n.z, -s * n.y + c * n.z);
         slope += g * amps[i] * freqs[i] * visible;
@@ -147,8 +168,11 @@ fn wave_slope(p: vec2<f32>, t: f32, footprint: f32) -> vec2<f32> {
 }
 
 // Waves carried along a flow (units per second) without stretching: two
-// copies advected over overlapping cycles, cross-faded.
+// copies advected over overlapping cycles, cross-faded (single evaluation on still ponds).
 fn flowing_slope(p: vec2<f32>, flow: vec2<f32>, t: f32, footprint: f32) -> vec2<f32> {
+    if (dot(flow, flow) < 1e-4) {
+        return wave_slope(p, t, footprint);
+    }
     let cycle = 2.0;
     let a = fract(t / cycle);
     let b = fract(t / cycle + 0.5);
@@ -294,8 +318,14 @@ fn shade_acid(
     let b_vis_big = 1.0 - smoothstep(0.18, 0.55, footprint);
     let b_vis_small = 1.0 - smoothstep(0.07, 0.26, footprint);
     let p_rot = vec2<f32>(0.8 * in.world.x - 0.6 * in.world.y, 0.6 * in.world.x + 0.8 * in.world.y);
-    let b_big = bubble_layer(in.world.xy - drift * t * 0.22, t, 0.52, 1.0, 0x13579bdfu) * b_vis_big;
-    let b_small = bubble_layer(p_rot + drift * t * 0.16, t, 1.15, 1.35, 0x2468ace1u) * b_vis_small;
+    var b_big = vec4<f32>(0.0);
+    if (b_vis_big > 0.01) {
+        b_big = bubble_layer(in.world.xy - drift * t * 0.22, t, 0.52, 1.0, 0x13579bdfu) * b_vis_big;
+    }
+    var b_small = vec4<f32>(0.0);
+    if (b_vis_small > 0.01) {
+        b_small = bubble_layer(p_rot + drift * t * 0.16, t, 1.15, 1.35, 0x2468ace1u) * b_vis_small;
+    }
 
     var dome = max(b_big.x, b_small.x * 0.85);
     var pop_ring = clamp(b_big.y + b_small.y * 0.85, 0.0, 1.4);
@@ -313,8 +343,11 @@ fn shade_acid(
         let sw_vein = fall_noised(in.world, wx, wy, 1.25, 1.10, -t * 1.90 + 7.1, -sw_warp.yz * 0.35);
         let side_swirl = sw_n.x * 0.5 + 0.5;
         let side_veins = pow(clamp(1.0 - abs(sw_vein.x) * 2.2, 0.0, 1.0), 2.3);
-        let side_p = vec2<f32>(in.world.x * 0.7071 + in.world.y * 0.7071, in.world.z - t * 0.65);
-        let b_side = bubble_layer(side_p, t, 1.05, 1.25, 0x369cf258u) * b_vis_small;
+        var b_side = vec4<f32>(0.0);
+        if (b_vis_small > 0.01) {
+            let side_p = vec2<f32>(in.world.x * 0.7071 + in.world.y * 0.7071, in.world.z - t * 0.65);
+            b_side = bubble_layer(side_p, t, 1.05, 1.25, 0x369cf258u) * b_vis_small;
+        }
         swirl = mix(swirl, side_swirl, side_w);
         veins = mix(veins, side_veins, side_w);
         dome = mix(dome, max(b_side.x, dome * 0.4), side_w);
@@ -519,8 +552,14 @@ fn shade_lava(
     let b_vis_big = 1.0 - smoothstep(0.24, 0.68, footprint);
     let b_vis_small = 1.0 - smoothstep(0.10, 0.34, footprint);
     let p_rot = vec2<f32>(0.8 * in.world.x - 0.6 * in.world.y, 0.6 * in.world.x + 0.8 * in.world.y);
-    let b_big = bubble_layer(in.world.xy - drift * t * 0.14, t, 0.30, 0.72, 0x7a2b5193u) * b_vis_big;
-    let b_small = bubble_layer(p_rot + drift * t * 0.11, t, 0.74, 1.08, 0x4c9e2f1bu) * b_vis_small;
+    var b_big = vec4<f32>(0.0);
+    if (b_vis_big > 0.01) {
+        b_big = bubble_layer(in.world.xy - drift * t * 0.14, t, 0.30, 0.72, 0x7a2b5193u) * b_vis_big;
+    }
+    var b_small = vec4<f32>(0.0);
+    if (b_vis_small > 0.01) {
+        b_small = bubble_layer(p_rot + drift * t * 0.11, t, 0.74, 1.08, 0x4c9e2f1bu) * b_vis_small;
+    }
 
     var dome = max(b_big.x, b_small.x * 0.85);
     var pop_ring = clamp(b_big.y + b_small.y * 0.90, 0.0, 1.5);
@@ -538,8 +577,11 @@ fn shade_lava(
         let sw_fis = fall_noised(in.world, wx, wy, 0.85, 0.56, t * 1.35 + 5.2, -sw_warp.yz * 0.40);
         let side_cells = sw_cell.x * 0.5 + 0.5;
         let side_fis = pow(clamp(1.0 - abs(sw_fis.x) * 2.2, 0.0, 1.0), 2.1);
-        let side_p = vec2<f32>(in.world.x * 0.7071 + in.world.y * 0.7071, in.world.z + t * 0.55);
-        let b_side = bubble_layer(side_p, t, 0.68, 0.95, 0x9b3e1745u) * b_vis_small;
+        var b_side = vec4<f32>(0.0);
+        if (b_vis_small > 0.01) {
+            let side_p = vec2<f32>(in.world.x * 0.7071 + in.world.y * 0.7071, in.world.z + t * 0.55);
+            b_side = bubble_layer(side_p, t, 0.68, 0.95, 0x9b3e1745u) * b_vis_small;
+        }
         cells = mix(cells, side_cells, side_w);
         fissures = mix(fissures, side_fis, side_w);
         dome = mix(dome, max(b_side.x, dome * 0.35), side_w);
@@ -788,26 +830,27 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // waves and ripples gently tilt the surface normal (kept smooth so water looks liquid, not foil)
-    let strength = material.water2.x;
-    let footprint = max(length(dpx), length(dpy));
-    var slope = flowing_slope(in.world.xy, flow, t, footprint) * strength * 0.90;
-    let field_uv = (in.world.xy - water.ripples.xy) / water.ripples.z;
-    var ripple = 0.0;
-    if (all(field_uv > vec2<f32>(0.0)) && all(field_uv < vec2<f32>(1.0))) {
-        let e = water.ripples.w * 1.5;
-        let texel_units = water.ripples.z * e;
-        let edge = min(min(field_uv.x, 1.0 - field_uv.x), min(field_uv.y, 1.0 - field_uv.y));
-        let fade = smoothstep(0.0, 0.22, edge);
-        let hx = ripple_height(field_uv + vec2<f32>(e, 0.0)) - ripple_height(field_uv - vec2<f32>(e, 0.0));
-        let hy = ripple_height(field_uv + vec2<f32>(0.0, e)) - ripple_height(field_uv - vec2<f32>(0.0, e));
-        slope += vec2<f32>(hx, hy) / (2.0 * texel_units) * fade * 0.65;
-        ripple = abs(ripple_height(field_uv)) * fade;
+    // Gate vertical mirrors & waterfalls BEFORE `flowing_slope` + `ripple_field`
+    // so mirrors and waterfalls never waste 8× `noised` + 5 ripple fetches.
+    let edge_mask = smoothstep(0.01, 0.96, in.weights.x);
+    if (edge_mask <= 0.002) {
+        discard;
     }
-    let normal = normalize(n_geo + vec3<f32>(-slope, 0.0));
+    let screen_uv = in.clip.xy / water.screen.xy;
+    var n_smooth = n_geo;
+    if (dot(in.normal, in.normal) > 0.001) {
+        n_smooth = normalize(in.normal);
+        if (dot(n_smooth, view) < 0.0) {
+            n_smooth = -n_smooth;
+        }
+    }
+    // Vertical magic mirror portal (`Swamp_60` Bégoniax's mirror): live planar reflection
+    // + liquid-glass ripples instead of falling waterfall streaks.
+    if (material.water2.w <= 0.5 && material.water2.y <= 0.5 && material.water2.z > 0.5 && abs(n_smooth.z) < 0.45) {
+        return shade_mirror_portal(in, t, n_smooth, view, screen_uv) * edge_mask;
+    }
 
     // what lies behind the surface, from the depth buffer
-    let screen_uv = in.clip.xy / water.screen.xy;
     // the farthest of the pixel's samples: at the edge of something in front
     // of the water, the samples it covers would read as no depth at all
     let px = vec2<i32>(in.clip.xy);
@@ -826,34 +869,34 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             below = max(dot(n_geo, in.world - behind), 0.0);
         }
     }
-    let edge_mask = smoothstep(0.01, 0.96, in.weights.x);
-    if (edge_mask <= 0.002) {
-        discard;
+    let footprint = max(length(dpx), length(dpy));
+    let fall_blend = 1.0 - smoothstep(0.32, 0.68, abs(n_smooth.z));
+    if (material.water2.w <= 0.5 && material.water2.y <= 0.5 && fall_blend > 0.98) {
+        return shade_waterfall(in, t, n_smooth, view, original, footprint, below, thickness) * edge_mask;
     }
+
+    // waves and ripples gently tilt the surface normal (kept smooth so water looks liquid, not foil)
+    let strength = material.water2.x;
+    var slope = flowing_slope(in.world.xy, flow, t, footprint) * strength * 0.90;
+    let field_uv = (in.world.xy - water.ripples.xy) / water.ripples.z;
+    var ripple = 0.0;
+    if (all(field_uv > vec2<f32>(0.0)) && all(field_uv < vec2<f32>(1.0))) {
+        let e = water.ripples.w * 1.5;
+        let texel_units = water.ripples.z * e;
+        let edge = min(min(field_uv.x, 1.0 - field_uv.x), min(field_uv.y, 1.0 - field_uv.y));
+        let fade = smoothstep(0.0, 0.22, edge);
+        let hx = ripple_height(field_uv + vec2<f32>(e, 0.0)) - ripple_height(field_uv - vec2<f32>(e, 0.0));
+        let hy = ripple_height(field_uv + vec2<f32>(0.0, e)) - ripple_height(field_uv - vec2<f32>(0.0, e));
+        slope += vec2<f32>(hx, hy) / (2.0 * texel_units) * fade * 0.65;
+        ripple = abs(ripple_height(field_uv)) * fade;
+    }
+    let normal = normalize(n_geo + vec3<f32>(-slope, 0.0));
     let clarity = material.water.a;
-    var n_smooth = n_geo;
-    if (dot(in.normal, in.normal) > 0.001) {
-        n_smooth = normalize(in.normal);
-        if (dot(n_smooth, view) < 0.0) {
-            n_smooth = -n_smooth;
-        }
-    }
     if (material.water2.w > 0.5) {
         return shade_lava(in, t, n_geo, n_smooth, view, flow, slope, ripple, footprint, below, thickness) * edge_mask;
     }
     if (material.water2.y > 0.5) {
         return shade_acid(in, t, n_geo, n_smooth, view, flow, slope, ripple, footprint, below, thickness) * edge_mask;
-    }
-    // Vertical magic mirror portal (`Swamp_60` Bégoniax's mirror): live planar reflection
-    // + liquid-glass ripples instead of falling waterfall streaks.
-    if (material.water2.z > 0.5 && abs(n_smooth.z) < 0.45) {
-        return shade_mirror_portal(in, t, n_smooth, view, screen_uv) * edge_mask;
-    }
-    // Steep/vertical water meshes (waterfalls, cascades): use rushing vertical
-    // curtain shader blended cleanly into horizontal pond water on curved lips.
-    let fall_blend = 1.0 - smoothstep(0.32, 0.68, abs(n_smooth.z));
-    if (fall_blend > 0.98) {
-        return shade_waterfall(in, t, n_smooth, view, original, footprint, below, thickness) * edge_mask;
     }
     let transmit = exp(-thickness / clarity);
     let edge_soft = smoothstep(0.0, 0.06, below);

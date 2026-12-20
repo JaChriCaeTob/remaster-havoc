@@ -1,7 +1,65 @@
 //! A free camera for looking around a level (the debug camera).
 
 use glam::camera::rh::{proj::directx, view};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
+
+/// Five finite clip planes of a reverse-Z infinite perspective camera
+/// (`left, right, bottom, top, near`), stored as `(nx, ny, nz, d)` with
+/// `dot(n, p) + d >= 0` inside the frustum.
+#[derive(Debug, Clone, Copy)]
+pub struct Frustum {
+    planes: [Vec4; 5],
+}
+
+impl Frustum {
+    /// Extracts normalized clip planes directly from a WebGPU/DirectX reverse-Z
+    /// `view_proj` matrix (works for both main and planar-mirrored cameras).
+    pub fn from_view_proj(vp: Mat4) -> Self {
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
+        let normalize = |p: Vec4| {
+            let len = p.truncate().length();
+            if len > 1e-6 { p / len } else { Vec4::ZERO }
+        };
+        Self {
+            planes: [
+                normalize(r3 + r0), // left:   x >= -w
+                normalize(r3 - r0), // right:  x <=  w
+                normalize(r3 + r1), // bottom: y >= -w
+                normalize(r3 - r1), // top:    y <=  w
+                normalize(r3 - r2), // near:   z <=  w (reverse-Z near = 1)
+            ],
+        }
+    }
+
+    /// True if axis-aligned box `[lo, hi]` intersects or lies inside the frustum.
+    #[inline]
+    pub fn intersects_aabb(&self, lo: Vec3, hi: Vec3) -> bool {
+        for p in &self.planes {
+            let n = p.truncate();
+            let px = if n.x >= 0.0 { hi.x } else { lo.x };
+            let py = if n.y >= 0.0 { hi.y } else { lo.y };
+            let pz = if n.z >= 0.0 { hi.z } else { lo.z };
+            if n.x * px + n.y * py + n.z * pz + p.w < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// True if sphere `(center, radius)` intersects or lies inside the frustum.
+    #[inline]
+    pub fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+        for p in &self.planes {
+            if p.truncate().dot(center) + p.w < -radius {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct FlyCamera {
@@ -107,5 +165,21 @@ mod tests {
         let vp = c.view_proj(1.0);
         let pt_right = vp * glam::Vec4::new(2.0, -0.5, 15.0, 1.0);
         assert!(pt_right.x / pt_right.w > 0.0, "world +X must project to screen right (+NDC X), got {pt_right:?}");
+    }
+
+    #[test]
+    fn frustum_culls_behind_and_outside_boxes() {
+        let c = FlyCamera::looking_at(Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0));
+        let f = Frustum::from_view_proj(c.view_proj(16.0 / 9.0));
+        // Directly in front
+        assert!(f.intersects_aabb(Vec3::new(9.0, -1.0, -1.0), Vec3::new(11.0, 1.0, 1.0)));
+        assert!(f.intersects_sphere(Vec3::new(20.0, 0.0, 0.0), 1.0));
+        // Directly behind camera
+        assert!(!f.intersects_aabb(Vec3::new(-12.0, -1.0, -1.0), Vec3::new(-5.0, 1.0, 1.0)));
+        assert!(!f.intersects_sphere(Vec3::new(-10.0, 0.0, 0.0), 1.0));
+        // Far off to the side
+        assert!(!f.intersects_aabb(Vec3::new(5.0, 40.0, -1.0), Vec3::new(7.0, 42.0, 1.0)));
+        // Giant enclosing skybox spanning the camera must pass
+        assert!(f.intersects_aabb(Vec3::splat(-500.0), Vec3::splat(500.0)));
     }
 }

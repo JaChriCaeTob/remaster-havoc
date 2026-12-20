@@ -3,6 +3,7 @@
 
 mod assets;
 mod audio;
+mod bench;
 mod video;
 mod capture;
 mod climate;
@@ -665,6 +666,44 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    if let Some(pos) = raw_args.iter().position(|a| a == "--bench") {
+        let frames: usize = raw_args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(100);
+        let level_name = raw_args
+            .iter()
+            .position(|a| a == "--view")
+            .and_then(|i| raw_args.get(i + 1))
+            .map(String::as_str)
+            .unwrap_or("moor_60");
+        let cam_override = raw_args
+            .iter()
+            .position(|a| a == "--camera")
+            .and_then(|i| raw_args.get(i + 1))
+            .and_then(|s| parse_camera(s));
+        let size = raw_args
+            .iter()
+            .position(|a| a == "--size")
+            .and_then(|i| raw_args.get(i + 1))
+            .and_then(|s| s.split_once('x'))
+            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+            .unwrap_or((1920, 1080));
+        let modern = !raw_args.iter().any(|a| a == "--classic");
+        let mut settings = Settings::load();
+        if settings.game_dir.is_none() {
+            settings.game_dir = r3_data::install::guess();
+        }
+        let data = match open_data(&settings) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("bench failed: {e}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(e) = bench::run(&settings, &data, level_name, cam_override, size, frames, modern) {
+            eprintln!("bench failed: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
     let event_loop = match EventLoop::new() {
         Ok(l) => l,

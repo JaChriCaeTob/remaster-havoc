@@ -310,6 +310,16 @@ pub struct Pose {
     pub bone_links: Vec<(usize, usize, usize)>,
 }
 
+/// Reusable scratch storage for [`AnimBank::pose_with_into`] so posing
+/// hundreds of characters per frame makes zero heap allocations.
+#[derive(Debug, Default)]
+pub struct PoseScratch {
+    locals: Vec<Local>,
+    local_mats: Vec<Mat4>,
+    parent: Vec<Option<usize>>,
+    done: Vec<bool>,
+}
+
 impl AnimBank {
     /// Frames in animation `a3d`.
     pub fn frames(&self, a3d: usize) -> Option<u32> {
@@ -370,50 +380,88 @@ impl AnimBank {
     /// state): (animation, frame, how far this one has taken over), for the
     /// channels both have.
     pub fn pose_with(&self, a3d: usize, frame: f32, overlays: &[(usize, f32, f32)], from: Option<(usize, f32, f32)>) -> Result<Pose> {
+        let mut out = Pose::default();
+        let mut scratch = PoseScratch::default();
+        self.pose_with_into(a3d, frame, overlays, from, &mut out, &mut scratch)?;
+        Ok(out)
+    }
+
+    /// Zero-allocation counterpart of [`Self::pose_with`], reusing `out` and `scratch`.
+    pub fn pose_with_into(
+        &self,
+        a3d: usize,
+        frame: f32,
+        overlays: &[(usize, f32, f32)],
+        from: Option<(usize, f32, f32)>,
+        pose_out: &mut Pose,
+        scratch: &mut PoseScratch,
+    ) -> Result<()> {
         let frame = frame.max(0.0);
         let at = self.at(a3d, frame)?;
         let (a, f, frames, of) = (at.a, at.f, at.frames, at.of);
+        let n = a.num_channels as usize;
 
-        let mut locals = Vec::with_capacity(a.num_channels as usize);
-        let mut out = Vec::with_capacity(a.num_channels as usize);
-        for i in 0..a.num_channels as usize {
-            let (id, local, object) = self.channel(&at, i)?;
-            locals.push(local);
-            out.push(ChannelPose { id, parent: None, world: IDENTITY, object, morphs: Vec::new() });
-        }
-        if let Some((o, frame, weight)) = from.filter(|f| f.2 < 1.0) {
-            let old = self.at(o, frame)?;
-            for i in 0..old.a.num_channels as usize {
-                let (id, local, _) = self.channel(&old, i)?;
-                for (j, _) in out.iter().enumerate().filter(|(_, c)| c.id == id) {
-                    locals[j] = local.blend(&locals[j], weight.max(0.0));
-                }
+        scratch.locals.clear();
+        scratch.local_mats.clear();
+        pose_out.channels.clear();
+        pose_out.bone_links.clear();
+
+        let has_blend = from.is_some_and(|x| x.2 < 1.0) || !overlays.is_empty();
+        if has_blend {
+            scratch.locals.reserve(n);
+            pose_out.channels.reserve(n);
+            for i in 0..n {
+                let (id, local, object) = self.channel(&at, i)?;
+                scratch.locals.push(local);
+                pose_out.channels.push(ChannelPose { id, parent: None, world: IDENTITY, object, morphs: Vec::new() });
             }
-        }
-        for &(o, frame, weight) in overlays {
-            let over = self.at(o, frame)?;
-            for i in 0..over.a.num_channels as usize {
-                let (id, local, object) = self.channel(&over, i)?;
-                for (j, c) in out.iter_mut().enumerate().filter(|(_, c)| c.id == id) {
-                    locals[j] = if weight >= 1.0 { local } else { locals[j].blend(&local, weight.max(0.0)) };
-                    if weight >= 0.5 {
-                        c.object = object;
+            if let Some((o, frame, weight)) = from.filter(|f| f.2 < 1.0) {
+                let old = self.at(o, frame)?;
+                for i in 0..old.a.num_channels as usize {
+                    let (id, local, _) = self.channel(&old, i)?;
+                    for (j, c) in pose_out.channels.iter().enumerate() {
+                        if c.id == id {
+                            scratch.locals[j] = local.blend(&scratch.locals[j], weight.max(0.0));
+                        }
                     }
                 }
             }
+            for &(o, frame, weight) in overlays {
+                let over = self.at(o, frame)?;
+                for i in 0..over.a.num_channels as usize {
+                    let (id, local, object) = self.channel(&over, i)?;
+                    for (j, c) in pose_out.channels.iter_mut().enumerate() {
+                        if c.id == id {
+                            scratch.locals[j] = if weight >= 1.0 { local } else { scratch.locals[j].blend(&local, weight.max(0.0)) };
+                            if weight >= 0.5 {
+                                c.object = object;
+                            }
+                        }
+                    }
+                }
+            }
+            scratch.local_mats.extend(scratch.locals.iter().map(|l| trs(l.position, l.rotation, l.scale)));
+        } else {
+            // Fast path (~98% of characters): compute TRS matrices directly without intermediate `Local` Vec.
+            scratch.local_mats.reserve(n);
+            pose_out.channels.reserve(n);
+            for i in 0..n {
+                let (id, local, object) = self.channel(&at, i)?;
+                scratch.local_mats.push(trs(local.position, local.rotation, local.scale));
+                pose_out.channels.push(ChannelPose { id, parent: None, world: IDENTITY, object, morphs: Vec::new() });
+            }
         }
-        let locals: Vec<Mat4> = locals.iter().map(|l| trs(l.position, l.rotation, l.scale)).collect();
         let bad = |what: &str| Error::Format(format!("animation {a3d} frame {f}: {what} out of range"));
 
         // morphing: where the animation has morph data for a channel at this
         // frame, its targets, blended with the next frame's
         let start = a.start_morph_data as usize;
         if let Some(list) = self.morphs.get(start..start + a.num_morph_data as usize).filter(|l| !l.is_empty()) {
-            let at = |frame: u32, id: i16| list.iter().find(|m| m.channel == id && m.frame as u32 == frame);
+            let at_m = |frame: u32, id: i16| list.iter().find(|m| m.channel == id && m.frame as u32 == frame);
             let blend = frame.fract();
-            for c in &mut out {
-                let Some(now) = at(f, c.id) else { continue };
-                let next = at((f + 1) % frames, c.id);
+            for c in &mut pose_out.channels {
+                let Some(now) = at_m(f, c.id) else { continue };
+                let next = at_m((f + 1) % frames, c.id);
                 c.morphs = now
                     .targets
                     .iter()
@@ -427,30 +475,31 @@ impl AnimBank {
         }
 
         // this frame's hierarchy, by channel id (several channels may share one)
-        let mut parent: Vec<Option<usize>> = vec![None; out.len()];
+        scratch.parent.clear();
+        scratch.parent.resize(n, None);
         for h in 0..of.num_hierarchies as usize {
             let (child, par) = *self.hierarchies.get(of.start_hierarchies as usize + h).ok_or_else(|| bad("hierarchy"))?;
-            let Some(p) = out.iter().rposition(|c| c.id == par) else { continue };
-            for (i, c) in out.iter().enumerate() {
+            let Some(p) = pose_out.channels.iter().rposition(|c| c.id == par) else { continue };
+            for (i, c) in pose_out.channels.iter().enumerate() {
                 if c.id == child && i != p {
-                    parent[i] = Some(p);
+                    scratch.parent[i] = Some(p);
                 }
             }
         }
-        let mut done = vec![false; out.len()];
-        for i in 0..out.len() {
-            out[i].parent = parent[i];
-            resolve(i, &parent, &locals, &mut out, &mut done, 0);
+        scratch.done.clear();
+        scratch.done.resize(n, false);
+        for i in 0..n {
+            pose_out.channels[i].parent = scratch.parent[i];
+            resolve(i, &scratch.parent, &scratch.local_mats, &mut pose_out.channels, &mut scratch.done, 0);
         }
 
-        let mut bone_links = Vec::new();
         for j in 0..a.num_deformations as usize {
             let d = *self.deformations.get(a.start_deformations as usize + j).ok_or_else(|| bad("deformation"))?;
-            let Some(mesh) = out.iter().position(|c| c.id == d.channel) else { continue };
-            let Some(link) = out.iter().rposition(|c| c.id == d.link_channel) else { continue };
-            bone_links.push((mesh, d.bone as usize + 1, link));
+            let Some(mesh) = pose_out.channels.iter().position(|c| c.id == d.channel) else { continue };
+            let Some(link) = pose_out.channels.iter().rposition(|c| c.id == d.link_channel) else { continue };
+            pose_out.bone_links.push((mesh, d.bone as usize + 1, link));
         }
-        Ok(Pose { channels: out, bone_links })
+        Ok(())
     }
 }
 
@@ -511,10 +560,13 @@ impl AnimBank {
         let t = if span > 0.0 { ((ft - kf.frame as f32) / span).clamp(0.0, 1.0) } else { 0.0 };
         let vec = |i: u16| self.vectors.get(i as usize).copied().ok_or_else(|| bad("vector"));
         let quat = |i: u16| self.quaternions.get(i as usize).copied().ok_or_else(|| bad("quaternion"));
-        let from = Local { position: vec(kf.position)?, rotation: quat(kf.quaternion)?, scale: vec(kf.scale)? };
-        let to = Local { position: vec(next.position)?, rotation: quat(next.quaternion)?, scale: vec(next.scale)? };
         let number = *self.ntto_numbers.get(ch.ntto_number as usize + at.of.ntto_number as usize).ok_or_else(|| bad("NTTO number"))?;
         let (flags, object) = *self.ntto.get(number as usize).ok_or_else(|| bad("NTTO"))?;
+        let from = Local { position: vec(kf.position)?, rotation: quat(kf.quaternion)?, scale: vec(kf.scale)? };
+        if t <= 1e-6 || (kf.position == next.position && kf.quaternion == next.quaternion && kf.scale == next.scale) {
+            return Ok((ch.id, from, (flags & 0xFF == 0).then_some(object)));
+        }
+        let to = Local { position: vec(next.position)?, rotation: quat(next.quaternion)?, scale: vec(next.scale)? };
         Ok((ch.id, from.blend(&to, t), (flags & 0xFF == 0).then_some(object)))
     }
 }

@@ -3,16 +3,17 @@
 //! screen-space reflections (SSR) over the opaque scene depth buffer.
 //!
 //! Runs right after the opaque pass and before blended/crystal/water passes:
-//! 1. Half-resolution 12-tap hemisphere SSAO + 6-step contact shadow march (`R8Unorm`).
-//! 2. Full-resolution 3×3 bilateral AO+contact composite onto `scene_color`,
-//!    resolving into `opaque_resolved` (zero extra copy) for SSGI, SSR, and crystals.
-//! 3. Half-resolution 8-tap 1-bounce diffuse SSGI (`Rgba16Float`, reusing the shared
-//!    half-res HDR target for zero extra VRAM) + 3×3 bilateral additive composite.
-//! 4. Optional half-resolution upward-floor-gated SSR (`Rgba16Float`) + 3×3 bilateral
-//!    composite onto `scene_color` (zero raymarch cost on walls/ceilings/characters/sky).
+//! 0. Half-resolution Normal + R32Float Depth + L2-hot HDR-encoded Color pre-pass
+//!    (`Rgba8Unorm` + `R32Float` + `Rgba8Unorm`, 11 MB total vs 88 MB full-res
+//!    4× MSAA depth + HDR color) — shared across SSAO, SSGI, SSR, volumetric
+//!    flames, and god rays.
+//! 1. Fused half-resolution MRT pass: 12-tap hemisphere SSAO + 6-step contact
+//!    shadows (`R8Unorm`) + 8-tap 1-bounce diffuse SSGI (`Rgba8Unorm`, 2× linear).
+//! 2. Optional half-resolution upward-floor-gated SSR (`Rgba16Float`).
+//! 3. Unified full-resolution 5-tap diamond bilateral composite onto `scene_color`.
 
 use egui_wgpu::wgpu;
-use glam::{Mat4, Vec3};
+use glam::{DVec4, Mat4, Vec3};
 
 use super::{CameraUniform, HDR_FORMAT, SAMPLES};
 
@@ -31,31 +32,60 @@ const CONTACT_SHADOW_STRENGTH: f32 = 0.72;
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct AoUniform {
     view_proj: [[f32; 4]; 4],
-    inv_view_proj: [[f32; 4]; 4],
     eye: [f32; 4],
+    /// Fast exact reverse-Z infinite-perspective world-ray basis at `d = 1`:
+    /// `world_pos(uv, d) = eye + (ray_tl + uv.x * ray_dx + uv.y * ray_dy) / d`.
+    ray_tl: [f32; 4],
+    ray_dx: [f32; 4],
+    ray_dy: [f32; 4],
     screen: [f32; 4],
     params: [f32; 4],
     sun_dir: [f32; 4],
     ssr: [f32; 4],
 }
 
+/// Computes the exact reverse-Z world-ray basis `(ray_tl, ray_dx, ray_dy)` at `d = 1`
+/// in `f64` from the `(d = 0.01) - (d = 1.0)` ray difference (eliminating `eye` ULP
+/// cancellation at large world coordinates) so shaders reconstruct world position in
+/// 3 scalar ops instead of a 4×4 matrix multiply.
+pub(crate) fn compute_world_ray_basis(vp: Mat4, _eye: Vec3) -> (Vec3, Vec3, Vec3) {
+    let inv_vp = vp.as_dmat4().inverse();
+    let ray_at = |nx: f64, ny: f64| {
+        let h_near = inv_vp * DVec4::new(nx, ny, 1.0, 1.0);
+        let h_far = inv_vp * DVec4::new(nx, ny, 0.01, 1.0);
+        let p_near = h_near.truncate() / h_near.w;
+        let p_far = h_far.truncate() / h_far.w;
+        (p_far - p_near) / 99.0
+    };
+    let tl = ray_at(-1.0, 1.0);
+    let tr = ray_at(1.0, 1.0);
+    let bl = ray_at(-1.0, -1.0);
+    (tl.as_vec3(), (tr - tl).as_vec3(), (bl - tl).as_vec3())
+}
+
 struct Target {
     size: (u32, u32),
     targets_gen: u64,
+    half_normal_view: wgpu::TextureView,
+    half_depth_view: wgpu::TextureView,
+    half_color_view: wgpu::TextureView,
     ao_view: wgpu::TextureView,
     gi_view: wgpu::TextureView,
     ssr_view: wgpu::TextureView,
     depth_group: wgpu::BindGroup,
+    half_gbuf_group: wgpu::BindGroup,
     bg_group: wgpu::BindGroup,
+    half_bg_group: wgpu::BindGroup,
     composite_group: wgpu::BindGroup,
 }
 
 pub struct AoPass {
     depth_layout: wgpu::BindGroupLayout,
+    half_gbuf_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
     composite_tex_layout: wgpu::BindGroupLayout,
-    ao_pipeline: wgpu::RenderPipeline,
-    ssgi_pipeline: wgpu::RenderPipeline,
+    half_gbuf_pipeline: wgpu::RenderPipeline,
+    ao_ssgi_pipeline: wgpu::RenderPipeline,
     ssr_pipeline: wgpu::RenderPipeline,
     combined_composite_pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
@@ -85,6 +115,18 @@ impl AoPass {
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: true },
                     count: None,
                 },
+            ],
+        });
+
+        let half_gbuf_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ssao half gbuf"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -93,6 +135,26 @@ impl AoPass {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
@@ -149,39 +211,53 @@ impl AoPass {
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
-        let ao_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ssao"),
-            bind_group_layouts: &[Some(&depth_layout)],
+        let gbuf_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ssao half gbuf"),
+            bind_group_layouts: &[Some(&depth_layout), Some(&tex_layout)],
             immediate_size: 0,
         });
-        let ao_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ssao"),
-            layout: Some(&ao_pipe_layout),
+        let half_gbuf_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ssao half gbuf"),
+            layout: Some(&gbuf_pipe_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_ao"),
+                entry_point: Some("fs_half_gbuf"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::RED })],
+                targets: &[
+                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Float, blend: None, write_mask: wgpu::ColorWrites::RED }),
+                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                ],
             }),
             multiview_mask: None,
             cache: None,
         });
 
         let dual_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ssgi/ssr half"),
-            bind_group_layouts: &[Some(&depth_layout), Some(&tex_layout)],
+            label: Some("ssao+ssgi / ssr half"),
+            bind_group_layouts: &[Some(&half_gbuf_layout), Some(&tex_layout)],
             immediate_size: 0,
         });
 
-        let ssgi_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ssgi half"),
+        let ao_ssgi_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ssao+ssgi fused half"),
             layout: Some(&dual_pipe_layout),
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState::default(),
@@ -189,9 +265,12 @@ impl AoPass {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_ssgi"),
+                entry_point: Some("fs_ao_ssgi"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[
+                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::RED }),
+                    Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                ],
             }),
             multiview_mask: None,
             cache: None,
@@ -257,16 +336,24 @@ impl AoPass {
 
         AoPass {
             depth_layout,
+            half_gbuf_layout,
             tex_layout,
             composite_tex_layout,
-            ao_pipeline,
-            ssgi_pipeline,
+            half_gbuf_pipeline,
+            ao_ssgi_pipeline,
             ssr_pipeline,
             combined_composite_pipeline,
             uniform,
             sampler,
             target: None,
         }
+    }
+
+    /// Exposes the half-resolution `R32Float` opaque scene depth buffer produced by
+    /// `AoPass::render` so volumetric flames and god rays share the same L2-hot
+    /// single-sample depth instead of randomly reading the 4× MSAA depth target.
+    pub fn half_depth_view(&self) -> Option<(&wgpu::TextureView, u64)> {
+        self.target.as_ref().map(|t| (&t.half_depth_view, t.targets_gen))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -302,8 +389,11 @@ impl AoPass {
                     })
                     .create_view(&Default::default())
             };
+            let half_normal_view = make_half("ssao half normal", wgpu::TextureFormat::Rgba8Unorm);
+            let half_depth_view = make_half("ssao half depth", wgpu::TextureFormat::R32Float);
+            let half_color_view = make_half("ssao half color", wgpu::TextureFormat::Rgba8Unorm);
             let ao_view = make_half("ssao half", wgpu::TextureFormat::R8Unorm);
-            let gi_view = make_half("ssgi half", HDR_FORMAT);
+            let gi_view = make_half("ssgi half", wgpu::TextureFormat::Rgba8Unorm);
             let ssr_view = make_half("ssr half", HDR_FORMAT);
             let depth_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ssao depth"),
@@ -311,15 +401,32 @@ impl AoPass {
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
+                ],
+            });
+            let half_gbuf_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ssao half gbuf"),
+                layout: &self.half_gbuf_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: rain.info_buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&rain.rain_map_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&half_depth_view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&half_normal_view) },
                 ],
             });
             let bg_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ssgi/ssr scene bg"),
+                label: Some("ssao full scene bg"),
                 layout: &self.tex_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(opaque_resolved) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            });
+            let half_bg_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ssgi/ssr half color"),
+                layout: &self.tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&half_color_view) },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
@@ -331,18 +438,37 @@ impl AoPass {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&gi_view) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&ssr_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&half_depth_view) },
                 ],
             });
-            self.target = Some(Target { size: half, targets_gen, ao_view, gi_view, ssr_view, depth_group, bg_group, composite_group });
+            self.target = Some(Target {
+                size: half,
+                targets_gen,
+                half_normal_view,
+                half_depth_view,
+                half_color_view,
+                ao_view,
+                gi_view,
+                ssr_view,
+                depth_group,
+                half_gbuf_group,
+                bg_group,
+                half_bg_group,
+                composite_group,
+            });
         }
 
         let run_ssr = ssr_strength > 0.01;
         let vp = Mat4::from_cols_array_2d(&camera.view_proj);
+        let eye = Vec3::from_slice(&camera.eye[..3]);
+        let (ray_tl, ray_dx, ray_dy) = compute_world_ray_basis(vp, eye);
         let sun = sun_to_light.normalize_or(Vec3::new(0.26, 0.22, 0.94));
         let u = AoUniform {
             view_proj: camera.view_proj,
-            inv_view_proj: vp.inverse().to_cols_array_2d(),
             eye: camera.eye,
+            ray_tl: [ray_tl.x, ray_tl.y, ray_tl.z, 0.0],
+            ray_dx: [ray_dx.x, ray_dx.y, ray_dx.z, 0.0],
+            ray_dy: [ray_dy.x, ray_dy.y, ray_dy.z, 0.0],
             screen: [size.0 as f32, size.1 as f32, half.0 as f32, half.1 as f32],
             params: [RADIUS, BIAS, STRENGTH, FADE_END],
             sun_dir: [sun.x, sun.y, sun.z, CONTACT_SHADOW_STRENGTH],
@@ -351,48 +477,71 @@ impl AoPass {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
 
         let target = self.target.as_ref().unwrap();
-        // 1. Half-res SSAO + Screen-Space Contact Shadows
+        // 0. Half-res normal + single-sample depth + L2-hot HDR-encoded color pre-pass.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ssao+contact"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.ao_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
-                })],
+                label: Some("ssao half gbuf"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &target.half_normal_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &target.half_depth_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &target.half_color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    }),
+                ],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.ao_pipeline);
-            pass.set_bind_group(0, &target.depth_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-
-        // 2. Half-res 1-bounce diffuse SSGI (reads opaque_resolved directly from the opaque pass)
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ssgi half"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.gi_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.ssgi_pipeline);
+            pass.set_pipeline(&self.half_gbuf_pipeline);
             pass.set_bind_group(0, &target.depth_group, &[]);
             pass.set_bind_group(1, &target.bg_group, &[]);
             pass.draw(0..3, 0..1);
         }
 
-        // 3. Optional half-res Glossy Floor SSR
+        // 1. Fused half-res SSAO + Contact Shadows + 1-bounce diffuse SSGI (1 MRT pass)
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ssao+ssgi fused"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &target.ao_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &target.gi_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    }),
+                ],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.ao_ssgi_pipeline);
+            pass.set_bind_group(0, &target.half_gbuf_group, &[]);
+            pass.set_bind_group(1, &target.half_bg_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 2. Optional half-res Glossy Floor SSR (reads L2-hot half_color)
         if run_ssr {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ssr half"),
@@ -408,8 +557,8 @@ impl AoPass {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.ssr_pipeline);
-            pass.set_bind_group(0, &target.depth_group, &[]);
-            pass.set_bind_group(1, &target.bg_group, &[]);
+            pass.set_bind_group(0, &target.half_gbuf_group, &[]);
+            pass.set_bind_group(1, &target.half_bg_group, &[]);
             pass.draw(0..3, 0..1);
         }
 
@@ -442,6 +591,22 @@ mod tests {
 
     #[test]
     fn ao_uniform_matches_shader_size() {
-        assert_eq!(std::mem::size_of::<AoUniform>(), 208);
+        assert_eq!(std::mem::size_of::<AoUniform>(), 192);
+    }
+
+    #[test]
+    fn world_ray_basis_matches_inv_view_proj() {
+        let cam = super::super::camera::FlyCamera::new(Vec3::new(15.6, 125.7, 18.1), 339.0f32.to_radians(), -20.0f32.to_radians());
+        let vp = cam.view_proj(16.0 / 9.0);
+        let inv_vp64 = vp.as_dmat4().inverse();
+        let (tl, dx, dy) = compute_world_ray_basis(vp, cam.position);
+        for &(u, v, d) in &[(0.5, 0.5, 0.05), (0.12, 0.87, 0.004), (0.91, 0.19, 0.35), (0.25, 0.65, 0.012)] {
+            let fast = cam.position + (tl + u * dx + v * dy) / d;
+            let ndc = DVec4::new(u as f64 * 2.0 - 1.0, 1.0 - v as f64 * 2.0, d as f64, 1.0);
+            let h = inv_vp64 * ndc;
+            let exact = (h.truncate() / h.w).as_vec3();
+            let dist = (exact - cam.position).length().max(1.0);
+            assert!((fast - exact).length() < dist * 1e-5, "mismatch at uv=({u},{v}) d={d}: fast={fast:?} exact={exact:?}");
+        }
     }
 }

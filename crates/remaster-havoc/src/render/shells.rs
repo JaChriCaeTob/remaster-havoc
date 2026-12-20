@@ -8,6 +8,8 @@
 use egui_wgpu::wgpu;
 use glam::Vec3;
 
+use super::camera::Frustum;
+use super::environment::VisibleSectors;
 use super::level::Vertex;
 use super::{LevelScene, DEPTH_FORMAT, HDR_FORMAT, SAMPLES};
 use crate::modern::ShellLook;
@@ -40,6 +42,7 @@ pub struct ShellPass {
     uniform_buf: wgpu::Buffer,
     uniform_group: wgpu::BindGroup,
     staging: Vec<u8>,
+    prepared: Vec<(usize, u32)>,
 }
 
 impl ShellPass {
@@ -149,52 +152,68 @@ impl ShellPass {
             uniform_buf,
             uniform_group,
             staging: vec![0u8; MAX_DRAWS * UNIFORM_STRIDE],
+            prepared: Vec::with_capacity(MAX_DRAWS),
         }
     }
 
-    /// Prepares uniform slots for all visible nearby shell draws and returns `(draw_index, shell_count)` pairs.
+    /// Prepares uniform slots for all visible nearby frustum-culled shell draws (zero allocations).
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         queue: &wgpu::Queue,
         scene: &LevelScene,
         eye: Vec3,
         sun_to_light: Vec3,
-    ) -> Vec<(usize, u32)> {
+        vis: Option<&VisibleSectors>,
+        frustum: &Frustum,
+    ) {
+        self.prepared.clear();
         if !scene.modern() || scene.shell_draws.is_empty() {
-            return Vec::new();
+            return;
         }
-        let vis = scene.visible_sectors(eye);
         let (player_xyz, heli, player_active) = scene.player_grass_interaction();
-        let mut active = Vec::new();
+        let pad = Vec3::splat(0.8);
 
         for (i, d) in scene.shell_draws.iter().enumerate() {
-            if active.len() >= MAX_DRAWS {
+            if self.prepared.len() >= MAX_DRAWS {
                 break;
             }
             if d.vertices.is_empty() {
                 continue;
             }
-            if let (Some(set), Some(sec)) = (&vis, d.sector) {
-                if !set.contains(&sec) {
+            if let (Some(set), Some(sec)) = (vis, d.sector) {
+                if !set.contains(sec) {
                     continue;
                 }
             }
-            let dist = eye.clamp(d.lo, d.hi).distance(eye);
-            if dist > 38.0 {
+            let dist_sq = eye.clamp(d.lo, d.hi).distance_squared(eye);
+            if dist_sq > 38.0 * 38.0 {
+                continue;
+            }
+            if !frustum.intersects_aabb(d.lo - pad, d.hi + pad) {
                 continue;
             }
             // Adaptive shell count by distance: 6 smooth A2C layers up close (~30% less overdraw),
             // 4 mid-range, 2 far — continuous curved stalks with zero floating slice gaps.
             let layers: u32 = if d.spec.velvet {
-                if dist < 14.0 { 4 } else { 2 }
-            } else if dist < 15.0 {
+                if dist_sq < 14.0 * 14.0 { 4 } else { 2 }
+            } else if dist_sq < 15.0 * 15.0 {
                 6
-            } else if dist < 26.0 {
+            } else if dist_sq < 26.0 * 26.0 {
                 4
             } else {
                 2
             };
-            let slot = active.len();
+            self.prepared.push((i, layers));
+        }
+
+        if self.prepared.is_empty() {
+            return;
+        }
+        // Sort by material so consecutive draws reuse bind group 1 without rebinding.
+        self.prepared.sort_unstable_by_key(|&(i, _)| scene.shell_draws[i].material);
+        for (slot, &(i, layers)) in self.prepared.iter().enumerate() {
+            let d = &scene.shell_draws[i];
             let u = ShellUniform {
                 params: [d.spec.height, d.spec.density, d.spec.taper, layers as f32],
                 tip_velvet: [
@@ -210,13 +229,8 @@ impl ShellPass {
             let offset = slot * UNIFORM_STRIDE;
             let bytes = bytemuck::bytes_of(&u);
             self.staging[offset..offset + bytes.len()].copy_from_slice(bytes);
-            active.push((i, layers));
         }
-
-        if !active.is_empty() {
-            queue.write_buffer(&self.uniform_buf, 0, &self.staging[..active.len() * UNIFORM_STRIDE]);
-        }
-        active
+        queue.write_buffer(&self.uniform_buf, 0, &self.staging[..self.prepared.len() * UNIFORM_STRIDE]);
     }
 
     /// Draws all prepared shell grass/moss/velvet batches inside the active opaque MSAA pass.
@@ -225,19 +239,22 @@ impl ShellPass {
         pass: &mut wgpu::RenderPass<'a>,
         shadow_group: &'a wgpu::BindGroup,
         scene: &'a LevelScene,
-        prepared: &[(usize, u32)],
         time: f32,
     ) {
         let Some(vb) = scene.shell_buffer.as_ref() else { return };
-        if prepared.is_empty() {
+        if self.prepared.is_empty() {
             return;
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(2, shadow_group, &[]);
         pass.set_vertex_buffer(0, vb.slice(..));
-        for (slot, &(draw_idx, layers)) in prepared.iter().enumerate() {
+        let mut current_mat = None;
+        for (slot, &(draw_idx, layers)) in self.prepared.iter().enumerate() {
             let d = &scene.shell_draws[draw_idx];
-            pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+            if current_mat != Some(d.material) {
+                pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                current_mat = Some(d.material);
+            }
             pass.set_bind_group(3, &self.uniform_group, &[(slot * UNIFORM_STRIDE) as u32]);
             pass.draw(d.vertices.clone(), 0..layers);
         }

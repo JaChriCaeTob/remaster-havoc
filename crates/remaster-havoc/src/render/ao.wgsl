@@ -1,19 +1,23 @@
 // Screen-space ambient occlusion, screen-space contact shadows, 1-bounce SSGI,
-// and glossy floor SSR:
-// 1. `fs_ao`: half-resolution 12-tap hemisphere SSAO + 6-step depth-buffer contact
-//    shadow raymarch toward the key sun (zero bias gap under shoes/props).
-// 2. `fs_composite`: depth-aware 3x3 bilateral blur composited onto the multisampled
-//    opaque scene colour buffer before blended/water/crystal passes.
-// 3. `fs_ssgi`: half-resolution 8-tap hemisphere 1-bounce diffuse color bleed.
-// 4. `fs_ssgi_composite`: depth-aware 3x3 bilateral additive bounce composite.
-// 5. `fs_ssr`: half-resolution screen-space reflection march gated strictly to
-//    upward-facing nearby floor pixels (n.z > 0.82, dist < 38u) -> < 0.2ms.
-// 6. `fs_ssr_composite`: 3x3 bilateral soft composite onto the scene colour target.
+// and glossy floor SSR over a shared half-resolution Normal + R32Float Depth
+// G-buffer (`fs_half_gbuf`):
+// 0. `fs_half_gbuf`: reconstructs world normals ONCE at half resolution and
+//    exports single-sample R32Float depth (8× smaller than 4× MSAA depth).
+// 1. `fs_ao`: half-res 12-tap hemisphere SSAO + 6-step contact shadow march
+//    using linear clip-space stepping (zero mat4*vec4 inside loops).
+// 2. `fs_ssgi`: half-res 8-tap hemisphere 1-bounce diffuse color bleed.
+// 3. `fs_ssr`: half-res upward-floor-gated glossy SSR + rain puddle reflections.
+// 4. `fs_combined_composite`: unified full-res 5-tap diamond bilateral composite
+//    with L2-hot half-res neighbor depths & rational depth weighting.
 
 struct AoUniform {
     view_proj: mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
     eye: vec4<f32>,
+    // Exact infinite reverse-Z world-ray basis at d = 1:
+    // world_pos(uv, d) = eye + (ray_tl + uv.x * ray_dx + uv.y * ray_dy) / d
+    ray_tl: vec4<f32>,
+    ray_dx: vec4<f32>,
+    ray_dy: vec4<f32>,
     // xy: full screen size (px), zw: half-res target size (px)
     screen: vec4<f32>,
     // x: radius (world units), y: bias (world units), z: AO strength (0..1), w: fog fade end
@@ -29,24 +33,71 @@ struct RainInfo {
     params: vec4<f32>,
 };
 
+// Group 0 (`depth_layout` uses bindings 0, 1; `half_gbuf_layout` uses bindings 0, 2, 3, 4, 5)
 @group(0) @binding(0) var<uniform> ao: AoUniform;
 @group(0) @binding(1) var scene_depth: texture_depth_multisampled_2d;
 @group(0) @binding(2) var<uniform> rain_info: RainInfo;
 @group(0) @binding(3) var rain_map: texture_2d<f32>;
+@group(0) @binding(4) var half_depth: texture_2d<f32>;
+@group(0) @binding(5) var half_normal: texture_2d<f32>;
 
-// Auxiliary bindings:
+// Group 1 auxiliary bindings:
 // - `fs_ssgi` / `fs_ssr`: binding 0 = opaque_resolved, binding 1 = linear_clamp
 // - `fs_combined_composite`: binding 0 = ao_view, binding 1 = linear_clamp,
-//   binding 2 = gi_view, binding 3 = ssr_view
+//   binding 2 = gi_view, binding 3 = ssr_view, binding 4 = half_depth
 @group(1) @binding(0) var aux_tex: texture_2d<f32>;
 @group(1) @binding(1) var linear_clamp: sampler;
 @group(1) @binding(2) var gi_tex: texture_2d<f32>;
 @group(1) @binding(3) var ssr_tex: texture_2d<f32>;
+@group(1) @binding(4) var comp_half_depth: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
 };
+
+struct HalfGbufOut {
+    @location(0) normal: vec4<f32>,
+    @location(1) depth: f32,
+    @location(2) color: vec4<f32>,
+};
+
+struct AoSsgiOut {
+    @location(0) ao: f32,
+    @location(1) gi: vec4<f32>,
+};
+
+// Precomputed golden-angle hemisphere directions (cos*xy*r_mul, sin*xy*r_mul, z*r_mul, is_wide).
+// Rotating the tangent basis once per pixel by `rot` eliminates 24 trig + 18 sqrt calls per pixel.
+const SSAO_DIRS = array<vec4<f32>, 12>(
+    vec4<f32>( 0.113618,  0.000000,  0.149329, 0.0),
+    vec4<f32>(-0.290003,  0.265666,  0.516909, 1.0),
+    vec4<f32>( 0.020633, -0.235106,  0.223438, 0.0),
+    vec4<f32>( 0.497069,  0.648338,  0.773438, 1.0),
+    vec4<f32>(-0.336811, -0.059577,  0.243003, 0.0),
+    vec4<f32>( 0.998993, -0.635478,  0.841164, 1.0),
+    vec4<f32>(-0.113700,  0.422959,  0.233743, 0.0),
+    vec4<f32>(-0.698767, -1.345433,  0.809111, 1.0),
+    vec4<f32>( 0.492795,  0.179968,  0.204057, 0.0),
+    vec4<f32>(-1.678633,  0.692916,  0.706352, 1.0),
+    vec4<f32>( 0.255109, -0.545153,  0.158175, 0.0),
+    vec4<f32>( 0.623549,  1.987970,  0.547529, 1.0),
+);
+
+const SSGI_DIRS = array<vec4<f32>, 8>(
+    vec4<f32>( 0.817210,  0.000000,  1.187358,  1.441406),
+    vec4<f32>(-0.862710,  0.790313,  1.331708,  1.772656),
+    vec4<f32>( 0.156344, -1.781457,  1.652862,  2.435156),
+    vec4<f32>( 1.659165,  2.164086,  2.078774,  3.428906),
+    vec4<f32>(-3.958651, -0.700229,  2.537397,  4.753906),
+    vec4<f32>( 4.798892, -3.052663,  2.956685,  6.410156),
+    vec4<f32>(-2.008589,  7.471858,  3.264589,  8.397656),
+    vec4<f32>(-4.685765, -9.022151,  3.389063, 10.716406),
+);
+
+fn decode_half_color(e: vec3<f32>) -> vec3<f32> {
+    return e / max(vec3<f32>(1.0) - e, vec3<f32>(0.05));
+}
 
 @vertex
 fn vs_full(@builtin(vertex_index) idx: u32) -> VsOut {
@@ -64,10 +115,22 @@ fn depth_at(px: vec2<i32>) -> f32 {
     return textureLoad(scene_depth, c, 0);
 }
 
+fn half_depth_at(hpx: vec2<i32>) -> f32 {
+    let max_px = vec2<i32>(ao.screen.zw) - vec2<i32>(1, 1);
+    let c = clamp(hpx, vec2<i32>(0, 0), max_px);
+    return textureLoad(half_depth, c, 0).r;
+}
+
+fn half_depth_uv(uv: vec2<f32>) -> f32 {
+    return half_depth_at(vec2<i32>(uv * ao.screen.zw));
+}
+
+fn world_ray(uv: vec2<f32>) -> vec3<f32> {
+    return ao.ray_tl.xyz + uv.x * ao.ray_dx.xyz + uv.y * ao.ray_dy.xyz;
+}
+
 fn world_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    let h = ao.inv_view_proj * ndc;
-    return h.xyz / h.w;
+    return ao.eye.xyz + world_ray(uv) / depth;
 }
 
 fn reconstruct_normal(px: vec2<i32>, p: vec3<f32>, d: f32) -> vec3<f32> {
@@ -112,22 +175,47 @@ fn ign(px: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
 }
 
+fn load_half_normal(hpx: vec2<i32>) -> vec3<f32> {
+    return normalize(textureLoad(half_normal, hpx, 0).xyz * 2.0 - vec3<f32>(1.0));
+}
+
+// ---- Pass 0: Shared Half-Res World Normal + Depth + L2-Hot Color Pre-Pass --
 @fragment
-fn fs_ao(in: VsOut) -> @location(0) f32 {
-    let full_px = vec2<i32>(in.uv * ao.screen.xy);
+fn fs_half_gbuf(in: VsOut) -> HalfGbufOut {
+    let hpx = vec2<i32>(in.clip.xy);
+    let full_px = min(hpx * 2, vec2<i32>(ao.screen.xy) - vec2<i32>(1, 1));
+    let src_col = max(textureSampleLevel(aux_tex, linear_clamp, in.uv, 0.0).rgb, vec3<f32>(0.0));
+    let enc_col = src_col / (vec3<f32>(1.0) + src_col);
     let d = depth_at(full_px);
     if (d <= 0.0) {
-        return 1.0;
+        return HalfGbufOut(vec4<f32>(0.5, 0.5, 1.0, 0.0), 0.0, vec4<f32>(enc_col, 1.0));
+    }
+    let uv_c = (vec2<f32>(full_px) + 0.5) / ao.screen.xy;
+    let p = world_pos(uv_c, d);
+    let n = reconstruct_normal(full_px, p, d);
+    return HalfGbufOut(vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0), d, vec4<f32>(enc_col, 1.0));
+}
+
+// ---- Pass 1: Fused Half-Res SSAO + Contact Shadows + 1-Bounce Diffuse SSGI -
+@fragment
+fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
+    let hpx = vec2<i32>(in.clip.xy);
+    let d = textureLoad(half_depth, hpx, 0).r;
+    if (d <= 0.0) {
+        return AoSsgiOut(1.0, vec4<f32>(0.0));
     }
 
-    let p = world_pos((vec2<f32>(full_px) + 0.5) / ao.screen.xy, d);
-    let dist_eye = distance(p, ao.eye.xyz);
+    let full_px = min(hpx * 2, vec2<i32>(ao.screen.xy) - vec2<i32>(1, 1));
+    let ray = world_ray((vec2<f32>(full_px) + 0.5) / ao.screen.xy);
+    let offset_eye = ray / d;
+    let p = ao.eye.xyz + offset_eye;
+    let dist_eye = length(offset_eye);
     let dist_fade = 1.0 - smoothstep(ao.params.w * 0.45, ao.params.w, dist_eye);
     if (dist_fade <= 0.01) {
-        return 1.0;
+        return AoSsgiOut(1.0, vec4<f32>(0.0));
     }
 
-    let n = reconstruct_normal(full_px, p, d);
+    let n = load_half_normal(hpx);
     let up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.92);
     let t = normalize(cross(up, n));
     let b = cross(n, t);
@@ -136,81 +224,85 @@ fn fs_ao(in: VsOut) -> @location(0) f32 {
     let base_bias = ao.params.y * clamp(0.6 + dist_eye * 0.025, 0.6, 2.5);
     let jitter = ign(floor(in.clip.xy));
     let rot = jitter * 6.2831853;
+    let cr = cos(rot);
+    let sr = sin(rot);
 
-    // 1. Two-scale 12-tap hemisphere SSAO
+    // Pre-project & rotate tangent basis ONCE for both SSAO (12 taps) and SSGI (8 taps).
+    let p_clip = ao.view_proj * vec4<f32>(p, 1.0);
+    let vp_t = ao.view_proj * vec4<f32>(t, 0.0);
+    let vp_b = ao.view_proj * vec4<f32>(b, 0.0);
+    let vp_n = ao.view_proj * vec4<f32>(n, 0.0);
+    let rvp_t = vp_t * cr + vp_b * sr;
+    let rvp_b = vp_b * cr - vp_t * sr;
+
+    // 1. Two-scale 12-tap hemisphere SSAO (zero trig / zero mat4 inside loop)
     var occ = 0.0;
-    let count = 12u;
-    for (var i = 0u; i < count; i++) {
-        let wide = (i & 1u) != 0u;
+    for (var i = 0u; i < 12u; i++) {
+        let dir = SSAO_DIRS[i];
+        let wide = dir.w > 0.5;
         let radius = select(base_radius * 0.65, base_radius * 2.25, wide);
         let bias = select(base_bias, base_bias * 1.8, wide);
-        let fi = (f32(i >> 1u) + 0.5) / 6.0;
-        let r = sqrt(fi) * radius;
-        let theta = f32(i) * 2.3999632 + rot;
-        let z = mix(0.20, 0.85, 1.0 - fi);
-        let xy = sqrt(max(1.0 - z * z, 0.0));
-        let dir = t * (cos(theta) * xy) + b * (sin(theta) * xy) + n * z;
-        let sample_world = p + dir * r;
-
-        let clip = ao.view_proj * vec4<f32>(sample_world, 1.0);
+        let clip = p_clip + (rvp_t * dir.x + rvp_b * dir.y + vp_n * dir.z) * base_radius;
         if (clip.w <= 0.0) {
             continue;
         }
-        let ndc = clip.xyz / clip.w;
-        let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        let inv_w = 1.0 / clip.w;
+        let suv = vec2<f32>(clip.x * inv_w * 0.5 + 0.5, 0.5 - clip.y * inv_w * 0.5);
         if (any(suv < vec2<f32>(0.0)) || any(suv > vec2<f32>(1.0))) {
             continue;
         }
-        let sd = depth_at(vec2<i32>(suv * ao.screen.xy));
+        let sd = half_depth_uv(suv);
         if (sd <= 0.0) {
             continue;
         }
         let occluder = world_pos(suv, sd);
         let v = occluder - p;
-        let vlen = length(v);
-        if (vlen > bias && vlen < radius * 1.45) {
-            let vn = dot(v / vlen, n);
-            if (vn > 0.14) {
-                let range = 1.0 - smoothstep(radius * 0.35, radius * 1.45, vlen);
+        let v2 = dot(v, v);
+        let max_r = radius * 1.45;
+        if (v2 > bias * bias && v2 < max_r * max_r) {
+            let vdn = dot(v, n);
+            if (vdn > 0.0 && vdn * vdn > 0.0196 * v2) {
+                let vlen = sqrt(v2);
+                let vn = vdn / vlen;
+                let range = 1.0 - smoothstep(radius * 0.35, max_r, vlen);
                 let scale_w = select(1.15, 0.85, wide);
                 occ += clamp((vn - 0.14) / 0.86, 0.0, 1.0) * range * scale_w;
             }
         }
     }
-    let ao_vis = 1.0 - clamp(occ / f32(count) * 2.45, 0.0, 1.0) * dist_fade;
+    let ao_vis = 1.0 - clamp(occ * (2.45 / 12.0), 0.0, 1.0) * dist_fade;
 
     // 2. Screen-Space Contact Shadows: short 6-step raymarch toward the key sun
-    //    for nearby sun-facing pixels (< 36u), eliminating shadow-map bias gaps
-    //    beneath Rayman's shoes, gems, pillars, and small props.
     var contact_occ = 0.0;
     let sun_l = ao.sun_dir.xyz;
     let cs_strength = ao.sun_dir.w;
-    if (cs_strength > 0.01 && dist_eye < 36.0 && dot(n, sun_l) > 0.08) {
-        let cs_fade = (1.0 - smoothstep(22.0, 36.0, dist_eye)) * smoothstep(0.08, 0.28, dot(n, sun_l));
+    let ndl_sun = dot(n, sun_l);
+    if (cs_strength > 0.01 && dist_eye < 36.0 && ndl_sun > 0.08) {
+        let cs_fade = (1.0 - smoothstep(22.0, 36.0, dist_eye)) * smoothstep(0.08, 0.28, ndl_sun);
         let max_len = clamp(0.85 + dist_eye * 0.016, 0.85, 1.65);
         let step_len = max_len / 6.0;
-        let origin = p + n * (0.04 + dist_eye * 0.002);
+        let origin_off = offset_eye + n * (0.04 + dist_eye * 0.002);
+        let orig_clip = p_clip + vp_n * (0.04 + dist_eye * 0.002);
+        let sun_clip = ao.view_proj * vec4<f32>(sun_l, 0.0);
         for (var s = 0u; s < 6u; s++) {
             let march_d = (f32(s) + 0.35 + jitter * 0.65) * step_len;
-            let ray_p = origin + sun_l * march_d;
-            let clip = ao.view_proj * vec4<f32>(ray_p, 1.0);
+            let clip = orig_clip + sun_clip * march_d;
             if (clip.w <= 0.0) {
                 break;
             }
-            let ndc = clip.xyz / clip.w;
-            let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            let inv_w = 1.0 / clip.w;
+            let ndc_z = clip.z * inv_w;
+            let suv = vec2<f32>(clip.x * inv_w * 0.5 + 0.5, 0.5 - clip.y * inv_w * 0.5);
             if (any(suv < vec2<f32>(0.0)) || any(suv > vec2<f32>(1.0))) {
                 break;
             }
-            let sd = depth_at(vec2<i32>(suv * ao.screen.xy));
+            let sd = half_depth_uv(suv);
             if (sd <= 0.0) {
                 continue;
             }
-            // Reversed-Z: sd > ndc.z means scene geometry is closer to camera than the ray sample
-            if (sd > ndc.z) {
-                let occ_p = world_pos(suv, sd);
-                let ray_dist = distance(ray_p, ao.eye.xyz);
-                let occ_dist = distance(occ_p, ao.eye.xyz);
+            if (sd > ndc_z) {
+                let ray_dist = length(origin_off + sun_l * march_d);
+                let occ_dist = length(world_ray(suv)) / sd;
                 let thickness = ray_dist - occ_dist;
                 if (thickness > 0.03 && thickness < 0.65) {
                     let hit_w = (1.0 - f32(s) / 6.5) * (1.0 - smoothstep(0.32, 0.65, thickness));
@@ -221,157 +313,63 @@ fn fs_ao(in: VsOut) -> @location(0) f32 {
         }
         contact_occ *= cs_strength * cs_fade;
     }
+    let ao_out = clamp(ao_vis * (1.0 - contact_occ * 0.45), 0.0, 1.0);
 
-    return clamp(ao_vis * (1.0 - contact_occ * 0.45), 0.0, 1.0);
-}
-
-@fragment
-fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
-    let px = vec2<i32>(in.clip.xy);
-    let d0 = depth_at(px);
-    if (d0 <= 0.0) {
-        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    }
-
-    let texel = 1.0 / ao.screen.zw;
-    var sum = 0.0;
-    var wsum = 0.0;
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-            let off = vec2<f32>(f32(dx), f32(dy));
-            let suv = clamp(in.uv + off * texel, vec2<f32>(0.001), vec2<f32>(0.999));
-            let sample_ao = textureSampleLevel(aux_tex, linear_clamp, suv, 0.0).r;
-            let sd = depth_at(px + vec2<i32>(dx * 2, dy * 2));
-            let dz = abs(sd - d0) / max(d0, 1e-4);
-            let spatial = select(1.0, 0.65, dx != 0 || dy != 0);
-            let w = spatial * exp(-dz * 22.0);
-            sum += sample_ao * w;
-            wsum += w;
-        }
-    }
-    let smooth_ao = sum / max(wsum, 1e-4);
-    let dark = clamp((1.0 - smooth_ao) * ao.params.z, 0.0, 0.72);
-    return vec4<f32>(0.0, 0.0, 0.0, dark);
-}
-
-// ---- 1-Bounce Screen-Space Global Illumination (Half-Resolution) -----------
-// 8-tap golden-angle hemisphere bounce gather reading `opaque_resolved` (`aux_tex`)
-// and `scene_depth`. Transfers subtle indirect color bleed from sunlit meadows,
-// colored carpets, lava, emerald acid, and glowing crystals onto nearby walls,
-// floors, and characters while preserving deep shadow contrast.
-
-@fragment
-fn fs_ssgi(in: VsOut) -> @location(0) vec4<f32> {
-    let full_px = vec2<i32>(in.uv * ao.screen.xy);
-    let d = depth_at(full_px);
-    if (d <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-
-    let p = world_pos((vec2<f32>(full_px) + 0.5) / ao.screen.xy, d);
-    let dist_eye = distance(p, ao.eye.xyz);
-    let dist_fade = 1.0 - smoothstep(46.0, 86.0, dist_eye);
-    if (dist_fade <= 0.01) {
-        return vec4<f32>(0.0);
-    }
-
-    let self_col = textureSampleLevel(aux_tex, linear_clamp, in.uv, 0.0).rgb;
-    let self_luma = dot(self_col, vec3<f32>(0.2126, 0.7152, 0.0722));
-    // Keep pitch-black caves dark and avoid blowing out already-bright sunlit peaks
-    let dark_gate = smoothstep(0.012, 0.14, self_luma);
-    if (dark_gate <= 0.01) {
-        return vec4<f32>(0.0);
-    }
-    let headroom = 1.0 - smoothstep(0.60, 1.65, self_luma) * 0.62;
-    let max_c = max(self_col.r, max(self_col.g, self_col.b));
-    let recv_tint = clamp(self_col / max(max_c, 0.16), vec3<f32>(0.22), vec3<f32>(1.0));
-    let recv_albedo = mix(vec3<f32>(0.78), recv_tint, 0.62) * dark_gate * headroom;
-
-    let n = reconstruct_normal(full_px, p, d);
-    let up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.92);
-    let t = normalize(cross(up, n));
-    let b = cross(n, t);
-
-    let rot = ign(floor(in.clip.xy)) * 6.2831853;
-    let dist_scale = clamp(0.65 + dist_eye * 0.024, 0.65, 1.85);
+    // 3. 1-Bounce Diffuse SSGI (reuses `p`, `n`, `p_clip`, `rvp_t`, `rvp_b`, `vp_n`, and L2-hot `half_color`)
     var gi = vec3<f32>(0.0);
-    let taps = 8u;
-    for (var i = 0u; i < taps; i++) {
-        let fi = (f32(i) + 0.5) / f32(taps);
-        let radius = mix(1.4, 12.0, fi * fi) * dist_scale;
-        let theta = f32(i) * 2.3999632 + rot;
-        let z = mix(0.28, 0.86, 1.0 - fi);
-        let xy = sqrt(max(1.0 - z * z, 0.0));
-        let dir = t * (cos(theta) * xy) + b * (sin(theta) * xy) + n * z;
-        let sample_world = p + dir * radius;
-
-        let clip = ao.view_proj * vec4<f32>(sample_world, 1.0);
-        if (clip.w <= 0.0) {
-            continue;
-        }
-        let ndc = clip.xyz / clip.w;
-        let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        if (any(suv < vec2<f32>(0.005)) || any(suv > vec2<f32>(0.995))) {
-            continue;
-        }
-        let sd = depth_at(vec2<i32>(suv * ao.screen.xy));
-        if (sd <= 0.0) {
-            continue;
-        }
-        let sender = world_pos(suv, sd);
-        let v = sender - p;
-        let vlen = length(v);
-        let max_range = radius * 1.85;
-        if (vlen > 0.30 && vlen < max_range) {
-            let cos_r = dot(v / vlen, n);
-            if (cos_r > 0.08) {
-                let att = (1.0 - smoothstep(radius * 0.35, max_range, vlen)) / (1.0 + vlen * 0.22);
-                let raw_rad = textureSampleLevel(aux_tex, linear_clamp, suv, 0.0).rgb;
-                // Compress extreme HDR fireflies so indirect bounce never shimmers
-                let rad = raw_rad / (vec3<f32>(1.0) + max(raw_rad - vec3<f32>(1.15), vec3<f32>(0.0)) * 0.8);
-                // Mild chroma boost so colored grass/carpet/lava/crystal bounce reads clearly
-                let rl = dot(rad, vec3<f32>(0.2126, 0.7152, 0.0722));
-                let bounce = max(mix(vec3<f32>(rl), rad, 1.30), vec3<f32>(0.0));
-                gi += bounce * cos_r * att;
+    let gi_fade = 1.0 - smoothstep(46.0, 86.0, dist_eye);
+    if (gi_fade > 0.01) {
+        let self_col = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, in.uv, 0.0).rgb);
+        let self_luma = dot(self_col, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let dark_gate = smoothstep(0.012, 0.14, self_luma);
+        if (dark_gate > 0.01) {
+            let headroom = 1.0 - smoothstep(0.60, 1.65, self_luma) * 0.62;
+            let max_c = max(self_col.r, max(self_col.g, self_col.b));
+            let recv_tint = clamp(self_col / max(max_c, 0.16), vec3<f32>(0.22), vec3<f32>(1.0));
+            let recv_albedo = mix(vec3<f32>(0.78), recv_tint, 0.62) * dark_gate * headroom;
+            let dist_scale = clamp(0.65 + dist_eye * 0.024, 0.65, 1.85);
+            for (var i = 0u; i < 8u; i++) {
+                let dir = SSGI_DIRS[i];
+                let clip = p_clip + (rvp_t * dir.x + rvp_b * dir.y + vp_n * dir.z) * dist_scale;
+                if (clip.w <= 0.0) {
+                    continue;
+                }
+                let inv_w = 1.0 / clip.w;
+                let suv = vec2<f32>(clip.x * inv_w * 0.5 + 0.5, 0.5 - clip.y * inv_w * 0.5);
+                if (any(suv < vec2<f32>(0.005)) || any(suv > vec2<f32>(0.995))) {
+                    continue;
+                }
+                let sd = half_depth_uv(suv);
+                if (sd <= 0.0) {
+                    continue;
+                }
+                let sender = world_pos(suv, sd);
+                let v = sender - p;
+                let v2 = dot(v, v);
+                let radius = dir.w * dist_scale;
+                let max_range = radius * 1.85;
+                if (v2 > 0.09 && v2 < max_range * max_range) {
+                    let vdn = dot(v, n);
+                    if (vdn > 0.0 && vdn * vdn > 0.0064 * v2) {
+                        let vlen = sqrt(v2);
+                        let cos_r = vdn / vlen;
+                        let att = (1.0 - smoothstep(radius * 0.35, max_range, vlen)) / (1.0 + vlen * 0.22);
+                        let raw_rad = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, suv, 0.0).rgb);
+                        let rad = raw_rad / (vec3<f32>(1.0) + max(raw_rad - vec3<f32>(1.15), vec3<f32>(0.0)) * 0.8);
+                        let rl = dot(rad, vec3<f32>(0.2126, 0.7152, 0.0722));
+                        let bounce = max(mix(vec3<f32>(rl), rad, 1.30), vec3<f32>(0.0));
+                        gi += bounce * cos_r * att;
+                    }
+                }
             }
+            gi = (gi * (0.56 / 8.0)) * recv_albedo * gi_fade;
+            gi = gi / (vec3<f32>(1.0) + gi * 0.90);
         }
     }
-
-    gi = (gi / f32(taps)) * recv_albedo * 0.56 * dist_fade;
-    gi = gi / (vec3<f32>(1.0) + gi * 0.90);
-    return vec4<f32>(gi, 1.0);
+    return AoSsgiOut(ao_out, vec4<f32>(clamp(gi * 0.5, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
 }
 
-@fragment
-fn fs_ssgi_composite(in: VsOut) -> @location(0) vec4<f32> {
-    let px = vec2<i32>(in.clip.xy);
-    let d0 = depth_at(px);
-    if (d0 <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    // Slightly wider 1.45-texel depth-aware bilateral blur smooths out half-res IGN taps cleanly
-    let texel = 1.45 / ao.screen.zw;
-    var sum = vec3<f32>(0.0);
-    var wsum = 0.0;
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-            let off = vec2<f32>(f32(dx), f32(dy));
-            let suv = clamp(in.uv + off * texel, vec2<f32>(0.001), vec2<f32>(0.999));
-            let s = textureSampleLevel(aux_tex, linear_clamp, suv, 0.0).rgb;
-            let sd = depth_at(px + vec2<i32>(dx * 3, dy * 3));
-            let dz = abs(sd - d0) / max(d0, 1e-4);
-            let spatial = select(1.0, 0.70, dx != 0 || dy != 0);
-            let w = spatial * exp(-dz * 18.0);
-            sum += s * w;
-            wsum += w;
-        }
-    }
-    return vec4<f32>(sum / max(wsum, 1e-4), 1.0);
-}
-
-// ---- Glossy Floor & Rain-Puddle Screen-Space Reflections (Half-Resolution) --
-// Strictly gated to upward-facing floor pixels (`n.z > 0.82`) within 38 units
-// so walls, ceilings, characters, and sky exit immediately with zero raymarch cost.
+// ---- Pass 3: Glossy Floor & Rain-Puddle SSR (Half-Resolution) --------------
 
 fn ao_pcg(v: u32) -> u32 {
     let s = v * 747796405u + 2891336453u;
@@ -405,16 +403,20 @@ fn ao_sky_z_at(xy: vec2<f32>) -> f32 {
     return textureLoad(rain_map, px, 0).r;
 }
 
-fn ao_puddle_mask(p: vec3<f32>, moss_mask: f32) -> f32 {
-    if (rain_info.params.y <= 0.005 || moss_mask > 0.95) {
+fn ao_puddle_mask(p: vec3<f32>, moss_mask: f32, floor_luma: f32) -> f32 {
+    if (rain_info.params.y <= 0.005 || moss_mask > 0.95 || floor_luma < 0.015) {
         return 0.0;
     }
-    let e0 = 1.0 - smoothstep(0.38, 1.35, ao_sky_z_at(p.xy) - p.z);
+    let z0 = ao_sky_z_at(p.xy);
+    if (z0 < -5.0e5) {
+        return 0.0;
+    }
+    let e0 = 1.0 - smoothstep(0.38, 1.35, z0 - p.z);
     let e1 = 1.0 - smoothstep(0.38, 1.35, ao_sky_z_at(p.xy + vec2<f32>(0.65, 0.0)) - p.z);
     let e2 = 1.0 - smoothstep(0.38, 1.35, ao_sky_z_at(p.xy - vec2<f32>(0.65, 0.0)) - p.z);
     let e3 = 1.0 - smoothstep(0.38, 1.35, ao_sky_z_at(p.xy + vec2<f32>(0.0, 0.65)) - p.z);
     let e4 = 1.0 - smoothstep(0.38, 1.35, ao_sky_z_at(p.xy - vec2<f32>(0.0, 0.65)) - p.z);
-    let sky_exp = e0 * 0.40 + (e1 + e2 + e3 + e4) * 0.15;
+    let sky_exp = (e0 * 0.40 + (e1 + e2 + e3 + e4) * 0.15) * smoothstep(0.015, 0.075, floor_luma);
     if (sky_exp <= 0.02) {
         return 0.0;
     }
@@ -437,33 +439,33 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
     if (base_strength <= 0.01 && rain_info.params.y <= 0.01) {
         return vec4<f32>(0.0);
     }
-    let full_px = vec2<i32>(in.uv * ao.screen.xy);
-    let d = depth_at(full_px);
+    let hpx = vec2<i32>(in.clip.xy);
+    let d = textureLoad(half_depth, hpx, 0).r;
     if (d <= 0.0) {
         return vec4<f32>(0.0);
     }
-    let p = world_pos((vec2<f32>(full_px) + 0.5) / ao.screen.xy, d);
-    let to_eye = ao.eye.xyz - p;
-    let dist_eye = length(to_eye);
-    if (dist_eye > 38.0 || dist_eye < 0.4) {
-        return vec4<f32>(0.0);
-    }
-    let n = reconstruct_normal(full_px, p, d);
-    // Only glossy upward-facing floors (stone, marble, tiles, wet banks, ice, puddles)
+    let n = load_half_normal(hpx);
+    // Early-out walls, ceilings, and characters before computing world pos or puddle noise
     if (n.z < 0.82) {
         return vec4<f32>(0.0);
     }
-    let view = to_eye / dist_eye;
+    let full_px = min(hpx * 2, vec2<i32>(ao.screen.xy) - vec2<i32>(1, 1));
+    let offset_eye = world_ray((vec2<f32>(full_px) + 0.5) / ao.screen.xy) / d;
+    let dist_eye = length(offset_eye);
+    if (dist_eye > 38.0 || dist_eye < 0.4) {
+        return vec4<f32>(0.0);
+    }
+    let p = ao.eye.xyz + offset_eye;
+    let view = -offset_eye / dist_eye;
     let ndv = clamp(dot(n, view), 0.0, 1.0);
-    // Suppress floor SSR on green moss / grass pixels so organic turf stays matte.
-    let floor_col = textureSampleLevel(aux_tex, linear_clamp, in.uv, 0.0).rgb;
+    let floor_col = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, in.uv, 0.0).rgb);
     let moss_excess = floor_col.g - max(floor_col.r * 0.96, floor_col.b * 0.94);
     let moss_mask = smoothstep(0.015, 0.085, moss_excess) * smoothstep(0.10, 0.28, floor_col.g);
-    let puddle = ao_puddle_mask(p, moss_mask);
+    let floor_luma = dot(floor_col, vec3<f32>(0.299, 0.587, 0.114));
+    let puddle = ao_puddle_mask(p, moss_mask, floor_luma);
     if (ndv > 0.88 && puddle < 0.10) {
         return vec4<f32>(0.0);
     }
-    // Boost glossiness automatically in the capillary wet zone right next to waterlines & rain puddles
     var eff_strength = base_strength;
     if (ao.ssr.z > 0.5) {
         let above_w = p.z - ao.ssr.y;
@@ -484,46 +486,48 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
     let jitter = ign(floor(in.clip.xy));
     let max_ray = clamp(12.0 + dist_eye * 0.35, 12.0, 24.0);
     let origin = p + n * 0.06;
+    let orig_clip = ao.view_proj * vec4<f32>(origin, 1.0);
+    let refl_clip = ao.view_proj * vec4<f32>(refl, 0.0);
     var hit_uv = vec2<f32>(0.0);
     var hit_t = 0.0;
     var found = false;
     var prev_t = 0.0;
 
-    // 12 accelerating raymarch steps + 3 binary refinement steps
+    // 12 accelerating raymarch steps + 3 binary refinement steps (zero mat4 multiplies inside loops)
     for (var i = 1u; i <= 12u; i++) {
         let frac = (f32(i) - 0.5 + jitter * 0.5) / 12.0;
         let t = max_ray * frac * frac;
-        let ray_p = origin + refl * t;
-        let clip = ao.view_proj * vec4<f32>(ray_p, 1.0);
+        let clip = orig_clip + refl_clip * t;
         if (clip.w <= 0.0) {
             break;
         }
-        let ndc = clip.xyz / clip.w;
-        let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        let inv_w = 1.0 / clip.w;
+        let ndc_z = clip.z * inv_w;
+        let suv = vec2<f32>(clip.x * inv_w * 0.5 + 0.5, 0.5 - clip.y * inv_w * 0.5);
         if (any(suv < vec2<f32>(0.005)) || any(suv > vec2<f32>(0.995))) {
             break;
         }
-        let sd = depth_at(vec2<i32>(suv * ao.screen.xy));
+        let sd = half_depth_uv(suv);
         if (sd <= 0.0) {
             prev_t = t;
             continue;
         }
-        if (sd > ndc.z) {
-            let occ_p = world_pos(suv, sd);
-            let thick = distance(ray_p, ao.eye.xyz) - distance(occ_p, ao.eye.xyz);
+        if (sd > ndc_z) {
+            let ray_dist = length(offset_eye + n * 0.06 + refl * t);
+            let occ_dist = length(world_ray(suv)) / sd;
+            let thick = ray_dist - occ_dist;
             if (thick > 0.0 && thick < 1.35 + t * 0.14) {
-                // Binary search refinement between prev_t and t
                 var lo = prev_t;
                 var hi = t;
                 var best_uv = suv;
                 for (var b = 0u; b < 3u; b++) {
                     let mid = 0.5 * (lo + hi);
-                    let mp = origin + refl * mid;
-                    let mc = ao.view_proj * vec4<f32>(mp, 1.0);
-                    let mndc = mc.xyz / max(mc.w, 1e-5);
-                    let muv = vec2<f32>(mndc.x * 0.5 + 0.5, 0.5 - mndc.y * 0.5);
-                    let msd = depth_at(vec2<i32>(muv * ao.screen.xy));
-                    if (msd > mndc.z) {
+                    let mc = orig_clip + refl_clip * mid;
+                    let m_inv_w = 1.0 / max(mc.w, 1e-5);
+                    let mndc_z = mc.z * m_inv_w;
+                    let muv = vec2<f32>(mc.x * m_inv_w * 0.5 + 0.5, 0.5 - mc.y * m_inv_w * 0.5);
+                    let msd = half_depth_uv(muv);
+                    if (msd > mndc_z) {
                         hi = mid;
                         best_uv = muv;
                     } else {
@@ -542,7 +546,7 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let hit_col = textureSampleLevel(aux_tex, linear_clamp, hit_uv, 0.0).rgb;
+    let hit_col = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, hit_uv, 0.0).rgb);
     let edge = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
     let edge_fade = smoothstep(0.01, 0.14, edge);
     let ray_fade = 1.0 - smoothstep(max_ray * 0.45, max_ray, hit_t);
@@ -551,16 +555,11 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
     let floor_mask = smoothstep(0.82, 0.94, n.z);
     let max_alpha = mix(0.44, 0.66, puddle);
     let alpha = clamp(eff_strength * fresnel * edge_fade * ray_fade * dist_fade * floor_mask * mix(0.72, 1.05, puddle), 0.0, max_alpha);
-    // Clamp fireflies so HDR blooms stay smooth and satin-glossy
     let safe_col = hit_col / (vec3<f32>(1.0) + max(hit_col - vec3<f32>(1.8), vec3<f32>(0.0)) * 0.5);
     return vec4<f32>(safe_col * alpha, alpha);
 }
 
-// ---- Unified Full-Res Bilateral Composite (AO + SSGI + SSR in 1 pass) -------
-// Replaces 3 separate full-res 4× MSAA Rgba16Float passes (27 depth loads + 3
-// framebuffer round-trips) with ONE single pass and a shared 5-tap depth-aware
-// diamond bilateral filter (5 depth loads total -> ~3× faster).
-// Premultiplied blend: dst * (1 - dark) * (1 - ssr.a) + gi + ssr.rgb.
+// ---- Pass 4: Unified Full-Res Bilateral Composite (AO + SSGI + SSR) --------
 @fragment
 fn fs_combined_composite(in: VsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.clip.xy);
@@ -571,31 +570,31 @@ fn fs_combined_composite(in: VsOut) -> @location(0) vec4<f32> {
 
     let texel = 1.15 / ao.screen.zw;
     let use_ssr = ao.ssr.x > 0.01;
-    let offs = array<vec2<f32>, 5>(
-        vec2<f32>( 0.0,  0.0),
+    let hpx = px >> vec2<u32>(1u, 1u);
+    let max_hpx = vec2<i32>(ao.screen.zw) - vec2<i32>(1, 1);
+    let offs = array<vec2<f32>, 4>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>( 1.0, -1.0),
         vec2<f32>(-1.0,  1.0),
         vec2<f32>( 1.0,  1.0),
     );
-    let d_offs = array<vec2<i32>, 5>(
-        vec2<i32>( 0,  0),
-        vec2<i32>(-2, -2),
-        vec2<i32>( 2, -2),
-        vec2<i32>(-2,  2),
-        vec2<i32>( 2,  2),
+    let h_offs = array<vec2<i32>, 4>(
+        vec2<i32>(-1, -1),
+        vec2<i32>( 1, -1),
+        vec2<i32>(-1,  1),
+        vec2<i32>( 1,  1),
     );
 
-    var ao_sum = 0.0;
-    var gi_sum = vec3<f32>(0.0);
-    var ssr_sum = vec4<f32>(0.0);
-    var wsum = 0.0;
-    for (var i = 0; i < 5; i = i + 1) {
+    let inv_d0 = 1.0 / max(d0, 1e-4);
+    var ao_sum = textureSampleLevel(aux_tex, linear_clamp, in.uv, 0.0).r;
+    var gi_sum = textureSampleLevel(gi_tex, linear_clamp, in.uv, 0.0).rgb;
+    var ssr_sum = select(vec4<f32>(0.0), textureSampleLevel(ssr_tex, linear_clamp, in.uv, 0.0), use_ssr);
+    var wsum = 1.0;
+    for (var i = 0; i < 4; i = i + 1) {
         let suv = clamp(in.uv + offs[i] * texel, vec2<f32>(0.001), vec2<f32>(0.999));
-        let sd = select(depth_at(px + d_offs[i]), d0, i == 0);
-        let dz = abs(sd - d0) / max(d0, 1e-4);
-        let spatial = select(0.72, 1.0, i == 0);
-        let w = spatial * exp(-dz * 20.0);
+        let sd = textureLoad(comp_half_depth, clamp(hpx + h_offs[i], vec2<i32>(0), max_hpx), 0).r;
+        let dz = abs(sd - d0) * inv_d0;
+        let w = 0.72 / (1.0 + dz * dz * 360.0);
         ao_sum += textureSampleLevel(aux_tex, linear_clamp, suv, 0.0).r * w;
         gi_sum += textureSampleLevel(gi_tex, linear_clamp, suv, 0.0).rgb * w;
         if (use_ssr) {
@@ -603,9 +602,9 @@ fn fs_combined_composite(in: VsOut) -> @location(0) vec4<f32> {
         }
         wsum += w;
     }
-    let inv_w = 1.0 / max(wsum, 1e-4);
+    let inv_w = 1.0 / wsum;
     let smooth_ao = ao_sum * inv_w;
-    let smooth_gi = gi_sum * inv_w;
+    let smooth_gi = gi_sum * (inv_w * 2.0);
     let smooth_ssr = ssr_sum * inv_w;
 
     let dark = clamp((1.0 - smooth_ao) * ao.params.z, 0.0, 0.72);

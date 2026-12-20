@@ -21,16 +21,17 @@ use r3_data::level::{Level, TextureInfo};
 use r3_sim::collide::{CollisionWorld, Surface};
 use r3_sim::{ActorId, World};
 
-use super::camera::FlyCamera;
-use super::characters::{CharacterRuntime, CharacterSceneData};
+use super::camera::{FlyCamera, Frustum};
+use super::characters::{CharacterPoseScratch, CharacterRuntime, CharacterSceneData, PosedDraw};
 use super::cloth::{self, Cloth};
 use super::deform::{DeformStamp, MAX_STAMPS};
-use super::environment::{Environment, Fog};
+use super::environment::{Environment, Fog, VisibleSectors};
 use super::godrays::GodRayPreset;
 use super::light_pass::SceneLights;
 use super::lights::LevelLights;
 use super::particles::ParticlePreset;
 use super::shells::ShellDraw;
+use super::tessellate::TessInputTri;
 use crate::modern::{
     BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, GlassLook, GoldLook, LiquidGlassLook, ModernLook, ModernMaterials, ShellLook, SurfaceLook,
     WaterLook,
@@ -2342,6 +2343,32 @@ pub struct LevelScene {
     has_deform: bool,
     /// True if this level includes cathedral/mansion stained-glass textures (`vitrail`).
     has_stained_glass: bool,
+    /// True if any material in this level uses `ModernLook::LiquidGlass`.
+    has_liquid_glass: bool,
+    /// Cached static water/mirror/SSR flags & draw index lists (rebuilt on `rebuild_materials`).
+    has_water_draws: bool,
+    has_real_water_draws: bool,
+    any_solid_mirror_draws: bool,
+    cached_ssr_strength: f32,
+    water_planes_cache: Vec<([f32; 4], f32)>,
+    water_volume_draws: Vec<usize>,
+    reflection_plane_draws: Vec<usize>,
+    lava_draws: Vec<usize>,
+    /// Pre-filtered & sorted `(draw_idx, is_foliage)` static world shadow casters.
+    world_shadow_casters: Vec<(usize, bool)>,
+    /// Bumped whenever any script-controlled static mover updates its transform.
+    mover_version: u64,
+    /// Reusable per-frame CPU scratch buffers (eliminates hundreds of Vec/HashMap allocs/frame).
+    pose_scratch: CharacterPoseScratch,
+    scratch_verts: Vec<Vertex>,
+    scratch_posed: Vec<PosedDraw>,
+    scratch_tess_tris: Vec<TessInputTri>,
+    scratch_tess_draws: Vec<PosedDraw>,
+    scratch_cheap_rts: Vec<CharacterRuntime>,
+    scratch_slosh: HashMap<usize, ([f32; 2], f32)>,
+    scratch_vis: VisibleSectors,
+    scratch_subs: Vec<(u16, f32, f32)>,
+    scratch_mover_verts: Vec<Vertex>,
     /// The characters follow their scripts (a setting).
     ai_on: bool,
     /// `draws` holds the level's draws first, then this frame's characters.
@@ -2432,20 +2459,30 @@ impl Mover {
     /// Places the object's vertices (and its draws' bounds) where its place
     /// and visibility say, and writes them to the buffer. Hidden objects are
     /// squeezed to a point, which nothing draws.
-    fn place(&mut self, queue: &wgpu::Queue, buffer: &wgpu::Buffer, draws: &mut [GpuDraw], delta: Mat4, visible: bool, bird_time: Option<f32>, modern: bool) {
+    fn place(
+        &mut self,
+        queue: &wgpu::Queue,
+        buffer: &wgpu::Buffer,
+        draws: &mut [GpuDraw],
+        delta: Mat4,
+        visible: bool,
+        bird_time: Option<f32>,
+        modern: bool,
+        scratch: &mut Vec<Vertex>,
+    ) {
         for part in &self.parts {
             let show = visible && !(modern && (part.is_cauldron_legacy || part.is_flame));
             let (dst_range, src_rest) = match (&part.modern, modern) {
                 (Some((m_range, m_rest)), true) => (m_range, m_rest.as_slice()),
                 _ => (&part.vertices, part.rest.as_slice()),
             };
-            let mut moved = moved_vertices(src_rest, delta, show);
+            moved_vertices_into(src_rest, delta, show, scratch);
             if show && part.is_bird {
                 if let Some(time) = bird_time {
-                    flap_bird_vertices(&mut moved, self.spo, time);
+                    flap_bird_vertices(scratch, self.spo, time);
                 }
             }
-            queue.write_buffer(buffer, dst_range.start as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&moved));
+            queue.write_buffer(buffer, dst_range.start as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(scratch));
             // the box that holds the moved box
             let corners = (0..8).map(|k| delta.transform_point3(Vec3::select(glam::BVec3::new(k & 1 != 0, k & 2 != 0, k & 4 != 0), part.hi, part.lo)));
             let (lo, hi) = corners.fold((Vec3::MAX, Vec3::MIN), |(lo, hi), c| (lo.min(c), hi.max(c)));
@@ -2551,25 +2588,32 @@ fn flap_bird_vertices(verts: &mut [Vertex], flock_seed: usize, time: f32) {
 }
 
 /// The vertices of an object after it moved by `delta`; hidden, all of them are one point.
+#[cfg(test)]
 fn moved_vertices(rest: &[Vertex], delta: Mat4, visible: bool) -> Vec<Vertex> {
+    let mut out = Vec::with_capacity(rest.len());
+    moved_vertices_into(rest, delta, visible, &mut out);
+    out
+}
+
+fn moved_vertices_into(rest: &[Vertex], delta: Mat4, visible: bool, out: &mut Vec<Vertex>) {
+    out.clear();
+    out.reserve(rest.len());
     let centre = rest.first().map_or([0.0; 3], |v| v.position);
     let nmat = glam::Mat3::from_mat4(delta).inverse().transpose();
-    rest.iter()
-        .map(|v| {
-            let mut v = *v;
-            if visible {
-                v.position = delta.transform_point3(Vec3::from(v.position)).into();
-                let n = Vec3::from(v.normal);
-                if n.length_squared() > 1e-8 {
-                    let wn = nmat * n;
-                    v.normal = if wn.length_squared() > 1e-8 { wn.normalize().into() } else { [0.0; 3] };
-                }
-            } else {
-                v.position = centre;
+    for v in rest {
+        let mut v = *v;
+        if visible {
+            v.position = delta.transform_point3(Vec3::from(v.position)).into();
+            let n = Vec3::from(v.normal);
+            if n.length_squared() > 1e-8 {
+                let wn = nmat * n;
+                v.normal = if wn.length_squared() > 1e-8 { wn.normalize().into() } else { [0.0; 3] };
             }
-            v
-        })
-        .collect()
+        } else {
+            v.position = centre;
+        }
+        out.push(v);
+    }
 }
 
 struct ClothRuntime {
@@ -2592,6 +2636,7 @@ struct BoilingRuntime {
     /// triangle normals average seamlessly across shared corners.
     group_of: Vec<usize>,
     group_count: usize,
+    norm_accum: Vec<Vec3>,
     at_rest: bool,
 }
 
@@ -2917,6 +2962,7 @@ fn build_boiling_runtime(surface: &BoilingSurfaceData, all_vertices: &[Vertex]) 
         radius: surface.radius,
         group_of,
         group_count,
+        norm_accum: vec![Vec3::ZERO; group_count],
         at_rest: true,
     }
 }
@@ -2938,6 +2984,7 @@ fn animate_boiling_surface(
     radius: f32,
     group_of: &[usize],
     group_count: usize,
+    accum: &mut Vec<Vec3>,
     time: f32,
 ) {
     let inv_r = 1.0 / radius.max(1e-4);
@@ -2997,7 +3044,8 @@ fn animate_boiling_surface(
 
     // Recompute smooth area-weighted shared-vertex normals so glossy reflections & highlights
     // roll cleanly across every 3D wave, rising boil dome, and expanding ripple ring.
-    let mut accum = vec![Vec3::ZERO; group_count];
+    accum.resize(group_count, Vec3::ZERO);
+    accum.fill(Vec3::ZERO);
     for tri in (0..live.len()).step_by(3) {
         if tri + 2 >= live.len() {
             break;
@@ -3057,6 +3105,23 @@ impl LevelScene {
                 && data.materials[d.material].surface().is_some_and(|s| s.deform > 0.01)
         });
         let has_stained_glass = data.textures.iter().any(|t| t.path.contains("vitrail"));
+        let has_liquid_glass = data.materials.iter().any(|m| m.liquid_glass().is_some());
+        let cached_ssr_strength = {
+            let has = |keys: &[&str]| {
+                data.materials.iter().any(|m| {
+                    m.layers
+                        .first()
+                        .is_some_and(|l| keys.iter().any(|k| data.textures[l.texture].path.contains(k)))
+                })
+            };
+            if has(&["mo_ice", "lep_glace", "con_sol", "con_floor", "raz_sol", "raz_floor"]) {
+                0.46
+            } else if has(&["kna_", "mar_", "fac_", "tow_"]) {
+                0.28
+            } else {
+                0.14
+            }
+        };
         data.vertices = Vec::new();
         let textures = data
             .textures
@@ -3143,6 +3208,27 @@ impl LevelScene {
             scatter_batches,
             has_deform,
             has_stained_glass,
+            has_liquid_glass,
+            has_water_draws: false,
+            has_real_water_draws: false,
+            any_solid_mirror_draws: false,
+            cached_ssr_strength,
+            water_planes_cache: Vec::new(),
+            water_volume_draws: Vec::new(),
+            reflection_plane_draws: Vec::new(),
+            lava_draws: Vec::new(),
+            world_shadow_casters: Vec::new(),
+            mover_version: 0,
+            pose_scratch: CharacterPoseScratch::default(),
+            scratch_verts: Vec::new(),
+            scratch_posed: Vec::new(),
+            scratch_tess_tris: Vec::new(),
+            scratch_tess_draws: Vec::new(),
+            scratch_cheap_rts: Vec::new(),
+            scratch_slosh: HashMap::new(),
+            scratch_vis: VisibleSectors::default(),
+            scratch_subs: Vec::new(),
+            scratch_mover_verts: Vec::new(),
             ai_on: true,
             static_draws: 0,
             lights,
@@ -3202,12 +3288,26 @@ impl LevelScene {
     fn update_movers(&mut self, queue: &wgpu::Queue) {
         let Some(world) = self.world.as_ref() else { return };
         let bird_time = self.modern.then_some(self.elapsed);
+        let mut any_moved = false;
         for m in &mut self.movers {
             let spo = &world.spos[m.spo];
             if spo.version != m.seen || (self.modern && m.has_birds && spo.visible()) {
                 m.seen = spo.version;
-                m.place(queue, &self.vertex_buffer, &mut self.draws, spo.delta(), spo.visible(), bird_time, self.modern);
+                m.place(
+                    queue,
+                    &self.vertex_buffer,
+                    &mut self.draws,
+                    spo.delta(),
+                    spo.visible(),
+                    bird_time,
+                    self.modern,
+                    &mut self.scratch_mover_verts,
+                );
+                any_moved = true;
             }
+        }
+        if any_moved {
+            self.mover_version = self.mover_version.wrapping_add(1);
         }
     }
 
@@ -3456,10 +3556,62 @@ impl LevelScene {
             }
         }
         self.static_draws = self.draws.len();
+        self.rebuild_static_caches();
         // the bounds of what moved are the level's again: place it once more
         for m in &mut self.movers {
             m.seen = u32::MAX;
         }
+    }
+
+    fn rebuild_static_caches(&mut self) {
+        self.has_water_draws = false;
+        self.has_real_water_draws = false;
+        self.any_solid_mirror_draws = false;
+        self.water_planes_cache.clear();
+        self.water_volume_draws.clear();
+        self.reflection_plane_draws.clear();
+        self.lava_draws.clear();
+        self.world_shadow_casters.clear();
+
+        for (i, d) in self.draws[..self.static_draws].iter().enumerate() {
+            if d.vertices.is_empty() {
+                continue;
+            }
+            if d.blend == Blend::Water {
+                self.has_water_draws = true;
+                if let Some(w) = self.data.materials[d.material].water() {
+                    let is_solid_mirror = w.portal && w.waves < 0.01;
+                    if is_solid_mirror {
+                        self.any_solid_mirror_draws = true;
+                    }
+                    if !is_solid_mirror && (!w.portal || d.plane.is_some_and(|(n, _)| n.z.abs() > 0.7)) {
+                        self.has_real_water_draws = true;
+                    }
+                    if w.lava {
+                        self.lava_draws.push(i);
+                    }
+                    if !w.lava && !is_solid_mirror {
+                        if let Some((n, plane_d)) = d.plane.filter(|(n, _)| n.z > 0.7) {
+                            self.water_planes_cache.push(([d.lo.x, d.lo.y, d.hi.x, d.hi.y], plane_d / n.z));
+                        }
+                    }
+                    if !w.lava && !w.acid && !is_solid_mirror && d.plane.is_some_and(|(n, _)| n.z.abs() > 0.7) {
+                        self.water_volume_draws.push(i);
+                    }
+                    if !w.acid && !w.lava && d.plane.is_some() {
+                        self.reflection_plane_draws.push(i);
+                    }
+                }
+            }
+            if !d.reflection_only && matches!(d.blend, Blend::Opaque | Blend::Cutout) && self.is_world_shadow_caster(d) {
+                let is_foliage = self.data.materials[d.material].foliage().is_some();
+                self.world_shadow_casters.push((i, is_foliage));
+            }
+        }
+        self.world_shadow_casters.sort_unstable_by_key(|&(i, _)| {
+            let d = &self.draws[i];
+            (d.blend == Blend::Cutout, d.material)
+        });
     }
 
     /// How many of `draws` are the level's own (the rest are this frame's characters).
@@ -3553,7 +3705,7 @@ impl LevelScene {
                 }
                 continue;
             }
-            animate_boiling_surface(&b.rest, &mut b.live, b.center_xy, b.radius, &b.group_of, b.group_count, time);
+            animate_boiling_surface(&b.rest, &mut b.live, b.center_xy, b.radius, &b.group_of, b.group_count, &mut b.norm_accum, time);
             b.at_rest = false;
             queue.write_buffer(&self.vertex_buffer, offset, bytemuck::cast_slice(&b.live));
 
@@ -3633,23 +3785,20 @@ impl LevelScene {
                 } else {
                     (light.mode != 0).then_some((light.ambient, light.direction, light.color))
                 };
-                let subs = world.display_sub_animations(a, self.sim_time);
-                let hidden = (!actor.hidden_channels.is_empty()).then(|| std::sync::Arc::new(actor.hidden_channels.clone()));
-                let overrides = (!actor.channel_overrides.is_empty()).then(|| std::sync::Arc::new(actor.channel_overrides.clone()));
-                let swaps = (!actor.object_swaps.is_empty()).then(|| std::sync::Arc::new(actor.object_swaps.clone()));
+                world.display_sub_animations_into(a, self.sim_time, &mut self.scratch_subs);
                 let hide_in_fp = world.camera.mode == 1 && world.main_actor == Some(a);
-                rt.set(
+                rt.set_reusing(
                     actor.state,
                     world.display_frame(a, self.sim_time),
                     world.display_transform(a, self.sim_time, SIM_STEP),
                     actor.visible() && !hide_in_fp && blink_visible,
                     internal,
-                    &subs,
+                    &self.scratch_subs,
                     world.display_blend(a, self.sim_time),
-                    hidden,
-                    overrides,
+                    &actor.hidden_channels,
+                    &actor.channel_overrides,
                     actor.object_table,
-                    swaps,
+                    &actor.object_swaps,
                     world.display_cine_anim(a, self.sim_time),
                 );
             }
@@ -3858,34 +4007,60 @@ impl LevelScene {
         let eye = camera.position;
         let right = camera.right();
         let up = right.cross(camera.forward());
-        let mut vertices = Vec::new();
-        let mut posed = Vec::new();
-        let mut tess_tris = Vec::new();
-        let mut tess_draws = Vec::new();
+        let mut vertices = std::mem::take(&mut self.scratch_verts);
+        let mut posed = std::mem::take(&mut self.scratch_posed);
+        let mut tess_tris = std::mem::take(&mut self.scratch_tess_tris);
+        let mut tess_draws = std::mem::take(&mut self.scratch_tess_draws);
+        let mut cheap_rts = std::mem::take(&mut self.scratch_cheap_rts);
+        let mut slosh_map = std::mem::take(&mut self.scratch_slosh);
+        let mut vis_buf = std::mem::take(&mut self.scratch_vis);
+        vertices.clear();
+        posed.clear();
+        tess_tris.clear();
+        tess_draws.clear();
+        cheap_rts.clear();
+        slosh_map.clear();
         let mut tess_out_verts = 0u32;
         // Step 2D spring-pendulum slosh physics only for visible nearby characters
         // when modern mode is active and the level actually contains liquid-glass materials.
-        let has_liquid_glass = self.modern && self.data.materials.iter().any(|m| m.liquid_glass().is_some());
-        let mut slosh_map: HashMap<usize, ([f32; 2], f32)> = HashMap::new();
+        let has_liquid_glass = self.modern && self.has_liquid_glass;
         if has_liquid_glass {
-            for (idx, rt) in self.characters.iter().enumerate() {
-                let Some(actor_id) = self.actor_of.get(idx).copied().flatten() else { continue };
-                let Some(world) = self.world.as_ref() else { continue };
-                let Some(a) = world.actors.get(actor_id) else { continue };
-                if !a.active || !a.visible() || a.position().distance_squared(eye) > 65.0 * 65.0 {
-                    continue;
+            if let Some(world) = self.world.as_ref() {
+                for (idx, _rt) in self.characters.iter().enumerate() {
+                    let Some(actor_id) = self.actor_of.get(idx).copied().flatten() else { continue };
+                    let Some(a) = world.actors.get(actor_id) else { continue };
+                    if !a.active || !a.visible() || a.position().distance_squared(eye) > 65.0 * 65.0 {
+                        continue;
+                    }
+                    let m = world.display_transform(actor_id, self.sim_time, SIM_STEP);
+                    let pos = m.w_axis.truncate();
+                    let yaw = m.y_axis.y.atan2(m.y_axis.x);
+                    let st = self.slosh_states.entry(idx).or_default();
+                    let val = st.step(pos, yaw, dt, idx as f32 * 1.37, self.elapsed);
+                    slosh_map.insert(idx, val);
                 }
-                let _ = rt;
-                let m = world.display_transform(actor_id, self.sim_time, SIM_STEP);
-                let pos = m.w_axis.truncate();
-                let yaw = m.y_axis.y.atan2(m.y_axis.x);
-                let st = self.slosh_states.entry(idx).or_default();
-                let val = st.step(pos, yaw, dt, idx as f32 * 1.37, self.elapsed);
-                slosh_map.insert(idx, val);
             }
         }
-        let vis_set = self.data.environment.visible_sectors(eye, player_now);
-        let visibility = vis_set.as_ref().map(|v| (&self.data.environment, v));
+        let has_vis = self.data.environment.visible_sectors_into(eye, player_now, &mut vis_buf);
+        let visibility = has_vis.then_some((&self.data.environment, &vis_buf));
+        // Wide-aspect frustum (covers up to 21:9 ultrawide) + mirrored reflection frustum
+        // so distant characters strictly behind the camera skip CPU skeletal posing & skinning.
+        let wide_vp = camera.view_proj(2.4);
+        let pose_frustum = Frustum::from_view_proj(wide_vp);
+        let pose_refl_frustum = if self.has_water_draws {
+            self.reflection_plane_fast(eye, has_vis.then_some(&vis_buf)).map(|(n, d)| {
+                let reflect = Mat4::from_cols_array_2d(&[
+                    [1.0 - 2.0 * n.x * n.x, -2.0 * n.y * n.x, -2.0 * n.z * n.x, 0.0],
+                    [-2.0 * n.x * n.y, 1.0 - 2.0 * n.y * n.y, -2.0 * n.z * n.y, 0.0],
+                    [-2.0 * n.x * n.z, -2.0 * n.y * n.z, 1.0 - 2.0 * n.z * n.z, 0.0],
+                    [2.0 * d * n.x, 2.0 * d * n.y, 2.0 * d * n.z, 1.0],
+                ]);
+                Frustum::from_view_proj(wide_vp * reflect)
+            })
+        } else {
+            None
+        };
+        let cull_frustums = Some((&pose_frustum, pose_refl_frustum.as_ref()));
         self.data.characters.pose_into_gpu(
             &self.characters,
             eye,
@@ -3894,6 +4069,8 @@ impl LevelScene {
             self.rayman_wetness,
             has_liquid_glass.then_some(&slosh_map),
             visibility,
+            cull_frustums,
+            &mut self.pose_scratch,
             &mut vertices,
             &mut posed,
             &mut tess_tris,
@@ -3901,7 +4078,6 @@ impl LevelScene {
             &mut tess_out_verts,
         );
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
-            let mut cheap_rts = Vec::new();
             let mut sprites = world.effects.sprites_with_options(self.modern);
             for list in &world.cheap_lists {
                 if let Some(rt_idx) = self.actor_of.iter().position(|&o| o == Some(list.owner)) {
@@ -3913,7 +4089,7 @@ impl LevelScene {
                         }
                         if item.position.distance_squared(eye) > 45.0 * 45.0 {
                             if let Some((env, vis)) = visibility {
-                                if !env.is_point_visible(vis, item.position) {
+                                if !env.is_point_visible_fast(vis, item.position) {
                                     continue;
                                 }
                             }
@@ -3950,6 +4126,8 @@ impl LevelScene {
                     0.0,
                     None,
                     visibility,
+                    cull_frustums,
+                    &mut self.pose_scratch,
                     &mut vertices,
                     &mut posed,
                     &mut tess_tris,
@@ -3957,11 +4135,7 @@ impl LevelScene {
                     &mut tess_out_verts,
                 );
             }
-            let water_planes: Vec<([f32; 4], f32)> = self
-                .water_surfaces()
-                .map(|((n, d), lo, hi)| ([lo.x, lo.y, hi.x, hi.y], d / n.z))
-                .collect();
-            super::effects::squares_with_water(&sprites, &self.data.effect_materials, &water_planes, eye, right, up, &mut vertices, &mut posed);
+            super::effects::squares_with_water(&sprites, &self.data.effect_materials, &self.water_planes_cache, eye, right, up, &mut vertices, &mut posed);
             if self.modern && !world.effects.beams.is_empty() {
                 super::effects::sorcerer_bubbles(
                     &world.effects.beams,
@@ -3998,11 +4172,9 @@ impl LevelScene {
         // emerald potion bubbles, synchronized 3D blister pop droplets, and curling green steam.
         if self.modern && !self.boiling.is_empty() {
             if let (Some(water_mat), Some(steam_mat)) = (self.data.cauldron_water_material, self.data.cauldron_steam_material) {
-                let player_pos = self.player().map(|(p, _, _)| p);
-                let vis = self.data.environment.visible_sectors(eye, player_pos);
                 for b in &self.boiling {
-                    let visible = match (&vis, b.sector) {
-                        (Some(set), Some(sec)) => set.contains(&sec),
+                    let visible = match (has_vis, b.sector) {
+                        (true, Some(sec)) => vis_buf.contains(sec),
                         _ => true,
                     };
                     let center = Vec3::new(b.center_xy[0], b.center_xy[1], b.base_z);
@@ -4025,10 +4197,6 @@ impl LevelScene {
         }
         // Orient static `look_at != 0` billboard IPOs toward the camera every frame
         // (skipping torch flames in modern mode where 3D volumetric flames replace them).
-        let sb_vis = (!self.data.static_billboards.is_empty()).then(|| {
-            let player_pos = self.player().map(|(p, _, _)| p);
-            self.data.environment.visible_sectors(eye, player_pos)
-        });
         for sb in &self.data.static_billboards {
             if sb.is_flame && self.modern {
                 continue;
@@ -4038,9 +4206,9 @@ impl LevelScene {
                 continue;
             }
             let moved = spo.is_some_and(|s| s.version > 0);
-            if !moved {
-                if let (Some(Some(vis)), Some(sec)) = (&sb_vis, sb.sector) {
-                    if !vis.contains(&sec) {
+            if !moved && has_vis {
+                if let Some(sec) = sb.sector {
+                    if !vis_buf.contains(sec) {
                         continue;
                     }
                 }
@@ -4075,174 +4243,200 @@ impl LevelScene {
         self.tess_tri_count = 0;
         let plain_verts = vertices.len() as u32;
         let total_verts = plain_verts + tess_out_verts;
-        if total_verts == 0 {
-            return;
-        }
-        let total_bytes = (total_verts as u64) * std::mem::size_of::<Vertex>() as u64;
-        if self.dynamic_buffer.as_ref().is_none_or(|b| b.size() < total_bytes) {
-            self.dynamic_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("characters"),
-                size: (total_bytes * 3 / 2).max(256).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-            self.dynamic_buf_gen = next_gpu_buf_gen();
-        }
-        if !vertices.is_empty() {
-            queue.write_buffer(self.dynamic_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&vertices));
-        }
-        if !tess_tris.is_empty() {
-            for tri in &mut tess_tris {
-                tri.meta[0] += plain_verts;
-            }
-            for mut d in tess_draws {
-                d.vertices = (d.vertices.start + plain_verts)..(d.vertices.end + plain_verts);
-                posed.push(d);
-            }
-            let tess_bytes: &[u8] = bytemuck::cast_slice(&tess_tris);
-            if self.tess_input_buffer.as_ref().is_none_or(|b| b.size() < tess_bytes.len() as u64) {
-                self.tess_input_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("character tess input"),
-                    size: (tess_bytes.len() as u64 * 3 / 2).max(256).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        if total_verts > 0 {
+            let total_bytes = (total_verts as u64) * std::mem::size_of::<Vertex>() as u64;
+            if self.dynamic_buffer.as_ref().is_none_or(|b| b.size() < total_bytes) {
+                self.dynamic_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("characters"),
+                    size: (total_bytes * 3 / 2).max(256).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
-                self.tess_buf_gen = next_gpu_buf_gen();
+                self.dynamic_buf_gen = next_gpu_buf_gen();
             }
-            queue.write_buffer(self.tess_input_buffer.as_ref().unwrap(), 0, tess_bytes);
-            self.tess_tri_count = tess_tris.len() as u32;
-        }
-        // Characters near the camera or the active player/arena focus cast
-        // shadows (opaque, cut-out, and metallic gold parts). Checking both
-        // `eye` and `focus` ensures wide boss cameras (e.g. `Wood_50` at
-        // `(48, 32, 18)`) keep full shadows on every enemy across the arena.
-        let focus = self.shadow_focus(eye);
-        let mut casters = Vec::new();
-        let mut points = Vec::new();
-        for d in posed {
-            let blend = self.materials[d.material].blend;
-            if (matches!(blend, Blend::Opaque | Blend::Cutout) || self.data.materials[d.material].gold().is_some())
-                && (d.center.distance(eye) < SHADOW_RANGE || d.center.distance(focus) < SHADOW_FOCUS_RANGE)
-            {
-                casters.push(self.draws.len());
-                // Fit the shadow frustum from the draw's world AABB corners (8 points vs
-                // thousands of vertices — faster and works seamlessly for GPU-tessellated draws).
-                for &x in &[d.lo.x, d.hi.x] {
-                    for &y in &[d.lo.y, d.hi.y] {
-                        for &z in &[d.lo.z, d.hi.z] {
-                            points.push(Vec3::new(x, y, z));
+            if !vertices.is_empty() {
+                queue.write_buffer(self.dynamic_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&vertices));
+            }
+            if !tess_tris.is_empty() {
+                for tri in &mut tess_tris {
+                    tri.meta[0] += plain_verts;
+                }
+                for mut d in tess_draws.drain(..) {
+                    d.vertices = (d.vertices.start + plain_verts)..(d.vertices.end + plain_verts);
+                    posed.push(d);
+                }
+                let tess_bytes: &[u8] = bytemuck::cast_slice(&tess_tris);
+                if self.tess_input_buffer.as_ref().is_none_or(|b| b.size() < tess_bytes.len() as u64) {
+                    self.tess_input_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("character tess input"),
+                        size: (tess_bytes.len() as u64 * 3 / 2).max(256).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                    self.tess_buf_gen = next_gpu_buf_gen();
+                }
+                queue.write_buffer(self.tess_input_buffer.as_ref().unwrap(), 0, tess_bytes);
+                self.tess_tri_count = tess_tris.len() as u32;
+            }
+            // Characters near the camera or the active player/arena focus cast
+            // shadows (opaque, cut-out, and metallic gold parts). Checking both
+            // `eye` and `focus` ensures wide boss cameras (e.g. `Wood_50` at
+            // `(48, 32, 18)`) keep full shadows on every enemy across the arena.
+            let focus = self.shadow_focus(eye);
+            let shadow_range_sq = SHADOW_RANGE * SHADOW_RANGE;
+            let focus_range_sq = SHADOW_FOCUS_RANGE * SHADOW_FOCUS_RANGE;
+            let mut casters = Vec::new();
+            let mut points = Vec::new();
+            for d in posed.drain(..) {
+                let blend = self.materials[d.material].blend;
+                if (matches!(blend, Blend::Opaque | Blend::Cutout) || self.data.materials[d.material].gold().is_some())
+                    && (d.center.distance_squared(eye) < shadow_range_sq || d.center.distance_squared(focus) < focus_range_sq)
+                {
+                    casters.push(self.draws.len());
+                    // Fit the shadow frustum from the draw's world AABB corners (8 points vs
+                    // thousands of vertices — faster and works seamlessly for GPU-tessellated draws).
+                    for &x in &[d.lo.x, d.hi.x] {
+                        for &y in &[d.lo.y, d.hi.y] {
+                            for &z in &[d.lo.z, d.hi.z] {
+                                points.push(Vec3::new(x, y, z));
+                            }
                         }
                     }
                 }
+                self.draws.push(GpuDraw {
+                    vertices: d.vertices,
+                    material: d.material,
+                    blend,
+                    cull: !d.force_double_sided
+                        && !(self.modern && self.data.materials[d.material].liquid_glass().is_some())
+                        && (self.data.materials[d.material].cull || (self.modern && self.data.materials[d.material].bubble().is_some())),
+                    dynamic: true,
+                    sector: None,
+                    center: d.center,
+                    lo: d.lo,
+                    hi: d.hi,
+                    plane: None,
+                    reflection_only: false,
+                    no_reflection: false,
+                    reflection_material: None,
+                });
             }
-            self.draws.push(GpuDraw {
-                vertices: d.vertices,
-                material: d.material,
-                blend: self.materials[d.material].blend,
-                cull: !d.force_double_sided
-                    && !(self.modern && self.data.materials[d.material].liquid_glass().is_some())
-                    && (self.data.materials[d.material].cull || (self.modern && self.data.materials[d.material].bubble().is_some())),
-                dynamic: true,
-                sector: None,
-                center: d.center,
-                lo: d.lo,
-                hi: d.hi,
-                plane: None,
-                reflection_only: false,
-                no_reflection: false,
-                reflection_material: None,
-            });
+            if self.shadows_on && !points.is_empty() {
+                let sun = self.data.characters.sun_at(focus);
+                self.shadow = shadow::fit(&points, sun).map(|fit| ShadowView { fit, casters });
+            }
         }
-        if self.shadows_on && !points.is_empty() {
-            let sun = self.data.characters.sun_at(focus);
-            self.shadow = shadow::fit(&points, sun).map(|fit| ShadowView { fit, casters });
-        }
+        self.scratch_verts = vertices;
+        self.scratch_posed = posed;
+        self.scratch_tess_tris = tess_tris;
+        self.scratch_tess_draws = tess_draws;
+        self.scratch_cheap_rts = cheap_rts;
+        self.scratch_slosh = slosh_map;
+        self.scratch_vis = vis_buf;
     }
 
     /// Draw order: opaque and cut-out geometry by material, then blended
     /// geometry from far to near, filtered by `Sector::graphic_sectors`
     /// visibility from `vis_eye` (so overlapping outdoor/indoor sectors such as
     /// `Swamp_60` Sector 164 never slice through interior cellars like Sector 117).
-    pub fn draw_order(&self, eye: Vec3) -> Vec<usize> {
-        self.draw_order_inner(eye, eye, false)
-    }
-
-    pub fn draw_order_for_reflection(&self, eye: Vec3, vis_eye: Vec3) -> Vec<usize> {
-        self.draw_order_inner(eye, vis_eye, true)
-    }
-
-    fn draw_order_inner(&self, eye: Vec3, vis_eye: Vec3, reflection_pass: bool) -> Vec<usize> {
-        let player_pos = self.player().map(|(p, _, _)| p);
-        let vis = self.data.environment.visible_sectors(vis_eye, player_pos);
-        let visible = |i: usize| {
-            let d = &self.draws[i];
+    /// Zero-allocation frustum- & sector-culled draw ordering into caller-owned
+    /// scratch buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_order_into(
+        &self,
+        eye: Vec3,
+        vis: Option<&VisibleSectors>,
+        frustum: Option<&Frustum>,
+        clip: Option<[f32; 4]>,
+        reflection_pass: bool,
+        skip_water: bool,
+        out: &mut Vec<usize>,
+        surfaces: &mut Vec<usize>,
+        others: &mut Vec<usize>,
+        under: &mut Vec<usize>,
+        rest: &mut Vec<usize>,
+    ) {
+        out.clear();
+        surfaces.clear();
+        others.clear();
+        let pad = Vec3::splat(1.5);
+        for (i, d) in self.draws.iter().enumerate() {
             if d.vertices.is_empty() {
-                return false;
-            }
-            // `DRAW_FLAG_REFLECTION_ONLY` geometry: in Classic mode, all of it
-            // is hidden in the main view (only visible in mirror reflections);
-            // in Modern mode, compact platforms with a clear glass override
-            // (`reflection_material.is_some()`) render in the main view while
-            // reflection-only room proxies (`node=186`) stay reflection-only.
-            if d.reflection_only && !reflection_pass && (!self.modern || d.reflection_material.is_none()) {
-                return false;
-            }
-            // `DRAW_FLAG_NO_REFLECTION` geometry (e.g. `Flash_30` Sector 121
-            // illusory wall `node=122`): omitted from planar mirror reflections.
-            if d.no_reflection && reflection_pass {
-                return false;
-            }
-            match (&vis, d.sector) {
-                (Some(set), Some(sec)) => set.contains(&sec),
-                _ => true,
-            }
-        };
-        let mut solid = Vec::with_capacity(self.draws.len());
-        let mut surfaces = Vec::new();
-        let mut others = Vec::new();
-        for i in 0..self.draws.len() {
-            if !visible(i) {
                 continue;
             }
-            let d = &self.draws[i];
+            if skip_water && d.blend == Blend::Water {
+                continue;
+            }
+            if d.reflection_only && !reflection_pass && (!self.modern || d.reflection_material.is_none()) {
+                continue;
+            }
+            if d.no_reflection && reflection_pass {
+                continue;
+            }
+            if let (Some(set), Some(sec)) = (vis, d.sector) {
+                if !set.contains(sec) {
+                    continue;
+                }
+            }
+            if let Some(c) = clip {
+                if c[0] != 0.0 || c[1] != 0.0 || c[2] != 0.0 {
+                    let px = if c[0] >= 0.0 { d.hi.x } else { d.lo.x };
+                    let py = if c[1] >= 0.0 { d.hi.y } else { d.lo.y };
+                    let pz = if c[2] >= 0.0 { d.hi.z } else { d.lo.z };
+                    if c[0] * px + c[1] * py + c[2] * pz < c[3] - 0.5 {
+                        continue;
+                    }
+                }
+            }
+            if let Some(f) = frustum {
+                if !f.intersects_aabb(d.lo - pad, d.hi + pad) {
+                    continue;
+                }
+            }
             if !d.blend.is_blended() {
-                solid.push(i);
+                out.push(i);
             } else if d.plane.is_some() {
                 surfaces.push(i);
             } else {
                 others.push(i);
             }
         }
-        solid.sort_unstable_by_key(|&i| {
+        out.sort_unstable_by_key(|&i| {
             let d = &self.draws[i];
-            (d.blend, d.cull, d.material)
+            // Coarse 16-unit front-to-back depth buckets maximize hardware Early-Z rejection
+            // while keeping material bind-group batching intact.
+            let dist_bucket = ((d.center.distance_squared(eye).sqrt() * 0.0625) as u32).min(15);
+            (d.blend, d.cull, dist_bucket, d.material)
         });
         let distance = |i: usize| self.draws[i].center.distance_squared(eye);
         if surfaces.is_empty() {
             others.sort_unstable_by(|&a, &b| distance(b).total_cmp(&distance(a)));
-            solid.extend_from_slice(&others);
-            return solid;
+            out.extend_from_slice(others);
+            return;
         }
-        let is_sky_backdrop = |i: &usize| {
-            let d = &self.draws[*i];
-            !d.dynamic
+        under.clear();
+        rest.clear();
+        for &i in others.iter() {
+            let d = &self.draws[i];
+            let is_sky_backdrop = !d.dynamic
                 && d.blend != Blend::Water
                 && (d.hi.x - d.lo.x) > 200.0
                 && (d.hi.y - d.lo.y) > 200.0
-                && (d.hi.z - d.lo.z) > 20.0
-        };
-        let under_a_surface = |i: &usize| {
-            is_sky_backdrop(i)
+                && (d.hi.z - d.lo.z) > 20.0;
+            let is_under = is_sky_backdrop
                 || surfaces
                     .iter()
-                    .any(|&s| self.draws[s].plane.is_some_and(|(n, _)| n.z > 0.7) && self.draws[*i].behind(&self.draws[s], eye))
-        };
-        let (mut under, mut rest): (Vec<usize>, Vec<usize>) = others.into_iter().partition(under_a_surface);
-        for group in [&mut under, &mut surfaces, &mut rest] {
-            group.sort_unstable_by(|&a, &b| distance(b).total_cmp(&distance(a)));
-            solid.extend_from_slice(group);
+                    .any(|&s| self.draws[s].plane.is_some_and(|(n, _)| n.z > 0.7) && d.behind(&self.draws[s], eye));
+            if is_under {
+                under.push(i);
+            } else {
+                rest.push(i);
+            }
         }
-        solid
+        for group in [under, surfaces, rest] {
+            group.sort_unstable_by(|&a, &b| distance(b).total_cmp(&distance(a)));
+            out.extend_from_slice(group);
+        }
     }
 
     pub fn plant_triangles(&self) -> usize {
@@ -4350,6 +4544,15 @@ impl LevelScene {
         })
     }
 
+    /// True for `Blend::Crystal` materials that are transparent shells (soap bubbles,
+    /// clear glass, refractive diamond platforms) so planar reflections blend them
+    /// translucently with `Blend::Alpha` instead of solid opaque fallback shading.
+    pub fn is_translucent_crystal_material(&self, mat_idx: usize) -> bool {
+        self.data.materials.get(mat_idx).is_some_and(|m| {
+            m.bubble().is_some() || m.glass().is_some() || m.crystal().is_some_and(|c| c.diamond)
+        })
+    }
+
     /// Whether draw `index` is a solid polished planar mirror (`portal && waves == 0.0`,
     /// e.g. `Flash_30`'s mirror floors/walls) that renders into the backdrop before
     /// `Blend::Crystal` glass so diamond platforms refract the mirror floor cleanly.
@@ -4362,57 +4565,77 @@ impl LevelScene {
         })
     }
 
+    pub fn has_water_draws(&self) -> bool {
+        self.has_water_draws
+            || self.draws[self.static_draws..].iter().any(|d| !d.vertices.is_empty() && d.blend == Blend::Water)
+    }
+
+    pub fn any_solid_mirror_draws(&self) -> bool {
+        self.any_solid_mirror_draws
+    }
+
     /// True when the level has at least one real liquid water/lava/acid surface
     /// that needs the GPU ripple simulation compute pass (excludes dry solid
     /// mirrors and vertical-only magic mirror portals).
     pub fn has_real_water(&self) -> bool {
-        self.draws.iter().any(|d| {
-            !d.vertices.is_empty()
-                && d.blend == Blend::Water
-                && self.data.materials[d.material].water().is_some_and(|w| {
-                    !(w.portal && w.waves < 0.01) && (!w.portal || d.plane.is_some_and(|(n, _)| n.z.abs() > 0.7))
-                })
-        })
+        self.has_real_water_draws
+    }
+
+    /// Pre-filtered & sorted `(draw_idx, is_foliage)` static world shadow casters.
+    pub fn world_shadow_casters(&self) -> &[(usize, bool)] {
+        &self.world_shadow_casters
+    }
+
+    /// Monotonic counter bumped whenever any script-controlled static mover updates.
+    pub fn mover_version(&self) -> u64 {
+        self.mover_version
     }
 
     /// Up to 4 nearest visible horizontal non-lava/non-acid water volumes within
     /// 95 units of `eye`: `([lo.x, lo.y, hi.x, hi.y], plane_z)` sorted nearest-first.
-    /// Bounding caustics and shoreline wetness strictly to each pool's XY footprint
-    /// prevents elevated ponds from projecting false caustics onto dry caves, roots,
-    /// or bridges elsewhere in the level (e.g. `intro_15`).
-    pub fn nearby_water_volumes(&self, eye: Vec3) -> Vec<([f32; 4], f32)> {
-        let player_pos = self.player().map(|(p, _, _)| p);
-        let vis = self.data.environment.visible_sectors(eye, player_pos);
-        let mut candidates: Vec<(f32, [f32; 4], f32)> = Vec::new();
-        for d in &self.draws {
-            if d.vertices.is_empty() || d.blend != Blend::Water {
+    /// Zero-allocation fast path reusing caller-computed `VisibleSectors`.
+    pub fn nearby_water_volumes_fast(&self, eye: Vec3, vis: Option<&VisibleSectors>) -> ([([f32; 4], f32); 4], usize) {
+        let mut best: [(f32, [f32; 4], f32); 4] = [(f32::INFINITY, [0.0; 4], 0.0); 4];
+        let mut count = 0usize;
+        const MAX_DIST_SQ: f32 = 95.0 * 95.0;
+        for &idx in &self.water_volume_draws {
+            let d = &self.draws[idx];
+            if d.vertices.is_empty() {
                 continue;
             }
-            let Some(w) = self.data.materials[d.material].water() else { continue };
-            if w.lava || w.acid || (w.portal && w.waves < 0.01) {
-                continue;
-            }
-            if let (Some(set), Some(sec)) = (&vis, d.sector) {
-                if !set.contains(&sec) {
+            if let (Some(set), Some(sec)) = (vis, d.sector) {
+                if !set.contains(sec) {
                     continue;
                 }
             }
-            let Some((n, plane_d)) = d.plane.filter(|(n, _)| n.z.abs() > 0.7) else { continue };
-            let dist = eye.clamp(d.lo, d.hi).distance(eye);
-            if dist < 95.0 {
-                candidates.push((dist, [d.lo.x, d.lo.y, d.hi.x, d.hi.y], plane_d / n.z));
+            let Some((n, plane_d)) = d.plane else { continue };
+            let dist_sq = eye.clamp(d.lo, d.hi).distance_squared(eye);
+            if dist_sq >= MAX_DIST_SQ {
+                continue;
+            }
+            let entry = (dist_sq, [d.lo.x, d.lo.y, d.hi.x, d.hi.y], plane_d / n.z);
+            let mut pos = count.min(4);
+            while pos > 0 && best[pos - 1].0 > dist_sq {
+                if pos < 4 {
+                    best[pos] = best[pos - 1];
+                }
+                pos -= 1;
+            }
+            if pos < 4 {
+                best[pos] = entry;
+                if count < 4 {
+                    count += 1;
+                }
             }
         }
-        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut out: Vec<([f32; 4], f32)> = candidates
-            .into_iter()
-            .take(4)
-            .map(|(_, bounds, z)| (bounds, z))
-            .collect();
+        let mut out = [([0.0; 4], 0.0); 4];
+        for i in 0..count {
+            out[i] = (best[i].1, best[i].2);
+        }
 
         // Fallback for sealed underwater arenas (e.g. `moor_19` Céloche): probe directly
         // upward for a collision WATER ceiling so submerged seabed/walls still get caustics.
-        let eye_covered = out.iter().any(|&(b, wz)| {
+        let eye_covered = out[..count].iter().any(|&(b, wz)| {
             eye.x >= b[0] && eye.x <= b[2] && eye.y >= b[1] && eye.y <= b[3] && eye.z < wz
         });
         if !eye_covered {
@@ -4424,60 +4647,52 @@ impl LevelScene {
                     |f| f & r3_data::level::collision::flags::WATER != 0,
                 ) {
                     let b = [eye.x - 65.0, eye.y - 65.0, eye.x + 65.0, eye.y + 65.0];
-                    if out.len() == 4 {
+                    if count == 4 {
                         out[3] = (b, hit.point.z);
                     } else {
-                        out.push((b, hit.point.z));
+                        out[count] = (b, hit.point.z);
+                        count += 1;
                     }
                 }
             }
         }
-        out
+        (out, count)
     }
 
     /// True when `eye` lies submerged beneath a nearby visible water surface.
     pub fn is_point_underwater(&self, eye: Vec3) -> bool {
-        self.nearby_water_volumes(eye)
-            .into_iter()
-            .any(|(b, wz)| eye.x >= b[0] && eye.x <= b[2] && eye.y >= b[1] && eye.y <= b[3] && eye.z < wz - 0.15)
+        let mut vis = VisibleSectors::default();
+        let has_vis = self.visible_sectors_into(eye, &mut vis);
+        let (arr, n) = self.nearby_water_volumes_fast(eye, has_vis.then_some(&vis));
+        arr[..n]
+            .iter()
+            .any(|&(b, wz)| eye.x >= b[0] && eye.x <= b[2] && eye.y >= b[1] && eye.y <= b[3] && eye.z < wz - 0.15)
     }
 
-    /// The reflective surface whose plane to render reflections for: the nearest
-    /// currently visible non-acid water (or vertical magic mirror portal) surface
-    /// facing the camera, ignoring culled sectors and overhead terraces above
-    /// the eye (which otherwise steal reflections when the camera rises slightly,
-    /// e.g. `Swamp_81` Sector 199 at `z = -27.6` vs Sector 176 at `z = -35.4`).
-    pub fn reflection_plane(&self, eye: Vec3) -> Option<(Vec3, f32)> {
-        let player_pos = self.player().map(|(p, _, _)| p);
-        let vis = self.data.environment.visible_sectors(eye, player_pos);
-        let distance = |lo: Vec3, hi: Vec3| eye.clamp(lo, hi).distance(eye);
-        let candidates = self
-            .draws
-            .iter()
-            .filter(|d| {
-                !d.vertices.is_empty()
-                    && d.blend == Blend::Water
-                    && !self.data.materials[d.material].water().is_some_and(|w| w.acid || w.lava)
-                    && match (&vis, d.sector) {
-                        (Some(set), Some(sec)) => set.contains(&sec),
-                        _ => true,
-                    }
-            })
-            .filter_map(|d| d.plane.map(|p| (p, d.lo, d.hi)));
-        // Prefer surfaces whose front side faces the camera (`n · eye >= d - 0.5`),
-        // falling back to any visible surface only if the camera is underwater.
+    /// The reflective surface whose plane to render reflections for: zero-allocation fast path.
+    pub fn reflection_plane_fast(&self, eye: Vec3, vis: Option<&VisibleSectors>) -> Option<(Vec3, f32)> {
         let mut best_front: Option<((Vec3, f32), f32)> = None;
         let mut best_any: Option<((Vec3, f32), f32)> = None;
-        for (plane, lo, hi) in candidates {
-            let (n, d) = plane;
-            let dist = distance(lo, hi);
-            if n.dot(eye) >= d - 0.5 {
-                if best_front.is_none_or(|(_, bd)| dist < bd) {
-                    best_front = Some((plane, dist));
+        for &idx in &self.reflection_plane_draws {
+            let d = &self.draws[idx];
+            if d.vertices.is_empty() {
+                continue;
+            }
+            if let (Some(set), Some(sec)) = (vis, d.sector) {
+                if !set.contains(sec) {
+                    continue;
                 }
             }
-            if best_any.is_none_or(|(_, bd)| dist < bd) {
-                best_any = Some((plane, dist));
+            let Some(plane) = d.plane else { continue };
+            let (n, dist_p) = plane;
+            let dist_sq = eye.clamp(d.lo, d.hi).distance_squared(eye);
+            if n.dot(eye) >= dist_p - 0.5 {
+                if best_front.is_none_or(|(_, bd)| dist_sq < bd) {
+                    best_front = Some((plane, dist_sq));
+                }
+            }
+            if best_any.is_none_or(|(_, bd)| dist_sq < bd) {
+                best_any = Some((plane, dist_sq));
             }
         }
         best_front.or(best_any).map(|(p, _)| p)
@@ -4523,10 +4738,6 @@ impl LevelScene {
         self.shadows_on && !self.data.level_name.starts_with("sk8_")
     }
 
-    pub fn static_draw_slice(&self) -> &[GpuDraw] {
-        &self.draws[..self.static_draws.min(self.draws.len())]
-    }
-
     /// True when static draw `d` should cast into the Modern world + foliage sun shadow cascade
     /// (excludes virtual skyboxes, sky/backdrop domes, and glitch walls).
     pub fn is_world_shadow_caster(&self, d: &GpuDraw) -> bool {
@@ -4548,27 +4759,9 @@ impl LevelScene {
         !(p.contains("sky") || p.contains("ciel") || p.contains("fond") || p.contains("nuage") || p.contains("cloud"))
     }
 
-    /// Glossy floor SSR strength tuned to the current level's materials (strong
-    /// on ice, Fairy Council marble, and Razoff's polished tile hall; moderate on
-    /// damp caves/swamps/factories; subtle shoreline-only elsewhere).
+    /// Glossy floor SSR strength tuned to the current level's materials (cached at load).
     pub fn ssr_strength(&self) -> f32 {
-        if !self.modern {
-            return 0.0;
-        }
-        let has = |keys: &[&str]| {
-            self.data.materials.iter().any(|m| {
-                m.layers
-                    .first()
-                    .is_some_and(|l| keys.iter().any(|k| self.data.textures[l.texture].path.contains(k)))
-            })
-        };
-        if has(&["mo_ice", "lep_glace", "con_sol", "con_floor", "raz_sol", "raz_floor"]) {
-            0.46
-        } else if has(&["kna_", "mar_", "fac_", "tow_"]) {
-            0.28
-        } else {
-            0.14
-        }
+        if self.modern { self.cached_ssr_strength } else { 0.0 }
     }
 
     pub fn has_deform(&self) -> bool {
@@ -4694,9 +4887,9 @@ impl LevelScene {
         }
     }
 
-    pub fn visible_sectors(&self, eye: Vec3) -> Option<std::collections::HashSet<NodeId>> {
+    pub fn visible_sectors_into(&self, eye: Vec3, out: &mut VisibleSectors) -> bool {
         let player_pos = self.player().map(|(p, _, _)| p);
-        self.data.environment.visible_sectors(eye, player_pos)
+        self.data.environment.visible_sectors_into(eye, player_pos, out)
     }
 
     /// Player world position, helicopter-hair downdraft strength (`0..1`), and active flag
@@ -4727,11 +4920,10 @@ impl LevelScene {
             out.player_vel = [vel.x, vel.y, vel.z, 1.0];
             focus = pos;
         }
-        // Gather up to 4 nearest active secondary pushers (prioritizing flying fists
-        // `YAM_Poing` so charged shots visibly whip grass aside in their wake, plus
-        // nearby moving actors like Globox, Hoodlums, and plums).
+        // Gather up to 4 nearest active secondary pushers on the stack (zero heap allocs).
         let main = world.main_actor;
-        let mut candidates: Vec<(bool, f32, [f32; 4])> = Vec::new();
+        let mut top: [(bool, f32, [f32; 4]); 4] = [(false, f32::INFINITY, [0.0; 4]); 4];
+        let mut count = 0usize;
         for (id, a) in world.actors.iter().enumerate() {
             if Some(id) == main || !a.active || !a.visible() {
                 continue;
@@ -4747,11 +4939,28 @@ impl LevelScene {
                 continue;
             }
             let radius = if is_fist { 2.25 } else { 1.55 };
-            candidates.push((is_fist, d2, [p.x, p.y, p.z, radius]));
+            let entry = (is_fist, d2, [p.x, p.y, p.z, radius]);
+            let mut pos = count.min(4);
+            while pos > 0 {
+                let prev = top[pos - 1];
+                let better = (is_fist && !prev.0) || (is_fist == prev.0 && d2 < prev.1);
+                if !better {
+                    break;
+                }
+                if pos < 4 {
+                    top[pos] = prev;
+                }
+                pos -= 1;
+            }
+            if pos < 4 {
+                top[pos] = entry;
+                if count < 4 {
+                    count += 1;
+                }
+            }
         }
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
-        for (slot, (_, _, data)) in candidates.into_iter().take(4).enumerate() {
-            out.movers[slot] = data;
+        for slot in 0..count {
+            out.movers[slot] = top[slot].2;
         }
         out
     }
@@ -4820,36 +5029,46 @@ impl LevelScene {
 
     /// Visible 3D volumetric torch flames, Teensie entry portals, and dynamic
     /// freed-Teensie conjuration orbs/vortexes (empty when modern mode is disabled).
-    pub fn visible_flames(&self, eye: Vec3) -> Vec<super::flame::FlameInstance> {
+    pub fn visible_flames_into(
+        &self,
+        eye: Vec3,
+        vis: Option<&VisibleSectors>,
+        frustum: Option<&Frustum>,
+        out: &mut Vec<super::flame::FlameInstance>,
+    ) {
+        out.clear();
         if !self.modern {
-            return Vec::new();
+            return;
         }
-        let player_pos = self.player().map(|(p, _, _)| p);
-        let vis = self.data.environment.visible_sectors(eye, player_pos);
-        let mut out: Vec<super::flame::FlameInstance> = self
-            .data
-            .flames
-            .iter()
-            .filter_map(|&f| {
-                let mut f = f;
-                let spo = f.node.and_then(|n| self.world.as_ref().and_then(|w| w.spo_for_node(n).map(|s| &w.spos[s])));
-                if spo.is_some_and(|s| !s.visible()) {
-                    return None;
+        for &raw in &self.data.flames {
+            let mut f = raw;
+            let spo = f.node.and_then(|n| self.world.as_ref().and_then(|w| w.spo_for_node(n).map(|s| &w.spos[s])));
+            if spo.is_some_and(|s| !s.visible()) {
+                continue;
+            }
+            let moved = spo.is_some_and(|s| s.version > 0);
+            if !moved {
+                if let (Some(set), Some(sec)) = (vis, f.sector) {
+                    if !set.contains(sec) {
+                        continue;
+                    }
                 }
-                let moved = spo.is_some_and(|s| s.version > 0);
-                if let Some(s) = spo {
-                    f.center = s.delta().transform_point3(f.center);
+            }
+            if let Some(s) = spo {
+                f.center = s.delta().transform_point3(f.center);
+            }
+            let max_dist = if f.palette >= 3 { 260.0 } else { 180.0 };
+            if f.center.distance_squared(eye) >= max_dist * max_dist {
+                continue;
+            }
+            if let Some(fr) = frustum {
+                let bound_r = f.radius.max(f.half_height) * 1.45;
+                if !fr.intersects_sphere(f.center, bound_r) {
+                    continue;
                 }
-                let max_dist = if f.palette >= 3 { 260.0 } else { 180.0 };
-                let in_range = f.center.distance_squared(eye) < max_dist * max_dist;
-                let in_sector = moved
-                    || match (&vis, f.sector) {
-                        (Some(set), Some(sec)) => set.contains(&sec),
-                        _ => true,
-                    };
-                (in_range && in_sector).then_some(f)
-            })
-            .collect();
+            }
+            out.push(f);
+        }
         // Dynamic volumetric glowing Teensie cage magic orbs & storm strike flashes (Palette 5).
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
             for b in &world.effects.beams {
@@ -4859,27 +5078,32 @@ impl LevelScene {
                 let ramp = (b.age / 0.16).clamp(0.35, 1.0);
                 let seed = b.handle as f32 * 1.37;
                 if b.kind == 2026 && b.start.distance_squared(eye) < 160.0 * 160.0 {
-                    out.push(super::flame::FlameInstance {
-                        center: b.start,
-                        radius: 0.72 * ramp,
-                        half_height: 0.72 * ramp,
-                        palette: 5,
-                        seed,
-                        sector: None,
-                        node: None,
-                    });
+                    let r = 0.72 * ramp;
+                    if frustum.is_none_or(|fr| fr.intersects_sphere(b.start, r * 1.45)) {
+                        out.push(super::flame::FlameInstance {
+                            center: b.start,
+                            radius: r,
+                            half_height: r,
+                            palette: 5,
+                            seed,
+                            sector: None,
+                            node: None,
+                        });
+                    }
                 }
                 if b.end.distance_squared(eye) < 160.0 * 160.0 {
                     let r = if b.kind == 2025 { 1.15 } else { 1.65 } * ramp;
-                    out.push(super::flame::FlameInstance {
-                        center: b.end,
-                        radius: r,
-                        half_height: r,
-                        palette: 5,
-                        seed: seed + 5.1,
-                        sector: None,
-                        node: None,
-                    });
+                    if frustum.is_none_or(|fr| fr.intersects_sphere(b.end, r * 1.45)) {
+                        out.push(super::flame::FlameInstance {
+                            center: b.end,
+                            radius: r,
+                            half_height: r,
+                            palette: 5,
+                            seed: seed + 5.1,
+                            sector: None,
+                            node: None,
+                        });
+                    }
                 }
             }
             for burst in &world.effects.magic_bursts {
@@ -4887,34 +5111,36 @@ impl LevelScene {
                 let env = (1.0 - t).powf(0.85) * (t / 0.08).clamp(0.0, 1.0);
                 if env > 0.04 && burst.position.distance_squared(eye) < 160.0 * 160.0 {
                     let r = (0.85 + 1.55 * (1.0 - (1.0 - t).powi(2))) * env.max(0.25);
-                    out.push(super::flame::FlameInstance {
-                        center: burst.position,
-                        radius: r,
-                        half_height: r,
-                        palette: 5,
-                        seed: burst.seed,
-                        sector: None,
-                        node: None,
-                    });
+                    if frustum.is_none_or(|fr| fr.intersects_sphere(burst.position, r * 1.45)) {
+                        out.push(super::flame::FlameInstance {
+                            center: burst.position,
+                            radius: r,
+                            half_height: r,
+                            palette: 5,
+                            seed: burst.seed,
+                            sector: None,
+                            node: None,
+                        });
+                    }
                 }
             }
         }
-        out
     }
 
     /// Screen-space heat-haze emitters `[uv_x, uv_y, screen_radius, strength]` for
     /// molten lava pools, Bégoniax's boiling cauldron, nearby torch flames, and
-    /// active Shock Rocket thrusters. Empty in cool/non-modern scenes (zero GPU cost).
-    pub fn heat_emitters(&self, eye: Vec3, view_proj: Mat4) -> Vec<[f32; 4]> {
+    /// active Shock Rocket thrusters. Zero allocations in cool/steady scenes.
+    pub fn heat_emitters_into(&self, eye: Vec3, view_proj: Mat4, vis: Option<&VisibleSectors>, out: &mut Vec<[f32; 4]>) {
+        out.clear();
         if !self.modern {
-            return Vec::new();
+            return;
         }
-        let vis = self.visible_sectors(eye);
-        let mut raw: Vec<(f32, [f32; 4])> = Vec::new();
+        let mut top: [(f32, [f32; 4]); super::post::MAX_HEAT_EMITTERS] = [(0.0, [0.0; 4]); super::post::MAX_HEAT_EMITTERS];
+        let mut count = 0usize;
 
         let mut push_world = |pos: Vec3, world_r: f32, strength: f32, max_dist: f32| {
-            let dist = pos.distance(eye);
-            if dist > max_dist || dist < 0.35 {
+            let dist_sq = pos.distance_squared(eye);
+            if dist_sq > max_dist * max_dist || dist_sq < 0.35 * 0.35 {
                 return;
             }
             let clip = view_proj * pos.extend(1.0);
@@ -4926,13 +5152,29 @@ impl LevelScene {
             if !(-0.35..=1.35).contains(&uv_x) || !(-0.25..=1.45).contains(&uv_y) {
                 return;
             }
+            let dist = dist_sq.sqrt();
             let fade = 1.0 - smoothstep_f32(max_dist * 0.55, max_dist, dist);
             let s = strength * fade;
             if s <= 0.02 {
                 return;
             }
             let screen_r = (world_r / dist * 0.85).clamp(0.035, 0.44);
-            raw.push((s * screen_r, [uv_x, uv_y, screen_r, s]));
+            let score = s * screen_r;
+            let entry = (score, [uv_x, uv_y, screen_r, s]);
+            let cap = super::post::MAX_HEAT_EMITTERS;
+            let mut pos_i = count.min(cap);
+            while pos_i > 0 && top[pos_i - 1].0 < score {
+                if pos_i < cap {
+                    top[pos_i] = top[pos_i - 1];
+                }
+                pos_i -= 1;
+            }
+            if pos_i < cap {
+                top[pos_i] = entry;
+                if count < cap {
+                    count += 1;
+                }
+            }
         };
 
         // 1. Active Shock Rocket exhaust plume
@@ -4948,15 +5190,13 @@ impl LevelScene {
             push_world(p, b.radius * 1.15, 0.90, 28.0);
         }
         // 3. Visible Factory molten lava surfaces
-        for d in &self.draws {
-            if d.vertices.is_empty() || d.blend != Blend::Water {
+        for &idx in &self.lava_draws {
+            let d = &self.draws[idx];
+            if d.vertices.is_empty() {
                 continue;
             }
-            if !self.data.materials[d.material].water().is_some_and(|w| w.lava) {
-                continue;
-            }
-            if let (Some(set), Some(sec)) = (&vis, d.sector) {
-                if !set.contains(&sec) {
+            if let (Some(set), Some(sec)) = (vis, d.sector) {
+                if !set.contains(sec) {
                     continue;
                 }
             }
@@ -4978,8 +5218,8 @@ impl LevelScene {
             }
             let moved = spo.is_some_and(|s| s.version > 0);
             if !moved {
-                if let (Some(set), Some(sec)) = (&vis, f.sector) {
-                    if !set.contains(&sec) {
+                if let (Some(set), Some(sec)) = (vis, f.sector) {
+                    if !set.contains(sec) {
                         continue;
                     }
                 }
@@ -4988,8 +5228,9 @@ impl LevelScene {
             push_world(center + Vec3::Z * (f.half_height * 0.4), f.radius * 2.5, 0.65, 22.0);
         }
 
-        raw.sort_by(|a, b| b.0.total_cmp(&a.0));
-        raw.into_iter().take(super::post::MAX_HEAT_EMITTERS).map(|(_, e)| e).collect()
+        for i in 0..count {
+            out.push(top[i].1);
+        }
     }
 }
 
@@ -5555,7 +5796,7 @@ mod tests {
         let mut max_z = f32::NEG_INFINITY;
         let mut max_crest = 0.0f32;
         for step in 0..80 {
-            animate_boiling_surface(&rt.rest, &mut rt.live, rt.center_xy, rt.radius, &rt.group_of, rt.group_count, step as f32 * 0.06);
+            animate_boiling_surface(&rt.rest, &mut rt.live, rt.center_xy, rt.radius, &rt.group_of, rt.group_count, &mut rt.norm_accum, step as f32 * 0.06);
             // Outer rim vertices (`r >= 4.99`) must stay strictly pinned to rest positions.
             for (live_v, rest_v) in rt.live.iter().zip(rt.rest.iter()) {
                 let r = rest_v.position[0].hypot(rest_v.position[1]);
@@ -6068,7 +6309,9 @@ mod tests {
         let rt = data.characters.start();
         let boss_eye = Vec3::new(48.0, 32.0, 18.0);
         let arena_focus = Vec3::new(9.5, -0.8, -3.0);
-        let vis = data.environment.visible_sectors(boss_eye, Some(arena_focus));
+        let mut vis = super::super::environment::VisibleSectors::default();
+        let has_vis = data.environment.visible_sectors_into(boss_eye, Some(arena_focus), &mut vis);
+        let mut scratch = super::super::characters::CharacterPoseScratch::default();
         let mut verts = Vec::new();
         let mut draws = Vec::new();
         let mut tess_tris = Vec::new();
@@ -6081,7 +6324,9 @@ mod tests {
             true,
             0.0,
             None,
-            vis.as_ref().map(|v| (&data.environment, v)),
+            has_vis.then_some((&data.environment, &vis)),
+            None,
+            &mut scratch,
             &mut verts,
             &mut draws,
             &mut tess_tris,

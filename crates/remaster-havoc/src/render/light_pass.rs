@@ -13,6 +13,7 @@ use bytemuck::Zeroable;
 use egui_wgpu::wgpu::util::DeviceExt;
 use glam::{Mat4, Vec3};
 
+use super::camera::Frustum;
 use super::lights::{self, GpuLight, GridUniform, LevelLights, SlotsUniform, BAKED_SHARE, MAP_SIZE, MAX_SLOTS, STRENGTH};
 use super::shadow::WorldShadowPassUniform;
 use super::shadow_map::Casters;
@@ -31,6 +32,8 @@ struct Slot {
     ready: bool,
     /// True when `live` differs from `cache` (characters were drawn or cache just rebuilt).
     live_dirty: bool,
+    /// Fingerprint of the dynamic casters last drawn into `live` (`0` = empty/clean).
+    last_casters_hash: u64,
     faces: [Mat4; 6],
 }
 
@@ -55,23 +58,27 @@ pub struct LightPass {
     slots: Vec<Slot>,
     /// The scene the slots belong to.
     scene: u64,
+    casters_scratch: Vec<usize>,
+    visible_scratch: Vec<usize>,
+    current_scratch: Vec<Option<u32>>,
 }
 
 impl LightPass {
     pub fn new(device: &wgpu::Device, camera_layout: &wgpu::BindGroupLayout, material_layout: &wgpu::BindGroupLayout) -> LightPass {
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
+        let vf_entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty, count: None };
+        let f_entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
         let uniform = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None };
         let storage = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("lights"),
             entries: &[
-                entry(0, uniform),
-                entry(1, storage),
-                entry(2, storage),
-                entry(3, storage),
-                entry(4, uniform),
-                entry(5, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
-                entry(6, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
+                vf_entry(0, uniform),
+                vf_entry(1, storage),
+                vf_entry(2, storage),
+                vf_entry(3, storage),
+                f_entry(4, uniform),
+                f_entry(5, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
+                f_entry(6, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
             ],
         });
         let layers = (MAX_SLOTS * 6) as u32;
@@ -132,7 +139,9 @@ impl LightPass {
                 Face { buffer, group }
             })
             .collect();
-        let slots = (0..MAX_SLOTS).map(|_| Slot { light: None, ready: false, live_dirty: true, faces: [Mat4::IDENTITY; 6] }).collect();
+        let slots = (0..MAX_SLOTS)
+            .map(|_| Slot { light: None, ready: false, live_dirty: true, last_casters_hash: u64::MAX, faces: [Mat4::IDENTITY; 6] })
+            .collect();
         LightPass {
             layout,
             cache,
@@ -146,12 +155,25 @@ impl LightPass {
             casters: Casters::new(device, camera_layout, material_layout),
             slots,
             scene: 0,
+            casters_scratch: Vec::with_capacity(64),
+            visible_scratch: Vec::with_capacity(64),
+            current_scratch: Vec::with_capacity(MAX_SLOTS),
         }
     }
 
     /// Draws this frame's shadow maps (for `slots` lights at most) and uploads
     /// which light has which.
-    pub fn render(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, scene: &LevelScene, eye: Vec3, time: f32) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &LevelScene,
+        eye: Vec3,
+        frustum: &Frustum,
+        refl_frustum: Option<&Frustum>,
+        time: f32,
+    ) {
         let wanted = if scene.lights.on { scene.lights.shadow_slots.min(MAX_SLOTS) } else { 0 };
         if self.scene != scene.lights.id {
             self.scene = scene.lights.id;
@@ -159,15 +181,17 @@ impl LightPass {
                 s.light = None;
                 s.ready = false;
                 s.live_dirty = true;
+                s.last_casters_hash = u64::MAX;
             }
         }
         // choose the lights; a slot beyond the wanted count stays empty
-        let current: Vec<Option<u32>> = self.slots[..wanted].iter().map(|s| s.light).collect();
-        let chosen = if wanted > 0 { scene.lights.cpu.choose_shadowed(eye, &current) } else { current };
+        self.current_scratch.clear();
+        self.current_scratch.extend(self.slots[..wanted].iter().map(|s| s.light));
+        let chosen = if wanted > 0 { scene.lights.cpu.choose_shadowed(eye, &self.current_scratch) } else { Vec::new() };
         for (i, slot) in self.slots.iter_mut().enumerate() {
             let light = chosen.get(i).copied().flatten();
             if slot.light != light {
-                *slot = Slot { light, ready: false, live_dirty: true, faces: [Mat4::IDENTITY; 6] };
+                *slot = Slot { light, ready: false, live_dirty: true, last_casters_hash: u64::MAX, faces: [Mat4::IDENTITY; 6] };
             }
         }
 
@@ -193,32 +217,55 @@ impl LightPass {
             }
             let l = &scene.lights.cpu.lights[light as usize];
             let (position, far) = (l.position(), l.far());
-            let casters: Vec<usize> = (static_draws..scene.draws.len())
-                .filter(|&d| {
-                    let draw = &scene.draws[d];
-                    matches!(draw.blend, Blend::Opaque | Blend::Cutout) && draw.center.distance(position) < far + CHARACTER_RADIUS
-                })
-                .collect();
-            let has_casters = !casters.is_empty() && scene.dynamic_buffer.is_some();
+            // Skip per-frame 6 MB dynamic depth copies + character passes for point lights
+            // whose entire sphere of influence sits outside both main and reflection frustums.
+            let in_view = frustum.intersects_sphere(position, far)
+                || refl_frustum.is_some_and(|rf| rf.intersects_sphere(position, far));
+            if !in_view && !slot.live_dirty {
+                continue;
+            }
+            let reach_sq = (far + CHARACTER_RADIUS) * (far + CHARACTER_RADIUS);
+            self.casters_scratch.clear();
+            let mut casters_hash = 0xcbf29ce484222325u64;
+            for d in static_draws..scene.draws.len() {
+                let draw = &scene.draws[d];
+                if matches!(draw.blend, Blend::Opaque | Blend::Cutout) && draw.center.distance_squared(position) < reach_sq {
+                    self.casters_scratch.push(d);
+                    let mut mix = |v: u64| {
+                        casters_hash ^= v;
+                        casters_hash = casters_hash.wrapping_mul(0x100000001b3);
+                    };
+                    mix(((draw.vertices.start as u64) << 32) | (draw.vertices.end as u64));
+                    mix(draw.material as u64);
+                    mix(((draw.center.x.to_bits() as u64) << 32) | (draw.center.y.to_bits() as u64));
+                    mix(((draw.center.z.to_bits() as u64) << 32) | (draw.lo.x.to_bits() as u64));
+                    mix(((draw.lo.y.to_bits() as u64) << 32) | (draw.lo.z.to_bits() as u64));
+                    mix(((draw.hi.x.to_bits() as u64) << 32) | (draw.hi.y.to_bits() as u64));
+                    mix(draw.hi.z.to_bits() as u64);
+                }
+            }
+            let has_casters = !self.casters_scratch.is_empty() && scene.dynamic_buffer.is_some();
+            let fingerprint = if has_casters { casters_hash.max(1) } else { 0 };
             // Skip copying all 6 faces (6 MB/slot) when `live` already matches `cache`
-            // and no characters are within this light's radius.
-            if !has_casters && !slot.live_dirty {
+            // with 0 casters, or when every character inside this light's sphere has
+            // bit-identical posed bounds/centroid since the previous frame.
+            if (!has_casters && !slot.live_dirty) || (has_casters && !slot.live_dirty && slot.last_casters_hash == fingerprint) {
                 continue;
             }
             let copy = |texture| wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: (i * 6) as u32 }, aspect: wgpu::TextureAspect::DepthOnly };
             encoder.copy_texture_to_texture(copy(&self.cache), copy(&self.live), wgpu::Extent3d { width: MAP_SIZE, height: MAP_SIZE, depth_or_array_layers: 6 });
-            slot.live_dirty = has_casters;
+            slot.live_dirty = false;
+            slot.last_casters_hash = fingerprint;
             let Some(buffer) = scene.dynamic_buffer.as_ref().filter(|_| has_casters) else { continue };
             for (f, m) in slot.faces.iter().enumerate() {
-                let visible: Vec<usize> = casters
-                    .iter()
-                    .copied()
-                    .filter(|&d| {
-                        let c = scene.draws[d].center;
-                        lights::box_in_view(m, c - Vec3::splat(CHARACTER_RADIUS), c + Vec3::splat(CHARACTER_RADIUS))
-                    })
-                    .collect();
-                if visible.is_empty() {
+                self.visible_scratch.clear();
+                for &d in &self.casters_scratch {
+                    let c = scene.draws[d].center;
+                    if lights::box_in_view(m, c - Vec3::splat(CHARACTER_RADIUS), c + Vec3::splat(CHARACTER_RADIUS)) {
+                        self.visible_scratch.push(d);
+                    }
+                }
+                if self.visible_scratch.is_empty() {
                     continue;
                 }
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -236,14 +283,18 @@ impl LightPass {
                 pass.set_bind_group(0, &self.faces[i * 6 + f].group, &[]);
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 let mut current = None;
-                for d in visible {
+                let mut current_mat = None;
+                for &d in &self.visible_scratch {
                     let draw = &scene.draws[d];
                     let cutout = draw.blend == Blend::Cutout;
                     if current != Some(cutout) {
                         pass.set_pipeline(self.casters.pipeline(cutout));
                         current = Some(cutout);
                     }
-                    pass.set_bind_group(1, scene.materials[draw.material].bind_group(time), &[]);
+                    if current_mat != Some(draw.material) {
+                        pass.set_bind_group(1, scene.materials[draw.material].bind_group(time), &[]);
+                        current_mat = Some(draw.material);
+                    }
                     pass.draw(draw.vertices.clone(), 0..1);
                 }
             }
@@ -280,19 +331,24 @@ impl LightPass {
             pass.set_bind_group(0, &face.group, &[]);
             pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
             let mut current = None;
+            let mut current_mat = None;
             for d in near.iter().filter(|d| lights::box_in_view(m, d.lo, d.hi)) {
                 let cutout = d.blend == Blend::Cutout;
                 if current != Some(cutout) {
                     pass.set_pipeline(self.casters.pipeline(cutout));
                     current = Some(cutout);
                 }
-                pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                if current_mat != Some(d.material) {
+                    pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                    current_mat = Some(d.material);
+                }
                 pass.draw(d.vertices.clone(), 0..1);
             }
         }
         self.slots[i].faces = faces;
         self.slots[i].ready = true;
         self.slots[i].live_dirty = true;
+        self.slots[i].last_casters_hash = u64::MAX;
     }
 }
 

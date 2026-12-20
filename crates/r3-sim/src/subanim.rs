@@ -168,18 +168,26 @@ impl World {
     /// how far blended in), in the order they started, `extra` seconds on
     /// from the last step.
     pub fn display_sub_animations(&self, a: ActorId, extra: f32) -> Vec<(u16, f32, f32)> {
+        let mut out = Vec::new();
+        self.display_sub_animations_into(a, extra, &mut out);
+        out
+    }
+
+    /// Zero-allocation counterpart of [`Self::display_sub_animations`].
+    pub fn display_sub_animations_into(&self, a: ActorId, extra: f32, out: &mut Vec<(u16, f32, f32)>) {
+        out.clear();
         let actor = &self.actors[a];
-        actor
-            .sub_anims
-            .iter()
-            .filter_map(|s| {
-                let info = self.sub_info(a, s.index)?;
+        if actor.sub_anims.is_empty() {
+            return;
+        }
+        for s in &actor.sub_anims {
+            if let Some(info) = self.sub_info(a, s.index) {
                 let frame = (s.frame + extra * info.speed).min(info.frames - 0.001).max(0.0);
                 let played = (s.elapsed + extra) * info.speed;
                 let weight = if s.smooth > 0.0 { (played / s.smooth).min(1.0) } else { 1.0 };
-                Some((info.animation.1, frame, weight))
-            })
-            .collect()
+                out.push((info.animation.1, frame, weight));
+            }
+        }
     }
 
     pub(crate) fn sub_anim_condition(&self, name: &str, args: &[Value], me: ActorId) -> Option<bool> {

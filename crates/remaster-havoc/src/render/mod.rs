@@ -76,9 +76,10 @@ impl Blend {
     /// The shader's code for the blending (`Material.params.z`).
     pub fn shader_code(self) -> u32 {
         match self {
-            Blend::Opaque | Blend::Cutout | Blend::Crystal => 0,
+            Blend::Opaque | Blend::Cutout => 0,
             Blend::Additive => 1,
             Blend::Alpha | Blend::Water => 2,
+            Blend::Crystal => 3,
         }
     }
 }
@@ -160,15 +161,101 @@ impl CameraSlot {
 }
 
 /// Pipeline key: blending, back-face culling, mirrored (the reflection pass
-/// sees geometry mirrored, so its front faces wind the other way).
-type PipelineKey = (Blend, bool, bool);
+/// sees geometry mirrored, so its front faces wind the other way), and MSAA sample count
+/// (`SAMPLES` for main & full-res solid mirrors, `1` for half-res rippled water reflections).
+type PipelineKey = (Blend, bool, bool, u32);
+
+/// Optional Vulkan hardware timestamp profiler (active only during `--bench`).
+pub struct GpuProfiler {
+    pub query_set: wgpu::QuerySet,
+    pub resolve_buf: wgpu::Buffer,
+    pub readback_buf: wgpu::Buffer,
+    pub period_ns: f32,
+}
+
+pub const GPU_STAGES: &[&str] = &[
+    "tess+deform",
+    "particles+rain_sim",
+    "sun_shadows",
+    "point_shadows",
+    "water_sim",
+    "reflection",
+    "opaque+shells+scatter",
+    "ao+ssgi+ssr",
+    "mirrors+crystal",
+    "blended+water+fx",
+    "godrays",
+    "post+bloom+fxaa",
+];
+
+impl GpuProfiler {
+    pub const QUERY_COUNT: u32 = 13;
+
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("gpu profiler"),
+            ty: wgpu::QueryType::Timestamp,
+            count: Self::QUERY_COUNT,
+        });
+        let byte_size = (Self::QUERY_COUNT as u64) * 8;
+        let resolve_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu profiler resolve"),
+            size: byte_size,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu profiler readback"),
+            size: byte_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            query_set,
+            resolve_buf,
+            readback_buf,
+            period_ns: queue.get_timestamp_period(),
+        }
+    }
+
+    pub fn mark(&self, encoder: &mut wgpu::CommandEncoder, idx: u32) {
+        encoder.write_timestamp(&self.query_set, idx);
+    }
+
+    pub fn resolve(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.resolve_query_set(&self.query_set, 0..Self::QUERY_COUNT, &self.resolve_buf, 0);
+        encoder.copy_buffer_to_buffer(&self.resolve_buf, 0, &self.readback_buf, 0, (Self::QUERY_COUNT as u64) * 8);
+    }
+
+    /// Reads the resolved stage durations in microseconds after `device.poll(Wait)`.
+    pub fn read_us(&self, device: &wgpu::Device) -> [f64; 12] {
+        let slice = self.readback_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = rx.recv();
+        let data = slice.get_mapped_range().expect("gpu profiler buffer map");
+        let ticks: &[u64] = bytemuck::cast_slice(&data);
+        let scale = self.period_ns as f64 / 1000.0;
+        let mut out = [0.0; 12];
+        for i in 0..12 {
+            out[i] = ticks[i + 1].saturating_sub(ticks[i]) as f64 * scale;
+        }
+        drop(data);
+        self.readback_buf.unmap();
+        out
+    }
+}
 
 pub struct Renderer {
     pub(crate) material_layout: wgpu::BindGroupLayout,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
-    /// Deferred shader + layout for lazily building the 8 `mirrored = true`
-    /// reflection pipelines on the first level that actually renders a reflection.
-    mirrored_init: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
+    /// Shader + layout retained for lazily building mirrored reflection pipelines
+    /// at either `1×` (half-res rippled water) or `SAMPLES` (full-res solid mirrors).
+    level_shader: wgpu::ShaderModule,
+    level_layout: wgpu::PipelineLayout,
     samplers: HashMap<Wrap, wgpu::Sampler>,
     camera: CameraSlot,
     reflection_camera: CameraSlot,
@@ -188,6 +275,16 @@ pub struct Renderer {
     post: post::PostPass,
     targets: Option<Targets>,
     targets_gen: u64,
+    pub profiler: Option<GpuProfiler>,
+    vis_sectors: environment::VisibleSectors,
+    order: Vec<usize>,
+    refl_order: Vec<usize>,
+    order_surfaces: Vec<usize>,
+    order_others: Vec<usize>,
+    order_under: Vec<usize>,
+    order_rest: Vec<usize>,
+    flames_buf: Vec<flame::FlameInstance>,
+    heat_buf: Vec<[f32; 4]>,
 }
 
 impl Renderer {
@@ -241,7 +338,7 @@ impl Renderer {
         let mut pipelines = HashMap::new();
         for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
             for cull in [false, true] {
-                pipelines.insert((blend, cull, false), pipeline(device, &layout, &shader, HDR_FORMAT, blend, cull, false));
+                pipelines.insert((blend, cull, false, SAMPLES), pipeline(device, &layout, &shader, HDR_FORMAT, blend, cull, false, SAMPLES));
             }
         }
         let camera = CameraSlot::new(device, &camera_layout, "camera");
@@ -257,7 +354,8 @@ impl Renderer {
         Self {
             material_layout,
             pipelines,
-            mirrored_init: Some((shader, layout)),
+            level_shader: shader,
+            level_layout: layout,
             samplers: HashMap::new(),
             camera,
             reflection_camera,
@@ -277,6 +375,16 @@ impl Renderer {
             post,
             targets: None,
             targets_gen: 0,
+            profiler: None,
+            vis_sectors: environment::VisibleSectors::default(),
+            order: Vec::with_capacity(512),
+            refl_order: Vec::with_capacity(512),
+            order_surfaces: Vec::with_capacity(16),
+            order_others: Vec::with_capacity(128),
+            order_under: Vec::with_capacity(64),
+            order_rest: Vec::with_capacity(128),
+            flames_buf: Vec::with_capacity(64),
+            heat_buf: Vec::with_capacity(post::MAX_HEAT_EMITTERS),
         }
     }
 
@@ -352,18 +460,23 @@ impl Renderer {
         water_input: &water::WaterInput,
         post_overrides: post::PostOverrides,
     ) {
+        self.targets(device, size);
         let mut cam = *camera;
         let eye = glam::Vec3::from_slice(&cam.eye[..3]);
+        let main_vp = glam::Mat4::from_cols_array_2d(&cam.view_proj);
+        let main_frustum = camera::Frustum::from_view_proj(main_vp);
+        let has_vis = scene.visible_sectors_into(eye, &mut self.vis_sectors);
+        let vis_opt = has_vis.then_some(&self.vis_sectors);
         cam.time[1] = if scene.modern() { 1.0 } else { 0.0 };
         let mut underwater = false;
         cam.water_boxes = [[0.0; 4]; 4];
         cam.water_zs = [-1.0e9; 4];
         if scene.modern() {
-            let volumes = scene.nearby_water_volumes(eye);
-            if !volumes.is_empty() {
+            let (volumes, vol_count) = scene.nearby_water_volumes_fast(eye, vis_opt);
+            if vol_count > 0 {
                 cam.time[2] = volumes[0].1;
                 cam.time[3] = 1.0;
-                for (i, &(bounds, wz)) in volumes.iter().take(4).enumerate() {
+                for (i, &(bounds, wz)) in volumes[..vol_count].iter().enumerate() {
                     cam.water_boxes[i] = bounds;
                     cam.water_zs[i] = wz;
                     if eye.x >= bounds[0]
@@ -386,7 +499,14 @@ impl Renderer {
         let time = cam.time[0];
         let [r, g, b, _] = cam.background.map(f64::from);
         let clear = wgpu::Color { r, g, b, a: 1.0 };
-        self.targets(device, size);
+        macro_rules! ts {
+            ($idx:expr) => {
+                if let Some(p) = self.profiler.as_ref() {
+                    p.mark(encoder, $idx);
+                }
+            };
+        }
+        ts!(0);
 
         // GPU adaptive character PN-Triangle tessellation runs first so shadow,
         // point-light shadow, reflection, and main passes all read smooth vertices.
@@ -402,48 +522,68 @@ impl Renderer {
             self.deform.set_inactive(queue);
         }
         let shadow_receive_idx = self.deform.current_index();
+        ts!(1);
 
         // GPU compute atmospheric particles + sky-occluded rain streaks & ground splashes
         self.particles.step(queue, encoder, &cam, scene.last_dt(), particle_preset);
         self.rain.prepare(queue, encoder, scene, &cam, scene.last_dt(), underwater);
+        ts!(2);
+
+        let has_water = scene.has_water_draws();
+        let plane = if has_water { scene.reflection_plane_fast(eye, vis_opt) } else { None };
+        let any_solid_mirror = has_water && scene.any_solid_mirror_draws();
+        let mirrored_cam = plane.map(|p| water::mirrored_camera(&cam, p));
+        let refl_frustum = mirrored_cam.map(|mc| camera::Frustum::from_view_proj(glam::Mat4::from_cols_array_2d(&mc.view_proj)));
 
         // characters' + static world/foliage sun shadows first: every pass below reads the maps
-        self.shadow.render(queue, encoder, scene, &cam, eye, time);
-        self.lights.render(queue, encoder, scene, eye, time);
+        self.shadow.render(queue, encoder, scene, &cam, eye, vis_opt, time);
+        ts!(3);
+        self.lights.render(queue, encoder, scene, eye, &main_frustum, refl_frustum.as_ref(), time);
+        ts!(4);
 
-        let has_water = scene.draws.iter().any(|d| d.blend == Blend::Water);
-        let plane = if has_water { scene.reflection_plane(eye) } else { None };
-        let any_solid_mirror = has_water && (0..scene.draws.len()).any(|i| scene.is_solid_mirror_draw(i));
         if scene.has_real_water() {
             self.water.simulate(device, queue, encoder, water_input);
         }
+        ts!(5);
 
-        // what the water reflects: the level mirrored in its plane (half-res for rippled
-        // water, full-res for crisp planar solid mirrors such as `Flash_30`)
-        match plane {
-            Some(plane) => {
-                if let Some((shader, layout)) = self.mirrored_init.take() {
+        // what the water reflects: the level mirrored in its plane (half-res 1× non-MSAA
+        // for rippled water, full-res 4× MSAA for crisp planar solid mirrors like `Flash_30`)
+        match mirrored_cam {
+            Some(mirrored) => {
+                let refl_samples = if any_solid_mirror { SAMPLES } else { 1 };
+                if !self.pipelines.contains_key(&(Blend::Opaque, false, true, refl_samples)) {
                     for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
                         for cull in [false, true] {
-                            self.pipelines.insert((blend, cull, true), pipeline(device, &layout, &shader, HDR_FORMAT, blend, cull, true));
+                            self.pipelines.insert(
+                                (blend, cull, true, refl_samples),
+                                pipeline(device, &self.level_layout, &self.level_shader, HDR_FORMAT, blend, cull, true, refl_samples),
+                            );
                         }
                     }
                 }
-                let mirrored = water::mirrored_camera(&cam, plane);
                 queue.write_buffer(&self.reflection_camera.buffer, 0, bytemuck::bytes_of(&mirrored));
-                let order: Vec<usize> = scene
-                    .draw_order_for_reflection(glam::Vec3::from_slice(&mirrored.eye[..3]), eye)
-                    .into_iter()
-                    .filter(|&i| scene.draws[i].blend != Blend::Water)
-                    .collect();
+                scene.draw_order_into(
+                    glam::Vec3::from_slice(&mirrored.eye[..3]),
+                    vis_opt,
+                    refl_frustum.as_ref(),
+                    Some(mirrored.clip),
+                    true,
+                    true,
+                    &mut self.refl_order,
+                    &mut self.order_surfaces,
+                    &mut self.order_others,
+                    &mut self.order_under,
+                    &mut self.order_rest,
+                );
                 let (color, resolved, depth) = self.water.reflection_target(device, size, any_solid_mirror);
+                let store_op = if resolved.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store };
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("reflection"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: color,
                         depth_slice: None,
-                        resolve_target: Some(resolved),
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Discard },
+                        resolve_target: resolved,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: store_op },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: depth,
@@ -455,17 +595,30 @@ impl Renderer {
                     multiview_mask: None,
                 });
                 pass.set_bind_group(0, &self.reflection_camera.group, &[]);
-                draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &order, true, time);
+                draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &self.refl_order, true, refl_samples, time);
             }
             None => self.water.no_reflection(),
         }
+        ts!(6);
 
-        let order = scene.draw_order(eye);
-        let split = order.iter().position(|&i| scene.draws[i].blend.is_blended()).unwrap_or(order.len());
+        scene.draw_order_into(
+            eye,
+            vis_opt,
+            Some(&main_frustum),
+            None,
+            false,
+            false,
+            &mut self.order,
+            &mut self.order_surfaces,
+            &mut self.order_others,
+            &mut self.order_under,
+            &mut self.order_rest,
+        );
+        let split = self.order.iter().position(|&i| scene.draws[i].blend.is_blended()).unwrap_or(self.order.len());
         let mut has_non_glass_crystal = false;
         let mut has_glass = false;
         let mut has_solid_mirror = false;
-        for &i in &order[split..] {
+        for &i in &self.order[split..] {
             let d = &scene.draws[i];
             if d.vertices.is_empty() {
                 continue;
@@ -482,7 +635,7 @@ impl Renderer {
         }
         let has_crystal = has_non_glass_crystal || has_glass;
         let sun_to_light = post_overrides.sun_override.unwrap_or_else(|| scene.sun_to_light(eye));
-        let prepared_shells = self.shells.prepare(queue, scene, eye, sun_to_light);
+        self.shells.prepare(queue, scene, eye, sun_to_light, vis_opt, &main_frustum);
         self.scatter.prepare(queue, scene, eye);
         let targets = self.targets.as_ref().unwrap();
 
@@ -509,10 +662,11 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.camera.group, &[]);
-            draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &order[..split], false, time);
-            self.shells.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, &prepared_shells, time);
-            self.scatter.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, eye);
+            draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &self.order[..split], false, SAMPLES, time);
+            self.shells.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, time);
+            self.scatter.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, eye, vis_opt, &main_frustum);
         }
+        ts!(7);
 
         // screen-space ambient occlusion, contact shadows, and glossy floor SSR
         // over the opaque scene before crystals/blended/water/glows; also resolves
@@ -535,6 +689,7 @@ impl Renderer {
                 has_crystal,
             );
         }
+        ts!(8);
 
         // Prepare cached water bind group once for both solid planar mirrors and regular water draws.
         if has_water {
@@ -562,8 +717,9 @@ impl Renderer {
                 pass.set_bind_group(0, &self.camera.group, &[]);
                 pass.set_bind_group(2, group, &[]);
                 let mut current_cull = None;
+                let mut current_mat = None;
                 let mut buffer = None;
-                for &i in &order[split..] {
+                for &i in &self.order[split..] {
                     if !scene.is_solid_mirror_draw(i) {
                         continue;
                     }
@@ -575,38 +731,53 @@ impl Renderer {
                         pass.set_pipeline(self.water.pipeline(d.cull));
                         current_cull = Some(d.cull);
                     }
-                    pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                    if current_mat != Some(d.material) {
+                        pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                        current_mat = Some(d.material);
+                    }
                     pass.draw(d.vertices.clone(), 0..1);
                 }
             }
         }
 
-        // Prepare 3D volumetric flames once; when crystals/bubbles are visible,
-        // also composite flames into `targets.opaque_resolved` BEFORE `crystal_pass`
-        // (while `targets.depth` still holds only opaque scene depth) so flames
-        // behind bubbles/glass are refracted with chromatic dispersion. After
-        // `crystal_pass` writes bubble front depth, the main flame draw in
-        // `level blended` automatically depth-clips behind bubbles and renders
-        // normally outside or in front of them.
-        let visible_flames = scene.visible_flames(eye);
-        let flame_count = self.flame.prepare(device, queue, &cam, size, &targets.depth, targets.gen, &visible_flames);
-        if has_crystal {
-            if let Some(count) = flame_count {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("level flame refraction backdrop"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &targets.opaque_resolved,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                self.flame.draw_bg(&mut pass, &self.camera.group, count);
-            }
+        // Raymarch all visible 3D volumetric flames & portals ONCE into a half-resolution
+        // buffer (`rgb` = additive HDR radiance, `a` = nearest front reverse-Z depth).
+        // When crystals/bubbles are visible, cheaply composite the pre-rendered buffer
+        // into `targets.opaque_resolved` BEFORE `crystal_pass` so crystals/bubbles refract
+        // flames with chromatic dispersion; then depth-aware composite into `targets.color`
+        // in `level blended` skips double-adding flames occluded behind crystals/bubbles.
+        scene.visible_flames_into(eye, vis_opt, Some(&main_frustum), &mut self.flames_buf);
+        let has_flames = if let Some((half_depth, _)) = self.ao.half_depth_view() {
+            self.flame.render_half(
+                device,
+                queue,
+                encoder,
+                &self.camera.group,
+                &cam,
+                size,
+                &targets.depth,
+                half_depth,
+                targets.gen,
+                &self.flames_buf,
+            )
+        } else {
+            false
+        };
+        if has_crystal && has_flames {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("level flame refraction backdrop"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.opaque_resolved,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.flame.composite_bg(&mut pass, false);
         }
 
         // Two-stage crystal/glass refraction:
@@ -638,8 +809,9 @@ impl Renderer {
                 pass.set_bind_group(0, &self.camera.group, &[]);
                 pass.set_bind_group(2, crystal_group, &[]);
                 let mut current_cull = None;
+                let mut current_mat = None;
                 let mut buffer = None;
-                for &i in &order[split..] {
+                for &i in &self.order[split..] {
                     let d = &scene.draws[i];
                     if d.blend != Blend::Crystal || scene.is_glass_draw(i) {
                         continue;
@@ -651,7 +823,10 @@ impl Renderer {
                         pass.set_pipeline(self.crystal.pipeline(d.cull));
                         current_cull = Some(d.cull);
                     }
-                    pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                    if current_mat != Some(d.material) {
+                        pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                        current_mat = Some(d.material);
+                    }
                     pass.draw(d.vertices.clone(), 0..1);
                 }
             }
@@ -675,7 +850,7 @@ impl Renderer {
                         multiview_mask: None,
                     });
                 }
-                if let Some(count) = flame_count {
+                if has_flames {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("level glass flame backdrop"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -689,7 +864,7 @@ impl Renderer {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    self.flame.draw_bg(&mut pass, &self.camera.group, count);
+                    self.flame.composite_bg(&mut pass, true);
                 }
             }
             self.crystal.prepare(device, queue, &cam, size, &targets.opaque_resolved, targets.gen);
@@ -714,8 +889,9 @@ impl Renderer {
                 pass.set_bind_group(0, &self.camera.group, &[]);
                 pass.set_bind_group(2, glass_group, &[]);
                 let mut current_cull = None;
+                let mut current_mat = None;
                 let mut buffer = None;
-                for &i in &order[split..] {
+                for &i in &self.order[split..] {
                     let d = &scene.draws[i];
                     if d.blend != Blend::Crystal || !scene.is_glass_draw(i) {
                         continue;
@@ -727,11 +903,15 @@ impl Renderer {
                         pass.set_pipeline(self.crystal.pipeline(d.cull));
                         current_cull = Some(d.cull);
                     }
-                    pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                    if current_mat != Some(d.material) {
+                        pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                        current_mat = Some(d.material);
+                    }
                     pass.draw(d.vertices.clone(), 0..1);
                 }
             }
         }
+        ts!(9);
 
         // blended geometry, water, and 3D volumetric flames over opaque; depth is read-only; resolves into HDR buffer
         {
@@ -750,8 +930,9 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.camera.group, &[]);
             let mut current = None;
+            let mut current_mat = None;
             let mut buffer = None;
-            for &i in &order[split..] {
+            for &i in &self.order[split..] {
                 let d = &scene.draws[i];
                 if d.blend == Blend::Crystal || (has_solid_mirror && scene.is_solid_mirror_draw(i)) {
                     continue;
@@ -765,7 +946,7 @@ impl Renderer {
                     pass.set_bind_group(2, group, &[]);
                     current = None;
                 } else {
-                    let key = (d.blend, d.cull, false);
+                    let key = (d.blend, d.cull, false, SAMPLES);
                     if current != Some(key) {
                         pass.set_pipeline(&self.pipelines[&key]);
                         // group 2 is the water's after a water draw: the shadow map again
@@ -774,36 +955,43 @@ impl Renderer {
                         current = Some(key);
                     }
                 }
-                pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                if current_mat != Some(d.material) {
+                    pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                    current_mat = Some(d.material);
+                }
                 pass.draw(d.vertices.clone(), 0..1);
             }
-            if let Some(count) = flame_count {
-                self.flame.draw(&mut pass, &self.camera.group, count);
+            if has_flames {
+                self.flame.composite_msaa(&mut pass, has_crystal);
             }
             self.particles.draw(&mut pass, particle_preset);
             self.rain.draw(&mut pass);
         }
+        ts!(10);
 
-        // Half-resolution volumetric god rays & biome light shafts bilaterally composited onto HDR resolved
+        // Quarter-resolution volumetric god rays & biome light shafts bilaterally composited onto HDR resolved
         let targets = self.targets.as_ref().unwrap();
         if scene.modern() {
-            self.godrays.render(
-                device,
-                queue,
-                encoder,
-                size,
-                &cam,
-                sun_to_light,
-                godray_preset,
-                &targets.depth,
-                &targets.resolved,
-                targets.gen,
-            );
+            if let Some((half_depth, _)) = self.ao.half_depth_view() {
+                self.godrays.render(
+                    device,
+                    queue,
+                    encoder,
+                    size,
+                    &cam,
+                    sun_to_light,
+                    godray_preset,
+                    &targets.depth,
+                    half_depth,
+                    &targets.resolved,
+                    targets.gen,
+                );
+            }
         }
+        ts!(11);
 
         // HDR heat haze + optional bokeh DoF + bloom + ACES filmic tone mapping into the window target
-        let vp = glam::Mat4::from_cols_array_2d(&cam.view_proj);
-        let heat_emitters = scene.heat_emitters(eye, vp);
+        scene.heat_emitters_into(eye, main_vp, vis_opt, &mut self.heat_buf);
         self.post.render(
             device,
             queue,
@@ -816,8 +1004,12 @@ impl Renderer {
             target,
             scene.modern(),
             post_overrides,
-            &heat_emitters,
+            &self.heat_buf,
         );
+        ts!(12);
+        if let Some(p) = self.profiler.as_ref() {
+            p.resolve(encoder);
+        }
     }
 }
 
@@ -835,6 +1027,7 @@ fn set_buffer(pass: &mut wgpu::RenderPass<'_>, scene: &LevelScene, d: &level::Gp
 }
 
 /// Draws the given draws (no water) with the level pipelines.
+#[allow(clippy::too_many_arguments)]
 fn draw_list(
     pass: &mut wgpu::RenderPass<'_>,
     pipelines: &HashMap<PipelineKey, wgpu::RenderPipeline>,
@@ -842,11 +1035,13 @@ fn draw_list(
     scene: &LevelScene,
     order: &[usize],
     mirrored: bool,
+    samples: u32,
     time: f32,
 ) {
     pass.set_bind_group(2, shadow, &[]);
     pass.set_bind_group(3, &scene.lights.bind_group, &[]);
     let mut current = None;
+    let mut current_mat = None;
     let mut buffer = None;
     for &i in order {
         let d = &scene.draws[i];
@@ -859,17 +1054,29 @@ fn draw_list(
         } else {
             d.blend
         };
-        let blend = if mat_blend == Blend::Crystal { Blend::Opaque } else { mat_blend };
-        let key = (blend, d.cull, mirrored);
+        let blend = if mat_blend == Blend::Crystal {
+            if scene.is_translucent_crystal_material(mat_idx) {
+                Blend::Alpha
+            } else {
+                Blend::Opaque
+            }
+        } else {
+            mat_blend
+        };
+        let key = (blend, d.cull, mirrored, samples);
         if current != Some(key) {
             pass.set_pipeline(&pipelines[&key]);
             current = Some(key);
         }
-        pass.set_bind_group(1, scene.materials[mat_idx].bind_group(time), &[]);
+        if current_mat != Some(mat_idx) {
+            pass.set_bind_group(1, scene.materials[mat_idx].bind_group(time), &[]);
+            current_mat = Some(mat_idx);
+        }
         pass.draw(d.vertices.clone(), 0..1);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -878,6 +1085,7 @@ fn pipeline(
     blend: Blend,
     cull: bool,
     mirrored: bool,
+    samples: u32,
 ) -> wgpu::RenderPipeline {
     let (color_blend, depth_write) = match blend {
         Blend::Opaque | Blend::Cutout | Blend::Crystal => (None, true),
@@ -928,14 +1136,36 @@ fn pipeline(
                 Default::default()
             },
         }),
-        multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: blend == Blend::Cutout },
+        multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: blend == Blend::Cutout && samples > 1 },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_main"),
+            entry_point: Some(if blend == Blend::Cutout && samples == 1 {
+                "fs_cutout_1x"
+            } else if mirrored {
+                "fs_clipped"
+            } else {
+                "fs_main"
+            }),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState { format, blend: color_blend, write_mask: wgpu::ColorWrites::ALL })],
         }),
         multiview_mask: None,
         cache: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Blend;
+
+    #[test]
+    fn blend_shader_codes_distinguish_crystal_for_planar_reflections() {
+        assert_eq!(Blend::Opaque.shader_code(), 0);
+        assert_eq!(Blend::Cutout.shader_code(), 0);
+        assert_eq!(Blend::Additive.shader_code(), 1);
+        assert_eq!(Blend::Alpha.shader_code(), 2);
+        assert_eq!(Blend::Water.shader_code(), 2);
+        assert_eq!(Blend::Crystal.shader_code(), 3);
+        assert!(Blend::Crystal.is_blended());
+    }
 }

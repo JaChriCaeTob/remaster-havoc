@@ -83,7 +83,10 @@ struct Ripples {
 
 struct Reflection {
     size: (u32, u32),
-    color: wgpu::TextureView,
+    samples: u32,
+    /// Present only when `samples > 1` (full-res MSAA solid mirrors);
+    /// rippled half-res water renders directly into `resolved` at 1× MSAA.
+    color: Option<wgpu::TextureView>,
     resolved: wgpu::TextureView,
     depth: wgpu::TextureView,
 }
@@ -206,16 +209,18 @@ impl Water {
         self.ripples.simulate(device, queue, encoder, input);
     }
 
-    /// The target to render this frame's reflection into: half-resolution for
-    /// rippled water (saves 75% reflection VRAM & fragment bandwidth) or full
-    /// resolution for razor-sharp planar solid mirrors (`Flash_30`).
-    pub fn reflection_target(&mut self, device: &wgpu::Device, size: (u32, u32), full_res: bool) -> (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView) {
+    /// The target to render this frame's reflection into: half-resolution 1× single-sample
+    /// for rippled water (saves 4× reflection VRAM & fragment fillrate with zero MSAA resolve)
+    /// or full-resolution 4× MSAA for razor-sharp planar solid mirrors (`Flash_30`).
+    /// Returns `(color_attachment, optional_resolve_target, depth_attachment)`.
+    pub fn reflection_target(&mut self, device: &wgpu::Device, size: (u32, u32), full_res: bool) -> (&wgpu::TextureView, Option<&wgpu::TextureView>, &wgpu::TextureView) {
         let target_size = if full_res {
             size
         } else {
             ((size.0 / 2).max(1), (size.1 / 2).max(1))
         };
-        if self.reflection.as_ref().is_none_or(|r| r.size != target_size) {
+        let samples = if full_res { SAMPLES } else { 1 };
+        if self.reflection.as_ref().is_none_or(|r| r.size != target_size || r.samples != samples) {
             let make = |format, samples, usage, label| {
                 device
                     .create_texture(&wgpu::TextureDescriptor {
@@ -231,17 +236,18 @@ impl Water {
                     .create_view(&Default::default())
             };
             let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
-            self.reflection = Some(Reflection {
-                size: target_size,
-                color: make(self.format, SAMPLES, attachment, "reflection"),
-                resolved: make(self.format, 1, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "reflection resolved"),
-                depth: make(DEPTH_FORMAT, SAMPLES, attachment, "reflection depth"),
-            });
+            let color = (samples > 1).then(|| make(self.format, samples, attachment, "reflection"));
+            let resolved = make(self.format, 1, attachment | wgpu::TextureUsages::TEXTURE_BINDING, "reflection resolved");
+            let depth = make(DEPTH_FORMAT, samples, attachment, "reflection depth");
+            self.reflection = Some(Reflection { size: target_size, samples, color, resolved, depth });
             self.refl_gen = self.refl_gen.wrapping_add(1);
         }
         self.reflected = true;
         let r = self.reflection.as_ref().unwrap();
-        (&r.color, &r.resolved, &r.depth)
+        match r.color.as_ref() {
+            Some(msaa) => (msaa, Some(&r.resolved), &r.depth),
+            None => (&r.resolved, None, &r.depth),
+        }
     }
 
     pub fn no_reflection(&mut self) {

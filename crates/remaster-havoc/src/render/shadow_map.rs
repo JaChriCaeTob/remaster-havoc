@@ -8,6 +8,7 @@ use egui_wgpu::wgpu;
 use glam::Vec3;
 
 use super::deform::DeformField;
+use super::environment::VisibleSectors;
 use super::rain::RainSystem;
 use super::shadow::{fit_world, ShadowUniform, WorldShadowPassUniform, MAP_SIZE, WORLD_BOX_SIZE, WORLD_MAP_SIZE};
 use super::{level, Blend, CameraUniform, LevelScene, DEPTH_FORMAT};
@@ -29,6 +30,7 @@ pub struct ShadowMap {
     /// re-renders when the texel-snapped cascade moves or wind sways foliage.
     last_world_scene: u64,
     last_world_vp: [[f32; 4]; 4],
+    last_mover_ver: u64,
 }
 
 /// The pipelines that draw casters into a depth map (the sun's and the
@@ -141,19 +143,19 @@ impl ShadowMap {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
@@ -181,7 +183,7 @@ impl ShadowMap {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
@@ -244,6 +246,7 @@ impl ShadowMap {
             casters,
             last_world_scene: 0,
             last_world_vp: [[0.0; 4]; 4],
+            last_mover_ver: u64::MAX,
         }
     }
 
@@ -252,7 +255,17 @@ impl ShadowMap {
     }
 
     /// Uploads this frame's character + static world shadow uniforms and renders both depth maps.
-    pub fn render(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, scene: &LevelScene, camera: &CameraUniform, eye: Vec3, time: f32) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &LevelScene,
+        camera: &CameraUniform,
+        eye: Vec3,
+        vis: Option<&VisibleSectors>,
+        time: f32,
+    ) {
         let mut uniform = match &scene.shadow {
             Some(shadow) if scene.dynamic_buffer.is_some() => shadow.fit.uniform,
             _ => ShadowUniform::OFF,
@@ -273,14 +286,31 @@ impl ShadowMap {
                 uniform.sun = [world_sun.travel.x, world_sun.travel.y, world_sun.travel.z, w_params[3]];
             }
             let scene_id = scene.lights.id;
+            let mover_ver = scene.mover_version();
             let wind_active = camera.wind.steady[3] > 0.5;
-            let moved = scene_id != self.last_world_scene || w_vp != self.last_world_vp;
-            // Re-render whenever the level or snapped cascade box moves, and smoothly
-            // every frame when wind sways overhead canopies so foliage shadows never
-            // stutter at half frame rate relative to the swaying leaves.
-            if moved || wind_active {
+            let moved = scene_id != self.last_world_scene || w_vp != self.last_world_vp || mover_ver != self.last_mover_ver;
+            let max_r_sq = (WORLD_BOX_SIZE * 0.72) * (WORLD_BOX_SIZE * 0.72);
+            let casters = scene.world_shadow_casters();
+            let has_nearby_foliage = wind_active
+                && !moved
+                && casters.iter().any(|&(idx, is_foliage)| {
+                    if !is_foliage {
+                        return false;
+                    }
+                    let d = &scene.draws[idx];
+                    if let (Some(set), Some(sec)) = (vis, d.sector) {
+                        if !set.contains(sec) {
+                            return false;
+                        }
+                    }
+                    world_focus.clamp(d.lo, d.hi).distance_squared(world_focus) <= max_r_sq
+                });
+            // Re-render when the level, cascade box, or moving SPOs change, or when
+            // wind sways overhead canopies inside the active shadow cascade box.
+            if moved || has_nearby_foliage {
                 self.last_world_scene = scene_id;
                 self.last_world_vp = w_vp;
+                self.last_mover_ver = mover_ver;
                 let pass_u = WorldShadowPassUniform {
                     view_proj: w_vp,
                     params: [
@@ -292,8 +322,6 @@ impl ShadowMap {
                 };
                 queue.write_buffer(&self.world_pass_buffer, 0, bytemuck::bytes_of(&pass_u));
 
-                let vis = scene.visible_sectors(eye);
-                let max_r = WORLD_BOX_SIZE * 0.72;
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("world shadow map"),
                     color_attachments: &[],
@@ -309,19 +337,15 @@ impl ShadowMap {
                 pass.set_bind_group(0, &self.world_pass_group, &[]);
                 pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
                 let mut current = None;
-                for d in scene.static_draw_slice() {
-                    if d.vertices.is_empty() || d.reflection_only || !matches!(d.blend, Blend::Opaque | Blend::Cutout) {
-                        continue;
-                    }
-                    if !scene.is_world_shadow_caster(d) {
-                        continue;
-                    }
-                    if let (Some(set), Some(sec)) = (&vis, d.sector) {
-                        if !set.contains(&sec) {
+                let mut current_mat = None;
+                for &(idx, _) in casters {
+                    let d = &scene.draws[idx];
+                    if let (Some(set), Some(sec)) = (vis, d.sector) {
+                        if !set.contains(sec) {
                             continue;
                         }
                     }
-                    if world_focus.clamp(d.lo, d.hi).distance(world_focus) > max_r {
+                    if world_focus.clamp(d.lo, d.hi).distance_squared(world_focus) > max_r_sq {
                         continue;
                     }
                     let cutout = d.blend == Blend::Cutout;
@@ -329,7 +353,10 @@ impl ShadowMap {
                         pass.set_pipeline(self.casters.pipeline(cutout));
                         current = Some(cutout);
                     }
-                    pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                    if current_mat != Some(d.material) {
+                        pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                        current_mat = Some(d.material);
+                    }
                     pass.draw(d.vertices.clone(), 0..1);
                 }
             }
@@ -355,6 +382,7 @@ impl ShadowMap {
         pass.set_bind_group(0, &self.pass_group, &[]);
         pass.set_vertex_buffer(0, vertices.slice(..));
         let mut current = None;
+        let mut current_mat = None;
         for &i in &shadow.casters {
             let d = &scene.draws[i];
             let cutout = d.blend == Blend::Cutout;
@@ -362,7 +390,10 @@ impl ShadowMap {
                 pass.set_pipeline(self.casters.pipeline(cutout));
                 current = Some(cutout);
             }
-            pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+            if current_mat != Some(d.material) {
+                pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                current_mat = Some(d.material);
+            }
             pass.draw(d.vertices.clone(), 0..1);
         }
     }

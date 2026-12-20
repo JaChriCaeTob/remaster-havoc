@@ -20,25 +20,46 @@ use super::shadow::Sun;
 
 /// Point lights that light one character.
 const MAX_POINTS: usize = 4;
+/// Maximum parallel lights stored inline on [`Lit`] (sectors author 0–2 + optional internal light).
+const MAX_PARALLEL: usize = 6;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Point {
     position: Vec3,
     color: Vec3,
     near: f32,
-    far: f32,
+    near_sq: f32,
+    far_sq: f32,
+    inv_span: f32,
+    max_color: f32,
 }
 
 impl Point {
+    fn new(position: Vec3, color: Vec3, near: f32, far: f32) -> Self {
+        let near = near.max(0.0);
+        let far = far.max(near);
+        let span = far - near;
+        Self {
+            position,
+            color,
+            near,
+            near_sq: near * near,
+            far_sq: far * far,
+            inv_span: if span > 1e-6 { 1.0 / span } else { 0.0 },
+            max_color: color.abs().max_element(),
+        }
+    }
+
     /// How much of the light reaches `p`: 1 inside `near`, 0 from `far`.
+    #[inline]
     fn reach(&self, p: Vec3) -> f32 {
-        let d = self.position.distance(p);
-        if d <= self.near {
-            1.0
-        } else if d >= self.far {
+        let d2 = self.position.distance_squared(p);
+        if d2 >= self.far_sq {
             0.0
+        } else if d2 <= self.near_sq {
+            1.0
         } else {
-            1.0 - (d - self.near) / (self.far - self.near)
+            1.0 - (d2.sqrt() - self.near) * self.inv_span
         }
     }
 }
@@ -47,7 +68,9 @@ impl Point {
 struct SectorLights {
     lo: Vec3,
     hi: Vec3,
+    volume: f32,
     priority: u8,
+    lit: bool,
     ambient: Vec3,
     /// Direction the light travels in, and its colour.
     parallel: Vec<(Vec3, Vec3)>,
@@ -55,8 +78,9 @@ struct SectorLights {
 }
 
 impl SectorLights {
+    #[inline]
     fn is_lit(&self) -> bool {
-        self.ambient != Vec3::ZERO || !self.parallel.is_empty() || !self.points.is_empty()
+        self.lit
     }
 }
 
@@ -68,7 +92,9 @@ impl SectorLights {
 /// character's shoes, this still produces a gently angled grounded shadow so
 /// characters always stay visually anchored to the terrain.
 pub fn sun_of(lit: &Lit) -> Sun {
-    let strongest = lit.parallel.iter().max_by(|a, b| a.1.element_sum().total_cmp(&b.1.element_sum()));
+    let strongest = lit.parallel[..lit.parallel_len]
+        .iter()
+        .max_by(|a, b| a.1.element_sum().total_cmp(&b.1.element_sum()));
     let Some(&(mut travels, color)) = strongest else {
         return Sun::new(Vec3::new(-0.22, -0.18, -0.96), 0.42);
     };
@@ -89,39 +115,53 @@ pub struct Lighting {
     sectors: Vec<SectorLights>,
 }
 
-/// The light on one character: what shades its vertices.
-#[derive(Debug, Clone)]
+/// The light on one character: stack-allocated (zero heap allocations per character).
+#[derive(Debug, Clone, Copy)]
 pub struct Lit {
     ambient: Vec3,
-    parallel: Vec<(Vec3, Vec3)>,
-    points: Vec<(Point, f32)>,
+    parallel: [(Vec3, Vec3); MAX_PARALLEL],
+    parallel_len: usize,
+    points: [(Point, f32); MAX_POINTS],
+    points_len: usize,
 }
 
 impl Lit {
     /// A soft light from above, for characters outside every sector with lights.
     pub fn stand_in() -> Lit {
-        Lit { ambient: Vec3::splat(0.62), parallel: vec![(-Vec3::new(0.3, 0.2, 0.93).normalize(), Vec3::splat(0.38))], points: Vec::new() }
+        let mut parallel = [(Vec3::ZERO, Vec3::ZERO); MAX_PARALLEL];
+        parallel[0] = (-Vec3::new(0.3, 0.2, 0.93).normalize(), Vec3::splat(0.38));
+        Lit {
+            ambient: Vec3::splat(0.62),
+            parallel,
+            parallel_len: 1,
+            points: [(Point::default(), 0.0); MAX_POINTS],
+            points_len: 0,
+        }
     }
 
     /// Adds the light a character carries for itself (see `InternalLight`):
     /// an ambient glow, and a light that shines along `direction`.
+    #[inline]
     pub fn add_own_light(&mut self, ambient: Vec3, direction: Vec3, color: Vec3) {
         self.ambient += ambient;
-        if color != Vec3::ZERO && direction.length_squared() > 1e-8 {
-            self.parallel.push((direction.normalize(), color));
+        if color != Vec3::ZERO && direction.length_squared() > 1e-8 && self.parallel_len < MAX_PARALLEL {
+            self.parallel[self.parallel_len] = (direction.normalize(), color);
+            self.parallel_len += 1;
         }
     }
 
     /// The colour (a multiplier of the texture) of a surface at `p` facing `normal`.
+    #[inline]
     pub fn shade(&self, p: Vec3, normal: Vec3) -> Vec3 {
         let mut light = self.ambient;
-        for &(travels, color) in &self.parallel {
+        for &(travels, color) in &self.parallel[..self.parallel_len] {
             light += color * normal.dot(-travels).max(0.0);
         }
-        for &(point, reach) in &self.points {
+        for &(point, reach) in &self.points[..self.points_len] {
             let to = point.position - p;
+            let len2 = to.length_squared();
             // a point on the light itself is lit from every side
-            let facing = if to.length_squared() < 1e-6 { 1.0 } else { normal.dot(to.normalize()).max(0.0) };
+            let facing = if len2 < 1e-6 { 1.0 } else { (normal.dot(to) * (1.0 / len2.sqrt())).max(0.0) };
             light += point.color * (reach * facing);
         }
         let light = light.max(Vec3::ZERO);
@@ -144,7 +184,15 @@ impl Lighting {
             .iter()
             .filter(|s| s.border.0.iter().zip(&s.border.1).all(|(lo, hi)| lo <= hi))
             .map(|s| {
-                let mut out = SectorLights { lo: Vec3::from(s.border.0), hi: Vec3::from(s.border.1), priority: s.priority, ..Default::default() };
+                let lo = Vec3::from(s.border.0);
+                let hi = Vec3::from(s.border.1);
+                let mut out = SectorLights {
+                    lo,
+                    hi,
+                    volume: (hi - lo).max(Vec3::ZERO).element_product(),
+                    priority: s.priority,
+                    ..Default::default()
+                };
                 // `Rayman3.exe` `0x501cf0` / `0x496356` filters sector lights for
                 // characters by `paint_light && (object_lighted & 0x02) != 0`
                 // (`0x01` lights were static-IPO RLI baking lights only), and
@@ -174,7 +222,9 @@ impl Lighting {
                             out.parallel.push((Vec3::new(z[0], z[1], z[2]).normalize_or(-Vec3::Z), color * dir_scale));
                         }
                         LightKind::Spherical | LightKind::Hotspot | LightKind::Other(7) => {
-                            out.points.push(Point { position: Vec3::from(l.transform.position()), color, near: l.near.max(0.0), far: l.far.max(l.near) });
+                            if color != Vec3::ZERO {
+                                out.points.push(Point::new(Vec3::from(l.transform.position()), color, l.near, l.far));
+                            }
                         }
                         LightKind::Fog | LightKind::Other(_) => {}
                     }
@@ -185,6 +235,7 @@ impl Lighting {
                     // legible without washing out directional 0xB1&2 character shading.
                     out.ambient += static_ambient.max(Vec3::ZERO) * 0.32;
                 }
+                out.lit = out.ambient != Vec3::ZERO || !out.parallel.is_empty() || !out.points.is_empty();
                 out
             })
             .collect();
@@ -193,19 +244,55 @@ impl Lighting {
 
     /// The light at `position`, or the stand-in when no sector with lights is around it.
     pub fn at(&self, position: Vec3) -> Lit {
-        let volume = |s: &SectorLights| (s.hi - s.lo).max(Vec3::ZERO).element_product();
-        let best = self
-            .sectors
-            .iter()
-            .filter(|s| s.is_lit() && position.cmpge(s.lo).all() && position.cmple(s.hi).all())
-            .max_by(|a, b| a.priority.cmp(&b.priority).then(volume(b).total_cmp(&volume(a))));
+        let mut best: Option<&SectorLights> = None;
+        for s in &self.sectors {
+            if !s.is_lit() || !position.cmpge(s.lo).all() || !position.cmple(s.hi).all() {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some(b) => s.priority > b.priority || (s.priority == b.priority && s.volume < b.volume),
+            };
+            if better {
+                best = Some(s);
+            }
+        }
         let Some(s) = best else { return Lit::stand_in() };
-        // the point lights that matter most here: strongest where the character is
-        let strength = |p: &Point| p.color.abs().max_element() * p.reach(position);
-        let mut points: Vec<(Point, f32)> = s.points.iter().map(|p| (*p, p.reach(position))).filter(|(p, r)| *r > 0.0 && p.color != Vec3::ZERO).collect();
-        points.sort_by(|a, b| strength(&b.0).total_cmp(&strength(&a.0)));
-        points.truncate(MAX_POINTS);
-        Lit { ambient: s.ambient, parallel: s.parallel.clone(), points }
+        // Select top MAX_POINTS strongest point lights in-place on the stack (zero heap allocs).
+        let mut points = [(Point::default(), 0.0); MAX_POINTS];
+        let mut strengths = [0.0f32; MAX_POINTS];
+        let mut points_len = 0usize;
+        for &p in &s.points {
+            let r = p.reach(position);
+            if r <= 0.0 {
+                continue;
+            }
+            let st = p.max_color * r;
+            if points_len < MAX_POINTS {
+                let mut idx = points_len;
+                while idx > 0 && st > strengths[idx - 1] {
+                    points[idx] = points[idx - 1];
+                    strengths[idx] = strengths[idx - 1];
+                    idx -= 1;
+                }
+                points[idx] = (p, r);
+                strengths[idx] = st;
+                points_len += 1;
+            } else if st > strengths[MAX_POINTS - 1] {
+                let mut idx = MAX_POINTS - 1;
+                while idx > 0 && st > strengths[idx - 1] {
+                    points[idx] = points[idx - 1];
+                    strengths[idx] = strengths[idx - 1];
+                    idx -= 1;
+                }
+                points[idx] = (p, r);
+                strengths[idx] = st;
+            }
+        }
+        let mut parallel = [(Vec3::ZERO, Vec3::ZERO); MAX_PARALLEL];
+        let parallel_len = s.parallel.len().min(MAX_PARALLEL);
+        parallel[..parallel_len].copy_from_slice(&s.parallel[..parallel_len]);
+        Lit { ambient: s.ambient, parallel, parallel_len, points, points_len }
     }
 }
 
@@ -213,12 +300,22 @@ impl Lighting {
 mod tests {
     use super::*;
 
-    fn lit(ambient: f32, parallel: &[(Vec3, f32)], points: Vec<(Point, f32)>) -> Lit {
-        Lit { ambient: Vec3::splat(ambient), parallel: parallel.iter().map(|&(d, c)| (d, Vec3::splat(c))).collect(), points }
+    fn lit(ambient: f32, parallel_in: &[(Vec3, f32)], points_in: Vec<(Point, f32)>) -> Lit {
+        let mut parallel = [(Vec3::ZERO, Vec3::ZERO); MAX_PARALLEL];
+        let parallel_len = parallel_in.len().min(MAX_PARALLEL);
+        for (i, &(d, c)) in parallel_in.iter().take(parallel_len).enumerate() {
+            parallel[i] = (d, Vec3::splat(c));
+        }
+        let mut points = [(Point::default(), 0.0); MAX_POINTS];
+        let points_len = points_in.len().min(MAX_POINTS);
+        for (i, &p) in points_in.iter().take(points_len).enumerate() {
+            points[i] = p;
+        }
+        Lit { ambient: Vec3::splat(ambient), parallel, parallel_len, points, points_len }
     }
 
     fn point(at: Vec3, color: f32, near: f32, far: f32) -> Point {
-        Point { position: at, color: Vec3::splat(color), near, far }
+        Point::new(at, Vec3::splat(color), near, far)
     }
 
     #[test]
@@ -260,7 +357,11 @@ mod tests {
     }
 
     fn sector(lo: f32, hi: f32, priority: u8, ambient: f32, points: Vec<Point>) -> SectorLights {
-        SectorLights { lo: Vec3::splat(lo), hi: Vec3::splat(hi), priority, ambient: Vec3::splat(ambient), parallel: vec![], points }
+        let lo_v = Vec3::splat(lo);
+        let hi_v = Vec3::splat(hi);
+        let volume = (hi_v - lo_v).max(Vec3::ZERO).element_product();
+        let lit = ambient != 0.0 || !points.is_empty();
+        SectorLights { lo: lo_v, hi: hi_v, volume, priority, ambient: Vec3::splat(ambient), parallel: vec![], points, lit }
     }
 
     #[test]
@@ -368,7 +469,7 @@ mod tests {
         // Ambient uses 1.25× dynamic ambient + 0.32× static environment bounce (never full static stack).
         let expected_amb = Vec3::new(0.14, 0.19, 0.30) * 1.25 + Vec3::new(0.40, 0.40, 0.40) * 0.32;
         assert!((lit.ambient - expected_amb).length() < 1e-4, "ambient={:?}, expected={expected_amb:?}", lit.ambient);
-        assert_eq!(lit.parallel.len(), 1, "static-only 0x01 parallel light must be excluded");
+        assert_eq!(lit.parallel_len, 1, "static-only 0x01 parallel light must be excluded");
         let top = lit.shade(Vec3::ZERO, Vec3::Z);
         let bottom = lit.shade(Vec3::ZERO, -Vec3::Z);
         assert!(top.z > bottom.z + 0.3, "character lighting must preserve crisp directional shading (top={top:?}, bottom={bottom:?})");

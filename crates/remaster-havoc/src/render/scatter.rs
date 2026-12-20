@@ -18,6 +18,8 @@ use glam::{Vec2, Vec3};
 use r3_data::level::geometry::Wrap;
 use r3_data::level::scene::NodeId;
 
+use super::camera::Frustum;
+use super::environment::VisibleSectors;
 use super::level::{blend_of, LevelScene, LevelSceneData};
 use super::texture::TextureData;
 use super::{Blend, DEPTH_FORMAT, HDR_FORMAT, SAMPLES};
@@ -215,31 +217,36 @@ impl ScatterPass {
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
     }
 
-    /// Draws all visible nearby 3D scatter batches inside the active opaque MSAA pass.
+    /// Draws all visible nearby frustum-culled 3D scatter batches inside the active opaque MSAA pass.
     pub fn draw<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         shadow_group: &'a wgpu::BindGroup,
         scene: &'a LevelScene,
         eye: Vec3,
+        vis: Option<&VisibleSectors>,
+        frustum: &Frustum,
     ) {
         if !scene.modern() || scene.scatter_batches.is_empty() {
             return;
         }
         let Some(inst_buf) = scene.scatter_buffer.as_ref() else { return };
-        let vis = scene.visible_sectors(eye);
+        let pad = Vec3::splat(0.6);
 
         let mut bound = false;
         for b in &scene.scatter_batches {
             if b.instances.is_empty() {
                 continue;
             }
-            if let (Some(set), Some(sec)) = (&vis, b.sector) {
-                if !set.contains(&sec) {
+            if let (Some(set), Some(sec)) = (vis, b.sector) {
+                if !set.contains(sec) {
                     continue;
                 }
             }
-            if eye.clamp(b.lo, b.hi).distance(eye) > 54.0 {
+            if eye.clamp(b.lo, b.hi).distance_squared(eye) > 54.0 * 54.0 {
+                continue;
+            }
+            if !frustum.intersects_aabb(b.lo - pad, b.hi + pad) {
                 continue;
             }
             if !bound {

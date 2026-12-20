@@ -27,6 +27,7 @@ struct GodRayUniform {
 @group(0) @binding(1) var scene_depth: texture_depth_multisampled_2d;
 @group(0) @binding(2) var half_tex: texture_2d<f32>;
 @group(0) @binding(3) var lin_samp: sampler;
+@group(0) @binding(4) var half_depth: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -69,6 +70,12 @@ fn depth_at_uv(uv: vec2<f32>) -> f32 {
     return textureLoad(scene_depth, full_px, 0);
 }
 
+fn half_depth_at_uv(uv: vec2<f32>) -> f32 {
+    let hd_dims = vec2<f32>(textureDimensions(half_depth));
+    let px = vec2<i32>(clamp(uv * hd_dims, vec2<f32>(0.0), hd_dims - vec2<f32>(1.0)));
+    return textureLoad(half_depth, px, 0).r;
+}
+
 fn world_from_uv_depth(uv: vec2<f32>, d: f32) -> vec3<f32> {
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
     let h = gr.inv_view_proj * ndc;
@@ -88,7 +95,7 @@ fn fs_godrays(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let d_center = depth_at_uv(in.uv);
+    let d_center = half_depth_at_uv(in.uv);
     let eye = gr.eye_time.xyz;
     let time = gr.eye_time.w;
     let sun_dir = normalize(gr.sun_strength.xyz);
@@ -122,7 +129,7 @@ fn fs_godrays(in: VsOut) -> @location(0) vec4<f32> {
             for (var i = 0; i < 16; i = i + 1) {
                 let inside = sample_uv.x >= 0.0 && sample_uv.x <= 1.0 && sample_uv.y >= 0.0 && sample_uv.y <= 1.0;
                 if (inside) {
-                    let sd = depth_at_uv(sample_uv);
+                    let sd = half_depth_at_uv(sample_uv);
                     // Reversed-Z: sky / distant background gaps sit near 0.0
                     let open = 1.0 - smoothstep(0.0005, 0.0045, sd);
                     occ_sum += open * decay;
@@ -191,20 +198,25 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     let d_center = depth_at_uv(in.uv);
     let texel = vec2<f32>(1.0) / max(gr.dims.zw, vec2<f32>(1.0));
 
-    // 3x3 depth-aware bilateral upsample prevents glowing fringes around foreground characters
+    // 5-tap diamond depth-aware bilateral upsample (45% fewer taps + fast rational kernel)
+    let offs = array<vec2<f32>, 5>(
+        vec2<f32>( 0.0,  0.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>( 1.0,  1.0),
+    );
     var sum = vec3<f32>(0.0);
     var wsum = 0.0;
-    for (var oy = -1; oy <= 1; oy = oy + 1) {
-        for (var ox = -1; ox <= 1; ox = ox + 1) {
-            let suv = clamp(in.uv + vec2<f32>(f32(ox), f32(oy)) * texel, vec2<f32>(0.0), vec2<f32>(1.0));
-            let s = textureSampleLevel(half_tex, lin_samp, suv, 0.0);
-            let spatial = select(select(0.5, 0.75, ox == 0 || oy == 0), 1.0, ox == 0 && oy == 0);
-            let dd = abs(s.a - d_center);
-            let depth_w = exp(-dd * 180.0);
-            let w = spatial * (0.12 + 0.88 * depth_w);
-            sum += s.rgb * w;
-            wsum += w;
-        }
+    for (var i = 0; i < 5; i = i + 1) {
+        let suv = clamp(in.uv + offs[i] * texel, vec2<f32>(0.0), vec2<f32>(1.0));
+        let s = textureSampleLevel(half_tex, lin_samp, suv, 0.0);
+        let spatial = select(0.68, 1.0, i == 0);
+        let dd = abs(s.a - d_center);
+        let depth_w = 1.0 / (1.0 + dd * dd * 32000.0);
+        let w = spatial * (0.12 + 0.88 * depth_w);
+        sum += s.rgb * w;
+        wsum += w;
     }
     let rgb = sum / max(wsum, 1e-4);
     return vec4<f32>(rgb, 1.0);

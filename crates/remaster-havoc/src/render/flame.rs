@@ -1,10 +1,19 @@
-//! 3D volumetric raymarched torch/brazier flames and Teensie portal vortexes (`flame.wgsl`).
+//! Half-resolution single-pass 3D volumetric raymarched torch/brazier flames
+//! and Teensie portal vortexes (`flame.wgsl`).
+//!
+//! Renders all visible flames ONCE per frame into a half-resolution single-sample
+//! `Rgba16Float` buffer (`rgb` = additive HDR radiance, `a` = nearest front reverse-Z
+//! depth via `BlendOperation::Max`) reading the shared L2-hot half-res `R32Float`
+//! opaque depth buffer. Then composites cheaply into `opaque_resolved` (for
+//! crystal/bubble refraction when crystals are visible) and into `targets.color`
+//! (depth-aware against crystal front depth via hardware `textureGather`).
 
 use egui_wgpu::wgpu;
 use egui_wgpu::wgpu::util::DeviceExt;
 use glam::{Mat4, Vec3};
 use r3_data::level::scene::NodeId;
 
+use super::ao::compute_world_ray_basis;
 use super::{CameraUniform, DEPTH_FORMAT, SAMPLES};
 
 /// One volumetric torch flame extracted from a level's static fire billboards.
@@ -35,7 +44,10 @@ struct GpuFlameInstance {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct FlameSceneUniform {
-    inv_view_proj: [[f32; 4]; 4],
+    ray_tl: [f32; 4],
+    ray_dx: [f32; 4],
+    ray_dy: [f32; 4],
+    /// xy: full-res viewport (px), zw: half-res flame target (px)
     screen: [f32; 4],
 }
 
@@ -68,18 +80,32 @@ fn unit_cube_vertices() -> [[f32; 3]; 36] {
     std::array::from_fn(|i| p[idx[i]])
 }
 
+struct FlameTarget {
+    size: (u32, u32),
+    targets_gen: u64,
+    half_view: wgpu::TextureView,
+    scene_bg: wgpu::BindGroup,
+    comp_plain_bg: wgpu::BindGroup,
+    comp_depth_bg: wgpu::BindGroup,
+}
+
 pub struct FlamePass {
-    pipeline: wgpu::RenderPipeline,
-    /// Single-sample companion pipeline for compositing volumetric flames into
-    /// `targets.opaque_resolved` before `crystal_pass`, so bubbles/glass/crystals
-    /// genuinely refract flames sitting behind them.
-    pipeline_bg: wgpu::RenderPipeline,
+    color_format: wgpu::TextureFormat,
+    half_pipeline: wgpu::RenderPipeline,
+    comp_bg_plain_pipeline: wgpu::RenderPipeline,
+    comp_bg_depth_pipeline: wgpu::RenderPipeline,
+    comp_msaa_plain_pipeline: wgpu::RenderPipeline,
+    comp_msaa_depth_pipeline: wgpu::RenderPipeline,
     scene_layout: wgpu::BindGroupLayout,
+    comp_plain_layout: wgpu::BindGroupLayout,
+    comp_depth_layout: wgpu::BindGroupLayout,
     scene_buffer: wgpu::Buffer,
+    sampler: wgpu::Sampler,
     cube_buffer: wgpu::Buffer,
     instance_buffer: Option<wgpu::Buffer>,
     instance_capacity: usize,
-    cached_scene_bg: Option<(u64, wgpu::BindGroup)>,
+    staging: Vec<GpuFlameInstance>,
+    target: Option<FlameTarget>,
 }
 
 impl FlamePass {
@@ -105,6 +131,58 @@ impl FlamePass {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let comp_plain_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("flame comp plain"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let comp_depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("flame comp depth"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: true,
@@ -113,42 +191,91 @@ impl FlamePass {
                 },
             ],
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("flame"),
+
+        let half_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("flame half"),
             bind_group_layouts: &[Some(camera_layout), Some(&scene_layout)],
             immediate_size: 0,
         });
         let cube_attrs = wgpu::vertex_attr_array![0 => Float32x3];
         let inst_attrs = wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4];
-        let make_pipeline = |label: &str, samples: u32, with_depth: bool| {
+        let half_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("flame volumetric half"),
+            layout: Some(&half_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_flame"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<[f32; 3]>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &cube_attrs,
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<GpuFlameInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &inst_attrs,
+                    }),
+                ],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                // Render back faces so the raymarcher works even when the camera
+                // flies inside a flame's bounding box.
+                cull_mode: Some(wgpu::Face::Front),
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_flame"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        // Store nearest flame front reverse-Z depth across overlapping boxes.
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Max,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let comp_plain_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("flame comp plain"),
+            bind_group_layouts: &[Some(&comp_plain_layout)],
+            immediate_size: 0,
+        });
+        let comp_depth_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("flame comp depth"),
+            bind_group_layouts: &[Some(&comp_depth_layout)],
+            immediate_size: 0,
+        });
+        let make_comp = |label: &str, pipe_layout: &wgpu::PipelineLayout, entry: &str, samples: u32, with_depth: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&layout),
+                layout: Some(pipe_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: Some("vs_flame"),
+                    entry_point: Some("vs_full"),
                     compilation_options: Default::default(),
-                    buffers: &[
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<[f32; 3]>() as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &cube_attrs,
-                        }),
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<GpuFlameInstance>() as u64,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &inst_attrs,
-                        }),
-                    ],
+                    buffers: &[],
                 },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    // Render back faces so the raymarcher works even when the camera
-                    // flies inside a flame's bounding box.
-                    cull_mode: Some(wgpu::Face::Front),
-                    ..Default::default()
-                },
+                primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: with_depth.then_some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: Some(false),
@@ -159,7 +286,7 @@ impl FlamePass {
                 multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_flame"),
+                    entry_point: Some(entry),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: color_format,
@@ -169,22 +296,37 @@ impl FlamePass {
                                 dst_factor: wgpu::BlendFactor::One,
                                 operation: wgpu::BlendOperation::Add,
                             },
-                            alpha: wgpu::BlendComponent::OVER,
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::Zero,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
                         }),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: wgpu::ColorWrites::COLOR,
                     })],
                 }),
                 multiview_mask: None,
                 cache: None,
             })
         };
-        let pipeline = make_pipeline("flame volumetric", SAMPLES, true);
-        let pipeline_bg = make_pipeline("flame volumetric refraction backdrop", 1, false);
+        let comp_bg_plain_pipeline = make_comp("flame comp bg plain", &comp_plain_pipe_layout, "fs_flame_comp_plain", 1, false);
+        let comp_bg_depth_pipeline = make_comp("flame comp bg depth", &comp_depth_pipe_layout, "fs_flame_comp_depth", 1, false);
+        let comp_msaa_plain_pipeline = make_comp("flame comp msaa plain", &comp_plain_pipe_layout, "fs_flame_comp_plain", SAMPLES, true);
+        let comp_msaa_depth_pipeline = make_comp("flame comp msaa depth", &comp_depth_pipe_layout, "fs_flame_comp_depth", SAMPLES, true);
+
         let scene_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("flame scene uniform"),
             size: std::mem::size_of::<FlameSceneUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("flame linear"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
         let cube_verts = unit_cube_vertices();
         let cube_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -193,48 +335,64 @@ impl FlamePass {
             usage: wgpu::BufferUsages::VERTEX,
         });
         Self {
-            pipeline,
-            pipeline_bg,
+            color_format,
+            half_pipeline,
+            comp_bg_plain_pipeline,
+            comp_bg_depth_pipeline,
+            comp_msaa_plain_pipeline,
+            comp_msaa_depth_pipeline,
             scene_layout,
+            comp_plain_layout,
+            comp_depth_layout,
             scene_buffer,
+            sampler,
             cube_buffer,
             instance_buffer: None,
             instance_capacity: 0,
-            cached_scene_bg: None,
+            staging: Vec::with_capacity(64),
+            target: None,
         }
     }
 
-    /// Uploads visible flames and ensures the cached scene bind group is current.
+    /// Uploads visible flames and raymarches ALL of them ONCE into the half-resolution
+    /// `Rgba16Float` buffer (`rgb` = radiance, `a` = nearest front reverse-Z depth).
+    /// Returns `true` when flames were rendered and need compositing.
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare(
+    pub fn render_half(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        camera_group: &wgpu::BindGroup,
         camera: &CameraUniform,
         size: (u32, u32),
-        depth: &wgpu::TextureView,
+        scene_depth: &wgpu::TextureView,
+        half_depth: &wgpu::TextureView,
         targets_gen: u64,
         flames: &[FlameInstance],
-    ) -> Option<u32> {
+    ) -> bool {
         if flames.is_empty() {
-            return None;
+            return false;
         }
-        let inv_vp = Mat4::from_cols_array_2d(&camera.view_proj).inverse();
+        let half = ((size.0 / 2).max(1), (size.1 / 2).max(1));
+        let vp = Mat4::from_cols_array_2d(&camera.view_proj);
+        let eye = Vec3::from_slice(&camera.eye[..3]);
+        let (ray_tl, ray_dx, ray_dy) = compute_world_ray_basis(vp, eye);
         let uniform = FlameSceneUniform {
-            inv_view_proj: inv_vp.to_cols_array_2d(),
-            screen: [size.0 as f32, size.1 as f32, 0.0, 0.0],
+            ray_tl: [ray_tl.x, ray_tl.y, ray_tl.z, 0.0],
+            ray_dx: [ray_dx.x, ray_dx.y, ray_dx.z, 0.0],
+            ray_dy: [ray_dy.x, ray_dy.y, ray_dy.z, 0.0],
+            screen: [size.0 as f32, size.1 as f32, half.0 as f32, half.1 as f32],
         };
         queue.write_buffer(&self.scene_buffer, 0, bytemuck::bytes_of(&uniform));
 
-        let gpu: Vec<GpuFlameInstance> = flames
-            .iter()
-            .map(|f| GpuFlameInstance {
-                center_radius: [f.center.x, f.center.y, f.center.z, f.radius],
-                height_seed_palette: [f.half_height, f.seed, f.palette as f32, 0.0],
-            })
-            .collect();
-        if self.instance_capacity < gpu.len() {
-            let cap = gpu.len().next_power_of_two().max(16);
+        self.staging.clear();
+        self.staging.extend(flames.iter().map(|f| GpuFlameInstance {
+            center_radius: [f.center.x, f.center.y, f.center.z, f.radius],
+            height_seed_palette: [f.half_height, f.seed, f.palette as f32, 0.0],
+        }));
+        if self.instance_capacity < self.staging.len() {
+            let cap = self.staging.len().next_power_of_two().max(16);
             self.instance_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("flame instances"),
                 size: (cap * std::mem::size_of::<GpuFlameInstance>()) as u64,
@@ -243,45 +401,107 @@ impl FlamePass {
             }));
             self.instance_capacity = cap;
         }
-        queue.write_buffer(self.instance_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&gpu));
+        queue.write_buffer(self.instance_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&self.staging));
 
-        if self.cached_scene_bg.as_ref().is_none_or(|(g, _)| *g != targets_gen) {
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        if self.target.as_ref().is_none_or(|t| t.size != half || t.targets_gen != targets_gen) {
+            let half_view = device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("flame half"),
+                    size: wgpu::Extent3d { width: half.0, height: half.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.color_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default());
+            let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("flame scene"),
                 layout: &self.scene_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.scene_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(half_depth) },
                 ],
             });
-            self.cached_scene_bg = Some((targets_gen, group));
+            let comp_plain_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("flame comp plain"),
+                layout: &self.comp_plain_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&half_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            });
+            let comp_depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("flame comp depth"),
+                layout: &self.comp_depth_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&half_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(scene_depth) },
+                ],
+            });
+            self.target = Some(FlameTarget {
+                size: half,
+                targets_gen,
+                half_view,
+                scene_bg,
+                comp_plain_bg,
+                comp_depth_bg,
+            });
         }
-        Some(gpu.len() as u32)
-    }
 
-    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, camera_group: &'a wgpu::BindGroup, count: u32) {
-        self.draw_with(&self.pipeline, pass, camera_group, count);
-    }
-
-    pub fn draw_bg<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, camera_group: &'a wgpu::BindGroup, count: u32) {
-        self.draw_with(&self.pipeline_bg, pass, camera_group, count);
-    }
-
-    fn draw_with<'a>(
-        &'a self,
-        pipeline: &'a wgpu::RenderPipeline,
-        pass: &mut wgpu::RenderPass<'a>,
-        camera_group: &'a wgpu::BindGroup,
-        count: u32,
-    ) {
-        let Some(instances) = self.instance_buffer.as_ref() else { return };
-        let Some((_, scene_group)) = self.cached_scene_bg.as_ref() else { return };
-        pass.set_pipeline(pipeline);
+        let target = self.target.as_ref().unwrap();
+        let instances = self.instance_buffer.as_ref().unwrap();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("flame volumetric half"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.half_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.half_pipeline);
         pass.set_bind_group(0, camera_group, &[]);
-        pass.set_bind_group(1, scene_group, &[]);
+        pass.set_bind_group(1, &target.scene_bg, &[]);
         pass.set_vertex_buffer(0, self.cube_buffer.slice(..));
         pass.set_vertex_buffer(1, instances.slice(..));
-        pass.draw(0..36, 0..count);
+        pass.draw(0..36, 0..self.staging.len() as u32);
+        true
+    }
+
+    /// Cheaply composites the pre-rendered half-res flame buffer additively into
+    /// a 1× single-sample HDR backdrop (`targets.opaque_resolved` for crystal/glass refraction).
+    pub fn composite_bg<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, depth_clip: bool) {
+        let Some(t) = self.target.as_ref() else { return };
+        if depth_clip {
+            pass.set_pipeline(&self.comp_bg_depth_pipeline);
+            pass.set_bind_group(0, &t.comp_depth_bg, &[]);
+        } else {
+            pass.set_pipeline(&self.comp_bg_plain_pipeline);
+            pass.set_bind_group(0, &t.comp_plain_bg, &[]);
+        }
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Cheaply composites the pre-rendered half-res flame buffer additively into
+    /// the 4× MSAA `level blended` color target (depth-clipped against crystal front depth
+    /// when `depth_clip == true`).
+    pub fn composite_msaa<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, depth_clip: bool) {
+        let Some(t) = self.target.as_ref() else { return };
+        if depth_clip {
+            pass.set_pipeline(&self.comp_msaa_depth_pipeline);
+            pass.set_bind_group(0, &t.comp_depth_bg, &[]);
+        } else {
+            pass.set_pipeline(&self.comp_msaa_plain_pipeline);
+            pass.set_bind_group(0, &t.comp_plain_bg, &[]);
+        }
+        pass.draw(0..3, 0..1);
     }
 }
 

@@ -91,9 +91,29 @@ fn hash21(p: vec2<f32>) -> f32 {
 }
 
 fn hash22(p: vec2<f32>) -> vec2<f32> {
-    let n = vec2<f32>(dot(p, vec2<f32>(127.1, 311.7)), dot(p, vec2<f32>(269.5, 183.3)));
-    return fract(sin(n) * 43758.5453);
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    p3 += vec3<f32>(dot(p3, p3.yzx + vec3<f32>(33.33)));
+    return fract((p3.xx + p3.yz) * p3.zy);
 }
+
+const LEAN16 = array<vec2<f32>, 16>(
+    vec2<f32>( 1.000000,  0.000000),
+    vec2<f32>( 0.923880,  0.382683),
+    vec2<f32>( 0.707107,  0.707107),
+    vec2<f32>( 0.382683,  0.923880),
+    vec2<f32>( 0.000000,  1.000000),
+    vec2<f32>(-0.382683,  0.923880),
+    vec2<f32>(-0.707107,  0.707107),
+    vec2<f32>(-0.923880,  0.382683),
+    vec2<f32>(-1.000000,  0.000000),
+    vec2<f32>(-0.923880, -0.382683),
+    vec2<f32>(-0.707107, -0.707107),
+    vec2<f32>(-0.382683, -0.923880),
+    vec2<f32>( 0.000000, -1.000000),
+    vec2<f32>( 0.382683, -0.923880),
+    vec2<f32>( 0.707107, -0.707107),
+    vec2<f32>( 0.923880, -0.382683),
+);
 
 fn noise2(p: vec2<f32>) -> f32 {
     let i = floor(p);
@@ -177,11 +197,10 @@ fn wind_push(xy: vec2<f32>, time: f32) -> vec2<f32> {
     return push / (1.0 + 0.55 * length(push));
 }
 
-fn fog_amount(world: vec3<f32>) -> f32 {
+fn fog_amount(d: f32) -> f32 {
     if (camera.fog_color.a == 0.0) {
         return 0.0;
     }
-    let d = length(world - camera.eye.xyz);
     let span = max(camera.fog.y - camera.fog.x, 0.001);
     let t = clamp((d - camera.fog.x) / span, 0.0, 1.0);
     return mix(camera.fog.z, camera.fog.w, t);
@@ -273,10 +292,16 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
 // without clipping or forming a uniform polka-dot grid.
 // Returns `vec2(smooth_coverage, clump_hue_seed)`.
 fn blade_layer_aa(xy: vec2<f32>, h: f32, taper: f32, scale: f32, fp: f32, grazing: f32, clump: f32) -> vec2<f32> {
+    let cell_fp = fp * scale;
+    let nyq = smoothstep(0.32, 1.15, cell_fp);
+    let avg_cov = clamp((1.0 - h * 0.88) * 0.68, 0.0, 1.0);
+    if (nyq >= 0.99) {
+        return vec2<f32>(avg_cov, 0.5);
+    }
     let p = xy * scale;
     let base = floor(p - vec2<f32>(0.5));
-    let cell_fp = fp * scale;
     let aa = max(cell_fp * 0.72, 0.065);
+    let h2 = h * h * 0.24;
 
     var best_cov = 0.0;
     var best_hue = 0.5;
@@ -291,27 +316,35 @@ fn blade_layer_aa(xy: vec2<f32>, h: f32, taper: f32, scale: f32, fp: f32, grazin
             if (occ < occ_cut) {
                 continue;
             }
-            let rnd = hash22(cell);
             let hue = hash21(cell + vec2<f32>(19.7, 7.3));
+            let max_h = 0.36 + 0.64 * hue;
+            if (h >= max_h + 0.04) {
+                continue;
+            }
+            let rnd = hash22(cell);
 
-            // Wide organic jitter across the full cell + curved parabolic stalk drift
-            let ang = rnd.x * 6.2831853 + hue * 1.9;
-            let lean = vec2<f32>(cos(ang), sin(ang));
+            // Unit-circle LUT replaces cos/sin per cell (eliminates 8 trig ops per layer)
+            let ang_idx = u32(fract(rnd.x + hue * 0.302) * 16.0) & 15u;
+            let lean = LEAN16[ang_idx];
             let perp = vec2<f32>(-lean.y, lean.x);
-            let center = cell + vec2<f32>(0.08, 0.08) + rnd * 0.84 + lean * (h * h * 0.24);
+            let center = cell + vec2<f32>(0.08, 0.08) + rnd * 0.84 + lean * h2;
             let rel = p - center;
 
             // Anisotropic ribbon cross-section (slender blade profile)
             let along = dot(rel, lean) * 0.76;
             let across = dot(rel, perp) * 1.46;
-            let d = length(vec2<f32>(along, across));
+            let d2 = along * along + across * across;
 
-            let max_h = 0.36 + 0.64 * hue;
             let h_frac = clamp(h / max(max_h, 0.05), 0.0, 1.0);
             let grazing_fill = grazing * (1.0 - h_frac) * 0.14;
             let radius = mix(0.46, 0.035, pow(h_frac, taper)) + grazing_fill;
+            let r_hi = radius + aa;
+            if (d2 >= r_hi * r_hi) {
+                continue;
+            }
 
-            let radial_cov = 1.0 - smoothstep(radius - aa, radius + aa, d);
+            let d = sqrt(d2);
+            let radial_cov = 1.0 - smoothstep(radius - aa, r_hi, d);
             let tip_cov = 1.0 - smoothstep(max_h - 0.14, max_h + 0.04, h);
             let cov = radial_cov * tip_cov;
             if (cov > best_cov) {
@@ -323,8 +356,6 @@ fn blade_layer_aa(xy: vec2<f32>, h: f32, taper: f32, scale: f32, fp: f32, grazin
 
     // When individual blades become sub-pixel in the distance, smoothly filter into
     // a soft continuous lush turf cover instead of high-frequency flickering dots.
-    let nyq = smoothstep(0.32, 1.15, cell_fp);
-    let avg_cov = clamp((1.0 - h * 0.88) * 0.68, 0.0, 1.0);
     return vec2<f32>(mix(best_cov, avg_cov, nyq), best_hue);
 }
 
@@ -333,12 +364,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Compute derivatives and texture samples BEFORE any control flow or discard
     let fp = max(length(dpdx(in.base_xy)), length(dpdy(in.base_xy)));
     let t0 = textureSample(tex0, samp0, in.uv0);
-    let t1 = textureSample(tex1, samp1, in.uv1);
-    // Match `level.wgsl::shade` multi-layer vertex blending (e.g. `lan_moss30` ->
-    // `lan_road30` cobblestones or `lan_roch30` cliffs) so grass shells never bleed
-    // across blended rock/stone polygons or form hard seam lines.
+    // Match `level.wgsl::shade` multi-layer vertex blending (uniform `material.params.x > 1u`
+    // skips tex1 completely on single-layer meadows).
     var tex = t0;
     if (material.params.x > 1u) {
+        let t1 = textureSample(tex1, samp1, in.uv1);
         let w = clamp(in.weights.y, 0.0, 1.0);
         switch material.params.y {
             case 1u, 6u, 9u: {}
@@ -379,6 +409,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let nyq = smoothstep(0.35, 1.1, fp * density);
         alpha = mix(cov, 1.0 - h * 0.65, nyq) * dist_fade;
     } else {
+        // Cheap exact-bound early discard BEFORE evaluating any `noise2` (saves 2..4
+        // noise evals on distant terrain, steep cliffs, mud/stone paths, and upper shells).
+        let green_excess = tex.g - max(tex.r * 0.96, tex.b * 0.94);
+        if (dist_eye > 40.5 || n.z < 0.42 || tex.g < 0.12 || green_excess < -0.025) {
+            discard;
+        }
+
         // Multi-scale rotated organic world-space noise breaks up straight polygon,
         // greenery, slope, and distance borders into ragged natural grass drifts.
         let b_rot1 = vec2<f32>(in.base_xy.x * 0.8746 - in.base_xy.y * 0.4848, in.base_xy.x * 0.4848 + in.base_xy.y * 0.8746);
@@ -393,7 +430,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
         // Strict greenery mask on the *blended* surface albedo, perturbed by organic
         // edge noise so grass softens naturally against cobblestones and cliff walls.
-        let green_excess = tex.g - max(tex.r * 0.96, tex.b * 0.94);
         let edge_noise = (edge_lo - 0.5) * 0.048 + (edge_hi - 0.5) * 0.024;
         let turf_keep = smoothstep(0.016 + edge_noise, 0.098 + edge_noise, green_excess)
             * smoothstep(0.12, 0.28, tex.g);
@@ -404,6 +440,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
         // Exact per-pixel circular Rayman footstep parting + helicopter-hair downdraft
         var sample_xy = in.base_xy;
+        var displaced = false;
         var h_scale = mix(0.26, 1.0, edge_fade);
         if (material.params.x > 1u && material.params.y != 1u && material.params.y != 6u && material.params.y != 9u) {
             h_scale *= mix(1.0, 0.62, clamp(in.weights.y, 0.0, 1.0));
@@ -423,6 +460,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                     h_scale = min(h_scale, clamp(1.0 - core_w * 0.96 - ring_w * 0.24, 0.02, 1.0));
                     let push = ring_w * (1.0 - core_w * 0.30) * h * shell_u.params.x * 1.75;
                     sample_xy -= rad_dir * push;
+                    displaced = true;
                 }
                 let heli = shell_u.player.w;
                 let dz_heli = shell_u.player.z - base_z;
@@ -435,18 +473,31 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                     flatten = max(flatten, blast * 0.72 * pulse);
                     h_scale = min(h_scale, clamp(1.0 - blast * 0.45 * pulse, 0.14, 1.0));
                     sample_xy -= (rad_dir * 0.82 + swirl * 0.58) * (blast * pulse * h * shell_u.params.x * 1.95);
+                    displaced = true;
                 }
             }
         }
 
-        // Modulate grass height naturally by texture greenery & rotated macro meadow clumps
+        // Modulate grass height naturally by texture greenery & rotated macro meadow clumps.
+        // Reuse `b_rot1`/`b_rot2`/`edge_lo`/`edge_hi` directly when Rayman did not displace this pixel (~99%).
         let turf_mask = clamp((tex.g - max(tex.r, tex.b) * 0.68) * 2.8 + 0.58, 0.36, 1.08);
-        let c_rot1 = vec2<f32>(sample_xy.x * 0.8746 - sample_xy.y * 0.4848, sample_xy.x * 0.4848 + sample_xy.y * 0.8746);
-        let c_rot2 = vec2<f32>(sample_xy.x * 0.2924 - sample_xy.y * 0.9563, sample_xy.x * 0.9563 + sample_xy.y * 0.2924);
-        let clump_lo = noise2(c_rot1 * 0.31 + vec2<f32>(4.7, 9.2));
-        let clump_hi = noise2(c_rot2 * 0.77 + vec2<f32>(15.1, 3.8));
+        var c_rot1 = b_rot1;
+        var c_rot2 = b_rot2;
+        var clump_lo = edge_lo;
+        var clump_hi = edge_hi;
+        if (displaced) {
+            c_rot1 = vec2<f32>(sample_xy.x * 0.8746 - sample_xy.y * 0.4848, sample_xy.x * 0.4848 + sample_xy.y * 0.8746);
+            c_rot2 = vec2<f32>(sample_xy.x * 0.2924 - sample_xy.y * 0.9563, sample_xy.x * 0.9563 + sample_xy.y * 0.2924);
+            clump_lo = noise2(c_rot1 * 0.31 + vec2<f32>(4.7, 9.2));
+            clump_hi = noise2(c_rot2 * 0.77 + vec2<f32>(15.1, 3.8));
+        }
         let clump = 0.64 + 0.34 * clump_lo + 0.18 * clump_hi;
         let h_eff = h / clamp(turf_mask * clump * h_scale, 0.03, 1.18);
+        // Above `h_eff >= 1.14`, both Voronoi blades (`max_h <= 1.0`) and Nyquist `avg_cov`
+        // (`1 - h_eff * 0.88 <= 0`) are strictly zero: skip domain warp & blade eval completely.
+        if (h_eff >= 1.14) {
+            discard;
+        }
 
         // Smooth rotated organic domain warp + two irrational-angle rotations
         // so grass clumps flow naturally over hillsides with zero square-grid regularity.
@@ -456,13 +507,21 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         ) * 0.95;
         let p_org = sample_xy + warp;
         let rot1 = vec2<f32>(p_org.x * 0.8746 - p_org.y * 0.4848, p_org.x * 0.4848 + p_org.y * 0.8746);
-        let rot2 = vec2<f32>(p_org.x * 0.2924 - p_org.y * 0.9563, p_org.x * 0.9563 + p_org.y * 0.2924);
 
         let b1 = blade_layer_aa(rot1, h_eff, taper, density * 0.58, fp, grazing, clump);
-        let b2 = blade_layer_aa(rot2 + vec2<f32>(17.3, 29.1), h_eff, taper, density * 0.91, fp, grazing, clump);
-
-        let blades = max(b1.x, b2.x * 0.92);
-        blade_hue = select(b2.y, b1.y, b1.x >= b2.x * 0.92);
+        var blades = b1.x;
+        blade_hue = b1.y;
+        // Second fine sub-blade layer fades smoothly out past 15u where blades are sub-pixel.
+        let fine_w = 1.0 - smoothstep(11.0, 16.5, dist_eye);
+        if (fine_w > 0.02 && fp * density < 0.62) {
+            let rot2 = vec2<f32>(p_org.x * 0.2924 - p_org.y * 0.9563, p_org.x * 0.9563 + p_org.y * 0.2924);
+            let b2 = blade_layer_aa(rot2 + vec2<f32>(17.3, 29.1), h_eff, taper, density * 0.91, fp, grazing, clump);
+            let b2_cov = b2.x * (0.92 * fine_w);
+            if (b2_cov > blades) {
+                blades = b2_cov;
+                blade_hue = b2.y;
+            }
+        }
         // Soft moss/turf undercoat on the lowest shell prevents isolated dark spots
         let undercoat = (1.0 - smoothstep(0.10, 0.32, h_eff)) * (0.42 + 0.28 * grazing) * (0.65 + 0.35 * clump_lo);
         alpha = max(blades, undercoat) * edge_fade;
@@ -498,7 +557,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     rgb *= shadow_vis;
-    let fog = fog_amount(in.world);
+    let fog = fog_amount(dist_eye);
     rgb = mix(rgb, camera.fog_color.rgb, fog);
     // Output smooth anti-aliased coverage in `alpha` for 4× MSAA alpha-to-coverage
     return vec4<f32>(rgb, clamp(alpha, 0.0, 1.0));

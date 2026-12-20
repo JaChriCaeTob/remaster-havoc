@@ -2820,7 +2820,7 @@ enum Press {
 }
 
 /// Reads the level, builds its geometry and decodes its textures.
-fn load(
+pub(crate) fn load(
     dir: &std::path::Path,
     name: &str,
     archives: &[(String, Arc<CntArchive>)],

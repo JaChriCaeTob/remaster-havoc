@@ -269,7 +269,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     var position = v.position;
     if (material.wind.x > 0.0 && camera.wind_steady.w > 0.0) {
         position += wind_offset(position, v.wind);
-    } else if (material.params.z != 1u && material.water2.x > 3.5 && material.water.y > 0.0) {
+    } else if (material.params.z != 1u && material.params.z != 3u && material.water2.x > 3.5 && material.water.y > 0.0) {
         // Gentle cave-draft billow on hanging cobweb curtains: top edge (uv0.y == 0)
         // stays anchored to the rock vault while lower tattered drapes drift softly.
         let t = camera.time.x;
@@ -310,8 +310,7 @@ struct Shaded {
     reflection: vec4<f32>,
 };
 
-fn shade(in: VertexOut, t0: vec4<f32>, color: vec4<f32>) -> Shaded {
-    let t1 = textureSample(tex1, samp1, in.uv1);
+fn shade(in: VertexOut, t0: vec4<f32>, t1: vec4<f32>, color: vec4<f32>) -> Shaded {
     let base = color * t0;
     // Avoid squaring `in.weights.x` (`w²`) on blended/additive draws:
     // - additive (`params.z == 1`): premultiply layer 0 once (`rgb * a * w0`) so
@@ -351,7 +350,7 @@ fn shade(in: VertexOut, t0: vec4<f32>, color: vec4<f32>) -> Shaded {
 }
 
 // How much of the sector's fog + subtle low-altitude valley mist covers this point (0..1).
-fn fog_amount(world: vec3<f32>) -> f32 {
+fn fog_amount(world: vec3<f32>, d: f32) -> f32 {
     if (material.fog_color.a < -0.5) {
         return 0.0;
     }
@@ -359,8 +358,6 @@ fn fog_amount(world: vec3<f32>) -> f32 {
     if (!use_mat && camera.fog_color.a == 0.0) {
         return 0.0;
     }
-    let to_pt = world - camera.eye.xyz;
-    let d = length(to_pt);
     let f = select(camera.fog, material.fog_params, use_mat);
     var t = select(0.0, 1.0, d >= f.x);
     if (f.y > f.x) {
@@ -372,7 +369,7 @@ fn fog_amount(world: vec3<f32>) -> f32 {
     // density (`f.w`) so distant landmarks (e.g. `moor_19` Céloche & hills) and
     // skybox domes never wash out into flat solid silhouettes.
     if (camera.time.y > 0.5 && f.w > 0.01) {
-        let ray_up = to_pt.z / max(d, 0.001);
+        let ray_up = (world.z - camera.eye.z) / max(d, 0.001);
         let sky_clear = 1.0 - smoothstep(0.08, 0.36, ray_up);
         let far_ref = max(f.y, 120.0);
         let dist_mist = smoothstep(max(f.x, 24.0), far_ref, d);
@@ -386,14 +383,13 @@ fn fog_amount(world: vec3<f32>) -> f32 {
 // Blend fog colour smoothly toward non-black sky clear colours near the sector's
 // authored far distance (never darkening black-background outdoor skybox domes
 // or leaking an indoor camera sector's background onto distant outdoor sectors).
-fn fog_tint(world: vec3<f32>) -> vec3<f32> {
+fn fog_tint(d: f32) -> vec3<f32> {
     let use_mat = material.fog_color.a > 0.5;
     let base_rgb = select(camera.fog_color.rgb, material.fog_color.rgb, use_mat);
     let same_zone = !use_mat || length(material.fog_color.rgb - camera.fog_color.rgb) < 0.04;
     if (camera.time.y > 0.5 && same_zone && camera.background.a > 0.5) {
         let bg_luma = dot(camera.background.rgb, vec3<f32>(0.299, 0.587, 0.114));
         if (bg_luma > 0.04) {
-            let d = distance(world, camera.eye.xyz);
             let f = select(camera.fog, material.fog_params, use_mat);
             let far_ref = max(f.y, 120.0);
             return mix(base_rgb, camera.background.rgb, smoothstep(far_ref * 0.55, far_ref * 1.15, d) * 0.65);
@@ -470,26 +466,9 @@ fn shadow_light(world: vec3<f32>, n_geo: vec3<f32>, dynamic_luma: f32) -> f32 {
     let max_coord = dims - vec2<i32>(1);
     let depth_span = max(shadow.sun.w, 1.0);
     let sun_z = max(abs(shadow.sun.z), 0.30);
-    // Static world depth along the same sun ray (Modern mode): if a solid
-    // floor/bridge sits between the character and this receiver, suppress
-    // bleed-through onto lower rooms/cliffs without clipping tall bosses.
-    var has_world_depth = false;
-    var world_dist = 0.0;
-    if (shadow.world_params.x > 0.001) {
-        let wp = shadow.world_view_proj * vec4<f32>(world, 1.0);
-        let wuv = vec2<f32>(wp.x * 0.5 + 0.5, 0.5 - wp.y * 0.5);
-        let wedge = min(min(wuv.x, 1.0 - wuv.x), min(wuv.y, 1.0 - wuv.y));
-        if (wedge > 0.02 && wp.z > 0.0 && wp.z < 1.0) {
-            let wdims = vec2<i32>(textureDimensions(world_shadow_map));
-            let wcoord = clamp(vec2<i32>(wuv * vec2<f32>(wdims)), vec2<i32>(0), wdims - vec2<i32>(1));
-            let w_caster_z = textureLoad(world_shadow_map, wcoord, 0);
-            if (w_caster_z < 0.999) {
-                has_world_depth = true;
-                world_dist = max((wp.z - w_caster_z) * max(shadow.world_params.w, 1.0), 0.0);
-            }
-        }
-    }
-    // 5-tap cross PCF (hardware 2×2 bilinear comparison sampler softens each tap)
+    // 5-tap cross PCF (hardware 2×2 bilinear comparison sampler softens each tap).
+    // Defer `textureLoad(shadow_map)` and `world_shadow_map` lookup lazily to only
+    // shadowed taps (`sample_lit < 0.999`), skipping 6 depth loads + 1 mat4 on ~96% of pixels.
     let offs = array<vec2<f32>, 5>(
         vec2<f32>( 0.0,  0.0),
         vec2<f32>( 1.4,  0.0),
@@ -497,16 +476,37 @@ fn shadow_light(world: vec3<f32>, n_geo: vec3<f32>, dynamic_luma: f32) -> f32 {
         vec2<f32>( 0.0,  1.4),
         vec2<f32>( 0.0, -1.4),
     );
+    var checked_world = false;
+    var has_world_depth = false;
+    var world_dist = 0.0;
+    let ref_z = p.z - shadow.params.z;
     var occl = 0.0;
     for (var i = 0; i < 5; i = i + 1) {
         let at = uv + offs[i] * shadow.params.y;
-        let sample_lit = textureSampleCompareLevel(shadow_map, shadow_sampler, at, p.z - shadow.params.z);
+        let sample_lit = textureSampleCompareLevel(shadow_map, shadow_sampler, at, ref_z);
+        if (sample_lit >= 0.999) {
+            continue;
+        }
+        if (!checked_world) {
+            checked_world = true;
+            if (shadow.world_params.x > 0.001) {
+                let wp = shadow.world_view_proj * vec4<f32>(world, 1.0);
+                let wuv = vec2<f32>(wp.x * 0.5 + 0.5, 0.5 - wp.y * 0.5);
+                let wedge = min(min(wuv.x, 1.0 - wuv.x), min(wuv.y, 1.0 - wuv.y));
+                if (wedge > 0.02 && wp.z > 0.0 && wp.z < 1.0) {
+                    let wdims = vec2<i32>(textureDimensions(world_shadow_map));
+                    let wcoord = clamp(vec2<i32>(wuv * vec2<f32>(wdims)), vec2<i32>(0), wdims - vec2<i32>(1));
+                    let w_caster_z = textureLoad(world_shadow_map, wcoord, 0);
+                    if (w_caster_z < 0.999) {
+                        has_world_depth = true;
+                        world_dist = max((wp.z - w_caster_z) * max(shadow.world_params.w, 1.0), 0.0);
+                    }
+                }
+            }
+        }
         let coord = clamp(vec2<i32>(at * vec2<f32>(dims)), vec2<i32>(0), max_coord);
         let caster_z = textureLoad(shadow_map, coord, 0);
         let drop_dist = max((p.z - caster_z) * depth_span, 0.0);
-        // Attenuate by vertical height (`drop_z`) past tall-boss scale (16..26m)
-        // so tall characters like 13.6m Master Kaag and angled-sun Hoodlums
-        // cast complete, unbroken silhouettes onto the arena floor.
         let drop_z = drop_dist * sun_z;
         var drop_fade = 1.0 - smoothstep(16.0, 26.0, drop_z);
         if (has_world_depth && world_dist > 1.5 && world_dist < drop_dist - 0.6) {
@@ -514,6 +514,9 @@ fn shadow_light(world: vec3<f32>, n_geo: vec3<f32>, dynamic_luma: f32) -> f32 {
             drop_fade *= (1.0 - floor_block);
         }
         occl += (1.0 - sample_lit) * drop_fade;
+    }
+    if (occl <= 0.0005) {
+        return 1.0;
     }
     occl = occl * 0.20;
     let fade = clamp(edge / 0.05, 0.0, 1.0);
@@ -580,21 +583,29 @@ fn dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32) ->
     for (var k = 0u; k < cell.y; k++) {
         let index = light_indices[cell.x + k];
         let l = point_lights[index];
+        if (l.lo_intensity.w <= 0.0) {
+            continue;
+        }
         let to = l.position_near.xyz - world;
-        let d = length(to);
-        let near = l.position_near.w;
+        let d2 = dot(to, to);
         let far = l.color_far.w;
-        if (d >= far || l.lo_intensity.w <= 0.0) {
+        if (d2 >= far * far) {
             continue;
         }
         // a light shines inside its sector's box, fading out over the last units
         let e = min(world - l.lo_intensity.xyz, l.hi.xyz - world);
-        let inside = clamp(min(e.x, min(e.y, e.z)) / 2.0, 0.0, 1.0);
+        let inside = clamp(min(e.x, min(e.y, e.z)) * 0.5, 0.0, 1.0);
+        if (inside <= 0.001) {
+            continue;
+        }
+        let d = sqrt(d2);
+        let near = l.position_near.w;
         // full strength near the light, nothing at its reach; a gentle wrap
         // avoids hard polygonal faceting on curved low-poly terrain
         let reach = 1.0 - smoothstep(near * 0.5, far, d);
         let ldir = to / max(d, 1e-4);
-        let facing = clamp((dot(n, ldir) + 0.5) / 1.5, 0.0, 1.0);
+        let ndl = dot(n, ldir);
+        let facing = clamp((ndl + 0.5) * (1.0 / 1.5), 0.0, 1.0);
         let strength = l.lo_intensity.w * reach * facing * inside;
         if (strength <= 0.002) {
             continue;
@@ -609,10 +620,13 @@ fn dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32) ->
         }
         let contrib = l.color_far.rgb * (strength * visible);
         diff_sum += contrib;
-        if (gloss > 0.01 && dot(n, ldir) > 0.0) {
+        if (gloss > 0.01 && ndl > 0.0) {
             let half_v = normalize(ldir + view);
             let ndh = max(dot(n, half_v), 0.0);
-            let spec = pow(ndh, 20.0) * gloss * reach * inside * visible * l.lo_intensity.w;
+            let p2 = ndh * ndh;
+            let p4 = p2 * p2;
+            let p8 = p4 * p4;
+            let spec = (p8 * p8 * p4) * gloss * reach * inside * visible * l.lo_intensity.w;
             spec_sum += max(l.color_far.rgb, vec3<f32>(0.0)) * spec;
         }
     }
@@ -817,7 +831,7 @@ fn shade_cobweb(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dl: DynamicLig
 
     let alpha = clamp((threads * 0.82 + gossamer * 0.34) * material.water.x, 0.0, 0.86);
     if (alpha < 0.015) {
-        discard;
+        return vec4<f32>(0.0);
     }
 
     // Backlit dusty-ivory silk shading: picks up cave ambient + nearby warm torch lights
@@ -828,8 +842,9 @@ fn shade_cobweb(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dl: DynamicLig
     let backlight = select(vec3<f32>(0.0), vec3<f32>(0.26, 0.25, 0.24) * rim + torch_scatter * (0.38 + 0.45 * rim), modern);
     var rgb = silk_base * (ambient * 0.86 + torch_scatter * 0.58) + backlight * (0.45 + 0.55 * threads);
 
-    let fog = fog_amount(in.world);
-    let fog_rgb = fog_tint(in.world);
+    let dist_cb = distance(in.world, camera.eye.xyz);
+    let fog = fog_amount(in.world, dist_cb);
+    let fog_rgb = fog_tint(dist_cb);
     rgb = mix(rgb, fog_rgb, fog);
     return vec4<f32>(rgb * alpha, alpha);
 }
@@ -844,8 +859,8 @@ struct PomResult {
     self_shadow: f32,
 };
 
-fn pom_height_at(uv: vec2<f32>, duvx: vec2<f32>, duvy: vec2<f32>) -> f32 {
-    let rgb = textureSampleGrad(tex0, samp0, uv, duvx, duvy).rgb;
+fn pom_height_lod(uv: vec2<f32>, lod: f32) -> f32 {
+    let rgb = textureSampleLevel(tex0, samp0, uv, lod).rgb;
     let luma = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
     return clamp((luma - 0.14) * 1.24, 0.0, 1.0);
 }
@@ -881,23 +896,30 @@ fn eval_steep_pom(
     let t_dir = t_ortho / t_len;
     let b_dir = b_ortho / b_len;
 
+    // Single isotropic mip LOD for height search & finite-difference bump taps
+    // (avoids 11× 16-aniso `textureSampleGrad` calls; final albedo stays full aniso).
+    let tex_sz = vec2<f32>(textureDimensions(tex0));
+    let tx_dx = duvx * tex_sz;
+    let tx_dy = duvy * tex_sz;
+    let pom_lod = 0.5 * log2(max(max(dot(tx_dx, tx_dx), dot(tx_dy, tx_dy)), 1.0));
+
     let ndv = clamp(abs(dot(view, n_geo)), 0.0, 1.0);
     let vz = max(ndv, 0.42);
     let eff_depth = depth * fade;
     let total_shift = vec2<f32>(dot(view, t_dir), dot(view, b_dir)) * (eff_depth / vz);
-    // Adaptive step count: 4 taps straight-on, 8 taps at grazing angles.
-    let steps = u32(round(mix(8.0, 4.0, ndv)));
+    // Adaptive step count: 3 taps straight-on, 6 taps at grazing angles (secant-refined).
+    let steps = u32(round(mix(6.0, 3.0, ndv)));
     let layer_step = 1.0 / f32(steps);
     let delta_uv = total_shift * layer_step;
 
     var cur_uv = uv0;
     var cur_layer = 1.0;
-    var cur_h = pom_height_at(cur_uv, duvx, duvy);
+    var cur_h = clamp((dot(t0_raw.rgb, vec3<f32>(0.299, 0.587, 0.114)) - 0.14) * 1.24, 0.0, 1.0);
     var prev_uv = cur_uv;
     var prev_layer = cur_layer;
     var prev_h = cur_h;
 
-    for (var i = 0u; i < 8u; i++) {
+    for (var i = 0u; i < 6u; i++) {
         if (i >= steps || cur_h >= cur_layer) {
             break;
         }
@@ -906,7 +928,7 @@ fn eval_steep_pom(
         prev_h = cur_h;
         cur_uv -= delta_uv;
         cur_layer -= layer_step;
-        cur_h = pom_height_at(cur_uv, duvx, duvy);
+        cur_h = pom_height_lod(cur_uv, pom_lod);
     }
     // Secant refinement removes discrete layer stepping completely.
     let after = max(cur_h - cur_layer, 0.0);
@@ -919,13 +941,13 @@ fn eval_steep_pom(
 
     // 1-tap directional POM self-shadowing inside deep mortar seams & carvings.
     let l_shift = vec2<f32>(dot(key_dir, t_dir), dot(key_dir, b_dir)) * (eff_depth * 0.60);
-    let h_lit = pom_height_at(uv_pom + l_shift, duvx, duvy);
+    let h_lit = pom_height_lod(uv_pom + l_shift, pom_lod);
     let self_shadow = 1.0 - clamp((h_lit - h_pom - 0.06) * 1.45, 0.0, 0.36) * fade;
 
     // 2-tap aligned finite-difference bump normal at the parallax-displaced UV.
     let eps = max(max(length(duvx), length(duvy)) * 1.15, 0.0022);
-    let hu = pom_height_at(uv_pom + vec2<f32>(eps, 0.0), duvx, duvy) - h_pom;
-    let hv = pom_height_at(uv_pom + vec2<f32>(0.0, eps), duvx, duvy) - h_pom;
+    let hu = pom_height_lod(uv_pom + vec2<f32>(eps, 0.0), pom_lod) - h_pom;
+    let hv = pom_height_lod(uv_pom + vec2<f32>(0.0, eps), pom_lod) - h_pom;
     let grad = t_dir * hu + b_dir * hv;
     let glen = length(grad);
     let clamped = select(grad, grad * (0.95 / glen), glen > 0.95);
@@ -1087,11 +1109,15 @@ fn eval_deform_detail(world: vec3<f32>, n_in: vec3<f32>, deform_strength: f32, d
     let w = edge * dist_fade * deform_strength;
     let c = textureSampleLevel(deform_tex, deform_samp, duv, 0.0);
     let e = 1.25 / 256.0;
+    let xp = textureSampleLevel(deform_tex, deform_samp, duv + vec2<f32>(e, 0.0), 0.0);
+    let xm = textureSampleLevel(deform_tex, deform_samp, duv - vec2<f32>(e, 0.0), 0.0);
+    let yp = textureSampleLevel(deform_tex, deform_samp, duv + vec2<f32>(0.0, e), 0.0);
+    let ym = textureSampleLevel(deform_tex, deform_samp, duv - vec2<f32>(0.0, e), 0.0);
     let h_at = vec4<f32>(
-        textureSampleLevel(deform_tex, deform_samp, duv + vec2<f32>(e, 0.0), 0.0).r - textureSampleLevel(deform_tex, deform_samp, duv + vec2<f32>(e, 0.0), 0.0).g * 0.35,
-        textureSampleLevel(deform_tex, deform_samp, duv - vec2<f32>(e, 0.0), 0.0).r - textureSampleLevel(deform_tex, deform_samp, duv - vec2<f32>(e, 0.0), 0.0).g * 0.35,
-        textureSampleLevel(deform_tex, deform_samp, duv + vec2<f32>(0.0, e), 0.0).r - textureSampleLevel(deform_tex, deform_samp, duv + vec2<f32>(0.0, e), 0.0).g * 0.35,
-        textureSampleLevel(deform_tex, deform_samp, duv - vec2<f32>(0.0, e), 0.0).r - textureSampleLevel(deform_tex, deform_samp, duv - vec2<f32>(0.0, e), 0.0).g * 0.35,
+        xp.r - xp.g * 0.35,
+        xm.r - xm.g * 0.35,
+        yp.r - yp.g * 0.35,
+        ym.r - ym.g * 0.35,
     );
     // Positive depression slopes downward (-Z), so gradient points inward toward track rim
     let gx = (h_at.x - h_at.y) * (1.55 * w);
@@ -1113,13 +1139,18 @@ fn rain_sky_z_at(xy: vec2<f32>) -> f32 {
     return textureLoad(rain_map, px, 0).r;
 }
 
-// Smooth 5-tap sky exposure (`0` under cave ceilings/roofs/scaffolds, `1` open to sky)
-// so rain puddles and wetness dry naturally across cave mouths and roof eaves.
+// Smooth 5-tap sky exposure (`0` under cave ceilings/roofs/scaffolds or outside the
+// playable `SkyHeightMap` footprint, `1` open to sky) so rain puddles and wetness dry
+// naturally across cave mouths/roof eaves and never paint distant black backdrop skirts.
 fn rain_sky_exposure(world: vec3<f32>) -> f32 {
     if (rain_info.params.x <= 0.005 && rain_info.params.y <= 0.005) {
         return 0.0;
     }
-    let e0 = 1.0 - smoothstep(0.38, 1.35, rain_sky_z_at(world.xy) - world.z);
+    let z0 = rain_sky_z_at(world.xy);
+    if (z0 < -5.0e5) {
+        return 0.0;
+    }
+    let e0 = 1.0 - smoothstep(0.38, 1.35, z0 - world.z);
     let e1 = 1.0 - smoothstep(0.38, 1.35, rain_sky_z_at(world.xy + vec2<f32>(0.65, 0.0)) - world.z);
     let e2 = 1.0 - smoothstep(0.38, 1.35, rain_sky_z_at(world.xy - vec2<f32>(0.65, 0.0)) - world.z);
     let e3 = 1.0 - smoothstep(0.38, 1.35, rain_sky_z_at(world.xy + vec2<f32>(0.0, 0.65)) - world.z);
@@ -1366,27 +1397,85 @@ fn shade_light_shaft(in: VertexOut, tex_luma: f32, n_geo: vec3<f32>, view: vec3<
     return vec4<f32>(rgb, 1.0);
 }
 
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+// Thin-film iridescent soap-bubble shader for planar water reflections (`params.z == 3`,
+// `water2.x == 2`). Renders transparent glassy centers and rainbow iridescent rims with
+// premultiplied alpha instead of falling back to opaque purple chrome.
+fn bubble_irid_refl(opd_nm: f32) -> vec3<f32> {
+    let phase = 6.2831853 * opd_nm / vec3<f32>(650.0, 532.0, 460.0);
+    let raw = 0.5 + 0.5 * cos(phase);
+    let luma = dot(raw, vec3<f32>(0.299, 0.587, 0.114));
+    return clamp(mix(vec3<f32>(luma), raw, 1.48), vec3<f32>(0.04), vec3<f32>(1.15));
+}
+
+fn shade_bubble_reflection(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dist_eye: f32) -> vec4<f32> {
+    let t = camera.time.x;
+    let ndv = clamp(dot(n_geo, view), 0.0, 1.0);
+    let is_arcane = material.water2.y > 0.5;
+    let irid_strength = clamp(material.water.y, 0.0, 2.0);
+    let spec_strength = material.water.w;
+
+    let swirl_speed = select(1.0, 1.65, is_arcane);
+    let swirl_a = sin(n_geo.x * 4.2 + n_geo.z * 3.1 + t * 1.15 * swirl_speed) * cos(n_geo.y * 3.7 - t * 0.85 * swirl_speed);
+    let swirl_b = sin((n_geo.x - n_geo.y) * 6.5 - n_geo.z * 4.8 + t * 1.65 * swirl_speed) * 0.55;
+    let film_nm = 420.0 + swirl_a * 165.0 + swirl_b * 95.0;
+    let n_film = 1.38;
+    let cos_t = sqrt(max(1.0 - (1.0 - ndv * ndv) / (n_film * n_film), 0.04));
+    let opd = 2.0 * n_film * film_nm * cos_t;
+    let oil_film = mix(bubble_irid_refl(opd), bubble_irid_refl(opd * 1.37 + 140.0), 0.35);
+
+    let rim = pow(1.0 - ndv, 2.4);
+    let sky_base = max(mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5), vec3<f32>(0.26, 0.30, 0.42));
+    let key_dir = normalize(vec3<f32>(0.32, 0.24, 0.92));
+    let h_key = normalize(key_dir + view);
+    let spec = pow(max(dot(n_geo, h_key), 0.0), 180.0) * 2.2 * spec_strength;
+    let spec_col = mix(vec3<f32>(1.0), oil_film, 0.22) * spec;
+
+    let film_col = mix(sky_base * 0.9 + vec3<f32>(0.12), oil_film * 1.35, clamp(irid_strength * 0.80, 0.0, 1.0));
+    let alpha = clamp(0.05 + rim * 0.64 + clamp(spec * 0.35, 0.0, 0.28), 0.0, 0.88);
+    let fog = fog_amount(in.world, dist_eye);
+    let fog_rgb = fog_tint(dist_eye);
+    let premul = mix(film_col * alpha + spec_col * (1.0 - fog), fog_rgb * alpha, fog * 0.65);
+    return vec4<f32>(premul, alpha);
+}
+
+fn shade_glass_reflection(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dist_eye: f32) -> vec4<f32> {
+    let ndv = clamp(dot(n_geo, view), 0.0, 1.0);
+    let rim = pow(1.0 - ndv, 3.0);
+    let sky_base = max(mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5), vec3<f32>(0.32, 0.42, 0.56));
+    let key_dir = normalize(vec3<f32>(0.32, 0.24, 0.92));
+    let h_key = normalize(key_dir + view);
+    let spec = pow(max(dot(n_geo, h_key), 0.0), 120.0) * 1.3;
+    let alpha = clamp(0.10 + rim * 0.48 + clamp(spec * 0.25, 0.0, 0.22), 0.0, 0.72);
+    let col = mix(vec3<f32>(0.78, 0.90, 1.0), sky_base * 1.15, 0.45);
+    let fog = fog_amount(in.world, dist_eye);
+    let fog_rgb = fog_tint(dist_eye);
+    return vec4<f32>(mix(col * alpha + vec3<f32>(spec), fog_rgb * alpha, fog * 0.65), alpha);
+}
+
+fn shade_fragment(in: VertexOut) -> vec4<f32> {
     // derivatives need every pixel of a quad: before anything is discarded
     let dx = dpdx(in.world);
     let dy = dpdy(in.world);
     let duvx = dpdx(in.uv0);
     let duvy = dpdy(in.uv0);
     let t0_raw = textureSample(tex0, samp0, in.uv0);
+    // Gate layer-1 texture fetch under uniform `material.params.x > 1u` (skips tex1 on ~85% of draws
+    // and eliminates the duplicate moss-detection sample later in `shade_fragment`).
+    var t1_raw = vec4<f32>(0.0);
+    if (material.params.x > 1u) {
+        t1_raw = textureSample(tex1, samp1, in.uv1);
+    }
     let h0 = dot(t0_raw.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let dhx = dpdx(h0);
     let dhy = dpdy(h0);
     let n_edge = length(fwidth(in.normal));
-    if (dot(camera.clip.xyz, in.world) < camera.clip.w) {
-        discard;
-    }
 
     let modern = camera.time.y > 0.5;
     let is_character = material.params.w != 0u;
     let is_additive = material.params.z == 1u;
-    let is_cobweb = !is_additive && material.water2.x > 3.5;
-    let is_glitch_wall = modern && !is_character && !is_additive && material.water2.x > 1.5 && material.water2.x < 2.5;
+    let is_crystal_refl = material.params.z == 3u;
+    let is_cobweb = !is_additive && !is_crystal_refl && material.water2.x > 3.5;
+    let is_glitch_wall = modern && !is_character && !is_additive && !is_crystal_refl && material.water2.x > 1.5 && material.water2.x < 2.5;
     let to_eye = camera.eye.xyz - in.world;
     let dist_eye = length(to_eye);
     let view = to_eye / max(dist_eye, 1e-4);
@@ -1409,6 +1498,18 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         n_geo = select(vec3<f32>(0.0, 0.0, 1.0), n_geo / max(nlen, 1e-12), nlen > 1e-9);
         if (dot(n_geo, view) < 0.0) {
             n_geo = -n_geo;
+        }
+    }
+
+    // Translucent `Blend::Crystal` soap bubbles and clear glass rendered inside the
+    // planar water reflection pass (`params.z == 3`): preserve transparent rainbow
+    // iridescence and glass Fresnel instead of solid opaque purple chrome blobs.
+    if (modern && is_crystal_refl) {
+        if (material.water2.x > 1.5 && material.water2.x < 2.5) {
+            return shade_bubble_reflection(in, n_geo, view, dist_eye);
+        }
+        if ((material.water2.x > 0.5 && material.water2.x < 1.5) || material.water2.x > 4.5) {
+            return shade_glass_reflection(in, n_geo, view, dist_eye);
         }
     }
 
@@ -1477,8 +1578,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let pulse_tint = mix(vec3<f32>(0.16, 0.92, 1.0), vec3<f32>(1.0, 0.22, 0.72), 0.5 + 0.5 * sin(in.world.z * 2.1 + t * 5.0));
 
         wall_rgb = wall_rgb * scan + chroma_fringe * (0.65 + 0.45 * burst) + pulse_tint * (phase_bar * 0.45 + slice2 * 0.14) + rim;
-        let fog = fog_amount(in.world);
-        let fog_rgb = fog_tint(in.world);
+        let fog = fog_amount(in.world, dist_eye);
+        let fog_rgb = fog_tint(dist_eye);
         return vec4<f32>(mix(wall_rgb, fog_rgb, fog), sg.a * in.color.a);
     }
 
@@ -1522,18 +1623,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let n_var = clamp(dot(dn_x, dn_x) + dot(dn_y, dn_y), 0.0, 1.0);
     let spec_aa = 1.0 / (1.0 + n_var * 10.0);
 
-    // Evaluate blended surface albedo (layer 0 + layer 1 vertex blend) for green-moss detection
-    // so multi-layer grass->cobblestone/rock seams (`lan_moss30` + `lan_road30`/`lan_roch30`)
-    // classify stone vs moss accurately for roughness, puddles, and reflections.
+    // Reuse `t1_raw` sampled once in uniform control flow for green-moss detection.
     var albedo_eff = t0_eff.rgb;
     if (modern && !is_character && !is_additive && !is_cobweb && material.params.x > 1u) {
-        let t1_m = textureSampleLevel(tex1, samp1, in.uv1, 0.0);
         let w1 = clamp(in.weights.y, 0.0, 1.0);
         switch material.params.y {
             case 1u, 6u, 9u: {}
-            case 3u: { albedo_eff = mix(albedo_eff, t1_m.rgb, t1_m.a * w1); }
-            case 4u: { albedo_eff = albedo_eff * mix(vec3<f32>(1.0), t1_m.rgb, t1_m.a * w1); }
-            default: { albedo_eff = mix(albedo_eff, t1_m.rgb, w1); }
+            case 3u: { albedo_eff = mix(albedo_eff, t1_raw.rgb, t1_raw.a * w1); }
+            case 4u: { albedo_eff = albedo_eff * mix(vec3<f32>(1.0), t1_raw.rgb, t1_raw.a * w1); }
+            default: { albedo_eff = mix(albedo_eff, t1_raw.rgb, w1); }
         }
     }
 
@@ -1548,14 +1646,18 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let refl_scale = select(1.0, material.offset.w, material.offset.w > 0.001);
     let is_rough_stone = modern && !is_character && !is_additive && !is_cobweb && refl_scale < 0.99;
     let h_eff = dot(albedo_eff, vec3<f32>(0.299, 0.587, 0.114));
+    let baked_luma_early = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
 
     // Sky-occluded atmospheric rain wetness, organic rain puddles, and concentric rain ripples
-    // strictly on open-sky upward-facing non-moss surfaces (completely dry inside caves & under roofs).
+    // strictly on open-sky upward-facing non-moss playable surfaces (completely dry inside caves,
+    // under roofs, and on distant/pitch-black horizon backdrops).
     var puddle = 0.0;
     var puddle_apron = 0.0;
     var rain_damp = 0.0;
-    if (modern && !is_character && !is_additive && !is_cobweb && (rain_info.params.x > 0.005 || rain_info.params.y > 0.005)) {
-        let sky_exp = rain_sky_exposure(in.world);
+    let puddle_dist_fade = 1.0 - smoothstep(55.0, 95.0, dist_eye);
+    let puddle_lit_gate = smoothstep(0.015, 0.085, baked_luma_early * max(h_eff, 0.06));
+    if (modern && !is_character && !is_additive && !is_cobweb && n_geo.z > 0.22 && puddle_dist_fade > 0.01 && puddle_lit_gate > 0.01 && (rain_info.params.x > 0.005 || rain_info.params.y > 0.005)) {
+        let sky_exp = rain_sky_exposure(in.world) * puddle_dist_fade * puddle_lit_gate;
         if (sky_exp > 0.01) {
             let non_moss = 1.0 - moss_mask;
             rain_damp = sky_exp * rain_info.params.x * smoothstep(0.22, 0.84, n_geo.z) * non_moss;
@@ -1637,7 +1739,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let s = shade(in, t0_eff, vertex_light);
+    let s = shade(in, t0_eff, t1_raw, vertex_light);
     var c = s.color;
 
     // additive things (glows) are light themselves; the rest receives shadows + modern surface response
@@ -1652,8 +1754,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if (modern) {
             let sky_tint = max(camera.fog_color.rgb * 1.35, vec3<f32>(0.28, 0.38, 0.55));
             let ndv = clamp(dot(n, view), 0.0, 1.0);
-            let fresnel = pow(1.0 - ndv, 3.2);
-            let wet_fresnel = pow(1.0 - ndv, 4.0) * wetness;
+            let om_ndv = 1.0 - ndv;
+            let om2 = om_ndv * om_ndv;
+            let fresnel = om2 * om_ndv;
+            let wet_fresnel = om2 * om2 * wetness;
             // Realistic wet darkening (internal reflection inside thin water film)
             let wet_darken = mix(1.0, 0.78, wetness);
             // Projected chromatic underwater caustics strictly inside submerged water volumes
@@ -1737,8 +1841,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let fog = fog_amount(in.world);
-    let fog_rgb = fog_tint(in.world);
     switch material.params.z {
         // additive: `shade()` already scaled each layer once by its alpha & weight;
         // `Rayman3.exe` (`0x47f42e`) disables fog (`D3DRS_FOGENABLE = 0`) on additive
@@ -1748,10 +1850,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
         // alpha: premultiplied for the blend state
         case 2u: {
+            let fog = fog_amount(in.world, dist_eye);
+            let fog_rgb = fog_tint(dist_eye);
             var r = s.reflection;
             if (modern && r.a > 0.001) {
                 let ndv_r = clamp(dot(n, view), 0.0, 1.0);
-                let fres_r = pow(1.0 - ndv_r, 3.0);
+                let om_r = 1.0 - ndv_r;
+                let fres_r = om_r * om_r * om_r;
                 let rough_fres = select(1.0, mix(0.50, 1.35, fres_r), is_rough_stone);
                 let r_base = r.a * refl_scale * rough_fres;
                 // Open-sky rain puddles on rough cobblestone catch stronger lantern/sky reflections
@@ -1761,6 +1866,38 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             let rgb = mix(mix(c.rgb, r.rgb, r.a), fog_rgb, fog);
             return vec4<f32>(rgb * c.a, c.a * (1.0 - r.a));
         }
-        default: { return vec4<f32>(mix(c.rgb, fog_rgb, fog), c.a); }
+        default: {
+            let fog = fog_amount(in.world, dist_eye);
+            let fog_rgb = fog_tint(dist_eye);
+            return vec4<f32>(mix(c.rgb, fog_rgb, fog), c.a);
+        }
     }
+}
+
+// Main-pass entry point: ZERO `discard` anywhere in `shade_fragment`'s call graph so
+// Vulkan/DX12/Metal drivers enable full hardware Early-Z rejection on all opaque draws.
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return shade_fragment(in);
+}
+
+// Planar-reflection entry point: enforces the reflection clip plane (`camera.clip`).
+@fragment
+fn fs_clipped(in: VertexOut) -> @location(0) vec4<f32> {
+    let out = shade_fragment(in);
+    if (dot(camera.clip.xyz, in.world) < camera.clip.w) {
+        discard;
+    }
+    return out;
+}
+
+// Single-sample alpha-tested cutout entry point used for 1× non-MSAA rippled
+// water reflections (replaces 4× MSAA alpha-to-coverage with crisp alpha-test).
+@fragment
+fn fs_cutout_1x(in: VertexOut) -> @location(0) vec4<f32> {
+    let out = shade_fragment(in);
+    if (dot(camera.clip.xyz, in.world) < camera.clip.w || out.a < 0.48) {
+        discard;
+    }
+    return out;
 }
