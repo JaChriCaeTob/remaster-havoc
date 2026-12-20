@@ -376,6 +376,20 @@ impl Move<'_> {
         }
         // last, as the engine does: an imposed speed is the speed along its axes
         if !motion.imposed.is_empty() {
+            // When a banked/tilted grounded actor (e.g. `Mic_mSnowSurf` or
+            // `Mic_mIceGlob` aligned to a steep uphill ramp via
+            // `SetFullPersoOrientation(ground_normal, ...)`) calls `ImposeSpeedY`
+            // without imposing local Z, remove the inward normal component that
+            // gravity just added into `v` before transforming into local axes;
+            // otherwise `Request::apply` preserves negative `v_loc.z` and rotates
+            // it into phantom horizontal uphill speed (`1/cos²(θ)` overshoot past
+            // `mount_4x`'s breakable ice slab).
+            if motion.on_ground && motion.imposed.own && motion.imposed.axes[2].is_none() && rotation.z_axis.z < 0.995 {
+                let into = v.dot(rotation.z_axis);
+                if into < 0.0 {
+                    v -= rotation.z_axis * into;
+                }
+            }
             v = motion.imposed.apply(v, rotation);
             // `YLT_RaymanModel.rule[29]` imposes a strictly horizontal downhill
             // speed (`Vector_21 * min(20, Int_25 * 0.04)`, `z == 0`) while
@@ -447,12 +461,13 @@ impl Move<'_> {
         let v_before_col = v;
         let step_v = Vec3::new(v.x * self.horiz_speed_scale, v.y * self.horiz_speed_scale, v.z);
         let delta = step_v * self.dt;
+        let banked = rotation.z_axis.z < 0.995;
         let steps = ((delta.length() / (radius * 0.5)).ceil() as usize).clamp(1, 32);
         let mut report = CollisionReport::default();
         for _ in 0..steps {
             let step_prev = centre;
             centre += delta / steps as f32;
-            resolve(self.collision, self.exclude_actor, self.allowed_sectors, step_prev, &mut centre, radius, sphere.flags, pass_grate, no_gravity, on_climb_wall, &mut v, &mut report);
+            resolve(self.collision, self.exclude_actor, self.allowed_sectors, step_prev, &mut centre, radius, sphere.flags, pass_grate, no_gravity, on_climb_wall, banked, &mut v, &mut report);
         }
         // Low step-up for grounded walking (e.g. stepping from grass onto raised
         // wooden bridge planks in `Wood_10`): when a horizontal step hits a low
@@ -479,7 +494,7 @@ impl Move<'_> {
                 for _ in 0..up_steps {
                     let prev_s = sc;
                     sc.z += STEP_UP / up_steps as f32;
-                    resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, false, false, &mut sv, &mut srep);
+                    resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, false, false, false, &mut sv, &mut srep);
                 }
                 let lifted = sc.z - prev_centre.z;
                 if lifted > 0.06 {
@@ -488,7 +503,7 @@ impl Move<'_> {
                     for _ in 0..steps {
                         let prev_s = sc;
                         sc += delta_xy / steps as f32;
-                        resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, false, false, &mut sv, &mut across_rep);
+                        resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, false, false, false, &mut sv, &mut across_rep);
                     }
                     let down_steps = 3;
                     let mut down_rep = CollisionReport::default();
@@ -496,7 +511,7 @@ impl Move<'_> {
                     for _ in 0..down_steps {
                         let prev_s = sc;
                         sc.z -= lifted / down_steps as f32;
-                        resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, false, false, &mut down_v, &mut down_rep);
+                        resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, false, false, false, &mut down_v, &mut down_rep);
                         if down_rep.ground.is_some() {
                             break;
                         }
@@ -541,7 +556,7 @@ impl Move<'_> {
                 if Kind::of_surface(hit.normal, hit.flags) == Kind::Ground && !ignored_surface(hit.flags, pass_grate) && hit.flags & surface::WATER == 0 {
                     centre = hit.point + hit.normal.normalize_or(Vec3::Z) * radius;
                     report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: None, spo: hit.spo, actor: hit.actor });
-                    resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, no_gravity, on_climb_wall, &mut v, &mut report);
+                    resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, no_gravity, on_climb_wall, banked, &mut v, &mut report);
                 }
             }
         } else if (motion.on_ground || (flag(mech::ON_GROUND) && !flag(mech::GRAVITY)))
@@ -585,7 +600,7 @@ impl Move<'_> {
             if let Some(hit) = hit {
                 centre.z = hit.point.z + radius;
                 report.ground = Some(Touch { point: hit.point, normal: hit.normal, flags: hit.flags, zdm_flags: sphere.flags, ai_type: hit.ai_type, mover: hit.mover, spo: hit.spo, actor: hit.actor });
-                resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, no_gravity, on_climb_wall, &mut v, &mut report);
+                resolve(self.collision, self.exclude_actor, self.allowed_sectors, centre, &mut centre, radius, sphere.flags, pass_grate, no_gravity, on_climb_wall, banked, &mut v, &mut report);
             }
         }
         // NeverFall (exe 0x515a42): if the character was on the ground and this
@@ -629,10 +644,11 @@ impl Move<'_> {
             }
         }
         if let Some(ground) = report.ground {
-            if ground.flags & surface::SLIDE != 0 || ground.normal.z < GROUND_COS {
-                // On `SLIDE` chutes (both steep 65° upper ramps and 39° lower
-                // ramps), preserve downhill tangent velocity instead of clamping
-                // `v.z = 0` (which stalls Rayman on the slope).
+            if banked || ground.flags & surface::SLIDE != 0 || ground.normal.z < GROUND_COS {
+                // On `SLIDE` chutes or slope-aligned banked actors (e.g.
+                // `Mic_mSnowSurf` / `Mic_mIceGlob` / `BEN_TonyHawk`), project
+                // out only the inward slope-normal velocity so downhill slides
+                // stay smooth and uphill ramps never accumulate inward gravity.
                 let n = ground.normal.normalize_or(Vec3::Z);
                 let into = v.dot(n);
                 if into < 0.0 {
@@ -813,6 +829,7 @@ fn resolve(
     pass_grate: bool,
     no_gravity: bool,
     on_climb_wall: bool,
+    banked: bool,
     v: &mut Vec3,
     report: &mut CollisionReport,
 ) {
@@ -864,12 +881,14 @@ fn resolve(
         let Some(c) = deepest else { break };
         match contact_kind(&c, *centre, radius) {
             Kind::Ground => {
-                if c.flags & surface::SLIDE != 0 || c.push.z < GROUND_COS {
-                    // `SLIDE` chute or convex floor/ramp seam: push along the
-                    // contact push vector so we never divide by a small `push.z`.
+                if banked || c.flags & surface::SLIDE != 0 || c.push.z < GROUND_COS {
+                    // `SLIDE` chute, banked/slope-aligned actor, or convex floor/ramp
+                    // seam: push along the contact push vector so we never divide by
+                    // `push.z` and inflate uphill slope speed by `1/cos(θ)`.
                     *centre += c.push * c.depth;
-                    if c.flags & surface::SLIDE != 0 || c.face.z < GROUND_COS {
-                        // Preserve tangent downhill velocity along steep `SLIDE` chutes.
+                    if banked || c.flags & surface::SLIDE != 0 || c.face.z < GROUND_COS {
+                        // Preserve tangent velocity along the slope without letting
+                        // inward gravity accumulate across ticks.
                         let into = v.dot(c.push);
                         if into < 0.0 {
                             *v -= c.push * into;

@@ -566,6 +566,29 @@ impl World {
         !is_rocket
     }
 
+    /// True when `StdCamer` is in its own first-person Look Mode behavior
+    /// (`StdCam.rule[9]`), which increments `Rayman.UByte_4` by 1 to keep Rayman
+    /// standing still while the player looks around.
+    fn is_stdcam_look_mode(&self) -> bool {
+        let Some(c) = self.find("StdCamer") else { return false };
+        let cam = &self.actors[c];
+        if !cam.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("StdCam")) {
+            return false;
+        }
+        cam.mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| self.ai.behavior_ref(r))
+            .is_some_and(|b| !b.reflex && b.index == 9)
+    }
+
+    /// True when `actor` (`Rayman`) has an external input lock (`UByte_4 > 0`)
+    /// beyond the +1 lock held by `StdCam.rule[9]` during first-person Look Mode.
+    fn is_externally_input_locked(&self, actor: &crate::world::Actor) -> bool {
+        let own_look_lock = i32::from(self.is_stdcam_look_mode());
+        actor.mind.as_ref().and_then(|m| m.vars.get(4)).is_some_and(|v| v.int() > own_look_lock)
+    }
+
     /// True when the camera is under cutscene, cutaway, Shock Rocket, bossfight,
     /// or auto-flight control (`cinemascope`, an active `StartCine`, `StdCamer`
     /// `NO_AI`, a non-Rayman main actor, a scripted cutaway targeting another
@@ -600,9 +623,9 @@ impl World {
                 }
             }
             // Scripted cutaway where Rayman's input is locked (`UByte_4 > 0`)
-            // while a camera script forces position/target.
-            let locked = actor.mind.as_ref().and_then(|m| m.vars.get(4)).is_some_and(|v| v.int() > 0);
-            if locked && self.camera.is_forced() {
+            // while a camera script forces position/target. Ignore the +1 lock
+            // held by `StdCam.rule[9]` itself during first-person Look Mode.
+            if self.is_externally_input_locked(actor) && self.camera.is_forced() {
                 return true;
             }
         }
@@ -614,7 +637,7 @@ impl World {
     /// first-person look mode (via middle-click or scroll zoom-in). Disallowed
     /// during cutscenes, Shock Rocket flight, vehicles/minigames (`Mic_mSnowSurf`,
     /// `Mic_mRailsurf`, `Mic_mRayKart`, cannons, boats), or whenever Rayman is
-    /// hidden or input-locked (`NO_AI` / `NO_MECHANICS` / `UByte_4 > 0`).
+    /// hidden or input-locked (`NO_AI` / `NO_MECHANICS` / external `UByte_4 > 0`).
     pub fn can_first_person_look(&self) -> bool {
         if self.is_camera_scripted() || self.shock_rocket_actor().is_some() {
             return false;
@@ -628,8 +651,7 @@ impl World {
         if actor.custom_bits & blocked_bits != 0 {
             return false;
         }
-        let locked = actor.mind.as_ref().and_then(|m| m.vars.get(4)).is_some_and(|v| v.int() > 0);
-        if locked {
+        if self.is_externally_input_locked(actor) {
             return false;
         }
         true
@@ -673,7 +695,7 @@ impl World {
                     return true;
                 }
             }
-            let locked = actor.mind.as_ref().and_then(|m| m.vars.get(4)).is_some_and(|v| v.int() > 0);
+            let locked = self.is_externally_input_locked(actor);
             if locked && self.camera.is_forced() {
                 return true;
             }

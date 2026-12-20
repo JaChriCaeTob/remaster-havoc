@@ -790,25 +790,45 @@ impl LevelSceneData {
                     }
                 }
                 // Dead zero-alpha quarter-UV additive remnants (e.g. `Swamp_60` node 173
-                // `mar_cocon_light2.gf` whose baked RLI alpha is 0.0 — invisible under
-                // `Rayman3.exe`'s `D3DBLEND_SRCALPHA` — and whose UVs crop `[0..0.5, 0..0.5]`
-                // across the ring halo, producing floating sharp-edged white rectangles).
+                // `mar_cocon_light2.gf` using `[0..0.5, 0..0.5]` and `Fact_40` node 332
+                // `sfx/lens_ad.gf` using `[0..0.5, 0.5..1.0]` with flat `0.5` weights,
+                // whose baked RLI alpha is 0.0 — invisible under `Rayman3.exe`'s
+                // `D3DBLEND_SRCALPHA` — and whose UVs crop a single quadrant across the
+                // centered radial halo, producing floating sharp-edged bright rectangles).
                 if mat_ref.layer0_op == 1
-                    && !mat_ref.weighted
                     && mat_ref.bubble().is_none()
                     && !part.triangles.is_empty()
                     && !part.uv_maps.is_empty()
                     && mat_ref.layers.first().is_some_and(|l| !l.wrap.repeat_u && !l.wrap.repeat_v && !l.wrap.mirror_u && !l.wrap.mirror_v)
                 {
-                    let all_zero_alpha = inst.colors.as_ref().is_some_and(|cols| {
-                        part.triangles.iter().all(|tri| tri.iter().all(|&vi| cols[vi as usize][3] <= 1e-3))
-                    });
+                    let fading_weighted = material
+                        .and_then(|m| m.layers.first())
+                        .and_then(|l| mesh.blend_weights.get(l.blend_index as usize))
+                        .and_then(|w| w.as_ref())
+                        .is_some_and(|ws| {
+                            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                            for tri in &part.triangles {
+                                for &vi in tri {
+                                    let w = ws[vi as usize];
+                                    lo = lo.min(w);
+                                    hi = hi.max(w);
+                                }
+                            }
+                            hi - lo > 0.05
+                        });
+                    let all_zero_alpha = !fading_weighted
+                        && inst.colors.as_ref().is_some_and(|cols| {
+                            part.triangles.iter().all(|tri| tri.iter().all(|&vi| cols[vi as usize][3] <= 1e-3))
+                        });
                     if all_zero_alpha {
                         let map = &part.uv_maps[0];
-                        let quarter_uv = part.triangles.iter().enumerate().all(|(t, _)| {
-                            map[t].iter().all(|&ui| {
-                                let [u, v] = part.uvs[ui as usize];
-                                (0.0..=0.501).contains(&u) && (0.0..=0.501).contains(&v)
+                        let in_half = |x: f32, hi: bool| if hi { (0.499..=1.001).contains(&x) } else { (-0.001..=0.501).contains(&x) };
+                        let quarter_uv = [(false, false), (false, true), (true, false), (true, true)].into_iter().any(|(hu, hv)| {
+                            part.triangles.iter().enumerate().all(|(t, _)| {
+                                map[t].iter().all(|&ui| {
+                                    let [u, v] = part.uvs[ui as usize];
+                                    in_half(u, hu) && in_half(v, hv)
+                                })
                             })
                         });
                         if quarter_uv {
@@ -7098,5 +7118,27 @@ mod tests {
             }
         }
         assert!(saw_icewatertest1, "mount_4x must contain mountain/mo_icewatertest1.gf");
+    }
+
+    #[test]
+    fn fact_40_strips_dead_zero_alpha_quarter_uv_lens_halo() {
+        let Some(dir) = r3_data::install::guess() else { return };
+        let modern = ModernMaterials::load(&dir);
+        let level = Level::load(&dir, "Fact_40").unwrap();
+        let geo = StaticGeometry::read(&level).unwrap();
+        let dummy = || TextureLookup {
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![255, 255, 255, 255] }]),
+            source: None,
+        };
+        let scene = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        assert!(
+            !scene.draws.iter().any(|d| d.node == 332),
+            "Fact_40 node 332 dead zero-alpha quarter-UV sfx/lens_ad.gf halo must be stripped"
+        );
+        // Real hanging factory lanterns (`node 200`, `factory/fac_lantern1.gf`) remain intact.
+        assert!(
+            scene.draws.iter().any(|d| d.node == 200),
+            "Fact_40 node 200 factory lanterns must remain visible"
+        );
     }
 }

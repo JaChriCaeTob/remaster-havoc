@@ -5372,6 +5372,205 @@ fn mount_50_courtyard_enemies_spawn_and_sequence_cannot_stall() {
     }
 }
 
+#[test]
+fn first_person_look_stays_enabled_on_ground_while_stdcam_rule9_runs() {
+    let Some(dir) = data() else { return };
+    for level_name in ["Fact_40", "wood_19"] {
+        let level = Level::load(&dir, level_name).unwrap();
+        let ai = Arc::new(Ai::read(&level).unwrap());
+        let chars = Characters::read(&level).unwrap();
+        let mut w = World::new(&level, ai, &chars);
+        let ray = w.main_actor.unwrap();
+        let cam = w.find("StdCamer").expect("StdCamer");
+        // Settle onto ground and wait until Rayman is steadily playable.
+        let mut ready_streak = 0usize;
+        for _ in 0..900 {
+            w.step(1.0 / 60.0);
+            if w.can_first_person_look() {
+                ready_streak += 1;
+                if ready_streak >= 30 {
+                    break;
+                }
+            } else {
+                ready_streak = 0;
+            }
+        }
+        assert!(
+            ready_streak >= 30,
+            "{level_name}: should allow first-person on ground before look (scripted={}, vis={}, bits={:#x}, u4={:?}, cam={})",
+            w.is_camera_scripted(),
+            w.actors[ray].visible(),
+            w.actors[ray].custom_bits,
+            w.actors[ray].mind.as_ref().and_then(|m| m.vars.get(4)).map(|v| v.int()),
+            w.describe(cam),
+        );
+        let look_key = w.controls.key_for("Key_Camera_Look");
+        let mut entered_rule9 = false;
+        let mut saw_ubyte4_1 = false;
+        for tick in 0..120 {
+            let pos = w.actors[ray].position();
+            let eye = pos + glam::Vec3::Z * 1.65;
+            let fwd = w.actors[ray].sighting().normalize_or(glam::Vec3::X);
+            w.set_first_person_look(Some((eye, fwd, 1.0)));
+            w.input = r3_sim::Input::default();
+            if let Some(k) = look_key {
+                w.input.keys.insert(k);
+            }
+            w.step(1.0 / 60.0);
+            if w.describe(cam).contains("rule[9]") {
+                entered_rule9 = true;
+            }
+            let ubyte4 = w.actors[ray].mind.as_ref().and_then(|m| m.vars.get(4)).map(|v| v.int());
+            if ubyte4 == Some(1) {
+                saw_ubyte4_1 = true;
+            }
+            assert!(
+                w.can_first_person_look(),
+                "{level_name} tick {tick}: first-person must NOT self-cancel on ground (cam={}, ray={}, UByte_4={ubyte4:?}, scripted={})",
+                w.describe(cam),
+                w.describe(ray),
+                w.is_camera_scripted(),
+            );
+            assert!(
+                !w.is_camera_scripted(),
+                "{level_name} tick {tick}: StdCam.rule[9] must not flag camera as scripted cutscene",
+            );
+        }
+        assert!(entered_rule9, "{level_name}: StdCamer should have entered Look Mode StdCam.rule[9] while standing on ground");
+        assert!(saw_ubyte4_1, "{level_name}: StdCam.rule[9] should have incremented Rayman.UByte_4 to 1");
+        // External lock on top (`UByte_4 = 2`, e.g. cutscene triggering during look mode) must still disable first-person.
+        if let Some(m) = w.actors[ray].mind.as_mut() {
+            m.vars[4] = r3_sim::Value::Int(2);
+        }
+        assert!(!w.can_first_person_look(), "{level_name}: external UByte_4 lock must still disable first-person");
+    }
+}
+
+#[test]
+fn mount_4x_ending_breaks_ice_and_drops_rayman_and_globox_through() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "mount_4x").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai.clone(), &chars);
+    let world_actor = w.find("World").unwrap();
+    let surf = w.find("Mic_mSnowSurf_I1").unwrap();
+    let glob = w.find("Mic_mIceGlob_I1").unwrap();
+    let wp2_ptr = w.actors[world_actor].mind.as_ref().unwrap().vars[2].ptr().unwrap();
+    let wp2_pos = w.waypoints[&wp2_ptr].position;
+    let spo16_ptr = w.actors[world_actor].mind.as_ref().unwrap().vars[16].ptr().unwrap();
+    let spo16 = w.spos.iter().position(|s| s.at == spo16_ptr).unwrap();
+
+    // Mount snowboard normally.
+    for _ in 0..40 {
+        w.step(1.0 / 60.0);
+    }
+    let ray = w.main_actor.unwrap();
+    let bpos = w.actors[surf].position();
+    w.actors[ray].set_position(bpos);
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    for _ in 0..480 {
+        w.step(1.0 / 60.0);
+        if w.describe(surf).contains("rule[5]") {
+            break;
+        }
+    }
+
+    // 1. Trigger WP2 (with Globox behind Rayman -> win -> ice break `rule[4]` -> `rule[7]` -> `rule[3]`).
+    w.actors[surf].set_position(wp2_pos);
+    w.actors[surf].prev_transform = w.actors[surf].transform;
+    w.actors[surf].face(glam::Vec3::X);
+    w.actors[glob].set_position(wp2_pos - glam::Vec3::new(30.0, 0.0, 0.0));
+    w.actors[glob].prev_transform = w.actors[glob].transform;
+    w.actors[glob].face(glam::Vec3::X);
+
+    let mut pos_at_break = glam::Vec3::ZERO;
+    let mut glob_at_break = glam::Vec3::ZERO;
+    let mut min_surf_z = f32::INFINITY;
+    let mut min_glob_z = f32::INFINITY;
+    let mut saw_rule7 = false;
+    for _ in 0..380 {
+        w.step(1.0 / 60.0);
+        let sp = w.actors[surf].position();
+        let gp = w.actors[glob].position();
+        let wdesc = w.describe(world_actor);
+        if wdesc.contains("rule[7]") && !saw_rule7 {
+            saw_rule7 = true;
+            pos_at_break = sp;
+            glob_at_break = gp;
+        }
+        if saw_rule7 {
+            min_surf_z = min_surf_z.min(sp.z);
+            min_glob_z = min_glob_z.min(gp.z);
+        }
+        if w.game_flow.pending_map.is_some() {
+            break;
+        }
+    }
+    assert!(
+        w.spos[spo16].flags & 1 != 0,
+        "Levelmount_4x.rule[7] must disable collision on breakable ice SuperObject_16 (flags={:#x})",
+        w.spos[spo16].flags
+    );
+
+    // 2. Also verify full trough traversal from WP5 all the way to WP2.
+    let mut wt = World::new(&level, ai.clone(), &chars);
+    for _ in 0..40 {
+        wt.step(1.0 / 60.0);
+    }
+    let rayt = wt.main_actor.unwrap();
+    let bpt = wt.actors[surf].position();
+    wt.actors[rayt].set_position(bpt);
+    wt.actors[rayt].prev_transform = wt.actors[rayt].transform;
+    for _ in 0..480 {
+        wt.step(1.0 / 60.0);
+        if wt.describe(surf).contains("rule[5]") {
+            break;
+        }
+    }
+    let wp5_ptr = wt.actors[surf].mind.as_ref().unwrap().vars[5].ptr().unwrap();
+    let wp5_pos = wt.waypoints[&wp5_ptr].position;
+    let surf_model = wt.actors[surf].mind.as_ref().unwrap().model;
+    let r6 = ai.model(surf_model).unwrap().rules[6].at;
+    wt.actors[surf].mind.as_mut().unwrap().rule = Some(r6);
+    wt.actors[surf].set_position(wp5_pos);
+    wt.actors[surf].prev_transform = wt.actors[surf].transform;
+    wt.actors[surf].face((wp2_pos - wp5_pos).normalize());
+    wt.actors[surf].speed = (wp2_pos - wp5_pos).normalize() * 25.0;
+    wt.actors[glob].set_position(wp5_pos - glam::Vec3::new(40.0, 0.0, 0.0));
+    wt.actors[glob].prev_transform = wt.actors[glob].transform;
+    let mut min_d_wp2 = f32::INFINITY;
+    let mut triggered_from_trough = false;
+    for _ in 0..3000 {
+        wt.step(1.0 / 60.0);
+        let sp = wt.actors[surf].position();
+        let d2 = sp.distance(wp2_pos);
+        min_d_wp2 = min_d_wp2.min(d2);
+        if !wt.describe(world_actor).contains("rule[1]") {
+            triggered_from_trough = true;
+            break;
+        }
+    }
+
+    assert!(saw_rule7, "Levelmount_4x must enter rule[7] ice-break");
+    assert!(
+        (1422.0..=1430.5).contains(&pos_at_break.x),
+        "Rayman must stop on top of breakable ice SuperObject_16 (x in 1422..1430), got {pos_at_break:.2?}"
+    );
+    assert!(
+        min_surf_z < pos_at_break.z - 15.0,
+        "Rayman must fall through broken ice (start z={:.2}, min z={min_surf_z:.2})",
+        pos_at_break.z
+    );
+    assert!(
+        min_glob_z < glob_at_break.z - 15.0,
+        "Globox must fall through broken ice (start z={:.2}, min z={min_glob_z:.2})",
+        glob_at_break.z
+    );
+    assert_eq!(w.game_flow.pending_map.as_deref(), Some("fact_40"));
+    assert!(triggered_from_trough, "riding trough rule[6] from WP5 must reach WP2 (min_d={min_d_wp2:.2})");
+}
+
 
 
 
