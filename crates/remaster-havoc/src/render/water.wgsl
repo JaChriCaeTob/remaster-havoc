@@ -573,45 +573,62 @@ fn shade_lava(
         b_small = bubble_layer(p_rot + drift * t * 0.11, t, 0.74, 1.08, 0x4c9e2f1bu) * b_vis_small;
     }
 
-    // Suppress circular flat-pool bubble domes on steep pouring lava streams
-    // (`side_w > 0`) and on synthetic pouring spout streams (`in.weights.y > 1.5`)
-    // so both the flowing river inside each pipe and the falling column render as
-    // smooth, blazing molten filaments rather than circular pancake disks.
-    let is_pour = in.weights.y > 1.5;
-    let bubble_mask = select(flat_w * flat_w, 0.0, is_pour);
+    // Smooth pouring-stream blend (`in.weights.y` transitions `2.0 -> 1.02` across
+    // the curved impact meniscus) so pouring spouts suppress circular flat-pool bubble
+    // disks and transition seamlessly from rushing arc-length filaments into the flat
+    // churning lava pool underneath with zero seam or angle break.
+    let is_pour_mesh = in.weights.y > 1.005;
+    let pour_w = clamp((in.weights.y - 1.02) / 0.98, 0.0, 1.0);
+    let bubble_mask = flat_w * flat_w * (1.0 - pour_w);
     var dome = max(b_big.x, b_small.x * 0.85) * bubble_mask;
     var pop_ring = clamp(b_big.y + b_small.y * 0.90, 0.0, 1.5) * bubble_mask;
     var bubble_grad = (b_big.zw * 0.48 + vec2<f32>(0.8 * b_small.z + 0.6 * b_small.w, -0.6 * b_small.z + 0.8 * b_small.w) * 0.34) * bubble_mask;
 
-    if (is_pour && flat_w > 0.01) {
-        // Horizontal molten magma rushing forward (+X) through the smelter pipe
-        // interior before spilling smoothly over the lip.
-        let p_warp = noised(vec2<f32>(in.world.x * 0.24 - t * 2.2, in.world.y * 1.10)).yz;
-        let p_cell = noised(vec2<f32>(in.world.x * 0.36 - t * 3.8, in.world.y * 1.65) + p_warp * 0.42);
-        let p_fis = noised(vec2<f32>(in.world.x * 0.54 - t * 5.2 + 3.7, in.world.y * 2.35) - p_warp * 0.30);
-        cells = p_cell.x * 0.5 + 0.5;
-        fissures = pow(clamp(1.0 - abs(p_fis.x) * 2.0, 0.0, 1.0), 1.65);
-        fine_cracks = 0.0;
-        bubble_grad = p_cell.yz * 0.20 + p_fis.yz * 0.12;
-    }
-
-    if (side_w > 0.01) {
+    let non_pour_side = side_w * (1.0 - pour_w);
+    if (non_pour_side > 0.01) {
         let horiz_n = normalize(vec3<f32>(n_smooth.x, n_smooth.y, 0.0) + vec3<f32>(1e-4, 0.0, 0.0));
         let ax = abs(horiz_n.y);
         let ay = abs(horiz_n.x);
         let w_sum = max(ax * ax + ay * ay, 1e-4);
         let wx = (ax * ax) / w_sum;
         let wy = (ay * ay) / w_sum;
-        // Fast downward pouring magma streams on vertical/curved furnace spouts
-        // (`+t * speed` in `fall_noised` scrolls the molten pattern cleanly downward in -Z).
         let sw_warp = fall_noised(in.world, wx, wy, 0.60, 0.16, t * 2.6, vec2<f32>(0.0));
         let sw_cell = fall_noised(in.world, wx, wy, 1.35, 0.24, t * 4.4, sw_warp.yz * 0.48);
         let sw_fis = fall_noised(in.world, wx, wy, 2.25, 0.36, t * 6.0 + 5.2, -sw_warp.yz * 0.32);
         let side_cells = sw_cell.x * 0.5 + 0.5;
         let side_fis = pow(clamp(1.0 - abs(sw_fis.x) * 2.0, 0.0, 1.0), 1.65);
-        cells = mix(cells, side_cells, side_w);
-        fissures = mix(fissures, side_fis, side_w);
-        bubble_grad = mix(bubble_grad, sw_cell.yz * 0.22 + sw_fis.yz * 0.14, side_w);
+        cells = mix(cells, side_cells, non_pour_side);
+        fissures = mix(fissures, side_fis, non_pour_side);
+        bubble_grad = mix(bubble_grad, sw_cell.yz * 0.22 + sw_fis.yz * 0.14, non_pour_side);
+    }
+
+    if (pour_w > 0.005) {
+        // Seamless 360-degree cylindrical arc-length flow (`uv0.x` = circumference,
+        // `uv0.y` = arc length, `uv1.x` = spout exit speed) running continuously from
+        // deep inside the furnace pipe, down the parabolic arc, and radially outward
+        // across the curved impact meniscus into the lava lake.
+        let ang = in.uv0.x * 6.2831853;
+        let ca = cos(ang);
+        let sa = sin(ang);
+        let c_wx = sa * sa;
+        let c_wy = ca * ca;
+        let spd = clamp(in.weights.x, 0.85, 2.0);
+        let vf = in.uv0.y;
+        let pw_a = noised(vec2<f32>(ca * 1.10, vf * 0.48 - t * 2.0 * spd));
+        let pw_b = noised(vec2<f32>(sa * 1.10, vf * 0.48 - t * 2.0 * spd + 11.3));
+        let p_warp = pw_a.yz * c_wx + pw_b.yz * c_wy;
+        let pc_a = noised(vec2<f32>(ca * 1.65, vf * 0.72 - t * 3.4 * spd) + p_warp * 0.42);
+        let pc_b = noised(vec2<f32>(sa * 1.65, vf * 0.72 - t * 3.4 * spd + 11.3) + p_warp * 0.42);
+        let p_cell = pc_a * c_wx + pc_b * c_wy;
+        let pf_a = noised(vec2<f32>(ca * 2.45, vf * 1.05 - t * 4.8 * spd + 3.7) - p_warp * 0.30);
+        let pf_b = noised(vec2<f32>(sa * 2.45, vf * 1.05 - t * 4.8 * spd + 15.0) - p_warp * 0.30);
+        let p_fis = pf_a * c_wx + pf_b * c_wy;
+        let pour_cells = p_cell.x * 0.5 + 0.5;
+        let pour_fis = pow(clamp(1.0 - abs(p_fis.x) * 2.0, 0.0, 1.0), 1.65);
+        cells = mix(cells, pour_cells, pour_w);
+        fissures = mix(fissures, pour_fis, pour_w);
+        fine_cracks *= (1.0 - pour_w);
+        bubble_grad = mix(bubble_grad, p_cell.yz * 0.22 + p_fis.yz * 0.14, pour_w);
     }
 
     // Perturbed viscous magma normal combining surface swells, crust ridges, and bubble domes.
@@ -620,7 +637,7 @@ fn shade_lava(
     let t_ax = normalize(cross(up_ref, n_smooth));
     let b_ax = cross(n_smooth, t_ax);
     let curved_pert = t_ax * (-bubble_grad.x) + b_ax * (-bubble_grad.y);
-    let normal = normalize(mix(n_geo, n_smooth, 0.82) + mix(flat_pert, curved_pert, side_w));
+    let normal = normalize(mix(n_geo, n_smooth, mix(0.82, 0.96, pour_w)) + mix(flat_pert, curved_pert, side_w));
     let ndv = clamp(dot(normal, view), 0.0, 1.0);
     let fresnel = clamp(0.06 + 0.65 * pow(1.0 - ndv, 3.0), 0.06, 0.72);
 
@@ -639,7 +656,7 @@ fn shade_lava(
         + bubble_heat
         + shore_edge * 0.36
         + ripple_flare
-        + side_w * 0.36
+        + max(side_w, pour_w * 0.88) * 0.36
         + breathe,
         0.0,
         1.35,
@@ -665,10 +682,13 @@ fn shade_lava(
     let crust_mask = 1.0 - smoothstep(0.18, 0.55, heat);
     rgb += vec3<f32>(1.35, 0.55, 0.18) * (spec + fresnel * 0.22 * crust_mask);
 
-    // Molten volcanic lava is completely opaque rock/magma — never fade translucent
-    // near submerged crates, pillars, or per-vertex blend weights.
+    // Molten volcanic lava lakes stay completely opaque rock/magma — never fade
+    // translucent near submerged crates, pillars, or per-vertex blend weights.
+    // Only synthetic pouring-stream outer meniscus aprons (`is_pour_mesh`) feather
+    // premultiplied alpha `1.0 -> 0.0` smoothly onto the lava surface beneath them.
+    let lava_alpha = select(1.0, clamp(in.color.a, 0.0, 1.0), is_pour_mesh);
     let out_rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * 0.72);
-    return vec4<f32>(out_rgb, 1.0);
+    return vec4<f32>(out_rgb * lava_alpha, lava_alpha);
 }
 
 // Triplanar vertical-falling gradient noise sampled purely from continuous world

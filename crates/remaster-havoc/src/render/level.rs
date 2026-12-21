@@ -2168,12 +2168,77 @@ impl LevelSceneData {
             }
         }
 
-        const RAD_SEGS: usize = 18;
-        const HEIGHT_SEGS: usize = 34;
-        const RING_SEGS: usize = 18;
-        const SPLASH_RINGS: usize = 5;
+        const RAD_SEGS: usize = 28;
+        const PIPE_SEGS: usize = 14;
+        const ARC_SEGS: usize = 22;
+        const FILLET_SEGS: usize = 18;
+        const TOTAL_SEGS: usize = PIPE_SEGS + ARC_SEGS + FILLET_SEGS;
 
-        for (slo, shi, node, sec, pts) in spouts {
+        // Clip a 3D triangle against a single Y half-space (`y >= bound` or `y <= bound`).
+        fn clip_tri_y(poly: &[Vec3], bound: f32, keep_ge: bool) -> Vec<Vec3> {
+            let mut out = Vec::with_capacity(poly.len() + 1);
+            if poly.is_empty() {
+                return out;
+            }
+            let inside = |p: Vec3| if keep_ge { p.y >= bound } else { p.y <= bound };
+            let mut prev = *poly.last().unwrap();
+            let mut prev_in = inside(prev);
+            for &cur in poly {
+                let cur_in = inside(cur);
+                if cur_in != prev_in {
+                    let dy = cur.y - prev.y;
+                    if dy.abs() > 1e-6 {
+                        let t = ((bound - prev.y) / dy).clamp(0.0, 1.0);
+                        out.push(prev.lerp(cur, t));
+                    }
+                }
+                if cur_in {
+                    out.push(cur);
+                }
+                prev = cur;
+                prev_in = cur_in;
+            }
+            out
+        }
+
+        // Minimum 2D distance from point `p` to convex polygon `poly` (0.0 if inside).
+        fn dist_point_poly_2d(p: glam::Vec2, poly: &[glam::Vec2]) -> f32 {
+            let n = poly.len();
+            if n < 3 {
+                return f32::INFINITY;
+            }
+            let mut pos = false;
+            let mut neg = false;
+            let mut best_sq = f32::INFINITY;
+            for i in 0..n {
+                let a = poly[i];
+                let b = poly[(i + 1) % n];
+                let ab = b - a;
+                let ap = p - a;
+                let cross = ab.x * ap.y - ab.y * ap.x;
+                if cross > 1e-5 {
+                    pos = true;
+                } else if cross < -1e-5 {
+                    neg = true;
+                }
+                let denom = ab.length_squared();
+                let t = if denom > 1e-8 { (ap.dot(ab) / denom).clamp(0.0, 1.0) } else { 0.0 };
+                let d_sq = (p - (a + ab * t)).length_squared();
+                best_sq = best_sq.min(d_sq);
+            }
+            if !(pos && neg) {
+                0.0
+            } else {
+                best_sq.sqrt()
+            }
+        }
+
+        // Desired varied reach (`dx = x_land - x_lip`) per spout when multiple clear
+        // options exist, so the 5 spouts shoot at visibly different industrial pressures
+        // while strictly clearing every floating crate and sloped wall/buttress.
+        const TARGET_DX: [f32; 5] = [1.4, 15.0, 9.8, 12.6, 8.6];
+
+        for (si, (slo, shi, node, sec, pts)) in spouts.into_iter().enumerate() {
             // Confirm this spout overhangs the lava lake above `lava_z`.
             if slo.z <= lava_z + 2.0 {
                 continue;
@@ -2187,9 +2252,9 @@ impl LevelSceneData {
             let mut slice_cz = [0.5 * (slo.z + shi.z); SLICES];
             let mut slice_ry = [0.46f32; SLICES];
             let mut slice_rz = [0.44f32; SLICES];
-            for si in 0..SLICES {
-                let x_a = slo.x + x_span * (si as f32 / SLICES as f32);
-                let x_b = slo.x + x_span * ((si + 1) as f32 / SLICES as f32);
+            for sl in 0..SLICES {
+                let x_a = slo.x + x_span * (sl as f32 / SLICES as f32);
+                let x_b = slo.x + x_span * ((sl + 1) as f32 / SLICES as f32);
                 let (mut ylo, mut yhi) = (f32::INFINITY, f32::NEG_INFINITY);
                 let (mut zlo, mut zhi) = (f32::INFINITY, f32::NEG_INFINITY);
                 for &p in &pts {
@@ -2201,13 +2266,13 @@ impl LevelSceneData {
                     }
                 }
                 if yhi > ylo + 0.4 && zhi > zlo + 0.4 {
-                    slice_cy[si] = 0.5 * (ylo + yhi);
-                    slice_cz[si] = 0.5 * (zlo + zhi);
+                    slice_cy[sl] = 0.5 * (ylo + yhi);
+                    slice_cz[sl] = 0.5 * (zlo + zhi);
                     // Account for the 8-sided pipe's flat chords (`cos(22.5°) ≈ 0.92`) plus
                     // generous clearance so lava glows through every perforation without
                     // ever clipping through the outer iron skin.
-                    slice_ry[si] = (0.5 * (yhi - ylo) * 0.56).clamp(0.32, 0.54);
-                    slice_rz[si] = (0.5 * (zhi - zlo) * 0.56).clamp(0.32, 0.50);
+                    slice_ry[sl] = (0.5 * (yhi - ylo) * 0.56).clamp(0.32, 0.54);
+                    slice_rz[sl] = (0.5 * (zhi - zlo) * 0.56).clamp(0.32, 0.50);
                 }
             }
             let sample_slice = |arr: &[f32; SLICES], u: f32| -> f32 {
@@ -2220,155 +2285,377 @@ impl LevelSceneData {
             let cy_mouth = slice_cy[SLICES - 1];
             let x_back = slo.x + 0.45;
             let x_lip = shi.x - 0.15;
-            let x_land = shi.x + 2.45;
             let z_lip = slo.z + 0.60;
-            let z_end = lava_z - 0.55;
-            const SPLIT: f32 = 0.42;
+            let dz_total = (z_lip - lava_z).max(2.0);
 
-            let center_at = |s: f32| -> Vec3 {
-                if s <= SPLIT {
-                    let u = s / SPLIT;
-                    let cy_u = sample_slice(&slice_cy, u);
-                    let cz_u = sample_slice(&slice_cz, u);
-                    // Glide smoothly from pipe center through the perforated waist down
-                    // onto the lower mouth lip so the upper half of the mouth reads hollow.
-                    let drop = ((u - 0.45) / 0.55).clamp(0.0, 1.0);
-                    let sdrop = drop * drop * (3.0 - 2.0 * drop);
-                    Vec3::new(
-                        x_back + (x_lip - x_back) * u,
-                        cy_u,
-                        cz_u + (z_lip - cz_u) * sdrop,
-                    )
-                } else {
-                    let v = (s - SPLIT) / (1.0 - SPLIT);
-                    let dx = x_land - x_lip;
-                    let dz = z_end - z_lip;
-                    // Zero vertical slope & smooth forward momentum at `v = 0` (C1 join).
-                    let x = x_lip + dx * (1.0 - (1.0 - v).max(0.0).powf(1.65));
-                    let z = z_lip + dz * v.max(0.0).powf(1.85);
-                    Vec3::new(x, cy_mouth, z)
+            // Clip every solid triangle in the level (floating crates + walls/buttresses)
+            // into this spout's corridor `|y - cy_mouth| <= 1.65` so we get exact 2D `(x, z)`
+            // obstacle silhouettes even for large rotated boxes and diagonal wall buttresses.
+            const CORR_HALF_Y: f32 = 1.65;
+            let mut crate_boxes: Vec<(f32, f32, f32)> = Vec::new(); // (x_lo, x_hi, z_top)
+            let mut wall_polys: Vec<Vec<glam::Vec2>> = Vec::new();
+            for d in &self.draws {
+                if d.initially_hidden
+                    || d.modern_only
+                    || d.is_flame
+                    || d.node == node
+                    || self.materials[d.material].water().is_some()
+                {
+                    continue;
                 }
-            };
-            let radius_at = |s: f32| -> (f32, f32) {
-                if s <= SPLIT {
-                    let u = s / SPLIT;
-                    let r_pipe_z = sample_slice(&slice_rz, u);
-                    let r_pipe_y = sample_slice(&slice_ry, u);
-                    let settle = ((u - 0.50) / 0.50).clamp(0.0, 1.0);
-                    let ss = settle * settle * (3.0 - 2.0 * settle);
-                    let r_out = r_pipe_z + (0.44 - r_pipe_z) * ss;
-                    let r_lat = r_pipe_y + (0.58 - r_pipe_y) * ss;
-                    (r_out, r_lat)
-                } else {
-                    let v = ((s - SPLIT) / (1.0 - SPLIT)).clamp(0.0, 1.0);
-                    let neck = 1.0 - 0.34 * (v * std::f32::consts::PI).sin().max(0.0).powf(0.75);
-                    let flare = 1.0 + 0.50 * ((v - 0.78) / 0.22).clamp(0.0, 1.0).powi(2);
-                    let r_out = 0.44 * neck * flare;
-                    let r_lat = (0.58 * (1.0 - 0.22 * v.min(0.6) / 0.6)) * neck * flare;
-                    (r_out, r_lat)
+                if d.hi[1] < cy_mouth - CORR_HALF_Y
+                    || d.lo[1] > cy_mouth + CORR_HALF_Y
+                    || d.hi[0] < x_lip - 1.0
+                    || d.lo[0] > x_lip + 24.0
+                    || d.hi[2] < lava_z + 0.05
+                    || d.lo[2] > z_lip + 0.8
+                {
+                    continue;
                 }
-            };
-
-            let start = self.vertices.len() as u32;
-            let mut draw_lo = Vec3::MAX;
-            let mut draw_hi = Vec3::MIN;
-            let mut ring_pts = vec![[Vec3::ZERO; RAD_SEGS + 1]; HEIGHT_SEGS + 1];
-            let mut ring_nrm = vec![[Vec3::X; RAD_SEGS + 1]; HEIGHT_SEGS + 1];
-
-            for i in 0..=HEIGHT_SEGS {
-                let s = i as f32 / HEIGHT_SEGS as f32;
-                let c = center_at(s);
-                let s_a = (s - 0.01).max(0.0);
-                let s_b = (s + 0.01).min(1.0);
-                let tang = (center_at(s_b) - center_at(s_a)).normalize_or(Vec3::NEG_Z);
-                let binorm = Vec3::Y;
-                let out_n = binorm.cross(tang).normalize_or(Vec3::Z);
-                let (rx, ry) = radius_at(s);
-                for j in 0..=RAD_SEGS {
-                    let ang = (j as f32 / RAD_SEGS as f32) * std::f32::consts::TAU;
-                    let ca = ang.cos();
-                    let sa = ang.sin();
-                    let n = (out_n * ca + binorm * sa).normalize_or(Vec3::X);
-                    let pos = c + out_n * (ca * rx) + binorm * (sa * ry);
-                    ring_pts[i][j] = pos;
-                    ring_nrm[i][j] = n;
-                    draw_lo = draw_lo.min(pos);
-                    draw_hi = draw_hi.max(pos);
+                // Floating lava crates (`node=126`, `node=128`) top out well below `lava_z + 3.5`
+                // and bob up to `+1.65u` in Z; tall architecture extends higher.
+                let is_crate = d.hi[2] < lava_z + 3.5;
+                let verts = &self.vertices[d.vertices.start as usize..d.vertices.end as usize];
+                for tri in verts.chunks_exact(3) {
+                    let a = Vec3::from(tri[0].position);
+                    let b = Vec3::from(tri[1].position);
+                    let c = Vec3::from(tri[2].position);
+                    let ty_lo = a.y.min(b.y).min(c.y);
+                    let ty_hi = a.y.max(b.y).max(c.y);
+                    if ty_hi < cy_mouth - CORR_HALF_Y || ty_lo > cy_mouth + CORR_HALF_Y {
+                        continue;
+                    }
+                    let tx_lo = a.x.min(b.x).min(c.x);
+                    let tx_hi = a.x.max(b.x).max(c.x);
+                    if tx_hi < x_lip - 0.5 || tx_lo > x_lip + 24.0 {
+                        continue;
+                    }
+                    let tz_lo = a.z.min(b.z).min(c.z);
+                    let tz_hi = a.z.max(b.z).max(c.z);
+                    if tz_hi < lava_z + 0.05 || tz_lo > z_lip + 0.6 {
+                        continue;
+                    }
+                    let clipped = clip_tri_y(&[a, b, c], cy_mouth - CORR_HALF_Y, true);
+                    let clipped = clip_tri_y(&clipped, cy_mouth + CORR_HALF_Y, false);
+                    if clipped.len() < 3 {
+                        continue;
+                    }
+                    let (mut px_lo, mut px_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                    let (mut pz_lo, mut pz_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for &p in &clipped {
+                        px_lo = px_lo.min(p.x);
+                        px_hi = px_hi.max(p.x);
+                        pz_lo = pz_lo.min(p.z);
+                        pz_hi = pz_hi.max(p.z);
+                    }
+                    if pz_hi < lava_z + 0.05 || pz_lo > z_lip + 0.5 || px_hi < x_lip - 0.5 {
+                        continue;
+                    }
+                    if is_crate {
+                        crate_boxes.push((px_lo, px_hi, pz_hi));
+                    } else {
+                        wall_polys.push(clipped.into_iter().map(|p| glam::Vec2::new(p.x, p.z)).collect());
+                    }
                 }
             }
 
-            let push_v = |verts: &mut Vec<Vertex>, p: Vec3, n: Vec3, u: f32, v: f32, wy: f32| {
+            // Evaluate candidate ballistic reaches `dx_cand ∈ [1.0 .. 19.0]` against every
+            // clipped floating crate (accounting for `+1.65u` vertical SPO bobbing + Rayman
+            // headroom) and every clipped solid wall/buttress, then pick the clear trajectory
+            // closest to this spout's preferred target speed.
+            let target_dx = TARGET_DX[si % TARGET_DX.len()];
+            let eval_candidate = |dx_cand: f32, rayman_headroom: f32, splash_pad: f32| -> Option<f32> {
+                let cand_land = x_lip + dx_cand;
+                let short = dx_cand < 3.0;
+                let r_b = if short { 1.35 } else { 1.80 };
+                let r_f = if short { 1.45 } else { (1.85 + 0.05 * dx_cand).min(2.65) };
+                let x_sc = cand_land + if short { 0.0 } else { 0.30 };
+                let mut min_clear = f32::INFINITY;
+
+                // 1. Check entire falling parabola (32 samples) against crates & walls.
+                for k in 1..=32 {
+                    let t = k as f32 / 32.0;
+                    let px = x_lip + dx_cand * t;
+                    let pz = z_lip - dz_total * t * t;
+                    let pt = glam::Vec2::new(px, pz);
+                    for &(cx_lo, cx_hi, cz_top) in &crate_boxes {
+                        let z_safe = cz_top + 1.65 + rayman_headroom;
+                        if px >= cx_lo - 0.85 && px <= cx_hi + 0.85 && pz <= z_safe {
+                            return None;
+                        }
+                        if pz <= cz_top + 2.2 {
+                            let h_gap = if px < cx_lo { cx_lo - px } else if px > cx_hi { px - cx_hi } else { 0.0 };
+                            min_clear = min_clear.min(h_gap);
+                        }
+                    }
+                    for poly in &wall_polys {
+                        let d = dist_point_poly_2d(pt, poly);
+                        if d < 1.15 {
+                            return None;
+                        }
+                        min_clear = min_clear.min(d);
+                    }
+                }
+
+                // 2. Check meniscus splash footprint at `z = lava_z` against crates & walls.
+                let sk_lo = x_sc - r_b - splash_pad;
+                let sk_hi = x_sc + r_f + splash_pad;
+                for &(cx_lo, cx_hi, _) in &crate_boxes {
+                    if sk_hi >= cx_lo && sk_lo <= cx_hi {
+                        return None;
+                    }
+                    let gap = if sk_hi < cx_lo { cx_lo - sk_hi } else { sk_lo - cx_hi };
+                    min_clear = min_clear.min(gap);
+                }
+                for poly in &wall_polys {
+                    for s in 0..=4 {
+                        let fx = sk_lo + (sk_hi - sk_lo) * (s as f32 / 4.0);
+                        let d = dist_point_poly_2d(glam::Vec2::new(fx, lava_z + 0.25), poly);
+                        if d < 1.15 {
+                            return None;
+                        }
+                        min_clear = min_clear.min(d);
+                    }
+                }
+                Some(min_clear)
+            };
+
+            let mut best_dx: Option<(f32, f32)> = None; // (score, dx)
+            for (headroom, pad) in [(2.6f32, 0.40f32), (1.4, 0.20), (0.6, 0.05)] {
+                for step in 0..=72 {
+                    let dx_cand = 1.05 + step as f32 * 0.25;
+                    if let Some(clear) = eval_candidate(dx_cand, headroom, pad) {
+                        // Prefer close to `target_dx` while rewarding generous clearance.
+                        let score = (dx_cand - target_dx).abs() - clear.min(3.5) * 0.45;
+                        if best_dx.is_none_or(|(b, _)| score < b) {
+                            best_dx = Some((score, dx_cand));
+                        }
+                    }
+                }
+                if best_dx.is_some() {
+                    break;
+                }
+            }
+
+            let dx_pour = best_dx.map_or(target_dx, |(_, dx)| dx).max(0.95);
+            let x_land = x_lip + dx_pour;
+            let flow_speed = (0.85 + dx_pour * 0.055).clamp(0.9, 1.8);
+            let is_short = dx_pour < 3.0;
+
+            // Clamp meniscus apron radii cleanly to nearby crates/walls so even cozy gaps
+            // produce a wide, buttery smooth liquid transition without touching obstacles.
+            let mut gap_back = 4.0f32;
+            let mut gap_fwd = 4.0f32;
+            let x_skirt_c = x_land + if is_short { 0.0 } else { 0.30 };
+            for &(cx_lo, cx_hi, _) in &crate_boxes {
+                if cx_hi < x_skirt_c {
+                    gap_back = gap_back.min((x_skirt_c - cx_hi - 0.35).max(1.05));
+                }
+                if cx_lo > x_skirt_c {
+                    gap_fwd = gap_fwd.min((cx_lo - x_skirt_c - 0.35).max(1.05));
+                }
+            }
+            for poly in &wall_polys {
+                for &pt in poly {
+                    if pt.y <= lava_z + 1.5 {
+                        if pt.x < x_skirt_c {
+                            gap_back = gap_back.min((x_skirt_c - pt.x - 0.45).max(1.05));
+                        }
+                        if pt.x > x_skirt_c {
+                            gap_fwd = gap_fwd.min((pt.x - x_skirt_c - 0.45).max(1.05));
+                        }
+                    }
+                }
+            }
+
+            // Segment 1 (pipe interior) + Segment 2 (true ballistic parabola down to `z_join`).
+            let z_join = lava_z + 2.55;
+            let t_join = ((z_lip - z_join) / dz_total).clamp(0.45, 0.92).sqrt();
+
+            let pipe_center = |u: f32| -> Vec3 {
+                let cy_u = sample_slice(&slice_cy, u);
+                let cz_u = sample_slice(&slice_cz, u);
+                // Glide smoothly from pipe center through the perforated waist down
+                // onto the lower mouth lip so the upper half of the mouth reads hollow.
+                let drop = ((u - 0.45) / 0.55).clamp(0.0, 1.0);
+                let sdrop = drop * drop * (3.0 - 2.0 * drop);
+                Vec3::new(
+                    x_back + (x_lip - x_back) * u,
+                    cy_u,
+                    cz_u + (z_lip - cz_u) * sdrop,
+                )
+            };
+            let pipe_radius = |u: f32| -> (f32, f32) {
+                let r_pipe_z = sample_slice(&slice_rz, u);
+                let r_pipe_y = sample_slice(&slice_ry, u);
+                let settle = ((u - 0.50) / 0.50).clamp(0.0, 1.0);
+                let ss = settle * settle * (3.0 - 2.0 * settle);
+                let r_out = r_pipe_z + (0.44 - r_pipe_z) * ss;
+                let r_lat = r_pipe_y + (0.56 - r_pipe_y) * ss;
+                (r_out, r_lat)
+            };
+            let arc_center = |t: f32| -> Vec3 {
+                Vec3::new(x_lip + dx_pour * t, cy_mouth, z_lip - dz_total * t * t)
+            };
+            let arc_tang = |t: f32| -> Vec3 {
+                Vec3::new(dx_pour, 0.0, -2.0 * dz_total * t).normalize_or(Vec3::NEG_Z)
+            };
+            let arc_radius = |t: f32| -> (f32, f32) {
+                // Viscous gravity thinning as the stream accelerates downward.
+                let thin = 1.0 / (1.0 + 0.72 * t * t).powf(0.32);
+                let r_out = 0.44 * thin;
+                let r_lat = (0.56 - 0.12 * t) * thin;
+                (r_out, r_lat)
+            };
+
+            let mut ring_pts = vec![[Vec3::ZERO; RAD_SEGS + 1]; TOTAL_SEGS + 1];
+            let mut ring_wy = [2.0f32; TOTAL_SEGS + 1];
+            let mut ring_alpha = [1.0f32; TOTAL_SEGS + 1];
+
+            // 1. Pipe interior rings (`0 ..= PIPE_SEGS`).
+            for i in 0..=PIPE_SEGS {
+                let u = i as f32 / PIPE_SEGS as f32;
+                let c = pipe_center(u);
+                let tang = if i == PIPE_SEGS {
+                    Vec3::X
+                } else {
+                    let ua = (u - 0.02).max(0.0);
+                    let ub = (u + 0.02).min(1.0);
+                    (pipe_center(ub) - pipe_center(ua)).normalize_or(Vec3::X)
+                };
+                let binorm = Vec3::Y;
+                let out_n = binorm.cross(tang).normalize_or(Vec3::NEG_Z);
+                let (rx, ry) = pipe_radius(u);
+                for j in 0..=RAD_SEGS {
+                    let ang = (j as f32 / RAD_SEGS as f32) * std::f32::consts::TAU;
+                    ring_pts[i][j] = c + out_n * (ang.cos() * rx) + binorm * (ang.sin() * ry);
+                }
+            }
+
+            // 2. Ballistic free-fall parabola rings (`PIPE_SEGS + 1 ..= PIPE_SEGS + ARC_SEGS`).
+            let arc_end = PIPE_SEGS + ARC_SEGS;
+            for ai in 1..=ARC_SEGS {
+                let i = PIPE_SEGS + ai;
+                let t = (ai as f32 / ARC_SEGS as f32) * t_join;
+                let c = arc_center(t);
+                let tang = arc_tang(t);
+                let binorm = Vec3::Y;
+                let out_n = binorm.cross(tang).normalize_or(Vec3::NEG_X);
+                let (rx, ry) = arc_radius(t);
+                for j in 0..=RAD_SEGS {
+                    let ang = (j as f32 / RAD_SEGS as f32) * std::f32::consts::TAU;
+                    ring_pts[i][j] = c + out_n * (ang.cos() * rx) + binorm * (ang.sin() * ry);
+                }
+            }
+
+            // 3. Unified C1 Cubic Hermite meniscus bell flaring smoothly from the incoming
+            // ballistic stream into the flat horizontal lava plane (`d_out.z = 0.0`),
+            // with `pour_w` smoothly dissolving into the lake magma and `color.a` feathering
+            // `1.0 -> 0.0` across the flat outer apron so zero edge or angle is ever visible.
+            let tang_join = arc_tang(t_join);
+            let r_fwd = (if is_short { 1.85 } else { (2.15 + 0.055 * dx_pour).min(2.95) }).min(gap_fwd);
+            let r_back = (if is_short { 1.65f32 } else { 2.25f32 }).min(gap_back);
+            let r_lat = if is_short { 1.75 } else { 2.25 };
+
+            for fi in 1..=FILLET_SEGS {
+                let i = arc_end + fi;
+                let f = fi as f32 / FILLET_SEGS as f32;
+                let h00 = (2.0 * f - 3.0) * f * f + 1.0;
+                let h10 = ((f - 2.0) * f + 1.0) * f;
+                let h01 = (-2.0 * f + 3.0) * f * f;
+                let h11 = (f - 1.0) * f * f;
+                // Keep `wy >= 1.015` so `shade_lava` identifies the pour mesh for outer
+                // apron alpha feathering while smoothly fading `pour_w` (`1.0 -> 0.0`)
+                // across the curved liquid bell into the flat lava lake pattern.
+                let sm = ((f - 0.08) / 0.72).clamp(0.0, 1.0);
+                ring_wy[i] = 2.0 - 0.98 * (sm * sm * (3.0 - 2.0 * sm));
+                // Premultiplied-alpha feather across the flat outer apron (`f = 0.42..1.00`)
+                // so the meniscus blends invisibly into the lava lake with zero hard rim.
+                let af = ((f - 0.42) / 0.58).clamp(0.0, 1.0);
+                ring_alpha[i] = 1.0 - af * af * (3.0 - 2.0 * af);
+
+                for j in 0..=RAD_SEGS {
+                    let ang = (j as f32 / RAD_SEGS as f32) * std::f32::consts::TAU;
+                    // Outward horizontal direction matching `out_n = Y × tang` at `ang = 0` (-X):
+                    let dx_h = -ang.cos();
+                    let dy_h = ang.sin();
+                    let organic = 1.0 + 0.06 * (ang * 3.0 + si as f32 * 1.7).sin()
+                        + 0.04 * (ang * 5.0 - si as f32 * 0.9).cos();
+                    let rx_sk = (if dx_h >= 0.0 { r_fwd } else { r_back }) * organic;
+                    let ry_sk = r_lat * organic;
+                    let p0 = ring_pts[arc_end][j];
+                    let p1 = Vec3::new(x_skirt_c + dx_h * rx_sk, cy_mouth + dy_h * ry_sk, lava_z + 0.025);
+                    let drop_j = (p0.z - p1.z).max(0.5);
+                    let v0 = tang_join * (drop_j * 0.68);
+                    let radial_len = glam::Vec2::new(p1.x - p0.x, p1.y - p0.y).length().max(0.8);
+                    let d_out = Vec3::new(dx_h, dy_h, 0.0).normalize();
+                    let v1 = d_out * (radial_len * 1.38);
+                    let mut pos = p0 * h00 + v0 * h10 + p1 * h01 + v1 * h11;
+                    pos.z = pos.z.max(lava_z + 0.02);
+                    ring_pts[i][j] = pos;
+                }
+            }
+
+            // Accumulate physical arc-length UV along every strip so lava streaks flow smoothly
+            // through the pipe, over the lip, down the parabola, and radially across the meniscus.
+            let mut ring_v = vec![[0.0f32; RAD_SEGS + 1]; TOTAL_SEGS + 1];
+            for i in 1..=TOTAL_SEGS {
+                for j in 0..=RAD_SEGS {
+                    ring_v[i][j] =
+                        ring_v[i - 1][j] + (ring_pts[i][j] - ring_pts[i - 1][j]).length() * 0.38;
+                }
+            }
+
+            // Compute exact smooth outward surface normals directly from the unified grid.
+            let mut ring_nrm = vec![[Vec3::Z; RAD_SEGS + 1]; TOTAL_SEGS + 1];
+            let mut draw_lo = Vec3::MAX;
+            let mut draw_hi = Vec3::MIN;
+            for i in 0..=TOTAL_SEGS {
+                let i_lo = i.saturating_sub(1);
+                let i_hi = (i + 1).min(TOTAL_SEGS);
+                for j in 0..RAD_SEGS {
+                    let j_prev = (j + RAD_SEGS - 1) % RAD_SEGS;
+                    let j_next = (j + 1) % RAD_SEGS;
+                    let dp_theta = ring_pts[i][j_next] - ring_pts[i][j_prev];
+                    let dp_s = ring_pts[i_hi][j] - ring_pts[i_lo][j];
+                    ring_nrm[i][j] = dp_theta.cross(dp_s).normalize_or(Vec3::Z);
+                    draw_lo = draw_lo.min(ring_pts[i][j]);
+                    draw_hi = draw_hi.max(ring_pts[i][j]);
+                }
+                ring_nrm[i][RAD_SEGS] = ring_nrm[i][0];
+            }
+
+            let start = self.vertices.len() as u32;
+            let push_v = |verts: &mut Vec<Vertex>, p: Vec3, n: Vec3, u: f32, v: f32, wy: f32, a: f32| {
                 verts.push(Vertex {
                     position: p.to_array(),
-                    color: [1.0, 1.0, 1.0, 1.0],
+                    color: [1.0, 1.0, 1.0, a],
                     uv0: [u, v],
                     uv1: [u, v],
-                    weights: [1.0, wy],
+                    weights: [flow_speed, wy],
                     wind: [0.0; 4],
                     normal: n.to_array(),
                 });
             };
 
-            for i in 0..HEIGHT_SEGS {
-                let v0 = i as f32 / HEIGHT_SEGS as f32 * 4.0;
-                let v1 = (i + 1) as f32 / HEIGHT_SEGS as f32 * 4.0;
+            for i in 0..TOTAL_SEGS {
+                let (wy0, a0) = (ring_wy[i], ring_alpha[i]);
+                let (wy1, a1) = (ring_wy[i + 1], ring_alpha[i + 1]);
                 for j in 0..RAD_SEGS {
                     let u0 = j as f32 / RAD_SEGS as f32;
                     let u1 = (j + 1) as f32 / RAD_SEGS as f32;
-                    let (p00, n00) = (ring_pts[i][j], ring_nrm[i][j]);
-                    let (p01, n01) = (ring_pts[i][j + 1], ring_nrm[i][j + 1]);
-                    let (p10, n10) = (ring_pts[i + 1][j], ring_nrm[i + 1][j]);
-                    let (p11, n11) = (ring_pts[i + 1][j + 1], ring_nrm[i + 1][j + 1]);
-                    // Outward CCW winding: `(p01 - p00) × (p11 - p00) = binorm × tang = +out_n`.
-                    // Tag `weights.y = 2.0` so `shade_lava` uses pure smooth directional flow
-                    // (zero circular flat-pool bubble disks anywhere along the pipe or stream).
-                    push_v(&mut self.vertices, p00, n00, u0, v0, 2.0);
-                    push_v(&mut self.vertices, p01, n01, u1, v0, 2.0);
-                    push_v(&mut self.vertices, p11, n11, u1, v1, 2.0);
-                    push_v(&mut self.vertices, p00, n00, u0, v0, 2.0);
-                    push_v(&mut self.vertices, p11, n11, u1, v1, 2.0);
-                    push_v(&mut self.vertices, p10, n10, u0, v1, 2.0);
-                }
-            }
-
-            // Boiling molten splash mound where the falling lava plunges into the lake.
-            let splash_center = Vec3::new(x_land, cy_mouth, lava_z);
-            let mut s_pts = vec![[Vec3::ZERO; RING_SEGS + 1]; SPLASH_RINGS + 1];
-            let mut s_nrm = vec![[Vec3::Z; RING_SEGS + 1]; SPLASH_RINGS + 1];
-            for r_i in 0..=SPLASH_RINGS {
-                let f = r_i as f32 / SPLASH_RINGS as f32;
-                let rad = 0.42 + f * 2.05;
-                let h = (1.0 - f).max(0.0).powf(1.85) * 0.52 + 0.03;
-                let slope_r = (1.0 - f).max(0.0).powf(0.85) * 0.55;
-                for j in 0..=RING_SEGS {
-                    let ang = (j as f32 / RING_SEGS as f32) * std::f32::consts::TAU;
-                    let ca = ang.cos();
-                    let sa = ang.sin();
-                    let pos = splash_center + Vec3::new(ca * rad, sa * rad, h);
-                    let n = Vec3::new(ca * slope_r, sa * slope_r, 1.0).normalize();
-                    s_pts[r_i][j] = pos;
-                    s_nrm[r_i][j] = n;
-                    draw_lo = draw_lo.min(pos);
-                    draw_hi = draw_hi.max(pos);
-                }
-            }
-            for r_i in 0..SPLASH_RINGS {
-                let v0 = r_i as f32 / SPLASH_RINGS as f32;
-                let v1 = (r_i + 1) as f32 / SPLASH_RINGS as f32;
-                for j in 0..RING_SEGS {
-                    let u0 = j as f32 / RING_SEGS as f32;
-                    let u1 = (j + 1) as f32 / RING_SEGS as f32;
-                    let (p00, n00) = (s_pts[r_i][j], s_nrm[r_i][j]);
-                    let (p01, n01) = (s_pts[r_i][j + 1], s_nrm[r_i][j + 1]);
-                    let (p10, n10) = (s_pts[r_i + 1][j], s_nrm[r_i + 1][j]);
-                    let (p11, n11) = (s_pts[r_i + 1][j + 1], s_nrm[r_i + 1][j + 1]);
-                    // Outward CCW winding: `(p10 - p00) × (p11 - p00) = r_hat × theta_hat = +Z`.
-                    push_v(&mut self.vertices, p00, n00, u0, v0, 1.0);
-                    push_v(&mut self.vertices, p10, n10, u0, v1, 1.0);
-                    push_v(&mut self.vertices, p11, n11, u1, v1, 1.0);
-                    push_v(&mut self.vertices, p00, n00, u0, v0, 1.0);
-                    push_v(&mut self.vertices, p11, n11, u1, v1, 1.0);
-                    push_v(&mut self.vertices, p01, n01, u1, v0, 1.0);
+                    let (p00, n00, v00) = (ring_pts[i][j], ring_nrm[i][j], ring_v[i][j]);
+                    let (p01, n01, v01) = (ring_pts[i][j + 1], ring_nrm[i][j + 1], ring_v[i][j + 1]);
+                    let (p10, n10, v10) = (ring_pts[i + 1][j], ring_nrm[i + 1][j], ring_v[i + 1][j]);
+                    let (p11, n11, v11) =
+                        (ring_pts[i + 1][j + 1], ring_nrm[i + 1][j + 1], ring_v[i + 1][j + 1]);
+                    // Outward CCW winding across pipe, ballistic parabola, and horizontal meniscus.
+                    push_v(&mut self.vertices, p00, n00, u0, v00, wy0, a0);
+                    push_v(&mut self.vertices, p01, n01, u1, v01, wy0, a0);
+                    push_v(&mut self.vertices, p11, n11, u1, v11, wy1, a1);
+                    push_v(&mut self.vertices, p00, n00, u0, v00, wy0, a0);
+                    push_v(&mut self.vertices, p11, n11, u1, v11, wy1, a1);
+                    push_v(&mut self.vertices, p10, n10, u0, v10, wy1, a1);
                 }
             }
 
@@ -7849,6 +8136,7 @@ mod tests {
                 .filter(|d| d.modern_only && scene.materials[d.material].water().is_some_and(|w| w.lava))
                 .collect();
             assert_eq!(lava_pours.len(), 5, "Fact_55 must emit 5 pouring lava streams");
+            let mut max_xs = Vec::new();
             for d in &lava_pours {
                 assert!(
                     !d.double_sided && (d.hi[0] - d.lo[0]) > 7.0,
@@ -7862,7 +8150,14 @@ mod tests {
                         .all(|v| v.position.iter().all(|c| c.is_finite()) && v.normal.iter().all(|c| c.is_finite())),
                     "Fact_55 pouring lava stream must contain only finite vertices and normals"
                 );
+                max_xs.push(d.hi[0]);
             }
+            let min_reach = max_xs.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_reach = max_xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                max_reach - min_reach > 8.0,
+                "Fact_55 pouring streams must vary in exit speed to clear crates underneath (reaches={max_xs:.2?})"
+            );
             assert!(
                 scene.draws.iter().filter(|d| d.node == 161).all(|d| d.is_flame),
                 "Fact_55 legacy flared trumpet cones (node 161) must be hidden in Modern mode"
