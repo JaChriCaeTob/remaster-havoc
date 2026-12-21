@@ -279,21 +279,25 @@ impl Move<'_> {
         if let Some((spo, then)) = motion.platform {
             if let Some(now) = self.collision.mover_delta(spo) {
                 let step = now * then.inverse();
-                if transform.z_axis.z > 0.90 && prev_slide_ground.is_none() {
-                    let carried_pos = step.transform_point3(transform.w_axis.truncate());
-                    let carried_fwd = step.transform_vector3(transform.y_axis.truncate());
-                    let flat_fwd = Vec3::new(carried_fwd.x, carried_fwd.y, 0.0).normalize_or(
-                        Vec3::new(transform.y_axis.x, transform.y_axis.y, 0.0).normalize_or(Vec3::Y),
-                    );
-                    let right = flat_fwd.cross(Vec3::Z).normalize_or(Vec3::X);
-                    transform = Mat4::from_cols(
-                        right.extend(0.0),
-                        flat_fwd.extend(0.0),
-                        Vec3::Z.extend(0.0),
-                        carried_pos.extend(1.0),
-                    );
-                } else {
-                    transform = step * transform;
+                // Ignore wrap-around teleports (e.g. `Fact_55` conveyor platforms
+                // resetting 66u back to the start of the loop).
+                if step.w_axis.truncate().length_squared() < 64.0 {
+                    if transform.z_axis.z > 0.90 && prev_slide_ground.is_none() {
+                        let carried_pos = step.transform_point3(transform.w_axis.truncate());
+                        let carried_fwd = step.transform_vector3(transform.y_axis.truncate());
+                        let flat_fwd = Vec3::new(carried_fwd.x, carried_fwd.y, 0.0).normalize_or(
+                            Vec3::new(transform.y_axis.x, transform.y_axis.y, 0.0).normalize_or(Vec3::Y),
+                        );
+                        let right = flat_fwd.cross(Vec3::Z).normalize_or(Vec3::X);
+                        transform = Mat4::from_cols(
+                            right.extend(0.0),
+                            flat_fwd.extend(0.0),
+                            Vec3::Z.extend(0.0),
+                            carried_pos.extend(1.0),
+                        );
+                    } else {
+                        transform = step * transform;
+                    }
                 }
             }
         }
@@ -726,7 +730,17 @@ impl Move<'_> {
                             merge_wall_touch(&mut report.wall, c, s.flags);
                         }
                         Kind::Ceiling => {
-                            if report.ceiling.is_none() || (c.flags & surface::HANGABLE_CEILING != 0 && report.ceiling.is_some_and(|t| t.flags & surface::HANGABLE_CEILING == 0)) {
+                            // Horizontal proximity/radar spheres (`flags & 0x0008`, 2u out around
+                            // Rayman) probe nearby ledges/walls and must not report plain solid
+                            // overhead ceilings — otherwise `YLT_RaymanModel.rule[17]` aborts
+                            // ladder-top vaults on tick 1 when the forward sphere reaches beneath
+                            // the upper platform overhang. Still allow `HANGABLE_CEILING` (`0x0020`,
+                            // e.g. `intro_20` overhead ceiling vines) on hand spheres!
+                            if (s.flags & 0x0008 == 0 || c.flags & surface::HANGABLE_CEILING != 0)
+                                && (report.ceiling.is_none()
+                                    || (c.flags & surface::HANGABLE_CEILING != 0
+                                        && report.ceiling.is_some_and(|t| t.flags & surface::HANGABLE_CEILING == 0)))
+                            {
                                 report.ceiling = Some(Touch::of(c, s.flags));
                             }
                         }
@@ -802,12 +816,23 @@ fn merge_wall_touch(slot: &mut Option<Touch>, c: &Contact, zdm_flags: u16) {
 /// triggering false wall bounces/crashes on ramps and stairs while keeping
 /// genuine raised step lips (`point.z > foot_z + radius * 0.50`, e.g. `Wood_10`
 /// wooden bridge planks) routed through `STEP_UP`.
+///
+/// Symmetrically, when climbing or jumping up past a vertical/climbable wall
+/// seam (`c.face` is Wall, not Ceiling), grazing the bottom edge of the upper
+/// wall triangle points `c.push` downward (`< -CEILING_COS`). Keeping those
+/// contacts classified as Wall stops Rayman from bonking his head and aborting
+/// ladder-top jumps (`rule[17]` / `rule[3]` `CollideWithCeiling()`) on flat
+/// vertical walls (such as `Fact_22`'s rising-lava climb panels).
 fn contact_kind(c: &Contact, centre: Vec3, radius: f32) -> Kind {
     let by_push = Kind::of_surface(c.push, c.flags);
     if by_push == Kind::Ground {
         return Kind::Ground;
     }
-    if Kind::of_surface(c.face, c.flags) == Kind::Ground && c.push.z > 0.15 {
+    let by_face = Kind::of_surface(c.face, c.flags);
+    if by_push == Kind::Ceiling && by_face == Kind::Wall && c.flags & surface::HANGABLE_CEILING == 0 {
+        return Kind::Wall;
+    }
+    if by_face == Kind::Ground && c.push.z > 0.15 {
         let foot_z = centre.z - radius;
         if c.point.z <= foot_z + radius * 0.50 {
             return Kind::Ground;
@@ -929,14 +954,30 @@ fn resolve(
                 // a wall (or a slope too steep to stand on) stops the body
                 // across, never lifts it: out along the level, and only the
                 // speed into it goes, so gravity slides it down a steep slope
-                // instead of the walk carrying it up
-                let across = Vec3::new(c.push.x, c.push.y, 0.0);
+                // instead of the walk carrying it up. If `c.push` is steeply
+                // downward from grazing the bottom edge of a vertical wall,
+                // push cleanly out along `c.face`'s horizontal normal instead
+                // of bonking downward.
+                let mut across = Vec3::new(c.push.x, c.push.y, 0.0);
                 let out = across.length();
+                if c.push.z < -0.5 && out < 0.45 {
+                    let face_xy = Vec3::new(c.face.x, c.face.y, 0.0);
+                    let face_len = face_xy.length();
+                    if face_len > 1e-4 {
+                        let dir = face_xy / face_len;
+                        *centre += dir * c.depth;
+                        let into = v.dot(dir);
+                        if into < 0.0 {
+                            *v -= dir * into;
+                        }
+                        continue;
+                    }
+                }
                 if out < 1e-4 {
                     *centre += c.push * c.depth;
                     continue;
                 }
-                let across = across / out;
+                across /= out;
                 *centre += across * (c.depth / out).min(c.depth * 4.0);
                 let into = v.dot(across);
                 if into < 0.0 {

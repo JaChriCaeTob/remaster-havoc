@@ -24,7 +24,12 @@ pub struct FlameInstance {
     pub half_height: f32,
     /// `0` = fiery orange, `1` = mystic blue, `2` = toxic green,
     /// `3` = Teensie level-entry portal vortex (swirling aurora + 3D helical energy + 3D stardust orbs),
-    /// `4` = standalone 3D volumetric stardust orb cluster (e.g. `ship_map`).
+    /// `4` = standalone 3D volumetric stardust orb cluster (e.g. `ship_map`),
+    /// `5` = Teensie cage conjuration orb,
+    /// `6` = premultiplied-alpha 3D volumetric industrial furnace smoke plume (e.g. `Fact_55`),
+    /// `7` = turquoise-cyan / electric-blue hearth fire (e.g. `Tower_10` `tow_fire_spritegen`),
+    /// `8` = warm amber-white glowing factory lamp bulb (e.g. `Fact_40` hanging lamps),
+    /// `9` = crimson-red glowing factory furnace lantern bulb (e.g. `Fact_40` red cage lanterns).
     pub palette: u32,
     pub seed: f32,
     pub sector: Option<NodeId>,
@@ -85,14 +90,17 @@ struct FlameTarget {
     samples: u32,
     targets_gen: u64,
     half_view: wgpu::TextureView,
+    smoke_half_view: wgpu::TextureView,
     scene_bg: wgpu::BindGroup,
     comp_plain_bg: wgpu::BindGroup,
     comp_depth_bg: wgpu::BindGroup,
+    smoke_comp_bg: wgpu::BindGroup,
 }
 
 pub struct FlamePass {
     color_format: wgpu::TextureFormat,
     half_pipeline: wgpu::RenderPipeline,
+    smoke_half_pipeline: wgpu::RenderPipeline,
     comp_bg_plain_pipeline: wgpu::RenderPipeline,
     comp_bg_depth_pipeline: wgpu::RenderPipeline,
     comp_bg_depth_pipeline_1x: wgpu::RenderPipeline,
@@ -100,6 +108,9 @@ pub struct FlamePass {
     comp_msaa_depth_pipeline: wgpu::RenderPipeline,
     comp_1x_plain_pipeline: wgpu::RenderPipeline,
     comp_1x_depth_pipeline: wgpu::RenderPipeline,
+    smoke_comp_bg_pipeline: wgpu::RenderPipeline,
+    smoke_comp_msaa_pipeline: wgpu::RenderPipeline,
+    smoke_comp_1x_pipeline: wgpu::RenderPipeline,
     scene_layout: wgpu::BindGroupLayout,
     comp_plain_layout: wgpu::BindGroupLayout,
     comp_depth_layout: wgpu::BindGroupLayout,
@@ -110,6 +121,11 @@ pub struct FlamePass {
     instance_buffer: Option<wgpu::Buffer>,
     instance_capacity: usize,
     staging: Vec<GpuFlameInstance>,
+    smoke_instance_buffer: Option<wgpu::Buffer>,
+    smoke_instance_capacity: usize,
+    smoke_staging: Vec<GpuFlameInstance>,
+    has_flames: bool,
+    has_smoke: bool,
     target: Option<FlameTarget>,
 }
 
@@ -268,6 +284,47 @@ impl FlamePass {
             multiview_mask: None,
             cache: None,
         });
+        let smoke_half_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("smoke volumetric half"),
+            layout: Some(&half_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_flame"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<[f32; 3]>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &cube_attrs,
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<GpuFlameInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &inst_attrs,
+                    }),
+                ],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Front),
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_smoke"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
 
         let comp_plain_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("flame comp plain"),
@@ -335,6 +392,42 @@ impl FlamePass {
         let comp_msaa_depth_pipeline = make_comp("flame comp msaa depth", &shader, &comp_depth_pipe_layout, "fs_flame_comp_depth", SAMPLES, true);
         let comp_1x_plain_pipeline = make_comp("flame comp 1x plain", &shader_1x, &comp_plain_pipe_layout, "fs_flame_comp_plain", 1, true);
         let comp_1x_depth_pipeline = make_comp("flame comp 1x depth", &shader_1x, &comp_depth_pipe_layout_1x, "fs_flame_comp_depth", 1, true);
+        let make_smoke_comp = |label: &str, samples: u32, with_depth: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&comp_plain_pipe_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_full"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: with_depth.then_some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_smoke_comp"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::COLOR,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let smoke_comp_bg_pipeline = make_smoke_comp("smoke comp bg", 1, false);
+        let smoke_comp_msaa_pipeline = make_smoke_comp("smoke comp msaa", SAMPLES, true);
+        let smoke_comp_1x_pipeline = make_smoke_comp("smoke comp 1x", 1, true);
 
         let scene_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("flame scene uniform"),
@@ -359,6 +452,7 @@ impl FlamePass {
         Self {
             color_format,
             half_pipeline,
+            smoke_half_pipeline,
             comp_bg_plain_pipeline,
             comp_bg_depth_pipeline,
             comp_bg_depth_pipeline_1x,
@@ -366,6 +460,9 @@ impl FlamePass {
             comp_msaa_depth_pipeline,
             comp_1x_plain_pipeline,
             comp_1x_depth_pipeline,
+            smoke_comp_bg_pipeline,
+            smoke_comp_msaa_pipeline,
+            smoke_comp_1x_pipeline,
             scene_layout,
             comp_plain_layout,
             comp_depth_layout,
@@ -376,6 +473,11 @@ impl FlamePass {
             instance_buffer: None,
             instance_capacity: 0,
             staging: Vec::with_capacity(64),
+            smoke_instance_buffer: None,
+            smoke_instance_capacity: 0,
+            smoke_staging: Vec::with_capacity(16),
+            has_flames: false,
+            has_smoke: false,
             target: None,
         }
     }
@@ -399,6 +501,8 @@ impl FlamePass {
         flames: &[FlameInstance],
     ) -> bool {
         if flames.is_empty() {
+            self.has_flames = false;
+            self.has_smoke = false;
             return false;
         }
         let half = ((size.0 / 2).max(1), (size.1 / 2).max(1));
@@ -414,35 +518,69 @@ impl FlamePass {
         queue.write_buffer(&self.scene_buffer, 0, bytemuck::bytes_of(&uniform));
 
         self.staging.clear();
-        self.staging.extend(flames.iter().map(|f| GpuFlameInstance {
-            center_radius: [f.center.x, f.center.y, f.center.z, f.radius],
-            height_seed_palette: [f.half_height, f.seed, f.palette as f32, 0.0],
-        }));
-        if self.instance_capacity < self.staging.len() {
-            let cap = self.staging.len().next_power_of_two().max(16);
-            self.instance_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("flame instances"),
-                size: (cap * std::mem::size_of::<GpuFlameInstance>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-            self.instance_capacity = cap;
+        self.smoke_staging.clear();
+        let mut smoke_sorted: Vec<(f32, GpuFlameInstance)> = Vec::new();
+        for f in flames {
+            let gpu = GpuFlameInstance {
+                center_radius: [f.center.x, f.center.y, f.center.z, f.radius],
+                height_seed_palette: [f.half_height, f.seed, f.palette as f32, 0.0],
+            };
+            if f.palette == 6 {
+                smoke_sorted.push((f.center.distance_squared(eye), gpu));
+            } else {
+                self.staging.push(gpu);
+            }
         }
-        queue.write_buffer(self.instance_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&self.staging));
+        // Sort premultiplied-alpha volumetric smoke plumes back-to-front for clean overlap.
+        smoke_sorted.sort_by(|a, b| b.0.total_cmp(&a.0));
+        self.smoke_staging.extend(smoke_sorted.into_iter().map(|(_, g)| g));
+        self.has_flames = !self.staging.is_empty();
+        self.has_smoke = !self.smoke_staging.is_empty();
+
+        if self.has_flames {
+            if self.instance_capacity < self.staging.len() {
+                let cap = self.staging.len().next_power_of_two().max(16);
+                self.instance_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("flame instances"),
+                    size: (cap * std::mem::size_of::<GpuFlameInstance>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.instance_capacity = cap;
+            }
+            queue.write_buffer(self.instance_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&self.staging));
+        }
+        if self.has_smoke {
+            if self.smoke_instance_capacity < self.smoke_staging.len() {
+                let cap = self.smoke_staging.len().next_power_of_two().max(16);
+                self.smoke_instance_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("smoke instances"),
+                    size: (cap * std::mem::size_of::<GpuFlameInstance>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.smoke_instance_capacity = cap;
+            }
+            queue.write_buffer(self.smoke_instance_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&self.smoke_staging));
+        }
 
         if self.target.as_ref().is_none_or(|t| t.size != half || t.samples != samples || t.targets_gen != targets_gen) {
-            let half_view = device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("flame half"),
-                    size: wgpu::Extent3d { width: half.0, height: half.1, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: self.color_format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default());
+            let make_half = |label| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d { width: half.0, height: half.1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: self.color_format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default())
+            };
+            let half_view = make_half("flame half");
+            let smoke_half_view = make_half("smoke half");
             let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("flame scene"),
                 layout: &self.scene_layout,
@@ -468,75 +606,126 @@ impl FlamePass {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(scene_depth) },
                 ],
             });
+            let smoke_comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("smoke comp"),
+                layout: &self.comp_plain_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&smoke_half_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            });
             self.target = Some(FlameTarget {
                 size: half,
                 samples,
                 targets_gen,
                 half_view,
+                smoke_half_view,
                 scene_bg,
                 comp_plain_bg,
                 comp_depth_bg,
+                smoke_comp_bg,
             });
         }
 
         let target = self.target.as_ref().unwrap();
-        let instances = self.instance_buffer.as_ref().unwrap();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("flame volumetric half"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target.half_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.half_pipeline);
-        pass.set_bind_group(0, camera_group, &[]);
-        pass.set_bind_group(1, &target.scene_bg, &[]);
-        pass.set_vertex_buffer(0, self.cube_buffer.slice(..));
-        pass.set_vertex_buffer(1, instances.slice(..));
-        pass.draw(0..36, 0..self.staging.len() as u32);
-        true
+        if self.has_flames {
+            let instances = self.instance_buffer.as_ref().unwrap();
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("flame volumetric half"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.half_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.half_pipeline);
+            pass.set_bind_group(0, camera_group, &[]);
+            pass.set_bind_group(1, &target.scene_bg, &[]);
+            pass.set_vertex_buffer(0, self.cube_buffer.slice(..));
+            pass.set_vertex_buffer(1, instances.slice(..));
+            pass.draw(0..36, 0..self.staging.len() as u32);
+        }
+        if self.has_smoke {
+            let instances = self.smoke_instance_buffer.as_ref().unwrap();
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("smoke volumetric half"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.smoke_half_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.smoke_half_pipeline);
+            pass.set_bind_group(0, camera_group, &[]);
+            pass.set_bind_group(1, &target.scene_bg, &[]);
+            pass.set_vertex_buffer(0, self.cube_buffer.slice(..));
+            pass.set_vertex_buffer(1, instances.slice(..));
+            pass.draw(0..36, 0..self.smoke_staging.len() as u32);
+        }
+        self.has_flames || self.has_smoke
     }
 
-    /// Cheaply composites the pre-rendered half-res flame buffer additively into
+    /// Cheaply composites the pre-rendered half-res smoke & flame buffers into
     /// a 1× single-sample HDR backdrop (`targets.opaque_resolved` for crystal/glass refraction).
     pub fn composite_bg<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, depth_clip: bool, samples: u32) {
         let Some(t) = self.target.as_ref() else { return };
-        if depth_clip {
-            pass.set_pipeline(if samples == 1 { &self.comp_bg_depth_pipeline_1x } else { &self.comp_bg_depth_pipeline });
-            pass.set_bind_group(0, &t.comp_depth_bg, &[]);
-        } else {
-            pass.set_pipeline(&self.comp_bg_plain_pipeline);
-            pass.set_bind_group(0, &t.comp_plain_bg, &[]);
+        if self.has_smoke {
+            pass.set_pipeline(&self.smoke_comp_bg_pipeline);
+            pass.set_bind_group(0, &t.smoke_comp_bg, &[]);
+            pass.draw(0..3, 0..1);
         }
-        pass.draw(0..3, 0..1);
+        if self.has_flames {
+            if depth_clip {
+                pass.set_pipeline(if samples == 1 { &self.comp_bg_depth_pipeline_1x } else { &self.comp_bg_depth_pipeline });
+                pass.set_bind_group(0, &t.comp_depth_bg, &[]);
+            } else {
+                pass.set_pipeline(&self.comp_bg_plain_pipeline);
+                pass.set_bind_group(0, &t.comp_plain_bg, &[]);
+            }
+            pass.draw(0..3, 0..1);
+        }
     }
 
-    /// Cheaply composites the pre-rendered half-res flame buffer additively into
+    /// Cheaply composites the pre-rendered half-res smoke & flame buffers into
     /// the `level blended` color target (`samples == 1` or `SAMPLES`, depth-clipped
     /// against crystal front depth when `depth_clip == true`).
     pub fn composite_scene<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, depth_clip: bool, samples: u32) {
         let Some(t) = self.target.as_ref() else { return };
-        if depth_clip {
-            pass.set_pipeline(if samples == 1 { &self.comp_1x_depth_pipeline } else { &self.comp_msaa_depth_pipeline });
-            pass.set_bind_group(0, &t.comp_depth_bg, &[]);
-        } else {
-            pass.set_pipeline(if samples == 1 { &self.comp_1x_plain_pipeline } else { &self.comp_msaa_plain_pipeline });
-            pass.set_bind_group(0, &t.comp_plain_bg, &[]);
+        if self.has_smoke {
+            pass.set_pipeline(if samples == 1 { &self.smoke_comp_1x_pipeline } else { &self.smoke_comp_msaa_pipeline });
+            pass.set_bind_group(0, &t.smoke_comp_bg, &[]);
+            pass.draw(0..3, 0..1);
         }
-        pass.draw(0..3, 0..1);
+        if self.has_flames {
+            if depth_clip {
+                pass.set_pipeline(if samples == 1 { &self.comp_1x_depth_pipeline } else { &self.comp_msaa_depth_pipeline });
+                pass.set_bind_group(0, &t.comp_depth_bg, &[]);
+            } else {
+                pass.set_pipeline(if samples == 1 { &self.comp_1x_plain_pipeline } else { &self.comp_msaa_plain_pipeline });
+                pass.set_bind_group(0, &t.comp_plain_bg, &[]);
+            }
+            pass.draw(0..3, 0..1);
+        }
     }
 }
 
 /// Identifies torch/brazier flame textures and returns their volumetric color
-/// palette (`0` = orange/gold, `1` = Knaaren blue, `2` = toxic green).
+/// palette (`0` = orange/gold, `1` = Knaaren blue, `2` = toxic green,
+/// `7` = Tower turquoise-cyan hearth fire).
 pub fn flame_palette(tex_path: &str) -> Option<u32> {
-    if tex_path.contains("ago_firefx_blue") {
+    if tex_path.contains("fire_spritegen") {
+        Some(7)
+    } else if tex_path.contains("ago_firefx_blue") {
         Some(1)
     } else if tex_path.contains("ago_firefx_green") {
         Some(2)

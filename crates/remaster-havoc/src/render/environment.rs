@@ -184,6 +184,35 @@ impl Environment {
             }
         };
         add_sector(out, active);
+        // When `eye` sits inside overlapping equal-priority non-virtual sectors at
+        // a room junction (e.g. `Tower_10` at `(-35.4, 3.4, 37.1)` where `node=352`
+        // overlaps `173`, `178`, `297` and `352 -> 297 -> {173, 178}`), include
+        // peer sectors that are graph-connected to `active` (directly or via a
+        // shared visible hub) so looking into the connected corridor never culls
+        // the entire room, while keeping unrelated overlapping enclosures (such as
+        // `moor_19` tunnel Sector 66 vs Céloche arena Sector 98) strictly culled.
+        for s in &self.sectors {
+            if s.is_virtual
+                || s.node == active.node
+                || s.priority != active.priority
+                || !contains(s, eye)
+                || strictly_contains(active, s)
+                || strictly_contains(s, active)
+            {
+                continue;
+            }
+            let connected = active.graphic_sectors.contains(&s.node)
+                || s.graphic_sectors.contains(&active.node)
+                || active.graphic_sectors.iter().any(|&hub| {
+                    self.sectors
+                        .iter()
+                        .find(|h| h.node == hub && !h.is_virtual)
+                        .is_some_and(|h| h.graphic_sectors.contains(&s.node))
+                });
+            if connected {
+                add_sector(out, s);
+            }
+        }
         if let Some(pp) = player.filter(|pp| eye.distance_squared(*pp) < 18.0 * 18.0 && !contains(active, *pp)) {
             if let Some(ps) = self.sector_at(pp) {
                 if ps.node != active.node && ps.priority == active.priority && !strictly_contains(ps, active) {
@@ -331,6 +360,30 @@ mod tests {
             .expect("moor_19 tunnel eye must be in a sector");
         assert!(vis.contains(&66), "underwater tunnel Sector 66 must be visible");
         assert!(!vis.contains(&98), "Céloche arena Sector 98 must NOT clip into underwater tunnel Sector 66");
+    }
+
+    #[test]
+    fn tower_10_junction_keeps_room_visible() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(install::guess)
+            .and_then(|d| install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = Level::load(&dir, "Tower_10").unwrap();
+        let sectors = Sector::read_all(&level.memory, &level.scene).unwrap();
+        let env = Environment::new(&sectors);
+        let eye = Vec3::new(-35.4, 3.4, 37.1);
+        let vis = env
+            .visible_sectors(eye, None)
+            .expect("Tower_10 junction eye must be in a sector");
+        for &sec in &[173usize, 178, 297, 324, 352] {
+            assert!(
+                vis.contains(&sec),
+                "Tower_10 junction at {eye:.1?} must keep connected sector {sec} visible (vis={vis:?})"
+            );
+        }
     }
 
     #[test]

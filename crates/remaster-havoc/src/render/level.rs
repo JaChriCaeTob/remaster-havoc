@@ -414,6 +414,7 @@ const SHADOW_FOCUS_RANGE: f32 = 100.0;
 pub struct ClothPiece {
     pub cloth: Cloth,
     pub vertices: Range<u32>,
+    pub node: NodeId,
 }
 
 /// A custom high-resolution circular boiling cauldron liquid waterline
@@ -620,7 +621,8 @@ impl LevelSceneData {
         // sectors with no fog bypass fog cleanly.
         let mut sector_fogs: HashMap<NodeId, SectorFogOverride> = HashMap::new();
         let mut virtual_sectors: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
-        for s in r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap_or_default() {
+        let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap_or_default();
+        for s in &sectors {
             if s.is_virtual {
                 virtual_sectors.insert(s.node);
             }
@@ -790,18 +792,22 @@ impl LevelSceneData {
                     }
                 }
                 // Dead zero-alpha quarter-UV additive remnants (e.g. `Swamp_60` node 173
-                // `mar_cocon_light2.gf` using `[0..0.5, 0..0.5]` and `Fact_40` node 332
-                // `sfx/lens_ad.gf` using `[0..0.5, 0.5..1.0]` with flat `0.5` weights,
-                // whose baked RLI alpha is 0.0 — invisible under `Rayman3.exe`'s
-                // `D3DBLEND_SRCALPHA` — and whose UVs crop a single quadrant across the
-                // centered radial halo, producing floating sharp-edged bright rectangles).
-                if mat_ref.layer0_op == 1
+                // `mar_cocon_light2.gf` using `[0..0.5, 0..0.5]` and `Fact_40` nodes
+                // 272/332/336 `sfx/lens_ad.gf` using `[0..0.5, 0.5..1.0]` with zero baked
+                // RLI alpha — invisible under `Rayman3.exe`'s `D3DBLEND_SRCALPHA` — whose
+                // UVs crop a single quadrant across the centered radial halo, producing
+                // sharp-edged floating rectangles). Checked per-triangle so parts that
+                // mix full-UV quads and dead quarter-UV quads (like `Fact_40` nodes 272
+                // and 336) drop only the broken quarter-UV triangles.
+                let check_dead_quarter_uv = mat_ref.layer0_op == 1
                     && mat_ref.bubble().is_none()
                     && !part.triangles.is_empty()
                     && !part.uv_maps.is_empty()
-                    && mat_ref.layers.first().is_some_and(|l| !l.wrap.repeat_u && !l.wrap.repeat_v && !l.wrap.mirror_u && !l.wrap.mirror_v)
-                {
-                    let fading_weighted = material
+                    && inst.colors.is_some()
+                    && mat_ref.layers.first().is_some_and(|l| {
+                        !l.wrap.repeat_u && !l.wrap.repeat_v && !l.wrap.mirror_u && !l.wrap.mirror_v
+                    })
+                    && !material
                         .and_then(|m| m.layers.first())
                         .and_then(|l| mesh.blend_weights.get(l.blend_index as usize))
                         .and_then(|w| w.as_ref())
@@ -816,26 +822,6 @@ impl LevelSceneData {
                             }
                             hi - lo > 0.05
                         });
-                    let all_zero_alpha = !fading_weighted
-                        && inst.colors.as_ref().is_some_and(|cols| {
-                            part.triangles.iter().all(|tri| tri.iter().all(|&vi| cols[vi as usize][3] <= 1e-3))
-                        });
-                    if all_zero_alpha {
-                        let map = &part.uv_maps[0];
-                        let in_half = |x: f32, hi: bool| if hi { (0.499..=1.001).contains(&x) } else { (-0.001..=0.501).contains(&x) };
-                        let quarter_uv = [(false, false), (false, true), (true, false), (true, true)].into_iter().any(|(hu, hv)| {
-                            part.triangles.iter().enumerate().all(|(t, _)| {
-                                map[t].iter().all(|&ui| {
-                                    let [u, v] = part.uvs[ui as usize];
-                                    in_half(u, hu) && in_half(v, hv)
-                                })
-                            })
-                        });
-                        if quarter_uv {
-                            continue;
-                        }
-                    }
-                }
                 let diffuse = material.map_or([1.0; 4], |m| m.diffuse);
                 let ambient = material.map_or([0.0; 4], |m| m.ambient);
                 // In `Rayman3.exe` (`0x47f2ef` / `0x47dd58`), additive layer 0
@@ -855,7 +841,29 @@ impl LevelSceneData {
                 let mirror_winding = inst_mat.determinant() < 0.0;
                 let corner_order = if mirror_winding { [0usize, 2, 1] } else { [0, 1, 2] };
                 let normal_mat = glam::Mat3::from_mat4(inst_mat).inverse().transpose();
+                let mut emitted_tris = 0usize;
                 for (t, tri) in part.triangles.iter().enumerate() {
+                    if check_dead_quarter_uv {
+                        let cols = inst.colors.as_ref().unwrap();
+                        if tri.iter().all(|&vi| cols[vi as usize][3] <= 1e-3) {
+                            let map = &part.uv_maps[0];
+                            let in_half = |x: f32, hi: bool| {
+                                if hi { (0.499..=1.001).contains(&x) } else { (-0.001..=0.501).contains(&x) }
+                            };
+                            let quarter_tri = [(false, false), (false, true), (true, false), (true, true)]
+                                .into_iter()
+                                .any(|(hu, hv)| {
+                                    map[t].iter().all(|&ui| {
+                                        let [u, v] = part.uvs[ui as usize];
+                                        in_half(u, hu) && in_half(v, hv)
+                                    })
+                                });
+                            if quarter_tri {
+                                continue;
+                            }
+                        }
+                    }
+                    emitted_tris += 1;
                     for corner in corner_order {
                         let vi = tri[corner] as usize;
                         let position = transform_point(&inst.transform, mesh.vertices[vi]);
@@ -963,8 +971,159 @@ impl LevelSceneData {
                     if let Some(palette) = portal_pal {
                         portal_parts.push((lo, hi, palette, sector));
                     }
-                    let is_volumetric_fx = is_torch_flame || portal_pal.is_some();
-                    if let (true, Some(palette)) = (is_torch_flame, flame_pal) {
+                    let is_factory_smoke = !initially_hidden
+                        && !flipped
+                        && layer0_path.contains("fac_smoke2")
+                        && box_h > 4.0;
+                    if is_factory_smoke {
+                        // Replace flat 2D furnace/spout smoke cards (`factory/fac_smoke2.gf`)
+                        // with true 3D raymarched volumetric billowing smoke plumes in Modern mode.
+                        // Cluster multi-spout meshes (e.g. `Fact_55` node 162) along Y into
+                        // individual plumes so each smelter spout gets its own rising column.
+                        let mut sorted_pts = positions.clone();
+                        sorted_pts.sort_by(|a, b| a.y.total_cmp(&b.y));
+                        let mut clusters: Vec<(Vec3, Vec3)> = Vec::new();
+                        if hi.y - lo.y > 16.0 {
+                            for p in sorted_pts {
+                                if let Some(last) = clusters.last_mut() {
+                                    if (p.y - last.1.y).abs() < 4.0 {
+                                        last.0 = last.0.min(p);
+                                        last.1 = last.1.max(p);
+                                        continue;
+                                    }
+                                }
+                                clusters.push((p, p));
+                            }
+                        } else {
+                            clusters.push((lo, hi));
+                        }
+                        for (clo, chi) in clusters {
+                            let ch = (chi.z - clo.z).max(6.0);
+                            let cw = (chi.x - clo.x).max(chi.y - clo.y);
+                            let (c, radius, half_height) = if ch < 18.0 {
+                                // Smelter spout plumes rising above the pouring lava streams.
+                                let hh = (ch * 0.58).clamp(6.0, 7.6);
+                                let rad = 2.55;
+                                let c = Vec3::new(
+                                    (clo.x + chi.x) * 0.5 + 0.25,
+                                    (clo.y + chi.y) * 0.5,
+                                    clo.z + hh * 0.78,
+                                );
+                                (c, rad, hh)
+                            } else {
+                                // Tall furnace chimney stacks.
+                                let hh = (ch * 0.52).clamp(10.0, 20.0);
+                                let rad = (cw * 0.42).clamp(3.2, 5.2);
+                                let c = (clo + chi) * 0.5;
+                                (c, rad, hh)
+                            };
+                            let seed = (c.x * 1.37 + c.y * 2.13 + c.z * 0.79).sin() * 100.0;
+                            out.flames.push(super::flame::FlameInstance {
+                                center: c,
+                                radius,
+                                half_height,
+                                palette: 6,
+                                seed,
+                                sector,
+                                node: Some(inst.node),
+                            });
+                        }
+                    }
+                    let is_tower_fire = !initially_hidden
+                        && !flipped
+                        && layer0_path.contains("fire_spritegen");
+                    if is_tower_fire {
+                        // Replace flat 2D `tower/tow_fire_spritegen.gf` hearth/brazier
+                        // sprite cards with rich 3D volumetric turquoise-cyan flames in
+                        // Modern mode (Classic 2003 keeps the authored sprite quads).
+                        // Cluster triangles by 3D AABB proximity so multi-hearth draws
+                        // (e.g. `Tower_10` nodes 235, 288, 326) emit per-hearth flames.
+                        let mut clusters: Vec<(Vec3, Vec3, Vec<Vec3>)> = Vec::new();
+                        for tri in out.vertices[start as usize..end as usize].chunks_exact(3) {
+                            let pts = [
+                                Vec3::from(tri[0].position),
+                                Vec3::from(tri[1].position),
+                                Vec3::from(tri[2].position),
+                            ];
+                            let tc = (pts[0] + pts[1] + pts[2]) / 3.0;
+                            if let Some(cl) = clusters.iter_mut().find(|(clo, chi, _)| {
+                                tc.x >= clo.x - 5.0
+                                    && tc.x <= chi.x + 5.0
+                                    && tc.y >= clo.y - 5.0
+                                    && tc.y <= chi.y + 5.0
+                                    && tc.z >= clo.z - 5.0
+                                    && tc.z <= chi.z + 5.0
+                            }) {
+                                for p in pts {
+                                    cl.0 = cl.0.min(p);
+                                    cl.1 = cl.1.max(p);
+                                    cl.2.push(p);
+                                }
+                            } else {
+                                let lo_t = pts[0].min(pts[1]).min(pts[2]);
+                                let hi_t = pts[0].max(pts[1]).max(pts[2]);
+                                clusters.push((lo_t, hi_t, pts.to_vec()));
+                            }
+                        }
+                        let pal = flame_pal.unwrap_or(7);
+                        for (clo, chi, pts) in clusters {
+                            let ch = (chi.z - clo.z).max(1.5);
+                            // Find the farthest horizontal pair `(p_a, p_b)` so diagonal
+                            // hearth alcoves (e.g. `Tower_10` nodes 268/269/317/326) align
+                            // their multi-flame row precisely across the hearth mouth.
+                            let mut best_d2 = 0.0f32;
+                            let mut p_a = (clo + chi) * 0.5;
+                            let mut p_b = p_a;
+                            for i in 0..pts.len() {
+                                for j in (i + 1)..pts.len() {
+                                    let d2 = pts[i].truncate().distance_squared(pts[j].truncate());
+                                    if d2 > best_d2 {
+                                        best_d2 = d2;
+                                        p_a = pts[i];
+                                        p_b = pts[j];
+                                    }
+                                }
+                            }
+                            let span = best_d2.sqrt();
+                            if span > 3.2 {
+                                // Wide hearth alcove (~5.8u wide): 3 overlapping volumetric
+                                // turquoise-cyan flames spanning the mouth.
+                                for &(t, h_scale, r_scale) in &[(0.24f32, 0.56f32, 0.96f32), (0.50, 0.68, 1.12), (0.76, 0.56, 0.96)] {
+                                    let xy = p_a.truncate().lerp(p_b.truncate(), t);
+                                    let hh = (ch * h_scale).clamp(1.25, 2.35);
+                                    let rad = (span * 0.22 * r_scale).clamp(0.95, 1.48);
+                                    let c = Vec3::new(xy.x, xy.y, clo.z + hh * 0.80);
+                                    let seed = (c.x * 1.37 + c.y * 2.13 + c.z * 0.79).sin() * 100.0;
+                                    out.flames.push(super::flame::FlameInstance {
+                                        center: c,
+                                        radius: rad,
+                                        half_height: hh,
+                                        palette: pal,
+                                        seed,
+                                        sector,
+                                        node: Some(inst.node),
+                                    });
+                                }
+                            } else {
+                                // Tall brazier / pillar flame (~1.6u wide, 2.1..3.5u high).
+                                let hh = (ch * 0.56).clamp(0.95, 2.15);
+                                let rad = (span * 0.55).clamp(0.75, 1.20);
+                                let c = Vec3::new((clo.x + chi.x) * 0.5, (clo.y + chi.y) * 0.5, clo.z + hh * 0.86);
+                                let seed = (c.x * 1.37 + c.y * 2.13 + c.z * 0.79).sin() * 100.0;
+                                out.flames.push(super::flame::FlameInstance {
+                                    center: c,
+                                    radius: rad,
+                                    half_height: hh,
+                                    palette: pal,
+                                    seed,
+                                    sector,
+                                    node: Some(inst.node),
+                                });
+                            }
+                        }
+                    }
+                    let is_volumetric_fx = is_torch_flame || portal_pal.is_some() || is_factory_smoke || is_tower_fire;
+                    if let (true, false, Some(palette)) = (is_torch_flame, is_tower_fire, flame_pal) {
                         let (c, half_height, radius) = if box_h > 5.5 {
                             // Tall outdoor campfire billboards (e.g. `Wood_10` nodes 259/296, h≈9.4u):
                             // anchor a natural volumetric fire column to the log base instead of letting
@@ -1012,7 +1171,7 @@ impl LevelSceneData {
                         });
                         continue;
                     }
-                    out.triangles += part.triangles.len();
+                    out.triangles += emitted_tris;
                     let m = &out.materials[index];
                     let plane = if m.reflective() || m.water().is_some() {
                         horizontal_plane(&positions).or_else(|| {
@@ -1148,7 +1307,9 @@ impl LevelSceneData {
                             let [su, sv] = extra_layer.scroll_speed();
                             let extra_mat = out.materials.len();
                             out.materials.push(MaterialData {
-                                layers: vec![LayerData { texture: extra_tex, wrap: extra_layer.wrap(), scroll: [su * 60.0, -sv * 60.0] }],
+                                // `Rayman3.exe` (`0x485e20..0x485eaa`): layer scroll speeds are in
+                                // UV units per millisecond (`u += dt_ms * su`), so multiply by 1000.
+                                layers: vec![LayerData { texture: extra_tex, wrap: extra_layer.wrap(), scroll: [su * 1000.0, -sv * 1000.0] }],
                                 layer0_op: 1,
                                 operation: 0,
                                 additive: true,
@@ -1395,6 +1556,8 @@ impl LevelSceneData {
             out.water_droplet_material = Some(drop_mat);
         }
         out.build_factory_chute_glass(&mut mirrored);
+        out.build_factory_lava_pours(&mut mirrored);
+        out.build_factory_lamp_glows(&sectors);
         out.recess_coplanar_riverbeds();
         out.build_cloth(&mirrored);
         out.camera_collision = out.solid_surfaces();
@@ -1939,6 +2102,336 @@ impl LevelSceneData {
         }
     }
 
+    /// Generates flowing 3D parabolic molten lava pour streams and boiling impact
+    /// mounds from the five perforated smelter spouts (`factory/fac_tube.gf`) in
+    /// `Fact_55` (Modern mode only; Classic 2003 stays untouched).
+    fn build_factory_lava_pours(&mut self, mirrored: &mut Vec<bool>) {
+        if !self.level_name.eq_ignore_ascii_case("fact_55") {
+            return;
+        }
+        let Some((lava_mat, lava_z, lava_sector)) = self
+            .draws
+            .iter()
+            .filter(|d| !d.initially_hidden && self.materials[d.material].water().is_some_and(|w| w.lava))
+            .max_by(|a, b| a.vertices.len().cmp(&b.vertices.len()))
+            .map(|d| (d.material, 0.5 * (d.lo[2] + d.hi[2]), d.sector))
+        else {
+            return;
+        };
+
+        let mut spout_pts: Vec<(Vec3, usize, Option<NodeId>)> = Vec::new();
+        for d in &self.draws {
+            if d.initially_hidden || d.modern_only {
+                continue;
+            }
+            let path = &self.textures[self.materials[d.material].layers[0].texture].path;
+            if !path.contains("fac_tube") {
+                continue;
+            }
+            for v in &self.vertices[d.vertices.start as usize..d.vertices.end as usize] {
+                spout_pts.push((Vec3::from(v.position), d.node, d.sector));
+            }
+        }
+        if spout_pts.is_empty() {
+            return;
+        }
+        spout_pts.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+        let mut spouts: Vec<(Vec3, Vec3, usize, Option<NodeId>)> = Vec::new();
+        for (p, node, sec) in spout_pts {
+            if let Some(last) = spouts.last_mut() {
+                if (p.y - last.1.y).abs() < 4.0 {
+                    last.0 = last.0.min(p);
+                    last.1 = last.1.max(p);
+                    continue;
+                }
+            }
+            spouts.push((p, p, node, sec));
+        }
+
+        const RAD_SEGS: usize = 16;
+        const HEIGHT_SEGS: usize = 20;
+        const RING_SEGS: usize = 18;
+        const SPLASH_RINGS: usize = 5;
+
+        for (slo, shi, node, sec) in spouts {
+            // Confirm this spout overhangs the lava lake above `lava_z`.
+            if slo.z <= lava_z + 2.0 {
+                continue;
+            }
+            let cy = 0.5 * (slo.y + shi.y);
+            let x0 = shi.x - 0.25;
+            let z0 = slo.z + 0.74;
+            let x_land = shi.x + 2.35;
+            let z_end = lava_z - 0.55;
+            let dx = x_land - x0;
+            let dz = z_end - z0;
+
+            let center_at = |s: f32| -> Vec3 {
+                Vec3::new(x0 + dx * s.powf(0.72), cy, z0 + dz * s.powf(1.55))
+            };
+            let radius_at = |s: f32| -> (f32, f32) {
+                // Slightly wider flattened flow leaving the spout mouth, narrowing
+                // gracefully as gravity accelerates the falling column, then flaring
+                // into the boiling impact crater.
+                let neck = 1.0 - 0.38 * (s * std::f32::consts::PI).sin().powf(0.7);
+                let flare = 1.0 + 0.48 * ((s - 0.78) / 0.22).clamp(0.0, 1.0).powi(2);
+                let r = 0.56 * neck * flare;
+                let rx = r * (1.0 - 0.14 * (1.0 - s));
+                let ry = r * (1.0 + 0.16 * (1.0 - s));
+                (rx, ry)
+            };
+
+            let start = self.vertices.len() as u32;
+            let mut draw_lo = Vec3::MAX;
+            let mut draw_hi = Vec3::MIN;
+            let mut ring_pts = vec![[Vec3::ZERO; RAD_SEGS + 1]; HEIGHT_SEGS + 1];
+            let mut ring_nrm = vec![[Vec3::X; RAD_SEGS + 1]; HEIGHT_SEGS + 1];
+
+            for i in 0..=HEIGHT_SEGS {
+                let s = i as f32 / HEIGHT_SEGS as f32;
+                let c = center_at(s);
+                let s_a = (s - 0.015).max(0.0);
+                let s_b = (s + 0.015).min(1.0);
+                let tang = (center_at(s_b) - center_at(s_a)).normalize_or(Vec3::NEG_Z);
+                let binorm = Vec3::Y;
+                let out_n = binorm.cross(tang).normalize_or(Vec3::X);
+                let (rx, ry) = radius_at(s);
+                for j in 0..=RAD_SEGS {
+                    let ang = (j as f32 / RAD_SEGS as f32) * std::f32::consts::TAU;
+                    let ca = ang.cos();
+                    let sa = ang.sin();
+                    let n = (out_n * ca + binorm * sa).normalize_or(Vec3::X);
+                    let pos = c + out_n * (ca * rx) + binorm * (sa * ry);
+                    ring_pts[i][j] = pos;
+                    ring_nrm[i][j] = n;
+                    draw_lo = draw_lo.min(pos);
+                    draw_hi = draw_hi.max(pos);
+                }
+            }
+
+            let push_v = |verts: &mut Vec<Vertex>, p: Vec3, n: Vec3, u: f32, v: f32| {
+                verts.push(Vertex {
+                    position: p.to_array(),
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    uv0: [u, v],
+                    uv1: [u, v],
+                    weights: [1.0, 1.0],
+                    wind: [0.0; 4],
+                    normal: n.to_array(),
+                });
+            };
+
+            for i in 0..HEIGHT_SEGS {
+                let v0 = i as f32 / HEIGHT_SEGS as f32 * 3.0;
+                let v1 = (i + 1) as f32 / HEIGHT_SEGS as f32 * 3.0;
+                for j in 0..RAD_SEGS {
+                    let u0 = j as f32 / RAD_SEGS as f32;
+                    let u1 = (j + 1) as f32 / RAD_SEGS as f32;
+                    let (p00, n00) = (ring_pts[i][j], ring_nrm[i][j]);
+                    let (p01, n01) = (ring_pts[i][j + 1], ring_nrm[i][j + 1]);
+                    let (p10, n10) = (ring_pts[i + 1][j], ring_nrm[i + 1][j]);
+                    let (p11, n11) = (ring_pts[i + 1][j + 1], ring_nrm[i + 1][j + 1]);
+                    // Outward CCW winding: `(p01 - p00) × (p11 - p00) = binorm × tang = +out_n`.
+                    push_v(&mut self.vertices, p00, n00, u0, v0);
+                    push_v(&mut self.vertices, p01, n01, u1, v0);
+                    push_v(&mut self.vertices, p11, n11, u1, v1);
+                    push_v(&mut self.vertices, p00, n00, u0, v0);
+                    push_v(&mut self.vertices, p11, n11, u1, v1);
+                    push_v(&mut self.vertices, p10, n10, u0, v1);
+                }
+            }
+
+            // Boiling molten splash mound where the falling lava plunges into the lake.
+            let splash_center = Vec3::new(x_land, cy, lava_z);
+            let mut s_pts = vec![[Vec3::ZERO; RING_SEGS + 1]; SPLASH_RINGS + 1];
+            let mut s_nrm = vec![[Vec3::Z; RING_SEGS + 1]; SPLASH_RINGS + 1];
+            for r_i in 0..=SPLASH_RINGS {
+                let f = r_i as f32 / SPLASH_RINGS as f32;
+                let rad = 0.42 + f * 2.05;
+                let h = (1.0 - f).powf(1.85) * 0.52 + 0.03;
+                let slope_r = (1.0 - f).powf(0.85) * 0.55;
+                for j in 0..=RING_SEGS {
+                    let ang = (j as f32 / RING_SEGS as f32) * std::f32::consts::TAU;
+                    let ca = ang.cos();
+                    let sa = ang.sin();
+                    let pos = splash_center + Vec3::new(ca * rad, sa * rad, h);
+                    let n = Vec3::new(ca * slope_r, sa * slope_r, 1.0).normalize();
+                    s_pts[r_i][j] = pos;
+                    s_nrm[r_i][j] = n;
+                    draw_lo = draw_lo.min(pos);
+                    draw_hi = draw_hi.max(pos);
+                }
+            }
+            for r_i in 0..SPLASH_RINGS {
+                let v0 = r_i as f32 / SPLASH_RINGS as f32;
+                let v1 = (r_i + 1) as f32 / SPLASH_RINGS as f32;
+                for j in 0..RING_SEGS {
+                    let u0 = j as f32 / RING_SEGS as f32;
+                    let u1 = (j + 1) as f32 / RING_SEGS as f32;
+                    let (p00, n00) = (s_pts[r_i][j], s_nrm[r_i][j]);
+                    let (p01, n01) = (s_pts[r_i][j + 1], s_nrm[r_i][j + 1]);
+                    let (p10, n10) = (s_pts[r_i + 1][j], s_nrm[r_i + 1][j]);
+                    let (p11, n11) = (s_pts[r_i + 1][j + 1], s_nrm[r_i + 1][j + 1]);
+                    // Outward CCW winding: `(p10 - p00) × (p11 - p00) = r_hat × theta_hat = +Z`.
+                    push_v(&mut self.vertices, p00, n00, u0, v0);
+                    push_v(&mut self.vertices, p10, n10, u0, v1);
+                    push_v(&mut self.vertices, p11, n11, u1, v1);
+                    push_v(&mut self.vertices, p00, n00, u0, v0);
+                    push_v(&mut self.vertices, p11, n11, u1, v1);
+                    push_v(&mut self.vertices, p01, n01, u1, v0);
+                }
+            }
+
+            let end = self.vertices.len() as u32;
+            mirrored.push(false);
+            self.draws.push(DrawData {
+                vertices: start..end,
+                modern_vertices: None,
+                node,
+                sector: sec.or(lava_sector),
+                material: lava_mat,
+                center: (0.5 * (draw_lo + draw_hi)).to_array(),
+                lo: draw_lo.to_array(),
+                hi: draw_hi.to_array(),
+                plane: None,
+                initially_hidden: false,
+                double_sided: false,
+                is_flame: false,
+                is_cauldron_legacy: false,
+                modern_only: true,
+                reflection_only: false,
+                no_reflection: false,
+                diamond_material: None,
+            });
+        }
+    }
+
+    /// Emits centered 3D volumetric glowing light cores inside hanging Factory
+    /// cage lanterns (`factory/fac_lantern1.gf`) and hanging pendant lamp shades
+    /// (`factory/fac_machine8.gf`) whose dead quarter-UV `sfx/lens_ad.gf` halos
+    /// were stripped, matching each fixture's nearest baked spherical point light
+    /// color (warm golden-amber `palette = 8` or crimson furnace red `palette = 9`).
+    fn build_factory_lamp_glows(&mut self, sectors: &[r3_data::level::sector::Sector]) {
+        if !self.level_name.to_ascii_lowercase().starts_with("fact") {
+            return;
+        }
+        let point_lights: Vec<(Vec3, [f32; 4])> = sectors
+            .iter()
+            .flat_map(|s| s.lights.iter())
+            .filter(|l| {
+                l.on && l.kind == r3_data::level::sector::LightKind::Spherical
+                    && l.color[0].max(l.color[1]).max(l.color[2]) > 0.25
+            })
+            .map(|l| (Vec3::from(l.transform.position()), l.color))
+            .collect();
+        let pick_palette = |pos: Vec3| -> u32 {
+            let red = point_lights
+                .iter()
+                .min_by(|a, b| a.0.distance_squared(pos).total_cmp(&b.0.distance_squared(pos)))
+                .is_some_and(|&(lp, c)| lp.distance(pos) < 12.0 && c[0] > 0.45 && c[1] < c[0] * 0.35 && c[2] < c[0] * 0.35);
+            if red { 9 } else { 8 }
+        };
+
+        // 1. Hanging iron cage lanterns (`fac_lantern1.gf`, ~169 tris, 2..3.5u wide, 3.5..5u tall).
+        let mut lantern_clusters: Vec<(Vec3, Vec3, usize, Option<NodeId>, NodeId)> = Vec::new();
+        // 2. Hanging orange shade pendant lamps (`fac_machine8.gf`, ~102 tris, 2.5..4.5u wide, tall cord > 15u).
+        let mut pendant_clusters: Vec<(Vec3, Vec3, usize, Option<NodeId>, NodeId)> = Vec::new();
+
+        for d in &self.draws {
+            if d.initially_hidden || d.modern_only {
+                continue;
+            }
+            let path = &self.textures[self.materials[d.material].layers[0].texture].path;
+            let is_lantern = path.contains("fac_lantern1");
+            let is_pendant = path.contains("fac_machine8");
+            if !is_lantern && !is_pendant {
+                continue;
+            }
+            for tri in self.vertices[d.vertices.start as usize..d.vertices.end as usize].chunks_exact(3) {
+                let p0 = Vec3::from(tri[0].position);
+                let p1 = Vec3::from(tri[1].position);
+                let p2 = Vec3::from(tri[2].position);
+                let tc = (p0 + p1 + p2) / 3.0;
+                let tlo = p0.min(p1).min(p2);
+                let thi = p0.max(p1).max(p2);
+                if is_lantern {
+                    if let Some(cl) = lantern_clusters.iter_mut().find(|(lo, hi, _, _, node)| {
+                        *node == d.node && tc.distance((*lo + *hi) * 0.5) < 4.5
+                    }) {
+                        cl.0 = cl.0.min(tlo);
+                        cl.1 = cl.1.max(thi);
+                        cl.2 += 1;
+                    } else {
+                        lantern_clusters.push((tlo, thi, 1, d.sector, d.node));
+                    }
+                } else if let Some(cl) = pendant_clusters.iter_mut().find(|(lo, hi, _, _, node)| {
+                    *node == d.node
+                        && tc.x >= lo.x - 4.0
+                        && tc.x <= hi.x + 4.0
+                        && tc.y >= lo.y - 4.0
+                        && tc.y <= hi.y + 4.0
+                }) {
+                    cl.0 = cl.0.min(tlo);
+                    cl.1 = cl.1.max(thi);
+                    cl.2 += 1;
+                } else {
+                    pendant_clusters.push((tlo, thi, 1, d.sector, d.node));
+                }
+            }
+        }
+
+        for (lo, hi, tris, sector, node) in lantern_clusters {
+            let sz = hi - lo;
+            if tris < 120 || sz.x > 5.5 || sz.y > 5.5 || sz.z < 3.0 || sz.z > 6.5 {
+                continue;
+            }
+            let c = Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, lo.z + sz.z * 0.44);
+            let palette = pick_palette(c);
+            let seed = (c.x * 1.37 + c.y * 2.13 + c.z * 0.79).sin() * 100.0;
+            // `fac_lantern1` lanterns are closed ~2.5×3.0×4.2u hexagonal housings, so size
+            // the volumetric aura wider than the housing to wrap the lantern in a soft
+            // crimson/golden atmospheric glow visible from every angle.
+            self.flames.push(super::flame::FlameInstance {
+                center: c,
+                radius: 2.55,
+                half_height: 2.65,
+                palette,
+                seed,
+                sector,
+                node: Some(node),
+            });
+        }
+
+        for (lo, hi, tris, sector, node) in pendant_clusters {
+            let sz = hi - lo;
+            if tris < 80
+                || sz.x < 2.0
+                || sz.x > 7.5
+                || sz.y < 2.0
+                || sz.y > 7.5
+                || (sz.x - sz.y).abs() > 1.0
+                || sz.z < 15.0
+            {
+                continue;
+            }
+            let shade_w = 0.5 * (sz.x + sz.y);
+            // Nest right inside the glowing bulb hole at the base of the hanging orange shade.
+            let c = Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, lo.z + shade_w * 0.24);
+            let rad = (shade_w * 0.42).clamp(0.95, 1.55);
+            let palette = pick_palette(c);
+            let seed = (c.x * 1.37 + c.y * 2.13 + c.z * 0.79).sin() * 100.0;
+            self.flames.push(super::flame::FlameInstance {
+                center: c,
+                radius: rad,
+                half_height: rad * 0.95,
+                palette,
+                seed,
+                sector,
+                node: Some(node),
+            });
+        }
+    }
+
     /// Some levels (such as `intro_10`'s twilight pond) author an opaque
     /// riverbed and a water shimmer layer on identical coplanar triangles.
     /// With modern water the shimmer becomes a translucent depth-reading
@@ -2060,7 +2553,8 @@ impl LevelSceneData {
                     d.hi = hi.into();
                     let c = cloth.centre();
                     log::debug!("cloth at {:.1}, {:.1}, {:.1}: {} points, {} held", c.x, c.y, c.z, cloth.particles(), cloth.pins());
-                    self.cloths.push(ClothPiece { cloth, vertices: range });
+                    let node = d.node;
+                    self.cloths.push(ClothPiece { cloth, vertices: range, node });
                     made += 1;
                 }
                 Err(_) => still += 1,
@@ -2148,8 +2642,10 @@ impl LevelSceneData {
                 _ => WHITE,
             };
             let [su, sv] = layer.scroll_speed();
-            // per frame at 60 frames a second; V runs the other way after the row flip
-            layers.push(LayerData { texture, wrap: layer.wrap(), scroll: [su * 60.0, -sv * 60.0] });
+            // `Rayman3.exe` (`0x485e20..0x485eaa`): layer scroll speeds are in UV
+            // units per millisecond (`u += dt_ms * su`), so multiply by 1000 for
+            // UV units per second; V runs the other way after the texture row flip.
+            layers.push(LayerData { texture, wrap: layer.wrap(), scroll: [su * 1000.0, -sv * 1000.0] });
         }
         if layers.is_empty() {
             layers.push(LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] });
@@ -2193,6 +2689,14 @@ impl LevelSceneData {
         let blended_op = first.is_some_and(|l| matches!(l.operation, 0 | 1 | 3 | 5));
         let first_light = layers.first().is_some_and(|l| self.textures[l.texture].light);
         let double_sided_portal = layers.iter().any(|l| self.textures[l.texture].path.contains("kna_door"));
+        // Single-plane alpha-tested cutout meshes (`layer0_op == 8`, e.g. `Fact_50`'s
+        // `factory/fac_railings2.gf` barred gates and grates) must be visible from both
+        // sides while solid opaque `op == 8` boxes keep backface culling.
+        let alpha_cutout = layer0_op == 8
+            && layers.first().is_some_and(|l| {
+                let tex = &self.textures[l.texture];
+                tex.transparent && tex.data.alpha != AlphaUse::None
+            });
         MaterialData {
             modern: None,
             receives_shadow: true,
@@ -2204,7 +2708,7 @@ impl LevelSceneData {
             layers,
             additive,
             weighted,
-            cull: m.culls_back_faces() && !blended_op && !additive && !first_light && !double_sided_portal,
+            cull: m.culls_back_faces() && !blended_op && !additive && !first_light && !double_sided_portal && !alpha_cutout,
             sector_fog: SectorFogOverride::Inherit,
             glitch_wall: false,
         }
@@ -2806,8 +3310,13 @@ fn moved_vertices_into(rest: &[Vertex], delta: Mat4, visible: bool, out: &mut Ve
 
 struct ClothRuntime {
     piece: ClothPiece,
-    /// The vertices as built; the cloth only changes their positions.
+    /// The vertices as built; the cloth updates their positions & normals in world space.
     vertices: Vec<Vertex>,
+    /// Authored rest normals so rotating SPO cloth (e.g. `Tower_10` rotating sail lift)
+    /// preserves accurate normal orientation as its parent moves.
+    rest_normals: Vec<[f32; 3]>,
+    /// Parent script-moved SPO (`None` for static world banners/tents).
+    spo: Option<usize>,
     /// Waiting at its authored pose (modern materials off, or never moved).
     at_rest: bool,
 }
@@ -3273,10 +3782,17 @@ impl LevelScene {
             contents: bytemuck::cast_slice(&data.vertices),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
-        // cloth rewrites its own vertices; the rest of them live on the GPU only
+        // cloth rewrites its own vertices; attach moving SPO cloth (e.g. `Tower_10`'s
+        // rotating wooden sail lift `node=258`) to its parent SPO so wind simulation
+        // rides smoothly with the parent instead of detaching back to rest space.
         let cloths = std::mem::take(&mut data.cloths)
             .into_iter()
-            .map(|piece| ClothRuntime { vertices: data.vertices[piece.vertices.start as usize..piece.vertices.end as usize].to_vec(), piece, at_rest: true })
+            .map(|piece| {
+                let vertices = data.vertices[piece.vertices.start as usize..piece.vertices.end as usize].to_vec();
+                let rest_normals = vertices.iter().map(|v| v.normal).collect();
+                let spo = data.world.as_ref().and_then(|w| w.spo_for_node(piece.node));
+                ClothRuntime { vertices, rest_normals, spo, piece, at_rest: true }
+            })
             .collect();
         let movers = Self::build_movers(&data);
         let boiling = data
@@ -3680,6 +4196,7 @@ impl LevelScene {
                     blend: self.materials[active_material].blend,
                     cull: self.data.materials[active_material].cull
                         && !d.double_sided
+                        && self.data.materials[active_material].cloth().is_none()
                         && !(self.modern && self.data.materials[active_material].cobweb().is_some())
                         && !(self.modern && self.data.materials[active_material].liquid_glass().is_some()),
                     dynamic: false,
@@ -3830,28 +4347,63 @@ impl LevelScene {
         self.cloths.len()
     }
 
-    /// Lets the cloth near the eye move in the wind and uploads where it is.
+    /// Lets the cloth near the eye move in the wind and uploads where it is,
+    /// keeping cloth attached to moving SPOs (`Tower_10` rotating sail lift, etc.)
+    /// rigidly transformed with their parent object.
     pub fn update_cloth(&mut self, queue: &wgpu::Queue, dt: f32, time: f32, wind: &WindUniform, eye: Vec3) {
+        let world = self.world.as_ref();
         for c in &mut self.cloths {
-            let active = self.modern && wind.steady[3] != 0.0 && c.piece.cloth.centre().distance(eye) < CLOTH_RANGE;
+            let (delta, visible) = match (c.spo, world) {
+                (Some(spo_idx), Some(w)) => {
+                    let s = &w.spos[spo_idx];
+                    (s.delta(), s.visible())
+                }
+                _ => (Mat4::IDENTITY, true),
+            };
+            if !visible {
+                continue;
+            }
+            let world_centre = delta.transform_point3(c.piece.cloth.centre());
+            let active = self.modern && wind.steady[3] != 0.0 && world_centre.distance(eye) < CLOTH_RANGE;
             if !active {
-                // modern off: back to the authored pose, once
-                if !self.modern && !c.at_rest {
+                // modern off or moving SPO out of cloth range: return to authored pose
+                // (transformed by live SPO delta), once.
+                if !c.at_rest && (!self.modern || c.spo.is_some()) {
                     c.piece.cloth.reset();
                     c.at_rest = true;
-                    Self::write_cloth(queue, &self.vertex_buffer, c);
+                    Self::write_cloth(queue, &self.vertex_buffer, c, delta);
                 }
                 continue;
             }
-            c.piece.cloth.advance(dt, time, &|p, t| cloth::air_velocity(wind, p, t));
+            if c.spo.is_some() {
+                let inv_rot = glam::Mat3::from_mat4(delta).inverse();
+                c.piece.cloth.advance(dt, time, &|p, t| {
+                    let wp = delta.transform_point3(p);
+                    inv_rot * cloth::air_velocity(wind, wp, t)
+                });
+            } else {
+                c.piece.cloth.advance(dt, time, &|p, t| cloth::air_velocity(wind, p, t));
+            }
             c.at_rest = false;
-            Self::write_cloth(queue, &self.vertex_buffer, c);
+            Self::write_cloth(queue, &self.vertex_buffer, c, delta);
         }
     }
 
-    fn write_cloth(queue: &wgpu::Queue, buffer: &wgpu::Buffer, c: &mut ClothRuntime) {
-        for (i, v) in c.vertices.iter_mut().enumerate() {
-            v.position = c.piece.cloth.corner_position(i).into();
+    fn write_cloth(queue: &wgpu::Queue, buffer: &wgpu::Buffer, c: &mut ClothRuntime, delta: Mat4) {
+        if c.spo.is_some() {
+            let nmat = glam::Mat3::from_mat4(delta).inverse().transpose();
+            for (i, v) in c.vertices.iter_mut().enumerate() {
+                v.position = delta.transform_point3(c.piece.cloth.corner_position(i)).into();
+                let n = Vec3::from(c.rest_normals[i]);
+                if n.length_squared() > 1e-8 {
+                    let wn = nmat * n;
+                    v.normal = if wn.length_squared() > 1e-8 { wn.normalize().into() } else { [0.0; 3] };
+                }
+            }
+        } else {
+            for (i, v) in c.vertices.iter_mut().enumerate() {
+                v.position = c.piece.cloth.corner_position(i).into();
+            }
         }
         queue.write_buffer(buffer, c.piece.vertices.start as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&c.vertices));
     }
@@ -7122,8 +7674,14 @@ mod tests {
 
     #[test]
     fn fact_40_strips_dead_zero_alpha_quarter_uv_lens_halo() {
-        let Some(dir) = r3_data::install::guess() else { return };
-        let modern = ModernMaterials::load(&dir);
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let modern = ModernMaterials::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modern").as_path());
         let level = Level::load(&dir, "Fact_40").unwrap();
         let geo = StaticGeometry::read(&level).unwrap();
         let dummy = || TextureLookup {
@@ -7132,13 +7690,115 @@ mod tests {
         };
         let scene = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
         assert!(
-            !scene.draws.iter().any(|d| d.node == 332),
-            "Fact_40 node 332 dead zero-alpha quarter-UV sfx/lens_ad.gf halo must be stripped"
+            !scene.draws.iter().any(|d| d.node == 332 || d.node == 334),
+            "Fact_40 nodes 332/334 dead zero-alpha quarter-UV sfx/lens_ad.gf halos must be stripped"
         );
-        // Real hanging factory lanterns (`node 200`, `factory/fac_lantern1.gf`) remain intact.
+        // Mixed-part nodes (`272`, `336`) keep only their full-UV triangles.
+        let n272_tris: usize = scene.draws.iter().filter(|d| d.node == 272).map(|d| d.vertices.len() / 3).sum();
+        let n336_tris: usize = scene.draws.iter().filter(|d| d.node == 336).map(|d| d.vertices.len() / 3).sum();
+        assert_eq!(n272_tris, 2, "Fact_40 node 272 must drop its 4 quarter-UV tris and keep its 2 full-UV tris");
+        assert_eq!(n336_tris, 2, "Fact_40 node 336 must drop its 2 quarter-UV tris and keep its 2 full-UV tris");
+        // Real hanging factory lanterns (`node 200`, `factory/fac_lantern1.gf`) remain intact and get 3D volumetric light cores.
         assert!(
             scene.draws.iter().any(|d| d.node == 200),
             "Fact_40 node 200 factory lanterns must remain visible"
         );
+        let warm_bulbs = scene.flames.iter().filter(|f| f.palette == 8).count();
+        let red_bulbs = scene.flames.iter().filter(|f| f.palette == 9).count();
+        assert!(warm_bulbs >= 9, "Fact_40 must emit warm volumetric bulb glows inside hanging lamps (got {warm_bulbs})");
+        assert!(red_bulbs >= 2, "Fact_40 must emit crimson volumetric glows inside red cage lanterns (got {red_bulbs})");
+    }
+
+    #[test]
+    fn world8_factory_and_tower_10_modern_visual_fixes() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let modern = ModernMaterials::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modern").as_path());
+        // Supply a 2×2 alpha-cutout image so `AlphaUse::Cutout` is exercised on `op == 8` barred gates.
+        let mut lookup = |path: &str| {
+            let rgba = if path.contains("fac_railings2") {
+                vec![255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0]
+            } else {
+                vec![255; 16]
+            };
+            TextureLookup {
+                images: Some(vec![r3_data::gf::Image { width: 2, height: 2, rgba }]),
+                source: None,
+            }
+        };
+
+        // 1. Fact_50 barred gates (`fac_railings2.gf`, `op == 8`) must be double-sided (`cull == false`).
+        {
+            let level = Level::load(&dir, "Fact_50").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let scene = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let mut saw_gate = false;
+            for m in &scene.materials {
+                if m.layers.first().is_some_and(|l| scene.textures[l.texture].path.contains("fac_railings2")) {
+                    saw_gate = true;
+                    assert!(!m.cull, "Fact_50 alpha-cutout barred gates must disable backface culling");
+                }
+            }
+            assert!(saw_gate, "Fact_50 must contain factory/fac_railings2.gf");
+        }
+
+        // 2. Fact_55: pouring lava streams (`modern_only`, `double_sided == false`),
+        // volumetric 3D smoke plumes (`palette == 6`), and conveyor scroll scaled by 1000 (`dt_ms`).
+        {
+            let level = Level::load(&dir, "Fact_55").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let scene = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let lava_pours: Vec<_> = scene
+                .draws
+                .iter()
+                .filter(|d| d.modern_only && scene.materials[d.material].water().is_some_and(|w| w.lava))
+                .collect();
+            assert_eq!(lava_pours.len(), 5, "Fact_55 must emit 5 pouring lava streams");
+            assert!(
+                lava_pours.iter().all(|d| !d.double_sided),
+                "Fact_55 pouring lava streams must be single-sided outward-wound cylinders"
+            );
+            let smoke_plumes = scene.flames.iter().filter(|f| f.palette == 6).count();
+            assert!(smoke_plumes >= 5, "Fact_55 must replace fac_smoke2 cards with >=5 volumetric smoke plumes (got {smoke_plumes})");
+            let max_scroll = scene
+                .materials
+                .iter()
+                .flat_map(|m| m.layers.iter())
+                .map(|l| l.scroll[0].abs().max(l.scroll[1].abs()))
+                .fold(0.0f32, f32::max);
+            assert!(max_scroll > 0.3, "Fact_55 conveyor UV scroll must use dt_ms (*1000) scale (max={max_scroll})");
+        }
+
+        // 3. Tower_10: `tow_fire_spritegen.gf` replaced with volumetric turquoise-cyan fire (`palette == 7`),
+        // and moving SPO cloth (`node=258`) preserves `ClothPiece::node` for parent attachment.
+        {
+            let level = Level::load(&dir, "Tower_10").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let scene = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let unreplaced_fire = scene
+                .draws
+                .iter()
+                .filter(|d| {
+                    !d.is_flame
+                        && !d.initially_hidden
+                        && scene.materials[d.material]
+                            .layers
+                            .first()
+                            .is_some_and(|l| scene.textures[l.texture].path.contains("fire_spritegen"))
+                })
+                .count();
+            assert_eq!(unreplaced_fire, 0, "all Tower_10 tow_fire_spritegen draws must be flagged is_flame in Modern");
+            let cyan_flames = scene.flames.iter().filter(|f| f.palette == 7).count();
+            assert!(cyan_flames >= 40, "Tower_10 must emit volumetric turquoise-cyan hearth & brazier flames (got {cyan_flames})");
+            assert!(
+                scene.cloths.iter().any(|c| c.node == 258),
+                "Tower_10 rotating sail lift cloth must record node=258 so ClothRuntime tracks its moving SPO"
+            );
+        }
     }
 }

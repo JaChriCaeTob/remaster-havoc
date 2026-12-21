@@ -1049,11 +1049,24 @@ impl World {
                 if from_climb && to_mantle {
                     let f = self.actors[a].sighting();
                     let dir = Vec3::new(f.x, f.y, 0.0).normalize_or_zero();
-                    if dir != Vec3::ZERO {
-                        self.ladder_mantle_assist = 0.75;
-                        self.ladder_mantle_dir = dir;
-                        if self.input.stick[1] > 0.15 {
-                            self.pad.global = dir * self.pad.force.max(self.input.stick[1] * 100.0);
+                    let pos = self.actors[a].position();
+                    // Only activate top-ledge mantle assist when there is an actual
+                    // walkable ledge with clear headroom ahead of the ladder/wall
+                    // (never shove Rayman into a solid wall when jumping mid-wall,
+                    // such as `Fact_22`'s rising-lava climb panels).
+                    if dir != Vec3::ZERO && self.input.stick[1] > 0.25 && self.input.stick[0].abs() < 0.70 {
+                        if let Some(ledge_z) = self.find_climb_top_ledge(pos, dir) {
+                            self.ladder_mantle_assist = 0.85;
+                            self.ladder_mantle_dir = dir;
+                            self.ladder_mantle_ledge_z = ledge_z;
+                            // Wait to push forward onto the ledge until Rayman rises
+                            // near the lip so we don't slam him into the climbable
+                            // wall below the ledge and trigger an early wall re-grab.
+                            if pos.z >= ledge_z - 0.85 {
+                                self.pad.global = dir * self.pad.force.max(self.input.stick[1] * 100.0);
+                            } else {
+                                self.pad.global = Vec3::ZERO;
+                            }
                         }
                     }
                 }

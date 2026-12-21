@@ -5571,6 +5571,268 @@ fn mount_4x_ending_breaks_ice_and_drops_rayman_and_globox_through() {
     assert!(triggered_from_trough, "riding trough rule[6] from WP5 must reach WP2 (min_d={min_d_wp2:.2})");
 }
 
+#[test]
+fn fact_34_spawn_stays_on_ground_without_falling_through() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Fact_34").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut world = World::new(&level, ai.clone(), &chars);
+    let ray = world.main_actor.unwrap();
+    let mut reached_play = false;
+    for _ in 0..360 {
+        world.step(1.0 / 60.0);
+        let z = world.actors[ray].position().z;
+        assert!(z > -12.0, "Fact_34 spawn must not walk underground or fall through floor (z={z:.2})");
+        let rule = world.actors[ray]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| ai.behavior_ref(r))
+            .map(|b| b.index);
+        if rule == Some(1) && world.actors[ray].motion.on_ground {
+            reached_play = true;
+            break;
+        }
+    }
+    assert!(reached_play, "Fact_34 spawn must complete arrival cutscene standing on ground in rule[1]");
+}
+
+#[test]
+fn fact_55_ladder_top_vaults_onto_upper_ledge() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Fact_55").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai.clone(), &chars);
+    let ray = w.main_actor.unwrap();
+    // Skip arrival cutscene cleanly until rule[1].
+    for tick in 0..360 {
+        if tick == 20 { w.input.keys.insert(28); } else { w.input.keys.remove(&28); }
+        w.step(1.0 / 60.0);
+        let r = w.actors[ray].mind.as_ref().and_then(|m| m.rule).and_then(|r| ai.behavior_ref(r)).map(|b| b.index);
+        if r == Some(1) && tick > 30 {
+            break;
+        }
+    }
+    // Locate Fact_55's first narrow vertical ladder (`flags & 0x48 == 0x48`, top ledge
+    // `z ≈ -50.24`) as a single instance (avoiding merging multiple distant ladders).
+    let col = r3_data::level::collision::Collision::read(&level).unwrap();
+    let mut best_ladder: Option<(glam::Vec3, glam::Vec3, glam::Vec3)> = None;
+    for inst in &col.instances {
+        let m = glam::Mat4::from_cols_array_2d(&inst.transform);
+        let nmat = glam::Mat3::from_mat4(m).inverse().transpose();
+        let mesh = &col.meshes[&inst.mesh];
+        let mut lo = glam::Vec3::splat(f32::INFINITY);
+        let mut hi = glam::Vec3::splat(f32::NEG_INFINITY);
+        let mut n_sum = glam::Vec3::ZERO;
+        let mut found = false;
+        for group in &mesh.triangles {
+            let flags = group.material.and_then(|p| col.materials.get(&p)).map_or(0, |m| m.flags());
+            if flags & 0x48 == 0x48 {
+                for (ti, tri) in group.triangles.iter().enumerate() {
+                    let a = m.transform_point3(glam::Vec3::from(mesh.vertices[tri[0] as usize]));
+                    let b = m.transform_point3(glam::Vec3::from(mesh.vertices[tri[1] as usize]));
+                    let c = m.transform_point3(glam::Vec3::from(mesh.vertices[tri[2] as usize]));
+                    for p in [a, b, c] {
+                        lo = lo.min(p);
+                        hi = hi.max(p);
+                    }
+                    let n = group
+                        .normals
+                        .get(ti)
+                        .map(|&vn| (nmat * glam::Vec3::from(vn)).normalize_or_zero())
+                        .unwrap_or_else(|| (b - a).cross(c - a).normalize_or_zero());
+                    n_sum += n;
+                    found = true;
+                }
+            }
+        }
+        if found && hi.z < -45.0 && (hi.z - lo.z) > 4.0 {
+            best_ladder = Some((lo, hi, n_sum));
+            break;
+        }
+    }
+    let (lo, hi, n_sum) = best_ladder.expect("Fact_55 must contain the -50.24 narrow ladder");
+    let n = glam::Vec3::new(n_sum.x, n_sum.y, 0.0).normalize();
+    let dir_in = -n;
+    let mid_xy = glam::Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, 0.0);
+    let start = glam::Vec3::new(mid_xy.x + n.x * 1.0, mid_xy.y + n.y * 1.0, hi.z - 4.5);
+    let yaw = (-dir_in.x).atan2(dir_in.y);
+    w.actors[ray].transform = glam::Mat4::from_translation(start) * glam::Mat4::from_rotation_z(yaw);
+    w.actors[ray].speed = glam::Vec3::ZERO;
+    w.actors[ray].motion.on_ground = false;
+    w.input.stick = [0.0, 1.0];
+    w.input.world_stick = dir_in;
+
+    let mut landed_top = false;
+    let mut max_z = start.z;
+    for _ in 0..220 {
+        w.step(1.0 / 60.0);
+        let p = w.actors[ray].position();
+        max_z = max_z.max(p.z);
+        if w.actors[ray].motion.on_ground && p.z > hi.z - 1.2 {
+            landed_top = true;
+            break;
+        }
+    }
+    assert!(
+        landed_top && max_z > hi.z + 0.5,
+        "Fact_55 ladder top must vault cleanly onto the upper ledge (hi.z={:.2}, max_z={max_z:.2}, pos={:.2?})",
+        hi.z,
+        w.actors[ray].position()
+    );
+}
+
+#[test]
+fn fact_22_climbable_walls_climb_and_vault_without_ceiling_bonk() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Fact_22").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let jump_key = World::new(&level, ai.clone(), &chars).controls.key_for("Action_Sauter").unwrap_or(57);
+
+    let spawn_ready = |pos: glam::Vec3, dir_in: glam::Vec3| -> (World, usize) {
+        let mut w = World::new(&level, ai.clone(), &chars);
+        let ray = w.main_actor.unwrap();
+        for tick in 0..900 {
+            if tick == 20 { w.input.keys.insert(28); } else { w.input.keys.remove(&28); }
+            w.step(1.0 / 60.0);
+            let r = w.actors[ray].mind.as_ref().and_then(|m| m.rule).and_then(|r| ai.behavior_ref(r)).map(|b| b.index);
+            if r == Some(1) && tick > 60 {
+                break;
+            }
+        }
+        let yaw = (-dir_in.x).atan2(dir_in.y);
+        w.actors[ray].transform = glam::Mat4::from_translation(pos) * glam::Mat4::from_rotation_z(yaw);
+        w.actors[ray].speed = glam::Vec3::ZERO;
+        w.actors[ray].motion.on_ground = false;
+        w.input.stick = [0.0, 1.0];
+        w.input.world_stick = dir_in;
+        (w, ray)
+    };
+
+    // 1. Mid-tower climbable wall (`x ≈ 43.3, y ≈ -33.0, z ≈ 148..153`, facing `-Y`):
+    // climbing & jumping up past wall seams must never report phantom ceiling bonks.
+    {
+        let dir_in = glam::Vec3::new(0.05, -1.0, 0.0).normalize();
+        let (mut w, ray) = spawn_ready(glam::Vec3::new(43.3, -33.0, 148.8), dir_in);
+        let mut jumped = false;
+        let mut max_z = 148.8f32;
+        let mut false_ceilings = 0usize;
+        for _ in 0..110 {
+            let cur_rule = w.actors[ray].mind.as_ref().and_then(|m| m.rule).and_then(|r| ai.behavior_ref(r)).map(|b| b.index);
+            if !jumped && cur_rule == Some(48) && w.actors[ray].position().z >= 149.2 {
+                w.input.keys.insert(jump_key);
+                jumped = true;
+            } else if jumped {
+                w.input.keys.remove(&jump_key);
+            }
+            w.step(1.0 / 60.0);
+            max_z = max_z.max(w.actors[ray].position().z);
+            if w.actors[ray].motion.report.ceiling.is_some() {
+                false_ceilings += 1;
+            }
+        }
+        assert_eq!(false_ceilings, 0, "vertical climbable wall seam must never trigger phantom ceiling bonks");
+        assert!(max_z > 153.2, "jumping near top of Fact_22 vertical wall must clear cleanly (max_z={max_z:.2})");
+    }
+
+    // 2. Rising-lava top climbable wall (`x ≈ 2.6, y ≈ -61.5, z ≈ 230..239`, top floor `z = 238.46`):
+    // both holding UP and pressing Jump near the top must vault cleanly onto the top floor.
+    for do_jump in [false, true] {
+        let dir_in = glam::Vec3::new(-1.0, 0.0, 0.0);
+        let (mut w, ray) = spawn_ready(glam::Vec3::new(2.6, -61.5, 230.5), dir_in);
+        let mut jumped = false;
+        let mut landed_top = false;
+        let mut max_z = 230.5f32;
+        for _ in 0..190 {
+            let cur_rule = w.actors[ray].mind.as_ref().and_then(|m| m.rule).and_then(|r| ai.behavior_ref(r)).map(|b| b.index);
+            if do_jump && !jumped && cur_rule == Some(48) && w.actors[ray].position().z >= 230.8 {
+                w.input.keys.insert(jump_key);
+                jumped = true;
+            } else if jumped {
+                w.input.keys.remove(&jump_key);
+            }
+            w.step(1.0 / 60.0);
+            let p = w.actors[ray].position();
+            max_z = max_z.max(p.z);
+            if w.actors[ray].motion.on_ground && p.z > 238.0 {
+                landed_top = true;
+                break;
+            }
+        }
+        assert!(
+            landed_top && max_z > 239.5,
+            "Fact_22 rising-lava top wall (do_jump={do_jump}) must vault cleanly onto 238.46 floor (max_z={max_z:.2}, pos={:.2?})",
+            w.actors[ray].position()
+        );
+    }
+}
+
+#[test]
+fn fact_55_moving_platform_does_not_double_carry_rayman() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Fact_55").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai.clone(), &chars);
+    let ray = w.main_actor.unwrap();
+    for tick in 0..360 {
+        if tick == 20 { w.input.keys.insert(28); } else { w.input.keys.remove(&28); }
+        w.step(1.0 / 60.0);
+        let r = w.actors[ray].mind.as_ref().and_then(|m| m.rule).and_then(|r| ai.behavior_ref(r)).map(|b| b.index);
+        if r == Some(1) && tick > 30 {
+            break;
+        }
+    }
+    // Find an active moving platform SPO (`spos` whose translation is moving continuously)
+    // and place Rayman on top of it: Rayman must track the platform 1:1 (not 2x).
+    let before: Vec<glam::Vec3> = w.spos.iter().map(|s| s.world.w_axis.truncate()).collect();
+    for _ in 0..10 {
+        w.step(1.0 / 60.0);
+    }
+    let moving_spo = w
+        .spos
+        .iter()
+        .enumerate()
+        .find_map(|(i, s)| {
+            let dp = (s.world.w_axis.truncate() - before[i]).length();
+            (s.visible() && dp > 0.25 && dp < 4.0).then_some(i)
+        });
+    let Some(spo_idx) = moving_spo else { return };
+    // Probe the top surface of that moving SPO.
+    let spo_pos = w.spos[spo_idx].world.w_axis.truncate();
+    let top_hit = w.collision.ray_where(
+        spo_pos + glam::Vec3::Z * 12.0,
+        spo_pos - glam::Vec3::Z * 6.0,
+        true,
+        |_| true,
+    );
+    let Some(hit) = top_hit.filter(|h| h.mover == Some(spo_idx) && h.normal.z > 0.7) else { return };
+    w.actors[ray].transform = glam::Mat4::from_translation(hit.point + glam::Vec3::Z * 0.05);
+    w.actors[ray].speed = glam::Vec3::ZERO;
+    w.actors[ray].motion.on_ground = true;
+    w.input.stick = [0.0, 0.0];
+    w.input.world_stick = glam::Vec3::ZERO;
+    w.step(1.0 / 60.0);
+
+    let ray_start = w.actors[ray].position();
+    let spo_start = w.spos[spo_idx].world.w_axis.truncate();
+    for _ in 0..30 {
+        w.step(1.0 / 60.0);
+    }
+    let ray_dp = (w.actors[ray].position() - ray_start).truncate();
+    let spo_dp = (w.spos[spo_idx].world.w_axis.truncate() - spo_start).truncate();
+    if spo_dp.length() > 0.3 {
+        let ratio = ray_dp.length() / spo_dp.length();
+        assert!(
+            (0.75..=1.25).contains(&ratio),
+            "Rayman on moving Fact_55 platform must move 1:1 with platform, not 2x (ray_dp={ray_dp:.2?}, spo_dp={spo_dp:.2?}, ratio={ratio:.2})"
+        );
+    }
+}
+
 
 
 

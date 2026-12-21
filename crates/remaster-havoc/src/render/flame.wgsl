@@ -66,6 +66,132 @@ fn vs_full(@builtin(vertex_index) idx: u32) -> FullVsOut {
 }
 
 @fragment
+fn fs_smoke_comp(in: FullVsOut) -> @location(0) vec4<f32> {
+    let s = textureSampleLevel(flame_half_tex, flame_lin_samp, in.uv, 0.0);
+    if (s.a < 0.002) {
+        discard;
+    }
+    return s;
+}
+
+@fragment
+fn fs_smoke(in: VertexOut) -> @location(0) vec4<f32> {
+    let center = in.center_radius.xyz;
+    let radius = max(in.center_radius.w, 0.05);
+    let half_h = max(in.height_seed_palette.x, 0.05);
+    let seed = in.height_seed_palette.y;
+    let scale = vec3<f32>(radius, radius, half_h);
+
+    let ro = camera.eye.xyz;
+    let to_frag = in.world - ro;
+    let frag_dist = length(to_frag);
+    if (frag_dist < 1e-4) {
+        discard;
+    }
+    let rd = to_frag / frag_dist;
+
+    let lo = (ro - center) / scale;
+    let ld = rd / scale;
+    let inv_ld = 1.0 / select(ld, vec3<f32>(1e-6), abs(ld) < vec3<f32>(1e-6));
+    let t0 = (-vec3<f32>(1.0) - lo) * inv_ld;
+    let t1 = ( vec3<f32>(1.0) - lo) * inv_ld;
+    let tmin = min(t0, t1);
+    let tmax = max(t0, t1);
+    let t_near = max(max(max(tmin.x, tmin.y), tmin.z), 0.0);
+    var t_far = min(min(tmax.x, tmax.y), tmax.z);
+
+    let hpx = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0), vec2<i32>(flame_scene.screen.zw) - vec2<i32>(1));
+    let depth = textureLoad(half_depth, hpx, 0).r;
+    if (depth > 0.0) {
+        let screen_uv = in.clip.xy / flame_scene.screen.zw;
+        let ray = flame_scene.ray_tl.xyz + screen_uv.x * flame_scene.ray_dx.xyz + screen_uv.y * flame_scene.ray_dy.xyz;
+        let t_scene = length(ray) / depth;
+        t_far = min(t_far, t_scene);
+    }
+
+    if (t_far <= t_near + 0.002) {
+        discard;
+    }
+
+    let time = camera.time.x;
+    let jitter = ign(in.clip.xy);
+    let center_dist = distance(center, ro);
+    let steps = select(select(18, 13, center_dist > 38.0), 9, center_dist > 95.0);
+    let dt = (t_far - t_near) / f32(steps);
+    let norm_step = dt / max(radius * 1.15, 0.4);
+    let wind_xy = camera.wind.direction.xy * (camera.wind.direction.z * 0.16);
+
+    var accum = vec3<f32>(0.0);
+    var transmit = 1.0;
+
+    for (var i = 0; i < steps; i++) {
+        let t_ray = t_near + (f32(i) + jitter) * dt;
+        let p = lo + ld * t_ray;
+        let y_up = p.z * 0.5 + 0.5;
+        let p_r2 = dot(p.xy, p.xy);
+        if (p_r2 > 0.96 || y_up < 0.01 || y_up > 0.99) {
+            continue;
+        }
+
+        // Gentle organic billowing drift & helical curl as hot furnace smoke rises.
+        let sway = vec2<f32>(
+            sin(time * 0.95 + seed + y_up * 3.1) * 0.14 + cos(time * 1.45 + seed * 1.7 + y_up * 1.9) * 0.06,
+            cos(time * 0.82 + seed * 1.3 + y_up * 2.7) * 0.14 + sin(time * 1.35 + seed * 0.6 + y_up * 2.2) * 0.06,
+        ) * smoothstep(0.0, 0.55, y_up) + wind_xy * y_up;
+
+        // Rising volumetric 3D cloud billows (multi-octave curled fbm + 1-tap directional
+        // self-shadowing so every puff reads as sculptural 3D smoke against the cavern wall).
+        let n_coord = vec3<f32>(p.x * 2.05 + seed * 2.3, p.y * 2.05 - seed * 1.9, y_up * 2.65 - time * 0.78);
+        let n_a = fbm3(n_coord);
+        let n_b = noise3(n_coord * 2.25 + vec3<f32>(n_a * 1.35, -n_a * 1.25, -time * 0.58 + 7.4));
+        let billow = n_a * 0.62 + n_b * 0.38;
+
+        let disp = (vec2<f32>(n_a, n_b) - vec2<f32>(0.5)) * (0.28 + 0.46 * y_up);
+        let q_xy = p.xy - sway + disp;
+        let r = length(q_xy);
+
+        // Expanding plume column: tight dense neck rising directly off the molten spout/chimney,
+        // curling and expanding into soft billowing wisps higher up.
+        let cone_r = mix(0.46, 0.90, pow(y_up, 0.52)) * (0.76 + 0.38 * n_a);
+        let radial = smoothstep(cone_r, cone_r * 0.08, r);
+        let vertical = smoothstep(0.0, 0.12, y_up) * smoothstep(1.0, 0.32, y_up);
+        let puff = smoothstep(0.22, 0.72, billow + (1.0 - y_up) * 0.18);
+        let soft_depth = smoothstep(0.0, 0.55, t_far - t_ray);
+        let density = radial * vertical * puff * soft_depth;
+
+        if (density > 0.004) {
+            // Sculptural 3D cloud shading: directional density gradient + bright warm rim
+            // vs deep charcoal soot crevices + fiery orange lava under-lighting at the base.
+            let n_lit = noise3(n_coord + vec3<f32>(0.32, -0.24, 0.40));
+            let cloud_shade = clamp(0.42 + (billow - n_lit) * 1.35 + (1.0 - r) * 0.20, 0.0, 1.0);
+            let dark_soot = vec3<f32>(0.045, 0.048, 0.055);
+            let lit_smoke = vec3<f32>(0.44, 0.43, 0.40);
+            var col = mix(dark_soot, lit_smoke, cloud_shade);
+
+            let under_glow = pow(1.0 - clamp(y_up * 1.45, 0.0, 1.0), 1.85) * (0.52 + 0.48 * (1.0 - r));
+            let rim_warmth = smoothstep(0.35, 0.80, n_b) * (1.0 - y_up * 0.65);
+            col += vec3<f32>(1.85, 0.56, 0.08) * (under_glow * 1.05 + rim_warmth * 0.22);
+
+            let step_ext = density * norm_step * 2.85;
+            let step_trans = exp(-step_ext);
+            accum += col * (1.0 - step_trans) * transmit;
+            transmit *= step_trans;
+            if (transmit < 0.04) {
+                break;
+            }
+        }
+    }
+
+    let alpha = clamp(1.0 - transmit, 0.0, 0.90);
+    if (alpha < 0.004) {
+        discard;
+    }
+    let fog = fog_amount(center_dist);
+    let out_rgb = mix(accum, camera.fog_color.rgb * alpha, fog * 0.78);
+    return vec4<f32>(out_rgb, alpha);
+}
+
+@fragment
 fn fs_flame_comp_plain(in: FullVsOut) -> @location(0) vec4<f32> {
     let f = textureSampleLevel(flame_half_tex, flame_lin_samp, in.uv, 0.0);
     if (f.r + f.g + f.b < 0.0005) {
@@ -210,7 +336,17 @@ fn ign(px: vec2<f32>) -> f32 {
 
 fn flame_color(temp: f32, palette: f32) -> vec3<f32> {
     let x = clamp(temp, 0.0, 1.0);
-    if (palette > 1.5) {
+    let pal = i32(round(palette));
+    if (pal == 7) {
+        // Vivid turquoise-cyan / electric-blue mystical hearth fire (`Tower_10`).
+        let dark = vec3<f32>(0.02, 0.22, 0.72);
+        let mid = vec3<f32>(0.05, 0.92, 1.18);
+        let hot = vec3<f32>(0.42, 1.88, 1.98);
+        let core = vec3<f32>(1.65, 2.55, 2.65);
+        if (x < 0.35) { return mix(dark, mid, x * (1.0 / 0.35)); }
+        if (x < 0.72) { return mix(mid, hot, (x - 0.35) * (1.0 / 0.37)); }
+        return mix(hot, core, (x - 0.72) * (1.0 / 0.28));
+    } else if (pal == 2) {
         let dark = vec3<f32>(0.04, 0.35, 0.05);
         let mid = vec3<f32>(0.24, 1.05, 0.14);
         let hot = vec3<f32>(0.78, 1.65, 0.42);
@@ -218,7 +354,7 @@ fn flame_color(temp: f32, palette: f32) -> vec3<f32> {
         if (x < 0.35) { return mix(dark, mid, x * (1.0 / 0.35)); }
         if (x < 0.72) { return mix(mid, hot, (x - 0.35) * (1.0 / 0.37)); }
         return mix(hot, core, (x - 0.72) * (1.0 / 0.28));
-    } else if (palette > 0.5) {
+    } else if (pal == 1) {
         let dark = vec3<f32>(0.06, 0.14, 0.75);
         let mid = vec3<f32>(0.16, 0.58, 1.45);
         let hot = vec3<f32>(0.55, 1.35, 1.95);
@@ -300,9 +436,43 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
     let time = camera.time.x;
     let jitter = ign(in.clip.xy);
     let center_dist = distance(center, ro);
+    let pal = i32(round(palette));
+
+    // Palettes 8 (warm golden bulb) & 9 (crimson furnace lantern): soft 3D
+    // volumetric incandescent light core inside hanging factory lamps/lanterns,
+    // depth-clipped against cage bars & lamp shades in 3D space.
+    if (pal == 8 || pal == 9) {
+        let l_steps = select(12, 8, center_dist > 55.0);
+        let dt = (t_far - t_near) / f32(l_steps);
+        let local_ds = length(ld * dt);
+        let flicker = 0.94 + 0.06 * sin(time * 7.5 + seed) * cos(time * 4.3 - seed * 1.7);
+        var l_accum = vec3<f32>(0.0);
+        let is_red = pal == 9;
+        let core_c = select(vec3<f32>(2.85, 2.45, 1.65), vec3<f32>(2.85, 1.15, 0.55), is_red);
+        let mid_c = select(vec3<f32>(1.95, 1.12, 0.34), vec3<f32>(1.95, 0.18, 0.06), is_red);
+        let halo_c = select(vec3<f32>(1.15, 0.48, 0.10), vec3<f32>(1.15, 0.05, 0.02), is_red);
+        for (var i = 0; i < l_steps; i++) {
+            let t_ray = t_near + (f32(i) + jitter) * dt;
+            let p = lo + ld * t_ray;
+            let d2 = dot(p, p);
+            if (d2 >= 0.98) {
+                continue;
+            }
+            let edge = smoothstep(0.98, 0.25, sqrt(d2));
+            let core_g = exp(-d2 * 14.5);
+            let mid_g = exp(-d2 * 4.4);
+            let halo_g = exp(-d2 * 1.8) * edge;
+            l_accum += (core_c * core_g * 1.85 + mid_c * mid_g * 0.72 + halo_c * halo_g * 0.28) * local_ds;
+        }
+        l_accum *= flicker * (1.0 - fog_amount(center_dist) * 0.72);
+        if (dot(l_accum, vec3<f32>(1.0)) < 0.002) {
+            discard;
+        }
+        return vec4<f32>(l_accum, front_reverse_z(ro, rd, t_near, t_far));
+    }
 
     // Palette 5: true 3D volumetric glowing Teensie cage conjuration orb / vortex.
-    if (palette >= 4.5) {
+    if (pal == 5) {
         let p_steps = select(14, 10, center_dist > 36.0);
         let dt = (t_far - t_near) / f32(p_steps);
         let local_ds = length(ld * dt);
@@ -388,8 +558,8 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     // Palettes 3 & 4: true 3D volumetric Teensie level-entry portal vortex & stardust orbs.
-    if (palette >= 2.5) {
-        let is_vortex = palette < 3.5;
+    if (pal == 3 || pal == 4) {
+        let is_vortex = pal == 3;
         var p_accum = vec3<f32>(0.0);
 
         if (is_vortex) {

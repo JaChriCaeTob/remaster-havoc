@@ -223,11 +223,23 @@ impl World {
         let Some(main) = self.main_actor else { return };
         if mode == 2 {
             // climbing wall mode (rule[48], rule[69]): stick up/down maps along
-            // the climbable surface's actual tangent up vector (not pure world +Z,
-            // which pulls Rayman straight off angled ropes/rigging such as `Sea_10`'s
-            // ~19° ship shrouds), and stick left/right maps along the climb plane's
-            // horizontal right axis.
-            let [sx, sy] = self.input.stick;
+            // the climbable surface's vertical axis (or slanted tangent on genuinely
+            // angled ropes/rigging like `Sea_10`'s ~19° ship shrouds where `n.z >= 0.12`),
+            // and stick left/right maps along the climb plane's horizontal right axis.
+            let [mut sx, sy] = self.input.stick;
+            let narrow_ladder = self.actors[main]
+                .mind
+                .as_ref()
+                .and_then(|m| m.vars.get(111))
+                .is_some_and(|v| v.truthy());
+            if narrow_ladder && sy.abs() > 0.25 {
+                // On narrow vertical ladders (`Boolean_111 == 1`), `rule[69]`
+                // zeroes `Vector_22.x` AFTER normalizing `PadGlobalVector`,
+                // causing diagonal stick inputs (e.g. W+D or an off-axis
+                // thumbstick) to drop `|Vector_22.z|` below the `3.0` deadzone
+                // and stall Rayman dead. Project onto vertical here instead.
+                sx = 0.0;
+            }
             let climb_normal = self.actors[main]
                 .motion
                 .report
@@ -250,7 +262,15 @@ impl World {
                         .filter(|&n| n.length_squared() > 0.5)
                 });
             let (up, right) = if let Some(n) = climb_normal {
-                let up = (Vec3::Z - n * Vec3::Z.dot(n)).normalize_or(Vec3::Z);
+                // Only tilt `up` along the surface normal on genuinely angled rigging
+                // (`n.z >= 0.12`, e.g. `Sea_10` shrouds); on vertical or slightly
+                // overhanging walls (`n.z < 0.12`, e.g. `Fact_22`), keep `up = Vec3::Z`
+                // so climbing up never fights the `-1.0` wall-stick push in `rule[48]`.
+                let up = if n.z >= 0.12 {
+                    (Vec3::Z - n * Vec3::Z.dot(n)).normalize_or(Vec3::Z)
+                } else {
+                    Vec3::Z
+                };
                 let right = (-n).cross(up).normalize_or(Vec3::X);
                 (up, right)
             } else {
@@ -259,6 +279,16 @@ impl World {
                 let right = facing.cross(up).normalize_or(Vec3::new(facing.y, -facing.x, 0.0).normalize_or(Vec3::X));
                 (up, right)
             };
+            let mag = (sx * sx + sy * sy).sqrt().min(1.0);
+            if mag > 0.20 {
+                // Both `rule[48]` and `rule[69]` discard `GetVectorNorm(Vector_22) < 3.0`
+                // (out of max `4.2`), which creates a 72% deadzone on analog sticks.
+                // Remap intentional stick deflections `[0.20..1.0]` smoothly into `[76..100]`
+                // so climbing responds smoothly without stuttering or stalling.
+                let eff_force = 76.0 + ((mag - 0.20) / 0.80) * 24.0;
+                self.pad.force = eff_force;
+                self.pad.true_force = eff_force;
+            }
             self.pad.global = (right * sx + up * sy) * 100.0;
             return;
         }

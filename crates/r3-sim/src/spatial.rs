@@ -221,6 +221,7 @@ impl World {
                 let base = compose(self.actors[a].rotation(), new_pos);
                 self.actors[a].transform = facing(&base, new_fwd, true);
             }
+            self.actors[a].spo_carried_this_tick = true;
             self.update_actor_sector(a, prev);
         }
         if let Some(Value::Array(items)) = wps {

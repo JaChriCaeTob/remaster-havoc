@@ -581,6 +581,12 @@ pub struct Actor {
     /// post-mind dynamics/collision push-back on that tick (`Rayman3.exe`
     /// `0x50ab40`, e.g. `Swamp_50` `ODA_GenArrival` walking through the doorway).
     pub(crate) position_fixed: bool,
+    /// Set for the current tick when a script explicitly carried this actor via
+    /// `SetSPOCoordinatesAndMoveType1/2` / `RotateSPO…Type1/2` (`spo_move_passengers`),
+    /// so `move_actor` syncs `motion.platform` to the post-script SPO pose instead
+    /// of applying the same platform delta a second time (2× drift) or reversing
+    /// `Mic_ScrollConveyor`'s snap-back `SetSPOCoordinates`.
+    pub(crate) spo_carried_this_tick: bool,
     /// Simulation frame (`World::clock.frame`) in which this actor's mind was
     /// last handled (`stdGame+0x14`, queried by `IsAlreadyHandled` and reset by
     /// `ForcePersoHandling`).
@@ -834,6 +840,7 @@ pub struct World {
     /// camera yaw never sends him sideways or drops him back down the ladder.
     pub(crate) ladder_mantle_assist: f32,
     pub(crate) ladder_mantle_dir: Vec3,
+    pub(crate) ladder_mantle_ledge_z: f32,
     /// Active gameplay cheats (Pause -> Cheats).
     pub cheats: Cheats,
 }
@@ -1377,6 +1384,7 @@ impl World {
                 motion: Motion::default(),
                 prev_transform: init.transform,
                 position_fixed: false,
+                spo_carried_this_tick: false,
                 last_handled_frame: 0,
                 brain_freq: 1,
                 brain_tick: 0,
@@ -1463,6 +1471,7 @@ impl World {
             deferred_minds: Vec::new(),
             ladder_mantle_assist: 0.0,
             ladder_mantle_dir: Vec3::ZERO,
+            ladder_mantle_ledge_z: 0.0,
             cheats: Cheats::default(),
         }
     }
@@ -1847,6 +1856,7 @@ impl World {
         for a in 0..self.actors.len() {
             self.actors[a].prev_transform = self.actors[a].transform;
             self.actors[a].position_fixed = false;
+            self.actors[a].spo_carried_this_tick = false;
             if !runs_while_frozen(&self.actors, a) {
                 continue;
             }
@@ -2393,28 +2403,125 @@ impl World {
         let mut global = self.input.world_stick * 100.0;
         if self.ladder_mantle_assist > 0.0 {
             self.ladder_mantle_assist = (self.ladder_mantle_assist - dt).max(0.0);
-            let still_mantling = self.main_actor.is_some_and(|m| {
+            let mantle_state = self.main_actor.and_then(|m| {
                 let a = &self.actors[m];
-                !a.motion.on_ground
+                let in_jump = !a.motion.on_ground
                     && a.mind
                         .as_ref()
                         .and_then(|mind| mind.rule)
                         .and_then(|r| self.ai.behavior_ref(r))
-                        .is_some_and(|b| !b.reflex && matches!(b.index, 2 | 3 | 17 | 18))
+                        .is_some_and(|b| !b.reflex && matches!(b.index, 2 | 3 | 17 | 18));
+                in_jump.then_some((a.position().z, a.speed.z))
             });
-            if still_mantling && y > 0.15 && self.ladder_mantle_dir != Vec3::ZERO {
-                global = self.ladder_mantle_dir * force.max(y * 100.0);
+            if let (Some((z, vz)), true) = (mantle_state, y > 0.25 && x.abs() < 0.70 && self.ladder_mantle_dir != Vec3::ZERO) {
+                if z >= self.ladder_mantle_ledge_z - 0.85 || vz <= 1.0 {
+                    // Feet are approaching or above the ledge lip: drive cleanly onto the ledge.
+                    global = self.ladder_mantle_dir * force.max(y * 100.0);
+                } else {
+                    // Still rising below the lip: let Rayman climb vertically past the
+                    // climbable wall instead of pinning him against `0x40` and re-grabbing.
+                    global = Vec3::ZERO;
+                }
             } else {
                 self.ladder_mantle_assist = 0.0;
                 self.ladder_mantle_dir = Vec3::ZERO;
             }
         }
+        self.promote_climb_wall_top_vault();
         self.pad = PadReading { global, horizontal: x * 100.0, vertical: y * 100.0, force, true_force: force, rotation: 0.0, sector };
         self.pad.rotation = self.pad_rotation();
         self.held_before = std::mem::take(&mut self.held_now);
         self.held_now = self.controls.validated(&self.input, &self.input_before, &self.held_before);
         self.input_before = self.input.clone();
         self.sync_global_progression_to_save();
+    }
+
+    /// Probes directly ahead and above Rayman while climbing to check if a
+    /// genuine walkable top ledge with clear headroom exists within vault reach.
+    pub(crate) fn find_climb_top_ledge(&self, pos: Vec3, dir: Vec3) -> Option<f32> {
+        use r3_data::level::collision::flags as surface;
+        let dir = Vec3::new(dir.x, dir.y, 0.0).normalize_or_zero();
+        if dir == Vec3::ZERO {
+            return None;
+        }
+        // Check 1.3u and 2.1u forward into the ledge from `pos.z + 4.8` down to `pos.z + 1.2`.
+        for dist in [1.35f32, 2.15f32] {
+            let xy = Vec3::new(pos.x + dir.x * dist, pos.y + dir.y * dist, 0.0);
+            let top = xy + Vec3::Z * (pos.z + 4.8);
+            let bot = xy + Vec3::Z * (pos.z + 1.1);
+            let Some(hit) = self.collision.ray_where(top, bot, true, |f| {
+                f & (surface::NO_COLLISION | surface::WATER) == 0
+            }) else {
+                continue;
+            };
+            if hit.normal.z < 0.65 {
+                continue;
+            }
+            let ledge_z = hit.point.z;
+            if ledge_z < pos.z + 1.2 || ledge_z > pos.z + 4.2 {
+                continue;
+            }
+            // Confirm clear headroom above the ledge so we never vault into an overhang/wall.
+            let head_clear = self
+                .collision
+                .ray_where(
+                    Vec3::new(hit.point.x, hit.point.y, ledge_z + 0.35),
+                    Vec3::new(hit.point.x, hit.point.y, ledge_z + 2.1),
+                    true,
+                    |f| f & (surface::NO_COLLISION | surface::WATER) == 0,
+                )
+                .is_none();
+            if head_clear {
+                return Some(ledge_z);
+            }
+        }
+        None
+    }
+
+    /// On climbable walls (`rule[48]`, where Ubisoft omitted `0x0080` so
+    /// `Boolean_112 == 0`, e.g. `Fact_22`'s rising-lava top wall), reaching the
+    /// top while holding UP stalls Rayman dead 2.5u below the walkable floor.
+    /// When `find_climb_top_ledge` confirms a walkable floor with clear headroom
+    /// right at the top edge and the climbable surface ends above `pos.z + 2.5`,
+    /// set `Boolean_112 = 1` so `YLT_RaymanModel`'s native `macro 0x111614`
+    /// vaults Rayman smoothly onto the ledge.
+    fn promote_climb_wall_top_vault(&mut self) {
+        use r3_data::level::collision::flags as surface;
+        let Some(main) = self.main_actor else { return };
+        if self.input.stick[1] <= 0.45 || self.input.stick[0].abs() >= 0.65 {
+            return;
+        }
+        let a = &self.actors[main];
+        let in_rule48 = a
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| self.ai.behavior_ref(r))
+            .is_some_and(|b| !b.reflex && b.index == 48);
+        if !in_rule48 {
+            return;
+        }
+        let already_set = a.mind.as_ref().and_then(|m| m.vars.get(112)).is_some_and(|v| v.truthy());
+        if already_set {
+            return;
+        }
+        let pos = a.position();
+        let dir = Vec3::new(a.sighting().x, a.sighting().y, 0.0).normalize_or_zero();
+        if dir == Vec3::ZERO {
+            return;
+        }
+        // Only right at the top of the climbable panel (same probe as `macro 0x111604`).
+        let probe_from = pos - dir * 2.0 + Vec3::Z * 2.5;
+        let probe_to = probe_from + dir * 5.0;
+        let climb_continues = self
+            .collision
+            .ray_where(probe_from, probe_to, true, |f| f & surface::CLIMBABLE_WALL != 0)
+            .is_some();
+        if !climb_continues && self.find_climb_top_ledge(pos, dir).is_some() {
+            if let Some(slot) = self.actors[main].mind.as_mut().and_then(|m| m.vars.get_mut(112)) {
+                *slot = Value::Bool(true);
+            }
+        }
     }
 
     /// Guard against `Wood_50` `LAU_mMastercagSnipe.rule[17]` leaving `Rayman`
@@ -3170,6 +3277,36 @@ impl World {
                     *then = now;
                 }
             }
+            // During scripted level-entry walks (`YLT_RaymanModel.rule[61..=67]`,
+            // e.g. `Fact_34`'s `OLP_GenArrival_FromF55` whose lower waypoints sit
+            // 0.7..1.9u beneath the walkable floor), `FixePositionPersoWithInterpol`
+            // suppresses wall push-back so doorways don't block the arrival, but
+            // Rayman must still stay on top of solid floors instead of walking
+            // underground and falling through the floor when control hands back.
+            if Some(a) == self.main_actor {
+                let in_arrival = self.actors[a]
+                    .mind
+                    .as_ref()
+                    .and_then(|m| m.rule)
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .is_some_and(|b| !b.reflex && matches!(b.index, 61 | 62 | 63 | 64 | 67));
+                if in_arrival {
+                    let pos = self.actors[a].position();
+                    let prev_pos = self.actors[a].prev_transform.w_axis.truncate();
+                    let top_z = prev_pos.z.max(pos.z) + 1.8;
+                    if let Some(hit) = self.collision.ray_where(
+                        Vec3::new(pos.x, pos.y, top_z),
+                        Vec3::new(pos.x, pos.y, pos.z - 0.05),
+                        true,
+                        |f| f & (r3_data::level::collision::flags::WATER | r3_data::level::collision::flags::NO_COLLISION) == 0,
+                    ) {
+                        if hit.normal.z > 0.55 && hit.point.z > pos.z && hit.point.z - pos.z <= 2.2 {
+                            self.actors[a].set_position(Vec3::new(pos.x, pos.y, hit.point.z));
+                            self.actors[a].motion.on_ground = true;
+                        }
+                    }
+                }
+            }
             self.actors[a].motion.clear_requests();
             return;
         }
@@ -3205,6 +3342,13 @@ impl World {
         let body = actor.body.as_ref().unwrap_or(&empty_body);
         let (active_zdm, primary_off) = actor.zones.as_ref().map_or((1, false), |z| (z.active_mask(ZoneKind::Zdm), z.is_forced_off(ZoneKind::Zdm, 0)));
         let mut motion = actor.motion.clone();
+        if actor.spo_carried_this_tick {
+            if let Some((p_spo, then)) = &mut motion.platform {
+                if let Some(now) = self.collision.mover_delta(*p_spo) {
+                    *then = now;
+                }
+            }
+        }
         let mut in_speed = actor.speed;
         let mut horiz_speed_scale = 1.0;
         if Some(a) == self.main_actor && !self.is_camera_scripted() {
