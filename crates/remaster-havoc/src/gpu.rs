@@ -10,7 +10,6 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub config: wgpu::SurfaceConfiguration,
-    pub adapter_name: String,
 }
 
 pub enum Frame {
@@ -67,7 +66,7 @@ impl Gpu {
         };
         surface.configure(&device, &config);
         log::info!("GPU: {adapter_name}, surface {format:?}");
-        Ok(Self { surface, device, queue, config, adapter_name })
+        Ok(Self { surface, device, queue, config })
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

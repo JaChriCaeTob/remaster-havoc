@@ -11,6 +11,7 @@ pub const NIGHT_DEEP: Color32 = Color32::from_rgb(0x13, 0x0c, 0x22); // backgrou
 pub const DUSK: Color32 = Color32::from_rgb(0x2e, 0x21, 0x50); // surfaces
 pub const DUSK_HI: Color32 = Color32::from_rgb(0x3b, 0x2c, 0x63); // hovered surface
 pub const ACCENT: Color32 = Color32::from_rgb(0xff, 0xc8, 0x45); // selection, primary actions
+pub const EMERALD: Color32 = Color32::from_rgb(0x63, 0xd4, 0x9b); // ready, complete
 pub const MIST: Color32 = Color32::from_rgb(0xec, 0xe6, 0xf7); // text
 pub const LILAC: Color32 = Color32::from_rgb(0x9c, 0x92, 0xb8); // secondary text
 pub const BERRY: Color32 = Color32::from_rgb(0xf2, 0x54, 0x5b); // errors, destructive
@@ -53,15 +54,15 @@ pub fn install_fonts(ctx: &egui::Context, set: &FontSet) {
 pub fn install_style(ctx: &egui::Context) {
     ctx.all_styles_mut(|style| {
         use egui::TextStyle;
-        style.text_styles.insert(TextStyle::Body, body(18.0));
-        style.text_styles.insert(TextStyle::Button, semibold(18.0));
+        style.text_styles.insert(TextStyle::Body, body(17.0));
+        style.text_styles.insert(TextStyle::Button, semibold(16.5));
         style.text_styles.insert(TextStyle::Small, body(14.0));
         style.text_styles.insert(TextStyle::Heading, display(34.0));
-        style.text_styles.insert(TextStyle::Monospace, FontId::monospace(15.0));
+        style.text_styles.insert(TextStyle::Monospace, FontId::monospace(14.5));
         style.spacing.item_spacing = egui::vec2(12.0, 10.0);
-        style.spacing.button_padding = egui::vec2(18.0, 9.0);
-        style.spacing.interact_size.y = 36.0;
-        style.spacing.slider_width = 260.0;
+        style.spacing.button_padding = egui::vec2(16.0, 8.0);
+        style.spacing.interact_size.y = 34.0;
+        style.spacing.slider_width = 230.0;
 
         let v = &mut style.visuals;
         *v = egui::Visuals::dark();
@@ -93,12 +94,29 @@ pub fn install_style(ctx: &egui::Context) {
 
 /// A filled button in the accent colour, for the main action of a page.
 pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(egui::RichText::new(text).color(NIGHT).font(semibold(18.0))).fill(ACCENT))
+    ui.add(egui::Button::new(egui::RichText::new(text).color(NIGHT).font(semibold(16.5))).fill(ACCENT))
+}
+
+/// Compact pill with a coloured status dot.
+pub fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::NONE
+        .fill(DUSK.gamma_multiply(0.9))
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.45)))
+        .corner_radius(14.0)
+        .inner_margin(egui::Margin::symmetric(12, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.0, color);
+                ui.label(egui::RichText::new(text).font(semibold(13.0)).color(color));
+            });
+        });
 }
 
 /// On/off switch.
 pub fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
-    let size = egui::vec2(52.0, 28.0);
+    let size = egui::vec2(50.0, 26.0);
     let (rect, mut resp) = ui.allocate_exact_size(size, egui::Sense::click());
     if resp.clicked() {
         *on = !*on;
@@ -107,27 +125,28 @@ pub fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
     let track = lerp_color(DUSK_HI, ACCENT, t);
     let track = if resp.hovered() { track.gamma_multiply(1.15) } else { track };
-    ui.painter().rect_filled(rect, 14.0, track);
-    let r = 10.0;
-    let x = egui::lerp((rect.left() + 14.0)..=(rect.right() - 14.0), t);
+    ui.painter().rect_filled(rect, 13.0, track);
+    let r = 9.5;
+    let x = egui::lerp((rect.left() + 13.0)..=(rect.right() - 13.0), t);
     ui.painter().circle_filled(egui::pos2(x, rect.center().y), r, lerp_color(LILAC, NIGHT, t));
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, *on, ""));
     resp
 }
 
-/// A row of choices, one of them selected.
+/// A compact row of choices, one of them selected.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, choices: &[(&str, T)]) -> egui::Response {
     let mut changed = false;
-    let inner = egui::Frame::new().fill(DUSK).corner_radius(12.0).inner_margin(4.0).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.horizontal(|ui| {
+    let inner = egui::Frame::new().fill(DUSK).corner_radius(10.0).inner_margin(3.0).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             for (label, v) in choices {
                 let sel = *value == *v;
-                let text = egui::RichText::new(*label).font(semibold(15.0)).color(if sel { NIGHT } else { MIST });
+                let text = egui::RichText::new(*label).font(semibold(13.5)).color(if sel { NIGHT } else { MIST });
                 let button = egui::Button::new(text)
                     .fill(if sel { ACCENT } else { Color32::TRANSPARENT })
-                    .corner_radius(9.0)
-                    .min_size(egui::vec2(0.0, 30.0));
+                    .corner_radius(7.0)
+                    .min_size(egui::vec2(0.0, 26.0));
                 if ui.add(button).clicked() && !sel {
                     *value = *v;
                     changed = true;

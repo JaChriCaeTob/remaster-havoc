@@ -1,15 +1,16 @@
-//! Menus. Everything is drawn with egui over the game view.
+//! Main menu and front-end screens drawn with egui.
 
 mod levels;
 mod textures;
 pub mod theme;
 
 use std::path::PathBuf;
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 
 use egui::{Align2, Key, Pos2, Rect, Vec2};
 use theme::*;
-
-use std::sync::Arc;
 
 use crate::assets::Assets;
 use crate::data::GameData;
@@ -17,8 +18,6 @@ use crate::fonts::{Role, Source};
 use crate::gamepad::{ControllerKind, GamepadFrame};
 use crate::save::{self, SaveBank, SLOT_COUNT};
 use crate::settings::{DlssMode, LightShadows, Settings};
-
-const EMERALD: egui::Color32 = egui::Color32::from_rgb(0x63, 0xd4, 0x9b);
 
 /// Things the menu asks the application to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,27 +45,43 @@ pub enum Action {
 enum Page {
     Home,
     Play,
+    Options,
+    Extras,
     Levels,
     Textures,
     Fonts,
-    Options,
     Quit,
 }
 
-const ENTRIES: [(&str, Page); 6] = [
+const ENTRIES: [(&str, Page); 4] = [
     ("Play", Page::Play),
-    ("Levels", Page::Levels),
-    ("Textures", Page::Textures),
-    ("Fonts", Page::Fonts),
     ("Options", Page::Options),
+    ("Extras", Page::Extras),
     ("Quit", Page::Quit),
 ];
 
 impl Page {
-    /// Pages that take the whole screen below the title.
+    /// Pages that take the whole screen below the header.
     fn is_full_screen(self) -> bool {
         matches!(self, Page::Levels | Page::Textures)
     }
+
+    /// Which primary left-hand entry owns this page.
+    fn owner_entry(self) -> Option<Page> {
+        match self {
+            Page::Play => Some(Page::Play),
+            Page::Options => Some(Page::Options),
+            Page::Extras | Page::Levels | Page::Textures | Page::Fonts => Some(Page::Extras),
+            Page::Quit => Some(Page::Quit),
+            Page::Home => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowseTarget {
+    GameFolder,
+    ReworkFolder,
 }
 
 pub struct Menu {
@@ -76,6 +91,8 @@ pub struct Menu {
     options_tab: usize,
     folder_edit: String,
     rework_edit: String,
+    browse_rx: Option<(BrowseTarget, Receiver<Option<PathBuf>>)>,
+    browse_note: Option<String>,
     textures: Option<textures::TextureViewer>,
     levels: Option<levels::LevelBrowser>,
     /// Inline confirmation state before deleting a save slot.
@@ -95,6 +112,8 @@ impl Menu {
             options_tab: 0,
             folder_edit: settings.game_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             rework_edit: settings.rework().root().display().to_string(),
+            browse_rx: None,
+            browse_note: None,
             textures: None,
             levels: None,
             confirm_delete_slot: None,
@@ -103,19 +122,27 @@ impl Menu {
         }
     }
 
-    /// Opens a page by name (developer option `--page`).
+    /// Opens a page by name (CLI option `--page`).
     pub fn open(&mut self, page: &str, data: &Result<GameData, String>, assets: &Arc<Assets>) {
         self.page = match page {
             "play" => Page::Play,
+            "extras" => Page::Extras,
             "levels" => Page::Levels,
             "textures" => Page::Textures,
             "fonts" => Page::Fonts,
-            "options" => Page::Options,
+            "options" => {
+                self.options_tab = 0;
+                Page::Options
+            }
+            "audio" | "sound" => {
+                self.options_tab = 1;
+                Page::Options
+            }
             "controls" => {
                 self.options_tab = 2;
                 Page::Options
             }
-            "data" => {
+            "data" | "folder" => {
                 self.options_tab = 3;
                 Page::Options
             }
@@ -132,7 +159,7 @@ impl Menu {
         }
     }
 
-    /// Selects something on the open page (developer option `--select`): a
+    /// Selects something on the open page (CLI option `--select`): a
     /// texture folder or texture, or a level.
     pub fn select(&mut self, what: &str) {
         match self.page {
@@ -156,6 +183,53 @@ impl Menu {
         self.levels = None;
     }
 
+    fn start_folder_browse(&mut self, target: BrowseTarget, title: &'static str, initial: Option<PathBuf>) {
+        if self.browse_rx.is_some() {
+            return;
+        }
+        self.browse_note = None;
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("folder-picker".into())
+            .spawn(move || {
+                let picked = pick_folder_native(title, initial.as_deref());
+                let _ = tx.send(picked);
+            })
+            .ok();
+        self.browse_rx = Some((target, rx));
+    }
+
+    fn poll_folder_browse(&mut self, settings: &mut Settings, actions: &mut Vec<Action>) {
+        let Some((target, rx)) = &self.browse_rx else { return };
+        let target = *target;
+        match rx.try_recv() {
+            Ok(Some(path)) => {
+                self.browse_rx = None;
+                self.browse_note = None;
+                match target {
+                    BrowseTarget::GameFolder => {
+                        self.folder_edit = path.display().to_string();
+                        settings.game_dir = Some(path);
+                        actions.push(Action::ReloadData);
+                    }
+                    BrowseTarget::ReworkFolder => {
+                        self.rework_edit = path.display().to_string();
+                        settings.rework_dir = (path != crate::rework::Rework::default_root()).then_some(path);
+                        actions.push(Action::ReloadData);
+                    }
+                }
+            }
+            Ok(None) => {
+                self.browse_rx = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.browse_rx = None;
+                self.browse_note = Some("No system folder dialog available — paste the folder path above.".to_owned());
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -164,15 +238,17 @@ impl Menu {
         data: &Result<GameData, String>,
         assets: &Arc<Assets>,
         saves: &SaveBank,
-        gpu_name: &str,
         dlss_available: bool,
         pad: GamepadFrame,
         controller_name: Option<&str>,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
+        self.poll_folder_browse(settings, &mut actions);
+
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
-        // background: night gradient with a soft glow in the upper right
+
+        // Background: rich night gradient with a warm violet top-right glow
         painter.rect_filled(screen, 0.0, NIGHT);
         let mesh = {
             let mut m = egui::Mesh::default();
@@ -186,25 +262,30 @@ impl Menu {
             m
         };
         painter.add(egui::Shape::mesh(mesh));
-        let glow = Pos2::new(screen.min.x + screen.width() * 0.82, screen.min.y + screen.height() * 0.12);
-        for k in (1..=40).rev() {
+        let glow = Pos2::new(screen.min.x + screen.width() * 0.82, screen.min.y + screen.height() * 0.14);
+        for k in (1..=36).rev() {
             painter.circle_filled(glow, 16.0 * k as f32, egui::Color32::from_rgba_unmultiplied(0x6b, 0x4f, 0xa8, 3));
         }
 
-        let left = screen.min.x + screen.width() * 0.07;
-        let top = screen.min.y + screen.height() * 0.11;
-        painter.text(Pos2::new(left - 4.0, top), Align2::LEFT_TOP, "Remaster Havoc", display(84.0), MIST);
+        let left = screen.min.x + (screen.width() * 0.06).max(36.0);
+        let top = screen.min.y + (screen.height() * 0.075).max(32.0);
+        painter.text(Pos2::new(left - 2.0, top), Align2::LEFT_TOP, "Remaster Havoc", display(62.0), MIST);
         painter.text(
-            Pos2::new(left, top + 92.0),
+            Pos2::new(left, top + 70.0),
             Align2::LEFT_TOP,
-            "A new engine for Rayman 3, in Rust",
-            semibold(20.0),
+            "Rayman 3: Hoodlum Havoc · Remastered",
+            semibold(17.0),
             ACCENT,
         );
 
-        // keyboard + controller: arrows/D-Pad/stick move, Enter/Cross/A opens, Esc/Circle/B goes back
+        // Keyboard + controller navigation
         let (kb_up, kb_down, kb_enter, kb_esc) = ui.input(|i| {
-            (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Enter), i.key_pressed(Key::Escape))
+            (
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::Escape),
+            )
         });
         let up = kb_up || pad.nav_up;
         let down = kb_down || pad.nav_down;
@@ -214,7 +295,10 @@ impl Menu {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
         }
         if esc && self.page != Page::Home {
-            self.page = Page::Home;
+            self.page = match self.page {
+                Page::Levels | Page::Textures | Page::Fonts => Page::Extras,
+                _ => Page::Home,
+            };
         }
         let nav_open = self.page != Page::Home && !self.page.is_full_screen();
         let mut clicked = None;
@@ -230,9 +314,12 @@ impl Menu {
             }
         }
 
-        // the level browser and the texture viewer take the whole screen below the title
+        // Full-screen Extras tools (Level Explorer & Texture Studio)
         if self.page.is_full_screen() {
-            let area = Rect::from_min_max(Pos2::new(left, top + 150.0), Pos2::new(screen.max.x - 40.0, screen.max.y - 50.0));
+            let area = Rect::from_min_max(
+                Pos2::new(left, top + 114.0),
+                Pos2::new(screen.max.x - 36.0, screen.max.y - 54.0),
+            );
             match data {
                 Ok(d) if self.page == Page::Textures => {
                     let viewer = self.textures.get_or_insert_with(|| textures::TextureViewer::new(d, assets.clone()));
@@ -246,27 +333,31 @@ impl Menu {
                     }
                 }
                 Err(e) => {
-                    painter.text(area.min, Align2::LEFT_TOP, e, body(18.0), BERRY);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                        ui.colored_label(BERRY, e);
+                    });
                 }
             }
-            painter.text(
-                Pos2::new(left, screen.max.y - 30.0),
-                Align2::LEFT_CENTER,
-                "Esc returns to the menu",
-                body(14.0),
-                LILAC,
-            );
+            let back_rect = Rect::from_min_size(Pos2::new(left, screen.max.y - 44.0), Vec2::new(176.0, 30.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(back_rect), |ui| {
+                if ui
+                    .add(egui::Button::new(egui::RichText::new("Back to Extras (Esc)").font(semibold(13.5)).color(MIST)).fill(DUSK))
+                    .clicked()
+                {
+                    self.page = Page::Extras;
+                }
+            });
             return actions;
         }
 
-        // entries on the left
-        let y0 = top + 230.0;
-        let step = 64.0;
-        let x = left + 38.0;
+        // Left navigation column
+        let y0 = top + 152.0;
+        let step = 62.0;
+        let x = left + 34.0;
         let mut mouse_hover = None;
         for (i, (label, page)) in ENTRIES.iter().enumerate() {
             let pos = Pos2::new(x, y0 + i as f32 * step);
-            let galley = painter.layout_no_wrap(label.to_string(), display(44.0), MIST);
+            let galley = painter.layout_no_wrap(label.to_string(), display(40.0), MIST);
             let rect = Rect::from_min_size(pos, galley.size() + Vec2::new(40.0, 0.0));
             let resp = ui.interact(rect, ui.scope_id().with(("entry", i)), egui::Sense::click());
             if resp.hovered() {
@@ -275,8 +366,18 @@ impl Menu {
             if resp.clicked() {
                 clicked = Some(i);
             }
-            let active = if nav_open { *page == self.page } else { i == self.hover };
-            painter.text(pos, Align2::LEFT_TOP, label, display(44.0), if active { MIST } else { LILAC.gamma_multiply(0.9) });
+            let active = if nav_open {
+                self.page.owner_entry() == Some(*page)
+            } else {
+                i == self.hover
+            };
+            painter.text(
+                pos,
+                Align2::LEFT_TOP,
+                label,
+                display(40.0),
+                if active { MIST } else { LILAC.gamma_multiply(0.88) },
+            );
         }
         if let (Some(i), false) = (mouse_hover, nav_open) {
             self.hover = i;
@@ -286,8 +387,15 @@ impl Menu {
             self.hover = i;
             self.page = if self.page == page { Page::Home } else { page };
         }
-        let dot_index = if nav_open { ENTRIES.iter().position(|(_, p)| *p == self.page).unwrap_or(0) } else { self.hover };
-        let target = y0 + dot_index as f32 * step + 26.0;
+        let dot_index = if nav_open {
+            self.page
+                .owner_entry()
+                .and_then(|owner| ENTRIES.iter().position(|(_, p)| *p == owner))
+                .unwrap_or(0)
+        } else {
+            self.hover
+        };
+        let target = y0 + dot_index as f32 * step + 23.0;
         let dt = ui.input(|i| i.stable_dt).min(0.1);
         let y = self.dot_y.get_or_insert(target);
         *y += (target - *y) * (1.0 - (-dt * 14.0).exp());
@@ -295,20 +403,21 @@ impl Menu {
             ui.ctx().request_repaint();
         }
         let t = ui.input(|i| i.time) as f32;
-        glow_dot(&painter, Pos2::new(left + 12.0, *y), 8.0, 1.0 + 0.12 * (t * 2.4).sin());
+        glow_dot(&painter, Pos2::new(left + 11.0, *y), 7.5, 1.0 + 0.12 * (t * 2.4).sin());
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
 
-        // right side
+        // Right content column: starts cleanly below the header, with generous horizontal room
+        let right_x = (screen.min.x + screen.width() * 0.31).max(left + 230.0);
         let right = Rect::from_min_max(
-            Pos2::new(screen.min.x + screen.width() * 0.44, top + 60.0),
-            Pos2::new(screen.max.x - screen.width() * 0.06, screen.max.y - 80.0),
+            Pos2::new(right_x, top + 116.0),
+            Pos2::new(screen.max.x - (screen.width() * 0.05).max(32.0), screen.max.y - 54.0),
         );
+
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| match self.page {
-            Page::Home => home(ui, data, saves, gpu_name),
-            Page::Play => {
-                self.play_page(ui, data, saves, &mut actions);
-            }
-            Page::Fonts => fonts_page(ui, assets),
+            Page::Home => self.home_page(ui, settings, data, saves, &mut actions),
+            Page::Play => self.play_page(ui, data, saves, &mut actions),
+            Page::Extras => self.extras_page(ui, data, assets),
+            Page::Fonts => self.fonts_page(ui, assets),
             Page::Options => {
                 if pad.l1_pressed || pad.nav_left {
                     self.options_tab = (self.options_tab + 3) % 4;
@@ -321,30 +430,395 @@ impl Menu {
                 }
             }
             Page::Quit => {
-                ui.add_space(140.0);
-                ui.label(egui::RichText::new("Quit?").font(display(46.0)));
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(egui::RichText::new("Quit").color(NIGHT)).fill(BERRY)).clicked() || enter
-                    {
-                        actions.push(Action::Quit);
-                    }
-                    if ui.button("Stay").clicked() {
-                        self.page = Page::Home;
-                    }
-                });
+                ui.add_space(76.0);
+                egui::Frame::NONE
+                    .fill(DUSK.gamma_multiply(0.85))
+                    .stroke(egui::Stroke::new(1.0, DUSK_HI))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(28, 24))
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.label(egui::RichText::new("Quit Remaster Havoc?").font(display(34.0)).color(MIST));
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Your settings and campaign progress are saved automatically.").font(body(15.0)).color(LILAC));
+                        ui.add_space(18.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(egui::Button::new(egui::RichText::new("Quit to Desktop").color(NIGHT).font(semibold(15.5))).fill(BERRY))
+                                .clicked()
+                                || enter
+                            {
+                                actions.push(Action::Quit);
+                            }
+                            if ui.button("Stay").clicked() {
+                                self.page = Page::Home;
+                            }
+                        });
+                    });
             }
             Page::Levels | Page::Textures => {}
         });
 
+        // Clean footer: subtle navigation hint on left, version tag on right
+        let nav_hint = if pad.connected {
+            match pad.kind {
+                ControllerKind::PlayStation => "D-Pad / Stick Navigate · Cross Select · Circle Back",
+                ControllerKind::Nintendo => "D-Pad / Stick Navigate · B Select · A Back",
+                _ => "D-Pad / Stick Navigate · A Select · B Back",
+            }
+        } else {
+            "↑↓ Navigate · Enter Select · Esc Back"
+        };
         painter.text(
-            Pos2::new(screen.max.x - 40.0, screen.max.y - 30.0),
+            Pos2::new(left, screen.max.y - 26.0),
+            Align2::LEFT_CENTER,
+            nav_hint,
+            body(13.0),
+            LILAC.gamma_multiply(0.68),
+        );
+        painter.text(
+            Pos2::new(screen.max.x - 36.0, screen.max.y - 26.0),
             Align2::RIGHT_CENTER,
-            concat!("Remaster Havoc ", env!("CARGO_PKG_VERSION")),
-            body(14.0),
-            LILAC.gamma_multiply(0.7),
+            concat!("Remaster Havoc v", env!("CARGO_PKG_VERSION")),
+            body(13.0),
+            LILAC.gamma_multiply(0.68),
         );
         actions
+    }
+
+    fn home_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &mut Settings,
+        data: &Result<GameData, String>,
+        saves: &SaveBank,
+        actions: &mut Vec<Action>,
+    ) {
+        let panel_w = ui.max_rect().width().min(720.0);
+        ui.set_max_width(panel_w);
+        ui.add_space(4.0);
+
+        match data {
+            Ok(_) => {
+                status_pill(ui, "Rayman 3 Ready", EMERALD);
+                ui.add_space(12.0);
+
+                // Primary hero card: Continue Adventure or Start New Campaign
+                egui::Frame::NONE
+                    .fill(DUSK.gamma_multiply(0.92))
+                    .stroke(egui::Stroke::new(1.5, ACCENT.gamma_multiply(0.45)))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(24, 22))
+                    .show(ui, |ui| {
+                        ui.set_width((panel_w - 48.0).max(260.0));
+                        if let Some(s) = saves.active() {
+                            let slot = saves.active_slot;
+                            let cont = s.continue_level();
+                            let (world_name, stage_title) = r3_sim::campaign::find_stage(&cont)
+                                .map(|(_, w, st)| (w.name, st.title))
+                                .unwrap_or(("Rayman 3", cont.as_str()));
+                            let pct = (s.completion_fraction() * 100.0).round() as u32;
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(format!("SLOT {}", slot + 1)).font(semibold(12.5)).color(LILAC));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let badge = if s.end_of_game {
+                                        ("★ Campaign Complete".to_owned(), EMERALD)
+                                    } else {
+                                        (format!("{pct}% complete"), ACCENT)
+                                    };
+                                    ui.label(egui::RichText::new(badge.0).font(semibold(13.5)).color(badge.1));
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(world_name).font(display(32.0)).color(MIST));
+                            ui.label(egui::RichText::new(stage_title).font(semibold(16.5)).color(ACCENT));
+                            ui.add_space(10.0);
+
+                            // Progress bar
+                            let bar_w = ui.available_width();
+                            let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 6.0), egui::Sense::hover());
+                            ui.painter().rect_filled(bar_rect, 3.0, NIGHT_DEEP);
+                            let frac = s.completion_fraction().max(0.03);
+                            let fill = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac, bar_rect.height()));
+                            ui.painter().rect_filled(fill, 3.0, if s.end_of_game { EMERALD } else { ACCENT });
+                            ui.add_space(10.0);
+
+                            let age = save::format_saved_age(s.updated_epoch_secs);
+                            let age_part = if age.is_empty() { String::new() } else { format!(" · Saved {age}") };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Score {} · Cages {}/{} · Playtime {}{age_part}",
+                                    group_digits(s.total_score().max(0) as usize),
+                                    s.total_cages(),
+                                    r3_sim::campaign::TOTAL_CAMPAIGN_CAGES,
+                                    save::format_play_time(s.play_time_secs)
+                                ))
+                                .font(body(13.5))
+                                .color(LILAC),
+                            );
+                            ui.add_space(16.0);
+                            ui.horizontal(|ui| {
+                                if primary_button(ui, "Continue Campaign").clicked() {
+                                    actions.push(Action::ContinueCampaign { slot });
+                                }
+                                if ui.button("Save Slots & Chapters").clicked() {
+                                    self.page = Page::Play;
+                                }
+                            });
+                        } else {
+                            ui.label(egui::RichText::new("Begin Your Adventure").font(display(32.0)).color(MIST));
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Play Rayman 3: Hoodlum Havoc natively in modern widescreen with real-time lighting, \
+                                     modern materials, 3D audio, and full controller or keyboard and mouse support.",
+                                )
+                                .font(body(14.5))
+                                .color(LILAC),
+                            );
+                            ui.add_space(16.0);
+                            ui.horizontal(|ui| {
+                                if primary_button(ui, "Start New Campaign").clicked() {
+                                    actions.push(Action::NewCampaign { slot: saves.active_slot });
+                                }
+                                if ui.button("Choose Save Slot").clicked() {
+                                    self.page = Page::Play;
+                                }
+                            });
+                        }
+                    });
+
+                ui.add_space(12.0);
+                // Quick tips strip
+                egui::Frame::NONE
+                    .fill(NIGHT_DEEP.gamma_multiply(0.65))
+                    .stroke(egui::Stroke::new(1.0, DUSK))
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::symmetric(18, 12))
+                    .show(ui, |ui| {
+                        ui.set_width((panel_w - 36.0).max(260.0));
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        for (key, desc) in [
+                            ("F1", "Switch between Remastered and Classic 2003 graphics anytime in-game"),
+                            ("F2", "Open Photo Mode with free camera, Depth of Field, and custom sun angle"),
+                            ("Esc / Start", "Pause menu with live Settings, Controls, and Cheats"),
+                        ] {
+                            ui.horizontal(|ui| {
+                                egui::Frame::NONE
+                                    .fill(DUSK)
+                                    .corner_radius(6.0)
+                                    .inner_margin(egui::Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(egui::RichText::new(key).font(semibold(12.5)).color(ACCENT));
+                                    });
+                                ui.label(egui::RichText::new(desc).font(body(13.5)).color(LILAC));
+                            });
+                        }
+                    });
+            }
+            Err(e) => {
+                status_pill(ui, "Rayman 3 Installation Required", BERRY);
+                ui.add_space(16.0);
+                egui::Frame::NONE
+                    .fill(DUSK.gamma_multiply(0.92))
+                    .stroke(egui::Stroke::new(1.5, BERRY.gamma_multiply(0.65)))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(24, 22))
+                    .show(ui, |ui| {
+                        ui.set_width((panel_w - 48.0).max(260.0));
+                        ui.label(egui::RichText::new("Locate Your Rayman 3 Folder").font(display(30.0)).color(MIST));
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Remaster Havoc requires a pre-installed copy of Rayman 3: Hoodlum Havoc \
+                                 (GOG, Ubisoft Connect, Steam, or Retail). Original game files are read-only and never modified.",
+                            )
+                            .font(body(14.5))
+                            .color(LILAC),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new(e).font(body(13.5)).color(BERRY));
+                        if let Some(note) = &self.browse_note {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(note).font(body(13.0)).color(ACCENT));
+                        }
+                        ui.add_space(16.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let picking = self.browse_rx.is_some();
+                            if ui
+                                .add_enabled(
+                                    !picking,
+                                    egui::Button::new(
+                                        egui::RichText::new(if picking { "Waiting for dialog…" } else { "Browse for Game Folder…" })
+                                            .color(NIGHT)
+                                            .font(semibold(15.5)),
+                                    )
+                                    .fill(ACCENT),
+                                )
+                                .clicked()
+                            {
+                                self.start_folder_browse(BrowseTarget::GameFolder, "Select your Rayman 3 installation folder", None);
+                            }
+                            if ui.button("Auto-Detect").clicked() {
+                                if let Some(found) = r3_data::install::guess() {
+                                    self.folder_edit = found.display().to_string();
+                                    settings.game_dir = Some(found);
+                                }
+                                actions.push(Action::ReloadData);
+                            }
+                            if ui.button("Folder Settings").clicked() {
+                                self.options_tab = 3;
+                                self.page = Page::Options;
+                            }
+                        });
+                    });
+            }
+        }
+    }
+
+    fn extras_page(&mut self, ui: &mut egui::Ui, data: &Result<GameData, String>, assets: &Arc<Assets>) {
+        let panel_w = ui.max_rect().width().min(760.0);
+        ui.set_max_width(panel_w);
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Extras & Modding").font(display(38.0)).color(MIST));
+        ui.label(
+            egui::RichText::new("Explore any level freely, customize textures, or swap UI and in-game fonts.")
+                .font(body(14.5))
+                .color(LILAC),
+        );
+        ui.add_space(16.0);
+
+        let ready = data.is_ok();
+        let cards: [(&str, &str, &str, bool, Page); 3] = [
+            (
+                "Level Explorer",
+                "Browse all 61 stages, inspect their scene graphs, or jump into 3D free camera and sandbox play without touching campaign saves.",
+                "Open Explorer",
+                ready,
+                Page::Levels,
+            ),
+            (
+                "Texture Studio",
+                "Inspect original and reworked textures side by side, export PNG templates, and preview custom texture packs live.",
+                "Open Studio",
+                ready,
+                Page::Textures,
+            ),
+            (
+                "Custom Fonts",
+                "Preview every text role and drop TrueType or OpenType files into your rework folder to customize typography.",
+                "View Fonts",
+                true,
+                Page::Fonts,
+            ),
+        ];
+
+        for (title, desc, btn, enabled, dest) in cards {
+            egui::Frame::NONE
+                .fill(DUSK.gamma_multiply(0.9))
+                .stroke(egui::Stroke::new(1.0, DUSK_HI))
+                .corner_radius(12.0)
+                .inner_margin(egui::Margin::symmetric(20, 16))
+                .show(ui, |ui| {
+                    ui.set_width((panel_w - 40.0).max(260.0));
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_max_width((panel_w - 200.0).max(180.0));
+                            ui.label(egui::RichText::new(title).font(semibold(19.0)).color(MIST));
+                            ui.add_space(3.0);
+                            ui.label(egui::RichText::new(desc).font(body(13.5)).color(LILAC));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let resp = ui.add_enabled(
+                                enabled,
+                                egui::Button::new(
+                                    egui::RichText::new(btn)
+                                        .font(semibold(14.5))
+                                        .color(if enabled { NIGHT } else { LILAC }),
+                                )
+                                .fill(if enabled { ACCENT } else { NIGHT_DEEP })
+                                .min_size(egui::vec2(126.0, 34.0)),
+                            );
+                            if resp.clicked() {
+                                if let Ok(d) = data {
+                                    match dest {
+                                        Page::Textures => {
+                                            self.textures.get_or_insert_with(|| textures::TextureViewer::new(d, assets.clone()));
+                                        }
+                                        Page::Levels => {
+                                            self.levels.get_or_insert_with(|| levels::LevelBrowser::new(d));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                self.page = dest;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(12.0);
+        }
+        if !ready {
+            ui.label(
+                egui::RichText::new("Locate your Rayman 3 installation in Options → Game Folder to unlock Level Explorer and Texture Studio.")
+                    .font(body(13.5))
+                    .color(BERRY),
+            );
+        }
+    }
+
+    fn fonts_page(&mut self, ui: &mut egui::Ui, assets: &Assets) {
+        let dir = assets.rework.fonts_dir();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Custom Fonts").font(display(36.0)).color(MIST));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Back to Extras").clicked() {
+                    self.page = Page::Extras;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "Drop a TrueType (.ttf) or OpenType (.otf) file named after any role into the fonts folder to replace it live.",
+            )
+            .font(body(14.0))
+            .color(LILAC),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Open Fonts Folder").clicked() {
+                if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| textures::open_path(&dir)) {
+                    log::warn!("could not open {}: {e}", dir.display());
+                }
+            }
+            ui.add(egui::Label::new(egui::RichText::new(textures::pretty_path(&dir)).color(LILAC).font(body(13.5))).truncate());
+        });
+        for e in &assets.fonts.errors {
+            ui.colored_label(BERRY, format!("Could not load font (using built-in): {e}"));
+        }
+        ui.add_space(10.0);
+        egui::ScrollArea::vertical().id_salt("fonts").auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 3.0;
+            for role in Role::ALL {
+                let font = assets.fonts.get(role);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(role.label()).font(semibold(17.0)));
+                    let (source, color) = match &font.source {
+                        Source::BuiltIn(name) => {
+                            (format!("{name} (built-in) · fonts/{}.ttf or .otf", role.key()), LILAC)
+                        }
+                        Source::File(path) => (format!("fonts/{}", path.file_name().unwrap_or_default().to_string_lossy()), ACCENT),
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(source).color(color).font(body(13.5))).truncate());
+                });
+                ui.label(egui::RichText::new(role.about()).color(LILAC).font(body(13.5)));
+                ui.add(egui::Label::new(egui::RichText::new(role.sample()).font(role_font(role, 24.0))).truncate());
+                ui.add_space(12.0);
+            }
+        });
     }
 
     fn options(
@@ -357,16 +831,19 @@ impl Menu {
         controller_name: Option<&str>,
     ) -> Option<Action> {
         let mut action = None;
-        ui.add_space(48.0);
+        let panel_w = ui.max_rect().width().min(820.0);
+        ui.set_max_width(panel_w);
+        ui.add_space(4.0);
+
         ui.horizontal(|ui| {
-            for (i, name) in ["Display", "Sound", "Controls", "Game data"].iter().enumerate() {
+            for (i, name) in ["Display", "Audio", "Controls", "Game Folder"].iter().enumerate() {
                 let sel = self.options_tab == i;
-                let text = egui::RichText::new(*name).font(display(32.0)).color(if sel { MIST } else { LILAC });
+                let text = egui::RichText::new(*name).font(display(28.0)).color(if sel { MIST } else { LILAC });
                 let resp = ui.add(egui::Button::new(text).frame(false));
                 if sel {
                     let r = resp.rect;
                     ui.painter().rect_filled(
-                        Rect::from_min_max(Pos2::new(r.min.x + 4.0, r.max.y - 2.0), Pos2::new(r.max.x - 4.0, r.max.y + 2.0)),
+                        Rect::from_min_max(Pos2::new(r.min.x + 2.0, r.max.y), Pos2::new(r.max.x - 2.0, r.max.y + 3.0)),
                         2.0,
                         ACCENT,
                     );
@@ -374,10 +851,11 @@ impl Menu {
                 if resp.clicked() {
                     self.options_tab = i;
                 }
-                ui.add_space(16.0);
+                ui.add_space(14.0);
             }
         });
-        ui.add_space(18.0);
+        ui.add_space(14.0);
+
         let before = settings.clone();
         match self.options_tab {
             0 => {
@@ -385,8 +863,10 @@ impl Menu {
                     .id_salt("options_display_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let lang_note = format!("Subtitles, texts and spoken voices ({}).", settings.language.label());
-                        setting(ui, "Language", &lang_note, |ui| {
+                        let row_w = (panel_w - 16.0).max(320.0);
+                        ui.set_width(row_w);
+                        let lang_note = format!("Subtitles, menus, and spoken voices ({}).", settings.language.label());
+                        setting(ui, row_w, "Language", &lang_note, |ui| {
                             segmented(
                                 ui,
                                 &mut settings.language,
@@ -399,22 +879,22 @@ impl Menu {
                                 ],
                             );
                         });
-                        setting(ui, "Fullscreen", "Borderless, at the desktop resolution.", |ui| {
+                        setting(ui, row_w, "Fullscreen", "Borderless fullscreen at your desktop resolution.", |ui| {
                             toggle(ui, &mut settings.display.fullscreen);
                         });
-                        setting(ui, "Vertical sync", "Matches the frame rate to the display. Off can tear.", |ui| {
+                        setting(ui, row_w, "Vertical sync", "Match frame rate to your display to prevent tearing.", |ui| {
                             toggle(ui, &mut settings.display.vsync);
                         });
-                        setting(ui, "Framerate counter", "Lightweight top-right FPS & frame-time display (F3 anytime).", |ui| {
+                        setting(ui, row_w, "Framerate counter", "Show FPS and frame time in the top-right (F3).", |ui| {
                             toggle(ui, &mut settings.display.show_fps);
                         });
                         let dlss_note = if dlss_available {
-                            "NVIDIA DLSS 4 AI super resolution & DLAA anti-aliasing. Off uses native 4× MSAA + FXAA."
+                            "AI upscaling and DLAA anti-aliasing. Off uses 4× MSAA."
                         } else {
-                            "Unavailable on this GPU or driver — using native 4× MSAA + FXAA."
+                            "Not supported on this GPU — using native 4× MSAA."
                         };
                         ui.add_enabled_ui(dlss_available && !settings.display.classic_graphics, |ui| {
-                            setting(ui, "NVIDIA DLSS", dlss_note, |ui| {
+                            setting(ui, row_w, "NVIDIA DLSS", dlss_note, |ui| {
                                 segmented(
                                     ui,
                                     &mut settings.display.dlss,
@@ -429,8 +909,7 @@ impl Menu {
                                 );
                             });
                         });
-                        setting(ui, "Menu size", "Scale of menus and text.", |ui| {
-                            // snap older free-form values to the nearest choice
+                        setting(ui, row_w, "Interface scale", "Overall size of menus and text.", |ui| {
                             let mut size = MENU_SIZES
                                 .iter()
                                 .map(|(_, v)| *v)
@@ -440,227 +919,310 @@ impl Menu {
                                 settings.display.ui_scale = size;
                             }
                         });
-                        setting(ui, "Classic 2003 graphics", "Authentic 2003 rendering: original meshes & textures, baked RLI + dynamic character shadows & Overlight glow. Toggle anytime in-game with F1.", |ui| {
-                            toggle(ui, &mut settings.display.classic_graphics);
-                        });
+                        setting(
+                            ui,
+                            row_w,
+                            "Classic 2003 graphics",
+                            "Authentic 2003 rendering. Toggle anytime in-game with F1.",
+                            |ui| {
+                                toggle(ui, &mut settings.display.classic_graphics);
+                            },
+                        );
                         ui.add_enabled_ui(!settings.display.classic_graphics, |ui| {
-                            setting(ui, "Modern materials", "Water with real reflections, depth and ripples; plants and cloth that move in the wind. Off shows the original textures.", |ui| {
-                                toggle(ui, &mut settings.display.modern_materials);
-                            });
-                            setting(ui, "Character shadows", "Characters cast soft shadows on the level, from the level's own light.", |ui| {
+                            setting(
+                                ui,
+                                row_w,
+                                "Remastered materials",
+                                "Refractive water, wind-swept foliage, cloth, and PBR surfaces.",
+                                |ui| {
+                                    toggle(ui, &mut settings.display.modern_materials);
+                                },
+                            );
+                            setting(ui, row_w, "Character shadows", "Soft real-time shadows cast by characters.", |ui| {
                                 toggle(ui, &mut settings.display.character_shadows);
                             });
-                            setting(ui, "Level lights", "The lights of the level shine on it for real, in every pixel, instead of only what is baked into the level.", |ui| {
-                                toggle(ui, &mut settings.display.dynamic_lights);
-                            });
+                            setting(
+                                ui,
+                                row_w,
+                                "Dynamic level lighting",
+                                "Real-time per-pixel lighting from torches, lamps, and glows.",
+                                |ui| {
+                                    toggle(ui, &mut settings.display.dynamic_lights);
+                                },
+                            );
                             if settings.display.dynamic_lights {
-                                setting(ui, "Light shadows", "How many of the lights nearest to you cast shadows.", |ui| {
-                                    segmented(ui, &mut settings.display.light_shadows, &[("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)]);
+                                setting(ui, row_w, "Light shadows", "How many nearby lights cast real-time shadows.", |ui| {
+                                    segmented(
+                                        ui,
+                                        &mut settings.display.light_shadows,
+                                        &[("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)],
+                                    );
                                 });
                             }
-                            setting(ui, "Ambient ripples", "Small ripples now and then on modern water.", |ui| {
+                            setting(ui, row_w, "Water ripples", "Gentle ambient ripples across modern water surfaces.", |ui| {
                                 toggle(ui, &mut settings.display.ambient_ripples);
                             });
-                        });
-                        setting(ui, "Character scripts", "Characters follow the scripts of the game: they pick behaviours and animations by themselves. Off plays each one's starting animation and the ones that follow it.", |ui| {
-                            toggle(ui, &mut settings.display.character_ai);
                         });
                     });
             }
             1 => {
-                setting(ui, "Mute all", "Silence music, voices and sound effects.", |ui| {
-                    toggle(ui, &mut settings.audio.muted);
-                });
-                setting(ui, "Master volume", "Overall loudness.", |ui| {
-                    ui.add(egui::Slider::new(&mut settings.audio.master, 0.0..=1.0).show_value(false));
-                });
-                setting(ui, "Music & ambiance", "Background music and level ambiance.", |ui| {
-                    ui.add(egui::Slider::new(&mut settings.audio.music, 0.0..=1.0).show_value(false));
-                });
-                setting(ui, "Sound effects", "Footsteps, punches, jumps and world sounds.", |ui| {
-                    ui.add(egui::Slider::new(&mut settings.audio.sfx, 0.0..=1.0).show_value(false));
-                });
-                setting(ui, "Voices", "Character dialogue and Murfy's tips.", |ui| {
-                    ui.add(egui::Slider::new(&mut settings.audio.voice, 0.0..=1.0).show_value(false));
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt("options_audio_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let row_w = (panel_w - 16.0).max(320.0);
+                        ui.set_width(row_w);
+                        setting(ui, row_w, "Mute all", "Silence music, voices, and sound effects.", |ui| {
+                            toggle(ui, &mut settings.audio.muted);
+                        });
+                        slider_setting(ui, row_w, "Master volume", "Overall loudness.", &mut settings.audio.master, 0.0..=1.0);
+                        slider_setting(ui, row_w, "Music & ambiance", "Background music and level atmosphere.", &mut settings.audio.music, 0.0..=1.0);
+                        slider_setting(ui, row_w, "Sound effects", "Footsteps, punches, jumps, and impacts.", &mut settings.audio.sfx, 0.0..=1.0);
+                        slider_setting(ui, row_w, "Voices", "Character dialogue and Murfy's tips.", &mut settings.audio.voice, 0.0..=1.0);
+                    });
             }
             2 => {
-                let status = match controller_name {
-                    Some(name) => format!("Connected: {name}"),
-                    None => "No controller detected — plug in via USB or Bluetooth anytime.".to_owned(),
-                };
-                ui.label(
-                    egui::RichText::new(status)
-                        .font(semibold(16.0))
-                        .color(if controller_name.is_some() { ACCENT } else { LILAC }),
-                );
+                let row_w = (panel_w - 16.0).max(320.0);
+                let detected_kind = controller_name
+                    .map(ControllerKind::from_name)
+                    .filter(|&k| k != ControllerKind::Generic)
+                    .unwrap_or(pad_kind);
+                if controller_name.is_some() {
+                    let layout_label = match detected_kind {
+                        ControllerKind::PlayStation => "Controller connected · PlayStation prompts",
+                        ControllerKind::Xbox => "Controller connected · Xbox prompts",
+                        ControllerKind::Nintendo => "Controller connected · Nintendo prompts",
+                        ControllerKind::Generic => "Controller connected",
+                    };
+                    status_pill(ui, layout_label, EMERALD);
+                } else {
+                    status_pill(ui, "No controller detected — plug in USB or Bluetooth anytime", LILAC);
+                }
                 ui.add_space(10.0);
-                setting(
+
+                slider_setting(
                     ui,
+                    row_w,
                     "Camera & rocket speed",
-                    "Right Stick orbit, First-Person Look, and Shock Rocket steering (no inversion).",
-                    |ui| {
-                        ui.add(egui::Slider::new(&mut settings.controller.camera_sensitivity, 0.4..=2.2).show_value(false));
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(format!("{:.0}%", settings.controller.camera_sensitivity * 100.0))
-                                .font(semibold(14.0))
-                                .color(LILAC),
-                        );
-                    },
+                    "Right Stick orbit, Look Mode, and Shock Rocket steering.",
+                    &mut settings.controller.camera_sensitivity,
+                    0.4..=2.2,
                 );
-                setting(ui, "Stick deadzone", "Radial deadzone for Left and Right Sticks.", |ui| {
-                    ui.add(egui::Slider::new(&mut settings.controller.deadzone, 0.05..=0.35).show_value(false));
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(format!("{:.0}%", settings.controller.deadzone * 100.0))
-                            .font(semibold(14.0))
-                            .color(LILAC),
-                    );
-                });
-                ui.add_space(12.0);
-                let ps = pad_kind == ControllerKind::PlayStation
-                    || controller_name.is_some_and(|n| ControllerKind::from_name(n) == ControllerKind::PlayStation);
-                let binds: [(&str, &str, &str); 13] = if ps {
+                slider_setting(
+                    ui,
+                    row_w,
+                    "Stick deadzone",
+                    "Radial deadzone for Left and Right Sticks.",
+                    &mut settings.controller.deadzone,
+                    0.05..=0.35,
+                );
+                ui.add_space(8.0);
+
+                let ps = detected_kind == ControllerKind::PlayStation;
+                let binds: [(&str, &str, &str); 14] = if ps {
                     [
-                        ("Move / Sneak", "Left Stick (tilt lightly to sneak)", "W A S D · Alt sneak"),
-                        ("Camera (no invert)", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
-                        ("Shock Rocket (no invert)", "Left or Right Stick", "Mouse / W A S D"),
-                        ("Shock Rocket Boost", "Square (Hold in flight)", "Left Click (Hold in flight)"),
+                        ("Move / Sneak", "Left Stick (light tilt)", "W A S D · Alt sneak"),
+                        ("Camera & Zoom", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
                         ("Jump / Helicopter", "Cross", "Space"),
                         ("Shoot / Charge Fist", "Square", "Left Click / K"),
-                        ("Strafe / Lock-on / Align", "R1 / R2", "Right Click / Shift"),
+                        ("Strafe / Lock-on", "R1 / R2", "Right Click / Shift"),
                         ("Crouch / Roll / Dive", "L1 / L2", "C / Ctrl"),
                         ("Grimace (Black Lums)", "Circle", "G / V"),
-                        ("Look Mode & Zoom", "Triangle · L1/L2 & R1/R2", "Middle Click + Scroll"),
+                        ("Shock Rocket", "Left or Right Stick", "Mouse / W A S D"),
+                        ("Rocket Boost", "Hold Square in flight", "Hold Left Click"),
+                        ("First-Person Look", "Triangle · L1/R1 zoom", "Middle Click + Scroll"),
                         ("Skip Cutscene", "Cross", "Enter / Tab"),
-                        ("Photo / Freeze Mode", "Create / Select", "F2"),
+                        ("Classic / Remastered", "—", "F1"),
+                        ("Photo Mode", "Create / Select", "F2"),
                         ("Pause Menu", "Options / Start", "Esc"),
                     ]
                 } else {
                     [
-                        ("Move / Sneak", "Left Stick (tilt lightly to sneak)", "W A S D · Alt sneak"),
-                        ("Camera (no invert)", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
-                        ("Shock Rocket (no invert)", "Left or Right Stick", "Mouse / W A S D"),
-                        ("Shock Rocket Boost", "X / Square (Hold in flight)", "Left Click (Hold in flight)"),
+                        ("Move / Sneak", "Left Stick (light tilt)", "W A S D · Alt sneak"),
+                        ("Camera & Zoom", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
                         ("Jump / Helicopter", "A / Cross", "Space"),
                         ("Shoot / Charge Fist", "X / Square", "Left Click / K"),
-                        ("Strafe / Lock-on / Align", "RB / RT (R1 / R2)", "Right Click / Shift"),
+                        ("Strafe / Lock-on", "RB / RT (R1 / R2)", "Right Click / Shift"),
                         ("Crouch / Roll / Dive", "LB / LT (L1 / L2)", "C / Ctrl"),
                         ("Grimace (Black Lums)", "B / Circle", "G / V"),
-                        ("Look Mode & Zoom", "Y / Triangle · LB/LT & RB/RT", "Middle Click + Scroll"),
+                        ("Shock Rocket", "Left or Right Stick", "Mouse / W A S D"),
+                        ("Rocket Boost", "Hold X in flight", "Hold Left Click"),
+                        ("First-Person Look", "Y / Triangle · LB/RB zoom", "Middle Click + Scroll"),
                         ("Skip Cutscene", "A / Cross", "Enter / Tab"),
-                        ("Photo / Freeze Mode", "View / Select", "F2"),
+                        ("Classic / Remastered", "—", "F1"),
+                        ("Photo Mode", "View / Select", "F2"),
                         ("Pause Menu", "Menu / Start", "Esc"),
                     ]
                 };
+
+                let scroll_h = ui.available_height().max(150.0);
                 egui::ScrollArea::vertical()
                     .id_salt("options_controls_scroll")
-                    .max_height(310.0)
+                    .max_height(scroll_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let full_w = ui.available_width().min(820.0);
-                        ui.set_width(full_w);
-                        let w = (full_w - 18.0).max(300.0);
-                    for (label, pad_bind, kb_bind) in binds {
-                        let row = Rect::from_min_size(ui.cursor().min, Vec2::new(w, 34.0));
-                        ui.painter().line_segment(
-                            [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
-                            egui::Stroke::new(1.0, DUSK.gamma_multiply(0.75)),
-                        );
-                        let c1 = row.min.x + row.width() * 0.36;
-                        let c2 = row.min.x + row.width() * 0.72;
-                        ui.scope_builder(
-                            egui::UiBuilder::new()
-                                .max_rect(Rect::from_min_max(row.min, Pos2::new(c1 - 8.0, row.max.y)))
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                            |ui| {
-                                ui.label(egui::RichText::new(label).font(body(14.5)).color(MIST));
-                            },
-                        );
-                        ui.scope_builder(
-                            egui::UiBuilder::new()
-                                .max_rect(Rect::from_min_max(Pos2::new(c1, row.min.y), Pos2::new(c2 - 8.0, row.max.y)))
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                            |ui| {
-                                ui.label(egui::RichText::new(pad_bind).font(semibold(14.0)).color(ACCENT));
-                            },
-                        );
-                        ui.scope_builder(
-                            egui::UiBuilder::new()
-                                .max_rect(Rect::from_min_max(Pos2::new(c2, row.min.y), row.max))
-                                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                            |ui| {
-                                ui.label(egui::RichText::new(kb_bind).font(body(13.5)).color(LILAC));
-                            },
-                        );
-                        ui.advance_cursor_after_rect(row);
-                    }
-                });
+                        ui.set_width(row_w);
+                        for (label, pad_bind, kb_bind) in binds {
+                            let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, 34.0));
+                            ui.painter().line_segment(
+                                [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
+                                egui::Stroke::new(1.0, DUSK.gamma_multiply(0.75)),
+                            );
+                            let c1 = row.min.x + row.width() * 0.36;
+                            let c2 = row.min.x + row.width() * 0.69;
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(Rect::from_min_max(row.min, Pos2::new(c1 - 8.0, row.max.y)))
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                |ui| {
+                                    ui.label(egui::RichText::new(label).font(body(14.0)).color(MIST));
+                                },
+                            );
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(Rect::from_min_max(Pos2::new(c1, row.min.y), Pos2::new(c2 - 8.0, row.max.y)))
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                |ui| {
+                                    if pad_bind == "—" {
+                                        ui.label(egui::RichText::new("—").font(body(13.5)).color(LILAC.gamma_multiply(0.5)));
+                                    } else {
+                                        egui::Frame::NONE
+                                            .fill(DUSK)
+                                            .corner_radius(6.0)
+                                            .inner_margin(egui::Margin::symmetric(8, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(egui::RichText::new(pad_bind).font(semibold(13.0)).color(ACCENT));
+                                            });
+                                    }
+                                },
+                            );
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(Rect::from_min_max(Pos2::new(c2, row.min.y), row.max))
+                                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                                |ui| {
+                                    egui::Frame::NONE
+                                        .fill(NIGHT_DEEP)
+                                        .stroke(egui::Stroke::new(1.0, DUSK))
+                                        .corner_radius(6.0)
+                                        .inner_margin(egui::Margin::symmetric(8, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(egui::RichText::new(kb_bind).font(semibold(13.0)).color(LILAC));
+                                        });
+                                },
+                            );
+                            ui.advance_cursor_after_rect(row);
+                        }
+                    });
             }
             _ => {
-                ui.label(egui::RichText::new("Folder of your installed copy").font(semibold(18.0)));
-                ui.label(
-                    egui::RichText::new("The game folder, or the Gamedatabin folder inside it. Nothing is copied from it.")
-                        .color(LILAC),
-                );
-                ui.add_space(6.0);
-                ui.add(egui::TextEdit::singleline(&mut self.folder_edit).desired_width(ui.available_width() - 20.0));
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if primary_button(ui, "Use this folder").clicked() {
-                        let p = PathBuf::from(self.folder_edit.trim());
-                        settings.game_dir = (!self.folder_edit.trim().is_empty()).then_some(p);
-                        action = Some(Action::ReloadData);
-                    }
-                    if ui.button("Find automatically").clicked() {
-                        if let Some(found) = r3_data::install::guess() {
-                            self.folder_edit = found.display().to_string();
-                            settings.game_dir = Some(found);
-                        }
-                        action = Some(Action::ReloadData);
-                    }
-                });
-                ui.add_space(10.0);
-                match data {
-                    Ok(d) => ui.label(
-                        egui::RichText::new(format!("Found: {} levels, {} textures", d.levels.len(), d.texture_count()))
-                            .color(ACCENT),
-                    ),
-                    Err(e) => ui.colored_label(BERRY, e),
-                };
+                egui::ScrollArea::vertical()
+                    .id_salt("options_folder_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let row_w = (panel_w - 16.0).max(320.0);
+                        ui.set_width(row_w);
 
-                ui.add_space(36.0);
-                ui.label(egui::RichText::new("Reworked textures").font(semibold(18.0)));
-                ui.label(
-                    egui::RichText::new(
-                        "Your edited PNG versions of the game's textures, used in place of the originals. \
-                         Export textures from the texture viewer to start.",
-                    )
-                    .color(LILAC),
-                );
-                ui.add_space(6.0);
-                ui.add(egui::TextEdit::singleline(&mut self.rework_edit).desired_width(ui.available_width() - 20.0));
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let edit = self.rework_edit.trim();
-                    if ui.button("Use this folder").clicked() && !edit.is_empty() {
-                        let p = PathBuf::from(edit);
-                        settings.rework_dir = (p != crate::rework::Rework::default_root()).then_some(p);
-                        action = Some(Action::ReloadData);
-                    }
-                    if ui.button("Open folder").clicked() {
-                        let root = settings.rework().root().to_path_buf();
-                        if let Err(e) = std::fs::create_dir_all(&root).and_then(|_| textures::open_path(&root)) {
-                            log::warn!("could not open {}: {e}", root.display());
+                        match data {
+                            Ok(d) => status_pill(
+                                ui,
+                                &format!(
+                                    "Verified Rayman 3 installation · {} levels · {} textures",
+                                    d.levels.len(),
+                                    group_digits(d.texture_count())
+                                ),
+                                EMERALD,
+                            ),
+                            Err(_) => status_pill(ui, "Rayman 3 installation required", BERRY),
                         }
-                    }
-                    if settings.rework_dir.is_some() && ui.button("Default folder").clicked() {
-                        settings.rework_dir = None;
-                        self.rework_edit = settings.rework().root().display().to_string();
-                        action = Some(Action::ReloadData);
-                    }
-                });
+                        ui.add_space(12.0);
+
+                        ui.label(egui::RichText::new("Rayman 3 Installation Folder").font(semibold(17.5)).color(MIST));
+                        ui.label(
+                            egui::RichText::new(
+                                "Point to your pre-installed Rayman 3 folder (or its Gamedatabin subfolder). \
+                                 Original game files are read-only and never modified.",
+                            )
+                            .font(body(13.5))
+                            .color(LILAC),
+                        );
+                        ui.add_space(8.0);
+                        ui.add(egui::TextEdit::singleline(&mut self.folder_edit).desired_width(row_w - 8.0));
+                        ui.add_space(8.0);
+                        let picking = self.browse_rx.is_some();
+                        ui.horizontal_wrapped(|ui| {
+                            if primary_button(ui, "Apply Folder").clicked() {
+                                let p = PathBuf::from(self.folder_edit.trim());
+                                settings.game_dir = (!self.folder_edit.trim().is_empty()).then_some(p);
+                                action = Some(Action::ReloadData);
+                            }
+                            if ui
+                                .add_enabled(!picking, egui::Button::new(if picking { "Waiting…" } else { "Browse…" }))
+                                .clicked()
+                            {
+                                let initial = (!self.folder_edit.trim().is_empty()).then(|| PathBuf::from(self.folder_edit.trim()));
+                                self.start_folder_browse(BrowseTarget::GameFolder, "Select your Rayman 3 installation folder", initial);
+                            }
+                            if ui.button("Auto-Detect").clicked() {
+                                if let Some(found) = r3_data::install::guess() {
+                                    self.folder_edit = found.display().to_string();
+                                    settings.game_dir = Some(found);
+                                }
+                                action = Some(Action::ReloadData);
+                            }
+                        });
+                        if let Err(e) = data {
+                            ui.add_space(6.0);
+                            ui.colored_label(BERRY, e);
+                        }
+                        if let Some(note) = &self.browse_note {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(note).font(body(13.0)).color(ACCENT));
+                        }
+
+                        ui.add_space(24.0);
+                        ui.separator();
+                        ui.add_space(16.0);
+
+                        ui.label(egui::RichText::new("Mods & Rework Folder").font(semibold(17.5)).color(MIST));
+                        ui.label(
+                            egui::RichText::new(
+                                "Optional folder for custom HD textures, meshes, materials, and fonts. \
+                                 Automatically uses a rework/ folder next to the game if present.",
+                            )
+                            .font(body(13.5))
+                            .color(LILAC),
+                        );
+                        ui.add_space(8.0);
+                        ui.add(egui::TextEdit::singleline(&mut self.rework_edit).desired_width(row_w - 8.0));
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let edit = self.rework_edit.trim();
+                            if ui.button("Apply Folder").clicked() && !edit.is_empty() {
+                                let p = PathBuf::from(edit);
+                                settings.rework_dir = (p != crate::rework::Rework::default_root()).then_some(p);
+                                action = Some(Action::ReloadData);
+                            }
+                            if ui
+                                .add_enabled(!picking, egui::Button::new("Browse…"))
+                                .clicked()
+                            {
+                                let initial = (!self.rework_edit.trim().is_empty()).then(|| PathBuf::from(self.rework_edit.trim()));
+                                self.start_folder_browse(BrowseTarget::ReworkFolder, "Select Mods & Rework folder", initial);
+                            }
+                            if ui.button("Open Folder").clicked() {
+                                let root = settings.rework().root().to_path_buf();
+                                if let Err(e) = std::fs::create_dir_all(&root).and_then(|_| textures::open_path(&root)) {
+                                    log::warn!("could not open {}: {e}", root.display());
+                                }
+                            }
+                            if settings.rework_dir.is_some() && ui.button("Reset Default").clicked() {
+                                settings.rework_dir = None;
+                                self.rework_edit = settings.rework().root().display().to_string();
+                                action = Some(Action::ReloadData);
+                            }
+                        });
+                    });
             }
         }
         if *settings != before && action.is_none() {
@@ -668,99 +1230,31 @@ impl Menu {
         }
         action
     }
-}
 
-const MENU_SIZES: [(&str, f32); 4] = [("Small", 0.85), ("Normal", 1.0), ("Large", 1.2), ("Larger", 1.4)];
-
-/// One settings row: label and note on the left, the control in a column on
-/// the right, so controls line up from row to row.
-fn setting(ui: &mut egui::Ui, label: &str, note: &str, control: impl FnOnce(&mut egui::Ui)) {
-    let row = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width().min(820.0), 64.0));
-    let split = row.min.x + row.width() * 0.5;
-    ui.painter().line_segment(
-        [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
-        egui::Stroke::new(1.0, DUSK),
-    );
-    let text = Rect::from_min_max(row.min, Pos2::new(split - 16.0, row.max.y));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new(label).font(semibold(18.0)));
-        ui.label(egui::RichText::new(note).color(LILAC).font(body(14.0)));
-    });
-    let control_rect = Rect::from_min_max(Pos2::new(split, row.min.y), row.max);
-    ui.scope_builder(
-        egui::UiBuilder::new().max_rect(control_rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
-        control,
-    );
-    ui.advance_cursor_after_rect(row);
-    ui.add_space(10.0);
-}
-
-/// The font of each role, with a sample, and how to replace it.
-fn fonts_page(ui: &mut egui::Ui, assets: &Assets) {
-    let dir = assets.rework.fonts_dir();
-    ui.add_space(60.0);
-    ui.label(
-        egui::RichText::new(
-            "All text is drawn from fonts. To use another font for a role, put a TrueType or OpenType file named \
-             after the role in the fonts folder. Changes show up right away.",
-        )
-        .color(LILAC),
-    );
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        if ui.button("Open fonts folder").clicked() {
-            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| textures::open_path(&dir)) {
-                log::warn!("could not open {}: {e}", dir.display());
-            }
-        }
-        ui.add(egui::Label::new(egui::RichText::new(textures::pretty_path(&dir)).color(LILAC).font(body(14.0))).truncate());
-    });
-    for e in &assets.fonts.errors {
-        ui.colored_label(BERRY, format!("Not a usable font, the built-in one is used: {e}"));
-    }
-    ui.add_space(12.0);
-    egui::ScrollArea::vertical().id_salt("fonts").show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 3.0;
-        for role in Role::ALL {
-            let font = assets.fonts.get(role);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(role.label()).font(semibold(18.0)));
-                let (source, color) = match &font.source {
-                    Source::BuiltIn(name) => {
-                        (format!("{name}, built in · replace with fonts/{}.ttf or .otf", role.key()), LILAC)
-                    }
-                    Source::File(path) => (format!("fonts/{}", path.file_name().unwrap_or_default().to_string_lossy()), ACCENT),
-                };
-                ui.add(egui::Label::new(egui::RichText::new(source).color(color).font(body(14.0))).truncate());
-            });
-            ui.label(egui::RichText::new(role.about()).color(LILAC).font(body(14.0)));
-            ui.add(egui::Label::new(egui::RichText::new(role.sample()).font(role_font(role, 26.0))).truncate());
-            ui.add_space(14.0);
-        }
-    });
-}
-
-impl Menu {
     fn play_page(&mut self, ui: &mut egui::Ui, data: &Result<GameData, String>, saves: &SaveBank, actions: &mut Vec<Action>) {
-        let panel_w = ui.max_rect().width();
+        let panel_w = ui.max_rect().width().min(820.0);
         ui.set_max_width(panel_w);
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new("Campaign").font(display(44.0)));
-        ui.add_space(6.0);
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new("Campaign").font(display(36.0)).color(MIST));
+        ui.add_space(8.0);
         let Ok(game_data) = data else {
             if let Err(e) = data {
+                status_pill(ui, "Rayman 3 Installation Required", BERRY);
+                ui.add_space(10.0);
                 ui.colored_label(BERRY, e);
-                ui.label(egui::RichText::new("Set the folder of your installed copy in Options → Game data.").color(LILAC));
+                ui.add_space(10.0);
+                if primary_button(ui, "Set Rayman 3 Folder").clicked() {
+                    self.options_tab = 3;
+                    self.page = Page::Options;
+                }
             }
             return;
         };
 
         // 3 Campaign Save Slot Cards side-by-side
         let gap = 10.0;
-        let card_w = ((panel_w - gap * (SLOT_COUNT as f32 - 1.0)) / SLOT_COUNT as f32).floor().max(150.0);
-        let card_h = 122.0;
+        let card_w = ((panel_w - gap * (SLOT_COUNT as f32 - 1.0)) / SLOT_COUNT as f32).floor().max(160.0);
+        let card_h = 114.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for idx in 0..SLOT_COUNT {
@@ -789,21 +1283,21 @@ impl Menu {
                 p.rect_filled(rect, 10.0, fill);
                 p.rect_stroke(rect, 10.0, stroke, egui::StrokeKind::Inside);
 
-                let inner = rect.shrink2(egui::vec2(12.0, 9.0));
+                let inner = rect.shrink2(egui::vec2(12.0, 8.0));
                 ui.scope_builder(
                     egui::UiBuilder::new()
                         .max_rect(inner)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                     |ui| {
                         ui.set_width(inner.width());
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.spacing_mut().item_spacing.y = 2.5;
                         ui.allocate_ui_with_layout(
-                            egui::vec2(inner.width(), 20.0),
+                            egui::vec2(inner.width(), 19.0),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.label(
                                     egui::RichText::new(format!("Slot {}", idx + 1))
-                                        .font(semibold(15.0))
+                                        .font(semibold(14.5))
                                         .color(if selected { MIST } else { LILAC }),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -828,7 +1322,6 @@ impl Menu {
                             ui.add(egui::Label::new(egui::RichText::new(world_name).font(semibold(13.5)).color(MIST)).truncate());
                             ui.add(egui::Label::new(egui::RichText::new(stage_title).font(body(12.0)).color(LILAC)).truncate());
                             ui.add_space(4.0);
-                            // Thin progress bar
                             let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(inner.width(), 5.0), egui::Sense::hover());
                             ui.painter().rect_filled(bar_rect, 2.5, NIGHT_DEEP);
                             let frac = s.completion_fraction().max(0.03);
@@ -846,9 +1339,9 @@ impl Menu {
                             );
                             ui.add(egui::Label::new(egui::RichText::new(footer).font(body(11.5)).color(LILAC)).truncate());
                         } else {
-                            ui.add_space(16.0);
+                            ui.add_space(14.0);
                             ui.label(egui::RichText::new("No saved progress").font(body(13.0)).color(LILAC));
-                            ui.label(egui::RichText::new("Click to start here").font(body(11.5)).color(LILAC.gamma_multiply(0.7)));
+                            ui.label(egui::RichText::new("Select to start here").font(body(11.5)).color(LILAC.gamma_multiply(0.7)));
                         }
                     },
                 );
@@ -875,7 +1368,10 @@ impl Menu {
 
                 if self.confirm_overwrite_slot == Some(slot) {
                     ui.label(egui::RichText::new(format!("Reset Slot {}?", slot + 1)).color(ACCENT).font(semibold(14.0)));
-                    if ui.add(egui::Button::new(egui::RichText::new("Confirm Reset").color(NIGHT).font(semibold(14.0))).fill(BERRY)).clicked() {
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("Confirm Reset").color(NIGHT).font(semibold(14.0))).fill(BERRY))
+                        .clicked()
+                    {
                         self.confirm_overwrite_slot = None;
                         actions.push(Action::NewCampaign { slot });
                     }
@@ -889,7 +1385,10 @@ impl Menu {
 
                 if self.confirm_delete_slot == Some(slot) {
                     ui.label(egui::RichText::new(format!("Delete Slot {}?", slot + 1)).color(BERRY).font(semibold(14.0)));
-                    if ui.add(egui::Button::new(egui::RichText::new("Confirm Delete").color(NIGHT).font(semibold(14.0))).fill(BERRY)).clicked() {
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("Confirm Delete").color(NIGHT).font(semibold(14.0))).fill(BERRY))
+                        .clicked()
+                    {
                         self.confirm_delete_slot = None;
                         actions.push(Action::DeleteSlot(slot));
                     }
@@ -905,7 +1404,7 @@ impl Menu {
                     actions.push(Action::NewCampaign { slot });
                 }
                 ui.label(
-                    egui::RichText::new("Begins at The Fairy Council (intro_10). Auto-saves at every transition.")
+                    egui::RichText::new("Begins at The Fairy Council. Auto-saves at every stage.")
                         .color(LILAC)
                         .font(body(13.0)),
                 );
@@ -913,7 +1412,6 @@ impl Menu {
         });
 
         ui.add_space(12.0);
-        // Header for the 9-world campaign path
         let total_stages = r3_sim::campaign::playable_stage_count();
         let done_stages = active_save.map_or(0, |s| {
             if s.end_of_game {
@@ -926,10 +1424,10 @@ impl Menu {
         });
         let total_cages = active_save.map_or(0, |s| s.total_cages());
         ui.allocate_ui_with_layout(
-            egui::vec2(panel_w, 24.0),
+            egui::vec2(panel_w, 22.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.label(egui::RichText::new("Campaign Path · 9 Worlds").font(semibold(18.0)));
+                ui.label(egui::RichText::new("Chapters · 9 Worlds").font(semibold(17.5)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(format!(
@@ -944,7 +1442,7 @@ impl Menu {
         );
         ui.add_space(4.0);
 
-        let list_h = (ui.available_height() - 26.0).max(160.0);
+        let list_h = (ui.available_height() - 24.0).max(160.0);
         let row_w = (panel_w - 14.0).max(300.0);
         egui::ScrollArea::vertical()
             .id_salt("campaign_worlds")
@@ -973,10 +1471,9 @@ impl Menu {
                             let inner_w = (row_w - 24.0).max(200.0);
                             ui.set_width(inner_w);
                             ui.allocate_ui_with_layout(
-                                egui::vec2(inner_w, 30.0),
+                                egui::vec2(inner_w, 28.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    // Crisp vector chevron (avoids missing unicode glyph boxes)
                                     let (chev_rect, chev_resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
                                     let c = chev_rect.center();
                                     let chev_col = if unlocked { LILAC } else { LILAC.gamma_multiply(0.4) };
@@ -1002,7 +1499,7 @@ impl Menu {
                                     let title_text = format!("{}. {}", world.env, world.name);
                                     let title_color = if unlocked { MIST } else { LILAC.gamma_multiply(0.55) };
                                     let header_resp = ui.add(
-                                        egui::Button::new(egui::RichText::new(title_text).font(semibold(15.0)).color(title_color))
+                                        egui::Button::new(egui::RichText::new(title_text).font(semibold(14.5)).color(title_color))
                                             .frame(false),
                                     );
                                     if unlocked && (header_resp.clicked() || chev_resp.clicked()) {
@@ -1029,7 +1526,7 @@ impl Menu {
                                                         .color(if is_revisit { MIST } else { NIGHT }),
                                                 )
                                                 .fill(if is_revisit { DUSK_HI } else { ACCENT })
-                                                .min_size(egui::vec2(64.0, 26.0));
+                                                .min_size(egui::vec2(64.0, 25.0));
                                                 if ui.add(btn).clicked() {
                                                     if active_save.is_none() {
                                                         actions.push(Action::NewCampaign { slot });
@@ -1088,7 +1585,7 @@ impl Menu {
                                     let st_done = active_save.is_some_and(|s| s.end_of_game || s.completed_levels.contains(stage.id));
                                     let st_current = cont_level.as_deref() == Some(stage.id);
                                     ui.allocate_ui_with_layout(
-                                        egui::vec2(inner_w, 26.0),
+                                        egui::vec2(inner_w, 25.0),
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
                                             ui.add_space(18.0);
@@ -1107,11 +1604,6 @@ impl Menu {
                                                 egui::RichText::new(stage.title)
                                                     .font(body(13.5))
                                                     .color(if st_unlocked { MIST } else { LILAC.gamma_multiply(0.5) }),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(format!("({})", stage.id))
-                                                    .font(body(11.5))
-                                                    .color(LILAC.gamma_multiply(0.65)),
                                             );
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 if st_unlocked
@@ -1149,67 +1641,126 @@ impl Menu {
 
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new("Want to browse or test any level freely without touching your save? Open Levels on the left.")
+            egui::RichText::new("Looking to explore any stage freely without affecting saves? Open Extras → Level Explorer.")
                 .font(body(12.5))
                 .color(LILAC.gamma_multiply(0.8)),
         );
     }
 }
 
-fn home(ui: &mut egui::Ui, data: &Result<GameData, String>, saves: &SaveBank, gpu_name: &str) {
-    ui.add_space(110.0);
-    match data {
-        Ok(d) => {
-            ui.label(egui::RichText::new("Game data").color(LILAC));
-            ui.label(egui::RichText::new(format!("{} levels", d.levels.len())).font(display(56.0)));
-            ui.label(egui::RichText::new(format!("{} textures in {} archives", d.texture_count(), d.archives.len())));
-            ui.label(egui::RichText::new(d.dir.display().to_string()).color(LILAC).font(body(14.0)));
-            ui.add_space(20.0);
-            if let Some(s) = saves.active() {
-                let cont = s.continue_level();
-                let label = r3_sim::campaign::display_stage_label(&cont);
-                let pct = (s.completion_fraction() * 100.0).round() as u32;
-                let badge = if s.end_of_game {
-                    "Campaign Complete".to_owned()
-                } else {
-                    format!("{pct}% complete")
-                };
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Slot {} · {label} ({badge})",
-                        saves.active_slot + 1
-                    ))
-                    .color(if s.end_of_game { EMERALD } else { ACCENT })
-                    .font(semibold(16.0)),
-                );
-                let age = save::format_saved_age(s.updated_epoch_secs);
-                let saved_suffix = if age.is_empty() { String::new() } else { format!(" · Saved {age}") };
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Score {} · Cages {}/{} · Playtime {}{saved_suffix}",
-                        group_digits(s.total_score().max(0) as usize),
-                        s.total_cages(),
-                        r3_sim::campaign::TOTAL_CAMPAIGN_CAGES,
-                        save::format_play_time(s.play_time_secs)
-                    ))
-                    .color(LILAC)
-                    .font(body(14.0)),
-                );
-            } else {
-                ui.label(
-                    egui::RichText::new(
-                        "Pick Play to start a Rayman 3 campaign, or explore any level freely in Levels (press P inside a level to play).",
-                    )
-                    .color(LILAC),
-                );
-            }
+const MENU_SIZES: [(&str, f32); 4] = [("Small", 0.85), ("Normal", 1.0), ("Large", 1.2), ("Larger", 1.4)];
+
+/// One settings row: label and description on the left, control aligned on the right.
+fn setting(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, control: impl FnOnce(&mut egui::Ui)) {
+    let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, 60.0));
+    let split = row.min.x + row.width() * 0.48;
+    ui.painter().line_segment(
+        [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
+        egui::Stroke::new(1.0, DUSK),
+    );
+    let text = Rect::from_min_max(row.min, Pos2::new(split - 14.0, row.max.y));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(label).font(semibold(16.0)).color(MIST));
+        ui.label(egui::RichText::new(note).color(LILAC).font(body(13.0)));
+    });
+    let control_rect = Rect::from_min_max(Pos2::new(split, row.min.y), row.max);
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(control_rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        control,
+    );
+    ui.advance_cursor_after_rect(row);
+    ui.add_space(6.0);
+}
+
+fn slider_setting(
+    ui: &mut egui::Ui,
+    row_w: f32,
+    label: &str,
+    note: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) {
+    setting(ui, row_w, label, note, |ui| {
+        ui.add(egui::Slider::new(value, range).show_value(false));
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(format!("{:>3}%", (*value * 100.0).round() as i32))
+                .font(semibold(13.5))
+                .color(LILAC),
+        );
+    });
+}
+
+/// Opens a native OS folder selection dialog without extra crate dependencies.
+fn pick_folder_native(title: &str, initial: Option<&std::path::Path>) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let init_line = initial
+            .and_then(|p| p.to_str())
+            .map(|s| format!("$dlg.SelectedPath = '{}';", s.replace('\'', "''")))
+            .unwrap_or_default();
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $dlg = New-Object System.Windows.Forms.FolderBrowserDialog; \
+             $dlg.Description = '{}'; \
+             {init_line} \
+             if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $dlg.SelectedPath }}",
+            title.replace('\'', "''")
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &script])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
         }
-        Err(e) => {
-            ui.label(egui::RichText::new("Game data not found").font(display(46.0)));
-            ui.colored_label(BERRY, e);
-            ui.label(egui::RichText::new("Set the folder of your installed copy in Options → Game data.").color(LILAC));
-        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        return (!s.is_empty()).then(|| PathBuf::from(s));
     }
-    ui.add_space(24.0);
-    ui.label(egui::RichText::new(format!("Running natively on {gpu_name}")).color(LILAC).font(body(14.0)));
+
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!("POSIX path of (choose folder with prompt \"{}\")", title.replace('"', "\\\""));
+        let out = Command::new("osascript").args(["-e", &script]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        return (!s.is_empty()).then(|| PathBuf::from(s));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Try `zenity` (GNOME / GTK) first, then `kdialog` (KDE / Plasma).
+        let mut zenity = Command::new("zenity");
+        zenity.args(["--file-selection", "--directory", "--title", title]);
+        if let Some(dir) = initial.filter(|d| d.is_dir()) {
+            zenity.arg(format!("--filename={}/", dir.display()));
+        }
+        if let Ok(out) = zenity.output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                return (!s.is_empty()).then(|| PathBuf::from(s));
+            }
+            return None;
+        }
+
+        let mut kdialog = Command::new("kdialog");
+        kdialog.arg("--getexistingdirectory");
+        if let Some(dir) = initial.filter(|d| d.is_dir()) {
+            kdialog.arg(dir);
+        } else {
+            kdialog.arg(".");
+        }
+        kdialog.args(["--title", title]);
+        if let Ok(out) = kdialog.output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                return (!s.is_empty()).then(|| PathBuf::from(s));
+            }
+            return None;
+        }
+        None
+    }
 }

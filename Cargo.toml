@@ -4,7 +4,7 @@ members = ["crates/r3-data", "crates/r3-sim", "crates/remaster-havoc"]
 
 [workspace.package]
 edition = "2021"
-version = "0.1.0"
+version = "1.0.0"
 
 [profile.dev]
 opt-level = 1

@@ -825,21 +825,19 @@ mod linux_ngx {
                 candidates.push(PathBuf::from(env_dir));
             }
         }
-        if let Some(data_dir) = dirs::data_dir() {
-            candidates.push(data_dir.join("remaster-havoc").join("ngx"));
-            candidates.push(data_dir.join("victory").join("nvidia-sdk").join("ngx"));
-            candidates.push(data_dir.join("hookshot").join("builder").join("ngx-sdk").join("runtime"));
-            candidates.push(data_dir.join("longshot").join("launcher").join("ngx-sdk").join("runtime"));
-        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
-                candidates.push(parent.to_path_buf());
                 candidates.push(parent.join("ngx"));
+                candidates.push(parent.to_path_buf());
             }
+        }
+        if let Some(data_dir) = dirs::data_dir() {
+            candidates.push(data_dir.join("remaster-havoc").join("ngx"));
         }
         candidates.push(PathBuf::from("/usr/lib64"));
         candidates.push(PathBuf::from("/usr/lib"));
         candidates.push(PathBuf::from("/usr/local/lib"));
+        candidates.push(PathBuf::from("/usr/lib/x86_64-linux-gnu"));
 
         candidates.into_iter().find(|d| has_dlss_so(d))
     }
@@ -862,11 +860,17 @@ mod linux_ngx {
         leaked
     }
 
+    /// PCI vendor ID for NVIDIA GPUs (prevents calling NGX on AMD/Intel/llvmpipe devices).
+    const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
     /// Queries NGX required Vulkan device extensions and opens the wgpu Vulkan device with them.
     pub fn try_create_device_with_ngx(
         adapter: &wgpu::Adapter,
         desc: &wgpu::DeviceDescriptor<'_>,
     ) -> Option<(wgpu::Device, wgpu::Queue)> {
+        if adapter.get_info().vendor != NVIDIA_VENDOR_ID {
+            return None;
+        }
         let fns = ngx_fns().ok()?;
         let search_dir = discover_dlss_dir()?;
         let hal_adapter = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
@@ -1048,6 +1052,10 @@ mod linux_ngx {
             let inst = hal_dev.shared_instance();
             let raw_inst = inst.raw_instance().handle();
             let raw_phys = hal_dev.raw_physical_device();
+            let phys_props = unsafe { inst.raw_instance().get_physical_device_properties(raw_phys) };
+            if phys_props.vendor_id != NVIDIA_VENDOR_ID {
+                return None;
+            }
             let ash_dev = hal_dev.raw_device().clone();
             let raw_dev = ash_dev.handle();
             let gipa = inst.entry().static_fn().get_instance_proc_addr as *const c_void;

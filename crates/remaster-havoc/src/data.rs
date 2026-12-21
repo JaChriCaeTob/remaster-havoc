@@ -18,11 +18,12 @@ pub struct GameData {
 
 impl GameData {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let dir = r3_data::install::data_dir(path)
-            .ok_or_else(|| format!("No game data in {} (looking for fix.lvl)", path.display()))?;
+        let dir = r3_data::install::validate_install(path).map_err(|e| e.to_string())?;
         let mut archives = Vec::new();
         for name in ARCHIVES {
-            let archive = CntArchive::open(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+            let file = r3_data::install::find_file_ci(&dir, name)
+                .ok_or_else(|| format!("Missing required game archive {name} in {}", dir.display()))?;
+            let archive = CntArchive::open(file).map_err(|e| format!("{name}: {e}"))?;
             archives.push((name.to_owned(), Arc::new(archive)));
         }
         let levels = r3_data::level::level_names(&dir).map_err(|e| format!("fix.lvl: {e}"))?;

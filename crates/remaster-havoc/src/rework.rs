@@ -43,8 +43,19 @@ impl Rework {
         Self { root }
     }
 
-    /// `~/.local/share/remaster-havoc/rework` on Linux.
+    /// Default rework folder: prefers a bundled `rework/` directory next to the
+    /// executable (when installed over Rayman 3), falling back to the per-user
+    /// data directory (`~/.local/share/remaster-havoc/rework` on Linux,
+    /// `%APPDATA%\remaster-havoc\rework` on Windows).
     pub fn default_root() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                let local = parent.join("rework");
+                if local.is_dir() {
+                    return local;
+                }
+            }
+        }
         dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("remaster-havoc").join("rework")
     }
 

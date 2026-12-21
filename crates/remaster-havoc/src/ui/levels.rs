@@ -83,11 +83,11 @@ impl LevelBrowser {
         });
         let note = match &self.loaded {
             Some(Loaded { name, result: Ok(_), took }) => (
-                format!("{name} loaded in {} ms. Levels can't be played yet; look around them in 3D, or through what they hold.", took.as_millis()),
+                format!("{name} loaded in {} ms — open in 3D to fly around freely, or press P inside to play in sandbox mode (campaign saves untouched).", took.as_millis()),
                 LILAC,
             ),
             Some(Loaded { name, result: Err(e), .. }) => (format!("{name} could not be loaded: {e}"), BERRY),
-            None => ("Pick a level to see what it holds: its sectors, characters and static geometry.".to_owned(), LILAC),
+            None => ("Select any stage to inspect its scene graph or open it in 3D sandbox mode.".to_owned(), LILAC),
         };
         ui.label(RichText::new(note.0).color(note.1).font(body(14.0)));
         ui.add_space(8.0);

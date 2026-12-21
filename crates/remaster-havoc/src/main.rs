@@ -1,5 +1,6 @@
-//! Remaster Havoc: a new engine for Rayman 3, running natively. It needs an
-//! installed copy of the game and reads its data files; no game data is bundled.
+//! Remaster Havoc: a native modern engine for Rayman 3: Hoodlum Havoc.
+//! Requires a pre-installed copy of Rayman 3; no original game assets are bundled.
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 mod assets;
 mod audio;
@@ -96,8 +97,28 @@ struct App {
 impl App {
     fn new() -> Self {
         let mut settings = Settings::load();
-        if settings.game_dir.is_none() {
-            settings.game_dir = r3_data::install::guess();
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(pos) = raw_args.iter().position(|a| a == "--game-dir") {
+            if let Some(p) = raw_args.get(pos + 1).filter(|s| !s.trim().is_empty()) {
+                settings.game_dir = Some(std::path::PathBuf::from(p));
+            }
+        }
+        // Prefer an explicit `R3_DATA` override if valid; otherwise auto-detect
+        // when unset or when a previously saved path no longer exists (including
+        // an installation placed directly alongside this executable).
+        if let Some(env_dir) = std::env::var_os("R3_DATA").filter(|v| !v.is_empty()) {
+            if let Ok(valid) = r3_data::install::validate_install(std::path::Path::new(&env_dir)) {
+                settings.game_dir = Some(valid);
+            }
+        }
+        let saved_valid = settings
+            .game_dir
+            .as_deref()
+            .is_some_and(|p| r3_data::install::validate_install(p).is_ok());
+        if !saved_valid {
+            if let Some(detected) = r3_data::install::guess() {
+                settings.game_dir = Some(detected);
+            }
         }
         let data = open_data(&settings);
         let saves = save::SaveBank::load();
@@ -105,9 +126,12 @@ impl App {
         let mut menu = ui::Menu::new(&settings);
         let mut dev = DevOptions::default();
         let mut view = None;
-        let mut args = std::env::args().skip(1);
+        let mut args = raw_args.into_iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--game-dir" => {
+                    let _ = args.next();
+                }
                 "--screenshot" => dev.screenshot = args.next().map(Into::into),
                 "--wait" => dev.wait = args.next().and_then(|s| s.parse().ok()),
                 // `--page home|play|levels|textures|fonts|options|data`
@@ -284,13 +308,12 @@ impl App {
         let mut view_action = None;
         let mut view_settings_changed = false;
         let mut fps_toggled = false;
-        let gpu_name = r.gpu.adapter_name.clone();
         let dlss_available = r.renderer.dlss_available();
         let active_dlss = r.renderer.active_dlss_mode(self.settings.display.effective_modern());
         let (settings, data, saves, menu, view, fps) =
             (&mut self.settings, &self.data, &self.saves, &mut self.menu, &mut self.view, &mut self.fps);
         let mut output = r.egui.run_ui(raw_input, |ui| {
-            if ui.input(|i| i.key_pressed(egui::Key::F3)) {
+            if ui.input(|i| i.key_pressed(egui::Key::F3) && !i.modifiers.shift) {
                 settings.display.show_fps = !settings.display.show_fps;
                 fps_toggled = true;
             }
@@ -300,7 +323,7 @@ impl App {
                     view_action = act;
                     view_settings_changed = changed;
                 }
-                None => actions = menu.show(ui, settings, data, &assets, saves, &gpu_name, dlss_available, pad, controller_name.as_deref()),
+                None => actions = menu.show(ui, settings, data, &assets, saves, dlss_available, pad, controller_name.as_deref()),
             }
             let hide_fps = view.as_ref().is_some_and(|v| v.hide_global_hud());
             if settings.display.show_fps && !hide_fps {
@@ -642,7 +665,7 @@ impl App {
 fn open_data(settings: &Settings) -> Result<GameData, String> {
     match &settings.game_dir {
         Some(dir) => GameData::open(dir),
-        None => Err("No installed copy found".into()),
+        None => Err("No installed copy of Rayman 3 was detected automatically.".into()),
     }
 }
 

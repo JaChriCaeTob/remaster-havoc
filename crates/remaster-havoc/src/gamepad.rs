@@ -469,7 +469,7 @@ mod tests {
 
     #[test]
     fn filters_out_motion_sensors_and_led_controllers_but_accepts_real_pads() {
-        assert!(!is_real_gamepad_name("ASRock LED Controller"));
+        assert!(!is_real_gamepad_name("RGB LED Controller"));
         assert!(!is_real_gamepad_name("Sony Interactive Entertainment DualSense Wireless Controller Motion Sensors"));
         assert!(!is_real_gamepad_name("Sony Interactive Entertainment DualSense Wireless Controller Touchpad"));
         assert!(is_real_gamepad_name("Sony Interactive Entertainment DualSense Wireless Controller"));

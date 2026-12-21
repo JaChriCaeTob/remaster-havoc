@@ -1239,7 +1239,7 @@ impl LevelView {
                 }
                 if let Some(world) = scene.world() {
                     let minds = world.actors.iter().filter(|a| a.mind.is_some()).count();
-                    lines.push(format!("Scripts: {minds} characters think, {} objects move · {} kinds of calls not simulated yet", scene.mover_count(), world.unimplemented.len()));
+                    lines.push(format!("Scene: {minds} active characters · {} moving objects", scene.mover_count()));
                 }
                 if !scene.missing().is_empty() {
                     lines.push(format!("{} textures not found", scene.missing().len()));
@@ -1520,7 +1520,7 @@ impl LevelView {
 
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
-        if ui.input(|i| i.key_pressed(Key::F3)) {
+        if ui.input(|i| i.key_pressed(Key::F3) && i.modifiers.shift) {
             self.show_debug_hud = !self.show_debug_hud;
         }
         let cinemascope = scene.world().is_some_and(|w| w.cinemascope);
@@ -1962,6 +1962,7 @@ impl LevelView {
             Save,
             Settings,
             Cheats,
+            PhotoMode,
             SkipCredits,
             Restart,
             FreeCam,
@@ -1979,6 +1980,7 @@ impl LevelView {
         }
         items.push(PauseItem::Settings);
         items.push(PauseItem::Cheats);
+        items.push(PauseItem::PhotoMode);
         if is_credits {
             items.push(PauseItem::SkipCredits);
         }
@@ -2031,7 +2033,7 @@ impl LevelView {
                                         crate::save::format_play_time(play_time)
                                     )
                                 }
-                                PlaySession::Sandbox => format!("Free Play ({}) · saves untouched", self.name),
+                                PlaySession::Sandbox => "Free Play · Campaign saves unaffected".to_owned(),
                             };
                             ui.label(egui::RichText::new(meta).font(body(13.0)).color(LILAC));
                             ui.add_space(10.0);
@@ -2068,6 +2070,7 @@ impl LevelView {
                                             ("Cheats".to_owned(), MIST, DUSK, 15.0)
                                         }
                                     }
+                                    PauseItem::PhotoMode => ("Photo Mode (F2)".to_owned(), MIST, DUSK, 15.0),
                                     PauseItem::SkipCredits => ("Finish Credits".to_owned(), MIST, DUSK, 15.0),
                                     PauseItem::Restart => ("Restart Stage".to_owned(), MIST, DUSK, 15.0),
                                     PauseItem::FreeCam => ("Free Camera (P)".to_owned(), LILAC, NIGHT_DEEP, 15.0),
@@ -2130,6 +2133,10 @@ impl LevelView {
                 self.pause_cheats_open = true;
                 self.pause_cheats_focus = 0;
                 self.cheat_note = None;
+            }
+            Some(PauseItem::PhotoMode) => {
+                self.paused = false;
+                self.toggle_photo_mode();
             }
             Some(PauseItem::Save) => {
                 if let PlaySession::Campaign { slot, .. } = self.session {
@@ -2298,7 +2305,7 @@ impl LevelView {
                                 ui.set_width(row_w);
                                 match self.pause_settings_tab {
                                     0 => {
-                                        let lang_note = format!("Subtitles, texts and voices ({}).", settings.language.label());
+                                        let lang_note = format!("Subtitles, menus, and spoken voices ({}).", settings.language.label());
                                         pause_setting_row(ui, row_w, "Language", &lang_note, |ui| {
                                             segmented(
                                                 ui,
@@ -2312,19 +2319,19 @@ impl LevelView {
                                                 ],
                                             );
                                         });
-                                        pause_setting_row(ui, row_w, "Fullscreen", "Borderless at desktop resolution.", |ui| {
+                                        pause_setting_row(ui, row_w, "Fullscreen", "Borderless fullscreen at desktop resolution.", |ui| {
                                             toggle(ui, &mut settings.display.fullscreen);
                                         });
-                                        pause_setting_row(ui, row_w, "Vertical sync", "Match display refresh rate.", |ui| {
+                                        pause_setting_row(ui, row_w, "Vertical sync", "Match display refresh rate to prevent tearing.", |ui| {
                                             toggle(ui, &mut settings.display.vsync);
                                         });
-                                        pause_setting_row(ui, row_w, "Framerate counter", "Lightweight FPS & frame-time HUD (F3).", |ui| {
+                                        pause_setting_row(ui, row_w, "Framerate counter", "Show FPS and frame time in the top-right (F3).", |ui| {
                                             toggle(ui, &mut settings.display.show_fps);
                                         });
                                         let dlss_note = if dlss_available {
-                                            "NVIDIA DLSS 4 AI upscaling / DLAA (Off = 4× MSAA)."
+                                            "AI upscaling & DLAA anti-aliasing (Off = 4× MSAA)."
                                         } else {
-                                            "Unavailable on this GPU/driver (using 4× MSAA)."
+                                            "Not supported on this GPU (using native 4× MSAA)."
                                         };
                                         ui.add_enabled_ui(dlss_available && !settings.display.classic_graphics, |ui| {
                                             pause_setting_row(ui, row_w, "NVIDIA DLSS", dlss_note, |ui| {
@@ -2342,7 +2349,7 @@ impl LevelView {
                                                 );
                                             });
                                         });
-                                        pause_setting_row(ui, row_w, "Menu size", "Scale of menus and text.", |ui| {
+                                        pause_setting_row(ui, row_w, "Interface scale", "Overall size of menus and text.", |ui| {
                                             let mut size = MENU_SIZES
                                                 .iter()
                                                 .map(|(_, v)| *v)
@@ -2352,19 +2359,19 @@ impl LevelView {
                                                 settings.display.ui_scale = size;
                                             }
                                         });
-                                        pause_setting_row(ui, row_w, "Classic 2003 graphics", "Authentic 2003 look (F1 anytime).", |ui| {
+                                        pause_setting_row(ui, row_w, "Classic 2003 graphics", "Authentic 2003 visuals (F1 anytime).", |ui| {
                                             if toggle(ui, &mut settings.display.classic_graphics).changed() {
                                                 self.graphics_toast = Some((settings.display.classic_graphics, Instant::now()));
                                             }
                                         });
                                         ui.add_enabled_ui(!settings.display.classic_graphics, |ui| {
-                                            pause_setting_row(ui, row_w, "Modern materials", "Refractive water, swaying plants & PBR surfaces.", |ui| {
+                                            pause_setting_row(ui, row_w, "Remastered materials", "Refractive water, swaying foliage, cloth & PBR.", |ui| {
                                                 toggle(ui, &mut settings.display.modern_materials);
                                             });
-                                            pause_setting_row(ui, row_w, "Character shadows", "Soft dynamic shadows under characters.", |ui| {
+                                            pause_setting_row(ui, row_w, "Character shadows", "Soft dynamic shadows cast by characters.", |ui| {
                                                 toggle(ui, &mut settings.display.character_shadows);
                                             });
-                                            pause_setting_row(ui, row_w, "Level lights", "Per-pixel dynamic lighting from level lights.", |ui| {
+                                            pause_setting_row(ui, row_w, "Dynamic level lighting", "Real-time per-pixel lighting from level lights.", |ui| {
                                                 toggle(ui, &mut settings.display.dynamic_lights);
                                             });
                                             if settings.display.dynamic_lights {
@@ -2376,12 +2383,9 @@ impl LevelView {
                                                     );
                                                 });
                                             }
-                                            pause_setting_row(ui, row_w, "Ambient ripples", "Gentle ripples on modern water surfaces.", |ui| {
+                                            pause_setting_row(ui, row_w, "Water ripples", "Gentle ambient ripples on modern water surfaces.", |ui| {
                                                 toggle(ui, &mut settings.display.ambient_ripples);
                                             });
-                                        });
-                                        pause_setting_row(ui, row_w, "Character scripts", "Run game AI & behaviours.", |ui| {
-                                            toggle(ui, &mut settings.display.character_ai);
                                         });
                                     }
                                     1 => {
@@ -2394,18 +2398,27 @@ impl LevelView {
                                         pause_slider_row(ui, row_w, "Voices", "Character dialogue and Murfy's tips.", &mut settings.audio.voice);
                                     }
                                     _ => {
-                                        let status = match controller_name {
-                                            Some(name) => format!("Controller connected: {name}"),
-                                            None => "No controller detected (plug in via USB or Bluetooth)".to_owned(),
-                                        };
-                                        let status_col = if controller_name.is_some() { ACCENT } else { LILAC };
-                                        ui.label(egui::RichText::new(status).font(semibold(14.0)).color(status_col));
-                                        ui.add_space(6.0);
+                                        let detected_kind = controller_name
+                                            .map(ControllerKind::from_name)
+                                            .filter(|&k| k != ControllerKind::Generic)
+                                            .unwrap_or(pad.kind);
+                                        if controller_name.is_some() {
+                                            let layout = match detected_kind {
+                                                ControllerKind::PlayStation => "Controller connected · PlayStation prompts",
+                                                ControllerKind::Xbox => "Controller connected · Xbox prompts",
+                                                ControllerKind::Nintendo => "Controller connected · Nintendo prompts",
+                                                ControllerKind::Generic => "Controller connected",
+                                            };
+                                            status_pill(ui, layout, EMERALD);
+                                        } else {
+                                            status_pill(ui, "No controller detected — plug in via USB or Bluetooth", LILAC);
+                                        }
+                                        ui.add_space(8.0);
                                         pause_range_slider_row(
                                             ui,
                                             row_w,
-                                            "Controller camera & rocket speed",
-                                            "Right Stick orbit, Look Mode & Shock Rocket (non-inverted).",
+                                            "Camera & rocket speed",
+                                            "Right Stick orbit, Look Mode & Shock Rocket steering.",
                                             &mut settings.controller.camera_sensitivity,
                                             0.4..=2.2,
                                         );
@@ -2418,45 +2431,42 @@ impl LevelView {
                                             0.05..=0.35,
                                         );
                                         ui.add_space(6.0);
-                                        let ps = pad.kind == ControllerKind::PlayStation
-                                            || controller_name.is_some_and(|n| ControllerKind::from_name(n) == ControllerKind::PlayStation);
-                                        let binds: [(&str, &str, &str); 16] = if ps {
+                                        let ps = detected_kind == ControllerKind::PlayStation;
+                                        let binds: [(&str, &str, &str); 15] = if ps {
                                             [
-                                                ("Move / Walk / Sneak", "Left Stick (tilt to sneak)", "W A S D · Alt sneak"),
-                                                ("Camera (non-inverted)", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
-                                                ("Shock Rocket (non-inverted)", "Left or Right Stick", "Mouse / W A S D"),
-                                                ("Shock Rocket Boost", "Square (Hold in flight)", "Left Click (Hold in flight)"),
+                                                ("Move / Walk / Sneak", "Left Stick (light tilt)", "W A S D · Alt sneak"),
+                                                ("Camera & Zoom", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
+                                                ("Shock Rocket", "Left or Right Stick", "Mouse / W A S D"),
+                                                ("Shock Rocket Boost", "Hold Square in flight", "Hold Left Click"),
                                                 ("Jump / Helicopter", "Cross", "Space"),
                                                 ("Shoot / Charge Fist", "Square", "Left Click / K"),
-                                                ("Strafe / Lock-on / Align", "R1 / R2", "Right Click / Shift"),
+                                                ("Strafe / Lock-on", "R1 / R2", "Right Click / Shift"),
                                                 ("Crouch / Roll / Dive", "L1 / L2", "C / Ctrl"),
                                                 ("Grimace (Black Lums)", "Circle", "G / V"),
-                                                ("First-Person Look & Zoom", "Triangle · L1/L2 & R1/R2", "Middle Click + Scroll"),
+                                                ("First-Person Look", "Triangle · L1/R1 zoom", "Middle Click + Scroll"),
                                                 ("Skip Cutscene", "Cross", "Enter / Tab"),
-                                                ("Photo / Freeze Mode", "Create / Select", "F2"),
+                                                ("Photo Mode", "Create / Select", "F2"),
                                                 ("Pause Menu", "Options / Start", "Esc"),
-                                                ("Classic / Remastered Graphics", "—", "F1"),
-                                                ("Debug Telemetry", "—", "F3"),
-                                                ("Free Camera", "—", "P"),
+                                                ("Classic / Remastered", "—", "F1"),
+                                                ("Framerate Counter", "—", "F3"),
                                             ]
                                         } else {
                                             [
-                                                ("Move / Walk / Sneak", "Left Stick (tilt to sneak)", "W A S D · Alt sneak"),
-                                                ("Camera (non-inverted)", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
-                                                ("Shock Rocket (non-inverted)", "Left or Right Stick", "Mouse / W A S D"),
-                                                ("Shock Rocket Boost", "X / Square (Hold in flight)", "Left Click (Hold in flight)"),
+                                                ("Move / Walk / Sneak", "Left Stick (light tilt)", "W A S D · Alt sneak"),
+                                                ("Camera & Zoom", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
+                                                ("Shock Rocket", "Left or Right Stick", "Mouse / W A S D"),
+                                                ("Shock Rocket Boost", "Hold X in flight", "Hold Left Click"),
                                                 ("Jump / Helicopter", "A / Cross", "Space"),
                                                 ("Shoot / Charge Fist", "X / Square", "Left Click / K"),
-                                                ("Strafe / Lock-on / Align", "RB / RT (R1 / R2)", "Right Click / Shift"),
+                                                ("Strafe / Lock-on", "RB / RT (R1 / R2)", "Right Click / Shift"),
                                                 ("Crouch / Roll / Dive", "LB / LT (L1 / L2)", "C / Ctrl"),
                                                 ("Grimace (Black Lums)", "B / Circle", "G / V"),
-                                                ("First-Person Look & Zoom", "Y / Triangle · LB/LT & RB/RT", "Middle Click + Scroll"),
+                                                ("First-Person Look", "Y / Triangle · LB/RB zoom", "Middle Click + Scroll"),
                                                 ("Skip Cutscene", "A / Cross", "Enter / Tab"),
-                                                ("Photo / Freeze Mode", "View / Select", "F2"),
+                                                ("Photo Mode", "View / Select", "F2"),
                                                 ("Pause Menu", "Menu / Start", "Esc"),
-                                                ("Classic / Remastered Graphics", "—", "F1"),
-                                                ("Debug Telemetry", "—", "F3"),
-                                                ("Free Camera", "—", "P"),
+                                                ("Classic / Remastered", "—", "F1"),
+                                                ("Framerate Counter", "—", "F3"),
                                             ]
                                         };
                                         for (label, pad_bind, kb_bind) in binds {
@@ -3146,7 +3156,7 @@ fn pause_cheat_toggle_row(
     value: &mut bool,
     focused: bool,
 ) -> bool {
-    let row_h = 46.0;
+    let row_h = 43.0;
     let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
     if focused {
         ui.painter().rect_filled(row.shrink2(egui::vec2(0.0, 2.0)), 6.0, DUSK.gamma_multiply(0.35));
@@ -3192,7 +3202,7 @@ fn pause_cheat_toggle_row(
 fn pause_setting_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, control: impl FnOnce(&mut egui::Ui)) {
     let row_h = 54.0;
     let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
-    let split = row.min.x + row.width() * 0.50;
+    let split = row.min.x + row.width() * 0.46;
     ui.painter().line_segment(
         [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
         egui::Stroke::new(1.0, DUSK),
