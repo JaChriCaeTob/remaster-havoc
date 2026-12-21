@@ -2136,49 +2136,137 @@ impl LevelSceneData {
             return;
         }
         spout_pts.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
-        let mut spouts: Vec<(Vec3, Vec3, usize, Option<NodeId>)> = Vec::new();
+        let mut spouts: Vec<(Vec3, Vec3, usize, Option<NodeId>, Vec<Vec3>)> = Vec::new();
         for (p, node, sec) in spout_pts {
             if let Some(last) = spouts.last_mut() {
                 if (p.y - last.1.y).abs() < 4.0 {
                     last.0 = last.0.min(p);
                     last.1 = last.1.max(p);
+                    last.4.push(p);
                     continue;
                 }
             }
-            spouts.push((p, p, node, sec));
+            spouts.push((p, p, node, sec, vec![p]));
         }
 
-        const RAD_SEGS: usize = 16;
-        const HEIGHT_SEGS: usize = 20;
+        // Hide `Fact_55`'s legacy inner spout lava cones (`node=161`, `fac_red.gf` above
+        // `lava_z + 2.0`) in Modern mode: their outer ends flare into blocky square trumpets
+        // 1u past the open pipe mouths (originally faded to black via vertex weights). Our
+        // continuous 3D molten streams replace them cleanly from deep inside each pipe down
+        // into the lava lake, while Classic 2003 renders `node=161` untouched.
+        for d in &mut self.draws {
+            if d.initially_hidden || d.modern_only {
+                continue;
+            }
+            if d.lo[2] > lava_z + 2.0
+                && self.materials[d.material]
+                    .layers
+                    .first()
+                    .is_some_and(|l| self.textures[l.texture].path.contains("fac_red"))
+            {
+                d.is_flame = true;
+            }
+        }
+
+        const RAD_SEGS: usize = 18;
+        const HEIGHT_SEGS: usize = 34;
         const RING_SEGS: usize = 18;
         const SPLASH_RINGS: usize = 5;
 
-        for (slo, shi, node, sec) in spouts {
+        for (slo, shi, node, sec, pts) in spouts {
             // Confirm this spout overhangs the lava lake above `lava_z`.
             if slo.z <= lava_z + 2.0 {
                 continue;
             }
-            let cy = 0.5 * (slo.y + shi.y);
-            let x0 = shi.x - 0.25;
-            let z0 = slo.z + 0.74;
-            let x_land = shi.x + 2.35;
+            // Measure each curved pipe's actual Y/Z center & radius across 6 slices along X
+            // so the inner molten stream tracks the pipe's slight S-bend with generous margin
+            // inside the octagonal perforated iron wall (never poking outside the pipe skin).
+            const SLICES: usize = 6;
+            let x_span = (shi.x - slo.x).max(1.0);
+            let mut slice_cy = [0.5 * (slo.y + shi.y); SLICES];
+            let mut slice_cz = [0.5 * (slo.z + shi.z); SLICES];
+            let mut slice_ry = [0.46f32; SLICES];
+            let mut slice_rz = [0.44f32; SLICES];
+            for si in 0..SLICES {
+                let x_a = slo.x + x_span * (si as f32 / SLICES as f32);
+                let x_b = slo.x + x_span * ((si + 1) as f32 / SLICES as f32);
+                let (mut ylo, mut yhi) = (f32::INFINITY, f32::NEG_INFINITY);
+                let (mut zlo, mut zhi) = (f32::INFINITY, f32::NEG_INFINITY);
+                for &p in &pts {
+                    if p.x >= x_a - 0.15 && p.x <= x_b + 0.15 {
+                        ylo = ylo.min(p.y);
+                        yhi = yhi.max(p.y);
+                        zlo = zlo.min(p.z);
+                        zhi = zhi.max(p.z);
+                    }
+                }
+                if yhi > ylo + 0.4 && zhi > zlo + 0.4 {
+                    slice_cy[si] = 0.5 * (ylo + yhi);
+                    slice_cz[si] = 0.5 * (zlo + zhi);
+                    // Account for the 8-sided pipe's flat chords (`cos(22.5°) ≈ 0.92`) plus
+                    // generous clearance so lava glows through every perforation without
+                    // ever clipping through the outer iron skin.
+                    slice_ry[si] = (0.5 * (yhi - ylo) * 0.56).clamp(0.32, 0.54);
+                    slice_rz[si] = (0.5 * (zhi - zlo) * 0.56).clamp(0.32, 0.50);
+                }
+            }
+            let sample_slice = |arr: &[f32; SLICES], u: f32| -> f32 {
+                let f = u.clamp(0.0, 1.0) * (SLICES - 1) as f32;
+                let idx = (f.floor() as usize).min(SLICES - 2);
+                let frac = f - idx as f32;
+                arr[idx] + (arr[idx + 1] - arr[idx]) * frac
+            };
+
+            let cy_mouth = slice_cy[SLICES - 1];
+            let x_back = slo.x + 0.45;
+            let x_lip = shi.x - 0.15;
+            let x_land = shi.x + 2.45;
+            let z_lip = slo.z + 0.60;
             let z_end = lava_z - 0.55;
-            let dx = x_land - x0;
-            let dz = z_end - z0;
+            const SPLIT: f32 = 0.42;
 
             let center_at = |s: f32| -> Vec3 {
-                Vec3::new(x0 + dx * s.powf(0.72), cy, z0 + dz * s.powf(1.55))
+                if s <= SPLIT {
+                    let u = s / SPLIT;
+                    let cy_u = sample_slice(&slice_cy, u);
+                    let cz_u = sample_slice(&slice_cz, u);
+                    // Glide smoothly from pipe center through the perforated waist down
+                    // onto the lower mouth lip so the upper half of the mouth reads hollow.
+                    let drop = ((u - 0.45) / 0.55).clamp(0.0, 1.0);
+                    let sdrop = drop * drop * (3.0 - 2.0 * drop);
+                    Vec3::new(
+                        x_back + (x_lip - x_back) * u,
+                        cy_u,
+                        cz_u + (z_lip - cz_u) * sdrop,
+                    )
+                } else {
+                    let v = (s - SPLIT) / (1.0 - SPLIT);
+                    let dx = x_land - x_lip;
+                    let dz = z_end - z_lip;
+                    // Zero vertical slope & smooth forward momentum at `v = 0` (C1 join).
+                    let x = x_lip + dx * (1.0 - (1.0 - v).max(0.0).powf(1.65));
+                    let z = z_lip + dz * v.max(0.0).powf(1.85);
+                    Vec3::new(x, cy_mouth, z)
+                }
             };
             let radius_at = |s: f32| -> (f32, f32) {
-                // Slightly wider flattened flow leaving the spout mouth, narrowing
-                // gracefully as gravity accelerates the falling column, then flaring
-                // into the boiling impact crater.
-                let neck = 1.0 - 0.38 * (s * std::f32::consts::PI).sin().powf(0.7);
-                let flare = 1.0 + 0.48 * ((s - 0.78) / 0.22).clamp(0.0, 1.0).powi(2);
-                let r = 0.56 * neck * flare;
-                let rx = r * (1.0 - 0.14 * (1.0 - s));
-                let ry = r * (1.0 + 0.16 * (1.0 - s));
-                (rx, ry)
+                if s <= SPLIT {
+                    let u = s / SPLIT;
+                    let r_pipe_z = sample_slice(&slice_rz, u);
+                    let r_pipe_y = sample_slice(&slice_ry, u);
+                    let settle = ((u - 0.50) / 0.50).clamp(0.0, 1.0);
+                    let ss = settle * settle * (3.0 - 2.0 * settle);
+                    let r_out = r_pipe_z + (0.44 - r_pipe_z) * ss;
+                    let r_lat = r_pipe_y + (0.58 - r_pipe_y) * ss;
+                    (r_out, r_lat)
+                } else {
+                    let v = ((s - SPLIT) / (1.0 - SPLIT)).clamp(0.0, 1.0);
+                    let neck = 1.0 - 0.34 * (v * std::f32::consts::PI).sin().max(0.0).powf(0.75);
+                    let flare = 1.0 + 0.50 * ((v - 0.78) / 0.22).clamp(0.0, 1.0).powi(2);
+                    let r_out = 0.44 * neck * flare;
+                    let r_lat = (0.58 * (1.0 - 0.22 * v.min(0.6) / 0.6)) * neck * flare;
+                    (r_out, r_lat)
+                }
             };
 
             let start = self.vertices.len() as u32;
@@ -2190,11 +2278,11 @@ impl LevelSceneData {
             for i in 0..=HEIGHT_SEGS {
                 let s = i as f32 / HEIGHT_SEGS as f32;
                 let c = center_at(s);
-                let s_a = (s - 0.015).max(0.0);
-                let s_b = (s + 0.015).min(1.0);
+                let s_a = (s - 0.01).max(0.0);
+                let s_b = (s + 0.01).min(1.0);
                 let tang = (center_at(s_b) - center_at(s_a)).normalize_or(Vec3::NEG_Z);
                 let binorm = Vec3::Y;
-                let out_n = binorm.cross(tang).normalize_or(Vec3::X);
+                let out_n = binorm.cross(tang).normalize_or(Vec3::Z);
                 let (rx, ry) = radius_at(s);
                 for j in 0..=RAD_SEGS {
                     let ang = (j as f32 / RAD_SEGS as f32) * std::f32::consts::TAU;
@@ -2209,21 +2297,21 @@ impl LevelSceneData {
                 }
             }
 
-            let push_v = |verts: &mut Vec<Vertex>, p: Vec3, n: Vec3, u: f32, v: f32| {
+            let push_v = |verts: &mut Vec<Vertex>, p: Vec3, n: Vec3, u: f32, v: f32, wy: f32| {
                 verts.push(Vertex {
                     position: p.to_array(),
                     color: [1.0, 1.0, 1.0, 1.0],
                     uv0: [u, v],
                     uv1: [u, v],
-                    weights: [1.0, 1.0],
+                    weights: [1.0, wy],
                     wind: [0.0; 4],
                     normal: n.to_array(),
                 });
             };
 
             for i in 0..HEIGHT_SEGS {
-                let v0 = i as f32 / HEIGHT_SEGS as f32 * 3.0;
-                let v1 = (i + 1) as f32 / HEIGHT_SEGS as f32 * 3.0;
+                let v0 = i as f32 / HEIGHT_SEGS as f32 * 4.0;
+                let v1 = (i + 1) as f32 / HEIGHT_SEGS as f32 * 4.0;
                 for j in 0..RAD_SEGS {
                     let u0 = j as f32 / RAD_SEGS as f32;
                     let u1 = (j + 1) as f32 / RAD_SEGS as f32;
@@ -2232,24 +2320,26 @@ impl LevelSceneData {
                     let (p10, n10) = (ring_pts[i + 1][j], ring_nrm[i + 1][j]);
                     let (p11, n11) = (ring_pts[i + 1][j + 1], ring_nrm[i + 1][j + 1]);
                     // Outward CCW winding: `(p01 - p00) × (p11 - p00) = binorm × tang = +out_n`.
-                    push_v(&mut self.vertices, p00, n00, u0, v0);
-                    push_v(&mut self.vertices, p01, n01, u1, v0);
-                    push_v(&mut self.vertices, p11, n11, u1, v1);
-                    push_v(&mut self.vertices, p00, n00, u0, v0);
-                    push_v(&mut self.vertices, p11, n11, u1, v1);
-                    push_v(&mut self.vertices, p10, n10, u0, v1);
+                    // Tag `weights.y = 2.0` so `shade_lava` uses pure smooth directional flow
+                    // (zero circular flat-pool bubble disks anywhere along the pipe or stream).
+                    push_v(&mut self.vertices, p00, n00, u0, v0, 2.0);
+                    push_v(&mut self.vertices, p01, n01, u1, v0, 2.0);
+                    push_v(&mut self.vertices, p11, n11, u1, v1, 2.0);
+                    push_v(&mut self.vertices, p00, n00, u0, v0, 2.0);
+                    push_v(&mut self.vertices, p11, n11, u1, v1, 2.0);
+                    push_v(&mut self.vertices, p10, n10, u0, v1, 2.0);
                 }
             }
 
             // Boiling molten splash mound where the falling lava plunges into the lake.
-            let splash_center = Vec3::new(x_land, cy, lava_z);
+            let splash_center = Vec3::new(x_land, cy_mouth, lava_z);
             let mut s_pts = vec![[Vec3::ZERO; RING_SEGS + 1]; SPLASH_RINGS + 1];
             let mut s_nrm = vec![[Vec3::Z; RING_SEGS + 1]; SPLASH_RINGS + 1];
             for r_i in 0..=SPLASH_RINGS {
                 let f = r_i as f32 / SPLASH_RINGS as f32;
                 let rad = 0.42 + f * 2.05;
-                let h = (1.0 - f).powf(1.85) * 0.52 + 0.03;
-                let slope_r = (1.0 - f).powf(0.85) * 0.55;
+                let h = (1.0 - f).max(0.0).powf(1.85) * 0.52 + 0.03;
+                let slope_r = (1.0 - f).max(0.0).powf(0.85) * 0.55;
                 for j in 0..=RING_SEGS {
                     let ang = (j as f32 / RING_SEGS as f32) * std::f32::consts::TAU;
                     let ca = ang.cos();
@@ -2273,12 +2363,12 @@ impl LevelSceneData {
                     let (p10, n10) = (s_pts[r_i + 1][j], s_nrm[r_i + 1][j]);
                     let (p11, n11) = (s_pts[r_i + 1][j + 1], s_nrm[r_i + 1][j + 1]);
                     // Outward CCW winding: `(p10 - p00) × (p11 - p00) = r_hat × theta_hat = +Z`.
-                    push_v(&mut self.vertices, p00, n00, u0, v0);
-                    push_v(&mut self.vertices, p10, n10, u0, v1);
-                    push_v(&mut self.vertices, p11, n11, u1, v1);
-                    push_v(&mut self.vertices, p00, n00, u0, v0);
-                    push_v(&mut self.vertices, p11, n11, u1, v1);
-                    push_v(&mut self.vertices, p01, n01, u1, v0);
+                    push_v(&mut self.vertices, p00, n00, u0, v0, 1.0);
+                    push_v(&mut self.vertices, p10, n10, u0, v1, 1.0);
+                    push_v(&mut self.vertices, p11, n11, u1, v1, 1.0);
+                    push_v(&mut self.vertices, p00, n00, u0, v0, 1.0);
+                    push_v(&mut self.vertices, p11, n11, u1, v1, 1.0);
+                    push_v(&mut self.vertices, p01, n01, u1, v0, 1.0);
                 }
             }
 
@@ -7759,9 +7849,23 @@ mod tests {
                 .filter(|d| d.modern_only && scene.materials[d.material].water().is_some_and(|w| w.lava))
                 .collect();
             assert_eq!(lava_pours.len(), 5, "Fact_55 must emit 5 pouring lava streams");
+            for d in &lava_pours {
+                assert!(
+                    !d.double_sided && (d.hi[0] - d.lo[0]) > 7.0,
+                    "Fact_55 pouring lava stream must be single-sided and start deep inside its pipe (x={:.2}..{:.2})",
+                    d.lo[0],
+                    d.hi[0]
+                );
+                assert!(
+                    scene.vertices[d.vertices.start as usize..d.vertices.end as usize]
+                        .iter()
+                        .all(|v| v.position.iter().all(|c| c.is_finite()) && v.normal.iter().all(|c| c.is_finite())),
+                    "Fact_55 pouring lava stream must contain only finite vertices and normals"
+                );
+            }
             assert!(
-                lava_pours.iter().all(|d| !d.double_sided),
-                "Fact_55 pouring lava streams must be single-sided outward-wound cylinders"
+                scene.draws.iter().filter(|d| d.node == 161).all(|d| d.is_flame),
+                "Fact_55 legacy flared trumpet cones (node 161) must be hidden in Modern mode"
             );
             let smoke_plumes = scene.flames.iter().filter(|f| f.palette == 6).count();
             assert!(smoke_plumes >= 5, "Fact_55 must replace fac_smoke2 cards with >=5 volumetric smoke plumes (got {smoke_plumes})");

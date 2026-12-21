@@ -574,12 +574,26 @@ fn shade_lava(
     }
 
     // Suppress circular flat-pool bubble domes on steep pouring lava streams
-    // (`side_w > 0`) so falling molten magma renders as smooth, blazing downward
-    // filaments rather than circular pancake disks.
-    let bubble_mask = flat_w * flat_w;
+    // (`side_w > 0`) and on synthetic pouring spout streams (`in.weights.y > 1.5`)
+    // so both the flowing river inside each pipe and the falling column render as
+    // smooth, blazing molten filaments rather than circular pancake disks.
+    let is_pour = in.weights.y > 1.5;
+    let bubble_mask = select(flat_w * flat_w, 0.0, is_pour);
     var dome = max(b_big.x, b_small.x * 0.85) * bubble_mask;
     var pop_ring = clamp(b_big.y + b_small.y * 0.90, 0.0, 1.5) * bubble_mask;
     var bubble_grad = (b_big.zw * 0.48 + vec2<f32>(0.8 * b_small.z + 0.6 * b_small.w, -0.6 * b_small.z + 0.8 * b_small.w) * 0.34) * bubble_mask;
+
+    if (is_pour && flat_w > 0.01) {
+        // Horizontal molten magma rushing forward (+X) through the smelter pipe
+        // interior before spilling smoothly over the lip.
+        let p_warp = noised(vec2<f32>(in.world.x * 0.24 - t * 2.2, in.world.y * 1.10)).yz;
+        let p_cell = noised(vec2<f32>(in.world.x * 0.36 - t * 3.8, in.world.y * 1.65) + p_warp * 0.42);
+        let p_fis = noised(vec2<f32>(in.world.x * 0.54 - t * 5.2 + 3.7, in.world.y * 2.35) - p_warp * 0.30);
+        cells = p_cell.x * 0.5 + 0.5;
+        fissures = pow(clamp(1.0 - abs(p_fis.x) * 2.0, 0.0, 1.0), 1.65);
+        fine_cracks = 0.0;
+        bubble_grad = p_cell.yz * 0.20 + p_fis.yz * 0.12;
+    }
 
     if (side_w > 0.01) {
         let horiz_n = normalize(vec3<f32>(n_smooth.x, n_smooth.y, 0.0) + vec3<f32>(1e-4, 0.0, 0.0));
