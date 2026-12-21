@@ -5297,10 +5297,15 @@ impl LevelScene {
                     &mut posed,
                 );
             }
-            if self.modern && (!world.effects.beams.is_empty() || !world.effects.magic_bursts.is_empty()) {
+            if self.modern
+                && (!world.effects.beams.is_empty()
+                    || !world.effects.magic_bursts.is_empty()
+                    || !world.effects.lightning_rings.is_empty())
+            {
                 super::effects::teensie_magic(
                     &world.effects.beams,
                     &world.effects.magic_bursts,
+                    &world.effects.lightning_rings,
                     world.effects.elapsed,
                     self.data.teensie_magic_material,
                     &mut vertices,
@@ -6273,13 +6278,25 @@ impl LevelScene {
         // Dynamic volumetric glowing Teensie cage magic orbs & storm strike flashes (Palette 5).
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
             for b in &world.effects.beams {
-                if !matches!(b.kind, 2025 | 2026 | 10998) {
+                if !matches!(b.kind, 2025 | 2026 | 10031 | 10032 | 10998) {
                     continue;
                 }
-                let ramp = if b.kind == 10998 { 1.0 } else { (b.age / 0.16).clamp(0.35, 1.0) };
+                let ramp = if b.kind == 10998 {
+                    1.0
+                } else if matches!(b.kind, 10031 | 10032) {
+                    (b.ttl / 0.16).clamp(0.25, 1.0)
+                } else {
+                    (b.age / 0.16).clamp(0.35, 1.0)
+                };
                 let seed = b.handle as f32 * 1.37;
-                if matches!(b.kind, 2026 | 10998) && b.start.distance_squared(eye) < 160.0 * 160.0 {
-                    let r = if b.kind == 10998 { 0.42 } else { 0.72 * ramp };
+                if matches!(b.kind, 2026 | 10032 | 10998) && b.start.distance_squared(eye) < 160.0 * 160.0 {
+                    let r = if b.kind == 10998 {
+                        0.42
+                    } else if b.kind == 10032 {
+                        2.2 * ramp
+                    } else {
+                        0.72 * ramp
+                    };
                     if frustum.is_none_or(|fr| fr.intersects_sphere(b.start, r * 1.45)) {
                         out.push(super::flame::FlameInstance {
                             center: b.start,
@@ -6295,6 +6312,10 @@ impl LevelScene {
                 if b.end.distance_squared(eye) < 160.0 * 160.0 {
                     let r = if b.kind == 10998 {
                         0.92
+                    } else if b.kind == 10031 {
+                        2.35
+                    } else if b.kind == 10032 {
+                        2.10
                     } else if b.kind == 2025 {
                         1.15
                     } else {

@@ -3278,3 +3278,32 @@ fn sea_10_skip_boat_level_awards_full_score_and_restores_hp() {
     assert_eq!(sw.game_flow.save.scalars.get("save max life").copied(), Some(40), "skipping sea_10 must restore Rayman's max HP instead of boat's 100 HP");
 }
 
+#[test]
+fn fixe_position_zde_updates_center_and_overlap() {
+    use r3_data::level::collision::ZoneKind;
+    let mut set = crate::zones::ZoneSet::default();
+    set.zones[ZoneKind::Zde as usize].push(vec![crate::zones::Shape::Sphere {
+        centre: Vec3::ZERO,
+        radius: 1.5,
+        bits: 1,
+    }]);
+    set.initial[ZoneKind::Zde as usize].push(0);
+    let mut w = world(model(vec![], vec![], &[]), 1, 2, &[], HashMap::new());
+    w.actors[0].set_position(Vec3::ZERO);
+    w.actors[1].set_position(Vec3::new(0.0, -5.0, 4.0));
+    w.actors[0].zones = Some(crate::zones::Zones::new(Arc::new(set.clone())));
+    w.actors[1].zones = Some(crate::zones::Zones::new(Arc::new(set)));
+    let boss = Value::Ptr(Some(w.actors[0].data));
+    let fist = Value::Ptr(Some(w.actors[1].data));
+    // Initially at origin (0,0,0), ZDE[0] does not touch Fist at (0,-5,4).
+    assert_eq!(w.zone_condition("CollidePersoAllZDEWithPersoTypeZDE", &[fist.clone(), boss.clone(), Value::Int(1)], 1), Some(false));
+    // `FixePositionZDE(Boss, 1, vec(0, -5, 4))` moves ZDE[0] to match Fist.
+    assert!(w.zone_procedure("FixePositionZDE", &[boss.clone(), Value::Int(1), Value::Vector(Vec3::new(0.0, -5.0, 4.0))], 0));
+    assert_eq!(
+        w.zone_function("GetCenterZDEType", &[boss.clone(), Value::Int(1)], 0),
+        Some(Value::Vector(Vec3::new(0.0, -5.0, 4.0)))
+    );
+    assert_eq!(w.zone_condition("CollidePersoAllZDEWithPersoTypeZDE", &[fist, boss, Value::Int(1)], 1), Some(true));
+}
+
+

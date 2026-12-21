@@ -377,8 +377,14 @@ impl World {
         }
         let actor = &self.actors[rf_id];
         let mind = actor.mind.as_ref()?;
+        // Use the un-recoiled animation pivot for `Module(0x3d)` so `Float_26`
+        // barrel kick (`SetModuleAbsolutePosition(..., +Vector_32 * Float_26)`)
+        // does not cause vertical parallax jumps relative to `StdCamer`.
         let module_xform = self.channel_transform(rf_id, 0x3d);
-        let module_pos = module_xform.map_or(actor.position(), |m| m.w_axis.truncate());
+        let module_pos = self
+            .channel_base_position(rf_id, 0x3d)
+            .or_else(|| module_xform.map(|m| m.w_axis.truncate()))
+            .unwrap_or_else(|| actor.position());
 
         // `Mic_mRazorFly.rule[2].script[2]` computes `Vector_32 = GetModuleSighting(Module(0x3d), 1)`
         // and `script[3]` spawns `ALW_Tower30Shoot` at `module_pos - Vector_32 * 0.7` flying along `-Vector_32`.
@@ -417,17 +423,17 @@ impl World {
             }
         }
 
-        let (aim_dist, target_locked) = match best_target_t {
-            Some(t) => (t, true),
-            None => (DEFAULT_RANGE, false),
-        };
+        // Keep `aim_point` at a consistent convergence distance (`DEFAULT_RANGE`) so
+        // passing shuttles crossing the 2.0u hit cone never yank the reticle vertically
+        // via barrel-to-camera parallax, while still highlighting `target_locked`.
+        let target_locked = best_target_t.is_some();
         let recoil = mind
             .vars
             .get(26)
             .map_or(0.0, |v| (v.float() / 0.5).clamp(0.0, 1.0));
 
         Some(TurretReticle {
-            aim_point: muzzle_point + fire_dir * aim_dist,
+            aim_point: muzzle_point + fire_dir * DEFAULT_RANGE,
             muzzle_point,
             target_locked,
             recoil,
@@ -1733,10 +1739,66 @@ mod tests {
 
         let locked_ret = world.turret_reticle().expect("reticle locked");
         assert!(locked_ret.target_locked, "reticle must lock onto shuttle in firing line");
+        let (lx, ly) = project(&world, locked_ret.aim_point);
+        let (ux, uy_prev) = project(&world, up_ret.aim_point);
         assert!(
-            locked_ret.aim_point.distance(shuttle_pos) < 0.25,
-            "locked reticle should snap to shuttle plane (err={:.2})",
-            locked_ret.aim_point.distance(shuttle_pos),
+            (lx - ux).hypot(ly - uy_prev) < 0.005,
+            "locking onto a shuttle must highlight without jumping the reticle via parallax"
         );
+
+        // Remove the test shuttle and re-center aim: verify the reticle stays rock-steady
+        // with ZERO mouse motion while idle, while holding fire (previously corrupted by
+        // `script[3]`'s `RandomReal(-7, 7)`), and when a shuttle hits (`Float_34 = 2.0`).
+        world.actors[shuttle_idx].active = false;
+        if let Some(mind) = world.actors[rf_id].mind.as_mut() {
+            mind.vars[27] = Value::Float(0.0);
+            mind.vars[28] = Value::Float(0.0);
+            mind.vars[34] = Value::Float(0.0);
+        }
+        world.input = Default::default();
+        for _ in 0..4 {
+            world.step(1.0 / 60.0);
+        }
+        let mut prev = project(&world, world.turret_reticle().unwrap().aim_point);
+        let mut max_idle_delta = 0.0f32;
+        for _ in 0..40 {
+            world.step(1.0 / 60.0);
+            let cur = project(&world, world.turret_reticle().unwrap().aim_point);
+            max_idle_delta = max_idle_delta.max((cur.0 - prev.0).hypot(cur.1 - prev.1));
+            prev = cur;
+        }
+        assert!(max_idle_delta < 0.02, "idle turret reticle must not jump (max_delta={max_idle_delta:.4})");
+
+        // Hold fire for 45 ticks with zero mouse motion: aim angles must not drift randomly.
+        let mut max_fire_delta = 0.0f32;
+        for _ in 0..45 {
+            world.input.pad_buttons.insert(15);
+            world.step(1.0 / 60.0);
+            let cur = project(&world, world.turret_reticle().unwrap().aim_point);
+            max_fire_delta = max_fire_delta.max((cur.0 - prev.0).hypot(cur.1 - prev.1));
+            prev = cur;
+        }
+        let f27 = world.actors[rf_id].mind.as_ref().unwrap().vars[27].float();
+        let f28 = world.actors[rf_id].mind.as_ref().unwrap().vars[28].float();
+        assert!(f27.abs() < 1e-4 && f28.abs() < 1e-4, "firing must not corrupt turret aim angles ({f27}, {f28})");
+        assert!(max_fire_delta < 0.025, "firing turret reticle must stay steady (max_delta={max_fire_delta:.4})");
+
+        // Shuttle hit impulse (`Float_34 = 2.0`): must not strobe ±18% vertically at 60Hz.
+        world.input.pad_buttons.clear();
+        world.actors[rf_id].mind.as_mut().unwrap().vars[34] = Value::Float(2.0);
+        let mut max_hit_delta = 0.0f32;
+        let mut max_hit_info = String::new();
+        for t in 0..30 {
+            world.step(1.0 / 60.0);
+            let r = world.turret_reticle().unwrap();
+            let cur = project(&world, r.aim_point);
+            let d = (cur.0 - prev.0).hypot(cur.1 - prev.1);
+            if d > max_hit_delta {
+                max_hit_delta = d;
+                max_hit_info = format!("t={t} locked={} dist={:.2} prev={prev:.3?} cur={cur:.3?}", r.target_locked, r.aim_point.distance(r.muzzle_point));
+            }
+            prev = cur;
+        }
+        assert!(max_hit_delta < 0.035, "shuttle hit must not strobe reticle vertically (max_delta={max_hit_delta:.4}, {max_hit_info})");
     }
 }

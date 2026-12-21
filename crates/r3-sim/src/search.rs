@@ -108,9 +108,17 @@ impl World {
                 continue;
             }
             let distance = (flat * flat + lz * lz).sqrt();
+            // Giant boss shield/body (`Tower_40` `YAM_mRefBlob` shield sits 6u in front
+            // of Reflux's center; `YAM_mRefluxTow40`'s torso is 4u wide): measure lock-on
+            // range from the front surface so Rayman can lock on cleanly in the arena.
+            let range_dist = match self.actors[a].model.as_deref() {
+                Some(m) if m.eq_ignore_ascii_case("YAM_mRefBlob") => (distance - 6.0).max(0.5),
+                Some(m) if m.eq_ignore_ascii_case("YAM_mRefluxTow40") => (distance - 4.0).max(0.5),
+                _ => distance,
+            };
             let [side_weight, flat_weight, weight] = aim.weights;
             let score = side_weight / lx.abs().max(1.0) + flat_weight / flat.max(1.0) + weight / distance.max(1.0);
-            if best.is_none_or(|(_, b)| score > b) && self.in_range(distance) {
+            if best.is_none_or(|(_, b)| score > b) && self.in_range(range_dist) {
                 best = Some((a, score));
             }
         }
@@ -133,13 +141,18 @@ impl World {
             // switches (`MAT_Gen_Switch_Mural`, e.g. `menu_20`'s shaft switch),
             // doubling their 6u lock range to 12u so steered rockets reliably
             // snap onto the target instead of clipping narrow shaft walls.
-            let range_d = if is_fist
-                && self.actors[a].model.as_deref().is_some_and(|m| {
-                    m.eq_ignore_ascii_case("LAU_mGenLockMastercag")
-                        || m.eq_ignore_ascii_case("MAT_Gen_Switch_Mural")
-                })
-            {
-                d * 0.5
+            let range_d = if is_fist {
+                match self.actors[a].model.as_deref() {
+                    Some(m)
+                        if m.eq_ignore_ascii_case("LAU_mGenLockMastercag")
+                            || m.eq_ignore_ascii_case("MAT_Gen_Switch_Mural") =>
+                    {
+                        d * 0.5
+                    }
+                    Some(m) if m.eq_ignore_ascii_case("YAM_mRefBlob") => (d - 6.0).max(0.5),
+                    Some(m) if m.eq_ignore_ascii_case("YAM_mRefluxTow40") => (d - 4.0).max(0.5),
+                    _ => d,
+                }
             } else {
                 d
             };

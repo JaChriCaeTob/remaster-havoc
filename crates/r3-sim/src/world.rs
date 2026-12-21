@@ -1083,6 +1083,23 @@ impl World {
                 a.spo_flags |= Spo::INVISIBLE;
             }
         }
+        // `Tower_40` Xowar secret room: `YAM_mBestXowar_I1` ships with a translation-only
+        // identity matrix (`sighting = -Y`), running sideways straight into the stone wall
+        // while the green treadmill belt beneath it (`node 136 part 9`, X = 1455..1483,
+        // Y = -100.6..-88.6) scrolls along `-X`. Rotate it +90° around +Z (`sighting = +X`)
+        // and center it on the belt width so it runs lengthwise in sync with the moving belt.
+        if level.name.eq_ignore_ascii_case("tower_40") {
+            if let Some(a) = world.actors.iter_mut().find(|a| {
+                a.name == "YAM_mBestXowar_I1"
+                    || a.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("YAM_mBestXowar"))
+            }) {
+                let p = a.position();
+                let mut m = Mat4::from_mat3(Mat3::from_cols(Vec3::Y, Vec3::NEG_X, Vec3::Z));
+                m.w_axis = Vec3::new(p.x, -94.64, p.z).extend(1.0);
+                a.transform = m;
+                a.prev_transform = m;
+            }
+        }
         world.current_sector = world.main_actor.and_then(|m| world.actors[m].current_sector);
         world.rebuild_active_sectors();
         world.sound.pending_initial_sound = level.header.initial_sound_event;
@@ -1190,6 +1207,34 @@ impl World {
                         if let crate::zones::Shape::Sphere { centre, radius, .. } = s {
                             centre.z = centre.z.max(1.0);
                             *radius = radius.max(2.6);
+                        }
+                    }
+                }
+                zones = Arc::new(custom);
+            } else if actor.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("YAM_mRefBlob")) {
+                // `Tower_40` Phase 1 Reflux shield: enlarge `ZDE[1]` from tiny `r=1.0`
+                // at `(0, -6.0, 5.5)` to match the visible glowing shield front so
+                // LockJaw reliably latches onto it during arena combat.
+                let mut custom = (*zones).clone();
+                for z in &mut custom.zones[ZoneKind::Zde as usize] {
+                    for s in z {
+                        if let crate::zones::Shape::Sphere { centre, radius, .. } = s {
+                            if centre.y < -2.0 {
+                                centre.z = centre.z.min(4.5);
+                                *radius = radius.max(3.4);
+                            }
+                        }
+                    }
+                }
+                zones = Arc::new(custom);
+            } else if actor.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("YAM_mRefluxTow40")) {
+                // `Tower_40` Phase 1 vulnerable Reflux torso: enlarge `ZDE[0]` sphere
+                // (`r=2.0 -> 4.5`) so Heavy Metal Fist punches connect reliably.
+                let mut custom = (*zones).clone();
+                for z in &mut custom.zones[ZoneKind::Zde as usize] {
+                    for s in z {
+                        if let crate::zones::Shape::Sphere { radius, .. } = s {
+                            *radius = radius.max(4.5);
                         }
                     }
                 }
@@ -1964,8 +2009,66 @@ impl World {
                         tick == 0
                     };
                     if run_now {
+                        // Stabilize `Tower_30` Armaguiddon rear turret (`Mic_mRazorFly.rule[2]`):
+                        // - `script[3]` randomly corrupts aim angles `Float_27`/`Float_28` by
+                        //   `RandomReal(-7, 7)` every 60ms while firing, teleporting the reticle
+                        //   erratically even with zero mouse movement (while `script[3]` already
+                        //   adds ±0.02 bullet spread to spawned shots).
+                        // - `script[1]` oscillates `Float_34 *= -0.9` on shuttle hits, strobing
+                        //   the camera ±18% vertically at 60Hz for ~50 frames.
+                        // Preserve exact player-driven `(Float_27, Float_28)` (including raw stick
+                        // input if non-zero) and replace the 60Hz strobe with a subtle damped bump.
+                        let is_turret = self.actors[a]
+                            .model
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case("Mic_mRazorFly"))
+                            && self.actors[a]
+                                .mind
+                                .as_ref()
+                                .and_then(|m| m.rule)
+                                .and_then(|r| ai.behavior_ref(r))
+                                .is_some_and(|b| !b.reflex && b.index == 2);
+                        let turret_aim = if is_turret {
+                            let mind = self.actors[a].mind.as_mut().unwrap();
+                            let dt_ms = self.clock.delta_ms as f32;
+                            let f27 = mind.vars.get(27).map_or(0.0, Value::float);
+                            let f28 = mind.vars.get(28).map_or(0.0, Value::float);
+                            let f27_next = (f27 + dt_ms * 0.0012 * self.pad.horizontal).clamp(-32.0, 32.0);
+                            let f28_next = (f28 + dt_ms * -0.0012 * self.pad.vertical).clamp(-32.0, 15.0);
+                            if let Some(f34) = mind.vars.get_mut(34) {
+                                let v = f34.float();
+                                if v.abs() > 0.09 {
+                                    *f34 = Value::Float(v.signum() * 0.09);
+                                }
+                            }
+                            Some((f27_next, f28_next))
+                        } else {
+                            None
+                        };
                         self.actors[a].last_handled_frame = self.clock.frame;
                         self.run_mind(&ai, a);
+                        if let Some((f27_next, f28_next)) = turret_aim {
+                            let still_turret = self.actors[a]
+                                .mind
+                                .as_ref()
+                                .and_then(|m| m.rule)
+                                .and_then(|r| ai.behavior_ref(r))
+                                .is_some_and(|b| !b.reflex && b.index == 2);
+                            if still_turret {
+                                if let Some(mind) = self.actors[a].mind.as_mut() {
+                                    if let Some(v) = mind.vars.get_mut(27) {
+                                        *v = Value::Float(f27_next);
+                                    }
+                                    if let Some(v) = mind.vars.get_mut(28) {
+                                        *v = Value::Float(f28_next);
+                                    }
+                                    if let Some(f34) = mind.vars.get_mut(34) {
+                                        let damped = f34.float().abs() * 0.72;
+                                        *f34 = Value::Float(if damped < 0.005 { 0.0 } else { damped });
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1990,6 +2093,7 @@ impl World {
         if frozen_by.is_none() {
             self.apply_cheats_after_minds();
             self.assist_shock_rocket();
+            self.assist_lockjaw_and_reflux();
             self.fix_mastercag_squish_recovery();
             // Improve player-controlled Stomper (`Wood_50` `LAU_mMastercagSnipe`)
             // turning radius ("Wendekreis"): `rule[23]` restricts turns to one-foot
@@ -3034,6 +3138,183 @@ impl World {
         }
     }
 
+    /// Improves LockJaw electrocution ergonomics (`YAM_Poing.rule[8]`) and
+    /// Reflux's Awakening (`Tower_40`) boss combat & lightning effects:
+    /// 1. Extends LockJaw reach (`Float_36`) to 26.5u when targeting giant
+    ///    `YAM_mRefBlob` (whose shield extends 6u in front of Reflux's center).
+    /// 2. Delivers an immediate initial shock + lightning flash on latching in
+    ///    `YAM_Poing.rule[8]`, and pulses continuous electric shocks every 220ms
+    ///    while holding Shoot (in addition to native tap-to-shock).
+    /// 3. Makes One-Hit Kill cheat shatter `YAM_mRefBlob` in 1 shock (`Int_11 = 0`)
+    ///    and finish `YAM_mRefluxTow40` Phase 1/2 in 1 Heavy Metal Fist hit.
+    /// 4. Emits crackling 3D ground lightning crawlers (`Int_0 == 1`) and sky-strike
+    ///    floor telegraph rings (`Int_0 == 2`) for active `ALW_mRefluxProj_I1` actors.
+    fn assist_lockjaw_and_reflux(&mut self) {
+        let now = self.clock.time_ms as i32;
+        let holding_shoot = self.input.pad_buttons.contains(&15);
+        let has_lockjaw = self
+            .find_global()
+            .and_then(|g| self.actors[g].mind.as_ref())
+            .and_then(|m| m.vars.first())
+            .is_some_and(|v| v.int() == 2);
+
+        // 1 & 2. LockJaw (`YAM_Poing`) flight range & hold/initial shock in `rule[8]`.
+        if has_lockjaw {
+            let mut shocks: Vec<(ActorId, ActorId, bool)> = Vec::new();
+            for a in 0..self.actors.len() {
+                if !self.actors[a].active || self.actors[a].template {
+                    continue;
+                }
+                if self.actors[a].model.as_deref() != Some("YAM_Poing") {
+                    continue;
+                }
+                let rule_idx = self.actors[a]
+                    .mind
+                    .as_ref()
+                    .and_then(|m| m.rule)
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .filter(|b| !b.reflex)
+                    .map(|b| b.index);
+                if rule_idx == Some(1) {
+                    // Flying LockJaw: give enough reach to hit `YAM_mRefBlob`'s shield from 26u.
+                    let targeting_blob = self.actors[a].mind.as_ref().is_some_and(|m| {
+                        [15usize, 16].into_iter().any(|slot| {
+                            m.vars
+                                .get(slot)
+                                .and_then(|v| v.ptr())
+                                .and_then(|p| self.actor_of(p))
+                                .is_some_and(|tid| {
+                                    self.actors[tid]
+                                        .model
+                                        .as_deref()
+                                        .is_some_and(|md| md.eq_ignore_ascii_case("YAM_mRefBlob"))
+                                })
+                        })
+                    });
+                    if targeting_blob {
+                        if let Some(mind) = self.actors[a].mind.as_mut() {
+                            // `Float_36` accumulates distance travelled and aborts at `> 19.5`.
+                            // Starting at `-7.0` extends reach to `26.5u` to match giant Reflux.
+                            if mind.turns <= 2 {
+                                if let Some(v) = mind.vars.get_mut(36) {
+                                    if v.float() >= 0.0 && v.float() < 4.0 {
+                                        *v = Value::Float(-7.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if rule_idx == Some(8) {
+                    // Latched LockJaw (`rule[8]`): trigger an immediate shock + lightning
+                    // on entry, and pulse shocks every 220ms while holding Shoot.
+                    let (target_ptr, shocking, last_shock, left_hand) = {
+                        let Some(mind) = self.actors[a].mind.as_ref() else { continue };
+                        let tp = mind.vars.get(21).and_then(|v| v.ptr());
+                        let sh = mind.vars.get(8).is_some_and(Value::truthy);
+                        let t18 = mind.vars.get(18).map_or(0, Value::int);
+                        let lh = mind.vars.get(5).is_some_and(Value::truthy);
+                        (tp, sh, t18, lh)
+                    };
+                    let Some(target) = target_ptr.and_then(|p| self.actor_of(p)) else {
+                        continue;
+                    };
+                    if !self.actors[target].active {
+                        continue;
+                    }
+                    let elapsed = now.saturating_sub(last_shock);
+                    let just_latched = !shocking && elapsed <= 45;
+                    let hold_pulse = holding_shoot && elapsed >= 220;
+                    if just_latched || hold_pulse {
+                        if let Some(mind) = self.actors[a].mind.as_mut() {
+                            if let Some(v) = mind.vars.get_mut(8) {
+                                *v = Value::Bool(true);
+                            }
+                            if let Some(v) = mind.vars.get_mut(18) {
+                                *v = Value::Int(now);
+                            }
+                        }
+                        shocks.push((a, target, left_hand));
+                    }
+                }
+            }
+            for (poing_id, target_id, left_hand) in shocks {
+                // Deliver the exact `YAM_Poing.rule[8]` electric shock collider.
+                self.actors[target_id].last_collider_from_player = true;
+                self.actors[target_id].collider = Some(crate::Collider {
+                    hit: true,
+                    priority: 250,
+                    kind: 0,
+                    reals: [0.0, 4.0, 0.0, 0.0],
+                    vectors: [Vec3::ZERO, Vec3::NEG_X, Vec3::ZERO, Vec3::ZERO],
+                    actors: [Some(poing_id), None, None, None],
+                });
+                if let Some(main) = self.main_actor {
+                    let start = self.actors[main].position() + Vec3::Z * 1.4;
+                    let end = self.actors[poing_id].position();
+                    self.effects.emit_lockjaw_lightning(start, end, left_hand);
+                }
+            }
+        }
+
+        // 3. One-Hit Kill support for `Tower_40` Reflux shield (`YAM_mRefBlob`),
+        //    which decrements `Int_11` by 1 per LockJaw shock ignoring collider damage.
+        if self.cheats.one_hit_kill {
+            for a in 0..self.actors.len() {
+                if !self.actors[a].active || self.actors[a].template {
+                    continue;
+                }
+                if self.actors[a]
+                    .model
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("YAM_mRefBlob"))
+                {
+                    if let Some(mind) = self.actors[a].mind.as_mut() {
+                        let max_hp = mind.vars.get(2).map_or(18, Value::int);
+                        if let Some(v) = mind.vars.get_mut(11) {
+                            let cur = v.int();
+                            if cur > 0 && cur < max_hp {
+                                // `YAM_mRefBlob.macro@0x3a6b58` checks `Int_11 == 0` exactly.
+                                *v = Value::Int(0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Emit vivid 3D volumetric lightning tendrils & telegraphs for active
+        //    Reflux lightning projectiles (`ALW_mRefluxProj_I1` in `Tower_40`).
+        for a in 0..self.actors.len() {
+            if !self.actors[a].active || self.actors[a].template {
+                continue;
+            }
+            if !self.actors[a]
+                .model
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("YAM_mRefluxProj"))
+            {
+                continue;
+            }
+            let (kind, rule_idx) = {
+                let Some(mind) = self.actors[a].mind.as_ref() else { continue };
+                let k = mind.vars.first().map_or(0, Value::int);
+                let ri = mind
+                    .rule
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .filter(|b| !b.reflex)
+                    .map(|b| b.index);
+                (k, ri)
+            };
+            let pos = self.actors[a].position();
+            if kind == 1 && matches!(rule_idx, Some(1 | 2)) {
+                let sight = self.actors[a].sighting();
+                self.effects.emit_reflux_ground_crawler(pos, sight);
+            } else if kind == 2 && rule_idx == Some(4) {
+                self.effects.emit_reflux_strike_telegraph(pos);
+            }
+        }
+    }
+
     /// Restores full health and expands the health bar to Rayman's maximum (80 HP).
     pub fn refill_and_max_health(&mut self) {
         if let Some(g) = self.find_global() {
@@ -3926,6 +4207,23 @@ impl World {
         let idx = pose.channels.iter().position(|c| c.id == channel)?;
         let worlds = apply_channel_overrides(actor.render_transform(), &pose, Some(&actor.channel_overrides));
         Some(worlds[idx])
+    }
+
+    /// World-space rest position of animation channel `channel` without
+    /// per-tick `SetModuleAbsolutePosition` recoil translation overrides.
+    pub fn channel_base_position(&self, a: ActorId, channel: i16) -> Option<Vec3> {
+        let actor = &self.actors[a];
+        let pose = if let Some(ov) = actor.cine_anim {
+            self.banks.get(ov.bank)?.pose(ov.a3d as usize, ov.frame).ok()?
+        } else {
+            let (bank, animation) = self.states.get(&actor.state?)?.animation?;
+            let overlays: Vec<_> = self.display_sub_animations(a, 0.0).into_iter().map(|(n, f, w)| (n as usize, f, w)).collect();
+            let from = self.display_blend(a, 0.0).map(|(n, f, w)| (n as usize, f, w));
+            self.banks.get(bank)?.pose_with(animation as usize, actor.frame, &overlays, from).ok()?
+        };
+        let idx = pose.channels.iter().position(|c| c.id == channel)?;
+        let worlds = apply_channel_overrides(actor.render_transform(), &pose, None);
+        Some(worlds[idx].w_axis.truncate())
     }
 
     /// Interpolated cutscene animation override `(bank, a3d, frame)` for display

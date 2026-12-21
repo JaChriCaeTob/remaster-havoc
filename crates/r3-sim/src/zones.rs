@@ -72,6 +72,18 @@ impl Shape {
         }
     }
 
+    /// Returns a copy of this shape translated so its center sits at `centre`
+    /// (`FixePositionZDE`).
+    pub fn recentered(&self, centre: Vec3) -> Shape {
+        match *self {
+            Shape::Sphere { radius, bits, .. } => Shape::Sphere { centre, radius, bits },
+            Shape::Box { min, max, bits } => {
+                let half = (max - min) * 0.5;
+                Shape::Box { min: centre - half, max: centre + half, bits }
+            }
+        }
+    }
+
     fn holds(&self, p: Vec3) -> bool {
         match *self {
             Shape::Sphere { centre, radius, .. } => p.distance_squared(centre) <= radius * radius,
@@ -178,11 +190,34 @@ pub struct Zones {
     pub on: [Vec<u16>; 4],
     /// For each kind, two bits a zone: 1 on, 2 off, whatever the state.
     pub forced: [u32; 4],
+    /// Per-ZDE-index local center overrides set by `FixePositionZDE`.
+    pub zde_overrides: Vec<Option<Vec3>>,
 }
 
 impl Zones {
     pub fn new(set: Arc<ZoneSet>) -> Zones {
-        Zones { on: set.initial.clone(), forced: set.forced, set }
+        Zones { on: set.initial.clone(), forced: set.forced, set, zde_overrides: Vec::new() }
+    }
+
+    /// Overrides the local center of ZDE zone `z` (0-based), as set by `FixePositionZDE`.
+    pub fn set_zde_position(&mut self, z: usize, centre: Vec3) {
+        if z >= self.set.zones[ZoneKind::Zde as usize].len() {
+            return;
+        }
+        if self.zde_overrides.len() <= z {
+            self.zde_overrides.resize(z + 1, None);
+        }
+        self.zde_overrides[z] = Some(centre);
+    }
+
+    /// Resolves a shape in zone `z`, applying any `FixePositionZDE` center override.
+    pub fn resolve_shape(&self, kind: ZoneKind, z: usize, shape: &Shape) -> Shape {
+        if kind == ZoneKind::Zde {
+            if let Some(Some(centre)) = self.zde_overrides.get(z) {
+                return shape.recentered(*centre);
+            }
+        }
+        *shape
     }
 
     /// Whether zone `z` (from 0) of a kind is on (0x45b890).
@@ -254,7 +289,13 @@ impl World {
         zones
             .on(kind)
             .filter(|(z, _)| !matches!(which, Which::Number(n) if n != *z))
-            .flat_map(|(_, shapes)| shapes.iter().filter(|s| !matches!(which, Which::Type(t) if !s.is(t))).map(|s| s.placed(&m)).collect::<Vec<_>>())
+            .flat_map(|(z, shapes)| {
+                shapes
+                    .iter()
+                    .filter(|s| !matches!(which, Which::Type(t) if !s.is(t)))
+                    .map(|s| zones.resolve_shape(kind, z, s).placed(&m))
+                    .collect::<Vec<_>>()
+            })
             .collect()
     }
 
@@ -361,15 +402,24 @@ impl World {
         let centre = a.and_then(|a| {
             let actor = &self.actors[a];
             let zones = actor.zones.as_ref()?;
-            let (_, shapes) = zones.on(kind).find(|(_, shapes)| shapes.iter().any(|s| s.is(mask)))?;
-            Some(shapes.first()?.centre() * actor.scale)
+            let (z, shapes) = zones.on(kind).find(|(_, shapes)| shapes.iter().any(|s| s.is(mask)))?;
+            let shape = zones.resolve_shape(kind, z, shapes.first()?);
+            Some(shape.centre() * actor.scale)
         });
         Some(Value::Vector(centre.unwrap_or(Vec3::ZERO)))
     }
 
     pub(crate) fn zone_procedure(&mut self, name: &str, args: &[Value], me: ActorId) -> bool {
         if name == "FixePositionZDE" {
-            // Overrides ZDE shape center in character-local space (rare: 1 caller across all levels).
+            // `FixePositionZDE(actor, zone_1based, local_pos)` — moves ZDE zone
+            // `zone_1based - 1` to `local_pos` in `actor`'s frame (used by Reflux
+            // in `Knaar_60` and `Tower_40`).
+            let target = args.first().and_then(|v| self.actor_of_value(v)).unwrap_or(me);
+            let n = args.get(1).map_or(0, |v| v.int());
+            let pos = args.get(2).map_or(Vec3::ZERO, Value::vector);
+            if let (Some(zones), true) = (self.actors[target].zones.as_mut(), n >= 1) {
+                zones.set_zde_position(n as usize - 1, pos);
+            }
             return true;
         }
         let Some(rest) = name.strip_prefix("ForceActivation").map(|k| (k, 1)).or_else(|| name.strip_prefix("ForceDesactivation").map(|k| (k, 2))).or_else(|| name.strip_prefix("LibereActivation").map(|k| (k, 0))) else {

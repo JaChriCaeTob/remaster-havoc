@@ -139,6 +139,21 @@ pub struct MagicBurst {
     pub seed: f32,
 }
 
+/// An expanding or converging 3D electric shockwave ring (Reflux's Awakening
+/// `LaunchAGO(10017)` scepter/arena rings, `10031` lightning ground impact
+/// shockwaves, `10018` shield deflection ripples, and `ALW_mRefluxProj_I1`
+/// sky-strike floor telegraphs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightningRing {
+    pub position: Vec3,
+    pub start_radius: f32,
+    pub end_radius: f32,
+    pub age: f32,
+    pub duration: f32,
+    pub color: [f32; 3],
+    pub seed: f32,
+}
+
 /// A 2D HUD sprite launched via `LaunchAGO(125, min_pct, max_pct_alpha, mat, slot)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HudSprite {
@@ -200,6 +215,8 @@ pub struct Effects {
     pub beams: Vec<BeamEffect>,
     /// Expanding 3D volumetric Teensie conjuration bursts (`LaunchAGO(3500)`).
     pub magic_bursts: Vec<MagicBurst>,
+    /// Expanding/converging 3D electric shockwave rings (Reflux lightning & shields).
+    pub lightning_rings: Vec<LightningRing>,
     /// Elapsed effect animation time in seconds (drives beam UV scroll & pulse).
     pub elapsed: f32,
     /// Floating 3D world-space score popups (`LaunchAGO(10027)`).
@@ -233,6 +250,7 @@ impl Default for Effects {
             particles: Vec::new(),
             beams: Vec::new(),
             magic_bursts: Vec::new(),
+            lightning_rings: Vec::new(),
             elapsed: 0.0,
             score_popups: Vec::new(),
             hud_sprites: Vec::new(),
@@ -654,6 +672,169 @@ impl Effects {
                 self.screen_fade_target = if to_black { 1.0 } else { 0.0 };
                 self.screen_fade_speed = 1.0 / value.max(0.05);
             }
+            return true;
+        }
+
+        // Reflux sky-to-ground lightning strike (`LaunchAGO(10031, ground + (0,0,h), vec(8,0.2,0.3), mat, h)`
+        // from `ALW_mRefluxProj_I1.rule[4]`): spawns a dramatic forked sky-to-ground
+        // 3D lightning column, twin discharge arc, expanding ground shockwave ring,
+        // and crackling impact sparks.
+        if kind == 10031 {
+            let handle = self.alloc_handle();
+            let height = value.abs().clamp(8.0, 45.0);
+            let ground = position - Vec3::Z * height;
+            let sky = position + Vec3::Z * 4.5;
+            if self.beams.len() >= 96 {
+                self.beams.remove(0);
+            }
+            self.beams.push(BeamEffect {
+                handle,
+                kind: 10031,
+                start: sky,
+                end: ground,
+                material,
+                width: 0.68,
+                ttl: 0.36,
+                age: 0.0,
+            });
+            // Expanding high-voltage crater shockwave ring at ground impact.
+            if self.lightning_rings.len() >= 32 {
+                self.lightning_rings.remove(0);
+            }
+            let seed = self.elapsed.to_bits() as f32 * 0.0001 + position.x * 0.37 + position.y * 0.71;
+            self.lightning_rings.push(LightningRing {
+                position: ground + Vec3::Z * 0.25,
+                start_radius: 0.45,
+                end_radius: 4.2,
+                age: 0.0,
+                duration: 0.42,
+                color: [0.55, 0.86, 1.0],
+                seed,
+            });
+            // Radial upward electric spark spray from the strike impact point.
+            let base_seed = (handle as u32).wrapping_mul(2_654_435_761)
+                ^ ground.x.to_bits().wrapping_mul(2_246_822_519)
+                ^ ground.y.to_bits().wrapping_mul(3_266_489_917);
+            for k in 0..8u32 {
+                let s = base_seed.wrapping_add(k.wrapping_mul(1_013_904_223));
+                let f0 = ((s & 0xffff) as f32) / 65535.0;
+                let f1 = (((s >> 16) & 0xffff) as f32) / 65535.0;
+                let az = (k as f32 / 8.0) * std::f32::consts::TAU + (f0 - 0.5) * 0.4;
+                let spd = 3.2 + f1 * 4.8;
+                let vel = Vec3::new(az.cos() * spd, az.sin() * spd, 2.5 + f0 * 4.5);
+                if self.particles.len() >= 256 {
+                    self.particles.remove(0);
+                }
+                let sh = self.alloc_handle();
+                self.particles.push(ParticleEffect {
+                    handle: sh,
+                    kind: 10998,
+                    position: ground + Vec3::new(az.cos() * 0.35, az.sin() * 0.35, 0.35),
+                    velocity: vel,
+                    material: self.lockjaw_spark_mat.or(material),
+                    size: 0.22 + f1 * 0.16,
+                    color: if k % 2 == 0 { [0.95, 0.98, 1.0, 0.98] } else { [0.48, 0.78, 1.0, 0.95] },
+                    age: 0.0,
+                    total_age: 0.0,
+                    lifetime: 0.28 + f0 * 0.22,
+                    persistent: false,
+                });
+            }
+            self.last_handle = handle;
+            return true;
+        }
+
+        // Reflux Phase 3 Leptys mega lightning beam (`LaunchAGO(10032, start, sighting * 50, mat, 2.0)`):
+        // channels a huge 50-unit crackling 3D lightning conduit along `direction`.
+        if kind == 10032 {
+            let len = direction.length();
+            if len < 0.25 {
+                self.alloc_handle();
+                return true;
+            }
+            let end = position + direction;
+            let width = (value.abs().clamp(0.8, 4.0) * 0.42).clamp(0.50, 1.45);
+            if let Some(existing) = self.beams.iter_mut().find(|b| b.kind == 10032 && b.start.distance_squared(position) < 25.0) {
+                existing.start = position;
+                existing.end = end;
+                existing.width = width;
+                existing.ttl = 0.22;
+                if material.is_some() {
+                    existing.material = material;
+                }
+                self.last_handle = existing.handle;
+                return true;
+            }
+            let handle = self.alloc_handle();
+            if self.beams.len() >= 96 {
+                self.beams.remove(0);
+            }
+            self.beams.push(BeamEffect {
+                handle,
+                kind: 10032,
+                start: position,
+                end,
+                material,
+                width,
+                ttl: 0.22,
+                age: 0.0,
+            });
+            if self.lightning_rings.len() >= 32 {
+                self.lightning_rings.remove(0);
+            }
+            self.lightning_rings.push(LightningRing {
+                position,
+                start_radius: 0.8,
+                end_radius: 4.5,
+                age: 0.0,
+                duration: 0.34,
+                color: [0.68, 0.56, 1.0],
+                seed: handle as f32 * 1.19,
+            });
+            return true;
+        }
+
+        // Electric shield deflection burst (`LaunchAGO(10018, hit_pos, vec(0.5,0.2,3), mat, 0)`
+        // from `YAM_mRefBlob` & `YAM_mRefluxTow40`): crackling sparks & surface arcs!
+        if kind == 10018 {
+            let handle = self.alloc_handle();
+            let base_seed = (handle as u32).wrapping_mul(2_654_435_761)
+                ^ position.x.to_bits().wrapping_mul(2_246_822_519)
+                ^ position.y.to_bits().wrapping_mul(3_266_489_917);
+            for k in 0..3u32 {
+                let s = base_seed.wrapping_add(k.wrapping_mul(1_013_904_223));
+                let az = ((s & 0xffff) as f32 / 65535.0) * std::f32::consts::TAU;
+                let el = ((((s >> 16) & 0xffff) as f32 / 65535.0) - 0.35) * 1.6;
+                let dir = Vec3::new(az.cos() * el.cos(), az.sin() * el.cos(), el.sin()).normalize_or(Vec3::Z);
+                let len = 2.0 + (((s >> 24) & 0xff) as f32 / 255.0) * 1.6;
+                if self.beams.len() >= 96 {
+                    self.beams.remove(0);
+                }
+                let bh = if k == 0 { handle } else { self.alloc_handle() };
+                self.beams.push(BeamEffect {
+                    handle: bh,
+                    kind: 10035,
+                    start: position,
+                    end: position + dir * len,
+                    material,
+                    width: 0.24,
+                    ttl: 0.22,
+                    age: 0.0,
+                });
+            }
+            if self.lightning_rings.len() >= 32 {
+                self.lightning_rings.remove(0);
+            }
+            self.lightning_rings.push(LightningRing {
+                position,
+                start_radius: 0.35,
+                end_radius: 2.4,
+                age: 0.0,
+                duration: 0.28,
+                color: [0.58, 0.82, 1.0],
+                seed: handle as f32 * 0.83,
+            });
+            self.last_handle = handle;
             return true;
         }
 
@@ -1261,6 +1442,153 @@ impl Effects {
         }
     }
 
+    /// Emits crackling 3D electric corona whips radiating off Reflux's scepter,
+    /// crystal back, or charged fists (`YAM_mRefluxTow40` `LaunchAGO(55)`).
+    pub fn emit_reflux_corona(&mut self, position: Vec3, scale: f32, material: Option<Ptr>) {
+        // Throttle per emitter (~11 Hz) so continuous per-frame calls produce crisp
+        // dancing electric tendrils instead of flooding the pool.
+        let recent = self.beams.iter().any(|b| {
+            b.kind == 10035 && b.age < 0.085 && b.start.distance_squared(position) < 4.0
+        });
+        if recent {
+            self.alloc_handle();
+            return;
+        }
+        let first_handle = self.alloc_handle();
+        let base_seed = self.elapsed.to_bits().wrapping_mul(2_654_435_761)
+            ^ (first_handle as u32).wrapping_mul(374_761_393);
+        let reach = (scale.abs() * 0.52).clamp(1.6, 4.2);
+        for k in 0..2u32 {
+            let s = base_seed.wrapping_add(k.wrapping_mul(1_013_904_223));
+            let az = ((s & 0xffff) as f32 / 65535.0) * std::f32::consts::TAU;
+            let el = ((((s >> 16) & 0xffff) as f32 / 65535.0) - 0.30) * 1.55;
+            let dir = Vec3::new(az.cos() * el.cos(), az.sin() * el.cos(), el.sin()).normalize_or(Vec3::Z);
+            let len = reach * (0.65 + 0.50 * (((s >> 24) & 0xff) as f32 / 255.0));
+            if self.beams.len() >= 96 {
+                self.beams.remove(0);
+            }
+            let bh = if k == 0 { first_handle } else { self.alloc_handle() };
+            self.beams.push(BeamEffect {
+                handle: bh,
+                kind: 10035,
+                start: position,
+                end: position + dir * len,
+                material,
+                width: (0.18 + scale.abs() * 0.025).clamp(0.18, 0.36),
+                ttl: 0.16,
+                age: 0.0,
+            });
+        }
+        self.last_handle = first_handle;
+    }
+
+    /// Emits an expanding 3D electric shockwave ring and perimeter arcs for
+    /// Reflux's scepter channel (`rule[12]`) and Phase 3 barrier (`rule[24]`, `LaunchAGO(10017)`).
+    pub fn emit_reflux_ring(&mut self, position: Vec3, radius: f32, material: Option<Ptr>) {
+        let r = radius.abs().clamp(0.9, 30.0);
+        let min_interval = if r > 8.0 { 0.24 } else { 0.10 };
+        let recent = self.lightning_rings.iter().any(|ring| {
+            ring.age < min_interval && ring.position.distance_squared(position) < 9.0
+        });
+        if recent {
+            self.alloc_handle();
+            return;
+        }
+        let handle = self.alloc_handle();
+        if self.lightning_rings.len() >= 32 {
+            self.lightning_rings.remove(0);
+        }
+        self.lightning_rings.push(LightningRing {
+            position,
+            start_radius: (r * 0.45).max(0.5),
+            end_radius: r,
+            age: 0.0,
+            duration: if r > 8.0 { 0.55 } else { 0.30 },
+            color: if r > 8.0 { [0.68, 0.54, 1.0] } else { [0.45, 0.84, 1.0] },
+            seed: handle as f32 * 1.41,
+        });
+        // Add 2 crackling lightning arcs leaping along the energized perimeter.
+        let s = (handle as u32).wrapping_mul(2_654_435_761) ^ self.elapsed.to_bits();
+        let a0 = ((s & 0xffff) as f32 / 65535.0) * std::f32::consts::TAU;
+        let arc_r = r.min(6.5);
+        for k in 0..2u32 {
+            let ang1 = a0 + k as f32 * std::f32::consts::PI;
+            let ang2 = ang1 + 1.15;
+            let p0 = position + Vec3::new(ang1.cos() * arc_r, ang1.sin() * arc_r, 0.15);
+            let p1 = position + Vec3::new(ang2.cos() * arc_r, ang2.sin() * arc_r, -0.15);
+            if self.beams.len() >= 96 {
+                self.beams.remove(0);
+            }
+            let bh = self.alloc_handle();
+            self.beams.push(BeamEffect {
+                handle: bh,
+                kind: 10035,
+                start: p0,
+                end: p1,
+                material,
+                width: 0.24,
+                ttl: 0.15,
+                age: 0.0,
+            });
+        }
+        self.last_handle = handle;
+    }
+
+    /// Emits crackling 3D ground-hugging lightning tendrils for an active
+    /// `ALW_mRefluxProj_I1` ground lightning crawler (`Int_0 == 1`).
+    pub fn emit_reflux_ground_crawler(&mut self, position: Vec3, heading: Vec3) {
+        let recent = self.beams.iter().any(|b| {
+            b.kind == 10035 && b.age < 0.05 && b.start.distance_squared(position) < 2.5
+        });
+        if recent {
+            return;
+        }
+        let handle = self.alloc_handle();
+        let fwd = Vec3::new(heading.x, heading.y, 0.0).normalize_or(Vec3::X);
+        let side = Vec3::new(-fwd.y, fwd.x, 0.0);
+        let s = (handle as u32).wrapping_mul(2_654_435_761) ^ self.elapsed.to_bits();
+        let lat = (((s & 0xffff) as f32 / 65535.0) - 0.5) * 1.4;
+        let p0 = position - fwd * 1.1 + Vec3::Z * 0.28;
+        let p1 = position + fwd * 1.4 + side * lat + Vec3::Z * 0.42;
+        if self.beams.len() >= 96 {
+            self.beams.remove(0);
+        }
+        self.beams.push(BeamEffect {
+            handle,
+            kind: 10035,
+            start: p0,
+            end: p1,
+            material: self.lockjaw_lightning_mat,
+            width: 0.28,
+            ttl: 0.14,
+            age: 0.0,
+        });
+    }
+
+    /// Emits a converging electric target ring on the arena floor right before
+    /// an `ALW_mRefluxProj_I1` sky lightning strike (`Int_0 == 2`, `rule[4]`) hits.
+    pub fn emit_reflux_strike_telegraph(&mut self, ground_pos: Vec3) {
+        let recent = self.lightning_rings.iter().any(|ring| {
+            ring.age < 0.22 && ring.position.distance_squared(ground_pos) < 2.0
+        });
+        if recent {
+            return;
+        }
+        let handle = self.alloc_handle();
+        if self.lightning_rings.len() >= 32 {
+            self.lightning_rings.remove(0);
+        }
+        self.lightning_rings.push(LightningRing {
+            position: ground_pos + Vec3::Z * 0.20,
+            start_radius: 2.3,
+            end_radius: 0.35,
+            age: 0.0,
+            duration: 0.32,
+            color: [0.76, 0.52, 1.0],
+            seed: handle as f32 * 0.97,
+        });
+    }
+
     /// `AGO_Kill(handle)`: removes a tracked effect immediately.
     pub fn kill(&mut self, handle: i32) {
         self.particles.retain(|p| p.handle != handle);
@@ -1296,6 +1624,10 @@ impl Effects {
             burst.age += dt;
         }
         self.magic_bursts.retain(|b| b.age < b.duration);
+        for ring in &mut self.lightning_rings {
+            ring.age += dt;
+        }
+        self.lightning_rings.retain(|r| r.age < r.duration);
         if let Some(hud) = &mut self.cine_combo_hud {
             hud.flash = (hud.flash - dt).max(0.0);
             if hud.combo_active && hud.combo_fill > 0.15 {
@@ -1392,7 +1724,7 @@ impl Effects {
         // `LaunchAGO(2025)` storm lightning, `LaunchAGO(2026)` freed Teensie magic beam,
         // `LaunchAGO(10020)` LockJaw tether).
         for b in &self.beams {
-            if modern_sorcerer_3d && matches!(b.kind, 2021 | 2025 | 2026 | 10998) {
+            if modern_sorcerer_3d && matches!(b.kind, 2021 | 2025 | 2026 | 10031 | 10032 | 10035 | 10998) {
                 continue;
             }
             let delta = b.end - b.start;
@@ -1403,9 +1735,10 @@ impl Effects {
             let dir = delta / dist;
             let [perp_a, perp_b] = across(dir);
             let width = b.width.abs();
-            if b.kind == 10998 {
-                // Classic-mode LockJaw electric lightning along the chain.
-                let segs = (dist / 0.85).ceil().clamp(5.0, 18.0) as usize;
+            if matches!(b.kind, 10031 | 10032 | 10035 | 10998) {
+                // Classic-mode jagged lightning ribbons (LockJaw shock + Reflux lightning).
+                let is_big = matches!(b.kind, 10031 | 10032);
+                let segs = (dist / if is_big { 1.4 } else { 0.85 }).ceil().clamp(5.0, 22.0) as usize;
                 let tick = (self.elapsed * 22.0).floor() as u32;
                 let mut pts = Vec::with_capacity(segs + 1);
                 for i in 0..=segs {
@@ -1414,12 +1747,20 @@ impl Effects {
                     if i > 0 && i < segs {
                         let env = (frac * std::f32::consts::PI).sin();
                         let s = tick.wrapping_mul(73_856_093) ^ (i as u32).wrapping_mul(19_349_663) ^ (b.handle as u32);
-                        let jx = (((s & 0xffff) as f32 / 65535.0) - 0.5) * 0.65 * env;
-                        let jy = ((((s >> 16) & 0xffff) as f32 / 65535.0) - 0.5) * 0.65 * env;
+                        let amp = if is_big { 1.35 } else { 0.65 };
+                        let jx = (((s & 0xffff) as f32 / 65535.0) - 0.5) * amp * env;
+                        let jy = ((((s >> 16) & 0xffff) as f32 / 65535.0) - 0.5) * amp * env;
                         p += perp_a * jx + perp_b * jy;
                     }
                     pts.push(p);
                 }
+                let fade = (b.ttl / 0.14).clamp(0.25, 1.0);
+                let col = match b.kind {
+                    10031 => [0.72, 0.90, 1.0, 0.98 * fade],
+                    10032 => [0.78, 0.72, 1.0, 0.98 * fade],
+                    10035 => [0.62, 0.84, 1.0, 0.92 * fade],
+                    _ => [0.55, 0.94, 1.0, 0.95],
+                };
                 for i in 0..segs {
                     let mid = (pts[i] + pts[i + 1]) * 0.5;
                     let half = (pts[i + 1] - pts[i]) * 0.56;
@@ -1429,7 +1770,7 @@ impl Effects {
                         position: mid,
                         size: width.max(0.24),
                         axes: [half, perp_a],
-                        color: [0.55, 0.94, 1.0, 0.95],
+                        color: col,
                         uv: FULL_UV,
                     });
                 }
@@ -2092,5 +2433,38 @@ mod tests {
         // Classic mode draws segmented zigzag lightning beams; Modern mode upgrades them in `teensie_magic`.
         assert!(e.sprites_with_options(false).iter().any(|s| s.look == TrailLook::Beam));
         assert!(e.sprites_with_options(true).iter().all(|s| s.look != TrailLook::Beam));
+    }
+
+    #[test]
+    fn reflux_lightning_10031_10032_10018_corona_and_rings_emit_3d_effects() {
+        let mut e = Effects::default();
+        // Sky-to-ground lightning strike (`ALW_mRefluxProj_I1.rule[4]`): bolt from +20z down to ground + crater ring + sparks.
+        assert!(e.launch(10031, Vec3::new(10.0, -5.0, -6.8), Vec3::new(8.0, 0.2, 0.3), None, 20.0));
+        assert!(e.beams.iter().any(|b| b.kind == 10031 && b.start.z > -5.0 && b.end.z < -25.0 && (b.start.z - b.end.z) > 20.0));
+        assert_eq!(e.lightning_rings.len(), 1);
+        assert!(e.particles.len() >= 8);
+
+        // Phase 3 50-unit Leptys mega lightning beam (`YAM_mRefluxTow40.rule[25]`).
+        assert!(e.launch(10032, Vec3::new(18.0, -14.0, 12.0), Vec3::new(50.0, 0.0, 0.0), None, 2.0));
+        assert!(e.beams.iter().any(|b| b.kind == 10032 && b.start.distance(b.end) > 45.0));
+
+        // Shield deflection sparks (`10018`), scepter corona whips, scepter ring, and ground crawler.
+        assert!(e.launch(10018, Vec3::new(12.0, -14.0, -22.0), Vec3::new(0.5, 0.2, 3.0), None, 0.0));
+        e.emit_reflux_corona(Vec3::new(18.0, -14.0, -14.0), 3.5, None);
+        e.emit_reflux_ring(Vec3::new(18.0, -14.0, -18.0), 3.0, None);
+        e.emit_reflux_ground_crawler(Vec3::new(10.0, -14.0, -26.0), Vec3::NEG_X);
+        e.emit_reflux_strike_telegraph(Vec3::new(6.0, -10.0, -26.8));
+        assert!(e.beams.iter().any(|b| b.kind == 10035));
+        assert!(e.lightning_rings.len() >= 4);
+
+        // Classic mode draws zigzag beams; Modern mode suppresses legacy beams for 3D volumetric tubes.
+        assert!(e.sprites_with_options(false).iter().any(|s| s.look == TrailLook::Beam));
+        assert!(e.sprites_with_options(true).iter().all(|s| s.look != TrailLook::Beam));
+        // Everything expires cleanly over 1 second.
+        for _ in 0..60 {
+            e.update(1.0 / 60.0);
+        }
+        assert!(e.beams.is_empty());
+        assert!(e.lightning_rings.is_empty());
     }
 }

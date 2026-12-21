@@ -113,6 +113,11 @@ impl World {
         let can_ohk_target = self.cheats.one_hit_kill
             && !self.is_player_or_global(me)
             && !self.is_system_actor(me);
+        let is_reflux_boss = self.actors[me].model.as_deref().is_some_and(|md| {
+            md.eq_ignore_ascii_case("YAM_mRefluxTow40")
+                || md.eq_ignore_ascii_case("YAM_GenLockTow40")
+        });
+        let ohk_damage = if is_reflux_boss { 1000.0 } else { 255.0 };
         match name {
             "SetColliderType" => {
                 let kind = arg(1).int();
@@ -135,7 +140,7 @@ impl World {
                         // attacks so melee kicks and punches one-hit kill while preserving
                         // elemental attack types in slot 0 and never boosting enemy-on-enemy hits.
                         if can_ohk_target && from_player && m.kind == 0 && i == 1 && value > 0.0 {
-                            value = value.max(255.0);
+                            value = value.max(ohk_damage);
                         }
                         m.reals[i] = value;
                     }
@@ -160,7 +165,7 @@ impl World {
                             let from_player = caller_is_player || who_is_player;
                             set_from_player = Some(from_player);
                             if can_ohk_target && from_player && m.reals[1] > 0.0 {
-                                m.reals[1] = m.reals[1].max(255.0);
+                                m.reals[1] = m.reals[1].max(ohk_damage);
                             }
                         }
                     }

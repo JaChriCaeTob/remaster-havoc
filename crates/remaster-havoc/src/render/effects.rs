@@ -293,6 +293,7 @@ pub fn sorcerer_bubbles(
 pub fn teensie_magic(
     beams: &[BeamEffect],
     bursts: &[MagicBurst],
+    lightning_rings: &[r3_sim::LightningRing],
     elapsed: f32,
     magic_material: usize,
     vertices: &mut Vec<Vertex>,
@@ -402,16 +403,22 @@ pub fn teensie_magic(
     }
 
     // 1. Active freed-Teensie casting beams (`2026`), Ghost-summoned storm
-    //    lightning bolts (`2025`), and LockJaw electric shock bolts (`10998`):
+    //    lightning bolts (`2025`), Reflux's Awakening sky lightning strikes
+    //    (`10031`), Phase 3 Leptys mega-beam (`10032`), crackling scepter/shield/
+    //    crawler electric arcs (`10035`), and LockJaw electric shock bolts (`10998`):
     //    crackling 3D forked lightning conduit; `2026` also wraps counter-
     //    spiralling arcane energy ribbons + target halo rings; `10998` wraps
     //    crackling high-voltage arcs directly around the shocked enemy.
     for b in beams {
-        if !matches!(b.kind, 2025 | 2026 | 10998) {
+        if !matches!(b.kind, 2025 | 2026 | 10031 | 10032 | 10035 | 10998) {
             continue;
         }
         let is_storm = b.kind == 2025;
         let is_lockjaw = b.kind == 10998;
+        let is_reflux_strike = b.kind == 10031;
+        let is_reflux_beam = b.kind == 10032;
+        let is_reflux_arc = b.kind == 10035;
+        let is_reflux = is_reflux_strike || is_reflux_beam || is_reflux_arc;
         let delta = b.end - b.start;
         let dist = delta.length();
         if dist < 0.08 {
@@ -423,6 +430,13 @@ pub fn teensie_magic(
         let perp_b = dir.cross(perp_a).normalize_or(Vec3::Y);
         let ramp = if is_lockjaw {
             1.0
+        } else if is_reflux_strike {
+            // Blinding instant flash at strike impact, crackling down cleanly over `ttl`.
+            (b.ttl / 0.16).clamp(0.18, 1.0)
+        } else if is_reflux_beam {
+            (b.ttl / 0.12).clamp(0.35, 1.0)
+        } else if is_reflux_arc {
+            (b.ttl / 0.10).clamp(0.20, 1.0)
         } else if is_storm {
             (b.age / 0.06).clamp(0.65, 1.0)
         } else {
@@ -431,15 +445,33 @@ pub fn teensie_magic(
         let phase = b.handle as f32 * 1.37;
 
         // Snappy stepped seed gives authentic electric crackle without chaotic flicker.
-        let tick = (elapsed * if is_lockjaw { 28.0 } else if is_storm { 24.0 } else { 18.0 }).floor() as u32;
-        let segs = if is_lockjaw {
+        let tick = (elapsed
+            * if is_lockjaw || is_reflux_arc {
+                28.0
+            } else if is_storm || is_reflux_strike || is_reflux_beam {
+                24.0
+            } else {
+                18.0
+            })
+            .floor() as u32;
+        let segs = if is_reflux_strike || is_reflux_beam {
+            (dist / 1.15).ceil().clamp(12.0, 32.0) as usize
+        } else if is_reflux_arc {
+            (dist / 0.42).ceil().clamp(6.0, 14.0) as usize
+        } else if is_lockjaw {
             (dist / 0.48).ceil().clamp(8.0, 26.0) as usize
         } else if is_storm {
             (dist / 0.85).ceil().clamp(10.0, 28.0) as usize
         } else {
             (dist / 0.55).ceil().clamp(8.0, 22.0) as usize
         };
-        let jag_amp = if is_lockjaw {
+        let jag_amp = if is_reflux_strike {
+            (dist * 0.095).clamp(0.65, 2.15)
+        } else if is_reflux_beam {
+            (dist * 0.055).clamp(0.55, 1.85)
+        } else if is_reflux_arc {
+            (dist * 0.14).clamp(0.16, 0.58)
+        } else if is_lockjaw {
             (dist * 0.065).clamp(0.16, 0.42)
         } else if is_storm {
             (dist * 0.085).clamp(0.32, 1.15) * ramp
@@ -463,19 +495,42 @@ pub fn teensie_magic(
                 p += perp_a * (jx + sway) + perp_b * jy;
             }
             let pulse = 0.78 + 0.32 * (frac * 14.0 - elapsed * 22.0 + phase).sin().max(0.0);
-            let w_scale = if is_storm { 1.35 } else if is_lockjaw { 0.88 } else { 1.0 };
+            let w_scale = if is_reflux_strike {
+                2.55
+            } else if is_reflux_beam {
+                3.10
+            } else if is_reflux_arc {
+                1.05
+            } else if is_storm {
+                1.35
+            } else if is_lockjaw {
+                0.88
+            } else {
+                1.0
+            };
+            let taper = if is_reflux_arc { (1.0 - frac * 0.65).max(0.25) } else { 1.0 };
             bolt_pts.push(p);
-            core_r.push((0.036 + 0.018 * env) * pulse * ramp * w_scale);
-            sheath_r.push((0.105 + 0.055 * env) * pulse * ramp * w_scale);
+            core_r.push((0.036 + 0.018 * env) * pulse * ramp * w_scale * taper);
+            sheath_r.push((0.105 + 0.055 * env) * pulse * ramp * w_scale * taper);
         }
-        let sheath_col = if is_lockjaw {
+        let sheath_col = if is_reflux_beam {
+            [0.65, 0.38, 3.25, 0.46 * ramp]
+        } else if is_reflux_strike {
+            [0.42, 0.92, 3.40, 0.48 * ramp]
+        } else if is_reflux_arc {
+            [0.52, 0.85, 3.10, 0.42 * ramp]
+        } else if is_lockjaw {
             [0.20, 1.05, 3.15, 0.44]
         } else if is_storm {
             [0.32, 0.85, 2.75, 0.38 * ramp]
         } else {
             [0.24, 0.92, 2.35, 0.36 * ramp]
         };
-        let core_col = if is_lockjaw {
+        let core_col = if is_reflux_strike || is_reflux_beam {
+            [3.65, 3.85, 4.75, 0.99 * ramp]
+        } else if is_reflux_arc {
+            [2.95, 3.45, 4.45, 0.96 * ramp]
+        } else if is_lockjaw {
             [2.95, 3.60, 4.45, 0.99]
         } else if is_storm {
             [3.10, 3.45, 4.20, 0.98 * ramp]
@@ -486,9 +541,10 @@ pub fn teensie_magic(
         push_tube(&bolt_pts, &core_r, core_col, vertices, &mut lo, &mut hi);
 
         // Two forked jagged secondary lightning arcs + dramatic branching forks
-        for arc_idx in 0..2u32 {
-            let arc_tick = ((elapsed * if is_lockjaw { if arc_idx == 0 { 22.0 } else { 31.0 } } else if arc_idx == 0 { 14.0 } else { 21.0 }).floor() as u32).wrapping_add(arc_idx * 977);
-            let arc_segs = (segs * 3 / 4).max(6);
+        let arc_count = if is_reflux_arc { 1u32 } else { 2u32 };
+        for arc_idx in 0..arc_count {
+            let arc_tick = ((elapsed * if is_lockjaw || is_reflux_arc { if arc_idx == 0 { 22.0 } else { 31.0 } } else if arc_idx == 0 { 14.0 } else { 21.0 }).floor() as u32).wrapping_add(arc_idx * 977);
+            let arc_segs = (segs * 3 / 4).max(5);
             let mut arc_pts = Vec::with_capacity(arc_segs + 1);
             let mut arc_r = Vec::with_capacity(arc_segs + 1);
             let side_bias = if arc_idx == 0 { 1.0 } else { -1.0 };
@@ -499,15 +555,34 @@ pub fn teensie_magic(
                 if i > 0 && i < arc_segs {
                     let s = arc_tick.wrapping_mul(265_443_5761) ^ (i as u32).wrapping_mul(374_761_393) ^ (b.handle as u32);
                     let ang = frac * 5.2 * side_bias + elapsed * 5.5 * side_bias + arc_idx as f32 * 2.1;
-                    let orbit_r = if is_lockjaw { 0.19 + 0.12 * env } else { 0.28 + 0.14 * env };
+                    let orbit_r = if is_reflux_strike || is_reflux_beam {
+                        0.65 + 0.45 * env
+                    } else if is_lockjaw || is_reflux_arc {
+                        0.19 + 0.12 * env
+                    } else {
+                        0.28 + 0.14 * env
+                    };
                     let orbit = (perp_a * ang.cos() + perp_b * ang.sin()) * orbit_r * env;
                     let jit = (perp_a * (hash_f(s) - 0.5) + perp_b * (hash_f(s ^ 0x9b31_e827) - 0.5)) * (jag_amp * 1.45 * env);
                     p += orbit + jit;
                 }
                 arc_pts.push(p);
-                arc_r.push((0.022 + 0.014 * env) * ramp);
+                let aw = if is_reflux_strike || is_reflux_beam { 2.1 } else { 1.0 };
+                arc_r.push((0.022 + 0.014 * env) * ramp * aw);
             }
-            let col = if is_lockjaw {
+            let col = if is_reflux_beam {
+                if arc_idx == 0 {
+                    [1.75, 0.65, 3.75, 0.88 * ramp] // intense Leptys violet-blue
+                } else {
+                    [2.90, 3.25, 4.35, 0.82 * ramp] // white-cyan plasma core arc
+                }
+            } else if is_reflux {
+                if arc_idx == 0 {
+                    [0.72, 1.85, 3.85, 0.86 * ramp] // crackling electric azure
+                } else {
+                    [2.65, 2.95, 4.25, 0.80 * ramp] // hot white-violet fork
+                }
+            } else if is_lockjaw {
                 if arc_idx == 0 {
                     [0.55, 1.95, 3.65, 0.85] // crackling high-voltage cyan-blue
                 } else {
@@ -527,7 +602,13 @@ pub fn teensie_magic(
             push_tube(&arc_pts, &arc_r, col, vertices, &mut lo, &mut hi);
 
             // Crackling branch forks snapping off mid-bolt into thin air
-            let fork_count = if is_storm || is_lockjaw { 2 } else { 1 };
+            let fork_count = if is_reflux_strike || is_reflux_beam {
+                3
+            } else if is_storm || is_lockjaw {
+                2
+            } else {
+                1
+            };
             for fk in 0..fork_count {
                 let fork_i = ((arc_segs * (fk + 1)) / (fork_count + 1) + (arc_tick as usize % 3)).min(arc_segs - 1);
                 let fork_base = arc_pts[fork_i];
@@ -536,11 +617,55 @@ pub fn teensie_magic(
                     + perp_a * (hash_f(fs) - 0.5) * 1.7
                     + perp_b * (hash_f(fs ^ 0x1357_9bdf) - 0.5) * 1.7)
                     .normalize_or(perp_a);
-                let fork_len = (dist * if is_storm { 0.18 } else if is_lockjaw { 0.14 } else { 0.16 }).clamp(0.35, if is_storm { 2.4 } else if is_lockjaw { 1.05 } else { 1.25 });
-                let f_mid = fork_base + f_dir * (fork_len * 0.52) + perp_b * ((hash_f(fs ^ 0x2468_ace0) - 0.5) * 0.45);
+                let fork_len = if is_reflux_strike || is_reflux_beam {
+                    (dist * 0.22).clamp(1.8, 5.2)
+                } else if is_reflux_arc {
+                    (dist * 0.35).clamp(0.45, 1.4)
+                } else {
+                    (dist * if is_storm { 0.18 } else if is_lockjaw { 0.14 } else { 0.16 }).clamp(
+                        0.35,
+                        if is_storm { 2.4 } else if is_lockjaw { 1.05 } else { 1.25 },
+                    )
+                };
+                let f_mid = fork_base + f_dir * (fork_len * 0.52) + perp_b * ((hash_f(fs ^ 0x2468_ace0) - 0.5) * 0.65);
                 let f_tip = fork_base + f_dir * fork_len;
-                push_tube(&[fork_base, f_mid, f_tip], &[0.028 * ramp, 0.016 * ramp, 0.004], col, vertices, &mut lo, &mut hi);
+                let fw = if is_reflux_strike || is_reflux_beam { 1.9 } else { 1.0 };
+                push_tube(
+                    &[fork_base, f_mid, f_tip],
+                    &[0.028 * ramp * fw, 0.016 * ramp * fw, 0.004],
+                    col,
+                    vertices,
+                    &mut lo,
+                    &mut hi,
+                );
             }
+        }
+
+        if is_reflux_strike {
+            // Sizzling radial ground-strike lightning tendrils crawling out from the impact crater!
+            for g_idx in 0..5u32 {
+                let gs = tick.wrapping_mul(31_415_927) ^ g_idx.wrapping_mul(83_492_791) ^ (b.handle as u32);
+                let az = (g_idx as f32 / 5.0) * std::f32::consts::TAU + (hash_f(gs) - 0.5) * 0.55;
+                let g_dir = Vec3::new(az.cos(), az.sin(), 0.0);
+                let g_side = Vec3::new(-az.sin(), az.cos(), 0.0);
+                let g_len = 2.0 + hash_f(gs ^ 0x51a7_33c1) * 2.2;
+                let g0 = b.end + Vec3::Z * 0.28;
+                let g1 = g0 + g_dir * (g_len * 0.45) + g_side * ((hash_f(gs ^ 0x9b31_e827) - 0.5) * 0.85) + Vec3::Z * 0.35;
+                let g2 = g0 + g_dir * g_len + Vec3::Z * 0.08;
+                push_tube(
+                    &[g0, g1, g2],
+                    &[0.055 * ramp, 0.032 * ramp, 0.008],
+                    [2.45, 3.15, 4.35, 0.92 * ramp],
+                    vertices,
+                    &mut lo,
+                    &mut hi,
+                );
+            }
+            continue;
+        }
+
+        if is_reflux {
+            continue;
         }
 
         if is_lockjaw {
@@ -673,6 +798,41 @@ pub fn teensie_magic(
             };
             push_tube(&[p0, p1, p2], &[0.036 * fade, 0.022 * fade, 0.005], col, vertices, &mut lo, &mut hi);
         }
+    }
+
+    // 3. Electrified 3D shockwave & telegraph rings (`LightningRing`: Reflux's
+    //    Awakening scepter plasma rings, sky-strike crater shockwaves, floor
+    //    telegraph circles, and shield deflection ripples): crackling jagged
+    //    white-core ring + glowing electric outer halo.
+    for ring in lightning_rings {
+        let t = (ring.age / ring.duration.max(0.05)).clamp(0.0, 1.0);
+        let fade = (t / 0.10).clamp(0.0, 1.0) * (1.0 - t).powf(1.2);
+        if fade < 0.02 {
+            continue;
+        }
+        let ease = 1.0 - (1.0 - t).powi(2);
+        let r = ring.start_radius + (ring.end_radius - ring.start_radius) * ease;
+        let segs = if r > 8.0 { 36usize } else { 24usize };
+        let r_tick = (elapsed * 22.0).floor() as u32;
+        let jag = (r * 0.065).clamp(0.05, 0.45);
+        let mut pts = Vec::with_capacity(segs + 1);
+        let mut core_r = Vec::with_capacity(segs + 1);
+        let mut halo_r = Vec::with_capacity(segs + 1);
+        let tube_scale = (r * 0.035).clamp(0.035, 0.22);
+        for i in 0..=segs {
+            let idx = i % segs;
+            let ang = (idx as f32 / segs as f32) * std::f32::consts::TAU;
+            let s = r_tick.wrapping_mul(19_349_663) ^ (idx as u32).wrapping_mul(73_856_093) ^ ring.seed.to_bits();
+            let jr = (hash_f(s) - 0.5) * 2.0 * jag;
+            let jz = (hash_f(s ^ 0x51a7_33c1) - 0.5) * 1.4 * jag;
+            let (sn, cs) = ang.sin_cos();
+            pts.push(ring.position + Vec3::new(cs * (r + jr), sn * (r + jr), jz));
+            core_r.push(tube_scale * 0.55 * fade.max(0.35));
+            halo_r.push(tube_scale * 1.65 * fade.max(0.35));
+        }
+        let [cr, cg, cb] = ring.color;
+        push_tube(&pts, &halo_r, [cr * 1.9, cg * 2.1, cb * 2.8, 0.45 * fade], vertices, &mut lo, &mut hi);
+        push_tube(&pts, &core_r, [2.85, 3.35, 4.30, 0.94 * fade], vertices, &mut lo, &mut hi);
     }
 
     let end_v = vertices.len() as u32;
@@ -1290,11 +1450,53 @@ mod tests {
             duration: 1.8,
             seed: 4.2,
         }];
+        let rings = [r3_sim::LightningRing {
+            position: Vec3::new(10.0, -5.0, -26.5),
+            start_radius: 0.45,
+            end_radius: 4.2,
+            age: 0.12,
+            duration: 0.42,
+            color: [0.55, 0.86, 1.0],
+            seed: 1.5,
+        }];
+        let reflux_beams = [
+            beams[0].clone(),
+            BeamEffect {
+                handle: 22,
+                kind: 10031,
+                start: Vec3::new(10.0, -5.0, -2.0),
+                end: Vec3::new(10.0, -5.0, -26.8),
+                material: None,
+                width: 0.68,
+                ttl: 0.28,
+                age: 0.08,
+            },
+            BeamEffect {
+                handle: 23,
+                kind: 10032,
+                start: Vec3::new(18.0, -14.0, 12.0),
+                end: Vec3::new(68.0, -14.0, 12.0),
+                material: None,
+                width: 0.85,
+                ttl: 0.18,
+                age: 0.04,
+            },
+            BeamEffect {
+                handle: 24,
+                kind: 10035,
+                start: Vec3::new(18.0, -14.0, -15.0),
+                end: Vec3::new(20.5, -13.0, -13.5),
+                material: None,
+                width: 0.24,
+                ttl: 0.12,
+                age: 0.04,
+            },
+        ];
         let (mut vertices, mut draws) = (Vec::new(), Vec::new());
-        teensie_magic(&beams, &bursts, 1.4, 88, &mut vertices, &mut draws);
-        assert_eq!(draws.len(), 1, "all 3D Teensie lightning arcs, helices & rings batch into one additive HDR draw");
+        teensie_magic(&reflux_beams, &bursts, &rings, 1.4, 88, &mut vertices, &mut draws);
+        assert_eq!(draws.len(), 1, "all 3D Teensie + Reflux lightning arcs, helices & rings batch into one additive HDR draw");
         assert_eq!(draws[0].material, 88);
-        assert!(vertices.len() >= 1000, "expected dense 3D tubular lightning + helices + burst rings, got {} verts", vertices.len());
+        assert!(vertices.len() >= 4000, "expected dense 3D tubular lightning + Reflux strikes + rings, got {} verts", vertices.len());
         assert!(vertices.iter().any(|v| v.color[2] > 2.0), "lightning core must emit HDR intensity > 2.0 for bloom");
     }
 }

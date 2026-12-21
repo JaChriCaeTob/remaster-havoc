@@ -6089,6 +6089,162 @@ fn tower_30_razorfly_wall_bump_does_not_fly_out_of_bounds_and_mouse_steers_non_i
     );
 }
 
+#[test]
+fn tower_40_xowar_treadmill_and_reflux_lockjaw_shield_and_lightning() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Tower_40").expect("load Tower_40");
+    let chars = Characters::read(&level).expect("chars");
+    let ai = Arc::new(Ai::read(&level).expect("ai"));
+    let mut world = World::new(&level, ai, &chars);
+
+    // 1. Xowar secret room: `YAM_mBestXowar_I1` must face `+X` along the 28-unit
+    //    green treadmill belt (top face scrolling `-X`) and sit centered in Y.
+    let xowar = world.find("YAM_mBestXowar_I1").expect("YAM_mBestXowar_I1");
+    let xs = world.actors[xowar].sighting();
+    let xp = world.actors[xowar].position();
+    assert!(
+        xs.x > 0.99 && xs.y.abs() < 0.05,
+        "Xowar must run along +X opposite the -X treadmill belt, got sighting={xs:.2}"
+    );
+    assert!(
+        (xp.y - -94.64).abs() < 0.5,
+        "Xowar must stay centered on the treadmill belt Y=-94.64, got pos={xp:.2}"
+    );
+
+    // 2. Advance through Voyage -> Phase 1 Reflux arena.
+    let ray = world.find("Rayman").expect("Rayman");
+    let reflux = world.find("YAM_mRefluxTow40_I1").expect("Reflux");
+    let blob = world.find("YAM_mRefBlob_I2").expect("RefBlob");
+    for _ in 0..600 {
+        world.set_sound_playback_status(false, false);
+        world.step(1.0 / 60.0);
+        if world.describe(ray).contains("rule[7]") {
+            break;
+        }
+    }
+    let wp_pos = world
+        .waypoints
+        .get(&r3_data::level::memory::Ptr { file: r3_data::level::memory::FileId::Lvl, offset: 0x37b848 })
+        .expect("arena teleport waypoint")
+        .position;
+    world.actors[ray].set_position(wp_pos);
+    for _ in 0..1200 {
+        world.set_sound_playback_status(false, false);
+        world.step(1.0 / 60.0);
+        if world.describe(reflux).contains("rule[1]") && world.describe(blob).contains("rule[3]") {
+            break;
+        }
+    }
+    assert!(world.describe(reflux).contains("rule[1]"), "Reflux must enter Phase 1 rule[1]");
+    assert!(world.describe(blob).contains("rule[3]"), "Reflux shield must be active in rule[3]");
+
+    // 3. Observe Reflux's Phase 1 lightning attacks (sky strikes 10031, corona 10035, rings).
+    world.cheats.god_mode = true;
+    let mut saw_sky_bolt = false;
+    let mut saw_corona = false;
+    let mut saw_ring = false;
+    for _ in 0..240 {
+        world.set_sound_playback_status(false, false);
+        world.step(1.0 / 60.0);
+        if world.effects.beams.iter().any(|b| b.kind == 10031) {
+            saw_sky_bolt = true;
+        }
+        if world.effects.beams.iter().any(|b| b.kind == 10035) {
+            saw_corona = true;
+        }
+        if !world.effects.lightning_rings.is_empty() {
+            saw_ring = true;
+        }
+    }
+    assert!(saw_sky_bolt, "Reflux Phase 1 sky lightning strike (10031) must emit a 3D lightning beam");
+    assert!(saw_corona, "Reflux scepter/crystal must emit 3D electric corona arcs (10035)");
+    assert!(saw_ring, "Reflux lightning must emit 3D electric shockwave/telegraph rings");
+
+    // 4. Grab LockJaw (`OLI_GrapCan_Phase1_2`), lock onto `YAM_mRefBlob_I2` from 22u,
+    //    and HOLD Shoot continuously: must latch, emit 10998 LockJaw lightning, shatter
+    //    the shield (`Int_11: 18 -> 0`), and open Reflux into vulnerable `rule[4]`.
+    let grap_pos = world.actors[world.find("OLI_GrapCan_Phase1_2").expect("LockJaw can")].position();
+    world.actors[ray].set_position(grap_pos);
+    for _ in 0..90 {
+        world.set_sound_playback_status(false, false);
+        world.step(1.0 / 60.0);
+    }
+    let rpos = world.actors[reflux].position();
+    let stand = rpos + glam::Vec3::new(-22.0, 0.0, 0.2);
+    let face = (rpos - stand).normalize();
+    let y = -glam::Vec3::new(face.x, face.y, 0.0).normalize();
+    let x = y.cross(glam::Vec3::Z).normalize();
+    let mut mat = glam::Mat4::from_mat3(glam::Mat3::from_cols(x, y, glam::Vec3::Z));
+    mat.w_axis = stand.extend(1.0);
+    world.actors[ray].transform = mat;
+    world.sync_camera(stand - face * 6.0 + glam::Vec3::Z * 2.5, face);
+
+    let mut saw_lockjaw_bolt = false;
+    let mut saw_crawler = false;
+    let mut shield_dropped = false;
+    for t in 0..420 {
+        world.input = Default::default();
+        world.input.pad_buttons.insert(17); // Strafe / Lock-on
+        if t == 10 || t >= 22 {
+            // Tap Shoot at t=10 (and release) to throw LockJaw, then HOLD Shoot
+            // continuously from t=22 onward to electrocute the shield!
+            world.input.pad_buttons.insert(15);
+        }
+        world.set_sound_playback_status(false, false);
+        world.step(1.0 / 60.0);
+        if world.effects.beams.iter().any(|b| b.kind == 10998) {
+            saw_lockjaw_bolt = true;
+        }
+        if world.actors.iter().any(|a| a.active && !a.template && a.model.as_deref() == Some("YAM_mRefluxProj")) {
+            saw_crawler = true;
+        }
+        if world.describe(reflux).contains("rule[4]") {
+            shield_dropped = true;
+            break;
+        }
+    }
+    assert!(saw_lockjaw_bolt, "LockJaw latching onto Reflux shield must immediately emit 10998 electric lightning");
+    assert!(saw_crawler, "Reflux rule[12] must launch ground lightning crawlers while Rayman wears LockJaw");
+    assert!(
+        shield_dropped,
+        "Holding LockJaw at 22u must shatter Reflux's shield and open rule[4] (Reflux={}, Blob={}, Int_11={:?})",
+        world.describe(reflux),
+        world.describe(blob),
+        world.actors[blob].mind.as_ref().map(|m| &m.vars[11]),
+    );
+
+    // 5. Grab Heavy Metal Fist (`OLI_PowerCan_Phase1_1`) and punch vulnerable Reflux
+    //    with One-Hit Kill ON: must immediately transition to Phase 2 (`rule[6]`).
+    world.cheats.one_hit_kill = true;
+    let pwr_pos = world.actors[world.find("OLI_PowerCan_Phase1_1").expect("HMF can")].position();
+    world.actors[ray].set_position(pwr_pos);
+    world.input = Default::default();
+    for _ in 0..25 {
+        world.set_sound_playback_status(false, false);
+        world.step(1.0 / 60.0);
+    }
+    let punch_pos = rpos + glam::Vec3::new(-12.0, 0.0, 0.2);
+    mat.w_axis = punch_pos.extend(1.0);
+    world.actors[ray].transform = mat;
+    world.sync_camera(punch_pos - face * 6.0 + glam::Vec3::Z * 2.5, face);
+    let mut phase1_cleared = false;
+    for t in 0..120 {
+        world.input = Default::default();
+        world.input.pad_buttons.insert(17);
+        if t == 10 || t == 40 {
+            world.input.pad_buttons.insert(15);
+        }
+        world.set_sound_playback_status(false, false);
+        world.step(1.0 / 60.0);
+        if world.describe(reflux).contains("rule[6]") {
+            phase1_cleared = true;
+            break;
+        }
+    }
+    assert!(phase1_cleared, "Heavy Metal Fist punch on vulnerable Reflux must damage and clear Phase 1 (Reflux={})", world.describe(reflux));
+}
+
+
 
 
 

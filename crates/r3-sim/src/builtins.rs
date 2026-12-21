@@ -731,7 +731,14 @@ impl World {
                 // Track LockJaw electric shock materials (`YAM_Poing.macro[23]`) and
                 // emit crackling 3D electric lightning & sparks along the grappled
                 // chain whenever `Boolean_8` (active electric shock) is set.
-                let is_fist = self.actors[me].model.as_deref() == Some("YAM_Poing");
+                let model = self.actors[me].model.as_deref();
+                let is_fist = model == Some("YAM_Poing");
+                let is_reflux = model.is_some_and(|m| {
+                    m.eq_ignore_ascii_case("YAM_mRefluxTow40")
+                        || m.eq_ignore_ascii_case("LAU_mRefluxPremier")
+                        || m.eq_ignore_ascii_case("YAM_mRefBlob")
+                        || m.eq_ignore_ascii_case("YAM_mRefluxProj")
+                });
                 if is_fist {
                     if kind == 50 && pos.length_squared() < 1e-4 && dir.length_squared() < 1e-4 && mat.is_some() {
                         self.effects.lockjaw_lightning_mat = mat;
@@ -739,7 +746,18 @@ impl World {
                         self.effects.lockjaw_spark_mat = mat;
                     }
                 }
-                if !self.effects.launch(kind, pos, dir, mat, val) {
+                if is_reflux && kind == 55 && val >= 2.0 {
+                    // Reflux scepter tip, back crystal, and charged fists emit crackling
+                    // 3D volumetric electric arcs instead of spammy tiny drifting puffs.
+                    self.effects.emit_reflux_corona(pos, val, mat);
+                } else if is_reflux && kind == 10017 && dir.x >= 0.5 {
+                    // Reflux scepter energy ring (`rule[12]`) & Phase 3 barrier (`rule[24]`).
+                    self.effects.emit_reflux_ring(pos, dir.x, mat);
+                } else if is_reflux && kind == 10999 && dir.length_squared() >= 1e-4 {
+                    // `Knaar_60` `LAU_mRefluxPremier.rule[14]` scepter-to-hand lightning:
+                    // render as 3D volumetric storm lightning (`2025`), not LockJaw chains.
+                    self.effects.launch(2025, pos, dir, mat, val.abs().max(1.2));
+                } else if !self.effects.launch(kind, pos, dir, mat, val) {
                     self.missing("Procedure", "LaunchAGO (other kinds)");
                 }
                 if is_fist && kind == 10999 && dir.length_squared() >= 1e-4 {
