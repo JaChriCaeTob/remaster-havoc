@@ -264,6 +264,7 @@ pub struct Spo {
 }
 
 impl Spo {
+    pub const NO_COLLISION: u32 = 1 << 0;
     pub const INVISIBLE: u32 = 1 << 1;
 
     pub fn visible(&self) -> bool {
@@ -634,6 +635,14 @@ impl Actor {
     /// Its super object isn't hidden.
     pub fn visible(&self) -> bool {
         self.active && self.spo_flags & Spo::INVISIBLE == 0
+    }
+
+    /// True when a script parked/disabled this actor by setting both
+    /// `NO_COLLISION` (`bit 0`) and `INVISIBLE` (`bit 1`) on its SPO
+    /// (e.g. unspawned wave enemies in `Tower_20`, `Tower_10`, `Wood_50`).
+    pub fn is_parked_hidden(&self) -> bool {
+        let both = Spo::NO_COLLISION | Spo::INVISIBLE;
+        (self.spo_flags & both) == both
     }
 
     /// Turns it to look along `forward`, upright.
@@ -1404,6 +1413,31 @@ impl World {
                 spo_of_node.entry(f).or_insert(spos.len());
             }
             spos.push(Spo { node: init.node, at: init.at, world: init.world, rest: init.world, flags: init.flags, version: 0, children: Vec::new() });
+        }
+        // Sanitize corrupted `(0, 0, z)` rest-position caches in `NIK_mSpoBreakDoor`
+        // `VectorArray_14` (e.g. `Tower_10`'s `PSY_NIK_mSpoBreakDoor_ForceEND` slot 3
+        // stores `(0, 0, 22.819)` instead of `(-79.72, 0.08, 22.80)`, which warps door
+        // shard `node=306` 80u across the level into the rotating sail lift room).
+        // Clearing the corrupted entry to `Vec3::ZERO` lets `NIK_mSpoBreakDoor`'s own
+        // `if IsNullVector(...)` capture the SPO's authentic rest coordinates.
+        for actor in &mut actors {
+            if actor.model.as_deref() != Some("NIK_mSpoBreakDoor") {
+                continue;
+            }
+            let Some(mind) = actor.mind.as_mut() else { continue };
+            let spo_ptrs: [Option<Ptr>; 6] = std::array::from_fn(|k| mind.vars.get(k).and_then(Value::ptr));
+            if let Some(Value::Array(vecs)) = mind.vars.get_mut(14) {
+                for (k, ptr) in spo_ptrs.into_iter().enumerate() {
+                    let Some(p) = ptr else { continue };
+                    let Some(&si) = spo_by_at.get(&p) else { continue };
+                    let Some(slot) = vecs.get_mut(k) else { continue };
+                    let cached = slot.vector();
+                    let rest = spos[si].rest.w_axis.truncate();
+                    if cached.x.abs() < 1e-3 && cached.y.abs() < 1e-3 && rest.distance(cached) > 30.0 {
+                        *slot = Value::Vector(Vec3::ZERO);
+                    }
+                }
+            }
         }
         World {
             ai,
@@ -3306,6 +3340,23 @@ impl World {
                         }
                     }
                 }
+            }
+            // Clear any individual contact that `FixePositionPerso` just pushed
+            // this actor strictly *away from* along its surface normal (e.g.
+            // `Mic_mRazorFly.rule[1]`'s `FixePositionPerso(Me, Position + GetNormalCollideVector())`),
+            // while preserving tangent/surface-hugging snaps (ladder climbs,
+            // snowboard ground snaps) and keeping same-tick `GetNormalCollideVector()`
+            // / `GetCollidePoint()` intact during the script turn.
+            let moved_delta = self.actors[a].position() - self.actors[a].prev_transform.w_axis.truncate();
+            let report = &mut self.actors[a].motion.report;
+            if report.wall.is_some_and(|t| moved_delta.dot(t.normal) > 0.25) {
+                report.wall = None;
+            }
+            if report.ceiling.is_some_and(|t| moved_delta.dot(t.normal) > 0.25) {
+                report.ceiling = None;
+            }
+            if report.ground.is_some_and(|t| moved_delta.dot(t.normal) > 0.25) {
+                report.ground = None;
             }
             self.actors[a].motion.clear_requests();
             return;

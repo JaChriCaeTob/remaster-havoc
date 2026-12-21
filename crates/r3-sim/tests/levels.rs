@@ -5921,6 +5921,172 @@ fn tower_10_gore02_gate_locks_shut_and_bad_kart_stays_in_arena() {
         bad_behind_gate.is_none(),
         "ALW_BadKart must not escape behind the closed gore02 gate (breach={bad_behind_gate:.2?})"
     );
+
+    // 3. `PSY_NIK_mSpoBreakDoor_ForceEND` has a corrupted `(0, 0, 22.819)` entry in
+    // `VectorArray_14[3]`; `World::new` must clear it so `SPO node=306` stays at its
+    // breakable door rest position `(-79.72, 0.08, 22.80)` instead of floating in the
+    // rotating sail lift room `(0, 0, 22.82)`.
+    let door_shard = w.spos.iter().find(|s| s.node == 306).expect("Tower_10 breakdoor shard node=306");
+    let shard_pos = door_shard.world.w_axis.truncate();
+    assert!(
+        shard_pos.distance(glam::Vec3::new(-79.72, 0.08, 22.80)) < 1.0,
+        "Tower_10 breakdoor shard node=306 must stay at its door, not float at (0,0,22.8) (pos={shard_pos:.2})"
+    );
+}
+
+#[test]
+fn tower_20_parked_hidden_hoodstormers_are_untargetable_and_unhittable_until_spawned() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Tower_20").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai.clone(), &chars);
+
+    // Skip intro cutscene until Rayman enters normal play (`rule[1]`, !cinemascope).
+    for tick in 0..240 {
+        if tick == 10 { w.input.keys.insert(28); } else { w.input.keys.remove(&28); }
+        w.step(1.0 / 60.0);
+        if !w.cinemascope && tick > 20 {
+            break;
+        }
+    }
+
+    let ray = w.main_actor.unwrap();
+    let i1 = w.find("PSY_NIN_m_NewStic_I1").unwrap();
+    let i4 = w.find("PSY_NIN_m_NewStic_I4").unwrap();
+    assert!(!w.actors[i1].visible() && w.actors[i1].is_parked_hidden(), "I1 must start parked hidden");
+    assert!(!w.actors[i4].visible() && w.actors[i4].is_parked_hidden(), "I4 must start parked hidden");
+
+    // Stand right next to parked hidden `I1` on the circular pillar, hold Lock-On (Strafe),
+    // and fire punches directly at it: Rayman must NOT lock onto invisible parked enemies,
+    // punches must NOT wake their AI or spawn Black Lums while hidden.
+    let pil = glam::Vec3::new(1.2, 1.3, -275.8);
+    let to_i1 = (w.actors[i1].position() - pil).normalize();
+    w.actors[ray].transform = glam::Mat4::from_translation(pil);
+    w.actors[ray].face(to_i1);
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    w.actors[ray].speed = glam::Vec3::ZERO;
+    w.cheats.one_hit_kill = true;
+    w.input.keys.insert(157);
+    w.input.pad_buttons.insert(17);
+
+    let mut locked_hidden = None;
+    for tick in 0..90 {
+        if tick == 20 {
+            w.input.keys.insert(57);
+            w.input.pad_buttons.insert(15);
+        } else if tick == 24 {
+            w.input.keys.remove(&57);
+            w.input.pad_buttons.remove(&15);
+        }
+        w.step(1.0 / 60.0);
+        if let Some(m) = w.actors[ray].mind.as_ref() {
+            for &slot in &[147usize, 152] {
+                if let Some(p) = m.vars.get(slot).and_then(|v| v.ptr()) {
+                    if let Some(t) = w.actors.iter().find(|a| a.data == p) {
+                        if !t.visible() {
+                            locked_hidden = Some(t.name.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        locked_hidden.is_none(),
+        "Rayman must not lock onto parked invisible Hoodstormers (locked={locked_hidden:?})"
+    );
+    assert!(
+        w.actors[i1].active && w.actors[i1].is_parked_hidden() && w.actors[i1].custom_bits & (1 << 16) != 0,
+        "Punching toward parked hidden I1 must not wake or damage it"
+    );
+    let dark_lums = w.actors.iter().filter(|a| a.active && !a.template && a.model.as_deref() == Some("ODA_mDarkLum")).count();
+    assert_eq!(dark_lums, 0, "Attacking near parked hidden Hoodstormers must not spawn Black Lums");
+
+    // Once `Leveltower_20` legitimately unhides wave 1 (`I1` & `I2`), `I1` becomes visible
+    // and lockable, while wave 2 (`I4`) remains parked and untargetable.
+    let world_i = w.find("World").unwrap();
+    if let Some(m) = w.actors[world_i].mind.as_mut() {
+        m.vars[2] = r3_sim::Value::Int(3);
+    }
+    let pwr = w.find("PSY_YAM_mPowerz_helicotoplate").unwrap();
+    w.actors[pwr].custom_bits |= 1u64 << 32;
+    for _ in 0..10 {
+        w.step(1.0 / 60.0);
+    }
+    assert!(w.actors[i1].visible() && !w.actors[i1].is_parked_hidden(), "Wave 1 I1 must become visible when spawned");
+    assert!(!w.actors[i4].visible() && w.actors[i4].is_parked_hidden(), "Wave 2 I4 must remain parked hidden");
+}
+
+#[test]
+fn tower_30_razorfly_wall_bump_does_not_fly_out_of_bounds_and_mouse_steers_non_inverted() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Tower_30").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai.clone(), &chars);
+
+    let rf = w.find("Mic_RazorFly").unwrap();
+    for _ in 0..1800 {
+        w.step(1.0 / 60.0);
+        if w.razorfly_mode() == Some(r3_sim::RazorFlyMode::Flight) {
+            break;
+        }
+    }
+    assert_eq!(
+        w.razorfly_mode(),
+        Some(r3_sim::RazorFlyMode::Flight),
+        "Mic_RazorFly must enter Flight mode after Tower_30 intro cutscenes"
+    );
+
+    // 1. Non-inverted mouse steering + Space (Jump) acceleration:
+    // orient horizontally along +Y, steer mouse up (dy < 0) -> pitches UP (+Z),
+    // steer mouse right (dx > 0) -> turns RIGHT (+X), hold Space (key 46 / pad 14) -> accelerates.
+    w.actors[rf].face(glam::Vec3::Y);
+    w.actors[rf].prev_transform = w.actors[rf].transform;
+    assert!(w.steer_razorfly(0.0, -100.0, 1.0 / 60.0));
+    assert!(
+        w.actors[rf].sighting().z > 0.20,
+        "Mouse up (dy < 0) must pitch Mic_RazorFly UP (non-inverted), got sighting={:.2?}",
+        w.actors[rf].sighting()
+    );
+    w.actors[rf].face(glam::Vec3::Y);
+    assert!(w.steer_razorfly(100.0, 0.0, 1.0 / 60.0));
+    assert!(
+        w.actors[rf].sighting().x > 0.20,
+        "Mouse right (dx > 0) must turn Mic_RazorFly RIGHT, got sighting={:.2?}",
+        w.actors[rf].sighting()
+    );
+
+    // 2. Fly straight into the -X tower wall holding Space (Jump):
+    // must accelerate cleanly, bounce back gently off the wall with `Vector_33` impulse,
+    // and stay strictly inside the tower (`-11.0 < x < 11.0`) instead of flying backwards
+    // out of bounds at 60 u/s.
+    w.actors[rf].face(glam::Vec3::NEG_X);
+    w.actors[rf].prev_transform = w.actors[rf].transform;
+    w.input.keys.insert(46);
+    w.input.pad_buttons.insert(14);
+    let mut peak_f26 = 0.0f32;
+    let mut saw_bounce = false;
+    let mut max_x = f32::NEG_INFINITY;
+    for _ in 0..180 {
+        w.steer_razorfly(0.0, 0.0, 1.0 / 60.0);
+        w.step(1.0 / 60.0);
+        let a = &w.actors[rf];
+        let f26 = a.mind.as_ref().and_then(|m| m.vars.get(26)).map(|v| v.float()).unwrap_or(0.0);
+        let v33 = a.mind.as_ref().and_then(|m| m.vars.get(33)).map(|v| v.vector()).unwrap_or(glam::Vec3::ZERO);
+        peak_f26 = peak_f26.max(f26);
+        if v33.x > 1.5 {
+            saw_bounce = true;
+        }
+        max_x = max_x.max(a.position().x);
+    }
+    assert!(peak_f26 > 25.0, "Holding Space (Jump) must accelerate Mic_RazorFly (peak Float_26={peak_f26:.2})");
+    assert!(saw_bounce, "Bumping the tower wall must apply a gentle outward Vector_33 bounce");
+    assert!(
+        max_x < 10.5,
+        "Mic_RazorFly must not fly backwards out of bounds after bumping a wall (max_x={max_x:.2})"
+    );
 }
 
 

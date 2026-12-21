@@ -277,7 +277,12 @@ impl World {
 
     /// Whether exchange zones of `a` and `b` touch.
     fn exchange(&self, a: ActorId, wa: Which, b: ActorId, wb: Which) -> bool {
-        if a == b || !self.actors[a].active || !self.actors[b].active {
+        if a == b
+            || !self.actors[a].active
+            || !self.actors[b].active
+            || self.actors[a].is_parked_hidden()
+            || self.actors[b].is_parked_hidden()
+        {
             return false;
         }
         let (za, zb) = (self.placed_zones(a, ZoneKind::Zde, wa), self.placed_zones(b, ZoneKind::Zde, wb));

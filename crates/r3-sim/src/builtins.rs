@@ -858,9 +858,11 @@ impl World {
                     // (> 1.5u) so post-crash/post-cutscene transitions (e.g.
                     // `Mic_mSnowSurf.rule[3]` -> `FixePositionPerso(+3u)` -> `rule[5]`)
                     // never re-trigger on a wall from before the relocation.
-                    // Preserve contacts on small snaps (<= 1.5u) used by ladder
-                    // climbs/mantles (`FixePositionPerso`) and snowboard ground
-                    // snaps (`FixePositionPersoWithInterpol`).
+                    // Smaller normal push-offs (e.g. `Mic_mRazorFly.rule[1]`'s
+                    // `FixePositionPerso(Me, Position + GetNormalCollideVector())`)
+                    // are cleared after the actor's scripts finish inside `move_actor`
+                    // so same-tick `GetNormalCollideVector()` / `GetCollidePoint()`
+                    // reads remain valid while preventing an infinite bounce loop.
                     if moved_sq > 2.25 {
                         self.actors[a].motion.report.wall = None;
                         self.actors[a].motion.report.ceiling = None;

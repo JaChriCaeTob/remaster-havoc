@@ -45,10 +45,23 @@ impl World {
     }
 
     /// Whether a character can be found at all: not the searcher, not the
-    /// one left out, in the world and with the bits.
+    /// one left out, in the world and with the requested custom bits.
+    /// Combat/interactive searches (bit 38 = lock-on, bit 46 = fist/rocket,
+    /// bit 49 = grapple, bit 51 = bounce/stomp, bit 56 = pickup, bit 62 = melee
+    /// kick) skip parked hidden+non-collidable actors (`spo = 0x3`, e.g.
+    /// unspawned wave enemies in `Tower_20`), while non-combat marker searches
+    /// (e.g. Globox finding `MIC_mGlobAccessoire` via bit 54) keep working.
     fn candidate(&self, me: ActorId, a: ActorId, mask: u64) -> bool {
+        const COMBAT_TARGET_BITS: u64 =
+            (1u64 << 37) | (1u64 << 45) | (1u64 << 48) | (1u64 << 50) | (1u64 << 55) | (1u64 << 61);
         let actor = &self.actors[a];
-        a != me && Some(a) != self.search.skip && actor.active && !actor.template && actor.custom_bits & mask == mask
+        if a == me || Some(a) == self.search.skip || !actor.active || actor.template || actor.custom_bits & mask != mask {
+            return false;
+        }
+        if mask & COMBAT_TARGET_BITS != 0 && actor.is_parked_hidden() {
+            return false;
+        }
+        true
     }
 
     /// Within the search range: a limit of about 0 is none (0x4d27ae).
@@ -85,7 +98,7 @@ impl World {
         };
         let mut best: Option<(ActorId, f32)> = None;
         for a in 0..self.actors.len() {
-            if !self.candidate(me, a, aim.mask) {
+            if !self.candidate(me, a, aim.mask) || !self.actors[a].visible() {
                 continue;
             }
             let d = self.actors[a].position() - from;

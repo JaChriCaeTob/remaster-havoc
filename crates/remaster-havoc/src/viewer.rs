@@ -1352,6 +1352,7 @@ impl LevelView {
         };
         let is_scripted = scene.world().is_some_and(|w| w.is_camera_scripted());
         let is_shock_rocket = scene.world().is_some_and(|w| w.shock_rocket_actor().is_some());
+        let razorfly_mode = scene.world().and_then(|w| w.razorfly_mode());
         let can_first_person = scene.world().is_some_and(|w| w.can_first_person_look());
         let is_skippable = scene.world().is_some_and(|w| w.is_cutscene_skippable());
         let is_credits = self.name.eq_ignore_ascii_case("staff");
@@ -1395,6 +1396,14 @@ impl LevelView {
             // (zero roll, strictly non-inverted) without `YAM_Poing` double-steering.
             input.stick = [0.0, 0.0];
             input.world_stick = Vec3::ZERO;
+        } else if let Some(rf_mode) = razorfly_mode {
+            // Let `steer_razorfly` drive Upper Spire (`Tower_30`) flight & turret
+            // aiming with crisp non-inverted mouse/stick control without
+            // `Mic_mRazorFly`'s inverted pitch & roll-coupled turning fighting it.
+            let sy = (keys.move_axis[1] + pad.right_stick[1]).clamp(-1.0, 1.0);
+            let skim_takeoff = rf_mode == r3_sim::RazorFlyMode::Skim && (mouse_dy < -6.0 || sy > 0.35);
+            input.stick = [0.0, if skim_takeoff { 1.0 } else { 0.0 }];
+            input.world_stick = Vec3::ZERO;
         }
         if is_credits && (keys.confirm || keys.jump) {
             // `staff` checks `JustPressedBut(Button_Start)` (Pad 0 btn 23) to skip credits to `endgame`.
@@ -1414,6 +1423,16 @@ impl LevelView {
             let rocket_dx = mouse_dx + sx * 790.0 * sens * dt;
             let rocket_dy = mouse_dy - sy * 625.0 * sens * dt;
             world.steer_shock_rocket(rocket_dx, rocket_dy);
+        } else if razorfly_mode.is_some() {
+            // Direct non-inverted steering for `Tower_30`'s Armaguiddon (`Mic_mRazorFly`):
+            // mouse or stick/WASD steers (left/right/up/down, no inversion), Space (Jump)
+            // or LMB (Fire) accelerates in flight and fires in turret sections.
+            let sx = (keys.move_axis[0] + pad.right_stick[0]).clamp(-1.0, 1.0);
+            let sy = (keys.move_axis[1] + pad.right_stick[1]).clamp(-1.0, 1.0);
+            let sens = settings.controller.camera_sensitivity.clamp(0.4, 2.2);
+            let rf_dx = mouse_dx + sx * 790.0 * sens * dt;
+            let rf_dy = mouse_dy - sy * 625.0 * sens * dt;
+            world.steer_razorfly(rf_dx, rf_dy, dt);
         } else if (rmb_down || pad.strafe) && !now_fp && !is_scripted && world.lock_target_position().is_none() {
             // Holding RMB or R1/R2 (Strafe/Lock-on) without a target orients Rayman
             // along the camera's horizontal aim so navigating narrow ledges is effortless.
@@ -1622,6 +1641,13 @@ impl LevelView {
                     } else {
                         "Shock Rocket · Stick steer · X Fire / Hold Boost · Start Pause"
                     }
+                } else if let Some(rf_mode) = razorfly_mode {
+                    match (rf_mode, ps) {
+                        (r3_sim::RazorFlyMode::Turret, true) => "Armaguiddon Turret · Stick aim · Hold Cross / Square Shoot · Options Pause",
+                        (r3_sim::RazorFlyMode::Turret, false) => "Armaguiddon Turret · Stick aim · Hold A / X Shoot · Start Pause",
+                        (_, true) => "Armaguiddon · Stick steer · Hold Cross Accelerate · Options Pause",
+                        (_, false) => "Armaguiddon · Stick steer · Hold A Accelerate · Start Pause",
+                    }
                 } else if now_fp {
                     if ps {
                         "Look Mode · Stick look · R1/R2 Zoom in · L1/L2 Zoom out · Triangle/Circle Exit"
@@ -1637,6 +1663,12 @@ impl LevelView {
                 "End Credits · Enter or Space to finish · Esc pause"
             } else if is_shock_rocket {
                 "Shock Rocket · Mouse / WASD steer · LMB fire / hold boost · F1 graphics · Esc pause"
+            } else if let Some(rf_mode) = razorfly_mode {
+                if rf_mode == r3_sim::RazorFlyMode::Turret {
+                    "Armaguiddon Turret · Mouse / WASD aim · Hold Space / LMB shoot · F1 graphics · Esc pause"
+                } else {
+                    "Armaguiddon · Mouse / WASD steer · Hold Space accelerate · F1 graphics · Esc pause"
+                }
             } else if now_fp {
                 "First-person look · Mouse look · Scroll zoom · MClick exit · F1 graphics · Esc pause"
             } else {

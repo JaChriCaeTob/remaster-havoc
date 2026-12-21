@@ -28,6 +28,17 @@ pub enum ShockRocketState {
     Flying { boosting: bool },
 }
 
+/// Active playable control mode of `Tower_30`'s Armaguiddon ship (`Mic_mRazorFly`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RazorFlyMode {
+    /// Free 3D flight up and around the spire (`Mic_mRazorFly.rule[1]`).
+    Flight,
+    /// On-rails rear turret shooting sequence (`Mic_mRazorFly.rule[2]`).
+    Turret,
+    /// Skimming along a water surface (`Mic_mRazorFly.rule[5]`).
+    Skim,
+}
+
 /// One layer of camera constants (0 = persistent base, 1 = working frame).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CameraParams {
@@ -335,6 +346,135 @@ impl World {
         let mut m = Mat4::from_mat3(Mat3::from_cols(x, y, z));
         m.w_axis = actor.position().extend(1.0);
         actor.transform = m;
+        true
+    }
+
+    /// Active playable `Mic_mRazorFly` actor and mode in `Tower_30`, if any.
+    pub fn razorfly_mode(&self) -> Option<RazorFlyMode> {
+        self.razorfly_actor().map(|(_, mode)| mode)
+    }
+
+    fn razorfly_actor(&self) -> Option<(ActorId, RazorFlyMode)> {
+        if self.cinemascope || self.cine.active_camera.is_some() {
+            return None;
+        }
+        let main = self.main_actor?;
+        let actor = &self.actors[main];
+        if !actor.active
+            || actor.custom_bits & crate::world::custom_bits::NO_AI != 0
+            || !actor.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("Mic_mRazorFly"))
+        {
+            return None;
+        }
+        let rule_idx = actor
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| self.ai.behavior_ref(r))
+            .filter(|b| !b.reflex)
+            .map(|b| b.index)?;
+        let mode = match rule_idx {
+            1 => RazorFlyMode::Flight,
+            2 => RazorFlyMode::Turret,
+            5 => RazorFlyMode::Skim,
+            _ => return None,
+        };
+        Some((main, mode))
+    }
+
+    /// Steers `Tower_30`'s Armaguiddon ship (`Mic_mRazorFly`) directly from raw
+    /// mouse motion + stick/WASD (`dx` right, `dy` down — strictly non-inverted:
+    /// left = left, right = right, up = up, down = down).
+    ///
+    /// - In `Flight` (`rule[1]`): gimbal-lock-free local yaw/pitch (so climbing
+    ///   straight up the vertical chimney works smoothly) plus gentle horizon
+    ///   auto-leveling whenever flying away from vertical so the ship never rolls
+    ///   sideways or upside-down.
+    /// - In `Turret` (`rule[2]`): directly aims turret angles `Float_27` / `Float_28`
+    ///   with non-inverted mouse/stick control.
+    /// - In `Skim` (`rule[5]`): smoothly turns across the water surface.
+    pub fn steer_razorfly(&mut self, dx: f32, dy: f32, dt: f32) -> bool {
+        let Some((rf_id, mode)) = self.razorfly_actor() else {
+            return false;
+        };
+        const FLIGHT_MOUSE_SENS: f32 = 0.0024;
+        const TURRET_MOUSE_SENS: f32 = 0.085;
+        match mode {
+            RazorFlyMode::Flight => {
+                // Clear `macro@0x64ac68`'s `-1` throttle-release latch so holding
+                // Space (Jump) immediately accelerates even if held across a
+                // cutscene skip or turret transition.
+                if let Some(mind) = self.actors[rf_id].mind.as_mut() {
+                    if mind.vars.get(29).is_some_and(|v| v.int() == -1) {
+                        mind.vars[29] = Value::Int(0);
+                    }
+                }
+                let actor = &mut self.actors[rf_id];
+                let rot = actor.rotation();
+                let mut fwd = (-rot.y_axis).normalize_or(Vec3::Y);
+                let mut up = rot.z_axis.normalize_or(Vec3::Z);
+                let mut right = (-rot.x_axis).normalize_or(fwd.cross(up).normalize_or(Vec3::X));
+
+                if dx != 0.0 || dy != 0.0 {
+                    let yaw_angle = (-dx * FLIGHT_MOUSE_SENS).clamp(-0.6, 0.6);
+                    let pitch_angle = (-dy * FLIGHT_MOUSE_SENS).clamp(-0.6, 0.6);
+                    let q_yaw = glam::Quat::from_axis_angle(up, yaw_angle);
+                    fwd = (q_yaw * fwd).normalize_or(fwd);
+                    right = (q_yaw * right).normalize_or(right);
+                    let q_pitch = glam::Quat::from_axis_angle(right, pitch_angle);
+                    fwd = (q_pitch * fwd).normalize_or(fwd);
+                    up = (q_pitch * up).normalize_or(up);
+                }
+                // Gently level the horizon toward world +Z whenever not flying
+                // straight up/down the vertical chimney (`|fwd.z| < 0.96`).
+                let horiz = (1.0 - fwd.z * fwd.z).max(0.0).sqrt();
+                if horiz > 0.25 && dt > 0.0 {
+                    let world_up = (Vec3::Z - fwd * fwd.z) / horiz;
+                    let cos_r = up.dot(world_up).clamp(-1.0, 1.0);
+                    let sin_r = up.cross(world_up).dot(fwd);
+                    let roll_err = sin_r.atan2(cos_r);
+                    let level_weight = ((horiz - 0.25) / 0.50).clamp(0.0, 1.0);
+                    let step = roll_err * (1.0 - (-3.5 * level_weight * dt).exp());
+                    let q_roll = glam::Quat::from_axis_angle(fwd, step);
+                    up = (q_roll * up).normalize_or(up);
+                }
+                let y = -fwd.normalize_or(Vec3::NEG_Y);
+                let x = y.cross(up).normalize_or(Vec3::NEG_X);
+                let z = x.cross(y).normalize_or(Vec3::Z);
+                let mut m = Mat4::from_mat3(Mat3::from_cols(x, y, z));
+                m.w_axis = actor.position().extend(1.0);
+                actor.transform = m;
+            }
+            RazorFlyMode::Turret => {
+                if dx != 0.0 || dy != 0.0 {
+                    if let Some(mind) = self.actors[rf_id].mind.as_mut() {
+                        if let Some(f27) = mind.vars.get_mut(27) {
+                            let next = (f27.float() + dx * TURRET_MOUSE_SENS).clamp(-32.0, 32.0);
+                            *f27 = Value::Float(next);
+                        }
+                        if let Some(f28) = mind.vars.get_mut(28) {
+                            let next = (f28.float() + dy * TURRET_MOUSE_SENS).clamp(-32.0, 15.0);
+                            *f28 = Value::Float(next);
+                        }
+                    }
+                }
+            }
+            RazorFlyMode::Skim => {
+                if dx != 0.0 {
+                    let actor = &mut self.actors[rf_id];
+                    let yaw_angle = (-dx * FLIGHT_MOUSE_SENS).clamp(-0.6, 0.6);
+                    let q = glam::Quat::from_axis_angle(Vec3::Z, yaw_angle);
+                    let rot = actor.rotation();
+                    let fwd = (q * (-rot.y_axis)).normalize_or(Vec3::Y);
+                    let y = -fwd;
+                    let x = y.cross(Vec3::Z).normalize_or(Vec3::NEG_X);
+                    let z = x.cross(y).normalize_or(Vec3::Z);
+                    let mut m = Mat4::from_mat3(Mat3::from_cols(x, y, z));
+                    m.w_axis = actor.position().extend(1.0);
+                    actor.transform = m;
+                }
+            }
+        }
         true
     }
 
