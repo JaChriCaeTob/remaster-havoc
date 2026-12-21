@@ -133,6 +133,13 @@ impl World {
             self.turn = mind.turns as u8;
         }
         for reflex in [true, false] {
+            if !reflex && self.actors[a].mind.as_ref().is_some_and(|m| m.reflex_wait.is_some()) {
+                // While the reflex is actively frozen in a meta-action (such as
+                // `NIK_mSpoAutomaticDoor`'s `REFLEX[2]` `TIME_FrozenWait(1000)` before
+                // `KillPerso(Me)`), pause the main rule so it cannot overwrite the
+                // reflex and abort the wait/kill (e.g. re-opening `Tower_10`'s arena gate).
+                break;
+            }
             for _chain in 0..MAX_CHAINS {
                 let Some(mind) = self.actors[a].mind.as_ref() else { return };
                 let Some(b) = (if reflex { mind.reflex } else { mind.rule }) else { break };

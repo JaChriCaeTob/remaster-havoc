@@ -682,11 +682,13 @@ fn shade_lava(
     let crust_mask = 1.0 - smoothstep(0.18, 0.55, heat);
     rgb += vec3<f32>(1.35, 0.55, 0.18) * (spec + fresnel * 0.22 * crust_mask);
 
-    // Molten volcanic lava lakes stay completely opaque rock/magma — never fade
-    // translucent near submerged crates, pillars, or per-vertex blend weights.
-    // Only synthetic pouring-stream outer meniscus aprons (`is_pour_mesh`) feather
-    // premultiplied alpha `1.0 -> 0.0` smoothly onto the lava surface beneath them.
-    let lava_alpha = select(1.0, clamp(in.color.a, 0.0, 1.0), is_pour_mesh);
+    // Molten volcanic lava lakes stay completely opaque rock/magma (`water2.w == 1.0`) —
+    // never fade translucent near submerged crates or pillars. Synthetic pouring-stream
+    // outer meniscus aprons (`is_pour_mesh`) feather `in.color.a`, while per-vertex
+    // weighted lava channels (`water2.w > 1.5`, e.g. `Tower_10` `tow_waterfx.gf`
+    // `layer0_op == 1`) smoothly fade along their authored `blend_weights[0]` border strip.
+    let weighted_lava_alpha = select(1.0, smoothstep(0.0, 0.35, clamp(in.weights.x, 0.0, 1.0)), material.water2.w > 1.5);
+    let lava_alpha = select(weighted_lava_alpha, clamp(in.color.a, 0.0, 1.0), is_pour_mesh);
     let out_rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * 0.72);
     return vec4<f32>(out_rgb * lava_alpha, lava_alpha);
 }

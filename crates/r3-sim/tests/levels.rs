@@ -5833,6 +5833,96 @@ fn fact_55_moving_platform_does_not_double_carry_rayman() {
     }
 }
 
+#[test]
+fn tower_10_gore02_gate_locks_shut_and_bad_kart_stays_in_arena() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Tower_10").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai.clone(), &chars);
+
+    let ray = w.main_actor.unwrap();
+    let world_i = w.find("World").unwrap();
+    let door_i = w.find("PSY_NIK_mSpoAutomaticDoor_gore02").unwrap();
+    let kart_i = w.find("PSY_Mic_mRayKart_hrolkgore").unwrap();
+
+    // Skip level intro cutscene.
+    for tick in 0..120 {
+        if tick == 10 { w.input.keys.insert(28); } else { w.input.keys.remove(&28); }
+        w.step(1.0 / 60.0);
+    }
+
+    // 1. Trigger `World.RULE[8] -> RULE[9]` (the Hrolks arena gate opening + cutscene + closing):
+    // `PSY_NIK_mSpoAutomaticDoor_gore02` opens to z=12.50, then closes back to z=4.50 with bit 28
+    // set, waits 1s in `REFLEX[2]` `TIME_FrozenWait(1000)` without `RULE[1]` re-opening it, and
+    // kills itself so `SPO node=294` remains permanently shut at z=4.50.
+    let wm = w.actors[world_i].mind.as_ref().unwrap().model;
+    let r8 = ai.model(wm).unwrap().rules[8].at;
+    w.actors[world_i].mind.as_mut().unwrap().rule = Some(r8);
+    w.actors[ray].transform = glam::Mat4::from_translation(glam::Vec3::new(-35.4, 54.1, 0.0));
+
+    let mut saw_open = false;
+    for _ in 0..700 {
+        w.step(1.0 / 60.0);
+        let z = w.spos.iter().find(|s| s.node == 294).unwrap().world.w_axis.z;
+        if z > 12.0 {
+            saw_open = true;
+        }
+    }
+    let final_gate_z = w.spos.iter().find(|s| s.node == 294).unwrap().world.w_axis.z;
+    assert!(saw_open, "Tower_10 gore02 gate must open for the Hrolks cutscene");
+    assert!(
+        (final_gate_z - 4.50).abs() < 0.15 && !w.actors[door_i].active,
+        "Tower_10 gore02 gate must close and lock permanently at z=4.50 after cutscene (z={final_gate_z:.2}, door_active={})",
+        w.actors[door_i].active
+    );
+
+    // 2. Wake & board `PSY_Mic_mRayKart_hrolkgore` and trace `ALW_BadKart` for 60 seconds (3600 ticks):
+    // it must spawn cleanly, stay grounded on the arena floor (never rocket upward via tilted
+    // `z_axis` projection), and never escape past the closed arena gate.
+    w.actors[kart_i].spo_flags &= !3;
+    w.actors[kart_i].custom_bits &= !0x1a000;
+    w.actors[kart_i].transform = glam::Mat4::from_translation(glam::Vec3::new(-24.4, 69.8, 0.1));
+    w.actors[ray].transform = glam::Mat4::from_translation(glam::Vec3::new(-24.4, 69.8, 0.1));
+
+    let mut bad_idx = None;
+    let mut bad_min_z = f32::INFINITY;
+    let mut bad_max_z = f32::NEG_INFINITY;
+    let mut bad_behind_gate = None;
+    for tick in 0..3600 {
+        w.step(1.0 / 60.0);
+        if tick == 10 {
+            w.actors[ray].transform = glam::Mat4::from_translation(w.actors[kart_i].position());
+        }
+        if bad_idx.is_none() {
+            let bad_ptr = w.actors[kart_i]
+                .mind
+                .as_ref()
+                .and_then(|m| m.vars.get(17))
+                .and_then(|v| match *v { r3_sim::Value::Ptr(p) => p, _ => None });
+            bad_idx = bad_ptr.and_then(|p| w.actors.iter().position(|a| a.data == p));
+        }
+        if let Some(bi) = bad_idx {
+            let bp = w.actors[bi].position();
+            bad_min_z = bad_min_z.min(bp.z);
+            bad_max_z = bad_max_z.max(bp.z);
+            if bp.x > 8.0 && bp.y > 81.0 && bad_behind_gate.is_none() {
+                bad_behind_gate = Some((tick, bp));
+            }
+        }
+    }
+    let bi = bad_idx.expect("Tower_10 PSY_Mic_mRayKart_hrolkgore must spawn ALW_BadKart");
+    assert!(w.actors[bi].active && w.actors[bi].visible(), "ALW_BadKart must remain active and visible");
+    assert!(
+        bad_min_z > -1.0 && bad_max_z < 3.5,
+        "ALW_BadKart must stay on the arena floor instead of launching skyward (z={bad_min_z:.2}..{bad_max_z:.2})"
+    );
+    assert!(
+        bad_behind_gate.is_none(),
+        "ALW_BadKart must not escape behind the closed gore02 gate (breach={bad_behind_gate:.2?})"
+    );
+}
+
 
 
 

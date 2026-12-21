@@ -841,8 +841,25 @@ impl LevelSceneData {
                 let mirror_winding = inst_mat.determinant() < 0.0;
                 let corner_order = if mirror_winding { [0usize, 2, 1] } else { [0, 1, 2] };
                 let normal_mat = glam::Mat3::from_mat4(inst_mat).inverse().transpose();
+                // Skip completely transparent zero-weight cutout triangles on weighted
+                // lava sheets (`layer0_op == 1`, e.g. `Tower_10` `tower/tow_waterfx.gf`
+                // `nodes 236, 367, 369`), where artists built coarse lava quads across
+                // walls/crates/pits and painted `blend_weights[0] == 0.0` outside the channel.
+                let weighted_lava_bw = (mat_ref.layer0_op == 1 && mat_ref.water().is_some_and(|w| w.lava))
+                    .then(|| {
+                        material
+                            .and_then(|m| m.layers.first())
+                            .and_then(|l| mesh.blend_weights.get(l.blend_index as usize))
+                            .and_then(|w| w.as_ref())
+                    })
+                    .flatten();
                 let mut emitted_tris = 0usize;
                 for (t, tri) in part.triangles.iter().enumerate() {
+                    if let Some(bw) = weighted_lava_bw {
+                        if tri.iter().all(|&vi| bw[vi as usize] <= 0.01) {
+                            continue;
+                        }
+                    }
                     if check_dead_quarter_uv {
                         let cols = inst.colors.as_ref().unwrap();
                         if tri.iter().all(|&vi| cols[vi as usize][3] <= 1e-3) {
@@ -4428,7 +4445,7 @@ impl LevelScene {
                                 w.waves,
                                 if w.acid { 1.0 } else { 0.0 },
                                 if w.glacier { 2.0 } else if w.portal { 1.0 } else { 0.0 },
-                                if w.lava { 1.0 } else { 0.0 },
+                                if w.lava { if m.layer0_op == 1 { 2.0 } else { 1.0 } } else { 0.0 },
                             ],
                             None,
                         )
@@ -8198,6 +8215,26 @@ mod tests {
                 scene.cloths.iter().any(|c| c.node == 258),
                 "Tower_10 rotating sail lift cloth must record node=258 so ClothRuntime tracks its moving SPO"
             );
+            // Weighted lava channels (`nodes 236, 367, 369`, `tow_waterfx.gf`, `layer0_op == 1`)
+            // must strip all-zero `blend_weights[0]` cutout triangles so floating lava triangles
+            // never hang over crates or floor pits.
+            for &lava_node in &[236usize, 367, 369] {
+                let draws: Vec<_> = scene.draws.iter().filter(|d| d.node == lava_node).collect();
+                assert!(!draws.is_empty(), "Tower_10 must contain lava node {lava_node}");
+                for d in draws {
+                    assert_eq!(
+                        scene.materials[d.material].layer0_op, 1,
+                        "Tower_10 lava node {lava_node} must preserve layer0_op == 1 for weighted border feathering"
+                    );
+                    let verts = &scene.vertices[d.vertices.start as usize..d.vertices.end as usize];
+                    for tri in verts.chunks_exact(3) {
+                        assert!(
+                            tri.iter().any(|v| v.weights[0] > 0.01),
+                            "Tower_10 lava node {lava_node} must not emit all-zero blend-weight floating triangles"
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -359,16 +359,21 @@ impl Move<'_> {
             // nothing carries the speed over (except ballistic SHOOT projectiles)
             None if flag(mech::SHOOT) => {}
             None => {
-                // Zero non-gravity speed along the character's local XY plane
-                // while preserving its local Z (banking-normal) component. For
-                // upright characters (`z_axis == Vec3::Z`) this is identical to
-                // `v.x = 0; v.y = 0`, while for pitched actors (e.g. Teensie
-                // Highway `BEN_TonyHawk` climbing an upward rail with
-                // `ImposeSpeedY(-28)` and no `INERTIA`) it prevents the previous
-                // tick's upward tangent `v.z` from feeding back into `local_z`
-                // and launching the board into the air.
-                let z_axis = rotation.z_axis;
-                v = z_axis * v.dot(z_axis);
+                if motion.imposed.own {
+                    // For local-axis imposed motion on pitched actors (e.g. Teensie
+                    // Highway `BEN_TonyHawk` riding an upward rail with `ImposeSpeedY`
+                    // and no `INERTIA`), zero local XY while preserving local Z so
+                    // rail tangent `v.z` does not feed back into `local_z`.
+                    let z_axis = rotation.z_axis;
+                    v = z_axis * v.dot(z_axis);
+                } else {
+                    // For world-axis motion (e.g. `Mic_mBadKart` driving via
+                    // `ImposeAbsoluteSpeedXY` while banked to floor slopes), preserve
+                    // strictly world `v.z`; projecting horizontal speed onto a tilted
+                    // `z_axis` would pump horizontal speed into upward `v.z` every tick.
+                    v.x = 0.0;
+                    v.y = 0.0;
+                }
             }
         }
         // without gravity, inertia or ballistic SHOOT nothing carries vertical speed either
