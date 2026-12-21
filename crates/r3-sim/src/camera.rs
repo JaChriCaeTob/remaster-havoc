@@ -39,6 +39,19 @@ pub enum RazorFlyMode {
     Skim,
 }
 
+/// Live 3D aiming reticle data for `Tower_30`'s Armaguiddon rear turret (`Mic_mRazorFly.rule[2]`).
+#[derive(Debug, Clone, Copy)]
+pub struct TurretReticle {
+    /// World-space aim point along the turret barrel's exact firing ray.
+    pub aim_point: Vec3,
+    /// World-space barrel muzzle origin where `ALW_Tower30Shoot` spawns.
+    pub muzzle_point: Vec3,
+    /// True when an active targetable enemy shuttle lies within the shot's hit radius.
+    pub target_locked: bool,
+    /// Normalized cannon recoil bloom (`0.0..=1.0`) derived from `Mic_mRazorFly`'s `Float_26`.
+    pub recoil: f32,
+}
+
 /// One layer of camera constants (0 = persistent base, 1 = working frame).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CameraParams {
@@ -352,6 +365,73 @@ impl World {
     /// Active playable `Mic_mRazorFly` actor and mode in `Tower_30`, if any.
     pub fn razorfly_mode(&self) -> Option<RazorFlyMode> {
         self.razorfly_actor().map(|(_, mode)| mode)
+    }
+
+    /// Computes the exact 3D aiming reticle along `Mic_mRazorFly`'s rear turret
+    /// barrel (`Module(0x3d)`, direction `-Vector_32`) during `Tower_30`'s
+    /// on-rails turret sequence (`Mic_mRazorFly.rule[2]`).
+    pub fn turret_reticle(&self) -> Option<TurretReticle> {
+        let (rf_id, mode) = self.razorfly_actor()?;
+        if mode != RazorFlyMode::Turret {
+            return None;
+        }
+        let actor = &self.actors[rf_id];
+        let mind = actor.mind.as_ref()?;
+        let module_xform = self.channel_transform(rf_id, 0x3d);
+        let module_pos = module_xform.map_or(actor.position(), |m| m.w_axis.truncate());
+
+        // `Mic_mRazorFly.rule[2].script[2]` computes `Vector_32 = GetModuleSighting(Module(0x3d), 1)`
+        // and `script[3]` spawns `ALW_Tower30Shoot` at `module_pos - Vector_32 * 0.7` flying along `-Vector_32`.
+        let raw_sight = mind
+            .vars
+            .get(32)
+            .map(Value::vector)
+            .filter(|v| v.length_squared() > 1e-4)
+            .unwrap_or_else(|| {
+                module_xform.map_or(actor.sighting(), |m| -Mat3::from_mat4(m).y_axis)
+            });
+        let sight = raw_sight.normalize_or(actor.sighting());
+        let fire_dir = (-sight).normalize_or(-actor.sighting());
+        let muzzle_point = module_pos - sight * 0.7;
+
+        // `ALW_Tower30Shoot.rule[1]` checks `PersoLePlusProcheExtended(16384)` within 2.0 units
+        // over a 200 ms flight at 0.06 u/ms (12.0 units max range).
+        const TARGET_EXT_MASK: u64 = 16384u64 << 32;
+        const HIT_RADIUS: f32 = 2.0;
+        const MAX_RANGE: f32 = 14.0;
+        const DEFAULT_RANGE: f32 = 6.5;
+
+        let mut best_target_t: Option<f32> = None;
+        for (idx, a) in self.actors.iter().enumerate() {
+            if idx == rf_id || !a.active || !a.visible() || (a.custom_bits & TARGET_EXT_MASK) == 0 {
+                continue;
+            }
+            let to_enemy = a.position() - muzzle_point;
+            let along = to_enemy.dot(fire_dir);
+            if !(0.5..=MAX_RANGE).contains(&along) {
+                continue;
+            }
+            let perp = (to_enemy - fire_dir * along).length();
+            if perp <= HIT_RADIUS && best_target_t.is_none_or(|prev| along < prev) {
+                best_target_t = Some(along);
+            }
+        }
+
+        let (aim_dist, target_locked) = match best_target_t {
+            Some(t) => (t, true),
+            None => (DEFAULT_RANGE, false),
+        };
+        let recoil = mind
+            .vars
+            .get(26)
+            .map_or(0.0, |v| (v.float() / 0.5).clamp(0.0, 1.0));
+
+        Some(TurretReticle {
+            aim_point: muzzle_point + fire_dir * aim_dist,
+            muzzle_point,
+            target_locked,
+            recoil,
+        })
     }
 
     fn razorfly_actor(&self) -> Option<(ActorId, RazorFlyMode)> {
@@ -1557,5 +1637,106 @@ mod tests {
                 "transient Boolean_123=false on Wood_50 exit hill must not hijack orbit camera"
             );
         }
+    }
+
+    #[test]
+    fn tower_30_turret_reticle_tracks_aim_and_locks_shuttles() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = r3_data::level::Level::load(&dir, "Tower_30").unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+        let mut world = World::new(&level, ai, &chars);
+
+        // Advance past intro cutscene into flight (`rule[1]`).
+        for _ in 0..2400 {
+            world.set_sound_playback_status(false, false);
+            world.step(1.0 / 60.0);
+            if world.razorfly_mode() == Some(RazorFlyMode::Flight) {
+                break;
+            }
+        }
+        assert_eq!(world.razorfly_mode(), Some(RazorFlyMode::Flight));
+        assert!(world.turret_reticle().is_none(), "reticle must stay hidden during free flight");
+
+        // Switch `Mic_RazorFly` directly into its rear turret state (`RazorFly.state4`,
+        // `lvl:0x622034`) & behavior (`rule[2]`) just like `macro@lvl:0x64ac88` does.
+        let rf_id = world.main_actor.expect("Mic_RazorFly main actor");
+        let state4_ptr = r3_data::level::memory::Ptr { file: r3_data::level::memory::FileId::Lvl, offset: 0x622034 };
+        world.change_action(rf_id, Some(state4_ptr));
+        let rule2_ptr = world.actors[rf_id]
+            .mind
+            .as_ref()
+            .and_then(|m| world.ai.model(m.model))
+            .and_then(|mdl| mdl.rules.get(2))
+            .map(|b| b.at)
+            .expect("Mic_mRazorFly.rule[2]");
+        if let Some(mind) = world.actors[rf_id].mind.as_mut() {
+            let wp = mind.vars[47].clone();
+            mind.vars[23] = wp;
+            mind.vars[27] = Value::Float(0.0);
+            mind.vars[28] = Value::Float(0.0);
+            mind.rule = Some(rule2_ptr);
+        }
+        for _ in 0..8 {
+            world.step(1.0 / 60.0);
+        }
+        assert_eq!(world.razorfly_mode(), Some(RazorFlyMode::Turret));
+
+        let project = |world: &World, pt: Vec3| -> (f32, f32) {
+            let (cam_pos, cam_tgt, _) = world.camera_view().expect("StdCamer view in turret mode");
+            let up = world.camera_up();
+            let fwd = (cam_tgt - cam_pos).normalize();
+            let right = fwd.cross(up).normalize();
+            let true_up = right.cross(fwd).normalize();
+            let d = pt - cam_pos;
+            let z = d.dot(fwd).max(0.1);
+            (d.dot(right) / z, d.dot(true_up) / z)
+        };
+
+        let center_ret = world.turret_reticle().expect("reticle active in turret mode");
+        let (cx, cy) = project(&world, center_ret.aim_point);
+        assert!(cx.abs() < 0.25 && cy.abs() < 0.65, "centered turret should project on screen (got {cx:.3}, {cy:.3})");
+
+        // Steer RIGHT (`dx > 0`): reticle must move toward screen-right (+X).
+        world.steer_razorfly(160.0, 0.0, 1.0 / 60.0);
+        world.step(1.0 / 60.0);
+        let right_ret = world.turret_reticle().expect("reticle right");
+        let (rx, _) = project(&world, right_ret.aim_point);
+        assert!(rx > cx + 0.08, "steering right must move reticle right (cx={cx:.3} -> rx={rx:.3})");
+
+        // Steer UP (`dy < 0`): reticle must move toward screen-up (+Y).
+        world.steer_razorfly(-160.0, -160.0, 1.0 / 60.0);
+        world.step(1.0 / 60.0);
+        let up_ret = world.turret_reticle().expect("reticle up");
+        let (_, uy) = project(&world, up_ret.aim_point);
+        assert!(uy > cy + 0.08, "steering up must move reticle up (cy={cy:.3} -> uy={uy:.3})");
+
+        // Place an active visible enemy shuttle (extended custom bit 16384) directly on the
+        // firing ray and verify target lock activates and snaps distance to the shuttle.
+        let aim_dir = (up_ret.aim_point - up_ret.muzzle_point).normalize();
+        let shuttle_pos = up_ret.muzzle_point + aim_dir * 4.5;
+        let shuttle_idx = world
+            .actors
+            .iter()
+            .position(|a| a.name.eq_ignore_ascii_case("ALW_ShuttleTower30") || a.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("Mic_mShuttleTower30")))
+            .expect("shuttle actor slot");
+        world.actors[shuttle_idx].active = true;
+        world.actors[shuttle_idx].spo_flags = 0;
+        world.actors[shuttle_idx].custom_bits |= 16384u64 << 32;
+        world.actors[shuttle_idx].set_position(shuttle_pos);
+
+        let locked_ret = world.turret_reticle().expect("reticle locked");
+        assert!(locked_ret.target_locked, "reticle must lock onto shuttle in firing line");
+        assert!(
+            locked_ret.aim_point.distance(shuttle_pos) < 0.25,
+            "locked reticle should snap to shuttle plane (err={:.2})",
+            locked_ret.aim_point.distance(shuttle_pos),
+        );
     }
 }

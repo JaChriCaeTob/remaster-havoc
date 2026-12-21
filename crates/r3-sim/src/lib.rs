@@ -29,7 +29,7 @@ pub mod zones;
 #[cfg(test)]
 mod tests;
 
-pub use camera::{CameraParams, CameraState, RazorFlyMode, ShockRocketState};
+pub use camera::{CameraParams, CameraState, RazorFlyMode, ShockRocketState, TurretReticle};
 pub use cheap::{CheapAura, CheapCharacter, CheapList};
 pub use cine::CinePlayer;
 pub use collider::Collider;

@@ -50,6 +50,9 @@ pub fn draw(
 
     // 1. Gameplay status bars (only while playing and not in a letterboxed cutscene).
     if playing && !cinemascope {
+        if let (Some(reticle), Some(vp)) = (hud.turret_reticle, view_proj) {
+            draw_turret_reticle(painter, screen, reticle, vp);
+        }
         draw_health_bar(painter, screen, hud);
         draw_powerup_bar(painter, screen, hud);
         draw_bonus_gauge(painter, screen, hud);
@@ -619,4 +622,81 @@ fn draw_bonus_gauge(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
         let fill = Rect::from_min_max(bar_bg.min, Pos2::new(bar_bg.min.x + bar_bg.width() * ratio, bar_bg.max.y));
         painter.rect_filled(fill, CornerRadius::same(5), accent);
     }
+}
+
+/// High-contrast 3D-projected aiming reticle for Upper Spire (`Tower_30`)'s
+/// Armaguiddon rear turret (`Mic_mRazorFly.rule[2]`).
+///
+/// Tracks the gun barrel's exact world firing ray, blooms subtly with cannon
+/// recoil, and highlights when an enemy shuttle enters the shot hit radius.
+fn draw_turret_reticle(
+    painter: &egui::Painter,
+    screen: Rect,
+    reticle: r3_sim::TurretReticle,
+    view_proj: Mat4,
+) {
+    let clip = view_proj * reticle.aim_point.extend(1.0);
+    if clip.w <= 0.05 {
+        return;
+    }
+    let ndc = clip.truncate() / clip.w;
+    if ndc.z <= 0.0 || ndc.z >= 1.0 {
+        return;
+    }
+    let sx = screen.min.x + (ndc.x * 0.5 + 0.5) * screen.width();
+    let sy = screen.min.y + (0.5 - ndc.y * 0.5) * screen.height();
+    let bounds = screen.shrink(28.0);
+    let center = Pos2::new(sx.clamp(bounds.min.x, bounds.max.x), sy.clamp(bounds.min.y, bounds.max.y));
+
+    let locked = reticle.target_locked;
+    let recoil_px = reticle.recoil.clamp(0.0, 1.0) * 7.5;
+    let outer_r = (if locked { 19.0 } else { 22.0 }) + recoil_px;
+    let inner_gap = (if locked { 6.5 } else { 8.0 }) + recoil_px * 0.45;
+    let tick_len = 8.5;
+
+    let main_col = if locked {
+        Color32::from_rgb(255, 96, 72)
+    } else {
+        Color32::from_rgb(255, 214, 92)
+    };
+    let glow_col = if locked {
+        Color32::from_rgba_unmultiplied(255, 96, 72, 64)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 214, 92, 46)
+    };
+    let shadow = Color32::from_rgba_unmultiplied(10, 6, 20, 210);
+    let core_col = Color32::from_rgb(255, 252, 240);
+
+    // Soft translucent halo for instant eye tracking across bright sky & explosions.
+    painter.circle_stroke(center, outer_r, Stroke::new(5.0, glow_col));
+
+    // Crisp outer target ring with dark outline for visibility over any background.
+    painter.circle_stroke(center, outer_r, Stroke::new(3.6, shadow));
+    painter.circle_stroke(center, outer_r, Stroke::new(1.8, main_col));
+
+    // Four cardinal hairline ticks pointing inward toward the center pip.
+    let dirs = [Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(0.0, -1.0)];
+    for d in dirs {
+        let p0 = center + d * inner_gap;
+        let p1 = center + d * (inner_gap + tick_len);
+        painter.line_segment([p0, p1], Stroke::new(3.8, shadow));
+        painter.line_segment([p0, p1], Stroke::new(2.0, main_col));
+    }
+
+    // Four angled corner brackets around the outer perimeter (tighten on lock-on).
+    let br_r = outer_r + 5.5;
+    let br_arm = 6.5;
+    for (sx_sign, sy_sign) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let corner = center + Vec2::new(sx_sign * br_r * 0.72, sy_sign * br_r * 0.72);
+        let h_end = corner + Vec2::new(-sx_sign * br_arm, 0.0);
+        let v_end = corner + Vec2::new(0.0, -sy_sign * br_arm);
+        for seg in [[corner, h_end], [corner, v_end]] {
+            painter.line_segment(seg, Stroke::new(3.8, shadow));
+            painter.line_segment(seg, Stroke::new(2.0, if locked { core_col } else { main_col }));
+        }
+    }
+
+    // Center precision pip (matches the exact shot line).
+    painter.circle_filled(center, 3.6, shadow);
+    painter.circle_filled(center, 2.2, if locked { main_col } else { core_col });
 }

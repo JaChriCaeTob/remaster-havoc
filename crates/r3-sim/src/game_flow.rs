@@ -448,6 +448,8 @@ pub struct HudSnapshot {
     /// Minigame timer/progress gauge (`LaunchAGO(5606)` from `ZHT_BonusInterface`),
     /// normalized fill `0.0..=1.0` when active.
     pub bonus_gauge: Option<f32>,
+    /// Live 3D aiming reticle for `Tower_30`'s Armaguiddon rear turret (`Mic_mRazorFly.rule[2]`).
+    pub turret_reticle: Option<crate::TurretReticle>,
     pub screen_fade: f32,
 }
 
@@ -943,6 +945,7 @@ impl World {
             score_popups: self.effects.score_popups.clone(),
             cine_combo_hud: self.effects.cine_combo_hud,
             bonus_gauge: self.effects.bonus_gauge,
+            turret_reticle: self.turret_reticle(),
             screen_fade: self.effects.screen_fade,
         }
     }
