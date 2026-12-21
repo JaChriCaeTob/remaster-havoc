@@ -73,6 +73,12 @@ pub enum SoundCommand {
 /// Default 3D attenuation distances (near full-volume radius, far silence radius).
 pub const DEFAULT_ROLLOFF: (f32, f32) = (6.0, 50.0);
 
+/// Wide arena-filling 3D attenuation distances for giant bosses and their
+/// arena-wide attacks (`Tower_40` Reflux Phases 1–3, `lept_15` Final Reflux,
+/// `Wood_50` Master Kaag, `Moor_19` Céloche, `Knaar_60` Reflux 1, `Fact_55` Hrolk)
+/// whose actor origin sits 35–160 units below/away from the player.
+pub const BOSS_ROLLOFF: (f32, f32) = (55.0, 280.0);
+
 /// Sound system state tracked inside [`World`].
 #[derive(Debug, Clone)]
 pub struct SoundState {
@@ -382,6 +388,17 @@ impl SoundState {
         actor: Option<ActorId>,
         position: Option<Vec3>,
     ) -> i32 {
+        self.emit_play_with_rolloff(category, event_id, actor, position, None)
+    }
+
+    pub(crate) fn emit_play_with_rolloff(
+        &mut self,
+        category: SoundCategory,
+        event_id: u32,
+        actor: Option<ActorId>,
+        position: Option<Vec3>,
+        rolloff_override: Option<(f32, f32)>,
+    ) -> i32 {
         if !is_valid_event_id(event_id) {
             return 0;
         }
@@ -427,7 +444,8 @@ impl SoundState {
             self.active_events.insert(event_id, fallback_ttl);
             self.active_handles.insert(handle, fallback_ttl);
         }
-        let rolloff = matches!(category, SoundCategory::Sound | SoundCategory::Voice).then_some(self.rolloff);
+        let rolloff = matches!(category, SoundCategory::Sound | SoundCategory::Voice)
+            .then_some(rolloff_override.unwrap_or(self.rolloff));
         self.pending.push(SoundCommand::Play {
             handle,
             category,
@@ -564,19 +582,25 @@ impl World {
         let arg_ev = |i: usize| args.get(i).map_or(u32::MAX, event_id_of);
         let arg_i = |i: usize| args.get(i).map_or(0, |v| v.int());
         let arg_f = |i: usize| args.get(i).map_or(0.0, |v| v.float());
-        let pos = self.actors.get(me).map(|a| a.position());
+        let boss_audio = self.is_boss_audio_actor(me);
+        let pos = if self.cinemascope && boss_audio {
+            None
+        } else {
+            self.actors.get(me).map(|a| a.position())
+        };
+        let rolloff_override = boss_audio.then_some(BOSS_ROLLOFF);
 
         match name {
             // --- Playback requests ---
             "SND_SendSoundRequest" | "SND_SendSoundRequestSemaphore" => {
-                self.sound.emit_play(SoundCategory::Sound, arg_ev(0), Some(me), pos);
+                self.sound.emit_play_with_rolloff(SoundCategory::Sound, arg_ev(0), Some(me), pos, rolloff_override);
             }
             "SND_SendVoiceRequest"
             | "SND_SendVoiceRequestWithLipsChannel"
             | "SND_SendVoiceRequestWithLipsAuto"
             | "SND_SendVoiceRequestSemaphore"
             | "SND_SendVoiceRequestWithLipsChannelSemaphore" => {
-                self.sound.emit_play(SoundCategory::Voice, arg_ev(0), Some(me), pos);
+                self.sound.emit_play_with_rolloff(SoundCategory::Voice, arg_ev(0), Some(me), pos, rolloff_override);
             }
             "SND_SendMusicRequest" | "SND_SendMusicRequestSemaphore" => {
                 let ev = arg_ev(0);

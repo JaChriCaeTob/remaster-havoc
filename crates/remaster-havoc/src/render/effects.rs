@@ -294,6 +294,7 @@ pub fn teensie_magic(
     beams: &[BeamEffect],
     bursts: &[MagicBurst],
     lightning_rings: &[r3_sim::LightningRing],
+    suit_beacons: &[r3_sim::SuitBeacon],
     elapsed: f32,
     magic_material: usize,
     vertices: &mut Vec<Vertex>,
@@ -410,7 +411,28 @@ pub fn teensie_magic(
     //    spiralling arcane energy ribbons + target halo rings; `10998` wraps
     //    crackling high-voltage arcs directly around the shocked enemy.
     for b in beams {
-        if !matches!(b.kind, 2025 | 2026 | 10031 | 10032 | 10035 | 10998) {
+        if !matches!(b.kind, 2025 | 2026 | 10031 | 10032 | 10035 | 10036 | 10998) {
+            continue;
+        }
+        if b.kind == 10036 {
+            // Crisp HDR glowing 3D cyan-gold plasma bolt for `lept_15` player turret shots.
+            let mid = b.start.lerp(b.end, 0.55);
+            push_tube(
+                &[b.start, mid, b.end],
+                &[0.06, 0.34, 0.14],
+                [0.45, 2.35, 3.25, 0.62],
+                vertices,
+                &mut lo,
+                &mut hi,
+            );
+            push_tube(
+                &[b.start, mid, b.end],
+                &[0.025, 0.14, 0.06],
+                [3.45, 3.85, 2.85, 0.99],
+                vertices,
+                &mut lo,
+                &mut hi,
+            );
             continue;
         }
         let is_storm = b.kind == 2025;
@@ -664,6 +686,37 @@ pub fn teensie_magic(
             continue;
         }
 
+        if is_reflux_beam {
+            // Wrap Reflux's 50-unit Phase 3 Leptys Mega-Beam in two high-energy
+            // counter-spiralling violet/cyan HDR plasma ribbons + muzzle & tip flare rings!
+            let h_segs = (dist / 1.4).ceil().clamp(14.0, 36.0) as usize;
+            for hi_idx in 0..2u32 {
+                let spin = if hi_idx == 0 { 1.0 } else { -1.0 };
+                let mut h_pts = Vec::with_capacity(h_segs + 1);
+                let mut h_r = Vec::with_capacity(h_segs + 1);
+                for i in 0..=h_segs {
+                    let frac = i as f32 / h_segs as f32;
+                    let env = (frac * std::f32::consts::PI).sin().powf(0.45).max(0.28);
+                    let ang = frac * dist * 0.42 * spin - elapsed * 11.5 * spin + phase + hi_idx as f32 * std::f32::consts::PI;
+                    let rad = (0.72 + 0.65 * env) * (0.85 + 0.15 * (frac * 10.0 - elapsed * 14.0).sin());
+                    let p = b.start.lerp(b.end, frac) + (perp_a * ang.cos() + perp_b * ang.sin()) * rad;
+                    h_pts.push(p);
+                    h_r.push((0.09 + 0.08 * env) * ramp);
+                }
+                let h_col = if hi_idx == 0 {
+                    [1.65, 0.48, 3.65, 0.72 * ramp]
+                } else {
+                    [0.36, 2.15, 3.85, 0.68 * ramp]
+                };
+                push_tube(&h_pts, &h_r, h_col, vertices, &mut lo, &mut hi);
+            }
+            let r_muzzle = 1.65 + 0.35 * (elapsed * 16.0).sin();
+            push_ring(b.start, perp_a, perp_b, r_muzzle, 0.14 * ramp, [1.85, 0.62, 3.85, 0.80 * ramp], vertices, &mut lo, &mut hi);
+            let r_tip = 2.1 + 0.55 * (elapsed * 19.0 + 1.2).cos();
+            push_ring(b.end, perp_a, perp_b, r_tip, 0.16 * ramp, [0.42, 2.45, 3.95, 0.85 * ramp], vertices, &mut lo, &mut hi);
+            continue;
+        }
+
         if is_reflux {
             continue;
         }
@@ -833,6 +886,98 @@ pub fn teensie_magic(
         let [cr, cg, cb] = ring.color;
         push_tube(&pts, &halo_r, [cr * 1.9, cg * 2.1, cb * 2.8, 0.45 * fade], vertices, &mut lo, &mut hi);
         push_tube(&pts, &core_r, [2.85, 3.35, 4.30, 0.94 * fade], vertices, &mut lo, &mut hi);
+    }
+
+    // 4. Diegetic 3D suit beacon glows (`Tower_40` Phase 1 blue LockJaw / red
+    //    Heavy Metal Fist cans — zero text): pulsing base halo + 3 rising translucent
+    //    HDR energy rings + 3 spiralling ascending light ribbons wrapping each can.
+    for beacon in suit_beacons {
+        let [br, bg, bb] = beacon.color;
+        let inten = beacon.intensity.clamp(0.4, 2.0);
+        let pulse = 0.82 + 0.18 * (elapsed * 4.2 + beacon.seed).sin();
+        let base_c = beacon.position + Vec3::Z * 0.25;
+        // Pulsing ground/base halo ring hugging the powerup can.
+        push_ring(
+            base_c,
+            Vec3::X,
+            Vec3::Y,
+            1.28 + 0.14 * pulse,
+            0.085 * inten,
+            [br * 2.1 * inten, bg * 2.1 * inten, bb * 2.1 * inten, 0.62 * pulse],
+            vertices,
+            &mut lo,
+            &mut hi,
+        );
+        push_ring(
+            base_c,
+            Vec3::X,
+            Vec3::Y,
+            1.28 + 0.14 * pulse,
+            0.032 * inten,
+            [br * 3.4 + 0.9, bg * 3.4 + 0.9, bb * 3.4 + 0.9, 0.92 * pulse],
+            vertices,
+            &mut lo,
+            &mut hi,
+        );
+        // 3 staggered rising energy halo rings lifting smoothly around the can.
+        for k in 0..3u32 {
+            let cyc = (elapsed * 0.72 + beacon.seed * 0.17 + k as f32 / 3.0).fract();
+            let env = (cyc / 0.18).min(1.0) * (1.0 - cyc).powf(1.25);
+            if env < 0.03 {
+                continue;
+            }
+            let z = 0.22 + cyc * 3.35;
+            let rad = 1.08 + 0.42 * (cyc * std::f32::consts::PI).sin();
+            let tilt = 0.14 * (elapsed * 1.8 + k as f32 * 2.1 + beacon.seed).sin();
+            let u = Vec3::new(1.0, 0.0, tilt).normalize();
+            let v = Vec3::new(0.0, 1.0, -tilt * 0.7).normalize();
+            push_ring(
+                beacon.position + Vec3::Z * z,
+                u,
+                v,
+                rad,
+                0.068 * env * inten,
+                [br * 2.2 * inten, bg * 2.2 * inten, bb * 2.2 * inten, 0.56 * env],
+                vertices,
+                &mut lo,
+                &mut hi,
+            );
+            push_ring(
+                beacon.position + Vec3::Z * z,
+                u,
+                v,
+                rad,
+                0.026 * env * inten,
+                [br * 3.2 + 0.8, bg * 3.2 + 0.8, bb * 3.2 + 0.8, 0.88 * env],
+                vertices,
+                &mut lo,
+                &mut hi,
+            );
+        }
+        // 3 gently spiralling luminous vertical beacon ribbons rising around the can.
+        const RIB_SEGS: usize = 12;
+        for k in 0..3u32 {
+            let base_ang = elapsed * 1.9 + beacon.seed + (k as f32 / 3.0) * std::f32::consts::TAU;
+            let mut pts = Vec::with_capacity(RIB_SEGS + 1);
+            let mut rads = Vec::with_capacity(RIB_SEGS + 1);
+            for i in 0..=RIB_SEGS {
+                let f = i as f32 / RIB_SEGS as f32;
+                let ang = base_ang + f * 2.65;
+                let r = 1.06 + 0.18 * (f * std::f32::consts::PI).sin() - 0.14 * f;
+                let z = 0.15 + f * 3.45;
+                pts.push(beacon.position + Vec3::new(ang.cos() * r, ang.sin() * r, z));
+                let w = (f * std::f32::consts::PI).sin().powf(0.7) * 0.055 * inten * pulse;
+                rads.push(w.max(0.008));
+            }
+            push_tube(
+                &pts,
+                &rads,
+                [br * 2.4 * inten, bg * 2.4 * inten, bb * 2.4 * inten, 0.58 * pulse],
+                vertices,
+                &mut lo,
+                &mut hi,
+            );
+        }
     }
 
     let end_v = vertices.len() as u32;
@@ -1493,10 +1638,44 @@ mod tests {
             },
         ];
         let (mut vertices, mut draws) = (Vec::new(), Vec::new());
-        teensie_magic(&reflux_beams, &bursts, &rings, 1.4, 88, &mut vertices, &mut draws);
+        teensie_magic(&reflux_beams, &bursts, &rings, &[], 1.4, 88, &mut vertices, &mut draws);
         assert_eq!(draws.len(), 1, "all 3D Teensie + Reflux lightning arcs, helices & rings batch into one additive HDR draw");
         assert_eq!(draws[0].material, 88);
         assert!(vertices.len() >= 4000, "expected dense 3D tubular lightning + Reflux strikes + rings, got {} verts", vertices.len());
         assert!(vertices.iter().any(|v| v.color[2] > 2.0), "lightning core must emit HDR intensity > 2.0 for bloom");
+    }
+
+    #[test]
+    fn suit_beacons_and_lept15_turret_bolts_emit_hdr_3d_geometry() {
+        let beacons = [
+            r3_sim::SuitBeacon {
+                position: Vec3::new(0.0, 20.0, -24.0),
+                color: [0.16, 0.72, 1.0],
+                intensity: 1.05,
+                seed: 2.3,
+            },
+            r3_sim::SuitBeacon {
+                position: Vec3::new(15.0, 20.0, -24.0),
+                color: [1.0, 0.24, 0.08],
+                intensity: 1.15,
+                seed: 9.1,
+            },
+        ];
+        let bolt = [BeamEffect {
+            handle: 44,
+            kind: 10036,
+            start: Vec3::new(0.0, 0.0, 10.0),
+            end: Vec3::new(0.0, 4.0, 10.0),
+            material: None,
+            width: 0.26,
+            ttl: 0.06,
+            age: 0.01,
+        }];
+        let (mut vertices, mut draws) = (Vec::new(), Vec::new());
+        teensie_magic(&bolt, &[], &[], &beacons, 0.75, 88, &mut vertices, &mut draws);
+        assert_eq!(draws.len(), 1);
+        assert!(vertices.len() >= 2000, "expected dense 3D suit beacon rings/ribbons + plasma bolt, got {} verts", vertices.len());
+        assert!(vertices.iter().any(|v| v.color[0] > 2.0 && v.color[0] > v.color[2]), "red suit beacon must emit warm HDR red");
+        assert!(vertices.iter().any(|v| v.color[2] > 2.0 && v.color[2] > v.color[0]), "blue suit beacon must emit HDR electric blue");
     }
 }

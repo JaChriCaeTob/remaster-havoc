@@ -1858,7 +1858,21 @@ impl World {
             return false;
         }
         if bits & custom_bits::NO_ANIM_TOO_FAR != 0 && self.too_far(a) {
-            return false;
+            // During cutscenes (`cinemascope`), Rayman is often parked far away
+            // (e.g. `Tower_40` Phase 1->2 teleports Rayman 121u to `WayPoint_14`)
+            // while visible cutscene actors (`YAM_mRay_Cine_I1`, `YAM_mRefluxTow40_I1`)
+            // animate right in front of the active cutscene camera. Keep `NO_AI_TOO_FAR`
+            // strictly anchored to `main_actor`, and only allow animations near the camera.
+            let near_cine_cam = (self.cinemascope || self.cine.active_camera.is_some())
+                && self.actors[a].visible()
+                && self.camera.updated
+                && {
+                    let d = (self.actors[a].position() - self.camera.position).abs();
+                    d.x + d.y + d.z < self.actors[a].too_far.max(90.0)
+                };
+            if !near_cine_cam {
+                return false;
+            }
         }
         true
     }
@@ -1977,7 +1991,9 @@ impl World {
             }
         }
         self.update_screen_visibility();
+        self.sample_actor_cine_camera();
         self.apply_cheats_before_minds();
+        self.intercept_director_shake();
         let ai = self.ai.clone();
         self.deferred_minds.clear();
         // Match `Rayman3.exe` (`0x451f8c` -> `0x451cf0`, then `0x451a10`):
@@ -2009,62 +2025,65 @@ impl World {
                         tick == 0
                     };
                     if run_now {
-                        // Stabilize `Tower_30` Armaguiddon rear turret (`Mic_mRazorFly.rule[2]`):
-                        // - `script[3]` randomly corrupts aim angles `Float_27`/`Float_28` by
-                        //   `RandomReal(-7, 7)` every 60ms while firing, teleporting the reticle
-                        //   erratically even with zero mouse movement (while `script[3]` already
-                        //   adds ±0.02 bullet spread to spawned shots).
-                        // - `script[1]` oscillates `Float_34 *= -0.9` on shuttle hits, strobing
-                        //   the camera ±18% vertically at 60Hz for ~50 frames.
-                        // Preserve exact player-driven `(Float_27, Float_28)` (including raw stick
-                        // input if non-zero) and replace the 60Hz strobe with a subtle damped bump.
-                        let is_turret = self.actors[a]
-                            .model
-                            .as_deref()
-                            .is_some_and(|m| m.eq_ignore_ascii_case("Mic_mRazorFly"))
-                            && self.actors[a]
+                        // Stabilize rear turrets (`Tower_30` `Mic_mRazorFly.rule[2]` and
+                        // `lept_15` `NIN_m_SpaceFight.rule[1]`):
+                        // - `script[3]` randomly corrupts aim angles by `RandomReal(-7..7)` /
+                        //   `(-4.5..4.5)` every 60ms while firing, teleporting the reticle
+                        //   erratically even with zero mouse movement (while shots already
+                        //   receive ±0.02 bullet spread).
+                        // - Hit-shake oscillates `Float_34` / `Float_28 *= -0.9`, strobing the
+                        //   camera vertically at 60Hz.
+                        let turret_kind = self.actors[a].model.as_deref().and_then(|m| {
+                            let ri = self.actors[a]
                                 .mind
                                 .as_ref()
-                                .and_then(|m| m.rule)
+                                .and_then(|md| md.rule)
                                 .and_then(|r| ai.behavior_ref(r))
-                                .is_some_and(|b| !b.reflex && b.index == 2);
-                        let turret_aim = if is_turret {
+                                .filter(|b| !b.reflex)
+                                .map(|b| b.index)?;
+                            if m.eq_ignore_ascii_case("Mic_mRazorFly") && ri == 2 {
+                                Some((2usize, 27usize, 28usize, -32.0f32, 34usize))
+                            } else if m.eq_ignore_ascii_case("NIN_m_SpaceFight") && ri == 1 {
+                                Some((1usize, 18usize, 19usize, -15.0f32, 28usize))
+                            } else {
+                                None
+                            }
+                        });
+                        let turret_aim = turret_kind.map(|(rule_want, yaw_i, pitch_i, pitch_min, shake_i)| {
                             let mind = self.actors[a].mind.as_mut().unwrap();
                             let dt_ms = self.clock.delta_ms as f32;
-                            let f27 = mind.vars.get(27).map_or(0.0, Value::float);
-                            let f28 = mind.vars.get(28).map_or(0.0, Value::float);
-                            let f27_next = (f27 + dt_ms * 0.0012 * self.pad.horizontal).clamp(-32.0, 32.0);
-                            let f28_next = (f28 + dt_ms * -0.0012 * self.pad.vertical).clamp(-32.0, 15.0);
-                            if let Some(f34) = mind.vars.get_mut(34) {
-                                let v = f34.float();
+                            let fy = mind.vars.get(yaw_i).map_or(0.0, Value::float);
+                            let fp = mind.vars.get(pitch_i).map_or(0.0, Value::float);
+                            let fy_next = (fy + dt_ms * 0.0012 * self.pad.horizontal).clamp(-32.0, 32.0);
+                            let fp_next = (fp + dt_ms * -0.0012 * self.pad.vertical).clamp(pitch_min, 15.0);
+                            if let Some(fs) = mind.vars.get_mut(shake_i) {
+                                let v = fs.float();
                                 if v.abs() > 0.09 {
-                                    *f34 = Value::Float(v.signum() * 0.09);
+                                    *fs = Value::Float(v.signum() * 0.09);
                                 }
                             }
-                            Some((f27_next, f28_next))
-                        } else {
-                            None
-                        };
+                            (rule_want, yaw_i, pitch_i, shake_i, fy_next, fp_next)
+                        });
                         self.actors[a].last_handled_frame = self.clock.frame;
                         self.run_mind(&ai, a);
-                        if let Some((f27_next, f28_next)) = turret_aim {
+                        if let Some((rule_want, yaw_i, pitch_i, shake_i, fy_next, fp_next)) = turret_aim {
                             let still_turret = self.actors[a]
                                 .mind
                                 .as_ref()
                                 .and_then(|m| m.rule)
                                 .and_then(|r| ai.behavior_ref(r))
-                                .is_some_and(|b| !b.reflex && b.index == 2);
+                                .is_some_and(|b| !b.reflex && b.index == rule_want);
                             if still_turret {
                                 if let Some(mind) = self.actors[a].mind.as_mut() {
-                                    if let Some(v) = mind.vars.get_mut(27) {
-                                        *v = Value::Float(f27_next);
+                                    if let Some(v) = mind.vars.get_mut(yaw_i) {
+                                        *v = Value::Float(fy_next);
                                     }
-                                    if let Some(v) = mind.vars.get_mut(28) {
-                                        *v = Value::Float(f28_next);
+                                    if let Some(v) = mind.vars.get_mut(pitch_i) {
+                                        *v = Value::Float(fp_next);
                                     }
-                                    if let Some(f34) = mind.vars.get_mut(34) {
-                                        let damped = f34.float().abs() * 0.72;
-                                        *f34 = Value::Float(if damped < 0.005 { 0.0 } else { damped });
+                                    if let Some(fs) = mind.vars.get_mut(shake_i) {
+                                        let damped = fs.float().abs() * 0.72;
+                                        *fs = Value::Float(if damped < 0.005 { 0.0 } else { damped });
                                     }
                                 }
                             }
@@ -2091,9 +2110,11 @@ impl World {
             }
         }
         if frozen_by.is_none() {
+            self.intercept_director_shake();
             self.apply_cheats_after_minds();
             self.assist_shock_rocket();
             self.assist_lockjaw_and_reflux();
+            self.assist_lept15_effects();
             self.fix_mastercag_squish_recovery();
             // Improve player-controlled Stomper (`Wood_50` `LAU_mMastercagSnipe`)
             // turning radius ("Wendekreis"): `rule[23]` restricts turns to one-foot
@@ -2150,9 +2171,11 @@ impl World {
             self.guard_mount_50_sequence();
             self.ground_mastercag_feet(dt);
             self.update_sector_audio();
+            self.sample_actor_cine_camera();
             self.apply_cine_camera();
             self.separate_bodies();
         }
+        self.camera.tick_shake(dt);
         self.effects.update(dt);
         self.sound.tick(dt);
         self.game_flow.tick(dt);
@@ -3142,14 +3165,62 @@ impl World {
     /// Reflux's Awakening (`Tower_40`) boss combat & lightning effects:
     /// 1. Extends LockJaw reach (`Float_36`) to 26.5u when targeting giant
     ///    `YAM_mRefBlob` (whose shield extends 6u in front of Reflux's center).
+    /// Intercepts `ODA_Director`'s legacy `Boolean_108` / collider `kind == 2`
+    /// earthquake shake (`macro@fix:0x157580` -> `0x157578`) and replaces it
+    /// with a smooth, non-destructive view-time micro-shake (`CameraState::shake_*`)
+    /// so boss ground slams (`Tower_40` Phase 2 `rule[18]`, Phase 3 `rule[25]`,
+    /// etc.) never fling `StdCamer` upward or lock it out of place.
+    fn intercept_director_shake(&mut self) {
+        let Some(dir_id) = self.find("ODA_Director") else {
+            return;
+        };
+        let mut trigger: Option<(f32, f32)> = None;
+        if let Some(col) = self.actors[dir_id].collider.as_ref() {
+            if col.hit && col.kind == 2 {
+                let amp = col.reals[0].abs().max(20.0);
+                let dur_ms = col.reals[1].abs().max(400.0);
+                trigger = Some((amp, dur_ms));
+                self.actors[dir_id].collider = None;
+            }
+        }
+        if let Some(mind) = self.actors[dir_id].mind.as_mut() {
+            let active = mind.vars.get(108).is_some_and(Value::truthy);
+            let f106 = mind.vars.get(106).map_or(0.0, Value::float);
+            let f107 = mind.vars.get(107).map_or(0.0, Value::float);
+            if active || f106.abs() > 0.01 {
+                if trigger.is_none() {
+                    trigger = Some((f106.abs().max(20.0), f107.abs().max(500.0)));
+                }
+                if let Some(v) = mind.vars.get_mut(108) {
+                    *v = Value::Bool(false);
+                }
+                if let Some(v) = mind.vars.get_mut(106) {
+                    *v = Value::Float(0.0);
+                }
+                if let Some(v) = mind.vars.get_mut(107) {
+                    *v = Value::Float(0.0);
+                }
+            }
+        }
+        if let Some((amp, dur_ms)) = trigger {
+            let trauma = (amp / 55.0).clamp(0.32, 0.85);
+            let duration = (dur_ms * 0.00055).clamp(0.35, 0.68);
+            self.trigger_camera_shake(trauma, duration);
+        }
+    }
+
     /// 2. Delivers an immediate initial shock + lightning flash on latching in
     ///    `YAM_Poing.rule[8]`, and pulses continuous electric shocks every 220ms
     ///    while holding Shoot (in addition to native tap-to-shock).
     /// 3. Makes One-Hit Kill cheat shatter `YAM_mRefBlob` in 1 shock (`Int_11 = 0`)
     ///    and finish `YAM_mRefluxTow40` Phase 1/2 in 1 Heavy Metal Fist hit.
-    /// 4. Emits crackling 3D ground lightning crawlers (`Int_0 == 1`) and sky-strike
-    ///    floor telegraph rings (`Int_0 == 2`) for active `ALW_mRefluxProj_I1` actors.
+    /// 4. Emits crackling 3D ground lightning crawlers (`Int_0 == 1`), sky-strike
+    ///    floor telegraph rings (`Int_0 == 2`), Phase 1 blue/red suit beacons,
+    ///    Phase 1->2 cutscene safeguards, Phase 2 jump dodge forgiveness, and
+    ///    Phase 3 continuous mega-beam / barrier / dissolve crystal embers.
     fn assist_lockjaw_and_reflux(&mut self) {
+        self.effects.suit_beacons.clear();
+        self.effects.arcane_dissolve_stage = 0.0;
         let now = self.clock.time_ms as i32;
         let holding_shoot = self.input.pad_buttons.contains(&15);
         let has_lockjaw = self
@@ -3311,6 +3382,326 @@ impl World {
                 self.effects.emit_reflux_ground_crawler(pos, sight);
             } else if kind == 2 && rule_idx == Some(4) {
                 self.effects.emit_reflux_strike_telegraph(pos);
+            }
+        }
+
+        // 5. `Tower_40` Reflux (`YAM_mRefluxTow40`):
+        //    - Phase 1 ONLY non-text diegetic suit beacons (blue cans while shield up,
+        //      red cans while shield down).
+        //    - Phase 1->2 cutscene safeguard (`YAM_mRay_Cine_I1` stays active & animating).
+        //    - Phase 2 ground punch (`rule[18]`) jump-dodge forgiveness.
+        //    - Phase 3 continuous 27.5u electric barrier (`rule[24]`), continuous
+        //      50u Leptys mega-beam + charge vortex (`rule[25]`), and disappearing
+        //      block crystal-dissolve stage + rising amethyst embers (`rule[28/21/22]`).
+        let reflux_id = self.actors.iter().position(|a| {
+            a.active
+                && !a.template
+                && a.model
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("YAM_mRefluxTow40"))
+        });
+        if let Some(rid) = reflux_id {
+            let rule_idx = self.actors[rid]
+                .mind
+                .as_ref()
+                .and_then(|m| m.rule)
+                .and_then(|r| self.ai.behavior_ref(r))
+                .filter(|b| !b.reflex)
+                .map(|b| b.index);
+            let reflux_pos = self.actors[rid].position();
+
+            // 5a. Phase 1 ONLY diegetic suit beacon glows (ZERO text!).
+            if !self.cinemascope && matches!(rule_idx, Some(1 | 4 | 12 | 13)) {
+                let shield_down = rule_idx == Some(4);
+                let (names, color, intensity): (&[&str], [f32; 3], f32) = if shield_down {
+                    (
+                        &["OLI_PowerCan_Phase1_1", "OLI_PowerCan_Phase1_2", "YAM_PowerCan_Phase1_3", "YAM_PowerCan_Phase1_4"],
+                        [1.0, 0.24, 0.08],
+                        1.15,
+                    )
+                } else {
+                    (
+                        &["OLI_GrapCan_Phase1_1", "OLI_GrapCan_Phase1_2", "YAM_GrapCan_Phase1_3", "YAM_GrapCan_Phase1_4"],
+                        [0.16, 0.72, 1.0],
+                        1.05,
+                    )
+                };
+                for (i, &name) in names.iter().enumerate() {
+                    if let Some(cid) = self.find(name) {
+                        let ca = &self.actors[cid];
+                        if ca.active && ca.visible() {
+                            self.effects.suit_beacons.push(crate::SuitBeacon {
+                                position: ca.position(),
+                                color,
+                                intensity,
+                                seed: (i as f32) * 1.73 + if shield_down { 9.1 } else { 2.3 },
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 5b. Phase 1->2 cutscene reliability (`rule[6] -> rule[31] -> rule[32] -> rule[33] -> rule[5]`):
+            // Ensure Reflux and `YAM_mRay_Cine_I1` keep animating cleanly at 1.0x rate and never stall.
+            if matches!(rule_idx, Some(6 | 30 | 31 | 32 | 33 | 29)) {
+                if self.actors[rid].anim_rate <= 0.05 {
+                    self.actors[rid].anim_rate = 1.0;
+                }
+                if matches!(rule_idx, Some(31 | 32 | 33 | 29)) {
+                    if let Some(rc) = self.find("YAM_mRay_Cine_I1") {
+                        self.actors[rc].active = true;
+                        self.actors[rc].custom_bits &= !custom_bits::NO_ANIM;
+                        if self.actors[rc].anim_rate <= 0.05 {
+                            self.actors[rc].anim_rate = 1.0;
+                        }
+                    }
+                }
+            } else if matches!(rule_idx, Some(1 | 5 | 15 | 16)) {
+                // Once Reflux is firmly back in active gameplay, prevent leaked `Int_190 > 0`
+                // from keeping cinemascope bars stuck on.
+                let turns = self.actors[rid].mind.as_ref().map_or(0, |m| m.turns);
+                if turns > 6 && self.cinemascope {
+                    if let Some(dir_id) = self.find("ODA_Director") {
+                        if let Some(mind) = self.actors[dir_id].mind.as_mut() {
+                            if let Some(v) = mind.vars.get_mut(190) {
+                                if v.int() > 0 {
+                                    *v = Value::Int(0);
+                                }
+                            }
+                        }
+                    }
+                    self.cinemascope = false;
+                }
+            }
+
+            // 5c. Phase 2 ground punch (`rule[18]`) jump-dodge forgiveness:
+            // When Rayman is clearly airborne (jumping over the shockwave), make sure `Int_53 >= 105`
+            // so the script reliably registers the dodge instead of flinging Rayman anyway.
+            if rule_idx == Some(18) {
+                if let Some(main_id) = self.main_actor {
+                    let ray = &self.actors[main_id];
+                    if !ray.motion.on_ground && ray.speed.z > 0.75 {
+                        if let Some(mind) = self.actors[rid].mind.as_mut() {
+                            if let Some(v) = mind.vars.get_mut(53) {
+                                if v.int() < 105 {
+                                    *v = Value::Int(105);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5d. Phase 3 giant 27.5u electric dome barrier (`rule[24]`): keep crackling
+            // continuously for the full 9 seconds instead of flashing once at launch.
+            if rule_idx == Some(24) {
+                self.effects.emit_reflux_barrier_dome(reflux_pos + Vec3::Z * 30.0, 27.5, None);
+            }
+
+            // 5e. Phase 3 sweeping 50u Leptys Mega-Beam (`rule[25]`):
+            // `rule[25].script[1]` only calls `LaunchAGO(10032)` ONCE on `UserEvent_IsSet(0)`,
+            // while `script[2]` damages Rayman continuously while `Boolean_82 == true`.
+            // Continuously render the charging vortex (`!Boolean_82`) and the full live
+            // sweeping beam (`Boolean_82`) every tick!
+            if rule_idx == Some(25) {
+                let (beam_on, vec79, beam_len) = self.actors[rid]
+                    .mind
+                    .as_ref()
+                    .map(|m| {
+                        let b82 = m.vars.get(82).is_some_and(Value::truthy);
+                        let v79 = m.vars.get(79).map_or(Vec3::ZERO, Value::vector);
+                        let f83 = m.vars.get(83).map_or(0.0, Value::float);
+                        (b82, v79, f83)
+                    })
+                    .unwrap_or((false, Vec3::ZERO, 0.0));
+                if !beam_on {
+                    let scepter = self
+                        .channel_transform(rid, 0x1f)
+                        .map(|m| m.w_axis.truncate() + Vec3::Z * 2.0)
+                        .unwrap_or_else(|| reflux_pos + Vec3::Z * 26.0);
+                    self.effects.emit_volumetric_fx(
+                        scepter,
+                        Vec3::ZERO,
+                        2.6,
+                        2.8,
+                        crate::VolumetricFxKind::LeptysArcane,
+                        0.18,
+                        3.5,
+                    );
+                    self.effects.emit_reflux_strike_telegraph(scepter);
+                } else {
+                    let start = if vec79.length_squared() > 1.0 {
+                        vec79 + Vec3::Z * 3.0
+                    } else {
+                        self.channel_transform(rid, 0x11)
+                            .map(|m| m.w_axis.truncate() + Vec3::Z * 6.0)
+                            .unwrap_or_else(|| reflux_pos + Vec3::Z * 28.0)
+                    };
+                    let sight_raw = self.actors[rid].sighting();
+                    let sight_xy = Vec3::new(sight_raw.x, sight_raw.y, 0.0).normalize_or(Vec3::Y);
+                    let len = beam_len.clamp(14.0, 56.0);
+                    self.effects.launch(10032, start, sight_xy * len, None, 2.8);
+                    let tip = start + sight_xy * len;
+                    self.effects.emit_volumetric_fx(
+                        start,
+                        Vec3::ZERO,
+                        2.3,
+                        2.3,
+                        crate::VolumetricFxKind::LeptysArcane,
+                        0.12,
+                        4.0,
+                    );
+                    self.effects.emit_volumetric_fx(
+                        tip,
+                        Vec3::ZERO,
+                        2.1,
+                        2.1,
+                        crate::VolumetricFxKind::CyanPlasma,
+                        0.12,
+                        4.0,
+                    );
+                }
+            }
+
+            // 5f. Phase 3 disappearing spiral platforms (`rule[28]`, `rule[21]`, `rule[22]`):
+            // Communicate exact dissolve act (`Int_71`: 1 = crystallize, 2 = shatter-dissolve)
+            // to the shader AND spawn rising amethyst/cyan crystal embers off the active block!
+            if matches!(rule_idx, Some(28 | 21 | 22)) {
+                let (stage, spo_ptr) = self.actors[rid]
+                    .mind
+                    .as_ref()
+                    .map(|m| {
+                        let i71 = m.vars.get(71).map_or(0, Value::int);
+                        let p = m
+                            .vars
+                            .get(75)
+                            .and_then(Value::ptr)
+                            .or_else(|| m.vars.get(74).and_then(Value::ptr));
+                        (i71, p)
+                    })
+                    .unwrap_or((0, None));
+                if matches!(stage, 1 | 2) {
+                    self.effects.arcane_dissolve_stage = stage as f32;
+                    if let Some(sp) = spo_ptr.and_then(|p| self.spo_by_at.get(&p).copied()) {
+                        let center = self.spos[sp].world.w_axis.truncate();
+                        if center.is_finite() && center.length_squared() > 1.0 {
+                            self.effects.emit_dissolve_embers(center, 4.2, stage == 2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Emits 3D raymarched volumetric fireballs, arcane plasma comets, hand-charge
+    /// flames, and weak-spot glows for `lept_15`'s final flying bossfight.
+    fn assist_lept15_effects(&mut self) {
+        for a in 0..self.actors.len() {
+            if !self.actors[a].active || self.actors[a].template {
+                continue;
+            }
+            let Some(model) = self.actors[a].model.as_deref() else { continue };
+            // `NIN_m_Mine_Lept15` sets `ActChangeSpoFlag(1, 1)` on its own actor body
+            // and draws via `SuperObject_1`, so never filter mines out by `visible()`.
+            if model.eq_ignore_ascii_case("NIN_m_Mine_Lept15") {
+                let rule_idx = self.actors[a]
+                    .mind
+                    .as_ref()
+                    .and_then(|m| m.rule)
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .filter(|b| !b.reflex)
+                    .map(|b| b.index);
+                let pos = self.actors[a].position();
+                if rule_idx == Some(1) {
+                    // Homing fireballs hurled by Reflux toward the flying ship: roaring volumetric fire comet!
+                    let trail_vel = -self.actors[a].sighting().normalize_or(Vec3::Y) * 2.0 + Vec3::Z * 0.4;
+                    self.effects.emit_volumetric_fx(
+                        pos,
+                        trail_vel,
+                        2.55,
+                        2.65,
+                        crate::VolumetricFxKind::SolarFire,
+                        0.12,
+                        1.8,
+                    );
+                } else if rule_idx == Some(2) {
+                    // Orbiting Leptys mines circling Reflux: crackling volumetric arcane plasma orb!
+                    self.effects.emit_volumetric_fx(
+                        pos,
+                        Vec3::ZERO,
+                        2.25,
+                        2.35,
+                        crate::VolumetricFxKind::LeptysArcane,
+                        0.12,
+                        1.8,
+                    );
+                }
+            } else if !self.actors[a].visible() {
+                continue;
+            } else if model.eq_ignore_ascii_case("NIN_m_Bomb_Lept15") {
+                let rule_idx = self.actors[a]
+                    .mind
+                    .as_ref()
+                    .and_then(|m| m.rule)
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .filter(|b| !b.reflex)
+                    .map(|b| b.index);
+                if rule_idx == Some(1) {
+                    let pos = self.actors[a].position();
+                    self.effects.emit_volumetric_fx(
+                        pos,
+                        Vec3::new(0.0, 0.0, 0.6),
+                        1.75,
+                        1.85,
+                        crate::VolumetricFxKind::CyanPlasma,
+                        0.12,
+                        1.4,
+                    );
+                }
+            } else if model.eq_ignore_ascii_case("NIN_m_RefluxLept15") {
+                let rule_idx = self.actors[a]
+                    .mind
+                    .as_ref()
+                    .and_then(|m| m.rule)
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .filter(|b| !b.reflex)
+                    .map(|b| b.index);
+                if rule_idx == Some(5) {
+                    if let Some(hand) = self.channel_transform(a, 0x1b).map(|m| m.w_axis.truncate()) {
+                        self.effects.emit_volumetric_fx(
+                            hand,
+                            Vec3::new(0.0, 0.0, 0.9),
+                            2.45,
+                            2.65,
+                            crate::VolumetricFxKind::SolarFire,
+                            0.14,
+                            2.2,
+                        );
+                    }
+                }
+                // Highlight Reflux's vulnerable back crystal (`Module(0x25)`) with a subtle
+                // volumetric arcane core whenever his shield is down.
+                const SHIELD_BIT_33: u64 = 1u64 << 32;
+                let shield_up = self.actors.iter().any(|s| {
+                    s.active
+                        && s.model
+                            .as_deref()
+                            .is_some_and(|m| m.eq_ignore_ascii_case("NIN_m_RefLept15_Shield"))
+                        && (s.custom_bits & SHIELD_BIT_33) != 0
+                });
+                if !shield_up {
+                    if let Some(back) = self.channel_transform(a, 0x25).map(|m| m.w_axis.truncate()) {
+                        self.effects.emit_volumetric_fx(
+                            back,
+                            Vec3::ZERO,
+                            1.85,
+                            1.95,
+                            crate::VolumetricFxKind::LeptysArcane,
+                            0.14,
+                            2.0,
+                        );
+                    }
+                }
             }
         }
     }
@@ -4159,14 +4550,44 @@ impl World {
         }
     }
 
+    /// Giant bosses and arena-scale boss attacks whose actor origin sits 35–160
+    /// units away from the player and therefore require [`crate::sound::BOSS_ROLLOFF`]
+    /// (and crisp 2D playback during `cinemascope` cutscenes).
+    pub(crate) fn is_boss_audio_actor(&self, a: ActorId) -> bool {
+        self.actors.get(a).and_then(|act| act.model.as_deref()).is_some_and(|m| {
+            m.eq_ignore_ascii_case("YAM_mRefluxTow40")
+                || m.eq_ignore_ascii_case("YAM_mRefBlob")
+                || m.eq_ignore_ascii_case("YAM_mRefluxProj")
+                || m.eq_ignore_ascii_case("YAM_mMineTow40")
+                || m.eq_ignore_ascii_case("YAM_mRay_Cine")
+                || m.eq_ignore_ascii_case("YAM_mRflyCine")
+                || m.eq_ignore_ascii_case("NIN_m_RefluxLept15")
+                || m.eq_ignore_ascii_case("NIN_m_RefLept15_Shield")
+                || m.eq_ignore_ascii_case("NIN_m_Mine_Lept15")
+                || m.eq_ignore_ascii_case("NIN_m_Bomb_Lept15")
+                || m.eq_ignore_ascii_case("LAU_mRefluxPremier")
+                || m.eq_ignore_ascii_case("LAU_mMastercagSnipe")
+                || m.eq_ignore_ascii_case("SET_mCeloche")
+                || m.eq_ignore_ascii_case("NIN_m_Hrolk")
+        })
+    }
+
     pub(crate) fn emit_anim_sound(&mut self, a: ActorId, event_id: u32, channel: i16) {
-        let pos = if channel >= 0 {
-            self.channel_transform(a, channel).map(|m| m.w_axis.truncate())
-        } else {
+        let boss_audio = self.is_boss_audio_actor(a);
+        let pos = if self.cinemascope && boss_audio {
             None
-        }
-        .unwrap_or_else(|| self.actors[a].position());
-        self.sound.emit_play(crate::SoundCategory::Sound, event_id, Some(a), Some(pos));
+        } else {
+            let p = if channel >= 0 {
+                self.channel_transform(a, channel).map(|m| m.w_axis.truncate())
+            } else {
+                None
+            }
+            .unwrap_or_else(|| self.actors[a].position());
+            Some(p)
+        };
+        let rolloff = boss_audio.then_some(crate::sound::BOSS_ROLLOFF);
+        self.sound
+            .emit_play_with_rolloff(crate::SoundCategory::Sound, event_id, Some(a), pos, rolloff);
     }
 
     fn emit_state_exit_sounds(&mut self, a: ActorId, state: Ptr) {

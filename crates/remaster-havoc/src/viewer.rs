@@ -987,14 +987,30 @@ impl LevelView {
     }
 
     pub fn camera_uniform(&self, aspect: f32) -> CameraUniform {
-        let p = self.camera.position;
         let fov_y = if self.photo.active {
             self.photo.fov_deg.to_radians().clamp(0.35, 1.85)
         } else {
             let zoom = self.play.as_ref().map_or(1.0, |pl| pl.fp_zoom());
             (self.camera.fov_y / zoom).clamp(0.18, 1.5)
         };
-        let cam = FlyCamera { fov_y, ..self.camera };
+        let mut cam = FlyCamera { fov_y, ..self.camera };
+        // Apply subtle non-destructive view-time camera shake (e.g. `Tower_40`
+        // Phase 2 Reflux ground punch) without ever altering `self.camera` or
+        // `StdCamer` so the view can never fling upward or get stuck.
+        if !self.photo.active {
+            if let Some((shake_off, shake_yaw, shake_pitch)) = self
+                .scene()
+                .and_then(|s| s.world())
+                .map(|w| w.camera_shake_offset())
+            {
+                if shake_off.length_squared() > 0.0 || shake_yaw != 0.0 || shake_pitch != 0.0 {
+                    cam.position += shake_off;
+                    cam.yaw += shake_yaw;
+                    cam.pitch = (cam.pitch + shake_pitch).clamp(-1.55, 1.55);
+                }
+            }
+        }
+        let p = cam.position;
         let elapsed = if self.photo.active && self.photo.frozen {
             self.photo.frozen_time
         } else {
@@ -1397,13 +1413,17 @@ impl LevelView {
             input.stick = [0.0, 0.0];
             input.world_stick = Vec3::ZERO;
         } else if let Some(rf_mode) = razorfly_mode {
-            // Let `steer_razorfly` drive Upper Spire (`Tower_30`) flight & turret
-            // aiming with crisp non-inverted mouse/stick control without
-            // `Mic_mRazorFly`'s inverted pitch & roll-coupled turning fighting it.
-            let sy = (keys.move_axis[1] + pad.right_stick[1]).clamp(-1.0, 1.0);
-            let skim_takeoff = rf_mode == r3_sim::RazorFlyMode::Skim && (mouse_dy < -6.0 || sy > 0.35);
-            input.stick = [0.0, if skim_takeoff { 1.0 } else { 0.0 }];
-            input.world_stick = Vec3::ZERO;
+            if rf_mode != r3_sim::RazorFlyMode::Bombing {
+                // Let `steer_razorfly` drive Upper Spire (`Tower_30`) flight & turret
+                // aiming (and `lept_15` rear turret) with crisp non-inverted mouse/stick
+                // control without inverted pitch or roll-coupled fighting.
+                // In `Bombing` (`lept_15` `NIN_m_SpaceFight.rule[2]`), keep normal stick
+                // input flowing so the ship orbits Reflux smoothly via `PadGlobalVector`.
+                let sy = (keys.move_axis[1] + pad.right_stick[1]).clamp(-1.0, 1.0);
+                let skim_takeoff = rf_mode == r3_sim::RazorFlyMode::Skim && (mouse_dy < -6.0 || sy > 0.35);
+                input.stick = [0.0, if skim_takeoff { 1.0 } else { 0.0 }];
+                input.world_stick = Vec3::ZERO;
+            }
         }
         if is_credits && (keys.confirm || keys.jump) {
             // `staff` checks `JustPressedBut(Button_Start)` (Pad 0 btn 23) to skip credits to `endgame`.
@@ -1645,6 +1665,8 @@ impl LevelView {
                     match (rf_mode, ps) {
                         (r3_sim::RazorFlyMode::Turret, true) => "Armaguiddon Turret · Stick aim · Hold Cross / Square Shoot · Options Pause",
                         (r3_sim::RazorFlyMode::Turret, false) => "Armaguiddon Turret · Stick aim · Hold A / X Shoot · Start Pause",
+                        (r3_sim::RazorFlyMode::Bombing, true) => "Armaguiddon Bomber · Stick fly · Hold/Release Square Drop Bomb · Options Pause",
+                        (r3_sim::RazorFlyMode::Bombing, false) => "Armaguiddon Bomber · Stick fly · Hold/Release X Drop Bomb · Start Pause",
                         (_, true) => "Armaguiddon · Stick steer · Hold Cross Accelerate · Options Pause",
                         (_, false) => "Armaguiddon · Stick steer · Hold A Accelerate · Start Pause",
                     }
@@ -1664,10 +1686,14 @@ impl LevelView {
             } else if is_shock_rocket {
                 "Shock Rocket · Mouse / WASD steer · LMB fire / hold boost · F1 graphics · Esc pause"
             } else if let Some(rf_mode) = razorfly_mode {
-                if rf_mode == r3_sim::RazorFlyMode::Turret {
-                    "Armaguiddon Turret · Mouse / WASD aim · Hold Space / LMB shoot · F1 graphics · Esc pause"
-                } else {
-                    "Armaguiddon · Mouse / WASD steer · Hold Space accelerate · F1 graphics · Esc pause"
+                match rf_mode {
+                    r3_sim::RazorFlyMode::Turret => {
+                        "Armaguiddon Turret · Mouse / WASD aim · Hold Space / LMB shoot · F1 graphics · Esc pause"
+                    }
+                    r3_sim::RazorFlyMode::Bombing => {
+                        "Armaguiddon Bomber · WASD fly · Hold/Release LMB drop bomb · F1 graphics · Esc pause"
+                    }
+                    _ => "Armaguiddon · Mouse / WASD steer · Hold Space accelerate · F1 graphics · Esc pause",
                 }
             } else if now_fp {
                 "First-person look · Mouse look · Scroll zoom · MClick exit · F1 graphics · Esc pause"

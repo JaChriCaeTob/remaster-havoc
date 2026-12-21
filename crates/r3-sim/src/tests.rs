@@ -3306,4 +3306,342 @@ fn fixe_position_zde_updates_center_and_overlap() {
     assert_eq!(w.zone_condition("CollidePersoAllZDEWithPersoTypeZDE", &[fist, boss, Value::Int(1)], 1), Some(true));
 }
 
+#[test]
+fn tower_40_cutscene_cameras_phase1_beacons_phase1_to_2_transition_shake_and_audio() {
+    let Ok(dir) = std::env::var("R3_DATA") else { return };
+    let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), "tower_40").unwrap();
+    let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+    let mut w = World::new(&lvl, ai.clone(), &chars);
+
+    let reflux_id = w.find("YAM_mRefluxTow40_I1").expect("Reflux in Tower_40");
+    let rule_idx = |w: &World| {
+        w.actors[reflux_id]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| w.ai.behavior_ref(r))
+            .filter(|b| !b.reflex)
+            .map(|b| b.index)
+    };
+
+    // Wake Reflux in the boss arena (`NO_AI = 0`, move Rayman into Phase 1 arena,
+    // increment `ODA_Director.Int_190` cleanly) so Reflux plays his full 255-frame
+    // intro (`rule[3]`, `state58`), transitions to Phase 1 (`rule[13]` -> `rule[1]`),
+    // then Phase 1->2 (`rule[6] -> 31 -> 32 -> 33 -> 5`), Phase 2 punch shake,
+    // Reflux audio rolloff, and Phase 3 mega-beam / barrier / dissolve blocks!
+    if let Some(m) = w.main_actor {
+        w.actors[m].set_position(Vec3::new(0.0, 20.0, -24.0));
+    }
+    // Let the entry arrival finish or cancel it before triggering Reflux's boss intro.
+    if let Some(arr) = w.find("PSY_PSYGenArrival_fromTower30") {
+        w.actors[arr].active = false;
+    }
+    w.actors[reflux_id].custom_bits &= !crate::world::custom_bits::NO_AI;
+    if let Some(d) = w.find("ODA_Director") {
+        w.actors[d].mind.as_mut().unwrap().vars[190] = Value::Int(1);
+    }
+    let mut intro_cam_frames = 0usize;
+    let mut intro_boss_audio_2d = 0usize;
+    for _ in 0..700 {
+        w.step(1.0 / 60.0);
+        if w.cinemascope && rule_idx(&w) == Some(3) {
+            if let Some((_, cam_pos, cam_fwd)) = w.cine.active_camera {
+                let to_reflux = (w.actors[reflux_id].position() + Vec3::Z * 10.0 - cam_pos).normalize_or_zero();
+                assert!(cam_pos.z > -25.0, "intro cutscene camera must not drop to floor: {cam_pos:?}");
+                assert!(cam_fwd.dot(to_reflux) > 0.2, "intro camera must aim at Reflux, dot={}", cam_fwd.dot(to_reflux));
+                intro_cam_frames += 1;
+            }
+            assert!(w.effects.suit_beacons.is_empty(), "suit beacons must not show during intro cutscene");
+        }
+        for cmd in w.take_sound_commands() {
+            if let crate::SoundCommand::Play { actor: Some(a), position, .. } = cmd {
+                if a == reflux_id && w.cinemascope && position.is_none() {
+                    intro_boss_audio_2d += 1;
+                }
+            }
+        }
+        if matches!(rule_idx(&w), Some(1 | 13)) {
+            break;
+        }
+    }
+    assert!(intro_cam_frames >= 400, "intro cutscene must track Reflux camera channel, got {intro_cam_frames} frames");
+    assert!(intro_boss_audio_2d > 0, "Reflux intro cutscene sounds must play crisp 2D");
+    assert!(matches!(rule_idx(&w), Some(1 | 13)), "intro must transition cleanly into Phase 1 (got {:?})", rule_idx(&w));
+    w.step(1.0 / 60.0); // let ODA_Director process Int_190 == 0 -> ToggleCinemascopeOff
+    assert!(!w.cinemascope, "cinemascope must turn off upon entering Phase 1");
+
+    // 2. Phase 1 Suit Beacons (blue while shield is UP, red while shield is DOWN):
+    for _ in 0..10 {
+        w.step(1.0 / 60.0);
+    }
+    assert!(!w.effects.suit_beacons.is_empty(), "Phase 1 shield-up must emit blue LockJaw beacons");
+    assert!(
+        w.effects.suit_beacons.iter().all(|b| b.color[2] > b.color[0]),
+        "Phase 1 shield-up beacons must be electric blue: {:?}",
+        w.effects.suit_beacons
+    );
+    // Shatter shield (`YAM_mRefBlob` -> Reflux enters `rule[4]`):
+    let reflux_model_ptr = w.actors[reflux_id].mind.as_ref().unwrap().model;
+    let reflux_model = &ai.models[&reflux_model_ptr];
+    let rule4_ptr = reflux_model.rules[4].at;
+    w.actors[reflux_id].mind.as_mut().unwrap().rule = Some(rule4_ptr);
+    w.actors[reflux_id].mind.as_mut().unwrap().vars[34] = Value::Int(w.clock.time_ms as i32); // Int_34 = now (keep 10s shield-down window open)
+    w.step(1.0 / 60.0);
+    assert!(!w.effects.suit_beacons.is_empty(), "Phase 1 shield-down must emit red Heavy Metal Fist beacons");
+    assert!(
+        w.effects.suit_beacons.iter().all(|b| b.color[0] > b.color[2]),
+        "Phase 1 shield-down beacons must be fiery red: {:?}",
+        w.effects.suit_beacons
+    );
+
+    // 3. Phase 1 -> Phase 2 cutscene (`rule[4]` lethal Red Fist hit -> `macro@0x39e538`
+    //    -> `rule[6]` -> `rule[31]` -> `rule[32]` -> `rule[33]` -> `rule[5]`):
+    //    Must complete ALL the way to Phase 2 `rule[5]` WITHOUT skipping, keeping active
+    //    camera channels throughout (including `YAM_mRay_Cine_I1.state3` in `rule[32]`)!
+    let global_id = w.find("global").unwrap();
+    {
+        let gm = w.actors[global_id].mind.as_mut().unwrap();
+        gm.vars[0] = Value::Int(4); // Heavy Metal Fist
+        gm.vars[1] = Value::Int(w.clock.time_ms as i32); // suit start time
+        gm.vars[2] = Value::Int(15000); // suit duration 15s
+    }
+    w.actors[reflux_id].mind.as_mut().unwrap().rule = Some(rule4_ptr);
+    w.actors[reflux_id].mind.as_mut().unwrap().vars[34] = Value::Int(w.clock.time_ms as i32);
+    w.actors[reflux_id].hit_points = 1;
+    w.actors[reflux_id].mind.as_mut().unwrap().vars[32] = Value::Int(1); // Int_32 = 1 HP
+    w.actors[reflux_id].collider = Some(crate::Collider {
+        hit: true,
+        priority: 255,
+        kind: 0,
+        reals: [50.0, 50.0, 0.0, 0.0],
+        vectors: [Vec3::ZERO; 4],
+        actors: [w.main_actor, None, None, None],
+    });
+    let mut saw_rules = std::collections::BTreeSet::new();
+    let mut p12_cam_frames = 0usize;
+    let mut p12_missing_cam_frames = 0usize;
+    for _ in 0..2000 {
+        w.step(1.0 / 60.0);
+        if let Some(ri) = rule_idx(&w) {
+            saw_rules.insert(ri);
+            if matches!(ri, 6 | 31 | 32 | 33) {
+                if w.cine.active_camera.is_some() {
+                    p12_cam_frames += 1;
+                } else {
+                    p12_missing_cam_frames += 1;
+                }
+                assert!(w.effects.suit_beacons.is_empty(), "no beacons during Phase 1->2 cutscene");
+            }
+            if ri == 5 {
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_rules.contains(&6) && saw_rules.contains(&31) && saw_rules.contains(&32) && saw_rules.contains(&33),
+        "Phase 1->2 cutscene must traverse rules 6->31->32->33 without stalling, saw {saw_rules:?}"
+    );
+    assert_eq!(rule_idx(&w), Some(5), "Phase 1->2 cutscene must finish cleanly into Phase 2 rule[5]");
+    assert!(!w.cinemascope, "cinemascope must turn off upon entering Phase 2");
+    assert!(
+        p12_cam_frames > 600 && p12_missing_cam_frames <= 5,
+        "Phase 1->2 cutscene camera must follow actor channels continuously (active={p12_cam_frames}, missing={p12_missing_cam_frames})"
+    );
+    // Let post-cutscene fade-in complete and verify Phase 2 emits ZERO suit beacons!
+    for _ in 0..100 {
+        w.step(1.0 / 60.0);
+    }
+    assert!(w.effects.suit_beacons.is_empty(), "Phase 2 must NOT show Phase 1 suit beacons");
+    assert!(w.effects.screen_fade < 0.05, "Phase 2 screen fade must clear back to 0.0 (got {})", w.effects.screen_fade);
+
+    // 4. Phase 2 ground punch (`rule[18]`): `ODA_Director` shake collider `kind == 2` must
+    //    be intercepted into a subtle view-time shake without flinging `StdCamer` or leaving `Boolean_108` on!
+    let dir_id = w.find("ODA_Director").unwrap();
+    let cam_z_before = w.camera.position.z;
+    w.actors[dir_id].collider = Some(crate::Collider {
+        hit: true,
+        priority: 100,
+        kind: 2,
+        reals: [50.0, 1000.0, 0.0, 0.0],
+        vectors: [Vec3::ZERO; 4],
+        actors: [Some(reflux_id), None, None, None],
+    });
+    w.step(1.0 / 60.0);
+    assert!(
+        !w.actors[dir_id].mind.as_ref().unwrap().vars[108].truthy(),
+        "ODA_Director.Boolean_108 must be intercepted & cleared so StdCamer is never flung"
+    );
+    let (shake_off, dyaw, dpitch) = w.camera_shake_offset();
+    assert!(
+        shake_off.length() > 0.001 && shake_off.length() < 0.35 && dyaw.abs() < 0.015 && dpitch.abs() < 0.015,
+        "ground punch must trigger subtle bounded shake, got off={shake_off:?} dyaw={dyaw} dpitch={dpitch}"
+    );
+    for _ in 0..60 {
+        w.step(1.0 / 60.0);
+    }
+    assert_eq!(w.camera_shake_offset().0, Vec3::ZERO, "subtle shake must decay cleanly to zero");
+    assert!(
+        (w.camera.position.z - cam_z_before).abs() < 5.0,
+        "StdCamer must stay grounded after ground punch (before={cam_z_before}, after={})",
+        w.camera.position.z
+    );
+
+    // 5. Boss audio wide rolloff check: Reflux animation/script sounds during active fight
+    //    must carry `BOSS_ROLLOFF` (`far >= 250.0`) so Phase 1/2/3 attacks are loudly audible!
+    let _ = w.take_sound_commands();
+    w.emit_anim_sound(reflux_id, 0x0033_001a, -1);
+    let cmds = w.take_sound_commands();
+    let boss_play = cmds.iter().find_map(|c| match c {
+        crate::SoundCommand::Play { actor: Some(a), rolloff, .. } if *a == reflux_id => Some(*rolloff),
+        _ => None,
+    });
+    assert_eq!(
+        boss_play,
+        Some(Some(crate::sound::BOSS_ROLLOFF)),
+        "Reflux fight audio must use wide BOSS_ROLLOFF"
+    );
+
+    // 6. Phase 3 Mega-Beam (`rule[25]`), Electric Barrier (`rule[24]`), and Disappearing Blocks (`rule[28]`):
+    let model = reflux_model;
+    // 6a. `rule[24]` giant 27.5u electric barrier dome
+    w.actors[reflux_id].mind.as_mut().unwrap().rule = Some(model.rules[24].at);
+    w.step(1.0 / 60.0);
+    assert!(
+        w.effects.lightning_rings.iter().any(|r| r.end_radius > 20.0),
+        "Phase 3 rule[24] must continuously emit giant electric dome rings"
+    );
+    // 6b. `rule[25]` Mega-Beam (`Boolean_82 = true`, `Float_83 = 35.0`) must keep beam alive continuously > 0.25s!
+    w.actors[reflux_id].mind.as_mut().unwrap().rule = Some(model.rules[25].at);
+    w.actors[reflux_id].mind.as_mut().unwrap().vars[82] = Value::Bool(true);
+    w.actors[reflux_id].mind.as_mut().unwrap().vars[83] = Value::Float(35.0);
+    w.actors[reflux_id].mind.as_mut().unwrap().vars[79] = Value::Vector(w.actors[reflux_id].position() + Vec3::Z * 25.0);
+    for _ in 0..30 {
+        w.step(1.0 / 60.0);
+    }
+    assert!(
+        w.effects.beams.iter().any(|b| b.kind == 10032 && b.start.distance(b.end) > 12.0),
+        "Phase 3 rule[25] Mega-Beam must render continuously throughout Boolean_82"
+    );
+    // 6c. `rule[28]` disappearing blocks: `arcane_dissolve_stage` tracks Act 1 & Act 2 cleanly
+    w.actors[reflux_id].mind.as_mut().unwrap().rule = Some(model.rules[28].at);
+    w.actors[reflux_id].mind.as_mut().unwrap().vars[33] = Value::Int(w.clock.time_ms as i32);
+    w.actors[reflux_id].mind.as_mut().unwrap().vars[71] = Value::Int(1);
+    w.step(1.0 / 60.0);
+    assert!((w.effects.arcane_dissolve_stage - 1.0).abs() < 0.01, "rule[28] Int_71==1 must set dissolve stage 1.0");
+    w.actors[reflux_id].mind.as_mut().unwrap().vars[33] = Value::Int(w.clock.time_ms as i32);
+    w.actors[reflux_id].mind.as_mut().unwrap().vars[71] = Value::Int(2);
+    w.step(1.0 / 60.0);
+    assert!((w.effects.arcane_dissolve_stage - 2.0).abs() < 0.01, "rule[28] Int_71==2 must set dissolve stage 2.0");
+}
+
+#[test]
+fn lept_15_turret_and_bombing_reticle_plus_volumetric_boss_attacks() {
+    let Ok(dir) = std::env::var("R3_DATA") else { return };
+    let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), "lept_15").unwrap();
+    let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+    let mut w = World::new(&lvl, ai.clone(), &chars);
+
+    for _ in 0..20 {
+        w.step(1.0 / 60.0);
+    }
+    let ship_id = w.find("NIN_m_SpaceFight_I2").expect("SpaceFight ship in lept_15");
+    let reflux_id = w.find("NIN_m_RefluxLept15_I1").expect("Final Reflux in lept_15");
+
+    // 1. Rear Turret phase (`NIN_m_SpaceFight.rule[1]`): end intro cutscene first!
+    w.end_cine("");
+    if let Some(d) = w.find("ODA_Director") {
+        if let Some(v) = w.actors[d].mind.as_mut().unwrap().vars.get_mut(190) {
+            *v = Value::Int(0);
+        }
+    }
+    w.cinemascope = false;
+    w.cine.active_camera = None;
+    w.main_actor = Some(ship_id);
+    let sf_model = &ai.models[&w.actors[ship_id].mind.as_ref().unwrap().model];
+    w.actors[ship_id].mind.as_mut().unwrap().rule = Some(sf_model.rules[1].at);
+    w.step(1.0 / 60.0);
+    assert_eq!(w.razorfly_mode(), Some(crate::RazorFlyMode::Turret));
+    let ret0 = w.turret_reticle().expect("lept_15 turret must expose live reticle");
+    assert!(ret0.aim_point.distance(ret0.muzzle_point) > 25.0);
+
+    // Steering updates `Float_18`/`Float_19` smoothly without jitter under continuous fire.
+    let f18_before = w.actors[ship_id].mind.as_ref().unwrap().vars[18].float();
+    w.steer_razorfly(100.0, -50.0, 1.0 / 60.0);
+    let f18_after = w.actors[ship_id].mind.as_ref().unwrap().vars[18].float();
+    assert!((f18_after - f18_before).abs() > 3.0, "steer_razorfly must move lept_15 turret aim");
+    // Hold Fire (button 15) with zero mouse/stick motion: `Float_18` must NOT jump randomly!
+    w.input.pad_buttons.insert(15);
+    for _ in 0..20 {
+        w.step(1.0 / 60.0);
+        let cur = w.actors[ship_id].mind.as_ref().unwrap().vars[18].float();
+        assert!(
+            (cur - f18_after).abs() < 0.05,
+            "lept_15 turret aim must stay rock-steady while firing without mouse motion (expected {f18_after}, got {cur})"
+        );
+    }
+    w.input.pad_buttons.remove(&15);
+
+    // 2. Bombing phase (`NIN_m_SpaceFight.rule[2]`): bombing reticle tracks `Vector_40`.
+    w.end_cine("");
+    if let Some(d) = w.find("ODA_Director") {
+        if let Some(v) = w.actors[d].mind.as_mut().unwrap().vars.get_mut(190) {
+            *v = Value::Int(0);
+        }
+    }
+    w.cinemascope = false;
+    w.cine.active_camera = None;
+    w.actors[ship_id].mind.as_mut().unwrap().rule = Some(sf_model.rules[2].at);
+    w.actors[ship_id].mind.as_mut().unwrap().vars[40] = Value::Vector(Vec3::new(10.0, -40.0, 1.0));
+    w.actors[ship_id].mind.as_mut().unwrap().vars[39] = Value::Float(37.5);
+    assert_eq!(w.razorfly_mode(), Some(crate::RazorFlyMode::Bombing));
+    let bomb_ret = w.turret_reticle().expect("lept_15 bombing mode must expose ground target reticle");
+    assert!((bomb_ret.aim_point - Vec3::new(10.0, -40.0, 1.0)).length() < 0.01);
+    assert!((bomb_ret.recoil - 0.5).abs() < 0.05);
+
+    // 3. Volumetric boss attacks: flying mine comet, Reflux 2021->2025 sky lightning (NO soap bubble!),
+    //    and explosion fireball + smoke!
+    if let Some(mine_id) = w.actors.iter().position(|a| a.model.as_deref() == Some("NIN_m_Mine_Lept15")) {
+        let m_model = &ai.models[&w.actors[mine_id].mind.as_ref().unwrap().model];
+        w.actors[mine_id].active = true;
+        w.actors[mine_id].template = false;
+        // Real mines set `ActChangeSpoFlag(1, 1)` (actor invisible, SPO visible) and fly inward from Float_8 > 2.
+        w.actors[mine_id].spo_flags |= 2;
+        w.actors[mine_id].mind.as_mut().unwrap().rule = Some(m_model.rules[1].at);
+        w.actors[mine_id].mind.as_mut().unwrap().vars[8] = Value::Float(25.0);
+        w.actors[mine_id].mind.as_mut().unwrap().vars[5] = Value::Ptr(Some(w.actors[reflux_id].data));
+        w.step(1.0 / 60.0);
+        assert!(
+            w.effects.volumetric_fx.iter().any(|v| v.kind == crate::VolumetricFxKind::SolarFire),
+            "lept_15 homing mines must emit 3D volumetric SolarFire comets even with actor spo_flags bit 1 set"
+        );
+    }
+    // Verify Reflux `2021` sky lightning routes to `2025` (zero 2021 bubbles!) by running
+    // `NIN_m_RefluxLept15.rule[3]` with `World.UByte_5 = 2` (active snipers) and repel bit 29 set!
+    w.effects.beams.clear();
+    if let Some(world_actor) = w.find("World") {
+        if let Some(v) = w.actors[world_actor].mind.as_mut().unwrap().vars.get_mut(5) {
+            *v = Value::Int(2);
+        }
+    }
+    let r_model = &ai.models[&w.actors[reflux_id].mind.as_ref().unwrap().model];
+    w.actors[reflux_id].mind.as_mut().unwrap().rule = Some(r_model.rules[3].at);
+    w.actors[reflux_id].custom_bits &= !crate::world::custom_bits::NO_AI;
+    w.actors[reflux_id].custom_bits |= 1u64 << 28; // bit 29: active lightning repel pulse
+    w.actors[reflux_id].mind.as_mut().unwrap().vars[23] = Value::Int(w.clock.time_ms as i32);
+    let rpos = w.actors[reflux_id].position();
+    w.actors[ship_id].set_position(rpos + Vec3::new(0.0, 22.0, 12.0));
+    let mut saw_lightning = false;
+    for _ in 0..10 {
+        w.step(1.0 / 60.0);
+        assert!(w.effects.beams.iter().all(|b| b.kind != 2021), "Reflux sky lightning must never emit a Hoodsorcerer 2021 bubble");
+        if w.effects.beams.iter().any(|b| b.kind == 2025) {
+            saw_lightning = true;
+        }
+    }
+    assert!(saw_lightning, "Reflux rule[3] repel must emit forked 2025 storm lightning");
+}
+
+
 

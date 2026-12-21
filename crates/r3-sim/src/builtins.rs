@@ -700,10 +700,16 @@ impl World {
                 let val = arg(4).float();
                 // Lock-on reticle effects (`10005` outer ring, `10033` inner
                 // crosshair): Rayman's script also emits them for passive
-                // pre-targets (`Perso_152`). Gate to active strafe lock-on
-                // (`Perso_147`) OR while carrying an object (`Perso_167`, e.g.
-                // a plum aimed at a `NIK_mPlumMagnet` or throw target).
+                // pre-targets (`Perso_152`). Gate emissions to active strafe
+                // lock-on (`Perso_147`) OR while carrying an object, while
+                // allowing `lept_15` `NIN_m_RefluxLept15`'s vulnerable crystal
+                // back weak-spot marker to display freely.
+                let is_reflux_weakspot = self.actors[me]
+                    .model
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("NIN_m_RefluxLept15"));
                 if matches!(kind, 10005 | 10033)
+                    && !is_reflux_weakspot
                     && self.lock_target_position().is_none()
                     && !self.is_carrying_object()
                 {
@@ -738,7 +744,14 @@ impl World {
                         || m.eq_ignore_ascii_case("LAU_mRefluxPremier")
                         || m.eq_ignore_ascii_case("YAM_mRefBlob")
                         || m.eq_ignore_ascii_case("YAM_mRefluxProj")
+                        || m.eq_ignore_ascii_case("NIN_m_RefluxLept15")
+                        || m.eq_ignore_ascii_case("NIN_m_RefLept15_Shield")
+                        || m.eq_ignore_ascii_case("NIN_m_Mine_Lept15")
+                        || m.eq_ignore_ascii_case("NIN_m_Bomb_Lept15")
+                        || m.eq_ignore_ascii_case("NIN_m_SniperLept_15")
                 });
+                let is_space_ship = model.is_some_and(|m| m.eq_ignore_ascii_case("NIN_m_SpaceFight"));
+                let is_lept_shot = model.is_some_and(|m| m.eq_ignore_ascii_case("ALW_m_Shoot_Last_10"));
                 if is_fist {
                     if kind == 50 && pos.length_squared() < 1e-4 && dir.length_squared() < 1e-4 && mat.is_some() {
                         self.effects.lockjaw_lightning_mat = mat;
@@ -750,9 +763,38 @@ impl World {
                     // Reflux scepter tip, back crystal, and charged fists emit crackling
                     // 3D volumetric electric arcs instead of spammy tiny drifting puffs.
                     self.effects.emit_reflux_corona(pos, val, mat);
+                } else if is_reflux && kind == 45 && val >= 4.0 {
+                    // Reflux blazing fist sweeps (`Tower_40` Phase 2/3 & `lept_15` `rule[5]`):
+                    // render as a roaring 3D raymarched volumetric fire aura!
+                    self.effects.emit_volumetric_fx(
+                        pos,
+                        Vec3::new(0.0, 0.0, 0.85),
+                        1.85,
+                        2.10,
+                        crate::VolumetricFxKind::SolarFire,
+                        0.26,
+                        1.4,
+                    );
+                } else if is_reflux && kind == 10017 && dir.x >= 15.0 {
+                    // `Tower_40` Phase 3 giant 27.5u electric barrier dome (`rule[24]`).
+                    self.effects.emit_reflux_barrier_dome(pos, dir.x, mat);
                 } else if is_reflux && kind == 10017 && dir.x >= 0.5 {
-                    // Reflux scepter energy ring (`rule[12]`) & Phase 3 barrier (`rule[24]`).
+                    // Reflux scepter energy ring (`rule[12]`).
                     self.effects.emit_reflux_ring(pos, dir.x, mat);
+                } else if is_reflux && kind == 2021 {
+                    // `lept_15` `NIN_m_RefluxLept15.rule[3]` pairs `2021` with `2025` as a
+                    // giant sky-lightning repel bolt (not a Hoodsorcerer soap bubble!).
+                    self.effects.launch(2025, pos, dir, mat, val.abs().max(3.5));
+                } else if is_reflux && kind == 10025 {
+                    // Phase 1->2 scepter blast (`rule[6]`): dramatic volumetric arcane explosion.
+                    self.effects.emit_volumetric_explosion(pos, 2.2, true);
+                } else if (is_reflux || is_space_ship) && kind == 10021 {
+                    // `lept_15` mine, bomb, sniper & ship detonations: volumetric fiery blast + smoke!
+                    self.effects.emit_volumetric_explosion(pos, 1.35, false);
+                } else if is_lept_shot && kind == 4012 {
+                    // `lept_15` player turret shots: crisp glowing 3D cyan-gold plasma bolts!
+                    let heading = self.actors[me].sighting();
+                    self.effects.emit_turret_bolt(pos, heading, mat);
                 } else if is_reflux && kind == 10999 && dir.length_squared() >= 1e-4 {
                     // `Knaar_60` `LAU_mRefluxPremier.rule[14]` scepter-to-hand lightning:
                     // render as 3D volumetric storm lightning (`2025`), not LockJaw chains.

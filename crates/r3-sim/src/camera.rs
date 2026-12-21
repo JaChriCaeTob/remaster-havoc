@@ -28,15 +28,18 @@ pub enum ShockRocketState {
     Flying { boosting: bool },
 }
 
-/// Active playable control mode of `Tower_30`'s Armaguiddon ship (`Mic_mRazorFly`).
+/// Active playable control mode of flying/turret ships (`Tower_30`'s
+/// `Mic_mRazorFly` and `lept_15`'s `NIN_m_SpaceFight`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RazorFlyMode {
     /// Free 3D flight up and around the spire (`Mic_mRazorFly.rule[1]`).
     Flight,
-    /// On-rails rear turret shooting sequence (`Mic_mRazorFly.rule[2]`).
+    /// On-rails rear turret shooting sequence (`Mic_mRazorFly.rule[2]` / `NIN_m_SpaceFight.rule[1]`).
     Turret,
     /// Skimming along a water surface (`Mic_mRazorFly.rule[5]`).
     Skim,
+    /// Free-orbit aerial bombing phase around final Reflux (`NIN_m_SpaceFight.rule[2]`).
+    Bombing,
 }
 
 /// Live 3D aiming reticle data for `Tower_30`'s Armaguiddon rear turret (`Mic_mRazorFly.rule[2]`).
@@ -154,6 +157,12 @@ pub struct CameraState {
     pub layer1_dirty: bool,
     /// True once `Cam_UpdatePosition` has run at least once.
     pub updated: bool,
+    /// Subtle damped view-time camera shake (replaces `ODA_Director.Boolean_108`'s
+    /// violent camera-flinging `Cam_ForceTarget` spikes without ever drifting or
+    /// locking the real camera).
+    pub shake_trauma: f32,
+    pub shake_elapsed: f32,
+    pub shake_duration: f32,
 }
 
 impl Default for CameraState {
@@ -172,11 +181,24 @@ impl Default for CameraState {
             fp_view: None,
             layer1_dirty: false,
             updated: false,
+            shake_trauma: 0.0,
+            shake_elapsed: 0.0,
+            shake_duration: 0.0,
         }
     }
 }
 
 impl CameraState {
+    pub(crate) fn tick_shake(&mut self, dt: f32) {
+        if self.shake_duration > 0.0 && self.shake_trauma > 0.0 {
+            self.shake_elapsed += dt;
+            if self.shake_elapsed >= self.shake_duration {
+                self.shake_trauma = 0.0;
+                self.shake_elapsed = 0.0;
+                self.shake_duration = 0.0;
+            }
+        }
+    }
     fn layer_index(v: i32) -> usize {
         if v == 0 { 0 } else { 1 }
     }
@@ -362,35 +384,114 @@ impl World {
         true
     }
 
-    /// Active playable `Mic_mRazorFly` actor and mode in `Tower_30`, if any.
+    /// Triggers a subtle damped view-time camera shake (used in place of
+    /// `ODA_Director.Boolean_108`'s destructive `StdCamer` flinging).
+    pub fn trigger_camera_shake(&mut self, trauma: f32, duration: f32) {
+        let t = trauma.clamp(0.0, 1.0);
+        let d = duration.clamp(0.15, 0.85);
+        if t >= self.camera.shake_trauma * 0.5 || self.camera.shake_duration <= 0.0 {
+            self.camera.shake_trauma = self.camera.shake_trauma.max(t);
+            self.camera.shake_elapsed = 0.0;
+            self.camera.shake_duration = self.camera.shake_duration.max(d);
+        }
+    }
+
+    /// Current non-destructive render-time camera shake `(world_offset, yaw_rad, pitch_rad)`.
+    /// Strictly zero when no shake is active, and smoothly decays to zero within `< 0.85s`
+    /// without ever modifying `StdCamer` or orbit angles.
+    pub fn camera_shake_offset(&self) -> (Vec3, f32, f32) {
+        let dur = self.camera.shake_duration;
+        if dur <= 0.0 || self.camera.shake_trauma <= 0.001 || self.camera.shake_elapsed >= dur {
+            return (Vec3::ZERO, 0.0, 0.0);
+        }
+        let u = (self.camera.shake_elapsed / dur).clamp(0.0, 1.0);
+        let env = (1.0 - u) * (1.0 - u) * self.camera.shake_trauma;
+        let t = self.camera.shake_elapsed;
+        let pos_amp = 0.24 * env;
+        let ang_amp = 0.0085 * env; // ~0.49 deg max micro-tremor
+        let off = Vec3::new(
+            (t * 41.0).sin() * 0.65 + (t * 67.0 + 1.3).cos() * 0.35,
+            (t * 47.0 + 0.7).cos() * 0.65 + (t * 73.0).sin() * 0.35,
+            (t * 53.0 + 2.1).sin() * 0.75 + (t * 29.0).cos() * 0.25,
+        ) * pos_amp;
+        let dyaw = ((t * 37.0 + 0.4).sin() * 0.7 + (t * 61.0).cos() * 0.3) * ang_amp;
+        let dpitch = ((t * 43.0 + 1.7).cos() * 0.7 + (t * 71.0).sin() * 0.3) * ang_amp;
+        (off, dyaw, dpitch)
+    }
+
+    /// Active playable ship actor (`Tower_30` `Mic_mRazorFly` or `lept_15` `NIN_m_SpaceFight`), if any.
     pub fn razorfly_mode(&self) -> Option<RazorFlyMode> {
         self.razorfly_actor().map(|(_, mode)| mode)
     }
 
-    /// Computes the exact 3D aiming reticle along `Mic_mRazorFly`'s rear turret
-    /// barrel (`Module(0x3d)`, direction `-Vector_32`) during `Tower_30`'s
-    /// on-rails turret sequence (`Mic_mRazorFly.rule[2]`).
+    /// Computes the exact 3D aiming reticle for `Tower_30`'s Armaguiddon rear
+    /// turret (`Mic_mRazorFly.rule[2]`), `lept_15`'s final-fight flying turret
+    /// (`NIN_m_SpaceFight.rule[1]`), and `lept_15`'s aerial bombing ground
+    /// marker (`NIN_m_SpaceFight.rule[2]`).
     pub fn turret_reticle(&self) -> Option<TurretReticle> {
         let (rf_id, mode) = self.razorfly_actor()?;
+        let actor = &self.actors[rf_id];
+        let mind = actor.mind.as_ref()?;
+        let is_space_fight = actor
+            .model
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("NIN_m_SpaceFight"));
+
+        if mode == RazorFlyMode::Bombing && is_space_fight {
+            // `NIN_m_SpaceFight.rule[2]`: live ground bombing drop point `Vector_40`
+            // (distance `Float_39` ramps `30..45` while charging a bomb).
+            let aim_point = mind
+                .vars
+                .get(40)
+                .map(Value::vector)
+                .filter(|v| v.length_squared() > 1e-3)?;
+            let muzzle_point = actor.position();
+            let charge = mind
+                .vars
+                .get(39)
+                .map_or(0.0, |v| ((v.float() - 30.0) / 15.0).clamp(0.0, 1.0));
+            let target_locked = self.actors.iter().enumerate().any(|(idx, a)| {
+                if idx == rf_id || !a.active || a.template {
+                    return false;
+                }
+                let model = a.model.as_deref().unwrap_or("");
+                let is_mine = model.eq_ignore_ascii_case("NIN_m_Mine_Lept15");
+                if !is_mine && !a.visible() {
+                    return false;
+                }
+                let is_target = is_mine
+                    || model.eq_ignore_ascii_case("NIN_m_SniperLept_15")
+                    || model.eq_ignore_ascii_case("NIN_m_RefluxLept15");
+                if !is_target {
+                    return false;
+                }
+                let d = a.position() - aim_point;
+                Vec3::new(d.x, d.y, 0.0).length() <= 14.0
+            });
+            return Some(TurretReticle {
+                aim_point,
+                muzzle_point,
+                target_locked,
+                recoil: charge,
+            });
+        }
+
         if mode != RazorFlyMode::Turret {
             return None;
         }
-        let actor = &self.actors[rf_id];
-        let mind = actor.mind.as_ref()?;
-        // Use the un-recoiled animation pivot for `Module(0x3d)` so `Float_26`
-        // barrel kick (`SetModuleAbsolutePosition(..., +Vector_32 * Float_26)`)
-        // does not cause vertical parallax jumps relative to `StdCamer`.
+        // Use the un-recoiled animation pivot for `Module(0x3d)` so barrel kick
+        // (`SetModuleAbsolutePosition(..., +sight * recoil)`) never causes
+        // vertical parallax jumps relative to `StdCamer`.
         let module_xform = self.channel_transform(rf_id, 0x3d);
         let module_pos = self
             .channel_base_position(rf_id, 0x3d)
             .or_else(|| module_xform.map(|m| m.w_axis.truncate()))
             .unwrap_or_else(|| actor.position());
 
-        // `Mic_mRazorFly.rule[2].script[2]` computes `Vector_32 = GetModuleSighting(Module(0x3d), 1)`
-        // and `script[3]` spawns `ALW_Tower30Shoot` at `module_pos - Vector_32 * 0.7` flying along `-Vector_32`.
+        let (sight_var, recoil_var) = if is_space_fight { (25usize, 17usize) } else { (32usize, 26usize) };
         let raw_sight = mind
             .vars
-            .get(32)
+            .get(sight_var)
             .map(Value::vector)
             .filter(|v| v.length_squared() > 1e-4)
             .unwrap_or_else(|| {
@@ -400,40 +501,91 @@ impl World {
         let fire_dir = (-sight).normalize_or(-actor.sighting());
         let muzzle_point = module_pos - sight * 0.7;
 
-        // `ALW_Tower30Shoot.rule[1]` checks `PersoLePlusProcheExtended(16384)` within 2.0 units
-        // over a 200 ms flight at 0.06 u/ms (12.0 units max range).
-        const TARGET_EXT_MASK: u64 = 16384u64 << 32;
-        const HIT_RADIUS: f32 = 2.0;
-        const MAX_RANGE: f32 = 14.0;
-        const DEFAULT_RANGE: f32 = 6.5;
+        let (default_range, target_locked) = if is_space_fight {
+            // `ALW_m_Shoot_Last_10.rule[1]` hits:
+            // - Flying/orbiting mines (`NIN_m_Mine_Lept15`, extended custom bit `268435456`, r ~ 3.5u)
+            // - Reflux's shield (`NIN_m_RefLept15_Shield` when bit 33 set, center `pos + (0,0,7)`, r ~ 6u)
+            // - Reflux's crystal back weak spot (`NIN_m_RefluxLept15` `Module(0x25)` when shield down, r ~ 8.5u)
+            const MINE_EXT_MASK: u64 = 268_435_456u64 << 32;
+            const SHIELD_BIT_33: u64 = 1u64 << 32;
+            let shield_up = self.actors.iter().any(|a| {
+                a.active
+                    && a.model
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("NIN_m_RefLept15_Shield"))
+                    && (a.custom_bits & SHIELD_BIT_33) != 0
+            });
+            let mut locked = false;
+            for (idx, a) in self.actors.iter().enumerate() {
+                if idx == rf_id || !a.active || a.template {
+                    continue;
+                }
+                let model = a.model.as_deref().unwrap_or("");
+                // `NIN_m_Mine_Lept15` hides its own actor body (`ActChangeSpoFlag(1, 1)`)
+                // and displays via `SuperObject_1`, so never gate mines on `a.visible()`.
+                let is_mine = (a.custom_bits & MINE_EXT_MASK) != 0 || model.eq_ignore_ascii_case("NIN_m_Mine_Lept15");
+                if !is_mine && !a.visible() {
+                    continue;
+                }
+                let target_spec: Option<(Vec3, f32, f32)> = if is_mine {
+                    Some((a.position(), 4.2, 110.0))
+                } else if shield_up && model.eq_ignore_ascii_case("NIN_m_RefLept15_Shield") {
+                    Some((a.position() + Vec3::Z * 7.0, 6.8, 130.0))
+                } else if !shield_up && model.eq_ignore_ascii_case("NIN_m_RefluxLept15") {
+                    let wp = self
+                        .channel_base_position(idx, 0x25)
+                        .unwrap_or_else(|| a.position() + Vec3::Z * 12.0);
+                    Some((wp, 9.2, 140.0))
+                } else {
+                    None
+                };
+                if let Some((tpos, hit_r, max_r)) = target_spec {
+                    let to_t = tpos - muzzle_point;
+                    let along = to_t.dot(fire_dir);
+                    if (1.5..=max_r).contains(&along) {
+                        let perp = (to_t - fire_dir * along).length();
+                        if perp <= hit_r {
+                            locked = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            (38.0, locked)
+        } else {
+            // `ALW_Tower30Shoot.rule[1]` checks `PersoLePlusProcheExtended(16384)` within 2.0 units
+            // over a 200 ms flight at 0.06 u/ms (12.0 units max range).
+            const TARGET_EXT_MASK: u64 = 16384u64 << 32;
+            const HIT_RADIUS: f32 = 2.0;
+            const MAX_RANGE: f32 = 14.0;
+            let mut locked = false;
+            for (idx, a) in self.actors.iter().enumerate() {
+                if idx == rf_id || !a.active || !a.visible() || (a.custom_bits & TARGET_EXT_MASK) == 0 {
+                    continue;
+                }
+                let to_enemy = a.position() - muzzle_point;
+                let along = to_enemy.dot(fire_dir);
+                if !(0.5..=MAX_RANGE).contains(&along) {
+                    continue;
+                }
+                let perp = (to_enemy - fire_dir * along).length();
+                if perp <= HIT_RADIUS {
+                    locked = true;
+                    break;
+                }
+            }
+            (6.5, locked)
+        };
 
-        let mut best_target_t: Option<f32> = None;
-        for (idx, a) in self.actors.iter().enumerate() {
-            if idx == rf_id || !a.active || !a.visible() || (a.custom_bits & TARGET_EXT_MASK) == 0 {
-                continue;
-            }
-            let to_enemy = a.position() - muzzle_point;
-            let along = to_enemy.dot(fire_dir);
-            if !(0.5..=MAX_RANGE).contains(&along) {
-                continue;
-            }
-            let perp = (to_enemy - fire_dir * along).length();
-            if perp <= HIT_RADIUS && best_target_t.is_none_or(|prev| along < prev) {
-                best_target_t = Some(along);
-            }
-        }
-
-        // Keep `aim_point` at a consistent convergence distance (`DEFAULT_RANGE`) so
-        // passing shuttles crossing the 2.0u hit cone never yank the reticle vertically
-        // via barrel-to-camera parallax, while still highlighting `target_locked`.
-        let target_locked = best_target_t.is_some();
+        // Keep `aim_point` at a consistent convergence distance so passing targets
+        // crossing the hit cone never yank the reticle via barrel-to-camera parallax.
         let recoil = mind
             .vars
-            .get(26)
+            .get(recoil_var)
             .map_or(0.0, |v| (v.float() / 0.5).clamp(0.0, 1.0));
 
         Some(TurretReticle {
-            aim_point: muzzle_point + fire_dir * DEFAULT_RANGE,
+            aim_point: muzzle_point + fire_dir * default_range,
             muzzle_point,
             target_locked,
             recoil,
@@ -446,12 +598,10 @@ impl World {
         }
         let main = self.main_actor?;
         let actor = &self.actors[main];
-        if !actor.active
-            || actor.custom_bits & crate::world::custom_bits::NO_AI != 0
-            || !actor.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("Mic_mRazorFly"))
-        {
+        if !actor.active || actor.custom_bits & crate::world::custom_bits::NO_AI != 0 {
             return None;
         }
+        let model = actor.model.as_deref()?;
         let rule_idx = actor
             .mind
             .as_ref()
@@ -459,11 +609,21 @@ impl World {
             .and_then(|r| self.ai.behavior_ref(r))
             .filter(|b| !b.reflex)
             .map(|b| b.index)?;
-        let mode = match rule_idx {
-            1 => RazorFlyMode::Flight,
-            2 => RazorFlyMode::Turret,
-            5 => RazorFlyMode::Skim,
-            _ => return None,
+        let mode = if model.eq_ignore_ascii_case("Mic_mRazorFly") {
+            match rule_idx {
+                1 => RazorFlyMode::Flight,
+                2 => RazorFlyMode::Turret,
+                5 => RazorFlyMode::Skim,
+                _ => return None,
+            }
+        } else if model.eq_ignore_ascii_case("NIN_m_SpaceFight") {
+            match rule_idx {
+                1 => RazorFlyMode::Turret,
+                2 => RazorFlyMode::Bombing,
+                _ => return None,
+            }
+        } else {
+            return None;
         };
         Some((main, mode))
     }
@@ -533,17 +693,29 @@ impl World {
             }
             RazorFlyMode::Turret => {
                 if dx != 0.0 || dy != 0.0 {
+                    let is_space_fight = self.actors[rf_id]
+                        .model
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("NIN_m_SpaceFight"));
+                    let (yaw_var, pitch_var, pitch_min) = if is_space_fight {
+                        (18usize, 19usize, -15.0f32)
+                    } else {
+                        (27usize, 28usize, -32.0f32)
+                    };
                     if let Some(mind) = self.actors[rf_id].mind.as_mut() {
-                        if let Some(f27) = mind.vars.get_mut(27) {
-                            let next = (f27.float() + dx * TURRET_MOUSE_SENS).clamp(-32.0, 32.0);
-                            *f27 = Value::Float(next);
+                        if let Some(fyaw) = mind.vars.get_mut(yaw_var) {
+                            let next = (fyaw.float() + dx * TURRET_MOUSE_SENS).clamp(-32.0, 32.0);
+                            *fyaw = Value::Float(next);
                         }
-                        if let Some(f28) = mind.vars.get_mut(28) {
-                            let next = (f28.float() + dy * TURRET_MOUSE_SENS).clamp(-32.0, 15.0);
-                            *f28 = Value::Float(next);
+                        if let Some(fpitch) = mind.vars.get_mut(pitch_var) {
+                            let next = (fpitch.float() + dy * TURRET_MOUSE_SENS).clamp(pitch_min, 15.0);
+                            *fpitch = Value::Float(next);
                         }
                     }
                 }
+            }
+            RazorFlyMode::Bombing => {
+                // `NIN_m_SpaceFight.rule[2]` drives orbital circling & bomb drop directly via `PadGlobalVector`.
             }
             RazorFlyMode::Skim => {
                 if dx != 0.0 {
@@ -1158,7 +1330,11 @@ impl World {
                     if enable > 0 {
                         p.shift_target = v;
                     } else if enable == 0 {
-                        p.shift_target = Vec3::ZERO;
+                        if v.length_squared() > 1e-6 {
+                            p.shift_target += v;
+                        } else {
+                            p.shift_target = Vec3::ZERO;
+                        }
                     } else {
                         p.shift_target = default;
                     }

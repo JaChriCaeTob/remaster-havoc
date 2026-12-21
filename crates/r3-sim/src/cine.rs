@@ -383,6 +383,61 @@ impl World {
         }
     }
 
+    /// Samples embedded camera channels (`NTTO.flags & 0xff == 6`) from regular
+    /// actor animation states during `cinemascope` cutscenes that do not use
+    /// `StartCine` (such as `Tower_40` Reflux intro, Phase 1→2, Phase 2→3, and
+    /// ending cutscenes where `YAM_mRefluxTow40`, `YAM_mRay_Cine`, and
+    /// `YAM_mRflyCine` carry authored camera bones in their states).
+    ///
+    /// Prefers actors whose animation is still playing (`!action_ended`) over
+    /// actors parked on their last frame so hand-offs like `Reflux.state59` ->
+    /// `YAM_mRay_Cine.state3` switch cleanly without ever dropping `StdCamer`
+    /// onto the floor.
+    pub(crate) fn sample_actor_cine_camera(&mut self) {
+        let director_cine = self
+            .find("ODA_Director")
+            .and_then(|d| self.actors[d].mind.as_ref())
+            .and_then(|m| m.vars.get(190))
+            .is_some_and(|v| v.int() > 0);
+        if self.cine.active_camera.is_some() || (!self.cinemascope && !director_cine) {
+            return;
+        }
+        let mut playing_cam: Option<(Mat4, glam::Vec3, glam::Vec3)> = None;
+        let mut fallback_cam: Option<(Mat4, glam::Vec3, glam::Vec3)> = None;
+        for a in &self.actors {
+            if !a.active || a.template || !a.visible() || a.cine_anim.is_some() {
+                continue;
+            }
+            let Some((bank, a3d)) = a.state.and_then(|s| self.states.get(&s)).and_then(|s| s.animation) else {
+                continue;
+            };
+            let Some(local_cam) = self.banks.get(bank).and_then(|b| b.camera_channel(a3d as usize, a.frame)) else {
+                continue;
+            };
+            let raw = a.render_transform() * Mat4::from_cols_array_2d(&local_cam);
+            let pos = raw.w_axis.truncate();
+            // Cutscene camera channels (`NTTO.flags & 0xff == 6`) aim along `+Y`.
+            let fwd = raw.y_axis.truncate().normalize_or_zero();
+            if !pos.is_finite() || fwd.length_squared() <= 0.25 {
+                continue;
+            }
+            let y = -fwd;
+            let up = raw.z_axis.truncate().normalize_or(glam::Vec3::Z);
+            let x = y.cross(up).normalize_or(glam::Vec3::X);
+            let z = x.cross(y).normalize_or(glam::Vec3::Z);
+            let mut ortho = Mat4::from_mat3(glam::Mat3::from_cols(x, y, z));
+            ortho.w_axis = pos.extend(1.0);
+            let entry = (ortho, pos, fwd);
+            if !a.action_ended {
+                playing_cam = Some(entry);
+                break;
+            } else if fallback_cam.is_none() {
+                fallback_cam = Some(entry);
+            }
+        }
+        self.cine.active_camera = playing_cam.or(fallback_cam);
+    }
+
     /// Re-applies the active cutscene camera channel onto `StdCamer` and
     /// `self.camera` so `StdCamer.rule[1]`'s `Cam_UpdatePosition` does not
     /// clobber embedded cutscene camera cuts.

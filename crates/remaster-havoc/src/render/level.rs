@@ -3358,6 +3358,8 @@ pub struct LevelScene {
     skins: Vec<Option<usize>>,
     /// Whether scrolling is enabled per material (`ScrollingOnOff`).
     scroll_on: Vec<bool>,
+    /// Last uploaded `Tower_40` Phase 3 arcane crystal-dissolve stage (`0/1/2`).
+    arcane_dissolve_stage: f32,
     /// The materials made from each visual material.
     by_source: HashMap<Ptr, Vec<usize>>,
     /// Modern looks from `materials.toml` are drawn.
@@ -4268,6 +4270,7 @@ impl LevelScene {
             offsets,
             skins,
             scroll_on,
+            arcane_dissolve_stage: 0.0,
             by_source,
             modern: true,
             cloths,
@@ -4488,12 +4491,25 @@ impl LevelScene {
                 };
                 let sparkle = m.surface().map_or(0.0, |sf| sf.sparkle);
                 let refl_scale = reflection_scale(m, &self.data.textures);
+                let p0 = self.data.textures[m.layers[0].texture].path.as_str();
+                let is_arcane_dissolve = self.modern
+                    && blend == Blend::Alpha
+                    && (p0 == "sfx/gradiant.gf"
+                        || p0 == "sfx/gradiant.tga"
+                        || p0 == "sfx/pafgradiant.gf"
+                        || p0 == "sfx/pafgradiant.tga");
                 let mut water2 = water2;
                 if self.modern && m.glitch_wall && blend != Blend::Water && blend != Blend::Crystal {
                     water2[0] = 2.0;
                 }
+                if is_arcane_dissolve {
+                    // Procedural faceted refractive amethyst-glass -> HDR plasma dissolve
+                    // shader for `Tower_40` Phase 3 disappearing platforms (`gradiant`)
+                    // and energy bridge (`pafgradiant`).
+                    water2[0] = 8.0;
+                    water2[1] = if p0.contains("pafgradiant") { 1.0 } else { 0.0 };
+                }
                 if self.modern && blend == Blend::Additive {
-                    let p0 = self.data.textures[m.layers[0].texture].path.as_str();
                     if p0 == "lande/lan_effetour02.gf" {
                         // Procedural twinkling spectral starfield/spirit-lights (`moor_60` ghost chamber).
                         water2[0] = 5.0;
@@ -4519,13 +4535,14 @@ impl LevelScene {
                     }
                 };
                 let (fog_color, fog_params) = m.sector_fog.to_uniform();
+                let offset_z = if is_arcane_dissolve { self.arcane_dissolve_stage } else { sparkle };
                 let u = MaterialUniform {
                     scroll: [m.layers[0].scroll[0] * scroll_mul, m.layers[0].scroll[1] * scroll_mul, scroll1[0] * scroll_mul, scroll1[1] * scroll_mul],
                     params: [m.layers.len() as u32, m.operation, blend.shader_code(), !m.receives_shadow as u32],
                     water,
                     water2,
                     wind,
-                    offset: [offset[0], -offset[1], sparkle, refl_scale],
+                    offset: [offset[0], -offset[1], offset_z, refl_scale],
                     fog_color,
                     fog_params,
                 };
@@ -4592,7 +4609,8 @@ impl LevelScene {
                         && !d.double_sided
                         && self.data.materials[active_material].cloth().is_none()
                         && !(self.modern && self.data.materials[active_material].cobweb().is_some())
-                        && !(self.modern && self.data.materials[active_material].liquid_glass().is_some()),
+                        && !(self.modern && self.data.materials[active_material].liquid_glass().is_some())
+                        && !(self.modern && is_arcane_dissolve_tex(&self.data.textures[self.data.materials[active_material].layers[0].texture].path)),
                     dynamic: false,
                     sector: d.sector,
                     center: Vec3::from(d.center),
@@ -5005,14 +5023,25 @@ impl LevelScene {
     /// `SkinMaterial`/`SkinIndex`, `ScrollingOnOff`).
     fn move_textures(&mut self, queue: &wgpu::Queue) {
         let Some(world) = self.world.as_ref() else { return };
+        let dissolve_stage = world.effects.arcane_dissolve_stage;
+        let stage_changed = (dissolve_stage - self.arcane_dissolve_stage).abs() > 0.01;
+        if stage_changed {
+            self.arcane_dissolve_stage = dissolve_stage;
+        }
         for (at, &[u, v]) in &world.texture_offsets {
             for &i in self.by_source.get(at).into_iter().flatten() {
-                if self.offsets[i] != [u, v] {
+                let is_dissolve = self.modern
+                    && is_arcane_dissolve_tex(&self.data.textures[self.data.materials[i].layers[0].texture].path);
+                if self.offsets[i] != [u, v] || (is_dissolve && stage_changed) {
                     self.offsets[i] = [u, v];
-                    let sparkle = self.data.materials[i].surface().map_or(0.0, |s| s.sparkle);
+                    let offset_z = if is_dissolve {
+                        dissolve_stage
+                    } else {
+                        self.data.materials[i].surface().map_or(0.0, |s| s.sparkle)
+                    };
                     let refl_scale = reflection_scale(&self.data.materials[i], &self.data.textures);
                     // V runs the other way after the row flip
-                    queue.write_buffer(&self.uniforms[i], std::mem::offset_of!(MaterialUniform, offset) as u64, bytemuck::bytes_of(&[u, -v, sparkle, refl_scale]));
+                    queue.write_buffer(&self.uniforms[i], std::mem::offset_of!(MaterialUniform, offset) as u64, bytemuck::bytes_of(&[u, -v, offset_z, refl_scale]));
                 }
             }
         }
@@ -5300,12 +5329,14 @@ impl LevelScene {
             if self.modern
                 && (!world.effects.beams.is_empty()
                     || !world.effects.magic_bursts.is_empty()
-                    || !world.effects.lightning_rings.is_empty())
+                    || !world.effects.lightning_rings.is_empty()
+                    || !world.effects.suit_beacons.is_empty())
             {
                 super::effects::teensie_magic(
                     &world.effects.beams,
                     &world.effects.magic_bursts,
                     &world.effects.lightning_rings,
+                    &world.effects.suit_beacons,
                     world.effects.elapsed,
                     self.data.teensie_magic_material,
                     &mut vertices,
@@ -6352,6 +6383,59 @@ impl LevelScene {
                     }
                 }
             }
+            // Phase 1 diegetic suit beacon volumetric cores (`Tower_40`: electric blue / fiery red).
+            for beacon in &world.effects.suit_beacons {
+                let center = beacon.position + Vec3::Z * 1.15;
+                if center.distance_squared(eye) < 180.0 * 180.0 {
+                    let palette = if beacon.color[0] > beacon.color[2] { 9 } else { 1 };
+                    let r = 1.15;
+                    if frustum.is_none_or(|fr| fr.intersects_sphere(center, r * 1.6)) {
+                        out.push(super::flame::FlameInstance {
+                            center,
+                            radius: r,
+                            half_height: 1.55,
+                            palette,
+                            seed: beacon.seed,
+                            sector: None,
+                            node: None,
+                        });
+                    }
+                }
+            }
+            // Dynamic 3D raymarched volumetric boss attacks, fireballs, explosions & smoke (`Tower_40` & `lept_15`).
+            for vfx in &world.effects.volumetric_fx {
+                let t = (vfx.age / vfx.duration.max(0.05)).clamp(0.0, 1.0);
+                let (palette, scale_mul) = match vfx.kind {
+                    r3_sim::VolumetricFxKind::SolarFire => (0u32, (1.0 - t * 0.45).max(0.45)),
+                    r3_sim::VolumetricFxKind::CyanPlasma => (7u32, (1.0 - t * 0.40).max(0.50)),
+                    r3_sim::VolumetricFxKind::LeptysArcane => (5u32, (1.0 - t * 0.35).max(0.55)),
+                    r3_sim::VolumetricFxKind::BlastFireball => {
+                        let grow = 0.45 + 0.95 * (1.0 - (1.0 - t).powi(2));
+                        let fade = (1.0 - t).powf(0.7);
+                        (0u32, grow * fade.max(0.15))
+                    }
+                    r3_sim::VolumetricFxKind::BlastSmoke => {
+                        let grow = 0.65 + 0.85 * t;
+                        let fade = (1.0 - t).powf(0.55);
+                        (6u32, grow * fade.max(0.18))
+                    }
+                };
+                let r = (vfx.radius * scale_mul).max(0.25);
+                let hh = (vfx.half_height * scale_mul).max(0.25);
+                if vfx.position.distance_squared(eye) < 280.0 * 280.0
+                    && frustum.is_none_or(|fr| fr.intersects_sphere(vfx.position, r.max(hh) * 1.45))
+                {
+                    out.push(super::flame::FlameInstance {
+                        center: vfx.position,
+                        radius: r,
+                        half_height: hh,
+                        palette,
+                        seed: vfx.seed,
+                        sector: None,
+                        node: None,
+                    });
+                }
+            }
         }
     }
 
@@ -6615,8 +6699,18 @@ pub(crate) fn reflection_scale(m: &MaterialData, textures: &[TextureSlot]) -> f3
     }
 }
 
+pub(crate) fn is_arcane_dissolve_tex(path: &str) -> bool {
+    path == "sfx/gradiant.gf"
+        || path == "sfx/gradiant.tga"
+        || path == "sfx/pafgradiant.gf"
+        || path == "sfx/pafgradiant.tga"
+}
+
 pub(crate) fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
     if modern && m.cobweb().is_some() {
+        return Blend::Alpha;
+    }
+    if modern && is_arcane_dissolve_tex(&textures[m.layers[0].texture].path) {
         return Blend::Alpha;
     }
     if m.water().is_some_and(|w| w.portal && w.waves == 0.0) || (modern && m.water().is_some()) {
@@ -8256,6 +8350,34 @@ mod tests {
                     }
                 }
             }
+        }
+
+        // 4. Tower_40: disappearing Phase 3 spiral platform shells (`sfx/gradiant.*`) and
+        //    energy bridge (`sfx/pafgradiant.*`) must route to `Blend::Alpha` + the custom
+        //    arcane crystal-dissolve WGSL shader (`shade_arcane_dissolve`).
+        {
+            let level = Level::load(&dir, "Tower_40").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let scene = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let dissolve_mats: Vec<_> = scene
+                .materials
+                .iter()
+                .filter(|m| {
+                    m.layers
+                        .first()
+                        .is_some_and(|l| is_arcane_dissolve_tex(&scene.textures[l.texture].path))
+                })
+                .collect();
+            assert!(!dissolve_mats.is_empty(), "Tower_40 must contain sfx/gradiant & sfx/pafgradiant dissolve materials");
+            for m in dissolve_mats {
+                assert_eq!(
+                    blend_of(m, &scene.textures, true),
+                    Blend::Alpha,
+                    "Tower_40 arcane dissolve material must blend via Blend::Alpha in Modern mode"
+                );
+            }
+            let level_wgsl = include_str!("level.wgsl");
+            assert!(level_wgsl.contains("fn shade_arcane_dissolve("), "level.wgsl must define shade_arcane_dissolve");
         }
     }
 }

@@ -1454,6 +1454,136 @@ fn shade_glass_reflection(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dist
     return vec4<f32>(mix(col * alpha + vec3<f32>(spec), fog_rgb * alpha, fog * 0.65), alpha);
 }
 
+// 3D Voronoi crystal cell evaluation for `Tower_40` Phase 3 disappearing platforms:
+// returns `(min_dist, edge_dist, cell_hash, cell_tilt_angle)` in world space.
+fn voronoi3_crystal(p: vec3<f32>) -> vec4<f32> {
+    let base = floor(p);
+    let frac = p - base;
+    var f1 = 8.0;
+    var f2 = 8.0;
+    var best_rnd = vec3<f32>(0.5);
+    for (var dz = -1; dz <= 1; dz++) {
+        for (var dy = -1; dy <= 1; dy++) {
+            for (var dx = -1; dx <= 1; dx++) {
+                let cell = base + vec3<f32>(f32(dx), f32(dy), f32(dz));
+                let rnd = hash33(cell);
+                let pt = vec3<f32>(f32(dx), f32(dy), f32(dz)) + (vec3<f32>(0.15) + rnd * 0.70) - frac;
+                let d = dot(pt, pt);
+                if (d < f1) {
+                    f2 = f1;
+                    f1 = d;
+                    best_rnd = rnd;
+                } else if (d < f2) {
+                    f2 = d;
+                }
+            }
+        }
+    }
+    let d1 = sqrt(f1);
+    let d2 = sqrt(f2);
+    return vec4<f32>(d1, d2 - d1, best_rnd.x, best_rnd.y * 6.2831853);
+}
+
+// Mode 8 (`sfx/gradiant.gf` & `sfx/pafgradiant.gf` in `Tower_40` Phase 3):
+// Two-act Leptys Arcane Crystal-to-Plasma Dissolve shader:
+// - Act 1 (crystallize): sweeps a refractive faceted amethyst-crystal glass wave
+//   across the stone block with chromatic RGB Fresnel dispersion & crisp facet glints.
+// - Act 2 (shatter-dissolve): once the stone disappears underneath, fractures and
+//   dissolves the crystalline shell along 3D Voronoi facets with a blazing HDR
+//   white-cyan -> electric violet-magenta plasma burn frontier.
+fn shade_arcane_dissolve(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dist_eye: f32) -> vec4<f32> {
+    let t = camera.time.x;
+    let is_bridge = material.water2.y > 0.5;
+    let offset_mag = abs(material.offset.y);
+    let stage = material.offset.z; // 1.0 = crystallize, 2.0 = shatter-dissolve
+
+    let vor = voronoi3_crystal(in.world * 0.52);
+    let edge_dist = vor.y;
+    let cell_hash = vor.z;
+    let cell_ang = vor.w;
+    let frac_fbm = fbm2(in.world.xy * 0.55 + vec2<f32>(in.world.z * 0.38, -t * 0.12));
+    let fracture = cell_hash * 0.64 + frac_fbm * 0.36;
+
+    // Faceted crystal normal per Voronoi shard so every fragment glints like cut glass.
+    let ref_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_geo.z) > 0.90);
+    let tang_u = normalize(cross(ref_up, n_geo));
+    let tang_v = cross(n_geo, tang_u);
+    let facet_n = normalize(n_geo + (tang_u * cos(cell_ang) + tang_v * sin(cell_ang)) * 0.36);
+
+    let ndv = clamp(abs(dot(facet_n, view)), 0.0, 1.0);
+    let fresnel = pow(1.0 - ndv, 2.6);
+    let crack = smoothstep(0.14, 0.015, edge_dist);
+
+    // Optical amethyst-violet refractive crystal glass + chromatic RGB prism sheen.
+    let opd = 380.0 + (1.0 - ndv) * 340.0 + cell_hash * 220.0 + sin(t * 2.2 + in.world.z * 0.7) * 55.0;
+    let prism = bubble_irid_refl(opd);
+    let key_dir = normalize(vec3<f32>(0.34, 0.28, 0.90));
+    let fill_dir = normalize(vec3<f32>(-0.55, -0.35, 0.75));
+    let spec1 = pow(max(abs(dot(facet_n, normalize(key_dir + view))), 0.0), 140.0) * 2.4;
+    let spec2 = pow(max(abs(dot(facet_n, normalize(fill_dir + view))), 0.0), 48.0) * 0.85;
+    let crystal_body = mix(vec3<f32>(0.20, 0.10, 0.46), vec3<f32>(0.42, 0.24, 0.82), 0.35 + 0.65 * cell_hash);
+    let glass_rgb = crystal_body * (0.65 + 0.35 * ndv)
+        + prism * (0.28 + fresnel * 1.15)
+        + vec3<f32>(0.55, 0.88, 1.0) * (crack * 0.48 + spec2 * 0.55)
+        + vec3<f32>(1.45, 1.25, 1.85) * spec1;
+
+    var burn_band = 0.0;
+    var alpha = 0.0;
+    var seam_boost = 0.0;
+
+    if (is_bridge) {
+        // Phase 2/3 energy bridge (`pafgradiant`): smooth crystalline materialize/dematerialize.
+        let p = clamp(offset_mag / 0.80, 0.0, 1.0);
+        if (p < 0.01) {
+            discard;
+        }
+        let wave = p * 1.22 - (fracture * 0.55 + clamp(in.uv0.y, 0.0, 1.0) * 0.45);
+        if (wave < 0.0) {
+            discard;
+        }
+        burn_band = 1.0 - smoothstep(0.0, 0.18, wave);
+        alpha = clamp(0.42 + fresnel * 0.46 + crack * 0.22 + burn_band * 0.55, 0.0, 0.96) * smoothstep(0.0, 0.08, p);
+        seam_boost = crack * 0.65;
+    } else if (stage >= 1.5 || offset_mag > 0.96) {
+        // Act 2: Solid stone is gone — shatter & dissolve the floating crystal shell!
+        let d = clamp(1.0 - offset_mag / 2.0, 0.0, 1.0);
+        let thresh = d * 1.20 - 0.06;
+        let remain = fracture - thresh;
+        if (remain < 0.0) {
+            discard;
+        }
+        burn_band = 1.0 - smoothstep(0.0, 0.20, remain);
+        let hot_crack = crack * smoothstep(0.45, 0.0, remain);
+        seam_boost = crack * 0.55 + hot_crack * 1.65;
+        let tail_fade = 1.0 - smoothstep(0.86, 1.0, d);
+        alpha = clamp((0.52 + fresnel * 0.44 + crack * 0.20 + burn_band * 0.55) * tail_fade, 0.0, 0.98);
+    } else {
+        // Act 1: Crystallize stone block -> gleaming translucent faceted amethyst glass!
+        let c = clamp(offset_mag / 0.90, 0.0, 1.0);
+        if (c < 0.01) {
+            discard;
+        }
+        let sweep = c * 1.24 - (fracture * 0.58 + clamp(in.uv0.y, 0.0, 1.0) * 0.42);
+        if (sweep < 0.0) {
+            discard;
+        }
+        burn_band = 1.0 - smoothstep(0.0, 0.19, sweep);
+        seam_boost = crack * (0.45 + 0.65 * c);
+        alpha = clamp(0.38 + c * 0.34 + fresnel * 0.36 + burn_band * 0.48, 0.0, 0.95);
+    }
+
+    // Blazing HDR plasma edge along the crystallization / dissolve frontier (drives bloom).
+    let edge_core = pow(burn_band, 2.2);
+    let burn_col = mix(vec3<f32>(2.45, 0.38, 3.85), vec3<f32>(3.20, 3.75, 4.85), edge_core) * burn_band * 1.25;
+    let crack_glow = mix(vec3<f32>(1.15, 0.32, 2.45), vec3<f32>(0.42, 2.10, 3.25), 0.5 + 0.5 * sin(t * 5.0 + cell_hash * 9.0)) * seam_boost;
+
+    var rgb = glass_rgb + burn_col + crack_glow;
+    let fog = fog_amount(in.world, dist_eye);
+    let fog_rgb = fog_tint(dist_eye);
+    rgb = mix(rgb, fog_rgb, fog * 0.72);
+    return vec4<f32>(rgb, alpha);
+}
+
 fn shade_fragment(in: VertexOut) -> vec4<f32> {
     // derivatives need every pixel of a quad: before anything is discarded
     let mip_bias = camera.eye.w;
@@ -1478,8 +1608,9 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
     let is_character = material.params.w != 0u;
     let is_additive = material.params.z == 1u;
     let is_crystal_refl = material.params.z == 3u;
-    let is_cobweb = !is_additive && !is_crystal_refl && material.water2.x > 3.5;
+    let is_cobweb = !is_additive && !is_crystal_refl && material.water2.x > 3.5 && material.water2.x < 4.5;
     let is_glitch_wall = modern && !is_character && !is_additive && !is_crystal_refl && material.water2.x > 1.5 && material.water2.x < 2.5;
+    let is_arcane_dissolve = modern && !is_character && !is_additive && !is_crystal_refl && material.water2.x > 7.5;
     let to_eye = camera.eye.xyz - in.world;
     let dist_eye = length(to_eye);
     let view = to_eye / max(dist_eye, 1e-4);
@@ -1528,6 +1659,10 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
             return shade_ghost_arch(in, h0, n_geo, n_edge, view, dx, dy, dhx, dhy, duvx, duvy, dist_eye);
         }
         return shade_light_shaft(in, h0, n_geo, view, dist_eye);
+    }
+
+    if (is_arcane_dissolve) {
+        return shade_arcane_dissolve(in, n_geo, view, dist_eye);
     }
 
     // Glitchy chromatic aberration effect for no-collision illusory jump-through walls

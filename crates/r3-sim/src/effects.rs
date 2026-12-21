@@ -154,6 +154,47 @@ pub struct LightningRing {
     pub seed: f32,
 }
 
+/// A diegetic 3D glowing aura beacon around a powerup can (e.g. `Tower_40`
+/// Phase 1: electric-blue glow on LockJaw cans while Reflux's shield is up,
+/// fiery-red glow on Heavy Metal Fist cans once his shield shatters).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SuitBeacon {
+    pub position: Vec3,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub seed: f32,
+}
+
+/// Visual palette / behavior of a dynamic 3D volumetric raymarched effect
+/// rendered via `flame.wgsl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumetricFxKind {
+    /// Blazing fiery orange-gold flame aura or fireball comet (`flame.wgsl` palette 0).
+    SolarFire,
+    /// Electric turquoise-cyan plasma flare (`flame.wgsl` palette 7).
+    CyanPlasma,
+    /// Arcane violet-magenta Leptys energy orb / charging vortex (`flame.wgsl` palette 5).
+    LeptysArcane,
+    /// Expanding fiery explosion fireball (scales up briskly then dissipates, palette 0).
+    BlastFireball,
+    /// Billowing molten-lit dark explosion smoke plume (`fs_smoke`).
+    BlastSmoke,
+}
+
+/// A dynamic 3D raymarched volumetric effect (boss fiery sweeps, flying comets,
+/// scepter charging vortexes, explosions, and smoke plumes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VolumetricFx {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub radius: f32,
+    pub half_height: f32,
+    pub kind: VolumetricFxKind,
+    pub age: f32,
+    pub duration: f32,
+    pub seed: f32,
+}
+
 /// A 2D HUD sprite launched via `LaunchAGO(125, min_pct, max_pct_alpha, mat, slot)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HudSprite {
@@ -217,6 +258,13 @@ pub struct Effects {
     pub magic_bursts: Vec<MagicBurst>,
     /// Expanding/converging 3D electric shockwave rings (Reflux lightning & shields).
     pub lightning_rings: Vec<LightningRing>,
+    /// Live diegetic 3D beacon glows around active Phase 1 suit cans in `Tower_40`.
+    pub suit_beacons: Vec<SuitBeacon>,
+    /// Dynamic 3D raymarched volumetric boss attacks, fireballs, vortexes & blasts.
+    pub volumetric_fx: Vec<VolumetricFx>,
+    /// Current `Tower_40` Phase 3 disappearing-block dissolve stage:
+    /// `0.0` = idle, `1.0` = crystallizing stone -> amethyst glass, `2.0` = shattering/dissolving.
+    pub arcane_dissolve_stage: f32,
     /// Elapsed effect animation time in seconds (drives beam UV scroll & pulse).
     pub elapsed: f32,
     /// Floating 3D world-space score popups (`LaunchAGO(10027)`).
@@ -251,6 +299,9 @@ impl Default for Effects {
             beams: Vec::new(),
             magic_bursts: Vec::new(),
             lightning_rings: Vec::new(),
+            suit_beacons: Vec::new(),
+            volumetric_fx: Vec::new(),
+            arcane_dissolve_stage: 0.0,
             elapsed: 0.0,
             score_popups: Vec::new(),
             hud_sprites: Vec::new(),
@@ -658,10 +709,10 @@ impl Effects {
 
         // Screen fade (`LaunchAGO(262, vec(dir, ...), ..., duration_secs)`):
         // `position.x == 0`: fade in from black to clear over `value` seconds;
-        // `position.x >= 0.5`: fade to black over `value` seconds.
+        // `position.x != 0` (`+1` or `-1` in `Tower_40` cutscenes): fade to black over `value` seconds.
         if kind == 262 {
             self.alloc_handle();
-            let to_black = position.x >= 0.5;
+            let to_black = position.x.abs() >= 0.5;
             if value <= 0.001 {
                 self.screen_fade = if to_black { 1.0 } else { 0.0 };
                 self.screen_fade_target = self.screen_fade;
@@ -754,11 +805,11 @@ impl Effects {
             }
             let end = position + direction;
             let width = (value.abs().clamp(0.8, 4.0) * 0.42).clamp(0.50, 1.45);
-            if let Some(existing) = self.beams.iter_mut().find(|b| b.kind == 10032 && b.start.distance_squared(position) < 25.0) {
+            if let Some(existing) = self.beams.iter_mut().find(|b| b.kind == 10032 && b.start.distance_squared(position) < 64.0) {
                 existing.start = position;
                 existing.end = end;
                 existing.width = width;
-                existing.ttl = 0.22;
+                existing.ttl = 0.24;
                 if material.is_some() {
                     existing.material = material;
                 }
@@ -776,7 +827,7 @@ impl Effects {
                 end,
                 material,
                 width,
-                ttl: 0.22,
+                ttl: 0.24,
                 age: 0.0,
             });
             if self.lightning_rings.len() >= 32 {
@@ -1589,6 +1640,229 @@ impl Effects {
         });
     }
 
+    /// Emits or refreshes a dynamic 3D volumetric raymarched effect (fireball,
+    /// plasma comet, arcane charge vortex, or smoke plume) with spatial dedup so
+    /// per-tick boss emitters never flood the pool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_volumetric_fx(
+        &mut self,
+        position: Vec3,
+        velocity: Vec3,
+        radius: f32,
+        half_height: f32,
+        kind: VolumetricFxKind,
+        duration: f32,
+        dedup_radius: f32,
+    ) {
+        if dedup_radius > 0.0 {
+            let r2 = dedup_radius * dedup_radius;
+            if let Some(existing) = self
+                .volumetric_fx
+                .iter_mut()
+                .find(|v| v.kind == kind && v.position.distance_squared(position) < r2)
+            {
+                existing.position = position;
+                existing.velocity = velocity;
+                existing.radius = radius;
+                existing.half_height = half_height;
+                existing.age = 0.0;
+                existing.duration = duration;
+                return;
+            }
+        }
+        let handle = self.alloc_handle();
+        if self.volumetric_fx.len() >= 64 {
+            self.volumetric_fx.remove(0);
+        }
+        let seed = (handle as f32 * 1.618_034 + position.x * 0.13 + position.y * 0.29).rem_euclid(97.0);
+        self.volumetric_fx.push(VolumetricFx {
+            position,
+            velocity,
+            radius,
+            half_height,
+            kind,
+            age: 0.0,
+            duration: duration.max(0.05),
+            seed,
+        });
+    }
+
+    /// Emits a dramatic multi-layered 3D volumetric explosion (expanding fiery
+    /// fireball + rising smoke plume + blazing shockwave ring + radial sparks)
+    /// for Reflux scepter blasts, `lept_15` mines/bombs, and ship impacts.
+    pub fn emit_volumetric_explosion(&mut self, position: Vec3, scale: f32, arcane: bool) {
+        let recent = self.volumetric_fx.iter().any(|v| {
+            v.kind == VolumetricFxKind::BlastFireball
+                && v.age < 0.14
+                && v.position.distance_squared(position) < 9.0
+        });
+        if recent {
+            self.alloc_handle();
+            return;
+        }
+        let s = scale.clamp(0.6, 5.0);
+        self.emit_volumetric_fx(
+            position,
+            Vec3::new(0.0, 0.0, 0.55 * s),
+            2.4 * s,
+            2.6 * s,
+            if arcane { VolumetricFxKind::LeptysArcane } else { VolumetricFxKind::BlastFireball },
+            0.55 + 0.12 * s,
+            0.0,
+        );
+        self.emit_volumetric_fx(
+            position + Vec3::Z * (0.4 * s),
+            Vec3::new(0.0, 0.0, 1.15 * s),
+            2.9 * s,
+            3.4 * s,
+            VolumetricFxKind::BlastSmoke,
+            1.15 + 0.18 * s,
+            0.0,
+        );
+        let handle = self.alloc_handle();
+        if self.lightning_rings.len() >= 32 {
+            self.lightning_rings.remove(0);
+        }
+        self.lightning_rings.push(LightningRing {
+            position,
+            start_radius: 0.5 * s,
+            end_radius: 4.8 * s,
+            age: 0.0,
+            duration: 0.44,
+            color: if arcane { [0.74, 0.42, 1.0] } else { [1.0, 0.58, 0.18] },
+            seed: handle as f32 * 1.13,
+        });
+    }
+
+    /// Maintains the towering 3D volumetric Leptys electric barrier cage around
+    /// Reflux during `Tower_40` Phase 3 (`rule[24]`, 27.5u radius).
+    pub fn emit_reflux_barrier_dome(&mut self, center: Vec3, radius: f32, material: Option<Ptr>) {
+        let recent = self.lightning_rings.iter().any(|ring| {
+            ring.age < 0.22 && ring.end_radius > 16.0 && ring.position.distance_squared(center) < 120.0
+        });
+        if recent {
+            return;
+        }
+        let r = radius.clamp(14.0, 32.0);
+        let tier_offsets: &[(f32, f32)] = &[(-5.5, 0.92), (0.0, 1.0), (6.5, 0.96), (13.0, 0.84)];
+        let phase = (self.elapsed * 2.2) as usize;
+        let &(dz, r_mul) = &tier_offsets[phase % tier_offsets.len()];
+        let h = self.alloc_handle();
+        if self.lightning_rings.len() >= 32 {
+            self.lightning_rings.remove(0);
+        }
+        self.lightning_rings.push(LightningRing {
+            position: center + Vec3::Z * dz,
+            start_radius: r * r_mul * 0.92,
+            end_radius: r * r_mul * 1.02,
+            age: 0.0,
+            duration: 0.62,
+            color: [0.68, 0.48, 1.0],
+            seed: h as f32 * 1.37,
+        });
+        // Add 3 vertical meridian arcs climbing up the electric dome perimeter.
+        let s = (h as u32).wrapping_mul(2_654_435_761) ^ self.elapsed.to_bits();
+        let base_ang = ((s & 0xffff) as f32 / 65535.0) * std::f32::consts::TAU;
+        for k in 0..3u32 {
+            let a = base_ang + (k as f32 / 3.0) * std::f32::consts::TAU;
+            let a_top = a + 0.24;
+            let p0 = center + Vec3::new(a.cos() * r * 0.95, a.sin() * r * 0.95, -6.5);
+            let p1 = center + Vec3::new(a_top.cos() * r * 0.82, a_top.sin() * r * 0.82, 13.5);
+            if self.beams.len() >= 96 {
+                self.beams.remove(0);
+            }
+            let bh = self.alloc_handle();
+            self.beams.push(BeamEffect {
+                handle: bh,
+                kind: 10035,
+                start: p0,
+                end: p1,
+                material,
+                width: 0.42,
+                ttl: 0.26,
+                age: 0.0,
+            });
+        }
+    }
+
+    /// Emits rising glowing amethyst-cyan crystal embers around a dissolving
+    /// Phase 3 spiral platform (`Tower_40` `rule[28]`).
+    pub fn emit_dissolve_embers(&mut self, center: Vec3, extent: f32, shattering: bool) {
+        let recent = self.particles.iter().any(|p| {
+            p.kind == 10997 && p.age < 0.075 && p.position.distance_squared(center) < 64.0
+        });
+        if recent {
+            return;
+        }
+        let h0 = self.alloc_handle();
+        let base_seed = (h0 as u32).wrapping_mul(2_654_435_761) ^ self.elapsed.to_bits();
+        let count = if shattering { 4u32 } else { 2u32 };
+        let r_max = extent.clamp(1.8, 6.5);
+        for k in 0..count {
+            let s = base_seed.wrapping_add(k.wrapping_mul(1_013_904_223));
+            let f0 = ((s & 0xffff) as f32) / 65535.0;
+            let f1 = (((s >> 16) & 0xffff) as f32) / 65535.0;
+            let s2 = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let f2 = ((s2 & 0xffff) as f32) / 65535.0;
+            let ang = f0 * std::f32::consts::TAU;
+            let rad = r_max * (0.35 + 0.65 * f1.sqrt());
+            let off = Vec3::new(ang.cos() * rad, ang.sin() * rad, (f2 - 0.35) * 1.4);
+            let vel = Vec3::new(ang.cos() * (0.4 + f2 * 0.8), ang.sin() * (0.4 + f2 * 0.8), 1.8 + f1 * 2.6);
+            let col = if k % 2 == 0 {
+                [0.42, 0.94, 1.0, 0.94]
+            } else {
+                [0.86, 0.36, 1.0, 0.92]
+            };
+            if self.particles.len() >= 256 {
+                self.particles.remove(0);
+            }
+            let sh = if k == 0 { h0 } else { self.alloc_handle() };
+            self.particles.push(ParticleEffect {
+                handle: sh,
+                kind: 10997,
+                position: center + off,
+                velocity: vel,
+                material: self.lockjaw_spark_mat,
+                size: 0.18 + f0 * 0.18,
+                color: col,
+                age: 0.0,
+                total_age: 0.0,
+                lifetime: 0.55 + f1 * 0.45,
+                persistent: false,
+            });
+        }
+    }
+
+    /// Emits a glowing 3D cyan-gold turret plasma bolt streak for `lept_15`'s
+    /// `ALW_m_Shoot_Last_10` shots so player fire reads crisply across the sky.
+    pub fn emit_turret_bolt(&mut self, position: Vec3, heading: Vec3, material: Option<Ptr>) {
+        let dir = heading.normalize_or(Vec3::Y);
+        let tail = position - dir * 2.6;
+        let head = position + dir * 1.2;
+        if let Some(existing) = self.beams.iter_mut().find(|b| {
+            b.kind == 10036 && b.end.distance_squared(position) < 9.0
+        }) {
+            existing.start = tail;
+            existing.end = head;
+            existing.ttl = 0.06;
+            return;
+        }
+        let h = self.alloc_handle();
+        if self.beams.len() >= 96 {
+            self.beams.remove(0);
+        }
+        self.beams.push(BeamEffect {
+            handle: h,
+            kind: 10036,
+            start: tail,
+            end: head,
+            material,
+            width: 0.26,
+            ttl: 0.06,
+            age: 0.0,
+        });
+    }
+
     /// `AGO_Kill(handle)`: removes a tracked effect immediately.
     pub fn kill(&mut self, handle: i32) {
         self.particles.retain(|p| p.handle != handle);
@@ -1628,6 +1902,11 @@ impl Effects {
             ring.age += dt;
         }
         self.lightning_rings.retain(|r| r.age < r.duration);
+        for vfx in &mut self.volumetric_fx {
+            vfx.age += dt;
+            vfx.position += vfx.velocity * dt;
+        }
+        self.volumetric_fx.retain(|v| v.age < v.duration);
         if let Some(hud) = &mut self.cine_combo_hud {
             hud.flash = (hud.flash - dt).max(0.0);
             if hud.combo_active && hud.combo_fill > 0.15 {
@@ -1724,7 +2003,7 @@ impl Effects {
         // `LaunchAGO(2025)` storm lightning, `LaunchAGO(2026)` freed Teensie magic beam,
         // `LaunchAGO(10020)` LockJaw tether).
         for b in &self.beams {
-            if modern_sorcerer_3d && matches!(b.kind, 2021 | 2025 | 2026 | 10031 | 10032 | 10035 | 10998) {
+            if modern_sorcerer_3d && matches!(b.kind, 2021 | 2025 | 2026 | 10031 | 10032 | 10035 | 10036 | 10998) {
                 continue;
             }
             let delta = b.end - b.start;
