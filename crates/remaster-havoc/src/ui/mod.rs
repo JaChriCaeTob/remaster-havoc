@@ -478,13 +478,45 @@ impl Menu {
             body(13.0),
             LILAC.gamma_multiply(0.68),
         );
-        painter.text(
-            Pos2::new(screen.max.x - 36.0, screen.max.y - 26.0),
-            Align2::RIGHT_CENTER,
-            concat!("Remaster Havoc v", env!("CARGO_PKG_VERSION")),
+        let version_text = concat!("  ·  Remaster Havoc v", env!("CARGO_PKG_VERSION"));
+        let version_galley = painter.layout_no_wrap(
+            version_text.to_owned(),
             body(13.0),
             LILAC.gamma_multiply(0.68),
         );
+        let right_edge = screen.max.x - 36.0;
+        let footer_y = screen.max.y - 26.0;
+        let version_pos = Pos2::new(right_edge - version_galley.size().x, footer_y - version_galley.size().y * 0.5);
+        painter.galley(version_pos, version_galley, LILAC.gamma_multiply(0.68));
+
+        const REPO_LABEL: &str = "github.com/JaChriCaeTob/remaster-havoc";
+        const REPO_URL: &str = "https://github.com/JaChriCaeTob/remaster-havoc";
+        let link_size = painter
+            .layout_no_wrap(REPO_LABEL.to_owned(), semibold(13.0), MIST)
+            .size();
+        let link_pos = Pos2::new(version_pos.x - link_size.x, footer_y - link_size.y * 0.5);
+        let link_rect = Rect::from_min_size(link_pos, link_size).expand2(Vec2::new(4.0, 3.0));
+        let link_resp = ui
+            .interact(link_rect, ui.scope_id().with("github_credit"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(REPO_URL);
+        let link_col = if link_resp.hovered() {
+            ACCENT
+        } else {
+            LILAC.gamma_multiply(0.84)
+        };
+        let link_galley = painter.layout_no_wrap(REPO_LABEL.to_owned(), semibold(13.0), link_col);
+        painter.galley(link_pos, link_galley, link_col);
+        if link_resp.hovered() {
+            let uy = link_pos.y + link_size.y + 1.0;
+            painter.line_segment(
+                [Pos2::new(link_pos.x, uy), Pos2::new(link_pos.x + link_size.x, uy)],
+                egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.85)),
+            );
+        }
+        if link_resp.clicked() {
+            open_external_url(REPO_URL);
+        }
         actions
     }
 
@@ -1871,4 +1903,13 @@ fn pick_folder_native(title: &str, initial: Option<&std::path::Path>) -> Option<
         }
         None
     }
+}
+
+fn open_external_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = Command::new("xdg-open").arg(url).spawn();
 }
