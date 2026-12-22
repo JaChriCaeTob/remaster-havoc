@@ -31,11 +31,12 @@ impl Gpu {
         .map_err(|e| format!("no suitable GPU: {e}"))?;
         let info = adapter.get_info();
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
+        let optional_features = adapter.features() & wgpu::Features::RG11B10UFLOAT_RENDERABLE;
         let (device, queue) = crate::render::dlss::request_device_with_ngx(
             &adapter,
             &wgpu::DeviceDescriptor {
                 label: Some("remaster-havoc"),
-                required_features: wgpu::Features::empty(),
+                required_features: optional_features,
                 required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
                 experimental_features: Default::default(),
                 memory_hints: wgpu::MemoryHints::Performance,
@@ -51,7 +52,13 @@ impl Gpu {
             .iter()
             .copied()
             .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
-            .unwrap_or(caps.formats[0]);
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| "surface reported no supported texture formats".to_string())?;
+        let alpha_mode = caps
+            .alpha_modes
+            .first()
+            .copied()
+            .ok_or_else(|| "surface reported no supported alpha modes".to_string())?;
         let config = wgpu::SurfaceConfiguration {
             // COPY_SRC for screenshots, where the surface allows it
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_SRC),
@@ -60,7 +67,7 @@ impl Gpu {
             height: size.height.max(1),
             present_mode: present_mode(vsync),
             desired_maximum_frame_latency: 2,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode,
             color_space: wgpu::SurfaceColorSpace::Auto,
             view_formats: vec![],
         };

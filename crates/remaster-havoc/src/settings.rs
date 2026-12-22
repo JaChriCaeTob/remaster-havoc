@@ -326,24 +326,46 @@ impl Settings {
         Rework::new(self.rework_dir.clone().unwrap_or_else(Rework::default_root))
     }
 
+    pub fn sanitize(&mut self) {
+        let clamp_finite = |v: f32, default: f32, lo: f32, hi: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { default }
+        };
+        self.display.ui_scale = clamp_finite(self.display.ui_scale, 1.0, 0.75, 2.0);
+        self.audio.master = clamp_finite(self.audio.master, 1.0, 0.0, 1.0);
+        self.audio.music = clamp_finite(self.audio.music, 0.8, 0.0, 1.0);
+        self.audio.sfx = clamp_finite(self.audio.sfx, 1.0, 0.0, 1.0);
+        self.audio.voice = clamp_finite(self.audio.voice, 1.0, 0.0, 1.0);
+        self.controller.camera_sensitivity = clamp_finite(self.controller.camera_sensitivity, 1.0, 0.4, 2.2);
+        self.controller.deadzone = clamp_finite(self.controller.deadzone, 0.15, 0.05, 0.35);
+    }
+
     pub fn load() -> Self {
         let Some(path) = path() else { return Self::default() };
-        match std::fs::read_to_string(&path) {
+        let mut settings = match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
                 log::warn!("{}: {e}; using defaults", path.display());
                 Self::default()
             }),
             Err(_) => Self::default(),
-        }
+        };
+        settings.sanitize();
+        settings
     }
 
     pub fn save(&self) {
         let Some(path) = path() else { return };
+        let Ok(text) = toml::to_string_pretty(self) else {
+            log::warn!("could not serialize settings to TOML");
+            return;
+        };
+        let tmp = path.with_extension("toml.tmp");
         let result = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| std::fs::write(&path, toml::to_string_pretty(self).unwrap_or_default()));
+            .and_then(|_| std::fs::write(&tmp, text))
+            .and_then(|_| std::fs::rename(&tmp, &path));
         if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
             log::warn!("could not save {}: {e}", path.display());
         }
     }
@@ -402,5 +424,23 @@ mod tests {
         assert_eq!(DlssMode::Dlaa.fallback_render_size((2560, 1440)), (2560, 1440));
         assert_eq!(DlssMode::Quality.fallback_render_size((2560, 1440)), (1706, 960));
         assert_eq!(DlssMode::Performance.fallback_render_size((2560, 1440)), (1280, 720));
+    }
+
+    #[test]
+    fn sanitize_clamps_corrupt_and_nan_settings() {
+        let mut s = Settings::default();
+        s.display.ui_scale = f32::NAN;
+        s.audio.master = 9.0;
+        s.audio.music = -3.0;
+        s.audio.sfx = f32::INFINITY;
+        s.controller.camera_sensitivity = 0.0;
+        s.controller.deadzone = f32::NEG_INFINITY;
+        s.sanitize();
+        assert_eq!(s.display.ui_scale, 1.0);
+        assert_eq!(s.audio.master, 1.0);
+        assert_eq!(s.audio.music, 0.0);
+        assert_eq!(s.audio.sfx, 1.0);
+        assert_eq!(s.controller.camera_sensitivity, 0.4);
+        assert_eq!(s.controller.deadzone, 0.15);
     }
 }

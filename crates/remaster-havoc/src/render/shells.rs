@@ -10,8 +10,8 @@ use glam::Vec3;
 
 use super::camera::Frustum;
 use super::environment::VisibleSectors;
-use super::level::Vertex;
-use super::{LevelScene, DEPTH_FORMAT, HDR_FORMAT, SAMPLES};
+use super::level::GpuVertex;
+use super::{LevelScene, DEPTH_FORMAT, SAMPLES};
 use crate::modern::ShellLook;
 
 const MAX_DRAWS: usize = 128;
@@ -49,6 +49,7 @@ pub struct ShellPass {
 impl ShellPass {
     pub fn new(
         device: &wgpu::Device,
+        hdr_format: wgpu::TextureFormat,
         camera_layout: &wgpu::BindGroupLayout,
         material_layout: &wgpu::BindGroupLayout,
         shadow_receive_layout: &wgpu::BindGroupLayout,
@@ -80,15 +81,6 @@ impl ShellPass {
             ],
             immediate_size: 0,
         });
-        let attributes = wgpu::vertex_attr_array![
-            0 => Float32x3,
-            1 => Float32x4,
-            2 => Float32x2,
-            3 => Float32x2,
-            4 => Float32x2,
-            5 => Float32x4,
-            6 => Float32x3,
-        ];
         let make_pipe = |label, samples, a2c, frag_entry| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -98,9 +90,9 @@ impl ShellPass {
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        array_stride: std::mem::size_of::<GpuVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &attributes,
+                        attributes: GpuVertex::ATTRIBUTES,
                     })],
                 },
                 primitive: wgpu::PrimitiveState {
@@ -121,7 +113,7 @@ impl ShellPass {
                     entry_point: Some(frag_entry),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: HDR_FORMAT,
+                        format: hdr_format,
                         blend: Some(wgpu::BlendState::REPLACE),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],

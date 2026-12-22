@@ -17,7 +17,11 @@ use r3_data::level::scene::NodeId;
 use r3_data::level::Level;
 use r3_sim::ChannelOverride;
 
-use super::level::{LevelSceneData, TextureLookup, Vertex};
+use super::level::{f32_to_f16, f32_to_snorm16, GpuVertex, LevelSceneData, TextureLookup};
+#[cfg(test)]
+use super::level::Vertex;
+
+const WEIGHTS_ONE_F16: [u16; 2] = [0x3c00, 0x3c00]; // [1.0, 1.0] in IEEE-754 binary16
 use super::lighting::{sun_of, Lighting};
 use super::shadow::Sun;
 use super::tessellate::TessInputTri;
@@ -124,8 +128,13 @@ pub struct CharacterSceneData {
     /// copies made during play.
     templates: HashSet<NodeId>,
     lighting: Lighting,
+    /// Precomputed world-space culling sphere radius per character model.
+    model_radii: Vec<f32>,
+    /// True when a character model has zero camera-dependent meshes (billboards,
+    /// volumetric Lums, liquid-in-glass slosh, or Rayman wetness) so its posed
+    /// vertices & tessellation triangles can be safely cached across static frames.
+    model_cacheable: Vec<bool>,
     lum_sphere_inner: Option<UnitSphere>,
-    lum_sphere_outer: Option<UnitSphere>,
 }
 
 /// What a character is doing: its state and how far into its animation, and
@@ -140,7 +149,7 @@ pub struct CharacterRuntime {
     frame: f32,
     /// Instead of where the level put it.
     transform: Option<Mat4>,
-    visible: bool,
+    pub(crate) visible: bool,
     /// A light the character carries: ambient, the direction it shines along, colour.
     internal_light: Option<(Vec3, Vec3, Vec3)>,
     /// Sub-animations played over the state's: (animation in the bank,
@@ -167,6 +176,12 @@ pub struct CharacterRuntime {
 const MAX_SUB_ANIMATIONS: usize = 4;
 
 impl CharacterRuntime {
+    /// Fast path for hidden actors: marks invisible without updating interpolation or Arcs.
+    #[inline]
+    pub fn set_hidden(&mut self) {
+        self.visible = false;
+    }
+
     /// Takes over what the simulation says the character does.
     pub fn set(
         &mut self,
@@ -285,13 +300,50 @@ pub struct CharacterPoseScratch {
     skin: Vec<Affine3A>,
     posed: Vec<(Vec3, Vec3)>,
     posed_lit: Vec<Vec3>,
+    posed_norm_packed: Vec<[i16; 4]>,
+    posed_col_packed: Vec<[u16; 4]>,
     tess_sn_lit: Vec<(Vec3, Vec3)>,
     morphed: Vec<Vec3>,
     overlays: Vec<(usize, f32, f32)>,
 }
 
+/// Exact bit-level cache key for stationary / repeating-frame characters.
+#[derive(Clone, PartialEq, Eq)]
+struct PoseCacheKey {
+    model_idx: usize,
+    state: Option<Ptr>,
+    frame_bits: u32,
+    transform_bits: [u32; 16],
+    internal_light_bits: Option<[u32; 9]>,
+    sub_anims_bits: [Option<(u16, u32, u32)>; MAX_SUB_ANIMATIONS],
+    blend_from_bits: Option<(u16, u32, u32)>,
+    object_table: Option<Ptr>,
+    cine_anim_bits: Option<(usize, u16, u32)>,
+    modern: bool,
+    tess_band: u8,
+    use_modern_mesh: bool,
+}
+
+struct CachedCharPose {
+    key: PoseCacheKey,
+    verts: Vec<GpuVertex>,
+    draws: Vec<PosedDraw>,
+    tess_tris: Vec<TessInputTri>,
+    tess_draws: Vec<PosedDraw>,
+    tess_out_verts: u32,
+}
+
+/// Per-character posed output cache: eliminates redundant animation evaluation,
+/// sector lighting scans, vertex skinning, normal welding, and packing for
+/// stationary or repeating-frame characters while remaining 100% bit-exact.
+#[derive(Default)]
+pub struct CharacterPoseCache {
+    entries: Vec<Option<CachedCharPose>>,
+}
+
 /// A posed character draw: material, vertex range, centre, world AABB, and
 /// whether backface culling must be suppressed (e.g. camera-facing effect quads).
+#[derive(Clone)]
 pub struct PosedDraw {
     pub material: usize,
     pub vertices: Range<u32>,
@@ -616,10 +668,52 @@ impl CharacterSceneData {
                 },
             );
         }
-        let characters_list = characters
+        let characters_list: Vec<_> = characters
             .characters
             .into_iter()
             .filter(|c| c.objects.iter().any(|o| o.is_some()) || c.object_tables.values().any(|t| t.objects.iter().any(|o| o.is_some())))
+            .collect();
+        let model_radii: Vec<f32> = characters_list
+            .iter()
+            .map(|c| {
+                let mut max_r = 0.0f32;
+                let all_objs = c
+                    .objects
+                    .iter()
+                    .chain(c.object_tables.values().flat_map(|t| t.objects.iter()));
+                for entry in all_objs.flatten() {
+                    if let Some(m) = meshes.get(&entry.mesh) {
+                        let s = Vec3::from(entry.scale).abs().max_element().max(1.0);
+                        for &p in &m.vertices {
+                            max_r = max_r.max(p.length() * s);
+                        }
+                    }
+                }
+                // Generous animation reach margin while keeping tiny props/gems tightly cullable.
+                (max_r + 5.5).clamp(6.0, 28.0)
+            })
+            .collect();
+        let model_cacheable: Vec<bool> = characters_list
+            .iter()
+            .map(|c| {
+                let all_objs = c
+                    .objects
+                    .iter()
+                    .chain(c.object_tables.values().flat_map(|t| t.objects.iter()));
+                for entry in all_objs.flatten() {
+                    if let Some(m) = meshes.get(&entry.mesh) {
+                        if m.look_at != 0
+                            || m.volumetric_lum.is_some()
+                            || m.is_rayman
+                            || m.parts.iter().any(|p| p.is_liquid_glass)
+                            || m.rework.as_ref().is_some_and(|rw| rw.parts.iter().any(|p| p.is_liquid_glass))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
             .collect();
         let templates = level.always.templates.iter().map(|&(_, node)| node).collect();
         CharacterSceneData {
@@ -628,8 +722,9 @@ impl CharacterSceneData {
             meshes,
             templates,
             lighting: Lighting::default(),
+            model_radii,
+            model_cacheable,
             lum_sphere_inner: Some(UnitSphere::icosphere(1)),
-            lum_sphere_outer: Some(UnitSphere::icosphere(2)),
         }
     }
 
@@ -720,11 +815,17 @@ impl CharacterSceneData {
     /// tessellated draws on CPU when no GPU compute pass is attached.
     #[cfg(test)]
     pub fn pose_into(&self, runtime: &[CharacterRuntime], eye: Vec3, cam_up: Vec3, modern: bool, rayman_wetness: f32, vertices: &mut Vec<Vertex>, draws: &mut Vec<PosedDraw>) {
+        let mut gpu_verts = Vec::new();
         let mut tess_tris = Vec::new();
         let mut tess_draws = Vec::new();
         let mut tess_out_verts = 0u32;
         let mut scratch = CharacterPoseScratch::default();
-        self.pose_into_gpu(runtime, eye, cam_up, modern, rayman_wetness, None, None, None, &mut scratch, vertices, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
+        self.pose_into_gpu(runtime, eye, cam_up, modern, rayman_wetness, None, None, None, None, &mut scratch, &mut gpu_verts, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
+        let vert_base = vertices.len() as u32;
+        vertices.extend(gpu_verts.into_iter().map(GpuVertex::to_vertex));
+        for d in draws.iter_mut() {
+            d.vertices = (d.vertices.start + vert_base)..(d.vertices.end + vert_base);
+        }
         if tess_out_verts > 0 {
             let base = vertices.len() as u32;
             vertices.resize(
@@ -750,9 +851,9 @@ impl CharacterSceneData {
     }
 
     /// Poses `runtime` for the live GPU renderer: plain/billboard/distant draws
-    /// emit straight into `(vertices, draws)`, while smoothable characters within
-    /// LOD range (`< 42u`) emit compact base triangles into `(tess_tris, tess_draws)`
-    /// for parallel Curved PN-Triangle expansion in `tessellate.wgsl`.
+    /// emit straight into packed 56-byte `(vertices, draws)`, while smoothable
+    /// characters within LOD range (`< 42u`) emit compact base triangles into
+    /// `(tess_tris, tess_draws)` for parallel Curved PN-Triangle expansion in `tessellate.wgsl`.
     #[allow(clippy::too_many_arguments)]
     pub fn pose_into_gpu(
         &self,
@@ -764,27 +865,37 @@ impl CharacterSceneData {
         slosh_by_rt: Option<&HashMap<usize, ([f32; 2], f32)>>,
         visibility: Option<(&super::environment::Environment, &super::environment::VisibleSectors)>,
         cull_frustums: Option<(&super::camera::Frustum, Option<&super::camera::Frustum>)>,
+        mut pose_cache: Option<&mut CharacterPoseCache>,
         scratch: &mut CharacterPoseScratch,
-        vertices: &mut Vec<Vertex>,
+        vertices: &mut Vec<GpuVertex>,
         draws: &mut Vec<PosedDraw>,
         tess_tris: &mut Vec<TessInputTri>,
         tess_draws: &mut Vec<PosedDraw>,
         tess_out_verts: &mut u32,
     ) {
+        if let Some(cache) = pose_cache.as_deref_mut() {
+            if cache.entries.len() < runtime.len() {
+                cache.entries.resize_with(runtime.len(), || None);
+            } else if cache.entries.len() > runtime.len() {
+                cache.entries.truncate(runtime.len());
+            }
+        }
         for (rt_idx, rt) in runtime.iter().enumerate() {
             if !rt.visible {
                 continue;
             }
-            let Some(model) = rt.model.map(|m| &self.characters[m]) else { continue };
+            let Some(model_idx) = rt.model else { continue };
+            let model = &self.characters[model_idx];
             let character = rt.transform.unwrap_or_else(|| Mat4::from_cols_array_2d(&model.transform));
             let char_pos = character.w_axis.truncate();
             let char_dist_sq = char_pos.distance_squared(eye);
+            let cull_r = self.model_radii.get(model_idx).copied().unwrap_or(16.0);
             // Skip skeletal posing, CPU skinning, and GPU uploads for distant characters
             // sitting inside culled sectors or completely behind both main and reflection frustums
-            // (keeps all nearby actors within 24u for close point-light & sun shadows).
-            if char_dist_sq > 24.0 * 24.0 {
+            // (keeps all nearby actors within 20u for close point-light & sun shadows).
+            if char_dist_sq > 20.0 * 20.0 {
                 if let Some((main_f, refl_f)) = cull_frustums {
-                    if !main_f.intersects_sphere(char_pos, 28.0) && !refl_f.is_some_and(|rf| rf.intersects_sphere(char_pos, 28.0)) {
+                    if !main_f.intersects_sphere(char_pos, cull_r) && !refl_f.is_some_and(|rf| rf.intersects_sphere(char_pos, cull_r)) {
                         continue;
                     }
                 }
@@ -797,6 +908,85 @@ impl CharacterSceneData {
                 }
             }
             let char_dist = char_dist_sq.sqrt();
+            let can_cache = pose_cache.is_some()
+                && self.model_cacheable.get(model_idx).copied().unwrap_or(false)
+                && rt.hidden_channels.is_none()
+                && rt.channel_overrides.is_none()
+                && rt.object_swaps.is_none();
+            let cache_key = can_cache.then(|| {
+                let cols = character.to_cols_array();
+                let mut transform_bits = [0u32; 16];
+                for i in 0..16 {
+                    transform_bits[i] = cols[i].to_bits();
+                }
+                let internal_light_bits = rt.internal_light.map(|(a, d, c)| {
+                    [
+                        a.x.to_bits(), a.y.to_bits(), a.z.to_bits(),
+                        d.x.to_bits(), d.y.to_bits(), d.z.to_bits(),
+                        c.x.to_bits(), c.y.to_bits(), c.z.to_bits(),
+                    ]
+                });
+                let sub_anims_bits = rt.sub_animations.map(|o| o.map(|(a, f, w)| (a, f.to_bits(), w.to_bits())));
+                let blend_from_bits = rt.blend_from.map(|(a, f, w)| (a, f.to_bits(), w.to_bits()));
+                let cine_anim_bits = rt.cine_anim.map(|(b, a, f)| (b, a, f.to_bits()));
+                let tess_band = if !modern || char_dist >= 42.0 {
+                    1
+                } else if char_dist >= 22.0 {
+                    2
+                } else {
+                    3
+                };
+                PoseCacheKey {
+                    model_idx,
+                    state: rt.state,
+                    frame_bits: rt.frame.to_bits(),
+                    transform_bits,
+                    internal_light_bits,
+                    sub_anims_bits,
+                    blend_from_bits,
+                    object_table: rt.object_table,
+                    cine_anim_bits,
+                    modern,
+                    tess_band,
+                    use_modern_mesh: modern && char_dist < 58.0,
+                }
+            });
+            if let (Some(key), Some(cache)) = (cache_key.as_ref(), pose_cache.as_deref()) {
+                if let Some(entry) = cache.entries[rt_idx].as_ref() {
+                    if &entry.key == key {
+                        let v_base = vertices.len() as u32;
+                        vertices.extend_from_slice(&entry.verts);
+                        for d in &entry.draws {
+                            draws.push(PosedDraw {
+                                vertices: (d.vertices.start + v_base)..(d.vertices.end + v_base),
+                                ..*d
+                            });
+                        }
+                        if !entry.tess_tris.is_empty() {
+                            let t_base = *tess_out_verts;
+                            tess_tris.reserve(entry.tess_tris.len());
+                            for tri in &entry.tess_tris {
+                                let mut t = *tri;
+                                t.meta[0] += t_base;
+                                tess_tris.push(t);
+                            }
+                            for d in &entry.tess_draws {
+                                tess_draws.push(PosedDraw {
+                                    vertices: (d.vertices.start + t_base)..(d.vertices.end + t_base),
+                                    ..*d
+                                });
+                            }
+                            *tess_out_verts += entry.tess_out_verts;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let rec_v_start = vertices.len();
+            let rec_d_start = draws.len();
+            let rec_tt_start = tess_tris.len();
+            let rec_td_start = tess_draws.len();
+            let rec_tv_start = *tess_out_verts;
             if let Some((bank_idx, a3d, frame)) = rt.cine_anim {
                 let Some(bank) = self.banks.get(bank_idx) else { continue };
                 if bank.pose_with_into(a3d as usize, frame, &[], None, &mut scratch.pose, &mut scratch.anim_scratch).is_err() {
@@ -864,7 +1054,10 @@ impl CharacterSceneData {
                     }
                 }
                 let use_rework = modern.then_some(()).and_then(|()| mesh.rework.as_ref());
-                let use_modern_mesh = (use_rework.is_none() && modern).then_some(()).and_then(|()| mesh.modern_mesh.as_ref());
+                // Use high-poly procedural gem/bubble meshes within 58u (compact base mesh beyond).
+                let use_modern_mesh = (use_rework.is_none() && modern && char_dist < 58.0)
+                    .then_some(())
+                    .and_then(|()| mesh.modern_mesh.as_ref());
                 let has_morphs = use_rework.is_none() && use_modern_mesh.is_none() && !channel.morphs.is_empty();
                 if has_morphs {
                     morph_into(entry.mesh, &mesh.vertices, &channel.morphs, morph_targets, &mut scratch.morphed);
@@ -877,10 +1070,33 @@ impl CharacterSceneData {
                 scratch.posed.clear();
                 scratch.posed.reserve(source.len());
                 if !is_skinned || active_weights.is_empty() {
-                    for i in 0..source.len() {
-                        let v = source[i];
-                        let n = source_normals.get(i).copied().unwrap_or(Vec3::Z);
-                        scratch.posed.push((aff.transform_point3(v), aff.transform_vector3(n).normalize_or(Vec3::Z)));
+                    let sx2 = aff.matrix3.x_axis.length_squared();
+                    let sy2 = aff.matrix3.y_axis.length_squared();
+                    let sz2 = aff.matrix3.z_axis.length_squared();
+                    let uniform_ortho = sx2 > 1e-6
+                        && (sx2 - sy2).abs() <= sx2 * 1e-3
+                        && (sx2 - sz2).abs() <= sx2 * 1e-3
+                        && aff.matrix3.x_axis.dot(aff.matrix3.y_axis).abs() <= sx2 * 1e-3
+                        && aff.matrix3.x_axis.dot(aff.matrix3.z_axis).abs() <= sx2 * 1e-3
+                        && aff.matrix3.y_axis.dot(aff.matrix3.z_axis).abs() <= sx2 * 1e-3;
+                    if uniform_ortho && source_normals.len() == source.len() {
+                        let inv_s = 1.0 / sx2.sqrt();
+                        let nmat = glam::Mat3A::from_cols(
+                            aff.matrix3.x_axis * inv_s,
+                            aff.matrix3.y_axis * inv_s,
+                            aff.matrix3.z_axis * inv_s,
+                        );
+                        for i in 0..source.len() {
+                            let p = aff.transform_point3(source[i]);
+                            let n = Vec3::from(nmat * glam::Vec3A::from(source_normals[i]));
+                            scratch.posed.push((p, n));
+                        }
+                    } else {
+                        for i in 0..source.len() {
+                            let v = source[i];
+                            let n = source_normals.get(i).copied().unwrap_or(Vec3::Z);
+                            scratch.posed.push((aff.transform_point3(v), aff.transform_vector3(n).normalize_or(Vec3::Z)));
+                        }
                     }
                 } else {
                     let skin_max = scratch.skin.len() - 1;
@@ -913,10 +1129,22 @@ impl CharacterSceneData {
                 } else {
                     [0.0; 4]
                 };
+                let char_extra_packed = [
+                    f32_to_f16(char_extra[0]),
+                    f32_to_f16(char_extra[1]),
+                    f32_to_f16(char_extra[2]),
+                    f32_to_f16(char_extra[3]),
+                ];
                 if let Some(rw) = use_rework {
-                    // Precompute vertex lighting ONCE per unique vertex instead of 4-6× per triangle corner.
+                    // Precompute vertex lighting & packed normals ONCE per unique vertex.
                     scratch.posed_lit.clear();
-                    scratch.posed_lit.extend(scratch.posed.iter().map(|&(p, n)| lit.shade(p, n)));
+                    scratch.posed_norm_packed.clear();
+                    scratch.posed_lit.reserve(scratch.posed.len());
+                    scratch.posed_norm_packed.reserve(scratch.posed.len());
+                    for &(p, n) in &scratch.posed {
+                        scratch.posed_lit.push(lit.shade(p, n));
+                        scratch.posed_norm_packed.push([f32_to_snorm16(n.x), f32_to_snorm16(n.y), f32_to_snorm16(n.z), 0]);
+                    }
                     for part in &rw.parts {
                         let start = vertices.len() as u32;
                         let mut center = Vec3::ZERO;
@@ -936,40 +1164,44 @@ impl CharacterSceneData {
                             let (wob, agi) = slosh_by_rt.and_then(|m| m.get(&rt_idx).copied()).unwrap_or(([0.0, 0.0], 0.12));
                             (c, half_h, wob, agi)
                         });
-                        vertices.reserve(part.corners.len());
-                        let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
                         let d = part.diffuse;
                         let a = part.ambient;
+                        let d3_f16 = f32_to_f16(d[3]);
+                        let unlit_col = [0x3c00, 0x3c00, 0x3c00, d3_f16];
+                        if !part.unlit_additive {
+                            scratch.posed_col_packed.clear();
+                            scratch.posed_col_packed.reserve(scratch.posed_lit.len());
+                            for &light in &scratch.posed_lit {
+                                scratch.posed_col_packed.push([
+                                    f32_to_f16((d[0] * light.x + a[0]).min(1.45)),
+                                    f32_to_f16((d[1] * light.y + a[1]).min(1.45)),
+                                    f32_to_f16((d[2] * light.z + a[2]).min(1.45)),
+                                    d3_f16,
+                                ]);
+                            }
+                        }
+                        vertices.reserve(part.corners.len());
+                        let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
                         for tri in part.corners.chunks_exact(3) {
                             for k in order {
                                 let (vi, uv0) = tri[k];
-                                let Some(&(p, n)) = scratch.posed.get(vi as usize) else { continue };
-                                let color = if part.unlit_additive {
-                                    [1.0, 1.0, 1.0, d[3]]
-                                } else {
-                                    let light = scratch.posed_lit[vi as usize];
-                                    [
-                                        (d[0] * light.x + a[0]).min(1.45),
-                                        (d[1] * light.y + a[1]).min(1.45),
-                                        (d[2] * light.z + a[2]).min(1.45),
-                                        d[3],
-                                    ]
-                                };
-                                let v_wind = if let Some((vc, half_h, wob, agi)) = liquid_frame {
+                                let Some(&(p, _)) = scratch.posed.get(vi as usize) else { continue };
+                                let color = if part.unlit_additive { unlit_col } else { scratch.posed_col_packed[vi as usize] };
+                                let wind = if let Some((vc, half_h, wob, agi)) = liquid_frame {
                                     let h_norm = ((p.z - vc.z) / half_h).clamp(-1.0, 1.0);
                                     let slosh_dz = ((p.x - vc.x) * wob[0] + (p.y - vc.y) * wob[1]) / half_h;
-                                    [h_norm, slosh_dz, agi, 1.0]
+                                    [f32_to_f16(h_norm), f32_to_f16(slosh_dz), f32_to_f16(agi), 0x3c00]
                                 } else {
-                                    char_extra
+                                    char_extra_packed
                                 };
-                                vertices.push(Vertex {
+                                vertices.push(GpuVertex {
                                     position: p.into(),
                                     color,
                                     uv0,
                                     uv1: uv0,
-                                    weights: [1.0; 2],
-                                    wind: v_wind,
-                                    normal: n.into(),
+                                    weights: WEIGHTS_ONE_F16,
+                                    wind,
+                                    normal: scratch.posed_norm_packed[vi as usize],
                                 });
                                 center += p;
                                 lo = lo.min(p);
@@ -996,6 +1228,7 @@ impl CharacterSceneData {
                 //   - subdiv 1 (pass-through): far characters >= 42u (zero GPU tessellation cost)
                 let subdiv = tessellation_lod(modern && mesh.can_tessellate, mesh.is_rayman, char_dist);
                 let mut plain_lit_ready = false;
+                let mut plain_norm_ready = false;
                 if subdiv > 1 {
                     compute_welded_normals_fast(&scratch.posed, &mesh.parts, &mesh.weld_of, mesh.weld_count, mirrored, &mut scratch.weld_scratch);
                     // Precompute crease-aware shading normal & lighting ONCE per unique vertex.
@@ -1050,6 +1283,14 @@ impl CharacterSceneData {
                         }
                         continue;
                     }
+                    if !plain_norm_ready {
+                        scratch.posed_norm_packed.clear();
+                        scratch.posed_norm_packed.reserve(scratch.posed.len());
+                        for &(_, n) in &scratch.posed {
+                            scratch.posed_norm_packed.push([f32_to_snorm16(n.x), f32_to_snorm16(n.y), f32_to_snorm16(n.z), 0]);
+                        }
+                        plain_norm_ready = true;
+                    }
                     if !plain_lit_ready && !part.unlit_additive {
                         scratch.posed_lit.clear();
                         scratch.posed_lit.extend(scratch.posed.iter().map(|&(p, n)| lit.shade(p, n)));
@@ -1075,40 +1316,45 @@ impl CharacterSceneData {
                         (c, half_h, wob, agi)
                     });
                     let corners = use_modern_mesh.map_or(part.corners.as_slice(), |pm| pm.corners.as_slice());
-                    vertices.reserve(corners.len());
-                    let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
                     let d = part.diffuse;
                     let a = part.ambient;
+                    let d3_f16 = f32_to_f16(d[3]);
+                    let dim_f16 = f32_to_f16(dim);
+                    let unlit_col = [dim_f16, dim_f16, dim_f16, d3_f16];
+                    if !part.unlit_additive {
+                        scratch.posed_col_packed.clear();
+                        scratch.posed_col_packed.reserve(scratch.posed_lit.len());
+                        for &light in &scratch.posed_lit {
+                            scratch.posed_col_packed.push([
+                                f32_to_f16((d[0] * light.x + a[0]).min(1.45) * dim),
+                                f32_to_f16((d[1] * light.y + a[1]).min(1.45) * dim),
+                                f32_to_f16((d[2] * light.z + a[2]).min(1.45) * dim),
+                                d3_f16,
+                            ]);
+                        }
+                    }
+                    vertices.reserve(corners.len());
+                    let order: [usize; 3] = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
                     for tri in corners.chunks_exact(3) {
                         for k in order {
                             let (vi, uv0, uv1) = tri[k];
-                            let Some(&(p, n)) = scratch.posed.get(vi as usize) else { continue };
-                            let color = if part.unlit_additive {
-                                [dim, dim, dim, d[3]]
-                            } else {
-                                let light = scratch.posed_lit[vi as usize];
-                                [
-                                    (d[0] * light.x + a[0]).min(1.45) * dim,
-                                    (d[1] * light.y + a[1]).min(1.45) * dim,
-                                    (d[2] * light.z + a[2]).min(1.45) * dim,
-                                    d[3],
-                                ]
-                            };
-                            let v_wind = if let Some((vc, half_h, wob, agi)) = liquid_frame {
+                            let Some(&(p, _)) = scratch.posed.get(vi as usize) else { continue };
+                            let color = if part.unlit_additive { unlit_col } else { scratch.posed_col_packed[vi as usize] };
+                            let wind = if let Some((vc, half_h, wob, agi)) = liquid_frame {
                                 let h_norm = ((p.z - vc.z) / half_h).clamp(-1.0, 1.0);
                                 let slosh_dz = ((p.x - vc.x) * wob[0] + (p.y - vc.y) * wob[1]) / half_h;
-                                [h_norm, slosh_dz, agi, 1.0]
+                                [f32_to_f16(h_norm), f32_to_f16(slosh_dz), f32_to_f16(agi), 0x3c00]
                             } else {
-                                char_extra
+                                char_extra_packed
                             };
-                            vertices.push(Vertex {
+                            vertices.push(GpuVertex {
                                 position: p.into(),
                                 color,
                                 uv0,
                                 uv1,
-                                weights: [1.0; 2],
-                                wind: v_wind,
-                                normal: n.into(),
+                                weights: WEIGHTS_ONE_F16,
+                                wind,
+                                normal: scratch.posed_norm_packed[vi as usize],
                             });
                             center += p;
                             lo = lo.min(p);
@@ -1122,15 +1368,15 @@ impl CharacterSceneData {
                             * (1.0 / 3.0);
                         let lum_center = raw_object.w_axis.truncate();
                         let r_base = half_r * scale;
-                        if r_base > 0.01 {
-                            if let (Some(inner), Some(outer)) = (self.lum_sphere_inner.as_ref(), self.lum_sphere_outer.as_ref()) {
+                        if r_base > 0.01 && char_dist < 55.0 {
+                            if let Some(inner) = self.lum_sphere_inner.as_ref() {
                                 emit_volumetric_lum_shells(
                                     lum_center,
                                     r_base,
                                     core_uv,
                                     eye,
+                                    char_dist,
                                     inner,
-                                    outer,
                                     vertices,
                                     &mut center,
                                     &mut lo,
@@ -1151,6 +1397,38 @@ impl CharacterSceneData {
                         });
                     }
                 }
+            }
+            if let (Some(key), Some(cache)) = (cache_key, pose_cache.as_deref_mut()) {
+                let v_base = rec_v_start as u32;
+                let verts = vertices[rec_v_start..].to_vec();
+                let mut c_draws = Vec::with_capacity(draws.len() - rec_d_start);
+                for d in &draws[rec_d_start..] {
+                    c_draws.push(PosedDraw {
+                        vertices: (d.vertices.start - v_base)..(d.vertices.end - v_base),
+                        ..*d
+                    });
+                }
+                let mut c_tris = Vec::with_capacity(tess_tris.len() - rec_tt_start);
+                for tri in &tess_tris[rec_tt_start..] {
+                    let mut t = *tri;
+                    t.meta[0] -= rec_tv_start;
+                    c_tris.push(t);
+                }
+                let mut c_tdraws = Vec::with_capacity(tess_draws.len() - rec_td_start);
+                for d in &tess_draws[rec_td_start..] {
+                    c_tdraws.push(PosedDraw {
+                        vertices: (d.vertices.start - rec_tv_start)..(d.vertices.end - rec_tv_start),
+                        ..*d
+                    });
+                }
+                cache.entries[rt_idx] = Some(CachedCharPose {
+                    key,
+                    verts,
+                    draws: c_draws,
+                    tess_tris: c_tris,
+                    tess_draws: c_tdraws,
+                    tess_out_verts: *tess_out_verts - rec_tv_start,
+                });
             }
         }
     }
@@ -1451,40 +1729,49 @@ fn emit_volumetric_lum_shells(
     r_base: f32,
     core_uv: [f32; 2],
     eye: Vec3,
-    inner: &UnitSphere,
-    outer: &UnitSphere,
-    vertices: &mut Vec<Vertex>,
+    dist: f32,
+    sphere: &UnitSphere,
+    vertices: &mut Vec<GpuVertex>,
     center: &mut Vec3,
     lo: &mut Vec3,
     hi: &mut Vec3,
 ) {
-    let shells: [(&UnitSphere, f32, f32, [f32; 3]); 3] = [
-        (inner, 0.16 * r_base, 0.65, [1.20, 0.96, 0.72]),
-        (outer, 0.30 * r_base, 1.35, [1.10, 0.28, 0.18]),
-        (outer, 0.48 * r_base, 2.30, [0.64, 0.08, 0.05]),
+    // 3 nested icosphere(1) shells up close (720 verts vs 2,160), 2 mid-range (480 verts),
+    // with per-vertex glow precomputed once per unique sphere vertex (42 vs 240 powf calls).
+    let shells_all: [(f32, f32, [f32; 3]); 3] = [
+        (0.16 * r_base, 0.65, [1.20, 0.96, 0.72]),
+        (0.30 * r_base, 1.35, [1.10, 0.28, 0.18]),
+        (0.48 * r_base, 2.30, [0.64, 0.08, 0.05]),
     ];
-    for (sphere, radius, power, rgb) in shells {
+    let count = if dist < 28.0 { 3 } else { 2 };
+    let view = (eye - lum_center).normalize_or(Vec3::Z);
+    let mut ring_verts: [GpuVertex; 64] = [GpuVertex::from_parts([0.0; 3], [0.0; 4], core_uv, core_uv, [1.0; 2], [0.0; 4], [0.0, 0.0, 1.0]); 64];
+    let n_dirs = sphere.dirs.len().min(ring_verts.len());
+    for &(radius, power, rgb) in &shells_all[..count] {
+        for i in 0..n_dirs {
+            let n = sphere.dirs[i];
+            let p = lum_center + n * radius;
+            let ndv = n.dot(view).max(0.0);
+            let glow = if ndv > 0.0 { ndv.powf(power) } else { 0.0 };
+            ring_verts[i] = GpuVertex::from_parts(
+                p.into(),
+                [rgb[0] * glow, rgb[1] * glow, rgb[2] * glow, 1.0],
+                core_uv,
+                core_uv,
+                [1.0; 2],
+                [0.0; 4],
+                n.into(),
+            );
+            *lo = lo.min(p);
+            *hi = hi.max(p);
+        }
         vertices.reserve(sphere.tris.len() * 3);
+        let tri_sum = lum_center * (sphere.tris.len() as f32 * 3.0);
+        *center += tri_sum;
         for &[a, b, c] in &sphere.tris {
-            for vi in [a, b, c] {
-                let n = sphere.dirs[vi as usize];
-                let p = lum_center + n * radius;
-                let view = (eye - p).normalize_or(Vec3::Z);
-                let ndv = n.dot(view).max(0.0);
-                let glow = if ndv > 0.0 { ndv.powf(power) } else { 0.0 };
-                vertices.push(Vertex {
-                    position: p.into(),
-                    color: [rgb[0] * glow, rgb[1] * glow, rgb[2] * glow, 1.0],
-                    uv0: core_uv,
-                    uv1: core_uv,
-                    weights: [1.0; 2],
-                    wind: [0.0; 4],
-                    normal: n.into(),
-                });
-                *center += p;
-                *lo = lo.min(p);
-                *hi = hi.max(p);
-            }
+            vertices.push(ring_verts[a as usize]);
+            vertices.push(ring_verts[b as usize]);
+            vertices.push(ring_verts[c as usize]);
         }
     }
 }
@@ -1756,18 +2043,17 @@ mod tests {
     #[test]
     fn volumetric_lum_shells_have_full_3d_thickness_from_above() {
         let inner = UnitSphere::icosphere(1);
-        let outer = UnitSphere::icosphere(2);
         let center_pt = Vec3::new(5.0, -3.0, 2.0);
         let eye_above = center_pt + Vec3::new(0.0, 0.0, 6.0);
         let mut verts = Vec::new();
         let mut c = Vec3::ZERO;
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
-        emit_volumetric_lum_shells(center_pt, 0.70, [0.75, 0.25], eye_above, &inner, &outer, &mut verts, &mut c, &mut lo, &mut hi);
+        emit_volumetric_lum_shells(center_pt, 0.70, [0.75, 0.25], eye_above, 6.0, &inner, &mut verts, &mut c, &mut lo, &mut hi);
         assert!(!verts.is_empty());
         let size = hi - lo;
         assert!(size.x > 0.6 && size.y > 0.6 && size.z > 0.6, "Lum shells must span all 3 axes, got {size:?}");
-        let top_lit = verts.iter().any(|v| v.position[2] > center_pt.z + 0.1 && v.color[0] > 0.8);
+        let top_lit = verts.iter().map(|v| v.to_vertex()).any(|v| v.position[2] > center_pt.z + 0.1 && v.color[0] > 0.8);
         assert!(top_lit, "top hemisphere facing overhead camera must glow brightly");
     }
 }

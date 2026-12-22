@@ -4,7 +4,7 @@
 
 #define MyAppName      "Rayman 3: Remaster Havoc"
 #define MyAppShortName "Remaster Havoc"
-#define MyAppVersion   "1.0.0"
+#define MyAppVersion   "1.1.0"
 #define MyAppExeName   "remaster-havoc.exe"
 #define StageDir       "..\..\dist\windows-stage"
 

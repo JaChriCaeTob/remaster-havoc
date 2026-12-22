@@ -17,7 +17,7 @@ use super::camera::Frustum;
 use super::lights::{self, GpuLight, GridUniform, LevelLights, SlotsUniform, BAKED_SHARE, MAP_SIZE, MAX_SLOTS, STRENGTH};
 use super::shadow::WorldShadowPassUniform;
 use super::shadow_map::Casters;
-use super::{Blend, LevelScene, DEPTH_FORMAT};
+use super::{Blend, LevelScene, SHADOW_DEPTH_FORMAT};
 
 /// Shadow maps drawn per frame, at most (each is six passes).
 const MAKE_PER_FRAME: usize = 2;
@@ -64,7 +64,12 @@ pub struct LightPass {
 }
 
 impl LightPass {
-    pub fn new(device: &wgpu::Device, camera_layout: &wgpu::BindGroupLayout, material_layout: &wgpu::BindGroupLayout) -> LightPass {
+    pub fn new(
+        device: &wgpu::Device,
+        camera_layout: &wgpu::BindGroupLayout,
+        material_layout: &wgpu::BindGroupLayout,
+        mover_buf: &wgpu::Buffer,
+    ) -> LightPass {
         let vf_entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty, count: None };
         let f_entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
         let uniform = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None };
@@ -89,7 +94,7 @@ impl LightPass {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
+                format: SHADOW_DEPTH_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             })
@@ -134,7 +139,10 @@ impl LightPass {
                 let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("light face"),
                     layout: camera_layout,
-                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: mover_buf.as_entire_binding() },
+                    ],
                 });
                 Face { buffer, group }
             })
@@ -343,13 +351,19 @@ impl LightPass {
                     pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
                     current_mat = Some(d.material);
                 }
-                pass.draw(d.vertices.clone(), 0..1);
+                pass.draw(d.vertices.clone(), d.mover_slot..(d.mover_slot + 1));
             }
         }
         self.slots[i].faces = faces;
         self.slots[i].ready = true;
         self.slots[i].live_dirty = true;
         self.slots[i].last_casters_hash = u64::MAX;
+    }
+
+    pub fn vram_bytes(&self) -> u64 {
+        let layers = (MAX_SLOTS * 6) as u64;
+        // cache + live Depth16Unorm shadow textures (2 bytes/texel)
+        2 * MAP_SIZE as u64 * MAP_SIZE as u64 * layers * 2
     }
 }
 

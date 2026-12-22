@@ -15,7 +15,7 @@
 use egui_wgpu::wgpu;
 use glam::{DVec4, Mat4, Vec3};
 
-use super::{CameraUniform, HDR_FORMAT, SAMPLES};
+use super::{CameraUniform, SAMPLES};
 
 /// World-space AO sample radius (units; Rayman is ~2 units tall).
 const RADIUS: f32 = 1.65;
@@ -67,6 +67,7 @@ struct Target {
     size: (u32, u32),
     samples: u32,
     targets_gen: u64,
+    rain_gen: u64,
     half_normal_view: wgpu::TextureView,
     half_depth_view: wgpu::TextureView,
     half_color_view: wgpu::TextureView,
@@ -304,7 +305,7 @@ impl AoPass {
                 module: &shader,
                 entry_point: Some("fs_ssr"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
             cache: None,
@@ -380,6 +381,18 @@ impl AoPass {
         self.target.as_ref().map(|t| (&t.half_depth_view, t.targets_gen))
     }
 
+    pub fn vram_bytes(&self) -> u64 {
+        let Some(t) = self.target.as_ref() else { return 0 };
+        let px = t.size.0 as u64 * t.size.1 as u64;
+        // half_normal (4) + half_depth (4) + half_color (4) + ao (1) + gi (4) + ssr (4)
+        px * (4 + 4 + 4 + 1 + 4 + 4)
+    }
+
+    /// Releases half-res AO/SSGI/SSR buffers when running in Classic 2003 mode.
+    pub fn release_targets(&mut self) {
+        self.target = None;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -399,7 +412,12 @@ impl AoPass {
         need_opaque_resolve: bool,
     ) {
         let half = ((size.0 / 2).max(1), (size.1 / 2).max(1));
-        if self.target.as_ref().is_none_or(|t| t.size != half || t.samples != samples || t.targets_gen != targets_gen) {
+        let rain_gen = rain.generation();
+        if self
+            .target
+            .as_ref()
+            .is_none_or(|t| t.size != half || t.samples != samples || t.targets_gen != targets_gen || t.rain_gen != rain_gen)
+        {
             let make_half = |label, format| {
                 device
                     .create_texture(&wgpu::TextureDescriptor {
@@ -419,7 +437,7 @@ impl AoPass {
             let half_color_view = make_half("ssao half color", wgpu::TextureFormat::Rgba8Unorm);
             let ao_view = make_half("ssao half", wgpu::TextureFormat::R8Unorm);
             let gi_view = make_half("ssgi half", wgpu::TextureFormat::Rgba8Unorm);
-            let ssr_view = make_half("ssr half", HDR_FORMAT);
+            let ssr_view = make_half("ssr half", wgpu::TextureFormat::Rgba8Unorm);
             let depth_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ssao depth"),
                 layout: if samples == 1 { &self.depth_layout_1x } else { &self.depth_layout },
@@ -434,7 +452,7 @@ impl AoPass {
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: rain.info_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&rain.rain_map_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(rain.rain_map_view()) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&half_depth_view) },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&half_normal_view) },
                 ],
@@ -470,6 +488,7 @@ impl AoPass {
                 size: half,
                 samples,
                 targets_gen,
+                rain_gen,
                 half_normal_view,
                 half_depth_view,
                 half_color_view,

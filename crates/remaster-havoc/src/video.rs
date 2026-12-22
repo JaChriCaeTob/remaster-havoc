@@ -82,8 +82,37 @@ fn parse_fps(raw: &str) -> f64 {
     raw.trim().parse::<f64>().ok().filter(|&v| v > 1.0).unwrap_or(25.0)
 }
 
+/// Resolves `ffmpeg` / `ffprobe` across `PATH` and standard macOS Homebrew/MacPorts
+/// paths (macOS GUI `.app` bundles do not inherit interactive shell `PATH`).
+fn tool_command(name: &str) -> Command {
+    #[cfg(target_os = "macos")]
+    let program: PathBuf = {
+        let mut found = None;
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
+            let p = Path::new(dir).join(name);
+            if p.is_file() {
+                found = Some(p);
+                break;
+            }
+        }
+        found.unwrap_or_else(|| PathBuf::from(name))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let program = PathBuf::from(name);
+
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 fn probe_bik(path: &Path) -> Option<(u32, u32, f64, usize)> {
-    let out = Command::new("ffprobe")
+    let out = tool_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -107,11 +136,11 @@ fn probe_bik(path: &Path) -> Option<(u32, u32, f64, usize)> {
     let width = parts.next()?.trim().parse::<u32>().ok()?;
     let height = parts.next()?.trim().parse::<u32>().ok()?;
     let fps = parse_fps(parts.next().unwrap_or("25/1"));
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
         return None;
     }
 
-    let audio_streams = Command::new("ffprobe")
+    let audio_streams = tool_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -156,7 +185,7 @@ fn start_video_audio(
 
     let map_arg = format!("0:a:{audio_track}");
     let rate_arg = sample_rate.to_string();
-    let mut child = match Command::new("ffmpeg")
+    let mut child = match tool_command("ffmpeg")
         .args([
             "-v",
             "error",
@@ -337,8 +366,8 @@ impl VideoPlayer {
                 return None;
             }
         };
-        let frame_bytes = (width as usize) * (height as usize) * 4;
-        let mut child = match Command::new("ffmpeg")
+        let frame_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        let mut child = match tool_command("ffmpeg")
             .args(["-v", "error", "-i"])
             .arg(&path)
             .args(["-map", "0:v:0", "-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])

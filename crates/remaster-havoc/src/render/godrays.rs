@@ -7,7 +7,7 @@
 use egui_wgpu::wgpu;
 use glam::{Mat4, Vec3};
 
-use super::{CameraUniform, HDR_FORMAT};
+use super::CameraUniform;
 
 /// Biome-tuned volumetric light shaft parameters.
 #[derive(Debug, Clone, Copy)]
@@ -32,6 +32,7 @@ struct GodRayUniform {
 }
 
 pub struct GodRayPass {
+    hdr_format: wgpu::TextureFormat,
     ray_layout: wgpu::BindGroupLayout,
     comp_layout: wgpu::BindGroupLayout,
     comp_layout_1x: wgpu::BindGroupLayout,
@@ -46,7 +47,7 @@ pub struct GodRayPass {
 }
 
 impl GodRayPass {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, hdr_format: wgpu::TextureFormat) -> Self {
         let src_wgsl = include_str!("godrays.wgsl");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("godrays"),
@@ -150,7 +151,7 @@ impl GodRayPass {
                 entry_point: Some("fs_godrays"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
+                    format: hdr_format,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -176,7 +177,7 @@ impl GodRayPass {
                     entry_point: Some("fs_composite"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: HDR_FORMAT,
+                        format: hdr_format,
                         blend: Some(wgpu::BlendState {
                             color: wgpu::BlendComponent {
                                 src_factor: wgpu::BlendFactor::One,
@@ -215,6 +216,7 @@ impl GodRayPass {
         });
 
         Self {
+            hdr_format,
             ray_layout,
             comp_layout,
             comp_layout_1x,
@@ -251,7 +253,7 @@ impl GodRayPass {
                         mip_level_count: 1,
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
-                        format: HDR_FORMAT,
+                        format: self.hdr_format,
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
                     })
@@ -360,6 +362,19 @@ impl GodRayPass {
             pass.set_pipeline(if samples == 1 { &self.composite_pipeline_1x } else { &self.composite_pipeline });
             pass.set_bind_group(0, comp_group, &[]);
             pass.draw(0..3, 0..1);
+        }
+    }
+
+    pub fn release_targets(&mut self) {
+        self.half_view = None;
+        self.cached_bgs = None;
+    }
+
+    pub fn vram_bytes(&self) -> u64 {
+        if self.half_view.is_some() {
+            self.half_size.0 as u64 * self.half_size.1 as u64 * super::hdr_format_bpp(self.hdr_format)
+        } else {
+            0
         }
     }
 }

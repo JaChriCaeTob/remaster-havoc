@@ -109,6 +109,20 @@ impl TextureData {
         }
         texture
     }
+
+    /// Exact GPU byte footprint of this texture's full mip chain (works even after `mips` is cleared).
+    pub fn gpu_bytes(&self) -> u64 {
+        let (block_w, block_h) = self.format.block_dimensions();
+        let block_size = self.format.block_copy_size(None).unwrap_or(4) as u64;
+        let full_chain = (32 - self.width.max(self.height).max(1).leading_zeros()) as u32;
+        let mut total = 0u64;
+        for level in 0..full_chain {
+            let w = (self.width >> level).max(1);
+            let h = (self.height >> level).max(1);
+            total += w.div_ceil(block_w) as u64 * h.div_ceil(block_h) as u64 * block_size;
+        }
+        total
+    }
 }
 
 /// Halves an image with a 2×2 box filter (an odd last row or column is

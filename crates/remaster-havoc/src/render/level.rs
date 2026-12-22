@@ -191,6 +191,140 @@ pub struct Vertex {
     pub normal: [f32; 3],
 }
 
+/// Compact 56-byte GPU vertex (30% smaller than 80-byte CPU [`Vertex`]):
+/// cuts static geometry VRAM, shell grass VRAM, dynamic character VRAM, PCIe upload
+/// bytes, and vertex fetch bandwidth by 30% with zero visible precision loss.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuVertex {
+    pub position: [f32; 3],
+    pub color: [u16; 4],
+    pub uv0: [f32; 2],
+    pub uv1: [f32; 2],
+    pub weights: [u16; 2],
+    pub wind: [u16; 4],
+    pub normal: [i16; 4],
+}
+
+/// Converts finite `f32` to IEEE-754 binary16 (`u16` bits), clamping NaN -> 0
+/// and overflow/Inf -> `±65504.0` so GPU shaders never see non-finite attributes.
+#[inline]
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 255 {
+        return if frac != 0 { 0 } else { sign | 0x7bff };
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 31 {
+        return sign | 0x7bff;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        let m = frac | 0x0080_0000;
+        let shift = (14 - half_exp) as u32;
+        let round = (m + (1u32 << (shift - 1))) >> shift;
+        return sign | (round as u16);
+    }
+    let rounded = (frac + 0x0000_1000) >> 13;
+    if rounded == 0x0400 {
+        let next_exp = half_exp + 1;
+        if next_exp >= 31 {
+            return sign | 0x7bff;
+        }
+        return sign | ((next_exp as u16) << 10);
+    }
+    sign | ((half_exp as u16) << 10) | (rounded as u16)
+}
+
+#[inline]
+pub fn f32_to_snorm16(v: f32) -> i16 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (v.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
+
+impl GpuVertex {
+    pub const ATTRIBUTES: &'static [wgpu::VertexAttribute] = &[
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float16x4, offset: 12, shader_location: 1 },
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 20, shader_location: 2 },
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 28, shader_location: 3 },
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float16x2, offset: 36, shader_location: 4 },
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float16x4, offset: 40, shader_location: 5 },
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Snorm16x4, offset: 48, shader_location: 6 },
+    ];
+
+    pub const SHADOW_ATTRIBUTES: &'static [wgpu::VertexAttribute] = &[
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float16x4, offset: 12, shader_location: 1 },
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 20, shader_location: 2 },
+        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float16x4, offset: 40, shader_location: 5 },
+    ];
+
+    #[inline]
+    pub fn from_parts(
+        position: [f32; 3],
+        color: [f32; 4],
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+        weights: [f32; 2],
+        wind: [f32; 4],
+        normal: [f32; 3],
+    ) -> Self {
+        Self {
+            position,
+            color: [f32_to_f16(color[0]), f32_to_f16(color[1]), f32_to_f16(color[2]), f32_to_f16(color[3])],
+            uv0,
+            uv1,
+            weights: [f32_to_f16(weights[0]), f32_to_f16(weights[1])],
+            wind: [f32_to_f16(wind[0]), f32_to_f16(wind[1]), f32_to_f16(wind[2]), f32_to_f16(wind[3])],
+            normal: [f32_to_snorm16(normal[0]), f32_to_snorm16(normal[1]), f32_to_snorm16(normal[2]), 0],
+        }
+    }
+
+    #[inline]
+    pub fn from_vertex(v: &Vertex) -> Self {
+        Self::from_parts(v.position, v.color, v.uv0, v.uv1, v.weights, v.wind, v.normal)
+    }
+
+    #[cfg(test)]
+    pub fn to_vertex(self) -> Vertex {
+        let f16_to_f32 = |h: u16| -> f32 {
+            let sign = ((h as u32) & 0x8000) << 16;
+            let exp = ((h >> 10) & 0x1f) as i32;
+            let frac = (h & 0x03ff) as u32;
+            if exp == 0 {
+                if frac == 0 {
+                    f32::from_bits(sign)
+                } else {
+                    let v = (frac as f32) * (2.0_f32).powi(-24);
+                    if sign != 0 { -v } else { v }
+                }
+            } else if exp == 31 {
+                f32::from_bits(sign | 0x7f80_0000 | (frac << 13))
+            } else {
+                f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (frac << 13))
+            }
+        };
+        let snorm16 = |x: i16| (x as f32 / 32767.0).clamp(-1.0, 1.0);
+        Vertex {
+            position: self.position,
+            color: self.color.map(f16_to_f32),
+            uv0: self.uv0,
+            uv1: self.uv1,
+            weights: self.weights.map(f16_to_f32),
+            wind: self.wind.map(f16_to_f32),
+            normal: [snorm16(self.normal[0]), snorm16(self.normal[1]), snorm16(self.normal[2])],
+        }
+    }
+}
+
 /// A texture of the level, with where it came from so it can be reloaded.
 pub struct TextureSlot {
     /// The texture's path in the archives (lower case).
@@ -3373,6 +3507,8 @@ pub struct GpuDraw {
     pub cull: bool,
     /// In the per-frame buffer (posed characters) instead of the level's.
     pub dynamic: bool,
+    /// GPU mover transform index (`0` = identity / static / dynamic; `1..MAX_GPU_MOVERS` = rigid SPO).
+    pub mover_slot: u32,
     /// Owning static sector (for `Sector::graphic_sectors` visibility culling).
     pub sector: Option<NodeId>,
     pub center: Vec3,
@@ -3449,6 +3585,13 @@ pub struct LevelScene {
     prev_boiling_time: f32,
     /// Objects of the level that scripts move.
     movers: Vec<Mover>,
+    /// Per-slot GPU mover transform matrices (`[0]` = identity; `1..` = rigid script-moved SPOs).
+    mover_transforms: Vec<super::GpuMoverTransform>,
+    /// Draw index -> GPU mover slot lookup preserved across `rebuild_materials`.
+    mover_slot_of_draw: HashMap<usize, u32>,
+    /// Compact 2D XY triangle lists for static horizontal water surfaces (preserved before
+    /// `data.vertices` is freed after GPU upload so `water_surface_at` works accurately at runtime).
+    water_surface_tris: HashMap<usize, Vec<[Vec2; 3]>>,
     /// Posed characters, rebuilt every frame (plain vertices first, GPU-tessellated tail after).
     pub dynamic_buffer: Option<wgpu::Buffer>,
     dynamic_buf_gen: u64,
@@ -3523,6 +3666,9 @@ pub struct LevelScene {
     mover_version: u64,
     /// Reusable per-frame CPU scratch buffers (eliminates hundreds of Vec/HashMap allocs/frame).
     pose_scratch: CharacterPoseScratch,
+    pose_cache: super::characters::CharacterPoseCache,
+    cheap_pose_cache: super::characters::CharacterPoseCache,
+    scratch_gpu_verts: Vec<GpuVertex>,
     scratch_verts: Vec<Vertex>,
     scratch_posed: Vec<PosedDraw>,
     scratch_tess_tris: Vec<TessInputTri>,
@@ -3538,6 +3684,26 @@ pub struct LevelScene {
     static_draws: usize,
     /// The level's point lights.
     pub lights: SceneLights,
+    /// Optional per-stage CPU microsecond breakdown (enabled during `--bench`).
+    pub profile_update: bool,
+    pub last_update_profile: UpdateProfile,
+}
+
+/// Per-stage CPU breakdown of `LevelScene::update_characters` + `update_cloth`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UpdateProfile {
+    pub sim_us: f64,
+    pub movers_us: f64,
+    pub misc_us: f64,
+    pub pose_us: f64,
+    pub effects_us: f64,
+    pub upload_us: f64,
+    pub cloth_us: f64,
+    pub movers_updated: usize,
+    pub mover_verts_written: usize,
+    pub chars_visible: usize,
+    pub plain_verts: usize,
+    pub tess_tris: usize,
 }
 
 /// Per-actor 2D damped spring-pendulum integrator driving *Half-Life: Alyx*–style
@@ -3590,10 +3756,13 @@ impl SloshState {
     }
 }
 
-/// An object of the level that scripts move: its vertices as the level has
-/// them, from which they are placed again whenever it changes.
+/// An object of the level that scripts move. Rigid SPOs run 100% on the GPU via
+/// `gpu_slot` (zero CPU vertex transforms, zero PCIe staging uploads, zero CPU
+/// vertex copies); only animated sky-bird flocks keep a tiny CPU vertex slice.
 struct Mover {
     spo: usize,
+    /// GPU transform slot (`1..MAX_GPU_MOVERS`) for rigid SPOs, or `None` for CPU-animated birds.
+    gpu_slot: Option<u32>,
     /// Which version of the object was last drawn.
     seen: u32,
     /// True when any part is an ambient V-shaped bird flock that flaps its wings.
@@ -3605,9 +3774,10 @@ struct MoverPart {
     /// Index in the level's draws.
     draw: usize,
     vertices: Range<u32>,
-    rest: Vec<Vertex>,
-    /// Refined Modern-mode vertices for this moving SPO, if generated.
-    modern: Option<(Range<u32>, Vec<Vertex>)>,
+    /// Refined Modern-mode vertex range for this moving SPO, if generated.
+    modern_range: Option<Range<u32>>,
+    /// Rest vertex copies retained ONLY for CPU-animated movers (`gpu_slot.is_none()`).
+    cpu_rest: Option<(Vec<Vertex>, Option<Vec<Vertex>>)>,
     lo: Vec3,
     hi: Vec3,
     /// True when textured with ambient birds (`mar_birds*.gf`) for procedural wing flapping.
@@ -3619,41 +3789,77 @@ struct MoverPart {
 }
 
 impl Mover {
-    /// Places the object's vertices (and its draws' bounds) where its place
-    /// and visibility say, and writes them to the buffer. Hidden objects are
-    /// squeezed to a point, which nothing draws.
+    /// Places the object where its live SPO transform & visibility say.
+    /// Returns the number of vertices uploaded via CPU (0 for all GPU-driven rigid movers).
+    #[allow(clippy::too_many_arguments)]
     fn place(
         &mut self,
         queue: &wgpu::Queue,
         buffer: &wgpu::Buffer,
         draws: &mut [GpuDraw],
+        mover_transforms: &mut [super::GpuMoverTransform],
         delta: Mat4,
         visible: bool,
         bird_time: Option<f32>,
         modern: bool,
         scratch: &mut Vec<Vertex>,
-    ) {
+    ) -> usize {
+        if let Some(slot) = self.gpu_slot {
+            if let Some(dst) = mover_transforms.get_mut(slot as usize) {
+                *dst = super::GpuMoverTransform::from_delta(delta);
+            }
+            for part in &self.parts {
+                let show = visible && !(modern && (part.is_cauldron_legacy || part.is_flame));
+                let active_range = if show {
+                    if modern {
+                        part.modern_range.clone().unwrap_or_else(|| part.vertices.clone())
+                    } else {
+                        part.vertices.clone()
+                    }
+                } else {
+                    0..0
+                };
+                let corners = (0..8).map(|k| delta.transform_point3(Vec3::select(glam::BVec3::new(k & 1 != 0, k & 2 != 0, k & 4 != 0), part.hi, part.lo)));
+                let (lo, hi) = corners.fold((Vec3::MAX, Vec3::MIN), |(lo, hi), c| (lo.min(c), hi.max(c)));
+                let d = &mut draws[part.draw];
+                d.vertices = active_range;
+                d.lo = lo;
+                d.hi = hi;
+                d.center = (lo + hi) * 0.5;
+            }
+            return 0;
+        }
+        let mut cpu_verts = 0usize;
         for part in &self.parts {
             let show = visible && !(modern && (part.is_cauldron_legacy || part.is_flame));
-            let (dst_range, src_rest) = match (&part.modern, modern) {
-                (Some((m_range, m_rest)), true) => (m_range, m_rest.as_slice()),
-                _ => (&part.vertices, part.rest.as_slice()),
+            let Some((rest, modern_rest)) = part.cpu_rest.as_ref() else { continue };
+            let (dst_range, src_rest) = match (part.modern_range.as_ref(), modern_rest.as_deref(), modern) {
+                (Some(m_range), Some(m_rest), true) => (m_range, m_rest),
+                _ => (&part.vertices, rest.as_slice()),
             };
-            moved_vertices_into(src_rest, delta, show, scratch);
-            if show && part.is_bird {
+            let d = &mut draws[part.draw];
+            if !show {
+                d.vertices = 0..0;
+                continue;
+            }
+            d.vertices = dst_range.clone();
+            moved_vertices_into(src_rest, delta, true, scratch);
+            if part.is_bird {
                 if let Some(time) = bird_time {
                     flap_bird_vertices(scratch, self.spo, time);
                 }
             }
-            queue.write_buffer(buffer, dst_range.start as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(scratch));
+            cpu_verts += scratch.len();
+            let packed: Vec<GpuVertex> = scratch.iter().map(GpuVertex::from_vertex).collect();
+            queue.write_buffer(buffer, dst_range.start as u64 * std::mem::size_of::<GpuVertex>() as u64, bytemuck::cast_slice(&packed));
             // the box that holds the moved box
             let corners = (0..8).map(|k| delta.transform_point3(Vec3::select(glam::BVec3::new(k & 1 != 0, k & 2 != 0, k & 4 != 0), part.hi, part.lo)));
             let (lo, hi) = corners.fold((Vec3::MAX, Vec3::MIN), |(lo, hi), c| (lo.min(c), hi.max(c)));
-            let d = &mut draws[part.draw];
             d.lo = lo;
             d.hi = hi;
             d.center = (lo + hi) * 0.5;
         }
+        cpu_verts
     }
 }
 
@@ -4248,11 +4454,13 @@ const CLOTH_RANGE: f32 = 350.0;
 
 impl LevelScene {
     pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, mut data: LevelSceneData) -> LevelScene {
+        let gpu_static_verts: Vec<GpuVertex> = data.vertices.iter().map(GpuVertex::from_vertex).collect();
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("level vertices"),
-            contents: bytemuck::cast_slice(&data.vertices),
+            contents: bytemuck::cast_slice(&gpu_static_verts),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
+        drop(gpu_static_verts);
         // cloth rewrites its own vertices; attach moving SPO cloth (e.g. `Tower_10`'s
         // rotating wooden sail lift `node=258`) to its parent SPO so wind simulation
         // rides smoothly with the parent instead of detaching back to rest space.
@@ -4265,7 +4473,7 @@ impl LevelScene {
                 ClothRuntime { vertices, rest_normals, spo, piece, at_rest: true }
             })
             .collect();
-        let movers = Self::build_movers(&data);
+        let (movers, mover_transforms, mover_slot_of_draw) = Self::build_movers(&data);
         let boiling = data
             .boiling_surfaces
             .iter()
@@ -4273,6 +4481,9 @@ impl LevelScene {
             .collect();
         let (shell_buffer, shell_draws) = build_shell_batches(device, &data);
         let (scatter_buffer, scatter_batches) = super::scatter::build_scatter_batches(device, &data);
+        // Extract compact 2D XY triangles for real horizontal water draws BEFORE freeing `data.vertices`
+        // so `water_surface_at` works accurately at runtime without keeping all level vertices in CPU RAM.
+        let water_surface_tris = build_water_surface_tris(&data);
         let has_deform = data.draws.iter().any(|d| {
             !d.initially_hidden
                 && !d.is_flame
@@ -4353,6 +4564,9 @@ impl LevelScene {
             cauldron_drops: Vec::new(),
             prev_boiling_time: 0.0,
             movers,
+            mover_transforms,
+            mover_slot_of_draw,
+            water_surface_tris,
             dynamic_buffer: None,
             dynamic_buf_gen: 0,
             tess_input_buffer: None,
@@ -4396,6 +4610,9 @@ impl LevelScene {
             world_shadow_casters: Vec::new(),
             mover_version: 0,
             pose_scratch: CharacterPoseScratch::default(),
+            pose_cache: super::characters::CharacterPoseCache::default(),
+            cheap_pose_cache: super::characters::CharacterPoseCache::default(),
+            scratch_gpu_verts: Vec::new(),
             scratch_verts: Vec::new(),
             scratch_posed: Vec::new(),
             scratch_tess_tris: Vec::new(),
@@ -4408,51 +4625,89 @@ impl LevelScene {
             ai_on: true,
             static_draws: 0,
             lights,
+            profile_update: false,
+            last_update_profile: UpdateProfile::default(),
         };
         scene.rebuild_materials(device, queue, renderer);
         scene.update_movers(queue);
         scene
     }
 
-    /// The objects scripts move, with the vertices they have as the level made them.
-    fn build_movers(data: &LevelSceneData) -> Vec<Mover> {
-        let Some(world) = data.world.as_ref() else { return Vec::new() };
-        let mut by_spo: HashMap<usize, Vec<MoverPart>> = HashMap::new();
+    /// The objects scripts move. Rigid SPOs receive a GPU transform slot (`1..MAX_GPU_MOVERS`)
+    /// with zero CPU vertex copies; only flapping bird flocks keep a small CPU vertex slice.
+    fn build_movers(data: &LevelSceneData) -> (Vec<Mover>, Vec<super::GpuMoverTransform>, HashMap<usize, u32>) {
+        let Some(world) = data.world.as_ref() else {
+            return (Vec::new(), vec![super::GpuMoverTransform::IDENTITY], HashMap::new());
+        };
+        let mut by_spo: HashMap<usize, Vec<(usize, bool, bool, bool, Range<u32>, Option<Range<u32>>, Vec3, Vec3)>> = HashMap::new();
         for (i, d) in data.draws.iter().enumerate() {
             if d.modern_only {
                 continue;
             }
             let Some(spo) = world.spo_for_node(d.node) else { continue };
-            let rest = data.vertices[d.vertices.start as usize..d.vertices.end as usize].to_vec();
-            let modern = d
-                .modern_vertices
-                .as_ref()
-                .map(|r| (r.clone(), data.vertices[r.start as usize..r.end as usize].to_vec()));
             let is_bird = data.materials[d.material]
                 .layers
                 .iter()
                 .any(|l| data.textures[l.texture].path.contains("birds"));
-            by_spo.entry(spo).or_default().push(MoverPart {
-                draw: i,
-                vertices: d.vertices.clone(),
-                rest,
-                modern,
-                lo: Vec3::from(d.lo),
-                hi: Vec3::from(d.hi),
+            by_spo.entry(spo).or_default().push((
+                i,
                 is_bird,
-                is_cauldron_legacy: d.is_cauldron_legacy,
-                is_flame: d.is_flame,
-            });
+                d.is_cauldron_legacy,
+                d.is_flame,
+                d.vertices.clone(),
+                d.modern_vertices.clone(),
+                Vec3::from(d.lo),
+                Vec3::from(d.hi),
+            ));
         }
-        let mut movers: Vec<Mover> = by_spo
-            .into_iter()
-            .map(|(spo, parts)| {
-                let has_birds = parts.iter().any(|p| p.is_bird);
-                Mover { spo, seen: 0, has_birds, parts }
-            })
-            .collect();
-        movers.sort_by_key(|m| m.spo);
-        movers
+        let mut entries: Vec<_> = by_spo.into_iter().collect();
+        entries.sort_by_key(|(spo, _)| *spo);
+
+        let mut transforms = vec![super::GpuMoverTransform::IDENTITY];
+        let mut slot_of_draw: HashMap<usize, u32> = HashMap::new();
+        let mut movers = Vec::with_capacity(entries.len());
+        for (spo, raw_parts) in entries {
+            let has_birds = raw_parts.iter().any(|p| p.1);
+            let gpu_slot = if !has_birds && transforms.len() < super::MAX_GPU_MOVERS {
+                let slot = transforms.len() as u32;
+                transforms.push(super::GpuMoverTransform::IDENTITY);
+                Some(slot)
+            } else {
+                None
+            };
+            let mut parts = Vec::with_capacity(raw_parts.len());
+            for (draw, is_bird, is_cauldron_legacy, is_flame, vertices, modern_range, lo, hi) in raw_parts {
+                if let Some(slot) = gpu_slot {
+                    slot_of_draw.insert(draw, slot);
+                }
+                let cpu_rest = if gpu_slot.is_none() {
+                    let rest = data.vertices[vertices.start as usize..vertices.end as usize].to_vec();
+                    let mod_rest = modern_range
+                        .as_ref()
+                        .map(|r| data.vertices[r.start as usize..r.end as usize].to_vec());
+                    Some((rest, mod_rest))
+                } else {
+                    None
+                };
+                parts.push(MoverPart {
+                    draw,
+                    vertices,
+                    modern_range,
+                    cpu_rest,
+                    lo,
+                    hi,
+                    is_bird,
+                    is_cauldron_legacy,
+                    is_flame,
+                });
+            }
+            movers.push(Mover { spo, gpu_slot, seen: 0, has_birds, parts });
+        }
+        (movers, transforms, slot_of_draw)
+    }
+
+    pub fn mover_transforms(&self) -> &[super::GpuMoverTransform] {
+        &self.mover_transforms
     }
 
     /// How many objects of the level scripts move.
@@ -4465,22 +4720,30 @@ impl LevelScene {
         let Some(world) = self.world.as_ref() else { return };
         let bird_time = self.modern.then_some(self.elapsed);
         let mut any_moved = false;
+        let mut updated = 0usize;
+        let mut verts_written = 0usize;
         for m in &mut self.movers {
             let spo = &world.spos[m.spo];
             if spo.version != m.seen || (self.modern && m.has_birds && spo.visible()) {
                 m.seen = spo.version;
-                m.place(
+                verts_written += m.place(
                     queue,
                     &self.vertex_buffer,
                     &mut self.draws,
+                    &mut self.mover_transforms,
                     spo.delta(),
                     spo.visible(),
                     bird_time,
                     self.modern,
                     &mut self.scratch_mover_verts,
                 );
+                updated += 1;
                 any_moved = true;
             }
+        }
+        if self.profile_update {
+            self.last_update_profile.movers_updated = updated;
+            self.last_update_profile.mover_verts_written = verts_written;
         }
         if any_moved {
             self.mover_version = self.mover_version.wrapping_add(1);
@@ -4697,6 +4960,7 @@ impl LevelScene {
                         && !(self.modern && self.data.materials[active_material].rune_shield().is_some())
                         && !(self.modern && is_arcane_dissolve_tex(&self.data.textures[self.data.materials[active_material].layers[0].texture].path)),
                     dynamic: false,
+                    mover_slot: self.mover_slot_of_draw.get(&idx).copied().unwrap_or(0),
                     sector: d.sector,
                     center: Vec3::from(d.center),
                     lo: Vec3::from(d.lo),
@@ -4848,6 +5112,7 @@ impl LevelScene {
     /// keeping cloth attached to moving SPOs (`Tower_10` rotating sail lift, etc.)
     /// rigidly transformed with their parent object.
     pub fn update_cloth(&mut self, queue: &wgpu::Queue, dt: f32, time: f32, wind: &WindUniform, eye: Vec3) {
+        let t0 = self.profile_update.then(std::time::Instant::now);
         let world = self.world.as_ref();
         for c in &mut self.cloths {
             let (delta, visible) = match (c.spo, world) {
@@ -4884,6 +5149,9 @@ impl LevelScene {
             c.at_rest = false;
             Self::write_cloth(queue, &self.vertex_buffer, c, delta);
         }
+        if let Some(t0) = t0 {
+            self.last_update_profile.cloth_us = t0.elapsed().as_secs_f64() * 1e6;
+        }
     }
 
     fn write_cloth(queue: &wgpu::Queue, buffer: &wgpu::Buffer, c: &mut ClothRuntime, delta: Mat4) {
@@ -4902,7 +5170,8 @@ impl LevelScene {
                 v.position = c.piece.cloth.corner_position(i).into();
             }
         }
-        queue.write_buffer(buffer, c.piece.vertices.start as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&c.vertices));
+        let packed: Vec<GpuVertex> = c.vertices.iter().map(GpuVertex::from_vertex).collect();
+        queue.write_buffer(buffer, c.piece.vertices.start as u64 * std::mem::size_of::<GpuVertex>() as u64, bytemuck::cast_slice(&packed));
     }
 
     /// Drains GPU water ripple drops emitted when 3D cauldron boil blisters burst.
@@ -4942,17 +5211,19 @@ impl LevelScene {
         let time = self.elapsed;
         self.prev_boiling_time = time;
         for b in &mut self.boiling {
-            let offset = b.vertices.start as u64 * std::mem::size_of::<Vertex>() as u64;
+            let offset = b.vertices.start as u64 * std::mem::size_of::<GpuVertex>() as u64;
             if !self.modern {
                 if !b.at_rest {
                     b.at_rest = true;
-                    queue.write_buffer(&self.vertex_buffer, offset, bytemuck::cast_slice(&b.rest));
+                    let packed: Vec<GpuVertex> = b.rest.iter().map(GpuVertex::from_vertex).collect();
+                    queue.write_buffer(&self.vertex_buffer, offset, bytemuck::cast_slice(&packed));
                 }
                 continue;
             }
             animate_boiling_surface(&b.rest, &mut b.live, b.center_xy, b.radius, &b.group_of, b.group_count, &mut b.norm_accum, time);
             b.at_rest = false;
-            queue.write_buffer(&self.vertex_buffer, offset, bytemuck::cast_slice(&b.live));
+            let packed: Vec<GpuVertex> = b.live.iter().map(GpuVertex::from_vertex).collect();
+            queue.write_buffer(&self.vertex_buffer, offset, bytemuck::cast_slice(&packed));
 
             // Fire a real GPU ripple drop whenever a 3D blister crosses `CAULDRON_POP_U`.
             if time > prev_time && self.cauldron_drops.len() < 8 {
@@ -5025,18 +5296,23 @@ impl LevelScene {
                 // invincibility blink (`YLT_RaymanModel` `macro@fix:0x1113bc`).
                 let invuln_blink = light.mode == 4;
                 let blink_visible = !invuln_blink || (world.clock.time_ms / 65) % 2 == 0;
+                let hide_in_fp = world.camera.mode == 1 && world.main_actor == Some(a);
+                let visible = actor.visible() && !hide_in_fp && blink_visible;
+                if !visible {
+                    rt.set_hidden();
+                    continue;
+                }
                 let internal = if invuln_blink && light.ambient == Vec3::ZERO && light.color == Vec3::ZERO {
                     Some((Vec3::splat(0.45), Vec3::ZERO, Vec3::ZERO))
                 } else {
                     (light.mode != 0).then_some((light.ambient, light.direction, light.color))
                 };
                 world.display_sub_animations_into(a, self.sim_time, &mut self.scratch_subs);
-                let hide_in_fp = world.camera.mode == 1 && world.main_actor == Some(a);
                 rt.set_reusing(
                     actor.state,
                     world.display_frame(a, self.sim_time),
                     world.display_transform(a, self.sim_time, SIM_STEP),
-                    actor.visible() && !hide_in_fp && blink_visible,
+                    true,
                     internal,
                     &self.scratch_subs,
                     world.display_blend(a, self.sim_time),
@@ -5048,7 +5324,11 @@ impl LevelScene {
                 );
             }
         }
+        let t_mov = self.profile_update.then(std::time::Instant::now);
         self.update_movers(queue);
+        if let Some(tm) = t_mov {
+            self.last_update_profile.movers_us = tm.elapsed().as_secs_f64() * 1e6;
+        }
     }
 
     /// Whether the characters follow their scripts or just play their animations.
@@ -5153,6 +5433,11 @@ impl LevelScene {
     }
 
     pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32, camera: &FlyCamera, fast_forward: bool) {
+        let prof = self.profile_update;
+        if prof {
+            self.last_update_profile = UpdateProfile::default();
+        }
+        let t_sim0 = prof.then(std::time::Instant::now);
         self.elapsed += dt;
         self.last_dt = dt;
         if let Some(world) = self.world.as_mut() {
@@ -5160,8 +5445,16 @@ impl LevelScene {
         }
         self.simulate(queue, dt, fast_forward);
         if !self.ai_on {
+            let tm = prof.then(std::time::Instant::now);
             self.update_movers(queue);
+            if let Some(tm) = tm {
+                self.last_update_profile.movers_us = tm.elapsed().as_secs_f64() * 1e6;
+            }
         }
+        if let Some(t0) = t_sim0 {
+            self.last_update_profile.sim_us = (t0.elapsed().as_secs_f64() * 1e6 - self.last_update_profile.movers_us).max(0.0);
+        }
+        let t_misc0 = prof.then(std::time::Instant::now);
         self.move_textures(queue);
         self.update_boiling(queue);
         // Advance active 3D water splash bursts & cooldowns.
@@ -5263,6 +5556,7 @@ impl LevelScene {
         let eye = camera.position;
         let right = camera.right();
         let up = right.cross(camera.forward());
+        let mut gpu_verts = std::mem::take(&mut self.scratch_gpu_verts);
         let mut vertices = std::mem::take(&mut self.scratch_verts);
         let mut posed = std::mem::take(&mut self.scratch_posed);
         let mut tess_tris = std::mem::take(&mut self.scratch_tess_tris);
@@ -5270,6 +5564,7 @@ impl LevelScene {
         let mut cheap_rts = std::mem::take(&mut self.scratch_cheap_rts);
         let mut slosh_map = std::mem::take(&mut self.scratch_slosh);
         let mut vis_buf = std::mem::take(&mut self.scratch_vis);
+        gpu_verts.clear();
         vertices.clear();
         posed.clear();
         tess_tris.clear();
@@ -5317,6 +5612,10 @@ impl LevelScene {
             None
         };
         let cull_frustums = Some((&pose_frustum, pose_refl_frustum.as_ref()));
+        if let Some(t0) = t_misc0 {
+            self.last_update_profile.misc_us = t0.elapsed().as_secs_f64() * 1e6;
+        }
+        let t_pose0 = prof.then(std::time::Instant::now);
         self.data.characters.pose_into_gpu(
             &self.characters,
             eye,
@@ -5326,13 +5625,19 @@ impl LevelScene {
             has_liquid_glass.then_some(&slosh_map),
             visibility,
             cull_frustums,
+            Some(&mut self.pose_cache),
             &mut self.pose_scratch,
-            &mut vertices,
+            &mut gpu_verts,
             &mut posed,
             &mut tess_tris,
             &mut tess_draws,
             &mut tess_out_verts,
         );
+        if let Some(t0) = t_pose0 {
+            self.last_update_profile.pose_us = t0.elapsed().as_secs_f64() * 1e6;
+            self.last_update_profile.chars_visible = self.characters.iter().filter(|c| c.visible).count();
+        }
+        let t_fx0 = prof.then(std::time::Instant::now);
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
             let mut sprites = world.effects.sprites_with_options(self.modern);
             for list in &world.cheap_lists {
@@ -5383,14 +5688,17 @@ impl LevelScene {
                     None,
                     visibility,
                     cull_frustums,
+                    Some(&mut self.cheap_pose_cache),
                     &mut self.pose_scratch,
-                    &mut vertices,
+                    &mut gpu_verts,
                     &mut posed,
                     &mut tess_tris,
                     &mut tess_draws,
                     &mut tess_out_verts,
                 );
             }
+            let fx_base_vert = gpu_verts.len() as u32;
+            let fx_base_draw = posed.len();
             super::effects::squares_with_water(
                 &sprites,
                 &self.data.effect_materials,
@@ -5447,7 +5755,17 @@ impl LevelScene {
                     &mut posed,
                 );
             }
+            if !vertices.is_empty() {
+                gpu_verts.reserve(vertices.len());
+                gpu_verts.extend(vertices.iter().map(GpuVertex::from_vertex));
+                for d in &mut posed[fx_base_draw..] {
+                    d.vertices = (d.vertices.start + fx_base_vert)..(d.vertices.end + fx_base_vert);
+                }
+                vertices.clear();
+            }
         }
+        let fx2_base_vert = gpu_verts.len() as u32;
+        let fx2_base_draw = posed.len();
         // Glistening water droplets dripping off Rayman after climbing out of water.
         if self.modern && !self.rayman_in_water && self.rayman_wetness > 0.12 {
             if let (Some(pos), Some(drop_mat)) = (player_now, self.data.water_droplet_material) {
@@ -5530,13 +5848,25 @@ impl LevelScene {
                 });
             }
         }
+        if !vertices.is_empty() {
+            gpu_verts.reserve(vertices.len());
+            gpu_verts.extend(vertices.iter().map(GpuVertex::from_vertex));
+            for d in &mut posed[fx2_base_draw..] {
+                d.vertices = (d.vertices.start + fx2_base_vert)..(d.vertices.end + fx2_base_vert);
+            }
+            vertices.clear();
+        }
+        if let Some(t0) = t_fx0 {
+            self.last_update_profile.effects_us = t0.elapsed().as_secs_f64() * 1e6;
+        }
+        let t_up0 = prof.then(std::time::Instant::now);
         self.draws.truncate(self.static_draws);
         self.shadow = None;
         self.tess_tri_count = 0;
-        let plain_verts = vertices.len() as u32;
+        let plain_verts = gpu_verts.len() as u32;
         let total_verts = plain_verts + tess_out_verts;
         if total_verts > 0 {
-            let total_bytes = (total_verts as u64) * std::mem::size_of::<Vertex>() as u64;
+            let total_bytes = (total_verts as u64) * std::mem::size_of::<GpuVertex>() as u64;
             if self.dynamic_buffer.as_ref().is_none_or(|b| b.size() < total_bytes) {
                 self.dynamic_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("characters"),
@@ -5546,8 +5876,8 @@ impl LevelScene {
                 }));
                 self.dynamic_buf_gen = next_gpu_buf_gen();
             }
-            if !vertices.is_empty() {
-                queue.write_buffer(self.dynamic_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&vertices));
+            if !gpu_verts.is_empty() {
+                queue.write_buffer(self.dynamic_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&gpu_verts));
             }
             if !tess_tris.is_empty() {
                 for tri in &mut tess_tris {
@@ -5603,6 +5933,7 @@ impl LevelScene {
                         && !(self.modern && self.data.materials[d.material].liquid_glass().is_some())
                         && (self.data.materials[d.material].cull || (self.modern && self.data.materials[d.material].bubble().is_some())),
                     dynamic: true,
+                    mover_slot: 0,
                     sector: None,
                     center: d.center,
                     lo: d.lo,
@@ -5618,6 +5949,12 @@ impl LevelScene {
                 self.shadow = shadow::fit(&points, sun).map(|fit| ShadowView { fit, casters });
             }
         }
+        if let Some(t0) = t_up0 {
+            self.last_update_profile.upload_us = t0.elapsed().as_secs_f64() * 1e6;
+            self.last_update_profile.plain_verts = plain_verts as usize;
+            self.last_update_profile.tess_tris = self.tess_tri_count as usize;
+        }
+        self.scratch_gpu_verts = gpu_verts;
         self.scratch_verts = vertices;
         self.scratch_posed = posed;
         self.scratch_tess_tris = tess_tris;
@@ -5739,6 +6076,18 @@ impl LevelScene {
         if self.modern { self.data.modern_triangles } else { self.data.triangles }
     }
 
+    /// Approximate GPU VRAM footprint of this level's static & dynamic buffers and textures `(geo_bytes, tex_bytes, dyn_bytes)`.
+    pub fn vram_bytes(&self) -> (u64, u64, u64) {
+        let geo = self.vertex_buffer.size()
+            + self.shell_buffer.as_ref().map_or(0, |b| b.size())
+            + self.scatter_buffer.as_ref().map_or(0, |b| b.size())
+            + (self.uniforms.len() as u64) * std::mem::size_of::<MaterialUniform>() as u64;
+        let tex: u64 = self.data.textures.iter().map(|t| t.data.gpu_bytes()).sum();
+        let dyn_bufs = self.dynamic_buffer.as_ref().map_or(0, |b| b.size())
+            + self.tess_input_buffer.as_ref().map_or(0, |b| b.size());
+        (geo, tex, dyn_bufs)
+    }
+
     pub fn reflective_surfaces(&self) -> usize {
         self.draws.iter().filter(|d| d.plane.is_some()).count()
     }
@@ -5805,15 +6154,19 @@ impl LevelScene {
             if dz > max_dz || best.is_some_and(|(bd, _, _)| dz >= bd) {
                 continue;
             }
-            let range = self.data.draws.get(idx).map(|sd| sd.vertices.clone()).unwrap_or_else(|| d.vertices.clone());
-            let end = (range.end as usize).min(self.data.vertices.len());
-            let start = (range.start as usize).min(end);
-            let inside_tri = self.data.vertices[start..end].chunks_exact(3).any(|tri| {
-                let a = Vec2::new(tri[0].position[0], tri[0].position[1]);
-                let b = Vec2::new(tri[1].position[0], tri[1].position[1]);
-                let c = Vec2::new(tri[2].position[0], tri[2].position[1]);
-                point_in_tri_xy(p2, a, b, c)
-            });
+            let inside_tri = if let Some(tris) = self.water_surface_tris.get(&idx) {
+                tris.iter().any(|&[a, b, c]| point_in_tri_xy(p2, a, b, c))
+            } else {
+                let range = self.data.draws.get(idx).map(|sd| sd.vertices.clone()).unwrap_or_else(|| d.vertices.clone());
+                let end = (range.end as usize).min(self.data.vertices.len());
+                let start = (range.start as usize).min(end);
+                self.data.vertices[start..end].chunks_exact(3).any(|tri| {
+                    let a = Vec2::new(tri[0].position[0], tri[0].position[1]);
+                    let b = Vec2::new(tri[1].position[0], tri[1].position[1]);
+                    let c = Vec2::new(tri[2].position[0], tri[2].position[1]);
+                    point_in_tri_xy(p2, a, b, c)
+                })
+            };
             if inside_tri {
                 best = Some((dz, n, z));
             }
@@ -6881,9 +7234,10 @@ fn build_shell_batches(device: &wgpu::Device, data: &LevelSceneData) -> (Option<
     if shell_verts.is_empty() {
         return (None, Vec::new());
     }
+    let packed_shells: Vec<GpuVertex> = shell_verts.iter().map(GpuVertex::from_vertex).collect();
     let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("shell grass vertices"),
-        contents: bytemuck::cast_slice(&shell_verts),
+        contents: bytemuck::cast_slice(&packed_shells),
         usage: wgpu::BufferUsages::VERTEX,
     });
     (Some(buffer), shell_draws)
@@ -7254,7 +7608,7 @@ mod tests {
 
         // Ambient sky birds (`mar_birds2.gf`) must register as flapping bird movers.
         data.world = Some(r3_sim::World::new(&level, ai, &chars));
-        let movers = LevelScene::build_movers(&data);
+        let (movers, _, _) = LevelScene::build_movers(&data);
         assert!(movers.iter().any(|m| m.has_birds), "Swamp_60 ambient birds must be flagged for wing flapping");
 
         // Cauldron potion & thrown globs (`sfx/bouillasse.gf`) must resolve to acid water.
@@ -7380,7 +7734,7 @@ mod tests {
         // Even with `world` attached (where both `node=98` and `node=213` are SPOs!), custom modern_only
         // draws must NOT be claimed by `Mover`, while legacy `node=213` mover part is flagged legacy.
         data.world = Some(r3_sim::World::new(&level, ai, &chars));
-        let movers = LevelScene::build_movers(&data);
+        let (movers, _, _) = LevelScene::build_movers(&data);
         for m in &movers {
             for p in &m.parts {
                 assert!(!data.draws[p.draw].modern_only, "custom modern cauldron draws must never be overwritten by Mover");
@@ -7862,6 +8216,7 @@ mod tests {
             0.0,
             None,
             has_vis.then_some((&data.environment, &vis)),
+            None,
             None,
             &mut scratch,
             &mut verts,
@@ -8751,4 +9106,110 @@ mod tests {
             assert!(has_bouclier, "knaar_60 knagrott/kna_bouclier.gf must resolve to curtain RuneShield");
         }
     }
+
+    #[test]
+    fn gpu_vertex_is_compact_56_bytes_and_round_trips_accurately() {
+        assert_eq!(std::mem::size_of::<GpuVertex>(), 56);
+        assert_eq!(std::mem::offset_of!(GpuVertex, position), 0);
+        assert_eq!(std::mem::offset_of!(GpuVertex, color), 12);
+        assert_eq!(std::mem::offset_of!(GpuVertex, uv0), 20);
+        assert_eq!(std::mem::offset_of!(GpuVertex, uv1), 28);
+        assert_eq!(std::mem::offset_of!(GpuVertex, weights), 36);
+        assert_eq!(std::mem::offset_of!(GpuVertex, wind), 40);
+        assert_eq!(std::mem::offset_of!(GpuVertex, normal), 48);
+
+        let src = Vertex {
+            position: [123.45, -678.9, 42.125],
+            color: [1.45, 0.5, 0.0, 1.0],
+            uv0: [12.34, -56.78],
+            uv1: [0.25, 0.75],
+            weights: [1.0, 2.25],
+            wind: [0.85, -11.5, 0.42, 2.5],
+            normal: [0.26726, -0.53452, 0.80178],
+        };
+        let packed = GpuVertex::from_vertex(&src);
+        let rt = packed.to_vertex();
+        assert_eq!(rt.position, src.position);
+        assert_eq!(rt.uv0, src.uv0);
+        assert_eq!(rt.uv1, src.uv1);
+        for i in 0..4 {
+            assert!((rt.color[i] - src.color[i]).abs() < 2e-3, "color[{i}] mismatch: {} vs {}", rt.color[i], src.color[i]);
+            assert!((rt.wind[i] - src.wind[i]).abs() < 2e-2, "wind[{i}] mismatch: {} vs {}", rt.wind[i], src.wind[i]);
+        }
+        for i in 0..2 {
+            assert!((rt.weights[i] - src.weights[i]).abs() < 2e-3);
+        }
+        for i in 0..3 {
+            assert!((rt.normal[i] - src.normal[i]).abs() < 1e-4);
+        }
+        // NaN and overflow must clamp safely to finite values
+        assert_eq!(f32_to_f16(f32::NAN), 0);
+        assert_eq!(f32_to_f16(f32::INFINITY), 0x7bff);
+        assert_eq!(f32_to_f16(f32::NEG_INFINITY), 0xfbff);
+        assert_eq!(f32_to_snorm16(f32::NAN), 0);
+    }
+
+    #[test]
+    fn water_surface_tris_extracts_liquid_water_triangles_before_vertex_free() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = Level::load(&dir, "intro_10").unwrap();
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        let tris = build_water_surface_tris(&data);
+        // Simulate LevelScene::upload freeing CPU static vertex RAM right after GPU upload.
+        data.vertices = Vec::new();
+        assert!(!tris.is_empty(), "intro_10 must retain liquid water surface triangles after freeing static vertices");
+        for (&draw_idx, poly) in &tris {
+            assert!(!poly.is_empty());
+            let mat = &data.materials[data.draws[draw_idx].material];
+            let w = mat.water().expect("extracted water_surface_tris must reference water material");
+            assert!(!w.lava && !w.glacier, "lava and glacier surfaces must not be included in liquid water_surface_tris");
+        }
+    }
+}
+
+/// Extracts compact 2D XY triangles for real horizontal liquid water draws so
+/// `LevelScene::water_surface_at` works accurately after `data.vertices` is freed.
+fn build_water_surface_tris(data: &LevelSceneData) -> HashMap<usize, Vec<[Vec2; 3]>> {
+    let mut water_surface_tris: HashMap<usize, Vec<[Vec2; 3]>> = HashMap::new();
+    for (idx, d) in data.draws.iter().enumerate() {
+        if d.is_cauldron_legacy || d.is_flame || d.vertices.is_empty() {
+            continue;
+        }
+        let Some((n, _)) = d.plane else { continue };
+        if n[2] <= 0.7 {
+            continue;
+        }
+        let mat = &data.materials[d.material];
+        if mat
+            .water()
+            .is_some_and(|w| !w.lava && !w.glacier && !(w.portal && w.waves < 0.01))
+        {
+            let end = (d.vertices.end as usize).min(data.vertices.len());
+            let start = (d.vertices.start as usize).min(end);
+            let tris: Vec<[Vec2; 3]> = data.vertices[start..end]
+                .chunks_exact(3)
+                .map(|tri| [
+                    Vec2::new(tri[0].position[0], tri[0].position[1]),
+                    Vec2::new(tri[1].position[0], tri[1].position[1]),
+                    Vec2::new(tri[2].position[0], tri[2].position[1]),
+                ])
+                .collect();
+            if !tris.is_empty() {
+                water_surface_tris.insert(idx, tris);
+            }
+        }
+    }
+    water_surface_tris
 }

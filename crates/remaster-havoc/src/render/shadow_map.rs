@@ -11,11 +11,12 @@ use super::deform::DeformField;
 use super::environment::VisibleSectors;
 use super::rain::RainSystem;
 use super::shadow::{fit_world, ShadowUniform, WorldShadowPassUniform, MAP_SIZE, WORLD_BOX_SIZE, WORLD_MAP_SIZE};
-use super::{level, Blend, CameraUniform, LevelScene, DEPTH_FORMAT};
+use super::{level, Blend, CameraUniform, LevelScene, SHADOW_DEPTH_FORMAT};
 
 pub struct ShadowMap {
     view: wgpu::TextureView,
     world_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
     buffer: wgpu::Buffer,
     world_pass_buffer: wgpu::Buffer,
     /// The sun's camera for the character shadow pass.
@@ -25,6 +26,8 @@ pub struct ShadowMap {
     /// What the level/shell/scatter shaders bind (group 2: shadow maps + deform field).
     pub receive_layout: wgpu::BindGroupLayout,
     receive_groups: [wgpu::BindGroup; 2],
+    deform_gen: u64,
+    rain_gen: u64,
     casters: Casters,
     /// Cached scene ID & world shadow cascade matrix so static world depth only
     /// re-renders when the texel-snapped cascade moves or wind sways foliage.
@@ -44,12 +47,6 @@ impl Casters {
     pub fn new(device: &wgpu::Device, camera_layout: &wgpu::BindGroupLayout, material_layout: &wgpu::BindGroupLayout) -> Casters {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shadow"), source: wgpu::ShaderSource::Wgsl(include_str!("shadow.wgsl").into()) });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadow"), bind_group_layouts: &[Some(camera_layout), Some(material_layout)], immediate_size: 0 });
-        let attributes = [
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 12, shader_location: 1 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 28, shader_location: 2 },
-            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 52, shader_location: 5 },
-        ];
         let make = |cutout: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(if cutout { "shadow cutout" } else { "shadow opaque" }),
@@ -59,15 +56,15 @@ impl Casters {
                     entry_point: Some("vs_shadow"),
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<level::Vertex>() as u64,
+                        array_stride: std::mem::size_of::<level::GpuVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &attributes,
+                        attributes: level::GpuVertex::SHADOW_ATTRIBUTES,
                     })],
                 },
                 // no culling: both sides of a thin part or leaf card block the light
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
+                    format: SHADOW_DEPTH_FORMAT,
                     depth_write_enabled: Some(true),
                     depth_compare: Some(wgpu::CompareFunction::Less),
                     stencil: Default::default(),
@@ -96,6 +93,7 @@ impl ShadowMap {
         device: &wgpu::Device,
         camera_layout: &wgpu::BindGroupLayout,
         material_layout: &wgpu::BindGroupLayout,
+        mover_buf: &wgpu::Buffer,
         deform: &DeformField,
         rain: &RainSystem,
     ) -> ShadowMap {
@@ -107,7 +105,7 @@ impl ShadowMap {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: DEPTH_FORMAT,
+                    format: SHADOW_DEPTH_FORMAT,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
@@ -131,12 +129,18 @@ impl ShadowMap {
         let pass_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow camera"),
             layout: camera_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: mover_buf.as_entire_binding() },
+            ],
         });
         let world_pass_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("world shadow camera"),
             layout: camera_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: world_pass_buffer.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: world_pass_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: mover_buf.as_entire_binding() },
+            ],
         });
         let receive_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow receive"),
@@ -214,6 +218,8 @@ impl ShadowMap {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
+        let deform_views = deform.views();
+        let rain_view = rain.rain_map_view();
         let make_receive = |idx: usize| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("shadow receive"),
@@ -223,11 +229,11 @@ impl ShadowMap {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
                     wgpu::BindGroupEntry { binding: 3, resource: deform.info_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&deform.views[idx]) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(deform_views[idx]) },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&deform.sampler) },
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&world_view) },
                     wgpu::BindGroupEntry { binding: 7, resource: rain.info_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&rain.rain_map_view) },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(rain_view) },
                 ],
             })
         };
@@ -237,12 +243,15 @@ impl ShadowMap {
         ShadowMap {
             view,
             world_view,
+            sampler,
             buffer,
             world_pass_buffer,
             pass_group,
             world_pass_group,
             receive_layout,
             receive_groups,
+            deform_gen: deform.generation(),
+            rain_gen: rain.generation(),
             casters,
             last_world_scene: 0,
             last_world_vp: [[0.0; 4]; 4],
@@ -250,8 +259,44 @@ impl ShadowMap {
         }
     }
 
+    /// Rebuilds the shared shadow/deform/rain receive bind groups only when lazy
+    /// deform or rain heightmaps are allocated or freed on level switches.
+    pub fn sync_receive_groups(&mut self, device: &wgpu::Device, deform: &DeformField, rain: &RainSystem) {
+        let (dg, rg) = (deform.generation(), rain.generation());
+        if self.deform_gen == dg && self.rain_gen == rg {
+            return;
+        }
+        self.deform_gen = dg;
+        self.rain_gen = rg;
+        let deform_views = deform.views();
+        let rain_view = rain.rain_map_view();
+        let make = |idx: usize| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("shadow receive"),
+                layout: &self.receive_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: deform.info_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(deform_views[idx]) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&deform.sampler) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.world_view) },
+                    wgpu::BindGroupEntry { binding: 7, resource: rain.info_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(rain_view) },
+                ],
+            })
+        };
+        self.receive_groups = [make(0), make(1)];
+    }
+
     pub fn receive_group(&self, deform_idx: usize) -> &wgpu::BindGroup {
         &self.receive_groups[deform_idx & 1]
+    }
+
+    pub fn vram_bytes(&self) -> u64 {
+        let bpp = 2u64; // Depth16Unorm
+        (MAP_SIZE as u64 * MAP_SIZE as u64 + WORLD_MAP_SIZE as u64 * WORLD_MAP_SIZE as u64) * bpp
     }
 
     /// Uploads this frame's character + static world shadow uniforms and renders both depth maps.
@@ -357,7 +402,7 @@ impl ShadowMap {
                         pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
                         current_mat = Some(d.material);
                     }
-                    pass.draw(d.vertices.clone(), 0..1);
+                    pass.draw(d.vertices.clone(), d.mover_slot..(d.mover_slot + 1));
                 }
             }
         }

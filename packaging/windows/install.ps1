@@ -1,15 +1,18 @@
 ﻿<#
 .SYNOPSIS
-    Installs Remaster Havoc cleanly over an existing Rayman 3: Hoodlum Havoc installation.
+    Installs or upgrades Remaster Havoc cleanly over an existing Rayman 3: Hoodlum Havoc installation on Windows.
 
 .DESCRIPTION
-    Validates that a pre-installed copy of Rayman 3 exists (Gamedatabin\fix.lvl and core
-    archives), copies Remaster Havoc alongside original files without modifying or deleting
-    them, creates Desktop/Start Menu shortcuts, and writes an uninstall manifest.
+    Works both from a prebuilt Windows release archive AND directly from a cloned source repository
+    (building remaster-havoc.exe with cargo when needed). Validates that a pre-installed copy of
+    Rayman 3 exists (Gamedatabin\fix.lvl and core archives), copies Remaster Havoc alongside original
+    files without modifying or deleting them, creates Desktop/Start Menu shortcuts, and writes an
+    uninstall manifest.
 #>
 [CmdletBinding()]
 param(
     [string]$GameDir = "",
+    [switch]$Build,
     [switch]$ReplaceLauncher,
     [switch]$NoShortcuts,
     [switch]$Unattended
@@ -18,6 +21,21 @@ param(
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RequiredFiles = @("fix.lvl", "tex32_1.cnt", "tex32_2.cnt", "vignette.cnt")
+
+function Find-RepoRoot {
+    $candidates = @($ScriptDir)
+    try {
+        $parent2 = Resolve-Path (Join-Path $ScriptDir "..\..") -ErrorAction Stop
+        $candidates += $parent2.Path
+    } catch {}
+    foreach ($c in $candidates) {
+        if ((Test-Path -LiteralPath (Join-Path $c "Cargo.toml") -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $c "crates\remaster-havoc") -PathType Container)) {
+            return $c
+        }
+    }
+    return $null
+}
 
 function Test-Rayman3DataDir([string]$DataDir) {
     if (-not (Test-Path -LiteralPath $DataDir -PathType Container)) { return $false }
@@ -52,6 +70,11 @@ function Resolve-Rayman3Root([string]$Candidate) {
 }
 
 function Find-Rayman3Install {
+    if (-not [string]::IsNullOrWhiteSpace($env:R3_DATA)) {
+        $fromEnv = Resolve-Rayman3Root $env:R3_DATA
+        if ($fromEnv) { return $fromEnv }
+    }
+
     $regKeys = @(
         @{ Path = "HKLM:\SOFTWARE\WOW6432Node\GOG.com\Games\1207659132"; Name = "path" },
         @{ Path = "HKLM:\SOFTWARE\GOG.com\Games\1207659132";             Name = "path" },
@@ -91,9 +114,43 @@ Write-Host "  Rayman 3: Remaster Havoc — Windows Installer" -ForegroundColor W
 Write-Host "===============================================" -ForegroundColor Yellow
 Write-Host ""
 
-$ExeSource = Join-Path $ScriptDir "remaster-havoc.exe"
-if (-not (Test-Path -LiteralPath $ExeSource -PathType Leaf)) {
+$RepoRoot = Find-RepoRoot
+$ExeSource = $null
+$BundledExe = Join-Path $ScriptDir "remaster-havoc.exe"
+
+if ((-not $Build) -and (Test-Path -LiteralPath $BundledExe -PathType Leaf)) {
+    $ExeSource = $BundledExe
+} elseif ($RepoRoot) {
+    $BuiltExe = Join-Path $RepoRoot "target\release\remaster-havoc.exe"
+    if ($Build -or (-not (Test-Path -LiteralPath $BuiltExe -PathType Leaf))) {
+        if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            throw "remaster-havoc.exe not found and 'cargo' is not on PATH. Install Rust from https://rustup.rs/ or download a prebuilt Windows release."
+        }
+        Write-Host "Building Remaster Havoc release binary from source..." -ForegroundColor Cyan
+        Push-Location $RepoRoot
+        try {
+            & cargo build --release --bin remaster-havoc
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build failed with exit code $LASTEXITCODE"
+            }
+        } finally {
+            Pop-Location
+        }
+    }
+    $ExeSource = $BuiltExe
+}
+
+if (-not $ExeSource -or -not (Test-Path -LiteralPath $ExeSource -PathType Leaf)) {
     throw "remaster-havoc.exe was not found next to install.ps1 ($ScriptDir)."
+}
+
+$ReadmeSource = Join-Path $ScriptDir "README.txt"
+if (-not (Test-Path -LiteralPath $ReadmeSource -PathType Leaf) -and $RepoRoot) {
+    $ReadmeSource = Join-Path $RepoRoot "README.md"
+}
+$LicensesSource = Join-Path $ScriptDir "THIRD_PARTY_LICENSES.txt"
+if (-not (Test-Path -LiteralPath $LicensesSource -PathType Leaf) -and $RepoRoot) {
+    $LicensesSource = Join-Path $RepoRoot "THIRD_PARTY_LICENSES.txt"
 }
 
 $TargetRoot = Resolve-Rayman3Root $GameDir
@@ -133,7 +190,7 @@ $InstalledFiles = @()
 $InstalledDirs = @()
 
 function Copy-ModFile([string]$Src, [string]$DestName) {
-    if (Test-Path -LiteralPath $Src -PathType Leaf) {
+    if (-not [string]::IsNullOrWhiteSpace($Src) -and (Test-Path -LiteralPath $Src -PathType Leaf)) {
         $dst = Join-Path $TargetRoot $DestName
         Copy-Item -LiteralPath $Src -Destination $dst -Force
         $script:InstalledFiles += $DestName
@@ -141,8 +198,8 @@ function Copy-ModFile([string]$Src, [string]$DestName) {
 }
 
 Copy-ModFile $ExeSource "remaster-havoc.exe"
-Copy-ModFile (Join-Path $ScriptDir "README.txt") "REMASTER_HAVOC_README.txt"
-Copy-ModFile (Join-Path $ScriptDir "THIRD_PARTY_LICENSES.txt") "REMASTER_HAVOC_LICENSES.txt"
+Copy-ModFile $ReadmeSource "REMASTER_HAVOC_README.txt"
+Copy-ModFile $LicensesSource "REMASTER_HAVOC_LICENSES.txt"
 Copy-ModFile (Join-Path $ScriptDir "uninstall.ps1") "uninstall-remaster-havoc.ps1"
 
 foreach ($subDir in @("rework", "ngx")) {
@@ -194,7 +251,7 @@ if (-not $NoShortcuts) {
 }
 
 $Manifest = @{
-    version          = "1.0.0"
+    version          = "1.1.0"
     files            = $InstalledFiles
     dirs             = $InstalledDirs
     shortcuts        = $Shortcuts

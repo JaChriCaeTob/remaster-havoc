@@ -85,20 +85,21 @@ fn unit_cube_vertices() -> [[f32; 3]; 36] {
     std::array::from_fn(|i| p[idx[i]])
 }
 
+/// Half-resolution flame/smoke scratch buffers need an alpha channel (nearest reverse-Z
+/// depth for additive flames; premultiplied transmittance for smoke plumes), so they stay
+/// `Rgba16Float` even when the main HDR scene buffer uses `Rg11b10Ufloat`.
+const FLAME_HALF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
 struct FlameTarget {
     size: (u32, u32),
     samples: u32,
     targets_gen: u64,
-    half_view: wgpu::TextureView,
-    smoke_half_view: wgpu::TextureView,
     scene_bg: wgpu::BindGroup,
-    comp_plain_bg: wgpu::BindGroup,
-    comp_depth_bg: wgpu::BindGroup,
-    smoke_comp_bg: wgpu::BindGroup,
+    flame: Option<(wgpu::TextureView, wgpu::BindGroup, wgpu::BindGroup)>,
+    smoke: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 pub struct FlamePass {
-    color_format: wgpu::TextureFormat,
     half_pipeline: wgpu::RenderPipeline,
     smoke_half_pipeline: wgpu::RenderPipeline,
     comp_bg_plain_pipeline: wgpu::RenderPipeline,
@@ -126,6 +127,7 @@ pub struct FlamePass {
     smoke_staging: Vec<GpuFlameInstance>,
     has_flames: bool,
     has_smoke: bool,
+    last_scene_id: u64,
     target: Option<FlameTarget>,
 }
 
@@ -264,7 +266,7 @@ impl FlamePass {
                 entry_point: Some("fs_flame"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
+                    format: FLAME_HALF_FORMAT,
                     blend: Some(wgpu::BlendState {
                         color: wgpu::BlendComponent {
                             src_factor: wgpu::BlendFactor::One,
@@ -317,7 +319,7 @@ impl FlamePass {
                 entry_point: Some("fs_smoke"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
+                    format: FLAME_HALF_FORMAT,
                     blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -450,7 +452,6 @@ impl FlamePass {
             usage: wgpu::BufferUsages::VERTEX,
         });
         Self {
-            color_format,
             half_pipeline,
             smoke_half_pipeline,
             comp_bg_plain_pipeline,
@@ -478,8 +479,15 @@ impl FlamePass {
             smoke_staging: Vec::with_capacity(16),
             has_flames: false,
             has_smoke: false,
+            last_scene_id: 0,
             target: None,
         }
+    }
+
+    pub fn release_targets(&mut self) {
+        self.has_flames = false;
+        self.has_smoke = false;
+        self.target = None;
     }
 
     /// Uploads visible flames and raymarches ALL of them ONCE into the half-resolution
@@ -498,8 +506,14 @@ impl FlamePass {
         half_depth: &wgpu::TextureView,
         targets_gen: u64,
         samples: u32,
+        scene_id: u64,
         flames: &[FlameInstance],
     ) -> bool {
+        if scene_id != self.last_scene_id {
+            self.last_scene_id = scene_id;
+            // Free half-res flame/smoke targets from the previous level if unused here.
+            self.target = None;
+        }
         if flames.is_empty() {
             self.has_flames = false;
             self.has_smoke = false;
@@ -565,22 +579,6 @@ impl FlamePass {
         }
 
         if self.target.as_ref().is_none_or(|t| t.size != half || t.samples != samples || t.targets_gen != targets_gen) {
-            let make_half = |label| {
-                device
-                    .create_texture(&wgpu::TextureDescriptor {
-                        label: Some(label),
-                        size: wgpu::Extent3d { width: half.0, height: half.1, depth_or_array_layers: 1 },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: self.color_format,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    })
-                    .create_view(&Default::default())
-            };
-            let half_view = make_half("flame half");
-            let smoke_half_view = make_half("smoke half");
             let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("flame scene"),
                 layout: &self.scene_layout,
@@ -589,6 +587,32 @@ impl FlamePass {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(half_depth) },
                 ],
             });
+            self.target = Some(FlameTarget {
+                size: half,
+                samples,
+                targets_gen,
+                scene_bg,
+                flame: None,
+                smoke: None,
+            });
+        }
+        let make_half = |label| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: half.0, height: half.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: FLAME_HALF_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let target = self.target.as_mut().unwrap();
+        if self.has_flames && target.flame.is_none() {
+            let half_view = make_half("flame half");
             let comp_plain_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("flame comp plain"),
                 layout: &self.comp_plain_layout,
@@ -606,6 +630,10 @@ impl FlamePass {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(scene_depth) },
                 ],
             });
+            target.flame = Some((half_view, comp_plain_bg, comp_depth_bg));
+        }
+        if self.has_smoke && target.smoke.is_none() {
+            let smoke_half_view = make_half("smoke half");
             let smoke_comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("smoke comp"),
                 layout: &self.comp_plain_layout,
@@ -614,26 +642,17 @@ impl FlamePass {
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
-            self.target = Some(FlameTarget {
-                size: half,
-                samples,
-                targets_gen,
-                half_view,
-                smoke_half_view,
-                scene_bg,
-                comp_plain_bg,
-                comp_depth_bg,
-                smoke_comp_bg,
-            });
+            target.smoke = Some((smoke_half_view, smoke_comp_bg));
         }
 
         let target = self.target.as_ref().unwrap();
         if self.has_flames {
+            let (half_view, _, _) = target.flame.as_ref().unwrap();
             let instances = self.instance_buffer.as_ref().unwrap();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("flame volumetric half"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.half_view,
+                    view: half_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
@@ -651,11 +670,12 @@ impl FlamePass {
             pass.draw(0..36, 0..self.staging.len() as u32);
         }
         if self.has_smoke {
+            let (smoke_half_view, _) = target.smoke.as_ref().unwrap();
             let instances = self.smoke_instance_buffer.as_ref().unwrap();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("smoke volumetric half"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.smoke_half_view,
+                    view: smoke_half_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
@@ -680,19 +700,23 @@ impl FlamePass {
     pub fn composite_bg<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, depth_clip: bool, samples: u32) {
         let Some(t) = self.target.as_ref() else { return };
         if self.has_smoke {
-            pass.set_pipeline(&self.smoke_comp_bg_pipeline);
-            pass.set_bind_group(0, &t.smoke_comp_bg, &[]);
-            pass.draw(0..3, 0..1);
+            if let Some((_, smoke_comp_bg)) = t.smoke.as_ref() {
+                pass.set_pipeline(&self.smoke_comp_bg_pipeline);
+                pass.set_bind_group(0, smoke_comp_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
         if self.has_flames {
-            if depth_clip {
-                pass.set_pipeline(if samples == 1 { &self.comp_bg_depth_pipeline_1x } else { &self.comp_bg_depth_pipeline });
-                pass.set_bind_group(0, &t.comp_depth_bg, &[]);
-            } else {
-                pass.set_pipeline(&self.comp_bg_plain_pipeline);
-                pass.set_bind_group(0, &t.comp_plain_bg, &[]);
+            if let Some((_, comp_plain_bg, comp_depth_bg)) = t.flame.as_ref() {
+                if depth_clip {
+                    pass.set_pipeline(if samples == 1 { &self.comp_bg_depth_pipeline_1x } else { &self.comp_bg_depth_pipeline });
+                    pass.set_bind_group(0, comp_depth_bg, &[]);
+                } else {
+                    pass.set_pipeline(&self.comp_bg_plain_pipeline);
+                    pass.set_bind_group(0, comp_plain_bg, &[]);
+                }
+                pass.draw(0..3, 0..1);
             }
-            pass.draw(0..3, 0..1);
         }
     }
 
@@ -702,20 +726,37 @@ impl FlamePass {
     pub fn composite_scene<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, depth_clip: bool, samples: u32) {
         let Some(t) = self.target.as_ref() else { return };
         if self.has_smoke {
-            pass.set_pipeline(if samples == 1 { &self.smoke_comp_1x_pipeline } else { &self.smoke_comp_msaa_pipeline });
-            pass.set_bind_group(0, &t.smoke_comp_bg, &[]);
-            pass.draw(0..3, 0..1);
+            if let Some((_, smoke_comp_bg)) = t.smoke.as_ref() {
+                pass.set_pipeline(if samples == 1 { &self.smoke_comp_1x_pipeline } else { &self.smoke_comp_msaa_pipeline });
+                pass.set_bind_group(0, smoke_comp_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
         if self.has_flames {
-            if depth_clip {
-                pass.set_pipeline(if samples == 1 { &self.comp_1x_depth_pipeline } else { &self.comp_msaa_depth_pipeline });
-                pass.set_bind_group(0, &t.comp_depth_bg, &[]);
-            } else {
-                pass.set_pipeline(if samples == 1 { &self.comp_1x_plain_pipeline } else { &self.comp_msaa_plain_pipeline });
-                pass.set_bind_group(0, &t.comp_plain_bg, &[]);
+            if let Some((_, comp_plain_bg, comp_depth_bg)) = t.flame.as_ref() {
+                if depth_clip {
+                    pass.set_pipeline(if samples == 1 { &self.comp_1x_depth_pipeline } else { &self.comp_msaa_depth_pipeline });
+                    pass.set_bind_group(0, comp_depth_bg, &[]);
+                } else {
+                    pass.set_pipeline(if samples == 1 { &self.comp_1x_plain_pipeline } else { &self.comp_msaa_plain_pipeline });
+                    pass.set_bind_group(0, comp_plain_bg, &[]);
+                }
+                pass.draw(0..3, 0..1);
             }
-            pass.draw(0..3, 0..1);
         }
+    }
+
+    pub fn vram_bytes(&self) -> u64 {
+        let tgt = match self.target.as_ref() {
+            Some(t) => {
+                let count = u64::from(t.flame.is_some()) + u64::from(t.smoke.is_some());
+                t.size.0 as u64 * t.size.1 as u64 * 8 * count
+            }
+            None => 0,
+        };
+        let bufs = self.instance_buffer.as_ref().map_or(0, |b| b.size())
+            + self.smoke_instance_buffer.as_ref().map_or(0, |b| b.size());
+        tgt + bufs
     }
 }
 

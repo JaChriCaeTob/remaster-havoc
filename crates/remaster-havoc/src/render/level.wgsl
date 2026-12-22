@@ -48,7 +48,13 @@ struct Material {
     fog_params: vec4<f32>,
 };
 
+struct MoverTransform {
+    model: mat4x4<f32>,
+    normal: mat4x4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> camera: Camera;
+@group(0) @binding(1) var<storage, read> movers: array<MoverTransform>;
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var tex0: texture_2d<f32>;
 @group(1) @binding(2) var samp0: sampler;
@@ -269,9 +275,19 @@ fn wind_offset(pos: vec3<f32>, wind: vec4<f32>) -> vec3<f32> {
 }
 
 @vertex
-fn vs_main(v: VertexIn) -> VertexOut {
+fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     var out: VertexOut;
     var position = v.position;
+    var normal = v.normal;
+    if (inst > 0u) {
+        let mv = movers[inst];
+        position = (mv.model * vec4<f32>(position, 1.0)).xyz;
+        if (dot(normal, normal) > 1e-8) {
+            let wn = (mv.normal * vec4<f32>(normal, 0.0)).xyz;
+            let wn2 = dot(wn, wn);
+            normal = select(vec3<f32>(0.0), wn * inverseSqrt(wn2), wn2 > 1e-8);
+        }
+    }
     if (material.wind.x > 0.0 && camera.wind_steady.w > 0.0) {
         position += wind_offset(position, v.wind);
     } else if (material.params.z != 1u && material.params.z != 3u && material.water2.x > 3.5 && material.water.y > 0.0) {
@@ -284,7 +300,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
             + sin(t * 1.75 + position.y * 0.27 - position.x * 0.11) * 0.35;
         let cross_w = cos(t * 0.72 + position.x * 0.15 - position.z * 0.18);
         position += vec3<f32>(gust * 0.18 * sway_w, cross_w * 0.14 * sway_w, sin(t * 1.3 + position.x * 0.2) * 0.05 * sway_w);
-    } else if (camera.time.y > 0.5 && material.water.w > 0.01 && deform_info.rect.w > 0.5 && v.normal.z > 0.48 && v.wind.w > 0.01) {
+    } else if (camera.time.y > 0.5 && material.water.w > 0.01 && deform_info.rect.w > 0.5 && normal.z > 0.48 && v.wind.w > 0.01) {
         // Physical snow / sand / mud vertex depression into carved footprint tracks + raised displaced rim.
         // `v.wind.w` is pinned to 0.0 along non-deformable material/sector/wall boundaries so snow
         // footprints never tear open seams next to ice floors or cliffs.
@@ -303,7 +319,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.uv1 = v.uv1 + material.scroll.zw * t;
     out.weights = v.weights;
     out.world = position;
-    out.normal = v.normal;
+    out.normal = normal;
     // Characters pack `(wetness, sss_hint)` in `v.wind.xy`.
     out.extra = select(vec2<f32>(0.0), v.wind.xy, material.params.w != 0u);
     return out;
@@ -650,6 +666,10 @@ fn dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32) ->
 // Evaluated independently of the static sector grid so open boss arenas like `lept_15`
 // receive crisp per-pixel fiery flash illumination & glossy floor reflections.
 fn transient_dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32) -> DynamicLight {
+    // Active transient lights are packed starting at slot 0; early-out skips loop on 99%+ of frames.
+    if (point_shadows.dyn_pos_radius[0].w <= 0.01) {
+        return DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
+    }
     var diff_sum = vec3<f32>(0.0);
     var spec_sum = vec3<f32>(0.0);
     for (var i = 0u; i < 4u; i = i + 1u) {
@@ -1578,13 +1598,14 @@ fn shade_arcane_dissolve(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dist_
 
     if (is_bridge) {
         // Phase 2/3 energy bridge (`pafgradiant`): smooth crystalline materialize/dematerialize.
+        // Zero `discard` in `shade_fragment` (returns premultiplied 0 no-op) so Early-Z stays active.
         let p = clamp(offset_mag / 0.80, 0.0, 1.0);
         if (p < 0.01) {
-            discard;
+            return vec4<f32>(0.0);
         }
         let wave = p * 1.22 - (fracture * 0.55 + clamp(in.uv0.y, 0.0, 1.0) * 0.45);
         if (wave < 0.0) {
-            discard;
+            return vec4<f32>(0.0);
         }
         burn_band = 1.0 - smoothstep(0.0, 0.18, wave);
         alpha = clamp(0.42 + fresnel * 0.46 + crack * 0.22 + burn_band * 0.55, 0.0, 0.96) * smoothstep(0.0, 0.08, p);
@@ -1595,7 +1616,7 @@ fn shade_arcane_dissolve(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dist_
         let thresh = d * 1.20 - 0.06;
         let remain = fracture - thresh;
         if (remain < 0.0) {
-            discard;
+            return vec4<f32>(0.0);
         }
         burn_band = 1.0 - smoothstep(0.0, 0.20, remain);
         let hot_crack = crack * smoothstep(0.45, 0.0, remain);
@@ -1606,11 +1627,11 @@ fn shade_arcane_dissolve(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dist_
         // Act 1: Crystallize stone block -> gleaming translucent faceted amethyst glass!
         let c = clamp(offset_mag / 0.90, 0.0, 1.0);
         if (c < 0.01) {
-            discard;
+            return vec4<f32>(0.0);
         }
         let sweep = c * 1.24 - (fracture * 0.58 + clamp(in.uv0.y, 0.0, 1.0) * 0.42);
         if (sweep < 0.0) {
-            discard;
+            return vec4<f32>(0.0);
         }
         burn_band = 1.0 - smoothstep(0.0, 0.19, sweep);
         seam_boost = crack * (0.45 + 0.65 * c);
@@ -1687,7 +1708,7 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
     // fall through to solid opaque stained-glass shading so exterior void never bleeds through.
     if (modern && is_crystal_refl) {
         if (material.water2.x > 5.5) {
-            discard;
+            return vec4<f32>(0.0);
         }
         if (material.water2.x > 1.5 && material.water2.x < 2.5) {
             return shade_bubble_reflection(in, n_geo, view, dist_eye);

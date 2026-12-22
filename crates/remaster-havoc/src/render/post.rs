@@ -9,7 +9,7 @@ use std::time::Instant;
 use egui_wgpu::wgpu;
 use glam::{Mat4, Vec3};
 
-use super::{CameraUniform, HDR_FORMAT};
+use super::CameraUniform;
 
 /// Duration of the cinematic Classic 2003 ↔ Remastered visual morph.
 pub const ERA_TRANSITION_SECS: f32 = 0.85;
@@ -71,13 +71,13 @@ struct Chain {
     depth_msaa: bool,
     targets_gen: u64,
     mips: Vec<Mip>,
-    ldr_view: wgpu::TextureView,
+    /// Lazily allocated only when FXAA is active (`modern && !skip_fxaa`).
+    ldr: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     bright_group: wgpu::BindGroup,
     down_groups: Vec<wgpu::BindGroup>,
     up_groups: Vec<wgpu::BindGroup>,
     tonemap_src_group: wgpu::BindGroup,
     bloom_group: wgpu::BindGroup,
-    fxaa_group: wgpu::BindGroup,
 }
 
 /// Active Classic 2003 ↔ Remastered cinematic reveal state.
@@ -112,6 +112,7 @@ struct EraTargets {
 
 pub struct PostPass {
     surface_format: wgpu::TextureFormat,
+    hdr_format: wgpu::TextureFormat,
     src_layout: wgpu::BindGroupLayout,
     bloom_layout: wgpu::BindGroupLayout,
     bloom_layout_1x: wgpu::BindGroupLayout,
@@ -140,7 +141,7 @@ pub struct PostPass {
 }
 
 impl PostPass {
-    pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> PostPass {
+    pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat, hdr_format: wgpu::TextureFormat) -> PostPass {
         let src_wgsl = include_str!("post.wgsl");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("post"),
@@ -278,9 +279,9 @@ impl PostPass {
             alpha: wgpu::BlendComponent::OVER,
         });
 
-        let bright_pipeline = make_pipe("post bright", &shader, &single_layout, "fs_bright", HDR_FORMAT, None);
-        let down_pipeline = make_pipe("post down", &shader, &single_layout, "fs_down", HDR_FORMAT, None);
-        let up_pipeline = make_pipe("post up", &shader, &single_layout, "fs_up", HDR_FORMAT, additive);
+        let bright_pipeline = make_pipe("post bright", &shader, &single_layout, "fs_bright", hdr_format, None);
+        let down_pipeline = make_pipe("post down", &shader, &single_layout, "fs_down", hdr_format, None);
+        let up_pipeline = make_pipe("post up", &shader, &single_layout, "fs_up", hdr_format, additive);
         let tonemap_pipeline = make_pipe("post tonemap direct", &shader, &composite_layout, "fs_tonemap", surface_format, None);
         let tonemap_ldr_pipeline = make_pipe("post tonemap ldr", &shader, &composite_layout, "fs_tonemap", wgpu::TextureFormat::Rgba8Unorm, None);
         let tonemap_pipeline_1x = make_pipe("post tonemap direct 1x", &shader_1x, &composite_layout_1x, "fs_tonemap", surface_format, None);
@@ -315,6 +316,7 @@ impl PostPass {
 
         PostPass {
             surface_format,
+            hdr_format,
             src_layout,
             bloom_layout,
             bloom_layout_1x,
@@ -441,6 +443,24 @@ impl PostPass {
 
     pub fn cancel_era_transition(&mut self) {
         self.era_transition = None;
+        self.era_targets = None;
+    }
+
+    pub fn vram_bytes(&self) -> u64 {
+        let hdr_bpp = super::hdr_format_bpp(self.hdr_format);
+        let chain = match self.chain.as_ref() {
+            Some(c) => {
+                let mips: u64 = c.mips.iter().map(|m| m.size.0 as u64 * m.size.1 as u64 * hdr_bpp).sum();
+                let ldr = if c.ldr.is_some() { c.full_size.0 as u64 * c.full_size.1 as u64 * 4 } else { 0 };
+                mips + ldr
+            }
+            None => 0,
+        };
+        let era = match self.era_targets.as_ref() {
+            Some(e) => e.size.0 as u64 * e.size.1 as u64 * 4 * 3,
+            None => 0,
+        };
+        chain + era
     }
 
     fn ensure_chain(
@@ -448,72 +468,82 @@ impl PostPass {
         device: &wgpu::Device,
         size: (u32, u32),
         depth_msaa: bool,
+        need_fxaa: bool,
         scene_depth: &wgpu::TextureView,
         hdr_scene: &wgpu::TextureView,
         targets_gen: u64,
     ) {
-        if self.chain.as_ref().is_some_and(|c| c.full_size == size && c.depth_msaa == depth_msaa && c.targets_gen == targets_gen) {
-            return;
+        let rebuild = self.chain.as_ref().is_none_or(|c| c.full_size != size || c.depth_msaa != depth_msaa || c.targets_gen != targets_gen);
+        if rebuild {
+            let mut mips = Vec::with_capacity(MIPS);
+            // Start the Kawase bloom pyramid at quarter-res (4× fewer bloom pixels & softer halos)
+            let (mut w, mut h) = ((size.0 / 2).max(1), (size.1 / 2).max(1));
+            for i in 0..MIPS {
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
+                let view = device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some(&format!("bloom mip {i}")),
+                        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: self.hdr_format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default());
+                mips.push(Mip { size: (w, h), view });
+            }
+            let bright_group = self.src_group(device, &self.bright_u, hdr_scene);
+            let down_groups: Vec<_> = (0..MIPS - 1).map(|i| self.src_group(device, &self.down_u[i], &mips[i].view)).collect();
+            let up_groups: Vec<_> = (0..MIPS - 1).map(|i| self.src_group(device, &self.up_u[i], &mips[i + 1].view)).collect();
+            let tonemap_src_group = self.src_group(device, &self.tonemap_u, hdr_scene);
+            let bloom_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("post bloom"),
+                layout: if depth_msaa { &self.bloom_layout } else { &self.bloom_layout_1x },
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&mips[0].view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.extras_u.as_entire_binding() },
+                ],
+            });
+            self.chain = Some(Chain {
+                full_size: size,
+                depth_msaa,
+                targets_gen,
+                mips,
+                ldr: None,
+                bright_group,
+                down_groups,
+                up_groups,
+                tonemap_src_group,
+                bloom_group,
+            });
         }
-        let mut mips = Vec::with_capacity(MIPS);
-        // Start the Kawase bloom pyramid at quarter-res (4× fewer bloom pixels & softer halos)
-        let (mut w, mut h) = ((size.0 / 2).max(1), (size.1 / 2).max(1));
-        for i in 0..MIPS {
-            w = (w / 2).max(1);
-            h = (h / 2).max(1);
-            let view = device
+        let need_alloc_ldr = need_fxaa && self.chain.as_ref().is_some_and(|c| c.ldr.is_none());
+        if need_alloc_ldr {
+            let ldr_view = device
                 .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(&format!("bloom mip {i}")),
-                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    label: Some("post tonemap ldr"),
+                    size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: HDR_FORMAT,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
                 .create_view(&Default::default());
-            mips.push(Mip { size: (w, h), view });
+            let fxaa_group = self.src_group(device, &self.tonemap_u, &ldr_view);
+            if let Some(c) = self.chain.as_mut() {
+                c.ldr = Some((ldr_view, fxaa_group));
+            }
+        } else if !need_fxaa {
+            if let Some(c) = self.chain.as_mut() {
+                c.ldr = None;
+            }
         }
-        let ldr_view = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("post tonemap ldr"),
-                size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
-        let bright_group = self.src_group(device, &self.bright_u, hdr_scene);
-        let down_groups: Vec<_> = (0..MIPS - 1).map(|i| self.src_group(device, &self.down_u[i], &mips[i].view)).collect();
-        let up_groups: Vec<_> = (0..MIPS - 1).map(|i| self.src_group(device, &self.up_u[i], &mips[i + 1].view)).collect();
-        let tonemap_src_group = self.src_group(device, &self.tonemap_u, hdr_scene);
-        let fxaa_group = self.src_group(device, &self.tonemap_u, &ldr_view);
-        let bloom_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("post bloom"),
-            layout: if depth_msaa { &self.bloom_layout } else { &self.bloom_layout_1x },
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&mips[0].view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene_depth) },
-                wgpu::BindGroupEntry { binding: 2, resource: self.extras_u.as_entire_binding() },
-            ],
-        });
-        self.chain = Some(Chain {
-            full_size: size,
-            depth_msaa,
-            targets_gen,
-            mips,
-            ldr_view,
-            bright_group,
-            down_groups,
-            up_groups,
-            tonemap_src_group,
-            bloom_group,
-            fxaa_group,
-        });
     }
 
     fn src_group(&self, device: &wgpu::Device, uniform: &wgpu::Buffer, tex: &wgpu::TextureView) -> wgpu::BindGroup {
@@ -548,22 +578,26 @@ impl PostPass {
         overrides: PostOverrides,
         heat_emitters: &[[f32; 4]],
     ) {
-        self.ensure_chain(device, size, depth_msaa, scene_depth, hdr_scene, targets_gen);
+        let need_fxaa = modern && !skip_fxaa;
+        self.ensure_chain(device, size, depth_msaa, need_fxaa, scene_depth, hdr_scene, targets_gen);
 
-        // Evaluate active cinematic Classic ↔ Remastered transition (zero cost when idle).
+        // Evaluate active cinematic Classic ↔ Remastered transition (zero cost & zero VRAM when idle).
         let era_step = if let Some(tr) = self.era_transition {
             let t = tr.progress(Instant::now());
             if t >= 1.0 && tr.fixed_t.is_none() {
                 self.era_transition = None;
+                self.era_targets = None;
                 None
             } else if self.era_targets.as_ref().is_some_and(|e| e.size == size) {
                 Some((t, tr.to_modern))
             } else {
-                // Window resized mid-transition: cancel cleanly rather than stretching a stale snapshot.
+                // Window resized mid-transition: cancel cleanly and release stale snapshots.
                 self.era_transition = None;
+                self.era_targets = None;
                 None
             }
         } else {
+            self.era_targets = None;
             None
         };
 
@@ -699,12 +733,13 @@ impl PostPass {
         let tonemap_direct = if depth_msaa { &self.tonemap_pipeline } else { &self.tonemap_pipeline_1x };
         let tonemap_ldr = if depth_msaa { &self.tonemap_ldr_pipeline } else { &self.tonemap_ldr_pipeline_1x };
 
-        if modern && !skip_fxaa {
+        if need_fxaa {
+            let (ldr_view, fxaa_group) = chain.ldr.as_ref().unwrap();
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("tonemap ldr"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &chain.ldr_view,
+                        view: ldr_view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
@@ -734,7 +769,7 @@ impl PostPass {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.fxaa_pipeline);
-                pass.set_bind_group(0, &chain.fxaa_group, &[]);
+                pass.set_bind_group(0, fxaa_group, &[]);
                 pass.draw(0..3, 0..1);
             }
         } else {

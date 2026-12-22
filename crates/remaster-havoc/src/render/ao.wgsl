@@ -556,7 +556,8 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
     let max_alpha = mix(0.44, 0.66, puddle);
     let alpha = clamp(eff_strength * fresnel * edge_fade * ray_fade * dist_fade * floor_mask * mix(0.72, 1.05, puddle), 0.0, max_alpha);
     let safe_col = hit_col / (vec3<f32>(1.0) + max(hit_col - vec3<f32>(1.8), vec3<f32>(0.0)) * 0.5);
-    return vec4<f32>(safe_col * alpha, alpha);
+    // Linear 2x HDR packing into Rgba8Unorm (matches `gi_view` so bilateral filtering stays exact).
+    return vec4<f32>(clamp(safe_col * alpha * 0.5, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
 }
 
 // ---- Pass 4: Unified Full-Res Bilateral Composite (AO + SSGI + SSR) --------
@@ -609,6 +610,6 @@ fn fs_combined_composite(in: VsOut) -> @location(0) vec4<f32> {
 
     let dark = clamp((1.0 - smooth_ao) * ao.params.z, 0.0, 0.72);
     let out_a = 1.0 - (1.0 - dark) * (1.0 - clamp(smooth_ssr.a, 0.0, 0.60));
-    let out_rgb = smooth_gi + smooth_ssr.rgb;
+    let out_rgb = smooth_gi + smooth_ssr.rgb * 2.0;
     return vec4<f32>(out_rgb, out_a);
 }

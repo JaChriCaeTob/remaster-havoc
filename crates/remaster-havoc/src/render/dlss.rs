@@ -13,7 +13,9 @@ use glam::{Mat4, Vec3};
 
 use crate::settings::DlssMode;
 
-use super::HDR_FORMAT;
+/// NGX Vulkan DLSS requires `STORAGE_BINDING` on its output texture, so DLSS internal
+/// linear-HDR prep & upscaled output always stay `Rgba16Float`.
+const DLSS_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Halton radical-inverse sequence in base `base` (`index >= 1`).
 #[inline]
@@ -186,7 +188,7 @@ impl DlssPass {
                 compilation_options: Default::default(),
                 targets: &[
                     Some(wgpu::ColorTargetState {
-                        format: HDR_FORMAT,
+                        format: DLSS_HDR_FORMAT,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     }),
@@ -302,7 +304,7 @@ impl DlssPass {
         let (linear_hdr_tex, linear_hdr_view) = make(
             "dlss linear hdr",
             render_size,
-            HDR_FORMAT,
+            DLSS_HDR_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let (motion_tex, motion_view) = make(
@@ -314,7 +316,7 @@ impl DlssPass {
         let (output_tex, output_view) = make(
             "dlss output hdr",
             output_size,
-            HDR_FORMAT,
+            DLSS_HDR_FORMAT,
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let prep_group = device.create_bind_group(&wgpu::BindGroupDescriptor {

@@ -1,7 +1,7 @@
 // Sliding 512x512 GPU heightfield for interactive snow footprints & snowball
 // trails (`render/deform.rs`).
 //
-// Channels stored in rgba16float:
+// Channels stored in rgba8unorm:
 //   r = carved trough depression (0..1)
 //   g = displaced snow/sand raised rim lip (0..1)
 //   b = disturbance recency (0..1)
@@ -18,7 +18,7 @@ struct DeformStep {
 
 @group(0) @binding(0) var<uniform> step_u: DeformStep;
 @group(0) @binding(1) var prev_tex: texture_2d<f32>;
-@group(0) @binding(2) var next_tex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var next_tex: texture_storage_2d<rgba8unorm, write>;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {

@@ -17,7 +17,13 @@ struct Material {
     wind: vec4<f32>,
 };
 
+struct MoverTransform {
+    model: mat4x4<f32>,
+    normal: mat4x4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> light: Light;
+@group(0) @binding(1) var<storage, read> movers: array<MoverTransform>;
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var tex0: texture_2d<f32>;
 @group(1) @binding(2) var samp0: sampler;
@@ -36,8 +42,11 @@ struct VertexOut {
 };
 
 @vertex
-fn vs_shadow(v: VertexIn) -> VertexOut {
+fn vs_shadow(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     var pos = v.position;
+    if (inst > 0u) {
+        pos = (movers[inst].model * vec4<f32>(pos, 1.0)).xyz;
+    }
     // Smooth wind-aligned sway on overhead tree canopies & foliage casting dappled sun shadows
     // (matches `level.wgsl::wind_offset` without per-card seed shear or phase-whip).
     if (light.params.w > 0.5 && material.wind.x > 0.0 && v.wind.x > 0.001) {

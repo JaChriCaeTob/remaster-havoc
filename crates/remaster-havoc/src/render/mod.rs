@@ -49,12 +49,92 @@ use r3_data::level::geometry::Wrap;
 use crate::settings::DlssMode;
 
 pub use camera::FlyCamera;
-pub use level::{LevelScene, LevelSceneData};
+pub use level::{LevelScene, LevelSceneData, UpdateProfile};
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VramBreakdown {
+    pub scene_targets: u64,
+    pub shadow_sun: u64,
+    pub shadow_point: u64,
+    pub ao_ssgi_ssr: u64,
+    pub water: u64,
+    pub flame_godrays: u64,
+    pub post: u64,
+    pub deform_rain: u64,
+    pub level_geo: u64,
+    pub level_tex: u64,
+    pub dynamic_geo: u64,
+}
+
+impl VramBreakdown {
+    pub fn total_bytes(&self) -> u64 {
+        self.scene_targets
+            + self.shadow_sun
+            + self.shadow_point
+            + self.ao_ssgi_ssr
+            + self.water
+            + self.flame_godrays
+            + self.post
+            + self.deform_rain
+            + self.level_geo
+            + self.level_tex
+            + self.dynamic_geo
+    }
+}
 
 pub const SAMPLES: u32 = 4;
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// Off-screen HDR scene buffer format (resolved before bloom and tone mapping).
-pub(crate) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Shadow-map depth format (`Depth16Unorm` halves shadow VRAM & copy/PCF bandwidth across all GPUs).
+pub(crate) const SHADOW_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm;
+/// Selects `Rg11b10Ufloat` (4 B/px — halves HDR color target VRAM & MSAA bandwidth) when the
+/// device supports `RG11B10UFLOAT_RENDERABLE`, falling back cleanly to `Rgba16Float` (8 B/px).
+pub(crate) fn hdr_format_for(device: &wgpu::Device) -> wgpu::TextureFormat {
+    if device.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+        wgpu::TextureFormat::Rg11b10Ufloat
+    } else {
+        wgpu::TextureFormat::Rgba16Float
+    }
+}
+
+pub(crate) fn hdr_format_bpp(fmt: wgpu::TextureFormat) -> u64 {
+    match fmt {
+        wgpu::TextureFormat::Rg11b10Ufloat => 4,
+        _ => 8,
+    }
+}
+
+/// Maximum simultaneous GPU-transformed moving SPO slots (slot 0 = identity).
+pub(crate) const MAX_GPU_MOVERS: usize = 512;
+
+/// Per-mover world delta & normal matrix uploaded once per changed SPO instead of
+/// transforming tens of thousands of mover vertices on the CPU every frame.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GpuMoverTransform {
+    pub model: [[f32; 4]; 4],
+    pub normal: [[f32; 4]; 4],
+}
+
+impl GpuMoverTransform {
+    pub const IDENTITY: Self = Self {
+        model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        normal: glam::Mat4::IDENTITY.to_cols_array_2d(),
+    };
+
+    pub fn from_delta(delta: glam::Mat4) -> Self {
+        let nm = glam::Mat3::from_mat4(delta).inverse().transpose();
+        let normal = glam::Mat4::from_cols(
+            nm.x_axis.extend(0.0),
+            nm.y_axis.extend(0.0),
+            nm.z_axis.extend(0.0),
+            glam::Vec4::W,
+        );
+        Self {
+            model: delta.to_cols_array_2d(),
+            normal: normal.to_cols_array_2d(),
+        }
+    }
+}
 
 /// How a draw blends with what is behind it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -153,7 +233,7 @@ struct CameraSlot {
 }
 
 impl CameraSlot {
-    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, label: &str) -> CameraSlot {
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, mover_buf: &wgpu::Buffer, label: &str) -> CameraSlot {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: std::mem::size_of::<CameraUniform>() as u64,
@@ -163,7 +243,10 @@ impl CameraSlot {
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
             layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: mover_buf.as_entire_binding() },
+            ],
         });
         CameraSlot { buffer, group }
     }
@@ -246,12 +329,16 @@ impl GpuProfiler {
         });
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let _ = rx.recv();
-        let data = slice.get_mapped_range().expect("gpu profiler buffer map");
+        let Ok(data) = slice.get_mapped_range() else {
+            return [0.0; 13];
+        };
         let ticks: &[u64] = bytemuck::cast_slice(&data);
         let scale = self.period_ns as f64 / 1000.0;
         let mut out = [0.0; 13];
-        for i in 0..13 {
-            out[i] = ticks[i + 1].saturating_sub(ticks[i]) as f64 * scale;
+        if ticks.len() >= Self::QUERY_COUNT as usize {
+            for i in 0..13 {
+                out[i] = ticks[i + 1].saturating_sub(ticks[i]) as f64 * scale;
+            }
         }
         drop(data);
         self.readback_buf.unmap();
@@ -260,12 +347,16 @@ impl GpuProfiler {
 }
 
 pub struct Renderer {
+    hdr_format: wgpu::TextureFormat,
     pub(crate) material_layout: wgpu::BindGroupLayout,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     /// Shader + layout retained for lazily building mirrored reflection pipelines
     /// at either `1×` (half-res rippled water) or `SAMPLES` (full-res solid mirrors).
     level_shader: wgpu::ShaderModule,
     level_layout: wgpu::PipelineLayout,
+    mover_buf: wgpu::Buffer,
+    last_mover_scene: u64,
+    last_mover_ver: u64,
     samplers: HashMap<Wrap, wgpu::Sampler>,
     camera: CameraSlot,
     reflection_camera: CameraSlot,
@@ -302,6 +393,7 @@ pub struct Renderer {
 impl Renderer {
     /// `format` is the window surface's format.
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let hdr_format = hdr_format_for(device);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("level"),
             source: wgpu::ShaderSource::Wgsl(include_str!("level.wgsl").into()),
@@ -330,18 +422,39 @@ impl Renderer {
         };
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("camera"),
-            entries: &[uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &[
+                uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material"),
             entries: &[uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT), texture(1), sampler(2), texture(3), sampler(4)],
         });
+        let initial_movers = vec![GpuMoverTransform::IDENTITY; MAX_GPU_MOVERS];
+        let mover_buf = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("gpu movers"),
+                contents: bytemuck::cast_slice(&initial_movers),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            },
+        );
         let deform = deform::DeformField::new(device);
-        let rain = rain::RainSystem::new(device);
-        let shadow = shadow_map::ShadowMap::new(device, &camera_layout, &material_layout, &deform, &rain);
-        let shells = shells::ShellPass::new(device, &camera_layout, &material_layout, &shadow.receive_layout);
-        let lights = light_pass::LightPass::new(device, &camera_layout, &material_layout);
-        let scatter = scatter::ScatterPass::new(device, &camera_layout, &shadow.receive_layout, &lights.layout);
+        let rain = rain::RainSystem::new(device, hdr_format);
+        let shadow = shadow_map::ShadowMap::new(device, &camera_layout, &material_layout, &mover_buf, &deform, &rain);
+        let shells = shells::ShellPass::new(device, hdr_format, &camera_layout, &material_layout, &shadow.receive_layout);
+        let lights = light_pass::LightPass::new(device, &camera_layout, &material_layout, &mover_buf);
+        let scatter = scatter::ScatterPass::new(device, hdr_format, &camera_layout, &shadow.receive_layout, &lights.layout);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("level"),
             bind_group_layouts: &[Some(&camera_layout), Some(&material_layout), Some(&shadow.receive_layout), Some(&lights.layout)],
@@ -350,25 +463,29 @@ impl Renderer {
         let mut pipelines = HashMap::new();
         for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
             for cull in [false, true] {
-                pipelines.insert((blend, cull, false, SAMPLES), pipeline(device, &layout, &shader, HDR_FORMAT, blend, cull, false, SAMPLES));
+                pipelines.insert((blend, cull, false, SAMPLES), pipeline(device, &layout, &shader, hdr_format, blend, cull, false, SAMPLES));
             }
         }
-        let camera = CameraSlot::new(device, &camera_layout, "camera");
-        let reflection_camera = CameraSlot::new(device, &camera_layout, "reflection camera");
-        let water = water::Water::new(device, HDR_FORMAT, &camera_layout, &material_layout);
-        let crystal = crystal::Crystal::new(device, HDR_FORMAT, &camera_layout, &material_layout);
-        let flame = flame::FlamePass::new(device, HDR_FORMAT, &camera_layout);
-        let ao = ao::AoPass::new(device, HDR_FORMAT);
-        let godrays = godrays::GodRayPass::new(device);
-        let particles = particles::AtmosphericParticles::new(device);
+        let camera = CameraSlot::new(device, &camera_layout, &mover_buf, "camera");
+        let reflection_camera = CameraSlot::new(device, &camera_layout, &mover_buf, "reflection camera");
+        let water = water::Water::new(device, hdr_format, &camera_layout, &material_layout);
+        let crystal = crystal::Crystal::new(device, hdr_format, &camera_layout, &material_layout);
+        let flame = flame::FlamePass::new(device, hdr_format, &camera_layout);
+        let ao = ao::AoPass::new(device, hdr_format);
+        let godrays = godrays::GodRayPass::new(device, hdr_format);
+        let particles = particles::AtmosphericParticles::new(device, hdr_format);
         let tessellator = tessellate::Tessellator::new(device);
         let dlss = dlss::DlssPass::new(device);
-        let post = post::PostPass::new(device, format);
+        let post = post::PostPass::new(device, format, hdr_format);
         Self {
+            hdr_format,
             material_layout,
             pipelines,
             level_shader: shader,
             level_layout: layout,
+            mover_buf,
+            last_mover_scene: 0,
+            last_mover_ver: u64::MAX,
             samplers: HashMap::new(),
             camera,
             reflection_camera,
@@ -464,6 +581,36 @@ impl Renderer {
         self.post.cancel_era_transition();
     }
 
+    /// Detailed GPU VRAM footprint across renderer targets, shadow maps, and scene assets.
+    pub fn vram_breakdown(&self, scene: &LevelScene) -> VramBreakdown {
+        let hdr_bpp = hdr_format_bpp(self.hdr_format);
+        let scene_targets = match self.targets.as_ref() {
+            Some(t) => {
+                let px = t.size.0 as u64 * t.size.1 as u64;
+                if t.samples == 1 {
+                    px * (hdr_bpp + hdr_bpp + 4)
+                } else {
+                    px * (hdr_bpp * t.samples as u64 + hdr_bpp + hdr_bpp + 4 * t.samples as u64)
+                }
+            }
+            None => 0,
+        };
+        let (level_geo, level_tex, dynamic_geo) = scene.vram_bytes();
+        VramBreakdown {
+            scene_targets,
+            shadow_sun: self.shadow.vram_bytes(),
+            shadow_point: self.lights.vram_bytes(),
+            ao_ssgi_ssr: self.ao.vram_bytes(),
+            water: self.water.vram_bytes(),
+            flame_godrays: self.flame.vram_bytes() + self.godrays.vram_bytes(),
+            post: self.post.vram_bytes(),
+            deform_rain: self.deform.vram_bytes() + self.rain.vram_bytes() + (particles::PARTICLE_COUNT as u64 * 32),
+            level_geo,
+            level_tex,
+            dynamic_geo,
+        }
+    }
+
     /// Snapshots the outgoing graphics era off-screen before `scene.set_modern(to_modern)`
     /// mutates meshes/materials, arming the smooth 0.85s cinematic transition shader.
     #[allow(clippy::too_many_arguments)]
@@ -495,7 +642,7 @@ impl Renderer {
                 for cull in [false, true] {
                     self.pipelines.insert(
                         (blend, cull, false, samples),
-                        pipeline(device, &self.level_layout, &self.level_shader, HDR_FORMAT, blend, cull, false, samples),
+                        pipeline(device, &self.level_layout, &self.level_shader, self.hdr_format, blend, cull, false, samples),
                     );
                 }
             }
@@ -524,14 +671,14 @@ impl Renderer {
                 // Single-sample (DLSS/DLAA) path: `color_tex` doubles directly as `resolved`
                 // with zero extra MSAA resolve target and 4× lower color/depth VRAM.
                 let (color_tex, color) = make_tex(
-                    HDR_FORMAT,
+                    self.hdr_format,
                     1,
                     attachment | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
                     "scene hdr color 1x",
                 );
                 let resolved = color_tex.create_view(&Default::default());
                 let (opaque_resolved_tex, opaque_resolved) = make_tex(
-                    HDR_FORMAT,
+                    self.hdr_format,
                     1,
                     attachment | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     "scene hdr opaque 1x",
@@ -556,15 +703,15 @@ impl Renderer {
                     depth,
                 });
             } else {
-                let (color_tex, color) = make_tex(HDR_FORMAT, samples, attachment, "scene hdr color");
+                let (color_tex, color) = make_tex(self.hdr_format, samples, attachment, "scene hdr color");
                 let (opaque_resolved_tex, opaque_resolved) = make_tex(
-                    HDR_FORMAT,
+                    self.hdr_format,
                     1,
                     attachment | wgpu::TextureUsages::TEXTURE_BINDING,
                     "scene hdr opaque resolved",
                 );
                 let (resolved_tex, resolved) = make_tex(
-                    HDR_FORMAT,
+                    self.hdr_format,
                     1,
                     attachment | wgpu::TextureUsages::TEXTURE_BINDING,
                     "scene hdr resolved",
@@ -683,10 +830,21 @@ impl Renderer {
             self.tessellator.dispatch(device, queue, encoder, tess_in, tess_out, tri_count, buf_gens);
         }
 
-        // Interactive snow / sand / mud deformation heightfield (zero GPU cost in other levels)
+        // Upload compact GPU mover transforms (128 B/mover) only when any SPO moved or scene changed.
+        if (scene.scene_id(), scene.mover_version()) != (self.last_mover_scene, self.last_mover_ver) {
+            self.last_mover_scene = scene.scene_id();
+            self.last_mover_ver = scene.mover_version();
+            let mats = scene.mover_transforms();
+            if !mats.is_empty() {
+                let n = mats.len().min(MAX_GPU_MOVERS);
+                queue.write_buffer(&self.mover_buf, 0, bytemuck::cast_slice(&mats[..n]));
+            }
+        }
+
+        // Interactive snow / sand / mud deformation heightfield (zero GPU & VRAM cost in other levels)
         if scene.has_deform() {
             let (center, stamps) = scene.deform_stamps(eye);
-            self.deform.step(queue, encoder, center, scene.last_dt(), &stamps);
+            self.deform.step(device, queue, encoder, center, scene.last_dt(), &stamps);
         } else {
             self.deform.set_inactive(queue);
         }
@@ -695,10 +853,19 @@ impl Renderer {
 
         // GPU compute atmospheric particles + sky-occluded rain streaks & ground splashes
         self.particles.step(queue, encoder, &cam, scene.last_dt(), particle_preset);
-        self.rain.prepare(queue, encoder, scene, &cam, scene.last_dt(), underwater);
+        self.rain.prepare(device, queue, encoder, scene, &cam, scene.last_dt(), underwater);
+        self.shadow.sync_receive_groups(device, &self.deform, &self.rain);
         ts!(2);
 
         let has_water = scene.has_water_draws();
+        if !has_water {
+            self.water.release_reflection();
+        }
+        if !scene.modern() {
+            self.ao.release_targets();
+            self.godrays.release_targets();
+            self.flame.release_targets();
+        }
         let plane = if has_water { scene.reflection_plane_fast(eye, vis_opt) } else { None };
         let any_solid_mirror = has_water && scene.any_solid_mirror_draws();
         let mirrored_cam = plane.map(|p| water::mirrored_camera(&unjittered_cam, p));
@@ -725,7 +892,7 @@ impl Renderer {
                         for cull in [false, true] {
                             self.pipelines.insert(
                                 (blend, cull, true, refl_samples),
-                                pipeline(device, &self.level_layout, &self.level_shader, HDR_FORMAT, blend, cull, true, refl_samples),
+                                pipeline(device, &self.level_layout, &self.level_shader, self.hdr_format, blend, cull, true, refl_samples),
                             );
                         }
                     }
@@ -922,7 +1089,7 @@ impl Renderer {
                         pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
                         current_mat = Some(d.material);
                     }
-                    pass.draw(d.vertices.clone(), 0..1);
+                    pass.draw(d.vertices.clone(), d.mover_slot..(d.mover_slot + 1));
                 }
             }
             if need_scene_refract && samples == 1 {
@@ -953,6 +1120,7 @@ impl Renderer {
                 half_depth,
                 targets.gen,
                 samples,
+                scene.scene_id(),
                 &self.flames_buf,
             )
         } else {
@@ -1024,7 +1192,7 @@ impl Renderer {
                         pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
                         current_mat = Some(d.material);
                     }
-                    pass.draw(d.vertices.clone(), 0..1);
+                    pass.draw(d.vertices.clone(), d.mover_slot..(d.mover_slot + 1));
                 }
             }
         }
@@ -1112,7 +1280,7 @@ impl Renderer {
                         pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
                         current_mat = Some(d.material);
                     }
-                    pass.draw(d.vertices.clone(), 0..1);
+                    pass.draw(d.vertices.clone(), d.mover_slot..(d.mover_slot + 1));
                 }
             }
         }
@@ -1167,7 +1335,7 @@ impl Renderer {
                     pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
                     current_mat = Some(d.material);
                 }
-                pass.draw(d.vertices.clone(), 0..1);
+                pass.draw(d.vertices.clone(), d.mover_slot..(d.mover_slot + 1));
             }
             if has_flames {
                 self.flame.composite_scene(&mut pass, has_crystal, samples);
@@ -1315,7 +1483,7 @@ fn draw_list(
             pass.set_bind_group(1, scene.materials[mat_idx].bind_group(time), &[]);
             current_mat = Some(mat_idx);
         }
-        pass.draw(d.vertices.clone(), 0..1);
+        pass.draw(d.vertices.clone(), d.mover_slot..(d.mover_slot + 1));
     }
 }
 
@@ -1346,7 +1514,6 @@ fn pipeline(
         (true, wgpu::FrontFace::Ccw) => wgpu::FrontFace::Cw,
         (true, wgpu::FrontFace::Cw) => wgpu::FrontFace::Ccw,
     };
-    let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2, 3 => Float32x2, 4 => Float32x2, 5 => Float32x4, 6 => Float32x3];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(&format!("level {blend:?}{}{}", if cull { " culled" } else { "" }, if mirrored { " mirrored" } else { "" })),
         layout: Some(layout),
@@ -1355,9 +1522,9 @@ fn pipeline(
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
             buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<level::Vertex>() as u64,
+                array_stride: std::mem::size_of::<level::GpuVertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &attributes,
+                attributes: level::GpuVertex::ATTRIBUTES,
             })],
         },
         primitive: wgpu::PrimitiveState {

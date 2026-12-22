@@ -40,7 +40,13 @@ struct Water {
     screen: vec4<f32>,
 };
 
+struct MoverTransform {
+    model: mat4x4<f32>,
+    normal: mat4x4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> camera: Camera;
+@group(0) @binding(1) var<storage, read> movers: array<MoverTransform>;
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var tex0: texture_2d<f32>;
 @group(1) @binding(2) var samp0: sampler;
@@ -82,13 +88,24 @@ struct VertexOut {
 };
 
 @vertex
-fn vs_main(v: VertexIn) -> VertexOut {
+fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     var out: VertexOut;
-    out.clip = camera.view_proj * vec4<f32>(v.position, 1.0);
+    var pos = v.position;
+    var norm = v.normal;
+    if (inst > 0u) {
+        let mv = movers[inst];
+        pos = (mv.model * vec4<f32>(pos, 1.0)).xyz;
+        if (dot(norm, norm) > 1e-8) {
+            let wn = (mv.normal * vec4<f32>(norm, 0.0)).xyz;
+            let wn2 = dot(wn, wn);
+            norm = select(vec3<f32>(0.0), wn * inverseSqrt(wn2), wn2 > 1e-8);
+        }
+    }
+    out.clip = camera.view_proj * vec4<f32>(pos, 1.0);
     out.color = v.color;
     out.uv0 = v.uv0;
-    out.world = v.position;
-    out.normal = v.normal;
+    out.world = pos;
+    out.normal = norm;
     out.weights = v.weights;
     return out;
 }

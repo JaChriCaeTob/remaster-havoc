@@ -1,37 +1,45 @@
 # Packaging & Release Guide
 
-Remaster Havoc ships as a mod/engine that installs cleanly **over an already-installed copy of Rayman 3: Hoodlum Havoc** without bundling or modifying any original game files.
+Remaster Havoc ships as a native remaster engine that installs cleanly **over an already-installed copy of *Rayman 3: Hoodlum Havoc*** without bundling or modifying any original game files.
 
 ## Contents
 
-- `packaging/package-release.sh` — Builds the optimized binary, stages a clean release bundle in `dist/`, runs an automated guardrail check (verifying zero proprietary game files or personal paths exist), and creates a `.tar.gz` archive.
-- `packaging/linux/install.sh` & `uninstall.sh` — Interactive and scriptable Linux installer/uninstaller supporting Steam/Proton, Lutris, Heroic, Wine, and custom directories.
-- `packaging/windows/remaster-havoc.iss` — Inno Setup 6 installer script for creating `RemasterHavoc-Setup.exe` (auto-detects GOG, Ubisoft Connect, Steam, and Retail installs, strictly validates `Gamedatabin\fix.lvl` and core `.cnt` archives before proceeding, and cleanly restores backups on uninstall).
-- `packaging/windows/install.ps1` & `uninstall.ps1` — Standalone Windows PowerShell installer/uninstaller for portable `.zip` releases.
+- `install.sh` (repo root) — Universal installer entrypoint that auto-detects Linux, macOS, or Windows shells and runs the matching platform script (automatically compiling from source if no prebuilt binary is present).
+- `packaging/package-release.sh` — Builds the optimized release binary, stages a clean bundle in `dist/`, runs an automated ship-safety audit (confirming zero proprietary Rayman 3 files exist), and creates a `.tar.gz` archive on both Linux and macOS.
+- `packaging/linux/install.sh` & `uninstall.sh` — Interactive and scriptable Linux installer/uninstaller supporting Steam/Proton, Lutris, Heroic (native & Flatpak), Bottles (native & Flatpak), Wine, and custom directories.
+- `packaging/macos/install.sh` & `uninstall.sh` — Interactive and scriptable macOS installer/uninstaller supporting CrossOver, Whisky, Heroic, Wine, `/Applications`, and custom directories, creating `~/Applications/Remaster Havoc.app` and `~/.local/bin/remaster-havoc`.
+- `packaging/windows/install.ps1` & `uninstall.ps1` — Standalone Windows PowerShell installer/uninstaller supporting both portable `.zip` releases and source checkouts (via `-Build`).
+- `packaging/windows/remaster-havoc.iss` — Inno Setup 6 installer script for creating `RemasterHavoc-Setup-1.1.0.exe` (auto-detects GOG, Ubisoft Connect, Steam, and Retail installs, validates `Gamedatabin\fix.lvl` and core `.cnt` archives, and cleanly restores backups on uninstall).
 
 ---
 
-## Building a Linux Release Archive
+## Building a Linux or macOS Release Archive
 
 ```sh
 ./packaging/package-release.sh
 ```
 
-To also include a custom `rework/` pack (textures, meshes, fonts, materials — excluding `.cache/` and any proprietary files):
+To build for a specific Rust target triple (for example universal / Intel macOS cross-builds):
+
+```sh
+./packaging/package-release.sh --target x86_64-apple-darwin
+```
+
+To also bundle a custom `rework/` pack (textures, meshes, fonts, materials — automatically excluding `.cache/` and any proprietary files):
 
 ```sh
 ./packaging/package-release.sh --include-rework /path/to/rework
 ```
 
 Outputs are written to `dist/`:
-- `dist/remaster-havoc-<version>-linux-x86_64/` (staged folder)
-- `dist/remaster-havoc-<version>-linux-x86_64.tar.gz` (distributable archive)
+- `dist/remaster-havoc-<version>-<os>-<arch>/` (staged folder)
+- `dist/remaster-havoc-<version>-<os>-<arch>.tar.gz` (distributable archive)
 
 ---
 
-## Building the Windows Installer (`RemasterHavoc-Setup.exe`)
+## Building the Windows Installer (`RemasterHavoc-Setup-1.1.0.exe`)
 
-1. Build the Windows release binary on Windows (or via a `x86_64-pc-windows-gnu` / `msvc` toolchain):
+1. Build the Windows release binary on Windows (or via an `x86_64-pc-windows-msvc` / `gnu` toolchain):
    ```powershell
    cargo build --release --bin remaster-havoc
    ```
@@ -45,4 +53,13 @@ Outputs are written to `dist/`:
    ```powershell
    iscc packaging\windows\remaster-havoc.iss
    ```
-   The resulting `dist\RemasterHavoc-Setup-1.0.0.exe` auto-detects existing Rayman 3 installations, refuses to install into any folder missing `Gamedatabin\fix.lvl` and core archives, and installs non-destructively alongside the original game.
+   The resulting `dist\RemasterHavoc-Setup-1.1.0.exe` auto-detects existing Rayman 3 installations, refuses to install into any folder missing `Gamedatabin\fix.lvl` and core archives, and installs non-destructively alongside the original game.
+
+---
+
+## Automated GitHub Releases
+
+Pushing a version tag (`git tag v1.1.0 && git push origin v1.1.0`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds and publishes verified archives for:
+- Linux (`x86_64`)
+- macOS (`arm64` Apple Silicon & `x86_64` Intel)
+- Windows (`x86_64`)

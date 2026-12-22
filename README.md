@@ -1,67 +1,122 @@
 # Remaster Havoc
 
-**A native modern remaster engine for *Rayman 3: Hoodlum Havoc*.**
+**A native modern remaster engine for *Rayman 3: Hoodlum Havoc* — written in Rust.**
 
-Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Hoodlum Havoc* and runs the entire 9-world campaign natively with modern widescreen rendering, real-time lighting, PBR materials, 3D positional audio, full controller support, and instant switching back to Classic 2003 visuals at any time.
+Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Hoodlum Havoc* and runs the entire 9-world campaign natively on **Windows**, **Linux**, and **macOS** with modern widescreen rendering, real-time lighting, PBR materials, 3D positional audio, full controller support, and an instant **`F1`** toggle back to authentic Classic 2003 visuals at any time.
 
-> **Pre-installed game required:** Remaster Havoc contains **no** original Rayman 3 assets. You must already have a legally owned PC installation of *Rayman 3: Hoodlum Havoc* (GOG, Ubisoft Connect, Steam, or Retail) on your system. Original game files are read-only and never modified.
+> **Pre-installed game required:** Remaster Havoc contains **no** original Rayman 3 assets. You must already own and have a PC installation of *Rayman 3: Hoodlum Havoc* (GOG, Ubisoft Connect, Steam, or Retail) on your system. Original game files are read-only and never modified.
 
 ---
 
-## Features
+## Highlights (v1.1.0)
 
-- **Full 9-World Campaign Playable Start to Finish** — Persistent multi-slot saves (3 slots), world & stage replay, auto-saving at transitions, score/combo/cage tracking, and Bink (`.bik`) video cutscenes.
-- **Remastered Visuals + Instant Classic 2003 Toggle (`F1`)** — Refractive water with dynamic ripples & splashes, wind-swept foliage and cloth simulation, real-time dynamic lights and character shadows, modern PBR materials, volumetric effects, bloom & tone mapping, and optional NVIDIA DLSS / DLAA (with native 4× MSAA fallback). Press **`F1`** at any time to morph smoothly between Remastered and authentic 2003 graphics.
-- **Native Widescreen HUD & Multi-Language Support** — Crisp scaling UI across 16:9, 16:10, and ultrawide displays with English, Français, Español, Italiano, and Deutsch menus, subtitles, and spoken dialogue.
+- **Full 9-World Campaign Playable Start to Finish** — Persistent 3-slot saves, world & stage replay, auto-saving across transitions, score/combo/cage tracking, full CPA script & boss AI, and language-matched Bink (`.bik`) video cutscenes.
+- **Remastered Visuals + Instant Classic 2003 Toggle (`F1`)** — Refractive water with dynamic ripples & splashes, snow deformation, rain with sky-heightmap occlusion & wet puddles, faceted crystal/gem refraction, wind-swept foliage & 3D grass shells, cloth simulation, real-time dynamic lights & character shadows, volumetric flames/portals/lightning, bloom & tone mapping, and optional NVIDIA DLSS / DLAA (with native 4× MSAA fallback). Press **`F1`** at any time to morph smoothly between Remastered and authentic 2003 graphics.
+- **v1.1.0 Performance & VRAM Engine Overhaul** — Compact 56-byte packed GPU vertices, dynamic `Rg11b10Ufloat` HDR render targets, 16-bit shadow depth maps, lazy allocation & idle release of per-biome render passes, hardware Early-Z preservation on opaque geometry, GPU-driven rigid moving-object transforms, and bit-exact character pose caching — cutting VRAM usage by **35–38%** and CPU frame times by **28–69%** at identical visual quality.
+- **Native Widescreen HUD & 5-Language Support** — Crisp scaling UI across 16:9, 16:10, and ultrawide displays with English, Français, Español, Italiano, and Deutsch menus, subtitles, and spoken dialogue.
 - **Full Controller & Keyboard/Mouse Support** — Automatic PlayStation, Xbox, and Nintendo button prompts, modern non-inverted 360° orbit camera, analog tiptoe sneaking, first-person Look Mode with zoom, and hot-plug USB/Bluetooth controller support.
-- **Photo Mode (`F2`) & Pause Cheats** — Freeze-frame free camera with adjustable FOV, Bokeh Depth of Field, custom sun angle, and PNG capture (`F12`), plus an in-game Cheats menu (God Mode, One-Hit Kill, Infinite Suit Time, Super Jump, Infinite Helicopter, Super Speed, Instant Max Charge Fist, Suit Equip, and more).
-- **Live Modding & Rework Studio** — Drop custom HD PNG textures, `.obj` mesh overrides, or TrueType/OpenType fonts into the `rework/` folder with hot reloading and built-in **Extras → Texture Studio / Level Explorer / Custom Fonts**.
+- **Photo Mode (`F2`) & Pause Cheats** — Freeze-frame free camera with adjustable FOV, Bokeh Depth of Field, custom sun angle, and PNG capture (`F12`), plus an in-game Cheats menu (God Mode, One-Hit Kill, Infinite Suit Time, Super Jump, Low Gravity, Infinite Helicopter, Super Speed, Instant Max Charge Fist, Suit Equip, and more).
+- **Live Modding & Rework Studio** — Drop custom HD PNG textures, `.obj` mesh overrides, or TrueType/OpenType fonts into `rework/` with hot reloading and built-in **Extras → Texture Studio / Level Explorer / Custom Fonts**.
 
 ---
 
-## Requirements
+## System Requirements
 
-- **Pre-installed PC copy of *Rayman 3: Hoodlum Havoc*** (GOG, Ubisoft Connect, Steam, or Retail) with `Gamedatabin` (`fix.lvl`, `tex32_1.cnt`, `tex32_2.cnt`, `vignette.cnt`).
-- **GPU** with Vulkan 1.2 or DirectX 12 support.
-- **Optional:** `ffmpeg` and `ffprobe` on `PATH` for pre-rendered `.bik` video cutscenes.
-- **Optional:** NVIDIA DLSS runtime (`libnvidia-ngx-dlss.so*` on Linux) for DLSS / DLAA upscaling; automatically falls back to native 4× MSAA when unavailable.
+- **Pre-installed PC copy of *Rayman 3: Hoodlum Havoc*** (GOG, Ubisoft Connect, Steam, or Retail) containing `Gamedatabin` (`fix.lvl`, `tex32_1.cnt`, `tex32_2.cnt`, `vignette.cnt`).
+- **Graphics API:**
+  - **Windows:** DirectX 12 or Vulkan 1.2
+  - **Linux:** Vulkan 1.2
+  - **macOS:** Apple Metal (macOS 12+ on Apple Silicon or Intel)
+- **Optional:** `ffmpeg` and `ffprobe` on `PATH` (or installed via Homebrew on macOS) for pre-rendered `.bik` FMV cutscenes.
+- **Optional (Linux NVIDIA):** NVIDIA NGX / DLSS runtime (`libnvidia-ngx-dlss.so*`) for DLSS / DLAA upscaling; automatically falls back to native 4× MSAA + FXAA everywhere else.
+- **Building from source:** Stable Rust toolchain (`rustup` / `cargo`). On Linux, also install ALSA/udev/xkb dev headers (`libasound2-dev libudev-dev pkg-config libxkbcommon-dev` on Debian/Ubuntu, or `alsa-lib-devel systemd-devel libxkbcommon-devel` on Fedora).
 
 ---
 
-## Installing Over an Existing Rayman 3 Copy
+## Installation (All Platforms)
 
-Remaster Havoc is designed to install directly into your existing Rayman 3 directory without altering or deleting any original game files. When installed inside the game folder, `Gamedatabin` is detected automatically on launch.
+Remaster Havoc installs directly alongside your existing Rayman 3 files without modifying or deleting any original game data. Every platform installer works **both** from a downloaded prebuilt release archive **and** directly from a cloned git repository (automatically building the release binary with `cargo` if needed).
 
-### Windows
+### Linux (Steam / Proton, Lutris, Heroic, Bottles, Wine)
+
+**From a release archive:**
+```sh
+tar -xzf remaster-havoc-1.1.0-linux-x86_64.tar.gz
+cd remaster-havoc-1.1.0-linux-x86_64
+./install.sh
+```
+
+**Or straight from this repository:**
+```sh
+git clone https://github.com/JaChriCaeTob/remaster-havoc.git
+cd remaster-havoc
+./install.sh
+```
+
+Options:
+- `./install.sh --game-dir "/path/to/Rayman 3"` — specify your Rayman 3 directory explicitly
+- `./install.sh --build` — force a fresh release rebuild from source before installing/upgrading
+- `./install.sh --yes` — non-interactive install using the auto-detected Rayman 3 directory
+- `./install.sh --no-desktop` — skip creating `~/.local/share/applications/remaster-havoc.desktop` and `~/.local/bin/remaster-havoc`
+
+To uninstall cleanly at any time:
+```sh
+"/path/to/Rayman 3/uninstall-remaster-havoc.sh"
+```
+
+### Windows (GOG, Ubisoft Connect, Steam, Retail)
 
 **Option A — Windows Installer (`.exe`):**
 1. Ensure *Rayman 3: Hoodlum Havoc* is already installed.
-2. Run `RemasterHavoc-Setup.exe`.
-3. Confirm or browse to your existing Rayman 3 installation folder (for example `C:\GOG Games\Rayman 3`). The installer verifies `Gamedatabin\fix.lvl` before continuing.
-4. Launch **Rayman 3 — Remaster Havoc** from the Desktop or Start Menu shortcut.
+2. Run `RemasterHavoc-Setup-1.1.0.exe`.
+3. Confirm or browse to your Rayman 3 folder (e.g., `C:\GOG Games\Rayman 3`). Setup verifies `Gamedatabin\fix.lvl` and core archives before installing.
+4. Launch **Rayman 3: Remaster Havoc** from the Desktop or Start Menu shortcut.
 
-**Option B — Portable Release (`.zip`):**
-1. Extract the release zip and run `install.ps1` (right-click → *Run with PowerShell*, or run from a PowerShell terminal):
-   ```powershell
-   .\install.ps1
-   ```
-2. The script auto-detects your installed Rayman 3 folder, validates the original files, installs Remaster Havoc alongside them, and creates shortcuts.
-3. To uninstall and restore a clean vanilla installation at any time, run `uninstall.ps1` inside the game folder.
+**Option B — Portable Release (`.zip`) or Source Checkout (PowerShell):**
+```powershell
+# Inside an extracted release zip:
+.\install.ps1
 
-### Linux (Steam / Proton, Lutris, Heroic, Wine)
+# Or directly from a cloned git repo (builds remaster-havoc.exe automatically):
+.\packaging\windows\install.ps1
+```
 
-1. Extract the Linux release archive and run the installer:
-   ```sh
-   ./install.sh
-   ```
-   You can also pass your Rayman 3 installation folder explicitly:
-   ```sh
-   ./install.sh --game-dir "/path/to/Rayman 3"
-   ```
-2. The installer verifies your existing `Gamedatabin` files, copies Remaster Havoc alongside them, and creates an application menu entry plus `~/.local/bin/remaster-havoc`.
-3. To uninstall cleanly at any time, run `./uninstall-remaster-havoc.sh` from your Rayman 3 folder (or `./uninstall.sh --game-dir "/path/to/Rayman 3"`).
+Useful switches:
+- `-GameDir "C:\GOG Games\Rayman 3"` — specify your game folder explicitly
+- `-Build` — force a fresh `cargo build --release` when installing from source
+- `-ReplaceLauncher` — optionally back up `Rayman3.exe` → `Rayman3_Original.exe` so storefront Play buttons launch Remaster Havoc (automatically restored on uninstall)
+- `-Unattended` — non-interactive install
 
-> You can also change or browse for your Rayman 3 folder at any time inside the app via **Options → Game Folder** (or override via `R3_DATA=/path/to/Gamedatabin` or `--game-dir <path>`).
+To uninstall cleanly at any time, run `uninstall-remaster-havoc.ps1` inside your Rayman 3 folder.
+
+### macOS (Apple Silicon & Intel — Metal)
+
+Have your PC copy of Rayman 3's `Gamedatabin` (and optional `videos/`) available locally — e.g. installed via CrossOver, Whisky, Heroic, Wine, or unpacked from the GOG installer into `~/GOG Games/Rayman 3`.
+
+**From a release archive:**
+```sh
+tar -xzf remaster-havoc-1.1.0-macos-arm64.tar.gz   # or macos-x86_64
+cd remaster-havoc-1.1.0-macos-arm64
+./install.sh
+```
+
+**Or straight from this repository:**
+```sh
+git clone https://github.com/JaChriCaeTob/remaster-havoc.git
+cd remaster-havoc
+./install.sh
+```
+
+The macOS installer auto-detects CrossOver bottles, Whisky bottles, Heroic, Wine, `/Applications/Rayman 3`, and `~/GOG Games/Rayman 3`, installs `remaster-havoc` alongside the game, and creates **`~/Applications/Remaster Havoc.app`** plus `~/.local/bin/remaster-havoc`.
+
+> **Optional FMV Cutscenes on macOS:** Install `ffmpeg` via Homebrew (`brew install ffmpeg`) so `.bik` doctor/interlude videos play automatically (even when launched from `Remaster Havoc.app`).
+
+To uninstall cleanly at any time:
+```sh
+"/path/to/Rayman 3/uninstall-remaster-havoc.sh"
+```
+
+> **Changing your game folder later:** You can always pick another folder inside the app via **Options → Game Folder**, or pass `--game-dir <path>` / `R3_DATA=/path/to/Gamedatabin`.
 
 ---
 
@@ -86,9 +141,23 @@ Remaster Havoc is designed to install directly into your existing Rayman 3 direc
 
 ---
 
+## Command-Line Options
+
+| Flag | Description |
+| --- | --- |
+| `--game-dir <PATH>` | Override the Rayman 3 installation or `Gamedatabin` folder |
+| `--view <LEVEL>` | Jump straight into a level in 3D sandbox mode (e.g. `--view wood_10`) without touching campaign saves |
+| `--classic` / `--modern` | Start in Classic 2003 or Modern Remastered graphics mode |
+| `--dlss <off\|dlaa\|quality\|balanced\|perf\|ultra>` | Override NVIDIA DLSS / DLAA mode |
+| `--bench [FRAMES]` | Headless GPU + CPU + VRAM performance benchmark (`--view <LEVEL> --bench 90 --bench-size 1920x1080`) |
+| `--screenshot <FILE>` | Capture a rendered frame and exit (`--wait <SECS>` to settle) |
+| `--export-meshes <LEVEL\|all>` | Export level geometry as `.obj` meshes for Blender reworking |
+
+---
+
 ## Modding & Rework Packs
 
-Custom assets live in the **Mods & Rework Folder** (automatically loaded from a `rework/` folder next to the executable if present, otherwise in your per-user app data directory, configurable under **Options → Game Folder**):
+Custom assets live in the **Mods & Rework Folder** (loaded automatically from a `rework/` directory next to the executable if present, otherwise in your per-user app data folder, configurable under **Options → Game Folder**):
 
 ```text
 rework/
@@ -100,28 +169,30 @@ rework/
   materials.toml                  Custom PBR / water / foliage material rules
 ```
 
-Open **Extras → Texture Studio** to export original textures as PNG templates, compare Reworked vs. Original live, or edit generated title text.
+Open **Extras → Texture Studio** to export original textures as PNG templates, compare Reworked vs. Original live, or edit generated title text. Helper automation scripts for batch HD texture upscaling and headless Blender mesh remeshing are provided under [`tools/`](tools/).
 
 ---
 
-## Building From Source
-
-Requires a current stable Rust toolchain (`rustc` + `cargo`):
+## Building & Testing From Source
 
 ```sh
+# Build optimized release binary
 cargo build --release --bin remaster-havoc
+
+# Run the workspace test suite (set R3_DATA to also run full level & asset integration tests)
+R3_DATA="/path/to/Rayman 3/Gamedatabin" cargo test --release --workspace
 ```
 
-Run the test suite:
+### Workspace Structure
 
-```sh
-cargo test --release --workspace
-```
+- [`crates/r3-data`](crates/r3-data) — Binary parsers for Rayman 3 CPA archives (`.lvl`, `.ptr`, `.cnt`, `.gf`, `.hxc`, `.hos`/`.hst` audio, collision, animation, AI script trees, and install auto-detection).
+- [`crates/r3-sim`](crates/r3-sim) — Deterministic gameplay simulation, CPA script interpreter, physics/collision, combat, boss state machines, camera, vehicles, and sound routing.
+- [`crates/remaster-havoc`](crates/remaster-havoc) — Native `wgpu` PBR/remaster renderer, Classic 2003 pipeline, `cpal` 3D audio mixer, Bink FMV decoder, `gilrs` gamepad layer, `egui` HUD/menus, Photo Mode, and Rework Studio.
 
-For release packaging and building the Windows Inno Setup installer, see [`packaging/README.md`](packaging/README.md).
+For release packaging, Inno Setup Windows builds, and CI workflows, see [`packaging/README.md`](packaging/README.md).
 
 ---
 
 ## Legal
 
-*Rayman* and *Rayman 3: Hoodlum Havoc* are trademarks of Ubisoft Entertainment. Remaster Havoc is an independent, non-commercial community project not affiliated with Ubisoft. It distributes no copyrighted game assets and operates strictly with a pre-installed copy of the game you already own. See [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) for bundled font and dependency licenses.
+*Rayman* and *Rayman 3: Hoodlum Havoc* are trademarks of Ubisoft Entertainment. Remaster Havoc is an independent, non-commercial community project not affiliated with, endorsed by, or sponsored by Ubisoft Entertainment. It distributes no copyrighted game assets and operates strictly with a pre-installed copy of the game you already own. See [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) for bundled font and dependency licenses.

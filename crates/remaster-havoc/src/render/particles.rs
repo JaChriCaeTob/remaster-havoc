@@ -7,7 +7,7 @@
 use egui_wgpu::wgpu;
 use glam::{Mat4, Vec3};
 
-use super::{CameraUniform, DEPTH_FORMAT, HDR_FORMAT, SAMPLES};
+use super::{CameraUniform, DEPTH_FORMAT, SAMPLES};
 
 pub const PARTICLE_COUNT: u32 = 1536;
 
@@ -57,7 +57,7 @@ pub struct AtmosphericParticles {
 }
 
 impl AtmosphericParticles {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, hdr_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("particles"),
             source: wgpu::ShaderSource::Wgsl(include_str!("particles.wgsl").into()),
@@ -169,7 +169,7 @@ impl AtmosphericParticles {
                     entry_point: Some("fs_render"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: HDR_FORMAT,
+                        format: hdr_format,
                         // Premultiplied alpha: alpha=0 gives pure additive HDR glow (fireflies/embers),
                         // alpha>0 gives crisp soft snow flurries even against bright alpine skies.
                         blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),

@@ -95,8 +95,9 @@ pub fn validate_install(game_or_data: &Path) -> Result<PathBuf, InstallError> {
 pub fn adjacent_to_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let mut dir = exe.parent();
-    // Check `<exe_dir>`, `<exe_dir>/..`, and `<exe_dir>/../..` (e.g. `Rayman 3/` or `Rayman 3/RemasterHavoc/`).
-    for _ in 0..3 {
+    // Check up to 4 levels up so layouts like `Rayman 3/`, `Rayman 3/RemasterHavoc/`,
+    // and macOS `Rayman 3/Remaster Havoc.app/Contents/MacOS/remaster-havoc` all auto-detect.
+    for _ in 0..4 {
         let Some(candidate) = dir else { break };
         if let Ok(valid) = validate_install(candidate) {
             return Some(valid);
@@ -175,7 +176,56 @@ fn platform_candidates() -> Vec<PathBuf> {
     out
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn platform_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    out.push(PathBuf::from("/Applications/Rayman 3"));
+
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return out;
+    };
+    let direct = [
+        "GOG Games/Rayman 3",
+        "Games/Rayman 3",
+        "Games/Heroic/Rayman 3",
+        "Games/Heroic/Prefixes/default/Rayman 3/drive_c/GOG Games/Rayman 3",
+        "Applications/Rayman 3",
+        ".wine/drive_c/GOG Games/Rayman 3",
+        ".wine/drive_c/Program Files (x86)/GOG Galaxy/Games/Rayman 3",
+        ".wine/drive_c/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Rayman 3",
+        ".wine/drive_c/Program Files (x86)/Ubi Soft/Rayman3",
+    ];
+    for rel in direct {
+        out.push(home.join(rel));
+    }
+
+    // Scan CrossOver and Whisky bottles dynamically.
+    let bottle_roots = [
+        home.join("Library/Application Support/CrossOver/Bottles"),
+        home.join("Library/Containers/com.isaacmarovitz.Whisky/Bottles"),
+    ];
+    let wine_subpaths = [
+        "drive_c/GOG Games/Rayman 3",
+        "drive_c/Program Files (x86)/GOG Galaxy/Games/Rayman 3",
+        "drive_c/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Rayman 3",
+        "drive_c/Program Files (x86)/Ubi Soft/Rayman3",
+    ];
+    for root in bottle_roots {
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let bottle = entry.path();
+                if bottle.is_dir() {
+                    for sub in wine_subpaths {
+                        out.push(bottle.join(sub));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn platform_candidates() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
@@ -185,6 +235,7 @@ fn platform_candidates() -> Vec<PathBuf> {
         "Games/rayman-3-hoodlum-havoc/drive_c/GOG Games/Rayman 3",
         "Games/Heroic/Rayman 3",
         "Games/Heroic/Prefixes/default/Rayman 3/drive_c/GOG Games/Rayman 3",
+        ".var/app/com.heroicgameslauncher.hgl/config/heroic/Prefixes/default/Rayman 3/drive_c/GOG Games/Rayman 3",
         ".wine/drive_c/GOG Games/Rayman 3",
         ".wine/drive_c/Program Files (x86)/GOG Galaxy/Games/Rayman 3",
         ".wine/drive_c/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Rayman 3",
@@ -193,7 +244,32 @@ fn platform_candidates() -> Vec<PathBuf> {
         ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Rayman 3",
         "GOG Games/Rayman 3",
     ];
-    rel_paths.into_iter().map(|r| home.join(r)).collect()
+    let mut out: Vec<PathBuf> = rel_paths.into_iter().map(|r| home.join(r)).collect();
+
+    // Also scan native & Flatpak Bottles prefixes.
+    let bottles_roots = [
+        home.join(".local/share/bottles/bottles"),
+        home.join(".var/app/com.usebottles.bottles/data/bottles/bottles"),
+    ];
+    let wine_subpaths = [
+        "drive_c/GOG Games/Rayman 3",
+        "drive_c/Program Files (x86)/GOG Galaxy/Games/Rayman 3",
+        "drive_c/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Rayman 3",
+        "drive_c/Program Files (x86)/Ubi Soft/Rayman3",
+    ];
+    for root in bottles_roots {
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let bottle = entry.path();
+                if bottle.is_dir() {
+                    for sub in wine_subpaths {
+                        out.push(bottle.join(sub));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

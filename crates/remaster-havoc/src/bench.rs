@@ -44,7 +44,8 @@ pub fn run(
     let info = adapter.get_info();
     let ts_features = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     let has_ts = adapter.features().contains(ts_features);
-    let required_features = if has_ts { ts_features } else { wgpu::Features::empty() };
+    let optional_hdr = adapter.features() & wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+    let required_features = (if has_ts { ts_features } else { wgpu::Features::empty() }) | optional_hdr;
     let (device, queue) = render::dlss::request_device_with_ngx(
         &adapter,
         &wgpu::DeviceDescriptor {
@@ -88,6 +89,7 @@ pub fn run(
     scene.set_shadows(true);
     scene.set_lights(&queue, true, settings.display.effective_light_shadow_slots());
     scene.set_character_ai(true);
+    scene.profile_update = true;
     let upload_ms = upload_t0.elapsed().as_secs_f64() * 1000.0;
 
     let camera = camera_override.unwrap_or(start_cam);
@@ -100,6 +102,7 @@ pub fn run(
 
     let mut cpu_update_us = Vec::with_capacity(frames);
     let mut cpu_encode_us = Vec::with_capacity(frames);
+    let mut upd_profiles = Vec::with_capacity(frames);
     let mut gpu_stage_us = vec![[0.0f64; 13]; frames];
     let mut gpu_total_us = Vec::with_capacity(frames);
 
@@ -165,11 +168,13 @@ pub fn run(
             let i = frame_idx - warmup;
             cpu_update_us.push(upd_us);
             cpu_encode_us.push(enc_us);
+            upd_profiles.push(scene.last_update_profile);
             gpu_stage_us[i] = stage_us;
             let sum_gpu: f64 = if has_ts { stage_us.iter().sum() } else { wall_gpu_us };
             gpu_total_us.push(sum_gpu);
         }
     }
+    let vram = renderer.vram_breakdown(&scene);
 
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
     let pct_of = |v: &[f64], p: f64| {
@@ -246,6 +251,38 @@ pub fn run(
         pure_sim_us,
         m_upd,
         m_enc
+    );
+    let avg_p = |f: fn(&render::UpdateProfile) -> f64| upd_profiles.iter().map(f).sum::<f64>() / upd_profiles.len().max(1) as f64;
+    println!(
+        "  update split (us): sim={:6.1} | movers={:6.1} ({:.1}/f, {:.0} v/f) | pose={:6.1} ({:.0} vis, {:.0} pv, {:.0} tt) | fx={:6.1} | misc={:5.1} | up={:5.1} | cloth={:5.1}",
+        avg_p(|p| p.sim_us),
+        avg_p(|p| p.movers_us),
+        avg_p(|p| p.movers_updated as f64),
+        avg_p(|p| p.mover_verts_written as f64),
+        avg_p(|p| p.pose_us),
+        avg_p(|p| p.chars_visible as f64),
+        avg_p(|p| p.plain_verts as f64),
+        avg_p(|p| p.tess_tris as f64),
+        avg_p(|p| p.effects_us),
+        avg_p(|p| p.misc_us),
+        avg_p(|p| p.upload_us),
+        avg_p(|p| p.cloth_us),
+    );
+    let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+    println!(
+        "VRAM est: {:6.1} MB  [targets:{:5.1} | sun:{:4.1} | pt_sh:{:4.1} | ao/ssr:{:4.1} | water:{:5.1} | fl/gr:{:4.1} | post:{:4.1} | df/rn:{:4.1} | geo:{:5.1} | tex:{:5.1} | dyn:{:4.1}]",
+        mb(vram.total_bytes()),
+        mb(vram.scene_targets),
+        mb(vram.shadow_sun),
+        mb(vram.shadow_point),
+        mb(vram.ao_ssgi_ssr),
+        mb(vram.water),
+        mb(vram.flame_godrays),
+        mb(vram.post),
+        mb(vram.deform_rain),
+        mb(vram.level_geo),
+        mb(vram.level_tex),
+        mb(vram.dynamic_geo),
     );
     println!(
         "GPU total: {:7.1} us ({:5.2} ms)  [p50: {:5.2} ms | p95: {:5.2} ms]  => uncapped ~{:.0} FPS",

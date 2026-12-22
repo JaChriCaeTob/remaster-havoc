@@ -22,7 +22,7 @@ use super::camera::Frustum;
 use super::environment::VisibleSectors;
 use super::level::{blend_of, LevelScene, LevelSceneData};
 use super::texture::TextureData;
-use super::{Blend, DEPTH_FORMAT, HDR_FORMAT, SAMPLES};
+use super::{Blend, DEPTH_FORMAT, SAMPLES};
 
 /// Maximum total 3D scatter instances per level (keeps VRAM < 1.5 MB and frame time < 0.25 ms).
 const MAX_SCATTER_INSTANCES: usize = 20_000;
@@ -99,6 +99,7 @@ pub struct ScatterPass {
 impl ScatterPass {
     pub fn new(
         device: &wgpu::Device,
+        hdr_format: wgpu::TextureFormat,
         camera_layout: &wgpu::BindGroupLayout,
         shadow_receive_layout: &wgpu::BindGroupLayout,
         lights_layout: &wgpu::BindGroupLayout,
@@ -180,7 +181,7 @@ impl ScatterPass {
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: HDR_FORMAT,
+                        format: hdr_format,
                         blend: Some(wgpu::BlendState::REPLACE),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],

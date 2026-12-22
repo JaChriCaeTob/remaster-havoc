@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Installs Remaster Havoc cleanly over an existing Rayman 3: Hoodlum Havoc installation.
+# Installs or upgrades Remaster Havoc cleanly over an existing Rayman 3: Hoodlum Havoc installation on Linux.
+# Works both from a prebuilt release archive AND directly from a cloned source repository.
 # Original game files (Gamedatabin, videos, Rayman3.exe) are never modified or deleted.
 set -euo pipefail
 
@@ -7,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GAME_DIR=""
 ASSUME_YES=0
 CREATE_DESKTOP=1
-BIN_SRC="$SCRIPT_DIR/remaster-havoc"
+FORCE_BUILD=0
 
 usage() {
     cat <<'EOF'
@@ -15,6 +16,7 @@ Usage: ./install.sh [OPTIONS]
 
 Options:
   --game-dir <PATH>   Path to your pre-installed Rayman 3 folder (or Gamedatabin)
+  --build             Build (or rebuild) from source with cargo before installing
   --yes, -y           Non-interactive mode (accept detected folder automatically)
   --no-desktop        Skip creating ~/.local/share/applications desktop entry & ~/.local/bin launcher
   --help, -h          Show this help message
@@ -26,6 +28,10 @@ while [[ $# -gt 0 ]]; do
         --game-dir)
             GAME_DIR="${2:-}"
             shift 2
+            ;;
+        --build)
+            FORCE_BUILD=1
+            shift
             ;;
         --yes|-y)
             ASSUME_YES=1
@@ -46,6 +52,17 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+find_repo_root() {
+    local d
+    for d in "$SCRIPT_DIR" "$(cd "$SCRIPT_DIR/../.." 2>/dev/null && pwd || true)"; do
+        if [[ -n "$d" && -f "$d/Cargo.toml" && -d "$d/crates/remaster-havoc" ]]; then
+            printf '%s\n' "$d"
+            return 0
+        fi
+    done
+    return 1
+}
 
 has_file_ci() {
     local dir="$1" want="$2"
@@ -95,11 +112,18 @@ resolve_game_root() {
 }
 
 detect_game_root() {
+    if [[ -n "${R3_DATA:-}" ]]; then
+        if resolve_game_root "$R3_DATA"; then
+            return 0
+        fi
+    fi
+
     local candidates=(
         "$HOME/Games/gog/rayman-3-hoodlum-havoc/drive_c/GOG Games/Rayman 3"
         "$HOME/Games/rayman-3-hoodlum-havoc/drive_c/GOG Games/Rayman 3"
         "$HOME/Games/Heroic/Rayman 3"
         "$HOME/Games/Heroic/Prefixes/default/Rayman 3/drive_c/GOG Games/Rayman 3"
+        "$HOME/.var/app/com.heroicgameslauncher.hgl/config/heroic/Prefixes/default/Rayman 3/drive_c/GOG Games/Rayman 3"
         "$HOME/.wine/drive_c/GOG Games/Rayman 3"
         "$HOME/.wine/drive_c/Program Files (x86)/GOG Galaxy/Games/Rayman 3"
         "$HOME/.wine/drive_c/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Rayman 3"
@@ -108,15 +132,31 @@ detect_game_root() {
         "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Rayman 3"
         "$HOME/GOG Games/Rayman 3"
     )
-    if [[ -n "${R3_DATA:-}" ]]; then
-        if resolve_game_root "$R3_DATA"; then
-            return 0
-        fi
-    fi
+    local c
     for c in "${candidates[@]}"; do
         if resolve_game_root "$c"; then
             return 0
         fi
+    done
+
+    # Scan native and Flatpak Bottles prefixes.
+    local root bottle sub
+    for root in \
+        "$HOME/.local/share/bottles/bottles" \
+        "$HOME/.var/app/com.usebottles.bottles/data/bottles/bottles"; do
+        [[ -d "$root" ]] || continue
+        for bottle in "$root"/*; do
+            [[ -d "$bottle" ]] || continue
+            for sub in \
+                "drive_c/GOG Games/Rayman 3" \
+                "drive_c/Program Files (x86)/GOG Galaxy/Games/Rayman 3" \
+                "drive_c/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Rayman 3" \
+                "drive_c/Program Files (x86)/Ubi Soft/Rayman3"; do
+                if resolve_game_root "$bottle/$sub"; then
+                    return 0
+                fi
+            done
+        done
     done
     return 1
 }
@@ -127,9 +167,42 @@ echo "  Rayman 3: Remaster Havoc — Linux Installer"
 echo "=============================================="
 echo ""
 
-if [[ ! -f "$BIN_SRC" ]]; then
+REPO_ROOT="$(find_repo_root || true)"
+BIN_SRC=""
+README_SRC=""
+LICENSES_SRC=""
+UNINSTALL_SRC="$SCRIPT_DIR/uninstall.sh"
+
+if [[ "$FORCE_BUILD" -eq 0 && -f "$SCRIPT_DIR/remaster-havoc" ]]; then
+    BIN_SRC="$SCRIPT_DIR/remaster-havoc"
+elif [[ -n "$REPO_ROOT" ]]; then
+    BIN_SRC="$REPO_ROOT/target/release/remaster-havoc"
+    if [[ "$FORCE_BUILD" -eq 1 || ! -f "$BIN_SRC" ]]; then
+        if ! command -v cargo >/dev/null 2>&1; then
+            echo "Error: prebuilt binary not found and 'cargo' is not installed." >&2
+            echo "Install Rust from https://rustup.rs/ or download a prebuilt release archive." >&2
+            exit 1
+        fi
+        echo "Building Remaster Havoc release binary from source..."
+        (cd "$REPO_ROOT" && cargo build --release --bin remaster-havoc)
+    fi
+fi
+
+if [[ -z "$BIN_SRC" || ! -f "$BIN_SRC" ]]; then
     echo "Error: remaster-havoc binary not found next to install.sh ($SCRIPT_DIR)." >&2
     exit 1
+fi
+
+if [[ -f "$SCRIPT_DIR/README.txt" ]]; then
+    README_SRC="$SCRIPT_DIR/README.txt"
+elif [[ -n "$REPO_ROOT" && -f "$REPO_ROOT/README.md" ]]; then
+    README_SRC="$REPO_ROOT/README.md"
+fi
+
+if [[ -f "$SCRIPT_DIR/THIRD_PARTY_LICENSES.txt" ]]; then
+    LICENSES_SRC="$SCRIPT_DIR/THIRD_PARTY_LICENSES.txt"
+elif [[ -n "$REPO_ROOT" && -f "$REPO_ROOT/THIRD_PARTY_LICENSES.txt" ]]; then
+    LICENSES_SRC="$REPO_ROOT/THIRD_PARTY_LICENSES.txt"
 fi
 
 TARGET_ROOT=""
@@ -177,16 +250,16 @@ MANIFEST="$TARGET_ROOT/.remaster-havoc-manifest"
 install -m 0755 "$BIN_SRC" "$TARGET_ROOT/remaster-havoc"
 printf 'file:remaster-havoc\n' >> "$MANIFEST"
 
-if [[ -f "$SCRIPT_DIR/README.txt" ]]; then
-    install -m 0644 "$SCRIPT_DIR/README.txt" "$TARGET_ROOT/REMASTER_HAVOC_README.txt"
+if [[ -n "$README_SRC" && -f "$README_SRC" ]]; then
+    install -m 0644 "$README_SRC" "$TARGET_ROOT/REMASTER_HAVOC_README.txt"
     printf 'file:REMASTER_HAVOC_README.txt\n' >> "$MANIFEST"
 fi
-if [[ -f "$SCRIPT_DIR/THIRD_PARTY_LICENSES.txt" ]]; then
-    install -m 0644 "$SCRIPT_DIR/THIRD_PARTY_LICENSES.txt" "$TARGET_ROOT/REMASTER_HAVOC_LICENSES.txt"
+if [[ -n "$LICENSES_SRC" && -f "$LICENSES_SRC" ]]; then
+    install -m 0644 "$LICENSES_SRC" "$TARGET_ROOT/REMASTER_HAVOC_LICENSES.txt"
     printf 'file:REMASTER_HAVOC_LICENSES.txt\n' >> "$MANIFEST"
 fi
-if [[ -f "$SCRIPT_DIR/uninstall.sh" ]]; then
-    install -m 0755 "$SCRIPT_DIR/uninstall.sh" "$TARGET_ROOT/uninstall-remaster-havoc.sh"
+if [[ -f "$UNINSTALL_SRC" ]]; then
+    install -m 0755 "$UNINSTALL_SRC" "$TARGET_ROOT/uninstall-remaster-havoc.sh"
     printf 'file:uninstall-remaster-havoc.sh\n' >> "$MANIFEST"
 fi
 
@@ -221,8 +294,13 @@ Exec="$TARGET_ROOT/remaster-havoc" --game-dir "$TARGET_ROOT"
 Path=$TARGET_ROOT
 Terminal=false
 Categories=Game;ActionGame;
+StartupWMClass=remaster-havoc
 EOF
     printf 'abs:%s\n' "$DESKTOP_FILE" >> "$MANIFEST"
+
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
+    fi
 fi
 
 echo ""

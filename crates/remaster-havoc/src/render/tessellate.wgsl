@@ -42,8 +42,8 @@ struct TessUniform {
 
 @group(0) @binding(0) var<uniform> params: TessUniform;
 @group(0) @binding(1) var<storage, read> in_tris: array<TessInputTri>;
-// Matches `render::level::Vertex` (20 f32s = 80 bytes per vertex).
-@group(0) @binding(2) var<storage, read_write> out_verts: array<f32>;
+// Matches `render::level::GpuVertex` (14 u32s = 56 bytes per vertex).
+@group(0) @binding(2) var<storage, read_write> out_verts: array<u32>;
 
 struct Sample {
     p: vec3<f32>,
@@ -62,27 +62,21 @@ fn proj_cp(pa: vec3<f32>, na: vec3<f32>, pb: vec3<f32>, k: f32) -> vec3<f32> {
 }
 
 fn write_vertex(vi: u32, s: Sample, extra: vec4<f32>) {
-    let b = vi * 20u;
-    out_verts[b + 0u] = s.p.x;
-    out_verts[b + 1u] = s.p.y;
-    out_verts[b + 2u] = s.p.z;
-    out_verts[b + 3u] = s.c.x;
-    out_verts[b + 4u] = s.c.y;
-    out_verts[b + 5u] = s.c.z;
-    out_verts[b + 6u] = s.c.w;
-    out_verts[b + 7u] = s.uv0.x;
-    out_verts[b + 8u] = s.uv0.y;
-    out_verts[b + 9u] = s.uv1.x;
-    out_verts[b + 10u] = s.uv1.y;
-    out_verts[b + 11u] = 1.0;
-    out_verts[b + 12u] = 1.0;
-    out_verts[b + 13u] = extra.x;
-    out_verts[b + 14u] = extra.y;
-    out_verts[b + 15u] = extra.z;
-    out_verts[b + 16u] = extra.w;
-    out_verts[b + 17u] = s.n.x;
-    out_verts[b + 18u] = s.n.y;
-    out_verts[b + 19u] = s.n.z;
+    let b = vi * 14u;
+    out_verts[b + 0u] = bitcast<u32>(s.p.x);
+    out_verts[b + 1u] = bitcast<u32>(s.p.y);
+    out_verts[b + 2u] = bitcast<u32>(s.p.z);
+    out_verts[b + 3u] = pack2x16float(s.c.xy);
+    out_verts[b + 4u] = pack2x16float(s.c.zw);
+    out_verts[b + 5u] = bitcast<u32>(s.uv0.x);
+    out_verts[b + 6u] = bitcast<u32>(s.uv0.y);
+    out_verts[b + 7u] = bitcast<u32>(s.uv1.x);
+    out_verts[b + 8u] = bitcast<u32>(s.uv1.y);
+    out_verts[b + 9u] = pack2x16float(vec2<f32>(1.0, 1.0));
+    out_verts[b + 10u] = pack2x16float(extra.xy);
+    out_verts[b + 11u] = pack2x16float(extra.zw);
+    out_verts[b + 12u] = pack2x16snorm(s.n.xy);
+    out_verts[b + 13u] = pack2x16snorm(vec2<f32>(s.n.z, 0.0));
 }
 
 @compute @workgroup_size(64)

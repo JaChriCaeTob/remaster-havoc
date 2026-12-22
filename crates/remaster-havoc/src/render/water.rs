@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use egui_wgpu::wgpu;
 use glam::{Mat4, Vec2, Vec3};
 
-use super::level::Vertex;
+use super::level::GpuVertex;
 use super::{CameraUniform, DEPTH_FORMAT, SAMPLES};
 
 /// Texels along each side of the ripple field.
@@ -191,7 +191,6 @@ impl Water {
             bind_group_layouts: &[Some(camera_layout), Some(material_layout), Some(&mirror_layout)],
             immediate_size: 0,
         });
-        let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2, 3 => Float32x2, 4 => Float32x2, 5 => Float32x4, 6 => Float32x3];
         let mut pipelines = HashMap::new();
         let mut mirror_pipelines = HashMap::new();
         for samples in [1, SAMPLES] {
@@ -205,9 +204,9 @@ impl Water {
                         entry_point: Some("vs_main"),
                         compilation_options: Default::default(),
                         buffers: &[Some(wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<Vertex>() as u64,
+                            array_stride: std::mem::size_of::<GpuVertex>() as u64,
                             step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &attributes,
+                            attributes: GpuVertex::ATTRIBUTES,
                         })],
                     },
                     primitive: wgpu::PrimitiveState {
@@ -243,9 +242,9 @@ impl Water {
                         entry_point: Some("vs_main"),
                         compilation_options: Default::default(),
                         buffers: &[Some(wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<Vertex>() as u64,
+                            array_stride: std::mem::size_of::<GpuVertex>() as u64,
                             step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &attributes,
+                            attributes: GpuVertex::ATTRIBUTES,
                         })],
                     },
                     primitive: wgpu::PrimitiveState {
@@ -362,6 +361,17 @@ impl Water {
         self.reflected = false;
     }
 
+    /// Frees the reflection render target when switching to a level with no water/mirrors
+    /// (prevents full-res 4× MSAA mirror buffers from staying resident forever).
+    pub fn release_reflection(&mut self) {
+        self.reflected = false;
+        if self.reflection.take().is_some() {
+            self.cached_bg = None;
+            self.cached_mirror_bg = None;
+            self.refl_gen = self.refl_gen.wrapping_add(1);
+        }
+    }
+
     /// Prepares and caches the bind group for drawing water this frame.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_bind_group(
@@ -432,6 +442,22 @@ impl Water {
 
     pub fn active_mirror_bind_group(&self) -> Option<&wgpu::BindGroup> {
         self.cached_mirror_bg.as_ref().map(|(_, bg)| bg)
+    }
+
+    pub fn vram_bytes(&self) -> u64 {
+        let ripples = 2 * FIELD_TEXELS as u64 * FIELD_TEXELS as u64 * 8;
+        let hdr_bpp = super::hdr_format_bpp(self.format);
+        let refl = match self.reflection.as_ref() {
+            Some(r) => {
+                let px = r.size.0 as u64 * r.size.1 as u64;
+                let msaa_col = if r.color.is_some() { px * hdr_bpp * r.samples as u64 } else { 0 };
+                let resolved_col = px * hdr_bpp;
+                let depth = px * 4 * r.samples as u64;
+                msaa_col + resolved_col + depth
+            }
+            None => 0,
+        };
+        ripples + refl
     }
 }
 

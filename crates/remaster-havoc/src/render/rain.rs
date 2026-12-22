@@ -18,7 +18,7 @@ use glam::{Mat4, Vec3};
 
 use super::level::{LevelScene, LevelSceneData, SectorFogOverride};
 use super::texture::AlphaUse;
-use super::{CameraUniform, DEPTH_FORMAT, HDR_FORMAT, SAMPLES};
+use super::{CameraUniform, DEPTH_FORMAT, SAMPLES};
 
 /// Side length of the world-space `R32Float` sky-exposure ceiling heightmap.
 pub const RAIN_MAP_SIZE: u32 = 1024;
@@ -258,9 +258,11 @@ struct RainPassUniform {
 
 pub struct RainSystem {
     pub info_buffer: wgpu::Buffer,
-    rain_map_tex: wgpu::Texture,
-    pub rain_map_view: wgpu::TextureView,
+    dummy_map_view: wgpu::TextureView,
+    live_map: Option<(wgpu::Texture, wgpu::TextureView)>,
+    particles_buf: wgpu::Buffer,
     pass_uniform: wgpu::Buffer,
+    render_layout: wgpu::BindGroupLayout,
     compute_pipeline: wgpu::ComputePipeline,
     render_pipeline: wgpu::RenderPipeline,
     render_pipeline_1x: wgpu::RenderPipeline,
@@ -269,27 +271,29 @@ pub struct RainSystem {
     last_scene_id: u64,
     initialized: bool,
     active_rain: f32,
+    gen: u64,
 }
 
 impl RainSystem {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, hdr_format: wgpu::TextureFormat) -> Self {
         let info_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rain info uniform"),
             size: std::mem::size_of::<RainInfoUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let rain_map_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("rain sky heightmap"),
-            size: wgpu::Extent3d { width: RAIN_MAP_SIZE, height: RAIN_MAP_SIZE, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let rain_map_view = rain_map_tex.create_view(&Default::default());
+        let dummy_map_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("rain sky heightmap dummy"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rain"),
@@ -387,7 +391,7 @@ impl RainSystem {
                 wgpu::BindGroupEntry { binding: 0, resource: pass_uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: particles_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: info_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&rain_map_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&dummy_map_view) },
             ],
         });
         let render_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -419,7 +423,7 @@ impl RainSystem {
                     entry_point: Some("fs_render"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: HDR_FORMAT,
+                        format: hdr_format,
                         blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -433,9 +437,11 @@ impl RainSystem {
 
         Self {
             info_buffer,
-            rain_map_tex,
-            rain_map_view,
+            dummy_map_view,
+            live_map: None,
+            particles_buf,
             pass_uniform,
+            render_layout,
             compute_pipeline,
             render_pipeline,
             render_pipeline_1x,
@@ -444,13 +450,45 @@ impl RainSystem {
             last_scene_id: 0,
             initialized: false,
             active_rain: 0.0,
+            gen: 1,
         }
     }
 
-    /// Uploads the current level's sky-exposure heightmap once per level load,
+    pub fn generation(&self) -> u64 {
+        self.gen
+    }
+
+    pub fn rain_map_view(&self) -> &wgpu::TextureView {
+        match self.live_map.as_ref() {
+            Some((_, v)) => v,
+            None => &self.dummy_map_view,
+        }
+    }
+
+    fn rebuild_render_group(&mut self, device: &wgpu::Device) {
+        let view = match self.live_map.as_ref() {
+            Some((_, v)) => v,
+            None => &self.dummy_map_view,
+        };
+        self.render_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rain render"),
+            layout: &self.render_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.pass_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.particles_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.info_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view) },
+            ],
+        });
+    }
+
+    /// Uploads the current level's sky-exposure heightmap once per level load (allocating
+    /// the 1024×1024 R32Float map lazily on rainy levels and freeing it on dry levels),
     /// updates `info_buffer` for `level.wgsl` + `ao.wgsl`, and steps the GPU rain sim.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         scene: &LevelScene,
@@ -458,16 +496,44 @@ impl RainSystem {
         dt: f32,
         underwater: bool,
     ) {
-        let preset = if underwater { RainPreset::DRY } else { scene.rain_preset() };
+        let level_preset = scene.rain_preset();
+        let preset = if underwater { RainPreset::DRY } else { level_preset };
         let sky_map = scene.sky_height_map();
+        let need_live = level_preset.active() && sky_map.is_some();
 
-        if scene.scene_id() != self.last_scene_id {
+        let scene_changed = scene.scene_id() != self.last_scene_id;
+        if scene_changed {
             self.last_scene_id = scene.scene_id();
             self.initialized = false;
-            if let Some(map) = sky_map {
+        }
+        let mut uploaded = false;
+        if need_live && self.live_map.is_none() {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("rain sky heightmap"),
+                size: wgpu::Extent3d { width: RAIN_MAP_SIZE, height: RAIN_MAP_SIZE, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            self.live_map = Some((tex, view));
+            self.rebuild_render_group(device);
+            self.gen = self.gen.wrapping_add(1);
+            uploaded = true;
+        } else if !need_live && self.live_map.is_some() {
+            self.live_map = None;
+            self.rebuild_render_group(device);
+            self.gen = self.gen.wrapping_add(1);
+        }
+
+        if (scene_changed || uploaded) && need_live {
+            if let (Some(map), Some((tex, _))) = (sky_map, self.live_map.as_ref()) {
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
-                        texture: &self.rain_map_tex,
+                        texture: tex,
                         mip_level: 0,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
@@ -549,6 +615,11 @@ impl RainSystem {
         pass.set_pipeline(if samples == 1 { &self.render_pipeline_1x } else { &self.render_pipeline });
         pass.set_bind_group(0, &self.render_group, &[]);
         pass.draw(0..6, 0..RAIN_PARTICLE_COUNT);
+    }
+
+    pub fn vram_bytes(&self) -> u64 {
+        let map = if self.live_map.is_some() { RAIN_MAP_SIZE as u64 * RAIN_MAP_SIZE as u64 * 4 } else { 0 };
+        map + RAIN_PARTICLE_COUNT as u64 * 32
     }
 }
 

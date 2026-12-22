@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use egui_wgpu::wgpu;
 use glam::{Mat4, Vec3, Vec4};
 
-use super::level::Vertex;
+use super::level::GpuVertex;
 use super::{CameraUniform, DEPTH_FORMAT, SAMPLES};
 
 #[repr(C)]
@@ -79,16 +79,6 @@ impl Crystal {
             bind_group_layouts: &[Some(camera_layout), Some(material_layout), Some(&layout)],
             immediate_size: 0,
         });
-        let attributes = wgpu::vertex_attr_array![
-            0 => Float32x3,
-            1 => Float32x4,
-            2 => Float32x2,
-            3 => Float32x2,
-            4 => Float32x2,
-            5 => Float32x4,
-            6 => Float32x3
-        ];
-
         let mut pipelines = HashMap::new();
         for samples in [1, SAMPLES] {
             for cull in [false, true] {
@@ -101,9 +91,9 @@ impl Crystal {
                             entry_point: Some("vs_main"),
                             compilation_options: Default::default(),
                             buffers: &[Some(wgpu::VertexBufferLayout {
-                                array_stride: std::mem::size_of::<Vertex>() as u64,
+                                array_stride: std::mem::size_of::<GpuVertex>() as u64,
                                 step_mode: wgpu::VertexStepMode::Vertex,
-                                attributes: &attributes,
+                                attributes: GpuVertex::ATTRIBUTES,
                             })],
                         },
                         primitive: wgpu::PrimitiveState {
