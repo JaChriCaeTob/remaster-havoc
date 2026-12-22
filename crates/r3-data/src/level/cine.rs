@@ -47,8 +47,12 @@ pub struct CineTrack {
     pub perso: Option<Ptr>,
     /// State to enter when the track finishes.
     pub end_state: Option<Ptr>,
-    /// Alternate/hidden state stored on the track.
+    /// Alternate/hidden state stored on the track (`+0x114`).
     pub hide_state: Option<Ptr>,
+    /// True when this track runs as a sub-animation overlay (`+0x12D != 0`;
+    /// `Rayman3.exe` `0x45edfc..0x45ee0b`) rather than replacing the actor's
+    /// main state with `hide_state`.
+    pub is_overlay: bool,
     /// Origin `SuperObject` whose world transform anchors the track's animation.
     pub ref_node: Option<Ptr>,
     /// Channel index whose final world transform is copied onto the actor when
@@ -176,6 +180,7 @@ fn read_tracks(mem: &Memory, list_at: Ptr) -> Vec<CineTrack> {
                     perso,
                     end_state,
                     hide_state,
+                    is_overlay,
                     ref_node,
                     end_channel,
                     start_comport,

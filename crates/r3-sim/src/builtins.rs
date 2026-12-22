@@ -229,7 +229,7 @@ impl World {
                     Value::Text(s) => s,
                     _ => std::sync::Arc::from(""),
                 };
-                self.cine.is_playing(&name)
+                self.is_cine_playing(&name)
             }
             "HierIsSonOfActor" => self.arg_actor(&args, 0).is_some_and(|parent| self.actors[me].father == Some(parent)),
             "CollideWithThisPerso" => self.arg_actor(&args, 0).is_some_and(|other| self.actors_touching(me, other)),

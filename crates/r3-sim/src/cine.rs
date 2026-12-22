@@ -54,6 +54,7 @@ pub(crate) struct ActiveTrack {
     pub frames: f32,
     pub frame: f32,
     pub ref_transform: Mat4,
+    pub hide_state: Option<Ptr>,
     pub end_channel: Option<u16>,
     pub end_state: Option<Ptr>,
     pub end_comport: Option<Ptr>,
@@ -109,7 +110,7 @@ impl World {
     /// Starts a named in-engine cutscene (`StartCine("cine_intro17_01")`).
     pub fn start_cine(&mut self, name: &str) {
         let key = name.trim().to_ascii_lowercase();
-        if key.is_empty() || self.cine.active.iter().any(|c| c.key == key) {
+        if key.is_empty() || self.is_cine_playing(&key) {
             return;
         }
         let Some(def) = self.cine.catalog.get(&key).cloned() else {
@@ -168,6 +169,15 @@ impl World {
         actor.prev_transform = ref_transform;
         actor.speed = glam::Vec3::ZERO;
         actor.blend = None;
+        // Match `Rayman3.exe` `CIN_vStartCine` (`0x45edfc..0x45ef7d`): non-overlay
+        // tracks switch `3DData->0x08` (`action_root`) to the track's synthetic
+        // cutscene state (`+0x114`) so `IsInAction(end_state)` stays false while
+        // the cutscene plays.
+        if !t.is_overlay {
+            if let Some(hs) = t.hide_state {
+                actor.action_root = Some(hs);
+            }
+        }
         actor.cine_anim = Some(CineAnimOverride { bank, a3d: t.a3d, frame: 0.0, fps });
         self.clear_sub_animations(actor_id);
         if t.start_comport.is_some() || t.start_reflex.is_some() {
@@ -202,6 +212,7 @@ impl World {
             frames,
             frame: 0.0,
             ref_transform,
+            hide_state: if t.is_overlay { None } else { t.hide_state },
             end_channel: t.end_channel,
             end_state: t.end_state,
             end_comport: t.end_comport,
@@ -212,6 +223,40 @@ impl World {
             spo_links,
             finished: false,
         })
+    }
+
+    /// Queries whether `name` (or any cutscene when empty) is currently playing,
+    /// matching `Rayman3.exe` `CIN_bIsCinePlaying` (`0x45e780`): any matching
+    /// cutscene whose tracks have all reached their final frame (`finished`) is
+    /// finalized right here (`finish_cine`, applying `end_state` / `end_comport`)
+    /// before returning `false`. This preserves the original order where an AI
+    /// script (e.g. `lept_15` `NIN_m_RefluxLept15.rule[13]`) can test
+    /// `!IsInAction(end_state)` BEFORE `!IsCinePlaying(...)` transitions the
+    /// actor into `end_state`.
+    pub fn is_cine_playing(&mut self, name: &str) -> bool {
+        let key = name.trim().to_ascii_lowercase();
+        let mut to_finish = Vec::new();
+        let mut remaining = Vec::new();
+        let mut still_playing = false;
+        for c in std::mem::take(&mut self.cine.active) {
+            let matches = key.is_empty() || c.key == key;
+            if matches && c.tracks.iter().all(|tr| tr.finished) {
+                to_finish.push(c);
+            } else {
+                if matches {
+                    still_playing = true;
+                }
+                remaining.push(c);
+            }
+        }
+        self.cine.active = remaining;
+        if self.cine.active.is_empty() {
+            self.cine.active_camera = None;
+        }
+        for c in to_finish {
+            self.finish_cine(c);
+        }
+        still_playing
     }
 
     /// Stops a playing cutscene early (`EndCine("cine_intro17_01")`).
@@ -241,8 +286,29 @@ impl World {
         if self.cine.active.is_empty() {
             return;
         }
-        let mut active = std::mem::take(&mut self.cine.active);
-        let mut completed = Vec::new();
+        // Match `Rayman3.exe` (`0x4518a9` -> `0x4518f0` -> `0x45d850`):
+        // finalize any cutscene whose tracks already finished on the PREVIOUS
+        // tick (if no AI script polled `IsCinePlaying` for it on that tick)
+        // BEFORE advancing active tracks for this tick. Tracks that reach
+        // `tr.frames` on THIS tick are marked `finished = true` and finalized
+        // lazily by `IsCinePlaying` during this tick's AI pass (or here at the
+        // start of the next tick), so `!IsInAction(end_state)` still sees the
+        // cutscene state before `!IsCinePlaying(...)` fires.
+        let mut already_done = Vec::new();
+        let mut active = Vec::new();
+        for c in std::mem::take(&mut self.cine.active) {
+            if c.tracks.iter().all(|tr| tr.finished) {
+                already_done.push(c);
+            } else {
+                active.push(c);
+            }
+        }
+        for c in already_done {
+            self.finish_cine(c);
+        }
+        if active.is_empty() {
+            return;
+        }
         let mut sounds_to_emit: Vec<(u32, ActorId)> = Vec::new();
         let mut cine_cam: Option<(Mat4, glam::Vec3, glam::Vec3)> = None;
 
@@ -257,7 +323,6 @@ impl World {
         }
 
         for cine in &mut active {
-            let mut all_done = true;
             for tr in &mut cine.tracks {
                 if tr.finished {
                     continue;
@@ -348,34 +413,13 @@ impl World {
                 }
                 if after >= tr.frames {
                     tr.finished = true;
-                } else {
-                    all_done = false;
                 }
-            }
-            if all_done {
-                completed.push(cine.key.clone());
             }
         }
 
         self.cine.active_camera = cine_cam;
         self.apply_cine_camera();
-
-        let mut remaining = Vec::new();
-        let mut to_finish = Vec::new();
-        for c in active {
-            if completed.contains(&c.key) {
-                to_finish.push(c);
-            } else {
-                remaining.push(c);
-            }
-        }
-        self.cine.active = remaining;
-        if self.cine.active.is_empty() {
-            self.cine.active_camera = None;
-        }
-        for c in to_finish {
-            self.finish_cine(c);
-        }
+        self.cine.active = active;
         for (event_id, actor_id) in sounds_to_emit {
             // Cutscene SFX play full-volume (2D) so wide camera cuts never
             // attenuate scripted footsteps, hits, or gags to silence.
@@ -514,9 +558,18 @@ impl World {
                     }
                 }
             }
+            let mut applied_end_state = false;
             if let Some(st) = tr.end_state {
                 if self.states.contains_key(&st) {
                     self.change_action_from(tr.actor, Some(st), false, 0.0, true);
+                    applied_end_state = true;
+                }
+            }
+            if !applied_end_state {
+                if let Some(a) = self.actors.get_mut(tr.actor) {
+                    if tr.hide_state.is_some() && a.action_root == tr.hide_state {
+                        a.action_root = a.state;
+                    }
                 }
             }
             if tr.end_comport.is_some() || tr.end_reflex.is_some() {

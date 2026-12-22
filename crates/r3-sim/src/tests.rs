@@ -3643,5 +3643,144 @@ fn lept_15_turret_and_bombing_reticle_plus_volumetric_boss_attacks() {
     assert!(saw_lightning, "Reflux rule[3] repel must emit forked 2025 storm lightning");
 }
 
+#[test]
+fn lept_15_cutscenes_and_skips_never_softlock() {
+    let Ok(dir) = std::env::var("R3_DATA") else { return };
+    let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), "lept_15").unwrap();
+    let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+
+    let rule_of = |w: &World, id: usize| {
+        w.actors[id]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| w.ai.behavior_ref(r))
+            .filter(|b| !b.reflex)
+            .map(|b| b.index)
+    };
+
+    // 1. Intro (`cine_lept15_01`) -> SpaceFight rule[1] (via fast-forward skip),
+    //    then Phase 1 -> Phase 2 (`cine_lept15_02a` -> `02b` -> `02c`) at normal
+    //    speed AND when skipping mid-`cine_lept15_02c` (matching the player log).
+    for skip_mid_02c in [false, true] {
+        let mut w = World::new(&lvl, ai.clone(), &chars);
+        let reflux_id = w.find("NIN_m_RefluxLept15_I1").unwrap();
+        let ship_id = w.find("NIN_m_SpaceFight_I2").unwrap();
+        let world_id = w.find("World").unwrap();
+        let r_model = &ai.models[&w.actors[reflux_id].mind.as_ref().unwrap().model];
+
+        // Skip intro `cine_lept15_01`
+        for _ in 0..800 {
+            w.set_sound_playback_status(false, false);
+            w.step(1.0 / 60.0);
+            if !w.cinemascope && w.cine.active_names().is_empty() {
+                break;
+            }
+        }
+        assert_eq!(rule_of(&w, ship_id), Some(1), "intro cine must hand off to SpaceFight rule[1]");
+        assert!(!w.cinemascope && !w.is_cutscene_skippable());
+
+        // Trigger Phase 1 -> Phase 2 bombing transition (`rule[7]` -> `rule[13]`)
+        w.actors[reflux_id].mind.as_mut().unwrap().rule = Some(r_model.rules[7].at);
+        w.actors[reflux_id].action_ended = true;
+
+        let mut entered_bombing = false;
+        let mut saw_02c = false;
+        for _ in 0..1600 {
+            if skip_mid_02c && saw_02c && w.is_cutscene_skippable() {
+                // Emulate `render/level.rs` fast-forward loop when user presses Skip mid-02c.
+                for _ in 0..8 {
+                    if !w.is_cutscene_skippable() {
+                        break;
+                    }
+                    w.set_sound_playback_status(false, false);
+                    w.step(1.0 / 60.0);
+                }
+            } else {
+                w.set_sound_playback_status(false, false);
+                w.step(1.0 / 60.0);
+            }
+            if w.cine.is_playing("cine_lept15_02c") {
+                saw_02c = true;
+            }
+            if rule_of(&w, reflux_id) == Some(3) && rule_of(&w, ship_id) == Some(2) && !w.cinemascope {
+                entered_bombing = true;
+                break;
+            }
+        }
+        assert!(
+            entered_bombing,
+            "lept_15 (skip_mid_02c={skip_mid_02c}) must exit cine_lept15_02c into Reflux rule[3] & SpaceFight rule[2] (got r={:?}, s={:?}, cine={}, active={:?})",
+            rule_of(&w, reflux_id),
+            rule_of(&w, ship_id),
+            w.cinemascope,
+            w.cine.active_names()
+        );
+        assert!(
+            w.actors[world_id].mind.as_ref().unwrap().vars[5].int() > 0,
+            "bombing phase must have active targets in World.UByte_5"
+        );
+        assert!(!w.is_cutscene_skippable(), "bombing gameplay must not stay skippable");
+
+        // 2. Bombing complete (`World.UByte_5 == 0`) -> `rule[9]` return-to-flight cutscene
+        //    -> `NIN_m_SpaceFight.rule[1]` (with fast-forward skip).
+        w.actors[world_id].mind.as_mut().unwrap().vars[5] = Value::Int(0);
+        let mut returned_to_flight = false;
+        for _ in 0..900 {
+            w.set_sound_playback_status(false, false);
+            w.step(1.0 / 60.0);
+            if rule_of(&w, ship_id) == Some(1) && !w.cinemascope {
+                returned_to_flight = true;
+                break;
+            }
+        }
+        assert!(
+            returned_to_flight,
+            "lept_15 rule[9] return-to-flight cutscene must hand back SpaceFight rule[1] (got r={:?}, s={:?}, cine={})",
+            rule_of(&w, reflux_id),
+            rule_of(&w, ship_id),
+            w.cinemascope
+        );
+
+        // 3. Boss defeat (`rule[10]` -> `rule[11]` -> `rule[12]` -> `NIN_m_DarkLums_Lept15`
+        //    `rule[2]` -> `rule[3]` -> `rule[4]` -> playable `rule[1]` with Rayman!).
+        if !skip_mid_02c {
+            let darklum_id = w.find("NIN_m_DarkLums_Lept15_I1").unwrap();
+            let ray_id = w.find("Rayman").unwrap();
+            // Trigger Reflux death branch (`rule[10]` with `macro@0x265fb8` cinemascope ON).
+            w.actors[reflux_id].hit_points = 1;
+            w.actors[reflux_id].mind.as_mut().unwrap().vars[16] = Value::Int(1);
+            w.actors[reflux_id].mind.as_mut().unwrap().rule = Some(r_model.rules[5].at);
+            w.actors[reflux_id].collider = Some(crate::collider::Collider {
+                hit: true,
+                kind: 8,
+                priority: 500,
+                reals: [0.0; 4],
+                vectors: [glam::Vec3::ZERO; 4],
+                actors: [None; 4],
+            });
+            let mut reached_finale = false;
+            for _ in 0..1600 {
+                w.set_sound_playback_status(false, false);
+                w.step(1.0 / 60.0);
+                if rule_of(&w, darklum_id) == Some(1) && !w.cinemascope && w.main_actor == Some(ray_id) {
+                    reached_finale = true;
+                    break;
+                }
+            }
+            assert!(
+                reached_finale,
+                "lept_15 Reflux defeat cutscene must hand control to Rayman in DarkLums rule[1] (got r={:?}, dl={:?}, main={:?}, ray_z={:.2}, cine={})",
+                rule_of(&w, reflux_id),
+                rule_of(&w, darklum_id),
+                w.main_actor.map(|a| w.actors[a].name.as_str()),
+                w.actors[ray_id].position().z,
+                w.cinemascope
+            );
+        }
+    }
+}
+
 
 
