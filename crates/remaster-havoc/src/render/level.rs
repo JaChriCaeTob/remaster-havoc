@@ -6272,10 +6272,11 @@ impl LevelScene {
             let (col, lift_z) = if sw.is_bomb {
                 // Blinding white-gold flash -> rich blazing amber-orange -> deep ember
                 let cool = prog.clamp(0.0, 1.0);
+                let blast_scale = (sw.end_radius / 22.0).clamp(0.25, 1.4);
                 let r = 1.0;
                 let g = (0.94 - cool * 0.58).clamp(0.28, 1.0);
                 let b = (0.76 - cool * 0.72).clamp(0.04, 1.0);
-                ([r, g, b], 2.8 + prog * 3.5)
+                ([r, g, b], (2.8 + prog * 3.5) * blast_scale)
             } else {
                 (sw.color, 0.5)
             };
@@ -7072,7 +7073,8 @@ impl LevelScene {
                     let ease = 1.0 - (1.0 - prog).powi(2);
                     let r = sw.start_radius + (sw.end_radius - sw.start_radius) * ease;
                     let fade = (1.0 - prog).powf(1.2);
-                    push_world(sw.position + Vec3::Z * 1.5, r * 0.9, fade * 1.35, 190.0);
+                    let blast_scale = (sw.end_radius / 22.0).clamp(0.25, 1.4);
+                    push_world(sw.position + Vec3::Z * (1.5 * blast_scale), r * 0.9, fade * 1.35, 190.0);
                 }
             }
         }

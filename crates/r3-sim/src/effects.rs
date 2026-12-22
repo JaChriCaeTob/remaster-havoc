@@ -139,10 +139,10 @@ pub struct MagicBurst {
     pub seed: f32,
 }
 
-/// An expanding or converging 3D electric shockwave ring (Reflux's Awakening
-/// `LaunchAGO(10017)` scepter/arena rings, `10031` lightning ground impact
-/// shockwaves, `10018` shield deflection ripples, and `ALW_mRefluxProj_I1`
-/// sky-strike floor telegraphs).
+/// An expanding or converging 3D energy/blast shockwave ring (Reflux's
+/// Awakening `LaunchAGO(10017)` scepter/arena rings, `10031` lightning ground
+/// impact shockwaves, `ALW_mRefluxProj_I1` sky-strike floor telegraphs, and
+/// fiery Mach shockwave rings for Shock Rocket and bomb explosions).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LightningRing {
     pub position: Vec3,
@@ -884,50 +884,6 @@ impl Effects {
                 color: [0.68, 0.56, 1.0],
                 seed: handle as f32 * 1.19,
             });
-            return true;
-        }
-
-        // Electric shield deflection burst (`LaunchAGO(10018, hit_pos, vec(0.5,0.2,3), mat, 0)`
-        // from `YAM_mRefBlob` & `YAM_mRefluxTow40`): crackling sparks & surface arcs!
-        if kind == 10018 {
-            let handle = self.alloc_handle();
-            let base_seed = (handle as u32).wrapping_mul(2_654_435_761)
-                ^ position.x.to_bits().wrapping_mul(2_246_822_519)
-                ^ position.y.to_bits().wrapping_mul(3_266_489_917);
-            for k in 0..3u32 {
-                let s = base_seed.wrapping_add(k.wrapping_mul(1_013_904_223));
-                let az = ((s & 0xffff) as f32 / 65535.0) * std::f32::consts::TAU;
-                let el = ((((s >> 16) & 0xffff) as f32 / 65535.0) - 0.35) * 1.6;
-                let dir = Vec3::new(az.cos() * el.cos(), az.sin() * el.cos(), el.sin()).normalize_or(Vec3::Z);
-                let len = 2.0 + (((s >> 24) & 0xff) as f32 / 255.0) * 1.6;
-                if self.beams.len() >= 96 {
-                    self.beams.remove(0);
-                }
-                let bh = if k == 0 { handle } else { self.alloc_handle() };
-                self.beams.push(BeamEffect {
-                    handle: bh,
-                    kind: 10035,
-                    start: position,
-                    end: position + dir * len,
-                    material,
-                    width: 0.24,
-                    ttl: 0.22,
-                    age: 0.0,
-                });
-            }
-            if self.lightning_rings.len() >= 32 {
-                self.lightning_rings.remove(0);
-            }
-            self.lightning_rings.push(LightningRing {
-                position,
-                start_radius: 0.35,
-                end_radius: 2.4,
-                age: 0.0,
-                duration: 0.28,
-                color: [0.58, 0.82, 1.0],
-                seed: handle as f32 * 0.83,
-            });
-            self.last_handle = handle;
             return true;
         }
 
@@ -1880,6 +1836,126 @@ impl Effects {
         });
     }
 
+    /// Emits a rich, multi-layered 3D detonation for the player's Shock Rocket
+    /// powerup (`YAM_Poing.rule[4]` enemy/switch hit or wall/floor impact):
+    /// - Expanding 3D refractive shockwave dome (`0.75 -> 8.6u`) with chromatic
+    ///   lensing, screen-space heat haze, ballistic molten ember streaks, and a
+    ///   transient dynamic HDR point light illuminating the surrounding area.
+    /// - Instant blazing solar flash core + multi-lobe turbulent volumetric
+    ///   fireballs (`BlastFireball`).
+    /// - Billowing molten-underlit 3D volumetric smoke plumes (`BlastSmoke`)
+    ///   rising and curling outward after the blast.
+    /// - Twin smooth fiery HDR shockwave rings (no electric lightning).
+    pub fn emit_rocket_explosion(&mut self, position: Vec3) {
+        // `YAM_Poing.rule[4]` fires two back-to-back `LaunchAGO(10026)` calls on impact.
+        let recent = self.shockwaves.iter().any(|s| {
+            s.is_bomb && s.age < 0.14 && s.position.distance_squared(position) < 16.0
+        });
+        if recent {
+            self.alloc_handle();
+            return;
+        }
+        let handle = self.alloc_handle();
+        let seed = (handle as f32 * 1.618_034 + position.x * 0.23 + position.y * 0.41).rem_euclid(97.0);
+        if self.shockwaves.len() >= 12 {
+            self.shockwaves.remove(0);
+        }
+        self.shockwaves.push(ShockwaveBlast {
+            position,
+            start_radius: 0.75,
+            end_radius: 8.6,
+            age: 0.0,
+            duration: 0.62,
+            color: [1.0, 0.56, 0.14],
+            light_intensity: 4.4,
+            light_radius: 30.0,
+            is_bomb: true,
+            seed,
+        });
+
+        // 1. Instant searing solar detonation flash core.
+        self.emit_volumetric_fx(
+            position,
+            Vec3::new(0.0, 0.0, 0.55),
+            2.15,
+            2.0,
+            VolumetricFxKind::SolarFire,
+            0.28,
+            0.0,
+        );
+        // 2. Primary roaring blast fireball rising cleanly from the impact center.
+        self.emit_volumetric_fx(
+            position + Vec3::Z * 0.35,
+            Vec3::new(0.0, 0.0, 1.15),
+            3.1,
+            3.0,
+            VolumetricFxKind::BlastFireball,
+            0.68,
+            0.0,
+        );
+        // 3. Three organic offset perimeter flame lobes erupting outward in 3D.
+        for k in 0..3u32 {
+            let ang = seed + (k as f32 / 3.0) * std::f32::consts::TAU;
+            let z_off = ((k as f32) - 1.0) * 0.38;
+            let dir = Vec3::new(ang.cos(), ang.sin(), z_off * 0.45).normalize_or(Vec3::X);
+            self.emit_volumetric_fx(
+                position + dir * 1.15 + Vec3::Z * 0.15,
+                dir * 2.15 + Vec3::Z * 0.95,
+                1.95,
+                1.9,
+                VolumetricFxKind::BlastFireball,
+                0.52,
+                0.0,
+            );
+        }
+        // 4. Billowing molten-underlit dark smoke mushroom plume + two curling side billows.
+        self.emit_volumetric_fx(
+            position + Vec3::Z * 0.65,
+            Vec3::new(0.0, 0.0, 1.95),
+            3.6,
+            4.2,
+            VolumetricFxKind::BlastSmoke,
+            1.40,
+            0.0,
+        );
+        for k in 0..2u32 {
+            let ang = seed + 0.95 + (k as f32) * std::f32::consts::PI;
+            let dir = Vec3::new(ang.cos(), ang.sin(), 0.0);
+            self.emit_volumetric_fx(
+                position + dir * 1.35 + Vec3::Z * 0.45,
+                dir * 1.25 + Vec3::Z * 1.50,
+                2.45,
+                2.8,
+                VolumetricFxKind::BlastSmoke,
+                1.18,
+                0.0,
+            );
+        }
+
+        // 5. Twin smooth fiery HDR shockwave rings (warm amber/gold, never electric).
+        if self.lightning_rings.len() >= 30 {
+            self.lightning_rings.drain(0..2);
+        }
+        self.lightning_rings.push(LightningRing {
+            position: position + Vec3::Z * 0.18,
+            start_radius: 0.55,
+            end_radius: 7.8,
+            age: 0.0,
+            duration: 0.50,
+            color: [1.0, 0.50, 0.12],
+            seed,
+        });
+        self.lightning_rings.push(LightningRing {
+            position: position + Vec3::Z * 0.32,
+            start_radius: 0.35,
+            end_radius: 5.4,
+            age: 0.0,
+            duration: 0.32,
+            color: [1.0, 0.78, 0.34],
+            seed: seed + 2.9,
+        });
+    }
+
     /// Emits a refractive iridescent bounce ripple & localized flash right on
     /// Reflux's 25u soap-bubble repel shield when the ship runs into it
     /// (replacing the legacy straight white line from Reflux to the ship).
@@ -2414,6 +2490,15 @@ impl Effects {
             }
         }
         for p in &self.particles {
+            if modern_sorcerer_3d
+                && p.kind == 10026
+                && self.shockwaves.iter().any(|sw| sw.is_bomb && sw.position.distance_squared(p.position) < 30.25)
+            {
+                // Replaced in Modern mode by Shock Rocket's 3D volumetric fire,
+                // smoke plume, and refractive shockwave dome (Classic 2003 keeps
+                // the original 2D sprites untouched).
+                continue;
+            }
             if p.kind == 10022 {
                 // Green Vortex suit conical tornado: 7 stacked swirling rings
                 // expanding from a narrow base tip to a wide luminous top funnel
@@ -2910,8 +2995,16 @@ mod tests {
     }
 
     #[test]
-    fn reflux_lightning_10031_10032_10018_corona_and_rings_emit_3d_effects() {
+    fn reflux_lightning_and_generic_hit_10018_never_spawns_lightning() {
         let mut e = Effects::default();
+        // Generic enemy/object hit (`LaunchAGO(10018)`, used by `GlobalActorModel`, Hoodlums,
+        // turtles, plums, etc.) must emit a regular impact particle — NEVER lightning beams or rings!
+        assert!(e.launch(10018, Vec3::new(12.0, -14.0, -22.0), Vec3::new(0.5, 0.2, 3.0), None, 0.0));
+        assert!(e.beams.is_empty(), "generic hit LaunchAGO(10018) must never emit lightning beams");
+        assert!(e.lightning_rings.is_empty(), "generic hit LaunchAGO(10018) must never emit lightning rings");
+        assert!(e.particles.iter().any(|p| p.kind == 10018), "generic hit 10018 must emit standard impact particle");
+        e.particles.clear();
+
         // Sky-to-ground lightning strike (`ALW_mRefluxProj_I1.rule[4]`): bolt from +20z down to ground + crater ring + sparks.
         assert!(e.launch(10031, Vec3::new(10.0, -5.0, -6.8), Vec3::new(8.0, 0.2, 0.3), None, 20.0));
         assert!(e.beams.iter().any(|b| b.kind == 10031 && b.start.z > -5.0 && b.end.z < -25.0 && (b.start.z - b.end.z) > 20.0));
@@ -2922,8 +3015,7 @@ mod tests {
         assert!(e.launch(10032, Vec3::new(18.0, -14.0, 12.0), Vec3::new(50.0, 0.0, 0.0), None, 2.0));
         assert!(e.beams.iter().any(|b| b.kind == 10032 && b.start.distance(b.end) > 45.0));
 
-        // Shield deflection sparks (`10018`), scepter corona whips, scepter ring, and ground crawler.
-        assert!(e.launch(10018, Vec3::new(12.0, -14.0, -22.0), Vec3::new(0.5, 0.2, 3.0), None, 0.0));
+        // Reflux scepter corona whips, scepter ring, ground crawler, and strike telegraph.
         e.emit_reflux_corona(Vec3::new(18.0, -14.0, -14.0), 3.5, None);
         e.emit_reflux_ring(Vec3::new(18.0, -14.0, -18.0), 3.0, None);
         e.emit_reflux_ground_crawler(Vec3::new(10.0, -14.0, -26.0), Vec3::NEG_X);
@@ -2939,6 +3031,39 @@ mod tests {
             e.update(1.0 / 60.0);
         }
         assert!(e.beams.is_empty());
+        assert!(e.lightning_rings.is_empty());
+    }
+
+    #[test]
+    fn shock_rocket_explosion_emits_shockwave_fire_and_smoke_without_lightning() {
+        let mut e = Effects::default();
+        let pos = Vec3::new(18.0, -6.0, 4.5);
+        // Twin `LaunchAGO(10026)` calls from `YAM_Poing.rule[4]` must dedupe cleanly.
+        e.emit_rocket_explosion(pos);
+        e.emit_rocket_explosion(pos + Vec3::new(0.2, -0.1, 0.0));
+        assert!(e.launch(10026, pos, Vec3::NEG_X, None, 3.0));
+        assert_eq!(e.shockwaves.len(), 1, "twin Shock Rocket calls must dedupe into one shockwave");
+        let sw = &e.shockwaves[0];
+        assert!(sw.is_bomb && sw.end_radius >= 7.5 && sw.end_radius <= 11.0);
+        assert!(sw.light_intensity >= 3.5 && sw.light_radius >= 24.0);
+        assert!(e.beams.is_empty(), "Shock Rocket explosion must not emit electric lightning beams");
+        assert!(e.volumetric_fx.iter().any(|v| v.kind == VolumetricFxKind::SolarFire));
+        assert!(e.volumetric_fx.iter().filter(|v| v.kind == VolumetricFxKind::BlastFireball).count() >= 3);
+        assert!(e.volumetric_fx.iter().filter(|v| v.kind == VolumetricFxKind::BlastSmoke).count() >= 2);
+        assert_eq!(e.lightning_rings.len(), 2, "Shock Rocket explosion must emit twin fiery shockwave rings");
+        assert!(
+            e.lightning_rings.iter().all(|r| r.color[0] > r.color[2] * 1.5),
+            "Shock Rocket shockwave rings must be fiery amber/gold, not electric blue"
+        );
+        // Classic mode keeps the legacy 10026 dust sprites; Modern mode hides them in favor of 3D volumetric fire/smoke.
+        assert!(!e.sprites_with_options(false).is_empty(), "Classic 2003 mode must keep 10026 sprites");
+        assert!(e.sprites_with_options(true).is_empty(), "Modern mode must hide legacy 10026 cards inside rocket blast");
+        // Everything expires cleanly over 1.6s.
+        for _ in 0..96 {
+            e.update(1.0 / 60.0);
+        }
+        assert!(e.shockwaves.is_empty());
+        assert!(e.volumetric_fx.is_empty());
         assert!(e.lightning_rings.is_empty());
     }
 }

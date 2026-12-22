@@ -2944,7 +2944,7 @@ impl World {
             || act.name.starts_with("YAM_GenGratificator")
     }
 
-    fn find_global(&self) -> Option<ActorId> {
+    pub(crate) fn find_global(&self) -> Option<ActorId> {
         self.actors.iter().position(|a| {
             a.name.eq_ignore_ascii_case("global") || a.model.as_deref() == Some("GlobalActorModel")
         })

@@ -347,8 +347,17 @@ pub fn shockwave_domes(
         if r <= 0.1 || fade <= 0.005 {
             continue;
         }
-        // Slightly oblate blast dome hugging the arena floor cleanly.
-        let radii = Vec3::new(r, r, r * if sw.is_bomb { 0.82 } else { 0.92 });
+        // Slightly oblate dome for giant arena floor bombs; nearly spherical 3D
+        // pressure dome for Shock Rocket detonations (which hit walls, ceilings,
+        // switches, and aerial enemies as well as floors).
+        let z_aspect = if sw.is_bomb && sw.end_radius >= 14.0 {
+            0.82
+        } else if sw.is_bomb {
+            0.94
+        } else {
+            0.92
+        };
+        let radii = Vec3::new(r, r, r * z_aspect);
         let (sv, sn, sc) = smooth_ellipsoid(sw.position, radii, 3);
         let start = vertices.len() as u32;
         for (vi, _, _) in sc {
@@ -951,10 +960,11 @@ pub fn teensie_magic(
         }
     }
 
-    // 3. Electrified 3D shockwave & telegraph rings (`LightningRing`: Reflux's
-    //    Awakening scepter plasma rings, sky-strike crater shockwaves, floor
-    //    telegraph circles, and shield deflection ripples): crackling jagged
-    //    white-core ring + glowing electric outer halo.
+    // 3. Expanding / converging 3D shockwave & telegraph rings (`LightningRing`):
+    //    - Electric blue/violet rings (Reflux scepter rings, sky-strike craters,
+    //      telegraph circles): crackling jagged electric white-cyan lightning rings.
+    //    - Warm fiery blast rings (`cr > cb * 1.35`, Shock Rocket & bomb Mach rings):
+    //      smooth incandescent gold-amber shockwave rings with subtle thermal ripple.
     for ring in lightning_rings {
         let t = (ring.age / ring.duration.max(0.05)).clamp(0.0, 1.0);
         let fade = (t / 0.10).clamp(0.0, 1.0) * (1.0 - t).powf(1.2);
@@ -963,27 +973,47 @@ pub fn teensie_magic(
         }
         let ease = 1.0 - (1.0 - t).powi(2);
         let r = ring.start_radius + (ring.end_radius - ring.start_radius) * ease;
-        let segs = if r > 8.0 { 36usize } else { 24usize };
+        let [cr, cg, cb] = ring.color;
+        let is_fiery = cr > cb * 1.35;
+        let segs = if r > 8.0 || is_fiery { 36usize } else { 24usize };
         let r_tick = (elapsed * 22.0).floor() as u32;
-        let jag = (r * 0.065).clamp(0.05, 0.45);
+        let jag = if is_fiery {
+            (r * 0.014).clamp(0.008, 0.055)
+        } else {
+            (r * 0.065).clamp(0.05, 0.45)
+        };
         let mut pts = Vec::with_capacity(segs + 1);
         let mut core_r = Vec::with_capacity(segs + 1);
         let mut halo_r = Vec::with_capacity(segs + 1);
-        let tube_scale = (r * 0.035).clamp(0.035, 0.22);
+        let tube_scale = if is_fiery {
+            (r * 0.042).clamp(0.045, 0.24)
+        } else {
+            (r * 0.035).clamp(0.035, 0.22)
+        };
         for i in 0..=segs {
             let idx = i % segs;
             let ang = (idx as f32 / segs as f32) * std::f32::consts::TAU;
-            let s = r_tick.wrapping_mul(19_349_663) ^ (idx as u32).wrapping_mul(73_856_093) ^ ring.seed.to_bits();
-            let jr = (hash_f(s) - 0.5) * 2.0 * jag;
-            let jz = (hash_f(s ^ 0x51a7_33c1) - 0.5) * 1.4 * jag;
+            let (jr, jz) = if is_fiery {
+                // Smooth heat-shimmer ripple along the expanding Mach blast wave.
+                let w = (ang * 5.0 + elapsed * 9.0 + ring.seed).sin() * jag;
+                let wz = (ang * 3.0 - elapsed * 7.0 + ring.seed * 1.7).cos() * jag * 0.6;
+                (w, wz)
+            } else {
+                let s = r_tick.wrapping_mul(19_349_663) ^ (idx as u32).wrapping_mul(73_856_093) ^ ring.seed.to_bits();
+                ((hash_f(s) - 0.5) * 2.0 * jag, (hash_f(s ^ 0x51a7_33c1) - 0.5) * 1.4 * jag)
+            };
             let (sn, cs) = ang.sin_cos();
             pts.push(ring.position + Vec3::new(cs * (r + jr), sn * (r + jr), jz));
             core_r.push(tube_scale * 0.55 * fade.max(0.35));
-            halo_r.push(tube_scale * 1.65 * fade.max(0.35));
+            halo_r.push(tube_scale * (if is_fiery { 1.85 } else { 1.65 }) * fade.max(0.35));
         }
-        let [cr, cg, cb] = ring.color;
-        push_tube(&pts, &halo_r, [cr * 1.9, cg * 2.1, cb * 2.8, 0.45 * fade], vertices, &mut lo, &mut hi);
-        push_tube(&pts, &core_r, [2.85, 3.35, 4.30, 0.94 * fade], vertices, &mut lo, &mut hi);
+        if is_fiery {
+            push_tube(&pts, &halo_r, [cr * 2.45, cg * 1.95, cb * 1.10, 0.55 * fade], vertices, &mut lo, &mut hi);
+            push_tube(&pts, &core_r, [4.15, 3.25, 1.65, 0.96 * fade], vertices, &mut lo, &mut hi);
+        } else {
+            push_tube(&pts, &halo_r, [cr * 1.9, cg * 2.1, cb * 2.8, 0.45 * fade], vertices, &mut lo, &mut hi);
+            push_tube(&pts, &core_r, [2.85, 3.35, 4.30, 0.94 * fade], vertices, &mut lo, &mut hi);
+        }
     }
 
     // 4. Diegetic 3D suit beacon glows (`Tower_40` Phase 1 blue LockJaw / red
@@ -1079,7 +1109,8 @@ pub fn teensie_magic(
     }
 
     // 5. Blazing HDR radial molten ember streaks & detonation flare columns for
-    //    `lept_15` floor missile/bomb shockwaves (adds crisp bloom & spark motion).
+    //    `lept_15` floor missile/bomb shockwaves and Shock Rocket powerup blasts
+    //    (scaled proportionally to `sw.end_radius` for crisp bloom & spark motion).
     for sw in shockwaves {
         if !sw.is_bomb {
             continue;
@@ -1089,14 +1120,16 @@ pub fn teensie_magic(
             continue;
         }
         let fade = (1.0 - prog / 0.82).powf(1.3);
+        let blast_scale = (sw.end_radius / 22.0).clamp(0.34, 1.4);
+        let floor_bound = sw.end_radius >= 14.0;
         let [cr, cg, cb] = sw.color;
         // Brief searing vertical energy flash spire right at ground zero (`prog < 0.34`).
         if prog < 0.34 {
             let flash_e = (1.0 - prog / 0.34).powi(2);
-            let h = 10.5 + prog * 18.0;
+            let h = (10.5 + prog * 18.0) * blast_scale;
             let spire = [sw.position, sw.position + Vec3::Z * (h * 0.45), sw.position + Vec3::Z * h];
-            let r_outer = [1.45 * flash_e, 0.95 * flash_e, 0.08];
-            let r_inner = [0.62 * flash_e, 0.36 * flash_e, 0.03];
+            let r_outer = [1.45 * blast_scale * flash_e, 0.95 * blast_scale * flash_e, 0.08 * blast_scale];
+            let r_inner = [0.62 * blast_scale * flash_e, 0.36 * blast_scale * flash_e, 0.03 * blast_scale];
             push_tube(&spire, &r_outer, [cr * 2.8, cg * 2.1, cb * 1.4, 0.55 * flash_e], vertices, &mut lo, &mut hi);
             push_tube(&spire, &r_inner, [4.2, 3.8, 2.9, 0.96 * flash_e], vertices, &mut lo, &mut hi);
         }
@@ -1105,19 +1138,26 @@ pub fn teensie_magic(
         for k in 0..SPARKS {
             let h0 = sw.seed.to_bits() ^ k.wrapping_mul(265_443_5761);
             let ang = (k as f32 / SPARKS as f32) * std::f32::consts::TAU + (hash_f(h0) - 0.5) * 0.42;
-            let spd_xy = 16.0 + hash_f(h0 ^ 0x51a7_33c1) * 18.0;
-            let v_z = 8.5 + hash_f(h0 ^ 0x9b31_e827) * 11.5;
+            let spd_xy = (16.0 + hash_f(h0 ^ 0x51a7_33c1) * 18.0) * blast_scale;
+            let v_z = if floor_bound {
+                (8.5 + hash_f(h0 ^ 0x9b31_e827) * 11.5) * blast_scale
+            } else {
+                // Full 3D spherical scatter for Shock Rockets (walls, ceilings, aerial hits).
+                ((hash_f(h0 ^ 0x9b31_e827) - 0.25) * 20.0) * blast_scale
+            };
             let t_now = sw.age;
             let t_prev = (t_now - 0.075).max(0.0);
+            let grav = 11.0 * blast_scale.max(0.55);
             let at = |tt: f32| {
                 let d = spd_xy * tt * (1.0 - 0.35 * tt);
-                let z = (v_z * tt - 11.0 * tt * tt).max(0.2);
+                let z_raw = v_z * tt - grav * tt * tt;
+                let z = if floor_bound { z_raw.max(0.2) } else { z_raw };
                 sw.position + Vec3::new(ang.cos() * d, ang.sin() * d, z)
             };
             let p0 = at(t_prev);
             let p1 = at(t_now);
-            if p0.distance_squared(p1) > 0.02 {
-                let w = (0.16 * fade).max(0.025);
+            if p0.distance_squared(p1) > 0.008 {
+                let w = (0.16 * blast_scale.sqrt() * fade).max(0.022);
                 push_tube(&[p0, p1], &[w * 0.35, w], [3.6 * cr, 2.8 * cg + 0.7, 1.5 * cb + 0.3, 0.92 * fade], vertices, &mut lo, &mut hi);
             }
         }
@@ -1871,5 +1911,41 @@ mod tests {
         assert_eq!(md.len(), 1);
         assert!(mv.len() >= 400, "bomb detonation must emit HDR spark streaks and flash spire");
         assert!(mv.iter().any(|v| v.color[0] > 3.0), "bomb flash spire must emit blazing HDR glow for bloom");
+
+        // Shock Rocket powerup explosions emit proportionate refractive domes, warm
+        // fiery Mach rings (no electric blue core!), and 3D ballistic molten embers.
+        let rocket_sw = [r3_sim::ShockwaveBlast {
+            position: Vec3::new(4.0, 2.0, 6.0),
+            start_radius: 0.75,
+            end_radius: 8.6,
+            age: 0.12,
+            duration: 0.62,
+            color: [1.0, 0.56, 0.14],
+            light_intensity: 4.4,
+            light_radius: 30.0,
+            is_bomb: true,
+            seed: 2.2,
+        }];
+        let fiery_ring = [r3_sim::LightningRing {
+            position: Vec3::new(4.0, 2.0, 6.2),
+            start_radius: 0.55,
+            end_radius: 7.8,
+            age: 0.12,
+            duration: 0.50,
+            color: [1.0, 0.50, 0.12],
+            seed: 2.2,
+        }];
+        let (mut rsv, mut rsd) = (Vec::new(), Vec::new());
+        shockwave_domes(&rocket_sw, 52, &mut rsv, &mut rsd);
+        assert_eq!(rsd.len(), 1);
+        assert_eq!(rsv.len(), 1280 * 3);
+        let (mut rmv, mut rmd) = (Vec::new(), Vec::new());
+        teensie_magic(&[], &[], &fiery_ring, &[], &rocket_sw, 1.5, 88, &mut rmv, &mut rmd);
+        assert_eq!(rmd.len(), 1);
+        assert!(rmv.len() >= 1500, "Shock Rocket shockwave + fiery ring must emit dense 3D geometry");
+        assert!(
+            rmv.iter().all(|v| v.color[0] >= v.color[2]),
+            "Shock Rocket fiery blast ring & embers must stay warm amber/gold, never electric blue"
+        );
     }
 }

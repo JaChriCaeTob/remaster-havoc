@@ -809,6 +809,13 @@ impl World {
                     // `lept_15` player turret shots: crisp glowing 3D cyan-gold plasma bolts!
                     let heading = self.actors[me].sighting();
                     self.effects.emit_turret_bolt(pos, heading, mat);
+                } else if is_fist && kind == 10026 {
+                    // Shock Rocket powerup (`YAM_Poing.rule[4]` enemy/switch hit or wall/floor impact):
+                    // emit a full 3D refractive shockwave + dynamic HDR flash light + multi-lobe
+                    // volumetric fireballs + billowing smoke plumes (deduped across the twin calls),
+                    // while keeping the legacy 10026 sprites for Classic 2003 mode.
+                    self.effects.emit_rocket_explosion(pos);
+                    self.effects.launch(kind, pos, dir, mat, val);
                 } else if is_reflux && kind == 10999 && dir.length_squared() >= 1e-4 {
                     // `Knaar_60` `LAU_mRefluxPremier.rule[14]` scepter-to-hand lightning:
                     // render as 3D volumetric storm lightning (`2025`), not LockJaw chains.
@@ -817,11 +824,17 @@ impl World {
                     self.missing("Procedure", "LaunchAGO (other kinds)");
                 }
                 if is_fist && kind == 10999 && dir.length_squared() >= 1e-4 {
-                    let shocking = self.actors[me]
-                        .mind
-                        .as_ref()
-                        .and_then(|m| m.vars.get(8))
-                        .is_some_and(Value::truthy);
+                    let has_lockjaw = self
+                        .find_global()
+                        .and_then(|g| self.actors[g].mind.as_ref())
+                        .and_then(|m| m.vars.first())
+                        .is_some_and(|v| v.int() == 2);
+                    let shocking = has_lockjaw
+                        && self.actors[me]
+                            .mind
+                            .as_ref()
+                            .and_then(|m| m.vars.get(8))
+                            .is_some_and(Value::truthy);
                     if shocking {
                         self.effects.emit_lockjaw_lightning(pos, dir, val < 0.0);
                     }

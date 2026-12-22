@@ -4436,6 +4436,9 @@ fn menu_20_shock_rocket_ceiling_switch_and_boost() {
     let mut base_speed = 0.0f32;
     let mut boosted_speed = 0.0f32;
     let mut flight_ticks = 0u32;
+    let mut saw_rocket_shockwave = false;
+    let mut saw_rocket_fire = false;
+    let mut saw_rocket_smoke = false;
 
     for t in 0..420 {
         let in_rule6_now = rocket_id.is_some_and(|p| w.describe(p).contains("rule[6]"));
@@ -4506,7 +4509,28 @@ fn menu_20_shock_rocket_ceiling_switch_and_boost() {
                 }
             }
         }
+        if w.effects.shockwaves.iter().any(|s| s.is_bomb && s.end_radius >= 7.5 && s.light_intensity >= 3.5) {
+            saw_rocket_shockwave = true;
+        }
+        if w.effects.volumetric_fx.iter().any(|v| v.kind == r3_sim::VolumetricFxKind::BlastFireball) {
+            saw_rocket_fire = true;
+        }
+        if w.effects.volumetric_fx.iter().any(|v| v.kind == r3_sim::VolumetricFxKind::BlastSmoke) {
+            saw_rocket_smoke = true;
+        }
         if w.actors[sw].custom_bits & (1u64 << 32) != 0 {
+            for _ in 0..4 {
+                w.step(1.0 / 60.0);
+                if w.effects.shockwaves.iter().any(|s| s.is_bomb && s.end_radius >= 7.5 && s.light_intensity >= 3.5) {
+                    saw_rocket_shockwave = true;
+                }
+                if w.effects.volumetric_fx.iter().any(|v| v.kind == r3_sim::VolumetricFxKind::BlastFireball) {
+                    saw_rocket_fire = true;
+                }
+                if w.effects.volumetric_fx.iter().any(|v| v.kind == r3_sim::VolumetricFxKind::BlastSmoke) {
+                    saw_rocket_smoke = true;
+                }
+            }
             break;
         }
     }
@@ -4523,6 +4547,10 @@ fn menu_20_shock_rocket_ceiling_switch_and_boost() {
         rocket_id.map(|p| (w.describe(p), w.actors[p].position())),
         rocket_id.map(|p| w.actors[p].position().distance(sw_pos))
     );
+    assert!(saw_rocket_shockwave, "Shock Rocket detonation must emit a refractive ShockwaveBlast with dynamic light");
+    assert!(saw_rocket_fire, "Shock Rocket detonation must emit 3D volumetric BlastFireball");
+    assert!(saw_rocket_smoke, "Shock Rocket detonation must emit 3D volumetric BlastSmoke");
+    assert!(w.effects.beams.is_empty(), "Shock Rocket hit/detonation must not spawn electric lightning beams");
 }
 
 #[test]

@@ -593,7 +593,25 @@ impl World {
         match name {
             // --- Playback requests ---
             "SND_SendSoundRequest" | "SND_SendSoundRequestSemaphore" => {
-                self.sound.emit_play_with_rolloff(SoundCategory::Sound, arg_ev(0), Some(me), pos, rolloff_override);
+                let ev = arg_ev(0);
+                // Shock Rocket (`YAM_Poing.rule[4]`) mid-air timeout / enemy intercept
+                // detonates via `macro@fix:0x0f9048` (`sound(0x3f0012)`) without emitting
+                // `LaunchAGO(10026)`. Emit the full shockwave/fire/smoke blast here too
+                // (automatically deduplicated against `LaunchAGO(10026)` on direct hits,
+                // and skipped during `rule[6]` aiming if the suit merely expires).
+                if ev == 0x003f_0012 && self.actors[me].model.as_deref() == Some("YAM_Poing") {
+                    let in_flight = self.actors[me]
+                        .mind
+                        .as_ref()
+                        .and_then(|m| m.rule)
+                        .and_then(|r| self.ai.behavior_ref(r))
+                        .is_some_and(|b| !b.reflex && b.index == 4);
+                    if in_flight {
+                        let rpos = self.actors[me].position();
+                        self.effects.emit_rocket_explosion(rpos);
+                    }
+                }
+                self.sound.emit_play_with_rolloff(SoundCategory::Sound, ev, Some(me), pos, rolloff_override);
             }
             "SND_SendVoiceRequest"
             | "SND_SendVoiceRequestWithLipsChannel"
