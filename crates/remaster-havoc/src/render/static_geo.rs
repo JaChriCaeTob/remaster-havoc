@@ -139,21 +139,41 @@ impl HeightMap {
         }
 
         let mut raw = Vec::with_capacity(w * h);
-        let mut sum = 0.0f64;
         for px in bytes[..w * h * 4].chunks_exact(4) {
             let luma = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32) / 255.0;
             raw.push(luma);
-            sum += luma as f64;
         }
-        let mean = (sum / raw.len() as f64) as f32;
+        // Separable 3×3 binomial pre-filter `[0.25, 0.5, 0.25]` smooths 1-texel painted noise
+        // while preserving mortar seams, stone silhouettes, and symmetry across periodic tiles.
+        let mut horiz = vec![0.0f32; w * h];
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let xm = if x == 0 { w - 1 } else { x - 1 };
+                let xp = if x + 1 == w { 0 } else { x + 1 };
+                horiz[row + x] = 0.25 * raw[row + xm] + 0.5 * raw[row + x] + 0.25 * raw[row + xp];
+            }
+        }
+        let mut smooth = vec![0.0f32; w * h];
+        let mut sum = 0.0f64;
+        for y in 0..h {
+            let ym = if y == 0 { h - 1 } else { y - 1 };
+            let yp = if y + 1 == h { 0 } else { y + 1 };
+            for x in 0..w {
+                let v = 0.25 * horiz[ym * w + x] + 0.5 * horiz[y * w + x] + 0.25 * horiz[yp * w + x];
+                smooth[y * w + x] = v;
+                sum += v as f64;
+            }
+        }
+        let mean = (sum / smooth.len() as f64) as f32;
         let mut var = 0.0f64;
-        for &v in &raw {
+        for &v in &smooth {
             let d = (v - mean) as f64;
             var += d * d;
         }
-        let std_dev = ((var / raw.len() as f64).sqrt() as f32).max(0.08);
-        let inv_scale = 1.0 / (std_dev * 2.2);
-        let samples: Vec<f32> = raw.into_iter().map(|v| ((v - mean) * inv_scale).clamp(-1.0, 1.0)).collect();
+        let std_dev = ((var / smooth.len() as f64).sqrt() as f32).max(0.08);
+        let inv_scale = 1.0 / (std_dev * 2.15);
+        let samples: Vec<f32> = smooth.into_iter().map(|v| ((v - mean) * inv_scale).clamp(-1.0, 1.0)).collect();
         Some(Self { width: w, height: h, samples })
     }
 
@@ -334,7 +354,7 @@ fn disp_spec_for(mat: &MaterialData, tex_path: &str) -> DispSpec {
         || file.contains("snow")
         || file.contains("neige")
     {
-        return DispSpec { amplitude: 0.14, target_edge: 1.25, max_subdiv: 4, world_noise: 0.28 };
+        return DispSpec { amplitude: 0.16, target_edge: 1.05, max_subdiv: 5, world_noise: 0.24 };
     }
 
     if file.contains("pave")
@@ -354,7 +374,7 @@ fn disp_spec_for(mat: &MaterialData, tex_path: &str) -> DispSpec {
         || file.contains("tree")
         || file.contains("arbre")
     {
-        return DispSpec { amplitude: 0.095, target_edge: 1.45, max_subdiv: 3, world_noise: 0.18 };
+        return DispSpec { amplitude: 0.11, target_edge: 1.25, max_subdiv: 4, world_noise: 0.16 };
     }
 
     if mat.shell().is_some()
@@ -368,12 +388,12 @@ fn disp_spec_for(mat: &MaterialData, tex_path: &str) -> DispSpec {
         || file.contains("path")
         || file.contains("chemin")
     {
-        return DispSpec { amplitude: 0.055, target_edge: 1.8, max_subdiv: 2, world_noise: 0.22 };
+        return DispSpec { amplitude: 0.065, target_edge: 1.55, max_subdiv: 3, world_noise: 0.20 };
     }
 
     if let Some(sf) = mat.surface() {
         if sf.pom >= 0.022 {
-            return DispSpec { amplitude: 0.08, target_edge: 1.5, max_subdiv: 3, world_noise: 0.15 };
+            return DispSpec { amplitude: 0.10, target_edge: 1.30, max_subdiv: 4, world_noise: 0.15 };
         }
     }
 
@@ -1525,7 +1545,7 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
         }
 
         if any_displaced {
-            refresh_displaced_normals(&mut draw_out, 0.72);
+            refresh_displaced_normals(&mut draw_out, 0.78);
         }
 
         if any_changed && !draw_out.is_empty() {

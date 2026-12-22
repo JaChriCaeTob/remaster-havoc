@@ -916,14 +916,32 @@ fn shade_cobweb(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dl: DynamicLig
     return vec4<f32>(rgb * alpha, alpha);
 }
 
-// Steep Parallax Occlusion Mapping (distance-LOD 4..8 adaptive steps + linear
-// secant contact refinement + 1-tap self-shadowing + aligned parallax normal).
-// Only invoked on nearby opaque textured stone/brick/wood surfaces (< 24u), so
-// distant geometry and sky domes pay zero texture bandwidth.
+// Surface Relief (two selectable modes controlled by `camera.time.y`):
+//   1. `SurfaceRelief::Displacement` (`camera.time.y ≈ 1.0`):
+//      Combines load-time physical 3D vertex normal displacement (`static_geo.rs`)
+//      with a view-angle-invariant world-space central-difference normal map +
+//      directional mortar/cavity self-shadowing (zero UV shift, zero swimming).
+//   2. `SurfaceRelief::Parallax` (`camera.time.y ≈ 2.0`):
+//      World-space metric-tangent Steep POM with mid-plane zero-mean centering,
+//      offset limiting + grazing-angle & crease-edge fade, fixed 8-step march +
+//      3-step binary search refinement on a pre-smoothed height mip (zero step
+//      popping, zero stretched-UV sideways sliding), plus aligned central-difference
+//      world-space normal mapping and cavity self-shadowing.
 struct PomResult {
     albedo: vec4<f32>,
     normal: vec3<f32>,
     self_shadow: f32,
+};
+
+struct SurfaceMetricBasis {
+    valid: bool,
+    // Dual tangent vectors `∇_world u` and `∇_world v` (units: 1 / world_unit).
+    // Satisfies: `Δu = dot(w, grad_u)`, `Δv = dot(w, grad_v)` for any tangent vector `w`,
+    // and `∇_world h = grad_u * (∂h/∂u) + grad_v * (∂h/∂v)` even on stretched or skewed UVs.
+    grad_u: vec3<f32>,
+    grad_v: vec3<f32>,
+    pom_lod: f32,
+    tex_sz: vec2<f32>,
 };
 
 fn pom_height_lod(uv: vec2<f32>, lod: f32) -> f32 {
@@ -932,6 +950,134 @@ fn pom_height_lod(uv: vec2<f32>, lod: f32) -> f32 {
     return clamp((luma - 0.14) * 1.24, 0.0, 1.0);
 }
 
+fn build_surface_metric_basis(
+    n_geo: vec3<f32>,
+    dx: vec3<f32>,
+    dy: vec3<f32>,
+    duvx_raw: vec2<f32>,
+    duvy_raw: vec2<f32>,
+    duvx_grad: vec2<f32>,
+    duvy_grad: vec2<f32>,
+) -> SurfaceMetricBasis {
+    let det_uv = duvx_raw.x * duvy_raw.y - duvx_raw.y * duvx_raw.x;
+    if (abs(det_uv) < 1e-8) {
+        return SurfaceMetricBasis(false, vec3<f32>(0.0), vec3<f32>(0.0), 0.0, vec2<f32>(1.0));
+    }
+    let inv_det = 1.0 / det_uv;
+    // World-space Jacobian columns `T = ∂P/∂u`, `B = ∂P/∂v` projected onto tangent plane.
+    let t_raw = (dx * duvy_raw.y - dy * duvx_raw.y) * inv_det;
+    let b_raw = (dy * duvx_raw.x - dx * duvy_raw.x) * inv_det;
+    let t_ortho = t_raw - n_geo * dot(t_raw, n_geo);
+    let b_ortho = b_raw - n_geo * dot(b_raw, n_geo);
+    let g00 = dot(t_ortho, t_ortho);
+    let g01 = dot(t_ortho, b_ortho);
+    let g11 = dot(b_ortho, b_ortho);
+    let gdet = g00 * g11 - g01 * g01;
+    // Reject degenerate / nearly-collinear UV triangles so dual basis never blows up.
+    if (g00 < 1e-5 || g11 < 1e-5 || gdet < max(g00 * g11 * 0.02, 1e-7)) {
+        return SurfaceMetricBasis(false, vec3<f32>(0.0), vec3<f32>(0.0), 0.0, vec2<f32>(1.0));
+    }
+    let inv_gdet = 1.0 / gdet;
+    var grad_u = (t_ortho * g11 - b_ortho * g01) * inv_gdet;
+    var grad_v = (b_ortho * g00 - t_ortho * g01) * inv_gdet;
+    // Clamp max UV-per-world density (prevents spikes on tiny degenerate triangles).
+    let gu_len = length(grad_u);
+    let gv_len = length(grad_v);
+    if (gu_len > 3.5) {
+        grad_u *= 3.5 / gu_len;
+    }
+    if (gv_len > 3.5) {
+        grad_v *= 3.5 / gv_len;
+    }
+
+    let tex_sz = max(vec2<f32>(textureDimensions(tex0)), vec2<f32>(1.0));
+    let tx_dx = duvx_grad * tex_sz;
+    let tx_dy = duvy_grad * tex_sz;
+    let pom_lod = 0.5 * log2(max(max(dot(tx_dx, tx_dx), dot(tx_dy, tx_dy)), 1.0));
+    return SurfaceMetricBasis(true, grad_u, grad_v, pom_lod, tex_sz);
+}
+
+// 4-tap central-difference world-space normal map + view-invariant directional cavity shadow.
+fn eval_metric_normal_and_shadow(
+    uv_base: vec2<f32>,
+    n_geo: vec3<f32>,
+    key_dir: vec3<f32>,
+    basis: SurfaceMetricBasis,
+    world_depth: f32,
+    normal_fade: f32,
+    shadow_fade: f32,
+    normal_gain: f32,
+) -> vec4<f32> {
+    let n_lod = basis.pom_lod + 0.35;
+    let texel_uv = clamp(exp2(n_lod) / basis.tex_sz, vec2<f32>(0.0008), vec2<f32>(0.025));
+    let hu_p = pom_height_lod(uv_base + vec2<f32>(texel_uv.x, 0.0), n_lod);
+    let hu_m = pom_height_lod(uv_base - vec2<f32>(texel_uv.x, 0.0), n_lod);
+    let hv_p = pom_height_lod(uv_base + vec2<f32>(0.0, texel_uv.y), n_lod);
+    let hv_m = pom_height_lod(uv_base - vec2<f32>(0.0, texel_uv.y), n_lod);
+    let dh_du = (hu_p - hu_m) / (2.0 * texel_uv.x);
+    let dh_dv = (hv_p - hv_m) / (2.0 * texel_uv.y);
+
+    // Physical slope = world-space height gradient × relief amplitude (scale-invariant across UV densities).
+    let bump_h = clamp(world_depth * normal_gain, 0.022, 0.085);
+    let slope = (basis.grad_u * dh_du + basis.grad_v * dh_dv) * bump_h;
+    let slen = length(slope);
+    let clamped_slope = select(slope, slope * (0.90 / slen), slen > 0.90);
+    let n_out = normalize(n_geo - clamped_slope * normal_fade);
+
+    // 1-tap directional cavity self-shadowing along `key_dir` projected into UV space.
+    var self_shadow = 1.0;
+    if (shadow_fade > 0.01) {
+        let s_lod = basis.pom_lod + 0.85;
+        let h_center = pom_height_lod(uv_base, s_lod);
+        var l_shift = vec2<f32>(dot(key_dir, basis.grad_u), dot(key_dir, basis.grad_v)) * (world_depth * 0.55);
+        let l_len = length(l_shift);
+        if (l_len > 0.026) {
+            l_shift *= 0.026 / l_len;
+        }
+        let h_lit = pom_height_lod(uv_base + l_shift, s_lod);
+        self_shadow = 1.0 - clamp((h_lit - h_center - 0.05) * 1.45, 0.0, 0.34) * shadow_fade;
+    }
+    return vec4<f32>(n_out, self_shadow);
+}
+
+// Mode 1 (`SurfaceRelief::Displacement`): View-angle-invariant metric normal map +
+// cavity shadowing paired with load-time real 3D normal-displaced geometry (`static_geo.rs`).
+fn eval_surface_relief_normal(
+    uv0: vec2<f32>,
+    t0_raw: vec4<f32>,
+    n_geo: vec3<f32>,
+    key_dir: vec3<f32>,
+    dx: vec3<f32>,
+    dy: vec3<f32>,
+    duvx_raw: vec2<f32>,
+    duvy_raw: vec2<f32>,
+    duvx_grad: vec2<f32>,
+    duvy_grad: vec2<f32>,
+    depth: f32,
+    dist_eye: f32,
+) -> PomResult {
+    let world_fp = max(length(dx), length(dy));
+    let fp_aa = 1.0 - smoothstep(0.065, 0.28, world_fp);
+    let normal_fade = (1.0 - smoothstep(22.0, 42.0, dist_eye)) * fp_aa;
+    if (normal_fade <= 0.01) {
+        return PomResult(t0_raw, n_geo, 1.0);
+    }
+    let basis = build_surface_metric_basis(n_geo, dx, dy, duvx_raw, duvy_raw, duvx_grad, duvy_grad);
+    if (!basis.valid) {
+        return PomResult(t0_raw, n_geo, 1.0);
+    }
+    let world_depth = clamp(depth * 6.5, 0.04, 0.24);
+    let shadow_fade = (1.0 - smoothstep(18.0, 32.0, dist_eye)) * fp_aa;
+    let ns = eval_metric_normal_and_shadow(uv0, n_geo, key_dir, basis, world_depth, normal_fade, shadow_fade, 0.36);
+    return PomResult(t0_raw, ns.xyz, ns.w);
+}
+
+// Mode 2 (`SurfaceRelief::Parallax`): Stabilized world-space Steep POM.
+// Fixes all sources of view-angle swimming:
+// - Metric 2×2 tangent Jacobian keeps UV shift collinear with the 3D view ray even on stretched UVs
+// - Mid-plane centering (`uv0 + 0.5*shift -> uv0 - 0.5*shift`) pins average stone dead-still at `uv0`
+// - Offset-limited depth + smooth grazing-angle & crease-edge fade prevents shallow-angle sliding
+// - Fixed 8-step march + 3-step binary search on pre-smoothed mip eliminates discrete step popping
 fn eval_steep_pom(
     uv0: vec2<f32>,
     t0_raw: vec4<f32>,
@@ -940,54 +1086,65 @@ fn eval_steep_pom(
     key_dir: vec3<f32>,
     dx: vec3<f32>,
     dy: vec3<f32>,
-    duvx: vec2<f32>,
-    duvy: vec2<f32>,
+    duvx_raw: vec2<f32>,
+    duvy_raw: vec2<f32>,
+    duvx_grad: vec2<f32>,
+    duvy_grad: vec2<f32>,
     depth: f32,
     dist_eye: f32,
+    n_edge: f32,
 ) -> PomResult {
-    let fade = 1.0 - smoothstep(14.0, 24.0, dist_eye);
-    let det_uv = duvx.x * duvy.y - duvx.y * duvy.x;
-    if (fade <= 0.01 || abs(det_uv) < 1e-8) {
+    let world_fp = max(length(dx), length(dy));
+    let fp_aa = 1.0 - smoothstep(0.065, 0.28, world_fp);
+    let normal_fade = (1.0 - smoothstep(22.0, 42.0, dist_eye)) * fp_aa;
+    if (normal_fade <= 0.01) {
         return PomResult(t0_raw, n_geo, 1.0);
     }
-    let inv_det = 1.0 / det_uv;
-    let t_raw = (dx * duvy.y - dy * duvx.y) * inv_det;
-    let b_raw = (dy * duvx.x - dx * duvy.x) * inv_det;
-    let t_ortho = t_raw - n_geo * dot(t_raw, n_geo);
-    let b_ortho = b_raw - n_geo * dot(b_raw, n_geo);
-    let t_len = length(t_ortho);
-    let b_len = length(b_ortho);
-    if (t_len < 1e-5 || b_len < 1e-5) {
+    let basis = build_surface_metric_basis(n_geo, dx, dy, duvx_raw, duvy_raw, duvx_grad, duvy_grad);
+    if (!basis.valid) {
         return PomResult(t0_raw, n_geo, 1.0);
     }
-    let t_dir = t_ortho / t_len;
-    let b_dir = b_ortho / b_len;
+    let world_depth = clamp(depth * 6.5, 0.04, 0.24);
+    let dist_fade = (1.0 - smoothstep(18.0, 32.0, dist_eye)) * fp_aa;
+    let ndv = clamp(dot(view, n_geo), 0.0, 1.0);
+    // Smooth grazing-angle & crease-edge taper prevents swimming along shallow walls & bevel seams.
+    let angle_fade = smoothstep(0.24, 0.64, ndv);
+    let crease_fade = 1.0 - smoothstep(0.08, 0.28, n_edge);
+    let pom_fade = dist_fade * angle_fade * crease_fade;
 
-    // Single isotropic mip LOD for height search & finite-difference bump taps
-    // (avoids 11× 16-aniso `textureSampleGrad` calls; final albedo stays full aniso).
-    let tex_sz = vec2<f32>(textureDimensions(tex0));
-    let tx_dx = duvx * tex_sz;
-    let tx_dy = duvy * tex_sz;
-    let pom_lod = 0.5 * log2(max(max(dot(tx_dx, tx_dx), dot(tx_dy, tx_dy)), 1.0));
+    if (pom_fade <= 0.01) {
+        let ns = eval_metric_normal_and_shadow(uv0, n_geo, key_dir, basis, world_depth, normal_fade, dist_fade, 0.34);
+        return PomResult(t0_raw, ns.xyz, ns.w);
+    }
 
-    let ndv = clamp(abs(dot(view, n_geo)), 0.0, 1.0);
-    let vz = max(ndv, 0.42);
-    let eff_depth = depth * fade;
-    let total_shift = vec2<f32>(dot(view, t_dir), dot(view, b_dir)) * (eff_depth / vz);
-    // Adaptive step count: 3 taps straight-on, 6 taps at grazing angles (secant-refined).
-    let steps = u32(round(mix(6.0, 3.0, ndv)));
+    // Exact world-to-UV projection with offset limiting (no `1 / ndv` blowup at shallow angles).
+    let vz = mix(max(ndv, 0.66), 1.0, 0.42);
+    let eff_world_depth = world_depth * pom_fade;
+    var total_shift = vec2<f32>(dot(view, basis.grad_u), dot(view, basis.grad_v)) * (eff_world_depth / vz);
+    let max_uv_shift = min(depth * 0.85, 0.026) * pom_fade;
+    let shift_len = length(total_shift);
+    if (shift_len > max_uv_shift && shift_len > 1e-6) {
+        total_shift *= max_uv_shift / shift_len;
+    }
+
+    // Pre-smoothed height mip suppresses 1-texel specular speckles from causing ray-miss jitter.
+    let search_lod = basis.pom_lod + 1.0;
+    let steps = 8u;
     let layer_step = 1.0 / f32(steps);
     let delta_uv = total_shift * layer_step;
 
-    var cur_uv = uv0;
+    // Mid-plane centered march: layer 1.0 (+0.5*shift) down to layer 0.0 (-0.5*shift)
+    // so average height `0.5` remains pinned at `uv0` across all viewing angles.
+    var cur_uv = uv0 + total_shift * 0.5;
     var cur_layer = 1.0;
-    var cur_h = clamp((dot(t0_raw.rgb, vec3<f32>(0.299, 0.587, 0.114)) - 0.14) * 1.24, 0.0, 1.0);
+    var cur_h = pom_height_lod(cur_uv, search_lod);
     var prev_uv = cur_uv;
     var prev_layer = cur_layer;
     var prev_h = cur_h;
+    var hit_step = 0u;
 
-    for (var i = 0u; i < 6u; i++) {
-        if (i >= steps || cur_h >= cur_layer) {
+    for (var i = 0u; i < 8u; i++) {
+        if (cur_h >= cur_layer) {
             break;
         }
         prev_uv = cur_uv;
@@ -995,31 +1152,42 @@ fn eval_steep_pom(
         prev_h = cur_h;
         cur_uv -= delta_uv;
         cur_layer -= layer_step;
-        cur_h = pom_height_lod(cur_uv, pom_lod);
+        cur_h = pom_height_lod(cur_uv, search_lod);
+        hit_step = i + 1u;
     }
-    // Secant refinement removes discrete layer stepping completely.
-    let after = max(cur_h - cur_layer, 0.0);
-    let before = max(prev_layer - prev_h, 0.0);
-    let w = after / max(after + before, 1e-5);
-    let uv_pom = mix(cur_uv, prev_uv, w);
 
-    let albedo = textureSampleGrad(tex0, samp0, uv_pom, duvx, duvy);
-    let h_pom = clamp((dot(albedo.rgb, vec3<f32>(0.299, 0.587, 0.114)) - 0.14) * 1.24, 0.0, 1.0);
+    var uv_pom = cur_uv;
+    if (hit_step > 0u) {
+        // 3-step binary search bisection + final secant refinement (64 effective layers, zero stair-stepping).
+        var lo_uv = prev_uv;
+        var hi_uv = cur_uv;
+        var lo_layer = prev_layer;
+        var hi_layer = cur_layer;
+        var lo_h = prev_h;
+        var hi_h = cur_h;
+        for (var b = 0u; b < 3u; b++) {
+            let mid_uv = 0.5 * (lo_uv + hi_uv);
+            let mid_layer = 0.5 * (lo_layer + hi_layer);
+            let mid_h = pom_height_lod(mid_uv, search_lod);
+            if (mid_h >= mid_layer) {
+                hi_uv = mid_uv;
+                hi_layer = mid_layer;
+                hi_h = mid_h;
+            } else {
+                lo_uv = mid_uv;
+                lo_layer = mid_layer;
+                lo_h = mid_h;
+            }
+        }
+        let after = max(hi_h - hi_layer, 0.0);
+        let before = max(lo_layer - lo_h, 0.0);
+        let w = after / max(after + before, 1e-5);
+        uv_pom = mix(hi_uv, lo_uv, w);
+    }
 
-    // 1-tap directional POM self-shadowing inside deep mortar seams & carvings.
-    let l_shift = vec2<f32>(dot(key_dir, t_dir), dot(key_dir, b_dir)) * (eff_depth * 0.60);
-    let h_lit = pom_height_lod(uv_pom + l_shift, pom_lod);
-    let self_shadow = 1.0 - clamp((h_lit - h_pom - 0.06) * 1.45, 0.0, 0.36) * fade;
-
-    // 2-tap aligned finite-difference bump normal at the parallax-displaced UV.
-    let eps = max(max(length(duvx), length(duvy)) * 1.15, 0.0022);
-    let hu = pom_height_lod(uv_pom + vec2<f32>(eps, 0.0), pom_lod) - h_pom;
-    let hv = pom_height_lod(uv_pom + vec2<f32>(0.0, eps), pom_lod) - h_pom;
-    let grad = t_dir * hu + b_dir * hv;
-    let glen = length(grad);
-    let clamped = select(grad, grad * (0.95 / glen), glen > 0.95);
-    let n_pom = normalize(n_geo - clamped * (0.55 * fade));
-    return PomResult(albedo, n_pom, self_shadow);
+    let albedo = textureSampleGrad(tex0, samp0, uv_pom, duvx_grad, duvy_grad);
+    let ns = eval_metric_normal_and_shadow(uv_pom, n_geo, key_dir, basis, world_depth, normal_fade, dist_fade, 0.34);
+    return PomResult(albedo, ns.xyz, ns.w);
 }
 
 // Dual-layer animated Voronoi/interference caustics projected onto submerged
@@ -1656,8 +1824,10 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
     let grad_scale = exp2(mip_bias);
     let dx = dpdx(in.world);
     let dy = dpdy(in.world);
-    let duvx = dpdx(in.uv0) * grad_scale;
-    let duvy = dpdy(in.uv0) * grad_scale;
+    let duvx_raw = dpdx(in.uv0);
+    let duvy_raw = dpdy(in.uv0);
+    let duvx = duvx_raw * grad_scale;
+    let duvy = duvy_raw * grad_scale;
     let t0_raw = textureSampleBias(tex0, samp0, in.uv0, mip_bias);
     // Gate layer-1 texture fetch under uniform `material.params.x > 1u` (skips tex1 on ~85% of draws
     // and eliminates the duplicate moss-detection sample later in `shade_fragment`).
@@ -1800,12 +1970,20 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
     let mat_sparkle = select(0.0, material.offset.z, modern && !is_character && !is_additive && !is_cobweb);
     let sss_tint = material.water2.yzw;
 
-    // Steep POM on nearby high-relief opaque surfaces; cheap Mikkelsen bump elsewhere.
+    // Surface relief on nearby opaque stone/brick/wood surfaces:
+    // - `camera.time.y ≈ 1.0` (`SurfaceRelief::Displacement`): real 3D displaced geometry + view-invariant metric normal & cavity shadow
+    // - `camera.time.y ≈ 2.0` (`SurfaceRelief::Parallax`): stabilized world-space mid-plane-centered Steep POM
+    let use_parallax = camera.time.y > 1.5;
     var t0_eff = t0_raw;
     var pom_shadow = 1.0;
     var n = n_geo;
-    if (pom_depth > 0.001 && dist_eye < 24.0) {
-        let pom = eval_steep_pom(in.uv0, t0_raw, n_geo, view, key_dir, dx, dy, duvx, duvy, pom_depth, dist_eye);
+    if (pom_depth > 0.001 && dist_eye < 42.0) {
+        var pom: PomResult;
+        if (use_parallax) {
+            pom = eval_steep_pom(in.uv0, t0_raw, n_geo, view, key_dir, dx, dy, duvx_raw, duvy_raw, duvx, duvy, pom_depth, dist_eye, n_edge);
+        } else {
+            pom = eval_surface_relief_normal(in.uv0, t0_raw, n_geo, key_dir, dx, dy, duvx_raw, duvy_raw, duvx, duvy, pom_depth, dist_eye);
+        }
         t0_eff = pom.albedo;
         n = pom.normal;
         pom_shadow = pom.self_shadow;

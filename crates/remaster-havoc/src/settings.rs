@@ -124,6 +124,9 @@ pub struct Display {
     /// Modern looks for the materials listed in `materials.toml` (water, plants and cloth in the wind);
     /// off draws every material as the original did.
     pub modern_materials: bool,
+    /// How modern opaque stone/brick/wood surfaces render 3D depth relief:
+    /// physical 3D vertex displacement + normal shading, or stabilized Parallax Occlusion Mapping.
+    pub surface_relief: SurfaceRelief,
     /// Small ripples now and then on modern water, as from insects or drips.
     pub ambient_ripples: bool,
     /// Characters cast shadows on the level.
@@ -234,6 +237,27 @@ impl DlssMode {
     }
 }
 
+/// How modern opaque stone, brick, rock, and wood surfaces render 3D relief.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceRelief {
+    /// Real 3D vertex normal displacement + view-invariant world-space normal/cavity shading (zero angle swimming).
+    #[default]
+    Displacement,
+    /// World-space stabilized Parallax Occlusion Mapping (mid-plane centered, offset-limited, binary-refined).
+    Parallax,
+}
+
+impl SurfaceRelief {
+    pub fn from_cli(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "displacement" | "disp" | "3d" | "normal" => Some(Self::Displacement),
+            "parallax" | "pom" => Some(Self::Parallax),
+            _ => None,
+        }
+    }
+}
+
 /// How many lights cast shadows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -306,6 +330,7 @@ impl Default for Display {
             ui_scale: 1.0,
             classic_graphics: false,
             modern_materials: true,
+            surface_relief: SurfaceRelief::default(),
             ambient_ripples: true,
             character_shadows: true,
             dynamic_lights: true,
@@ -442,5 +467,15 @@ mod tests {
         assert_eq!(s.audio.sfx, 1.0);
         assert_eq!(s.controller.camera_sensitivity, 0.4);
         assert_eq!(s.controller.deadzone, 0.15);
+    }
+
+    #[test]
+    fn surface_relief_modes_parse_and_default_to_displacement() {
+        assert_eq!(Display::default().surface_relief, SurfaceRelief::Displacement);
+        assert_eq!(SurfaceRelief::from_cli("displacement"), Some(SurfaceRelief::Displacement));
+        assert_eq!(SurfaceRelief::from_cli("3d"), Some(SurfaceRelief::Displacement));
+        assert_eq!(SurfaceRelief::from_cli("parallax"), Some(SurfaceRelief::Parallax));
+        assert_eq!(SurfaceRelief::from_cli("pom"), Some(SurfaceRelief::Parallax));
+        assert_eq!(SurfaceRelief::from_cli("invalid"), None);
     }
 }

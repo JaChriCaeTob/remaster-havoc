@@ -33,7 +33,7 @@ use crate::render::water::WaterInput;
 use crate::render::lighting::Lighting;
 use crate::render::lights::LevelLights;
 use crate::render::wind::{self, Wind, WindUniform};
-use crate::settings::{AudioSettings, Display, DlssMode, Language, LightShadows, Settings};
+use crate::settings::{AudioSettings, Display, DlssMode, Language, LightShadows, Settings, SurfaceRelief};
 use crate::play::{Keys, Play};
 use crate::water_activity::WaterActivity;
 use crate::render::characters::CharacterSceneData;
@@ -2394,6 +2394,24 @@ impl LevelView {
                                             pause_setting_row(ui, row_w, "Remastered materials", "Refractive water, swaying foliage, cloth & PBR.", |ui| {
                                                 toggle(ui, &mut settings.display.modern_materials);
                                             });
+                                            if settings.display.modern_materials {
+                                                pause_setting_row(
+                                                    ui,
+                                                    row_w,
+                                                    "Surface relief",
+                                                    "Real 3D normal displacement or stabilized parallax depth.",
+                                                    |ui| {
+                                                        segmented(
+                                                            ui,
+                                                            &mut settings.display.surface_relief,
+                                                            &[
+                                                                ("3D Displacement", SurfaceRelief::Displacement),
+                                                                ("Parallax", SurfaceRelief::Parallax),
+                                                            ],
+                                                        );
+                                                    },
+                                                );
+                                            }
                                             pause_setting_row(ui, row_w, "Character shadows", "Soft dynamic shadows cast by characters.", |ui| {
                                                 toggle(ui, &mut settings.display.character_shadows);
                                             });

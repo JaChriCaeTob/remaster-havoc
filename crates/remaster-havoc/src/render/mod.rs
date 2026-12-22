@@ -46,7 +46,7 @@ use std::collections::HashMap;
 use egui_wgpu::wgpu;
 use r3_data::level::geometry::Wrap;
 
-use crate::settings::DlssMode;
+use crate::settings::{DlssMode, SurfaceRelief};
 
 pub use camera::FlyCamera;
 pub use level::{LevelScene, LevelSceneData, UpdateProfile};
@@ -375,6 +375,7 @@ pub struct Renderer {
     tessellator: tessellate::Tessellator,
     dlss: dlss::DlssPass,
     dlss_mode: DlssMode,
+    surface_relief: SurfaceRelief,
     post: post::PostPass,
     targets: Option<Targets>,
     targets_gen: u64,
@@ -504,6 +505,7 @@ impl Renderer {
             tessellator,
             dlss,
             dlss_mode: DlssMode::Off,
+            surface_relief: SurfaceRelief::default(),
             post,
             targets: None,
             targets_gen: 0,
@@ -558,6 +560,10 @@ impl Renderer {
             self.dlss_mode = mode;
             self.dlss.request_reset();
         }
+    }
+
+    pub fn set_surface_relief(&mut self, relief: SurfaceRelief) {
+        self.surface_relief = relief;
     }
 
     /// Returns the currently active DLSS mode (or `None` when off, unavailable, or in Classic 2003 mode).
@@ -780,7 +786,14 @@ impl Renderer {
         let main_frustum = camera::Frustum::from_view_proj(unjittered_vp);
         let has_vis = scene.visible_sectors_into(eye, &mut self.vis_sectors);
         let vis_opt = has_vis.then_some(&self.vis_sectors);
-        cam.time[1] = if scene.modern() { 1.0 } else { 0.0 };
+        cam.time[1] = if !scene.modern() {
+            0.0
+        } else {
+            match self.surface_relief {
+                SurfaceRelief::Displacement => 1.0,
+                SurfaceRelief::Parallax => 2.0,
+            }
+        };
         cam.eye[3] = mip_bias;
         let mut underwater = false;
         cam.water_boxes = [[0.0; 4]; 4];

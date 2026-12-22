@@ -243,6 +243,13 @@ impl App {
                         log::warn!("--dlss wants off|dlaa|quality|balanced|performance|ultra");
                     }
                 }
+                "--relief" => {
+                    if let Some(m) = args.next().as_deref().and_then(settings::SurfaceRelief::from_cli) {
+                        settings.display.surface_relief = m;
+                    } else {
+                        log::warn!("--relief wants displacement|parallax");
+                    }
+                }
                 "--fps" => settings.display.show_fps = true,
                 "--no-fps" => settings.display.show_fps = false,
                 "--era-transition" => {
@@ -278,6 +285,7 @@ impl App {
         }
         r.egui.set_zoom_factor(self.settings.display.ui_scale);
         r.renderer.set_dlss_mode(self.settings.display.dlss);
+        r.renderer.set_surface_relief(self.settings.display.surface_relief);
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
@@ -350,6 +358,7 @@ impl App {
             }
             r.egui.set_zoom_factor(self.settings.display.ui_scale);
             r.renderer.set_dlss_mode(self.settings.display.dlss);
+            r.renderer.set_surface_relief(self.settings.display.surface_relief);
             if let Some(view) = &mut self.view {
                 let want_modern = self.settings.display.effective_modern();
                 let was_modern = view.scene().map(|s| s.modern());
@@ -711,6 +720,7 @@ impl ApplicationHandler for App {
         let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, gpu.config.format, egui_wgpu::RendererOptions::default());
         let mut renderer = render::Renderer::new(&gpu.device, gpu.config.format);
         renderer.set_dlss_mode(self.settings.display.dlss);
+        renderer.set_surface_relief(self.settings.display.surface_relief);
         self.running = Some(Running { renderer, egui_renderer, egui_input, egui, gpu, window });
     }
 
@@ -769,6 +779,14 @@ fn main() {
     if let Some(pos) = raw_args.iter().position(|a| a == "--export-meshes") {
         let target = raw_args.get(pos + 1).map(String::as_str).unwrap_or("all");
         let mut settings = Settings::load();
+        if let Some(relief) = raw_args
+            .iter()
+            .position(|a| a == "--relief")
+            .and_then(|i| raw_args.get(i + 1))
+            .and_then(|s| settings::SurfaceRelief::from_cli(s))
+        {
+            settings.display.surface_relief = relief;
+        }
         if settings.game_dir.is_none() {
             settings.game_dir = r3_data::install::guess();
         }
@@ -840,6 +858,14 @@ fn main() {
             .and_then(|s| s.parse::<f32>().ok())
             .map(|t| t.clamp(0.0, 1.0));
         let mut settings = Settings::load();
+        if let Some(relief) = raw_args
+            .iter()
+            .position(|a| a == "--relief")
+            .and_then(|i| raw_args.get(i + 1))
+            .and_then(|s| settings::SurfaceRelief::from_cli(s))
+        {
+            settings.display.surface_relief = relief;
+        }
         if settings.game_dir.is_none() {
             settings.game_dir = r3_data::install::guess();
         }

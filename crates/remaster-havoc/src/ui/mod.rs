@@ -17,7 +17,7 @@ use crate::data::GameData;
 use crate::fonts::{Role, Source};
 use crate::gamepad::{ControllerKind, GamepadFrame};
 use crate::save::{self, SaveBank, SLOT_COUNT};
-use crate::settings::{DlssMode, LightShadows, Settings};
+use crate::settings::{DlssMode, LightShadows, Settings, SurfaceRelief};
 
 /// Things the menu asks the application to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -938,6 +938,24 @@ impl Menu {
                                     toggle(ui, &mut settings.display.modern_materials);
                                 },
                             );
+                            if settings.display.modern_materials {
+                                setting(
+                                    ui,
+                                    row_w,
+                                    "Surface relief",
+                                    "Real 3D normal displacement (rock-solid) or stabilized parallax depth.",
+                                    |ui| {
+                                        segmented(
+                                            ui,
+                                            &mut settings.display.surface_relief,
+                                            &[
+                                                ("3D Displacement", SurfaceRelief::Displacement),
+                                                ("Parallax", SurfaceRelief::Parallax),
+                                            ],
+                                        );
+                                    },
+                                );
+                            }
                             setting(ui, row_w, "Character shadows", "Soft real-time shadows cast by characters.", |ui| {
                                 toggle(ui, &mut settings.display.character_shadows);
                             });
