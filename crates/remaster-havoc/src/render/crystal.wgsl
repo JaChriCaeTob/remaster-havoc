@@ -624,12 +624,15 @@ fn shade_bubble(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) 
     let spec_strength = material.crystal.w;
 
     // Subtle organic swirling soap-film thickness across the sphere surface
+    let world_freq = select(1.0, material.water2.z, material.water2.z > 0.001);
+    let is_boss_dome = world_freq < 0.5;
+    let wp = in.world * world_freq;
     let swirl_speed = select(1.0, 1.65, is_arcane);
     let swirl_a = sin(normal.x * 4.2 + normal.z * 3.1 + t * 1.15 * swirl_speed) * cos(normal.y * 3.7 - t * 0.85 * swirl_speed);
     let swirl_b = sin((normal.x - normal.y) * 6.5 - normal.z * 4.8 + t * 1.65 * swirl_speed) * 0.55;
-    let swirl_c = cos(in.world.x * 1.3 + in.world.y * 1.1 - in.world.z * 1.7 + t * 0.95 * swirl_speed) * 0.45;
+    let swirl_c = cos(wp.x * 1.3 + wp.y * 1.1 - wp.z * 1.7 + t * 0.95 * swirl_speed) * 0.45;
     // Arcane shields add flowing vertical energy waves across the thin-film thickness
-    let arcane_wave = select(0.0, sin(in.world.z * 4.6 - t * 4.2 + swirl_a * 2.2) * 70.0, is_arcane);
+    let arcane_wave = select(0.0, sin(wp.z * 4.6 - t * 4.2 + swirl_a * 2.2) * 70.0, is_arcane);
     let film_nm = 420.0 + (swirl_a * 165.0 + swirl_b * 95.0 + swirl_c * 75.0) + arcane_wave;
 
     // Real thin-film optical path difference: 2 * n_film * d * cos(theta_t)
@@ -682,9 +685,21 @@ fn shade_bubble(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) 
     let center_tint = mix(vec3<f32>(1.0), plum_tint, 0.14 + 0.40 * rim);
     let transmitted = refracted_bg * center_tint;
     let film_refl = (env_refl * 0.78 + vec3<f32>(0.10, 0.13, 0.18)) * mix(vec3<f32>(0.92, 0.96, 1.0), oil_film * 1.48, clamp(irid_strength * 0.76, 0.0, 1.0));
-    let arcane_pulse = select(0.0, (0.5 + 0.5 * sin(in.world.z * 6.0 - t * 5.0)) * 0.28, is_arcane);
-    let rim_accent = select(vec3<f32>(0.26, 0.14, 0.38) * 0.22, vec3<f32>(0.55, 0.24, 0.92) * (0.42 + arcane_pulse), is_arcane);
-    let rim_glow = oil_film * pow(1.0 - ndv, 2.55) * (0.62 * irid_strength) + rim_accent * rim;
+    let arcane_pulse = select(0.0, (0.5 + 0.5 * sin(wp.z * 6.0 - t * 5.0)) * 0.28, is_arcane);
+    let impact_flash = max(in.color.a - 1.0, 0.0);
+    let rim_accent = select(vec3<f32>(0.26, 0.14, 0.38) * 0.22, vec3<f32>(0.55, 0.24, 0.92) * (0.42 + arcane_pulse + impact_flash * 1.35), is_arcane);
+    let rim_glow = oil_film * pow(1.0 - ndv, 2.55) * (0.62 * irid_strength * (1.0 + impact_flash * 0.95)) + rim_accent * rim;
+
+    // On Reflux's giant 25u boss repel dome, illuminate a crisp shimmering ground-contact
+    // perimeter ring where the bubble meets the arena floor (`base_z = in.uv1.x`) so the
+    // exact 25u repel boundary is unmistakable from the aerial bombing camera.
+    var floor_ring = vec3<f32>(0.0);
+    if (is_boss_dome) {
+        let dz_floor = abs(in.world.z - in.uv1.x);
+        let contact = exp(-dz_floor * dz_floor * 0.38);
+        let shimmer = 0.72 + 0.28 * sin(atan2(normal.y, normal.x) * 14.0 - t * 3.8);
+        floor_ring = mix(oil_film, vec3<f32>(0.82, 0.62, 1.0), 0.35) * contact * shimmer * (0.95 + impact_flash * 1.65);
+    }
 
     // Dual crisp wet-glass specular glints (tight upper-right key + cool lower-left bounce)
     let key_dir = normalize(view + pass_data.view_up.xyz * 0.62 + pass_data.view_right.xyz * 0.44);
@@ -696,7 +711,9 @@ fn shade_bubble(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) 
     let spec_col = mix(vec3<f32>(1.0), oil_film, 0.22);
     let specular = spec_col * (spec_sharp + spec_fill) * spec_strength;
 
-    var rgb = mix(transmitted, film_refl, clamp(fresnel * 0.68 + 0.05, 0.0, 0.84)) + rim_glow + specular;
+    let refl_scale = select(0.68, 0.44, is_boss_dome);
+    let impact_sheen = vec3<f32>(0.85, 0.70, 1.0) * (impact_flash * (0.18 + 0.75 * rim));
+    var rgb = mix(transmitted, film_refl, clamp(fresnel * refl_scale + 0.04, 0.0, 0.84)) + rim_glow + floor_ring + impact_sheen + specular;
     rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
     return vec4<f32>(rgb, 1.0);
 }
@@ -1065,6 +1082,242 @@ fn shade_diamond_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_geo: vec3<f3
     return vec4<f32>(rgb, 1.0);
 }
 
+// Mode 6 (`material.water2.x >= 5.5 && < 6.5`) — Expanding 3D Refractive Blast Shockwave:
+// - Strong radial screen-space optical blast lensing + chromatic RGB dispersion along
+//   the expanding spherical Mach shell (`scene_bg` refracts arena, snipers, Reflux & fireballs)
+// - Animated thermal-wake turbulence & secondary trailing pressure ripple
+// - Blazing incandescent HDR shock crest + scorching ground-contact Mach ring (triggers bloom)
+// - Dissolves seamlessly into pure unrefracted `scene_bg` as `in.color.a -> 0`
+fn shade_shockwave(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
+    let t = camera.time.x;
+    let prog = clamp(in.uv0.x, 0.0, 1.0);
+    let fade = clamp(in.color.a, 0.0, 1.0);
+    let tint = in.color.rgb;
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let raw_bg = textureSampleLevel(scene_bg, linear_clamp, screen_uv, 0.0).rgb;
+    if (fade <= 0.002) {
+        return vec4<f32>(raw_bg, 1.0);
+    }
+
+    let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
+    let crest = pow(1.0 - ndv, 1.85);
+    let razor = pow(1.0 - ndv, 4.2);
+    // Secondary concentric pressure harmonic racing behind the primary shock front
+    let ripple_wave = 0.5 + 0.5 * sin(ndv * 16.0 - prog * 18.0 + sin(in.world.x * 0.35 + in.world.y * 0.35) * 1.4);
+    let turb_a = sin(in.world.x * 0.65 - in.world.y * 0.55 + t * 11.0);
+    let turb_b = cos(in.world.y * 0.70 + in.world.z * 0.85 - t * 9.5);
+
+    // Screen-space radial blast-wave lensing with strong chromatic RGB dispersion
+    let refr_dir = refract(-view, n_smooth, 1.0 / 1.38);
+    let bend = refr_dir + view;
+    let bend_screen = vec2<f32>(
+        dot(bend, pass_data.view_right.xyz),
+        -dot(bend, pass_data.view_up.xyz),
+    );
+    let turb_offset = vec2<f32>(turb_a, turb_b) * (0.0038 * (1.0 - prog * 0.45));
+    let strength = max(material.crystal.x, 0.4) * fade;
+    let dist_scale = clamp(0.22 / clamp(dist * 0.055, 0.55, 4.2), 0.018, 0.115);
+    let wave_profile = (0.35 + 1.45 * crest + 0.35 * ripple_wave * (1.0 - crest)) * strength;
+    let offset = bend_screen * dist_scale * wave_profile + turb_offset * strength;
+    let disp = clamp(material.crystal.y, 0.1, 1.0) * (0.55 + 0.65 * crest);
+
+    let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let refracted_bg = vec3<f32>(
+        textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0).r,
+        textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0).g,
+        textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
+    );
+
+    // Scorching Mach stem ring hugging the arena stone floor (`base_z = in.uv1.x`)
+    let dz_floor = abs(in.world.z - in.uv1.x);
+    let ground_stem = exp(-dz_floor * dz_floor * 0.32) * (0.55 + 0.45 * (1.0 - prog));
+
+    // Incandescent HDR shock-crest glow + subtle iridescent ionization fringe (triggers HDR bloom)
+    let hot_core = mix(vec3<f32>(1.0, 0.96, 0.84), tint, 0.35);
+    let prism_fringe = bubble_iridescence(520.0 + (1.0 - ndv) * 440.0 + turb_a * 80.0);
+    let flash_boost = 1.0 + 1.35 * pow(1.0 - prog, 2.2);
+    let crest_glow = (tint * (crest * 1.15 + ripple_wave * 0.22 * (1.0 - prog))
+        + hot_core * (razor * 2.15 + ground_stem * 1.45)
+        + prism_fringe * (razor * 0.55)) * fade * flash_boost;
+
+    let lens_mask = clamp(fade * (0.38 + 0.62 * crest + ground_stem * 0.42), 0.0, 1.0);
+    let body = refracted_bg * mix(vec3<f32>(1.0), mix(vec3<f32>(1.0), tint, 0.28), crest * fade);
+    var rgb = mix(raw_bg, body, lens_mask) + crest_glow;
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * lens_mask);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// Helper: crisp 2D hexagonal forcefield grid returning `x = distance to nearest hex edge`,
+// `y = cell hash (0..1)` for arcane magic-wall shielding.
+fn hex_wall(p: vec2<f32>) -> vec2<f32> {
+    let s = vec2<f32>(1.0, 1.7320508);
+    let h = s * 0.5;
+    let a = p - s * floor(p / s) - h;
+    let b = (p - h) - s * floor((p - h) / s) - h;
+    let gv = select(b, a, dot(a, a) < dot(b, b));
+    let id = p - gv;
+    let ag = abs(gv);
+    let edge = 0.5 - max(dot(ag, normalize(s)), ag.x);
+    let hash = fract(sin(dot(floor(id * 2.0), vec2<f32>(127.1, 311.7))) * 43758.5453);
+    return vec2<f32>(max(edge, 0.0), hash);
+}
+
+// Mode 7 (`material.water2.x >= 6.5`) — Reflux's Multi-Color Glowing Arcane Magic-Wall Shield:
+// Replaces the flat low-res concentric ring shields (`charact/shield.gf` in `Tower_40`,
+// `charact/shield_l15.gf` in `lept_15`, `sfx/shlid.gf` in `knaar_*`) and golden barrier
+// curtains (`knagrott/kna_bouclier.gf`) with a refractive hexagonal magic wall, distinct
+// vivid HDR colors per concentric ring, sharpened incandescent Leptys runes, and bloom glow.
+fn shade_rune_shield(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
+    let t = camera.time.x;
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let raw_bg = textureSampleLevel(scene_bg, linear_clamp, screen_uv, 0.0).rgb;
+    let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
+    let is_curtain = material.water2.y > 0.5;
+
+    // Distinct HDR color palette per ring (0=Violet core, 1=Cyan inner, 2=Magenta mid, 3=Gold outer)
+    var ring_id = 0;
+    var r_norm = 0.5;
+    var angle = in.uv0.x * 6.2831853;
+    var disc_mask = 1.0;
+
+    if (is_curtain) {
+        ring_id = 3;
+        r_norm = clamp(in.uv0.y, 0.0, 1.0);
+        // `kna_bouclier.gf` has a pitch-black top (`uv0.y = 0`) and blazing golden floor anchor (`uv0.y = 1`).
+        disc_mask = smoothstep(0.04, 0.32, in.uv0.y);
+    } else if (material.water2.z < 0.5 && in.uv1.y >= -0.25) {
+        // Bone-tagged 4-ring Reflux shield (`charact/shield.gf` & `charact/shield_l15.gf`):
+        // uv1.x = ring index (0..3), uv1.y = normalized radial coordinate (0..1) across the ring.
+        ring_id = clamp(i32(round(in.uv1.x)), 0, 3);
+        r_norm = clamp(in.uv1.y, 0.0, 1.0);
+    } else {
+        // Flat radial mandala quad (`sfx/shlid.gf` in `knaar_*`)
+        let c = in.uv0 - vec2<f32>(0.5, 0.5);
+        let rad = length(c);
+        angle = atan2(c.y, c.x);
+        if (rad < 0.145) {
+            ring_id = 0;
+            r_norm = clamp(rad / 0.145, 0.0, 1.0);
+        } else if (rad < 0.245) {
+            ring_id = 1;
+            r_norm = clamp((rad - 0.145) / 0.10, 0.0, 1.0);
+        } else if (rad < 0.355) {
+            ring_id = 2;
+            r_norm = clamp((rad - 0.245) / 0.11, 0.0, 1.0);
+        } else {
+            ring_id = 3;
+            r_norm = clamp((rad - 0.355) / 0.125, 0.0, 1.0);
+        }
+        disc_mask = 1.0 - smoothstep(0.45, 0.50, rad);
+    }
+
+    var primary_col = vec3<f32>(0.78, 0.30, 1.0);   // Ring 0: Electric Leptys Amethyst-Violet
+    var hot_col = vec3<f32>(0.96, 0.84, 1.0);
+    var spin_dir = 1.0;
+    if (ring_id == 1) {
+        primary_col = vec3<f32>(0.10, 0.92, 1.0);   // Ring 1: Luminous Arcane Cyan-Turquoise
+        hot_col = vec3<f32>(0.80, 1.0, 1.0);
+        spin_dir = -1.0;
+    } else if (ring_id == 2) {
+        primary_col = vec3<f32>(1.0, 0.24, 0.78);   // Ring 2: Vibrant Plasma Magenta-Rose
+        hot_col = vec3<f32>(1.0, 0.82, 0.96);
+        spin_dir = 1.0;
+    } else if (ring_id == 3) {
+        primary_col = vec3<f32>(1.0, 0.68, 0.12);   // Ring 3: Radiant Solar Gold-Amber
+        hot_col = vec3<f32>(1.0, 0.96, 0.74);
+        spin_dir = -1.0;
+    }
+
+    // 1. Shimmering hexagonal magic-wall lattice + animated energy wave
+    let wall_uv = select(
+        vec2<f32>(angle * (1.8 + f32(ring_id) * 1.15), r_norm * 3.4),
+        in.world.xy * 0.55 + vec2<f32>(in.world.z * 0.65, -t * 0.8),
+        is_curtain,
+    );
+    let hex = hex_wall(wall_uv * 2.1 + vec2<f32>(t * 0.45 * spin_dir, -t * 0.35));
+    let hex_line = 1.0 - smoothstep(0.015, 0.085, hex.x);
+    let cell_pulse = 0.5 + 0.5 * sin(hex.y * 6.283 + t * 4.2 - f32(ring_id) * 1.4);
+    let sweep = pow(0.5 + 0.5 * sin(r_norm * 6.283 - t * 4.5 + f32(ring_id) * 1.57), 3.0);
+
+    // 2. Optical screen-space magic-wall refraction (warps Reflux & arena behind shield!)
+    let refr_dir = refract(-view, n_smooth, 1.0 / 1.24);
+    let bend = refr_dir + view;
+    let bend_screen = vec2<f32>(
+        dot(bend, pass_data.view_right.xyz),
+        -dot(bend, pass_data.view_up.xyz),
+    );
+    let hex_ripple = vec2<f32>(
+        sin(wall_uv.x * 3.0 + t * 3.2),
+        cos(wall_uv.y * 3.5 - t * 2.8),
+    ) * (0.0045 + 0.0055 * hex_line);
+    let dist_scale = clamp(0.085 / clamp(dist * 0.08, 0.45, 3.6), 0.008, 0.048);
+    let offset = (bend_screen * dist_scale + hex_ripple) * disc_mask;
+    let disp = 0.42;
+    let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let refracted_bg = vec3<f32>(
+        textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0).r,
+        textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0).g,
+        textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
+    );
+
+    // 3. Sharpened incandescent ancient Leptys runes from the authored texture
+    let tex_rgb = textureSample(tex0, samp0, in.uv0).rgb;
+    let tex_luma = max(tex_rgb.r, max(tex_rgb.g, tex_rgb.b));
+    let glyph_core = smoothstep(0.32, 0.64, tex_luma);
+    let glyph_halo = smoothstep(0.14, 0.46, tex_luma);
+
+    // 4. Razor-crisp procedural double-filigree ring rims + orbiting energy nodes + core star
+    var border_glow = 0.0;
+    var node_spark = 0.0;
+    var core_sigil = 0.0;
+    if (!is_curtain) {
+        let outer_edge = exp(-pow((r_norm - 0.94) * 18.0, 2.0));
+        let inner_edge = select(exp(-pow((r_norm - 0.06) * 18.0, 2.0)), 0.0, ring_id == 0);
+        let mid_track = exp(-pow((r_norm - 0.84) * 26.0, 2.0)) * 0.45;
+        border_glow = (outer_edge + inner_edge + mid_track);
+
+        // Orbiting radiant rune pips chasing around each ring
+        let pips = 6.0 + f32(ring_id) * 4.0;
+        let orb_wave = pow(max(0.5 + 0.5 * cos(angle * pips + t * 3.8 * spin_dir), 0.0), 10.0);
+        node_spark = orb_wave * (outer_edge + inner_edge * 0.7) * 1.45;
+
+        // Center medallion (Ring 0): glowing 8-point arcane Leptys star & bright heart
+        if (ring_id == 0) {
+            let star_rays = pow(max(0.5 + 0.5 * cos(angle * 8.0 - t * 2.2), 0.0), 6.0);
+            let center_dot = exp(-r_norm * r_norm * 9.5);
+            let inner_circle = exp(-pow((r_norm - 0.56) * 15.0, 2.0));
+            core_sigil = center_dot * 1.4 + star_rays * smoothstep(0.85, 0.15, r_norm) * 0.95 + inner_circle * 0.85;
+        }
+    } else {
+        let v_stream = pow(max(0.5 + 0.5 * sin(in.world.x * 2.4 + in.world.y * 2.4 + sin(in.world.z * 1.2 - t * 3.0) * 1.5), 0.0), 4.0);
+        border_glow = v_stream * 0.75 + exp(-pow((1.0 - r_norm - 0.08) * 10.0, 2.0)) * 1.1;
+    }
+
+    // Iridescent Fresnel magic-wall sheen + gentle feather at outermost edge
+    let fresnel = pow(1.0 - ndv, 2.2);
+    let irid = bubble_iridescence(460.0 + (1.0 - ndv) * 320.0 + f32(ring_id) * 110.0 + t * 45.0);
+    let edge_feather = select(1.0, 1.0 - smoothstep(0.94, 1.0, r_norm) * 0.65, !is_curtain && ring_id == 3);
+    let mask = disc_mask * edge_feather * clamp(in.color.a, 0.0, 1.0);
+
+    // Translucent tinted refractive magic wall pane
+    let wall_tint = mix(vec3<f32>(1.0), mix(primary_col, irid, 0.35), 0.24 + 0.28 * fresnel + 0.16 * cell_pulse);
+    let wall_body = refracted_bg * wall_tint;
+
+    // Layered HDR glowing energy: hex lattice + sharpened glowing runes + filigree borders + sparks
+    let hex_glow = mix(primary_col, irid, 0.30) * (hex_line * (0.48 + 0.65 * cell_pulse) + sweep * 0.32);
+    let rune_glow = primary_col * (glyph_halo * 1.15) + hot_col * (glyph_core * 1.85);
+    let rim_glow = primary_col * (border_glow * 1.35 + fresnel * 0.65) + hot_col * (border_glow * 0.95 + node_spark * 1.55 + core_sigil * 1.45);
+    let total_glow = (hex_glow + rune_glow + rim_glow) * mask;
+
+    var rgb = mix(raw_bg, wall_body, mask * (0.58 + 0.32 * fresnel)) + total_glow;
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * mask);
+    return vec4<f32>(rgb, 1.0);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let to_eye = camera.eye.xyz - in.world;
@@ -1085,6 +1338,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         }
     }
 
+    if (material.water2.x >= 6.5) {
+        return shade_rune_shield(in, view, dist, n_smooth);
+    }
+    if (material.water2.x >= 5.5) {
+        return shade_shockwave(in, view, dist, n_smooth);
+    }
     if (material.water2.x >= 4.5) {
         return shade_diamond_glass(in, view, dist, n_geo, n_smooth);
     }

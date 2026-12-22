@@ -111,6 +111,11 @@ struct PointShadows {
     slots: array<vec4<f32>, 6>,
     // per slot six faces: +x -x +y -y +z -z
     faces: array<mat4x4<f32>, 36>,
+    // Up to 4 transient real-time dynamic lights (explosions, shockwaves, shield flares):
+    // xyz = world position, w = reach radius (<= 0 off)
+    dyn_pos_radius: array<vec4<f32>, 4>,
+    // rgb = HDR colour, w = intensity
+    dyn_color_intensity: array<vec4<f32>, 4>,
 };
 @group(3) @binding(0) var<uniform> light_grid: LightGrid;
 @group(3) @binding(1) var<storage, read> point_lights: array<PointLight>;
@@ -638,6 +643,46 @@ fn dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32) ->
     let diff = s / (1.0 + 0.75 * max(s, vec3<f32>(0.0)));
     let sp = spec_sum * light_grid.look.x * 0.32;
     let spec = sp / (1.0 + 0.5 * sp);
+    return DynamicLight(diff, spec);
+}
+
+// Real-time transient point lights (missile explosions, shockwaves, boss shield flares).
+// Evaluated independently of the static sector grid so open boss arenas like `lept_15`
+// receive crisp per-pixel fiery flash illumination & glossy floor reflections.
+fn transient_dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32) -> DynamicLight {
+    var diff_sum = vec3<f32>(0.0);
+    var spec_sum = vec3<f32>(0.0);
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        let pr = point_shadows.dyn_pos_radius[i];
+        let ci = point_shadows.dyn_color_intensity[i];
+        if (pr.w <= 0.01 || ci.w <= 0.001) {
+            continue;
+        }
+        let to = pr.xyz - world;
+        let d2 = dot(to, to);
+        if (d2 >= pr.w * pr.w) {
+            continue;
+        }
+        let d = sqrt(d2);
+        let u = 1.0 - clamp(d / pr.w, 0.0, 1.0);
+        let atten = u * u * (3.0 - 2.0 * u) * (1.0 / (1.0 + d2 * 0.0045));
+        let ldir = to / max(d, 1e-4);
+        let ndl = dot(n, ldir);
+        let facing = clamp((ndl + 0.42) / 1.42, 0.0, 1.0);
+        let strength = ci.w * atten * facing;
+        diff_sum += ci.rgb * strength;
+        if (gloss > 0.01 && ndl > 0.0) {
+            let half_v = normalize(ldir + view);
+            let ndh = max(dot(n, half_v), 0.0);
+            let p2 = ndh * ndh;
+            let p4 = p2 * p2;
+            let p8 = p4 * p4;
+            let spec = (p8 * p8 * p2) * gloss * atten * ci.w * 0.85;
+            spec_sum += ci.rgb * spec;
+        }
+    }
+    let diff = diff_sum / (1.0 + 0.35 * max(diff_sum, vec3<f32>(0.0)));
+    let spec = spec_sum / (1.0 + 0.30 * max(spec_sum, vec3<f32>(0.0)));
     return DynamicLight(diff, spec);
 }
 
@@ -1641,6 +1686,9 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
     // and Fresnel instead of solid blobs, while stained-glass windows (`water2.x == 1.0`)
     // fall through to solid opaque stained-glass shading so exterior void never bleeds through.
     if (modern && is_crystal_refl) {
+        if (material.water2.x > 5.5) {
+            discard;
+        }
         if (material.water2.x > 1.5 && material.water2.x < 2.5) {
             return shade_bubble_reflection(in, n_geo, view, dist_eye);
         }
@@ -1831,8 +1879,15 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
 
     let has_lights = light_grid.look.x > 0.0 && light_grid.dims.x > 0u;
     var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
-    if (has_lights && !is_additive) {
-        dl = dynamic_light(in.world, n, view, gloss);
+    var tdl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
+    if (!is_additive) {
+        if (has_lights) {
+            dl = dynamic_light(in.world, n, view, gloss);
+        }
+        if (modern) {
+            tdl = transient_dynamic_light(in.world, n, view, max(gloss, 0.28));
+            dl.specular += tdl.specular;
+        }
     }
 
     if (is_cobweb) {
@@ -1842,13 +1897,15 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
     var vertex_light = in.color;
     let baked_luma_in = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
     if (modern) {
-        if (!is_character && !is_additive && has_lights) {
+        if (!is_character && !is_additive) {
             let baked = in.color.rgb;
             let room = 1.0 - 0.65 * clamp(baked_luma_in, 0.0, 1.0);
-            vertex_light = vec4<f32>(max(baked * light_grid.look.y + dl.diffuse * room, vec3<f32>(0.0)), in.color.a);
-        } else if (is_character && !is_additive && has_lights) {
-            // Characters pick up warm/cool glow from nearby dynamic point lights
-            vertex_light = vec4<f32>(in.color.rgb + dl.diffuse * 0.36, in.color.a);
+            let base = select(baked, max(baked * light_grid.look.y + dl.diffuse * room, vec3<f32>(0.0)), has_lights);
+            vertex_light = vec4<f32>(base + tdl.diffuse, in.color.a);
+        } else if (is_character && !is_additive) {
+            // Characters pick up warm/cool glow from nearby static & transient dynamic lights
+            let static_b = select(vec3<f32>(0.0), dl.diffuse * 0.36, has_lights);
+            vertex_light = vec4<f32>(in.color.rgb + static_b + tdl.diffuse * 0.72, in.color.a);
         }
     } else if (!is_additive) {
         // Authentic Classic 2003 shading (no normal maps, POM, PBR, SSAO, or shadow cubes):

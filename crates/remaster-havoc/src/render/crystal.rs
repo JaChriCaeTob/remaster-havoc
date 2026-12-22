@@ -28,7 +28,7 @@ struct CrystalUniform {
 
 pub struct Crystal {
     layout: wgpu::BindGroupLayout,
-    pipelines: HashMap<(bool, u32), wgpu::RenderPipeline>,
+    pipelines: HashMap<(bool, bool, u32), wgpu::RenderPipeline>,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     cached_bg: Option<(u64, wgpu::BindGroup)>,
@@ -92,49 +92,53 @@ impl Crystal {
         let mut pipelines = HashMap::new();
         for samples in [1, SAMPLES] {
             for cull in [false, true] {
-                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("crystal"),
-                    layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs_main"),
-                        compilation_options: Default::default(),
-                        buffers: &[Some(wgpu::VertexBufferLayout {
-                            array_stride: std::mem::size_of::<Vertex>() as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &attributes,
-                        })],
-                    },
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        front_face: super::level::FRONT_FACE,
-                        cull_mode: cull.then_some(wgpu::Face::Back),
-                        ..Default::default()
-                    },
-                    // Write front-facet depth so additive glow auras centered on each
-                    // gem frame the crystal softly instead of washing out its facets.
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: DEPTH_FORMAT,
-                        depth_write_enabled: Some(true),
-                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                    multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs_main"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                });
-                pipelines.insert((cull, samples), pipeline);
+                for depth_write in [false, true] {
+                    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("crystal"),
+                        layout: Some(&pipeline_layout),
+                        vertex: wgpu::VertexState {
+                            module: &shader,
+                            entry_point: Some("vs_main"),
+                            compilation_options: Default::default(),
+                            buffers: &[Some(wgpu::VertexBufferLayout {
+                                array_stride: std::mem::size_of::<Vertex>() as u64,
+                                step_mode: wgpu::VertexStepMode::Vertex,
+                                attributes: &attributes,
+                            })],
+                        },
+                        primitive: wgpu::PrimitiveState {
+                            topology: wgpu::PrimitiveTopology::TriangleList,
+                            front_face: super::level::FRONT_FACE,
+                            cull_mode: cull.then_some(wgpu::Face::Back),
+                            ..Default::default()
+                        },
+                        // Gems and solid glass write front-facet depth; large refractive
+                        // shells (shockwaves, Reflux's 25u soap-bubble shield, arcane rune
+                        // walls) disable depth writes so additive glows & fireballs inside
+                        // them are never depth-clipped.
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: DEPTH_FORMAT,
+                            depth_write_enabled: Some(depth_write),
+                            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                            stencil: wgpu::StencilState::default(),
+                            bias: wgpu::DepthBiasState::default(),
+                        }),
+                        multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &shader,
+                            entry_point: Some("fs_main"),
+                            compilation_options: Default::default(),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format,
+                                blend: None,
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                        }),
+                        multiview_mask: None,
+                        cache: None,
+                    });
+                    pipelines.insert((cull, depth_write, samples), pipeline);
+                }
             }
         }
 
@@ -156,8 +160,8 @@ impl Crystal {
         Crystal { layout, pipelines, uniform, sampler, cached_bg: None }
     }
 
-    pub fn pipeline(&self, cull: bool, samples: u32) -> &wgpu::RenderPipeline {
-        &self.pipelines[&(cull, samples)]
+    pub fn pipeline(&self, cull: bool, depth_write: bool, samples: u32) -> &wgpu::RenderPipeline {
+        &self.pipelines[&(cull, depth_write, samples)]
     }
 
     pub fn prepare(

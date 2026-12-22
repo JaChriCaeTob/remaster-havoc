@@ -915,6 +915,27 @@ dispersion = 0.88
 specular = 1.85
 arcane = true
 
+# Reflux concentric arcane rune shields (`Tower_40` `charact/shield.gf`,
+# `lept_15` `charact/shield_l15.gf`, `Knaar_*` `sfx/shlid.gf`) and Reflux 1's
+# golden barrier curtain (`Knaar_60` `knagrott/kna_bouclier.gf`):
+# multi-color glowing refractive hexagonal magic walls with distinct colors per ring
+[[material]]
+texture = 'charact/shield.gf'
+kind = 'rune_shield'
+
+[[material]]
+texture = 'charact/shield_l15.gf'
+kind = 'rune_shield'
+
+[[material]]
+texture = 'sfx/shlid.gf'
+kind = 'rune_shield'
+
+[[material]]
+texture = 'knagrott/kna_bouclier.gf'
+kind = 'rune_shield'
+arcane = true
+
 # Teensie Highway / Fairy Council golden crowns (`LAU_mKey` / `sfx/gold02_txy_reflect.gf`)
 # and Gumsi's royal crown (`charact/gum_crown.gf`): gleaming reflective 24k metallic gold
 [[material]]

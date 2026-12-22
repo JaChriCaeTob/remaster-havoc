@@ -3617,9 +3617,11 @@ fn lept_15_turret_and_bombing_reticle_plus_volumetric_boss_attacks() {
             "lept_15 homing mines must emit 3D volumetric SolarFire comets even with actor spo_flags bit 1 set"
         );
     }
-    // Verify Reflux `2021` sky lightning routes to `2025` (zero 2021 bubbles!) by running
-    // `NIN_m_RefluxLept15.rule[3]` with `World.UByte_5 = 2` (active snipers) and repel bit 29 set!
+    // Verify Reflux `rule[3]` (flying bombing phase) exposes his 25u iridescent soap-bubble
+    // repel barrier (`boss_shields`), NEVER shoots a straight white `2021`/`2025` line at
+    // the ship when bumped, and emits a localized refractive arcane bounce shockwave instead!
     w.effects.beams.clear();
+    w.effects.shockwaves.clear();
     if let Some(world_actor) = w.find("World") {
         if let Some(v) = w.actors[world_actor].mind.as_mut().unwrap().vars.get_mut(5) {
             *v = Value::Int(2);
@@ -3628,19 +3630,44 @@ fn lept_15_turret_and_bombing_reticle_plus_volumetric_boss_attacks() {
     let r_model = &ai.models[&w.actors[reflux_id].mind.as_ref().unwrap().model];
     w.actors[reflux_id].mind.as_mut().unwrap().rule = Some(r_model.rules[3].at);
     w.actors[reflux_id].custom_bits &= !crate::world::custom_bits::NO_AI;
-    w.actors[reflux_id].custom_bits |= 1u64 << 28; // bit 29: active lightning repel pulse
+    w.actors[reflux_id].custom_bits |= 1u64 << 28; // bit 29: active shield bump repel pulse
     w.actors[reflux_id].mind.as_mut().unwrap().vars[23] = Value::Int(w.clock.time_ms as i32);
     let rpos = w.actors[reflux_id].position();
     w.actors[ship_id].set_position(rpos + Vec3::new(0.0, 22.0, 12.0));
-    let mut saw_lightning = false;
+    let mut saw_bubble_shield = false;
+    let mut saw_bounce_shockwave = false;
     for _ in 0..10 {
         w.step(1.0 / 60.0);
-        assert!(w.effects.beams.iter().all(|b| b.kind != 2021), "Reflux sky lightning must never emit a Hoodsorcerer 2021 bubble");
-        if w.effects.beams.iter().any(|b| b.kind == 2025) {
-            saw_lightning = true;
+        assert!(
+            w.effects.beams.iter().all(|b| b.kind != 2021 && b.kind != 2025),
+            "Reflux rule[3] shield repel must never emit a white 2021/2025 line toward the ship"
+        );
+        if w.effects.boss_shields.iter().any(|s| (s.radius - 25.0).abs() < 0.1 && s.impact_flash > 0.1) {
+            saw_bubble_shield = true;
+        }
+        if w.effects.shockwaves.iter().any(|sw| !sw.is_bomb && sw.light_intensity > 1.0) {
+            saw_bounce_shockwave = true;
         }
     }
-    assert!(saw_lightning, "Reflux rule[3] repel must emit forked 2025 storm lightning");
+    assert!(saw_bubble_shield, "Reflux rule[3] must emit a 25u soap-bubble shield with live impact_flash");
+    assert!(saw_bounce_shockwave, "Bumping Reflux's 25u shield must emit a localized refractive bounce shockwave");
+
+    // 4. Ground missile/bomb detonation (`emit_bomb_explosion`, triggered by `NIN_m_Bomb_Lept15`
+    //    `LaunchAGO(10021)`): must emit an expanding 22u refractive shockwave with strong dynamic
+    //    light, volumetric fireballs/smoke, and twin HDR lightning shock rings (deduped for twin calls).
+    w.effects.shockwaves.clear();
+    w.effects.volumetric_fx.clear();
+    w.effects.lightning_rings.clear();
+    let blast_pos = Vec3::new(14.0, -35.0, 1.0);
+    w.effects.emit_bomb_explosion(blast_pos);
+    w.effects.emit_bomb_explosion(blast_pos + Vec3::new(0.4, 0.2, 0.0)); // twin LaunchAGO dedupe check
+    assert_eq!(w.effects.shockwaves.len(), 1, "twin bomb LaunchAGO(10021) calls must dedupe into one shockwave");
+    let sw = &w.effects.shockwaves[0];
+    assert!(sw.is_bomb && sw.end_radius >= 20.0 && sw.light_intensity >= 5.0 && sw.light_radius >= 50.0);
+    assert!(w.effects.volumetric_fx.iter().any(|v| v.kind == crate::VolumetricFxKind::SolarFire));
+    assert!(w.effects.volumetric_fx.iter().any(|v| v.kind == crate::VolumetricFxKind::BlastFireball));
+    assert!(w.effects.volumetric_fx.iter().any(|v| v.kind == crate::VolumetricFxKind::BlastSmoke));
+    assert_eq!(w.effects.lightning_rings.len(), 2, "bomb detonation must emit twin HDR blast rings");
 }
 
 #[test]

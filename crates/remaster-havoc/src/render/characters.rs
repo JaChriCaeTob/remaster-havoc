@@ -42,6 +42,10 @@ struct MeshPart {
     /// (`cagbomb_bottle.gf`, `cagoufiole.gf`), which pack per-vessel slosh plane
     /// height & agitation into `Vertex::wind` and render double-sided.
     is_liquid_glass: bool,
+    /// True for Reflux's concentric arcane rune shield (`charact/shield.gf`,
+    /// `charact/shield_l15.gf`, `sfx/shlid.gf`), rendered double-sided through
+    /// `crystal.wgsl` with per-ring bone IDs packed in `uv1`.
+    is_rune_shield: bool,
 }
 
 /// Precomputed unit geodesic icosphere (`dirs` + outward CCW `tris`) shared by
@@ -376,17 +380,78 @@ impl CharacterSceneData {
                 });
                 let ambient = material.map_or([0.0; 4], |m| m.ambient);
                 let mat_data = &scene.materials[index];
-                let unlit_additive = mat_data.layer0_op == 1 && mat_data.bubble().is_none();
+                let is_rune_shield = mat_data.rune_shield().is_some();
+                let diffuse = if is_rune_shield {
+                    [1.0, 1.0, 1.0, if diffuse[3] < 0.05 { 1.0 } else { diffuse[3] }]
+                } else {
+                    diffuse
+                };
+                if is_rune_shield {
+                    if let Some(deform) = &mesh.deform {
+                        // Tag each concentric ring bone of Reflux's shield (`Tower_40`
+                        // `charact/shield.gf` & `lept_15` `charact/shield_l15.gf`) into
+                        // `uv1 = [ring_id, r_norm]` sorted by radial distance in XZ so
+                        // `shade_rune_shield` renders distinct vibrant HDR colors per ring.
+                        let mut bone_bounds: HashMap<u8, (f32, f32, f32, usize)> = HashMap::new();
+                        for tri in &part.triangles {
+                            for &vi in tri {
+                                if let Some(&(b, _)) = deform.weights.get(vi as usize).and_then(|w| w.first()) {
+                                    let p = mesh.vertices[vi as usize];
+                                    let r = (p[0] * p[0] + p[2] * p[2]).sqrt();
+                                    let e = bone_bounds.entry(b).or_insert((f32::INFINITY, f32::NEG_INFINITY, 0.0, 0));
+                                    e.0 = e.0.min(r);
+                                    e.1 = e.1.max(r);
+                                    e.2 += r;
+                                    e.3 += 1;
+                                }
+                            }
+                        }
+                        let mut sorted_bones: Vec<(u8, f32, f32, f32)> = bone_bounds
+                            .into_iter()
+                            .map(|(b, (rmin, rmax, rsum, cnt))| (b, rmin, rmax, rsum / cnt.max(1) as f32))
+                            .collect();
+                        sorted_bones.sort_by(|a, b| a.3.total_cmp(&b.3));
+                        let bone_info: HashMap<u8, (f32, f32, f32)> = sorted_bones
+                            .into_iter()
+                            .enumerate()
+                            .map(|(rank, (b, rmin, rmax, _))| (b, (rank.min(3) as f32, rmin, rmax)))
+                            .collect();
+                        for tri_chunk in corners.chunks_exact_mut(3) {
+                            let dom_bone = tri_chunk
+                                .iter()
+                                .find_map(|(vi, _, _)| deform.weights.get(*vi as usize).and_then(|w| w.first()).map(|&(b, _)| b));
+                            if let Some((ring_id, rmin, rmax)) = dom_bone.and_then(|b| bone_info.get(&b).copied()) {
+                                let span = (rmax - rmin).max(0.05);
+                                for (vi, _, uv1) in tri_chunk.iter_mut() {
+                                    let p = mesh.vertices[*vi as usize];
+                                    let r = (p[0] * p[0] + p[2] * p[2]).sqrt();
+                                    let r_norm = ((r - rmin) / span).clamp(0.0, 1.0);
+                                    *uv1 = [ring_id, r_norm];
+                                }
+                            } else {
+                                for (_, _, uv1) in tri_chunk.iter_mut() {
+                                    *uv1 = [0.0, -1.0];
+                                }
+                            }
+                        }
+                    } else {
+                        for (_, _, uv1) in &mut corners {
+                            *uv1 = [0.0, -1.0];
+                        }
+                    }
+                }
+                let unlit_additive = mat_data.layer0_op == 1 && mat_data.bubble().is_none() && !is_rune_shield;
                 let is_liquid_glass = mat_data.liquid_glass().is_some();
                 let smoothable = eligible_tess
                     && !mat_data.additive
                     && !mat_data.weighted
                     && !mat_data.reflective()
                     && mat_data.bubble().is_none()
+                    && !is_rune_shield
                     && !is_liquid_glass
                     && super::level::blend_of(mat_data, &scene.textures, true) == super::Blend::Opaque
                     && !part.triangles.is_empty();
-                parts.push(MeshPart { material: index, diffuse, ambient, unlit_additive, corners, smoothable, is_liquid_glass });
+                parts.push(MeshPart { material: index, diffuse, ambient, unlit_additive, corners, smoothable, is_liquid_glass, is_rune_shield });
             }
             let (bones, weights) = match &mesh.deform {
                 Some(d) => (d.bones.iter().map(Mat4::from_cols_array_2d).collect(), d.weights.clone()),
@@ -1082,7 +1147,7 @@ impl CharacterSceneData {
                             center: center / (end - start) as f32,
                             lo,
                             hi,
-                            force_double_sided: liquid_frame.is_some(),
+                            force_double_sided: liquid_frame.is_some() || part.is_rune_shield,
                         });
                     }
                 }
@@ -1650,6 +1715,7 @@ mod tests {
             ],
             smoothable: true,
             is_liquid_glass: false,
+            is_rune_shield: false,
         };
         let positions: Vec<Vec3> = posed.iter().map(|&(p, _)| p).collect();
         let (weld_of, weld_count) = precompute_weld_groups(&positions);

@@ -33,8 +33,8 @@ use super::particles::ParticlePreset;
 use super::shells::ShellDraw;
 use super::tessellate::TessInputTri;
 use crate::modern::{
-    BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, GlassLook, GoldLook, LiquidGlassLook, ModernLook, ModernMaterials, ShellLook, SurfaceLook,
-    WaterLook,
+    BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, GlassLook, GoldLook, LiquidGlassLook, ModernLook, ModernMaterials, RuneShieldLook,
+    ShellLook, ShockwaveLook, SurfaceLook, WaterLook,
 };
 use super::texture::{AlphaUse, TextureData};
 use super::shadow::{self, ShadowFit};
@@ -343,6 +343,20 @@ impl MaterialData {
         }
     }
 
+    pub fn shockwave(&self) -> Option<ShockwaveLook> {
+        match self.modern {
+            Some(ModernLook::Shockwave(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn rune_shield(&self) -> Option<RuneShieldLook> {
+        match self.modern {
+            Some(ModernLook::RuneShield(r)) => Some(r),
+            _ => None,
+        }
+    }
+
     pub fn gold(&self) -> Option<GoldLook> {
         match self.modern {
             Some(ModernLook::Gold(g)) => Some(g),
@@ -386,6 +400,8 @@ impl MaterialData {
             && self.crystal().is_none()
             && self.glass().is_none()
             && self.bubble().is_none()
+            && self.shockwave().is_none()
+            && self.rune_shield().is_none()
             && self.gold().is_none()
             && self.cobweb().is_none()
             && self.liquid_glass().is_none()
@@ -525,6 +541,12 @@ pub struct LevelSceneData {
     /// Synthetic iridescent refractive bubble material for Hoodsorcerer
     /// protection domes, cast orbs, and conduits (`LaunchAGO(2021)`).
     pub sorcerer_shield_material: usize,
+    /// Synthetic iridescent rainbow soap-bubble barrier material sized for
+    /// Reflux's giant 25u flying-phase repel shield in `lept_15`.
+    pub boss_bubble_shield_material: usize,
+    /// Synthetic refractive expanding blast shockwave dome material (`crystal.wgsl` mode 6)
+    /// for `lept_15` floor missile detonations and boss shield bounce ripples.
+    pub shockwave_refract_material: usize,
     /// Synthetic unlit HDR additive material for freed Teensie 3D arcane lightning
     /// bolts, spiralling plasma streams, and conjuration halo rings (`LaunchAGO(2026/3500)`).
     pub teensie_magic_material: usize,
@@ -596,6 +618,8 @@ impl LevelSceneData {
             world: None,
             effect_materials: HashMap::new(),
             sorcerer_shield_material: 0,
+            boss_bubble_shield_material: 0,
+            shockwave_refract_material: 0,
             teensie_magic_material: 0,
             balloon_shred_material: 0,
             flames: Vec::new(),
@@ -1289,6 +1313,12 @@ impl LevelSceneData {
                             }
                         }
                     }
+                    // Hide `lept_15`'s legacy low-res green bomb explosion SPO (`node=35`,
+                    // `leptys/lep_schok.gf` + `leptys/lep_h_shock.gf`) in Modern mode where
+                    // our refractive shockwave dome + volumetric fireball + dynamic light
+                    // replace it, while Classic 2003 mode keeps the original SPO untouched.
+                    let is_legacy_bomb_shock =
+                        layer0_path == "leptys/lep_schok.gf" || layer0_path == "leptys/lep_h_shock.gf";
                     mirrored.push(flipped);
                     out.draws.push(DrawData {
                         vertices: start..end,
@@ -1303,7 +1333,7 @@ impl LevelSceneData {
                         initially_hidden,
                         double_sided,
                         is_flame: is_volumetric_fx,
-                        is_cauldron_legacy: is_cauldron_potion,
+                        is_cauldron_legacy: is_cauldron_potion || is_legacy_bomb_shock,
                         modern_only: false,
                         reflection_only: is_flash30_refl,
                         no_reflection: inst.no_reflection,
@@ -1413,6 +1443,49 @@ impl LevelSceneData {
                 dispersion: 0.88,
                 specular: 1.85,
                 arcane: true,
+                world_scale: 1.0,
+            })),
+            receives_shadow: false,
+            source: None,
+            sector_fog: SectorFogOverride::Inherit,
+            glitch_wall: false,
+        });
+        out.boss_bubble_shield_material = out.materials.len();
+        out.materials.push(MaterialData {
+            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+            layer0_op: 2,
+            operation: 0,
+            additive: false,
+            weighted: false,
+            cull: true,
+            animation: Vec::new(),
+            skin_textures: Vec::new(),
+            modern: Some(ModernLook::Bubble(crate::modern::BubbleLook {
+                ior: 1.38,
+                iridescence: 1.75,
+                dispersion: 0.90,
+                specular: 1.95,
+                arcane: true,
+                world_scale: 0.11,
+            })),
+            receives_shadow: false,
+            source: None,
+            sector_fog: SectorFogOverride::Inherit,
+            glitch_wall: false,
+        });
+        out.shockwave_refract_material = out.materials.len();
+        out.materials.push(MaterialData {
+            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+            layer0_op: 2,
+            operation: 0,
+            additive: false,
+            weighted: false,
+            cull: true,
+            animation: Vec::new(),
+            skin_textures: Vec::new(),
+            modern: Some(ModernLook::Shockwave(ShockwaveLook {
+                strength: 1.15,
+                dispersion: 0.85,
             })),
             receives_shadow: false,
             source: None,
@@ -2895,6 +2968,8 @@ impl LevelSceneData {
                 || m.glass().is_some()
                 || m.crystal().is_some()
                 || m.bubble().is_some()
+                || m.shockwave().is_some()
+                || m.rune_shield().is_some()
                 || m.gold().is_some()
                 || m.cobweb().is_some()
                 || m.liquid_glass().is_some()
@@ -4438,8 +4513,9 @@ impl LevelScene {
                 let scroll_mul = if self.scroll_on[i] { 1.0 } else { 0.0 };
                 let blend = blend_of(m, &self.data.textures, self.modern);
                 let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
-                let (water, water2, liquid_foam) = match (m.water(), m.crystal(), m.glass(), m.bubble(), m.gold(), m.cobweb(), m.liquid_glass(), m.surface(), m.foliage()) {
-                    (Some(w), _, _, _, _, _, _, _, _) => {
+                let p0 = self.data.textures[m.layers[0].texture].path.as_str();
+                let (water, water2, liquid_foam) = match (m.water(), m.crystal(), m.glass(), m.bubble(), m.shockwave(), m.rune_shield(), m.gold(), m.cobweb(), m.liquid_glass(), m.surface(), m.foliage()) {
+                    (Some(w), _, _, _, _, _, _, _, _, _, _) => {
                         let texture = &self.data.textures[m.layers[0].texture].data;
                         let c = w.color.or_else(|| texture.average_color()).unwrap_or([0.2, 0.3, 0.3]);
                         (
@@ -4453,17 +4529,27 @@ impl LevelScene {
                             None,
                         )
                     }
-                    (None, Some(c), _, _, _, _, _, _, _) => (
+                    (None, Some(c), _, _, _, _, _, _, _, _, _) => (
                         [c.ior, c.transparency, c.dispersion, c.specular],
                         [if c.diamond { 5.0 } else { 0.0 }, 0.0, 0.0, 0.0],
                         None,
                     ),
-                    (None, None, Some(g), _, _, _, _, _, _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, g.imperfections, 0.0], None),
-                    (None, None, None, Some(b), _, _, _, _, _) => ([b.ior, b.iridescence, b.dispersion, b.specular], [2.0, if b.arcane { 1.0 } else { 0.0 }, 0.0, 0.0], None),
-                    (None, None, None, None, Some(g), _, _, _, _) => ([g.color[0], g.color[1], g.color[2], g.specular], [3.0, g.polish, 0.0, 0.0], None),
-                    (None, None, None, None, None, Some(cw), _, _, _) if self.modern => ([cw.density, cw.sway, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0], None),
-                    (None, None, None, None, None, Some(_), _, _, _) => ([0.0; 4], [0.0; 4], None),
-                    (None, None, None, None, None, None, Some(lq), _, _) => {
+                    (None, None, Some(g), _, _, _, _, _, _, _, _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, g.imperfections, 0.0], None),
+                    (None, None, None, Some(b), _, _, _, _, _, _, _) => (
+                        [b.ior, b.iridescence, b.dispersion, b.specular],
+                        [2.0, if b.arcane { 1.0 } else { 0.0 }, if b.world_scale < 0.99 { b.world_scale } else { 0.0 }, 0.0],
+                        None,
+                    ),
+                    (None, None, None, None, Some(sw), _, _, _, _, _, _) => ([sw.strength, sw.dispersion, 0.0, 0.0], [6.0, 0.0, 0.0, 0.0], None),
+                    (None, None, None, None, None, Some(rs), _, _, _, _, _) => (
+                        [1.0, 1.0, 0.0, 0.0],
+                        [7.0, if rs.curtain { 1.0 } else { 0.0 }, if p0 == "sfx/shlid.gf" { 1.0 } else { 0.0 }, 0.0],
+                        None,
+                    ),
+                    (None, None, None, None, None, None, Some(g), _, _, _, _) => ([g.color[0], g.color[1], g.color[2], g.specular], [3.0, g.polish, 0.0, 0.0], None),
+                    (None, None, None, None, None, None, None, Some(cw), _, _, _) if self.modern => ([cw.density, cw.sway, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0], None),
+                    (None, None, None, None, None, None, None, Some(_), _, _, _) => ([0.0; 4], [0.0; 4], None),
+                    (None, None, None, None, None, None, None, None, Some(lq), _, _) => {
                         let c = lq.color.unwrap_or([0.0, 0.0, 0.0]);
                         (
                             [c[0], c[1], c[2], lq.ior],
@@ -4471,16 +4557,15 @@ impl LevelScene {
                             Some([lq.foam_color[0], lq.foam_color[1], lq.foam_color[2], 0.0]),
                         )
                     }
-                    (None, None, None, None, None, None, None, Some(sf), _) => (
+                    (None, None, None, None, None, None, None, None, None, Some(sf), _) => (
                         [sf.pom, sf.sss, sf.wetness, sf.deform],
                         [0.0, sf.sss_color[0], sf.sss_color[1], sf.sss_color[2]],
                         None,
                     ),
                     // Foliage automatically receives lush warm-green backlit subsurface scattering.
-                    (None, None, None, None, None, None, None, None, Some(_)) => ([0.0, 0.72, 0.0, 0.0], [0.0, 0.68, 0.96, 0.26], None),
-                    (None, None, None, None, None, None, None, None, None) => match m.shell() {
+                    (None, None, None, None, None, None, None, None, None, None, Some(_)) => ([0.0, 0.72, 0.0, 0.0], [0.0, 0.68, 0.96, 0.26], None),
+                    (None, None, None, None, None, None, None, None, None, None, None) => match m.shell() {
                         Some(sh) if !sh.velvet => {
-                            let p0 = self.data.textures[m.layers[0].texture].path.as_str();
                             let is_stone_moss = p0.contains("road") || p0.contains("stone") || p0.contains("pave") || p0.contains("dalle");
                             let pom = if is_stone_moss { 0.034 } else { 0.014 };
                             ([pom, 0.35, 0.0, 0.0], [0.0, 0.68, 0.96, 0.28], None)
@@ -4491,7 +4576,6 @@ impl LevelScene {
                 };
                 let sparkle = m.surface().map_or(0.0, |sf| sf.sparkle);
                 let refl_scale = reflection_scale(m, &self.data.textures);
-                let p0 = self.data.textures[m.layers[0].texture].path.as_str();
                 let is_arcane_dissolve = self.modern
                     && blend == Blend::Alpha
                     && (p0 == "sfx/gradiant.gf"
@@ -4610,6 +4694,7 @@ impl LevelScene {
                         && self.data.materials[active_material].cloth().is_none()
                         && !(self.modern && self.data.materials[active_material].cobweb().is_some())
                         && !(self.modern && self.data.materials[active_material].liquid_glass().is_some())
+                        && !(self.modern && self.data.materials[active_material].rune_shield().is_some())
                         && !(self.modern && is_arcane_dissolve_tex(&self.data.textures[self.data.materials[active_material].layers[0].texture].path)),
                     dynamic: false,
                     sector: d.sector,
@@ -5326,17 +5411,36 @@ impl LevelScene {
                     &mut posed,
                 );
             }
+            if self.modern && !world.effects.boss_shields.is_empty() {
+                super::effects::boss_bubble_shields(
+                    &world.effects.boss_shields,
+                    world.effects.elapsed,
+                    self.data.boss_bubble_shield_material,
+                    &mut vertices,
+                    &mut posed,
+                );
+            }
+            if self.modern && !world.effects.shockwaves.is_empty() {
+                super::effects::shockwave_domes(
+                    &world.effects.shockwaves,
+                    self.data.shockwave_refract_material,
+                    &mut vertices,
+                    &mut posed,
+                );
+            }
             if self.modern
                 && (!world.effects.beams.is_empty()
                     || !world.effects.magic_bursts.is_empty()
                     || !world.effects.lightning_rings.is_empty()
-                    || !world.effects.suit_beacons.is_empty())
+                    || !world.effects.suit_beacons.is_empty()
+                    || !world.effects.shockwaves.is_empty())
             {
                 super::effects::teensie_magic(
                     &world.effects.beams,
                     &world.effects.magic_bursts,
                     &world.effects.lightning_rings,
                     &world.effects.suit_beacons,
+                    &world.effects.shockwaves,
                     world.effects.elapsed,
                     self.data.teensie_magic_material,
                     &mut vertices,
@@ -5722,25 +5826,118 @@ impl LevelScene {
         self.water_surface_at(p.extend(ref_z), f32::INFINITY).map(|(_, z)| z)
     }
 
-    /// Whether draw `index` is a refractive glass surface (`ModernLook::Glass`)
-    /// so `render/mod.rs` can render crystals/gems/bottles before glass and let
-    /// glass panes/tubes refract gems sitting behind or inside them.
+    /// Whether draw `index` runs in Stage 2 (`level glass`) of the crystal pass so
+    /// glass panes, diamond platforms, expanding blast shockwaves, and Reflux's rune
+    /// magic-wall shields refract Reflux, his 25u bubble, and volumetric fireballs right behind them.
     pub fn is_glass_draw(&self, index: usize) -> bool {
         self.draws.get(index).is_some_and(|d| {
             let m = &self.data.materials[d.material];
-            m.glass().is_some() || m.crystal().is_some_and(|c| c.diamond)
+            m.glass().is_some()
+                || m.crystal().is_some_and(|c| c.diamond)
+                || m.shockwave().is_some()
+                || m.rune_shield().is_some()
+        })
+    }
+
+    /// Whether crystal draw `index` writes to the depth buffer. Solid gems, gold, and
+    /// small sorcerer bubbles write depth; giant enclosing boss soap bubbles, expanding
+    /// blast shockwaves, and multi-layered rune magic walls keep `depth_write = false`
+    /// so overlapping shells, volumetric fireballs, and additive HDR sparks behind them
+    /// never get depth-occluded.
+    pub fn crystal_depth_write(&self, index: usize) -> bool {
+        self.draws.get(index).is_none_or(|d| {
+            let m = &self.data.materials[d.material];
+            !(m.shockwave().is_some()
+                || m.rune_shield().is_some()
+                || m.bubble().is_some_and(|b| b.world_scale < 0.5))
         })
     }
 
     /// True for `Blend::Crystal` materials that are transparent shells (soap bubbles,
-    /// refractive diamond platforms) so planar reflections blend them translucently with
-    /// `Blend::Alpha` instead of solid opaque fallback shading. Exterior stained-glass
-    /// windows (`Glass`) stay `Blend::Opaque` in reflections so their artwork reflects
-    /// cleanly instead of revealing empty void clear color behind window frames.
+    /// refractive diamond platforms, shockwaves, rune magic walls) so planar reflections
+    /// blend them translucently with `Blend::Alpha` instead of solid opaque fallback shading.
     pub fn is_translucent_crystal_material(&self, mat_idx: usize) -> bool {
         self.data.materials.get(mat_idx).is_some_and(|m| {
-            m.bubble().is_some() || m.crystal().is_some_and(|c| c.diamond)
+            m.bubble().is_some()
+                || m.crystal().is_some_and(|c| c.diamond)
+                || m.shockwave().is_some()
+                || m.rune_shield().is_some()
         })
+    }
+
+    /// Populates up to `MAX_DYNAMIC_LIGHTS` transient real-time dynamic point lights
+    /// (blazing `lept_15` ground missile explosions and Reflux's 25u soap-bubble aura
+    /// + repel impact flashes) evaluated directly in `level.wgsl` independently of the
+    /// static `light_grid`.
+    pub fn fill_dynamic_lights(
+        &self,
+        pos_radius: &mut [[f32; 4]; super::lights::MAX_DYNAMIC_LIGHTS],
+        color_intensity: &mut [[f32; 4]; super::lights::MAX_DYNAMIC_LIGHTS],
+    ) {
+        *pos_radius = [[0.0; 4]; super::lights::MAX_DYNAMIC_LIGHTS];
+        *color_intensity = [[0.0; 4]; super::lights::MAX_DYNAMIC_LIGHTS];
+        if !self.modern {
+            return;
+        }
+        let Some(world) = self.world.as_ref().filter(|_| self.ai_on) else {
+            return;
+        };
+        let mut candidates: Vec<(f32, [f32; 4], [f32; 4])> = Vec::with_capacity(8);
+
+        for sw in &world.effects.shockwaves {
+            let prog = (sw.age / sw.duration.max(0.05)).clamp(0.0, 1.0);
+            if prog >= 1.0 || sw.light_intensity <= 0.01 || sw.light_radius <= 0.5 {
+                continue;
+            }
+            // Instant searing flash decaying smoothly into warm embers / arcane afterglow
+            let env = (1.0 - prog).powf(if sw.is_bomb { 1.45 } else { 1.75 });
+            let intensity = sw.light_intensity * env;
+            if intensity <= 0.04 {
+                continue;
+            }
+            let (col, lift_z) = if sw.is_bomb {
+                // Blinding white-gold flash -> rich blazing amber-orange -> deep ember
+                let cool = prog.clamp(0.0, 1.0);
+                let r = 1.0;
+                let g = (0.94 - cool * 0.58).clamp(0.28, 1.0);
+                let b = (0.76 - cool * 0.72).clamp(0.04, 1.0);
+                ([r, g, b], 2.8 + prog * 3.5)
+            } else {
+                (sw.color, 0.5)
+            };
+            let radius = sw.light_radius * (0.68 + 0.52 * prog);
+            candidates.push((
+                intensity,
+                [sw.position.x, sw.position.y, sw.position.z + lift_z, radius],
+                [col[0], col[1], col[2], intensity],
+            ));
+        }
+
+        for sh in &world.effects.boss_shields {
+            // Subtle mystic rainbow-cyan rim glow illuminating the arena floor under the 25u shield
+            let pulse = 0.88 + 0.12 * (self.elapsed * 2.4).sin();
+            let aura_int = (0.62 + sh.impact_flash * 0.55) * pulse;
+            candidates.push((
+                aura_int,
+                [sh.center.x, sh.center.y, sh.center.z + 2.0, sh.radius * 1.65],
+                [0.42, 0.72, 1.0, aura_int],
+            ));
+            // Intense localized cyan-violet bounce light right where the ship bumped the bubble
+            if sh.impact_flash > 0.04 {
+                let imp_int = 2.8 * sh.impact_flash;
+                candidates.push((
+                    imp_int,
+                    [sh.impact_point.x, sh.impact_point.y, sh.impact_point.z, 28.0],
+                    [0.65, 0.90, 1.0, imp_int],
+                ));
+            }
+        }
+
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (i, (_, pr, ci)) in candidates.into_iter().take(super::lights::MAX_DYNAMIC_LIGHTS).enumerate() {
+            pos_radius[i] = pr;
+            color_intensity[i] = ci;
+        }
     }
 
     /// Whether draw `index` is a solid polished planar mirror (`portal && waves == 0.0`,
@@ -6489,11 +6686,20 @@ impl LevelScene {
             }
         };
 
-        // 1. Active Shock Rocket exhaust plume
+        // 1. Active Shock Rocket exhaust plume & expanding bomb shockwaves
         if let Some(world) = self.world.as_ref() {
             if let Some(rocket) = world.shock_rocket_actor() {
                 let p = world.actors[rocket].position();
                 push_world(p, 1.8, 1.0, 42.0);
+            }
+            for sw in &world.effects.shockwaves {
+                let prog = (sw.age / sw.duration.max(0.05)).clamp(0.0, 1.0);
+                if prog < 1.0 {
+                    let ease = 1.0 - (1.0 - prog).powi(2);
+                    let r = sw.start_radius + (sw.end_radius - sw.start_radius) * ease;
+                    let fade = (1.0 - prog).powf(1.2);
+                    push_world(sw.position + Vec3::Z * 1.5, r * 0.9, fade * 1.35, 190.0);
+                }
             }
         }
         // 2. Boiling cauldron potion surface (Swamp_60)
@@ -6716,9 +6922,9 @@ pub(crate) fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool)
     if m.water().is_some_and(|w| w.portal && w.waves == 0.0) || (modern && m.water().is_some()) {
         return Blend::Water;
     }
-    // 3D soap bubbles & Hoodsorcerer arcane shields author additive flags in CPA (`op=1`),
-    // so keep `Bubble` ahead of the additive sprite guard.
-    if modern && m.bubble().is_some() {
+    // 3D soap bubbles, blast shockwaves, and Reflux's multi-color rune magic-wall
+    // shields author additive flags in CPA (`op=1`), so keep them ahead of the additive guard.
+    if modern && (m.bubble().is_some() || m.shockwave().is_some() || m.rune_shield().is_some()) {
         return Blend::Crystal;
     }
     let first = &textures[m.layers[0].texture];
@@ -8378,6 +8584,171 @@ mod tests {
             }
             let level_wgsl = include_str!("level.wgsl");
             assert!(level_wgsl.contains("fn shade_arcane_dissolve("), "level.wgsl must define shade_arcane_dissolve");
+            assert!(level_wgsl.contains("fn transient_dynamic_light("), "level.wgsl must define transient_dynamic_light");
+        }
+    }
+
+    #[test]
+    fn reflux_rune_shields_and_lept15_bomb_shockwave_vfx_wiring() {
+        let crystal_wgsl = include_str!("crystal.wgsl");
+        assert!(crystal_wgsl.contains("fn shade_shockwave("), "crystal.wgsl must define shade_shockwave");
+        assert!(crystal_wgsl.contains("fn shade_rune_shield("), "crystal.wgsl must define shade_rune_shield");
+
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let modern = ModernMaterials::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modern").as_path());
+        let dummy = || TextureLookup {
+            images: Some(vec![r3_data::gf::Image { width: 2, height: 2, rgba: vec![255; 16] }]),
+            source: None,
+        };
+
+        // 1. `Tower_40` (`charact/shield.gf`) and `lept_15` (`charact/shield_l15.gf`):
+        //    resolve to `ModernLook::RuneShield`, route to `Blend::Crystal` in Modern
+        //    (staying `Blend::Additive` in Classic), and pose with all 4 bone-tagged rings `{0, 1, 2, 3}`.
+        for (lvl_name, shield_tex) in [("Tower_40", "charact/shield.gf"), ("lept_15", "charact/shield_l15.gf")] {
+            let lvl = Level::load(&dir, lvl_name).unwrap();
+            let geo = StaticGeometry::read(&lvl).unwrap();
+            let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+            let mut data = LevelSceneData::build(&lvl, &geo, &modern, &mut |_| dummy());
+            // Find the character & state holding the shield mesh (Reflux's shield may start in
+            // an inactive state or alternate object_table until his shield phase activates).
+            let is_shield_mesh = |mesh_ptr: Ptr| {
+                chars.meshes.get(&mesh_ptr).is_some_and(|m| {
+                    m.parts.iter().any(|p| {
+                        p.material
+                            .and_then(|mp| chars.materials.get(&mp))
+                            .is_some_and(|mat| {
+                                mat.layers.iter().any(|l| {
+                                    r3_data::level::TextureInfo::read(&lvl.memory, l.texture)
+                                        .ok()
+                                        .is_some_and(|ti| ti.archive_path().eq_ignore_ascii_case(shield_tex))
+                                })
+                            })
+                    })
+                })
+            };
+            let shield_char_info: Vec<_> = chars
+                .characters
+                .iter()
+                .filter_map(|c| {
+                    let ot = if c.objects.iter().flatten().any(|o| is_shield_mesh(o.mesh)) {
+                        Some(None)
+                    } else {
+                        c.object_tables
+                            .iter()
+                            .find(|(_, t)| t.objects.iter().flatten().any(|o| is_shield_mesh(o.mesh)))
+                            .map(|(&ptr, _)| Some(ptr))
+                    }?;
+                    let states: Vec<_> = c.states.keys().copied().collect();
+                    Some((c.node, ot, states))
+                })
+                .collect();
+            assert!(!shield_char_info.is_empty(), "{lvl_name} must have a character owning {shield_tex}");
+
+            let char_data = super::super::characters::CharacterSceneData::build(&lvl, chars, &mut data, &modern, &mut |_| dummy());
+
+            // Synthetic boss bubble & shockwave materials are ready on every level.
+            let boss_mat = &data.materials[data.boss_bubble_shield_material];
+            assert!(boss_mat.bubble().is_some_and(|b| b.world_scale < 0.5 && b.arcane));
+            assert_eq!(blend_of(boss_mat, &data.textures, true), Blend::Crystal);
+            let sw_mat = &data.materials[data.shockwave_refract_material];
+            assert!(sw_mat.shockwave().is_some());
+            assert_eq!(blend_of(sw_mat, &data.textures, true), Blend::Crystal);
+
+            let shield_mat = data
+                .materials
+                .iter()
+                .find(|m| m.layers.iter().any(|l| data.textures[l.texture].path == shield_tex))
+                .unwrap_or_else(|| panic!("{lvl_name} must contain {shield_tex}"));
+            assert!(
+                matches!(shield_mat.rune_shield(), Some(rs) if !rs.curtain),
+                "{lvl_name} {shield_tex} must resolve to concentric RuneShield"
+            );
+            assert_eq!(blend_of(shield_mat, &data.textures, true), Blend::Crystal, "{lvl_name} shield must route to Crystal pass in Modern");
+            assert_eq!(blend_of(shield_mat, &data.textures, false), Blend::Additive, "{lvl_name} shield must stay Additive in Classic");
+
+            // Pose the shield character across its states and verify all 4 concentric rings (0..=3)
+            // are tagged in `uv1.x`, render double-sided, and carry visible non-zero alpha!
+            let mut ring_ids = HashSet::new();
+            let mut saw_double_sided = false;
+            let mut min_alpha = f32::INFINITY;
+            for (node, ot, states) in shield_char_info {
+                for st in states {
+                    let mut rt = char_data.copy_of(node);
+                    rt.set(Some(st), 0.0, Mat4::IDENTITY, true, None, &[], None, None, None, ot, None, None);
+                    let (verts, draws) = char_data.pose(&[rt], Vec3::new(0.0, -10.0, 2.0), Vec3::Z, true, 0.0);
+                    for d in &draws {
+                        if data.materials[d.material].rune_shield().is_some() {
+                            saw_double_sided |= d.force_double_sided;
+                            for v in &verts[d.vertices.start as usize..d.vertices.end as usize] {
+                                min_alpha = min_alpha.min(v.color[3]);
+                                if v.uv1[1] >= 0.0 {
+                                    ring_ids.insert(v.uv1[0].round() as i32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(saw_double_sided, "{lvl_name} rune shield must render double-sided");
+            assert!(min_alpha > 0.5, "{lvl_name} rune shield vertices must have visible alpha (got {min_alpha})");
+            assert_eq!(
+                ring_ids,
+                HashSet::from([0, 1, 2, 3]),
+                "{lvl_name} {shield_tex} must tag all 4 concentric bone rings in uv1.x (got {ring_ids:?})"
+            );
+
+            // In `lept_15`, the legacy flat green bomb SPO (`node=35`: `lep_schok.gf` + `lep_h_shock.gf`)
+            // must be flagged `is_cauldron_legacy` so Modern hides it while Classic keeps it intact.
+            if lvl_name == "lept_15" {
+                let bomb_spo_draws: Vec<_> = data
+                    .draws
+                    .iter()
+                    .filter(|d| {
+                        data.materials[d.material].layers.first().is_some_and(|l| {
+                            let p = data.textures[l.texture].path.as_str();
+                            p == "leptys/lep_schok.gf" || p == "leptys/lep_h_shock.gf"
+                        })
+                    })
+                    .collect();
+                assert!(!bomb_spo_draws.is_empty(), "lept_15 must contain legacy bomb SPO draws");
+                for d in bomb_spo_draws {
+                    assert!(d.is_cauldron_legacy, "lept_15 legacy bomb SPO must hide in Modern mode");
+                }
+            }
+        }
+
+        // 2. `knaar_60`: `sfx/shlid.gf` (concentric mandala) and `knagrott/kna_bouclier.gf` (curtain)
+        //    must also resolve to `ModernLook::RuneShield` + `Blend::Crystal`!
+        {
+            let lvl = Level::load(&dir, "knaar_60").unwrap();
+            let geo = StaticGeometry::read(&lvl).unwrap();
+            let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+            let mut data = LevelSceneData::build(&lvl, &geo, &modern, &mut |_| dummy());
+            let _cd = super::super::characters::CharacterSceneData::build(&lvl, chars, &mut data, &modern, &mut |_| dummy());
+            let ai = r3_data::level::ai::Ai::read(&lvl).unwrap();
+            for &ptr in &ai.references().visual_materials {
+                if let Ok(mat) = r3_data::level::geometry::Material::read(&lvl.memory, ptr) {
+                    data.add_material(&lvl, Some(&mat), None, &modern, &mut |_| dummy());
+                }
+            }
+            let has_shlid = data.materials.iter().any(|m| {
+                m.layers.iter().any(|l| data.textures[l.texture].path == "sfx/shlid.gf")
+                    && matches!(m.rune_shield(), Some(rs) if !rs.curtain)
+                    && blend_of(m, &data.textures, true) == Blend::Crystal
+            });
+            let has_bouclier = data.materials.iter().any(|m| {
+                m.layers.iter().any(|l| data.textures[l.texture].path == "knagrott/kna_bouclier.gf")
+                    && matches!(m.rune_shield(), Some(rs) if rs.curtain)
+                    && blend_of(m, &data.textures, true) == Blend::Crystal
+            });
+            assert!(has_shlid, "knaar_60 sfx/shlid.gf must resolve to concentric RuneShield");
+            assert!(has_bouclier, "knaar_60 knagrott/kna_bouclier.gf must resolve to curtain RuneShield");
         }
     }
 }

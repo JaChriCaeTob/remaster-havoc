@@ -299,6 +299,7 @@ impl LightPass {
                 }
             }
         }
+        scene.fill_dynamic_lights(&mut uniform.dyn_pos_radius, &mut uniform.dyn_color_intensity);
         queue.write_buffer(&self.slots_buffer, 0, bytemuck::bytes_of(&uniform));
     }
 

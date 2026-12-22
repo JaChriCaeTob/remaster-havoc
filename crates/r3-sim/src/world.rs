@@ -3596,6 +3596,7 @@ impl World {
     /// Emits 3D raymarched volumetric fireballs, arcane plasma comets, hand-charge
     /// flames, and weak-spot glows for `lept_15`'s final flying bossfight.
     fn assist_lept15_effects(&mut self) {
+        self.effects.boss_shields.clear();
         for a in 0..self.actors.len() {
             if !self.actors[a].active || self.actors[a].template {
                 continue;
@@ -3666,7 +3667,39 @@ impl World {
                     .and_then(|r| self.ai.behavior_ref(r))
                     .filter(|b| !b.reflex)
                     .map(|b| b.index);
-                if rule_idx == Some(5) {
+                if rule_idx == Some(3) && !self.cinemascope {
+                    // Ground bombing phase (`NIN_m_RefluxLept15.rule[3]`): show Reflux's
+                    // exact 25.0u XY repel perimeter with an iridescent soap-bubble shield
+                    // centered at the ship's flight altitude (`z = 5.0`), flashing when bumped.
+                    let pos = self.actors[a].position();
+                    let center = Vec3::new(pos.x, pos.y, 5.0);
+                    const REPEL_RADIUS: f32 = 25.0;
+                    let repelling = (self.actors[a].custom_bits & (1u64 << 28)) != 0;
+                    let impact_flash = if repelling {
+                        let start_ms = self.actors[a]
+                            .mind
+                            .as_ref()
+                            .and_then(|m| m.vars.get(23))
+                            .map_or(self.clock.time_ms as i32, Value::int);
+                        let dt_ms = (self.clock.time_ms as i64 - start_ms as i64).clamp(0, 750) as f32;
+                        (1.0 - dt_ms / 750.0).clamp(0.0, 1.0).powi(2)
+                    } else {
+                        0.0
+                    };
+                    let ship_pos = self
+                        .main_actor
+                        .map(|m| self.actors[m].position())
+                        .unwrap_or(center + Vec3::X * REPEL_RADIUS);
+                    let dir = Vec3::new(ship_pos.x - center.x, ship_pos.y - center.y, (ship_pos.z - center.z) * 0.35)
+                        .normalize_or(Vec3::X);
+                    self.effects.boss_shields.push(crate::BossBubbleShield {
+                        center,
+                        radius: REPEL_RADIUS,
+                        base_z: pos.z.min(1.2),
+                        impact_flash,
+                        impact_point: center + dir * REPEL_RADIUS,
+                    });
+                } else if rule_idx == Some(5) {
                     if let Some(hand) = self.channel_transform(a, 0x1b).map(|m| m.w_axis.truncate()) {
                         self.effects.emit_volumetric_fx(
                             hand,

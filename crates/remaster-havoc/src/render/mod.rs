@@ -1003,7 +1003,7 @@ impl Renderer {
                 });
                 pass.set_bind_group(0, &self.camera.group, &[]);
                 pass.set_bind_group(2, crystal_group, &[]);
-                let mut current_cull = None;
+                let mut current_key = None;
                 let mut current_mat = None;
                 let mut buffer = None;
                 for &i in &self.order[split..] {
@@ -1014,9 +1014,11 @@ impl Renderer {
                     if !set_buffer(&mut pass, scene, d, &mut buffer) {
                         continue;
                     }
-                    if current_cull != Some(d.cull) {
-                        pass.set_pipeline(self.crystal.pipeline(d.cull, samples));
-                        current_cull = Some(d.cull);
+                    let dw = scene.crystal_depth_write(i);
+                    let key = (d.cull, dw);
+                    if current_key != Some(key) {
+                        pass.set_pipeline(self.crystal.pipeline(d.cull, dw, samples));
+                        current_key = Some(key);
                     }
                     if current_mat != Some(d.material) {
                         pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
@@ -1089,7 +1091,7 @@ impl Renderer {
                 });
                 pass.set_bind_group(0, &self.camera.group, &[]);
                 pass.set_bind_group(2, glass_group, &[]);
-                let mut current_cull = None;
+                let mut current_key = None;
                 let mut current_mat = None;
                 let mut buffer = None;
                 for &i in &self.order[split..] {
@@ -1100,9 +1102,11 @@ impl Renderer {
                     if !set_buffer(&mut pass, scene, d, &mut buffer) {
                         continue;
                     }
-                    if current_cull != Some(d.cull) {
-                        pass.set_pipeline(self.crystal.pipeline(d.cull, samples));
-                        current_cull = Some(d.cull);
+                    let dw = scene.crystal_depth_write(i);
+                    let key = (d.cull, dw);
+                    if current_key != Some(key) {
+                        pass.set_pipeline(self.crystal.pipeline(d.cull, dw, samples));
+                        current_key = Some(key);
                     }
                     if current_mat != Some(d.material) {
                         pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);

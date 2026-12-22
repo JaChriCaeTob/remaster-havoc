@@ -154,6 +154,42 @@ pub struct LightningRing {
     pub seed: f32,
 }
 
+/// An expanding 3D refractive shockwave blast with dynamic HDR point light and
+/// incandescent glow crest (`lept_15` ship bomb floor detonations and boss
+/// soap-bubble shield impact ripples).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShockwaveBlast {
+    pub position: Vec3,
+    pub start_radius: f32,
+    pub end_radius: f32,
+    pub age: f32,
+    pub duration: f32,
+    /// HDR tint RGB (`[1.0, 0.62, 0.18]` fiery bomb blast, `[0.68, 0.50, 1.0]` arcane shield bounce).
+    pub color: [f32; 3],
+    /// Peak dynamic point-light intensity at detonation (`0.0` = no dynamic light).
+    pub light_intensity: f32,
+    /// Peak dynamic point-light reach radius in world units.
+    pub light_radius: f32,
+    /// True for full floor bomb detonations (adds glowing embers & vertical flash column).
+    pub is_bomb: bool,
+    pub seed: f32,
+}
+
+/// Protective iridescent soap-bubble dome showing a boss's repel distance
+/// (`lept_15` `NIN_m_RefluxLept15.rule[3]`, `25.0u` horizontal repel radius),
+/// with live impact flash feedback when the player bumps into it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BossBubbleShield {
+    pub center: Vec3,
+    pub radius: f32,
+    /// Floor elevation (`z`) where the dome meets the arena stone for a crisp perimeter ring.
+    pub base_z: f32,
+    /// `0..1` flash intensity while the shield is actively repelling the ship.
+    pub impact_flash: f32,
+    /// World-space contact point on the bubble shell where the ship hit.
+    pub impact_point: Vec3,
+}
+
 /// A diegetic 3D glowing aura beacon around a powerup can (e.g. `Tower_40`
 /// Phase 1: electric-blue glow on LockJaw cans while Reflux's shield is up,
 /// fiery-red glow on Heavy Metal Fist cans once his shield shatters).
@@ -262,6 +298,10 @@ pub struct Effects {
     pub suit_beacons: Vec<SuitBeacon>,
     /// Dynamic 3D raymarched volumetric boss attacks, fireballs, vortexes & blasts.
     pub volumetric_fx: Vec<VolumetricFx>,
+    /// Expanding 3D refractive shockwave blasts & dynamic flash lights (`lept_15` bombs & shield impacts).
+    pub shockwaves: Vec<ShockwaveBlast>,
+    /// Active boss iridescent soap-bubble repel shields (`lept_15` Reflux 25u bombing-phase barrier).
+    pub boss_shields: Vec<BossBubbleShield>,
     /// Current `Tower_40` Phase 3 disappearing-block dissolve stage:
     /// `0.0` = idle, `1.0` = crystallizing stone -> amethyst glass, `2.0` = shattering/dissolving.
     pub arcane_dissolve_stage: f32,
@@ -301,6 +341,8 @@ impl Default for Effects {
             lightning_rings: Vec::new(),
             suit_beacons: Vec::new(),
             volumetric_fx: Vec::new(),
+            shockwaves: Vec::new(),
+            boss_shields: Vec::new(),
             arcane_dissolve_stage: 0.0,
             elapsed: 0.0,
             score_popups: Vec::new(),
@@ -1734,6 +1776,155 @@ impl Effects {
         });
     }
 
+    /// Emits a full-scale next-gen floor missile/bomb detonation for `lept_15`
+    /// (`NIN_m_Bomb_Lept15`, matching its `10 -> 15 -> 20u` blast kill wave):
+    /// - Expanding 3D refractive shockwave dome (`2.2 -> 22.0u`) with HDR glow
+    ///   crest & real-time dynamic point light illuminating the arena floor & actors.
+    /// - Blinding white-gold detonation flash core + towering multi-lobe volumetric
+    ///   fireballs + billowing blast smoke mushroom plume.
+    /// - Twin blazing HDR additive ground shockwave rings (fiery amber Mach ring
+    ///   + fast white-cyan ionization front).
+    pub fn emit_bomb_explosion(&mut self, position: Vec3) {
+        // `NIN_m_Bomb_Lept15.rule[1]` fires two identical `LaunchAGO(10021)` calls on impact.
+        let recent = self.shockwaves.iter().any(|s| {
+            s.is_bomb && s.age < 0.14 && s.position.distance_squared(position) < 9.0
+        });
+        if recent {
+            self.alloc_handle();
+            return;
+        }
+        let handle = self.alloc_handle();
+        let seed = (handle as f32 * 1.618_034 + position.x * 0.17 + position.y * 0.31).rem_euclid(97.0);
+        if self.shockwaves.len() >= 12 {
+            self.shockwaves.remove(0);
+        }
+        self.shockwaves.push(ShockwaveBlast {
+            position,
+            start_radius: 2.2,
+            end_radius: 22.0,
+            age: 0.0,
+            duration: 0.92,
+            color: [1.0, 0.60, 0.18],
+            light_intensity: 5.6,
+            light_radius: 56.0,
+            is_bomb: true,
+            seed,
+        });
+
+        // 1. Instant blazing solar core flash right on the crater floor.
+        self.emit_volumetric_fx(
+            position + Vec3::Z * 1.2,
+            Vec3::new(0.0, 0.0, 1.4),
+            5.4,
+            4.8,
+            VolumetricFxKind::SolarFire,
+            0.34,
+            0.0,
+        );
+        // 2. Massive primary rising blast fireball.
+        self.emit_volumetric_fx(
+            position + Vec3::Z * 1.8,
+            Vec3::new(0.0, 0.0, 2.3),
+            7.8,
+            7.4,
+            VolumetricFxKind::BlastFireball,
+            0.86,
+            0.0,
+        );
+        // 3. Three organic offset perimeter flame lobes erupting around the blast crater.
+        for k in 0..3u32 {
+            let ang = seed + (k as f32 / 3.0) * std::f32::consts::TAU;
+            let dir = Vec3::new(ang.cos(), ang.sin(), 0.0);
+            self.emit_volumetric_fx(
+                position + dir * 4.0 + Vec3::Z * 1.0,
+                dir * 3.8 + Vec3::Z * 1.9,
+                4.7,
+                4.5,
+                VolumetricFxKind::BlastFireball,
+                0.68,
+                0.0,
+            );
+        }
+        // 4. Towering billowing smoke plume rising out of the fireball.
+        self.emit_volumetric_fx(
+            position + Vec3::Z * 2.8,
+            Vec3::new(0.0, 0.0, 4.1),
+            9.2,
+            10.6,
+            VolumetricFxKind::BlastSmoke,
+            1.65,
+            0.0,
+        );
+
+        // 5. Twin expanding HDR additive ground Mach & ionization rings.
+        if self.lightning_rings.len() >= 30 {
+            self.lightning_rings.drain(0..2);
+        }
+        self.lightning_rings.push(LightningRing {
+            position: position + Vec3::Z * 0.65,
+            start_radius: 1.6,
+            end_radius: 21.8,
+            age: 0.0,
+            duration: 0.70,
+            color: [1.0, 0.56, 0.14],
+            seed,
+        });
+        self.lightning_rings.push(LightningRing {
+            position: position + Vec3::Z * 1.15,
+            start_radius: 0.9,
+            end_radius: 15.8,
+            age: 0.0,
+            duration: 0.44,
+            color: [0.68, 0.94, 1.0],
+            seed: seed + 3.7,
+        });
+    }
+
+    /// Emits a refractive iridescent bounce ripple & localized flash right on
+    /// Reflux's 25u soap-bubble repel shield when the ship runs into it
+    /// (replacing the legacy straight white line from Reflux to the ship).
+    pub fn emit_shield_repel_ripple(&mut self, shield_center: Vec3, radius: f32, ship_pos: Vec3) {
+        let recent = self.shockwaves.iter().any(|s| {
+            !s.is_bomb && s.age < 0.35 && s.position.distance_squared(shield_center) < (radius + 6.0).powi(2)
+        });
+        if recent {
+            self.alloc_handle();
+            return;
+        }
+        let handle = self.alloc_handle();
+        let seed = (handle as f32 * 1.414_213 + self.elapsed * 3.1).rem_euclid(97.0);
+        let dir = Vec3::new(ship_pos.x - shield_center.x, ship_pos.y - shield_center.y, (ship_pos.z - shield_center.z) * 0.35)
+            .normalize_or(Vec3::X);
+        let contact = shield_center + dir * radius;
+        if self.shockwaves.len() >= 12 {
+            self.shockwaves.remove(0);
+        }
+        self.shockwaves.push(ShockwaveBlast {
+            position: contact,
+            start_radius: 1.4,
+            end_radius: 9.5,
+            age: 0.0,
+            duration: 0.46,
+            color: [0.74, 0.50, 1.0],
+            light_intensity: 3.4,
+            light_radius: 34.0,
+            is_bomb: false,
+            seed,
+        });
+        if self.lightning_rings.len() >= 32 {
+            self.lightning_rings.remove(0);
+        }
+        self.lightning_rings.push(LightningRing {
+            position: Vec3::new(shield_center.x, shield_center.y, ship_pos.z.clamp(1.2, 8.0)),
+            start_radius: radius - 0.6,
+            end_radius: radius + 1.4,
+            age: 0.0,
+            duration: 0.42,
+            color: [0.72, 0.56, 1.0],
+            seed,
+        });
+    }
+
     /// Maintains the towering 3D volumetric Leptys electric barrier cage around
     /// Reflux during `Tower_40` Phase 3 (`rule[24]`, 27.5u radius).
     pub fn emit_reflux_barrier_dome(&mut self, center: Vec3, radius: f32, material: Option<Ptr>) {
@@ -1907,6 +2098,10 @@ impl Effects {
             vfx.position += vfx.velocity * dt;
         }
         self.volumetric_fx.retain(|v| v.age < v.duration);
+        for sw in &mut self.shockwaves {
+            sw.age += dt;
+        }
+        self.shockwaves.retain(|s| s.age < s.duration);
         if let Some(hud) = &mut self.cine_combo_hud {
             hud.flash = (hud.flash - dt).max(0.0);
             if hud.combo_active && hud.combo_fill > 0.15 {

@@ -281,6 +281,103 @@ pub fn sorcerer_bubbles(
     }
 }
 
+/// Emits silky-smooth 3D refractive soap-bubble repel shields around boss
+/// enemies (e.g. `lept_15` `NIN_m_RefluxLept15.rule[3]`, `25.0u` perimeter
+/// shield) using the same thin-film iridescent rainbow bubble shader as the
+/// Hoodsorcerer domes, scaled cleanly for giant boss proportions with live
+/// impact flash feedback and a luminous floor-contact perimeter ring.
+pub fn boss_bubble_shields(
+    shields: &[r3_sim::BossBubbleShield],
+    elapsed: f32,
+    shield_material: usize,
+    vertices: &mut Vec<Vertex>,
+    draws: &mut Vec<PosedDraw>,
+) {
+    for sh in shields {
+        if sh.radius <= 0.1 {
+            continue;
+        }
+        let breathe = 1.0 + 0.0055 * (elapsed * 2.4).sin() + sh.impact_flash * 0.016;
+        let r = sh.radius * breathe;
+        let (sv, sn, sc) = smooth_ellipsoid(sh.center, Vec3::splat(r), 3);
+        let start = vertices.len() as u32;
+        let alpha_pack = 1.0 + sh.impact_flash.clamp(0.0, 1.0);
+        for (vi, uv0, _) in sc {
+            let p = sv[vi as usize];
+            let n = sn[vi as usize];
+            vertices.push(Vertex {
+                position: p.into(),
+                color: [1.0, 1.0, 1.0, alpha_pack],
+                uv0,
+                uv1: [sh.base_z, 0.0],
+                weights: [1.0; 2],
+                wind: [0.0; 4],
+                normal: n.into(),
+            });
+        }
+        let end = vertices.len() as u32;
+        if end > start {
+            draws.push(PosedDraw {
+                material: shield_material,
+                vertices: start..end,
+                center: sh.center,
+                lo: sh.center - Vec3::splat(r),
+                hi: sh.center + Vec3::splat(r),
+                force_double_sided: false,
+            });
+        }
+    }
+}
+
+/// Emits expanding 3D refractive shockwave blast domes (`crystal.wgsl` mode 6)
+/// for `lept_15` floor missile/bomb detonations and boss soap-bubble shield
+/// bounce ripples, refracting the arena, characters, and volumetric explosion
+/// fireballs behind the advancing Mach front with incandescent HDR rim glow.
+pub fn shockwave_domes(
+    shockwaves: &[r3_sim::ShockwaveBlast],
+    shockwave_material: usize,
+    vertices: &mut Vec<Vertex>,
+    draws: &mut Vec<PosedDraw>,
+) {
+    for sw in shockwaves {
+        let prog = (sw.age / sw.duration.max(0.05)).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - prog).powf(2.6);
+        let r = sw.start_radius + (sw.end_radius - sw.start_radius) * ease;
+        let fade = (prog / 0.05).min(1.0) * (1.0 - prog).powf(1.25);
+        if r <= 0.1 || fade <= 0.005 {
+            continue;
+        }
+        // Slightly oblate blast dome hugging the arena floor cleanly.
+        let radii = Vec3::new(r, r, r * if sw.is_bomb { 0.82 } else { 0.92 });
+        let (sv, sn, sc) = smooth_ellipsoid(sw.position, radii, 3);
+        let start = vertices.len() as u32;
+        for (vi, _, _) in sc {
+            let p = sv[vi as usize];
+            let n = sn[vi as usize];
+            vertices.push(Vertex {
+                position: p.into(),
+                color: [sw.color[0], sw.color[1], sw.color[2], fade],
+                uv0: [prog, 0.0],
+                uv1: [sw.position.z, 0.0],
+                weights: [1.0; 2],
+                wind: [0.0; 4],
+                normal: n.into(),
+            });
+        }
+        let end = vertices.len() as u32;
+        if end > start {
+            draws.push(PosedDraw {
+                material: shockwave_material,
+                vertices: start..end,
+                center: sw.position,
+                lo: sw.position - radii,
+                hi: sw.position + radii,
+                force_double_sided: false,
+            });
+        }
+    }
+}
+
 /// Emits true 3D HDR additive volumetric arcane lightning, forked plasma arcs,
 /// counter-spiralling luminous energy streams, and conjuration halo rings for
 /// freed cage Teensies (`LaunchAGO(2026)` / `2022`) and their gift-spawn
@@ -295,6 +392,7 @@ pub fn teensie_magic(
     bursts: &[MagicBurst],
     lightning_rings: &[r3_sim::LightningRing],
     suit_beacons: &[r3_sim::SuitBeacon],
+    shockwaves: &[r3_sim::ShockwaveBlast],
     elapsed: f32,
     magic_material: usize,
     vertices: &mut Vec<Vertex>,
@@ -980,6 +1078,51 @@ pub fn teensie_magic(
         }
     }
 
+    // 5. Blazing HDR radial molten ember streaks & detonation flare columns for
+    //    `lept_15` floor missile/bomb shockwaves (adds crisp bloom & spark motion).
+    for sw in shockwaves {
+        if !sw.is_bomb {
+            continue;
+        }
+        let prog = (sw.age / sw.duration.max(0.05)).clamp(0.0, 1.0);
+        if prog > 0.82 {
+            continue;
+        }
+        let fade = (1.0 - prog / 0.82).powf(1.3);
+        let [cr, cg, cb] = sw.color;
+        // Brief searing vertical energy flash spire right at ground zero (`prog < 0.34`).
+        if prog < 0.34 {
+            let flash_e = (1.0 - prog / 0.34).powi(2);
+            let h = 10.5 + prog * 18.0;
+            let spire = [sw.position, sw.position + Vec3::Z * (h * 0.45), sw.position + Vec3::Z * h];
+            let r_outer = [1.45 * flash_e, 0.95 * flash_e, 0.08];
+            let r_inner = [0.62 * flash_e, 0.36 * flash_e, 0.03];
+            push_tube(&spire, &r_outer, [cr * 2.8, cg * 2.1, cb * 1.4, 0.55 * flash_e], vertices, &mut lo, &mut hi);
+            push_tube(&spire, &r_inner, [4.2, 3.8, 2.9, 0.96 * flash_e], vertices, &mut lo, &mut hi);
+        }
+        // 12 ballistic glowing molten spark streaks arcing outward along the blast wave.
+        const SPARKS: u32 = 12;
+        for k in 0..SPARKS {
+            let h0 = sw.seed.to_bits() ^ k.wrapping_mul(265_443_5761);
+            let ang = (k as f32 / SPARKS as f32) * std::f32::consts::TAU + (hash_f(h0) - 0.5) * 0.42;
+            let spd_xy = 16.0 + hash_f(h0 ^ 0x51a7_33c1) * 18.0;
+            let v_z = 8.5 + hash_f(h0 ^ 0x9b31_e827) * 11.5;
+            let t_now = sw.age;
+            let t_prev = (t_now - 0.075).max(0.0);
+            let at = |tt: f32| {
+                let d = spd_xy * tt * (1.0 - 0.35 * tt);
+                let z = (v_z * tt - 11.0 * tt * tt).max(0.2);
+                sw.position + Vec3::new(ang.cos() * d, ang.sin() * d, z)
+            };
+            let p0 = at(t_prev);
+            let p1 = at(t_now);
+            if p0.distance_squared(p1) > 0.02 {
+                let w = (0.16 * fade).max(0.025);
+                push_tube(&[p0, p1], &[w * 0.35, w], [3.6 * cr, 2.8 * cg + 0.7, 1.5 * cb + 0.3, 0.92 * fade], vertices, &mut lo, &mut hi);
+            }
+        }
+    }
+
     let end_v = vertices.len() as u32;
     if end_v > start_v {
         draws.push(PosedDraw {
@@ -1638,7 +1781,7 @@ mod tests {
             },
         ];
         let (mut vertices, mut draws) = (Vec::new(), Vec::new());
-        teensie_magic(&reflux_beams, &bursts, &rings, &[], 1.4, 88, &mut vertices, &mut draws);
+        teensie_magic(&reflux_beams, &bursts, &rings, &[], &[], 1.4, 88, &mut vertices, &mut draws);
         assert_eq!(draws.len(), 1, "all 3D Teensie + Reflux lightning arcs, helices & rings batch into one additive HDR draw");
         assert_eq!(draws[0].material, 88);
         assert!(vertices.len() >= 4000, "expected dense 3D tubular lightning + Reflux strikes + rings, got {} verts", vertices.len());
@@ -1672,10 +1815,61 @@ mod tests {
             age: 0.01,
         }];
         let (mut vertices, mut draws) = (Vec::new(), Vec::new());
-        teensie_magic(&bolt, &[], &[], &beacons, 0.75, 88, &mut vertices, &mut draws);
+        teensie_magic(&bolt, &[], &[], &beacons, &[], 0.75, 88, &mut vertices, &mut draws);
         assert_eq!(draws.len(), 1);
         assert!(vertices.len() >= 2000, "expected dense 3D suit beacon rings/ribbons + plasma bolt, got {} verts", vertices.len());
         assert!(vertices.iter().any(|v| v.color[0] > 2.0 && v.color[0] > v.color[2]), "red suit beacon must emit warm HDR red");
         assert!(vertices.iter().any(|v| v.color[2] > 2.0 && v.color[2] > v.color[0]), "blue suit beacon must emit HDR electric blue");
+    }
+
+    #[test]
+    fn boss_bubble_shields_and_shockwave_domes_emit_outward_refractive_shells() {
+        let shields = [r3_sim::BossBubbleShield {
+            center: Vec3::new(0.0, 0.0, 5.0),
+            radius: 25.0,
+            base_z: 1.0,
+            impact_flash: 0.65,
+            impact_point: Vec3::new(0.0, 25.0, 10.0),
+        }];
+        let shockwaves = [r3_sim::ShockwaveBlast {
+            position: Vec3::new(12.0, -18.0, 1.5),
+            start_radius: 2.2,
+            end_radius: 22.0,
+            age: 0.14,
+            duration: 0.92,
+            color: [1.0, 0.56, 0.16],
+            light_intensity: 5.6,
+            light_radius: 56.0,
+            is_bomb: true,
+            seed: 4.5,
+        }];
+        let (mut bv, mut bd) = (Vec::new(), Vec::new());
+        boss_bubble_shields(&shields, 1.5, 51, &mut bv, &mut bd);
+        assert_eq!(bd.len(), 1);
+        assert_eq!(bd[0].material, 51);
+        assert_eq!(bv.len(), 1280 * 3, "giant 25u boss bubble must be subdivided to 1280 smooth triangles");
+        assert!((bv[0].uv1[0] - 1.0).abs() < 1e-4, "uv1.x must carry floor contact base_z");
+        assert!(bv[0].color[3] > 1.5, "color.a must encode impact_flash boost above 1.0");
+        for tri in bv.chunks_exact(3) {
+            let p: Vec<Vec3> = tri.iter().map(|v| Vec3::from(v.position)).collect();
+            let n_avg: Vec3 = tri.iter().map(|v| Vec3::from(v.normal)).sum();
+            assert!((p[1] - p[0]).cross(p[2] - p[0]).dot(n_avg) > 0.0, "boss bubble dome must wind CCW outward");
+        }
+
+        let (mut sv, mut sd) = (Vec::new(), Vec::new());
+        shockwave_domes(&shockwaves, 52, &mut sv, &mut sd);
+        assert_eq!(sd.len(), 1);
+        assert_eq!(sd[0].material, 52);
+        assert_eq!(sv.len(), 1280 * 3);
+        assert!(sv[0].uv0[0] > 0.1 && sv[0].uv0[0] < 0.2, "uv0.x must carry normalized expansion progress");
+        assert!((sv[0].uv1[0] - 1.5).abs() < 1e-4, "uv1.x must carry ground-stem base_z");
+        assert!(sv[0].color[3] > 0.5 && sv[0].color[3] <= 1.0, "color.a must carry shockwave fade");
+
+        // Bomb shockwaves also emit HDR molten spark streaks + vertical flash spire in teensie_magic.
+        let (mut mv, mut md) = (Vec::new(), Vec::new());
+        teensie_magic(&[], &[], &[], &[], &shockwaves, 1.5, 88, &mut mv, &mut md);
+        assert_eq!(md.len(), 1);
+        assert!(mv.len() >= 400, "bomb detonation must emit HDR spark streaks and flash spire");
+        assert!(mv.iter().any(|v| v.color[0] > 3.0), "bomb flash spire must emit blazing HDR glow for bloom");
     }
 }

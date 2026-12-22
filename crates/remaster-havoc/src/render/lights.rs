@@ -40,6 +40,9 @@ pub const MAX_PER_CELL: usize = 24;
 
 /// Lights that cast shadows at once, at most.
 pub const MAX_SLOTS: usize = 6;
+/// Transient real-time dynamic point lights (bomb explosion flashes, shockwaves,
+/// boss shield impact flares) passed alongside shadow slots every frame.
+pub const MAX_DYNAMIC_LIGHTS: usize = 4;
 /// Width and height of one face of a light's shadow map, in texels.
 pub const MAP_SIZE: u32 = 512;
 /// Nearest distance a point light's shadow map sees (units).
@@ -337,7 +340,8 @@ pub struct GridUniform {
     pub look: [f32; 4],
 }
 
-/// Which lights have a shadow map, and how to look into it.
+/// Which lights have a shadow map, and how to look into it, plus up to
+/// [`MAX_DYNAMIC_LIGHTS`] real-time transient dynamic point lights.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SlotsUniform {
@@ -345,10 +349,19 @@ pub struct SlotsUniform {
     pub slots: [[f32; 4]; MAX_SLOTS],
     /// Per slot, six faces
     pub faces: [[[f32; 4]; 4]; MAX_SLOTS * 6],
+    /// Transient dynamic lights: xyz = world position, w = reach radius (`<= 0` inactive).
+    pub dyn_pos_radius: [[f32; 4]; MAX_DYNAMIC_LIGHTS],
+    /// Transient dynamic lights: rgb = HDR colour, w = intensity.
+    pub dyn_color_intensity: [[f32; 4]; MAX_DYNAMIC_LIGHTS],
 }
 
 impl SlotsUniform {
-    pub const NONE: SlotsUniform = SlotsUniform { slots: [[0.0; 4]; MAX_SLOTS], faces: [[[0.0; 4]; 4]; MAX_SLOTS * 6] };
+    pub const NONE: SlotsUniform = SlotsUniform {
+        slots: [[0.0; 4]; MAX_SLOTS],
+        faces: [[[0.0; 4]; 4]; MAX_SLOTS * 6],
+        dyn_pos_radius: [[0.0; 4]; MAX_DYNAMIC_LIGHTS],
+        dyn_color_intensity: [[0.0; 4]; MAX_DYNAMIC_LIGHTS],
+    };
 }
 
 #[cfg(test)]
@@ -520,10 +533,14 @@ mod tests {
     fn the_uniforms_match_the_shader() {
         assert_eq!(std::mem::size_of::<GpuLight>(), 64);
         assert_eq!(std::mem::size_of::<GridUniform>(), 48);
-        assert_eq!(std::mem::size_of::<SlotsUniform>(), MAX_SLOTS * 16 + MAX_SLOTS * 6 * 64);
+        assert_eq!(
+            std::mem::size_of::<SlotsUniform>(),
+            MAX_SLOTS * 16 + MAX_SLOTS * 6 * 64 + MAX_DYNAMIC_LIGHTS * 32
+        );
         // the shader has the same numbers written out
         let shader = include_str!("level.wgsl");
         assert!(shader.contains(&format!("array<vec4<f32>, {MAX_SLOTS}>")) && shader.contains(&format!("array<mat4x4<f32>, {}>", MAX_SLOTS * 6)));
+        assert!(shader.contains(&format!("dyn_pos_radius: array<vec4<f32>, {MAX_DYNAMIC_LIGHTS}>")));
         assert!(shader.contains(&format!("{MAP_SIZE}.0")) && shader.contains(&format!("{NEAR}")));
     }
 

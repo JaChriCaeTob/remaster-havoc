@@ -127,6 +127,28 @@ pub struct BubbleLook {
     pub specular: f32,
     /// Hoodsorcerer arcane shield mode: faster iridescence swirl + vertical energy ripples.
     pub arcane: bool,
+    /// Spatial scale for world-space soap-film swirls (`1.0` default for 2u sorcerer
+    /// bubbles; `~0.11` for giant 25u boss domes like `lept_15` Reflux's repel barrier).
+    pub world_scale: f32,
+}
+
+/// Expanding 3D refractive shockwave blast shell (`crystal.wgsl` mode 6) for
+/// `lept_15` floor missile/bomb detonations and boss shield bounce ripples.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShockwaveLook {
+    /// Optical lensing strength (`1.0` default).
+    pub strength: f32,
+    /// Chromatic RGB dispersion across the shock crest (`0..1`).
+    pub dispersion: f32,
+}
+
+/// Multi-color glowing refractive arcane magic-wall shield (`crystal.wgsl` mode 7)
+/// for Reflux's concentric rune shields (`charact/shield.gf`, `charact/shield_l15.gf`,
+/// `sfx/shlid.gf`) and Knaaren golden barrier walls (`knagrott/kna_bouclier.gf`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RuneShieldLook {
+    /// True for vertical curtain barrier (`knagrott/kna_bouclier.gf`), false for concentric ring shields.
+    pub curtain: bool,
 }
 
 /// Gleaming reflective metallic 24k gold (e.g. Teensie Highway / Fairy Council crowns).
@@ -195,6 +217,8 @@ pub enum ModernLook {
     Crystal(CrystalLook),
     Glass(GlassLook),
     Bubble(BubbleLook),
+    Shockwave(ShockwaveLook),
+    RuneShield(RuneShieldLook),
     Gold(GoldLook),
     Cobweb(CobwebLook),
     Surface(SurfaceLook),
@@ -337,6 +361,10 @@ impl ModernMaterials {
                     dispersion: e.dispersion.unwrap_or(0.65).clamp(0.0, 1.0),
                     specular: e.specular.unwrap_or(1.65).clamp(0.0, 4.0),
                     arcane: e.arcane.unwrap_or(false),
+                    world_scale: 1.0,
+                }),
+                "rune_shield" => ModernLook::RuneShield(RuneShieldLook {
+                    curtain: e.arcane.unwrap_or(false),
                 }),
                 "gold" => ModernLook::Gold(GoldLook {
                     color: e.color.as_deref().and_then(parse_color).unwrap_or([1.0, 0.82, 0.28]),

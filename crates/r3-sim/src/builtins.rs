@@ -750,6 +750,8 @@ impl World {
                         || m.eq_ignore_ascii_case("NIN_m_Bomb_Lept15")
                         || m.eq_ignore_ascii_case("NIN_m_SniperLept_15")
                 });
+                let is_reflux_lept15 = model.is_some_and(|m| m.eq_ignore_ascii_case("NIN_m_RefluxLept15"));
+                let is_bomb_lept15 = model.is_some_and(|m| m.eq_ignore_ascii_case("NIN_m_Bomb_Lept15"));
                 let is_space_ship = model.is_some_and(|m| m.eq_ignore_ascii_case("NIN_m_SpaceFight"));
                 let is_lept_shot = model.is_some_and(|m| m.eq_ignore_ascii_case("ALW_m_Shoot_Last_10"));
                 if is_fist {
@@ -759,7 +761,21 @@ impl World {
                         self.effects.lockjaw_spark_mat = mat;
                     }
                 }
-                if is_reflux && kind == 55 && val >= 2.0 {
+                if is_bomb_lept15 && kind == 10021 {
+                    // `lept_15` floor missile/bomb detonation: full refractive shockwave
+                    // dome + dynamic point light + towering volumetric blast & glow!
+                    self.effects.emit_bomb_explosion(pos);
+                } else if is_bomb_lept15 && matches!(kind, 45 | 55 | 10018) {
+                    // Replaced cleanly by `emit_bomb_explosion` (no low-res 2D detonation cards).
+                } else if is_reflux_lept15 && matches!(kind, 2021 | 2025) {
+                    // `lept_15` `NIN_m_RefluxLept15.rule[3]` fires `2025` + `2021` from
+                    // Reflux toward the ship whenever you bump his 25u repel zone, which
+                    // reads as an awkward white line. Replace it with a localized impact
+                    // ripple right on his iridescent 25u soap-bubble shield!
+                    let r_pos = self.actors[me].position();
+                    let shield_center = Vec3::new(r_pos.x, r_pos.y, 5.0);
+                    self.effects.emit_shield_repel_ripple(shield_center, 25.0, dir);
+                } else if is_reflux && kind == 55 && val >= 2.0 {
                     // Reflux scepter tip, back crystal, and charged fists emit crackling
                     // 3D volumetric electric arcs instead of spammy tiny drifting puffs.
                     self.effects.emit_reflux_corona(pos, val, mat);
@@ -782,14 +798,12 @@ impl World {
                     // Reflux scepter energy ring (`rule[12]`).
                     self.effects.emit_reflux_ring(pos, dir.x, mat);
                 } else if is_reflux && kind == 2021 {
-                    // `lept_15` `NIN_m_RefluxLept15.rule[3]` pairs `2021` with `2025` as a
-                    // giant sky-lightning repel bolt (not a Hoodsorcerer soap bubble!).
                     self.effects.launch(2025, pos, dir, mat, val.abs().max(3.5));
                 } else if is_reflux && kind == 10025 {
                     // Phase 1->2 scepter blast (`rule[6]`): dramatic volumetric arcane explosion.
                     self.effects.emit_volumetric_explosion(pos, 2.2, true);
                 } else if (is_reflux || is_space_ship) && kind == 10021 {
-                    // `lept_15` mine, bomb, sniper & ship detonations: volumetric fiery blast + smoke!
+                    // `lept_15` mine, sniper & ship detonations: volumetric fiery blast + smoke!
                     self.effects.emit_volumetric_explosion(pos, 1.35, false);
                 } else if is_lept_shot && kind == 4012 {
                     // `lept_15` player turret shots: crisp glowing 3D cyan-gold plasma bolts!
