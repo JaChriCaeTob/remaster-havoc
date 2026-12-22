@@ -5295,14 +5295,24 @@ impl LevelScene {
                 self.sim_time = 0.0;
             }
         }
-        // characters made during play (copies of the always templates)
-        for a in self.level_actors + self.characters.len() - self.level_characters..world.actors.len() {
+        // Keep runtime character list synchronized with `world.actors` (handles both
+        // newly spawned `GenerateObject` always-pool copies and shrinking back after
+        // an in-place quicksave restore).
+        let want_chars = self.level_characters + world.actors.len().saturating_sub(self.level_actors);
+        if self.characters.len() > want_chars {
+            self.characters.truncate(want_chars);
+            self.actor_of.truncate(want_chars);
+        }
+        for a in self.level_actors + (self.characters.len() - self.level_characters)..world.actors.len() {
             self.characters.push(self.data.characters.copy_of(world.actors[a].node));
             self.actor_of.push(Some(a));
         }
         for (rt, actor) in self.characters.iter_mut().zip(&self.actor_of) {
             if let Some(a) = *actor {
-                let actor = &world.actors[a];
+                let Some(actor) = world.actors.get(a) else {
+                    rt.set_hidden();
+                    continue;
+                };
                 if rt.node() != actor.node {
                     // its slot went to a copy of another template
                     *rt = self.data.characters.copy_of(actor.node);
@@ -5448,10 +5458,27 @@ impl LevelScene {
         }
     }
 
-    /// Resynchronizes all GPU mover transforms, material offsets/skins/scrolls,
-    /// and simulation accumulator immediately after an in-place quicksave restore.
+    /// Rebuilds the dynamic generated-actor character slots (`level_actors..world.actors.len()`)
+    /// so shrinking or swapping `GenerateObject` pool slots on quickload never leaves stale
+    /// `ActorId` indices or ghost meshes in `self.characters`.
+    pub fn reset_generated_characters(&mut self) {
+        self.characters.truncate(self.level_characters);
+        self.actor_of.truncate(self.level_characters);
+        self.slosh_states.clear();
+        if let Some(world) = self.world.as_ref() {
+            for a in self.level_actors..world.actors.len() {
+                self.characters.push(self.data.characters.copy_of(world.actors[a].node));
+                self.actor_of.push(Some(a));
+            }
+        }
+    }
+
+    /// Resynchronizes all GPU mover transforms, generated character slots,
+    /// material offsets/skins/scrolls, and simulation accumulator immediately
+    /// after an in-place quicksave restore.
     pub fn sync_after_quicksave(&mut self, queue: &wgpu::Queue) {
         self.sim_time = 0.0;
+        self.reset_generated_characters();
         let Some(world) = self.world.as_ref() else { return };
         let dissolve_stage = world.effects.arcane_dissolve_stage;
         self.arcane_dissolve_stage = dissolve_stage;

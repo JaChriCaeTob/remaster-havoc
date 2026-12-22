@@ -306,6 +306,7 @@ impl App {
             if let Some(qs_meta) = view.take_quicksave_sync() {
                 self.saves.quicksave = Some(qs_meta);
             }
+            view.sync_quicksave_if_needed(&r.gpu.device, &r.gpu.queue);
         }
         let now_frame = std::time::Instant::now();
         self.fps.tick(now_frame);
@@ -354,6 +355,7 @@ impl App {
             if let Some(qs_meta) = view.take_quicksave_sync() {
                 self.saves.quicksave = Some(qs_meta);
             }
+            view.sync_quicksave_if_needed(&r.gpu.device, &r.gpu.queue);
         }
         if view_settings_changed {
             self.settings.save();

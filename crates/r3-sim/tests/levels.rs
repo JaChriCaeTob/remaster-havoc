@@ -6334,13 +6334,22 @@ fn quicksave_full_state_roundtrip_and_eligibility_guards() {
     let bytes = w.capture_quicksave_bytes();
     assert!(bytes.len() > 4096, "full-state wood_10 snapshot should contain complete world state");
 
-    // Mutate the world significantly (move Rayman, lower HP, move an SPO, advance 60 ticks).
+    // Mutate the world significantly (move Rayman, lower HP, move an SPO, fire a fist so
+    // `GenerateObject` appends new always-pool actors growing `w.actors.len()`, advance 60 ticks).
     w.actors[ray].set_position(snap_pos + glam::Vec3::new(15.0, -10.0, 2.0));
     w.actors[ray].hit_points = 3;
     if let Some(spo) = w.spos.first_mut() {
         spo.world.w_axis.z += 5.0;
     }
-    for _ in 0..60 {
+    let shoot_key = w.controls.key_for("Key_Tirer").expect("Key_Tirer");
+    for t in 0..60 {
+        if (2..10).contains(&t) {
+            w.input.keys.insert(shoot_key);
+            w.input.pad_buttons.insert(15);
+        } else {
+            w.input.keys.remove(&shoot_key);
+            w.input.pad_buttons.remove(&15);
+        }
         w.step(1.0 / 60.0);
     }
     assert!(w.clock.frame > snap_frame + 50);

@@ -487,6 +487,7 @@ impl LevelView {
                     let r = world.restore_quicksave_bytes(&qs.world_bytes);
                     if r.is_ok() {
                         world.cheats = self.cheats;
+                        scene.reset_generated_characters();
                     }
                     r
                 }
@@ -1159,6 +1160,18 @@ impl LevelView {
                 self.assets = assets.clone();
             }
         }
+    }
+
+    /// Flushes any pending in-place quicksave GPU sync (`F9`) immediately
+    /// before `renderer.draw(...)` so the restored frame renders with zero
+    /// 1-frame flash of pre-load poses or SPO positions.
+    pub fn sync_quicksave_if_needed(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !std::mem::take(&mut self.needs_quicksave_scene_sync) {
+            return;
+        }
+        let State::Ready(scene) = &mut self.state else { return };
+        scene.sync_after_quicksave(queue);
+        scene.update_characters(device, queue, 0.0, &self.camera, false);
     }
 
     /// Immediately applies a mid-frame Classic ↔ Remastered display switch
