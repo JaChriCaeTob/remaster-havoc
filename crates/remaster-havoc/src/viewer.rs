@@ -77,6 +77,8 @@ pub enum ViewAction {
     Close { save: Option<(usize, SaveState)> },
     /// Seamless level transition requested by `ChangeMap` or Restart Stage.
     ChangeLevel { name: String, play: bool, save: SaveState, session: PlaySession },
+    /// Load the latest full-state quicksave from disk (used when pressing `F9` in another level).
+    LoadQuicksave,
 }
 
 struct Loaded {
@@ -251,6 +253,16 @@ pub struct LevelView {
     photo: PhotoMode,
     /// Brief top-center toast shown after toggling Classic ↔ Remastered graphics (`F1`).
     graphics_toast: Option<(bool, Instant)>,
+    /// Brief top-center toast for Quicksave / Quickload (`F5` / `F9`) status or block reason.
+    quicksave_toast: Option<(String, egui::Color32, Instant)>,
+    /// Pending full-state quicksave to apply as soon as the level finishes loading.
+    pending_quicksave: Option<crate::save::QuicksaveFile>,
+    /// Saved orbit camera `(yaw, pitch, distance)` to apply once Play starts after quickload.
+    pending_quicksave_orbit: Option<(f32, f32, f32)>,
+    /// Set after an in-place `F9` quickload so `update()` re-syncs GPU movers & materials.
+    needs_quicksave_scene_sync: bool,
+    /// Latest quicksave metadata written this session so `App::saves` stays in sync.
+    quicksave_sync: Option<crate::save::QuicksaveMeta>,
     /// Active fullscreen Bink (`.bik`) video cutscene (Doctor interludes, world FMVs).
     active_video: Option<ActiveVideo>,
     /// Teensie Highway skip prompt shown every 10 wipeouts (offering full score skip or 10 more tries).
@@ -337,10 +349,198 @@ impl LevelView {
             language,
             photo: PhotoMode::default(),
             graphics_toast: None,
+            quicksave_toast: None,
+            pending_quicksave: None,
+            pending_quicksave_orbit: None,
+            needs_quicksave_scene_sync: false,
+            quicksave_sync: None,
             active_video: None,
             sk8_skip_prompt: false,
             sk8_skip_focus: 0,
         }
+    }
+
+    /// Opens the level recorded in `qs` and restores the exact full-state
+    /// quicksave snapshot as soon as the level finishes loading.
+    pub fn open_quicksave(
+        qs: crate::save::QuicksaveFile,
+        data: &GameData,
+        assets: Arc<Assets>,
+        language: Language,
+    ) -> LevelView {
+        let level_name = data
+            .levels
+            .iter()
+            .find(|l| l.eq_ignore_ascii_case(&qs.meta.level))
+            .cloned()
+            .unwrap_or_else(|| qs.meta.level.clone());
+        let session = match qs.meta.slot {
+            Some(slot) if slot < crate::save::SLOT_COUNT => {
+                PlaySession::Campaign { slot, revisit_env: qs.meta.revisit_env }
+            }
+            _ => PlaySession::Sandbox,
+        };
+        let mut view = Self::open_session(
+            &level_name,
+            data,
+            assets,
+            SaveState::default(),
+            session,
+            language,
+        );
+        view.initial_save = None;
+        view.pending_quicksave = Some(qs);
+        view.request_play(false);
+        view
+    }
+
+    /// Takes any quicksave metadata written since the last frame so `App::saves`
+    /// stays immediately up to date.
+    pub fn take_quicksave_sync(&mut self) -> Option<crate::save::QuicksaveMeta> {
+        self.quicksave_sync.take()
+    }
+
+    /// Attempts a full-state quicksave (`F5`), showing a clear HUD toast with
+    /// either confirmation or the exact reason quicksave is currently unavailable.
+    fn attempt_quicksave(&mut self) {
+        if self.active_video.is_some() || self.sk8_skip_prompt {
+            self.set_quicksave_toast("Quicksave is not available during cutscenes", BERRY);
+            return;
+        }
+        if self.photo.active {
+            self.set_quicksave_toast("Exit Photo Mode to quicksave", BERRY);
+            return;
+        }
+        if self.play.is_none() {
+            self.set_quicksave_toast("Quicksave is only available while playing Rayman", BERRY);
+            return;
+        }
+        let cam_orbit = self
+            .play
+            .as_ref()
+            .map_or((self.camera.yaw, self.camera.pitch, 5.5), |p| p.camera_orbit());
+        let level_name = self.name.clone();
+        let session = self.session;
+        let State::Ready(scene) = &mut self.state else {
+            self.set_quicksave_toast("Quicksave is not available while loading", BERRY);
+            return;
+        };
+        let Some(world) = scene.world_mut() else {
+            self.set_quicksave_toast("Quicksave is not available right now", BERRY);
+            return;
+        };
+        if let Some(reason) = world.quicksave_block_reason(&level_name) {
+            self.set_quicksave_toast(reason, BERRY);
+            if self.paused {
+                self.pause_note = Some((reason.to_owned(), Instant::now()));
+            }
+            return;
+        }
+        let world_bytes = world.capture_quicksave_bytes();
+        let hud = world.hud_snapshot();
+        let now_epoch = crate::save::now_epoch_secs();
+        let meta = crate::save::QuicksaveMeta {
+            level: level_name,
+            slot: session.campaign_slot(),
+            revisit_env: session.revisit_env(),
+            saved_epoch_secs: now_epoch,
+            saved_time_display: crate::save::format_local_datetime(now_epoch),
+            score: hud.score_total,
+            cages: hud.cages_total,
+            play_time_secs: world.save_state().play_time_secs,
+            cam_yaw: cam_orbit.0,
+            cam_pitch: cam_orbit.1,
+            cam_distance: cam_orbit.2,
+        };
+        if crate::save::write_quicksave(&meta, &world_bytes) {
+            let msg = format!("Quicksaved  ·  {}", meta.saved_time_display);
+            self.quicksave_sync = Some(meta);
+            self.set_quicksave_toast(msg.clone(), EMERALD);
+            if self.paused {
+                self.pause_note = Some((msg, Instant::now()));
+            }
+        } else {
+            self.set_quicksave_toast("Could not write quicksave file", BERRY);
+            if self.paused {
+                self.pause_note = Some(("Could not write quicksave file".to_owned(), Instant::now()));
+            }
+        }
+    }
+
+    /// Attempts to load the latest full-state quicksave (`F9`). Restores
+    /// instantaneously in-place when already inside the same level, or returns
+    /// `Some(ViewAction::LoadQuicksave)` to seamlessly load the saved level.
+    fn attempt_quickload(&mut self) -> Option<ViewAction> {
+        let Some(qs) = crate::save::load_quicksave() else {
+            self.set_quicksave_toast("No quicksave found  ·  Press F5 to quicksave", BERRY);
+            if self.paused {
+                self.pause_note = Some(("No quicksave found (press F5 first)".to_owned(), Instant::now()));
+            }
+            return None;
+        };
+        if !qs.meta.level.eq_ignore_ascii_case(&self.name) || !matches!(self.state, State::Ready(_)) {
+            return Some(ViewAction::LoadQuicksave);
+        }
+        let restore_res = match &mut self.state {
+            State::Ready(scene) => match scene.world_mut() {
+                Some(world) => {
+                    let r = world.restore_quicksave_bytes(&qs.world_bytes);
+                    if r.is_ok() {
+                        world.cheats = self.cheats;
+                    }
+                    r
+                }
+                None => return Some(ViewAction::LoadQuicksave),
+            },
+            _ => return Some(ViewAction::LoadQuicksave),
+        };
+        match restore_res {
+            Ok(()) => {
+                self.paused = false;
+                self.pause_settings_open = false;
+                self.pause_cheats_open = false;
+                self.sk8_skip_prompt = false;
+                self.skipping_cutscene = false;
+                self.photo.active = false;
+                self.active_video = None;
+                self.scripted_camera = false;
+                self.last_play_pos = None;
+                self.teleport = None;
+                self.still_since = None;
+                self.session = match qs.meta.slot {
+                    Some(slot) if slot < crate::save::SLOT_COUNT => {
+                        PlaySession::Campaign { slot, revisit_env: qs.meta.revisit_env }
+                    }
+                    _ => PlaySession::Sandbox,
+                };
+                self.needs_quicksave_scene_sync = true;
+                if let Some(play) = self.play.as_mut() {
+                    play.restore_camera_orbit(qs.meta.cam_yaw, qs.meta.cam_pitch, qs.meta.cam_distance);
+                } else {
+                    self.pending_quicksave_orbit = Some((qs.meta.cam_yaw, qs.meta.cam_pitch, qs.meta.cam_distance));
+                    self.play_requested = true;
+                }
+                self.camera.yaw = qs.meta.cam_yaw;
+                self.camera.pitch = qs.meta.cam_pitch;
+                let msg = format!("Quicksave Loaded  ·  {}", qs.meta.stage_title());
+                self.set_quicksave_toast(msg, egui::Color32::from_rgb(132, 228, 255));
+                log::info!(
+                    "{}: in-place quicksave restored (saved {})",
+                    self.name,
+                    qs.meta.saved_time_display
+                );
+                None
+            }
+            Err(e) => {
+                log::warn!("{}: in-place quickload failed: {e}", self.name);
+                self.set_quicksave_toast("Failed to load quicksave", BERRY);
+                None
+            }
+        }
+    }
+
+    fn set_quicksave_toast(&mut self, msg: impl Into<String>, color: egui::Color32) {
+        self.quicksave_toast = Some((msg.into(), color, Instant::now()));
     }
 
     /// Takes any in-level campaign save written since the last frame so `App`
@@ -615,10 +815,14 @@ impl LevelView {
             _ => None,
         };
         match info {
-            // keep looking the way the free camera looks
+            // keep looking the way the free camera looks (or restore exact quicksave orbit)
             Some((pos, desc, controls)) => {
                 log::info!("{}: play mode started ({desc} at {pos:.1})", self.name);
-                self.play = Some(Play::new(Vec3::new(self.camera.yaw.cos(), self.camera.yaw.sin(), 0.0), &controls));
+                let mut pl = Play::new(Vec3::new(self.camera.yaw.cos(), self.camera.yaw.sin(), 0.0), &controls);
+                if let Some((yaw, pitch, dist)) = self.pending_quicksave_orbit.take() {
+                    pl.restore_camera_orbit(yaw, pitch, dist);
+                }
+                self.play = Some(pl);
                 self.scripted_camera = false;
                 self.last_play_pos = None;
             }
@@ -686,6 +890,9 @@ impl LevelView {
         let dt = self.last_update.map_or(0.0, |t| (now - t).as_secs_f32()).min(0.1);
         self.last_update = Some(now);
         if let State::Ready(scene) = &mut self.state {
+            if std::mem::take(&mut self.needs_quicksave_scene_sync) {
+                scene.sync_after_quicksave(queue);
+            }
             if lang_changed {
                 if let Some(world) = scene.world_mut() {
                     world.set_language(language.fix_name());
@@ -898,6 +1105,39 @@ impl LevelView {
                         audio.sync_bank_info(world);
                         world.set_language(self.language.fix_name());
                     }
+                    if let Some(qs) = self.pending_quicksave.take() {
+                        if let Some(world) = scene.world_mut() {
+                            match world.restore_quicksave_bytes(&qs.world_bytes) {
+                                Ok(()) => {
+                                    world.cheats = self.cheats;
+                                    world.set_language(self.language.fix_name());
+                                    scene.sync_after_quicksave(queue);
+                                    self.pending_quicksave_orbit = Some((
+                                        qs.meta.cam_yaw,
+                                        qs.meta.cam_pitch,
+                                        qs.meta.cam_distance,
+                                    ));
+                                    self.camera.yaw = qs.meta.cam_yaw;
+                                    self.camera.pitch = qs.meta.cam_pitch;
+                                    let msg = format!(
+                                        "Quicksave Loaded  ·  {} ({})",
+                                        qs.meta.stage_title(),
+                                        qs.meta.saved_time_display
+                                    );
+                                    self.set_quicksave_toast(msg, egui::Color32::from_rgb(132, 228, 255));
+                                    log::info!(
+                                        "{}: applied quicksave on load (saved {})",
+                                        self.name,
+                                        qs.meta.saved_time_display
+                                    );
+                                }
+                                Err(e) => {
+                                    log::warn!("{}: failed to apply quicksave on load: {e}", self.name);
+                                    self.set_quicksave_toast("Could not restore quicksave", BERRY);
+                                }
+                            }
+                        }
+                    }
                     self.pending_hud_images = loaded.hud_images;
                     self.hud_textures.clear();
                     self.took = loaded.took;
@@ -979,6 +1219,36 @@ impl LevelView {
         painter.galley(pos, galley, accent.gamma_multiply(alpha));
     }
 
+    /// Draws the brief top-center status pill for Quicksave (`F5`) / Quickload (`F9`)
+    /// confirmation or unavailability notice.
+    fn draw_quicksave_toast(&self, painter: &egui::Painter, screen: egui::Rect) {
+        let Some((msg, accent, at)) = &self.quicksave_toast else { return };
+        let elapsed = at.elapsed().as_secs_f32();
+        if elapsed >= 2.8 {
+            return;
+        }
+        let fade_in = (elapsed / 0.18).clamp(0.0, 1.0);
+        let fade_in_ease = 1.0 - (1.0 - fade_in).powi(3);
+        let fade_out = (1.0 - ((elapsed - 2.05).max(0.0) / 0.75)).clamp(0.0, 1.0);
+        let alpha = fade_in_ease * fade_out;
+        let slide_y = (1.0 - fade_in_ease) * -10.0;
+        let graphics_visible = self
+            .graphics_toast
+            .is_some_and(|(_, gt)| gt.elapsed().as_secs_f32() < 2.2);
+        let base_y = if graphics_visible { 64.0 } else { 18.0 };
+        let galley = painter.layout_no_wrap(msg.clone(), semibold(15.0), accent.gamma_multiply(alpha));
+        let pos = egui::pos2(screen.center().x - galley.size().x * 0.5, screen.min.y + base_y + slide_y);
+        let rect = egui::Rect::from_min_size(pos, galley.size()).expand2(egui::vec2(16.0, 8.0));
+        painter.rect_filled(rect, 10.0, NIGHT.gamma_multiply(0.86 * alpha));
+        painter.rect_stroke(
+            rect,
+            10.0,
+            egui::Stroke::new(1.1, accent.gamma_multiply(0.68 * alpha)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(pos, galley, accent.gamma_multiply(alpha));
+    }
+
     pub fn scene(&self) -> Option<&LevelScene> {
         match &self.state {
             State::Ready(s) => Some(s),
@@ -1054,8 +1324,27 @@ impl LevelView {
 
         // Fullscreen Bink (`.bik`) video cutscene playback (Doctor Otto/Roméo/Art Rytus, world FMVs).
         if self.active_video.is_some() {
+            if ui.input(|i| i.key_pressed(Key::F5)) {
+                self.set_quicksave_toast("Quicksave is not available during cutscenes", BERRY);
+            }
+            if ui.input(|i| i.key_pressed(Key::F9)) {
+                if let Some(ql) = self.attempt_quickload() {
+                    return (Some(ql), settings_changed);
+                }
+            }
             let vid_action = self.video_cutscene_frame(ui, pad, controller_name);
+            self.draw_quicksave_toast(&painter, screen);
             return (vid_action, settings_changed);
+        }
+
+        // Global in-game Quicksave (`F5`) & Quickload (`F9`) bindings.
+        if ui.input(|i| i.key_pressed(Key::F5)) {
+            self.attempt_quicksave();
+        }
+        if ui.input(|i| i.key_pressed(Key::F9)) {
+            if let Some(ql) = self.attempt_quickload() {
+                return (Some(ql), settings_changed);
+            }
         }
 
         // Global in-game Classic (2003) ↔ Remastered graphics toggle (`F1`) works
@@ -1286,6 +1575,7 @@ impl LevelView {
         let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
         panel(at, vec![(hint, 0.0)]);
         self.draw_graphics_toast(&painter, screen);
+        self.draw_quicksave_toast(&painter, screen);
         if !self.pending_hud_images.is_empty() {
             let ctx = ui.ctx();
             for (ptr, img) in self.pending_hud_images.drain() {
@@ -1698,7 +1988,7 @@ impl LevelView {
             } else if now_fp {
                 "First-person look · Mouse look · Scroll zoom · MClick exit · F1 graphics · Esc pause"
             } else {
-                "WASD move · Alt sneak · Space jump · Click shoot · RMB strafe · C crouch · G grimace · MClick look · F1 graphics · F2 photo · Esc pause"
+                "WASD move · Alt sneak · Space jump · Click shoot · RMB strafe · C crouch · G grimace · MClick look · F1 graphics · F2 photo · F5/F9 quicksave · Esc pause"
             };
             let hint = painter.layout_no_wrap(hint.to_owned(), body(13.0), LILAC.gamma_multiply(0.85));
             let at = screen.left_bottom() + egui::vec2(pad_margin + 10.0, -pad_margin - 6.0 - hint.size().y);
@@ -1707,6 +1997,7 @@ impl LevelView {
             painter.galley(at, hint, MIST);
         }
         self.draw_graphics_toast(&painter, screen);
+        self.draw_quicksave_toast(&painter, screen);
         (self.pending_action.take(), false)
     }
 
@@ -1980,11 +2271,19 @@ impl LevelView {
             .map(|w| w.sea_10_full_score())
             .unwrap_or(3600);
 
+        let quicksave_block = self
+            .scene()
+            .and_then(|s| s.world())
+            .and_then(|w| w.quicksave_block_reason(&self.name));
+        let has_quicksave = crate::save::quicksave_path().is_some_and(|p| p.exists());
+
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum PauseItem {
             Resume,
             SkipCutscene,
             SkipBoat,
+            Quicksave,
+            Quickload,
             Save,
             Settings,
             Cheats,
@@ -2000,6 +2299,10 @@ impl LevelView {
         }
         if is_boat_level {
             items.push(PauseItem::SkipBoat);
+        }
+        items.push(PauseItem::Quicksave);
+        if has_quicksave {
+            items.push(PauseItem::Quickload);
         }
         if self.session.campaign_slot().is_some() {
             items.push(PauseItem::Save);
@@ -2083,6 +2386,19 @@ impl LevelView {
                                         DUSK,
                                         15.0,
                                     ),
+                                    PauseItem::Quicksave => {
+                                        if quicksave_block.is_some() {
+                                            ("Quicksave (F5 · Unavailable)".to_owned(), LILAC.gamma_multiply(0.6), NIGHT_DEEP, 14.5)
+                                        } else {
+                                            ("Quicksave (F5)".to_owned(), EMERALD, DUSK, 15.0)
+                                        }
+                                    }
+                                    PauseItem::Quickload => (
+                                        "Load Last Quicksave (F9)".to_owned(),
+                                        egui::Color32::from_rgb(132, 228, 255),
+                                        DUSK,
+                                        15.0,
+                                    ),
                                     PauseItem::Save => {
                                         let slot = self.session.campaign_slot().unwrap_or(0);
                                         (format!("Save Progress (Slot {})", slot + 1), MIST, DUSK, 15.0)
@@ -2150,6 +2466,14 @@ impl LevelView {
                             );
                         }
                     }
+                }
+            }
+            Some(PauseItem::Quicksave) => {
+                self.attempt_quicksave();
+            }
+            Some(PauseItem::Quickload) => {
+                if let Some(ql) = self.attempt_quickload() {
+                    action = Some(ql);
                 }
             }
             Some(PauseItem::Settings) => {
@@ -2239,6 +2563,7 @@ impl LevelView {
         }
 
         self.draw_graphics_toast(&painter, screen);
+        self.draw_quicksave_toast(&painter, screen);
         (self.pending_action.take().or(action), false)
     }
 
@@ -3009,6 +3334,7 @@ impl LevelView {
 
         let painter = ui.painter().clone();
         self.draw_graphics_toast(&painter, screen);
+        self.draw_quicksave_toast(&painter, screen);
         let hint = painter.layout_no_wrap(
             "Photo Mode · Drag look · WASD/E/Q move · Space freeze · F1 graphics · H hide UI · F12 save PNG · F2/Esc exit".to_owned(),
             body(13.0),

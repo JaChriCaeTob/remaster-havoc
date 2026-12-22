@@ -100,36 +100,36 @@ pub struct SoundState {
     /// music-reactive levels like Teensie Highway `sk8_*`) so rhythm-synced
     /// actors (`menu_00` `Mic_mDJ`, `sk8_00/10/20` `LevelSk8_*`) receive
     /// regular beat/bar markers and screen FX stay synced to the beat.
-    music_marker_active: bool,
+    pub(crate) music_marker_active: bool,
     /// True when the active track was launched via `SND_SendMusicRequestWithMarkers`
     /// (e.g. `menu_00` `Mic_mDJ`) which expects a steady embedded marker tempo
     /// even during quiet intros rather than live PCM onset detection.
-    music_marker_explicit: bool,
-    music_marker_timer: f32,
-    music_marker_period: f32,
-    music_marker_beat: u32,
+    pub(crate) music_marker_explicit: bool,
+    pub(crate) music_marker_timer: f32,
+    pub(crate) music_marker_period: f32,
+    pub(crate) music_marker_beat: u32,
     /// Real-time audio-driven (or fallback beat-clock) pulse envelopes in `0..=1`.
-    music_beat_pulse: f32,
-    music_bass_energy: f32,
+    pub(crate) music_beat_pulse: f32,
+    pub(crate) music_bass_energy: f32,
     /// True once the host audio mixer has delivered live beat/energy samples.
     live_beat_active: bool,
     last_audio_beat_count: u32,
     pub semaphores: HashMap<i32, i32>,
     pub mecha_actor: Option<ActorId>,
     pub last_handle: i32,
-    next_handle: i32,
+    pub(crate) next_handle: i32,
     external_driver: bool,
-    voice_playing: bool,
-    music_playing: bool,
-    voice_fallback_timer: f32,
+    pub(crate) voice_playing: bool,
+    pub(crate) music_playing: bool,
+    pub(crate) voice_fallback_timer: f32,
     /// Currently playing event IDs -> remaining headless fallback timer (secs).
     /// When `external_driver` is true, synced from the live audio mixer + pending
     /// decode queue each frame so `IsSoundPlaying(ev)` is accurate for voices & SFX.
-    active_events: HashMap<u32, f32>,
+    pub(crate) active_events: HashMap<u32, f32>,
     /// Currently playing request handles -> remaining headless fallback timer.
-    active_handles: HashMap<i32, f32>,
+    pub(crate) active_handles: HashMap<i32, f32>,
     /// Most recently started voice event ID (cleared on `SND_StopVoice`).
-    last_voice_event: Option<u32>,
+    pub(crate) last_voice_event: Option<u32>,
     /// DARE bank metadata supplied by the host audio engine on level load:
     /// `Stop_*` event IDs (never clobber `current_music`/`current_ambiance`),
     /// `Play_A*` ambiance event IDs, `Play_MJ_*` jingle event IDs, and
@@ -193,6 +193,39 @@ impl Default for SoundState {
 }
 
 impl SoundState {
+    /// Resets transient sound channels after a quicksave restore and re-emits
+    /// the saved music & ambiance tracks and category volumes cleanly.
+    pub(crate) fn reemit_restored_audio(&mut self) {
+        self.pending.clear();
+        self.active_events.clear();
+        self.active_handles.clear();
+        self.last_voice_event = None;
+        self.voice_playing = false;
+        self.voice_fallback_timer = 0.0;
+        self.pending_initial_sound = None;
+        self.pending.push(SoundCommand::StopAll);
+        let cats = [
+            (0, SoundCategory::Sound),
+            (1, SoundCategory::Voice),
+            (2, SoundCategory::Music),
+            (3, SoundCategory::Ambiance),
+            (4, SoundCategory::Menu),
+        ];
+        for (i, cat) in cats {
+            self.pending.push(SoundCommand::SetVolume {
+                category: cat,
+                volume: (self.volumes[i].clamp(0, 127) as f32) / 127.0,
+                fade_secs: 0.0,
+            });
+        }
+        if let Some(ev) = self.current_music {
+            self.emit_play(SoundCategory::Music, ev, None, None);
+        }
+        if let Some(ev) = self.current_ambiance {
+            self.emit_play(SoundCategory::Ambiance, ev, None, None);
+        }
+    }
+
     /// Drain queued commands for the host audio engine.
     pub fn take_commands(&mut self) -> Vec<SoundCommand> {
         std::mem::take(&mut self.pending)

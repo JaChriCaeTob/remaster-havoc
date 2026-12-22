@@ -89,16 +89,18 @@ impl From<SaveFile> for SaveState {
     }
 }
 
-/// All 3 campaign save slots plus the currently selected slot index.
+/// All 3 campaign save slots plus the currently selected slot index and latest quicksave metadata.
 #[derive(Debug, Clone)]
 pub struct SaveBank {
     pub slots: [Option<SaveState>; SLOT_COUNT],
     pub active_slot: usize,
+    /// Metadata for the most recent full-state quicksave (`F5`), if present on disk.
+    pub quicksave: Option<QuicksaveMeta>,
 }
 
 impl Default for SaveBank {
     fn default() -> Self {
-        Self { slots: [None, None, None], active_slot: 0 }
+        Self { slots: [None, None, None], active_slot: 0, quicksave: None }
     }
 }
 
@@ -106,7 +108,13 @@ impl SaveBank {
     /// Loads all 3 save slots from disk, automatically migrating any legacy
     /// `save.toml` into Slot 1 if `slot_1.toml` does not exist yet.
     pub fn load() -> Self {
-        Self::load_from_paths(slot_paths(), active_slot_path(), legacy_save_path())
+        let mut bank = Self::load_from_paths(slot_paths(), active_slot_path(), legacy_save_path());
+        bank.quicksave = load_quicksave_meta();
+        bank
+    }
+
+    pub fn refresh_quicksave(&mut self) {
+        self.quicksave = load_quicksave_meta();
     }
 
     fn load_from_paths(
@@ -155,7 +163,7 @@ impl SaveBank {
             }
         }
 
-        Self { slots, active_slot }
+        Self { slots, active_slot, quicksave: None }
     }
 
     pub fn active(&self) -> Option<&SaveState> {
@@ -362,6 +370,290 @@ pub fn format_saved_age(epoch_secs: u64) -> String {
     }
 }
 
+/// Formats a Unix epoch timestamp into concise local date & time (`"Dec 22, 16:45"`).
+pub fn format_local_datetime(epoch_secs: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Tm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            _pad: [usize; 8],
+        }
+        extern "C" {
+            fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+        }
+        let t = epoch_secs as i64;
+        let mut tm = Tm {
+            tm_sec: 0,
+            tm_min: 0,
+            tm_hour: 0,
+            tm_mday: 1,
+            tm_mon: 0,
+            tm_year: 0,
+            tm_wday: 0,
+            tm_yday: 0,
+            tm_isdst: 0,
+            _pad: [0; 8],
+        };
+        let ptr = unsafe { localtime_r(&t, &mut tm) };
+        if !ptr.is_null() {
+            let mon = MONTHS.get(tm.tm_mon as usize).copied().unwrap_or("???");
+            return format!("{mon} {}, {:02}:{:02}", tm.tm_mday, tm.tm_hour, tm.tm_min);
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            millis: u16,
+        }
+        extern "system" {
+            fn GetLocalTime(st: *mut SystemTimeWin);
+        }
+        let mut st = SystemTimeWin {
+            year: 0,
+            month: 1,
+            day_of_week: 0,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            millis: 0,
+        };
+        unsafe { GetLocalTime(&mut st) };
+        let mon = MONTHS.get(st.month.saturating_sub(1) as usize).copied().unwrap_or("???");
+        return format!("{mon} {}, {:02}:{:02}", st.day, st.hour, st.minute);
+    }
+    #[allow(unreachable_code)]
+    {
+        // Pure-Rust UTC fallback (Howard Hinnant's civil-from-days algorithm).
+        let days = (epoch_secs / 86_400) as i64;
+        let rem = epoch_secs % 86_400;
+        let hour = rem / 3600;
+        let min = (rem % 3600) / 60;
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let mon = MONTHS.get((m - 1) as usize).copied().unwrap_or("???");
+        format!("{mon} {d}, {hour:02}:{min:02} UTC")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full-state quicksave (`quicksave.r3qs`)
+// ---------------------------------------------------------------------------
+
+const QS_MAGIC: &[u8; 4] = b"R3QS";
+const QS_VERSION: u32 = 1;
+
+/// Lightweight metadata stored in the header of `quicksave.r3qs` so the Main
+/// Menu and Play screen can display the quicksave's exact level and save time
+/// without reading the full world payload.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuicksaveMeta {
+    pub level: String,
+    pub slot: Option<usize>,
+    pub revisit_env: i32,
+    pub saved_epoch_secs: u64,
+    pub saved_time_display: String,
+    pub score: i32,
+    pub cages: i32,
+    pub play_time_secs: f64,
+    pub cam_yaw: f32,
+    pub cam_pitch: f32,
+    pub cam_distance: f32,
+}
+
+impl QuicksaveMeta {
+    /// Display-friendly stage label (e.g. `"Clearleaf Forest · The Fairy Glade"` or `"Clearleaf Forest"`).
+    pub fn stage_title(&self) -> String {
+        r3_sim::campaign::find_stage(&self.level)
+            .map(|(_, _, st)| st.title.to_owned())
+            .unwrap_or_else(|| self.level.clone())
+    }
+
+    pub fn world_and_stage(&self) -> String {
+        r3_sim::campaign::display_stage_label(&self.level)
+    }
+
+    /// Concise timestamp string combining saved clock time and relative age (e.g. `"Dec 22, 16:45 · 3m ago"`).
+    pub fn time_label(&self) -> String {
+        let base = if !self.saved_time_display.is_empty() {
+            self.saved_time_display.clone()
+        } else if self.saved_epoch_secs > 0 {
+            format_local_datetime(self.saved_epoch_secs)
+        } else {
+            String::new()
+        };
+        let age = format_saved_age(self.saved_epoch_secs);
+        match (base.is_empty(), age.is_empty()) {
+            (false, false) => format!("{base} ({age})"),
+            (false, true) => base,
+            (true, false) => age,
+            (true, true) => "Saved".to_owned(),
+        }
+    }
+}
+
+/// Complete quicksave loaded from disk: metadata header + binary `World` snapshot.
+#[derive(Debug, Clone)]
+pub struct QuicksaveFile {
+    pub meta: QuicksaveMeta,
+    pub world_bytes: Vec<u8>,
+}
+
+/// Disk path for the single-file full-state quicksave (`quicksave.r3qs`).
+pub fn quicksave_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("RH_SAVE_FILE") {
+        if !p.is_empty() {
+            let base = PathBuf::from(p);
+            let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("save");
+            return Some(base.with_file_name(format!("{stem}_quicksave.r3qs")));
+        }
+    }
+    dirs::data_local_dir().map(|d| d.join("remaster-havoc").join("saves").join("quicksave.r3qs"))
+}
+
+fn write_atomic_bytes(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("r3qs.tmp");
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Encodes `meta` and `world_bytes` into the `R3QS` container format.
+pub fn encode_quicksave(meta: &QuicksaveMeta, world_bytes: &[u8]) -> Option<Vec<u8>> {
+    let meta_toml = toml::to_string(meta).ok()?;
+    let meta_bytes = meta_toml.as_bytes();
+    let mut out = Vec::with_capacity(12 + meta_bytes.len() + world_bytes.len());
+    out.extend_from_slice(QS_MAGIC);
+    out.extend_from_slice(&QS_VERSION.to_le_bytes());
+    out.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(meta_bytes);
+    out.extend_from_slice(world_bytes);
+    Some(out)
+}
+
+fn parse_quicksave_header(bytes: &[u8]) -> Option<(QuicksaveMeta, usize)> {
+    if bytes.len() < 12 || &bytes[0..4] != QS_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if version != QS_VERSION {
+        return None;
+    }
+    let meta_len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    let payload_off = 12usize.checked_add(meta_len)?;
+    if payload_off > bytes.len() {
+        return None;
+    }
+    let meta_str = std::str::from_utf8(&bytes[12..payload_off]).ok()?;
+    let meta: QuicksaveMeta = toml::from_str(meta_str).ok()?;
+    if meta.level.is_empty() {
+        return None;
+    }
+    Some((meta, payload_off))
+}
+
+/// Writes the full-state quicksave atomically to disk.
+pub fn write_quicksave(meta: &QuicksaveMeta, world_bytes: &[u8]) -> bool {
+    let Some(path) = quicksave_path() else { return false };
+    write_quicksave_to_path(&path, meta, world_bytes)
+}
+
+pub fn write_quicksave_to_path(path: &Path, meta: &QuicksaveMeta, world_bytes: &[u8]) -> bool {
+    let Some(encoded) = encode_quicksave(meta, world_bytes) else { return false };
+    match write_atomic_bytes(path, &encoded) {
+        Ok(()) => {
+            log::info!(
+                "quicksave: wrote {} (level={}, slot={:?}, {} KB)",
+                path.display(),
+                meta.level,
+                meta.slot,
+                encoded.len() / 1024
+            );
+            true
+        }
+        Err(e) => {
+            log::warn!("quicksave: failed to write {}: {e}", path.display());
+            false
+        }
+    }
+}
+
+/// Reads only the quicksave's metadata header from disk (fast path for menus).
+pub fn load_quicksave_meta() -> Option<QuicksaveMeta> {
+    let path = quicksave_path()?;
+    load_quicksave_meta_from_path(&path)
+}
+
+pub fn load_quicksave_meta_from_path(path: &Path) -> Option<QuicksaveMeta> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 12];
+    f.read_exact(&mut head).ok()?;
+    if &head[0..4] != QS_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(head[4..8].try_into().ok()?);
+    if version != QS_VERSION {
+        return None;
+    }
+    let meta_len = u32::from_le_bytes(head[8..12].try_into().ok()?) as usize;
+    if meta_len > 64 * 1024 {
+        return None;
+    }
+    let mut meta_buf = vec![0u8; meta_len];
+    f.read_exact(&mut meta_buf).ok()?;
+    let meta_str = std::str::from_utf8(&meta_buf).ok()?;
+    let meta: QuicksaveMeta = toml::from_str(meta_str).ok()?;
+    (!meta.level.is_empty()).then_some(meta)
+}
+
+/// Loads the complete quicksave (metadata + world snapshot bytes) from disk.
+pub fn load_quicksave() -> Option<QuicksaveFile> {
+    let path = quicksave_path()?;
+    load_quicksave_from_path(&path)
+}
+
+pub fn load_quicksave_from_path(path: &Path) -> Option<QuicksaveFile> {
+    let bytes = std::fs::read(path).ok()?;
+    let (meta, off) = parse_quicksave_header(&bytes)?;
+    Some(QuicksaveFile { meta, world_bytes: bytes[off..].to_vec() })
+}
+
+pub fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,5 +747,38 @@ cages = [5, 3, 2]
         assert!(r3_sim::campaign::is_return_to_menu_map("menumap"));
         assert!(r3_sim::campaign::is_return_to_menu_map("MenuMap"));
         assert!(r3_sim::campaign::is_return_to_menu_map("menu_40"));
+    }
+
+    #[test]
+    fn quicksave_container_round_trips_meta_and_payload() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("rh_qs_test_{unique}.r3qs"));
+        let now = now_epoch_secs();
+        let meta = QuicksaveMeta {
+            level: "wood_11".to_owned(),
+            slot: Some(0),
+            revisit_env: 0,
+            saved_epoch_secs: now,
+            saved_time_display: format_local_datetime(now),
+            score: 12340,
+            cages: 7,
+            play_time_secs: 615.0,
+            cam_yaw: 1.25,
+            cam_pitch: -0.22,
+            cam_distance: 5.8,
+        };
+        let payload = vec![0x52, 0x33, 0x57, 0x31, 1, 2, 3, 4, 5];
+        assert!(write_quicksave_to_path(&path, &meta, &payload));
+        let meta_only = load_quicksave_meta_from_path(&path).expect("meta header loads");
+        assert_eq!(meta_only, meta);
+        assert!(!meta_only.saved_time_display.is_empty());
+        assert!(meta_only.time_label().contains(&meta_only.saved_time_display));
+        let full = load_quicksave_from_path(&path).expect("full quicksave loads");
+        assert_eq!(full.meta, meta);
+        assert_eq!(full.world_bytes, payload);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -16,6 +16,7 @@ pub mod effects;
 pub mod game_flow;
 mod network;
 mod physics;
+pub mod quicksave;
 mod spatial;
 pub mod sound;
 pub mod subanim;

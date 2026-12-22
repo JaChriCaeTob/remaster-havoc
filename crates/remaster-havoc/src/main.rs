@@ -303,6 +303,9 @@ impl App {
                     self.saves.slots[slot] = Some(state);
                 }
             }
+            if let Some(qs_meta) = view.take_quicksave_sync() {
+                self.saves.quicksave = Some(qs_meta);
+            }
         }
         let now_frame = std::time::Instant::now();
         self.fps.tick(now_frame);
@@ -347,6 +350,9 @@ impl App {
                 if slot < save::SLOT_COUNT {
                     self.saves.slots[slot] = Some(state);
                 }
+            }
+            if let Some(qs_meta) = view.take_quicksave_sync() {
+                self.saves.quicksave = Some(qs_meta);
             }
         }
         if view_settings_changed {
@@ -513,11 +519,28 @@ impl App {
                 if let Some((slot, s)) = latest_save {
                     self.saves.save_slot(slot, s);
                 }
+                self.saves.refresh_quicksave();
                 if let Some(r) = &mut self.running {
                     r.renderer.cancel_era_transition();
                     r.renderer.reset_dlss();
                 }
                 self.view = None;
+            }
+            Some(viewer::ViewAction::LoadQuicksave) => {
+                if let Some(r) = &mut self.running {
+                    r.renderer.cancel_era_transition();
+                    r.renderer.reset_dlss();
+                }
+                if let (Ok(d), Some(qs)) = (&self.data, save::load_quicksave()) {
+                    if let Some(slot) = qs.meta.slot {
+                        if slot < save::SLOT_COUNT {
+                            self.saves.select_slot(slot);
+                        }
+                    }
+                    let mut next = viewer::LevelView::open_quicksave(qs, d, assets.clone(), self.settings.language);
+                    next.set_cheats(self.cheats);
+                    self.view = Some(next);
+                }
             }
             Some(viewer::ViewAction::ChangeLevel { name, play, save: next_save, session }) => {
                 if let viewer::PlaySession::Campaign { slot, .. } = session {
@@ -595,6 +618,18 @@ impl App {
                         );
                         v.set_cheats(self.cheats);
                         v.request_play(false);
+                        self.view = Some(v);
+                    }
+                }
+                ui::Action::LoadQuicksave => {
+                    if let (Ok(d), Some(qs)) = (&self.data, save::load_quicksave()) {
+                        if let Some(slot) = qs.meta.slot {
+                            if slot < save::SLOT_COUNT {
+                                self.saves.select_slot(slot);
+                            }
+                        }
+                        let mut v = viewer::LevelView::open_quicksave(qs, d, assets.clone(), self.settings.language);
+                        v.set_cheats(self.cheats);
                         self.view = Some(v);
                     }
                 }

@@ -35,6 +35,8 @@ pub enum Action {
     NewCampaign { slot: usize },
     /// Continue the campaign in `slot` from its saved checkpoint.
     ContinueCampaign { slot: usize },
+    /// Load the most recent full-state quicksave (`F5`) directly from its exact spot.
+    LoadQuicksave,
     /// Play or replay an unlocked campaign stage in `slot`.
     PlayCampaignStage { slot: usize, level: String, revisit: bool },
     /// Delete the save slot on disk.
@@ -557,14 +559,50 @@ impl Menu {
                                 .color(LILAC),
                             );
                             ui.add_space(16.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if primary_button(ui, "Continue Campaign").clicked() {
                                     actions.push(Action::ContinueCampaign { slot });
+                                }
+                                if let Some(qs) = saves.quicksave.as_ref() {
+                                    let qs_accent = egui::Color32::from_rgb(132, 228, 255);
+                                    let qs_label = format!("Load Last Quicksave · {}", qs.stage_title());
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(qs_label).font(semibold(15.5)).color(qs_accent),
+                                            )
+                                            .fill(NIGHT_DEEP)
+                                            .stroke(egui::Stroke::new(1.4, qs_accent.gamma_multiply(0.75)))
+                                            .corner_radius(8.0)
+                                            .min_size(egui::vec2(0.0, 38.0)),
+                                        )
+                                        .on_hover_text(format!(
+                                            "Resume exact spot in {} · Saved {}",
+                                            qs.world_and_stage(),
+                                            qs.time_label()
+                                        ))
+                                        .clicked()
+                                    {
+                                        actions.push(Action::LoadQuicksave);
+                                    }
                                 }
                                 if ui.button("Save Slots & Chapters").clicked() {
                                     self.page = Page::Play;
                                 }
                             });
+                            if let Some(qs) = saves.quicksave.as_ref() {
+                                ui.add_space(8.0);
+                                let qs_accent = egui::Color32::from_rgb(132, 228, 255);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Last Quicksave (F9): {} · {}",
+                                        qs.world_and_stage(),
+                                        qs.time_label()
+                                    ))
+                                    .font(body(13.0))
+                                    .color(qs_accent.gamma_multiply(0.90)),
+                                );
+                            }
                         } else {
                             ui.label(egui::RichText::new("Begin Your Adventure").font(display(32.0)).color(MIST));
                             ui.add_space(6.0);
@@ -577,14 +615,45 @@ impl Menu {
                                 .color(LILAC),
                             );
                             ui.add_space(16.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if primary_button(ui, "Start New Campaign").clicked() {
                                     actions.push(Action::NewCampaign { slot: saves.active_slot });
+                                }
+                                if let Some(qs) = saves.quicksave.as_ref() {
+                                    let qs_accent = egui::Color32::from_rgb(132, 228, 255);
+                                    let qs_label = format!("Load Last Quicksave · {}", qs.stage_title());
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(qs_label).font(semibold(15.5)).color(qs_accent),
+                                            )
+                                            .fill(NIGHT_DEEP)
+                                            .stroke(egui::Stroke::new(1.4, qs_accent.gamma_multiply(0.75)))
+                                            .corner_radius(8.0)
+                                            .min_size(egui::vec2(0.0, 38.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(Action::LoadQuicksave);
+                                    }
                                 }
                                 if ui.button("Choose Save Slot").clicked() {
                                     self.page = Page::Play;
                                 }
                             });
+                            if let Some(qs) = saves.quicksave.as_ref() {
+                                ui.add_space(8.0);
+                                let qs_accent = egui::Color32::from_rgb(132, 228, 255);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Last Quicksave (F9): {} · {}",
+                                        qs.world_and_stage(),
+                                        qs.time_label()
+                                    ))
+                                    .font(body(13.0))
+                                    .color(qs_accent.gamma_multiply(0.90)),
+                                );
+                            }
                         }
                     });
 
@@ -601,6 +670,7 @@ impl Menu {
                         for (key, desc) in [
                             ("F1", "Switch between Remastered and Classic 2003 graphics anytime in-game"),
                             ("F2", "Open Photo Mode with free camera, Depth of Field, and custom sun angle"),
+                            ("F5 / F9", "Quicksave & Quickload your exact spot while grounded on foot"),
                             ("Esc / Start", "Pause menu with live Settings, Controls, and Cheats"),
                         ] {
                             ui.horizontal(|ui| {
@@ -1382,6 +1452,26 @@ impl Menu {
                     self.confirm_delete_slot = None;
                     self.confirm_overwrite_slot = None;
                     actions.push(Action::ContinueCampaign { slot });
+                }
+
+                if let Some(qs) = saves.quicksave.as_ref() {
+                    let qs_accent = egui::Color32::from_rgb(132, 228, 255);
+                    let qs_btn = format!("Load Last Quicksave · {} ({})", qs.stage_title(), qs.time_label());
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new(qs_btn).font(semibold(14.5)).color(qs_accent))
+                                .fill(NIGHT_DEEP)
+                                .stroke(egui::Stroke::new(1.4, qs_accent.gamma_multiply(0.75)))
+                                .corner_radius(8.0)
+                                .min_size(egui::vec2(0.0, 38.0)),
+                        )
+                        .on_hover_text(format!("Exact spot in {} · Saved {}", qs.world_and_stage(), qs.time_label()))
+                        .clicked()
+                    {
+                        self.confirm_delete_slot = None;
+                        self.confirm_overwrite_slot = None;
+                        actions.push(Action::LoadQuicksave);
+                    }
                 }
 
                 if self.confirm_overwrite_slot == Some(slot) {

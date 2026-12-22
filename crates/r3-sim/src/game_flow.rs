@@ -490,7 +490,7 @@ pub struct GameFlow {
     pub text_colors: BTreeMap<i32, [u8; 3]>,
     pub default_text_color: [u8; 3],
     /// Per-slot fade targets (`JffTxt_DoFadeIn` / `JffTxt_DoFadeOut`).
-    fade_targets: BTreeMap<i32, f32>,
+    pub(crate) fade_targets: BTreeMap<i32, f32>,
 }
 
 impl Default for GameFlow {

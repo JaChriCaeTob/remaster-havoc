@@ -1618,8 +1618,8 @@ impl LevelSceneData {
             animation: Vec::new(),
             skin_textures: Vec::new(),
             modern: Some(ModernLook::Shockwave(ShockwaveLook {
-                strength: 1.15,
-                dispersion: 0.85,
+                strength: 1.55,
+                dispersion: 0.72,
             })),
             receives_shadow: false,
             source: None,
@@ -5446,6 +5446,59 @@ impl LevelScene {
                 }
             }
         }
+    }
+
+    /// Resynchronizes all GPU mover transforms, material offsets/skins/scrolls,
+    /// and simulation accumulator immediately after an in-place quicksave restore.
+    pub fn sync_after_quicksave(&mut self, queue: &wgpu::Queue) {
+        self.sim_time = 0.0;
+        let Some(world) = self.world.as_ref() else { return };
+        let dissolve_stage = world.effects.arcane_dissolve_stage;
+        self.arcane_dissolve_stage = dissolve_stage;
+        for i in 0..self.data.materials.len() {
+            let src = self.data.materials[i].source;
+            let want_offset = src
+                .and_then(|at| world.texture_offsets.get(&at).copied())
+                .unwrap_or([0.0, 0.0]);
+            if self.offsets[i] != want_offset {
+                self.offsets[i] = want_offset;
+                let is_dissolve = self.modern
+                    && is_arcane_dissolve_tex(&self.data.textures[self.data.materials[i].layers[0].texture].path);
+                let offset_z = if is_dissolve {
+                    dissolve_stage
+                } else {
+                    self.data.materials[i].surface().map_or(0.0, |s| s.sparkle)
+                };
+                let refl_scale = reflection_scale(&self.data.materials[i], &self.data.textures);
+                queue.write_buffer(
+                    &self.uniforms[i],
+                    std::mem::offset_of!(MaterialUniform, offset) as u64,
+                    bytemuck::bytes_of(&[want_offset[0], -want_offset[1], offset_z, refl_scale]),
+                );
+            }
+            let want_skin = src.and_then(|at| world.material_skins.get(&at).copied());
+            if self.skins[i] != want_skin {
+                self.skins[i] = want_skin;
+                self.materials[i].active_skin = want_skin;
+            }
+            let want_scroll = src
+                .and_then(|at| world.material_scrolling.get(&at).copied())
+                .unwrap_or(true);
+            if self.scroll_on[i] != want_scroll {
+                self.scroll_on[i] = want_scroll;
+                let m = &self.data.materials[i];
+                let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
+                let mul = if want_scroll { 1.0 } else { 0.0 };
+                let s = [m.layers[0].scroll[0] * mul, m.layers[0].scroll[1] * mul, scroll1[0] * mul, scroll1[1] * mul];
+                queue.write_buffer(
+                    &self.uniforms[i],
+                    std::mem::offset_of!(MaterialUniform, scroll) as u64,
+                    bytemuck::bytes_of(&s),
+                );
+            }
+        }
+        self.move_textures(queue);
+        self.update_movers(queue);
     }
 
     pub fn update_characters(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, dt: f32, camera: &FlyCamera, fast_forward: bool) {

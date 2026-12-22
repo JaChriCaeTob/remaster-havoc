@@ -1124,19 +1124,20 @@ fn shade_shockwave(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32
     let turb_a = sin(in.world.x * 0.65 - in.world.y * 0.55 + t * 11.0);
     let turb_b = cos(in.world.y * 0.70 + in.world.z * 0.85 - t * 9.5);
 
-    // Screen-space radial blast-wave lensing with strong chromatic RGB dispersion
-    let refr_dir = refract(-view, n_smooth, 1.0 / 1.38);
+    // Screen-space radial blast-wave lensing: strong clear-air pressure refraction
+    // with subtle chromatic edge dispersion so the scene visibly warps through the wave.
+    let refr_dir = refract(-view, n_smooth, 1.0 / 1.56);
     let bend = refr_dir + view;
     let bend_screen = vec2<f32>(
         dot(bend, pass_data.view_right.xyz),
         -dot(bend, pass_data.view_up.xyz),
     );
-    let turb_offset = vec2<f32>(turb_a, turb_b) * (0.0038 * (1.0 - prog * 0.45));
-    let strength = max(material.crystal.x, 0.4) * fade;
-    let dist_scale = clamp(0.22 / clamp(dist * 0.055, 0.55, 4.2), 0.018, 0.115);
-    let wave_profile = (0.35 + 1.45 * crest + 0.35 * ripple_wave * (1.0 - crest)) * strength;
+    let turb_offset = vec2<f32>(turb_a, turb_b) * (0.0062 * (1.0 - prog * 0.45));
+    let strength = max(material.crystal.x, 0.5) * fade;
+    let dist_scale = clamp(0.34 / clamp(dist * 0.055, 0.45, 4.0), 0.028, 0.175);
+    let wave_profile = (0.45 + 2.35 * crest + 0.55 * ripple_wave * (1.0 - crest)) * strength;
     let offset = bend_screen * dist_scale * wave_profile + turb_offset * strength;
-    let disp = clamp(material.crystal.y, 0.1, 1.0) * (0.55 + 0.65 * crest);
+    let disp = clamp(material.crystal.y, 0.08, 1.0) * (0.32 + 0.68 * crest);
 
     let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
     let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
@@ -1147,22 +1148,22 @@ fn shade_shockwave(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32
         textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
     );
 
-    // Scorching Mach stem ring hugging the arena stone floor (`base_z = in.uv1.x`)
+    // Subtle Mach stem condensation ring along the detonation plane (`base_z = in.uv1.x`)
     let dz_floor = abs(in.world.z - in.uv1.x);
-    let ground_stem = exp(-dz_floor * dz_floor * 0.32) * (0.55 + 0.45 * (1.0 - prog));
+    let ground_stem = exp(-dz_floor * dz_floor * 0.48) * (0.45 + 0.45 * (1.0 - prog));
 
-    // Incandescent HDR shock-crest glow + subtle iridescent ionization fringe (triggers HDR bloom)
-    let hot_core = mix(vec3<f32>(1.0, 0.96, 0.84), tint, 0.35);
+    // Mostly clear, high-transparency pressure rim with only a delicate desaturated glint
+    let hot_core = mix(vec3<f32>(1.0, 0.99, 0.96), tint, 0.14);
     let prism_fringe = bubble_iridescence(520.0 + (1.0 - ndv) * 440.0 + turb_a * 80.0);
-    let flash_boost = 1.0 + 1.35 * pow(1.0 - prog, 2.2);
-    let crest_glow = (tint * (crest * 1.15 + ripple_wave * 0.22 * (1.0 - prog))
-        + hot_core * (razor * 2.15 + ground_stem * 1.45)
-        + prism_fringe * (razor * 0.55)) * fade * flash_boost;
+    let flash_boost = 1.0 + 0.55 * pow(1.0 - prog, 2.2);
+    let crest_glow = (tint * (crest * 0.18 + ripple_wave * 0.06 * (1.0 - prog))
+        + hot_core * (razor * 0.62 + ground_stem * 0.24)
+        + prism_fringe * (razor * 0.16)) * fade * flash_boost;
 
-    let lens_mask = clamp(fade * (0.38 + 0.62 * crest + ground_stem * 0.42), 0.0, 1.0);
-    let body = refracted_bg * mix(vec3<f32>(1.0), mix(vec3<f32>(1.0), tint, 0.28), crest * fade);
+    let lens_mask = clamp(fade * (0.28 + 0.72 * pow(1.0 - ndv, 1.35) + ground_stem * 0.25), 0.0, 1.0);
+    let body = refracted_bg * mix(vec3<f32>(1.0), mix(vec3<f32>(1.0), tint, 0.07), crest * fade);
     var rgb = mix(raw_bg, body, lens_mask) + crest_glow;
-    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * lens_mask);
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * lens_mask * 0.35);
     return vec4<f32>(rgb, 1.0);
 }
 

@@ -4509,7 +4509,7 @@ fn menu_20_shock_rocket_ceiling_switch_and_boost() {
                 }
             }
         }
-        if w.effects.shockwaves.iter().any(|s| s.is_bomb && s.end_radius >= 7.5 && s.light_intensity >= 3.5) {
+        if w.effects.shockwaves.iter().any(|s| s.is_bomb && s.end_radius >= 4.0 && s.light_intensity >= 3.5) {
             saw_rocket_shockwave = true;
         }
         if w.effects.volumetric_fx.iter().any(|v| v.kind == r3_sim::VolumetricFxKind::BlastFireball) {
@@ -4521,7 +4521,7 @@ fn menu_20_shock_rocket_ceiling_switch_and_boost() {
         if w.actors[sw].custom_bits & (1u64 << 32) != 0 {
             for _ in 0..4 {
                 w.step(1.0 / 60.0);
-                if w.effects.shockwaves.iter().any(|s| s.is_bomb && s.end_radius >= 7.5 && s.light_intensity >= 3.5) {
+                if w.effects.shockwaves.iter().any(|s| s.is_bomb && s.end_radius >= 4.0 && s.light_intensity >= 3.5) {
                     saw_rocket_shockwave = true;
                 }
                 if w.effects.volumetric_fx.iter().any(|v| v.kind == r3_sim::VolumetricFxKind::BlastFireball) {
@@ -6270,6 +6270,135 @@ fn tower_40_xowar_treadmill_and_reflux_lockjaw_shield_and_lightning() {
         }
     }
     assert!(phase1_cleared, "Heavy Metal Fist punch on vulnerable Reflux must damage and clear Phase 1 (Reflux={})", world.describe(reflux));
+}
+
+#[test]
+fn quicksave_full_state_roundtrip_and_eligibility_guards() {
+    let Some(dir) = data() else { return };
+
+    // 1. `wood_10`: grounded Rayman is allowed to quicksave, while cutscenes,
+    //    mid-air, swimming, and non-Rayman/waterfall/vehicle states are blocked.
+    let level = Level::load(&dir, "wood_10").expect("load wood_10");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut w = World::new(&level, ai.clone(), &chars);
+    // During the initial wood_10 intro cutscene / scripted walk-in, quicksave must be blocked.
+    for _ in 0..30 {
+        w.step(1.0 / 60.0);
+    }
+    assert!(
+        w.quicksave_block_reason("wood_10").is_some(),
+        "quicksave must be blocked during wood_10 intro cutscene / entry walk"
+    );
+    // Wait for intro cutscene & entry walk to hand control back to grounded Rayman.
+    for _ in 0..1200 {
+        w.step(1.0 / 60.0);
+        if !w.cinemascope && w.cine.active_names().is_empty() && w.quicksave_block_reason("wood_10").is_none() {
+            break;
+        }
+    }
+    let ray = w.main_actor.expect("Rayman");
+    assert_eq!(
+        w.quicksave_block_reason("wood_10"),
+        None,
+        "grounded Rayman in wood_10 must be allowed to quicksave (state={})",
+        w.describe(ray)
+    );
+
+    // Cutscene block check.
+    w.cinemascope = true;
+    assert!(
+        w.quicksave_block_reason("wood_10").is_some_and(|r| r.contains("cutscene")),
+        "quicksave must be blocked during cutscenes"
+    );
+    w.cinemascope = false;
+
+    // Mid-air block check.
+    let saved_ground = w.actors[ray].motion.report.ground;
+    w.actors[ray].motion.on_ground = false;
+    w.actors[ray].motion.report.ground = None;
+    assert!(
+        w.quicksave_block_reason("wood_10").is_some_and(|r| r.contains("mid-air")),
+        "quicksave must be blocked in mid-air"
+    );
+    w.actors[ray].motion.on_ground = true;
+    w.actors[ray].motion.report.ground = saved_ground;
+
+    // Capture full-state quicksave snapshot.
+    let snap_pos = w.actors[ray].position();
+    let snap_hp = w.actors[ray].hit_points;
+    let snap_time = w.clock.time_ms;
+    let snap_frame = w.clock.frame;
+    let snap_actor_count = w.actors.len();
+    let snap_spos: Vec<(glam::Mat4, u32)> = w.spos.iter().map(|s| (s.world, s.flags)).collect();
+    let bytes = w.capture_quicksave_bytes();
+    assert!(bytes.len() > 4096, "full-state wood_10 snapshot should contain complete world state");
+
+    // Mutate the world significantly (move Rayman, lower HP, move an SPO, advance 60 ticks).
+    w.actors[ray].set_position(snap_pos + glam::Vec3::new(15.0, -10.0, 2.0));
+    w.actors[ray].hit_points = 3;
+    if let Some(spo) = w.spos.first_mut() {
+        spo.world.w_axis.z += 5.0;
+    }
+    for _ in 0..60 {
+        w.step(1.0 / 60.0);
+    }
+    assert!(w.clock.frame > snap_frame + 50);
+
+    // Restore in-place AND restore onto a brand-new `World` of the same level.
+    w.restore_quicksave_bytes(&bytes).expect("in-place restore succeeds");
+    assert!(w.actors[ray].position().distance(snap_pos) < 1e-5, "Rayman position must restore bit-exact");
+    assert_eq!(w.actors[ray].hit_points, snap_hp);
+    assert_eq!(w.clock.time_ms, snap_time);
+    assert_eq!(w.clock.frame, snap_frame);
+    assert_eq!(w.actors.len(), snap_actor_count);
+    for (i, &(mat, flags)) in snap_spos.iter().enumerate() {
+        assert_eq!(w.spos[i].world, mat);
+        assert_eq!(w.spos[i].flags, flags);
+    }
+    // Verify simulation continues cleanly for 60 ticks after restore.
+    for _ in 0..60 {
+        w.step(1.0 / 60.0);
+    }
+    assert!(w.actors[ray].position().is_finite());
+
+    let mut fresh = World::new(&level, ai, &chars);
+    fresh.restore_quicksave_bytes(&bytes).expect("fresh-world restore succeeds");
+    assert!(fresh.actors[ray].position().distance(snap_pos) < 1e-5);
+    assert_eq!(fresh.clock.time_ms, snap_time);
+    assert_eq!(fresh.clock.frame, snap_frame);
+    for _ in 0..30 {
+        fresh.step(1.0 / 60.0);
+    }
+    assert!(fresh.actors[ray].position().is_finite());
+
+    // 2. Vehicle / boat (`sea_10`) and waterfall (`wood_11` `Mic_mGlobWaterfall`) must be blocked.
+    let sea_lvl = Level::load(&dir, "sea_10").expect("load sea_10");
+    let sea_ai = std::sync::Arc::new(Ai::read(&sea_lvl).expect("sea_10 ai"));
+    let sea_chars = Characters::read(&sea_lvl).expect("sea_10 chars");
+    let sea_w = World::new(&sea_lvl, sea_ai, &sea_chars);
+    assert!(
+        sea_w.quicksave_block_reason("sea_10").is_some(),
+        "boat vehicle level sea_10 must block quicksave"
+    );
+
+    let w11_lvl = Level::load(&dir, "wood_11").expect("load wood_11");
+    let w11_ai = std::sync::Arc::new(Ai::read(&w11_lvl).expect("wood_11 ai"));
+    let w11_chars = Characters::read(&w11_lvl).expect("wood_11 chars");
+    let mut w11 = World::new(&w11_lvl, w11_ai, &w11_chars);
+    w11.cinemascope = false;
+    w11.cine.active_names();
+    if let Some(wf) = w11
+        .actors
+        .iter()
+        .position(|a| a.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("Mic_mGlobWaterfall")))
+    {
+        w11.main_actor = Some(wf);
+        assert!(
+            w11.quicksave_block_reason("wood_11").is_some_and(|r| r.contains("waterfall")),
+            "swimming up the waterfall (`Mic_mGlobWaterfall`) must block quicksave"
+        );
+    }
 }
 
 

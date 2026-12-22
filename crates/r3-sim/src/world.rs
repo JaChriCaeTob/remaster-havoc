@@ -607,15 +607,15 @@ pub struct Actor {
     /// instead of becoming inactive (`Wood_50` `LAU_CagouSnipeCRS_01..06`).
     pub reinit_on_kill: bool,
     /// What it is put back to when generated or re-initialized.
-    start: Start,
+    pub(crate) start: Start,
 }
 
 #[derive(Debug, Clone)]
-struct Start {
-    state: Option<Ptr>,
-    custom_bits: u64,
-    transform: Mat4,
-    spo_flags: u32,
+pub(crate) struct Start {
+    pub(crate) state: Option<Ptr>,
+    pub(crate) custom_bits: u64,
+    pub(crate) transform: Mat4,
+    pub(crate) spo_flags: u32,
 }
 
 impl Actor {
@@ -707,12 +707,16 @@ pub struct Clock {
     /// What the last tick took.
     pub delta_ms: u32,
     pub frame: u64,
-    seconds: f64,
+    pub(crate) seconds: f64,
 }
 
 pub struct World {
     pub(crate) ai: Arc<Ai>,
     pub actors: Vec<Actor>,
+    /// Number of placed + template actors loaded from the level before any
+    /// runtime `GenerateObject` pool slots are appended (used for idempotent
+    /// full-state quicksave/quickload).
+    pub(crate) initial_actor_count: usize,
     pub(crate) by_data: HashMap<Ptr, ActorId>,
     /// The character the player plays (what scripts call `MainActor`).
     pub main_actor: Option<ActorId>,
@@ -756,9 +760,9 @@ pub struct World {
     /// Set to `true` after every 10th wipeout (once respawn settles) so the UI can
     /// offer skipping the Teensie Highway with full score.
     pub sk8_skip_prompt_pending: bool,
-    prev_sk8_wipeout: bool,
-    sk8_wait_respawn: bool,
-    tony_hawk_actor: Option<ActorId>,
+    pub(crate) prev_sk8_wipeout: bool,
+    pub(crate) sk8_wait_respawn: bool,
+    pub(crate) tony_hawk_actor: Option<ActorId>,
     /// True once the Shock Rocket launch click has been released (so re-pressing
     /// Left Click / Square / X immediately engages speed boost in flight).
     pub(crate) shock_rocket_boost_armed: bool,
@@ -1012,7 +1016,9 @@ impl World {
                 }
             }
         }
-        let spos = spo_ptrs
+        let mut spo_list: Vec<Ptr> = spo_ptrs.iter().copied().collect();
+        spo_list.sort();
+        let spos = spo_list
             .iter()
             .filter_map(|&at| {
                 let node = level.scene.nodes.iter().position(|n| n.at == at)?;
@@ -1484,9 +1490,11 @@ impl World {
                 }
             }
         }
+        let initial_actor_count = actors.len();
         World {
             ai,
             actors,
+            initial_actor_count,
             by_data,
             main_actor,
             pending_main_actor: None,

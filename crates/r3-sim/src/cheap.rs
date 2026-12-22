@@ -22,7 +22,7 @@ pub struct CheapCharacter {
     pub position: Vec3,
     pub direction: Vec3,
     pub active: bool,
-    deactivated_at: Option<u32>,
+    pub(crate) deactivated_at: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

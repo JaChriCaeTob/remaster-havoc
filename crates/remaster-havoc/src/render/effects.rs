@@ -1008,8 +1008,12 @@ pub fn teensie_magic(
             halo_r.push(tube_scale * (if is_fiery { 1.85 } else { 1.65 }) * fade.max(0.35));
         }
         if is_fiery {
-            push_tube(&pts, &halo_r, [cr * 2.45, cg * 1.95, cb * 1.10, 0.55 * fade], vertices, &mut lo, &mut hi);
-            push_tube(&pts, &core_r, [4.15, 3.25, 1.65, 0.96 * fade], vertices, &mut lo, &mut hi);
+            let subtle = ring.end_radius < 6.0;
+            let halo_a = if subtle { 0.24 } else { 0.55 };
+            let core_a = if subtle { 0.54 } else { 0.96 };
+            let core_col = if subtle { [2.5, 2.3, 1.9, core_a * fade] } else { [4.15, 3.25, 1.65, core_a * fade] };
+            push_tube(&pts, &halo_r, [cr * 1.65, cg * 1.50, cb * 1.25, halo_a * fade], vertices, &mut lo, &mut hi);
+            push_tube(&pts, &core_r, core_col, vertices, &mut lo, &mut hi);
         } else {
             push_tube(&pts, &halo_r, [cr * 1.9, cg * 2.1, cb * 2.8, 0.45 * fade], vertices, &mut lo, &mut hi);
             push_tube(&pts, &core_r, [2.85, 3.35, 4.30, 0.94 * fade], vertices, &mut lo, &mut hi);
@@ -1120,7 +1124,7 @@ pub fn teensie_magic(
             continue;
         }
         let fade = (1.0 - prog / 0.82).powf(1.3);
-        let blast_scale = (sw.end_radius / 22.0).clamp(0.34, 1.4);
+        let blast_scale = (sw.end_radius / 22.0).clamp(0.22, 1.4);
         let floor_bound = sw.end_radius >= 14.0;
         let [cr, cg, cb] = sw.color;
         // Brief searing vertical energy flash spire right at ground zero (`prog < 0.34`).
@@ -1912,27 +1916,27 @@ mod tests {
         assert!(mv.len() >= 400, "bomb detonation must emit HDR spark streaks and flash spire");
         assert!(mv.iter().any(|v| v.color[0] > 3.0), "bomb flash spire must emit blazing HDR glow for bloom");
 
-        // Shock Rocket powerup explosions emit proportionate refractive domes, warm
-        // fiery Mach rings (no electric blue core!), and 3D ballistic molten embers.
+        // Shock Rocket powerup explosions emit compact, highly transparent refractive
+        // domes, subtle pale blast rings (no electric blue!), and 3D ballistic embers.
         let rocket_sw = [r3_sim::ShockwaveBlast {
             position: Vec3::new(4.0, 2.0, 6.0),
-            start_radius: 0.75,
-            end_radius: 8.6,
+            start_radius: 0.45,
+            end_radius: 4.8,
             age: 0.12,
-            duration: 0.62,
-            color: [1.0, 0.56, 0.14],
-            light_intensity: 4.4,
-            light_radius: 30.0,
+            duration: 0.48,
+            color: [0.96, 0.90, 0.82],
+            light_intensity: 4.0,
+            light_radius: 26.0,
             is_bomb: true,
             seed: 2.2,
         }];
         let fiery_ring = [r3_sim::LightningRing {
             position: Vec3::new(4.0, 2.0, 6.2),
-            start_radius: 0.55,
-            end_radius: 7.8,
-            age: 0.12,
-            duration: 0.50,
-            color: [1.0, 0.50, 0.12],
+            start_radius: 0.35,
+            end_radius: 3.6,
+            age: 0.10,
+            duration: 0.28,
+            color: [1.0, 0.78, 0.52],
             seed: 2.2,
         }];
         let (mut rsv, mut rsd) = (Vec::new(), Vec::new());

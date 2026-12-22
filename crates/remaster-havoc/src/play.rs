@@ -203,6 +203,26 @@ impl Play {
         }
     }
 
+    /// Current orbit camera `(yaw, pitch, distance)` for full-state quicksaves.
+    pub fn camera_orbit(&self) -> (f32, f32, f32) {
+        (self.yaw, self.pitch, self.distance)
+    }
+
+    /// Restores orbit camera `(yaw, pitch, distance)` cleanly after a quickload.
+    pub fn restore_camera_orbit(&mut self, yaw: f32, pitch: f32, distance: f32) {
+        self.yaw = yaw;
+        self.pitch = pitch.clamp(-1.2, 0.9);
+        self.distance = distance.clamp(DISTANCE.0, DISTANCE.2);
+        self.idle = 0.0;
+        self.target = None;
+        self.first_person = false;
+        self.fp_zoom = 1.0;
+        self.latched_yaw = None;
+        self.last_camera_yaw = yaw;
+        self.last_stick_len = 0.0;
+        self.pending_mouse = [0.0, 0.0];
+    }
+
     /// Raw mouse motion in counts.
     pub fn mouse(&mut self, dx: f32, dy: f32) {
         self.pending_mouse[0] += dx;

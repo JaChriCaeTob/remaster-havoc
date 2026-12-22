@@ -982,7 +982,7 @@ impl World {
 
     /// True when `actor` (`Rayman`) has an external input lock (`UByte_4 > 0`)
     /// beyond the +1 lock held by `StdCam.rule[9]` during first-person Look Mode.
-    fn is_externally_input_locked(&self, actor: &crate::world::Actor) -> bool {
+    pub(crate) fn is_externally_input_locked(&self, actor: &crate::world::Actor) -> bool {
         let own_look_lock = i32::from(self.is_stdcam_look_mode());
         actor.mind.as_ref().and_then(|m| m.vars.get(4)).is_some_and(|v| v.int() > own_look_lock)
     }
