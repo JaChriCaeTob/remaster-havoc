@@ -3592,6 +3592,8 @@ pub struct LevelScene {
     /// Compact 2D XY triangle lists for static horizontal water surfaces (preserved before
     /// `data.vertices` is freed after GPU upload so `water_surface_at` works accurately at runtime).
     water_surface_tris: HashMap<usize, Vec<[Vec2; 3]>>,
+    /// Per-level GPU adaptive normal-displacement input buffer & spatial chunk partition.
+    displace_data: super::displace::SceneDisplace,
     /// Posed characters, rebuilt every frame (plain vertices first, GPU-tessellated tail after).
     pub dynamic_buffer: Option<wgpu::Buffer>,
     dynamic_buf_gen: u64,
@@ -4454,7 +4456,21 @@ const CLOTH_RANGE: f32 = 350.0;
 
 impl LevelScene {
     pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, mut data: LevelSceneData) -> LevelScene {
-        let gpu_static_verts: Vec<GpuVertex> = data.vertices.iter().map(GpuVertex::from_vertex).collect();
+        let (movers, mover_transforms, mover_slot_of_draw) = Self::build_movers(&data);
+        let mover_draws: std::collections::HashSet<usize> = movers.iter().flat_map(|m| m.parts.iter().map(|p| p.draw)).collect();
+        let cloth_draws: std::collections::HashSet<usize> = data
+            .draws
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                data.cloths
+                    .iter()
+                    .any(|c| c.vertices.start < d.vertices.end && d.vertices.start < c.vertices.end)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let mut gpu_static_verts: Vec<GpuVertex> = data.vertices.iter().map(GpuVertex::from_vertex).collect();
+        let displace_data = super::displace::build_scene_displace(device, &data, &mut gpu_static_verts, &mover_draws, &cloth_draws);
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("level vertices"),
             contents: bytemuck::cast_slice(&gpu_static_verts),
@@ -4473,7 +4489,6 @@ impl LevelScene {
                 ClothRuntime { vertices, rest_normals, spo, piece, at_rest: true }
             })
             .collect();
-        let (movers, mover_transforms, mover_slot_of_draw) = Self::build_movers(&data);
         let boiling = data
             .boiling_surfaces
             .iter()
@@ -4567,6 +4582,7 @@ impl LevelScene {
             mover_transforms,
             mover_slot_of_draw,
             water_surface_tris,
+            displace_data,
             dynamic_buffer: None,
             dynamic_buf_gen: 0,
             tess_input_buffer: None,
@@ -6081,11 +6097,16 @@ impl LevelScene {
         let geo = self.vertex_buffer.size()
             + self.shell_buffer.as_ref().map_or(0, |b| b.size())
             + self.scatter_buffer.as_ref().map_or(0, |b| b.size())
+            + self.displace_data.input_bytes
             + (self.uniforms.len() as u64) * std::mem::size_of::<MaterialUniform>() as u64;
         let tex: u64 = self.data.textures.iter().map(|t| t.data.gpu_bytes()).sum();
         let dyn_bufs = self.dynamic_buffer.as_ref().map_or(0, |b| b.size())
             + self.tess_input_buffer.as_ref().map_or(0, |b| b.size());
         (geo, tex, dyn_bufs)
+    }
+
+    pub fn displace_data(&self) -> &super::displace::SceneDisplace {
+        &self.displace_data
     }
 
     pub fn reflective_surfaces(&self) -> usize {
@@ -7131,7 +7152,12 @@ fn default_surface_look(tex_path: &str) -> Option<SurfaceLook> {
         } else {
             [0.70, 0.96, 0.30]
         };
-        return Some(SurfaceLook { pom: 0.014, sss: 0.78, sss_color, wetness: 0.14, deform: 0.0, sparkle: 0.0 });
+        let is_mossy_stone = ["rock", "roc", "stone", "pier", "brick", "bric", "wall", "mur", "pave", "dalle", "cliff", "falaise", "grot", "ruin"]
+            .iter()
+            .any(|k| p.contains(k));
+        let pom = if is_mossy_stone { 0.028 } else { 0.014 };
+        let wetness = if is_mossy_stone { 0.0 } else { 0.14 };
+        return Some(SurfaceLook { pom, sss: 0.78, sss_color, wetness, deform: 0.0, sparkle: 0.0 });
     }
     let high_relief = [
         "brick", "bric", "stone", "pier", "pave", "dalle", "tile", "carrel", "plank", "wood", "bois", "bark", "ecorce", "kna_", "raz_", "con_", "ptz_",

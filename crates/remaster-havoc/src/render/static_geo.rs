@@ -354,7 +354,7 @@ fn disp_spec_for(mat: &MaterialData, tex_path: &str) -> DispSpec {
         || file.contains("snow")
         || file.contains("neige")
     {
-        return DispSpec { amplitude: 0.16, target_edge: 1.05, max_subdiv: 5, world_noise: 0.24 };
+        return DispSpec { amplitude: 0.14, target_edge: 1.35, max_subdiv: 4, world_noise: 0.24 };
     }
 
     if file.contains("pave")
@@ -374,7 +374,7 @@ fn disp_spec_for(mat: &MaterialData, tex_path: &str) -> DispSpec {
         || file.contains("tree")
         || file.contains("arbre")
     {
-        return DispSpec { amplitude: 0.11, target_edge: 1.25, max_subdiv: 4, world_noise: 0.16 };
+        return DispSpec { amplitude: 0.095, target_edge: 1.50, max_subdiv: 3, world_noise: 0.16 };
     }
 
     if mat.shell().is_some()
@@ -388,12 +388,12 @@ fn disp_spec_for(mat: &MaterialData, tex_path: &str) -> DispSpec {
         || file.contains("path")
         || file.contains("chemin")
     {
-        return DispSpec { amplitude: 0.065, target_edge: 1.55, max_subdiv: 3, world_noise: 0.20 };
+        return DispSpec { amplitude: 0.055, target_edge: 1.80, max_subdiv: 2, world_noise: 0.20 };
     }
 
     if let Some(sf) = mat.surface() {
         if sf.pom >= 0.022 {
-            return DispSpec { amplitude: 0.10, target_edge: 1.30, max_subdiv: 4, world_noise: 0.15 };
+            return DispSpec { amplitude: 0.08, target_edge: 1.50, max_subdiv: 3, world_noise: 0.15 };
         }
     }
 
