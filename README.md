@@ -8,7 +8,7 @@ Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Ho
 
 ---
 
-## Highlights (v1.1.0)
+## Highlights (v1.2.0)
 
 - **Full 9-World Campaign Playable Start to Finish** — Persistent 3-slot saves, full-state **`F5` / `F9` Quicksave & Quickload**, world & stage replay, auto-saving across transitions, score/combo/cage tracking, full CPA script & boss AI, and language-matched Bink (`.bik`) video cutscenes.
 - **Remastered Visuals + Instant Classic 2003 Toggle (`F1`)** — Refractive water with dynamic ripples & splashes, snow deformation, rain with sky-heightmap occlusion & wet puddles, faceted crystal/gem refraction, wind-swept foliage & 3D grass shells, cloth simulation, real-time dynamic lights & character shadows, volumetric flames/portals/lightning, bloom & tone mapping, **Low / Medium / High / Ultra** quality presets, **Render Scale (50%–100%)**, **Gameplay FOV**, **FPS Limit**, and optional **NVIDIA DLSS / DLAA** on Linux & Windows Vulkan (with native 4× MSAA fallback). Press **`F1`** at any time to morph smoothly between Remastered and authentic 2003 graphics.
@@ -42,8 +42,8 @@ Remaster Havoc installs directly alongside your existing Rayman 3 files without 
 
 **From a release archive:**
 ```sh
-tar -xzf remaster-havoc-1.1.0-linux-x86_64.tar.gz
-cd remaster-havoc-1.1.0-linux-x86_64
+tar -xzf remaster-havoc-1.2.0-linux-x86_64.tar.gz
+cd remaster-havoc-1.2.0-linux-x86_64
 ./install.sh
 ```
 
@@ -69,7 +69,7 @@ To uninstall cleanly at any time:
 
 **Option A — Windows Installer (`.exe`):**
 1. Ensure *Rayman 3: Hoodlum Havoc* is already installed.
-2. Run `RemasterHavoc-Setup-1.1.0.exe`.
+2. Run `RemasterHavoc-Setup-1.2.0.exe`.
 3. Confirm or browse to your Rayman 3 folder (e.g., `C:\GOG Games\Rayman 3`). Setup verifies `Gamedatabin\fix.lvl` and core archives before installing.
 4. Launch **Rayman 3: Remaster Havoc** from the Desktop or Start Menu shortcut.
 
@@ -96,8 +96,8 @@ Have your PC copy of Rayman 3's `Gamedatabin` (and optional `videos/`) available
 
 **From a release archive:**
 ```sh
-tar -xzf remaster-havoc-1.1.0-macos-arm64.tar.gz   # or macos-x86_64
-cd remaster-havoc-1.1.0-macos-arm64
+tar -xzf remaster-havoc-1.2.0-macos-arm64.tar.gz   # or macos-x86_64
+cd remaster-havoc-1.2.0-macos-arm64
 ./install.sh
 ```
 

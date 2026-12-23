@@ -30,7 +30,7 @@ body:
     id: version
     attributes:
       label: Remaster Havoc Version
-      placeholder: e.g. v1.1.0 or commit hash
+      placeholder: e.g. v1.2.0 or commit hash
     validations:
       required: true
   - type: dropdown
