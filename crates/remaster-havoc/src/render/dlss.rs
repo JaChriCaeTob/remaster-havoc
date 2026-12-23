@@ -89,6 +89,7 @@ struct PrepTargets {
     motion_tex: wgpu::Texture,
     motion_view: wgpu::TextureView,
     output_tex: wgpu::Texture,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     output_view: wgpu::TextureView,
     prep_group: wgpu::BindGroup,
 }

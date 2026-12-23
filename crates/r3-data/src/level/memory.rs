@@ -115,7 +115,9 @@ impl Memory {
             tables.push((id, ptr.display().to_string(), table));
             Ok(())
         };
-        add(FileId::Fix, &data_dir.join("fix.lvl"), &data_dir.join("fix.ptr"), &mut files)?;
+        let fix_lvl = find_child(data_dir, "fix.lvl").unwrap_or_else(|| data_dir.join("fix.lvl"));
+        let fix_ptr = find_child(data_dir, "fix.ptr").unwrap_or_else(|| data_dir.join("fix.ptr"));
+        add(FileId::Fix, &fix_lvl, &fix_ptr, &mut files)?;
         if let Some(level) = level {
             let dir = find_child(data_dir, level).ok_or_else(|| Error::Format(format!("no level folder {level}")))?;
             let transit = find_child(&dir, "transit.lvl");

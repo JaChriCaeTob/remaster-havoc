@@ -10,6 +10,9 @@ struct Readback {
 }
 
 fn readback_rgb(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Result<Readback, String> {
+    if !texture.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        return Err("render surface does not support screenshot readback (COPY_SRC)".into());
+    }
     let (w, h) = (texture.width(), texture.height());
     let row = (w * 4).div_ceil(256) * 256; // copy rows are 256-byte aligned
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {

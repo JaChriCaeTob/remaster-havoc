@@ -415,6 +415,12 @@ pub fn format_local_datetime(epoch_secs: u64) -> String {
     #[cfg(windows)]
     {
         #[repr(C)]
+        struct FileTimeWin {
+            low_date_time: u32,
+            high_date_time: u32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
         struct SystemTimeWin {
             year: u16,
             month: u16,
@@ -426,9 +432,21 @@ pub fn format_local_datetime(epoch_secs: u64) -> String {
             millis: u16,
         }
         extern "system" {
-            fn GetLocalTime(st: *mut SystemTimeWin);
+            fn FileTimeToSystemTime(ft: *const FileTimeWin, st: *mut SystemTimeWin) -> i32;
+            fn SystemTimeToTzSpecificLocalTime(
+                tz: *const std::ffi::c_void,
+                utc: *const SystemTimeWin,
+                local: *mut SystemTimeWin,
+            ) -> i32;
         }
-        let mut st = SystemTimeWin {
+        // Windows FILETIME counts 100-ns intervals since 1601-01-01 UTC
+        // (11_644_473_600 seconds before Unix epoch 1970-01-01 UTC).
+        let ticks = epoch_secs.saturating_add(11_644_473_600).saturating_mul(10_000_000);
+        let ft = FileTimeWin {
+            low_date_time: ticks as u32,
+            high_date_time: (ticks >> 32) as u32,
+        };
+        let mut utc_st = SystemTimeWin {
             year: 0,
             month: 1,
             day_of_week: 0,
@@ -438,9 +456,15 @@ pub fn format_local_datetime(epoch_secs: u64) -> String {
             second: 0,
             millis: 0,
         };
-        unsafe { GetLocalTime(&mut st) };
-        let mon = MONTHS.get(st.month.saturating_sub(1) as usize).copied().unwrap_or("???");
-        return format!("{mon} {}, {:02}:{:02}", st.day, st.hour, st.minute);
+        let mut local_st = utc_st;
+        let ok = unsafe {
+            FileTimeToSystemTime(&ft, &mut utc_st) != 0
+                && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut local_st) != 0
+        };
+        if ok {
+            let mon = MONTHS.get(local_st.month.saturating_sub(1) as usize).copied().unwrap_or("???");
+            return format!("{mon} {}, {:02}:{:02}", local_st.day, local_st.hour, local_st.minute);
+        }
     }
     #[allow(unreachable_code)]
     {

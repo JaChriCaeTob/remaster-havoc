@@ -387,9 +387,12 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
     col *= clamp(vig, 0.78, 1.0);
 
     let gamma_rgb = to_gamma(col);
-    // Pack perceptual gamma luma in alpha for zero-cost FXAA 3.11 neighbor queries
+    // Pack perceptual gamma luma in alpha ONLY when feeding the intermediate FXAA pass
+    // (`extras.screen.w > 0.5`); direct swapchain writes (Classic / DLSS) keep `alpha = 1.0`
+    // so Wayland/macOS compositors never treat dark areas as transparent.
     let lum = dot(gamma_rgb, vec3<f32>(0.299, 0.587, 0.114));
-    return vec4<f32>(gamma_rgb, lum);
+    let out_a = select(1.0, lum, extras.screen.w > 0.5);
+    return vec4<f32>(gamma_rgb, out_a);
 }
 
 // High-quality edge-preserving FXAA 3.11 pass (stabilizes shader/POM/grass/specular

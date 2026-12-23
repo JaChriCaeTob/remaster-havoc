@@ -1651,4 +1651,107 @@ mod tests {
         assert_eq!(Blend::Crystal.shader_code(), 3);
         assert!(Blend::Crystal.is_blended());
     }
+
+    #[test]
+    fn all_wgsl_shaders_compile_for_vulkan_dx12_and_metal() {
+        let water_1x = include_str!("water.wgsl")
+            .replace("\r\n", "\n")
+            .replace("texture_depth_multisampled_2d", "texture_depth_2d")
+            .replace("for (var i = 1; i < 4; i++) {\n        d = min(d, textureLoad(scene_depth, cpx, i));\n    }", "");
+        let ao_1x = include_str!("ao.wgsl").replace("texture_depth_multisampled_2d", "texture_depth_2d");
+        let post_1x = include_str!("post.wgsl").replace("texture_depth_multisampled_2d", "texture_depth_2d");
+        let flame_1x = include_str!("flame.wgsl").replace("texture_depth_multisampled_2d", "texture_depth_2d");
+        let godrays_1x = include_str!("godrays.wgsl").replace("texture_depth_multisampled_2d", "texture_depth_2d");
+
+        let shaders: [(&str, &str); 22] = [
+            ("ao.wgsl", include_str!("ao.wgsl")),
+            ("ao.wgsl (1x)", &ao_1x),
+            ("crystal.wgsl", include_str!("crystal.wgsl")),
+            ("deform.wgsl", include_str!("deform.wgsl")),
+            ("displace.wgsl", include_str!("displace.wgsl")),
+            ("flame.wgsl", include_str!("flame.wgsl")),
+            ("flame.wgsl (1x)", &flame_1x),
+            ("godrays.wgsl", include_str!("godrays.wgsl")),
+            ("godrays.wgsl (1x)", &godrays_1x),
+            ("level.wgsl", include_str!("level.wgsl")),
+            ("motion.wgsl", include_str!("motion.wgsl")),
+            ("particles.wgsl", include_str!("particles.wgsl")),
+            ("post.wgsl", include_str!("post.wgsl")),
+            ("post.wgsl (1x)", &post_1x),
+            ("rain.wgsl", include_str!("rain.wgsl")),
+            ("ripples.wgsl", include_str!("ripples.wgsl")),
+            ("scatter.wgsl", include_str!("scatter.wgsl")),
+            ("shadow.wgsl", include_str!("shadow.wgsl")),
+            ("shells.wgsl", include_str!("shells.wgsl")),
+            ("tessellate.wgsl", include_str!("tessellate.wgsl")),
+            ("water.wgsl", include_str!("water.wgsl")),
+            ("water.wgsl (1x)", &water_1x),
+        ];
+
+        // WebGPU 1.0 core capability set (`pack2x16float`/`unpack2x16float` are core WGSL built-ins,
+        // represented in naga as `SHADER_FLOAT16_IN_FLOAT32`, requiring zero optional GPU features).
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        );
+        let spv_opts = naga::back::spv::Options::default();
+        let hlsl_opts = naga::back::hlsl::Options {
+            shader_model: naga::back::hlsl::ShaderModel::V5_1,
+            ..Default::default()
+        };
+        let msl_opts = naga::back::msl::Options {
+            lang_version: (2, 4),
+            ..Default::default()
+        };
+
+        let mut failures = Vec::new();
+        for (name, src) in shaders {
+            let module = match naga::front::wgsl::parse_str(src) {
+                Ok(m) => m,
+                Err(e) => {
+                    failures.push(format!("{name} [WGSL parse]: {}", e.emit_to_string(src)));
+                    continue;
+                }
+            };
+            let info = match validator.validate(&module) {
+                Ok(i) => i,
+                Err(e) => {
+                    failures.push(format!("{name} [WebGPU validate]: {e:?}"));
+                    continue;
+                }
+            };
+
+            // 1. Vulkan SPIR-V (NVIDIA, AMD RADV/AMDVLK, Intel ANV, Mesa llvmpipe)
+            match naga::back::spv::write_vec(&module, &info, &spv_opts, None) {
+                Ok(words) if !words.is_empty() => {}
+                Ok(_) => failures.push(format!("{name} [SPIR-V]: empty output")),
+                Err(e) => failures.push(format!("{name} [SPIR-V]: {e:?}")),
+            }
+
+            // 2. DirectX 12 HLSL SM 5.1 (Windows NVIDIA, AMD, Intel, WARP)
+            let mut hlsl = String::new();
+            let hlsl_pipe = naga::back::hlsl::PipelineOptions::default();
+            let mut hlsl_writer = naga::back::hlsl::Writer::new(&mut hlsl, &hlsl_opts, &hlsl_pipe);
+            match hlsl_writer.write(&module, &info, None) {
+                Ok(_) if !hlsl.is_empty() => {}
+                Ok(_) => failures.push(format!("{name} [DX12 HLSL]: empty output")),
+                Err(e) => failures.push(format!("{name} [DX12 HLSL]: {e:?}")),
+            }
+
+            // 3. Apple Metal MSL 2.4 (macOS Apple Silicon M1-M4 & Intel Mac)
+            let mut msl = String::new();
+            let mut msl_writer = naga::back::msl::Writer::new(&mut msl);
+            let msl_pipe = naga::back::msl::PipelineOptions::default();
+            match msl_writer.write(&module, &info, &msl_opts, &msl_pipe) {
+                Ok(_) if !msl.is_empty() => {}
+                Ok(_) => failures.push(format!("{name} [Metal MSL]: empty output")),
+                Err(e) => failures.push(format!("{name} [Metal MSL]: {e:?}")),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "Shader portability failures across Vulkan/DX12/Metal:\n{}",
+            failures.join("\n")
+        );
+    }
 }

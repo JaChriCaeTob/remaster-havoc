@@ -2510,6 +2510,7 @@ dependencies = [
  "gilrs",
  "glam",
  "log",
+ "naga",
  "png",
  "pollster",
  "r3-data",

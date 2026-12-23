@@ -204,6 +204,7 @@ impl DlssMode {
     }
 
     /// NGX `NVSDK_NGX_PerfQuality_Value` enum integer.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn ngx_perf_quality(self) -> i32 {
         match self {
             Self::Off | Self::Dlaa => 5,          // NVSDK_NGX_PerfQuality_Value_DLAA
@@ -216,6 +217,7 @@ impl DlssMode {
 
     /// Recommended DLSS 4 Transformer render preset (`NVSDK_NGX_DLSS_Hint_Render_Preset`).
     /// Preset K for DLAA/Quality/Balanced, Preset M for Performance, Preset L for Ultra Performance.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn ngx_preset(self) -> u32 {
         match self {
             Self::Off => 0,

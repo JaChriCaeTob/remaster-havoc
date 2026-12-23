@@ -33,18 +33,12 @@ pub fn run(
     screenshot_path: Option<&Path>,
     era_transition: Option<f32>,
 ) -> Result<(), String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        apply_limit_buckets: false,
-    }))
-    .map_err(|e| format!("no suitable GPU: {e}"))?;
+    let instance = crate::gpu::create_instance();
+    let adapter = crate::gpu::request_adapter(&instance, None)?;
     let info = adapter.get_info();
     let ts_features = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     let has_ts = adapter.features().contains(ts_features);
-    let optional_hdr = adapter.features() & wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+    let optional_hdr = crate::gpu::select_hdr_feature(&adapter);
     let required_features = (if has_ts { ts_features } else { wgpu::Features::empty() }) | optional_hdr;
     let (device, queue) = render::dlss::request_device_with_ngx(
         &adapter,

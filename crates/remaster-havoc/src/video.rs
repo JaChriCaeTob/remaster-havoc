@@ -179,7 +179,25 @@ fn start_video_audio(
     }
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else { return (None, None) };
-    let Ok(cfg) = device.default_output_config() else { return (None, None) };
+    let Ok(mut cfg) = device.default_output_config() else { return (None, None) };
+    let supported_fmt = |f: cpal::SampleFormat| {
+        matches!(
+            f,
+            cpal::SampleFormat::F32
+                | cpal::SampleFormat::I16
+                | cpal::SampleFormat::U16
+                | cpal::SampleFormat::I32
+                | cpal::SampleFormat::U32
+                | cpal::SampleFormat::F64
+        )
+    };
+    if !supported_fmt(cfg.sample_format()) {
+        if let Ok(mut ranges) = device.supported_output_configs() {
+            if let Some(best) = ranges.find(|r| supported_fmt(r.sample_format()) && r.channels() >= 1) {
+                cfg = best.with_max_sample_rate();
+            }
+        }
+    }
     let sample_rate = cfg.sample_rate();
     let out_channels = cfg.channels().max(1) as usize;
 
@@ -328,6 +346,77 @@ fn start_video_audio(
                         frame[1] = to_u16(r * gain);
                         for extra in &mut frame[2..] {
                             *extra = u16::MAX / 2;
+                        }
+                    }
+                }
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::I32 => device.build_output_stream(
+            stream_cfg,
+            move |data: &mut [i32], _| {
+                let mut q = ring_cb.lock().ok();
+                for frame in data.chunks_exact_mut(out_channels) {
+                    let (l, r) = q
+                        .as_mut()
+                        .and_then(|buf| Some((buf.pop_front()?, buf.pop_front()?)))
+                        .unwrap_or((0.0, 0.0));
+                    let to_i32 = |x: f32| (x.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32;
+                    if out_channels == 1 {
+                        frame[0] = to_i32((l + r) * 0.5 * gain);
+                    } else {
+                        frame[0] = to_i32(l * gain);
+                        frame[1] = to_i32(r * gain);
+                        for extra in &mut frame[2..] {
+                            *extra = 0;
+                        }
+                    }
+                }
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::U32 => device.build_output_stream(
+            stream_cfg,
+            move |data: &mut [u32], _| {
+                let mut q = ring_cb.lock().ok();
+                for frame in data.chunks_exact_mut(out_channels) {
+                    let (l, r) = q
+                        .as_mut()
+                        .and_then(|buf| Some((buf.pop_front()?, buf.pop_front()?)))
+                        .unwrap_or((0.0, 0.0));
+                    let to_u32 = |x: f32| ((x.clamp(-1.0, 1.0) as f64 * 0.5 + 0.5) * u32::MAX as f64) as u32;
+                    if out_channels == 1 {
+                        frame[0] = to_u32((l + r) * 0.5 * gain);
+                    } else {
+                        frame[0] = to_u32(l * gain);
+                        frame[1] = to_u32(r * gain);
+                        for extra in &mut frame[2..] {
+                            *extra = u32::MAX / 2;
+                        }
+                    }
+                }
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::F64 => device.build_output_stream(
+            stream_cfg,
+            move |data: &mut [f64], _| {
+                let mut q = ring_cb.lock().ok();
+                for frame in data.chunks_exact_mut(out_channels) {
+                    let (l, r) = q
+                        .as_mut()
+                        .and_then(|buf| Some((buf.pop_front()?, buf.pop_front()?)))
+                        .unwrap_or((0.0, 0.0));
+                    if out_channels == 1 {
+                        frame[0] = ((l + r) * 0.5 * gain).clamp(-1.0, 1.0) as f64;
+                    } else {
+                        frame[0] = (l * gain).clamp(-1.0, 1.0) as f64;
+                        frame[1] = (r * gain).clamp(-1.0, 1.0) as f64;
+                        for extra in &mut frame[2..] {
+                            *extra = 0.0;
                         }
                     }
                 }

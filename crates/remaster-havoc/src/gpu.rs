@@ -18,20 +18,74 @@ pub enum Frame {
     Skip,
 }
 
+/// Creates a `wgpu::Instance` preferring native modern GPU APIs (Vulkan, DirectX 12,
+/// Apple Metal) unless the user explicitly overrides `WGPU_BACKEND`. Avoiding the legacy
+/// OpenGL/GLES secondary backend prevents startup crashes on systems without a hardware
+/// Vulkan ICD, allowing clean fallback to software Vulkan (`llvmpipe`) or Windows WARP.
+pub fn create_instance() -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        desc.backends = wgpu::Backends::PRIMARY;
+    }
+    wgpu::Instance::new(desc)
+}
+
+/// Requests a high-performance hardware adapter, automatically falling back to a
+/// software/fallback adapter (e.g. Mesa `llvmpipe` or Microsoft WARP) if no hardware
+/// adapter is available.
+pub fn request_adapter(
+    instance: &wgpu::Instance,
+    compatible_surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter, String> {
+    let hw = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }));
+    match hw {
+        Ok(adapter) => Ok(adapter),
+        Err(hw_err) => {
+            log::warn!("no hardware GPU adapter ({hw_err}); trying software fallback adapter");
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::None,
+                compatible_surface,
+                force_fallback_adapter: true,
+                apply_limit_buckets: false,
+            }))
+            .map_err(|fb_err| format!("no suitable GPU (hardware: {hw_err}; fallback: {fb_err})"))
+        }
+    }
+}
+
+/// Enables compact `Rg11b10Ufloat` HDR render targets only when the adapter advertises
+/// `RG11B10UFLOAT_RENDERABLE` AND full 4× MSAA + blending + filtering support on the format;
+/// otherwise falls back transparently to universal `Rgba16Float`.
+pub fn select_hdr_feature(adapter: &wgpu::Adapter) -> wgpu::Features {
+    if !adapter.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+        return wgpu::Features::empty();
+    }
+    let flags = adapter.get_texture_format_features(wgpu::TextureFormat::Rg11b10Ufloat).flags;
+    let needed = wgpu::TextureFormatFeatureFlags::FILTERABLE
+        | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
+        | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE
+        | wgpu::TextureFormatFeatureFlags::BLENDABLE;
+    if flags.contains(needed) {
+        wgpu::Features::RG11B10UFLOAT_RENDERABLE
+    } else {
+        log::info!("GPU: Rg11b10Ufloat lacks full MSAA4x/blend/filter flags ({flags:?}); using Rgba16Float HDR");
+        wgpu::Features::empty()
+    }
+}
+
 impl Gpu {
     pub fn new(window: Arc<Window>, vsync: bool) -> Result<Self, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let instance = create_instance();
         let surface = instance.create_surface(window.clone()).map_err(|e| format!("surface: {e}"))?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| format!("no suitable GPU: {e}"))?;
+        let adapter = request_adapter(&instance, Some(&surface))?;
         let info = adapter.get_info();
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
-        let optional_features = adapter.features() & wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+        let optional_features = select_hdr_feature(&adapter);
         let (device, queue) = crate::render::dlss::request_device_with_ngx(
             &adapter,
             &wgpu::DeviceDescriptor {
@@ -54,10 +108,14 @@ impl Gpu {
             .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
             .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| "surface reported no supported texture formats".to_string())?;
+        // Prefer Opaque so Wayland / macOS compositors never treat swapchain alpha as translucency.
         let alpha_mode = caps
             .alpha_modes
-            .first()
+            .iter()
             .copied()
+            .find(|m| *m == wgpu::CompositeAlphaMode::Opaque)
+            .or_else(|| caps.alpha_modes.iter().copied().find(|m| *m == wgpu::CompositeAlphaMode::Auto))
+            .or_else(|| caps.alpha_modes.first().copied())
             .ok_or_else(|| "surface reported no supported alpha modes".to_string())?;
         let config = wgpu::SurfaceConfiguration {
             // COPY_SRC for screenshots, where the surface allows it

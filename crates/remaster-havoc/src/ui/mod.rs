@@ -1836,6 +1836,8 @@ fn slider_setting(
 fn pick_folder_native(title: &str, initial: Option<&std::path::Path>) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let init_line = initial
             .and_then(|p| p.to_str())
             .map(|s| format!("$dlg.SelectedPath = '{}';", s.replace('\'', "''")))
@@ -1850,6 +1852,7 @@ fn pick_folder_native(title: &str, initial: Option<&std::path::Path>) -> Option<
         );
         let out = Command::new("powershell")
             .args(["-NoProfile", "-STA", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .ok()?;
         if !out.status.success() {
@@ -1907,7 +1910,14 @@ fn pick_folder_native(title: &str, initial: Option<&std::path::Path>) -> Option<
 
 fn open_external_url(url: &str) {
     #[cfg(target_os = "windows")]
-    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg(url).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]

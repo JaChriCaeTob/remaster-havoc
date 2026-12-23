@@ -1670,13 +1670,31 @@ fn open_output_stream(
         log::warn!("audio: no default output device; continuing silently");
         return (None, 44100.0);
     };
-    let config = match device.default_output_config() {
+    let mut config = match device.default_output_config() {
         Ok(c) => c,
         Err(e) => {
             log::warn!("audio: default_output_config failed ({e}); continuing silently");
             return (None, 44100.0);
         }
     };
+    let supported_fmt = |f: cpal::SampleFormat| {
+        matches!(
+            f,
+            cpal::SampleFormat::F32
+                | cpal::SampleFormat::I16
+                | cpal::SampleFormat::U16
+                | cpal::SampleFormat::I32
+                | cpal::SampleFormat::U32
+                | cpal::SampleFormat::F64
+        )
+    };
+    if !supported_fmt(config.sample_format()) {
+        if let Ok(mut ranges) = device.supported_output_configs() {
+            if let Some(best) = ranges.find(|r| supported_fmt(r.sample_format()) && r.channels() >= 1) {
+                config = best.with_max_sample_rate();
+            }
+        }
+    }
     let sample_rate = config.sample_rate() as f32;
     let channels = config.channels() as usize;
     let mut mixer = MixerState::new(sample_rate, user, snapshot, in_flight, beat_shared);
@@ -1694,6 +1712,24 @@ fn open_output_stream(
             err_fn,
             None,
         ),
+        cpal::SampleFormat::F64 => {
+            let mut scratch = Vec::new();
+            device.build_output_stream(
+                config.into(),
+                move |data: &mut [f64], _| {
+                    while let Ok(op) = op_rx.try_recv() {
+                        mixer.apply_op(op);
+                    }
+                    scratch.resize(data.len(), 0.0f32);
+                    mixer.mix_into(&mut scratch, channels);
+                    for (dst, &src) in data.iter_mut().zip(scratch.iter()) {
+                        *dst = src.clamp(-1.0, 1.0) as f64;
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
         cpal::SampleFormat::I16 => {
             let mut scratch = Vec::new();
             device.build_output_stream(
@@ -1724,6 +1760,42 @@ fn open_output_stream(
                     mixer.mix_into(&mut scratch, channels);
                     for (dst, &src) in data.iter_mut().zip(scratch.iter()) {
                         *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::I32 => {
+            let mut scratch = Vec::new();
+            device.build_output_stream(
+                config.into(),
+                move |data: &mut [i32], _| {
+                    while let Ok(op) = op_rx.try_recv() {
+                        mixer.apply_op(op);
+                    }
+                    scratch.resize(data.len(), 0.0f32);
+                    mixer.mix_into(&mut scratch, channels);
+                    for (dst, &src) in data.iter_mut().zip(scratch.iter()) {
+                        *dst = (src.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32;
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::U32 => {
+            let mut scratch = Vec::new();
+            device.build_output_stream(
+                config.into(),
+                move |data: &mut [u32], _| {
+                    while let Ok(op) = op_rx.try_recv() {
+                        mixer.apply_op(op);
+                    }
+                    scratch.resize(data.len(), 0.0f32);
+                    mixer.mix_into(&mut scratch, channels);
+                    for (dst, &src) in data.iter_mut().zip(scratch.iter()) {
+                        *dst = ((src.clamp(-1.0, 1.0) as f64 * 0.5 + 0.5) * u32::MAX as f64) as u32;
                     }
                 },
                 err_fn,

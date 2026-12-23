@@ -732,7 +732,10 @@ impl LevelView {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let dir = PathBuf::from("screenshots");
+        let dir = dirs::picture_dir()
+            .map(|p| p.join("Remaster Havoc"))
+            .or_else(|| dirs::data_local_dir().map(|p| p.join("remaster-havoc").join("screenshots")))
+            .unwrap_or_else(|| PathBuf::from("screenshots"));
         let path = dir.join(format!("remaster_{}_{ts}.png", self.name.to_ascii_lowercase()));
         self.photo.pending_capture = Some(path);
     }

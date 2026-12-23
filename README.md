@@ -137,6 +137,7 @@ To uninstall cleanly at any time:
 | Classic ↔ Remastered Graphics | `F1` | — | — |
 | Photo Mode | `F2` (`H` hide UI, `F12` save PNG) | Create / Select | View / Select |
 | Framerate Counter | `F3` | — | — |
+| Quicksave / Quickload | `F5` / `F9` | — | — |
 | Pause Menu | `Esc` | Options / Start | Menu / Start |
 
 ---
@@ -150,7 +151,7 @@ To uninstall cleanly at any time:
 | `--classic` / `--modern` | Start in Classic 2003 or Modern Remastered graphics mode |
 | `--dlss <off\|dlaa\|quality\|balanced\|perf\|ultra>` | Override NVIDIA DLSS / DLAA mode |
 | `--relief <displacement\|parallax>` | Choose 3D Normal Displacement (default) or stabilized Parallax Occlusion Mapping |
-| `--bench [FRAMES]` | Headless GPU + CPU + VRAM performance benchmark (`--view <LEVEL> --bench 90 --bench-size 1920x1080`) |
+| `--bench [FRAMES]` | Headless GPU + CPU + VRAM performance benchmark (`--view <LEVEL> --bench 90 --size 1920x1080`) |
 | `--screenshot <FILE>` | Capture a rendered frame and exit (`--wait <SECS>` to settle) |
 | `--export-meshes <LEVEL\|all>` | Export level geometry as `.obj` meshes for Blender reworking |
 

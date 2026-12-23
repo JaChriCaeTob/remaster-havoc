@@ -173,6 +173,7 @@ impl Water {
         let src_wgsl = include_str!("water.wgsl");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("water"), source: wgpu::ShaderSource::Wgsl(src_wgsl.into()) });
         let src_wgsl_1x = src_wgsl
+            .replace("\r\n", "\n")
             .replace("texture_depth_multisampled_2d", "texture_depth_2d")
             .replace("for (var i = 1; i < 4; i++) {\n        d = min(d, textureLoad(scene_depth, cpx, i));\n    }", "");
         let shader_1x = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("water 1x"), source: wgpu::ShaderSource::Wgsl(src_wgsl_1x.into()) });
@@ -634,6 +635,7 @@ mod tests {
             source: wgpu::ShaderSource::Wgsl(src_wgsl.into()),
         });
         let src_wgsl_1x = src_wgsl
+            .replace("\r\n", "\n")
             .replace("texture_depth_multisampled_2d", "texture_depth_2d")
             .replace("for (var i = 1; i < 4; i++) {\n        d = min(d, textureLoad(scene_depth, cpx, i));\n    }", "");
         let _water_1x = device.create_shader_module(wgpu::ShaderModuleDescriptor {

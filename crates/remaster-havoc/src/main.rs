@@ -439,7 +439,22 @@ impl App {
                 r.egui_renderer.update_texture(&r.gpu.device, &r.gpu.queue, id, &delta);
             }
         }
+        let phys = r.window.inner_size();
+        if phys.width == 0 || phys.height == 0 {
+            return;
+        }
         if let gpu::Frame::Ready(frame) = r.gpu.acquire() {
+            let started = *self.dev.started.get_or_insert_with(std::time::Instant::now);
+            let dev_shot_due = self
+                .dev
+                .screenshot
+                .as_ref()
+                .filter(|_| started.elapsed().as_secs_f64() >= self.dev.wait.unwrap_or(2.0))
+                .cloned();
+            let photo_capture = self.view.as_mut().and_then(|v| v.take_photo_capture());
+            let surface_can_copy = frame.texture.usage().contains(wgpu::TextureUsages::COPY_SRC);
+            let need_offscreen_capture = !surface_can_copy && (photo_capture.is_some() || dev_shot_due.is_some());
+
             let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
             let mut encoder = r.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
             let screen = egui_wgpu::ScreenDescriptor {
@@ -449,7 +464,6 @@ impl App {
             let extra = r.egui_renderer.update_buffers(&r.gpu.device, &r.gpu.queue, &mut encoder, &primitives, &screen);
             let size = (r.gpu.config.width, r.gpu.config.height);
             let water_input = self.view.as_mut().map(|v| v.water_input()).unwrap_or_default();
-            let photo_capture = self.view.as_mut().and_then(|v| v.take_photo_capture());
             let scene = self.view.as_ref().and_then(|v| Some((v, v.scene()?)));
             let mut render_cmds = Vec::new();
             if let Some((view, scene)) = scene {
@@ -476,9 +490,51 @@ impl App {
                 let mut pass = pass.forget_lifetime();
                 r.egui_renderer.render(&mut pass, &primitives, &screen);
             }
+            // When the swapchain does not support `COPY_SRC` (some DX12/Wayland/Metal configs),
+            // render an identical offscreen `COPY_SRC` copy so Photo Mode (`F12`) still works.
+            let offscreen_tex = if need_offscreen_capture {
+                let tex = r.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("offscreen capture"),
+                    size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: r.gpu.config.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let off_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                if let Some((view, scene)) = scene {
+                    let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
+                    let overrides = view.post_overrides();
+                    let extra_cap = r.renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &off_view, size, scene, &camera, &water_input, overrides);
+                    render_cmds.extend(extra_cap);
+                }
+                {
+                    let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("ui capture"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &off_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    let mut pass = pass.forget_lifetime();
+                    r.egui_renderer.render(&mut pass, &primitives, &screen);
+                }
+                Some(tex)
+            } else {
+                None
+            };
             r.gpu.queue.submit(extra.into_iter().chain(render_cmds).chain([encoder.finish()]));
+            let capture_src = offscreen_tex.as_ref().unwrap_or(&frame.texture);
             if let Some(path) = photo_capture {
-                match capture::save_png(&r.gpu.device, &r.gpu.queue, &frame.texture, &path) {
+                match capture::save_png(&r.gpu.device, &r.gpu.queue, capture_src, &path) {
                     Ok(()) => {
                         let msg = format!("Saved {}", path.display());
                         log::info!("{msg}");
@@ -494,10 +550,8 @@ impl App {
                     }
                 }
             }
-            let started = *self.dev.started.get_or_insert_with(std::time::Instant::now);
-            let due = started.elapsed().as_secs_f64() >= self.dev.wait.unwrap_or(2.0);
-            if let Some(path) = self.dev.screenshot.as_ref().filter(|_| due) {
-                match capture::save_bmp(&r.gpu.device, &r.gpu.queue, &frame.texture, path) {
+            if let Some(path) = dev_shot_due.as_ref() {
+                match capture::save_bmp(&r.gpu.device, &r.gpu.queue, capture_src, path) {
                     Ok(()) => log::info!("screenshot saved to {}", path.display()),
                     Err(e) => log::error!("screenshot: {e}"),
                 }
@@ -720,10 +774,23 @@ impl ApplicationHandler for App {
         if self.running.is_some() {
             return;
         }
+        // Fit initial window cleanly inside the primary display's logical work area so
+        // 1080p@150% laptops, 13" MacBooks, 1366×768 screens, and Steam Deck never overflow.
+        let (init_w, init_h) = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next())
+            .map(|m| {
+                let sf = m.scale_factor().max(1.0);
+                let sz = m.size();
+                let lw = (sz.width as f64 / sf) * 0.88;
+                let lh = (sz.height as f64 / sf) * 0.84;
+                (lw.clamp(800.0, 1600.0), lh.clamp(480.0, 900.0))
+            })
+            .unwrap_or((1280.0, 720.0));
         let mut attrs = Window::default_attributes()
             .with_title("Remaster Havoc")
-            .with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(960.0, 600.0));
+            .with_inner_size(winit::dpi::LogicalSize::new(init_w, init_h))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(800.0, 480.0));
         if self.settings.display.fullscreen {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
@@ -774,6 +841,14 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(size) => {
                 r.gpu.resize(size.width, size.height);
                 r.window.request_redraw();
+            }
+            WindowEvent::Focused(false) => {
+                // Release cursor lock cleanly on Alt+Tab so refocus re-acquires it reliably across OSes.
+                if self.mouse_locked {
+                    let _ = r.window.set_cursor_grab(CursorGrabMode::None);
+                    r.window.set_cursor_visible(true);
+                    self.mouse_locked = false;
+                }
             }
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             _ => {

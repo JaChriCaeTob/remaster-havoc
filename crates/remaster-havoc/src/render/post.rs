@@ -718,8 +718,14 @@ impl PostPass {
                 if dof_active { 1.0 } else { 0.0 },
                 heat_count as f32,
             ],
-            // `screen.xy` gives depth buffer pixel dimensions (render size under DLSS, display size otherwise)
-            screen: [depth_size.0 as f32, depth_size.1 as f32, size.0 as f32 / size.1.max(1) as f32, 0.0],
+            // `screen.xy` gives depth buffer pixel dimensions (render size under DLSS, display size otherwise);
+            // `screen.w = 1.0` packs luma into alpha for FXAA, `0.0` outputs opaque `alpha = 1.0` directly to swapchain.
+            screen: [
+                depth_size.0 as f32,
+                depth_size.1 as f32,
+                size.0 as f32 / size.1.max(1) as f32,
+                if need_fxaa { 1.0 } else { 0.0 },
+            ],
             music_fx: [m_beat, m_bass, m_fx, (m_beat * 0.011 + m_bass * 0.0035) * m_fx],
             heat_emitters: emitters,
         };
