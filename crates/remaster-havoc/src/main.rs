@@ -24,6 +24,7 @@ mod save;
 mod settings;
 mod text;
 mod ui;
+mod updater;
 mod viewer;
 mod water_activity;
 
@@ -125,6 +126,7 @@ impl App {
         let assets = assets::AssetHub::new(settings.rework());
         let mut menu = ui::Menu::new(&settings);
         let mut dev = DevOptions::default();
+        let mut dev_update_banner: Option<String> = None;
         let mut view = None;
         let mut args = raw_args.into_iter();
         while let Some(arg) = args.next() {
@@ -248,8 +250,16 @@ impl App {
                 "--era-transition" => {
                     dev.era_transition = args.next().and_then(|s| s.parse::<f32>().ok()).map(|t| t.clamp(0.0, 1.0));
                 }
+                "--dev-update-banner" => {
+                    dev_update_banner = args.next();
+                }
                 other => log::warn!("unknown option {other}"),
             }
+        }
+        if let Some(ver) = dev_update_banner {
+            menu.simulate_update_banner(&ver);
+        } else if dev.screenshot.is_none() && settings.updates.check_on_startup {
+            menu.start_startup_update_check();
         }
         Self {
             settings,
@@ -768,6 +778,16 @@ impl App {
                     self.view = None;
                     self.menu.data_changed();
                 }
+                ui::Action::RestartAfterUpdate(exe_path) => {
+                    self.settings.save();
+                    match updater::relaunch_updated(&exe_path) {
+                        Ok(()) => event_loop.exit(),
+                        Err(e) => {
+                            log::error!("update relaunch failed: {e}");
+                            self.menu.note_relaunch_failed(e);
+                        }
+                    }
+                }
             }
         }
     }
@@ -894,6 +914,7 @@ impl ApplicationHandler for App {
 
 fn main() {
     logging::init();
+    updater::cleanup_previous_binary();
     // Headless CLI utility: `--export-meshes <level|all>` exports deduplicated
     // CPA character/prop & static meshes as `.obj` into `rework/meshes/exported/`
     // for automated batch remeshing (`tools/batch_rework_meshes.py`) and exits.

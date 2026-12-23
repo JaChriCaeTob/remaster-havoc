@@ -31,5 +31,5 @@ generated title text:
 Open-Source Rust Dependencies
 -----------------------------
 Remaster Havoc is built using open-source Rust crates (including wgpu, egui,
-winit, cpal, gilrs, glam, ab_glyph, png, serde, and toml), each licensed under
-their respective MIT / Apache-2.0 / Zlib licenses.
+winit, cpal, gilrs, glam, ab_glyph, png, flate2, serde, serde_json, and toml),
+each licensed under their respective MIT / Apache-2.0 / Zlib licenses.

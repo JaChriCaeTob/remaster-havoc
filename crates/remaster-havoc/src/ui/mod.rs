@@ -18,6 +18,7 @@ use crate::fonts::{Role, Source};
 use crate::gamepad::{ControllerKind, GamepadFrame};
 use crate::save::{self, SaveBank, SLOT_COUNT};
 use crate::settings::{DlssMode, LightShadows, Settings};
+use crate::updater::{self, UpdateState, Updater};
 
 /// Things the menu asks the application to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +42,8 @@ pub enum Action {
     PlayCampaignStage { slot: usize, level: String, revisit: bool },
     /// Delete the save slot on disk.
     DeleteSlot(usize),
+    /// Relaunch the freshly updated executable and exit this instance cleanly.
+    RestartAfterUpdate(PathBuf),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +106,8 @@ pub struct Menu {
     confirm_overwrite_slot: Option<usize>,
     /// Expanded world (`1..=9`) in the Play page campaign progression list.
     expanded_world: Option<u8>,
+    /// Background GitHub version check & automatic updater.
+    updater: Updater,
 }
 
 impl Menu {
@@ -121,7 +126,28 @@ impl Menu {
             confirm_delete_slot: None,
             confirm_overwrite_slot: None,
             expanded_world: None,
+            updater: Updater::new(),
         }
+    }
+
+    /// Triggers the non-blocking startup version check against GitHub Releases.
+    pub fn start_startup_update_check(&mut self) {
+        self.updater.start_check(false);
+    }
+
+    /// Simulates an available newer release for UI inspection (`--dev-update-banner`).
+    pub fn simulate_update_banner(&mut self, version: &str) {
+        self.updater.simulate_available(version);
+    }
+
+    /// Records a relaunch error if spawning the newly updated binary fails.
+    pub fn note_relaunch_failed(&mut self, message: String) {
+        self.updater.banner_dismissed = false;
+        self.updater.state = UpdateState::Failed {
+            message,
+            manual: true,
+            retry_info: None,
+        };
     }
 
     /// Opens a page by name (CLI option `--page`).
@@ -144,7 +170,7 @@ impl Menu {
                 self.options_tab = 2;
                 Page::Options
             }
-            "data" | "folder" => {
+            "data" | "folder" | "updates" => {
                 self.options_tab = 3;
                 Page::Options
             }
@@ -246,6 +272,9 @@ impl Menu {
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         self.poll_folder_browse(settings, &mut actions);
+        if self.updater.poll(settings.updates.auto_update) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+        }
 
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
@@ -461,7 +490,7 @@ impl Menu {
             Page::Levels | Page::Textures => {}
         });
 
-        // Clean footer: subtle navigation hint on left, version tag on right
+        // Clean footer: subtle navigation hint on left, GitHub link + version + interactive update status on right
         let nav_hint = if pad.connected {
             match pad.kind {
                 ControllerKind::PlayStation => "D-Pad / Stick Navigate · Cross Select · Circle Back",
@@ -478,15 +507,115 @@ impl Menu {
             body(13.0),
             LILAC.gamma_multiply(0.68),
         );
-        let version_text = concat!("  ·  Remaster Havoc v", env!("CARGO_PKG_VERSION"));
+
+        let right_edge = screen.max.x - 36.0;
+        let footer_y = screen.max.y - 26.0;
+
+        // Interactive version/update status indicator on far right of footer
+        let (status_label, status_col, status_tip, status_clickable) = match &self.updater.state {
+            UpdateState::Checking { .. } => (
+                "Checking updates…".to_owned(),
+                LILAC.gamma_multiply(0.82),
+                "Checking GitHub for newer releases…".to_owned(),
+                false,
+            ),
+            UpdateState::Available(info) => (
+                format!("Update {} available", info.tag_name),
+                ACCENT,
+                format!("Update {} available — click to view or install automatically", info.tag_name),
+                true,
+            ),
+            UpdateState::Downloading { downloaded, total, .. } => {
+                let pct = if *total > 0 { ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32 } else { 0 };
+                (
+                    format!("Updating… {pct}%"),
+                    ACCENT,
+                    "Downloading update in background…".to_owned(),
+                    true,
+                )
+            }
+            UpdateState::Installing { .. } => (
+                "Installing update…".to_owned(),
+                ACCENT,
+                "Verifying and installing updated binary…".to_owned(),
+                false,
+            ),
+            UpdateState::ReadyToRestart { version, .. } => (
+                format!("Restart to apply v{version}"),
+                EMERALD,
+                format!("Remaster Havoc v{version} is installed — click to restart now"),
+                true,
+            ),
+            UpdateState::UpToDate { latest, .. } => {
+                let tip = match latest {
+                    Some(tag) => format!("Up to date (latest on GitHub: {tag}) · Click to check again"),
+                    None => "Up to date · Click to check GitHub for updates".to_owned(),
+                };
+                ("Up to date".to_owned(), EMERALD.gamma_multiply(0.85), tip, true)
+            }
+            UpdateState::Failed { message, .. } => (
+                "Check updates".to_owned(),
+                LILAC.gamma_multiply(0.84),
+                format!("{message} · Click to retry"),
+                true,
+            ),
+            UpdateState::Idle => (
+                "Check updates".to_owned(),
+                LILAC.gamma_multiply(0.84),
+                "Click to check GitHub for a newer release".to_owned(),
+                true,
+            ),
+        };
+        let status_size = painter
+            .layout_no_wrap(status_label.clone(), semibold(13.0), status_col)
+            .size();
+        let status_pos = Pos2::new(right_edge - status_size.x, footer_y - status_size.y * 0.5);
+        let status_rect = Rect::from_min_size(status_pos, status_size).expand2(Vec2::new(5.0, 3.0));
+        let status_resp = ui
+            .interact(
+                status_rect,
+                ui.scope_id().with("footer_update_status"),
+                if status_clickable { egui::Sense::click() } else { egui::Sense::hover() },
+            )
+            .on_hover_text(status_tip);
+        let status_resp = if status_clickable {
+            status_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            status_resp
+        };
+        let draw_col = if status_clickable && status_resp.hovered() { MIST } else { status_col };
+        let status_galley = painter.layout_no_wrap(status_label, semibold(13.0), draw_col);
+        painter.galley(status_pos, status_galley, draw_col);
+        if status_clickable && status_resp.hovered() {
+            let uy = status_pos.y + status_size.y + 1.0;
+            painter.line_segment(
+                [Pos2::new(status_pos.x, uy), Pos2::new(status_pos.x + status_size.x, uy)],
+                egui::Stroke::new(1.0, draw_col.gamma_multiply(0.85)),
+            );
+        }
+        if status_resp.clicked() {
+            match &self.updater.state {
+                UpdateState::Available(_) | UpdateState::Downloading { .. } => {
+                    self.updater.banner_dismissed = false;
+                    self.page = Page::Home;
+                }
+                UpdateState::ReadyToRestart { exe_path, .. } => {
+                    actions.push(Action::RestartAfterUpdate(exe_path.clone()));
+                }
+                UpdateState::Idle | UpdateState::UpToDate { .. } | UpdateState::Failed { .. } => {
+                    self.updater.start_check(true);
+                }
+                UpdateState::Checking { .. } | UpdateState::Installing { .. } => {}
+            }
+        }
+
+        let version_text = concat!("  ·  Remaster Havoc v", env!("CARGO_PKG_VERSION"), "  ·  ");
         let version_galley = painter.layout_no_wrap(
             version_text.to_owned(),
             body(13.0),
             LILAC.gamma_multiply(0.68),
         );
-        let right_edge = screen.max.x - 36.0;
-        let footer_y = screen.max.y - 26.0;
-        let version_pos = Pos2::new(right_edge - version_galley.size().x, footer_y - version_galley.size().y * 0.5);
+        let version_pos = Pos2::new(status_pos.x - version_galley.size().x, footer_y - version_galley.size().y * 0.5);
         painter.galley(version_pos, version_galley, LILAC.gamma_multiply(0.68));
 
         const REPO_LABEL: &str = "github.com/JaChriCaeTob/remaster-havoc";
@@ -520,6 +649,266 @@ impl Menu {
         actions
     }
 
+    fn update_banner(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &mut Settings,
+        panel_w: f32,
+        actions: &mut Vec<Action>,
+    ) {
+        let mut start_download: Option<updater::UpdateInfo> = None;
+        let mut cancel_download = false;
+        let mut retry_check = false;
+        let mut dismiss = false;
+        let mut open_url: Option<String> = None;
+        let mut restart_path: Option<PathBuf> = None;
+        let mut auto_before = settings.updates.auto_update;
+
+        match &self.updater.state {
+            UpdateState::Available(info) if !self.updater.banner_dismissed => {
+                let warn_amber = egui::Color32::from_rgb(0xff, 0xa8, 0x38);
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(0x3a, 0x25, 0x45).gamma_multiply(0.96))
+                    .stroke(egui::Stroke::new(1.5, warn_amber.gamma_multiply(0.85)))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(20, 15))
+                    .show(ui, |ui| {
+                        ui.set_width((panel_w - 40.0).max(260.0));
+                        ui.horizontal(|ui| {
+                            status_pill(ui, "Outdated Version Warning", warn_amber);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("v{} → {}", updater::CURRENT_VERSION, info.tag_name))
+                                        .font(semibold(13.5))
+                                        .color(ACCENT),
+                                );
+                            });
+                        });
+                        ui.add_space(7.0);
+                        ui.label(
+                            egui::RichText::new(format!("Remaster Havoc {} is available", info.tag_name))
+                                .font(semibold(18.0))
+                                .color(MIST),
+                        );
+                        let desc = if !info.summary.is_empty() {
+                            info.summary.clone()
+                        } else {
+                            "A newer release is available on GitHub. Your saves, settings, and Rayman 3 files are preserved.".to_owned()
+                        };
+                        ui.label(egui::RichText::new(desc).font(body(13.5)).color(LILAC));
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(asset) = &info.asset {
+                                let label = if asset.size > 0 {
+                                    format!("Update Automatically ({})", updater::format_bytes(asset.size))
+                                } else {
+                                    "Update Automatically".to_owned()
+                                };
+                                if primary_button(ui, &label).clicked() {
+                                    start_download = Some(info.clone());
+                                }
+                            } else if primary_button(ui, "Download on GitHub").clicked() {
+                                open_url = Some(info.html_url.clone());
+                            }
+                            if ui.button("Release Notes").clicked() {
+                                open_url = Some(info.html_url.clone());
+                            }
+                            if ui.button("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                        if info.asset.is_none() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("No prebuilt archive is attached for this platform yet — check the release page.")
+                                    .font(body(12.5))
+                                    .color(LILAC.gamma_multiply(0.82)),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            toggle(ui, &mut auto_before);
+                            ui.label(
+                                egui::RichText::new("Update automatically on startup for future releases")
+                                    .font(body(13.0))
+                                    .color(LILAC),
+                            );
+                        });
+                    });
+                ui.add_space(12.0);
+            }
+            UpdateState::Downloading { info, downloaded, total } => {
+                egui::Frame::NONE
+                    .fill(DUSK.gamma_multiply(0.95))
+                    .stroke(egui::Stroke::new(1.5, ACCENT.gamma_multiply(0.75)))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(20, 15))
+                    .show(ui, |ui| {
+                        ui.set_width((panel_w - 40.0).max(260.0));
+                        let frac = if *total > 0 { (*downloaded as f32 / *total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                        let pct = (frac * 100.0).round() as u32;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Downloading Remaster Havoc {}…", info.tag_name))
+                                    .font(semibold(16.5))
+                                    .color(MIST),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let prog = if *total > 0 {
+                                    format!("{} / {} ({pct}%)", updater::format_bytes(*downloaded), updater::format_bytes(*total))
+                                } else {
+                                    updater::format_bytes(*downloaded)
+                                };
+                                ui.label(egui::RichText::new(prog).font(semibold(13.5)).color(ACCENT));
+                            });
+                        });
+                        ui.add_space(8.0);
+                        let bar_w = ui.available_width();
+                        let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 8.0), egui::Sense::hover());
+                        ui.painter().rect_filled(bar_rect, 4.0, NIGHT_DEEP);
+                        let fill = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac.max(0.02), bar_rect.height()));
+                        ui.painter().rect_filled(fill, 4.0, ACCENT);
+                        ui.add_space(10.0);
+                        if ui.button("Cancel").clicked() {
+                            cancel_download = true;
+                        }
+                    });
+                ui.add_space(12.0);
+            }
+            UpdateState::Installing { info } => {
+                egui::Frame::NONE
+                    .fill(DUSK.gamma_multiply(0.95))
+                    .stroke(egui::Stroke::new(1.5, ACCENT.gamma_multiply(0.75)))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(20, 15))
+                    .show(ui, |ui| {
+                        ui.set_width((panel_w - 40.0).max(260.0));
+                        ui.label(
+                            egui::RichText::new(format!("Installing Remaster Havoc {}…", info.tag_name))
+                                .font(semibold(16.5))
+                                .color(MIST),
+                        );
+                        ui.label(
+                            egui::RichText::new("Verifying archive integrity and replacing executable…")
+                                .font(body(13.5))
+                                .color(LILAC),
+                        );
+                    });
+                ui.add_space(12.0);
+            }
+            UpdateState::ReadyToRestart { version, exe_path } if !self.updater.banner_dismissed => {
+                egui::Frame::NONE
+                    .fill(DUSK.gamma_multiply(0.95))
+                    .stroke(egui::Stroke::new(1.5, EMERALD.gamma_multiply(0.85)))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(20, 15))
+                    .show(ui, |ui| {
+                        ui.set_width((panel_w - 40.0).max(260.0));
+                        status_pill(ui, &format!("Updated to v{version}"), EMERALD);
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Remaster Havoc v{version} is installed and ready. Restart now to launch the updated version."
+                            ))
+                            .font(body(14.0))
+                            .color(MIST),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new("Restart Now").color(NIGHT).font(semibold(15.5)))
+                                        .fill(EMERALD),
+                                )
+                                .clicked()
+                            {
+                                restart_path = Some(exe_path.clone());
+                            }
+                            if ui.button("Later").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                ui.add_space(12.0);
+            }
+            UpdateState::Failed { message, manual: true, retry_info } if !self.updater.banner_dismissed => {
+                egui::Frame::NONE
+                    .fill(DUSK.gamma_multiply(0.92))
+                    .stroke(egui::Stroke::new(1.2, BERRY.gamma_multiply(0.75)))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(20, 14))
+                    .show(ui, |ui| {
+                        ui.set_width((panel_w - 40.0).max(260.0));
+                        ui.label(egui::RichText::new("Update Check / Install Issue").font(semibold(16.0)).color(BERRY));
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(message).font(body(13.5)).color(LILAC));
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Retry").clicked() {
+                                if let Some(info) = retry_info {
+                                    start_download = Some(info.clone());
+                                } else {
+                                    retry_check = true;
+                                }
+                            }
+                            if ui.button("Open GitHub Releases").clicked() {
+                                let url = retry_info
+                                    .as_ref()
+                                    .map(|i| i.html_url.clone())
+                                    .unwrap_or_else(|| updater::RELEASES_PAGE_URL.to_owned());
+                                open_url = Some(url);
+                            }
+                            if ui.button("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                ui.add_space(12.0);
+            }
+            UpdateState::Checking { manual: true } => {
+                status_pill(ui, "Checking GitHub for updates…", ACCENT);
+                ui.add_space(10.0);
+            }
+            UpdateState::UpToDate { latest, manual: true } if !self.updater.banner_dismissed => {
+                let text = match latest {
+                    Some(tag) => format!("Up to date · Remaster Havoc v{} (latest release {tag})", updater::CURRENT_VERSION),
+                    None => format!("Up to date · Remaster Havoc v{}", updater::CURRENT_VERSION),
+                };
+                ui.horizontal(|ui| {
+                    status_pill(ui, &text, EMERALD);
+                    if ui.add(egui::Button::new(egui::RichText::new("×").color(LILAC)).frame(false)).clicked() {
+                        dismiss = true;
+                    }
+                });
+                ui.add_space(10.0);
+            }
+            _ => {}
+        }
+
+        if auto_before != settings.updates.auto_update {
+            settings.updates.auto_update = auto_before;
+            actions.push(Action::SettingsChanged);
+        }
+        if let Some(info) = start_download {
+            self.updater.start_update(info);
+        }
+        if cancel_download {
+            self.updater.cancel_download();
+        }
+        if retry_check {
+            self.updater.start_check(true);
+        }
+        if dismiss {
+            self.updater.banner_dismissed = true;
+        }
+        if let Some(url) = open_url {
+            open_external_url(&url);
+        }
+        if let Some(exe) = restart_path {
+            actions.push(Action::RestartAfterUpdate(exe));
+        }
+    }
+
     fn home_page(
         &mut self,
         ui: &mut egui::Ui,
@@ -529,8 +918,27 @@ impl Menu {
         actions: &mut Vec<Action>,
     ) {
         let panel_w = ui.max_rect().width().min(720.0);
-        ui.set_max_width(panel_w);
-        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("home_page_scroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let inner_w = (panel_w - 8.0).max(280.0);
+                ui.set_max_width(inner_w);
+                ui.add_space(4.0);
+                self.update_banner(ui, settings, inner_w, actions);
+                self.home_page_body(ui, settings, data, saves, inner_w, actions);
+            });
+    }
+
+    fn home_page_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &mut Settings,
+        data: &Result<GameData, String>,
+        saves: &SaveBank,
+        panel_w: f32,
+        actions: &mut Vec<Action>,
+    ) {
 
         match data {
             Ok(_) => {
@@ -862,7 +1270,7 @@ impl Menu {
         }
         if !ready {
             ui.label(
-                egui::RichText::new("Locate your Rayman 3 installation in Options → Game Folder to unlock Level Explorer and Texture Studio.")
+                egui::RichText::new("Locate your Rayman 3 installation in Options → Data & Updates to unlock Level Explorer and Texture Studio.")
                     .font(body(13.5))
                     .color(BERRY),
             );
@@ -938,7 +1346,7 @@ impl Menu {
         ui.add_space(4.0);
 
         ui.horizontal(|ui| {
-            for (i, name) in ["Display", "Audio", "Controls", "Game Folder"].iter().enumerate() {
+            for (i, name) in ["Display", "Audio", "Controls", "Data & Updates"].iter().enumerate() {
                 let sel = self.options_tab == i;
                 let text = egui::RichText::new(*name).font(display(28.0)).color(if sel { MIST } else { LILAC });
                 let resp = ui.add(egui::Button::new(text).frame(false));
@@ -1324,6 +1732,112 @@ impl Menu {
                                 action = Some(Action::ReloadData);
                             }
                         });
+
+                        ui.add_space(24.0);
+                        ui.separator();
+                        ui.add_space(16.0);
+
+                        ui.label(
+                            egui::RichText::new(format!("Updates · Remaster Havoc v{}", updater::CURRENT_VERSION))
+                                .font(semibold(17.5))
+                                .color(MIST),
+                        );
+                        ui.add_space(6.0);
+                        let mut opt_check = false;
+                        let mut opt_install: Option<updater::UpdateInfo> = None;
+                        let mut opt_restart: Option<PathBuf> = None;
+                        let mut opt_open_url: Option<String> = None;
+                        match &self.updater.state {
+                            UpdateState::Checking { .. } => {
+                                status_pill(ui, "Checking GitHub for updates…", ACCENT);
+                            }
+                            UpdateState::Available(info) => {
+                                status_pill(ui, &format!("Update available: {}", info.tag_name), ACCENT);
+                            }
+                            UpdateState::Downloading { downloaded, total, .. } => {
+                                let pct = if *total > 0 { ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32 } else { 0 };
+                                status_pill(ui, &format!("Downloading update… {pct}%"), ACCENT);
+                            }
+                            UpdateState::Installing { .. } => {
+                                status_pill(ui, "Installing update…", ACCENT);
+                            }
+                            UpdateState::ReadyToRestart { version, .. } => {
+                                status_pill(ui, &format!("v{version} installed — restart required"), EMERALD);
+                            }
+                            UpdateState::UpToDate { latest, .. } => {
+                                let label = match latest {
+                                    Some(tag) => format!("Up to date (latest on GitHub: {tag})"),
+                                    None => "Up to date".to_owned(),
+                                };
+                                status_pill(ui, &label, EMERALD);
+                            }
+                            UpdateState::Failed { message, .. } => {
+                                status_pill(ui, message, BERRY);
+                            }
+                            UpdateState::Idle => {
+                                status_pill(ui, "Not checked yet", LILAC);
+                            }
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let busy = self.updater.is_busy();
+                            if ui
+                                .add_enabled(!busy, egui::Button::new(if busy { "Working…" } else { "Check for Updates" }))
+                                .clicked()
+                            {
+                                opt_check = true;
+                            }
+                            if let UpdateState::Available(info) = &self.updater.state {
+                                if info.asset.is_some() && primary_button(ui, &format!("Update to {}", info.tag_name)).clicked() {
+                                    opt_install = Some(info.clone());
+                                }
+                            }
+                            if let UpdateState::ReadyToRestart { exe_path, .. } = &self.updater.state {
+                                if ui
+                                    .add(
+                                        egui::Button::new(egui::RichText::new("Restart Now").color(NIGHT).font(semibold(15.0)))
+                                            .fill(EMERALD),
+                                    )
+                                    .clicked()
+                                {
+                                    opt_restart = Some(exe_path.clone());
+                                }
+                            }
+                            if ui.button("GitHub Releases").clicked() {
+                                opt_open_url = Some(updater::RELEASES_PAGE_URL.to_owned());
+                            }
+                        });
+                        if opt_check {
+                            self.updater.start_check(true);
+                        }
+                        if let Some(info) = opt_install {
+                            self.updater.start_update(info);
+                        }
+                        if let Some(exe) = opt_restart {
+                            action = Some(Action::RestartAfterUpdate(exe));
+                        }
+                        if let Some(url) = opt_open_url {
+                            open_external_url(&url);
+                        }
+                        ui.add_space(10.0);
+                        setting(
+                            ui,
+                            row_w,
+                            "Check for updates on startup",
+                            "Check GitHub in the background when opening the main menu.",
+                            |ui| {
+                                toggle(ui, &mut settings.updates.check_on_startup);
+                            },
+                        );
+                        setting(
+                            ui,
+                            row_w,
+                            "Auto-update automatically",
+                            "Download and install new releases automatically when found.",
+                            |ui| {
+                                toggle(ui, &mut settings.updates.auto_update);
+                            },
+                        );
                     });
             }
         }

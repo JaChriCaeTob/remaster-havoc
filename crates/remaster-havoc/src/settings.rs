@@ -76,6 +76,23 @@ pub struct Settings {
     pub display: Display,
     pub audio: AudioSettings,
     pub controller: ControllerSettings,
+    pub updates: UpdateSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    /// Automatically check GitHub for newer Remaster Havoc releases on startup.
+    pub check_on_startup: bool,
+    /// When a newer release with a matching platform package is found, automatically
+    /// download and install it in the background so it is ready on next restart.
+    pub auto_update: bool,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self { check_on_startup: true, auto_update: false }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -266,6 +283,7 @@ impl Default for Settings {
             display: Display::default(),
             audio: AudioSettings::default(),
             controller: ControllerSettings::default(),
+            updates: UpdateSettings::default(),
         }
     }
 }
