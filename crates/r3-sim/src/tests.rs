@@ -3368,6 +3368,12 @@ fn campaign_manifest_totals_covers_and_collectible_tracking() {
     let sc = w.game_flow.save.stage_counts("wood_10");
     assert_eq!((sc.matuvus_found, sc.matuvus_total), (1, 2));
     assert_eq!((sc.tribelles_found, sc.tribelles_total), (1, 2));
+    let events = w.game_flow.take_stat_updates();
+    assert_eq!(events.len(), 2, "must emit exactly 1 Matuvu + 1 Tribelle popup without duplicate ticks");
+    assert_eq!(events[0].kind, crate::StatUpdateKind::Matuvu);
+    assert_eq!((events[0].stage_found, events[0].stage_total), (1, 2));
+    assert_eq!(events[1].kind, crate::StatUpdateKind::Tribelle);
+    assert_eq!((events[1].stage_found, events[1].stage_total), (1, 2));
 
     // Runtime secret-jingle tracking (`SND_SendJingleRequest(Play_MJ_Rm_01TrickB)`).
     let mut ws = world(
@@ -3389,6 +3395,10 @@ fn campaign_manifest_totals_covers_and_collectible_tracking() {
     ws.step(0.016);
     let k20 = ws.game_flow.save.stage_counts("knaar_20");
     assert_eq!((k20.secrets_found, k20.secrets_total), (1, 1));
+    let sec_events = ws.game_flow.take_stat_updates();
+    assert_eq!(sec_events.len(), 1);
+    assert_eq!(sec_events[0].kind, crate::StatUpdateKind::Secret);
+    assert_eq!((sec_events[0].stage_found, sec_events[0].stage_total), (1, 1));
 
     // Legacy save cage fallback: world with 10/10 cages in `save.cages[2]` reports full cages.
     let mut legacy = crate::SaveState::new_campaign();

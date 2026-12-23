@@ -256,6 +256,10 @@ impl App {
                 "--dev-update-banner" => {
                     dev_update_banner = args.next();
                 }
+                "--dev-stat-popup" => match &mut view {
+                    Some(v) => v.simulate_stat_popups(),
+                    None => log::warn!("--dev-stat-popup goes after --view"),
+                },
                 other => log::warn!("unknown option {other}"),
             }
         }

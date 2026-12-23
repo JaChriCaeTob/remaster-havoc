@@ -4596,7 +4596,10 @@ impl World {
         }
     }
 
-    /// Non-virtual sector containing `p` (highest priority, smallest volume tie-break).
+    /// Non-virtual sector containing `p` (highest priority, collision-superset
+    /// tie-break when one equal-priority sector includes the other in
+    /// `collision_sectors` asymmetrically — e.g. `menu_00` Sector 76 -> [68] vs
+    /// Sector 68 -> [] — then smallest volume tie-break).
     /// Ignores zero-volume 2D visual-mask sectors (such as `Flash_30` Sector 121
     /// `lo.y == hi.y == -474.6`) that are excluded from neighboring `collision_sectors`.
     pub fn sector_at(&self, p: Vec3) -> Option<NodeId> {
@@ -4607,6 +4610,11 @@ impl World {
             .max_by(|a, b| {
                 a.priority
                     .cmp(&b.priority)
+                    .then_with(|| {
+                        let a_has_b = a.collision_sectors.contains(&b.node);
+                        let b_has_a = b.collision_sectors.contains(&a.node);
+                        a_has_b.cmp(&b_has_a)
+                    })
                     .then_with(|| b.volume().total_cmp(&a.volume()))
             })
             .map(|s| s.node)
@@ -4638,6 +4646,7 @@ impl World {
                                     && (s.priority > cur.priority
                                         || (s.priority == cur.priority
                                             && cur.collision_sectors.contains(&s.node)
+                                            && s.collision_sectors.contains(&cur.node)
                                             && s.volume() < cur.volume()))
                             })
                             .max_by(|x, y| x.priority.cmp(&y.priority).then_with(|| y.volume().total_cmp(&x.volume())))

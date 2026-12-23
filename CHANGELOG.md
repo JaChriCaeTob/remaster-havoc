@@ -2,6 +2,21 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.3.1] — 2026-12-23 — Stat Popups, Volumetric Sanctuary FX & Collision Fixes
+
+### Added
+- **Live In-Game Stat-Update Popups** — Animated slide-in toast notifications whenever you break a Teensie Cage, spot a Matuvu, discover a Secret, or collect a Tribelle, showing live stage and campaign progress counters (with smart coalescing and clean stacking).
+
+### Improved
+- **3D Volumetric Stardust & Cosmic Shimmer (`menu_00` & Oversized Sparkle Fields)** — Replaced flat blurry 2D yellow/violet sparkle sprite-sheet cards (including the Heart of the World sanctuary ring and secret spiral slide in `menu_00`, plus wide stardust fields in `ship_map`) with distributed 3D volumetric stardust orb clusters and subtle golden cosmic shimmer while preserving authentic 2003 sprites in Classic mode (`F1`).
+
+### Fixed
+- **Secret Room Detection & `Operator_Ultra` Caller Scope** — Fixed `collider_procedure`, `hit_points_function`, `hit_points_procedure`, and `SetBooleanInArray` using `cx.me` instead of `cx.scope`, restoring `YAM_GenGratPonctuel` secret triggers and stat popups across `menu_00`, `wood_10`, `menu_20`, `knaar_70`, `menu_30`, and `flash_10` (plus `SND_SendSoundRequest` trick-jingle secret detection).
+- **Fairy Council (`Intro_17`) Basin Softlock** — Fixed sphere-vs-mesh collision so vertical wall top edges (such as the `OLP_EpreuveDoublePoing_1` stone basin lip) never falsely classify as standable `SLIDE` ground and trap Rayman in place.
+- **Heart of the World (`menu_00`) Secret Floor Fall-Through** — Fixed asymmetric overlapping sector transitions (`Sector 76` → `Sector 68`) so stepping onto the balcony floor switch and walking through the secret corridor keeps solid floor collision all the way to the spiral slide instead of dropping out of bounds.
+
+---
+
 ## [1.3.0] — 2026-12-23 — Progress Hub, Secrets & Changelog
 
 ### Added

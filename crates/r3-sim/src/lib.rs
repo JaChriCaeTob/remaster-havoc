@@ -38,7 +38,7 @@ pub use controls::Controls;
 pub use effects::{BossBubbleShield, CineComboHud, Effects, HudSprite, LightningRing, ParticleEffect, ScorePopup, ShockwaveBlast, SuitBeacon, VolumetricFx, VolumetricFxKind};
 pub use game_flow::{
     CollectibleCounts, GameFlow, HudSnapshot, HudText, MenuRequest, SaveState, StageProgress,
-    TextAlign, VideoRequest,
+    StatUpdateEvent, StatUpdateKind, TextAlign, VideoRequest,
 };
 pub use sound::{SoundCategory, SoundCommand, SoundState};
 pub use subanim::{SubAnim, SubAnimInfo};

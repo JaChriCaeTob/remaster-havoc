@@ -124,7 +124,7 @@ impl World {
                 if kind == 17 && self.actors[caller].model.as_deref() == Some("YAM_GenGratPonctuel") {
                     let stage = self.game_flow.current_level.clone();
                     if let Some(key) = crate::campaign::secret_key_for_trigger(&stage, &self.actors[caller].name) {
-                        self.game_flow.save.record_stage_secret(&stage, key);
+                        self.game_flow.record_secret(key);
                     }
                 }
                 if let Some(m) = self.collider_to_fill(me, priority) {

@@ -660,8 +660,28 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
         }
 
         // Exact analytic 3D volumetric orbiting stardust orbs
-        let orb_count = select(select(14, 24, is_vortex), 12, center_dist > 55.0);
-        let base_orb_r = clamp(min(radius, half_h) * 0.026, 0.11, 0.28);
+        let orb_count = select(select(18, 24, is_vortex), 12, center_dist > 55.0);
+        let base_orb_r = clamp(min(radius, half_h) * 0.028, 0.11, 0.28);
+        if (!is_vortex) {
+            // Subtle warm golden volumetric cosmic haze gently shimmering inside stardust clouds
+            // (replaces giant flat yellow oval sprite cards such as `menu_00` node 93 with true 3D depth).
+            let m_steps = select(8, 5, center_dist > 40.0);
+            let m_dt = (t_far - t_near) / f32(m_steps);
+            let m_ds = length(ld * m_dt);
+            for (var mi = 0; mi < m_steps; mi++) {
+                let t_ray = t_near + (f32(mi) + jitter) * m_dt;
+                let p = lo + ld * t_ray;
+                let d2_p = dot(p, p);
+                if (d2_p > 0.9216) {
+                    continue;
+                }
+                let env = smoothstep(0.96, 0.22, sqrt(d2_p));
+                let wisp = fbm3(vec3<f32>(p.x * 1.9 + seed * 0.37, p.y * 1.9 - seed * 0.29, p.z * 1.7 - time * 0.32));
+                let soft = smoothstep(0.42, 0.86, wisp) * env * env;
+                let warm_col = mix(vec3<f32>(1.15, 0.76, 0.16), vec3<f32>(0.78, 0.42, 1.05), 0.18 + 0.14 * sin(time * 0.7 + p.z * 2.5 + seed));
+                p_accum += warm_col * (soft * m_ds * 0.055);
+            }
+        }
         for (var oi = 0; oi < orb_count; oi++) {
             let rnd = hash33(vec3<i32>(oi * 17 + 3, i32(seed * 13.0) + oi, oi * 31 + 11));
             let rise_speed = 0.045 + rnd.x * 0.055;
@@ -677,14 +697,14 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
                 local_p = vec3<f32>(cos(ang) * orb_rad_xy, sin(ang) * orb_rad_xy, y_cycle * 1.76 - 0.88);
             } else {
                 let sx = sqrt(rnd.x);
-                let shell_r = 0.22 + 0.62 * (sx * mix(1.0, rnd.x, 0.30));
-                let z_bob = (y_cycle * 1.6 - 0.8) * sqrt(max(1.0 - shell_r * shell_r * 0.5, 0.1));
+                let shell_r = 0.18 + 0.70 * (sx * mix(1.0, rnd.x, 0.30));
+                let z_bob = (y_cycle * 1.66 - 0.83) * sqrt(max(1.0 - shell_r * shell_r * 0.45, 0.12));
                 local_p = vec3<f32>(cos(ang) * shell_r, sin(ang) * shell_r, z_bob);
             }
             let orb_world = center + local_p * scale;
             let twinkle = (0.64 + 0.36 * sin(time * (2.4 + rnd.x * 3.0) + rnd.z * 19.0)) * life_fade;
-            let orb_r = base_orb_r * mix(0.68, 1.38, rnd.z);
-            let is_gold = rnd.y > 0.32;
+            let orb_r = base_orb_r * mix(0.62, 1.32, rnd.z);
+            let is_gold = select(rnd.y > 0.20, rnd.y > 0.32, is_vortex);
             p_accum += eval_analytic_orb(ro, rd, t_near, t_far, orb_world, orb_r, is_gold, twinkle);
         }
 

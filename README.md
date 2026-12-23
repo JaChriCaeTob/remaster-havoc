@@ -8,9 +8,9 @@ Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Ho
 
 ---
 
-## Highlights (v1.3.0)
+## Highlights (v1.3.1)
 
-- **Horizontal 9-World Level Select / Progress Hub & Collectible Tracking** — Browse all 9 worlds in a horizontal cover-art strip (full color when reached, greyed out when locked) with expandable chapter dropdowns and persistent per-stage tracking for all **60 Teensie Cages**, **40 Matuvus**, **13 Tribelles**, and **26 optional secrets** (detected via secret/riddle jingles and secret-room scripts).
+- **Horizontal 9-World Level Select / Progress Hub & Live Collectible Popups** — Browse all 9 worlds in a horizontal cover-art strip (full color when reached, greyed out when locked) with expandable chapter dropdowns, live in-game toast popups when finding collectibles/secrets, and persistent per-stage tracking for all **60 Teensie Cages**, **40 Matuvus**, **13 Tribelles**, and **26 optional secrets** (detected via secret/riddle jingles and secret-room scripts).
 - **In-Game Changelog & Dedicated Version History Screen** — View the current update's highlights directly on the Main Menu and open the dedicated **Version History** screen to browse patch notes across all releases (plus live release notes for incoming GitHub updates).
 - **Refocused Play Hub & Full 9-World Campaign** — Streamlined **Play** launch screen with side-by-side **Current Chapter** and **Quick Load (`F9`)** cards, persistent 3-slot saves, full-state **`F5` / `F9` Quicksave & Quickload**, unified full-score skipping (`intro_10`, Teensie Highways, and `sea_10`), auto-saving across transitions, full CPA script & boss AI, and language-matched Bink (`.bik`) video cutscenes.
 - **Remastered Visuals + Instant Classic 2003 Toggle (`F1` / `D-Pad →`)** — Refractive water with dynamic ripples & splashes, snow deformation, rain with sky-heightmap occlusion & wet puddles, faceted crystal/gem refraction, wind-swept foliage & 3D grass shells, cloth simulation, real-time dynamic lights, checkerboard-free bilateral AO & 9-tap Gaussian PCF character shadows, volumetric flames/portals/lightning, bloom & tone mapping, **Low / Medium / High / Ultra** quality presets, **Render Scale (50%–100%)**, **Gameplay FOV**, **FPS Limit**, and optional **NVIDIA DLSS / DLAA** on Linux & Windows Vulkan (with native 4× MSAA fallback). Press **`F1`** or **`D-Pad →`** at any time to morph smoothly between Remastered and authentic 2003 graphics.
@@ -44,8 +44,8 @@ Remaster Havoc installs directly alongside your existing Rayman 3 files without 
 
 **From a release archive:**
 ```sh
-tar -xzf remaster-havoc-1.3.0-linux-x86_64.tar.gz
-cd remaster-havoc-1.3.0-linux-x86_64
+tar -xzf remaster-havoc-1.3.1-linux-x86_64.tar.gz
+cd remaster-havoc-1.3.1-linux-x86_64
 ./install.sh
 ```
 
@@ -71,7 +71,7 @@ To uninstall cleanly at any time:
 
 **Option A — Windows Installer (`.exe`):**
 1. Ensure *Rayman 3: Hoodlum Havoc* is already installed.
-2. Run `RemasterHavoc-Setup-1.3.0.exe`.
+2. Run `RemasterHavoc-Setup-1.3.1.exe`.
 3. Confirm or browse to your Rayman 3 folder (e.g., `C:\GOG Games\Rayman 3`). Setup verifies `Gamedatabin\fix.lvl` and core archives before installing.
 4. Launch **Rayman 3: Remaster Havoc** from the Desktop or Start Menu shortcut.
 
@@ -98,8 +98,8 @@ Have your PC copy of Rayman 3's `Gamedatabin` (and optional `videos/`) available
 
 **From a release archive:**
 ```sh
-tar -xzf remaster-havoc-1.3.0-macos-arm64.tar.gz   # or macos-x86_64
-cd remaster-havoc-1.3.0-macos-arm64
+tar -xzf remaster-havoc-1.3.1-macos-arm64.tar.gz   # or macos-x86_64
+cd remaster-havoc-1.3.1-macos-arm64
 ./install.sh
 ```
 

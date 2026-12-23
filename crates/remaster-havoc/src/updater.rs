@@ -445,6 +445,7 @@ fn forwarded_relaunch_args(raw: impl IntoIterator<Item = OsString>) -> Vec<OsStr
             "--screenshot" | "--wait" | "--era-transition" | "--dev-update-banner" => {
                 let _ = iter.next();
             }
+            "--dev-stat-popup" => {}
             _ => out.push(arg),
         }
     }

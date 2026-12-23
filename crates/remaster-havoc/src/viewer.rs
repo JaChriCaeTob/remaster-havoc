@@ -274,6 +274,10 @@ pub struct LevelView {
     graphics_toast: Option<(bool, Instant)>,
     /// Brief top-center toast for Quicksave / Quickload (`F5` / `F9`) status or block reason.
     quicksave_toast: Option<(String, egui::Color32, Instant)>,
+    /// Active in-game collectible/secret stat-update popups (Matuvu, Secret, Tribelle, Cage).
+    stat_popups: Vec<crate::hud::StatPopup>,
+    /// Deferred `--dev-stat-popup` trigger spawned once the 3D scene finishes loading.
+    pending_dev_stat_popups: bool,
     /// Pending full-state quicksave to apply as soon as the level finishes loading.
     pending_quicksave: Option<crate::save::QuicksaveFile>,
     /// Saved orbit camera `(yaw, pitch, distance)` to apply once Play starts after quickload.
@@ -381,6 +385,8 @@ impl LevelView {
             photo: PhotoMode::default(),
             graphics_toast: None,
             quicksave_toast: None,
+            stat_popups: Vec::new(),
+            pending_dev_stat_popups: false,
             pending_quicksave: None,
             pending_quicksave_orbit: None,
             needs_quicksave_scene_sync: false,
@@ -573,6 +579,44 @@ impl LevelView {
 
     fn set_quicksave_toast(&mut self, msg: impl Into<String>, color: egui::Color32) {
         self.quicksave_toast = Some((msg.into(), color, Instant::now()));
+    }
+
+    /// Injects sample Matuvu & Secret stat-update popups for visual verification (`--dev-stat-popup`).
+    pub fn simulate_stat_popups(&mut self) {
+        self.pending_dev_stat_popups = true;
+    }
+
+    fn push_dev_stat_popups(popups: &mut Vec<crate::hud::StatPopup>, level_name: &str) {
+        let now = Instant::now();
+        let stage_id = level_name.to_ascii_lowercase();
+        popups.push(crate::hud::StatPopup {
+            event: r3_sim::StatUpdateEvent {
+                kind: r3_sim::StatUpdateKind::Matuvu,
+                stage_id: stage_id.clone(),
+                stage_found: 2,
+                stage_total: 2,
+                world_found: 4,
+                world_total: 6,
+                campaign_found: 11,
+                campaign_total: r3_sim::campaign::TOTAL_CAMPAIGN_MATUVUS,
+            },
+            spawned: now,
+            delay_secs: 0.0,
+        });
+        popups.push(crate::hud::StatPopup {
+            event: r3_sim::StatUpdateEvent {
+                kind: r3_sim::StatUpdateKind::Secret,
+                stage_id,
+                stage_found: 1,
+                stage_total: 2,
+                world_found: 3,
+                world_total: 6,
+                campaign_found: 5,
+                campaign_total: r3_sim::campaign::TOTAL_CAMPAIGN_SECRETS,
+            },
+            spawned: now,
+            delay_secs: 0.16,
+        });
     }
 
     /// Takes any in-level campaign save written since the last frame so `App`
@@ -980,7 +1024,35 @@ impl LevelView {
                 audio.update(world, self.camera.position, self.camera.right(), self.skipping_cutscene);
             }
             let mut start_videos: Option<(Vec<VideoRequest>, Option<ViewAction>, usize)> = None;
+            if std::mem::take(&mut self.pending_dev_stat_popups) {
+                Self::push_dev_stat_popups(&mut self.stat_popups, &self.name);
+            }
+            self.stat_popups.retain(|p| !p.is_expired());
             if let Some(world) = scene.world_mut() {
+                // Drain newly discovered Matuvu / Secret / Tribelle / Cage popups.
+                let new_stats = world.game_flow.take_stat_updates();
+                if !new_stats.is_empty() {
+                    let now = Instant::now();
+                    for (i, ev) in new_stats.into_iter().enumerate() {
+                        log::info!(
+                            "{}: stat update {:?} ({}/{} stage, {}/{} campaign)",
+                            self.name,
+                            ev.kind,
+                            ev.stage_found,
+                            ev.stage_total,
+                            ev.campaign_found,
+                            ev.campaign_total,
+                        );
+                        if self.stat_popups.len() >= 4 {
+                            self.stat_popups.remove(0);
+                        }
+                        self.stat_popups.push(crate::hud::StatPopup {
+                            event: ev,
+                            spawned: now,
+                            delay_secs: i as f32 * 0.14,
+                        });
+                    }
+                }
                 if matches!(self.session, PlaySession::Campaign { .. }) && self.play.is_some() && sim_dt > 0.0 {
                     world.game_flow.save.play_time_secs += sim_dt as f64;
                 }
@@ -1696,6 +1768,10 @@ impl LevelView {
                 let aspect = screen.width() / screen.height().max(1.0);
                 let vp = self.camera.view_proj(aspect);
                 crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, None, &self.hud_textures, Some(vp));
+                if !self.stat_popups.is_empty() {
+                    crate::hud::draw_stat_popups(&painter, screen, &self.stat_popups, &hud, false, world.cinemascope);
+                    ui.ctx().request_repaint();
+                }
             }
         }
         (self.pending_action.take().or(action), settings_changed)
@@ -2074,6 +2150,10 @@ impl LevelView {
             let aspect = screen.width() / screen.height().max(1.0);
             let vp = self.camera.view_proj(aspect);
             crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, now_fp.then_some(fp_zoom), &self.hud_textures, Some(vp));
+            if !self.stat_popups.is_empty() {
+                crate::hud::draw_stat_popups(&painter, screen, &self.stat_popups, &hud, true, cinemascope);
+                ui.ctx().request_repaint();
+            }
         }
         if self.show_debug_hud {
             let pad = 18.0;

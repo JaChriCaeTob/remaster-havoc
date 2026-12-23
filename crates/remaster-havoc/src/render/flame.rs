@@ -788,25 +788,48 @@ pub fn flame_palette(tex_path: &str) -> Option<u32> {
     }
 }
 
+/// True for flat 2D Teensie/cosmic sparkle sprite-sheet meshes whose blurry
+/// oval cards should be replaced by true 3D volumetric stardust orb clusters.
+pub fn is_sparkle_spritegen(tex_path: &str) -> bool {
+    tex_path.contains("ptz_sparkle_spritegen")
+        || tex_path.contains("ptz_sparkle2_spritegen")
+        || tex_path.contains("astro_sparkle_spritegen")
+}
+
 /// Identifies flat 2D Teensie portal vortex & stardust sprite textures that
 /// should be upgraded to true 3D volumetric raymarched portal vortexes (`3`)
 /// or volumetric stardust orb clusters (`4`) in Modern mode.
 ///
 /// Excludes Teensie Highway track tunnel walls (`sk8_*`), tall lightning
 /// columns (`box_h > 45.0`, e.g. `moor_60`), giant skyboxes (`box_w > 36.0`),
-/// and small `look_at != 0` billboards.
+/// and small `look_at != 0` billboards. Large room-spanning sparkle rings and
+/// tall sparkle columns (`box_w > 24.0 || box_h > 30.0`, e.g. `menu_00` node 93
+/// and node 74) are handled separately via [`is_large_sparkle_volume`] so they
+/// preserve their true world ring/shaft footprint instead of collapsing into
+/// the central portal vortex.
 pub fn portal_palette(level_name: &str, tex_path: &str, box_w: f32, box_h: f32, look_at: u32) -> Option<u32> {
     if level_name.to_ascii_lowercase().starts_with("sk8") || look_at != 0 || box_w > 36.0 || box_h > 45.0 || box_w < 2.0 {
         return None;
     }
     if tex_path.contains("game_shootingstar1") || tex_path.contains("game_shootingstar2") {
         Some(3)
-    } else if tex_path.contains("ptz_sparkle_spritegen")
-        || tex_path.contains("ptz_sparkle2_spritegen")
-        || tex_path.contains("astro_sparkle_spritegen")
-    {
+    } else if is_sparkle_spritegen(tex_path) && box_w <= 24.0 && box_h <= 30.0 {
         Some(4)
     } else {
         None
     }
+}
+
+/// Identifies wide room-spanning sparkle canopies/rings and tall vertical
+/// sparkle shafts (`menu_00` node 93 sanctuary ring, `menu_00` node 74 secret
+/// spiral column, `ship_map` stardust fields) that are replaced by multi-cluster
+/// 3D volumetric Palette 4 stardust orbs in Modern mode.
+pub fn is_large_sparkle_volume(level_name: &str, tex_path: &str, box_w: f32, box_h: f32, look_at: u32) -> bool {
+    if level_name.to_ascii_lowercase().starts_with("sk8") || look_at != 0 {
+        return false;
+    }
+    is_sparkle_spritegen(tex_path)
+        && (box_w > 24.0 || box_h > 30.0)
+        && box_w <= 90.0
+        && box_h <= 90.0
 }

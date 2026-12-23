@@ -1576,6 +1576,106 @@ impl LevelSceneData {
                     if let Some(palette) = portal_pal {
                         portal_parts.push((lo, hi, palette, sector));
                     }
+                    let is_large_sparkle = !initially_hidden
+                        && !flipped
+                        && !is_torch_flame
+                        && portal_pal.is_none()
+                        && super::flame::is_large_sparkle_volume(&out.level_name, layer0_path, box_w, box_h, mesh.look_at);
+                    if is_large_sparkle {
+                        // Replace oversized flat 2D yellow/violet sparkle sprite-sheet
+                        // canopies, rings, and vertical columns (`menu_00` sanctuary ring
+                        // node 93, secret spiral shaft node 74, `ship_map` stardust fields)
+                        // with distributed 3D volumetric Palette 4 stardust orb volumes
+                        // matching the authored 3D footprint.
+                        let span_x = (hi.x - lo.x).max(0.1);
+                        let span_y = (hi.y - lo.y).max(0.1);
+                        let span_z = (hi.z - lo.z).max(0.1);
+                        let center = (lo + hi) * 0.5;
+                        if span_z > 30.0 && span_z > box_w * 1.5 {
+                            // Tall vertical stardust shaft (e.g. `menu_00` node 74 secret spiral).
+                            let count = (span_z / 15.0).ceil().clamp(2.0, 6.0) as usize;
+                            let step_z = span_z / count as f32;
+                            let rad = (box_w * 0.62).clamp(3.2, 9.0);
+                            let hh = (step_z * 0.62).clamp(4.5, 10.5);
+                            for k in 0..count {
+                                let z = lo.z + step_z * (k as f32 + 0.5);
+                                let c = Vec3::new(center.x, center.y, z);
+                                let seed = (c.x * 1.37 + c.y * 2.13 + c.z * 0.79 + k as f32 * 5.7).sin() * 100.0;
+                                out.flames.push(super::flame::FlameInstance {
+                                    center: c,
+                                    radius: rad,
+                                    half_height: hh,
+                                    palette: 4,
+                                    seed,
+                                    sector,
+                                    node: Some(inst.node),
+                                });
+                            }
+                        } else if span_x > 24.0 && span_y > 24.0 && (span_x / span_y).max(span_y / span_x) < 1.6 {
+                            // Wide circular chamber canopy/ring (e.g. `menu_00` node 93 Heart of the World):
+                            // distribute 8 overlapping 3D volumetric stardust orb clusters around the
+                            // authored ring radius so crisp glowing motes drift naturally around the room.
+                            let mean_r = if positions.is_empty() {
+                                box_w * 0.38
+                            } else {
+                                let sum_r: f32 = positions
+                                    .iter()
+                                    .map(|p| (p.x - center.x).hypot(p.y - center.y))
+                                    .sum();
+                                (sum_r / positions.len() as f32).clamp(box_w * 0.26, box_w * 0.44)
+                            };
+                            let ring_r = mean_r * 0.88;
+                            let cluster_r = (mean_r * 0.54).clamp(5.2, 9.5);
+                            let hh = (span_z * 0.50).clamp(4.5, 9.5);
+                            let ring_n = 8usize;
+                            for k in 0..ring_n {
+                                let ang = (k as f32 / ring_n as f32) * std::f32::consts::TAU + 0.22;
+                                let z_off = if k % 2 == 0 { 0.55 } else { -0.55 };
+                                let c = Vec3::new(
+                                    center.x + ang.cos() * ring_r,
+                                    center.y + ang.sin() * ring_r,
+                                    center.z + z_off,
+                                );
+                                let seed = (c.x * 1.37 + c.y * 2.13 + c.z * 0.79 + k as f32 * 11.3).sin() * 100.0;
+                                out.flames.push(super::flame::FlameInstance {
+                                    center: c,
+                                    radius: cluster_r,
+                                    half_height: hh,
+                                    palette: 4,
+                                    seed,
+                                    sector,
+                                    node: Some(inst.node),
+                                });
+                            }
+                        } else {
+                            // Wide elongated stardust band (e.g. `ship_map` star clouds): tile along major axis.
+                            let along_x = span_x >= span_y;
+                            let major = span_x.max(span_y);
+                            let minor = span_x.min(span_y);
+                            let count = (major / 18.0).ceil().clamp(2.0, 5.0) as usize;
+                            let rad = (minor * 0.58).max(major / (count as f32 * 1.45)).clamp(4.5, 11.5);
+                            let hh = (span_z * 0.54).clamp(3.0, 10.5);
+                            for k in 0..count {
+                                let frac = (k as f32 + 0.5) / count as f32 - 0.5;
+                                let offset = frac * (major - rad).max(0.0);
+                                let c = if along_x {
+                                    Vec3::new(center.x + offset, center.y, center.z)
+                                } else {
+                                    Vec3::new(center.x, center.y + offset, center.z)
+                                };
+                                let seed = (c.x * 1.37 + c.y * 2.13 + c.z * 0.79 + k as f32 * 7.1).sin() * 100.0;
+                                out.flames.push(super::flame::FlameInstance {
+                                    center: c,
+                                    radius: rad,
+                                    half_height: hh,
+                                    palette: 4,
+                                    seed,
+                                    sector,
+                                    node: Some(inst.node),
+                                });
+                            }
+                        }
+                    }
                     let is_factory_smoke = !initially_hidden
                         && !flipped
                         && layer0_path.contains("fac_smoke2")
@@ -1727,7 +1827,7 @@ impl LevelSceneData {
                             }
                         }
                     }
-                    let is_volumetric_fx = is_torch_flame || portal_pal.is_some() || is_factory_smoke || is_tower_fire;
+                    let is_volumetric_fx = is_torch_flame || portal_pal.is_some() || is_large_sparkle || is_factory_smoke || is_tower_fire;
                     if let (true, false, Some(palette)) = (is_torch_flame, is_tower_fire, flame_pal) {
                         let (c, half_height, radius) = if box_h > 5.5 {
                             // Tall outdoor campfire billboards (e.g. `Wood_10` nodes 259/296, h≈9.4u):
@@ -10118,6 +10218,48 @@ mod tests {
         assert!(
             hd_gen_rainy_2 > hd_gen_dry,
             "switching from dry wood_11 back to rainy Swamp_60 must bump AoPass half_depth_gen ({hd_gen_dry} -> {hd_gen_rainy_2})"
+        );
+    }
+
+    #[test]
+    fn menu_00_replaces_oversized_sparkle_cards_with_volumetric_stardust() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = Level::load(&dir, "menu_00").unwrap();
+        let geo = StaticGeometry::read(&level).unwrap();
+        let modern = ModernMaterials::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modern").as_path());
+        let mut lookup = |_path: &str| TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![255, 255, 255, 255] }]),
+        };
+        let scene = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+
+        let unreplaced_sparkles = scene
+            .draws
+            .iter()
+            .filter(|d| {
+                !d.is_flame
+                    && scene.materials[d.material]
+                        .layers
+                        .first()
+                        .is_some_and(|l| crate::render::flame::is_sparkle_spritegen(&scene.textures[l.texture].path))
+            })
+            .count();
+        assert_eq!(
+            unreplaced_sparkles, 0,
+            "all menu_00 ptz_sparkle_spritegen/ptz_sparkle2_spritegen draws must be hidden in Modern mode"
+        );
+        let ring_clusters = scene.flames.iter().filter(|f| f.palette == 4 && f.node == Some(93)).count();
+        let shaft_clusters = scene.flames.iter().filter(|f| f.palette == 4 && f.node == Some(74)).count();
+        assert_eq!(ring_clusters, 8, "menu_00 sanctuary ring (node 93) must emit 8 volumetric stardust orb clusters");
+        assert!(
+            shaft_clusters >= 3,
+            "menu_00 secret spiral shaft (node 74) must emit stacked volumetric stardust columns (got {shaft_clusters})"
         );
     }
 }

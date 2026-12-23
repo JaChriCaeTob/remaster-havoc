@@ -830,10 +830,18 @@ fn merge_wall_touch(slot: &mut Option<Touch>, c: &Contact, zdm_flags: u16) {
 /// vertical walls (such as `Fact_22`'s rising-lava climb panels).
 fn contact_kind(c: &Contact, centre: Vec3, radius: f32) -> Kind {
     let by_push = Kind::of_surface(c.push, c.flags);
+    let by_face = Kind::of_surface(c.face, c.flags);
     if by_push == Kind::Ground {
+        // Grazing the top edge of a vertical/steep wall (`by_face == Kind::Wall`,
+        // e.g. `Intro_17` `node 89`'s `SLIDE`-flagged vertical column walls) points
+        // `c.push` upward even though the triangle itself is a wall (`face.z ≈ 0`).
+        // Keep it classified as `Kind::Wall` so it never suspends Rayman on a wall
+        // knife-edge with `ground.normal.z == 0` and softlocks `rule[2]` forever.
+        if by_face == Kind::Wall {
+            return Kind::Wall;
+        }
         return Kind::Ground;
     }
-    let by_face = Kind::of_surface(c.face, c.flags);
     if by_push == Kind::Ceiling && by_face == Kind::Wall && c.flags & surface::HANGABLE_CEILING == 0 {
         return Kind::Wall;
     }
@@ -904,8 +912,21 @@ fn resolve(
                     }
                 }
             }
-            if c.depth > 0.0 && deepest.as_ref().is_none_or(|d| c.depth > d.depth) {
-                deepest = Some(*c);
+            if c.depth > 0.0 {
+                let c_kind = contact_kind(c, *centre, radius);
+                let replace = match deepest {
+                    None => true,
+                    Some(d) => {
+                        if (c.depth - d.depth).abs() < 1e-4 {
+                            c_kind == Kind::Ground && contact_kind(&d, *centre, radius) != Kind::Ground
+                        } else {
+                            c.depth > d.depth
+                        }
+                    }
+                };
+                if replace {
+                    deepest = Some(*c);
+                }
             }
         }
         let Some(c) = deepest else { break };
@@ -965,7 +986,7 @@ fn resolve(
                 // of bonking downward.
                 let mut across = Vec3::new(c.push.x, c.push.y, 0.0);
                 let out = across.length();
-                if c.push.z < -0.5 && out < 0.45 {
+                if c.push.z.abs() > 0.5 && out < 0.45 {
                     let face_xy = Vec3::new(c.face.x, c.face.y, 0.0);
                     let face_len = face_xy.length();
                     if face_len > 1e-4 {

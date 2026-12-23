@@ -644,6 +644,12 @@ impl World {
                         self.effects.emit_rocket_explosion(rpos);
                     }
                 }
+                if crate::campaign::is_trick_jingle_event(ev) {
+                    let stage = self.game_flow.current_level.clone();
+                    if let Some(key) = crate::campaign::secret_key_for_trigger(&stage, &self.actors[me].name) {
+                        self.game_flow.record_secret(key);
+                    }
+                }
                 self.sound.emit_play_with_rolloff(SoundCategory::Sound, ev, Some(me), pos, rolloff_override);
             }
             "SND_SendVoiceRequest"
@@ -675,7 +681,7 @@ impl World {
                 if crate::campaign::is_trick_jingle_event(ev) {
                     let stage = self.game_flow.current_level.clone();
                     if let Some(key) = crate::campaign::secret_key_for_trigger(&stage, &self.actors[me].name) {
-                        self.game_flow.save.record_stage_secret(&stage, key);
+                        self.game_flow.record_secret(key);
                     }
                 }
                 self.sound.emit_play(SoundCategory::Music, ev, None, None);
@@ -700,7 +706,7 @@ impl World {
                 if crate::campaign::is_trick_jingle_event(ev) {
                     let stage = self.game_flow.current_level.clone();
                     if let Some(key) = crate::campaign::secret_key_for_trigger(&stage, &self.actors[me].name) {
-                        self.game_flow.save.record_stage_secret(&stage, key);
+                        self.game_flow.record_secret(key);
                     }
                 }
                 self.sound.emit_play(SoundCategory::Jingle, ev, None, None);

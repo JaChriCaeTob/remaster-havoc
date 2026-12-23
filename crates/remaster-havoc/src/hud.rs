@@ -10,14 +10,33 @@
 //! - full-screen fade veil (`LaunchAGO(262)`).
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use egui::epaint::{Mesh, Vertex as EguiVertex};
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use glam::Mat4;
 use r3_data::level::memory::Ptr;
-use r3_sim::{CineComboHud, HudSnapshot, TextAlign};
+use r3_sim::{campaign, CineComboHud, HudSnapshot, StatUpdateEvent, StatUpdateKind, TextAlign};
 
-use crate::ui::theme::{ACCENT, BERRY, LILAC, MIST, NIGHT_DEEP, body, display, semibold};
+use crate::ui::theme::{ACCENT, BERRY, EMERALD, LILAC, MIST, NIGHT_DEEP, body, display, semibold};
+
+/// How long an in-game collectible/secret stat-update popup remains visible.
+pub const STAT_POPUP_LIFETIME_SECS: f32 = 4.4;
+
+/// Active in-game stat-update notification card (Matuvu, Secret, Tribelle, Cage).
+#[derive(Debug, Clone)]
+pub struct StatPopup {
+    pub event: StatUpdateEvent,
+    pub spawned: Instant,
+    /// Optional stagger delay in seconds when multiple discoveries fire on the same tick.
+    pub delay_secs: f32,
+}
+
+impl StatPopup {
+    pub fn is_expired(&self) -> bool {
+        self.spawned.elapsed().as_secs_f32() >= self.delay_secs + STAT_POPUP_LIFETIME_SECS
+    }
+}
 
 /// Decoded RGBA texture for a script-driven 2D HUD sprite (`LaunchAGO(125)`).
 pub struct HudSpriteImage {
@@ -699,4 +718,361 @@ fn draw_turret_reticle(
     // Center precision pip (matches the exact shot line).
     painter.circle_filled(center, 3.6, shadow);
     painter.circle_filled(center, 2.2, if locked { main_col } else { core_col });
+}
+
+/// Draws animated in-game stat-update popups (Matuvu spotted, Secret found,
+/// Tribelle caught, Cage freed) neatly stacked on the upper-right below the
+/// Score/Cages/Combo card so they never overlap health, zoom, FPS, or skip prompts.
+pub fn draw_stat_popups(
+    painter: &egui::Painter,
+    screen: Rect,
+    popups: &[StatPopup],
+    hud: &HudSnapshot,
+    playing: bool,
+    cinemascope: bool,
+) {
+    if popups.is_empty() {
+        return;
+    }
+    let pad = 22.0;
+    let card_w = 332.0f32.min((screen.width() - pad * 2.0).max(240.0));
+    let card_h = 74.0;
+    let gap = 10.0;
+
+    // Anchor directly beneath the Score/Cages/Combo card when visible, or cleanly below the FPS pill.
+    let show_score_card = playing && !cinemascope;
+    let combo_visible = hud.combo_active || hud.combo_points > 0;
+    let mut y = screen.min.y + if show_score_card {
+        if combo_visible { 120.0 } else { 84.0 }
+    } else {
+        48.0
+    };
+
+    for popup in popups {
+        let elapsed = popup.spawned.elapsed().as_secs_f32() - popup.delay_secs;
+        if elapsed < 0.0 || elapsed >= STAT_POPUP_LIFETIME_SECS {
+            continue;
+        }
+        let fade_in = (elapsed / 0.24).clamp(0.0, 1.0);
+        let ease_in = 1.0 - (1.0 - fade_in).powi(3);
+        let fade_out = (1.0 - ((elapsed - (STAT_POPUP_LIFETIME_SECS - 0.72)).max(0.0) / 0.72)).clamp(0.0, 1.0);
+        let alpha = (ease_in * fade_out).clamp(0.0, 1.0);
+        if alpha <= 0.01 {
+            continue;
+        }
+        let slide_in_x = (1.0 - ease_in) * 44.0;
+        let slide_out_x = (1.0 - fade_out) * 20.0;
+        let x = screen.max.x - pad - card_w + slide_in_x + slide_out_x;
+        let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, card_h));
+
+        let ev = &popup.event;
+        let stage_complete = ev.stage_total > 0 && ev.stage_found >= ev.stage_total;
+        let (headline, base_accent, plural) = match ev.kind {
+            StatUpdateKind::Matuvu => ("MATUVU SPOTTED", Color32::from_rgb(0x4c, 0xe0, 0xb3), "Matuvus"),
+            StatUpdateKind::Secret => ("SECRET FOUND", Color32::from_rgb(0xff, 0x9b, 0x54), "Secrets"),
+            StatUpdateKind::Tribelle => ("TRIBELLE CAUGHT", Color32::from_rgb(0xd8, 0x84, 0xff), "Tribelles"),
+            StatUpdateKind::Cage => ("CAGE FREED", Color32::from_rgb(0xff, 0xc8, 0x45), "Cages"),
+        };
+        let accent = if stage_complete { EMERALD } else { base_accent };
+        // Brief arrival highlight pulse over the first 0.75s.
+        let flash = (1.0 - (elapsed / 0.75).clamp(0.0, 1.0)).powi(2);
+
+        let a_bg = (224.0 * alpha).round() as u8;
+        let bg = Color32::from_rgba_unmultiplied(18, 14, 34, a_bg);
+        let border_alpha = ((0.55 + 0.45 * flash) * alpha).clamp(0.0, 1.0);
+        let border = accent.gamma_multiply(border_alpha);
+
+        // Soft outer arrival glow + glassmorphic card background.
+        if flash > 0.02 {
+            painter.rect_stroke(
+                card.expand(2.5),
+                CornerRadius::same(14),
+                Stroke::new(3.5, accent.gamma_multiply(0.28 * flash * alpha)),
+                egui::StrokeKind::Outside,
+            );
+        }
+        painter.rect_filled(card, CornerRadius::same(12), bg);
+        painter.rect_stroke(
+            card,
+            CornerRadius::same(12),
+            Stroke::new(1.4 + 0.8 * flash, border),
+            egui::StrokeKind::Inside,
+        );
+
+        // Crisp left vertical accent stripe.
+        let stripe = Rect::from_min_max(
+            Pos2::new(card.min.x + 1.0, card.min.y + 8.0),
+            Pos2::new(card.min.x + 5.0, card.max.y - 8.0),
+        );
+        painter.rect_filled(stripe, CornerRadius::same(2), accent.gamma_multiply(0.95 * alpha));
+
+        // Left circular/rounded vector emblem tile.
+        let icon_rect = Rect::from_min_size(Pos2::new(card.min.x + 14.0, card.center().y - 19.0), Vec2::splat(38.0));
+        painter.rect_filled(
+            icon_rect,
+            CornerRadius::same(10),
+            base_accent.gamma_multiply(0.16 * alpha),
+        );
+        painter.rect_stroke(
+            icon_rect,
+            CornerRadius::same(10),
+            Stroke::new(1.1, base_accent.gamma_multiply(0.55 * alpha)),
+            egui::StrokeKind::Inside,
+        );
+        paint_stat_emblem(painter, icon_rect.center(), ev.kind, base_accent, alpha);
+
+        // Text column bounds.
+        let tx0 = icon_rect.max.x + 11.0;
+        let tx1 = card.max.x - 13.0;
+
+        // Top row: headline + right-aligned stage ratio pill (`1/2` or `2/2 ✓`).
+        painter.text(
+            Pos2::new(tx0, card.min.y + 18.0),
+            Align2::LEFT_CENTER,
+            headline,
+            semibold(12.5),
+            accent.gamma_multiply(alpha),
+        );
+        let pill_text = if stage_complete {
+            format!("{}/{} ✓", ev.stage_found, ev.stage_total)
+        } else {
+            format!("{}/{}", ev.stage_found, ev.stage_total)
+        };
+        let pill_galley = painter.layout_no_wrap(pill_text, semibold(12.0), accent.gamma_multiply(alpha));
+        let pill_w = pill_galley.size().x + 14.0;
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(tx1 - pill_w, card.min.y + 9.0),
+            Vec2::new(pill_w, 19.0),
+        );
+        painter.rect_filled(pill_rect, CornerRadius::same(6), accent.gamma_multiply(0.18 * alpha));
+        painter.rect_stroke(
+            pill_rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, accent.gamma_multiply(0.55 * alpha)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            Pos2::new(
+                pill_rect.center().x - pill_galley.size().x * 0.5,
+                pill_rect.center().y - pill_galley.size().y * 0.5,
+            ),
+            pill_galley,
+            accent.gamma_multiply(alpha),
+        );
+
+        // Middle row: stage title on left + overall campaign total on right (never overlaps).
+        let stage_title = campaign::find_stage(&ev.stage_id)
+            .map(|(_, _, st)| st.title)
+            .unwrap_or(ev.stage_id.as_str());
+        let total_label = if stage_complete {
+            format!("All found · {}/{}", ev.campaign_found, ev.campaign_total)
+        } else {
+            format!("{}/{} {plural}", ev.campaign_found, ev.campaign_total)
+        };
+        let total_galley = painter.layout_no_wrap(total_label, body(11.5), LILAC.gamma_multiply(0.9 * alpha));
+        let max_title_w = ((tx1 - tx0) - total_galley.size().x - 10.0).max(72.0);
+        let mut title_display = stage_title.to_owned();
+        let mut title_galley = painter.layout_no_wrap(
+            title_display.clone(),
+            semibold(13.0),
+            MIST.gamma_multiply(0.95 * alpha),
+        );
+        while title_galley.size().x > max_title_w && title_display.chars().count() > 4 {
+            title_display.pop();
+            let candidate = format!("{}…", title_display.trim_end());
+            title_galley = painter.layout_no_wrap(
+                candidate.clone(),
+                semibold(13.0),
+                MIST.gamma_multiply(0.95 * alpha),
+            );
+            if title_galley.size().x <= max_title_w {
+                break;
+            }
+        }
+        let mid_y = card.min.y + 41.0;
+        painter.galley(
+            Pos2::new(tx0, mid_y - title_galley.size().y * 0.5),
+            title_galley,
+            MIST.gamma_multiply(0.95 * alpha),
+        );
+        painter.galley(
+            Pos2::new(tx1 - total_galley.size().x, mid_y - total_galley.size().y * 0.5),
+            total_galley,
+            LILAC.gamma_multiply(0.9 * alpha),
+        );
+
+        // Bottom row: smoothly animated progress bar (`(found - 1)/total` -> `found/total`).
+        let bar_rect = Rect::from_min_max(Pos2::new(tx0, card.max.y - 16.0), Pos2::new(tx1, card.max.y - 10.0));
+        painter.rect_filled(
+            bar_rect,
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 * alpha).round() as u8),
+        );
+        if ev.stage_total > 0 {
+            let prev_frac = (ev.stage_found.saturating_sub(1) as f32 / ev.stage_total as f32).clamp(0.0, 1.0);
+            let target_frac = (ev.stage_found as f32 / ev.stage_total as f32).clamp(0.0, 1.0);
+            let bar_t = ((elapsed - 0.14) / 0.62).clamp(0.0, 1.0);
+            let bar_ease = 1.0 - (1.0 - bar_t).powi(3);
+            let cur_frac = prev_frac + (target_frac - prev_frac) * bar_ease;
+            if cur_frac > 0.005 {
+                let fill = Rect::from_min_max(
+                    bar_rect.min,
+                    Pos2::new(bar_rect.min.x + bar_rect.width() * cur_frac, bar_rect.max.y),
+                );
+                painter.rect_filled(fill, CornerRadius::same(3), accent.gamma_multiply(alpha));
+            }
+        }
+
+        y += card_h + gap;
+    }
+}
+
+/// Crisp vector emblems for Matuvu, Secret, Tribelle, and Cage stat popups
+/// (avoids font-dependent emoji glyphs).
+fn paint_stat_emblem(painter: &egui::Painter, c: Pos2, kind: StatUpdateKind, col: Color32, alpha: f32) {
+    let fg = col.gamma_multiply(alpha);
+    let bright = Color32::from_rgb(255, 252, 240).gamma_multiply(alpha);
+    let dark = NIGHT_DEEP.gamma_multiply(alpha);
+    match kind {
+        StatUpdateKind::Matuvu => {
+            // Stylized chameleon eye: outer ring, bright iris, dark pupil, specular glint.
+            painter.circle_stroke(c, 11.0, Stroke::new(2.0, fg));
+            painter.circle_filled(c, 7.2, fg.gamma_multiply(0.35));
+            painter.circle_filled(c, 4.2, dark);
+            painter.circle_filled(Pos2::new(c.x - 1.8, c.y - 1.8), 1.8, bright);
+        }
+        StatUpdateKind::Secret => {
+            // Radiant symmetric 4-point discovery star.
+            let r_out = 12.0;
+            let r_mid = 3.6;
+            let v_diamond = vec![
+                Pos2::new(c.x, c.y - r_out),
+                Pos2::new(c.x + r_mid, c.y),
+                Pos2::new(c.x, c.y + r_out),
+                Pos2::new(c.x - r_mid, c.y),
+            ];
+            let h_diamond = vec![
+                Pos2::new(c.x - r_out, c.y),
+                Pos2::new(c.x, c.y - r_mid),
+                Pos2::new(c.x + r_out, c.y),
+                Pos2::new(c.x, c.y + r_mid),
+            ];
+            painter.circle_filled(c, 7.5, fg.gamma_multiply(0.22));
+            painter.add(egui::Shape::convex_polygon(v_diamond, fg, Stroke::NONE));
+            painter.add(egui::Shape::convex_polygon(h_diamond, fg, Stroke::NONE));
+            painter.circle_filled(c, 3.0, bright);
+        }
+        StatUpdateKind::Tribelle => {
+            // Twin luminous butterfly wings + glowing core.
+            let left_wing = vec![
+                Pos2::new(c.x - 1.5, c.y),
+                Pos2::new(c.x - 11.0, c.y - 8.5),
+                Pos2::new(c.x - 10.0, c.y + 4.5),
+            ];
+            let right_wing = vec![
+                Pos2::new(c.x + 1.5, c.y),
+                Pos2::new(c.x + 11.0, c.y - 8.5),
+                Pos2::new(c.x + 10.0, c.y + 4.5),
+            ];
+            painter.add(egui::Shape::convex_polygon(left_wing, fg, Stroke::NONE));
+            painter.add(egui::Shape::convex_polygon(right_wing, fg, Stroke::NONE));
+            painter.circle_filled(Pos2::new(c.x, c.y + 0.5), 3.0, bright);
+        }
+        StatUpdateKind::Cage => {
+            // Miniature rounded cage frame with bars + golden light core.
+            let cage = Rect::from_center_size(c, Vec2::new(19.0, 20.0));
+            painter.rect_stroke(cage, CornerRadius::same(4), Stroke::new(2.0, fg), egui::StrokeKind::Inside);
+            for dx in [-4.0f32, 0.0, 4.0] {
+                painter.line_segment(
+                    [Pos2::new(c.x + dx, cage.min.y + 2.0), Pos2::new(c.x + dx, cage.max.y - 2.0)],
+                    Stroke::new(1.4, fg),
+                );
+            }
+            painter.circle_filled(c, 3.2, bright);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn stat_popups_render_all_kinds_and_expire_cleanly() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let active_spawn = Instant::now() - Duration::from_millis(600);
+        let expired_spawn = Instant::now() - Duration::from_secs(10);
+        let popups = vec![
+            StatPopup {
+                event: StatUpdateEvent {
+                    kind: StatUpdateKind::Matuvu,
+                    stage_id: "swamp_83".to_owned(), // longest stage title ("Count Razoff's Grounds")
+                    stage_found: 1,
+                    stage_total: 1,
+                    world_found: 4,
+                    world_total: 5,
+                    campaign_found: 15,
+                    campaign_total: campaign::TOTAL_CAMPAIGN_MATUVUS,
+                },
+                spawned: active_spawn,
+                delay_secs: 0.0,
+            },
+            StatPopup {
+                event: StatUpdateEvent {
+                    kind: StatUpdateKind::Secret,
+                    stage_id: "wood_10".to_owned(),
+                    stage_found: 1,
+                    stage_total: 2,
+                    world_found: 3,
+                    world_total: 6,
+                    campaign_found: 5,
+                    campaign_total: campaign::TOTAL_CAMPAIGN_SECRETS,
+                },
+                spawned: active_spawn,
+                delay_secs: 0.14,
+            },
+            StatPopup {
+                event: StatUpdateEvent {
+                    kind: StatUpdateKind::Tribelle,
+                    stage_id: "wood_10".to_owned(),
+                    stage_found: 2,
+                    stage_total: 2,
+                    world_found: 2,
+                    world_total: 4,
+                    campaign_found: 4,
+                    campaign_total: campaign::TOTAL_CAMPAIGN_TRIBELLES,
+                },
+                spawned: active_spawn,
+                delay_secs: 0.28,
+            },
+            StatPopup {
+                event: StatUpdateEvent {
+                    kind: StatUpdateKind::Cage,
+                    stage_id: "wood_19".to_owned(),
+                    stage_found: 3,
+                    stage_total: 4,
+                    world_found: 8,
+                    world_total: 10,
+                    campaign_found: 12,
+                    campaign_total: campaign::TOTAL_CAMPAIGN_CAGES as usize,
+                },
+                spawned: active_spawn,
+                delay_secs: 0.42,
+            },
+        ];
+        assert!(!popups[0].is_expired());
+        let expired = StatPopup { spawned: expired_spawn, ..popups[0].clone() };
+        assert!(expired.is_expired());
+
+        let mut hud = HudSnapshot::default();
+        hud.combo_active = true;
+        hud.combo_points = 500;
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            draw_stat_popups(painter, screen, &popups, &hud, true, false);
+        });
+        assert!(!out.shapes.is_empty(), "stat popups must emit painted HUD shapes");
+    }
 }

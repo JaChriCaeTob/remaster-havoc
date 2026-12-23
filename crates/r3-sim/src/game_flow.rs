@@ -676,12 +676,41 @@ pub struct VideoRequest {
     pub skippable: bool,
 }
 
+/// Category of a live collectible or secret discovery popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatUpdateKind {
+    Cage,
+    Matuvu,
+    Tribelle,
+    Secret,
+}
+
+/// Event emitted when a new Cage, Matuvu, Tribelle, or Secret is recorded
+/// during gameplay so the HUD can animate a live stat-update popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatUpdateEvent {
+    pub kind: StatUpdateKind,
+    /// Canonical lowercase stage ID (e.g. `"wood_11"`).
+    pub stage_id: String,
+    /// Updated stage count (`stage_found / stage_total`).
+    pub stage_found: usize,
+    pub stage_total: usize,
+    /// Updated world count (`world_found / world_total`).
+    pub world_found: usize,
+    pub world_total: usize,
+    /// Updated campaign-wide count (`campaign_found / campaign_total`).
+    pub campaign_found: usize,
+    pub campaign_total: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct GameFlow {
     pub save: SaveState,
     /// Lowercase ID of the currently loaded level (e.g. `"wood_11"`), used for
     /// attributing per-stage cages, Matuvus, Tribelles, and secrets.
     pub current_level: String,
+    /// Pending live stat-update popups (Matuvu, Secret, Tribelle, Cage) for the HUD.
+    pub pending_stat_updates: Vec<StatUpdateEvent>,
     /// Non-zero (`1..=9`) when replaying a previously unlocked earlier world
     /// (`PS2_MagicBox(6002)`), so `GlobalActorModel` keeps that world's score/cages
     /// intact and returns cleanly to the menu at the end of the world.
@@ -712,6 +741,7 @@ impl Default for GameFlow {
         Self {
             save: SaveState::default(),
             current_level: String::new(),
+            pending_stat_updates: Vec::new(),
             revisit_env: 0,
             pending_map: None,
             reload_requested: false,
@@ -762,6 +792,95 @@ impl GameFlow {
 
     pub fn take_menu_request(&mut self) -> Option<MenuRequest> {
         self.menu_request.take()
+    }
+
+    /// Drains any newly triggered collectible/secret stat-update popups since last frame.
+    pub fn take_stat_updates(&mut self) -> Vec<StatUpdateEvent> {
+        std::mem::take(&mut self.pending_stat_updates)
+    }
+
+    fn emit_stat_update(&mut self, kind: StatUpdateKind) {
+        let Some((_, world, st)) = campaign::find_stage(&self.current_level) else {
+            return;
+        };
+        let sc = self.save.stage_counts(st.id);
+        let wc = self.save.world_counts(world.env);
+        let cc = self.save.campaign_counts();
+        let (stage_found, stage_total, world_found, world_total, campaign_found, campaign_total) = match kind {
+            StatUpdateKind::Cage => (
+                sc.cages_found,
+                sc.cages_total,
+                wc.cages_found,
+                wc.cages_total,
+                cc.cages_found,
+                cc.cages_total,
+            ),
+            StatUpdateKind::Matuvu => (
+                sc.matuvus_found,
+                sc.matuvus_total,
+                wc.matuvus_found,
+                wc.matuvus_total,
+                cc.matuvus_found,
+                cc.matuvus_total,
+            ),
+            StatUpdateKind::Tribelle => (
+                sc.tribelles_found,
+                sc.tribelles_total,
+                wc.tribelles_found,
+                wc.tribelles_total,
+                cc.tribelles_found,
+                cc.tribelles_total,
+            ),
+            StatUpdateKind::Secret => (
+                sc.secrets_found,
+                sc.secrets_total,
+                wc.secrets_found,
+                wc.secrets_total,
+                cc.secrets_found,
+                cc.secrets_total,
+            ),
+        };
+        if stage_total == 0 {
+            return;
+        }
+        self.pending_stat_updates.push(StatUpdateEvent {
+            kind,
+            stage_id: st.id.to_owned(),
+            stage_found,
+            stage_total,
+            world_found,
+            world_total,
+            campaign_found,
+            campaign_total,
+        });
+    }
+
+    pub(crate) fn record_cage(&mut self, actor_name: &str) {
+        let stage = self.current_level.clone();
+        if self.save.record_stage_cage(&stage, actor_name) {
+            self.emit_stat_update(StatUpdateKind::Cage);
+        }
+    }
+
+    pub(crate) fn record_matuvu(&mut self, actor_name: &str) {
+        let stage = self.current_level.clone();
+        if self.save.record_stage_matuvu(&stage, actor_name) {
+            self.emit_stat_update(StatUpdateKind::Matuvu);
+        }
+    }
+
+    pub(crate) fn record_tribelle(&mut self, actor_name: &str) {
+        let stage = self.current_level.clone();
+        if self.save.record_stage_tribelle(&stage, actor_name) {
+            self.emit_stat_update(StatUpdateKind::Tribelle);
+        }
+    }
+
+    pub(crate) fn record_secret(&mut self, secret_key: &str) {
+        let stage = self.current_level.clone();
+        if self.save.record_stage_secret(&stage, secret_key) {
+            self.emit_stat_update(StatUpdateKind::Secret);
+        }
     }
 
     /// Takes queued `.bik` videos to play before loading the next map when
@@ -1230,14 +1349,13 @@ impl World {
                     let idx = self.eval(ai, idx_t, scope).int();
                     let truthy = self.eval(ai, val_t, scope).truthy();
                     if truthy
-                        && self.actors[cx.me].model.as_deref().is_some_and(campaign::is_cage_model)
+                        && self.actors[cx.scope].model.as_deref().is_some_and(campaign::is_cage_model)
                         && self
                             .resolve_var_target(ai, arr_t, cx)
                             .is_some_and(|(owner, var_idx)| var_idx == 46 && self.actors[owner].name == "global")
                     {
-                        let stage = self.game_flow.current_level.clone();
-                        let actor_name = self.actors[cx.me].name.clone();
-                        self.game_flow.save.record_stage_cage(&stage, &actor_name);
+                        let actor_name = self.actors[cx.scope].name.clone();
+                        self.game_flow.record_cage(&actor_name);
                     }
                     self.assign_array_element(ai, arr_t, idx, Value::Bool(truthy), cx);
                 }
@@ -1312,7 +1430,7 @@ impl World {
     fn resolve_var_target(&mut self, ai: &Ai, target: &Tree, cx: Cx) -> Option<(ActorId, usize)> {
         match target.node.kind {
             NodeKind::DsgVarRef | NodeKind::DsgVar => Some((cx.scope, target.node.param as usize)),
-            NodeKind::Operator if target.node.name() == Some("Operator_Dot") => {
+            NodeKind::Operator if matches!(target.node.name(), Some("Operator_Dot" | "Operator_Ultra")) => {
                 let lhs = target.children.first()?;
                 let rhs = target.children.get(1)?;
                 let lhs_val = self.eval(ai, lhs, Cx::of(cx.scope));

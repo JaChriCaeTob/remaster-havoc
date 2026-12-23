@@ -6410,6 +6410,168 @@ fn quicksave_full_state_roundtrip_and_eligibility_guards() {
     }
 }
 
+#[test]
+fn intro_17_basin_lip_never_softlocks_rayman_and_collectibles_emit_stat_popups() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "intro_17").expect("load intro_17");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("read ai"));
+    let chars = Characters::read(&level).expect("read characters");
+    let mut world = World::new(&level, ai.clone(), &chars);
+    let ray = world.main_actor.expect("Rayman actor");
+
+    // Step past intro_17's opening cutscene into normal grounded play.
+    for t in 0..3600 {
+        world.step(1.0 / 60.0);
+        let r = &world.actors[ray];
+        if t > 30 && !world.cinemascope && !world.is_camera_scripted() && r.visible() && r.motion.on_ground && r.speed.length() < 0.1 {
+            break;
+        }
+    }
+    let jump_key = world.controls.key_for("Action_Sauter").expect("Action_Sauter key");
+
+    // Drop Rayman onto the front lip and SE corner of `node 89` (`OLP_EpreuveDoublePoing_1`'s
+    // moving stone basin, whose vertical outer walls carry `flags::SLIDE`). Grazing the top edge
+    // of those vertical walls must NEVER classify them as `Kind::Ground` with `normal.z == 0` or
+    // freeze Rayman in `rule[2]` (falling).
+    for (label, pos) in [
+        ("front_lip", glam::Vec3::new(302.5, -331.5, -108.4)),
+        ("corner_inside_se", glam::Vec3::new(301.5, -334.0, -108.4)),
+    ] {
+        world.input.stick = [0.0, 0.0];
+        world.input.world_stick = glam::Vec3::ZERO;
+        world.input.keys.clear();
+        world.actors[ray].set_position(pos);
+        world.actors[ray].prev_transform = world.actors[ray].transform;
+        world.actors[ray].speed = glam::Vec3::ZERO;
+        for _ in 0..60 {
+            world.step(1.0 / 60.0);
+        }
+        let settled = world.actors[ray].position();
+        if let Some(g) = world.actors[ray].motion.report.ground {
+            assert!(
+                g.normal.z > 0.15,
+                "{label}: ground contact must never report a vertical wall normal (got {:?})",
+                g.normal
+            );
+        }
+        for t in 0..60 {
+            world.input.stick = [0.0, 1.0];
+            world.input.world_stick = glam::Vec3::new(-1.0, 0.0, 0.0);
+            world.input.keys.clear();
+            if (10..=20).contains(&t) {
+                world.input.keys.insert(jump_key);
+            }
+            world.step(1.0 / 60.0);
+        }
+        let after = world.actors[ray].position();
+        assert!(
+            settled.distance(after) > 1.0,
+            "{label}: Rayman must not be stuck on the basin lip (settled={settled:.2?}, after={after:.2?}, rule={:?})",
+            world.actors[ray].mind.as_ref().and_then(|m| m.rule).and_then(|p| ai.behavior_ref(p)),
+        );
+    }
+
+    // Verify `MAN_mGenSoundJingle_MagicDoor_sctBiblio` emits a `Secret` stat-update popup when its
+    // trigger actor sets custom bit 33 (`SND_SendJingleRequest(0x3b002d)`).
+    world.game_flow.take_stat_updates();
+    if let Some(jingle_id) = world.find("MAN_mGenSoundJingle_MagicDoor_sctBiblio") {
+        let trigger_ptr = world.actors[jingle_id]
+            .mind
+            .as_ref()
+            .and_then(|m| m.vars.get(1))
+            .and_then(|v| v.ptr());
+        if let Some(tp) = trigger_ptr {
+            if let Some(trig) = world.actors.iter().position(|a| a.data == tp) {
+                world.actors[trig].custom_bits |= 1u64 << 32;
+                for _ in 0..10 {
+                    world.step(1.0 / 60.0);
+                }
+                let updates = world.game_flow.take_stat_updates();
+                assert!(
+                    updates.iter().any(|u| u.kind == r3_sim::StatUpdateKind::Secret && u.stage_id == "intro_17"),
+                    "intro_17 library magic door jingle must emit Secret stat popup (got {updates:?})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn menu_00_secret_corridor_and_slide_keep_solid_floor_and_emit_secret_popup() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "menu_00").expect("load menu_00");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("read ai"));
+    let chars = Characters::read(&level).expect("read characters");
+    let mut world = World::new(&level, ai, &chars);
+    let ray = world.main_actor.expect("Rayman actor");
+    // Wait for `FRG_DeIntro_20` arrival cutscene to finish placing Rayman in normal play.
+    for t in 0..900 {
+        world.step(1.0 / 60.0);
+        let r = &world.actors[ray];
+        if t > 30 && !world.cinemascope && !world.is_camera_scripted() && r.visible() && r.motion.on_ground && r.speed.length() < 0.1 {
+            break;
+        }
+    }
+
+    // Step Rayman onto `FRG_SwitchDalle` (187.4, -9.8, 12.6 — inside overlapping
+    // Sector 68 whose `collision_sectors` is empty while Sector 76 lists `[68]`),
+    // wait for `FRG_SecreteDoor` to open, then walk continuously in short steps
+    // through the doorway and secret corridor onto the spiral slide (x=193.5).
+    // Sector 76 must keep ownership across the entire balcony & corridor so node 77's
+    // floor never disappears under Rayman's feet.
+    world.game_flow.take_stat_updates();
+    let start = glam::Vec3::new(187.4, -9.8, 12.6);
+    world.actors[ray].set_position(start);
+    world.actors[ray].prev_transform = world.actors[ray].transform;
+    world.actors[ray].speed = glam::Vec3::ZERO;
+    for _ in 0..180 {
+        world.step(1.0 / 60.0);
+    }
+    let after_switch = world.actors[ray].position();
+    assert!(
+        after_switch.z > 11.5,
+        "standing on FRG_SwitchDalle must stay on solid floor instead of falling through (pos={after_switch:.2?}, sec={:?})",
+        world.actors[ray].current_sector
+    );
+
+    let waypoints = [
+        glam::Vec3::new(186.2, -7.4, 12.4),
+        glam::Vec3::new(185.0, -5.0, 12.3),
+        glam::Vec3::new(183.7, -2.2, 12.3),
+        glam::Vec3::new(182.4, 0.7, 12.3),  // Through open FRG_SecreteDoor
+        glam::Vec3::new(185.0, 3.0, 12.2),  // Secret corridor (node 77, Sector 76)
+        glam::Vec3::new(187.5, 4.8, 12.2),
+        glam::Vec3::new(189.5, 6.5, 12.2),
+        glam::Vec3::new(191.5, 8.0, 12.2),
+        glam::Vec3::new(193.5, 8.7, 12.0),  // Spiral slide entry (node 69, Sector 68)
+    ];
+    for (idx, &wp) in waypoints.iter().enumerate() {
+        let prev = world.actors[ray].position();
+        world.actors[ray].set_position(wp);
+        world.actors[ray].prev_transform = glam::Mat4::from_translation(prev);
+        world.actors[ray].speed = glam::Vec3::ZERO;
+        for _ in 0..12 {
+            world.step(1.0 / 60.0);
+        }
+        let end = world.actors[ray].position();
+        assert!(
+            end.z > 9.0,
+            "waypoint {idx} ({wp:.1?}): Rayman must stay on solid floor instead of falling into the void (z={:.2}, sec={:?})",
+            end.z,
+            world.actors[ray].current_sector
+        );
+    }
+
+    // Verify `FRG_GenGratPonctuel` (`"Rayman".(SetColliderType(255, 17))` via `Operator_Ultra`)
+    // fired organically when `FRG_SecreteDoor` opened and emitted a `Secret` stat-update popup.
+    let updates = world.game_flow.take_stat_updates();
+    assert!(
+        updates.iter().any(|u| u.kind == r3_sim::StatUpdateKind::Secret && u.stage_id == "menu_00"),
+        "opening menu_00's secret door via FRG_SwitchDalle must trigger FRG_GenGratPonctuel and emit Secret stat popup (got {updates:?})"
+    );
+}
+
+
 
 
 

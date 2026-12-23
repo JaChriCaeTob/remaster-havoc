@@ -47,6 +47,40 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.3.1",
+        title: "Stat Popups, Volumetric Sanctuary FX & Collision Fixes",
+        date: "2026-12-23",
+        summary: "Live in-game collectible & secret popups, 3D volumetric stardust replacing flat Heart of the World sprite cards, and collision/sector fixes for Fairy Council and Heart of the World.",
+        highlights: &[
+            "Live in-game toast popups for Teensie Cages, Matuvus, Secrets, and Tribelles with stage & campaign counters.",
+            "3D volumetric stardust orbs & cosmic shimmer replacing flat yellow sparkle cards in Heart of the World (menu_00) and wide stardust fields.",
+            "Fixed Fairy Council (Intro_17) stone basin lip softlock and Heart of the World (menu_00) secret corridor floor fall-through.",
+            "Fixed Operator_Ultra script caller scope so YAM_GenGratPonctuel secret rooms reliably record progress and emit popups.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Live in-game slide-in stat-update popups whenever you break a Teensie Cage, spot a Matuvu, discover a Secret, or collect a Tribelle, showing live stage and campaign progress counters.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Replaced flat blurry 2D sparkle sprite-sheet cards (Heart of the World sanctuary ring and secret spiral shaft in menu_00, plus wide stardust fields in ship_map) with distributed 3D volumetric stardust orb clusters and subtle golden cosmic shimmer in Modern mode.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Fixed Operator_Ultra caller scope in script collider/hit-point/array builtins and SND_SendSoundRequest so YAM_GenGratPonctuel secret triggers reliably record secrets and fire stat popups.",
+                    "Fixed Fairy Council (Intro_17) stone basin lip softlock where grazing vertical SLIDE wall top edges falsely registered as standable ground and froze Rayman.",
+                    "Fixed Heart of the World (menu_00) secret balcony & corridor floor fall-through caused by premature transition into an asymmetric overlapping sector.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.3.0",
         title: "Progress Hub, Secrets & Changelog",
         date: "2026-12-23",

@@ -595,7 +595,7 @@ impl World {
                 .or_else(|| self.collider_function(other, &args, me))
                 .or_else(|| self.zone_function(other, &args, me))
                 .or_else(|| self.search_function(other, &args, me))
-                .or_else(|| self.hit_points_function(other, &args, cx.me))
+                .or_else(|| self.hit_points_function(other, &args, cx.scope))
                 .or_else(|| self.cheap_function(other, &args, me))
                 .or_else(|| self.camera_function(other, &args))
                 .or_else(|| self.sound_function(other, &args))
@@ -649,7 +649,7 @@ impl World {
                     {
                         let stage = self.game_flow.current_level.clone();
                         if let Some(key) = crate::campaign::secret_key_for_trigger(&stage, &self.actors[me].name) {
-                            self.game_flow.save.record_stage_secret(&stage, key);
+                            self.game_flow.record_secret(key);
                         }
                     }
                 }
@@ -877,14 +877,13 @@ impl World {
                 // Bit 33 set on `NIK_mChameleon` (rule[2]) = Matuvu spotted in Look Mode;
                 // Bit 33 set on `NIK_mTribelle` (rule[3]) = Tribelle caught cleanly (not scared).
                 if bit_no == 33 && set {
-                    let stage = self.game_flow.current_level.clone();
                     let name = self.actors[me].name.clone();
                     match self.actors[me].model.as_deref() {
                         Some("NIK_mChameleon") => {
-                            self.game_flow.save.record_stage_matuvu(&stage, &name);
+                            self.game_flow.record_matuvu(&name);
                         }
                         Some("NIK_mTribelle") => {
-                            self.game_flow.save.record_stage_tribelle(&stage, &name);
+                            self.game_flow.record_tribelle(&name);
                         }
                         _ => {}
                     }
@@ -999,7 +998,7 @@ impl World {
                     if self.actors[a].model.as_deref() == Some("NIK_mPickup") {
                         let stage = self.game_flow.current_level.clone();
                         if let Some(key) = crate::campaign::secret_key_for_trigger(&stage, &self.actors[a].name) {
-                            self.game_flow.save.record_stage_secret(&stage, key);
+                            self.game_flow.record_secret(key);
                         }
                     }
                     self.kill_actor(a);
@@ -1119,10 +1118,10 @@ impl World {
                 if !self.spatial_procedure(other, &args, me)
                     && !self.network_procedure(other, &args)
                     && !self.physics_procedure(other, &args, me)
-                    && !self.collider_procedure(other, &args, me, cx.me)
+                    && !self.collider_procedure(other, &args, me, cx.scope)
                     && !self.sub_anim_procedure(other, &args, me)
                     && !self.zone_procedure(other, &args, me)
-                    && !self.hit_points_procedure(other, &args, cx.me)
+                    && !self.hit_points_procedure(other, &args, cx.scope)
                     && !self.cheap_procedure(other, &args)
                     && !self.camera_procedure(other, &args, me)
                     && !self.sound_procedure(other, &args, me)
