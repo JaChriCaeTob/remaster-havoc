@@ -872,7 +872,7 @@ impl Renderer {
         ts!(1);
 
         // GPU compute atmospheric particles + sky-occluded rain streaks & ground splashes
-        self.particles.step(queue, encoder, &cam, scene.last_dt(), particle_preset);
+        self.particles.step(queue, encoder, &cam, scene.last_dt(), scene.scene_id(), particle_preset);
         self.rain.prepare(device, queue, encoder, scene, &cam, scene.last_dt(), underwater);
         self.shadow.sync_receive_groups(device, &self.deform, &self.rain);
         ts!(2);
@@ -1128,7 +1128,7 @@ impl Renderer {
         // flames with chromatic dispersion; then depth-aware composite into `targets.color`
         // in `level blended` skips double-adding flames occluded behind crystals/bubbles.
         scene.visible_flames_into(eye, vis_opt, Some(&main_frustum), &mut self.flames_buf);
-        let has_flames = if let Some((half_depth, _)) = self.ao.half_depth_view() {
+        let has_flames = if let Some((half_depth, half_depth_gen)) = self.ao.half_depth_view() {
             self.flame.render_half(
                 device,
                 queue,
@@ -1139,6 +1139,7 @@ impl Renderer {
                 &targets.depth,
                 half_depth,
                 targets.gen,
+                half_depth_gen,
                 samples,
                 scene.scene_id(),
                 &self.flames_buf,
@@ -1368,7 +1369,7 @@ impl Renderer {
         // Quarter-resolution volumetric god rays & biome light shafts bilaterally composited onto HDR resolved
         let targets = self.targets.as_ref().unwrap();
         if scene.modern() {
-            if let Some((half_depth, _)) = self.ao.half_depth_view() {
+            if let Some((half_depth, half_depth_gen)) = self.ao.half_depth_view() {
                 self.godrays.render(
                     device,
                     queue,
@@ -1381,6 +1382,7 @@ impl Renderer {
                     half_depth,
                     &targets.resolved,
                     targets.gen,
+                    half_depth_gen,
                     samples,
                 );
             }

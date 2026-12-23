@@ -540,15 +540,24 @@ impl DlssPass {
 
 #[cfg(target_os = "linux")]
 mod linux_ngx {
+    use std::collections::HashSet;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::mem::size_of;
     use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
 
     use ash::vk::{self, Handle as _};
     use egui_wgpu::wgpu;
 
     use crate::settings::DlssMode;
+
+    /// Tracks `VkDevice` handles created by `try_create_device_with_ngx` (with NGX's
+    /// required Vulkan extensions enabled) so `NgxRuntime::init` never invokes NGX on
+    /// a plain fallback `VkDevice` lacking `VK_NVX_binary_import` (which would segfault).
+    fn ngx_enabled_devices() -> &'static Mutex<HashSet<u64>> {
+        static SET: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+        SET.get_or_init(|| Mutex::new(HashSet::new()))
+    }
 
     const RTLD_NOW: c_int = 2;
     const RTLD_LOCAL: c_int = 0;
@@ -1132,9 +1141,15 @@ mod linux_ngx {
             }
         };
         match unsafe { adapter.create_device_from_hal(open_device, desc) } {
-            Ok(pair) => {
+            Ok((device, queue)) => {
+                if let Some(hal_dev) = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() } {
+                    let raw = hal_dev.raw_device().handle().as_raw();
+                    if let Ok(mut set) = ngx_enabled_devices().lock() {
+                        set.insert(raw);
+                    }
+                }
                 log::info!("DLSS: enabled {} Vulkan NGX device extensions", want_exts.len());
-                Some(pair)
+                Some((device, queue))
             }
             Err(e) => {
                 log::warn!("DLSS: create_device_from_hal failed ({e}); falling back to default device");
@@ -1199,6 +1214,10 @@ mod linux_ngx {
             }
             let ash_dev = hal_dev.raw_device().clone();
             let raw_dev = ash_dev.handle();
+            if !ngx_enabled_devices().lock().is_ok_and(|set| set.contains(&raw_dev.as_raw())) {
+                log::info!("DLSS unavailable (VkDevice was not created with NGX Vulkan extensions)");
+                return None;
+            }
             let gipa = inst.entry().static_fn().get_instance_proc_addr as *const c_void;
             let gdpa = inst.raw_instance().fp_v1_0().get_device_proc_addr as *const c_void;
 
@@ -1600,6 +1619,9 @@ mod linux_ngx {
                 // Note: `cap_params` returned by `GetCapabilityParameters` is owned by NGX
                 // and must NOT be passed to `DestroyParameters` (freed inside `Shutdown1`).
                 (self.fns.shutdown1)(self.raw_device);
+                if let Ok(mut set) = ngx_enabled_devices().lock() {
+                    set.remove(&self.raw_device.as_raw());
+                }
             }
         }
     }

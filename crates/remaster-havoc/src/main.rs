@@ -627,6 +627,10 @@ impl App {
             match action {
                 ui::Action::Quit => event_loop.exit(),
                 ui::Action::ViewLevel(name) => {
+                    if let Some(r) = &mut self.running {
+                        r.renderer.cancel_era_transition();
+                        r.renderer.reset_dlss();
+                    }
                     if let Ok(d) = &self.data {
                         let sandbox_save = self.saves.active().cloned().unwrap_or_default();
                         let mut v = viewer::LevelView::open_session(
@@ -648,6 +652,10 @@ impl App {
                     self.saves.delete_slot(slot);
                 }
                 ui::Action::NewCampaign { slot } => {
+                    if let Some(r) = &mut self.running {
+                        r.renderer.cancel_era_transition();
+                        r.renderer.reset_dlss();
+                    }
                     if let Ok(d) = &self.data {
                         let fresh = self.saves.start_new_campaign(slot);
                         let start = if d.levels.iter().any(|l| l.eq_ignore_ascii_case(r3_sim::campaign::CAMPAIGN_START_LEVEL)) {
@@ -669,6 +677,10 @@ impl App {
                     }
                 }
                 ui::Action::LoadQuicksave => {
+                    if let Some(r) = &mut self.running {
+                        r.renderer.cancel_era_transition();
+                        r.renderer.reset_dlss();
+                    }
                     if let (Ok(d), Some(qs)) = (&self.data, save::load_quicksave()) {
                         if let Some(slot) = qs.meta.slot {
                             if slot < save::SLOT_COUNT {
@@ -681,6 +693,10 @@ impl App {
                     }
                 }
                 ui::Action::ContinueCampaign { slot } => {
+                    if let Some(r) = &mut self.running {
+                        r.renderer.cancel_era_transition();
+                        r.renderer.reset_dlss();
+                    }
                     if let Ok(d) = &self.data {
                         self.saves.select_slot(slot);
                         let state = self
@@ -709,6 +725,10 @@ impl App {
                     }
                 }
                 ui::Action::PlayCampaignStage { slot, level, revisit } => {
+                    if let Some(r) = &mut self.running {
+                        r.renderer.cancel_era_transition();
+                        r.renderer.reset_dlss();
+                    }
                     if let Ok(d) = &self.data {
                         self.saves.select_slot(slot);
                         if let Some(real) = d.levels.iter().find(|l| l.eq_ignore_ascii_case(&level)).cloned() {

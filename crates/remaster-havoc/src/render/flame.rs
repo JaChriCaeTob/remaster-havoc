@@ -94,6 +94,7 @@ struct FlameTarget {
     size: (u32, u32),
     samples: u32,
     targets_gen: u64,
+    half_depth_gen: u64,
     scene_bg: wgpu::BindGroup,
     flame: Option<(wgpu::TextureView, wgpu::BindGroup, wgpu::BindGroup)>,
     smoke: Option<(wgpu::TextureView, wgpu::BindGroup)>,
@@ -505,6 +506,7 @@ impl FlamePass {
         scene_depth: &wgpu::TextureView,
         half_depth: &wgpu::TextureView,
         targets_gen: u64,
+        half_depth_gen: u64,
         samples: u32,
         scene_id: u64,
         flames: &[FlameInstance],
@@ -578,7 +580,11 @@ impl FlamePass {
             queue.write_buffer(self.smoke_instance_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&self.smoke_staging));
         }
 
-        if self.target.as_ref().is_none_or(|t| t.size != half || t.samples != samples || t.targets_gen != targets_gen) {
+        if self
+            .target
+            .as_ref()
+            .is_none_or(|t| t.size != half || t.samples != samples || t.targets_gen != targets_gen || t.half_depth_gen != half_depth_gen)
+        {
             let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("flame scene"),
                 layout: &self.scene_layout,
@@ -591,6 +597,7 @@ impl FlamePass {
                 size: half,
                 samples,
                 targets_gen,
+                half_depth_gen,
                 scene_bg,
                 flame: None,
                 smoke: None,

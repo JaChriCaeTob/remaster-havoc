@@ -1087,7 +1087,7 @@ impl LevelView {
                         world.cheats = self.cheats;
                     }
                     log::info!(
-                        "{}: {} triangles ({} plants, {} pieces of cloth), {} draws ({} reflective surfaces), {} characters, loaded in {} ms",
+                        "{}: {} triangles ({} plants, {} pieces of cloth), {} draws ({} reflective surfaces), {} characters, graphics={}, loaded in {} ms",
                         self.name,
                         scene.triangles(),
                         scene.plant_triangles(),
@@ -1095,6 +1095,7 @@ impl LevelView {
                         scene.draws.len(),
                         scene.reflective_surfaces(),
                         scene.character_count(),
+                        if scene.modern() { "Remastered" } else { "Classic (2003)" },
                         loaded.took.as_millis()
                     );
                     if !scene.missing().is_empty() {
@@ -1146,6 +1147,11 @@ impl LevelView {
                     self.hud_textures.clear();
                     self.took = loaded.took;
                     self.shown = Instant::now();
+                    // Pose characters and sync cloth for Frame 0 immediately so newly loaded
+                    // scenes never flash 1 frame without characters, shadows, or modern VFX.
+                    scene.update_characters(device, queue, 0.0, &self.camera, false);
+                    let init_wind = self.wind.as_ref().map_or(WindUniform::CALM, |w| w.uniform());
+                    scene.update_cloth(queue, 0.0, 0.0, &init_wind, self.camera.position);
                     self.state = State::Ready(Box::new(scene));
                 }
                 Ok(Err(e)) => {
@@ -2729,6 +2735,11 @@ impl LevelView {
                                         pause_setting_row(ui, row_w, "Classic 2003 graphics", "Authentic 2003 visuals (F1 anytime).", |ui| {
                                             if toggle(ui, &mut settings.display.classic_graphics).changed() {
                                                 self.graphics_toast = Some((settings.display.classic_graphics, Instant::now()));
+                                                log::info!(
+                                                    "{}: graphics toggled via Pause Settings to {}",
+                                                    self.name,
+                                                    if settings.display.classic_graphics { "Classic (2003)" } else { "Remastered" }
+                                                );
                                             }
                                         });
                                         ui.add_enabled_ui(!settings.display.classic_graphics, |ui| {
@@ -3288,6 +3299,11 @@ impl LevelView {
                 if ui.checkbox(&mut display.classic_graphics, "Classic 2003 graphics (F1)").changed() {
                     self.graphics_toast = Some((display.classic_graphics, Instant::now()));
                     display_changed = true;
+                    log::info!(
+                        "{}: graphics toggled via Photo Mode to {}",
+                        self.name,
+                        if display.classic_graphics { "Classic (2003)" } else { "Remastered" }
+                    );
                 }
                 ui.add(egui::Slider::new(&mut self.photo.fov_deg, 25.0..=100.0).text("FOV (°)"));
                 ui.separator();

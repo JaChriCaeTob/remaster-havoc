@@ -54,6 +54,7 @@ pub struct AtmosphericParticles {
     render_group: wgpu::BindGroup,
     initialized: bool,
     last_kind: u32,
+    last_scene_id: u64,
 }
 
 impl AtmosphericParticles {
@@ -192,6 +193,7 @@ impl AtmosphericParticles {
             render_group,
             initialized: false,
             last_kind: u32::MAX,
+            last_scene_id: 0,
         }
     }
 
@@ -202,6 +204,7 @@ impl AtmosphericParticles {
         encoder: &mut wgpu::CommandEncoder,
         camera: &CameraUniform,
         dt: f32,
+        scene_id: u64,
         preset: ParticlePreset,
     ) {
         if preset.intensity <= 0.001 {
@@ -219,9 +222,10 @@ impl AtmosphericParticles {
         let right = (unproj(0.5, 0.0) - unproj(-0.5, 0.0)).normalize_or_zero();
         let up = right.cross(fwd).normalize_or_zero();
 
-        let reset = !self.initialized || self.last_kind != preset.kind;
+        let reset = !self.initialized || self.last_kind != preset.kind || self.last_scene_id != scene_id;
         self.initialized = true;
         self.last_kind = preset.kind;
+        self.last_scene_id = scene_id;
 
         let u = ParticleUniform {
             view_proj: camera.view_proj,

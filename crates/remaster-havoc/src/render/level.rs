@@ -112,6 +112,181 @@ fn point_in_tri_xy(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
     u >= -EPS && v >= -EPS && (u + v) <= 1.0 + EPS
 }
 
+/// Exact 2D Separating Axis Theorem intersection test between XY triangle `(a, b, c)`
+/// and axis-aligned rectangle `lo..=hi`.
+fn tri_intersects_aabb_xy(a: Vec2, b: Vec2, c: Vec2, lo: Vec2, hi: Vec2) -> bool {
+    let tlo = a.min(b).min(c);
+    let thi = a.max(b).max(c);
+    if thi.x < lo.x || tlo.x > hi.x || thi.y < lo.y || tlo.y > hi.y {
+        return false;
+    }
+    let bc = (lo + hi) * 0.5;
+    let bh = (hi - lo) * 0.5;
+    for (p0, p1) in [(a, b), (b, c), (c, a)] {
+        let e = p1 - p0;
+        if e.length_squared() < 1e-12 {
+            continue;
+        }
+        let n = Vec2::new(-e.y, e.x);
+        let d0 = n.dot(a);
+        let d1 = n.dot(b);
+        let d2 = n.dot(c);
+        let tmin = d0.min(d1).min(d2);
+        let tmax = d0.max(d1).max(d2);
+        let c_proj = n.dot(bc);
+        let r = n.x.abs() * bh.x + n.y.abs() * bh.y;
+        if tmax < c_proj - r || tmin > c_proj + r {
+            return false;
+        }
+    }
+    true
+}
+
+/// Decomposes a horizontal water mesh's XY triangles into tight axis-aligned sub-boxes
+/// so concave / L-shaped exterior water meshes (e.g. `Swamp_60` `draw=144` wrapping
+/// around Begoniax's house) never flood dry interior rooms inside the raw mesh AABB
+/// with underwater caustics or wet shoreline shading.
+///
+/// Shared interior boundaries between adjacent occupied sub-boxes are padded by `0.55`
+/// units (exceeding `level.wgsl`'s `0.45` soft shoreline feather) so internal splits
+/// have zero seam while outer edges adjacent to dry land stay tightly clipped.
+fn build_water_volume_boxes(tris: &[[Vec2; 3]], draw_lo: Vec2, draw_hi: Vec2) -> Vec<[f32; 4]> {
+    if tris.is_empty() {
+        return vec![[draw_lo.x, draw_lo.y, draw_hi.x, draw_hi.y]];
+    }
+    let mut min_p = Vec2::splat(f32::INFINITY);
+    let mut max_p = Vec2::splat(f32::NEG_INFINITY);
+    for &[a, b, c] in tris {
+        min_p = min_p.min(a).min(b).min(c);
+        max_p = max_p.max(a).max(b).max(c);
+    }
+    let span = (max_p - min_p).max(Vec2::ZERO);
+    let max_span = span.x.max(span.y);
+    if max_span <= 24.0 {
+        return vec![[min_p.x, min_p.y, max_p.x, max_p.y]];
+    }
+    let cell = (max_span / 32.0).max(16.0);
+    let nx = ((span.x / cell).ceil() as usize).clamp(1, 32);
+    let ny = ((span.y / cell).ceil() as usize).clamp(1, 32);
+    let step_x = if nx == 1 { span.x.max(1e-3) } else { span.x / nx as f32 };
+    let step_y = if ny == 1 { span.y.max(1e-3) } else { span.y / ny as f32 };
+
+    let total = nx * ny;
+    let mut occ = vec![false; total];
+    let mut cell_lo = vec![Vec2::splat(f32::INFINITY); total];
+    let mut cell_hi = vec![Vec2::splat(f32::NEG_INFINITY); total];
+
+    for &[a, b, c] in tris {
+        let tlo = a.min(b).min(c);
+        let thi = a.max(b).max(c);
+        let x0 = (((tlo.x - min_p.x) / step_x).floor() as isize).clamp(0, nx as isize - 1) as usize;
+        let x1 = (((thi.x - min_p.x) / step_x).floor() as isize).clamp(0, nx as isize - 1) as usize;
+        let y0 = (((tlo.y - min_p.y) / step_y).floor() as isize).clamp(0, ny as isize - 1) as usize;
+        let y1 = (((thi.y - min_p.y) / step_y).floor() as isize).clamp(0, ny as isize - 1) as usize;
+        for cy in y0..=y1 {
+            let cy_lo = min_p.y + cy as f32 * step_y;
+            let cy_hi = min_p.y + (cy + 1) as f32 * step_y;
+            for cx in x0..=x1 {
+                let clo = Vec2::new(min_p.x + cx as f32 * step_x, cy_lo);
+                let chi = Vec2::new(min_p.x + (cx + 1) as f32 * step_x, cy_hi);
+                if tri_intersects_aabb_xy(a, b, c, clo, chi) {
+                    let idx = cy * nx + cx;
+                    occ[idx] = true;
+                    cell_lo[idx] = cell_lo[idx].min(tlo.max(clo));
+                    cell_hi[idx] = cell_hi[idx].max(thi.min(chi));
+                }
+            }
+        }
+    }
+
+    if !occ.iter().any(|&b| b) {
+        return vec![[min_p.x, min_p.y, max_p.x, max_p.y]];
+    }
+    if occ.iter().all(|&b| b) {
+        return vec![[min_p.x, min_p.y, max_p.x, max_p.y]];
+    }
+
+    let mut used = vec![false; total];
+    let mut boxes = Vec::new();
+    const SEAM_PAD: f32 = 0.55;
+
+    for y in 0..ny {
+        for x in 0..nx {
+            if !occ[y * nx + x] || used[y * nx + x] {
+                continue;
+            }
+            // Orientation A: grow X first, then Y.
+            let mut wx = 1usize;
+            while x + wx < nx && occ[y * nx + x + wx] && !used[y * nx + x + wx] {
+                wx += 1;
+            }
+            let mut hx = 1usize;
+            'grow_y: while y + hx < ny {
+                for cx in x..x + wx {
+                    if !occ[(y + hx) * nx + cx] || used[(y + hx) * nx + cx] {
+                        break 'grow_y;
+                    }
+                }
+                hx += 1;
+            }
+
+            // Orientation B: grow Y first, then X; pick the larger area to avoid skinny strips.
+            let mut hy = 1usize;
+            while y + hy < ny && occ[(y + hy) * nx + x] && !used[(y + hy) * nx + x] {
+                hy += 1;
+            }
+            let mut wy = 1usize;
+            'grow_x: while x + wy < nx {
+                for cy in y..y + hy {
+                    if !occ[cy * nx + x + wy] || used[cy * nx + x + wy] {
+                        break 'grow_x;
+                    }
+                }
+                wy += 1;
+            }
+
+            let (w, h) = if wy * hy > wx * hx { (wy, hy) } else { (wx, hx) };
+
+            let mut blo = Vec2::splat(f32::INFINITY);
+            let mut bhi = Vec2::splat(f32::NEG_INFINITY);
+            for cy in y..y + h {
+                for cx in x..x + w {
+                    let idx = cy * nx + cx;
+                    used[idx] = true;
+                    blo = blo.min(cell_lo[idx]);
+                    bhi = bhi.max(cell_hi[idx]);
+                }
+            }
+            // Pad only shared interior edges adjacent to another occupied cell so adjacent
+            // sub-boxes overlap past `level.wgsl`'s 0.45u edge fade with zero internal seam.
+            if x > 0 && (y..y + h).any(|cy| occ[cy * nx + (x - 1)]) {
+                blo.x = (blo.x - SEAM_PAD).max(min_p.x);
+            }
+            if x + w < nx && (y..y + h).any(|cy| occ[cy * nx + (x + w)]) {
+                bhi.x = (bhi.x + SEAM_PAD).min(max_p.x);
+            }
+            if y > 0 && (x..x + w).any(|cx| occ[(y - 1) * nx + cx]) {
+                blo.y = (blo.y - SEAM_PAD).max(min_p.y);
+            }
+            if y + h < ny && (x..x + w).any(|cx| occ[(y + h) * nx + cx]) {
+                bhi.y = (bhi.y + SEAM_PAD).min(max_p.y);
+            }
+            boxes.push([blo.x, blo.y, bhi.x, bhi.y]);
+        }
+    }
+    boxes
+}
+
+/// Tight XY sub-box of a horizontal static liquid water draw used for GPU underwater
+/// caustics, shoreline wetness, and underwater point tests.
+#[derive(Debug, Clone, Copy)]
+struct WaterVolumeBox {
+    draw: usize,
+    sector: Option<NodeId>,
+    bounds: [f32; 4],
+    z: f32,
+}
+
 /// A steep / vertical waterfall curtain mesh whose actual triangles are tested
 /// for pass-through splashes so dry ground inside a wide multi-waterfall IPO
 /// bounding box (e.g. `wood_10` `node=393`) never triggers false splashes.
@@ -3668,7 +3843,7 @@ pub struct LevelScene {
     any_solid_mirror_draws: bool,
     cached_ssr_strength: f32,
     water_planes_cache: Vec<([f32; 4], f32)>,
-    water_volume_draws: Vec<usize>,
+    water_volume_boxes: Vec<WaterVolumeBox>,
     reflection_plane_draws: Vec<usize>,
     lava_draws: Vec<usize>,
     /// Pre-filtered & sorted `(draw_idx, is_foliage)` static world shadow casters.
@@ -4615,7 +4790,7 @@ impl LevelScene {
             any_solid_mirror_draws: false,
             cached_ssr_strength,
             water_planes_cache: Vec::new(),
-            water_volume_draws: Vec::new(),
+            water_volume_boxes: Vec::new(),
             reflection_plane_draws: Vec::new(),
             lava_draws: Vec::new(),
             world_shadow_casters: Vec::new(),
@@ -5056,7 +5231,7 @@ impl LevelScene {
         self.has_real_water_draws = false;
         self.any_solid_mirror_draws = false;
         self.water_planes_cache.clear();
-        self.water_volume_draws.clear();
+        self.water_volume_boxes.clear();
         self.reflection_plane_draws.clear();
         self.lava_draws.clear();
         self.world_shadow_casters.clear();
@@ -5079,12 +5254,29 @@ impl LevelScene {
                         self.lava_draws.push(i);
                     }
                     if !w.lava && !is_solid_mirror && !w.glacier {
-                        if let Some((n, plane_d)) = d.plane.filter(|(n, _)| n.z > 0.7) {
-                            self.water_planes_cache.push(([d.lo.x, d.lo.y, d.hi.x, d.hi.y], plane_d / n.z));
+                        if let Some((n, plane_d)) = d.plane.filter(|(n, _)| n.z.abs() > 0.7) {
+                            let z = plane_d / n.z;
+                            let sub_boxes = self
+                                .water_surface_tris
+                                .get(&i)
+                                .map(|tris| build_water_volume_boxes(tris, d.lo.truncate(), d.hi.truncate()))
+                                .unwrap_or_else(|| vec![[d.lo.x, d.lo.y, d.hi.x, d.hi.y]]);
+                            if n.z > 0.7 {
+                                for &b in &sub_boxes {
+                                    self.water_planes_cache.push((b, z));
+                                }
+                            }
+                            if !w.acid {
+                                for b in sub_boxes {
+                                    self.water_volume_boxes.push(WaterVolumeBox {
+                                        draw: i,
+                                        sector: d.sector,
+                                        bounds: b,
+                                        z,
+                                    });
+                                }
+                            }
                         }
-                    }
-                    if !w.lava && !w.acid && !is_solid_mirror && !w.glacier && d.plane.is_some_and(|(n, _)| n.z.abs() > 0.7) {
-                        self.water_volume_draws.push(i);
                     }
                     if !w.acid && !w.lava && d.plane.is_some() {
                         self.reflection_plane_draws.push(i);
@@ -6428,27 +6620,28 @@ impl LevelScene {
 
     /// Up to 4 nearest visible horizontal non-lava/non-acid water volumes within
     /// 95 units of `eye`: `([lo.x, lo.y, hi.x, hi.y], plane_z)` sorted nearest-first.
-    /// Zero-allocation fast path reusing caller-computed `VisibleSectors`.
+    /// Queries tight triangle-decomposed `water_volume_boxes` so dry rooms inside
+    /// concave exterior water AABBs never receive underwater caustics.
     pub fn nearby_water_volumes_fast(&self, eye: Vec3, vis: Option<&VisibleSectors>) -> ([([f32; 4], f32); 4], usize) {
         let mut best: [(f32, [f32; 4], f32); 4] = [(f32::INFINITY, [0.0; 4], 0.0); 4];
         let mut count = 0usize;
         const MAX_DIST_SQ: f32 = 95.0 * 95.0;
-        for &idx in &self.water_volume_draws {
-            let d = &self.draws[idx];
-            if d.vertices.is_empty() {
+        for wb in &self.water_volume_boxes {
+            if self.draws[wb.draw].vertices.is_empty() {
                 continue;
             }
-            if let (Some(set), Some(sec)) = (vis, d.sector) {
+            if let (Some(set), Some(sec)) = (vis, wb.sector) {
                 if !set.contains(sec) {
                     continue;
                 }
             }
-            let Some((n, plane_d)) = d.plane else { continue };
-            let dist_sq = eye.clamp(d.lo, d.hi).distance_squared(eye);
+            let lo = Vec3::new(wb.bounds[0], wb.bounds[1], wb.z);
+            let hi = Vec3::new(wb.bounds[2], wb.bounds[3], wb.z);
+            let dist_sq = eye.clamp(lo, hi).distance_squared(eye);
             if dist_sq >= MAX_DIST_SQ {
                 continue;
             }
-            let entry = (dist_sq, [d.lo.x, d.lo.y, d.hi.x, d.hi.y], plane_d / n.z);
+            let entry = (dist_sq, wb.bounds, wb.z);
             let mut pos = count.min(4);
             while pos > 0 && best[pos - 1].0 > dist_sq {
                 if pos < 4 {
@@ -6469,7 +6662,8 @@ impl LevelScene {
         }
 
         // Fallback for sealed underwater arenas (e.g. `moor_19` Céloche): probe directly
-        // upward for a collision WATER ceiling so submerged seabed/walls still get caustics.
+        // upward for a collision WATER ceiling so submerged seabed/walls still get caustics
+        // (even beneath an underwater swim-limit ceiling mesh).
         let eye_covered = out[..count].iter().any(|&(b, wz)| {
             eye.x >= b[0] && eye.x <= b[2] && eye.y >= b[1] && eye.y <= b[3] && eye.z < wz
         });
@@ -9317,10 +9511,259 @@ mod tests {
         }
         assert_eq!(seen.len(), 3, "expected yellow, red, and green gem materials in wood_11 (saw {seen:?})");
     }
+
+    #[test]
+    fn water_volume_boxes_carve_out_concave_dry_pocket() {
+        // L-shaped water covering [0..100, 0..300] U [0..300, 200..300], leaving
+        // [100..300, 0..200] completely dry.
+        let tris = vec![
+            [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Vec2::new(100.0, 300.0)],
+            [Vec2::new(0.0, 0.0), Vec2::new(100.0, 300.0), Vec2::new(0.0, 300.0)],
+            [Vec2::new(100.0, 200.0), Vec2::new(300.0, 200.0), Vec2::new(300.0, 300.0)],
+            [Vec2::new(100.0, 200.0), Vec2::new(300.0, 300.0), Vec2::new(100.0, 300.0)],
+        ];
+        let boxes = build_water_volume_boxes(&tris, Vec2::ZERO, Vec2::splat(300.0));
+        assert!(boxes.len() >= 2, "concave L-shaped water must split into multiple tight boxes (got {boxes:?})");
+        let covers = |p: Vec2| boxes.iter().any(|&b| p.x >= b[0] && p.x <= b[2] && p.y >= b[1] && p.y <= b[3]);
+        assert!(!covers(Vec2::new(200.0, 80.0)), "dry pocket inside L-shaped water AABB must not be covered");
+        assert!(covers(Vec2::new(50.0, 50.0)), "west arm of water must be covered");
+        assert!(covers(Vec2::new(250.0, 250.0)), "north arm of water must be covered");
+        assert!(covers(Vec2::new(100.0, 250.0)), "shared interior seam between water arms must remain covered");
+    }
+
+    #[test]
+    fn swamp_60_indoor_hallway_has_no_water_volume_or_caustics() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let instance = crate::gpu::create_instance();
+        let Ok(adapter) = crate::gpu::request_adapter(&instance, None) else { return };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("swamp60_water_test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            experimental_features: Default::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: Default::default(),
+        })) else {
+            return;
+        };
+        let mut renderer = Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+
+        let load_scene = |name: &str, renderer: &mut Renderer| {
+            let level = Level::load(&dir, name).unwrap();
+            let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+            let chars = r3_data::level::character::Characters::read(&level).unwrap();
+            let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+            data.environment = crate::render::environment::Environment::new(&sectors);
+            data.world = Some(r3_sim::World::new(&level, ai, &chars));
+            LevelScene::upload(&device, &queue, renderer, data)
+        };
+
+        // 1. Swamp_60: Begoniax's dry wooden hallway must NEVER lie inside any water volume,
+        //    while the exterior swamp outside still retains its water volume at z ≈ 0.42.
+        let swamp = load_scene("Swamp_60", &mut renderer);
+        let eye_hall = Vec3::new(-0.3, -45.5, 3.8);
+        let floor_hall = Vec3::new(-0.3, -45.5, 0.0);
+        let mut vis = VisibleSectors::default();
+        let has_vis = swamp.visible_sectors_into(eye_hall, &mut vis);
+        let (vols, n) = swamp.nearby_water_volumes_fast(eye_hall, has_vis.then_some(&vis));
+        for &(b, wz) in &vols[..n] {
+            let covers_hall = floor_hall.x >= b[0] - 0.5
+                && floor_hall.x <= b[2] + 0.5
+                && floor_hall.y >= b[1] - 0.5
+                && floor_hall.y <= b[3] + 0.5;
+            assert!(
+                !covers_hall,
+                "Begoniax's dry indoor hallway (-0.3, -45.5) must not be covered by exterior water volume {b:?} @ z={wz:.2}"
+            );
+        }
+        assert!(!swamp.is_point_underwater(floor_hall), "Begoniax's hallway floor must not test underwater");
+
+        let ext_eye = Vec3::new(-405.5, 72.5, 4.4);
+        let mut ext_vis = VisibleSectors::default();
+        let ext_has_vis = swamp.visible_sectors_into(ext_eye, &mut ext_vis);
+        let (ext_vols, ext_n) = swamp.nearby_water_volumes_fast(ext_eye, ext_has_vis.then_some(&ext_vis));
+        assert!(ext_n > 0, "exterior Swamp_60 swamp water must still supply nearby water volumes");
+        assert!(
+            ext_vols[..ext_n].iter().any(|&(b, wz)| {
+                ext_eye.x >= b[0] && ext_eye.x <= b[2] && ext_eye.y >= b[1] && ext_eye.y <= b[3] && (wz - 0.42).abs() < 1.0
+            }),
+            "exterior swamp eye (-405.5, 72.5) must still sit over water volume at z≈0.42 (got {:?})",
+            &ext_vols[..ext_n]
+        );
+        assert!(
+            swamp.is_point_underwater(Vec3::new(-405.5, 72.5, -1.0)),
+            "submerged point beneath exterior Swamp_60 swamp water must still test underwater"
+        );
+        drop(swamp);
+
+        // 2. moor_19 lake water is decomposed into tight sub-boxes around dry islands
+        //    while submerged points beneath the lake still receive underwater caustics.
+        let moor = load_scene("moor_19", &mut renderer);
+        let moor_submerged = Vec3::new(-150.0, 200.0, -20.0);
+        let mut mvis = VisibleSectors::default();
+        let m_has_vis = moor.visible_sectors_into(moor_submerged, &mut mvis);
+        let (mvols, mn) = moor.nearby_water_volumes_fast(moor_submerged, m_has_vis.then_some(&mvis));
+        assert!(
+            mn > 0
+                && mvols[..mn].iter().any(|&(b, wz)| {
+                    moor_submerged.x >= b[0]
+                        && moor_submerged.x <= b[2]
+                        && moor_submerged.y >= b[1]
+                        && moor_submerged.y <= b[3]
+                        && moor_submerged.z < wz
+                }),
+            "moor_19 submerged lakebed must keep an overhead water volume for caustics (got {:?})",
+            &mvols[..mn]
+        );
+        assert!(moor.is_point_underwater(moor_submerged), "moor_19 submerged lakebed must test underwater");
+    }
+
+    #[test]
+    fn multi_scene_rainy_to_dry_preserves_modern_mode_ao_half_depth_and_dlss() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let instance = crate::gpu::create_instance();
+        let Ok(adapter) = crate::gpu::request_adapter(&instance, None) else { return };
+        let optional_hdr = crate::gpu::select_hdr_feature(&adapter);
+        let Ok((device, queue)) = crate::render::dlss::request_device_with_ngx(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                label: Some("multi_scene_test"),
+                required_features: optional_hdr,
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                experimental_features: Default::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: Default::default(),
+            },
+        ) else {
+            return;
+        };
+        let size = (320, 180);
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("multi_scene target"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let mut renderer = Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Dlaa);
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+
+        let load_scene = |name: &str, renderer: &mut Renderer| {
+            let level = Level::load(&dir, name).unwrap();
+            let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+            data.environment = crate::render::environment::Environment::new(&sectors);
+            let mut scene = LevelScene::upload(&device, &queue, renderer, data);
+            scene.set_modern(&device, &queue, renderer, true);
+            scene
+        };
+        let render_frames = |renderer: &mut Renderer, scene: &mut LevelScene, cam: &FlyCamera, n: usize| {
+            for k in 0..n {
+                let mut u = crate::render::CameraUniform {
+                    view_proj: cam.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+                    eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                    time: [k as f32 * 0.05, 0.0, 0.0, 0.0],
+                    fog_color: [0.0; 4],
+                    fog: [0.0; 4],
+                    background: [0.05, 0.07, 0.12, 1.0],
+                    clip: [0.0; 4],
+                    wind: WindUniform::CALM,
+                    water_boxes: [[0.0; 4]; 4],
+                    water_zs: [-1.0e9; 4],
+                };
+                u.set_fog(scene.fog_at(cam.position));
+                let wi = crate::render::water::WaterInput { focus: cam.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+                let mut enc = device.create_command_encoder(&Default::default());
+                let pre = renderer.draw(
+                    &device,
+                    &queue,
+                    &mut enc,
+                    &view,
+                    size,
+                    scene,
+                    &u,
+                    &wi,
+                    crate::render::post::PostOverrides::default(),
+                );
+                queue.submit(pre.into_iter().chain([enc.finish()]));
+            }
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        };
+
+        // Scene 1: Rainy Swamp_60 -> F1 Classic -> F1 Remastered
+        let cam_swamp = FlyCamera::new(Vec3::new(-405.5, 72.5, 4.4), 175.0f32.to_radians(), 5.0f32.to_radians());
+        let mut s1 = load_scene("Swamp_60", &mut renderer);
+        render_frames(&mut renderer, &mut s1, &cam_swamp, 2);
+        assert!(s1.modern());
+        let hd_gen_rainy_1 = renderer.ao.half_depth_view().expect("AO target must exist after modern draw").1;
+        s1.set_modern(&device, &queue, &mut renderer, false);
+        render_frames(&mut renderer, &mut s1, &cam_swamp, 1);
+        s1.set_modern(&device, &queue, &mut renderer, true);
+        render_frames(&mut renderer, &mut s1, &cam_swamp, 2);
+        renderer.cancel_era_transition();
+        renderer.reset_dlss();
+        drop(s1);
+
+        // Scene 2: Dry wood_11 — AO target reallocates for dry rain_gen and must bump half_depth_gen
+        // so GodRayPass and FlamePass rebuild their half-depth bind groups instead of reading stale targets.
+        let cam_wood = FlyCamera::new(Vec3::new(0.0, 0.0, 5.0), 0.0, 0.0);
+        let mut s2 = load_scene("wood_11", &mut renderer);
+        render_frames(&mut renderer, &mut s2, &cam_wood, 2);
+        assert!(s2.modern(), "wood_11 must stay in Remastered mode after switching from Swamp_60");
+        let hd_gen_dry = renderer.ao.half_depth_view().expect("AO target must exist after wood_11 draw").1;
+        assert!(
+            hd_gen_dry > hd_gen_rainy_1,
+            "switching from rainy Swamp_60 to dry wood_11 must bump AoPass half_depth_gen ({hd_gen_rainy_1} -> {hd_gen_dry})"
+        );
+        renderer.cancel_era_transition();
+        renderer.reset_dlss();
+        drop(s2);
+
+        // Scene 3: Rainy Swamp_60 again — must bump half_depth_gen again and stay Modern.
+        let mut s3 = load_scene("Swamp_60", &mut renderer);
+        render_frames(&mut renderer, &mut s3, &cam_swamp, 2);
+        assert!(s3.modern(), "reloaded Swamp_60 must remain in Remastered mode");
+        let hd_gen_rainy_2 = renderer.ao.half_depth_view().expect("AO target must exist after second Swamp_60 draw").1;
+        assert!(
+            hd_gen_rainy_2 > hd_gen_dry,
+            "switching from dry wood_11 back to rainy Swamp_60 must bump AoPass half_depth_gen ({hd_gen_dry} -> {hd_gen_rainy_2})"
+        );
+    }
 }
 
 /// Extracts compact 2D XY triangles for real horizontal liquid water draws so
-/// `LevelScene::water_surface_at` works accurately after `data.vertices` is freed.
+/// `LevelScene::water_surface_at` and tight `water_volume_boxes` work accurately
+/// after `data.vertices` is freed.
 fn build_water_surface_tris(data: &LevelSceneData) -> HashMap<usize, Vec<[Vec2; 3]>> {
     let mut water_surface_tris: HashMap<usize, Vec<[Vec2; 3]>> = HashMap::new();
     for (idx, d) in data.draws.iter().enumerate() {
@@ -9328,7 +9771,7 @@ fn build_water_surface_tris(data: &LevelSceneData) -> HashMap<usize, Vec<[Vec2; 
             continue;
         }
         let Some((n, _)) = d.plane else { continue };
-        if n[2] <= 0.7 {
+        if n[2].abs() <= 0.7 {
             continue;
         }
         let mat = &data.materials[d.material];

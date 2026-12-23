@@ -1169,7 +1169,9 @@ fn caustic_wave(p: vec2<f32>, t: f32) -> f32 {
 }
 
 // Finds the lowest active water volume strictly above `world.z` whose XY footprint
-// contains `world.xy`, returning `vec2(water_z, smooth_edge_weight)`.
+// contains `world.xy`, returning `vec2(water_z, smooth_edge_weight)`. When multiple
+// tight sub-boxes cover the same water plane, takes the max edge weight so shared
+// interior tile boundaries blend with zero seam.
 fn water_above(world: vec3<f32>) -> vec2<f32> {
     var best_z = 1e9;
     var best_w = 0.0;
@@ -1180,9 +1182,14 @@ fn water_above(world: vec3<f32>) -> vec2<f32> {
         }
         let b = camera.water_boxes[i];
         let edge = min(min(world.x - b.x, b.z - world.x), min(world.y - b.y, b.w - world.y));
-        if (edge > 0.0 && wz < best_z) {
-            best_z = wz;
-            best_w = smoothstep(0.0, 0.45, edge);
+        if (edge > 0.0) {
+            let w = smoothstep(0.0, 0.45, edge);
+            if (wz < best_z - 0.05) {
+                best_z = wz;
+                best_w = w;
+            } else if (abs(wz - best_z) <= 0.05) {
+                best_w = max(best_w, w);
+            }
         }
     }
     return vec2<f32>(best_z, best_w);

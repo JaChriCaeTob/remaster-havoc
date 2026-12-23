@@ -68,6 +68,7 @@ struct Target {
     samples: u32,
     targets_gen: u64,
     rain_gen: u64,
+    half_depth_gen: u64,
     half_normal_view: wgpu::TextureView,
     half_depth_view: wgpu::TextureView,
     half_color_view: wgpu::TextureView,
@@ -96,6 +97,7 @@ pub struct AoPass {
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     target: Option<Target>,
+    half_depth_seq: u64,
 }
 
 impl AoPass {
@@ -371,14 +373,16 @@ impl AoPass {
             uniform,
             sampler,
             target: None,
+            half_depth_seq: 0,
         }
     }
 
     /// Exposes the half-resolution `R32Float` opaque scene depth buffer produced by
-    /// `AoPass::render` so volumetric flames and god rays share the same L2-hot
-    /// single-sample depth instead of randomly reading the 4× MSAA depth target.
+    /// `AoPass::render` alongside a monotonic generation bumped on every reallocation
+    /// (including `rain_gen` changes across rainy ↔ dry levels), so volumetric flames
+    /// and god rays never keep a stale `half_depth_view` bind group across scenes.
     pub fn half_depth_view(&self) -> Option<(&wgpu::TextureView, u64)> {
-        self.target.as_ref().map(|t| (&t.half_depth_view, t.targets_gen))
+        self.target.as_ref().map(|t| (&t.half_depth_view, t.half_depth_gen))
     }
 
     pub fn vram_bytes(&self) -> u64 {
@@ -484,11 +488,13 @@ impl AoPass {
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&half_depth_view) },
                 ],
             });
+            self.half_depth_seq = self.half_depth_seq.wrapping_add(1);
             self.target = Some(Target {
                 size: half,
                 samples,
                 targets_gen,
                 rain_gen,
+                half_depth_gen: self.half_depth_seq,
                 half_normal_view,
                 half_depth_view,
                 half_color_view,

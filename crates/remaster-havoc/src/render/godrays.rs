@@ -43,7 +43,7 @@ pub struct GodRayPass {
     sampler: wgpu::Sampler,
     half_size: (u32, u32),
     half_view: Option<wgpu::TextureView>,
-    cached_bgs: Option<(u64, u32, wgpu::BindGroup, wgpu::BindGroup)>,
+    cached_bgs: Option<(u64, u64, u32, wgpu::BindGroup, wgpu::BindGroup)>,
 }
 
 impl GodRayPass {
@@ -238,6 +238,7 @@ impl GodRayPass {
         scene_depth: &wgpu::TextureView,
         half_depth: &wgpu::TextureView,
         targets_gen: u64,
+        half_depth_gen: u64,
         samples: u32,
     ) {
         // Volumetric light shafts are low-frequency and bilinearly upsampled; quarter-res
@@ -261,7 +262,7 @@ impl GodRayPass {
             );
             self.cached_bgs = None;
         }
-        if self.cached_bgs.as_ref().is_none_or(|(g, s, _, _)| *g != targets_gen || *s != samples) {
+        if self.cached_bgs.as_ref().is_none_or(|(g, hg, s, _, _)| *g != targets_gen || *hg != half_depth_gen || *s != samples) {
             let half_view = self.half_view.as_ref().unwrap();
             let ray_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("godrays half"),
@@ -281,7 +282,7 @@ impl GodRayPass {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
-            self.cached_bgs = Some((targets_gen, samples, ray_group, comp_group));
+            self.cached_bgs = Some((targets_gen, half_depth_gen, samples, ray_group, comp_group));
         }
     }
 
@@ -301,14 +302,15 @@ impl GodRayPass {
         half_depth: &wgpu::TextureView,
         hdr_resolved: &wgpu::TextureView,
         targets_gen: u64,
+        half_depth_gen: u64,
         samples: u32,
     ) {
         if preset.strength <= 0.001 {
             return;
         }
-        self.ensure_target(device, size, scene_depth, half_depth, targets_gen, samples);
+        self.ensure_target(device, size, scene_depth, half_depth, targets_gen, half_depth_gen, samples);
         let half_view = self.half_view.as_ref().unwrap();
-        let (_, _, ray_group, comp_group) = self.cached_bgs.as_ref().unwrap();
+        let (_, _, _, ray_group, comp_group) = self.cached_bgs.as_ref().unwrap();
         let vp = Mat4::from_cols_array_2d(&camera.view_proj);
         let u = GodRayUniform {
             view_proj: camera.view_proj,
