@@ -246,6 +246,10 @@ pub struct LevelView {
     cheat_note: Option<(String, Instant)>,
     /// Focused button index inside the Pause Menu for controller D-Pad/stick navigation.
     pause_focus: usize,
+    /// Focused row index inside Pause → Settings for controller/keyboard navigation.
+    pause_settings_focus: usize,
+    pause_settings_item_count: usize,
+    pause_settings_focus_visible: bool,
     /// True when the most recent gameplay/menu input came from a controller (switches HUD hints & pause focus border).
     using_gamepad: bool,
     /// Brief feedback message inside the pause menu (e.g. `"Saved to Slot 1!"`).
@@ -362,6 +366,9 @@ impl LevelView {
             cheats: r3_sim::Cheats::default(),
             cheat_note: None,
             pause_focus: 0,
+            pause_settings_focus: 0,
+            pause_settings_item_count: 1,
+            pause_settings_focus_visible: false,
             using_gamepad: false,
             pause_note: None,
             last_saved: None,
@@ -615,6 +622,8 @@ impl LevelView {
         self.pause_requested = true;
         self.pause_settings_open = open_settings;
         self.pause_settings_tab = settings_tab;
+        self.pause_settings_focus = 0;
+        self.pause_settings_focus_visible = false;
         self.pause_cheats_open = false;
         if sample_saved_note {
             self.pause_note = Some(("Saved to Slot 1!".to_owned(), Instant::now()));
@@ -2632,6 +2641,8 @@ impl LevelView {
             }
             Some(PauseItem::Settings) => {
                 self.pause_settings_open = true;
+                self.pause_settings_focus = 0;
+                self.pause_settings_focus_visible = self.using_gamepad || pad.connected;
             }
             Some(PauseItem::Cheats) => {
                 self.pause_cheats_open = true;
@@ -2732,13 +2743,48 @@ impl LevelView {
         pad: GamepadFrame,
         controller_name: Option<&str>,
     ) -> bool {
+        use crate::ui::{bumper_badge, cycle_option, step_f32, RowNav, SlotFocus};
         const MENU_SIZES: [(&str, f32); 4] = [("Small", 0.85), ("Normal", 1.0), ("Large", 1.2), ("Larger", 1.4)];
+        let (kb_up, kb_down, kb_left, kb_right, kb_enter, mouse_moved) = if self.rebinding_action.is_none() {
+            ui.input(|i| {
+                (
+                    i.key_pressed(Key::ArrowUp),
+                    i.key_pressed(Key::ArrowDown),
+                    i.key_pressed(Key::ArrowLeft),
+                    i.key_pressed(Key::ArrowRight),
+                    i.key_pressed(Key::Enter),
+                    i.pointer.delta().length_sq() > 9.0,
+                )
+            })
+        } else {
+            (false, false, false, false, false, false)
+        };
+        if kb_up || kb_down || kb_left || kb_right || kb_enter || pad.nav_up || pad.nav_down || pad.nav_left || pad.nav_right || pad.l1_pressed || pad.r1_pressed || pad.south_pressed {
+            self.pause_settings_focus_visible = true;
+        } else if mouse_moved && !pad.active_this_frame {
+            self.pause_settings_focus_visible = false;
+        }
+        let mut moved = false;
         if self.rebinding_action.is_none() {
-            if pad.l1_pressed || pad.nav_left {
+            if pad.l1_pressed {
                 self.pause_settings_tab = (self.pause_settings_tab + 2) % 3;
+                self.pause_settings_focus = 0;
             }
-            if pad.r1_pressed || pad.nav_right {
+            if pad.r1_pressed {
                 self.pause_settings_tab = (self.pause_settings_tab + 1) % 3;
+                self.pause_settings_focus = 0;
+            }
+            let count = self.pause_settings_item_count.max(1);
+            if self.pause_settings_focus >= count {
+                self.pause_settings_focus = count - 1;
+            }
+            if kb_down || pad.nav_down {
+                self.pause_settings_focus = (self.pause_settings_focus + 1) % count;
+                moved = true;
+            }
+            if kb_up || pad.nav_up {
+                self.pause_settings_focus = (self.pause_settings_focus + count - 1) % count;
+                moved = true;
             }
         } else if ui.input(|i| i.key_pressed(Key::Escape)) {
             self.rebinding_action = None;
@@ -2747,8 +2793,16 @@ impl LevelView {
                 act.set(&mut settings.keybinds, captured);
             }
         }
+        let mut nav = RowNav::new(
+            self.pause_settings_focus,
+            (self.using_gamepad || pad.connected || self.pause_settings_focus_visible) && self.rebinding_action.is_none(),
+            moved,
+            self.rebinding_action.is_none() && (kb_left || pad.nav_left),
+            self.rebinding_action.is_none() && (kb_right || pad.nav_right),
+            self.rebinding_action.is_none() && (kb_enter || pad.south_pressed),
+        );
         let card_inner_w = (720.0f32.min(screen.width() - 84.0)).max(380.0);
-        let body_max_h = (screen.height() - 210.0).clamp(280.0, 500.0);
+        let body_max_h = (screen.height() - 220.0).clamp(260.0, 480.0);
         let before = settings.clone();
         let mut go_back = false;
 
@@ -2766,9 +2820,18 @@ impl LevelView {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new("Settings").font(display(34.0)).color(MIST));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let back_lbl = if self.using_gamepad {
+                                    match pad.kind {
+                                        ControllerKind::PlayStation => "Back (Circle)",
+                                        ControllerKind::Nintendo => "Back (A)",
+                                        _ => "Back (B)",
+                                    }
+                                } else {
+                                    "Back (Esc)"
+                                };
                                 if ui
                                     .add(
-                                        egui::Button::new(egui::RichText::new("Back (Esc)").font(semibold(14.0)).color(MIST))
+                                        egui::Button::new(egui::RichText::new(back_lbl).font(semibold(14.0)).color(MIST))
                                             .fill(DUSK)
                                             .corner_radius(8.0)
                                             .min_size(egui::vec2(96.0, 32.0)),
@@ -2781,6 +2844,15 @@ impl LevelView {
                         });
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
+                            if pad.connected {
+                                let lb = match pad.kind {
+                                    ControllerKind::PlayStation => "L1",
+                                    ControllerKind::Nintendo => "L",
+                                    _ => "LB",
+                                };
+                                bumper_badge(ui, lb);
+                                ui.add_space(4.0);
+                            }
                             for (i, label) in ["Display", "Audio", "Controls"].iter().enumerate() {
                                 let sel = self.pause_settings_tab == i;
                                 let text = egui::RichText::new(*label)
@@ -2800,8 +2872,17 @@ impl LevelView {
                                 }
                                 if resp.clicked() {
                                     self.pause_settings_tab = i;
+                                    self.pause_settings_focus = 0;
                                 }
-                                ui.add_space(14.0);
+                                ui.add_space(12.0);
+                            }
+                            if pad.connected {
+                                let rb = match pad.kind {
+                                    ControllerKind::PlayStation => "R1",
+                                    ControllerKind::Nintendo => "R",
+                                    _ => "RB",
+                                };
+                                bumper_badge(ui, rb);
                             }
                         });
                         ui.add_space(12.0);
@@ -2819,75 +2900,111 @@ impl LevelView {
                                 match self.pause_settings_tab {
                                     0 => {
                                         let lang_note = format!("Subtitles, menus, and spoken voices ({}).", settings.language.label());
-                                        pause_setting_row(ui, row_w, "Language", &lang_note, |ui| {
-                                            segmented(
-                                                ui,
-                                                &mut settings.language,
-                                                &[
-                                                    ("EN", Language::English),
-                                                    ("FR", Language::French),
-                                                    ("ES", Language::Spanish),
-                                                    ("IT", Language::Italian),
-                                                    ("DE", Language::German),
-                                                ],
-                                            );
+                                        let langs = [
+                                            ("EN", Language::English),
+                                            ("FR", Language::French),
+                                            ("ES", Language::Spanish),
+                                            ("IT", Language::Italian),
+                                            ("DE", Language::German),
+                                        ];
+                                        let f = nav.slot();
+                                        if let Some(d) = f.cycle_delta() {
+                                            let vals = langs.map(|(_, v)| v);
+                                            cycle_option(&mut settings.language, &vals, d);
+                                        }
+                                        pause_setting_row(ui, row_w, "Language", &lang_note, f, |ui| {
+                                            segmented(ui, &mut settings.language, &langs);
                                         });
-                                        pause_setting_row(ui, row_w, "Fullscreen", "Borderless fullscreen at desktop resolution.", |ui| {
+
+                                        let f = nav.slot();
+                                        if f.toggled() {
+                                            settings.display.fullscreen = !settings.display.fullscreen;
+                                        }
+                                        pause_setting_row(ui, row_w, "Fullscreen", "Borderless fullscreen at desktop resolution.", f, |ui| {
                                             toggle(ui, &mut settings.display.fullscreen);
                                         });
-                                        pause_setting_row(ui, row_w, "Vertical sync", "Match display refresh rate to prevent tearing.", |ui| {
+
+                                        let f = nav.slot();
+                                        if f.toggled() {
+                                            settings.display.vsync = !settings.display.vsync;
+                                        }
+                                        pause_setting_row(ui, row_w, "Vertical sync", "Match display refresh rate to prevent tearing.", f, |ui| {
                                             toggle(ui, &mut settings.display.vsync);
                                         });
-                                        ui.add_enabled_ui(!settings.display.vsync, |ui| {
-                                            pause_setting_row(ui, row_w, "FPS limit", "Frame-rate cap when VSync is off (menus cap at 120).", |ui| {
-                                                segmented(
-                                                    ui,
-                                                    &mut settings.display.fps_cap,
-                                                    &[
-                                                        ("Off", FpsCap::Off),
-                                                        ("60", FpsCap::Fps60),
-                                                        ("120", FpsCap::Fps120),
-                                                        ("144", FpsCap::Fps144),
-                                                        ("240", FpsCap::Fps240),
-                                                    ],
-                                                );
+
+                                        let fps_en = !settings.display.vsync;
+                                        let f = if fps_en { nav.slot() } else { SlotFocus::disabled() };
+                                        let fps_opts = [
+                                            ("Off", FpsCap::Off),
+                                            ("60", FpsCap::Fps60),
+                                            ("120", FpsCap::Fps120),
+                                            ("144", FpsCap::Fps144),
+                                            ("240", FpsCap::Fps240),
+                                        ];
+                                        if let Some(d) = f.cycle_delta() {
+                                            let vals = fps_opts.map(|(_, v)| v);
+                                            cycle_option(&mut settings.display.fps_cap, &vals, d);
+                                        }
+                                        ui.add_enabled_ui(fps_en, |ui| {
+                                            pause_setting_row(ui, row_w, "FPS limit", "Frame-rate cap when VSync is off (menus cap at 120).", f, |ui| {
+                                                segmented(ui, &mut settings.display.fps_cap, &fps_opts);
                                             });
                                         });
-                                        pause_setting_row(ui, row_w, "Field of view", "Gameplay vertical camera FOV (default 65°).", |ui| {
+
+                                        let f = nav.slot();
+                                        if let Some(d) = f.slider_delta() {
+                                            step_f32(&mut settings.display.fov_deg, d * 5.0, 50.0, 105.0);
+                                        }
+                                        pause_setting_row(ui, row_w, "Field of view", "Gameplay vertical camera FOV (default 65°).", f, |ui| {
                                             ui.add(egui::Slider::new(&mut settings.display.fov_deg, 50.0..=105.0).show_value(false));
                                             ui.add_space(6.0);
                                             ui.label(
                                                 egui::RichText::new(format!("{:>3}°", settings.display.fov_deg.round() as i32))
                                                     .font(semibold(13.0))
-                                                    .color(LILAC),
+                                                    .color(if f.highlight { ACCENT } else { LILAC }),
                                             );
                                         });
-                                        pause_setting_row(ui, row_w, "Framerate counter", "Show FPS and frame time in the top-right (F3).", |ui| {
+
+                                        let f = nav.slot();
+                                        if f.toggled() {
+                                            settings.display.show_fps = !settings.display.show_fps;
+                                        }
+                                        pause_setting_row(ui, row_w, "Framerate counter", "Show FPS and frame time in the top-right (F3).", f, |ui| {
                                             toggle(ui, &mut settings.display.show_fps);
                                         });
+
                                         let dlss_note = if dlss_available {
                                             "AI upscaling & DLAA anti-aliasing (Off = 4× MSAA)."
                                         } else {
                                             "Not supported on this GPU (using native 4× MSAA)."
                                         };
-                                        ui.add_enabled_ui(dlss_available && !settings.display.classic_graphics, |ui| {
-                                            pause_setting_row(ui, row_w, "NVIDIA DLSS", dlss_note, |ui| {
-                                                segmented(
-                                                    ui,
-                                                    &mut settings.display.dlss,
-                                                    &[
-                                                        ("Off", DlssMode::Off),
-                                                        ("DLAA", DlssMode::Dlaa),
-                                                        ("Quality", DlssMode::Quality),
-                                                        ("Bal", DlssMode::Balanced),
-                                                        ("Perf", DlssMode::Performance),
-                                                        ("Ultra", DlssMode::UltraPerformance),
-                                                    ],
-                                                );
+                                        let dlss_en = dlss_available && !settings.display.classic_graphics;
+                                        let f = if dlss_en { nav.slot() } else { SlotFocus::disabled() };
+                                        let dlss_opts = [
+                                            ("Off", DlssMode::Off),
+                                            ("DLAA", DlssMode::Dlaa),
+                                            ("Quality", DlssMode::Quality),
+                                            ("Bal", DlssMode::Balanced),
+                                            ("Perf", DlssMode::Performance),
+                                            ("Ultra", DlssMode::UltraPerformance),
+                                        ];
+                                        if let Some(d) = f.cycle_delta() {
+                                            let vals = dlss_opts.map(|(_, v)| v);
+                                            cycle_option(&mut settings.display.dlss, &vals, d);
+                                        }
+                                        ui.add_enabled_ui(dlss_en, |ui| {
+                                            pause_setting_row(ui, row_w, "NVIDIA DLSS", dlss_note, f, |ui| {
+                                                segmented(ui, &mut settings.display.dlss, &dlss_opts);
                                             });
                                         });
+
                                         let dlss_using = dlss_available && !settings.display.classic_graphics && settings.display.dlss.is_enabled();
-                                        ui.add_enabled_ui(!dlss_using, |ui| {
+                                        let rs_en = !dlss_using;
+                                        let f = if rs_en { nav.slot() } else { SlotFocus::disabled() };
+                                        if let Some(d) = f.slider_delta() {
+                                            step_f32(&mut settings.display.render_scale, d * 0.05, 0.50, 1.00);
+                                        }
+                                        ui.add_enabled_ui(rs_en, |ui| {
                                             pause_range_slider_row(
                                                 ui,
                                                 row_w,
@@ -2895,77 +3012,146 @@ impl LevelView {
                                                 "Internal 3D resolution when DLSS is off (lower boosts FPS).",
                                                 &mut settings.display.render_scale,
                                                 0.50..=1.00,
+                                                f,
                                             );
                                         });
-                                        pause_setting_row(ui, row_w, "Interface scale", "Overall size of menus and text.", |ui| {
-                                            let mut size = MENU_SIZES
-                                                .iter()
-                                                .map(|(_, v)| *v)
-                                                .min_by(|a, b| (a - settings.display.ui_scale).abs().total_cmp(&(b - settings.display.ui_scale).abs()))
-                                                .unwrap_or(1.0);
+
+                                        let f = nav.slot();
+                                        let mut size = MENU_SIZES
+                                            .iter()
+                                            .map(|(_, v)| *v)
+                                            .min_by(|a, b| (a - settings.display.ui_scale).abs().total_cmp(&(b - settings.display.ui_scale).abs()))
+                                            .unwrap_or(1.0);
+                                        if let Some(d) = f.cycle_delta() {
+                                            let vals = MENU_SIZES.map(|(_, v)| v);
+                                            if cycle_option(&mut size, &vals, d) {
+                                                settings.display.ui_scale = size;
+                                            }
+                                        }
+                                        pause_setting_row(ui, row_w, "Interface scale", "Overall size of menus and text.", f, |ui| {
                                             if segmented(ui, &mut size, &MENU_SIZES).changed() {
                                                 settings.display.ui_scale = size;
                                             }
                                         });
-                                        pause_setting_row(ui, row_w, "Classic 2003 graphics", "Authentic 2003 visuals (F1 anytime).", |ui| {
+
+                                        let f = nav.slot();
+                                        let mut classic_flipped = false;
+                                        if f.toggled() {
+                                            settings.display.classic_graphics = !settings.display.classic_graphics;
+                                            classic_flipped = true;
+                                        }
+                                        pause_setting_row(ui, row_w, "Classic 2003 graphics", "Authentic 2003 visuals (F1 / D-Pad → anytime).", f, |ui| {
                                             if toggle(ui, &mut settings.display.classic_graphics).changed() {
-                                                self.graphics_toast = Some((settings.display.classic_graphics, Instant::now()));
-                                                log::info!(
-                                                    "{}: graphics toggled via Pause Settings to {}",
-                                                    self.name,
-                                                    if settings.display.classic_graphics { "Classic (2003)" } else { "Remastered" }
-                                                );
+                                                classic_flipped = true;
                                             }
                                         });
-                                        ui.add_enabled_ui(!settings.display.classic_graphics, |ui| {
-                                            pause_setting_row(ui, row_w, "Graphics quality", "Scales AO, reflections, god rays, foliage & shadows.", |ui| {
-                                                let mut q = settings.display.quality;
-                                                if segmented(
-                                                    ui,
-                                                    &mut q,
-                                                    &[
-                                                        ("Low", GraphicsQuality::Low),
-                                                        ("Med", GraphicsQuality::Medium),
-                                                        ("High", GraphicsQuality::High),
-                                                        ("Ultra", GraphicsQuality::Ultra),
-                                                    ],
-                                                )
-                                                .changed()
-                                                {
+                                        if classic_flipped {
+                                            self.graphics_toast = Some((settings.display.classic_graphics, Instant::now()));
+                                            log::info!(
+                                                "{}: graphics toggled via Pause Settings to {}",
+                                                self.name,
+                                                if settings.display.classic_graphics { "Classic (2003)" } else { "Remastered" }
+                                            );
+                                        }
+
+                                        let modern_en = !settings.display.classic_graphics;
+                                        ui.add_enabled_ui(modern_en, |ui| {
+                                            let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
+                                            let q_opts = [
+                                                ("Low", GraphicsQuality::Low),
+                                                ("Med", GraphicsQuality::Medium),
+                                                ("High", GraphicsQuality::High),
+                                                ("Ultra", GraphicsQuality::Ultra),
+                                            ];
+                                            let mut q = settings.display.quality;
+                                            if let Some(d) = f.cycle_delta() {
+                                                let vals = q_opts.map(|(_, v)| v);
+                                                if cycle_option(&mut q, &vals, d) {
+                                                    q.apply_to(&mut settings.display);
+                                                }
+                                            }
+                                            pause_setting_row(ui, row_w, "Graphics quality", "Scales AO, reflections, god rays, foliage & shadows.", f, |ui| {
+                                                if segmented(ui, &mut q, &q_opts).changed() {
                                                     q.apply_to(&mut settings.display);
                                                 }
                                             });
-                                            pause_setting_row(ui, row_w, "Remastered materials", "Refractive water, swaying foliage, cloth, parallax & PBR.", |ui| {
+
+                                            let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
+                                            if f.toggled() {
+                                                settings.display.modern_materials = !settings.display.modern_materials;
+                                            }
+                                            pause_setting_row(ui, row_w, "Remastered materials", "Refractive water, swaying foliage, cloth, parallax & PBR.", f, |ui| {
                                                 toggle(ui, &mut settings.display.modern_materials);
                                             });
-                                            pause_setting_row(ui, row_w, "Character shadows", "Soft dynamic shadows cast by characters.", |ui| {
+
+                                            let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
+                                            if f.toggled() {
+                                                settings.display.character_shadows = !settings.display.character_shadows;
+                                            }
+                                            pause_setting_row(ui, row_w, "Character shadows", "Soft dynamic shadows cast by characters.", f, |ui| {
                                                 toggle(ui, &mut settings.display.character_shadows);
                                             });
-                                            pause_setting_row(ui, row_w, "Dynamic level lighting", "Real-time per-pixel lighting from level lights.", |ui| {
+
+                                            let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
+                                            if f.toggled() {
+                                                settings.display.dynamic_lights = !settings.display.dynamic_lights;
+                                            }
+                                            pause_setting_row(ui, row_w, "Dynamic level lighting", "Real-time per-pixel lighting from level lights.", f, |ui| {
                                                 toggle(ui, &mut settings.display.dynamic_lights);
                                             });
+
                                             if settings.display.dynamic_lights {
-                                                pause_setting_row(ui, row_w, "Light shadows", "Nearby dynamic lights casting shadows.", |ui| {
-                                                    segmented(
-                                                        ui,
-                                                        &mut settings.display.light_shadows,
-                                                        &[("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)],
-                                                    );
+                                                let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
+                                                let ls_opts = [("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)];
+                                                if let Some(d) = f.cycle_delta() {
+                                                    let vals = ls_opts.map(|(_, v)| v);
+                                                    cycle_option(&mut settings.display.light_shadows, &vals, d);
+                                                }
+                                                pause_setting_row(ui, row_w, "Light shadows", "Nearby dynamic lights casting shadows.", f, |ui| {
+                                                    segmented(ui, &mut settings.display.light_shadows, &ls_opts);
                                                 });
                                             }
-                                            pause_setting_row(ui, row_w, "Water ripples", "Gentle ambient ripples on modern water surfaces.", |ui| {
+
+                                            let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
+                                            if f.toggled() {
+                                                settings.display.ambient_ripples = !settings.display.ambient_ripples;
+                                            }
+                                            pause_setting_row(ui, row_w, "Water ripples", "Gentle ambient ripples on modern water surfaces.", f, |ui| {
                                                 toggle(ui, &mut settings.display.ambient_ripples);
                                             });
                                         });
                                     }
                                     1 => {
-                                        pause_setting_row(ui, row_w, "Mute all", "Silence music, voices and sound effects.", |ui| {
+                                        let f = nav.slot();
+                                        if f.toggled() {
+                                            settings.audio.muted = !settings.audio.muted;
+                                        }
+                                        pause_setting_row(ui, row_w, "Mute all", "Silence music, voices and sound effects.", f, |ui| {
                                             toggle(ui, &mut settings.audio.muted);
                                         });
-                                        pause_slider_row(ui, row_w, "Master volume", "Overall loudness.", &mut settings.audio.master);
-                                        pause_slider_row(ui, row_w, "Music & ambiance", "Background music and environment.", &mut settings.audio.music);
-                                        pause_slider_row(ui, row_w, "Sound effects", "Footsteps, punches, jumps and impacts.", &mut settings.audio.sfx);
-                                        pause_slider_row(ui, row_w, "Voices", "Character dialogue and Murfy's tips.", &mut settings.audio.voice);
+                                        let f = nav.slot();
+                                        if let Some(d) = f.slider_delta() {
+                                            step_f32(&mut settings.audio.master, d * 0.05, 0.0, 1.0);
+                                        }
+                                        pause_slider_row(ui, row_w, "Master volume", "Overall loudness.", &mut settings.audio.master, f);
+
+                                        let f = nav.slot();
+                                        if let Some(d) = f.slider_delta() {
+                                            step_f32(&mut settings.audio.music, d * 0.05, 0.0, 1.0);
+                                        }
+                                        pause_slider_row(ui, row_w, "Music & ambiance", "Background music and environment.", &mut settings.audio.music, f);
+
+                                        let f = nav.slot();
+                                        if let Some(d) = f.slider_delta() {
+                                            step_f32(&mut settings.audio.sfx, d * 0.05, 0.0, 1.0);
+                                        }
+                                        pause_slider_row(ui, row_w, "Sound effects", "Footsteps, punches, jumps and impacts.", &mut settings.audio.sfx, f);
+
+                                        let f = nav.slot();
+                                        if let Some(d) = f.slider_delta() {
+                                            step_f32(&mut settings.audio.voice, d * 0.05, 0.0, 1.0);
+                                        }
+                                        pause_slider_row(ui, row_w, "Voices", "Character dialogue and Murfy's tips.", &mut settings.audio.voice, f);
                                     }
                                     _ => {
                                         let detected_kind = controller_name
@@ -2984,6 +3170,10 @@ impl LevelView {
                                             status_pill(ui, "No controller detected — plug in via USB or Bluetooth", LILAC);
                                         }
                                         ui.add_space(8.0);
+                                        let f = nav.slot();
+                                        if let Some(d) = f.slider_delta() {
+                                            step_f32(&mut settings.mouse.sensitivity, d * 0.10, 0.2, 3.0);
+                                        }
                                         pause_range_slider_row(
                                             ui,
                                             row_w,
@@ -2991,13 +3181,26 @@ impl LevelView {
                                             "Orbit camera, Look Mode, and Shock Rocket mouse speed.",
                                             &mut settings.mouse.sensitivity,
                                             0.2..=3.0,
+                                            f,
                                         );
-                                        pause_setting_row(ui, row_w, "Invert mouse Y", "Invert vertical mouse look and Shock Rocket pitch.", |ui| {
+                                        let f = nav.slot();
+                                        if f.toggled() {
+                                            settings.mouse.invert_y = !settings.mouse.invert_y;
+                                        }
+                                        pause_setting_row(ui, row_w, "Invert mouse Y", "Invert vertical mouse look and Shock Rocket pitch.", f, |ui| {
                                             toggle(ui, &mut settings.mouse.invert_y);
                                         });
-                                        pause_setting_row(ui, row_w, "Invert mouse X", "Invert horizontal mouse camera orbit.", |ui| {
+                                        let f = nav.slot();
+                                        if f.toggled() {
+                                            settings.mouse.invert_x = !settings.mouse.invert_x;
+                                        }
+                                        pause_setting_row(ui, row_w, "Invert mouse X", "Invert horizontal mouse camera orbit.", f, |ui| {
                                             toggle(ui, &mut settings.mouse.invert_x);
                                         });
+                                        let f = nav.slot();
+                                        if let Some(d) = f.slider_delta() {
+                                            step_f32(&mut settings.controller.camera_sensitivity, d * 0.10, 0.4, 2.2);
+                                        }
                                         pause_range_slider_row(
                                             ui,
                                             row_w,
@@ -3005,10 +3208,19 @@ impl LevelView {
                                             "Right Stick orbit, Look Mode & Shock Rocket steering.",
                                             &mut settings.controller.camera_sensitivity,
                                             0.4..=2.2,
+                                            f,
                                         );
-                                        pause_setting_row(ui, row_w, "Invert controller Y", "Invert vertical Right Stick pitch.", |ui| {
+                                        let f = nav.slot();
+                                        if f.toggled() {
+                                            settings.controller.invert_y = !settings.controller.invert_y;
+                                        }
+                                        pause_setting_row(ui, row_w, "Invert controller Y", "Invert vertical Right Stick pitch.", f, |ui| {
                                             toggle(ui, &mut settings.controller.invert_y);
                                         });
+                                        let f = nav.slot();
+                                        if let Some(d) = f.slider_delta() {
+                                            step_f32(&mut settings.controller.deadzone, d * 0.02, 0.05, 0.35);
+                                        }
                                         pause_range_slider_row(
                                             ui,
                                             row_w,
@@ -3016,34 +3228,51 @@ impl LevelView {
                                             "Radial deadzone for Left & Right Sticks.",
                                             &mut settings.controller.deadzone,
                                             0.05..=0.35,
+                                            f,
                                         );
-                                        pause_setting_row(ui, row_w, "Controller rumble", "Tactile vibration on hits, punches, landings & boosts.", |ui| {
+                                        let f = nav.slot();
+                                        if f.toggled() {
+                                            settings.controller.rumble = !settings.controller.rumble;
+                                        }
+                                        pause_setting_row(ui, row_w, "Controller rumble", "Tactile vibration on hits, punches, landings & boosts.", f, |ui| {
                                             toggle(ui, &mut settings.controller.rumble);
                                         });
                                         if settings.controller.rumble {
+                                            let f = nav.slot();
+                                            if let Some(d) = f.slider_delta() {
+                                                step_f32(&mut settings.controller.rumble_strength, d * 0.05, 0.0, 1.0);
+                                            }
                                             pause_slider_row(
                                                 ui,
                                                 row_w,
                                                 "Rumble strength",
                                                 "Overall force-feedback motor intensity.",
                                                 &mut settings.controller.rumble_strength,
+                                                f,
                                             );
                                         }
                                         ui.add_space(10.0);
                                         ui.horizontal_wrapped(|ui| {
                                             ui.label(egui::RichText::new("Keyboard Bindings").font(semibold(15.5)).color(MIST));
                                             ui.add_space(8.0);
-                                            if ui.button("WASD").clicked() {
+                                            let f_w = nav.slot();
+                                            nav.horizontal_step(f_w, false, true);
+                                            let r_w = ui.button("WASD");
+                                            if f_w.apply_ring(ui, &r_w) || r_w.clicked() {
                                                 settings.keybinds = KeyBindings::wasd();
                                                 self.rebinding_action = None;
                                             }
-                                            if ui.button("ZQSD (AZERTY)").clicked() {
+                                            let f_a = nav.slot();
+                                            nav.horizontal_step(f_a, true, false);
+                                            let r_a = ui.button("ZQSD (AZERTY)");
+                                            if f_a.apply_ring(ui, &r_a) || r_a.clicked() {
                                                 settings.keybinds = KeyBindings::azerty();
                                                 self.rebinding_action = None;
                                             }
                                         });
                                         ui.add_space(4.0);
                                         for act in BindAction::ALL {
+                                            let f = nav.slot();
                                             let listening = self.rebinding_action == Some(act);
                                             let key_text = if listening {
                                                 "Press a key… (Esc cancel)".to_owned()
@@ -3051,6 +3280,7 @@ impl LevelView {
                                                 format!("{}{}", act.get(&settings.keybinds).label(), act.mouse_note())
                                             };
                                             let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, 34.0));
+                                            f.paint_row_bg(ui, row);
                                             ui.painter().line_segment(
                                                 [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
                                                 egui::Stroke::new(1.0, DUSK.gamma_multiply(0.75)),
@@ -3058,10 +3288,10 @@ impl LevelView {
                                             let split = row.min.x + row.width() * 0.52;
                                             ui.scope_builder(
                                                 egui::UiBuilder::new()
-                                                    .max_rect(egui::Rect::from_min_max(row.min, egui::pos2(split - 8.0, row.max.y)))
+                                                    .max_rect(egui::Rect::from_min_max(row.min + egui::vec2(8.0, 0.0), egui::pos2(split - 8.0, row.max.y)))
                                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                                 |ui| {
-                                                    ui.label(egui::RichText::new(act.label()).font(body(13.5)).color(MIST));
+                                                    ui.label(egui::RichText::new(act.label()).font(body(13.5)).color(if f.highlight { ACCENT } else { MIST }));
                                                 },
                                             );
                                             ui.scope_builder(
@@ -3075,10 +3305,10 @@ impl LevelView {
                                                             .color(if listening { NIGHT } else { ACCENT }),
                                                     )
                                                     .fill(if listening { ACCENT } else { NIGHT_DEEP })
-                                                    .stroke(egui::Stroke::new(1.0, if listening { ACCENT } else { DUSK }))
+                                                    .stroke(egui::Stroke::new(if f.highlight { 2.0 } else { 1.0 }, if listening || f.highlight { ACCENT } else { DUSK }))
                                                     .corner_radius(6.0)
                                                     .min_size(egui::vec2(140.0, 26.0));
-                                                    if ui.add(btn).clicked() {
+                                                    if ui.add(btn).clicked() || f.activate {
                                                         self.rebinding_action = if listening { None } else { Some(act) };
                                                     }
                                                 },
@@ -3114,9 +3344,27 @@ impl LevelView {
                                     }
                                 }
                             });
+                        ui.add_space(8.0);
+                        let hint = if pad.connected {
+                            match pad.kind {
+                                ControllerKind::PlayStation => "L1/R1 Tab · D-Pad ↑↓ Row · ←→ Adjust · Cross Toggle · Circle Back",
+                                ControllerKind::Nintendo => "L/R Tab · D-Pad ↑↓ Row · ←→ Adjust · B Toggle · A Back",
+                                _ => "LB/RB Tab · D-Pad ↑↓ Row · ←→ Adjust · A Toggle · B Back",
+                            }
+                        } else {
+                            "↑↓ Select · ←→ Adjust · Enter Toggle · Esc Back"
+                        };
+                        ui.label(egui::RichText::new(hint).font(body(12.0)).color(LILAC.gamma_multiply(0.8)));
                     });
             });
 
+        self.pause_settings_item_count = nav.count.max(1);
+        if nav.apply_horizontal_jump(&mut self.pause_settings_focus, self.pause_settings_item_count) {
+            ui.ctx().request_repaint();
+        }
+        if self.pause_settings_focus >= self.pause_settings_item_count {
+            self.pause_settings_focus = self.pause_settings_item_count - 1;
+        }
         if go_back {
             self.pause_settings_open = false;
             self.rebinding_action = None;
@@ -3845,18 +4093,26 @@ fn pause_cheat_toggle_row(
     hovered
 }
 
-fn pause_setting_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, control: impl FnOnce(&mut egui::Ui)) {
+fn pause_setting_row(
+    ui: &mut egui::Ui,
+    row_w: f32,
+    label: &str,
+    note: &str,
+    focus: crate::ui::SlotFocus,
+    control: impl FnOnce(&mut egui::Ui),
+) {
     let row_h = 54.0;
     let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
+    focus.paint_row_bg(ui, row);
     let split = row.min.x + row.width() * 0.46;
     ui.painter().line_segment(
         [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
         egui::Stroke::new(1.0, DUSK),
     );
-    let text = egui::Rect::from_min_max(row.min, egui::pos2(split - 14.0, row.max.y));
+    let text = egui::Rect::from_min_max(row.min + egui::vec2(10.0, 0.0), egui::pos2(split - 14.0, row.max.y));
     ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(label).font(semibold(15.0)).color(MIST));
+        ui.label(egui::RichText::new(label).font(semibold(15.0)).color(if focus.highlight { ACCENT } else { MIST }));
         ui.label(egui::RichText::new(note).font(body(12.5)).color(LILAC));
     });
     let ctrl = egui::Rect::from_min_max(egui::pos2(split, row.min.y), row.max);
@@ -3865,8 +4121,8 @@ fn pause_setting_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, con
     ui.add_space(6.0);
 }
 
-fn pause_slider_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, value: &mut f32) {
-    pause_range_slider_row(ui, row_w, label, note, value, 0.0..=1.0);
+fn pause_slider_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, value: &mut f32, focus: crate::ui::SlotFocus) {
+    pause_range_slider_row(ui, row_w, label, note, value, 0.0..=1.0, focus);
 }
 
 fn pause_range_slider_row(
@@ -3876,12 +4132,17 @@ fn pause_range_slider_row(
     note: &str,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
+    focus: crate::ui::SlotFocus,
 ) {
-    pause_setting_row(ui, row_w, label, note, |ui| {
+    pause_setting_row(ui, row_w, label, note, focus, |ui| {
         ui.add(egui::Slider::new(value, range).show_value(false));
         ui.add_space(8.0);
         let pct = (*value * 100.0).round() as i32;
-        ui.label(egui::RichText::new(format!("{pct:>3}%")).font(semibold(13.0)).color(LILAC));
+        ui.label(
+            egui::RichText::new(format!("{pct:>3}%"))
+                .font(semibold(13.0))
+                .color(if focus.highlight { ACCENT } else { LILAC }),
+        );
     });
 }
 

@@ -97,6 +97,24 @@ pub struct Menu {
     hover: usize,
     dot_y: Option<f32>,
     options_tab: usize,
+    /// When on `Page::Home`, whether controller/keyboard focus is on the right hero panel
+    /// (`true`) rather than the left sidebar (`false`).
+    home_right_focused: bool,
+    /// Focused interactive control index inside the `Page::Home` right panel.
+    home_focus: usize,
+    home_item_count: usize,
+    /// Focused interactive row index inside `Page::Play`.
+    play_focus: usize,
+    play_item_count: usize,
+    /// Focused interactive row index inside the active `Page::Options` tab.
+    options_focus: usize,
+    options_item_count: usize,
+    /// Focused card index inside `Page::Extras` (`0..3`).
+    extras_focus: usize,
+    /// Focused button index inside `Page::Quit` (`0` = Quit, `1` = Stay).
+    quit_focus: usize,
+    /// True once controller or keyboard navigation has moved focus (shows crisp focus rings).
+    focus_visible: bool,
     folder_edit: String,
     rework_edit: String,
     browse_rx: Option<(BrowseTarget, Receiver<Option<PathBuf>>)>,
@@ -126,6 +144,16 @@ impl Menu {
             hover: 0,
             dot_y: None,
             options_tab: 0,
+            home_right_focused: false,
+            home_focus: 0,
+            home_item_count: 1,
+            play_focus: 0,
+            play_item_count: 1,
+            options_focus: 0,
+            options_item_count: 1,
+            extras_focus: 0,
+            quit_focus: 0,
+            focus_visible: false,
             folder_edit: settings.game_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             rework_edit: settings.rework().root().display().to_string(),
             browse_rx: None,
@@ -164,6 +192,12 @@ impl Menu {
 
     /// Opens a page by name (CLI option `--page`).
     pub fn open(&mut self, page: &str, data: &Result<GameData, String>, assets: &Arc<Assets>) {
+        self.home_right_focused = false;
+        self.home_focus = 0;
+        self.play_focus = 0;
+        self.options_focus = 0;
+        self.extras_focus = 0;
+        self.quit_focus = 0;
         self.page = match page {
             "play" => Page::Play,
             "extras" => Page::Extras,
@@ -331,43 +365,88 @@ impl Menu {
             ACCENT,
         );
 
-        // Keyboard + controller navigation
-        let (kb_up, kb_down, kb_enter, kb_esc) = ui.input(|i| {
+        // Keyboard + controller navigation (suppress arrow/enter nav while typing in a TextEdit or rebinding)
+        let typing = ui.ctx().egui_wants_keyboard_input() || self.rebinding_action.is_some();
+        let (kb_up, kb_down, kb_left, kb_right, kb_enter, kb_esc, mouse_moved) = ui.input(|i| {
             (
-                i.key_pressed(Key::ArrowUp),
-                i.key_pressed(Key::ArrowDown),
-                i.key_pressed(Key::Enter),
+                !typing && i.key_pressed(Key::ArrowUp),
+                !typing && i.key_pressed(Key::ArrowDown),
+                !typing && i.key_pressed(Key::ArrowLeft),
+                !typing && i.key_pressed(Key::ArrowRight),
+                !typing && i.key_pressed(Key::Enter),
                 i.key_pressed(Key::Escape),
+                i.pointer.delta().length_sq() > 9.0,
             )
         });
-        let up = kb_up || pad.nav_up;
-        let down = kb_down || pad.nav_down;
-        let enter = kb_enter || pad.south_pressed;
-        let esc = kb_esc || pad.east_pressed;
+        let up = kb_up || (!self.rebinding_action.is_some() && pad.nav_up);
+        let down = kb_down || (!self.rebinding_action.is_some() && pad.nav_down);
+        let nav_left = kb_left || (!self.rebinding_action.is_some() && pad.nav_left);
+        let nav_right = kb_right || (!self.rebinding_action.is_some() && pad.nav_right);
+        let enter = kb_enter || (!self.rebinding_action.is_some() && pad.south_pressed);
+        let esc = kb_esc || (!self.rebinding_action.is_some() && pad.east_pressed);
+        if up || down || nav_left || nav_right || pad.l1_pressed || pad.r1_pressed || pad.south_pressed {
+            self.focus_visible = true;
+        } else if mouse_moved && !pad.active_this_frame {
+            self.focus_visible = false;
+        }
         if pad.connected {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
         }
-        if esc && self.page != Page::Home {
+        let mut back_consumed = false;
+        if esc {
             if self.rebinding_action.is_some() {
                 self.rebinding_action = None;
-            } else {
+                back_consumed = true;
+            } else if self.page == Page::Home && self.home_right_focused {
+                self.home_right_focused = false;
+                back_consumed = true;
+            } else if self.page == Page::Play && (self.confirm_delete_slot.is_some() || self.confirm_overwrite_slot.is_some()) {
+                self.confirm_delete_slot = None;
+                self.confirm_overwrite_slot = None;
+                back_consumed = true;
+            } else if self.page == Page::Play && self.expanded_world.is_some() {
+                self.expanded_world = None;
+                back_consumed = true;
+            } else if self.page != Page::Home {
                 self.page = match self.page {
                     Page::Levels | Page::Textures | Page::Fonts => Page::Extras,
                     _ => Page::Home,
                 };
+                self.home_right_focused = false;
+                back_consumed = true;
             }
         }
         let nav_open = self.page != Page::Home && !self.page.is_full_screen();
         let mut clicked = None;
-        if self.page == Page::Home {
-            if down {
-                self.hover = (self.hover + 1) % ENTRIES.len();
-            }
-            if up {
-                self.hover = (self.hover + ENTRIES.len() - 1) % ENTRIES.len();
-            }
-            if enter {
-                clicked = Some(self.hover);
+        let mut page_nav = PageNav {
+            up: false,
+            down: false,
+            left: false,
+            right: false,
+            activate: false,
+            show_focus: self.focus_visible || pad.connected,
+        };
+        if !back_consumed {
+            if self.page == Page::Home && !self.home_right_focused {
+                if down {
+                    self.hover = (self.hover + 1) % ENTRIES.len();
+                }
+                if up {
+                    self.hover = (self.hover + ENTRIES.len() - 1) % ENTRIES.len();
+                }
+                if nav_right {
+                    self.home_right_focused = true;
+                    self.home_focus = 0;
+                    self.focus_visible = true;
+                } else if enter {
+                    clicked = Some(self.hover);
+                }
+            } else {
+                page_nav.up = up;
+                page_nav.down = down;
+                page_nav.left = nav_left;
+                page_nav.right = nav_right;
+                page_nav.activate = enter;
             }
         }
 
@@ -426,7 +505,7 @@ impl Menu {
             let active = if nav_open {
                 self.page.owner_entry() == Some(*page)
             } else {
-                i == self.hover
+                !self.home_right_focused && i == self.hover
             };
             painter.text(
                 pos,
@@ -438,10 +517,18 @@ impl Menu {
         }
         if let (Some(i), false) = (mouse_hover, nav_open) {
             self.hover = i;
+            if mouse_moved {
+                self.home_right_focused = false;
+            }
         }
         if let Some(i) = clicked {
             let page = ENTRIES[i].1;
             self.hover = i;
+            self.home_right_focused = false;
+            self.options_focus = 0;
+            self.play_focus = 0;
+            self.extras_focus = 0;
+            self.quit_focus = 0;
             self.page = if self.page == page { Page::Home } else { page };
         }
         let dot_index = if nav_open {
@@ -460,7 +547,8 @@ impl Menu {
             ui.ctx().request_repaint();
         }
         let t = ui.input(|i| i.time) as f32;
-        glow_dot(&painter, Pos2::new(left + 11.0, *y), 7.5, 1.0 + 0.12 * (t * 2.4).sin());
+        let dot_alpha: f32 = if self.page == Page::Home && self.home_right_focused { 0.35 } else { 1.0 };
+        glow_dot(&painter, Pos2::new(left + 11.0, *y), 7.5 * dot_alpha.max(0.75), (1.0 + 0.12 * (t * 2.4).sin()) * dot_alpha);
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
 
         // Right content column: starts cleanly below the header, with generous horizontal room
@@ -471,17 +559,19 @@ impl Menu {
         );
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| match self.page {
-            Page::Home => self.home_page(ui, settings, data, saves, &mut actions),
-            Page::Play => self.play_page(ui, data, saves, &mut actions),
-            Page::Extras => self.extras_page(ui, data, assets),
+            Page::Home => self.home_page(ui, settings, data, saves, page_nav, &mut actions),
+            Page::Play => self.play_page(ui, data, saves, pad, page_nav, &mut actions),
+            Page::Extras => self.extras_page(ui, data, assets, page_nav),
             Page::Fonts => self.fonts_page(ui, assets),
             Page::Options => {
                 if self.rebinding_action.is_none() {
-                    if pad.l1_pressed || pad.nav_left {
+                    if pad.l1_pressed {
                         self.options_tab = (self.options_tab + 3) % 4;
+                        self.options_focus = 0;
                     }
-                    if pad.r1_pressed || pad.nav_right {
+                    if pad.r1_pressed {
                         self.options_tab = (self.options_tab + 1) % 4;
+                        self.options_focus = 0;
                     }
                 } else if let Some(captured) = ui.input(BindKey::capture_from_egui) {
                     if let Some(act) = self.rebinding_action.take() {
@@ -489,11 +579,15 @@ impl Menu {
                         actions.push(Action::SettingsChanged);
                     }
                 }
-                if let Some(a) = self.options(ui, settings, data, dlss_available, pad.kind, controller_name) {
+                if let Some(a) = self.options(ui, settings, data, dlss_available, pad, page_nav, controller_name) {
                     actions.push(a);
                 }
             }
             Page::Quit => {
+                if page_nav.left || page_nav.right || page_nav.up || page_nav.down {
+                    self.quit_focus = 1 - self.quit_focus;
+                }
+                let show_f = page_nav.show_focus;
                 ui.add_space(76.0);
                 egui::Frame::NONE
                     .fill(DUSK.gamma_multiply(0.85))
@@ -507,14 +601,28 @@ impl Menu {
                         ui.label(egui::RichText::new("Your settings and campaign progress are saved automatically.").font(body(15.0)).color(LILAC));
                         ui.add_space(18.0);
                         ui.horizontal(|ui| {
-                            if ui
-                                .add(egui::Button::new(egui::RichText::new("Quit to Desktop").color(NIGHT).font(semibold(15.5))).fill(BERRY))
-                                .clicked()
-                                || enter
-                            {
+                            let f_quit = show_f && self.quit_focus == 0;
+                            let f_stay = show_f && self.quit_focus == 1;
+                            let q_resp = ui.add(
+                                egui::Button::new(egui::RichText::new("Quit to Desktop").color(NIGHT).font(semibold(15.5)))
+                                    .fill(BERRY)
+                                    .stroke(if f_quit { egui::Stroke::new(2.5, MIST) } else { egui::Stroke::NONE }),
+                            );
+                            if q_resp.hovered() {
+                                self.quit_focus = 0;
+                            }
+                            if q_resp.clicked() || (page_nav.activate && self.quit_focus == 0) {
                                 actions.push(Action::Quit);
                             }
-                            if ui.button("Stay").clicked() {
+                            let s_resp = ui.add(
+                                egui::Button::new(egui::RichText::new("Stay").color(MIST).font(semibold(15.0)))
+                                    .fill(if f_stay { DUSK_HI } else { DUSK })
+                                    .stroke(if f_stay { egui::Stroke::new(2.5, ACCENT) } else { egui::Stroke::NONE }),
+                            );
+                            if s_resp.hovered() {
+                                self.quit_focus = 1;
+                            }
+                            if s_resp.clicked() || (page_nav.activate && self.quit_focus == 1) {
                                 self.page = Page::Home;
                             }
                         });
@@ -523,15 +631,32 @@ impl Menu {
             Page::Levels | Page::Textures => {}
         });
 
-        // Clean footer: subtle navigation hint on left, GitHub link + version + interactive update status on right
+        // Clean footer: context-aware navigation hint on left, GitHub link + version + interactive update status on right
         let nav_hint = if pad.connected {
-            match pad.kind {
-                ControllerKind::PlayStation => "D-Pad / Stick Navigate · Cross Select · Circle Back",
-                ControllerKind::Nintendo => "D-Pad / Stick Navigate · B Select · A Back",
-                _ => "D-Pad / Stick Navigate · A Select · B Back",
+            let ps = pad.kind == ControllerKind::PlayStation;
+            let nin = pad.kind == ControllerKind::Nintendo;
+            let (confirm, back, bumpers) = if ps {
+                ("Cross", "Circle", "L1/R1")
+            } else if nin {
+                ("B", "A", "L/R")
+            } else {
+                ("A", "B", "LB/RB")
+            };
+            match self.page {
+                Page::Home if !self.home_right_focused => {
+                    format!("D-Pad ↑↓ Menu · → Quick Actions · {confirm} Open")
+                }
+                Page::Home => format!("D-Pad ↑↓ Select · {confirm} Confirm · ← / {back} Menu"),
+                Page::Options => format!("{bumpers} Tab · D-Pad ↑↓ Row · ←→ Adjust · {confirm} Toggle · {back} Back"),
+                Page::Play => format!("{bumpers} Save Slot · D-Pad ↑↓ Select · → Expand · {confirm} Play · {back} Back"),
+                _ => format!("D-Pad / Stick Navigate · {confirm} Select · {back} Back"),
             }
         } else {
-            "↑↓ Navigate · Enter Select · Esc Back"
+            match self.page {
+                Page::Home => "↑↓ Menu · → Right Panel · Enter Select · Esc Back".to_owned(),
+                Page::Options => "↑↓ Row · ←→ Adjust · Enter Toggle · Esc Back".to_owned(),
+                _ => "↑↓ Navigate · Enter Select · Esc Back".to_owned(),
+            }
         };
         painter.text(
             Pos2::new(left, screen.max.y - 26.0),
@@ -687,6 +812,7 @@ impl Menu {
         ui: &mut egui::Ui,
         settings: &mut Settings,
         panel_w: f32,
+        nav: &mut RowNav,
         actions: &mut Vec<Action>,
     ) {
         let mut start_download: Option<updater::UpdateInfo> = None;
@@ -731,22 +857,31 @@ impl Menu {
                         ui.label(egui::RichText::new(desc).font(body(13.5)).color(LILAC));
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
+                            let f_upd = nav.slot();
                             if let Some(asset) = &info.asset {
                                 let label = if asset.size > 0 {
                                     format!("Update & Restart ({})", updater::format_bytes(asset.size))
                                 } else {
                                     "Update & Restart".to_owned()
                                 };
-                                if primary_button(ui, &label).clicked() {
+                                let resp = primary_button(ui, &label);
+                                if f_upd.apply_ring(ui, &resp) || resp.clicked() {
                                     start_download = Some(info.clone());
                                 }
-                            } else if primary_button(ui, "Check Again").clicked() {
-                                retry_check = true;
+                            } else {
+                                let resp = primary_button(ui, "Check Again");
+                                if f_upd.apply_ring(ui, &resp) || resp.clicked() {
+                                    retry_check = true;
+                                }
                             }
-                            if ui.button("Release Notes").clicked() {
+                            let f_rn = nav.slot();
+                            let rn_resp = ui.button("Release Notes");
+                            if f_rn.apply_ring(ui, &rn_resp) || rn_resp.clicked() {
                                 open_url = Some(info.html_url.clone());
                             }
-                            if ui.button("Dismiss").clicked() {
+                            let f_dis = nav.slot();
+                            let dis_resp = ui.button("Dismiss");
+                            if f_dis.apply_ring(ui, &dis_resp) || dis_resp.clicked() {
                                 dismiss = true;
                             }
                         });
@@ -759,14 +894,24 @@ impl Menu {
                             );
                         }
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        let f_auto = nav.slot();
+                        if f_auto.activate {
+                            auto_before = !auto_before;
+                        }
+                        let auto_row = ui.horizontal(|ui| {
                             toggle(ui, &mut auto_before);
                             ui.label(
                                 egui::RichText::new("Update automatically on startup for future releases")
                                     .font(body(13.0))
-                                    .color(LILAC),
+                                    .color(if f_auto.highlight { ACCENT } else { LILAC }),
                             );
                         });
+                        if f_auto.highlight {
+                            paint_focus_ring(ui, auto_row.response.rect.expand2(Vec2::new(4.0, 2.0)), 6.0);
+                        }
+                        if f_auto.should_scroll {
+                            ui.scroll_to_rect(auto_row.response.rect.expand(14.0), None);
+                        }
                     });
                 ui.add_space(12.0);
             }
@@ -802,7 +947,9 @@ impl Menu {
                         let fill = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac.max(0.02), bar_rect.height()));
                         ui.painter().rect_filled(fill, 4.0, ACCENT);
                         ui.add_space(10.0);
-                        if ui.button("Cancel").clicked() {
+                        let f_can = nav.slot();
+                        let c_resp = ui.button("Cancel");
+                        if f_can.apply_ring(ui, &c_resp) || c_resp.clicked() {
                             cancel_download = true;
                         }
                     });
@@ -848,16 +995,17 @@ impl Menu {
                         );
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(egui::RichText::new("Restart Now").color(NIGHT).font(semibold(15.5)))
-                                        .fill(EMERALD),
-                                )
-                                .clicked()
-                            {
+                            let f_res = nav.slot();
+                            let r_resp = ui.add(
+                                egui::Button::new(egui::RichText::new("Restart Now").color(NIGHT).font(semibold(15.5)))
+                                    .fill(EMERALD),
+                            );
+                            if f_res.apply_ring(ui, &r_resp) || r_resp.clicked() {
                                 restart_path = Some(exe_path.clone());
                             }
-                            if ui.button("Later").clicked() {
+                            let f_lat = nav.slot();
+                            let l_resp = ui.button("Later");
+                            if f_lat.apply_ring(ui, &l_resp) || l_resp.clicked() {
                                 dismiss = true;
                             }
                         });
@@ -877,21 +1025,27 @@ impl Menu {
                         ui.label(egui::RichText::new(message).font(body(13.5)).color(LILAC));
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button("Retry").clicked() {
+                            let f_ret = nav.slot();
+                            let r_resp = ui.button("Retry");
+                            if f_ret.apply_ring(ui, &r_resp) || r_resp.clicked() {
                                 if let Some(info) = retry_info {
                                     start_download = Some(info.clone());
                                 } else {
                                     retry_check = true;
                                 }
                             }
-                            if ui.button("Open GitHub Releases").clicked() {
+                            let f_gh = nav.slot();
+                            let gh_resp = ui.button("Open GitHub Releases");
+                            if f_gh.apply_ring(ui, &gh_resp) || gh_resp.clicked() {
                                 let url = retry_info
                                     .as_ref()
                                     .map(|i| i.html_url.clone())
                                     .unwrap_or_else(|| updater::RELEASES_PAGE_URL.to_owned());
                                 open_url = Some(url);
                             }
-                            if ui.button("Dismiss").clicked() {
+                            let f_dis = nav.slot();
+                            let d_resp = ui.button("Dismiss");
+                            if f_dis.apply_ring(ui, &d_resp) || d_resp.clicked() {
                                 dismiss = true;
                             }
                         });
@@ -948,8 +1102,38 @@ impl Menu {
         settings: &mut Settings,
         data: &Result<GameData, String>,
         saves: &SaveBank,
+        page_nav: PageNav,
         actions: &mut Vec<Action>,
     ) {
+        let count = self.home_item_count.max(1);
+        if self.home_focus >= count {
+            self.home_focus = count - 1;
+        }
+        let mut moved = false;
+        if self.home_right_focused {
+            if page_nav.left {
+                if self.home_focus == 0 {
+                    self.home_right_focused = false;
+                } else {
+                    self.home_focus -= 1;
+                    moved = true;
+                }
+            } else if page_nav.right || page_nav.down {
+                self.home_focus = (self.home_focus + 1) % count;
+                moved = true;
+            } else if page_nav.up {
+                self.home_focus = (self.home_focus + count - 1) % count;
+                moved = true;
+            }
+        }
+        let mut nav = RowNav::new(
+            self.home_focus,
+            self.home_right_focused && page_nav.show_focus,
+            moved,
+            self.home_right_focused && page_nav.left,
+            self.home_right_focused && page_nav.right,
+            self.home_right_focused && page_nav.activate,
+        );
         let panel_w = ui.max_rect().width().min(720.0);
         egui::ScrollArea::vertical()
             .id_salt("home_page_scroll")
@@ -958,11 +1142,16 @@ impl Menu {
                 let inner_w = (panel_w - 8.0).max(280.0);
                 ui.set_max_width(inner_w);
                 ui.add_space(4.0);
-                self.update_banner(ui, settings, inner_w, actions);
-                self.home_page_body(ui, settings, data, saves, inner_w, actions);
+                self.update_banner(ui, settings, inner_w, &mut nav, actions);
+                self.home_page_body(ui, settings, data, saves, inner_w, &mut nav, actions);
             });
+        self.home_item_count = nav.count.max(1);
+        if self.home_focus >= self.home_item_count {
+            self.home_focus = self.home_item_count - 1;
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn home_page_body(
         &mut self,
         ui: &mut egui::Ui,
@@ -970,6 +1159,7 @@ impl Menu {
         data: &Result<GameData, String>,
         saves: &SaveBank,
         panel_w: f32,
+        nav: &mut RowNav,
         actions: &mut Vec<Action>,
     ) {
 
@@ -979,9 +1169,14 @@ impl Menu {
                 ui.add_space(12.0);
 
                 // Primary hero card: Continue Adventure or Start New Campaign
+                let card_stroke = if self.home_right_focused && nav.show_focus() {
+                    egui::Stroke::new(2.0, ACCENT.gamma_multiply(0.90))
+                } else {
+                    egui::Stroke::new(1.5, ACCENT.gamma_multiply(0.45))
+                };
                 egui::Frame::NONE
                     .fill(DUSK.gamma_multiply(0.92))
-                    .stroke(egui::Stroke::new(1.5, ACCENT.gamma_multiply(0.45)))
+                    .stroke(card_stroke)
                     .corner_radius(14.0)
                     .inner_margin(egui::Margin::symmetric(24, 22))
                     .show(ui, |ui| {
@@ -1033,13 +1228,16 @@ impl Menu {
                             );
                             ui.add_space(16.0);
                             ui.horizontal_wrapped(|ui| {
-                                if primary_button(ui, "Continue Campaign").clicked() {
+                                let f_cont = nav.slot();
+                                let cont_resp = primary_button(ui, "Continue Campaign");
+                                if f_cont.apply_ring(ui, &cont_resp) || cont_resp.clicked() {
                                     actions.push(Action::ContinueCampaign { slot });
                                 }
                                 if let Some(qs) = saves.quicksave.as_ref() {
+                                    let f_qs = nav.slot();
                                     let qs_accent = egui::Color32::from_rgb(132, 228, 255);
                                     let qs_label = format!("Load Last Quicksave · {}", qs.stage_title());
-                                    if ui
+                                    let qs_resp = ui
                                         .add(
                                             egui::Button::new(
                                                 egui::RichText::new(qs_label).font(semibold(15.5)).color(qs_accent),
@@ -1053,13 +1251,16 @@ impl Menu {
                                             "Resume exact spot in {} · Saved {}",
                                             qs.world_and_stage(),
                                             qs.time_label()
-                                        ))
-                                        .clicked()
-                                    {
+                                        ));
+                                    if f_qs.apply_ring(ui, &qs_resp) || qs_resp.clicked() {
                                         actions.push(Action::LoadQuicksave);
                                     }
                                 }
-                                if ui.button("Save Slots & Chapters").clicked() {
+                                let f_slots = nav.slot();
+                                let slots_resp = ui.button("Save Slots & Chapters");
+                                if f_slots.apply_ring(ui, &slots_resp) || slots_resp.clicked() {
+                                    self.home_right_focused = false;
+                                    self.play_focus = 0;
                                     self.page = Page::Play;
                                 }
                             });
@@ -1089,28 +1290,33 @@ impl Menu {
                             );
                             ui.add_space(16.0);
                             ui.horizontal_wrapped(|ui| {
-                                if primary_button(ui, "Start New Campaign").clicked() {
+                                let f_new = nav.slot();
+                                let new_resp = primary_button(ui, "Start New Campaign");
+                                if f_new.apply_ring(ui, &new_resp) || new_resp.clicked() {
                                     actions.push(Action::NewCampaign { slot: saves.active_slot });
                                 }
                                 if let Some(qs) = saves.quicksave.as_ref() {
+                                    let f_qs = nav.slot();
                                     let qs_accent = egui::Color32::from_rgb(132, 228, 255);
                                     let qs_label = format!("Load Last Quicksave · {}", qs.stage_title());
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(qs_label).font(semibold(15.5)).color(qs_accent),
-                                            )
-                                            .fill(NIGHT_DEEP)
-                                            .stroke(egui::Stroke::new(1.4, qs_accent.gamma_multiply(0.75)))
-                                            .corner_radius(8.0)
-                                            .min_size(egui::vec2(0.0, 38.0)),
+                                    let qs_resp = ui.add(
+                                        egui::Button::new(
+                                            egui::RichText::new(qs_label).font(semibold(15.5)).color(qs_accent),
                                         )
-                                        .clicked()
-                                    {
+                                        .fill(NIGHT_DEEP)
+                                        .stroke(egui::Stroke::new(1.4, qs_accent.gamma_multiply(0.75)))
+                                        .corner_radius(8.0)
+                                        .min_size(egui::vec2(0.0, 38.0)),
+                                    );
+                                    if f_qs.apply_ring(ui, &qs_resp) || qs_resp.clicked() {
                                         actions.push(Action::LoadQuicksave);
                                     }
                                 }
-                                if ui.button("Choose Save Slot").clicked() {
+                                let f_slots = nav.slot();
+                                let slots_resp = ui.button("Choose Save Slot");
+                                if f_slots.apply_ring(ui, &slots_resp) || slots_resp.clicked() {
+                                    self.home_right_focused = false;
+                                    self.play_focus = 0;
                                     self.page = Page::Play;
                                 }
                             });
@@ -1141,8 +1347,8 @@ impl Menu {
                         ui.set_width((panel_w - 36.0).max(260.0));
                         ui.spacing_mut().item_spacing.y = 6.0;
                         for (key, desc) in [
-                            ("F1", "Switch between Remastered and Classic 2003 graphics anytime in-game"),
-                            ("F2", "Open Photo Mode with free camera, Depth of Field, and custom sun angle"),
+                            ("F1 / D-Pad →", "Switch between Remastered and Classic 2003 graphics anytime in-game"),
+                            ("F2 / Select", "Open Photo Mode with free camera, Depth of Field, and custom sun angle"),
                             ("F5 / F9", "Quicksave & Quickload your exact spot while grounded on foot"),
                             ("Esc / Start", "Pause menu with live Settings, Controls, and Cheats"),
                         ] {
@@ -1188,29 +1394,34 @@ impl Menu {
                         ui.add_space(16.0);
                         ui.horizontal_wrapped(|ui| {
                             let picking = self.browse_rx.is_some();
-                            if ui
-                                .add_enabled(
-                                    !picking,
-                                    egui::Button::new(
-                                        egui::RichText::new(if picking { "Waiting for dialog…" } else { "Browse for Game Folder…" })
-                                            .color(NIGHT)
-                                            .font(semibold(15.5)),
-                                    )
-                                    .fill(ACCENT),
+                            let f_br = nav.slot();
+                            let br_resp = ui.add_enabled(
+                                !picking,
+                                egui::Button::new(
+                                    egui::RichText::new(if picking { "Waiting for dialog…" } else { "Browse for Game Folder…" })
+                                        .color(NIGHT)
+                                        .font(semibold(15.5)),
                                 )
-                                .clicked()
-                            {
+                                .fill(ACCENT),
+                            );
+                            if (f_br.apply_ring(ui, &br_resp) && !picking) || br_resp.clicked() {
                                 self.start_folder_browse(BrowseTarget::GameFolder, "Select your Rayman 3 installation folder", None);
                             }
-                            if ui.button("Auto-Detect").clicked() {
+                            let f_ad = nav.slot();
+                            let ad_resp = ui.button("Auto-Detect");
+                            if f_ad.apply_ring(ui, &ad_resp) || ad_resp.clicked() {
                                 if let Some(found) = r3_data::install::guess() {
                                     self.folder_edit = found.display().to_string();
                                     settings.game_dir = Some(found);
                                 }
                                 actions.push(Action::ReloadData);
                             }
-                            if ui.button("Folder Settings").clicked() {
+                            let f_fs = nav.slot();
+                            let fs_resp = ui.button("Folder Settings");
+                            if f_fs.apply_ring(ui, &fs_resp) || fs_resp.clicked() {
+                                self.home_right_focused = false;
                                 self.options_tab = 3;
+                                self.options_focus = 0;
                                 self.page = Page::Options;
                             }
                         });
@@ -1219,7 +1430,13 @@ impl Menu {
         }
     }
 
-    fn extras_page(&mut self, ui: &mut egui::Ui, data: &Result<GameData, String>, assets: &Arc<Assets>) {
+    fn extras_page(&mut self, ui: &mut egui::Ui, data: &Result<GameData, String>, assets: &Arc<Assets>, page_nav: PageNav) {
+        if page_nav.down {
+            self.extras_focus = (self.extras_focus + 1) % 3;
+        }
+        if page_nav.up {
+            self.extras_focus = (self.extras_focus + 2) % 3;
+        }
         let panel_w = ui.max_rect().width().min(760.0);
         ui.set_max_width(panel_w);
         ui.add_space(4.0);
@@ -1256,10 +1473,11 @@ impl Menu {
             ),
         ];
 
-        for (title, desc, btn, enabled, dest) in cards {
+        for (idx, (title, desc, btn, enabled, dest)) in cards.into_iter().enumerate() {
+            let focused = page_nav.show_focus && self.extras_focus == idx;
             egui::Frame::NONE
-                .fill(DUSK.gamma_multiply(0.9))
-                .stroke(egui::Stroke::new(1.0, DUSK_HI))
+                .fill(if focused { DUSK_HI.gamma_multiply(0.92) } else { DUSK.gamma_multiply(0.9) })
+                .stroke(egui::Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { ACCENT } else { DUSK_HI }))
                 .corner_radius(12.0)
                 .inner_margin(egui::Margin::symmetric(20, 16))
                 .show(ui, |ui| {
@@ -1280,9 +1498,13 @@ impl Menu {
                                         .color(if enabled { NIGHT } else { LILAC }),
                                 )
                                 .fill(if enabled { ACCENT } else { NIGHT_DEEP })
+                                .stroke(if focused && enabled { egui::Stroke::new(2.0, MIST) } else { egui::Stroke::NONE })
                                 .min_size(egui::vec2(126.0, 34.0)),
                             );
-                            if resp.clicked() {
+                            if resp.hovered() {
+                                self.extras_focus = idx;
+                            }
+                            if resp.clicked() || (page_nav.activate && self.extras_focus == idx && enabled) {
                                 if let Ok(d) = data {
                                     match dest {
                                         Page::Textures => {
@@ -1364,13 +1586,15 @@ impl Menu {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn options(
         &mut self,
         ui: &mut egui::Ui,
         settings: &mut Settings,
         data: &Result<GameData, String>,
         dlss_available: bool,
-        pad_kind: ControllerKind,
+        pad: GamepadFrame,
+        page_nav: PageNav,
         controller_name: Option<&str>,
     ) -> Option<Action> {
         let mut action = None;
@@ -1378,7 +1602,41 @@ impl Menu {
         ui.set_max_width(panel_w);
         ui.add_space(4.0);
 
+        let pad_kind = pad.kind;
+        let count = self.options_item_count.max(1);
+        if self.options_focus >= count {
+            self.options_focus = count - 1;
+        }
+        let mut moved = false;
+        if self.rebinding_action.is_none() {
+            if page_nav.down {
+                self.options_focus = (self.options_focus + 1) % count;
+                moved = true;
+            }
+            if page_nav.up {
+                self.options_focus = (self.options_focus + count - 1) % count;
+                moved = true;
+            }
+        }
+        let mut nav = RowNav::new(
+            self.options_focus,
+            page_nav.show_focus && self.rebinding_action.is_none(),
+            moved,
+            self.rebinding_action.is_none() && page_nav.left,
+            self.rebinding_action.is_none() && page_nav.right,
+            self.rebinding_action.is_none() && page_nav.activate,
+        );
+
         ui.horizontal(|ui| {
+            if pad.connected {
+                let lb = match pad_kind {
+                    ControllerKind::PlayStation => "L1",
+                    ControllerKind::Nintendo => "L",
+                    _ => "LB",
+                };
+                bumper_badge(ui, lb);
+                ui.add_space(6.0);
+            }
             for (i, name) in ["Display", "Audio", "Controls", "Data & Updates"].iter().enumerate() {
                 let sel = self.options_tab == i;
                 let text = egui::RichText::new(*name).font(display(28.0)).color(if sel { MIST } else { LILAC });
@@ -1393,8 +1651,17 @@ impl Menu {
                 }
                 if resp.clicked() {
                     self.options_tab = i;
+                    self.options_focus = 0;
                 }
-                ui.add_space(14.0);
+                ui.add_space(12.0);
+            }
+            if pad.connected {
+                let rb = match pad_kind {
+                    ControllerKind::PlayStation => "R1",
+                    ControllerKind::Nintendo => "R",
+                    _ => "RB",
+                };
+                bumper_badge(ui, rb);
             }
         });
         ui.add_space(14.0);
@@ -1409,47 +1676,69 @@ impl Menu {
                         let row_w = (panel_w - 16.0).max(320.0);
                         ui.set_width(row_w);
                         let lang_note = format!("Subtitles, menus, and spoken voices ({}).", settings.language.label());
-                        setting(ui, row_w, "Language", &lang_note, |ui| {
-                            segmented(
-                                ui,
-                                &mut settings.language,
-                                &[
-                                    ("EN", crate::settings::Language::English),
-                                    ("FR", crate::settings::Language::French),
-                                    ("ES", crate::settings::Language::Spanish),
-                                    ("IT", crate::settings::Language::Italian),
-                                    ("DE", crate::settings::Language::German),
-                                ],
-                            );
+                        let f = nav.slot();
+                        let langs = [
+                            ("EN", crate::settings::Language::English),
+                            ("FR", crate::settings::Language::French),
+                            ("ES", crate::settings::Language::Spanish),
+                            ("IT", crate::settings::Language::Italian),
+                            ("DE", crate::settings::Language::German),
+                        ];
+                        if let Some(d) = f.cycle_delta() {
+                            let vals = langs.map(|(_, v)| v);
+                            cycle_option(&mut settings.language, &vals, d);
+                        }
+                        setting_row(ui, row_w, "Language", &lang_note, f, |ui| {
+                            segmented(ui, &mut settings.language, &langs);
                         });
-                        setting(ui, row_w, "Fullscreen", "Borderless fullscreen at your desktop resolution.", |ui| {
+
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.display.fullscreen = !settings.display.fullscreen;
+                        }
+                        setting_row(ui, row_w, "Fullscreen", "Borderless fullscreen at your desktop resolution.", f, |ui| {
                             toggle(ui, &mut settings.display.fullscreen);
                         });
-                        setting(ui, row_w, "Vertical sync", "Match frame rate to your display to prevent tearing.", |ui| {
+
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.display.vsync = !settings.display.vsync;
+                        }
+                        setting_row(ui, row_w, "Vertical sync", "Match frame rate to your display to prevent tearing.", f, |ui| {
                             toggle(ui, &mut settings.display.vsync);
                         });
-                        ui.add_enabled_ui(!settings.display.vsync, |ui| {
-                            setting(
+
+                        let fps_enabled = !settings.display.vsync;
+                        let f = if fps_enabled { nav.slot() } else { SlotFocus::disabled() };
+                        let fps_opts = [
+                            ("Off", FpsCap::Off),
+                            ("60", FpsCap::Fps60),
+                            ("120", FpsCap::Fps120),
+                            ("144", FpsCap::Fps144),
+                            ("240", FpsCap::Fps240),
+                        ];
+                        if let Some(d) = f.cycle_delta() {
+                            let vals = fps_opts.map(|(_, v)| v);
+                            cycle_option(&mut settings.display.fps_cap, &vals, d);
+                        }
+                        ui.add_enabled_ui(fps_enabled, |ui| {
+                            setting_row(
                                 ui,
                                 row_w,
                                 "FPS limit",
                                 "Frame-rate cap when VSync is off (Main Menu caps at 120).",
+                                f,
                                 |ui| {
-                                    segmented(
-                                        ui,
-                                        &mut settings.display.fps_cap,
-                                        &[
-                                            ("Off", FpsCap::Off),
-                                            ("60", FpsCap::Fps60),
-                                            ("120", FpsCap::Fps120),
-                                            ("144", FpsCap::Fps144),
-                                            ("240", FpsCap::Fps240),
-                                        ],
-                                    );
+                                    segmented(ui, &mut settings.display.fps_cap, &fps_opts);
                                 },
                             );
                         });
-                        setting(ui, row_w, "Field of view", "Gameplay vertical camera FOV (default 65°).", |ui| {
+
+                        let f = nav.slot();
+                        if let Some(d) = f.slider_delta() {
+                            step_f32(&mut settings.display.fov_deg, d * 5.0, 50.0, 105.0);
+                        }
+                        setting_row(ui, row_w, "Field of view", "Gameplay vertical camera FOV (default 65°).", f, |ui| {
                             ui.add(egui::Slider::new(&mut settings.display.fov_deg, 50.0..=105.0).show_value(false));
                             ui.add_space(8.0);
                             ui.label(
@@ -1458,115 +1747,175 @@ impl Menu {
                                     .color(LILAC),
                             );
                         });
-                        setting(ui, row_w, "Framerate counter", "Show FPS and frame time in the top-right (F3).", |ui| {
+
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.display.show_fps = !settings.display.show_fps;
+                        }
+                        setting_row(ui, row_w, "Framerate counter", "Show FPS and frame time in the top-right (F3).", f, |ui| {
                             toggle(ui, &mut settings.display.show_fps);
                         });
+
                         let dlss_note = if dlss_available {
                             "AI upscaling and DLAA anti-aliasing. Off uses 4× MSAA."
                         } else {
                             "Not supported on this GPU — using native 4× MSAA."
                         };
-                        ui.add_enabled_ui(dlss_available && !settings.display.classic_graphics, |ui| {
-                            setting(ui, row_w, "NVIDIA DLSS", dlss_note, |ui| {
-                                segmented(
-                                    ui,
-                                    &mut settings.display.dlss,
-                                    &[
-                                        ("Off", DlssMode::Off),
-                                        ("DLAA", DlssMode::Dlaa),
-                                        ("Quality", DlssMode::Quality),
-                                        ("Bal", DlssMode::Balanced),
-                                        ("Perf", DlssMode::Performance),
-                                        ("Ultra", DlssMode::UltraPerformance),
-                                    ],
-                                );
+                        let dlss_enabled = dlss_available && !settings.display.classic_graphics;
+                        let f = if dlss_enabled { nav.slot() } else { SlotFocus::disabled() };
+                        let dlss_opts = [
+                            ("Off", DlssMode::Off),
+                            ("DLAA", DlssMode::Dlaa),
+                            ("Quality", DlssMode::Quality),
+                            ("Bal", DlssMode::Balanced),
+                            ("Perf", DlssMode::Performance),
+                            ("Ultra", DlssMode::UltraPerformance),
+                        ];
+                        if let Some(d) = f.cycle_delta() {
+                            let vals = dlss_opts.map(|(_, v)| v);
+                            cycle_option(&mut settings.display.dlss, &vals, d);
+                        }
+                        ui.add_enabled_ui(dlss_enabled, |ui| {
+                            setting_row(ui, row_w, "NVIDIA DLSS", dlss_note, f, |ui| {
+                                segmented(ui, &mut settings.display.dlss, &dlss_opts);
                             });
                         });
+
                         let dlss_using = dlss_available && !settings.display.classic_graphics && settings.display.dlss.is_enabled();
-                        ui.add_enabled_ui(!dlss_using, |ui| {
-                            slider_setting(
+                        let rs_enabled = !dlss_using;
+                        let f = if rs_enabled { nav.slot() } else { SlotFocus::disabled() };
+                        if let Some(d) = f.slider_delta() {
+                            step_f32(&mut settings.display.render_scale, d * 0.05, 0.50, 1.00);
+                        }
+                        ui.add_enabled_ui(rs_enabled, |ui| {
+                            slider_setting_row(
                                 ui,
                                 row_w,
                                 "Render scale",
                                 "Internal 3D resolution when DLSS is off (lower boosts FPS).",
                                 &mut settings.display.render_scale,
                                 0.50..=1.00,
+                                f,
                             );
                         });
-                        setting(ui, row_w, "Interface scale", "Overall size of menus and text.", |ui| {
-                            let mut size = MENU_SIZES
-                                .iter()
-                                .map(|(_, v)| *v)
-                                .min_by(|a, b| (a - settings.display.ui_scale).abs().total_cmp(&(b - settings.display.ui_scale).abs()))
-                                .unwrap_or(1.0);
+
+                        let f = nav.slot();
+                        let mut size = MENU_SIZES
+                            .iter()
+                            .map(|(_, v)| *v)
+                            .min_by(|a, b| (a - settings.display.ui_scale).abs().total_cmp(&(b - settings.display.ui_scale).abs()))
+                            .unwrap_or(1.0);
+                        if let Some(d) = f.cycle_delta() {
+                            let vals = MENU_SIZES.map(|(_, v)| v);
+                            if cycle_option(&mut size, &vals, d) {
+                                settings.display.ui_scale = size;
+                            }
+                        }
+                        setting_row(ui, row_w, "Interface scale", "Overall size of menus and text.", f, |ui| {
                             if segmented(ui, &mut size, &MENU_SIZES).changed() {
                                 settings.display.ui_scale = size;
                             }
                         });
-                        setting(
+
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.display.classic_graphics = !settings.display.classic_graphics;
+                        }
+                        setting_row(
                             ui,
                             row_w,
                             "Classic 2003 graphics",
                             "Authentic 2003 rendering. Toggle anytime in-game with F1.",
+                            f,
                             |ui| {
                                 toggle(ui, &mut settings.display.classic_graphics);
                             },
                         );
-                        ui.add_enabled_ui(!settings.display.classic_graphics, |ui| {
-                            setting(
+
+                        let modern_enabled = !settings.display.classic_graphics;
+                        ui.add_enabled_ui(modern_enabled, |ui| {
+                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                            let q_opts = [
+                                ("Low", GraphicsQuality::Low),
+                                ("Med", GraphicsQuality::Medium),
+                                ("High", GraphicsQuality::High),
+                                ("Ultra", GraphicsQuality::Ultra),
+                            ];
+                            let mut q = settings.display.quality;
+                            if let Some(d) = f.cycle_delta() {
+                                let vals = q_opts.map(|(_, v)| v);
+                                if cycle_option(&mut q, &vals, d) {
+                                    q.apply_to(&mut settings.display);
+                                }
+                            }
+                            setting_row(
                                 ui,
                                 row_w,
                                 "Graphics quality",
                                 "Scales AO, reflections, god rays, foliage density, and shadows.",
+                                f,
                                 |ui| {
-                                    let mut q = settings.display.quality;
-                                    if segmented(
-                                        ui,
-                                        &mut q,
-                                        &[
-                                            ("Low", GraphicsQuality::Low),
-                                            ("Med", GraphicsQuality::Medium),
-                                            ("High", GraphicsQuality::High),
-                                            ("Ultra", GraphicsQuality::Ultra),
-                                        ],
-                                    )
-                                    .changed()
-                                    {
+                                    if segmented(ui, &mut q, &q_opts).changed() {
                                         q.apply_to(&mut settings.display);
                                     }
                                 },
                             );
-                            setting(
+
+                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                            if f.toggled() {
+                                settings.display.modern_materials = !settings.display.modern_materials;
+                            }
+                            setting_row(
                                 ui,
                                 row_w,
                                 "Remastered materials",
                                 "Refractive water, wind-swept foliage, cloth, parallax depth, and PBR surfaces.",
+                                f,
                                 |ui| {
                                     toggle(ui, &mut settings.display.modern_materials);
                                 },
                             );
-                            setting(ui, row_w, "Character shadows", "Soft real-time shadows cast by characters.", |ui| {
+
+                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                            if f.toggled() {
+                                settings.display.character_shadows = !settings.display.character_shadows;
+                            }
+                            setting_row(ui, row_w, "Character shadows", "Soft real-time shadows cast by characters.", f, |ui| {
                                 toggle(ui, &mut settings.display.character_shadows);
                             });
-                            setting(
+
+                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                            if f.toggled() {
+                                settings.display.dynamic_lights = !settings.display.dynamic_lights;
+                            }
+                            setting_row(
                                 ui,
                                 row_w,
                                 "Dynamic level lighting",
                                 "Real-time per-pixel lighting from torches, lamps, and glows.",
+                                f,
                                 |ui| {
                                     toggle(ui, &mut settings.display.dynamic_lights);
                                 },
                             );
+
                             if settings.display.dynamic_lights {
-                                setting(ui, row_w, "Light shadows", "How many nearby lights cast real-time shadows.", |ui| {
-                                    segmented(
-                                        ui,
-                                        &mut settings.display.light_shadows,
-                                        &[("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)],
-                                    );
+                                let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                                let ls_opts = [("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)];
+                                if let Some(d) = f.cycle_delta() {
+                                    let vals = ls_opts.map(|(_, v)| v);
+                                    cycle_option(&mut settings.display.light_shadows, &vals, d);
+                                }
+                                setting_row(ui, row_w, "Light shadows", "How many nearby lights cast real-time shadows.", f, |ui| {
+                                    segmented(ui, &mut settings.display.light_shadows, &ls_opts);
                                 });
                             }
-                            setting(ui, row_w, "Water ripples", "Gentle ambient ripples across modern water surfaces.", |ui| {
+
+                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                            if f.toggled() {
+                                settings.display.ambient_ripples = !settings.display.ambient_ripples;
+                            }
+                            setting_row(ui, row_w, "Water ripples", "Gentle ambient ripples across modern water surfaces.", f, |ui| {
                                 toggle(ui, &mut settings.display.ambient_ripples);
                             });
                         });
@@ -1579,13 +1928,36 @@ impl Menu {
                     .show(ui, |ui| {
                         let row_w = (panel_w - 16.0).max(320.0);
                         ui.set_width(row_w);
-                        setting(ui, row_w, "Mute all", "Silence music, voices, and sound effects.", |ui| {
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.audio.muted = !settings.audio.muted;
+                        }
+                        setting_row(ui, row_w, "Mute all", "Silence music, voices, and sound effects.", f, |ui| {
                             toggle(ui, &mut settings.audio.muted);
                         });
-                        slider_setting(ui, row_w, "Master volume", "Overall loudness.", &mut settings.audio.master, 0.0..=1.0);
-                        slider_setting(ui, row_w, "Music & ambiance", "Background music and level atmosphere.", &mut settings.audio.music, 0.0..=1.0);
-                        slider_setting(ui, row_w, "Sound effects", "Footsteps, punches, jumps, and impacts.", &mut settings.audio.sfx, 0.0..=1.0);
-                        slider_setting(ui, row_w, "Voices", "Character dialogue and Murfy's tips.", &mut settings.audio.voice, 0.0..=1.0);
+                        let f = nav.slot();
+                        if let Some(d) = f.slider_delta() {
+                            step_f32(&mut settings.audio.master, d * 0.05, 0.0, 1.0);
+                        }
+                        slider_setting_row(ui, row_w, "Master volume", "Overall loudness.", &mut settings.audio.master, 0.0..=1.0, f);
+
+                        let f = nav.slot();
+                        if let Some(d) = f.slider_delta() {
+                            step_f32(&mut settings.audio.music, d * 0.05, 0.0, 1.0);
+                        }
+                        slider_setting_row(ui, row_w, "Music & ambiance", "Background music and level atmosphere.", &mut settings.audio.music, 0.0..=1.0, f);
+
+                        let f = nav.slot();
+                        if let Some(d) = f.slider_delta() {
+                            step_f32(&mut settings.audio.sfx, d * 0.05, 0.0, 1.0);
+                        }
+                        slider_setting_row(ui, row_w, "Sound effects", "Footsteps, punches, jumps, and impacts.", &mut settings.audio.sfx, 0.0..=1.0, f);
+
+                        let f = nav.slot();
+                        if let Some(d) = f.slider_delta() {
+                            step_f32(&mut settings.audio.voice, d * 0.05, 0.0, 1.0);
+                        }
+                        slider_setting_row(ui, row_w, "Voices", "Character dialogue and Murfy's tips.", &mut settings.audio.voice, 0.0..=1.0, f);
                     });
             }
             2 => {
@@ -1612,56 +1984,93 @@ impl Menu {
                         }
                         ui.add_space(10.0);
 
-                        slider_setting(
+                        let f = nav.slot();
+                        if let Some(d) = f.slider_delta() {
+                            step_f32(&mut settings.mouse.sensitivity, d * 0.10, 0.2, 3.0);
+                        }
+                        slider_setting_row(
                             ui,
                             row_w,
                             "Mouse sensitivity",
                             "Orbit camera, Look Mode, and Shock Rocket mouse speed.",
                             &mut settings.mouse.sensitivity,
                             0.2..=3.0,
+                            f,
                         );
-                        setting(ui, row_w, "Invert mouse Y", "Invert vertical mouse look and Shock Rocket pitch.", |ui| {
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.mouse.invert_y = !settings.mouse.invert_y;
+                        }
+                        setting_row(ui, row_w, "Invert mouse Y", "Invert vertical mouse look and Shock Rocket pitch.", f, |ui| {
                             toggle(ui, &mut settings.mouse.invert_y);
                         });
-                        setting(ui, row_w, "Invert mouse X", "Invert horizontal mouse camera orbit.", |ui| {
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.mouse.invert_x = !settings.mouse.invert_x;
+                        }
+                        setting_row(ui, row_w, "Invert mouse X", "Invert horizontal mouse camera orbit.", f, |ui| {
                             toggle(ui, &mut settings.mouse.invert_x);
                         });
-                        slider_setting(
+                        let f = nav.slot();
+                        if let Some(d) = f.slider_delta() {
+                            step_f32(&mut settings.controller.camera_sensitivity, d * 0.10, 0.4, 2.2);
+                        }
+                        slider_setting_row(
                             ui,
                             row_w,
                             "Controller look speed",
                             "Right Stick orbit, Look Mode, and Shock Rocket steering.",
                             &mut settings.controller.camera_sensitivity,
                             0.4..=2.2,
+                            f,
                         );
-                        setting(ui, row_w, "Invert controller Y", "Invert vertical Right Stick pitch.", |ui| {
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.controller.invert_y = !settings.controller.invert_y;
+                        }
+                        setting_row(ui, row_w, "Invert controller Y", "Invert vertical Right Stick pitch.", f, |ui| {
                             toggle(ui, &mut settings.controller.invert_y);
                         });
-                        slider_setting(
+                        let f = nav.slot();
+                        if let Some(d) = f.slider_delta() {
+                            step_f32(&mut settings.controller.deadzone, d * 0.02, 0.05, 0.35);
+                        }
+                        slider_setting_row(
                             ui,
                             row_w,
                             "Stick deadzone",
                             "Radial deadzone for Left and Right Sticks.",
                             &mut settings.controller.deadzone,
                             0.05..=0.35,
+                            f,
                         );
-                        setting(
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.controller.rumble = !settings.controller.rumble;
+                        }
+                        setting_row(
                             ui,
                             row_w,
                             "Controller rumble",
                             "Dual-motor haptics for punches, hits, landings, and boosts.",
+                            f,
                             |ui| {
                                 toggle(ui, &mut settings.controller.rumble);
                             },
                         );
                         if settings.controller.rumble {
-                            slider_setting(
+                            let f = nav.slot();
+                            if let Some(d) = f.slider_delta() {
+                                step_f32(&mut settings.controller.rumble_strength, d * 0.05, 0.0, 1.0);
+                            }
+                            slider_setting_row(
                                 ui,
                                 row_w,
                                 "Rumble strength",
                                 "Overall controller vibration intensity.",
                                 &mut settings.controller.rumble_strength,
                                 0.0..=1.0,
+                                f,
                             );
                         }
 
@@ -1669,15 +2078,24 @@ impl Menu {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new("Keyboard Bindings").font(semibold(17.5)).color(MIST));
                             ui.add_space(10.0);
-                            if ui.button("WASD").clicked() {
+                            let f_wasd = nav.slot();
+                            nav.horizontal_step(f_wasd, false, true);
+                            let r_wasd = ui.button("WASD");
+                            if f_wasd.apply_ring(ui, &r_wasd) || r_wasd.clicked() {
                                 settings.keybinds = KeyBindings::wasd();
                                 self.rebinding_action = None;
                             }
-                            if ui.button("ZQSD (AZERTY)").clicked() {
+                            let f_az = nav.slot();
+                            nav.horizontal_step(f_az, true, true);
+                            let r_az = ui.button("ZQSD (AZERTY)");
+                            if f_az.apply_ring(ui, &r_az) || r_az.clicked() {
                                 settings.keybinds = KeyBindings::azerty();
                                 self.rebinding_action = None;
                             }
-                            if ui.button("Reset Defaults").clicked() {
+                            let f_def = nav.slot();
+                            nav.horizontal_step(f_def, true, false);
+                            let r_def = ui.button("Reset Defaults");
+                            if f_def.apply_ring(ui, &r_def) || r_def.clicked() {
                                 settings.keybinds = KeyBindings::default();
                                 self.rebinding_action = None;
                             }
@@ -1690,6 +2108,7 @@ impl Menu {
                         ui.add_space(6.0);
 
                         for act in BindAction::ALL {
+                            let f = nav.slot();
                             let listening = self.rebinding_action == Some(act);
                             let key_text = if listening {
                                 "Press a key… (Esc cancel)".to_owned()
@@ -1697,6 +2116,7 @@ impl Menu {
                                 format!("{}{}", act.get(&settings.keybinds).label(), act.mouse_note())
                             };
                             let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, 36.0));
+                            f.paint_row_bg(ui, row);
                             ui.painter().line_segment(
                                 [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
                                 egui::Stroke::new(1.0, DUSK.gamma_multiply(0.75)),
@@ -1704,10 +2124,10 @@ impl Menu {
                             let split = row.min.x + row.width() * 0.52;
                             ui.scope_builder(
                                 egui::UiBuilder::new()
-                                    .max_rect(Rect::from_min_max(row.min, Pos2::new(split - 8.0, row.max.y)))
+                                    .max_rect(Rect::from_min_max(row.min + Vec2::new(8.0, 0.0), Pos2::new(split - 8.0, row.max.y)))
                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                 |ui| {
-                                    ui.label(egui::RichText::new(act.label()).font(body(14.0)).color(MIST));
+                                    ui.label(egui::RichText::new(act.label()).font(body(14.0)).color(if f.highlight { ACCENT } else { MIST }));
                                 },
                             );
                             ui.scope_builder(
@@ -1721,10 +2141,10 @@ impl Menu {
                                             .color(if listening { NIGHT } else { ACCENT }),
                                     )
                                     .fill(if listening { ACCENT } else { NIGHT_DEEP })
-                                    .stroke(egui::Stroke::new(1.0, if listening { ACCENT } else { DUSK }))
+                                    .stroke(egui::Stroke::new(if f.highlight { 2.0 } else { 1.0 }, if listening || f.highlight { ACCENT } else { DUSK }))
                                     .corner_radius(6.0)
                                     .min_size(egui::vec2(160.0, 26.0));
-                                    if ui.add(btn).clicked() {
+                                    if ui.add(btn).clicked() || f.activate {
                                         self.rebinding_action = if listening { None } else { Some(act) };
                                     }
                                 },
@@ -1850,19 +2270,25 @@ impl Menu {
                         ui.add_space(8.0);
                         let picking = self.browse_rx.is_some();
                         ui.horizontal_wrapped(|ui| {
-                            if primary_button(ui, "Apply Folder").clicked() {
+                            let f_ap = nav.slot();
+                            nav.horizontal_step(f_ap, false, true);
+                            let r_ap = primary_button(ui, "Apply Folder");
+                            if f_ap.apply_ring(ui, &r_ap) || r_ap.clicked() {
                                 let p = PathBuf::from(self.folder_edit.trim());
                                 settings.game_dir = (!self.folder_edit.trim().is_empty()).then_some(p);
                                 action = Some(Action::ReloadData);
                             }
-                            if ui
-                                .add_enabled(!picking, egui::Button::new(if picking { "Waiting…" } else { "Browse…" }))
-                                .clicked()
-                            {
+                            let f_br = nav.slot();
+                            nav.horizontal_step(f_br, true, true);
+                            let r_br = ui.add_enabled(!picking, egui::Button::new(if picking { "Waiting…" } else { "Browse…" }));
+                            if (f_br.apply_ring(ui, &r_br) && !picking) || r_br.clicked() {
                                 let initial = (!self.folder_edit.trim().is_empty()).then(|| PathBuf::from(self.folder_edit.trim()));
                                 self.start_folder_browse(BrowseTarget::GameFolder, "Select your Rayman 3 installation folder", initial);
                             }
-                            if ui.button("Auto-Detect").clicked() {
+                            let f_ad = nav.slot();
+                            nav.horizontal_step(f_ad, true, false);
+                            let r_ad = ui.button("Auto-Detect");
+                            if f_ad.apply_ring(ui, &r_ad) || r_ad.clicked() {
                                 if let Some(found) = r3_data::install::guess() {
                                     self.folder_edit = found.display().to_string();
                                     settings.game_dir = Some(found);
@@ -1896,29 +2322,41 @@ impl Menu {
                         ui.add(egui::TextEdit::singleline(&mut self.rework_edit).desired_width(row_w - 8.0));
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
+                            let has_reset = settings.rework_dir.is_some();
                             let edit = self.rework_edit.trim();
-                            if ui.button("Apply Folder").clicked() && !edit.is_empty() {
+                            let f_ra = nav.slot();
+                            nav.horizontal_step(f_ra, false, true);
+                            let r_ra = ui.button("Apply Folder");
+                            if (f_ra.apply_ring(ui, &r_ra) || r_ra.clicked()) && !edit.is_empty() {
                                 let p = PathBuf::from(edit);
                                 settings.rework_dir = (p != crate::rework::Rework::default_root()).then_some(p);
                                 action = Some(Action::ReloadData);
                             }
-                            if ui
-                                .add_enabled(!picking, egui::Button::new("Browse…"))
-                                .clicked()
-                            {
+                            let f_rb = nav.slot();
+                            nav.horizontal_step(f_rb, true, true);
+                            let r_rb = ui.add_enabled(!picking, egui::Button::new("Browse…"));
+                            if (f_rb.apply_ring(ui, &r_rb) && !picking) || r_rb.clicked() {
                                 let initial = (!self.rework_edit.trim().is_empty()).then(|| PathBuf::from(self.rework_edit.trim()));
                                 self.start_folder_browse(BrowseTarget::ReworkFolder, "Select Mods & Rework folder", initial);
                             }
-                            if ui.button("Open Folder").clicked() {
+                            let f_ro = nav.slot();
+                            nav.horizontal_step(f_ro, true, has_reset);
+                            let r_ro = ui.button("Open Folder");
+                            if f_ro.apply_ring(ui, &r_ro) || r_ro.clicked() {
                                 let root = settings.rework().root().to_path_buf();
                                 if let Err(e) = std::fs::create_dir_all(&root).and_then(|_| textures::open_path(&root)) {
                                     log::warn!("could not open {}: {e}", root.display());
                                 }
                             }
-                            if settings.rework_dir.is_some() && ui.button("Reset Default").clicked() {
-                                settings.rework_dir = None;
-                                self.rework_edit = settings.rework().root().display().to_string();
-                                action = Some(Action::ReloadData);
+                            if has_reset {
+                                let f_rr = nav.slot();
+                                nav.horizontal_step(f_rr, true, false);
+                                let r_rr = ui.button("Reset Default");
+                                if f_rr.apply_ring(ui, &r_rr) || r_rr.clicked() {
+                                    settings.rework_dir = None;
+                                    self.rework_edit = settings.rework().root().display().to_string();
+                                    action = Some(Action::ReloadData);
+                                }
                             }
                         });
 
@@ -1952,28 +2390,37 @@ impl Menu {
                         }
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
-                            if !ff_ok && FfmpegInstaller::can_auto_install() {
+                            let has_install = !ff_ok && FfmpegInstaller::can_auto_install();
+                            if has_install {
                                 let busy = self.ffmpeg_installer.is_busy();
-                                if ui
-                                    .add_enabled(
-                                        !busy,
-                                        egui::Button::new(
-                                            egui::RichText::new(if busy { "Installing…" } else { "Install FFmpeg Automatically" })
-                                                .color(NIGHT)
-                                                .font(semibold(14.5)),
-                                        )
-                                        .fill(ACCENT),
+                                let f_fi = nav.slot();
+                                nav.horizontal_step(f_fi, false, true);
+                                let r_fi = ui.add_enabled(
+                                    !busy,
+                                    egui::Button::new(
+                                        egui::RichText::new(if busy { "Installing…" } else { "Install FFmpeg Automatically" })
+                                            .color(NIGHT)
+                                            .font(semibold(14.5)),
                                     )
-                                    .clicked()
-                                {
+                                    .fill(ACCENT),
+                                );
+                                if (f_fi.apply_ring(ui, &r_fi) && !busy) || r_fi.clicked() {
                                     self.ffmpeg_installer.start();
                                 }
                             }
-                            if ui.button("Re-check FFmpeg").clicked() {
+                            let f_fc = nav.slot();
+                            nav.horizontal_step(f_fc, has_install, !ff_ok);
+                            let r_fc = ui.button("Re-check FFmpeg");
+                            if f_fc.apply_ring(ui, &r_fc) || r_fc.clicked() {
                                 self.ffmpeg_available = Some(video::is_ffmpeg_available());
                             }
-                            if !ff_ok && ui.button("FFmpeg Download Page").clicked() {
-                                open_external_url("https://ffmpeg.org/download.html");
+                            if !ff_ok {
+                                let f_fd = nav.slot();
+                                nav.horizontal_step(f_fd, true, false);
+                                let r_fd = ui.button("FFmpeg Download Page");
+                                if f_fd.apply_ring(ui, &r_fd) || r_fd.clicked() {
+                                    open_external_url("https://ffmpeg.org/download.html");
+                                }
                             }
                         });
 
@@ -2025,29 +2472,37 @@ impl Menu {
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             let busy = self.updater.is_busy();
-                            if ui
-                                .add_enabled(!busy, egui::Button::new(if busy { "Working…" } else { "Check for Updates" }))
-                                .clicked()
-                            {
+                            let f_chk = nav.slot();
+                            nav.horizontal_step(f_chk, false, true);
+                            let r_chk = ui.add_enabled(!busy, egui::Button::new(if busy { "Working…" } else { "Check for Updates" }));
+                            if (f_chk.apply_ring(ui, &r_chk) && !busy) || r_chk.clicked() {
                                 opt_check = true;
                             }
                             if let UpdateState::Available(info) = &self.updater.state {
-                                if info.asset.is_some() && primary_button(ui, &format!("Update to {}", info.tag_name)).clicked() {
-                                    opt_install = Some(info.clone());
+                                if info.asset.is_some() {
+                                    let f_up = nav.slot();
+                                    nav.horizontal_step(f_up, true, true);
+                                    let r_up = primary_button(ui, &format!("Update & Restart ({})", info.tag_name));
+                                    if f_up.apply_ring(ui, &r_up) || r_up.clicked() {
+                                        opt_install = Some(info.clone());
+                                    }
                                 }
                             }
                             if let UpdateState::ReadyToRestart { exe_path, .. } = &self.updater.state {
-                                if ui
-                                    .add(
-                                        egui::Button::new(egui::RichText::new("Restart Now").color(NIGHT).font(semibold(15.0)))
-                                            .fill(EMERALD),
-                                    )
-                                    .clicked()
-                                {
+                                let f_rs = nav.slot();
+                                nav.horizontal_step(f_rs, true, true);
+                                let r_rs = ui.add(
+                                    egui::Button::new(egui::RichText::new("Restart Now").color(NIGHT).font(semibold(15.0)))
+                                        .fill(EMERALD),
+                                );
+                                if f_rs.apply_ring(ui, &r_rs) || r_rs.clicked() {
                                     opt_restart = Some(exe_path.clone());
                                 }
                             }
-                            if ui.button("GitHub Releases").clicked() {
+                            let f_gh = nav.slot();
+                            nav.horizontal_step(f_gh, true, false);
+                            let r_gh = ui.button("GitHub Releases");
+                            if f_gh.apply_ring(ui, &r_gh) || r_gh.clicked() {
                                 opt_open_url = Some(updater::RELEASES_PAGE_URL.to_owned());
                             }
                         });
@@ -2064,20 +2519,30 @@ impl Menu {
                             open_external_url(&url);
                         }
                         ui.add_space(10.0);
-                        setting(
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.updates.check_on_startup = !settings.updates.check_on_startup;
+                        }
+                        setting_row(
                             ui,
                             row_w,
                             "Check for updates on startup",
                             "Check GitHub in the background when opening the main menu.",
+                            f,
                             |ui| {
                                 toggle(ui, &mut settings.updates.check_on_startup);
                             },
                         );
-                        setting(
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.updates.auto_update = !settings.updates.auto_update;
+                        }
+                        setting_row(
                             ui,
                             row_w,
                             "Auto-update automatically",
                             "Download and install new releases automatically when found.",
+                            f,
                             |ui| {
                                 toggle(ui, &mut settings.updates.auto_update);
                             },
@@ -2085,13 +2550,28 @@ impl Menu {
                     });
             }
         }
+        self.options_item_count = nav.count.max(1);
+        if nav.apply_horizontal_jump(&mut self.options_focus, self.options_item_count) {
+            ui.ctx().request_repaint();
+        }
+        if self.options_focus >= self.options_item_count {
+            self.options_focus = self.options_item_count - 1;
+        }
         if *settings != before && action.is_none() {
             action = Some(Action::SettingsChanged);
         }
         action
     }
 
-    fn play_page(&mut self, ui: &mut egui::Ui, data: &Result<GameData, String>, saves: &SaveBank, actions: &mut Vec<Action>) {
+    fn play_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &Result<GameData, String>,
+        saves: &SaveBank,
+        pad: GamepadFrame,
+        page_nav: PageNav,
+        actions: &mut Vec<Action>,
+    ) {
         let panel_w = ui.max_rect().width().min(820.0);
         ui.set_max_width(panel_w);
         ui.add_space(2.0);
@@ -2103,15 +2583,86 @@ impl Menu {
                 ui.add_space(10.0);
                 ui.colored_label(BERRY, e);
                 ui.add_space(10.0);
-                if primary_button(ui, "Set Rayman 3 Folder").clicked() {
+                let resp = primary_button(ui, "Set Rayman 3 Folder");
+                if page_nav.show_focus {
+                    paint_focus_ring(ui, resp.rect, 8.0);
+                }
+                if resp.clicked() || page_nav.activate {
                     self.options_tab = 3;
+                    self.options_focus = 0;
                     self.page = Page::Options;
                 }
             }
             return;
         };
 
-        // 3 Campaign Save Slot Cards side-by-side
+        // L1 / R1 switches active save slot from anywhere on Page::Play
+        if pad.l1_pressed {
+            let prev = (saves.active_slot + SLOT_COUNT - 1) % SLOT_COUNT;
+            self.confirm_delete_slot = None;
+            self.confirm_overwrite_slot = None;
+            self.expanded_world = None;
+            actions.push(Action::SelectSlot(prev));
+        } else if pad.r1_pressed {
+            let next = (saves.active_slot + 1) % SLOT_COUNT;
+            self.confirm_delete_slot = None;
+            self.confirm_overwrite_slot = None;
+            self.expanded_world = None;
+            actions.push(Action::SelectSlot(next));
+        }
+
+        let count = self.play_item_count.max(1);
+        if self.play_focus >= count {
+            self.play_focus = count - 1;
+        }
+        let action_bar_count = if saves.slot(saves.active_slot).is_some() {
+            1 + usize::from(saves.quicksave.is_some())
+                + if self.confirm_overwrite_slot == Some(saves.active_slot) { 2 } else { 1 }
+                + if self.confirm_delete_slot == Some(saves.active_slot) { 2 } else { 1 }
+        } else {
+            1
+        };
+        let action_bar_end = 1 + action_bar_count;
+        let in_action_bar = self.play_focus >= 1 && self.play_focus < action_bar_end;
+        let mut moved = false;
+        if page_nav.down {
+            self.play_focus = (self.play_focus + 1) % count;
+            moved = true;
+        } else if page_nav.up {
+            self.play_focus = (self.play_focus + count - 1) % count;
+            moved = true;
+        } else if in_action_bar && page_nav.right && self.play_focus + 1 < action_bar_end {
+            self.play_focus += 1;
+            moved = true;
+        } else if in_action_bar && page_nav.left && self.play_focus > 1 {
+            self.play_focus -= 1;
+            moved = true;
+        }
+        let mut nav = RowNav::new(
+            self.play_focus,
+            page_nav.show_focus,
+            moved,
+            !in_action_bar && page_nav.left,
+            !in_action_bar && page_nav.right,
+            page_nav.activate,
+        );
+
+        // Row 0: 3 Campaign Save Slot Cards side-by-side (Left / Right selects slot when focused)
+        let f_slots = nav.slot();
+        if f_slots.left {
+            let prev = (saves.active_slot + SLOT_COUNT - 1) % SLOT_COUNT;
+            self.confirm_delete_slot = None;
+            self.confirm_overwrite_slot = None;
+            self.expanded_world = None;
+            actions.push(Action::SelectSlot(prev));
+        } else if f_slots.right {
+            let next = (saves.active_slot + 1) % SLOT_COUNT;
+            self.confirm_delete_slot = None;
+            self.confirm_overwrite_slot = None;
+            self.expanded_world = None;
+            actions.push(Action::SelectSlot(next));
+        }
+
         let gap = 10.0;
         let card_w = ((panel_w - gap * (SLOT_COUNT as f32 - 1.0)) / SLOT_COUNT as f32).floor().max(160.0);
         let card_h = 114.0;
@@ -2134,7 +2685,9 @@ impl Menu {
                 } else {
                     DUSK
                 };
-                let stroke = if selected {
+                let stroke = if selected && f_slots.highlight {
+                    egui::Stroke::new(2.8, MIST)
+                } else if selected {
                     egui::Stroke::new(2.0, ACCENT)
                 } else {
                     egui::Stroke::new(1.0, DUSK_HI)
@@ -2142,6 +2695,9 @@ impl Menu {
                 let p = ui.painter();
                 p.rect_filled(rect, 10.0, fill);
                 p.rect_stroke(rect, 10.0, stroke, egui::StrokeKind::Inside);
+                if selected && f_slots.highlight {
+                    paint_focus_ring(ui, rect, 10.0);
+                }
 
                 let inner = rect.shrink2(egui::vec2(12.0, 8.0));
                 ui.scope_builder(
@@ -2220,16 +2776,19 @@ impl Menu {
                 let cont_title = r3_sim::campaign::find_stage(&cont)
                     .map(|(_, _, st)| st.title)
                     .unwrap_or(cont.as_str());
-                if primary_button(ui, &format!("Continue · {cont_title}")).clicked() {
+                let f_cont = nav.slot();
+                let r_cont = primary_button(ui, &format!("Continue · {cont_title}"));
+                if f_cont.apply_ring(ui, &r_cont) || r_cont.clicked() {
                     self.confirm_delete_slot = None;
                     self.confirm_overwrite_slot = None;
                     actions.push(Action::ContinueCampaign { slot });
                 }
 
                 if let Some(qs) = saves.quicksave.as_ref() {
+                    let f_qs = nav.slot();
                     let qs_accent = egui::Color32::from_rgb(132, 228, 255);
                     let qs_btn = format!("Load Last Quicksave · {} ({})", qs.stage_title(), qs.time_label());
-                    if ui
+                    let r_qs = ui
                         .add(
                             egui::Button::new(egui::RichText::new(qs_btn).font(semibold(14.5)).color(qs_accent))
                                 .fill(NIGHT_DEEP)
@@ -2237,9 +2796,8 @@ impl Menu {
                                 .corner_radius(8.0)
                                 .min_size(egui::vec2(0.0, 38.0)),
                         )
-                        .on_hover_text(format!("Exact spot in {} · Saved {}", qs.world_and_stage(), qs.time_label()))
-                        .clicked()
-                    {
+                        .on_hover_text(format!("Exact spot in {} · Saved {}", qs.world_and_stage(), qs.time_label()));
+                    if f_qs.apply_ring(ui, &r_qs) || r_qs.clicked() {
                         self.confirm_delete_slot = None;
                         self.confirm_overwrite_slot = None;
                         actions.push(Action::LoadQuicksave);
@@ -2248,39 +2806,51 @@ impl Menu {
 
                 if self.confirm_overwrite_slot == Some(slot) {
                     ui.label(egui::RichText::new(format!("Reset Slot {}?", slot + 1)).color(ACCENT).font(semibold(14.0)));
-                    if ui
-                        .add(egui::Button::new(egui::RichText::new("Confirm Reset").color(NIGHT).font(semibold(14.0))).fill(BERRY))
-                        .clicked()
-                    {
+                    let f_cr = nav.slot();
+                    let r_cr = ui.add(egui::Button::new(egui::RichText::new("Confirm Reset").color(NIGHT).font(semibold(14.0))).fill(BERRY));
+                    if f_cr.apply_ring(ui, &r_cr) || r_cr.clicked() {
                         self.confirm_overwrite_slot = None;
                         actions.push(Action::NewCampaign { slot });
                     }
-                    if ui.button("Cancel").clicked() {
+                    let f_cc = nav.slot();
+                    let r_cc = ui.button("Cancel");
+                    if f_cc.apply_ring(ui, &r_cc) || r_cc.clicked() {
                         self.confirm_overwrite_slot = None;
                     }
-                } else if ui.button("New Campaign").clicked() {
-                    self.confirm_delete_slot = None;
-                    self.confirm_overwrite_slot = Some(slot);
+                } else {
+                    let f_nc = nav.slot();
+                    let r_nc = ui.button("New Campaign");
+                    if f_nc.apply_ring(ui, &r_nc) || r_nc.clicked() {
+                        self.confirm_delete_slot = None;
+                        self.confirm_overwrite_slot = Some(slot);
+                    }
                 }
 
                 if self.confirm_delete_slot == Some(slot) {
                     ui.label(egui::RichText::new(format!("Delete Slot {}?", slot + 1)).color(BERRY).font(semibold(14.0)));
-                    if ui
-                        .add(egui::Button::new(egui::RichText::new("Confirm Delete").color(NIGHT).font(semibold(14.0))).fill(BERRY))
-                        .clicked()
-                    {
+                    let f_cd = nav.slot();
+                    let r_cd = ui.add(egui::Button::new(egui::RichText::new("Confirm Delete").color(NIGHT).font(semibold(14.0))).fill(BERRY));
+                    if f_cd.apply_ring(ui, &r_cd) || r_cd.clicked() {
                         self.confirm_delete_slot = None;
                         actions.push(Action::DeleteSlot(slot));
                     }
-                    if ui.button("Cancel").clicked() {
+                    let f_cc = nav.slot();
+                    let r_cc = ui.button("Cancel");
+                    if f_cc.apply_ring(ui, &r_cc) || r_cc.clicked() {
                         self.confirm_delete_slot = None;
                     }
-                } else if ui.add(egui::Button::new(egui::RichText::new("Delete Slot").color(BERRY))).clicked() {
-                    self.confirm_overwrite_slot = None;
-                    self.confirm_delete_slot = Some(slot);
+                } else {
+                    let f_ds = nav.slot();
+                    let r_ds = ui.add(egui::Button::new(egui::RichText::new("Delete Slot").color(BERRY)));
+                    if f_ds.apply_ring(ui, &r_ds) || r_ds.clicked() {
+                        self.confirm_overwrite_slot = None;
+                        self.confirm_delete_slot = Some(slot);
+                    }
                 }
             } else {
-                if primary_button(ui, &format!("Start New Campaign (Slot {})", slot + 1)).clicked() {
+                let f_sn = nav.slot();
+                let r_sn = primary_button(ui, &format!("Start New Campaign (Slot {})", slot + 1));
+                if f_sn.apply_ring(ui, &r_sn) || r_sn.clicked() {
                     actions.push(Action::NewCampaign { slot });
                 }
                 ui.label(
@@ -2341,10 +2911,27 @@ impl Menu {
                     let is_expanded = unlocked && self.expanded_world == Some(world.env);
                     let w_score = active_save.map_or(0, |s| s.world_score(world.env));
                     let w_cages = active_save.map_or(0, |s| s.world_cages(world.env));
+                    let f_world = if unlocked { nav.slot() } else { SlotFocus::disabled() };
+                    if unlocked && f_world.right {
+                        self.expanded_world = if is_expanded { None } else { Some(world.env) };
+                    } else if unlocked && f_world.left && is_expanded {
+                        self.expanded_world = None;
+                    }
 
-                    let bg = if unlocked { DUSK } else { NIGHT_DEEP.gamma_multiply(0.85) };
-                    egui::Frame::NONE
+                    let bg = if f_world.highlight {
+                        DUSK_HI
+                    } else if unlocked {
+                        DUSK
+                    } else {
+                        NIGHT_DEEP.gamma_multiply(0.85)
+                    };
+                    let frame_resp = egui::Frame::NONE
                         .fill(bg)
+                        .stroke(if f_world.highlight {
+                            egui::Stroke::new(2.0, ACCENT)
+                        } else {
+                            egui::Stroke::NONE
+                        })
                         .corner_radius(8.0)
                         .inner_margin(egui::Margin::symmetric(12, 6))
                         .show(ui, |ui| {
@@ -2377,7 +2964,13 @@ impl Menu {
                                     }
 
                                     let title_text = format!("{}. {}", world.env, world.name);
-                                    let title_color = if unlocked { MIST } else { LILAC.gamma_multiply(0.55) };
+                                    let title_color = if f_world.highlight {
+                                        ACCENT
+                                    } else if unlocked {
+                                        MIST
+                                    } else {
+                                        LILAC.gamma_multiply(0.55)
+                                    };
                                     let header_resp = ui.add(
                                         egui::Button::new(egui::RichText::new(title_text).font(semibold(14.5)).color(title_color))
                                             .frame(false),
@@ -2406,8 +2999,13 @@ impl Menu {
                                                         .color(if is_revisit { MIST } else { NIGHT }),
                                                 )
                                                 .fill(if is_revisit { DUSK_HI } else { ACCENT })
+                                                .stroke(if f_world.highlight {
+                                                    egui::Stroke::new(1.5, MIST)
+                                                } else {
+                                                    egui::Stroke::NONE
+                                                })
                                                 .min_size(egui::vec2(64.0, 25.0));
-                                                if ui.add(btn).clicked() {
+                                                if ui.add(btn).clicked() || f_world.activate {
                                                     if active_save.is_none() {
                                                         actions.push(Action::NewCampaign { slot });
                                                     } else {
@@ -2464,10 +3062,20 @@ impl Menu {
                                     let st_unlocked = active_save.map_or(stage.id == "intro_10", |s| s.is_stage_unlocked(stage.id));
                                     let st_done = active_save.is_some_and(|s| s.end_of_game || s.completed_levels.contains(stage.id));
                                     let st_current = cont_level.as_deref() == Some(stage.id);
-                                    ui.allocate_ui_with_layout(
+                                    let st_playable = st_unlocked
+                                        && game_data.levels.iter().any(|l| l.eq_ignore_ascii_case(stage.id));
+                                    let f_stage = if st_playable { nav.slot() } else { SlotFocus::disabled() };
+                                    if f_stage.left {
+                                        self.expanded_world = None;
+                                    }
+                                    let st_resp = ui.allocate_ui_with_layout(
                                         egui::vec2(inner_w, 25.0),
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
+                                            if f_stage.highlight {
+                                                ui.painter().rect_filled(ui.max_rect(), 5.0, DUSK_HI);
+                                                ui.painter().rect_stroke(ui.max_rect(), 5.0, egui::Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+                                            }
                                             ui.add_space(18.0);
                                             let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                                             let dc = dot_rect.center();
@@ -2483,41 +3091,56 @@ impl Menu {
                                             ui.label(
                                                 egui::RichText::new(stage.title)
                                                     .font(body(13.5))
-                                                    .color(if st_unlocked { MIST } else { LILAC.gamma_multiply(0.5) }),
+                                                    .color(if f_stage.highlight {
+                                                        ACCENT
+                                                    } else if st_unlocked {
+                                                        MIST
+                                                    } else {
+                                                        LILAC.gamma_multiply(0.5)
+                                                    }),
                                             );
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                if st_unlocked
-                                                    && game_data.levels.iter().any(|l| l.eq_ignore_ascii_case(stage.id))
-                                                    && ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                egui::RichText::new(if is_revisit { "Replay" } else { "Play" })
-                                                                    .font(body(12.0))
-                                                                    .color(MIST),
-                                                            )
-                                                            .fill(DUSK_HI)
-                                                            .min_size(egui::vec2(56.0, 22.0)),
+                                                if st_playable {
+                                                    let s_btn = ui.add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new(if is_revisit { "Replay" } else { "Play" })
+                                                                .font(body(12.0))
+                                                                .color(if f_stage.highlight { NIGHT } else { MIST }),
                                                         )
-                                                        .clicked()
-                                                {
-                                                    if active_save.is_none() {
-                                                        actions.push(Action::NewCampaign { slot });
-                                                    } else {
-                                                        actions.push(Action::PlayCampaignStage {
-                                                            slot,
-                                                            level: stage.id.to_owned(),
-                                                            revisit: is_revisit,
-                                                        });
+                                                        .fill(if f_stage.highlight { ACCENT } else { DUSK_HI })
+                                                        .min_size(egui::vec2(56.0, 22.0)),
+                                                    );
+                                                    if s_btn.clicked() || f_stage.activate {
+                                                        if active_save.is_none() {
+                                                            actions.push(Action::NewCampaign { slot });
+                                                        } else {
+                                                            actions.push(Action::PlayCampaignStage {
+                                                                slot,
+                                                                level: stage.id.to_owned(),
+                                                                revisit: is_revisit,
+                                                            });
+                                                        }
                                                     }
                                                 }
                                             });
                                         },
                                     );
+                                    if f_stage.should_scroll {
+                                        ui.scroll_to_rect(st_resp.response.rect.expand(10.0), None);
+                                    }
                                 }
                             }
                         });
+                    if f_world.should_scroll {
+                        ui.scroll_to_rect(frame_resp.response.rect.expand(12.0), None);
+                    }
                 }
             });
+
+        self.play_item_count = nav.count.max(1);
+        if self.play_focus >= self.play_item_count {
+            self.play_focus = self.play_item_count - 1;
+        }
 
         ui.add_space(4.0);
         ui.label(
@@ -2530,20 +3153,207 @@ impl Menu {
 
 const MENU_SIZES: [(&str, f32); 4] = [("Small", 0.85), ("Normal", 1.0), ("Large", 1.2), ("Larger", 1.4)];
 
-/// One settings row: label and description on the left, control aligned on the right.
-fn setting(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, control: impl FnOnce(&mut egui::Ui)) {
+/// Per-frame directional + confirm navigation snapshot passed into menu sub-pages.
+#[derive(Debug, Clone, Copy, Default)]
+struct PageNav {
+    up: bool,
+    down: bool,
+    left: bool,
+    right: bool,
+    activate: bool,
+    show_focus: bool,
+}
+
+/// Linear focus cursor over the enabled interactive rows/buttons of a menu page or settings tab.
+pub(crate) struct RowNav {
+    focus: usize,
+    show_focus: bool,
+    moved: bool,
+    left: bool,
+    right: bool,
+    activate: bool,
+    pub(crate) count: usize,
+    horizontal_jump: i32,
+}
+
+impl RowNav {
+    pub(crate) fn new(focus: usize, show_focus: bool, moved: bool, left: bool, right: bool, activate: bool) -> Self {
+        Self { focus, show_focus, moved, left, right, activate, count: 0, horizontal_jump: 0 }
+    }
+
+    pub(crate) fn show_focus(&self) -> bool {
+        self.show_focus
+    }
+
+    pub(crate) fn slot(&mut self) -> SlotFocus {
+        let idx = self.count;
+        self.count += 1;
+        let is_focus = idx == self.focus;
+        SlotFocus {
+            highlight: is_focus && self.show_focus,
+            should_scroll: is_focus && self.moved,
+            left: is_focus && self.left,
+            right: is_focus && self.right,
+            activate: is_focus && self.activate,
+        }
+    }
+
+    /// Allows D-Pad/Arrow Left & Right to move between adjacent buttons inside a horizontal button strip.
+    pub(crate) fn horizontal_step(&mut self, slot: SlotFocus, can_left: bool, can_right: bool) {
+        if slot.left && can_left {
+            self.horizontal_jump = -1;
+        } else if slot.right && can_right {
+            self.horizontal_jump = 1;
+        }
+    }
+
+    /// Applies any queued horizontal button-strip focus jump and returns `true` when focus changed.
+    pub(crate) fn apply_horizontal_jump(&self, focus: &mut usize, count: usize) -> bool {
+        if self.horizontal_jump == 0 || count == 0 {
+            return false;
+        }
+        let next = (*focus as isize + self.horizontal_jump as isize).clamp(0, (count - 1) as isize) as usize;
+        if next != *focus {
+            *focus = next;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Focus and controller/keyboard action state for a single interactive row or button.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SlotFocus {
+    pub(crate) highlight: bool,
+    pub(crate) should_scroll: bool,
+    pub(crate) left: bool,
+    pub(crate) right: bool,
+    pub(crate) activate: bool,
+}
+
+impl SlotFocus {
+    pub(crate) fn disabled() -> Self {
+        Self::default()
+    }
+
+    /// True if a boolean toggle on this focused row was flipped via Confirm or Left/Right.
+    pub(crate) fn toggled(self) -> bool {
+        self.activate || self.left || self.right
+    }
+
+    /// Direction (`-1` or `+1`) to step a segmented selector (`Left`/`Right` or `Confirm` cycles forward).
+    pub(crate) fn cycle_delta(self) -> Option<i32> {
+        if self.left {
+            Some(-1)
+        } else if self.right || self.activate {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// Direction (`-1.0` or `+1.0`) to step a numeric slider via `Left`/`Right`.
+    pub(crate) fn slider_delta(self) -> Option<f32> {
+        if self.left {
+            Some(-1.0)
+        } else if self.right {
+            Some(1.0)
+        } else {
+            None
+        }
+    }
+
+    /// Draws an unmistakable accent highlight ring around a focused button, scrolls it into view
+    /// if focus just moved to it, and returns `true` when activated by controller/keyboard.
+    pub(crate) fn apply_ring(self, ui: &mut egui::Ui, resp: &egui::Response) -> bool {
+        if self.highlight {
+            paint_focus_ring(ui, resp.rect, 8.0);
+        }
+        if self.should_scroll {
+            ui.scroll_to_rect(resp.rect.expand(14.0), None);
+        }
+        self.activate
+    }
+
+    /// Paints a subtle glowing highlight backdrop and left accent bar for a focused settings row.
+    pub(crate) fn paint_row_bg(self, ui: &mut egui::Ui, row: Rect) {
+        if self.highlight {
+            let bg = row.shrink2(Vec2::new(0.0, 2.0));
+            ui.painter().rect_filled(bg, 8.0, DUSK_HI.gamma_multiply(0.55));
+            ui.painter().rect_stroke(bg, 8.0, egui::Stroke::new(1.2, ACCENT.gamma_multiply(0.85)), egui::StrokeKind::Inside);
+            let bar = Rect::from_min_size(Pos2::new(bg.min.x + 1.0, bg.min.y + 6.0), Vec2::new(3.5, (bg.height() - 12.0).max(4.0)));
+            ui.painter().rect_filled(bar, 2.0, ACCENT);
+        }
+        if self.should_scroll {
+            ui.scroll_to_rect(row.expand(14.0), None);
+        }
+    }
+}
+
+pub(crate) fn paint_focus_ring(ui: &egui::Ui, rect: Rect, rounding: f32) {
+    ui.painter().rect_stroke(
+        rect.expand(2.5),
+        rounding + 2.0,
+        egui::Stroke::new(2.5, MIST),
+        egui::StrokeKind::Outside,
+    );
+    ui.painter().rect_stroke(
+        rect.expand(1.0),
+        rounding + 1.0,
+        egui::Stroke::new(1.5, ACCENT),
+        egui::StrokeKind::Outside,
+    );
+}
+
+pub(crate) fn bumper_badge(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::NONE
+        .fill(DUSK_HI)
+        .stroke(egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.65)))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(7, 3))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).font(semibold(12.0)).color(ACCENT));
+        });
+}
+
+pub(crate) fn cycle_option<T: Copy + PartialEq>(value: &mut T, choices: &[T], delta: i32) -> bool {
+    let len = choices.len();
+    if len == 0 || delta == 0 {
+        return false;
+    }
+    let cur = choices.iter().position(|c| c == value).unwrap_or(0);
+    let next = if delta > 0 { (cur + 1) % len } else { (cur + len - 1) % len };
+    if choices[next] != *value {
+        *value = choices[next];
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn step_f32(value: &mut f32, delta: f32, min: f32, max: f32) {
+    let next = (*value + delta).clamp(min, max);
+    // Snap cleanly to 2 decimal places so repeated ±5% / ±2% steps never accumulate float drift.
+    *value = (next * 100.0).round() / 100.0;
+}
+
+/// One settings row: label and description on the left, control aligned on the right,
+/// with controller/keyboard focus highlight and auto-scroll.
+fn setting_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, focus: SlotFocus, control: impl FnOnce(&mut egui::Ui)) {
     let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, 60.0));
-    let split = row.min.x + row.width() * 0.48;
+    focus.paint_row_bg(ui, row);
     ui.painter().line_segment(
         [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
         egui::Stroke::new(1.0, DUSK),
     );
-    let text = Rect::from_min_max(row.min, Pos2::new(split - 14.0, row.max.y));
+    let text = Rect::from_min_max(row.min + Vec2::new(10.0, 0.0), Pos2::new(row.min.x + row.width() * 0.48 - 14.0, row.max.y));
     ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(label).font(semibold(16.0)).color(MIST));
+        ui.label(egui::RichText::new(label).font(semibold(16.0)).color(if focus.highlight { ACCENT } else { MIST }));
         ui.label(egui::RichText::new(note).color(LILAC).font(body(13.0)));
     });
+    let split = row.min.x + row.width() * 0.48;
     let control_rect = Rect::from_min_max(Pos2::new(split, row.min.y), row.max);
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(control_rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
@@ -2553,21 +3363,22 @@ fn setting(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, control: impl
     ui.add_space(6.0);
 }
 
-fn slider_setting(
+fn slider_setting_row(
     ui: &mut egui::Ui,
     row_w: f32,
     label: &str,
     note: &str,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
+    focus: SlotFocus,
 ) {
-    setting(ui, row_w, label, note, |ui| {
+    setting_row(ui, row_w, label, note, focus, |ui| {
         ui.add(egui::Slider::new(value, range).show_value(false));
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(format!("{:>3}%", (*value * 100.0).round() as i32))
                 .font(semibold(13.5))
-                .color(LILAC),
+                .color(if focus.highlight { ACCENT } else { LILAC }),
         );
     });
 }
@@ -2662,4 +3473,52 @@ fn open_external_url(url: &str) {
     let _ = Command::new("open").arg(url).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = Command::new("xdg-open").arg(url).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_nav_tracks_focus_actions_and_horizontal_group_steps() {
+        let mut nav = RowNav::new(1, true, true, false, true, true);
+        let s0 = nav.slot();
+        let s1 = nav.slot();
+        let s2 = nav.slot();
+        assert_eq!(nav.count, 3);
+        assert!(!s0.highlight && !s0.activate && !s0.right);
+        assert!(s1.highlight && s1.should_scroll && s1.activate && s1.right);
+        assert!(!s2.highlight);
+
+        nav.horizontal_step(s0, false, true);
+        nav.horizontal_step(s1, true, true);
+        nav.horizontal_step(s2, true, false);
+        let mut focus = 1usize;
+        assert!(nav.apply_horizontal_jump(&mut focus, nav.count));
+        assert_eq!(focus, 2);
+    }
+
+    #[test]
+    fn cycle_option_wraps_both_directions() {
+        let choices = [0u8, 1, 2, 3];
+        let mut val = 0u8;
+        assert!(cycle_option(&mut val, &choices, -1));
+        assert_eq!(val, 3);
+        assert!(cycle_option(&mut val, &choices, 1));
+        assert_eq!(val, 0);
+        assert!(!cycle_option(&mut val, &choices, 0));
+    }
+
+    #[test]
+    fn step_f32_clamps_and_avoids_float_drift() {
+        let mut v = 0.90f32;
+        step_f32(&mut v, 0.05, 0.50, 1.00);
+        assert_eq!(v, 0.95);
+        step_f32(&mut v, 0.05, 0.50, 1.00);
+        assert_eq!(v, 1.00);
+        step_f32(&mut v, 0.05, 0.50, 1.00);
+        assert_eq!(v, 1.00);
+        step_f32(&mut v, -1.00, 0.50, 1.00);
+        assert_eq!(v, 0.50);
+    }
 }
