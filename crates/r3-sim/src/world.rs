@@ -68,6 +68,18 @@ impl Cheats {
     }
 }
 
+/// Playable transition/minigame stages that support instant full-score stage skip
+/// (both from the Pause Menu and via the bottom-right skip shortcut).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkippableStage {
+    /// `intro_10` ("Glade of Dreams" — Murfy flight to `intro_15`, full HP restored).
+    IntroFlight,
+    /// `sk8_00` / `sk8_10` / `sk8_20` ("Teensie Highway", awards authentic full par score).
+    TeensieHighway { full_score: i32 },
+    /// `sea_10` ("The Looming Sea" boat level, awards `+3,600` full score & restores Rayman HP).
+    BoatLevel { full_score: i32 },
+}
+
 /// What a smooth change of state (`ChangeActionSmooth(state, frames)`)
 /// blends from: the old animation, held where it was, giving way to the new
 /// one over that many of the new one's frames.
@@ -2388,6 +2400,25 @@ impl World {
             .and_then(|m| m.vars.get(121))
             .map(Value::int)
             .unwrap_or(0);
+        // On tick 0 before `LevelSk8_*.rule[0]` overwrites `fix`'s default `10000`,
+        // fall back to the level model's authentic par score so the Pause Menu always
+        // displays the exact reward immediately.
+        if par > 0 && par != 10_000 {
+            return par;
+        }
+        for a in &self.actors {
+            if let Some(m) = a.model.as_deref() {
+                if m.eq_ignore_ascii_case("LevelSk8_00") {
+                    return 6000;
+                }
+                if m.eq_ignore_ascii_case("LevelSk8_10") {
+                    return 8000;
+                }
+                if m.eq_ignore_ascii_case("LevelSk8_20") {
+                    return 16000;
+                }
+            }
+        }
         if par > 0 { par } else { 8000 }
     }
 
@@ -2450,6 +2481,102 @@ impl World {
         self.sk8_wait_respawn = false;
         self.game_flow.pending_map = Some(target.clone());
         Some(target)
+    }
+
+    /// True when the active level is the opening Murfy flight stage (`intro_10`).
+    pub fn is_intro_flight_level(&self) -> bool {
+        self.actors.iter().any(|a| {
+            a.model.as_deref().is_some_and(|m| {
+                m.eq_ignore_ascii_case("LevelIntro_10") || m.eq_ignore_ascii_case("NIN_m_MurfyIntro10")
+            })
+        }) || self.find("XAP_ChangeMap_Intro_15").is_some()
+    }
+
+    /// True when the active level is a Teensie Highway (`sk8_00`, `sk8_10`, `sk8_20`).
+    pub fn is_teensie_highway_level(&self) -> bool {
+        self.tony_hawk_actor.is_some()
+            || self.actors.iter().any(|a| {
+                a.model
+                    .as_deref()
+                    .is_some_and(|m| m.len() >= 8 && m[..8].eq_ignore_ascii_case("LevelSk8"))
+            })
+    }
+
+    /// Returns the unified skippable stage descriptor when the current level supports
+    /// instant full-score stage skipping (`intro_10`, `sk8_00/10/20`, `sea_10`).
+    pub fn skippable_stage(&self) -> Option<SkippableStage> {
+        if self.is_intro_flight_level() {
+            Some(SkippableStage::IntroFlight)
+        } else if self.is_teensie_highway_level() {
+            Some(SkippableStage::TeensieHighway { full_score: self.sk8_full_score() })
+        } else if self.is_boat_level() {
+            Some(SkippableStage::BoatLevel { full_score: self.sea_10_full_score() })
+        } else {
+            None
+        }
+    }
+
+    /// Skips the opening Murfy flight (`intro_10`) immediately with full health
+    /// (matching collecting the flight's red lums) and queues `intro_15`.
+    pub fn skip_intro_10(&mut self) -> Option<String> {
+        if !self.is_intro_flight_level() {
+            return None;
+        }
+        // Restore Rayman to full health (matching collecting all red lums during Murfy's flight).
+        if let Some(g) = self
+            .actors
+            .iter_mut()
+            .find(|a| a.name.eq_ignore_ascii_case("global") || a.model.as_deref() == Some("GlobalActorModel"))
+        {
+            let max_hp = g
+                .mind
+                .as_ref()
+                .and_then(|m| m.vars.get(61))
+                .map(Value::int)
+                .filter(|&v| v > 0)
+                .unwrap_or_else(|| g.hit_points_max.max(20));
+            g.hit_points = max_hp;
+            g.hit_points_max = max_hp;
+            if let Some(mind) = g.mind.as_mut() {
+                if let Some(v) = mind.vars.get_mut(59) {
+                    *v = Value::Int(max_hp);
+                }
+                if let Some(v) = mind.vars.get_mut(60) {
+                    *v = Value::Int(max_hp);
+                }
+                if let Some(v) = mind.vars.get_mut(61) {
+                    *v = Value::Int(max_hp);
+                }
+            }
+            self.game_flow.save.scalars.insert("save current life".to_owned(), max_hp);
+            self.game_flow.save.scalars.insert("save max life".to_owned(), max_hp);
+        }
+        self.sync_live_progress_to_save();
+        self.game_flow.save.dirty = true;
+
+        let target = self
+            .find("XAP_ChangeMap_Intro_15")
+            .and_then(|id| self.actors[id].mind.as_ref())
+            .and_then(|m| m.vars.first())
+            .and_then(|v| match v {
+                Value::Text(s) if !s.trim().is_empty() => Some(s.trim().to_ascii_lowercase()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "intro_15".to_string());
+        self.game_flow.pending_map = Some(target.clone());
+        Some(target)
+    }
+
+    /// Unified full-score skip entrypoint for `intro_10`, Teensie Highways (`sk8_*`),
+    /// and the boat level (`sea_10`). Returns `(stage, target_map)` on success.
+    pub fn skip_stage_with_full_score(&mut self) -> Option<(SkippableStage, String)> {
+        let stage = self.skippable_stage()?;
+        let target = match stage {
+            SkippableStage::IntroFlight => self.skip_intro_10()?,
+            SkippableStage::TeensieHighway { .. } => self.skip_teensie_highway_with_full_score()?,
+            SkippableStage::BoatLevel { .. } => self.skip_sea_10_with_full_score()?,
+        };
+        Some((stage, target))
     }
 
     /// True when the active level is the boat battle stage (`Sea_10` — "The Looming Sea").

@@ -3279,6 +3279,57 @@ fn sea_10_skip_boat_level_awards_full_score_and_restores_hp() {
 }
 
 #[test]
+fn skippable_stages_intro10_teensie_highways_and_boat_skip_with_full_score() {
+    let Ok(dir) = std::env::var("R3_DATA") else { return };
+    // 1. intro_10: skips straight to intro_15 with full HP and never triggers cutscene fast-forward.
+    {
+        let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), "intro_10").unwrap();
+        let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+        let mut w = World::new(&lvl, ai, &chars);
+        for _ in 0..20 {
+            w.step(1.0 / 60.0);
+        }
+        assert_eq!(w.skippable_stage(), Some(crate::SkippableStage::IntroFlight));
+        assert!(!w.is_cutscene_skippable(), "intro_10 must use stage skip, not cutscene fast-forward");
+        let (stage, target) = w.skip_stage_with_full_score().expect("intro_10 must skip");
+        assert_eq!(stage, crate::SkippableStage::IntroFlight);
+        assert!(target.eq_ignore_ascii_case("intro_15"), "expected intro_15, got {target}");
+        assert_eq!(w.game_flow.pending_map.as_deref(), Some(target.as_str()));
+        let cur_hp = w.game_flow.save.scalars.get("save current life").copied().unwrap_or(0);
+        let max_hp = w.game_flow.save.scalars.get("save max life").copied().unwrap_or(0);
+        assert!(cur_hp > 0 && cur_hp == max_hp, "intro_10 skip must restore full HP ({cur_hp}/{max_hp})");
+    }
+
+    // 2. Teensie Highways (sk8_00 / sk8_10 / sk8_20): unified stage skip awards full par score & authentic exit.
+    for &(map, expected_score, expected_target, env_idx) in &[
+        ("sk8_00", 6000, "Wood_11", 1usize),
+        ("sk8_10", 8000, "Swamp_60", 2usize),
+        ("sk8_20", 16000, "Knaar_10", 4usize),
+    ] {
+        let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), map).unwrap();
+        let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+        let mut w = World::new(&lvl, ai, &chars);
+        for _ in 0..20 {
+            w.step(1.0 / 60.0);
+        }
+        assert_eq!(
+            w.skippable_stage(),
+            Some(crate::SkippableStage::TeensieHighway { full_score: expected_score }),
+            "{map} must report TeensieHighway with full score {expected_score}"
+        );
+        assert!(!w.is_cutscene_skippable(), "{map} must not trigger cutscene fast-forward");
+        let (_, target) = w.skip_stage_with_full_score().expect("highway must skip");
+        assert!(
+            target.eq_ignore_ascii_case(expected_target),
+            "{map} skip expected {expected_target}, got {target}"
+        );
+        assert!(w.game_flow.save.scores[env_idx] >= expected_score, "{map} must award full score {expected_score}");
+    }
+}
+
+#[test]
 fn fixe_position_zde_updates_center_and_overlap() {
     use r3_data::level::collision::ZoneKind;
     let mut set = crate::zones::ZoneSet::default();

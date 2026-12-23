@@ -40,4 +40,4 @@ pub use game_flow::{GameFlow, HudSnapshot, HudText, MenuRequest, SaveState, Text
 pub use sound::{SoundCategory, SoundCommand, SoundState};
 pub use subanim::{SubAnim, SubAnimInfo};
 pub use value::Value;
-pub use world::{apply_channel_overrides, apply_channel_overrides_into, Actor, ActorId, ActorInit, BlendFrom, ChannelOverride, Cheats, CineAnimOverride, Clock, Input, InternalLight, MindState, PadReading, Parts, Spo, SpoInit, StateInfo, Waypoint, Way, World};
+pub use world::{apply_channel_overrides, apply_channel_overrides_into, Actor, ActorId, ActorInit, BlendFrom, ChannelOverride, Cheats, CineAnimOverride, Clock, Input, InternalLight, MindState, PadReading, Parts, SkippableStage, Spo, SpoInit, StateInfo, Waypoint, Way, World};

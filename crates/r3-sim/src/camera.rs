@@ -1059,6 +1059,11 @@ impl World {
     /// like Shock Rocket steering or a playable bossfight) and may offer the
     /// skip prompt.
     pub fn is_cutscene_skippable(&self) -> bool {
+        // Stages with dedicated full-score stage skipping (`intro_10`, `sk8_*`, `sea_10`)
+        // use instant stage-skip instead of cutscene fast-forward.
+        if self.skippable_stage().is_some() {
+            return false;
+        }
         if !self.is_camera_scripted() || self.shock_rocket_actor().is_some() {
             return false;
         }
@@ -1070,18 +1075,19 @@ impl World {
             let actor = &self.actors[a];
             let is_rayman = actor.name.eq_ignore_ascii_case("Rayman")
                 || actor.family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("Rayman"));
-            let is_playable_vehicle = actor.model.as_deref().is_some_and(|m| {
-                m.eq_ignore_ascii_case("Mic_mRailsurf")
-                    || m.eq_ignore_ascii_case("Mic_mSnowSurf")
-                    || m.eq_ignore_ascii_case("Mic_mRayKart")
-                    || m.eq_ignore_ascii_case("Mic_mFabShuttle")
-                    || m.eq_ignore_ascii_case("Mic_mGlobWaterfall")
-                    || m.eq_ignore_ascii_case("Mic_mRazorFly")
-                    || m.eq_ignore_ascii_case("SET_mRaymanToad")
-                    || m.eq_ignore_ascii_case("ZHT_Sentinel")
-                    || m.eq_ignore_ascii_case("NIN_m_SpaceFight")
-                    || m.eq_ignore_ascii_case("LAU_mMastercagSnipe")
-            });
+            let is_playable_vehicle = actor.name.eq_ignore_ascii_case("BEN_TonyHawk")
+                || actor.model.as_deref().is_some_and(|m| {
+                    m.eq_ignore_ascii_case("Mic_mRailsurf")
+                        || m.eq_ignore_ascii_case("Mic_mSnowSurf")
+                        || m.eq_ignore_ascii_case("Mic_mRayKart")
+                        || m.eq_ignore_ascii_case("Mic_mFabShuttle")
+                        || m.eq_ignore_ascii_case("Mic_mGlobWaterfall")
+                        || m.eq_ignore_ascii_case("Mic_mRazorFly")
+                        || m.eq_ignore_ascii_case("SET_mRaymanToad")
+                        || m.eq_ignore_ascii_case("ZHT_Sentinel")
+                        || m.eq_ignore_ascii_case("NIN_m_SpaceFight")
+                        || m.eq_ignore_ascii_case("LAU_mMastercagSnipe")
+                });
             if is_playable_vehicle {
                 return false;
             }

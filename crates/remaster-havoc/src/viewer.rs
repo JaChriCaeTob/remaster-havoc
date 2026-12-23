@@ -1765,6 +1765,7 @@ impl LevelView {
         let is_shock_rocket = scene.world().is_some_and(|w| w.shock_rocket_actor().is_some());
         let razorfly_mode = scene.world().and_then(|w| w.razorfly_mode());
         let can_first_person = scene.world().is_some_and(|w| w.can_first_person_look());
+        let skippable_stage = scene.world().and_then(|w| w.skippable_stage());
         let is_skippable = scene.world().is_some_and(|w| w.is_cutscene_skippable());
         let is_credits = self.name.eq_ignore_ascii_case("staff");
         let was_fp = play.is_first_person();
@@ -1919,7 +1920,23 @@ impl LevelView {
             }
         }
         let moving = Vec3::new(speed.x, speed.y, 0.0).length() > 1.0;
-        if is_skippable {
+        if let Some(stage) = skippable_stage {
+            self.skipping_cutscene = false;
+            // On IntroFlight (`intro_10`), Cross/A is unused so both Cross/A and Triangle/Y
+            // skip immediately; on Teensie Highway & Boat Level, Cross/A is Jump/action so
+            // Triangle/Y (or Enter/Tab on keyboard, or Pause Menu) skips cleanly without misfires.
+            let pad_skip = match stage {
+                r3_sim::SkippableStage::IntroFlight => pad.south_pressed || pad.north_pressed,
+                r3_sim::SkippableStage::TeensieHighway { .. } | r3_sim::SkippableStage::BoatLevel { .. } => pad.north_pressed,
+            };
+            if skip_key || pad_skip {
+                if let Some(world) = scene.world_mut() {
+                    if let Some((kind, target)) = world.skip_stage_with_full_score() {
+                        log::info!("{}: player skipped stage {:?} -> `{target}`", self.name, kind);
+                    }
+                }
+            }
+        } else if is_skippable {
             if skip_key || pad.south_pressed {
                 self.skipping_cutscene = !self.skipping_cutscene;
                 log::info!("{}: cutscene skip {}", self.name, if self.skipping_cutscene { "started" } else { "paused" });
@@ -2014,16 +2031,46 @@ impl LevelView {
         if let Some(world) = scene.world() {
             let hud = world.hud_snapshot();
             let toast = self.last_saved.map_or(0.0, |t| (1.0 - (t.elapsed().as_secs_f32() - 1.5).max(0.0) / 0.8).clamp(0.0, 1.0));
-            let skip_prompt = if self.using_gamepad {
-                match pad.kind {
-                    ControllerKind::PlayStation => "Cross · Skip",
-                    ControllerKind::Nintendo => "B · Skip",
-                    _ => "A · Skip",
-                }
+            let skip_hint = if let Some(stage) = skippable_stage {
+                let prompt = match stage {
+                    r3_sim::SkippableStage::IntroFlight => {
+                        if self.using_gamepad {
+                            match pad.kind {
+                                ControllerKind::PlayStation => "Cross · Skip Stage",
+                                ControllerKind::Nintendo => "B · Skip Stage",
+                                _ => "A · Skip Stage",
+                            }
+                        } else {
+                            "Enter / Tab · Skip Stage"
+                        }
+                    }
+                    r3_sim::SkippableStage::TeensieHighway { .. } | r3_sim::SkippableStage::BoatLevel { .. } => {
+                        if self.using_gamepad {
+                            match pad.kind {
+                                ControllerKind::PlayStation => "Triangle · Skip Stage (Full Score)",
+                                ControllerKind::Nintendo => "X · Skip Stage (Full Score)",
+                                _ => "Y · Skip Stage (Full Score)",
+                            }
+                        } else {
+                            "Enter / Tab · Skip Stage (Full Score)"
+                        }
+                    }
+                };
+                Some((false, prompt))
+            } else if is_skippable {
+                let skip_prompt = if self.using_gamepad {
+                    match pad.kind {
+                        ControllerKind::PlayStation => "Cross · Skip",
+                        ControllerKind::Nintendo => "B · Skip",
+                        _ => "A · Skip",
+                    }
+                } else {
+                    "Enter / Tab · Skip"
+                };
+                Some((self.skipping_cutscene, skip_prompt))
             } else {
-                "Enter / Tab · Skip"
+                None
             };
-            let skip_hint = is_skippable.then_some((self.skipping_cutscene, skip_prompt));
             let aspect = screen.width() / screen.height().max(1.0);
             let vp = self.camera.view_proj(aspect);
             crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, now_fp.then_some(fp_zoom), &self.hud_textures, Some(vp));
@@ -2427,13 +2474,7 @@ impl LevelView {
             })
             .unwrap_or((0, 0, 0.0));
 
-        let is_boat_level = self.name.eq_ignore_ascii_case("sea_10")
-            || self.scene().and_then(|s| s.world()).is_some_and(|w| w.is_boat_level());
-        let boat_full_score = self
-            .scene()
-            .and_then(|s| s.world())
-            .map(|w| w.sea_10_full_score())
-            .unwrap_or(3600);
+        let skippable_stage = self.scene().and_then(|s| s.world()).and_then(|w| w.skippable_stage());
 
         let quicksave_block = self
             .scene()
@@ -2445,7 +2486,7 @@ impl LevelView {
         enum PauseItem {
             Resume,
             SkipCutscene,
-            SkipBoat,
+            SkipStage(r3_sim::SkippableStage),
             Quicksave,
             Quickload,
             Save,
@@ -2458,11 +2499,10 @@ impl LevelView {
             QuitMenu,
         }
         let mut items = vec![PauseItem::Resume];
-        if is_skippable {
+        if let Some(stage) = skippable_stage {
+            items.push(PauseItem::SkipStage(stage));
+        } else if is_skippable {
             items.push(PauseItem::SkipCutscene);
-        }
-        if is_boat_level {
-            items.push(PauseItem::SkipBoat);
         }
         items.push(PauseItem::Quicksave);
         if has_quicksave {
@@ -2544,8 +2584,17 @@ impl LevelView {
                                 let (label, text_col, fill, font_sz) = match item {
                                     PauseItem::Resume => ("Resume".to_owned(), NIGHT, ACCENT, 16.0),
                                     PauseItem::SkipCutscene => ("Skip Cutscene".to_owned(), MIST, DUSK, 15.0),
-                                    PauseItem::SkipBoat => (
-                                        format!("Skip Boat Level (+{} Full Score)", group_digits(boat_full_score.max(0) as usize)),
+                                    PauseItem::SkipStage(r3_sim::SkippableStage::IntroFlight) => {
+                                        ("Skip Intro Flight".to_owned(), ACCENT, DUSK, 15.0)
+                                    }
+                                    PauseItem::SkipStage(r3_sim::SkippableStage::TeensieHighway { full_score }) => (
+                                        format!("Skip Teensie Highway (+{} Full Score)", group_digits(full_score.max(0) as usize)),
+                                        ACCENT,
+                                        DUSK,
+                                        15.0,
+                                    ),
+                                    PauseItem::SkipStage(r3_sim::SkippableStage::BoatLevel { full_score }) => (
+                                        format!("Skip Boat Level (+{} Full Score)", group_digits(full_score.max(0) as usize)),
                                         ACCENT,
                                         DUSK,
                                         15.0,
@@ -2618,16 +2667,12 @@ impl LevelView {
                 self.paused = false;
                 self.skipping_cutscene = true;
             }
-            Some(PauseItem::SkipBoat) => {
+            Some(PauseItem::SkipStage(_)) => {
                 self.paused = false;
                 if let State::Ready(scene) = &mut self.state {
                     if let Some(world) = scene.world_mut() {
-                        if let Some(target) = world.skip_sea_10_with_full_score() {
-                            log::info!(
-                                "{}: player skipped Boat Level (+{} full score) -> `{target}`",
-                                self.name,
-                                boat_full_score
-                            );
+                        if let Some((kind, target)) = world.skip_stage_with_full_score() {
+                            log::info!("{}: player skipped stage {:?} from pause menu -> `{target}`", self.name, kind);
                         }
                     }
                 }

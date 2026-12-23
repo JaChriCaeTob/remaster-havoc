@@ -81,7 +81,12 @@ impl ShellPass {
             ],
             immediate_size: 0,
         });
-        let make_pipe = |label, samples, a2c, frag_entry| {
+        // Render bottom-to-top shell layers with true hardware alpha blending and
+        // read-only depth testing against the already-rendered opaque terrain & characters.
+        // This completely eliminates spatio-temporal dither/stipple shimmering under 1×
+        // DLSS/DLAA, eliminates 4-step A2C stipple grain on 4× MSAA, and keeps the depth
+        // buffer clean for SSAO, SSR, DOF, and DLSS temporal reprojection.
+        let make_pipe = |label, samples| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -102,19 +107,19 @@ impl ShellPass {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
+                    depth_write_enabled: Some(false),
                     depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
-                multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: a2c },
+                multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some(frag_entry),
+                    entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: hdr_format,
-                        blend: Some(wgpu::BlendState::REPLACE),
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -122,8 +127,8 @@ impl ShellPass {
                 cache: None,
             })
         };
-        let pipeline = make_pipe("shells", SAMPLES, true, "fs_main");
-        let pipeline_1x = make_pipe("shells 1x", 1, false, "fs_main_1x");
+        let pipeline = make_pipe("shells", SAMPLES);
+        let pipeline_1x = make_pipe("shells 1x", 1);
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shell uniforms"),
