@@ -8,14 +8,14 @@ Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Ho
 
 ---
 
-## Highlights (v1.2.0)
+## Highlights (v1.2.1)
 
 - **Full 9-World Campaign Playable Start to Finish** — Persistent 3-slot saves, full-state **`F5` / `F9` Quicksave & Quickload**, world & stage replay, auto-saving across transitions, score/combo/cage tracking, full CPA script & boss AI, and language-matched Bink (`.bik`) video cutscenes.
-- **Remastered Visuals + Instant Classic 2003 Toggle (`F1`)** — Refractive water with dynamic ripples & splashes, snow deformation, rain with sky-heightmap occlusion & wet puddles, faceted crystal/gem refraction, wind-swept foliage & 3D grass shells, cloth simulation, real-time dynamic lights & character shadows, volumetric flames/portals/lightning, bloom & tone mapping, **Low / Medium / High / Ultra** quality presets, **Render Scale (50%–100%)**, **Gameplay FOV**, **FPS Limit**, and optional **NVIDIA DLSS / DLAA** on Linux & Windows Vulkan (with native 4× MSAA fallback). Press **`F1`** at any time to morph smoothly between Remastered and authentic 2003 graphics.
+- **Remastered Visuals + Instant Classic 2003 Toggle (`F1` / `D-Pad →`)** — Refractive water with dynamic ripples & splashes, snow deformation, rain with sky-heightmap occlusion & wet puddles, faceted crystal/gem refraction, wind-swept foliage & 3D grass shells, cloth simulation, real-time dynamic lights, checkerboard-free bilateral AO & 9-tap Gaussian PCF character shadows, volumetric flames/portals/lightning, bloom & tone mapping, **Low / Medium / High / Ultra** quality presets, **Render Scale (50%–100%)**, **Gameplay FOV**, **FPS Limit**, and optional **NVIDIA DLSS / DLAA** on Linux & Windows Vulkan (with native 4× MSAA fallback). Press **`F1`** or **`D-Pad →`** at any time to morph smoothly between Remastered and authentic 2003 graphics.
 - **v1.1.0 Performance & VRAM Engine Overhaul** — Compact 56-byte packed GPU vertices, dynamic `Rg11b10Ufloat` HDR render targets, 16-bit shadow depth maps, lazy allocation & idle release of per-biome render passes, hardware Early-Z preservation on opaque geometry, GPU-driven rigid moving-object transforms, and bit-exact character pose caching — cutting VRAM usage by **35–38%** and CPU frame times by **28–69%** at identical visual quality.
-- **Built-in Version Check & Automatic Updater** — Checks GitHub Releases in the background on startup, displays an outdated-version warning in the Main Menu, and supports one-click (or automatic-on-startup) verified self-updates across Linux, Windows, and macOS.
+- **Built-in Version Check & Automatic Self-Updater** — Checks GitHub Releases in the background on startup, displays an outdated-version warning in the Main Menu, and downloads, verifies, installs, and immediately restarts into the new version across Linux, Windows, and macOS.
 - **Native Widescreen HUD & 5-Language Support** — Crisp scaling UI across 16:9, 16:10, and ultrawide displays with English, Français, Español, Italiano, and Deutsch menus, subtitles, and spoken dialogue.
-- **Full Controller & Customizable Keyboard/Mouse Support** — Automatic PlayStation, Xbox, and Nintendo button prompts, **dual-motor controller rumble**, **rebindable keyboard controls** (with one-click **WASD / ZQSD AZERTY** presets), mouse sensitivity & Invert Y/X toggles, modern 360° orbit camera, analog tiptoe sneaking, first-person Look Mode with zoom, and hot-plug USB/Bluetooth controller support.
+- **Full Controller & Customizable Keyboard/Mouse Support** — Complete controller & keyboard-arrow navigation across the entire Main Menu and in-game Pause Settings (`L1/R1` or `LB/RB` tab switching, highlighted rows/buttons, live slider adjustments), automatic PlayStation, Xbox, and Nintendo button prompts, **dual-motor controller rumble**, **D-Pad camera distance (`↑↓`), Free Camera (`←`), and Classic/Remastered (`→`) shortcuts**, **rebindable keyboard controls** (with one-click **WASD / ZQSD AZERTY** presets), mouse sensitivity & Invert Y/X toggles, modern 360° orbit camera, analog tiptoe sneaking, first-person Look Mode with zoom, and hot-plug USB/Bluetooth controller support.
 - **Photo Mode (`F2`) & Pause Cheats** — Freeze-frame free camera with adjustable FOV, Bokeh Depth of Field, custom sun angle, and PNG capture (`F12`), plus an in-game Cheats menu (God Mode, One-Hit Kill, Infinite Suit Time, Super Jump, Low Gravity, Infinite Helicopter, Super Speed, Instant Max Charge Fist, Suit Equip, and more).
 - **Live Modding & Rework Studio** — Drop custom HD PNG textures, `.obj` mesh overrides, or TrueType/OpenType fonts into `rework/` with hot reloading and built-in **Extras → Texture Studio / Level Explorer / Custom Fonts**.
 
@@ -42,8 +42,8 @@ Remaster Havoc installs directly alongside your existing Rayman 3 files without 
 
 **From a release archive:**
 ```sh
-tar -xzf remaster-havoc-1.2.0-linux-x86_64.tar.gz
-cd remaster-havoc-1.2.0-linux-x86_64
+tar -xzf remaster-havoc-1.2.1-linux-x86_64.tar.gz
+cd remaster-havoc-1.2.1-linux-x86_64
 ./install.sh
 ```
 
@@ -69,7 +69,7 @@ To uninstall cleanly at any time:
 
 **Option A — Windows Installer (`.exe`):**
 1. Ensure *Rayman 3: Hoodlum Havoc* is already installed.
-2. Run `RemasterHavoc-Setup-1.2.0.exe`.
+2. Run `RemasterHavoc-Setup-1.2.1.exe`.
 3. Confirm or browse to your Rayman 3 folder (e.g., `C:\GOG Games\Rayman 3`). Setup verifies `Gamedatabin\fix.lvl` and core archives before installing.
 4. Launch **Rayman 3: Remaster Havoc** from the Desktop or Start Menu shortcut.
 
@@ -96,8 +96,8 @@ Have your PC copy of Rayman 3's `Gamedatabin` (and optional `videos/`) available
 
 **From a release archive:**
 ```sh
-tar -xzf remaster-havoc-1.2.0-macos-arm64.tar.gz   # or macos-x86_64
-cd remaster-havoc-1.2.0-macos-arm64
+tar -xzf remaster-havoc-1.2.1-macos-arm64.tar.gz   # or macos-x86_64
+cd remaster-havoc-1.2.1-macos-arm64
 ./install.sh
 ```
 
@@ -126,7 +126,7 @@ To uninstall cleanly at any time:
 | Action | Keyboard & Mouse | PlayStation | Xbox |
 | --- | --- | --- | --- |
 | Move / Sneak | `W A S D` · `Alt` sneak | Left Stick (tilt lightly to sneak) | Left Stick (tilt lightly to sneak) |
-| Camera & Zoom | Mouse · Scroll wheel | Right Stick · `R3` recenter | Right Stick · `R3` recenter |
+| Camera & Distance | Mouse · Scroll wheel | Right Stick · `R3` recenter · `D-Pad ↑/↓` distance | Right Stick · `R3` recenter · `D-Pad ↑/↓` distance |
 | Jump / Helicopter | `Space` | Cross | `A` |
 | Shoot / Charge Fist | Left Click / `K` | Square | `X` |
 | Strafe / Lock-on / Align | Right Click / `Shift` | `R1` / `R2` | `RB` / `RT` |
@@ -135,11 +135,13 @@ To uninstall cleanly at any time:
 | Shock Rocket / Boost | Mouse or `W A S D` · Hold Left Click | Left/Right Stick · Hold Square | Left/Right Stick · Hold `X` |
 | First-Person Look & Zoom | Middle Click (or max scroll zoom) + Scroll | Triangle · `L1`/`R1` zoom | `Y` · `LB`/`RB` zoom |
 | Skip Cutscene | `Enter` / `Tab` | Cross | `A` |
-| Classic ↔ Remastered Graphics | `F1` | — | — |
+| Free Camera | `P` (`Scroll` speed) | `D-Pad ←` (`D-Pad ↑/↓` speed) | `D-Pad ←` (`D-Pad ↑/↓` speed) |
+| Classic ↔ Remastered Graphics | `F1` | `D-Pad →` | `D-Pad →` |
 | Photo Mode | `F2` (`H` hide UI, `F12` save PNG) | Create / Select | View / Select |
 | Framerate Counter | `F3` | — | — |
 | Quicksave / Quickload | `F5` / `F9` | — | — |
 | Pause Menu | `Esc` | Options / Start | Menu / Start |
+| Menu & Settings Navigation | `↑↓←→` · `Enter` · `Esc` | `D-Pad` / Stick · `L1`/`R1` tabs · Cross / Circle | `D-Pad` / Stick · `LB`/`RB` tabs · `A` / `B` |
 
 ---
 

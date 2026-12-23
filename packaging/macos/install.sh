@@ -9,7 +9,7 @@ GAME_DIR=""
 ASSUME_YES=0
 CREATE_APP=1
 FORCE_BUILD=0
-APP_VERSION="1.2.0"
+APP_VERSION="1.2.1"
 
 usage() {
     cat <<'EOF'

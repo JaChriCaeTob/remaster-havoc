@@ -9,7 +9,7 @@ Remaster Havoc ships as a native remaster engine that installs cleanly **over an
 - `packaging/linux/install.sh` & `uninstall.sh` — Interactive and scriptable Linux installer/uninstaller supporting Steam/Proton, Lutris, Heroic (native & Flatpak), Bottles (native & Flatpak), Wine, and custom directories.
 - `packaging/macos/install.sh` & `uninstall.sh` — Interactive and scriptable macOS installer/uninstaller supporting CrossOver, Whisky, Heroic, Wine, `/Applications`, and custom directories, creating `~/Applications/Remaster Havoc.app` and `~/.local/bin/remaster-havoc`.
 - `packaging/windows/install.ps1` & `uninstall.ps1` — Standalone Windows PowerShell installer/uninstaller supporting both portable `.zip` releases and source checkouts (via `-Build`).
-- `packaging/windows/remaster-havoc.iss` — Inno Setup 6 installer script for creating `RemasterHavoc-Setup-1.2.0.exe` (auto-detects GOG, Ubisoft Connect, Steam, and Retail installs, validates `Gamedatabin\fix.lvl` and core `.cnt` archives, and cleanly restores backups on uninstall).
+- `packaging/windows/remaster-havoc.iss` — Inno Setup 6 installer script for creating `RemasterHavoc-Setup-1.2.1.exe` (auto-detects GOG, Ubisoft Connect, Steam, and Retail installs, validates `Gamedatabin\fix.lvl` and core `.cnt` archives, and cleanly restores backups on uninstall).
 
 ---
 
@@ -37,7 +37,7 @@ Outputs are written to `dist/`:
 
 ---
 
-## Building the Windows Installer (`RemasterHavoc-Setup-1.2.0.exe`)
+## Building the Windows Installer (`RemasterHavoc-Setup-1.2.1.exe`)
 
 1. Build the Windows release binary on Windows (or via an `x86_64-pc-windows-msvc` / `gnu` toolchain):
    ```powershell
@@ -53,13 +53,13 @@ Outputs are written to `dist/`:
    ```powershell
    iscc packaging\windows\remaster-havoc.iss
    ```
-   The resulting `dist\RemasterHavoc-Setup-1.2.0.exe` auto-detects existing Rayman 3 installations, refuses to install into any folder missing `Gamedatabin\fix.lvl` and core archives, and installs non-destructively alongside the original game.
+   The resulting `dist\RemasterHavoc-Setup-1.2.1.exe` auto-detects existing Rayman 3 installations, refuses to install into any folder missing `Gamedatabin\fix.lvl` and core archives, and installs non-destructively alongside the original game.
 
 ---
 
 ## Automated GitHub Releases
 
-Pushing a version tag (`git tag v1.2.0 && git push origin v1.2.0`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds and publishes verified archives for:
+Pushing a version tag (`git tag v1.2.1 && git push origin v1.2.1`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds and publishes verified archives for:
 - Linux (`x86_64`)
 - macOS (`arm64` Apple Silicon & `x86_64` Intel)
 - Windows (`x86_64`)
