@@ -150,7 +150,6 @@ To uninstall cleanly at any time:
 | `--view <LEVEL>` | Jump straight into a level in 3D sandbox mode (e.g. `--view wood_10`) without touching campaign saves |
 | `--classic` / `--modern` | Start in Classic 2003 or Modern Remastered graphics mode |
 | `--dlss <off\|dlaa\|quality\|balanced\|perf\|ultra>` | Override NVIDIA DLSS / DLAA mode |
-| `--relief <displacement\|parallax>` | Choose 3D Normal Displacement (default) or stabilized Parallax Occlusion Mapping |
 | `--bench [FRAMES]` | Headless GPU + CPU + VRAM performance benchmark (`--view <LEVEL> --bench 90 --size 1920x1080`) |
 | `--screenshot <FILE>` | Capture a rendered frame and exit (`--wait <SECS>` to settle) |
 | `--export-meshes <LEVEL\|all>` | Export level geometry as `.obj` meshes for Blender reworking |

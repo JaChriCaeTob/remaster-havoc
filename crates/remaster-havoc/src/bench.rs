@@ -73,7 +73,6 @@ pub fn run(
 
     let mut renderer = Renderer::new(&device, surface_format);
     renderer.set_dlss_mode(dlss_mode);
-    renderer.set_surface_relief(settings.display.surface_relief);
     if has_ts {
         renderer.profiler = Some(GpuProfiler::new(&device, &queue));
     }

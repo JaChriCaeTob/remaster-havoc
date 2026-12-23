@@ -91,6 +91,7 @@ struct PrepTargets {
     output_tex: wgpu::Texture,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     output_view: wgpu::TextureView,
+    output_initialized: bool,
     prep_group: wgpu::BindGroup,
 }
 
@@ -318,7 +319,9 @@ impl DlssPass {
             "dlss output hdr",
             output_size,
             DLSS_HDR_FORMAT,
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         let prep_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("dlss prep"),
@@ -339,6 +342,7 @@ impl DlssPass {
             motion_view,
             output_tex,
             output_view,
+            output_initialized: false,
             prep_group,
         });
         self.force_reset = true;
@@ -408,6 +412,26 @@ impl DlssPass {
         };
         queue.write_buffer(&self.motion_u, 0, bytemuck::bytes_of(&u));
 
+        let t = self.targets.as_mut().unwrap();
+        // Mark newly allocated `output_tex` initialized inside wgpu's TextureInitTracker BEFORE
+        // raw Vulkan NGX writes into it; otherwise wgpu sees an "uninitialized" texture on the
+        // first post-DLSS frame and inserts a `vkCmdClearColorImage(0)` over NGX's output.
+        if !t.output_initialized {
+            let _init = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dlss output init"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.output_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            t.output_initialized = true;
+        }
         let t = self.targets.as_ref().unwrap();
         // 1. Convert gamma-HDR -> linear-HDR and compute exact unjittered pixel motion vectors.
         {
@@ -808,41 +832,155 @@ mod linux_ngx {
         out
     }
 
-    fn has_dlss_so(dir: &Path) -> bool {
-        let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    fn parse_dlss_so_version(name: &str) -> Option<(u32, u32, u32)> {
+        let rest = name.strip_prefix("libnvidia-ngx-dlss.so")?;
+        if rest.is_empty() {
+            return Some((0, 0, 0));
+        }
+        let ver = rest.strip_prefix('.')?;
+        let mut parts = ver.split('.').map(|p| p.parse::<u32>().ok());
+        let major = parts.next()?.unwrap_or(0);
+        let minor = parts.next().flatten().unwrap_or(0);
+        let patch = parts.next().flatten().unwrap_or(0);
+        Some((major, minor, patch))
+    }
+
+    fn best_dlss_so_in_dir(dir: &Path) -> Option<(u32, u32, u32)> {
+        let entries = std::fs::read_dir(dir).ok()?;
+        let mut best: Option<(u32, u32, u32)> = None;
         for e in entries.flatten() {
             let p = e.path();
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with("libnvidia-ngx-dlss.so") && p.is_file() {
-                    return true;
+                if let Some(ver) = parse_dlss_so_version(name) {
+                    if p.is_file() {
+                        best = Some(best.map_or(ver, |cur| cur.max(ver)));
+                    }
                 }
             }
         }
-        false
+        best
+    }
+
+    fn has_dlss_so(dir: &Path) -> bool {
+        best_dlss_so_in_dir(dir).is_some()
+    }
+
+    /// Recursively scans `root` up to `max_depth` looking for any directory containing
+    /// `libnvidia-ngx-dlss.so*`, skipping large unrelated user data trees and keeping the
+    /// highest runtime version discovered.
+    pub(super) fn scan_for_dlss_dir(root: &Path, max_depth: usize) -> Option<(PathBuf, (u32, u32, u32))> {
+        const SKIP_DIRS: &[&str] = &[
+            "steam",
+            "steamlibrary",
+            "trash",
+            "flatpak",
+            "containers",
+            "lutris",
+            "heroic",
+            "bottles",
+            "wine",
+            "icons",
+            "fonts",
+            "applications",
+            "mime",
+            "gvfs-metadata",
+            "tracker",
+            "tracker3",
+            "baloo",
+            "akonadi",
+            "kmail2",
+            "mozilla",
+            "chromium",
+            "google-chrome",
+            "mesa_shader_cache",
+            "mesa_shader_cache_db",
+            "glcache",
+            "doc",
+            "man",
+            "locale",
+        ];
+        fn walk(dir: &Path, depth: usize, max_depth: usize, best: &mut Option<(PathBuf, (u32, u32, u32))>) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            let mut subdirs = Vec::new();
+            let mut dir_best: Option<(u32, u32, u32)> = None;
+            for e in entries.flatten() {
+                let Ok(ft) = e.file_type() else { continue };
+                let p = e.path();
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+                if let Some(ver) = parse_dlss_so_version(name) {
+                    if ft.is_file() || (ft.is_symlink() && p.is_file()) {
+                        dir_best = Some(dir_best.map_or(ver, |cur| cur.max(ver)));
+                    }
+                } else if depth < max_depth && ft.is_dir() && !name.starts_with('.') {
+                    let lower = name.to_ascii_lowercase();
+                    if lower == "nvidia-sdk" || !SKIP_DIRS.contains(&lower.as_str()) {
+                        subdirs.push(p);
+                    }
+                }
+            }
+            if let Some(ver) = dir_best {
+                let replace = best.as_ref().is_none_or(|(_, bver)| ver > *bver);
+                if replace {
+                    *best = Some((dir.to_path_buf(), ver));
+                }
+            }
+            for sub in subdirs {
+                walk(&sub, depth + 1, max_depth, best);
+            }
+        }
+        let mut best = None;
+        walk(root, 0, max_depth, &mut best);
+        best
     }
 
     fn discover_dlss_dir() -> Option<PathBuf> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut direct: Vec<PathBuf> = Vec::new();
         if let Ok(env_dir) = std::env::var("REMASTER_HAVOC_DLSS_DIR") {
             if !env_dir.trim().is_empty() {
-                candidates.push(PathBuf::from(env_dir));
+                direct.push(PathBuf::from(env_dir));
             }
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
-                candidates.push(parent.join("ngx"));
-                candidates.push(parent.to_path_buf());
+                direct.push(parent.join("ngx"));
+                direct.push(parent.to_path_buf());
             }
         }
         if let Some(data_dir) = dirs::data_dir() {
-            candidates.push(data_dir.join("remaster-havoc").join("ngx"));
+            direct.push(data_dir.join("remaster-havoc").join("ngx"));
         }
-        candidates.push(PathBuf::from("/usr/lib64"));
-        candidates.push(PathBuf::from("/usr/lib"));
-        candidates.push(PathBuf::from("/usr/local/lib"));
-        candidates.push(PathBuf::from("/usr/lib/x86_64-linux-gnu"));
+        direct.push(PathBuf::from("/usr/lib64"));
+        direct.push(PathBuf::from("/usr/lib"));
+        direct.push(PathBuf::from("/usr/local/lib"));
+        direct.push(PathBuf::from("/usr/lib/x86_64-linux-gnu"));
+        direct.push(PathBuf::from("/usr/lib/nvidia"));
+        direct.push(PathBuf::from("/usr/lib64/nvidia"));
+        direct.push(PathBuf::from("/opt/nvidia"));
 
-        candidates.into_iter().find(|d| has_dlss_so(d))
+        if let Some(found) = direct.into_iter().find(|d| has_dlss_so(d)) {
+            return Some(found);
+        }
+
+        // Generic bounded scan of local XDG data/cache & /opt so any installed Linux
+        // NVIDIA NGX / DLSS SDK runtime is detected automatically without hardcoding
+        // tool-specific paths.
+        let mut best: Option<(PathBuf, (u32, u32, u32))> = None;
+        let mut scan_roots: Vec<PathBuf> = Vec::new();
+        if let Some(data_dir) = dirs::data_dir() {
+            scan_roots.push(data_dir);
+        }
+        if let Some(cache_dir) = dirs::cache_dir() {
+            scan_roots.push(cache_dir);
+        }
+        scan_roots.push(PathBuf::from("/opt"));
+        for root in scan_roots {
+            if let Some((dir, ver)) = scan_for_dlss_dir(&root, 4) {
+                if best.as_ref().is_none_or(|(_, bver)| ver > *bver) {
+                    best = Some((dir, ver));
+                }
+            }
+        }
+        best.map(|(dir, _)| dir)
     }
 
     fn ngx_cache_dir() -> PathBuf {
@@ -1503,5 +1641,21 @@ mod tests {
     #[test]
     fn motion_uniform_matches_wgsl_layout() {
         assert_eq!(std::mem::size_of::<MotionUniform>(), 64 * 3 + 16);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dlss_scanner_discovers_highest_version_in_nested_sdk_dir() {
+        let tmp = std::env::temp_dir().join(format!("r3_dlss_scan_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let old_dir = tmp.join("tool_a").join("ngx-sdk").join("runtime");
+        let new_dir = tmp.join("tool_b").join("nvidia-sdk").join("ngx");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::write(old_dir.join("libnvidia-ngx-dlss.so.3.7.20"), b"").unwrap();
+        std::fs::write(new_dir.join("libnvidia-ngx-dlss.so.310.9.16"), b"").unwrap();
+        let found = linux_ngx::scan_for_dlss_dir(&tmp, 4);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(found, Some((new_dir, (310, 9, 16))));
     }
 }

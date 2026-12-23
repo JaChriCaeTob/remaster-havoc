@@ -916,17 +916,11 @@ fn shade_cobweb(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dl: DynamicLig
     return vec4<f32>(rgb * alpha, alpha);
 }
 
-// Surface Relief (two selectable modes controlled by `camera.time.y`):
-//   1. `SurfaceRelief::Displacement` (`camera.time.y ≈ 1.0`):
-//      Combines load-time physical 3D vertex normal displacement (`static_geo.rs`)
-//      with a view-angle-invariant world-space central-difference normal map +
-//      directional mortar/cavity self-shadowing (zero UV shift, zero swimming).
-//   2. `SurfaceRelief::Parallax` (`camera.time.y ≈ 2.0`):
-//      World-space metric-tangent Steep POM with mid-plane zero-mean centering,
-//      offset limiting + grazing-angle & crease-edge fade, fixed 8-step march +
-//      3-step binary search refinement on a pre-smoothed height mip (zero step
-//      popping, zero stretched-UV sideways sliding), plus aligned central-difference
-//      world-space normal mapping and cavity self-shadowing.
+// World-space metric-tangent Steep Parallax Occlusion Mapping (POM):
+// mid-plane zero-mean centering, offset limiting + grazing-angle & crease-edge
+// fade, fixed 12-step march + 4-step binary search refinement on a pre-smoothed
+// height mip (zero step popping, zero stretched-UV sideways sliding), plus
+// aligned central-difference world-space normal mapping and cavity self-shadowing.
 struct PomResult {
     albedo: vec4<f32>,
     normal: vec3<f32>,
@@ -1040,42 +1034,7 @@ fn eval_metric_normal_and_shadow(
     return vec4<f32>(n_out, self_shadow);
 }
 
-// Mode 1 (`SurfaceRelief::Displacement`): View-angle-invariant metric normal map +
-// cavity shadowing paired with real GPU distance-adaptive 3D normal displacement (`displace.wgsl`).
-fn eval_surface_relief_normal(
-    uv0: vec2<f32>,
-    t0_raw: vec4<f32>,
-    n_geo: vec3<f32>,
-    key_dir: vec3<f32>,
-    dx: vec3<f32>,
-    dy: vec3<f32>,
-    duvx_raw: vec2<f32>,
-    duvy_raw: vec2<f32>,
-    duvx_grad: vec2<f32>,
-    duvy_grad: vec2<f32>,
-    depth: f32,
-    dist_eye: f32,
-) -> PomResult {
-    let world_fp = max(length(dx), length(dy));
-    let fp_aa = 1.0 - smoothstep(0.065, 0.28, world_fp);
-    let normal_fade = (1.0 - smoothstep(22.0, 42.0, dist_eye)) * fp_aa;
-    if (normal_fade <= 0.01) {
-        return PomResult(t0_raw, n_geo, 1.0);
-    }
-    let basis = build_surface_metric_basis(n_geo, dx, dy, duvx_raw, duvy_raw, duvx_grad, duvy_grad);
-    if (!basis.valid) {
-        return PomResult(t0_raw, n_geo, 1.0);
-    }
-    let world_depth = clamp(depth * 6.5, 0.04, 0.24);
-    let shadow_fade = (1.0 - smoothstep(18.0, 32.0, dist_eye)) * fp_aa;
-    // Slightly gentler pixel normal gain inside `< 20u` because `displace.wgsl` already supplies
-    // physical 3D displaced vertex normals; ramps smoothly back to full gain at far distance.
-    let near_geo_blend = mix(0.28, 0.38, smoothstep(13.0, 20.0, dist_eye));
-    let ns = eval_metric_normal_and_shadow(uv0, n_geo, key_dir, basis, world_depth, normal_fade, shadow_fade, near_geo_blend);
-    return PomResult(t0_raw, ns.xyz, ns.w);
-}
-
-// Mode 2 (`SurfaceRelief::Parallax`): Stabilized world-space Steep POM.
+// Stabilized world-space Steep Parallax Occlusion Mapping (POM).
 // Rich 3D relief with zero view-angle swimming or step popping:
 // - Exact 2×2 metric tangent Jacobian keeps UV shift collinear with the 3D view ray even on stretched UVs
 // - Mid-plane centering (`uv0 + 0.5*shift -> uv0 - 0.5*shift`) pins average stone dead-still at `uv0`
@@ -1992,20 +1951,12 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
     let mat_sparkle = select(0.0, material.offset.z, modern && !is_character && !is_additive && !is_cobweb);
     let sss_tint = material.water2.yzw;
 
-    // Surface relief on nearby opaque stone/brick/wood surfaces:
-    // - `camera.time.y ≈ 1.0` (`SurfaceRelief::Displacement`): real 3D displaced geometry + view-invariant metric normal & cavity shadow
-    // - `camera.time.y ≈ 2.0` (`SurfaceRelief::Parallax`): stabilized world-space mid-plane-centered Steep POM
-    let use_parallax = camera.time.y > 1.5;
+    // Stabilized world-space mid-plane-centered Steep POM on nearby opaque stone/brick/wood surfaces.
     var t0_eff = t0_raw;
     var pom_shadow = 1.0;
     var n = n_geo;
     if (pom_depth > 0.001 && dist_eye < 42.0) {
-        var pom: PomResult;
-        if (use_parallax) {
-            pom = eval_steep_pom(in.uv0, t0_raw, n_geo, view, key_dir, dx, dy, duvx_raw, duvy_raw, duvx, duvy, pom_depth, dist_eye, n_edge);
-        } else {
-            pom = eval_surface_relief_normal(in.uv0, t0_raw, n_geo, key_dir, dx, dy, duvx_raw, duvy_raw, duvx, duvy, pom_depth, dist_eye);
-        }
+        let pom = eval_steep_pom(in.uv0, t0_raw, n_geo, view, key_dir, dx, dy, duvx_raw, duvy_raw, duvx, duvy, pom_depth, dist_eye, n_edge);
         t0_eff = pom.albedo;
         n = pom.normal;
         pom_shadow = pom.self_shadow;

@@ -138,6 +138,9 @@ pub struct PostPass {
     chain: Option<Chain>,
     era_targets: Option<EraTargets>,
     era_transition: Option<EraTransition>,
+    /// True between `prepare_era_snapshot` and `commit_era_snapshot` so the
+    /// snapshot render pass never discards `era_targets` before the transition starts.
+    era_capturing: bool,
 }
 
 impl PostPass {
@@ -340,6 +343,7 @@ impl PostPass {
             chain: None,
             era_targets: None,
             era_transition: None,
+            era_capturing: false,
         }
     }
 
@@ -407,6 +411,7 @@ impl PostPass {
     /// in-between frame so reversing mid-transition never pops.
     pub fn prepare_era_snapshot(&mut self, device: &wgpu::Device, size: (u32, u32)) -> (wgpu::TextureView, bool) {
         self.ensure_era_targets(device, size);
+        self.era_capturing = true;
         let et = self.era_targets.as_ref().unwrap();
         if self.era_transition.is_some() {
             (et.blend_view.clone(), true)
@@ -424,6 +429,7 @@ impl PostPass {
         to_modern: bool,
         fixed_t: Option<f32>,
     ) {
+        self.era_capturing = false;
         if copy_blend_to_prev {
             if let Some(et) = self.era_targets.as_ref() {
                 encoder.copy_texture_to_texture(
@@ -442,6 +448,7 @@ impl PostPass {
     }
 
     pub fn cancel_era_transition(&mut self) {
+        self.era_capturing = false;
         self.era_transition = None;
         self.era_targets = None;
     }
@@ -582,22 +589,31 @@ impl PostPass {
         self.ensure_chain(device, size, depth_msaa, need_fxaa, scene_depth, hdr_scene, targets_gen);
 
         // Evaluate active cinematic Classic ↔ Remastered transition (zero cost & zero VRAM when idle).
+        // Never release `era_targets` while `era_capturing` is true (between `prepare_era_snapshot`
+        // and `commit_era_snapshot`), otherwise the outgoing snapshot render would discard the targets
+        // before the transition even begins.
         let era_step = if let Some(tr) = self.era_transition {
             let t = tr.progress(Instant::now());
             if t >= 1.0 && tr.fixed_t.is_none() {
                 self.era_transition = None;
-                self.era_targets = None;
+                if !self.era_capturing {
+                    self.era_targets = None;
+                }
                 None
             } else if self.era_targets.as_ref().is_some_and(|e| e.size == size) {
                 Some((t, tr.to_modern))
             } else {
                 // Window resized mid-transition: cancel cleanly and release stale snapshots.
                 self.era_transition = None;
-                self.era_targets = None;
+                if !self.era_capturing {
+                    self.era_targets = None;
+                }
                 None
             }
         } else {
-            self.era_targets = None;
+            if !self.era_capturing {
+                self.era_targets = None;
+            }
             None
         };
 
@@ -847,5 +863,56 @@ mod tests {
         assert!((fixed.progress(now) - 0.42).abs() < 1e-6);
         let live = EraTransition { started: now, to_modern: false, duration: 0.85, fixed_t: None };
         assert!(live.progress(now) >= 0.0 && live.progress(now) <= 0.1);
+    }
+
+    #[test]
+    fn era_transition_snapshot_preserves_targets_through_capture_and_live_render() {
+        let instance = crate::gpu::create_instance();
+        let Ok(adapter) = crate::gpu::request_adapter(&instance, None) else { return };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else { return };
+
+        let size = (64, 64);
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let hdr_fmt = wgpu::TextureFormat::Rgba16Float;
+        let mut post = PostPass::new(&device, fmt, hdr_fmt);
+
+        let make = |label, format, sample_count, usage| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let hdr_view = make("t hdr", hdr_fmt, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
+        let depth_view = make("t depth", wgpu::TextureFormat::Depth32Float, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
+        let out_view = make("t out", fmt, 1, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let mut cam: CameraUniform = bytemuck::Zeroable::zeroed();
+        cam.view_proj = Mat4::IDENTITY.to_cols_array_2d();
+
+        // 1. Snapshot outgoing era (`era_transition` is None, `era_capturing` is true).
+        let (snap_view, copy_blend) = post.prepare_era_snapshot(&device, size);
+        assert!(!copy_blend);
+        assert!(post.era_capturing);
+        let mut enc = device.create_command_encoder(&Default::default());
+        post.render(&device, &queue, &mut enc, size, size, false, false, true, &cam, &depth_view, &hdr_view, 1, &snap_view, false, PostOverrides::default(), &[]);
+        assert!(post.era_targets.is_some(), "snapshot render must NOT release era_targets before commit_era_snapshot");
+        post.commit_era_snapshot(&mut enc, copy_blend, true, Some(0.45));
+        assert!(!post.era_capturing);
+        assert!(post.era_transition_active());
+        queue.submit([enc.finish()]);
+
+        // 2. First live transition frame must keep `era_transition` active & composite `era_targets`.
+        let mut enc2 = device.create_command_encoder(&Default::default());
+        post.render(&device, &queue, &mut enc2, size, size, false, false, true, &cam, &depth_view, &hdr_view, 1, &out_view, true, PostOverrides::default(), &[]);
+        assert!(post.era_transition_active(), "era transition must remain active on live frames");
+        assert!(post.era_targets.is_some());
+        queue.submit([enc2.finish()]);
     }
 }

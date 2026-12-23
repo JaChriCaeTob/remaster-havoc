@@ -3603,8 +3603,6 @@ pub struct LevelScene {
     /// Compact 2D XY triangle lists for static horizontal water surfaces (preserved before
     /// `data.vertices` is freed after GPU upload so `water_surface_at` works accurately at runtime).
     water_surface_tris: HashMap<usize, Vec<[Vec2; 3]>>,
-    /// Per-level GPU adaptive normal-displacement input buffer & spatial chunk partition.
-    displace_data: super::displace::SceneDisplace,
     /// Posed characters, rebuilt every frame (plain vertices first, GPU-tessellated tail after).
     pub dynamic_buffer: Option<wgpu::Buffer>,
     dynamic_buf_gen: u64,
@@ -4468,20 +4466,7 @@ const CLOTH_RANGE: f32 = 350.0;
 impl LevelScene {
     pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, mut data: LevelSceneData) -> LevelScene {
         let (movers, mover_transforms, mover_slot_of_draw) = Self::build_movers(&data);
-        let mover_draws: std::collections::HashSet<usize> = movers.iter().flat_map(|m| m.parts.iter().map(|p| p.draw)).collect();
-        let cloth_draws: std::collections::HashSet<usize> = data
-            .draws
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| {
-                data.cloths
-                    .iter()
-                    .any(|c| c.vertices.start < d.vertices.end && d.vertices.start < c.vertices.end)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        let mut gpu_static_verts: Vec<GpuVertex> = data.vertices.iter().map(GpuVertex::from_vertex).collect();
-        let displace_data = super::displace::build_scene_displace(device, &data, &mut gpu_static_verts, &mover_draws, &cloth_draws);
+        let gpu_static_verts: Vec<GpuVertex> = data.vertices.iter().map(GpuVertex::from_vertex).collect();
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("level vertices"),
             contents: bytemuck::cast_slice(&gpu_static_verts),
@@ -4593,7 +4578,6 @@ impl LevelScene {
             mover_transforms,
             mover_slot_of_draw,
             water_surface_tris,
-            displace_data,
             dynamic_buffer: None,
             dynamic_buf_gen: 0,
             tess_input_buffer: None,
@@ -6191,16 +6175,11 @@ impl LevelScene {
         let geo = self.vertex_buffer.size()
             + self.shell_buffer.as_ref().map_or(0, |b| b.size())
             + self.scatter_buffer.as_ref().map_or(0, |b| b.size())
-            + self.displace_data.input_bytes
             + (self.uniforms.len() as u64) * std::mem::size_of::<MaterialUniform>() as u64;
         let tex: u64 = self.data.textures.iter().map(|t| t.data.gpu_bytes()).sum();
         let dyn_bufs = self.dynamic_buffer.as_ref().map_or(0, |b| b.size())
             + self.tess_input_buffer.as_ref().map_or(0, |b| b.size());
         (geo, tex, dyn_bufs)
-    }
-
-    pub fn displace_data(&self) -> &super::displace::SceneDisplace {
-        &self.displace_data
     }
 
     pub fn reflective_surfaces(&self) -> usize {

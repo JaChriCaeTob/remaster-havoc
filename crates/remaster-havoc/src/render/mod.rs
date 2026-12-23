@@ -19,7 +19,6 @@ pub mod environment;
 pub mod cloth;
 pub mod crystal;
 pub mod deform;
-pub mod displace;
 pub mod dlss;
 pub mod flame;
 pub mod foliage;
@@ -47,7 +46,7 @@ use std::collections::HashMap;
 use egui_wgpu::wgpu;
 use r3_data::level::geometry::Wrap;
 
-use crate::settings::{DlssMode, SurfaceRelief};
+use crate::settings::DlssMode;
 
 pub use camera::FlyCamera;
 pub use level::{LevelScene, LevelSceneData, UpdateProfile};
@@ -374,10 +373,8 @@ pub struct Renderer {
     particles: particles::AtmosphericParticles,
     rain: rain::RainSystem,
     tessellator: tessellate::Tessellator,
-    displace: displace::DisplacePass,
     dlss: dlss::DlssPass,
     dlss_mode: DlssMode,
-    surface_relief: SurfaceRelief,
     post: post::PostPass,
     targets: Option<Targets>,
     targets_gen: u64,
@@ -498,7 +495,6 @@ impl Renderer {
         let godrays = godrays::GodRayPass::new(device, hdr_format);
         let particles = particles::AtmosphericParticles::new(device, hdr_format);
         let tessellator = tessellate::Tessellator::new(device);
-        let displace = displace::DisplacePass::new(device, &material_layout);
         let dlss = dlss::DlssPass::new(device);
         let post = post::PostPass::new(device, format, hdr_format);
         Self {
@@ -526,10 +522,8 @@ impl Renderer {
             particles,
             rain,
             tessellator,
-            displace,
             dlss,
             dlss_mode: DlssMode::Off,
-            surface_relief: SurfaceRelief::default(),
             post,
             targets: None,
             targets_gen: 0,
@@ -586,10 +580,6 @@ impl Renderer {
         }
     }
 
-    pub fn set_surface_relief(&mut self, relief: SurfaceRelief) {
-        self.surface_relief = relief;
-    }
-
     /// Returns the currently active DLSS mode (or `None` when off, unavailable, or in Classic 2003 mode).
     pub fn active_dlss_mode(&self, modern: bool) -> Option<DlssMode> {
         if modern && self.dlss_mode.is_enabled() && self.dlss.available() {
@@ -637,7 +627,7 @@ impl Renderer {
             deform_rain: self.deform.vram_bytes() + self.rain.vram_bytes() + (particles::PARTICLE_COUNT as u64 * 32),
             level_geo,
             level_tex,
-            dynamic_geo: dynamic_geo + self.displace.vram_bytes(),
+            dynamic_geo,
         }
     }
 
@@ -810,14 +800,7 @@ impl Renderer {
         let main_frustum = camera::Frustum::from_view_proj(unjittered_vp);
         let has_vis = scene.visible_sectors_into(eye, &mut self.vis_sectors);
         let vis_opt = has_vis.then_some(&self.vis_sectors);
-        cam.time[1] = if !scene.modern() {
-            0.0
-        } else {
-            match self.surface_relief {
-                SurfaceRelief::Displacement => 1.0,
-                SurfaceRelief::Parallax => 2.0,
-            }
-        };
+        cam.time[1] = if scene.modern() { 1.0 } else { 0.0 };
         cam.eye[3] = mip_bias;
         let mut underwater = false;
         cam.water_boxes = [[0.0; 4]; 4];
@@ -866,20 +849,6 @@ impl Renderer {
         if let Some((tess_in, tess_out, tri_count, buf_gens)) = scene.tess_buffers() {
             self.tessellator.dispatch(device, queue, encoder, tess_in, tess_out, tri_count, buf_gens);
         }
-
-        // GPU distance-adaptive static geometry normal displacement (`SurfaceRelief::Displacement`).
-        let displace_enabled = scene.modern() && self.surface_relief == SurfaceRelief::Displacement;
-        self.displace.prepare_and_dispatch(
-            device,
-            queue,
-            encoder,
-            scene,
-            eye,
-            &main_frustum,
-            vis_opt,
-            time,
-            displace_enabled,
-        );
 
         // Upload compact GPU mover transforms (128 B/mover) only when any SPO moved or scene changed.
         if (scene.scene_id(), scene.mover_version()) != (self.last_mover_scene, self.last_mover_ver) {
@@ -982,7 +951,7 @@ impl Renderer {
                     multiview_mask: None,
                 });
                 pass.set_bind_group(0, &self.reflection_camera.group, &[]);
-                draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &self.refl_order, true, refl_samples, time, None);
+                draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &self.refl_order, true, refl_samples, time);
             }
             None => self.water.no_reflection(),
         }
@@ -1051,11 +1020,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.camera.group, &[]);
-            let disp_ref = self.displace.has_active().then_some(&self.displace);
-            draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &self.order[..split], false, samples, time, disp_ref);
-            if self.displace.has_active() {
-                self.displace.draw(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, samples, time);
-            }
+            draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &self.order[..split], false, samples, time);
             self.shells.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, samples, time);
             self.scatter.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, eye, vis_opt, &main_frustum, samples);
         }
@@ -1503,11 +1468,9 @@ fn draw_list(
     mirrored: bool,
     samples: u32,
     time: f32,
-    displace: Option<&displace::DisplacePass>,
 ) {
     pass.set_bind_group(2, shadow, &[]);
     pass.set_bind_group(3, &scene.lights.bind_group, &[]);
-    let disp_data = scene.displace_data();
     let mut current = None;
     let mut current_mat = None;
     let mut buffer = None;
@@ -1539,22 +1502,6 @@ fn draw_list(
         if current_mat != Some(mat_idx) {
             pass.set_bind_group(1, scene.materials[mat_idx].bind_group(time), &[]);
             current_mat = Some(mat_idx);
-        }
-        // When GPU adaptive displacement is active for some chunks of this static draw,
-        // emit only the un-displaced static chunks here (`DisplacePass::draw` emits the active ones).
-        if let Some(dp) = displace {
-            if !d.dynamic && d.mover_slot == 0 {
-                if let Some(chunk_range) = disp_data.draw_chunks.get(i) {
-                    if !chunk_range.is_empty() {
-                        for ci in chunk_range.clone() {
-                            if !dp.is_chunk_active(ci) {
-                                pass.draw(disp_data.chunks[ci].static_verts.clone(), 0..1);
-                            }
-                        }
-                        continue;
-                    }
-                }
-            }
         }
         pass.draw(d.vertices.clone(), d.mover_slot..(d.mover_slot + 1));
     }
@@ -1663,12 +1610,11 @@ mod tests {
         let flame_1x = include_str!("flame.wgsl").replace("texture_depth_multisampled_2d", "texture_depth_2d");
         let godrays_1x = include_str!("godrays.wgsl").replace("texture_depth_multisampled_2d", "texture_depth_2d");
 
-        let shaders: [(&str, &str); 22] = [
+        let shaders: [(&str, &str); 21] = [
             ("ao.wgsl", include_str!("ao.wgsl")),
             ("ao.wgsl (1x)", &ao_1x),
             ("crystal.wgsl", include_str!("crystal.wgsl")),
             ("deform.wgsl", include_str!("deform.wgsl")),
-            ("displace.wgsl", include_str!("displace.wgsl")),
             ("flame.wgsl", include_str!("flame.wgsl")),
             ("flame.wgsl (1x)", &flame_1x),
             ("godrays.wgsl", include_str!("godrays.wgsl")),
