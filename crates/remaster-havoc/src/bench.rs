@@ -133,6 +133,7 @@ pub fn run(
             wind: wind_u,
             water_boxes: [[0.0; 4]; 4],
             water_zs: [-1.0e9; 4],
+            water_mask_rect: [0.0; 4],
         };
         cam_u.set_fog(scene.fog_at(camera.position));
 
@@ -205,6 +206,7 @@ pub fn run(
                 wind: wind_u,
                 water_boxes: [[0.0; 4]; 4],
                 water_zs: [-1.0e9; 4],
+                water_mask_rect: [0.0; 4],
             };
             cam_u.set_fog(scene.fog_at(camera.position));
             let water_input = WaterInput { focus: camera.position.truncate(), dt: 0.0, drops: Vec::new() };

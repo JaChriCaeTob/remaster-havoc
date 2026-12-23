@@ -28,6 +28,8 @@ pub struct ShadowMap {
     receive_groups: [wgpu::BindGroup; 2],
     deform_gen: u64,
     rain_gen: u64,
+    water_mask_gen: u64,
+    _default_water_mask_tex: wgpu::Texture,
     casters: Casters,
     /// Cached scene ID & world shadow cascade matrix so static world depth only
     /// re-renders when the texel-snapped cascade moves or wind sways foliage.
@@ -207,6 +209,16 @@ impl ShadowMap {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -218,6 +230,17 @@ impl ShadowMap {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
+        let default_water_mask_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("default water mask"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let default_water_mask_view = default_water_mask_tex.create_view(&Default::default());
         let deform_views = deform.views();
         let rain_view = rain.rain_map_view();
         let make_receive = |idx: usize| {
@@ -234,6 +257,7 @@ impl ShadowMap {
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&world_view) },
                     wgpu::BindGroupEntry { binding: 7, resource: rain.info_buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(rain_view) },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&default_water_mask_view) },
                 ],
             })
         };
@@ -252,6 +276,8 @@ impl ShadowMap {
             receive_groups,
             deform_gen: deform.generation(),
             rain_gen: rain.generation(),
+            water_mask_gen: 0,
+            _default_water_mask_tex: default_water_mask_tex,
             casters,
             last_world_scene: 0,
             last_world_vp: [[0.0; 4]; 4],
@@ -259,15 +285,23 @@ impl ShadowMap {
         }
     }
 
-    /// Rebuilds the shared shadow/deform/rain receive bind groups only when lazy
-    /// deform or rain heightmaps are allocated or freed on level switches.
-    pub fn sync_receive_groups(&mut self, device: &wgpu::Device, deform: &DeformField, rain: &RainSystem) {
+    /// Rebuilds the shared shadow/deform/rain/water-mask receive bind groups only when
+    /// lazy deform, rain, or per-level water coverage maps change on level switches.
+    pub fn sync_receive_groups(
+        &mut self,
+        device: &wgpu::Device,
+        deform: &DeformField,
+        rain: &RainSystem,
+        water_mask_view: &wgpu::TextureView,
+        water_mask_gen: u64,
+    ) {
         let (dg, rg) = (deform.generation(), rain.generation());
-        if self.deform_gen == dg && self.rain_gen == rg {
+        if self.deform_gen == dg && self.rain_gen == rg && self.water_mask_gen == water_mask_gen {
             return;
         }
         self.deform_gen = dg;
         self.rain_gen = rg;
+        self.water_mask_gen = water_mask_gen;
         let deform_views = deform.views();
         let rain_view = rain.rain_map_view();
         let make = |idx: usize| {
@@ -284,6 +318,7 @@ impl ShadowMap {
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.world_view) },
                     wgpu::BindGroupEntry { binding: 7, resource: rain.info_buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(rain_view) },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(water_mask_view) },
                 ],
             })
         };

@@ -165,9 +165,9 @@ fn build_water_volume_boxes(tris: &[[Vec2; 3]], draw_lo: Vec2, draw_hi: Vec2) ->
     if max_span <= 24.0 {
         return vec![[min_p.x, min_p.y, max_p.x, max_p.y]];
     }
-    let cell = (max_span / 32.0).max(16.0);
-    let nx = ((span.x / cell).ceil() as usize).clamp(1, 32);
-    let ny = ((span.y / cell).ceil() as usize).clamp(1, 32);
+    let cell = (max_span / 64.0).max(8.0);
+    let nx = ((span.x / cell).ceil() as usize).clamp(1, 64);
+    let ny = ((span.y / cell).ceil() as usize).clamp(1, 64);
     let step_x = if nx == 1 { span.x.max(1e-3) } else { span.x / nx as f32 };
     let step_y = if ny == 1 { span.y.max(1e-3) } else { span.y / ny as f32 };
 
@@ -285,6 +285,258 @@ struct WaterVolumeBox {
     sector: Option<NodeId>,
     bounds: [f32; 4],
     z: f32,
+}
+
+const WATER_SDF_MAX_DIST: f32 = 4.0;
+static NEXT_WATER_MASK_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Exact 2D triangle-rasterized signed shoreline distance field (`R8Unorm`) for all
+/// visible horizontal non-lava/non-acid liquid water surfaces in a level.
+///
+/// Encodes signed world-unit distance over `[-4.0, +4.0]` into `0..=255` (`> 127.5`
+/// strictly inside water, `127.5` on the exact shoreline, `< 127.5` dry ground/tunnels).
+/// Hardware bilinear sampling reconstructs curved/diagonal shorelines to sub-unit
+/// accuracy so narrow dry transition tunnels, docks, and islands inside large swamp or
+/// lake meshes never receive underwater caustics or false underwater triggers.
+#[derive(Debug, Clone)]
+struct WaterCoverageMap {
+    /// `[min_x, min_y, inv_span_x, inv_span_y]` mapping world XY -> `[0..1]`; `z <= 0` when empty.
+    rect: [f32; 4],
+    width: u32,
+    height: u32,
+    sdf: Vec<u8>,
+}
+
+impl WaterCoverageMap {
+    fn empty() -> Self {
+        Self { rect: [0.0; 4], width: 1, height: 1, sdf: vec![255] }
+    }
+
+    fn build(tris: &[[Vec2; 3]]) -> Self {
+        if tris.is_empty() {
+            return Self::empty();
+        }
+        let mut lo = Vec2::splat(f32::INFINITY);
+        let mut hi = Vec2::splat(f32::NEG_INFINITY);
+        for &[a, b, c] in tris {
+            lo = lo.min(a).min(b).min(c);
+            hi = hi.max(a).max(b).max(c);
+        }
+        if !lo.is_finite() || !hi.is_finite() {
+            return Self::empty();
+        }
+        // Pad outside bounds so shoreline SDF reaches full -WATER_SDF_MAX_DIST cleanly inside [0..1].
+        let pad = WATER_SDF_MAX_DIST + 2.0;
+        lo -= Vec2::splat(pad);
+        hi += Vec2::splat(pad);
+        let span = (hi - lo).max(Vec2::splat(1.0));
+        let max_span = span.x.max(span.y);
+        let dim: u32 = if max_span > 384.0 { 1024 } else { 512 };
+        let (w, h) = (dim as usize, dim as usize);
+        let dx = span.x / w as f32;
+        let dy = span.y / h as f32;
+
+        // 1. Exact texel-center point-in-triangle rasterization.
+        let mut inside = vec![false; w * h];
+        let mut any_inside = false;
+        for &[a, b, c] in tris {
+            let tlo = a.min(b).min(c);
+            let thi = a.max(b).max(c);
+            let ix0 = (((tlo.x - lo.x) / dx).floor() as isize).clamp(0, w as isize - 1) as usize;
+            let ix1 = (((thi.x - lo.x) / dx).ceil() as isize).clamp(0, w as isize - 1) as usize;
+            let iy0 = (((tlo.y - lo.y) / dy).floor() as isize).clamp(0, h as isize - 1) as usize;
+            let iy1 = (((thi.y - lo.y) / dy).ceil() as isize).clamp(0, h as isize - 1) as usize;
+            for iy in iy0..=iy1 {
+                let py = lo.y + (iy as f32 + 0.5) * dy;
+                let row = iy * w;
+                for ix in ix0..=ix1 {
+                    if inside[row + ix] {
+                        continue;
+                    }
+                    let px = lo.x + (ix as f32 + 0.5) * dx;
+                    if point_in_tri_xy(Vec2::new(px, py), a, b, c) {
+                        inside[row + ix] = true;
+                        any_inside = true;
+                    }
+                }
+            }
+        }
+        if !any_inside {
+            return Self::empty();
+        }
+
+        // 2. Separable exact anisotropic 2D Euclidean Distance Transform (Felzenszwalb-Huttenlocher).
+        const INF: f32 = 1.0e12;
+        let edt_2d = |feature_is_inside: bool| -> Vec<f32> {
+            let mut tmp = vec![INF; w * h];
+            let mut out = vec![INF; w * h];
+            let mut v = vec![0usize; w.max(h)];
+            let mut z = vec![0.0f32; w.max(h) + 1];
+            let mut f = vec![0.0f32; w.max(h)];
+
+            let edt_1d = |f: &[f32], n: usize, step: f32, v: &mut [usize], z: &mut [f32], dst: &mut [f32]| {
+                let step2 = step * step;
+                let denom_scale = 2.0 * step2;
+                let mut k: isize = -1;
+                for q in 0..n {
+                    let fq = f[q];
+                    if fq >= INF * 0.5 {
+                        continue;
+                    }
+                    let qf = q as f32;
+                    let q_term = fq + qf * qf * step2;
+                    if k < 0 {
+                        k = 0;
+                        v[0] = q;
+                        z[0] = f32::NEG_INFINITY;
+                        z[1] = f32::INFINITY;
+                        continue;
+                    }
+                    loop {
+                        let r = v[k as usize];
+                        let rf = r as f32;
+                        let r_term = f[r] + rf * rf * step2;
+                        let s = (q_term - r_term) / (denom_scale * (qf - rf));
+                        if s <= z[k as usize] {
+                            k -= 1;
+                            if k < 0 {
+                                k = 0;
+                                v[0] = q;
+                                z[0] = f32::NEG_INFINITY;
+                                z[1] = f32::INFINITY;
+                                break;
+                            }
+                        } else {
+                            k += 1;
+                            v[k as usize] = q;
+                            z[k as usize] = s;
+                            z[k as usize + 1] = f32::INFINITY;
+                            break;
+                        }
+                    }
+                }
+                if k < 0 {
+                    dst[..n].fill(INF);
+                    return;
+                }
+                let mut idx = 0usize;
+                for q in 0..n {
+                    let qf = q as f32;
+                    while z[idx + 1] < qf {
+                        idx += 1;
+                    }
+                    let r = v[idx];
+                    let d = qf - r as f32;
+                    dst[q] = f[r] + d * d * step2;
+                }
+            };
+
+            // Pass 1: along X
+            let mut row_out = vec![INF; w];
+            for iy in 0..h {
+                let row = iy * w;
+                for ix in 0..w {
+                    f[ix] = if inside[row + ix] == feature_is_inside { 0.0 } else { INF };
+                }
+                edt_1d(&f[..w], w, dx, &mut v, &mut z, &mut row_out);
+                tmp[row..row + w].copy_from_slice(&row_out);
+            }
+            // Pass 2: along Y
+            let mut col_out = vec![INF; h];
+            for ix in 0..w {
+                for iy in 0..h {
+                    f[iy] = tmp[iy * w + ix];
+                }
+                edt_1d(&f[..h], h, dy, &mut v, &mut z, &mut col_out);
+                for iy in 0..h {
+                    out[iy * w + ix] = col_out[iy];
+                }
+            }
+            out
+        };
+
+        // Distance from inside pixels to nearest dry pixel (+), and from dry pixels to nearest water pixel (-).
+        let dist_to_dry_sq = edt_2d(false);
+        let dist_to_water_sq = edt_2d(true);
+        let half_step = 0.5 * (dx * dy).sqrt();
+        let mut sdf = vec![0u8; w * h];
+        for idx in 0..w * h {
+            let signed_dist = if inside[idx] {
+                (dist_to_dry_sq[idx].sqrt() - half_step).max(0.01)
+            } else {
+                -(dist_to_water_sq[idx].sqrt() - half_step).max(0.01)
+            };
+            let enc = (signed_dist / WATER_SDF_MAX_DIST * 127.5 + 127.5).clamp(0.0, 255.0).round() as u8;
+            sdf[idx] = enc;
+        }
+        Self {
+            rect: [lo.x, lo.y, 1.0 / span.x, 1.0 / span.y],
+            width: dim,
+            height: dim,
+            sdf,
+        }
+    }
+
+    fn upload(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgpu::TextureView) {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("water coverage sdf"),
+            size: wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &self.sdf,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.width),
+                rows_per_image: Some(self.height),
+            },
+            wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+        );
+        let view = tex.create_view(&Default::default());
+        (tex, view)
+    }
+
+    /// Bilinear CPU sample matching `level.wgsl`'s `water_mask_sdf(xy)` (world units; `> 0` inside water).
+    fn sample_sdf(&self, xy: Vec2) -> f32 {
+        if self.rect[2] <= 0.0 {
+            return WATER_SDF_MAX_DIST;
+        }
+        let u = (xy.x - self.rect[0]) * self.rect[2];
+        let v = (xy.y - self.rect[1]) * self.rect[3];
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return -WATER_SDF_MAX_DIST;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let fx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+        let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let at = |x: usize, y: usize| self.sdf[y * w + x] as f32 / 255.0;
+        let s0 = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
+        let s1 = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
+        let s = s0 * (1.0 - ty) + s1 * ty;
+        (s - 0.5) * (WATER_SDF_MAX_DIST * 2.0)
+    }
+
+    fn vram_bytes(&self) -> u64 {
+        (self.width as u64) * (self.height as u64)
+    }
 }
 
 /// A steep / vertical waterfall curtain mesh whose actual triangles are tested
@@ -3844,6 +4096,10 @@ pub struct LevelScene {
     cached_ssr_strength: f32,
     water_planes_cache: Vec<([f32; 4], f32)>,
     water_volume_boxes: Vec<WaterVolumeBox>,
+    water_coverage: WaterCoverageMap,
+    _water_mask_tex: wgpu::Texture,
+    water_mask_view: wgpu::TextureView,
+    water_mask_gen: u64,
     reflection_plane_draws: Vec<usize>,
     lava_draws: Vec<usize>,
     /// Pre-filtered & sorted `(draw_idx, is_foliage)` static world shadow casters.
@@ -4732,6 +4988,9 @@ impl LevelScene {
         let actor_of = data.characters.nodes().iter().map(|n| world.as_ref().and_then(|w| w.actor_for_node(*n))).collect();
         let (level_characters, level_actors) = (characters.len(), world.as_ref().map_or(0, |w| w.actors.len()));
         let lights = SceneLights::new(device, queue, &renderer.lights, std::mem::take(&mut data.lights));
+        let empty_water_cov = WaterCoverageMap::empty();
+        let (init_water_mask_tex, init_water_mask_view) = empty_water_cov.upload(device, queue);
+        let init_water_mask_gen = NEXT_WATER_MASK_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut scene = LevelScene {
             vertex_buffer,
             draws: Vec::new(),
@@ -4791,6 +5050,10 @@ impl LevelScene {
             cached_ssr_strength,
             water_planes_cache: Vec::new(),
             water_volume_boxes: Vec::new(),
+            water_coverage: empty_water_cov,
+            _water_mask_tex: init_water_mask_tex,
+            water_mask_view: init_water_mask_view,
+            water_mask_gen: init_water_mask_gen,
             reflection_plane_draws: Vec::new(),
             lava_draws: Vec::new(),
             world_shadow_casters: Vec::new(),
@@ -5219,14 +5482,14 @@ impl LevelScene {
             }
         }
         self.static_draws = self.draws.len();
-        self.rebuild_static_caches();
+        self.rebuild_static_caches(device, queue);
         // the bounds of what moved are the level's again: place it once more
         for m in &mut self.movers {
             m.seen = u32::MAX;
         }
     }
 
-    fn rebuild_static_caches(&mut self) {
+    fn rebuild_static_caches(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.has_water_draws = false;
         self.has_real_water_draws = false;
         self.any_solid_mirror_draws = false;
@@ -5235,6 +5498,7 @@ impl LevelScene {
         self.reflection_plane_draws.clear();
         self.lava_draws.clear();
         self.world_shadow_casters.clear();
+        let mut mask_tris: Vec<[Vec2; 3]> = Vec::new();
 
         for (i, d) in self.draws[..self.static_draws].iter().enumerate() {
             if d.vertices.is_empty() {
@@ -5267,6 +5531,9 @@ impl LevelScene {
                                 }
                             }
                             if !w.acid {
+                                if let Some(tris) = self.water_surface_tris.get(&i) {
+                                    mask_tris.extend_from_slice(tris);
+                                }
                                 for b in sub_boxes {
                                     self.water_volume_boxes.push(WaterVolumeBox {
                                         draw: i,
@@ -5292,6 +5559,13 @@ impl LevelScene {
             let d = &self.draws[i];
             (d.blend == Blend::Cutout, d.material)
         });
+
+        let cov = WaterCoverageMap::build(&mask_tris);
+        let (tex, view) = cov.upload(device, queue);
+        self.water_coverage = cov;
+        self._water_mask_tex = tex;
+        self.water_mask_view = view;
+        self.water_mask_gen = NEXT_WATER_MASK_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// How many of `draws` are the level's own (the rest are this frame's characters).
@@ -6368,7 +6642,8 @@ impl LevelScene {
             + self.shell_buffer.as_ref().map_or(0, |b| b.size())
             + self.scatter_buffer.as_ref().map_or(0, |b| b.size())
             + (self.uniforms.len() as u64) * std::mem::size_of::<MaterialUniform>() as u64;
-        let tex: u64 = self.data.textures.iter().map(|t| t.data.gpu_bytes()).sum();
+        let tex: u64 = self.data.textures.iter().map(|t| t.data.gpu_bytes()).sum::<u64>()
+            + self.water_coverage.vram_bytes();
         let dyn_bufs = self.dynamic_buffer.as_ref().map_or(0, |b| b.size())
             + self.tess_input_buffer.as_ref().map_or(0, |b| b.size());
         (geo, tex, dyn_bufs)
@@ -6618,11 +6893,38 @@ impl LevelScene {
         self.mover_version
     }
 
+    pub fn water_mask_view(&self) -> &wgpu::TextureView {
+        &self.water_mask_view
+    }
+
+    pub fn water_mask_rect(&self) -> [f32; 4] {
+        self.water_coverage.rect
+    }
+
+    pub fn water_mask_generation(&self) -> u64 {
+        self.water_mask_gen
+    }
+
+    /// Exact bilinear signed distance in world units to this level's horizontal liquid
+    /// water triangle shoreline (`> 0` inside water, `<= 0` dry land/tunnels/bridges).
+    pub fn water_coverage_sdf(&self, xy: Vec2) -> f32 {
+        self.water_coverage.sample_sdf(xy)
+    }
+
     /// Up to 4 nearest visible horizontal non-lava/non-acid water volumes within
     /// 95 units of `eye`: `([lo.x, lo.y, hi.x, hi.y], plane_z)` sorted nearest-first.
     /// Queries tight triangle-decomposed `water_volume_boxes` so dry rooms inside
     /// concave exterior water AABBs never receive underwater caustics.
+    #[cfg(test)]
     pub fn nearby_water_volumes_fast(&self, eye: Vec3, vis: Option<&VisibleSectors>) -> ([([f32; 4], f32); 4], usize) {
+        let (out, count, _) = self.nearby_water_volumes_with_mask(eye, vis);
+        (out, count)
+    }
+
+    /// Same as [`Self::nearby_water_volumes_fast`], plus a flag indicating whether the
+    /// collision-`WATER` ceiling fallback fired (e.g. sealed underwater arenas without
+    /// overhead static water triangles, where the static-triangle SDF mask must not gate).
+    pub fn nearby_water_volumes_with_mask(&self, eye: Vec3, vis: Option<&VisibleSectors>) -> ([([f32; 4], f32); 4], usize, bool) {
         let mut best: [(f32, [f32; 4], f32); 4] = [(f32::INFINITY, [0.0; 4], 0.0); 4];
         let mut count = 0usize;
         const MAX_DIST_SQ: f32 = 95.0 * 95.0;
@@ -6664,9 +6966,11 @@ impl LevelScene {
         // Fallback for sealed underwater arenas (e.g. `moor_19` Céloche): probe directly
         // upward for a collision WATER ceiling so submerged seabed/walls still get caustics
         // (even beneath an underwater swim-limit ceiling mesh).
-        let eye_covered = out[..count].iter().any(|&(b, wz)| {
-            eye.x >= b[0] && eye.x <= b[2] && eye.y >= b[1] && eye.y <= b[3] && eye.z < wz
-        });
+        let eye_covered = self.water_coverage.sample_sdf(eye.truncate()) > 0.0
+            && out[..count].iter().any(|&(b, wz)| {
+                eye.x >= b[0] && eye.x <= b[2] && eye.y >= b[1] && eye.y <= b[3] && eye.z < wz
+            });
+        let mut used_collision_fallback = false;
         if !eye_covered {
             if let Some(world) = self.world.as_ref() {
                 if let Some(hit) = world.collision.ray_where(
@@ -6682,20 +6986,23 @@ impl LevelScene {
                         out[count] = (b, hit.point.z);
                         count += 1;
                     }
+                    used_collision_fallback = true;
                 }
             }
         }
-        (out, count)
+        (out, count, used_collision_fallback)
     }
 
     /// True when `eye` lies submerged beneath a nearby visible water surface.
     pub fn is_point_underwater(&self, eye: Vec3) -> bool {
         let mut vis = VisibleSectors::default();
         let has_vis = self.visible_sectors_into(eye, &mut vis);
-        let (arr, n) = self.nearby_water_volumes_fast(eye, has_vis.then_some(&vis));
-        arr[..n]
-            .iter()
-            .any(|&(b, wz)| eye.x >= b[0] && eye.x <= b[2] && eye.y >= b[1] && eye.y <= b[3] && eye.z < wz - 0.15)
+        let (arr, n, used_collision_fallback) = self.nearby_water_volumes_with_mask(eye, has_vis.then_some(&vis));
+        let in_mask = used_collision_fallback || self.water_coverage.sample_sdf(eye.truncate()) > 0.0;
+        in_mask
+            && arr[..n]
+                .iter()
+                .any(|&(b, wz)| eye.x >= b[0] && eye.x <= b[2] && eye.y >= b[1] && eye.y <= b[3] && eye.z < wz - 0.15)
     }
 
     /// The reflective surface whose plane to render reflections for: zero-allocation fast path.
@@ -9591,7 +9898,37 @@ mod tests {
         }
         assert!(!swamp.is_point_underwater(floor_hall), "Begoniax's hallway floor must not test underwater");
 
+        // 1b. Swamp_60 wooden transition tunnel (-421, 203.1) .. (-417.8, 210.7) sits 2.5u north
+        //     of the exterior swamp shoreline (`draw=144`): exact SDF must reject caustics & underwater state.
+        for &(label, pt) in &[
+            ("tunnel_entry", Vec3::new(-421.0, 203.1, -1.0)),
+            ("tunnel_mid", Vec3::new(-420.0, 205.4, -1.6)),
+            ("tunnel_mid2", Vec3::new(-419.1, 207.7, -1.6)),
+            ("tunnel_deep", Vec3::new(-417.8, 210.7, -1.6)),
+        ] {
+            let sdf = swamp.water_coverage_sdf(pt.truncate());
+            assert!(
+                sdf <= 0.0,
+                "Swamp_60 dry transition tunnel {label} ({:.1}, {:.1}) must lie outside water SDF (got sdf={sdf:.3})",
+                pt.x, pt.y
+            );
+            assert!(
+                !swamp.is_point_underwater(pt),
+                "Swamp_60 dry transition tunnel {label} ({:.1}, {:.1}) must not test underwater",
+                pt.x, pt.y
+            );
+        }
+        assert!(
+            swamp.water_coverage_sdf(floor_hall.truncate()) <= 0.0,
+            "Begoniax's hallway must lie outside water SDF"
+        );
+
         let ext_eye = Vec3::new(-405.5, 72.5, 4.4);
+        assert!(
+            swamp.water_coverage_sdf(ext_eye.truncate()) > 1.0,
+            "exterior swamp water at (-405.5, 72.5) must lie deep inside water SDF (got {:.3})",
+            swamp.water_coverage_sdf(ext_eye.truncate())
+        );
         let mut ext_vis = VisibleSectors::default();
         let ext_has_vis = swamp.visible_sectors_into(ext_eye, &mut ext_vis);
         let (ext_vols, ext_n) = swamp.nearby_water_volumes_fast(ext_eye, ext_has_vis.then_some(&ext_vis));
@@ -9629,6 +9966,29 @@ mod tests {
             &mvols[..mn]
         );
         assert!(moor.is_point_underwater(moor_submerged), "moor_19 submerged lakebed must test underwater");
+    }
+
+    #[test]
+    fn water_coverage_sdf_carves_narrow_dry_tunnel_inside_large_swamp() {
+        // Large 600x600 swamp with a narrow 10-unit dry tunnel indented from y=200..235 at x=-426..-416.
+        // Triangles surround the tunnel on south (y <= 200) and west (x <= -428) and east (x >= -414).
+        let tris = vec![
+            // South swamp sheet: [-700..-100, 0..200]
+            [Vec2::new(-700.0, 0.0), Vec2::new(-100.0, 0.0), Vec2::new(-100.0, 200.0)],
+            [Vec2::new(-700.0, 0.0), Vec2::new(-100.0, 200.0), Vec2::new(-700.0, 200.0)],
+            // West swamp sheet beside tunnel: [-700..-428, 200..600]
+            [Vec2::new(-700.0, 200.0), Vec2::new(-428.0, 200.0), Vec2::new(-428.0, 600.0)],
+            [Vec2::new(-700.0, 200.0), Vec2::new(-428.0, 600.0), Vec2::new(-700.0, 600.0)],
+            // East swamp sheet beside tunnel: [-414..-100, 200..600]
+            [Vec2::new(-414.0, 200.0), Vec2::new(-100.0, 200.0), Vec2::new(-100.0, 600.0)],
+            [Vec2::new(-414.0, 200.0), Vec2::new(-100.0, 600.0), Vec2::new(-414.0, 600.0)],
+        ];
+        let cov = WaterCoverageMap::build(&tris);
+        assert!(cov.rect[2] > 0.0 && cov.width == 1024);
+        assert!(cov.sample_sdf(Vec2::new(-421.0, 203.0)) < -1.5, "tunnel 3u north of shore must be dry");
+        assert!(cov.sample_sdf(Vec2::new(-421.0, 210.0)) < -3.0, "tunnel center must be strictly dry");
+        assert!(cov.sample_sdf(Vec2::new(-421.0, 195.0)) > 2.0, "open water 5u south must be wet");
+        assert!(cov.sample_sdf(Vec2::new(-450.0, 220.0)) > 2.0, "open water west of tunnel must be wet");
     }
 
     #[test]
@@ -9700,6 +10060,7 @@ mod tests {
                     wind: WindUniform::CALM,
                     water_boxes: [[0.0; 4]; 4],
                     water_zs: [-1.0e9; 4],
+                    water_mask_rect: [0.0; 4],
                 };
                 u.set_fog(scene.fog_at(cam.position));
                 let wi = crate::render::water::WaterInput { focus: cam.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };

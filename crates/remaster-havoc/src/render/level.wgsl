@@ -20,10 +20,12 @@ struct Camera {
     wind_steady: vec4<f32>,
     wind_extra: vec4<f32>,
     wind_gusts: array<vec4<f32>, 16>,
-    // Up to 4 nearby visible non-lava/non-acid water XY bounds [lo.x, lo.y, hi.x, hi.y]
+    // Up to 4 nearby visible non-lava/non-acid water XY footprints [lo.x, lo.y, hi.x, hi.y]
     // and their surface heights `water_zs` (< -1e8 means unused).
     water_boxes: array<vec4<f32>, 4>,
     water_zs: vec4<f32>,
+    // Exact triangle-rasterized horizontal water coverage SDF bounds [min_x, min_y, inv_span_x, inv_span_y].
+    water_mask_rect: vec4<f32>,
 };
 
 struct Material {
@@ -92,6 +94,8 @@ struct RainInfo {
 };
 @group(2) @binding(7) var<uniform> rain_info: RainInfo;
 @group(2) @binding(8) var rain_map: texture_2d<f32>;
+// Exact triangle-rasterized signed shoreline distance field for horizontal liquid water (level.rs)
+@group(2) @binding(9) var water_mask: texture_2d<f32>;
 
 // The levels' point lights (lights.rs): a grid of cells that list the lights
 // reaching them, and the shadow maps of the nearest few (light_pass.rs)
@@ -1172,20 +1176,45 @@ fn caustic_wave(p: vec2<f32>, t: f32) -> f32 {
     return clamp(acc, 0.0, 1.4);
 }
 
+// Exact bilinear signed world-unit distance to this level's horizontal liquid water
+// triangle shoreline (> 0 strictly inside water, <= 0 on dry land / tunnels / bridges).
+fn water_mask_sdf(xy: vec2<f32>) -> f32 {
+    if (camera.water_mask_rect.z <= 0.0) {
+        return 4.0;
+    }
+    let u = (xy.x - camera.water_mask_rect.x) * camera.water_mask_rect.z;
+    let v = (xy.y - camera.water_mask_rect.y) * camera.water_mask_rect.w;
+    if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
+        return -4.0;
+    }
+    let s = textureSampleLevel(water_mask, deform_samp, vec2<f32>(u, v), 0.0).r;
+    return (s - 0.5) * 8.0;
+}
+
 // Finds the lowest active water volume strictly above `world.z` whose XY footprint
-// contains `world.xy`, returning `vec2(water_z, smooth_edge_weight)`. When multiple
-// tight sub-boxes cover the same water plane, takes the max edge weight so shared
-// interior tile boundaries blend with zero seam.
+// contains `world.xy`, returning `vec2(water_z, smooth_edge_weight)`. Combines sector-
+// culled `water_boxes` with the exact triangle-SDF `water_mask` so curved shorelines
+// and narrow dry tunnels/bridges inside large water meshes never receive caustics.
 fn water_above(world: vec3<f32>) -> vec2<f32> {
     var best_z = 1e9;
     var best_w = 0.0;
+    var sampled_mask = false;
+    var mask_dist = 4.0;
     for (var i = 0; i < 4; i = i + 1) {
         let wz = camera.water_zs[i];
         if (wz < -1e8 || world.z >= wz) {
             continue;
         }
         let b = camera.water_boxes[i];
-        let edge = min(min(world.x - b.x, b.z - world.x), min(world.y - b.y, b.w - world.y));
+        var edge = min(min(world.x - b.x, b.z - world.x), min(world.y - b.y, b.w - world.y));
+        if (edge <= 0.0) {
+            continue;
+        }
+        if (!sampled_mask) {
+            mask_dist = water_mask_sdf(world.xy);
+            sampled_mask = true;
+        }
+        edge = min(edge, mask_dist);
         if (edge > 0.0) {
             let w = smoothstep(0.0, 0.45, edge);
             if (wz < best_z - 0.05) {
@@ -1199,9 +1228,11 @@ fn water_above(world: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(best_z, best_w);
 }
 
-// Capillary shoreline wetness strictly along the XY banks of nearby active water pools.
+// Capillary shoreline wetness strictly along the exact curved banks of nearby active water pools.
 fn shoreline_wetness(world: vec3<f32>, n_geo: vec3<f32>) -> f32 {
     var best = 0.0;
+    var sampled_mask = false;
+    var mask_dist = 4.0;
     for (var i = 0; i < 4; i = i + 1) {
         let wz = camera.water_zs[i];
         if (wz < -1e8) {
@@ -1212,7 +1243,15 @@ fn shoreline_wetness(world: vec3<f32>, n_geo: vec3<f32>) -> f32 {
             continue;
         }
         let b = camera.water_boxes[i];
-        let edge = min(min(world.x - b.x, b.z - world.x), min(world.y - b.y, b.w - world.y));
+        var edge = min(min(world.x - b.x, b.z - world.x), min(world.y - b.y, b.w - world.y));
+        if (edge <= -1.35) {
+            continue;
+        }
+        if (!sampled_mask) {
+            mask_dist = water_mask_sdf(world.xy);
+            sampled_mask = true;
+        }
+        edge = min(edge, mask_dist);
         if (edge <= -1.35) {
             continue;
         }

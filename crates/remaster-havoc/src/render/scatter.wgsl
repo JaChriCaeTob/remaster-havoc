@@ -16,6 +16,7 @@ struct Camera {
     wind_gusts: array<vec4<f32>, 16>,
     water_boxes: array<vec4<f32>, 4>,
     water_zs: vec4<f32>,
+    water_mask_rect: vec4<f32>,
 };
 
 struct Shadow {

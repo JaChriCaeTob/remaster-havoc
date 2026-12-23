@@ -189,6 +189,9 @@ pub struct CameraUniform {
     pub water_boxes: [[f32; 4]; 4],
     /// Surface Z of each water volume in `water_boxes` (`< -1e8` = inactive slot).
     pub water_zs: [f32; 4],
+    /// `[min_x, min_y, inv_span_x, inv_span_y]` mapping world XY -> `[0..1]` in `water_mask`
+    /// (`z <= 0` disables the exact triangle-SDF mask, e.g. collision-WATER fallback arenas).
+    pub water_mask_rect: [f32; 4],
 }
 
 impl CameraUniform {
@@ -825,15 +828,21 @@ impl Renderer {
         let mut underwater = false;
         cam.water_boxes = [[0.0; 4]; 4];
         cam.water_zs = [-1.0e9; 4];
+        cam.water_mask_rect = [0.0; 4];
         if scene.modern() {
-            let (volumes, vol_count) = scene.nearby_water_volumes_fast(eye, vis_opt);
+            let (volumes, vol_count, used_collision_fallback) = scene.nearby_water_volumes_with_mask(eye, vis_opt);
+            if !used_collision_fallback {
+                cam.water_mask_rect = scene.water_mask_rect();
+            }
             if vol_count > 0 {
+                let eye_in_water_mask = used_collision_fallback || scene.water_coverage_sdf(eye.truncate()) > 0.0;
                 cam.time[2] = volumes[0].1;
                 cam.time[3] = 1.0;
                 for (i, &(bounds, wz)) in volumes[..vol_count].iter().enumerate() {
                     cam.water_boxes[i] = bounds;
                     cam.water_zs[i] = wz;
-                    if eye.x >= bounds[0]
+                    if eye_in_water_mask
+                        && eye.x >= bounds[0]
                         && eye.x <= bounds[2]
                         && eye.y >= bounds[1]
                         && eye.y <= bounds[3]
@@ -894,7 +903,7 @@ impl Renderer {
         // GPU compute atmospheric particles + sky-occluded rain streaks & ground splashes
         self.particles.step(queue, encoder, &cam, scene.last_dt(), scene.scene_id(), particle_preset);
         self.rain.prepare(device, queue, encoder, scene, &cam, scene.last_dt(), underwater);
-        self.shadow.sync_receive_groups(device, &self.deform, &self.rain);
+        self.shadow.sync_receive_groups(device, &self.deform, &self.rain, scene.water_mask_view(), scene.water_mask_generation());
         ts!(2);
 
         let has_water = scene.has_water_draws();
