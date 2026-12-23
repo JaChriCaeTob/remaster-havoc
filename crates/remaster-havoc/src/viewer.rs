@@ -713,6 +713,11 @@ impl LevelView {
         self.pending_rumble.take()
     }
 
+    /// True when the in-game pause menu is currently open.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
     /// Raw mouse motion, in counts.
     pub fn mouse_motion(&mut self, dx: f32, dy: f32, mouse: MouseSettings) {
         if self.photo.active || self.paused || self.sk8_skip_prompt || self.active_video.is_some() {
@@ -1246,9 +1251,15 @@ impl LevelView {
         let alpha = fade_in_ease * fade_out;
         let slide_y = (1.0 - fade_in_ease) * -10.0;
         let (label, accent) = if classic {
-            ("Classic Graphics (2003)  ·  F1", egui::Color32::from_rgb(248, 202, 118))
+            (
+                if self.using_gamepad { "Classic Graphics (2003)  ·  D-Pad →" } else { "Classic Graphics (2003)  ·  F1" },
+                egui::Color32::from_rgb(248, 202, 118),
+            )
         } else {
-            ("Remastered Graphics  ·  F1", egui::Color32::from_rgb(132, 228, 255))
+            (
+                if self.using_gamepad { "Remastered Graphics  ·  D-Pad →" } else { "Remastered Graphics  ·  F1" },
+                egui::Color32::from_rgb(132, 228, 255),
+            )
         };
         let galley = painter.layout_no_wrap(label.to_owned(), semibold(15.0), accent.gamma_multiply(alpha));
         let pos = egui::pos2(screen.center().x - galley.size().x * 0.5, screen.min.y + 18.0 + slide_y);
@@ -1406,9 +1417,10 @@ impl LevelView {
             }
         }
 
-        // Global in-game Classic (2003) ↔ Remastered graphics toggle (`F1`) works
-        // seamlessly in Play mode, Free camera mode, and Photo Mode.
-        if self.rebinding_action.is_none() && ui.input(|i| i.key_pressed(Key::F1)) {
+        // Global in-game Classic (2003) ↔ Remastered graphics toggle (`F1` / D-Pad Right)
+        // works seamlessly in Play mode, Free camera mode, and Photo Mode.
+        let pad_graphics = !self.paused && !self.sk8_skip_prompt && pad.dpad_right_pressed;
+        if (self.rebinding_action.is_none() && ui.input(|i| i.key_pressed(Key::F1))) || pad_graphics {
             settings.display.classic_graphics = !settings.display.classic_graphics;
             self.graphics_toast = Some((settings.display.classic_graphics, Instant::now()));
             settings_changed = true;
@@ -1489,7 +1501,9 @@ impl LevelView {
             return (photo_action, settings_changed || photo_display_changed);
         }
         let requested = matches!(self.state, State::Ready(_)) && std::mem::take(&mut self.play_requested);
-        if (play_key || requested) && self.play.is_none() {
+        let pad_free_cam = !self.paused && !self.sk8_skip_prompt && pad.dpad_left_pressed;
+        let toggle_free_cam = play_key || pad_free_cam;
+        if (toggle_free_cam || requested) && self.play.is_none() {
             let here = if requested { std::mem::take(&mut self.play_here_requested) } else { shift };
             if !here || self.bring_player_to(self.camera.position) {
                 self.start_playing();
@@ -1497,8 +1511,8 @@ impl LevelView {
                     self.paused = true;
                 }
             }
-        } else if play_key {
-            self.stop_playing("pressed P");
+        } else if toggle_free_cam {
+            self.stop_playing(if pad_free_cam { "pressed D-Pad Left" } else { "pressed P" });
         }
         if self.play.is_some() {
             let (play_action, play_settings_changed) = self.play_frame(ui, dt, keys, settings, dlss_available, pad, controller_name);
@@ -1528,7 +1542,12 @@ impl LevelView {
             }
             if pad.right_stick != [0.0, 0.0] {
                 let sens = 680.0 * settings.controller.camera_sensitivity.clamp(0.4, 2.2) * dt;
-                self.camera.look(pad.right_stick[0] * sens, -pad.right_stick[1] * sens);
+                let y_sign = if settings.controller.invert_y { 1.0 } else { -1.0 };
+                self.camera.look(pad.right_stick[0] * sens, pad.right_stick[1] * sens * y_sign);
+            }
+            let dpad_speed = (pad.dpad_up as i8) - (pad.dpad_down as i8);
+            if dpad_speed != 0 {
+                self.camera.speed = (self.camera.speed * (1.0 + dpad_speed as f32 * 1.6 * dt)).clamp(1.0, 400.0);
             }
         }
         self.camera.fly(input, dt, fast || pad.shoot);
@@ -1570,6 +1589,7 @@ impl LevelView {
         }
 
         // overlay
+        let pad_kind = pad.kind;
         let pad = 18.0;
         let title = match &self.state {
             State::Loading(_) => format!("Loading {}…", self.name),
@@ -1636,7 +1656,16 @@ impl LevelView {
         let mut top = vec![(painter.layout_no_wrap(title, display(30.0), MIST), 4.0)];
         top.extend(lines.into_iter().map(|l| (painter.layout_no_wrap(l, body(14.0), LILAC), 2.0)));
         panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 8.0), top);
-        let hint = "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · G gust · F1 graphics · F2 photo · P play Rayman · Esc back";
+        let hint = if self.using_gamepad {
+            let ps = pad_kind == ControllerKind::PlayStation;
+            if ps {
+                "Free Camera · L-Stick move · R-Stick look · R1/L1 up/down · Square fast · D-Pad ↑↓ speed · D-Pad ← play Rayman · D-Pad → graphics · Create photo · Options back"
+            } else {
+                "Free Camera · L-Stick move · R-Stick look · RB/LB up/down · X fast · D-Pad ↑↓ speed · D-Pad ← play Rayman · D-Pad → graphics · View photo · Menu back"
+            }
+        } else {
+            "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · G gust · F1 graphics · F2 photo · P play Rayman · Esc back"
+        };
         let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
         let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
         panel(at, vec![(hint, 0.0)]);
@@ -1735,6 +1764,12 @@ impl LevelView {
         }
         if wheel != 0.0 {
             play.zoom(wheel, can_first_person);
+        }
+        let dpad_zoom = (pad.dpad_up as i8) - (pad.dpad_down as i8);
+        if pad.connected && dpad_zoom != 0 && !is_scripted && !is_shock_rocket && razorfly_mode.is_none() {
+            // D-Pad Up zooms closer (seamlessly entering 1st-person past min distance);
+            // D-Pad Down pulls the camera back out.
+            play.zoom(dpad_zoom as f32 * 520.0 * dt, can_first_person);
         }
         let now_fp = play.is_first_person();
         if pad.connected {
@@ -2086,9 +2121,9 @@ impl LevelView {
                         "Look Mode · Stick look · RB/RT Zoom in · LB/LT Zoom out · Y/B Exit"
                     }
                 } else if ps {
-                    "L-Stick Move/Sneak · R-Stick Camera · Cross Jump · Square Shoot · R1/R2 Lock · L1/L2 Roll · Circle Grimace · Triangle Look · Create Photo · Options Pause"
+                    "L-Stick Move/Sneak · R-Stick Camera · D-Pad ↑↓ Zoom · ← Free Cam · → Graphics · Cross Jump · Square Shoot · R1/R2 Lock · L1/L2 Roll · Circle Grimace · Triangle Look · Create Photo · Options Pause"
                 } else {
-                    "L-Stick Move/Sneak · R-Stick Camera · A Jump · X Shoot · RB/RT Lock · LB/LT Roll · B Grimace · Y Look · View Photo · Menu Pause"
+                    "L-Stick Move/Sneak · R-Stick Camera · D-Pad ↑↓ Zoom · ← Free Cam · → Graphics · A Jump · X Shoot · RB/RT Lock · LB/LT Roll · B Grimace · Y Look · View Photo · Menu Pause"
                 }
             } else if is_credits {
                 "End Credits · Enter or Space to finish · Esc pause"
@@ -3052,22 +3087,24 @@ impl LevelView {
                                         }
                                         ui.add_space(6.0);
                                         let ps = detected_kind == ControllerKind::PlayStation;
-                                        let binds: [(&str, &str, &str); 6] = if ps {
+                                        let binds: [(&str, &str, &str); 7] = if ps {
                                             [
                                                 ("Skip Cutscene", "Cross", "Enter / Tab"),
+                                                ("Camera Distance", "D-Pad ↑ / ↓", "Scroll Wheel"),
+                                                ("Free Camera", "D-Pad ←", "P"),
+                                                ("Classic / Remastered", "D-Pad →", "F1"),
                                                 ("Photo Mode", "Create / Select", "F2"),
                                                 ("Pause Menu", "Options / Start", "Esc"),
-                                                ("Classic / Remastered", "—", "F1"),
-                                                ("Framerate Counter", "—", "F3"),
                                                 ("Camera Recenter", "R3", "Auto-drift"),
                                             ]
                                         } else {
                                             [
                                                 ("Skip Cutscene", "A / Cross", "Enter / Tab"),
+                                                ("Camera Distance", "D-Pad ↑ / ↓", "Scroll Wheel"),
+                                                ("Free Camera", "D-Pad ←", "P"),
+                                                ("Classic / Remastered", "D-Pad →", "F1"),
                                                 ("Photo Mode", "View / Select", "F2"),
                                                 ("Pause Menu", "Menu / Start", "Esc"),
-                                                ("Classic / Remastered", "—", "F1"),
-                                                ("Framerate Counter", "—", "F3"),
                                                 ("Camera Recenter", "R3", "Auto-drift"),
                                             ]
                                         };

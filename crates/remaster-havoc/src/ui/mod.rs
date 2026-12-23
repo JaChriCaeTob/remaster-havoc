@@ -1736,25 +1736,27 @@ impl Menu {
                         ui.label(egui::RichText::new("Controller & System Shortcuts").font(semibold(15.5)).color(MIST));
                         ui.add_space(4.0);
                         let ps = detected_kind == ControllerKind::PlayStation;
-                        let binds: [(&str, &str, &str); 8] = if ps {
+                        let binds: [(&str, &str, &str); 9] = if ps {
                             [
-                                ("Camera & Zoom", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
+                                ("Camera & Distance", "R-Stick · R3 recenter · D-Pad ↑↓", "Mouse · Scroll zoom"),
                                 ("Jump / Shoot / Grimace", "Cross / Square / Circle", "Custom keys"),
                                 ("Strafe / Crouch / Look", "R1·R2 / L1·L2 / Triangle", "Custom keys"),
                                 ("Rocket Boost", "Hold Square in flight", "Hold Left Click"),
+                                ("Free Camera", "D-Pad ←", "P"),
+                                ("Classic / Remastered", "D-Pad →", "F1"),
                                 ("Skip Cutscene", "Cross", "Enter / Tab"),
-                                ("Classic / Remastered", "—", "F1"),
                                 ("Photo Mode", "Create / Select", "F2"),
                                 ("Pause Menu", "Options / Start", "Esc"),
                             ]
                         } else {
                             [
-                                ("Camera & Zoom", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
+                                ("Camera & Distance", "R-Stick · R3 recenter · D-Pad ↑↓", "Mouse · Scroll zoom"),
                                 ("Jump / Shoot / Grimace", "A / X / B", "Custom keys"),
                                 ("Strafe / Crouch / Look", "RB·RT / LB·LT / Y", "Custom keys"),
                                 ("Rocket Boost", "Hold X in flight", "Hold Left Click"),
+                                ("Free Camera", "D-Pad ←", "P"),
+                                ("Classic / Remastered", "D-Pad →", "F1"),
                                 ("Skip Cutscene", "A / Cross", "Enter / Tab"),
-                                ("Classic / Remastered", "—", "F1"),
                                 ("Photo Mode", "View / Select", "F2"),
                                 ("Pause Menu", "Menu / Start", "Esc"),
                             ]

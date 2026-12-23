@@ -390,7 +390,9 @@ impl App {
         }
         if let Some(view) = &mut self.view {
             self.cheats = view.cheats();
-            if let Some(pulse) = view.take_rumble() {
+            if view.is_paused() {
+                self.gamepad.stop_rumble();
+            } else if let Some(pulse) = view.take_rumble() {
                 self.gamepad.rumble(pulse, &self.settings.controller);
             }
             if let Some((slot, state)) = view.take_saved_sync() {
@@ -402,6 +404,8 @@ impl App {
                 self.saves.quicksave = Some(qs_meta);
             }
             view.sync_quicksave_if_needed(&r.gpu.device, &r.gpu.queue);
+        } else {
+            self.gamepad.stop_rumble();
         }
         if view_settings_changed {
             self.settings.save();

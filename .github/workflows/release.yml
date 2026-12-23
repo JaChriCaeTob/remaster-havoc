@@ -118,8 +118,8 @@ jobs:
             dist/RemasterHavoc-Setup-*.exe
 
   publish-release:
-    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-linux.result == 'success' || needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
-    needs: [build-linux, build-macos, build-windows]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-linux.result == 'success' || needs.build-windows.result == 'success')
+    needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -127,8 +127,24 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release (Linux & Windows)
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          files: artifacts/*
+
+  publish-macos:
+    if: startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success'
+    needs: [build-macos, publish-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-macos-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Attach macOS Archives to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
           files: artifacts/*

@@ -2,8 +2,11 @@
 //! across DualSense, DualShock 4, Xbox, Switch Pro, and generic USB/BT pads).
 //!
 //! Gameplay layout follows original Rayman 3 (PS2 / Xbox / GameCube):
-//! - Left Stick (analog) / D-Pad: Move, tiptoe-sneak on light tilt, strafe
+//! - Left Stick (analog): Move, tiptoe-sneak on light tilt, strafe
 //! - Right Stick: Updated modern 360° free-orbit camera (non-inverted)
+//! - D-Pad Up / Down: Camera distance (zoom in/out; past min enters 1st-person Look Mode; fly speed in Free Cam)
+//! - D-Pad Left: Toggle Free Camera mode (`P`)
+//! - D-Pad Right: Toggle Classic 2003 ↔ Remastered graphics (`F1`)
 //! - Shock Rocket: Left or Right Stick direct steering (non-inverted, zero roll)
 //! - Cross / A (`South`): Jump / Helicopter / Confirm
 //! - Square / X (`West`): Shoot / Charge Fist / Launch & Detonate Shock Rocket
@@ -15,10 +18,10 @@
 //! - Select / Create / View: Photo Mode (original `Action_TakePicture`)
 //! - Start / Options / Menu: Pause Menu / Skip Credits
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gilrs::ev::filter::{axis_dpad_to_button, Filter, Jitter};
-use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Replay, Ticks};
+use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, EventType, Gamepad, GamepadId, Gilrs, GilrsBuilder, MappingSource};
 
 use crate::settings::ControllerSettings;
@@ -78,10 +81,16 @@ pub struct GamepadFrame {
     pub kind: ControllerKind,
     /// True if any stick deflection or button press occurred this frame.
     pub active_this_frame: bool,
-    /// Left stick (radial deadzone + curve) merged with D-Pad: `[right, up]`, each `-1..=1`.
+    /// Left stick (radial deadzone + curve, analog movement only): `[right, up]`, each `-1..=1`.
     pub left_stick: [f32; 2],
     /// Right stick (radial deadzone + camera curve): `[right, up]`, each `-1..=1` (non-inverted).
     pub right_stick: [f32; 2],
+    /// Held D-Pad directions for smooth camera distance / Free Cam speed adjustment.
+    pub dpad_up: bool,
+    pub dpad_down: bool,
+    /// Edge-triggered D-Pad shortcuts: Left = Free Camera (`P`), Right = Classic/Remastered (`F1`).
+    pub dpad_left_pressed: bool,
+    pub dpad_right_pressed: bool,
     /// Held gameplay buttons (original Rayman 3 layout).
     pub jump: bool,
     pub shoot: bool,
@@ -120,6 +129,8 @@ struct PrevButtons {
     r3: bool,
     l1: bool,
     r1: bool,
+    dpad_left: bool,
+    dpad_right: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -163,6 +174,7 @@ pub struct GamepadManager {
     prev: PrevButtons,
     nav: NavRepeater,
     active_rumble: Option<Effect>,
+    rumble_until: Option<Instant>,
     last_rumble_at: Option<Instant>,
 }
 
@@ -259,20 +271,31 @@ impl GamepadManager {
             prev: PrevButtons::default(),
             nav: NavRepeater::default(),
             active_rumble: None,
+            rumble_until: None,
             last_rumble_at: None,
         };
         mgr.pick_initial_gamepad();
         mgr
     }
 
-    /// Triggers a dual-motor haptic rumble pulse on the active controller when
-    /// force feedback is supported and enabled in `ControllerSettings`.
+    /// Immediately halts any playing force-feedback rumble effect on the active gamepad.
+    pub fn stop_rumble(&mut self) {
+        if let Some(effect) = self.active_rumble.take() {
+            let _ = effect.stop();
+        }
+        self.rumble_until = None;
+    }
+
+    /// Triggers a bounded one-shot dual-motor haptic rumble pulse on the active
+    /// controller when force feedback is supported and enabled in `ControllerSettings`.
     pub fn rumble(&mut self, pulse: RumblePulse, settings: &ControllerSettings) {
         if !settings.rumble {
+            self.stop_rumble();
             return;
         }
         let strength = settings.rumble_strength.clamp(0.0, 1.0);
         if strength <= 0.01 {
+            self.stop_rumble();
             return;
         }
         let low = (pulse.low.clamp(0.0, 1.0) * strength * 65535.0).round() as u16;
@@ -288,12 +311,17 @@ impl GamepadManager {
             }
         }
         let Some(id) = self.active else { return };
+        let dur_ms = pulse.duration_ms.clamp(40, 600);
+        let dur = Ticks::from_ms(dur_ms);
+        // Stop any previous effect before starting a new one so motors never accumulate or stick.
+        self.stop_rumble();
         let Some(gilrs) = self.gilrs.as_mut() else { return };
         if !gilrs.gamepad(id).is_ff_supported() {
             return;
         }
-        let dur = Ticks::from_ms(pulse.duration_ms.clamp(40, 600));
         let mut builder = EffectBuilder::new();
+        // `EffectBuilder` defaults to `Repeat::Infinitely`; always bound to `Repeat::For(dur)`!
+        builder.repeat(Repeat::For(dur));
         if low > 0 {
             builder.add_effect(BaseEffect {
                 kind: BaseEffectType::Strong { magnitude: low },
@@ -311,6 +339,7 @@ impl GamepadManager {
         if let Ok(effect) = builder.gamepads(&[id]).finish(gilrs) {
             let _ = effect.play();
             self.active_rumble = Some(effect);
+            self.rumble_until = Some(now + Duration::from_millis(dur_ms as u64 + 25));
             self.last_rumble_at = Some(now);
         }
     }
@@ -342,6 +371,13 @@ impl GamepadManager {
 
     /// Polls all pending `gilrs` events and returns this frame's controller snapshot.
     pub fn poll(&mut self, dt: f32, settings: &ControllerSettings) -> GamepadFrame {
+        // Explicit belt-and-suspenders motor shutoff when disabled or once the pulse duration elapses.
+        if !settings.rumble
+            || settings.rumble_strength <= 0.01
+            || self.rumble_until.is_some_and(|until| Instant::now() >= until)
+        {
+            self.stop_rumble();
+        }
         let Some(gilrs) = self.gilrs.as_mut() else {
             return GamepadFrame::default();
         };
@@ -432,15 +468,15 @@ impl GamepadManager {
         let raw_rx = gp.value(Axis::RightStickX);
         let raw_ry = gp.value(Axis::RightStickY);
 
-        let mut left_stick = move_stick_curve(raw_lx, raw_ly, dz);
+        let left_stick = move_stick_curve(raw_lx, raw_ly, dz);
         let right_stick = camera_stick_curve(raw_rx, raw_ry, dz);
 
-        let dpad_x = (gp.is_pressed(Button::DPadRight) as i8) - (gp.is_pressed(Button::DPadLeft) as i8);
-        let dpad_y = (gp.is_pressed(Button::DPadUp) as i8) - (gp.is_pressed(Button::DPadDown) as i8);
-        if left_stick == [0.0, 0.0] && (dpad_x != 0 || dpad_y != 0) {
-            let v = glam::Vec2::new(dpad_x as f32, dpad_y as f32).normalize_or_zero();
-            left_stick = [v.x, v.y];
-        }
+        let dpad_up = gp.is_pressed(Button::DPadUp);
+        let dpad_down = gp.is_pressed(Button::DPadDown);
+        let dpad_left = gp.is_pressed(Button::DPadLeft);
+        let dpad_right = gp.is_pressed(Button::DPadRight);
+        let dpad_x = (dpad_right as i8) - (dpad_left as i8);
+        let dpad_y = (dpad_up as i8) - (dpad_down as i8);
 
         let south = gp.is_pressed(Button::South);
         let west = gp.is_pressed(Button::West);
@@ -479,7 +515,19 @@ impl GamepadManager {
         let nav_pulse = self.nav.update(nav_dir, dt);
 
         let prev = self.prev;
-        self.prev = PrevButtons { start, select, south, east, west, north, r3, l1, r1 };
+        self.prev = PrevButtons {
+            start,
+            select,
+            south,
+            east,
+            west,
+            north,
+            r3,
+            l1,
+            r1,
+            dpad_left,
+            dpad_right,
+        };
 
         let any_btn = south || west || east || north || l1 || r1 || l2 || r2 || start || select || r3 || dpad_x != 0 || dpad_y != 0;
         let active_this_frame = any_btn
@@ -494,6 +542,10 @@ impl GamepadManager {
             active_this_frame,
             left_stick,
             right_stick,
+            dpad_up,
+            dpad_down,
+            dpad_left_pressed: dpad_left && !prev.dpad_left,
+            dpad_right_pressed: dpad_right && !prev.dpad_right,
             jump: south,
             shoot: west,
             grimace: east,
@@ -516,6 +568,12 @@ impl GamepadManager {
             nav_left: nav_pulse[0] < 0,
             nav_right: nav_pulse[0] > 0,
         }
+    }
+}
+
+impl Drop for GamepadManager {
+    fn drop(&mut self) {
+        self.stop_rumble();
     }
 }
 
