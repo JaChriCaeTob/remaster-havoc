@@ -5,6 +5,7 @@
 mod assets;
 mod audio;
 mod bench;
+mod changelog;
 mod video;
 mod capture;
 mod climate;

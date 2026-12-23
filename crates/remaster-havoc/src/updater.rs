@@ -124,6 +124,8 @@ pub struct UpdateInfo {
     pub tag_name: String,
     pub html_url: String,
     pub summary: String,
+    /// Full raw release notes body from GitHub (displayed in the Version History screen).
+    pub notes: String,
     pub asset: Option<ReleaseAsset>,
 }
 
@@ -211,6 +213,7 @@ impl Updater {
             tag_name: tag.clone(),
             html_url: format!("{RELEASES_PAGE_URL}/tag/{tag}"),
             summary: "Performance improvements, bug fixes, and visual polish.".to_owned(),
+            notes: "### Highlights\n- Performance improvements and visual polish.\n- Bug fixes and stability enhancements.".to_owned(),
             asset: Some(ReleaseAsset {
                 name: format!("remaster-havoc-{}-{platform_suffix}", ver.display_clean()),
                 download_url: format!(
@@ -588,12 +591,14 @@ fn evaluate_releases(current: &SemVer, releases: &[GhRelease], os: &str, arch: &
         rel.html_url.clone()
     };
     let asset = pick_platform_asset(&rel.assets, os, arch);
-    let summary = summarize_release_notes(rel.body.as_deref().unwrap_or(""));
+    let raw_body = rel.body.as_deref().unwrap_or("").trim().to_owned();
+    let summary = summarize_release_notes(&raw_body);
     Ok(CheckOutcome::Available(UpdateInfo {
         version: ver,
         tag_name: rel.tag_name.clone(),
         html_url,
         summary,
+        notes: raw_body,
         asset,
     }))
 }

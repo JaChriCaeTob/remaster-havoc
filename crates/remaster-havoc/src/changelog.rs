@@ -1,0 +1,247 @@
+//! Structured in-game release history & patch notes for Remaster Havoc.
+//!
+//! Kept in sync with root `CHANGELOG.md` and `CARGO_PKG_VERSION`.
+
+/// Category badge for a group of patch-note entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Improved,
+    Fixed,
+}
+
+impl ChangeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChangeKind::Added => "Added",
+            ChangeKind::Improved => "Improved",
+            ChangeKind::Fixed => "Fixed",
+        }
+    }
+}
+
+/// A grouped list of patch notes under a single category (`Added`, `Improved`, `Fixed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangeGroup {
+    pub kind: ChangeKind,
+    pub items: &'static [&'static str],
+}
+
+/// One published release of Remaster Havoc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseNotes {
+    /// Clean SemVer without leading `v`, matching `Cargo.toml` (e.g. `"1.3.0"`).
+    pub version: &'static str,
+    /// Release headline / theme.
+    pub title: &'static str,
+    /// Release date (`YYYY-MM-DD`).
+    pub date: &'static str,
+    /// One-line summary shown in compact cards and the Version History header.
+    pub summary: &'static str,
+    /// Concise bullet highlights displayed directly on the Main Menu home card.
+    pub highlights: &'static [&'static str],
+    /// Detailed categorized patch notes displayed on the dedicated Version History screen.
+    pub sections: &'static [ChangeGroup],
+}
+
+/// Complete chronological release archive (newest first).
+pub const RELEASES: &[ReleaseNotes] = &[
+    ReleaseNotes {
+        version: "1.3.0",
+        title: "Progress Hub, Secrets & Changelog",
+        date: "2026-12-23",
+        summary: "Horizontal 9-world Level Select progress hub with collectible & secret tracking, refocused Play hub, full-score stage skipping, shimmer-free grass, and an in-game Version History screen.",
+        highlights: &[
+            "Horizontal 9-world Level Select progress hub with official world covers (greyed when locked) and chapter dropdowns.",
+            "Per-stage tracking for all 60 Teensie Cages, 40 Matuvus, 13 Tribelles, and 26 secret rooms/riddles.",
+            "Refocused Play screen with Current Chapter & Quick Load launch cards, plus dedicated Version History & Patch Notes.",
+            "Unified full-score skipping (Glade of Dreams, Teensie Highways, Looming Sea), shimmer-free alpha grass, and exact water SDF caustics.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Horizontal-scrolling Level Select / Progress Hub right under Play with all 9 official Rayman 3 world cover emblems — full color when reached, desaturated grayscale when not reached yet.",
+                    "Expandable per-world chapter dropdown showing collected vs. missing totals per world and per stage, with full mouse-wheel and controller navigation.",
+                    "Persistent per-stage tracking for all 60 Teensie Cages, 40 Matuvus, 13 Tribelles, and 26 optional secrets (triggered via secret/riddle jingles and secret-room scripts), persisted in save slots and quicksaves.",
+                    "In-game What's New current changelog card on the Main Menu and a dedicated Version History & Patch Notes screen archiving all releases.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Refocused the Play page into a clean two-option launch hub (Current Chapter and Quick Load F9) alongside the 3-slot selector.",
+                    "Unified full-score stage skipping across Glade of Dreams (intro_10), Teensie Highways (sk8_00/10/20), and The Looming Sea (sea_10) with a bottom-right skip prompt and Pause Menu entry.",
+                    "Replaced stochastic alpha-tested shell grass with smooth hardware alpha-blended grass layers and tightened Nyquist pre-filtering to eliminate shimmering.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Eliminated underwater caustics bleeding into dry indoor tunnels and curved shorelines (such as Swamp_60) using an exact triangle-rasterized 2D water-coverage SDF mask.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
+        version: "1.2.1",
+        title: "Full Controller Menu Navigation",
+        date: "2026-12-23",
+        summary: "End-to-end controller and keyboard navigation across the entire Main Menu and Pause Settings, plus refreshed controls documentation.",
+        highlights: &[
+            "Full gamepad & keyboard-arrow navigation across Main Menu and Pause Settings.",
+            "L1/R1 (LB/RB) tab switching, crisp focus rings, and live slider/toggle editing.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Complete controller & keyboard-arrow focus navigation across Home, Play, Options, Extras, Quit, and Pause Settings.",
+                    "Bumper tab switching (L1/R1, LB/RB, L/R), highlighted focus rings, and automatic PlayStation / Xbox / Nintendo button prompts.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Updated README controls reference and multi-platform installation instructions.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
+        version: "1.2.0",
+        title: "In-Game Auto-Updater, Controls & Visual Polish",
+        date: "2026-12-23",
+        summary: "Automatic in-game GitHub updater with instant restart, full-state F5/F9 quicksaves, rebindable controls, D-Pad shortcuts, rumble fix, and checkerboard-free shadows.",
+        highlights: &[
+            "Built-in version checker, outdated-version banner, and one-click in-game update & restart.",
+            "Full-state F5/F9 quicksave & quickload, rebindable controls (WASD/ZQSD), and D-Pad camera shortcuts.",
+            "Checkerboard-free bilateral AO & 3×3 PCF shadows, plus stabilized Parallax Occlusion Mapping.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Background GitHub version check on startup, outdated-version warning banner, and in-game download, install, and automatic relaunch on Linux, Windows, and macOS.",
+                    "Full-state F5 / F9 Quicksave & Quickload while grounded on foot, with exact stage & timestamp display in the Main Menu.",
+                    "Rebindable keyboard controls with one-click WASD and ZQSD (AZERTY) presets, Gameplay FOV slider, FPS cap, Graphics Quality presets, dual-motor rumble, and one-click FFmpeg cutscene codec installer.",
+                    "Remapped controller D-Pad to Camera Distance (Up/Down), Free Camera (Left), and Classic/Remastered graphics toggle (Right).",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Hardened multi-hardware GPU, audio, window, and cross-platform compatibility including Windows Vulkan DLSS discovery.",
+                    "Restored the smooth Classic/Remastered morph transition and standardized on stabilized Parallax Occlusion Mapping.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Fixed controller rumble getting stuck continuously vibrating.",
+                    "Eliminated shadow checkerboarding using bilateral ambient-occlusion blur and 3×3 Gaussian PCF filtering.",
+                    "Fixed Classic 2003 gem and chrome sphere mapping (D3D8 camera-space normals).",
+                    "Fixed indoor caustics leakage, cross-scene DLSS/renderer state resets, and quickload crashes when generated actor pool sizes shrink.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
+        version: "1.1.0",
+        title: "VRAM & Frame-Time Overhaul + Boss VFX",
+        date: "2026-12-22",
+        summary: "Major 35–38% VRAM and 28–69% CPU frame-time optimization pass, bespoke final-boss volumetric VFX, and native all-platform installers.",
+        highlights: &[
+            "35–38% VRAM reduction and 28–69% faster CPU frames at identical visual quality.",
+            "Refractive final-boss missile shockwaves, soap-bubble shield, multi-color Reflux rune walls, and 3D Shock Rocket blasts.",
+            "Native Linux, Windows (Inno Setup + PowerShell), and macOS installers.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Refractive shockwaves with dynamic lighting on final-boss (lept_15) missile impacts, soap-bubble boss collision shield, and multi-color magical rune shields on Reflux.",
+                    "3D volumetric Shock Rocket explosion effects (shockwave, fire, smoke) and 3D-projected turret lock-on reticle in Tower_30.",
+                    "Automated cross-platform installers and release packaging for Linux, Windows, and macOS.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Packed GPU vertices to 56 bytes, switched HDR render targets to Rg11b10Ufloat and shadow maps to 16-bit depth, lazily allocated per-biome passes, preserved hardware Early-Z, moved rigid transforms to GPU, and cached bit-exact character poses.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Fixed lept_15 cutscene softlock, Tower_40 cutscene camera drops and Reflux boss audio, LockJaw boss progression, and Tower_30 reticle jitter.",
+                    "Removed unintended lightning spawns on non-LockJaw enemy hits.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
+        version: "1.0.0",
+        title: "Initial Remastered Campaign Release",
+        date: "2026-12-21",
+        summary: "Full native Rust engine for Rayman 3: Hoodlum Havoc playable from Glade of Dreams to The Tower of the Leptys with modern PBR rendering and instant Classic 2003 toggle.",
+        highlights: &[
+            "All 9 worlds playable start to finish with 3-slot persistent saves and 5-language support.",
+            "Remastered PBR materials, refractive water/ice, rain & snow deformation, crystal gems, DLSS/DLAA, and F1 Classic toggle.",
+            "Photo Mode (F2), Pause Cheats, 3D audio, Bink cutscenes, and live Texture/Font rework studio.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Complete native Rust simulation & rendering engine for all 9 worlds of Rayman 3: Hoodlum Havoc with persistent 3-slot saves, 3D positional audio, Bink (.bik) cutscenes, and 5 languages (EN, FR, ES, IT, DE).",
+                    "Remastered visuals: PBR lighting, refractive water with ripples & splashes, refractive glacier ice, sky-occluded rain & puddles, snow deformation, wind-swept foliage & 3D grass, cloth simulation, bespoke faceted crystal gems, volumetric fire/portals/lava, and optional NVIDIA DLSS / DLAA.",
+                    "Instant F1 Classic 2003 graphics toggle, Photo Mode (F2) with Depth of Field & custom sun angle, Pause Cheats, and Extras modding tools (Level Explorer, Texture Studio, Custom Fonts).",
+                ],
+            },
+        ],
+    },
+];
+
+/// Returns the release notes entry matching the running binary's `CARGO_PKG_VERSION`,
+/// falling back to the newest entry if running an unreleased dev build.
+pub fn current_release() -> &'static ReleaseNotes {
+    let running = env!("CARGO_PKG_VERSION");
+    RELEASES
+        .iter()
+        .find(|r| r.version == running)
+        .unwrap_or(&RELEASES[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::updater::SemVer;
+
+    #[test]
+    fn current_pkg_version_is_first_in_changelog_and_ordered_descending() {
+        assert!(!RELEASES.is_empty());
+        assert_eq!(
+            RELEASES[0].version,
+            env!("CARGO_PKG_VERSION"),
+            "newest RELEASES entry must match workspace Cargo.toml version"
+        );
+        assert_eq!(current_release().version, env!("CARGO_PKG_VERSION"));
+        for pair in RELEASES.windows(2) {
+            let newer = SemVer::parse(pair[0].version).expect("valid newer semver");
+            let older = SemVer::parse(pair[1].version).expect("valid older semver");
+            assert!(
+                newer > older,
+                "RELEASES must be strictly descending: {} vs {}",
+                pair[0].version,
+                pair[1].version
+            );
+        }
+        for rel in RELEASES {
+            assert!(!rel.title.is_empty());
+            assert!(!rel.summary.is_empty());
+            assert!(!rel.highlights.is_empty());
+            assert!(!rel.sections.is_empty());
+        }
+    }
+}

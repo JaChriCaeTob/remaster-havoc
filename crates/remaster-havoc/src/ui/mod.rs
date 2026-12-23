@@ -1,5 +1,6 @@
 //! Main menu and front-end screens drawn with egui.
 
+mod changelog_ui;
 mod levels;
 mod progress;
 mod textures;
@@ -60,6 +61,7 @@ enum Page {
     Levels,
     Textures,
     Fonts,
+    Changelog,
     Quit,
 }
 
@@ -84,6 +86,7 @@ impl Page {
             Page::LevelSelect => Some(Page::LevelSelect),
             Page::Options => Some(Page::Options),
             Page::Extras | Page::Levels | Page::Textures | Page::Fonts => Some(Page::Extras),
+            Page::Changelog => None,
             Page::Quit => Some(Page::Quit),
             Page::Home => None,
         }
@@ -133,6 +136,10 @@ pub struct Menu {
     world_covers: progress::WorldCoverCache,
     /// Horizontal 9-world Progress Hub (`Page::LevelSelect`).
     level_select: progress::LevelSelectHub,
+    /// Dedicated Version History & Patch Notes viewer (`Page::Changelog`).
+    changelog: changelog_ui::ChangelogView,
+    /// Page to return to when leaving `Page::Changelog`.
+    changelog_return_page: Page,
     /// Active keybind rebind listener inside Options → Controls.
     rebinding_action: Option<BindAction>,
     /// Cached FFmpeg availability for `.bik` video cutscenes (`Options → Data & Updates`).
@@ -170,6 +177,8 @@ impl Menu {
             confirm_overwrite_slot: None,
             world_covers: progress::WorldCoverCache::default(),
             level_select: progress::LevelSelectHub::default(),
+            changelog: changelog_ui::ChangelogView::default(),
+            changelog_return_page: Page::Home,
             rebinding_action: None,
             ffmpeg_available: None,
             ffmpeg_installer: FfmpegInstaller::new(),
@@ -208,6 +217,11 @@ impl Menu {
         self.page = match page {
             "play" => Page::Play,
             "level-select" | "level_select" | "levelselect" | "progress" | "chapters" => Page::LevelSelect,
+            "changelog" | "versions" | "version" | "patchnotes" | "patch-notes" => {
+                self.changelog.reset(false);
+                self.changelog_return_page = Page::Home;
+                Page::Changelog
+            }
             "extras" => Page::Extras,
             "levels" => Page::Levels,
             "textures" => Page::Textures,
@@ -262,6 +276,9 @@ impl Menu {
                         self.level_select.select_world(env);
                     }
                 }
+            }
+            Page::Changelog => {
+                self.changelog.select_version(what);
             }
             _ => {}
         }
@@ -422,6 +439,10 @@ impl Menu {
                 self.confirm_overwrite_slot = None;
                 back_consumed = true;
             } else if self.page == Page::LevelSelect && self.level_select.handle_back() {
+                back_consumed = true;
+            } else if self.page == Page::Changelog {
+                self.page = self.changelog_return_page;
+                self.home_right_focused = false;
                 back_consumed = true;
             } else if self.page != Page::Home {
                 self.page = match self.page {
@@ -588,6 +609,12 @@ impl Menu {
             Page::LevelSelect => self.level_select_page(ui, data, saves, pad, page_nav, &mut actions),
             Page::Extras => self.extras_page(ui, data, assets, page_nav),
             Page::Fonts => self.fonts_page(ui, assets),
+            Page::Changelog => {
+                if self.changelog.show(ui, &mut self.updater, page_nav, &mut actions) {
+                    self.page = self.changelog_return_page;
+                    self.home_right_focused = false;
+                }
+            }
             Page::Options => {
                 if self.rebinding_action.is_none() {
                     if pad.l1_pressed {
@@ -681,6 +708,7 @@ impl Menu {
                         format!("{bumpers} Slot · D-Pad ←→ Worlds · ↓ / {confirm} Chapters · {back} Back")
                     }
                 }
+                Page::Changelog => format!("D-Pad ↑↓ Select Version · {back} Back"),
                 _ => format!("D-Pad / Stick Navigate · {confirm} Select · {back} Back"),
             }
         } else {
@@ -688,6 +716,7 @@ impl Menu {
                 Page::Home => "↑↓ Menu · → Right Panel · Enter Select · Esc Back".to_owned(),
                 Page::Options => "↑↓ Row · ←→ Adjust · Enter Toggle · Esc Back".to_owned(),
                 Page::LevelSelect => "←→ Scroll Worlds · Mouse Wheel Scroll · ↓ Chapters · Enter Play · Esc Back".to_owned(),
+                Page::Changelog => "↑↓ Select Version · Scroll Notes · Esc Back".to_owned(),
                 _ => "↑↓ Navigate · Enter Select · Esc Back".to_owned(),
             }
         };
@@ -800,14 +829,44 @@ impl Menu {
             }
         }
 
-        let version_text = concat!("  ·  Remaster Havoc v", env!("CARGO_PKG_VERSION"), "  ·  ");
-        let version_galley = painter.layout_no_wrap(
-            version_text.to_owned(),
-            body(13.0),
-            LILAC.gamma_multiply(0.68),
-        );
-        let version_pos = Pos2::new(status_pos.x - version_galley.size().x, footer_y - version_galley.size().y * 0.5);
-        painter.galley(version_pos, version_galley, LILAC.gamma_multiply(0.68));
+        let sep_r = "  ·  ";
+        let sep_r_galley = painter.layout_no_wrap(sep_r.to_owned(), body(13.0), LILAC.gamma_multiply(0.55));
+        let sep_r_pos = Pos2::new(status_pos.x - sep_r_galley.size().x, footer_y - sep_r_galley.size().y * 0.5);
+        painter.galley(sep_r_pos, sep_r_galley, LILAC.gamma_multiply(0.55));
+
+        let ver_label = concat!("Remaster Havoc v", env!("CARGO_PKG_VERSION"));
+        let ver_size = painter.layout_no_wrap(ver_label.to_owned(), semibold(13.0), MIST).size();
+        let ver_pos = Pos2::new(sep_r_pos.x - ver_size.x, footer_y - ver_size.y * 0.5);
+        let ver_rect = Rect::from_min_size(ver_pos, ver_size).expand2(Vec2::new(4.0, 3.0));
+        let ver_resp = ui
+            .interact(ver_rect, ui.scope_id().with("footer_version_changelog"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Open Version History & Patch Notes");
+        let ver_col = if ver_resp.hovered() || self.page == Page::Changelog {
+            ACCENT
+        } else {
+            LILAC.gamma_multiply(0.84)
+        };
+        let ver_galley = painter.layout_no_wrap(ver_label.to_owned(), semibold(13.0), ver_col);
+        painter.galley(ver_pos, ver_galley, ver_col);
+        if ver_resp.hovered() {
+            let uy = ver_pos.y + ver_size.y + 1.0;
+            painter.line_segment(
+                [Pos2::new(ver_pos.x, uy), Pos2::new(ver_pos.x + ver_size.x, uy)],
+                egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.85)),
+            );
+        }
+        if ver_resp.clicked() {
+            if self.page != Page::Changelog {
+                self.changelog_return_page = self.page;
+                self.changelog.reset(false);
+                self.page = Page::Changelog;
+            }
+        }
+
+        let sep_l_galley = painter.layout_no_wrap(sep_r.to_owned(), body(13.0), LILAC.gamma_multiply(0.55));
+        let version_pos = Pos2::new(ver_pos.x - sep_l_galley.size().x, footer_y - sep_l_galley.size().y * 0.5);
+        painter.galley(version_pos, sep_l_galley, LILAC.gamma_multiply(0.55));
 
         const REPO_LABEL: &str = "github.com/JaChriCaeTob/remaster-havoc";
         const REPO_URL: &str = "https://github.com/JaChriCaeTob/remaster-havoc";
@@ -908,9 +967,11 @@ impl Menu {
                                 }
                             }
                             let f_rn = nav.slot();
-                            let rn_resp = ui.button("Release Notes");
+                            let rn_resp = ui.button("Patch Notes");
                             if f_rn.apply_ring(ui, &rn_resp) || rn_resp.clicked() {
-                                open_url = Some(info.html_url.clone());
+                                self.changelog_return_page = self.page;
+                                self.changelog.reset(true);
+                                self.page = Page::Changelog;
                             }
                             let f_dis = nav.slot();
                             let dis_resp = ui.button("Dismiss");
@@ -1370,6 +1431,15 @@ impl Menu {
                     });
 
                 ui.add_space(12.0);
+                // Current Update Changelog card ("What's New") + 1-click jump to full Version History
+                if changelog_ui::draw_home_changelog_card(ui, panel_w, nav) {
+                    self.home_right_focused = false;
+                    self.changelog_return_page = Page::Home;
+                    self.changelog.reset(false);
+                    self.page = Page::Changelog;
+                }
+
+                ui.add_space(12.0);
                 // Quick tips strip
                 egui::Frame::NONE
                     .fill(NIGHT_DEEP.gamma_multiply(0.65))
@@ -1465,24 +1535,24 @@ impl Menu {
 
     fn extras_page(&mut self, ui: &mut egui::Ui, data: &Result<GameData, String>, assets: &Arc<Assets>, page_nav: PageNav) {
         if page_nav.down {
-            self.extras_focus = (self.extras_focus + 1) % 3;
+            self.extras_focus = (self.extras_focus + 1) % 4;
         }
         if page_nav.up {
-            self.extras_focus = (self.extras_focus + 2) % 3;
+            self.extras_focus = (self.extras_focus + 3) % 4;
         }
         let panel_w = ui.max_rect().width().min(760.0);
         ui.set_max_width(panel_w);
         ui.add_space(4.0);
         ui.label(egui::RichText::new("Extras & Modding").font(display(38.0)).color(MIST));
         ui.label(
-            egui::RichText::new("Explore any level freely, customize textures, or swap UI and in-game fonts.")
+            egui::RichText::new("Explore any level freely, customize textures & fonts, or browse full release patch notes.")
                 .font(body(14.5))
                 .color(LILAC),
         );
         ui.add_space(16.0);
 
         let ready = data.is_ok();
-        let cards: [(&str, &str, &str, bool, Page); 3] = [
+        let cards: [(&str, &str, &str, bool, Page); 4] = [
             (
                 "Level Explorer",
                 "Browse all 61 stages, inspect their scene graphs, or jump into 3D free camera and sandbox play without touching campaign saves.",
@@ -1503,6 +1573,13 @@ impl Menu {
                 "View Fonts",
                 true,
                 Page::Fonts,
+            ),
+            (
+                "Version History & Patch Notes",
+                "View what changed in the current release and browse full patch notes across all previous versions.",
+                "Open Changelog",
+                true,
+                Page::Changelog,
             ),
         ];
 
@@ -1548,6 +1625,10 @@ impl Menu {
                                         }
                                         _ => {}
                                     }
+                                }
+                                if dest == Page::Changelog {
+                                    self.changelog_return_page = Page::Extras;
+                                    self.changelog.reset(false);
                                 }
                                 self.page = dest;
                             }
@@ -2531,6 +2612,14 @@ impl Menu {
                                 if f_rs.apply_ring(ui, &r_rs) || r_rs.clicked() {
                                     opt_restart = Some(exe_path.clone());
                                 }
+                            }
+                            let f_cl = nav.slot();
+                            nav.horizontal_step(f_cl, true, true);
+                            let r_cl = ui.button("Version History & Patch Notes");
+                            if f_cl.apply_ring(ui, &r_cl) || r_cl.clicked() {
+                                self.changelog_return_page = Page::Options;
+                                self.changelog.reset(false);
+                                self.page = Page::Changelog;
                             }
                             let f_gh = nav.slot();
                             nav.horizontal_step(f_gh, true, false);
