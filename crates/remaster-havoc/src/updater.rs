@@ -1,9 +1,9 @@
 //! Background GitHub release version checker and automatic self-updater.
 //!
-//! Queries `JaChriCaeTob/remaster-havoc` releases (falling back to tags if no
-//! release has been published yet), compares SemVer versions, and can download,
-//! verify, extract, and atomically swap the running executable on Linux, macOS,
-//! and Windows without touching original Rayman 3 game files.
+//! Queries `JaChriCaeTob/remaster-havoc` published GitHub Releases, compares
+//! SemVer versions, and downloads, verifies, extracts, atomically swaps the
+//! running executable, and relaunches the new version on Linux, macOS, and
+//! Windows without touching original Rayman 3 game files.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -24,7 +24,6 @@ pub const RELEASES_PAGE_URL: &str = "https://github.com/JaChriCaeTob/remaster-ha
 
 const API_LATEST_RELEASE: &str = "https://api.github.com/repos/JaChriCaeTob/remaster-havoc/releases/latest";
 const API_RELEASES_LIST: &str = "https://api.github.com/repos/JaChriCaeTob/remaster-havoc/releases?per_page=10";
-const API_TAGS_LIST: &str = "https://api.github.com/repos/JaChriCaeTob/remaster-havoc/tags?per_page=10";
 
 const MIN_BINARY_BYTES: u64 = 16 * 1024;
 const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
@@ -169,6 +168,7 @@ pub struct Updater {
     pub state: UpdateState,
     pub banner_dismissed: bool,
     auto_started_for_tag: Option<String>,
+    auto_relaunch_pending: Option<PathBuf>,
     rx: Option<Receiver<WorkerEvent>>,
     cancel: Arc<AtomicBool>,
     pending_install: Option<UpdateInfo>,
@@ -181,11 +181,18 @@ impl Updater {
             state: UpdateState::Idle,
             banner_dismissed: false,
             auto_started_for_tag: None,
+            auto_relaunch_pending: None,
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             pending_install: None,
             manual_request: false,
         }
+    }
+
+    /// Returns the freshly installed executable path once an in-game update
+    /// finishes installing so the UI can immediately restart into the new version.
+    pub fn take_auto_relaunch(&mut self) -> Option<PathBuf> {
+        self.auto_relaunch_pending.take()
     }
 
     /// Injects a simulated available update for UI testing (`--dev-update-banner <version>`).
@@ -357,7 +364,8 @@ impl Updater {
                         let retry_info = self.pending_install.take();
                         match result {
                             Ok((version, exe_path)) => {
-                                log::info!("Updated binary installed at {} (v{version})", exe_path.display());
+                                log::info!("Updated binary installed at {} (v{version}) — restarting automatically", exe_path.display());
+                                self.auto_relaunch_pending = Some(exe_path.clone());
                                 self.state = UpdateState::ReadyToRestart { version, exe_path };
                             }
                             Err(message) if message == "Update cancelled." => {
@@ -520,11 +528,6 @@ struct GhAsset {
     size: u64,
 }
 
-#[derive(Debug, Deserialize)]
-struct GhTag {
-    name: String,
-}
-
 fn check_github_for_update() -> Result<CheckOutcome, String> {
     let current = SemVer::parse(CURRENT_VERSION).ok_or_else(|| format!("Invalid local version {CURRENT_VERSION}"))?;
     let (os, arch) = current_platform_key();
@@ -544,6 +547,8 @@ fn check_github_for_update() -> Result<CheckOutcome, String> {
     }
 
     // 2. Fallback: `/releases` list (covers repos with only prereleases or draft checks).
+    // Note: intentionally do NOT fall back to raw `/tags` — an unpublished tag while CI is
+    // still compiling has no downloadable release archives yet and would force a browser redirect.
     let list_resp = http_get_text(API_RELEASES_LIST, 12)?;
     if list_resp.status == 200 {
         let rels: Vec<GhRelease> = serde_json::from_str(&list_resp.body)
@@ -551,14 +556,6 @@ fn check_github_for_update() -> Result<CheckOutcome, String> {
         if !rels.is_empty() {
             return evaluate_releases(&current, &rels, os, arch);
         }
-    }
-
-    // 3. Fallback: `/tags` (when tags exist before the first GitHub Release is published).
-    let tags_resp = http_get_text(API_TAGS_LIST, 12)?;
-    if tags_resp.status == 200 {
-        let tags: Vec<GhTag> = serde_json::from_str(&tags_resp.body)
-            .map_err(|e| format!("Invalid GitHub tags list: {e}"))?;
-        return evaluate_tags(&current, &tags);
     }
 
     Ok(CheckOutcome::UpToDate(None))
@@ -598,29 +595,6 @@ fn evaluate_releases(current: &SemVer, releases: &[GhRelease], os: &str, arch: &
         html_url,
         summary,
         asset,
-    }))
-}
-
-fn evaluate_tags(current: &SemVer, tags: &[GhTag]) -> Result<CheckOutcome, String> {
-    let mut best: Option<(&GhTag, SemVer)> = None;
-    for t in tags {
-        let Some(ver) = SemVer::parse(&t.name) else { continue };
-        if best.as_ref().is_none_or(|(_, b)| ver > *b) {
-            best = Some((t, ver));
-        }
-    }
-    let Some((tag, ver)) = best else {
-        return Ok(CheckOutcome::UpToDate(None));
-    };
-    if ver <= *current {
-        return Ok(CheckOutcome::UpToDate(Some(format!("v{}", ver.display_clean()))));
-    }
-    Ok(CheckOutcome::Available(UpdateInfo {
-        version: ver,
-        tag_name: tag.name.clone(),
-        html_url: format!("{RELEASES_PAGE_URL}/tag/{}", tag.name),
-        summary: String::new(),
-        asset: None,
     }))
 }
 

@@ -13,31 +13,45 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-unix:
-    name: Build ${{ matrix.label }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: linux-x86_64
-            os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - label: macos-arm64
-            os: macos-14
-            target: aarch64-apple-darwin
-          - label: macos-x86_64
-            os: macos-14
-            target: x86_64-apple-darwin
-
+  build-linux:
+    name: Build linux-x86_64
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Linux audio & input dev libraries
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libudev-dev pkg-config libxkbcommon-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build & package archive
+        run: ./packaging/package-release.sh --target "x86_64-unknown-linux-gnu"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/*.tar.gz
+
+  build-macos:
+    name: Build ${{ matrix.label }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macos-arm64
+            target: aarch64-apple-darwin
+          - label: macos-x86_64
+            target: x86_64-apple-darwin
+
+    steps:
+      - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -104,8 +118,8 @@ jobs:
             dist/RemasterHavoc-Setup-*.exe
 
   publish-release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-unix, build-windows]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-linux.result == 'success' || needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
+    needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

@@ -287,6 +287,9 @@ impl Menu {
         if self.updater.poll(settings.updates.auto_update) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
         }
+        if let Some(exe) = self.updater.take_auto_relaunch() {
+            actions.push(Action::RestartAfterUpdate(exe));
+        }
         let (ff_busy, ff_installed) = self.ffmpeg_installer.poll();
         if ff_busy {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
@@ -730,15 +733,15 @@ impl Menu {
                         ui.horizontal_wrapped(|ui| {
                             if let Some(asset) = &info.asset {
                                 let label = if asset.size > 0 {
-                                    format!("Update Automatically ({})", updater::format_bytes(asset.size))
+                                    format!("Update & Restart ({})", updater::format_bytes(asset.size))
                                 } else {
-                                    "Update Automatically".to_owned()
+                                    "Update & Restart".to_owned()
                                 };
                                 if primary_button(ui, &label).clicked() {
                                     start_download = Some(info.clone());
                                 }
-                            } else if primary_button(ui, "Download on GitHub").clicked() {
-                                open_url = Some(info.html_url.clone());
+                            } else if primary_button(ui, "Check Again").clicked() {
+                                retry_check = true;
                             }
                             if ui.button("Release Notes").clicked() {
                                 open_url = Some(info.html_url.clone());
@@ -750,7 +753,7 @@ impl Menu {
                         if info.asset.is_none() {
                             ui.add_space(4.0);
                             ui.label(
-                                egui::RichText::new("No prebuilt archive is attached for this platform yet — check the release page.")
+                                egui::RichText::new("Release package for this platform is still building — click Check Again in a moment.")
                                     .font(body(12.5))
                                     .color(LILAC.gamma_multiply(0.82)),
                             );
