@@ -15,10 +15,24 @@
 //! - Select / Create / View: Photo Mode (original `Action_TakePicture`)
 //! - Start / Options / Menu: Pause Menu / Skip Credits
 
+use std::time::Instant;
+
 use gilrs::ev::filter::{axis_dpad_to_button, Filter, Jitter};
+use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Replay, Ticks};
 use gilrs::{Axis, Button, EventType, Gamepad, GamepadId, Gilrs, GilrsBuilder, MappingSource};
 
 use crate::settings::ControllerSettings;
+
+/// Tactile dual-motor haptic pulse requested by gameplay events.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RumblePulse {
+    /// Low-frequency (heavy / left) motor intensity (`0.0..=1.0`).
+    pub low: f32,
+    /// High-frequency (crisp / right) motor intensity (`0.0..=1.0`).
+    pub high: f32,
+    /// Duration in milliseconds (`40..=600`).
+    pub duration_ms: u32,
+}
 
 /// Initial delay (seconds) before held D-pad/stick menu navigation repeats.
 const NAV_REPEAT_DELAY: f32 = 0.36;
@@ -148,6 +162,8 @@ pub struct GamepadManager {
     active_kind: ControllerKind,
     prev: PrevButtons,
     nav: NavRepeater,
+    active_rumble: Option<Effect>,
+    last_rumble_at: Option<Instant>,
 }
 
 /// Filters out Linux pseudo-joysticks such as RGB LED controllers, motion-sensor
@@ -242,9 +258,61 @@ impl GamepadManager {
             active_kind: ControllerKind::Generic,
             prev: PrevButtons::default(),
             nav: NavRepeater::default(),
+            active_rumble: None,
+            last_rumble_at: None,
         };
         mgr.pick_initial_gamepad();
         mgr
+    }
+
+    /// Triggers a dual-motor haptic rumble pulse on the active controller when
+    /// force feedback is supported and enabled in `ControllerSettings`.
+    pub fn rumble(&mut self, pulse: RumblePulse, settings: &ControllerSettings) {
+        if !settings.rumble {
+            return;
+        }
+        let strength = settings.rumble_strength.clamp(0.0, 1.0);
+        if strength <= 0.01 {
+            return;
+        }
+        let low = (pulse.low.clamp(0.0, 1.0) * strength * 65535.0).round() as u16;
+        let high = (pulse.high.clamp(0.0, 1.0) * strength * 65535.0).round() as u16;
+        if low == 0 && high == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.last_rumble_at {
+            let min_gap_ms = if pulse.low >= 0.55 { 25 } else { 50 };
+            if now.duration_since(prev).as_millis() < min_gap_ms {
+                return;
+            }
+        }
+        let Some(id) = self.active else { return };
+        let Some(gilrs) = self.gilrs.as_mut() else { return };
+        if !gilrs.gamepad(id).is_ff_supported() {
+            return;
+        }
+        let dur = Ticks::from_ms(pulse.duration_ms.clamp(40, 600));
+        let mut builder = EffectBuilder::new();
+        if low > 0 {
+            builder.add_effect(BaseEffect {
+                kind: BaseEffectType::Strong { magnitude: low },
+                scheduling: Replay { play_for: dur, ..Default::default() },
+                ..Default::default()
+            });
+        }
+        if high > 0 {
+            builder.add_effect(BaseEffect {
+                kind: BaseEffectType::Weak { magnitude: high },
+                scheduling: Replay { play_for: dur, ..Default::default() },
+                ..Default::default()
+            });
+        }
+        if let Ok(effect) = builder.gamepads(&[id]).finish(gilrs) {
+            let _ = effect.play();
+            self.active_rumble = Some(effect);
+            self.last_rumble_at = Some(now);
+        }
     }
 
     /// Name of the currently active connected controller, if any.

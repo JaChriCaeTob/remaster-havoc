@@ -17,8 +17,11 @@ use crate::data::GameData;
 use crate::fonts::{Role, Source};
 use crate::gamepad::{ControllerKind, GamepadFrame};
 use crate::save::{self, SaveBank, SLOT_COUNT};
-use crate::settings::{DlssMode, LightShadows, Settings};
+use crate::settings::{
+    BindAction, BindKey, DlssMode, FpsCap, GraphicsQuality, KeyBindings, LightShadows, Settings,
+};
 use crate::updater::{self, UpdateState, Updater};
+use crate::video::{self, FfmpegInstallState, FfmpegInstaller};
 
 /// Things the menu asks the application to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +109,12 @@ pub struct Menu {
     confirm_overwrite_slot: Option<usize>,
     /// Expanded world (`1..=9`) in the Play page campaign progression list.
     expanded_world: Option<u8>,
+    /// Active keybind rebind listener inside Options → Controls.
+    rebinding_action: Option<BindAction>,
+    /// Cached FFmpeg availability for `.bik` video cutscenes (`Options → Data & Updates`).
+    ffmpeg_available: Option<bool>,
+    /// Background 1-click FFmpeg installer for Windows / macOS.
+    ffmpeg_installer: FfmpegInstaller,
     /// Background GitHub version check & automatic updater.
     updater: Updater,
 }
@@ -126,6 +135,9 @@ impl Menu {
             confirm_delete_slot: None,
             confirm_overwrite_slot: None,
             expanded_world: None,
+            rebinding_action: None,
+            ffmpeg_available: None,
+            ffmpeg_installer: FfmpegInstaller::new(),
             updater: Updater::new(),
         }
     }
@@ -275,6 +287,13 @@ impl Menu {
         if self.updater.poll(settings.updates.auto_update) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
         }
+        let (ff_busy, ff_installed) = self.ffmpeg_installer.poll();
+        if ff_busy {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        if ff_installed {
+            self.ffmpeg_available = Some(true);
+        }
 
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
@@ -326,10 +345,14 @@ impl Menu {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
         }
         if esc && self.page != Page::Home {
-            self.page = match self.page {
-                Page::Levels | Page::Textures | Page::Fonts => Page::Extras,
-                _ => Page::Home,
-            };
+            if self.rebinding_action.is_some() {
+                self.rebinding_action = None;
+            } else {
+                self.page = match self.page {
+                    Page::Levels | Page::Textures | Page::Fonts => Page::Extras,
+                    _ => Page::Home,
+                };
+            }
         }
         let nav_open = self.page != Page::Home && !self.page.is_full_screen();
         let mut clicked = None;
@@ -450,11 +473,18 @@ impl Menu {
             Page::Extras => self.extras_page(ui, data, assets),
             Page::Fonts => self.fonts_page(ui, assets),
             Page::Options => {
-                if pad.l1_pressed || pad.nav_left {
-                    self.options_tab = (self.options_tab + 3) % 4;
-                }
-                if pad.r1_pressed || pad.nav_right {
-                    self.options_tab = (self.options_tab + 1) % 4;
+                if self.rebinding_action.is_none() {
+                    if pad.l1_pressed || pad.nav_left {
+                        self.options_tab = (self.options_tab + 3) % 4;
+                    }
+                    if pad.r1_pressed || pad.nav_right {
+                        self.options_tab = (self.options_tab + 1) % 4;
+                    }
+                } else if let Some(captured) = ui.input(BindKey::capture_from_egui) {
+                    if let Some(act) = self.rebinding_action.take() {
+                        act.set(&mut settings.keybinds, captured);
+                        actions.push(Action::SettingsChanged);
+                    }
                 }
                 if let Some(a) = self.options(ui, settings, data, dlss_available, pad.kind, controller_name) {
                     actions.push(a);
@@ -1395,6 +1425,36 @@ impl Menu {
                         setting(ui, row_w, "Vertical sync", "Match frame rate to your display to prevent tearing.", |ui| {
                             toggle(ui, &mut settings.display.vsync);
                         });
+                        ui.add_enabled_ui(!settings.display.vsync, |ui| {
+                            setting(
+                                ui,
+                                row_w,
+                                "FPS limit",
+                                "Frame-rate cap when VSync is off (Main Menu caps at 120).",
+                                |ui| {
+                                    segmented(
+                                        ui,
+                                        &mut settings.display.fps_cap,
+                                        &[
+                                            ("Off", FpsCap::Off),
+                                            ("60", FpsCap::Fps60),
+                                            ("120", FpsCap::Fps120),
+                                            ("144", FpsCap::Fps144),
+                                            ("240", FpsCap::Fps240),
+                                        ],
+                                    );
+                                },
+                            );
+                        });
+                        setting(ui, row_w, "Field of view", "Gameplay vertical camera FOV (default 65°).", |ui| {
+                            ui.add(egui::Slider::new(&mut settings.display.fov_deg, 50.0..=105.0).show_value(false));
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(format!("{:>3}°", settings.display.fov_deg.round() as i32))
+                                    .font(semibold(13.5))
+                                    .color(LILAC),
+                            );
+                        });
                         setting(ui, row_w, "Framerate counter", "Show FPS and frame time in the top-right (F3).", |ui| {
                             toggle(ui, &mut settings.display.show_fps);
                         });
@@ -1419,6 +1479,17 @@ impl Menu {
                                 );
                             });
                         });
+                        let dlss_using = dlss_available && !settings.display.classic_graphics && settings.display.dlss.is_enabled();
+                        ui.add_enabled_ui(!dlss_using, |ui| {
+                            slider_setting(
+                                ui,
+                                row_w,
+                                "Render scale",
+                                "Internal 3D resolution when DLSS is off (lower boosts FPS).",
+                                &mut settings.display.render_scale,
+                                0.50..=1.00,
+                            );
+                        });
                         setting(ui, row_w, "Interface scale", "Overall size of menus and text.", |ui| {
                             let mut size = MENU_SIZES
                                 .iter()
@@ -1439,6 +1510,29 @@ impl Menu {
                             },
                         );
                         ui.add_enabled_ui(!settings.display.classic_graphics, |ui| {
+                            setting(
+                                ui,
+                                row_w,
+                                "Graphics quality",
+                                "Scales AO, reflections, god rays, foliage density, and shadows.",
+                                |ui| {
+                                    let mut q = settings.display.quality;
+                                    if segmented(
+                                        ui,
+                                        &mut q,
+                                        &[
+                                            ("Low", GraphicsQuality::Low),
+                                            ("Med", GraphicsQuality::Medium),
+                                            ("High", GraphicsQuality::High),
+                                            ("Ultra", GraphicsQuality::Ultra),
+                                        ],
+                                    )
+                                    .changed()
+                                    {
+                                        q.apply_to(&mut settings.display);
+                                    }
+                                },
+                            );
                             setting(
                                 ui,
                                 row_w,
@@ -1492,100 +1586,190 @@ impl Menu {
                     });
             }
             2 => {
-                let row_w = (panel_w - 16.0).max(320.0);
-                let detected_kind = controller_name
-                    .map(ControllerKind::from_name)
-                    .filter(|&k| k != ControllerKind::Generic)
-                    .unwrap_or(pad_kind);
-                if controller_name.is_some() {
-                    let layout_label = match detected_kind {
-                        ControllerKind::PlayStation => "Controller connected · PlayStation prompts",
-                        ControllerKind::Xbox => "Controller connected · Xbox prompts",
-                        ControllerKind::Nintendo => "Controller connected · Nintendo prompts",
-                        ControllerKind::Generic => "Controller connected",
-                    };
-                    status_pill(ui, layout_label, EMERALD);
-                } else {
-                    status_pill(ui, "No controller detected — plug in USB or Bluetooth anytime", LILAC);
-                }
-                ui.add_space(10.0);
-
-                slider_setting(
-                    ui,
-                    row_w,
-                    "Camera & rocket speed",
-                    "Right Stick orbit, Look Mode, and Shock Rocket steering.",
-                    &mut settings.controller.camera_sensitivity,
-                    0.4..=2.2,
-                );
-                slider_setting(
-                    ui,
-                    row_w,
-                    "Stick deadzone",
-                    "Radial deadzone for Left and Right Sticks.",
-                    &mut settings.controller.deadzone,
-                    0.05..=0.35,
-                );
-                ui.add_space(8.0);
-
-                let ps = detected_kind == ControllerKind::PlayStation;
-                let binds: [(&str, &str, &str); 14] = if ps {
-                    [
-                        ("Move / Sneak", "Left Stick (light tilt)", "W A S D · Alt sneak"),
-                        ("Camera & Zoom", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
-                        ("Jump / Helicopter", "Cross", "Space"),
-                        ("Shoot / Charge Fist", "Square", "Left Click / K"),
-                        ("Strafe / Lock-on", "R1 / R2", "Right Click / Shift"),
-                        ("Crouch / Roll / Dive", "L1 / L2", "C / Ctrl"),
-                        ("Grimace (Black Lums)", "Circle", "G / V"),
-                        ("Shock Rocket", "Left or Right Stick", "Mouse / W A S D"),
-                        ("Rocket Boost", "Hold Square in flight", "Hold Left Click"),
-                        ("First-Person Look", "Triangle · L1/R1 zoom", "Middle Click + Scroll"),
-                        ("Skip Cutscene", "Cross", "Enter / Tab"),
-                        ("Classic / Remastered", "—", "F1"),
-                        ("Photo Mode", "Create / Select", "F2"),
-                        ("Pause Menu", "Options / Start", "Esc"),
-                    ]
-                } else {
-                    [
-                        ("Move / Sneak", "Left Stick (light tilt)", "W A S D · Alt sneak"),
-                        ("Camera & Zoom", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
-                        ("Jump / Helicopter", "A / Cross", "Space"),
-                        ("Shoot / Charge Fist", "X / Square", "Left Click / K"),
-                        ("Strafe / Lock-on", "RB / RT (R1 / R2)", "Right Click / Shift"),
-                        ("Crouch / Roll / Dive", "LB / LT (L1 / L2)", "C / Ctrl"),
-                        ("Grimace (Black Lums)", "B / Circle", "G / V"),
-                        ("Shock Rocket", "Left or Right Stick", "Mouse / W A S D"),
-                        ("Rocket Boost", "Hold X in flight", "Hold Left Click"),
-                        ("First-Person Look", "Y / Triangle · LB/RB zoom", "Middle Click + Scroll"),
-                        ("Skip Cutscene", "A / Cross", "Enter / Tab"),
-                        ("Classic / Remastered", "—", "F1"),
-                        ("Photo Mode", "View / Select", "F2"),
-                        ("Pause Menu", "Menu / Start", "Esc"),
-                    ]
-                };
-
-                let scroll_h = ui.available_height().max(150.0);
                 egui::ScrollArea::vertical()
                     .id_salt("options_controls_scroll")
-                    .max_height(scroll_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let row_w = (panel_w - 16.0).max(320.0);
                         ui.set_width(row_w);
-                        for (label, pad_bind, kb_bind) in binds {
-                            let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, 34.0));
+                        let detected_kind = controller_name
+                            .map(ControllerKind::from_name)
+                            .filter(|&k| k != ControllerKind::Generic)
+                            .unwrap_or(pad_kind);
+                        if controller_name.is_some() {
+                            let layout_label = match detected_kind {
+                                ControllerKind::PlayStation => "Controller connected · PlayStation prompts",
+                                ControllerKind::Xbox => "Controller connected · Xbox prompts",
+                                ControllerKind::Nintendo => "Controller connected · Nintendo prompts",
+                                ControllerKind::Generic => "Controller connected",
+                            };
+                            status_pill(ui, layout_label, EMERALD);
+                        } else {
+                            status_pill(ui, "No controller detected — plug in USB or Bluetooth anytime", LILAC);
+                        }
+                        ui.add_space(10.0);
+
+                        slider_setting(
+                            ui,
+                            row_w,
+                            "Mouse sensitivity",
+                            "Orbit camera, Look Mode, and Shock Rocket mouse speed.",
+                            &mut settings.mouse.sensitivity,
+                            0.2..=3.0,
+                        );
+                        setting(ui, row_w, "Invert mouse Y", "Invert vertical mouse look and Shock Rocket pitch.", |ui| {
+                            toggle(ui, &mut settings.mouse.invert_y);
+                        });
+                        setting(ui, row_w, "Invert mouse X", "Invert horizontal mouse camera orbit.", |ui| {
+                            toggle(ui, &mut settings.mouse.invert_x);
+                        });
+                        slider_setting(
+                            ui,
+                            row_w,
+                            "Controller look speed",
+                            "Right Stick orbit, Look Mode, and Shock Rocket steering.",
+                            &mut settings.controller.camera_sensitivity,
+                            0.4..=2.2,
+                        );
+                        setting(ui, row_w, "Invert controller Y", "Invert vertical Right Stick pitch.", |ui| {
+                            toggle(ui, &mut settings.controller.invert_y);
+                        });
+                        slider_setting(
+                            ui,
+                            row_w,
+                            "Stick deadzone",
+                            "Radial deadzone for Left and Right Sticks.",
+                            &mut settings.controller.deadzone,
+                            0.05..=0.35,
+                        );
+                        setting(
+                            ui,
+                            row_w,
+                            "Controller rumble",
+                            "Dual-motor haptics for punches, hits, landings, and boosts.",
+                            |ui| {
+                                toggle(ui, &mut settings.controller.rumble);
+                            },
+                        );
+                        if settings.controller.rumble {
+                            slider_setting(
+                                ui,
+                                row_w,
+                                "Rumble strength",
+                                "Overall controller vibration intensity.",
+                                &mut settings.controller.rumble_strength,
+                                0.0..=1.0,
+                            );
+                        }
+
+                        ui.add_space(14.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Keyboard Bindings").font(semibold(17.5)).color(MIST));
+                            ui.add_space(10.0);
+                            if ui.button("WASD").clicked() {
+                                settings.keybinds = KeyBindings::wasd();
+                                self.rebinding_action = None;
+                            }
+                            if ui.button("ZQSD (AZERTY)").clicked() {
+                                settings.keybinds = KeyBindings::azerty();
+                                self.rebinding_action = None;
+                            }
+                            if ui.button("Reset Defaults").clicked() {
+                                settings.keybinds = KeyBindings::default();
+                                self.rebinding_action = None;
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new("Click any binding to reassign it (Arrow keys also work for movement).")
+                                .font(body(13.0))
+                                .color(LILAC),
+                        );
+                        ui.add_space(6.0);
+
+                        for act in BindAction::ALL {
+                            let listening = self.rebinding_action == Some(act);
+                            let key_text = if listening {
+                                "Press a key… (Esc cancel)".to_owned()
+                            } else {
+                                format!("{}{}", act.get(&settings.keybinds).label(), act.mouse_note())
+                            };
+                            let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, 36.0));
                             ui.painter().line_segment(
                                 [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
                                 egui::Stroke::new(1.0, DUSK.gamma_multiply(0.75)),
                             );
+                            let split = row.min.x + row.width() * 0.52;
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(Rect::from_min_max(row.min, Pos2::new(split - 8.0, row.max.y)))
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                |ui| {
+                                    ui.label(egui::RichText::new(act.label()).font(body(14.0)).color(MIST));
+                                },
+                            );
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(Rect::from_min_max(Pos2::new(split, row.min.y), row.max))
+                                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                                |ui| {
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(key_text)
+                                            .font(semibold(13.0))
+                                            .color(if listening { NIGHT } else { ACCENT }),
+                                    )
+                                    .fill(if listening { ACCENT } else { NIGHT_DEEP })
+                                    .stroke(egui::Stroke::new(1.0, if listening { ACCENT } else { DUSK }))
+                                    .corner_radius(6.0)
+                                    .min_size(egui::vec2(160.0, 26.0));
+                                    if ui.add(btn).clicked() {
+                                        self.rebinding_action = if listening { None } else { Some(act) };
+                                    }
+                                },
+                            );
+                            ui.advance_cursor_after_rect(row);
+                        }
+
+                        ui.add_space(12.0);
+                        ui.label(egui::RichText::new("Controller & System Shortcuts").font(semibold(15.5)).color(MIST));
+                        ui.add_space(4.0);
+                        let ps = detected_kind == ControllerKind::PlayStation;
+                        let binds: [(&str, &str, &str); 8] = if ps {
+                            [
+                                ("Camera & Zoom", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
+                                ("Jump / Shoot / Grimace", "Cross / Square / Circle", "Custom keys"),
+                                ("Strafe / Crouch / Look", "R1·R2 / L1·L2 / Triangle", "Custom keys"),
+                                ("Rocket Boost", "Hold Square in flight", "Hold Left Click"),
+                                ("Skip Cutscene", "Cross", "Enter / Tab"),
+                                ("Classic / Remastered", "—", "F1"),
+                                ("Photo Mode", "Create / Select", "F2"),
+                                ("Pause Menu", "Options / Start", "Esc"),
+                            ]
+                        } else {
+                            [
+                                ("Camera & Zoom", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
+                                ("Jump / Shoot / Grimace", "A / X / B", "Custom keys"),
+                                ("Strafe / Crouch / Look", "RB·RT / LB·LT / Y", "Custom keys"),
+                                ("Rocket Boost", "Hold X in flight", "Hold Left Click"),
+                                ("Skip Cutscene", "A / Cross", "Enter / Tab"),
+                                ("Classic / Remastered", "—", "F1"),
+                                ("Photo Mode", "View / Select", "F2"),
+                                ("Pause Menu", "Menu / Start", "Esc"),
+                            ]
+                        };
+                        for (label, pad_bind, kb_bind) in binds {
+                            let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, 32.0));
+                            ui.painter().line_segment(
+                                [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
+                                egui::Stroke::new(1.0, DUSK.gamma_multiply(0.65)),
+                            );
                             let c1 = row.min.x + row.width() * 0.36;
-                            let c2 = row.min.x + row.width() * 0.69;
+                            let c2 = row.min.x + row.width() * 0.70;
                             ui.scope_builder(
                                 egui::UiBuilder::new()
                                     .max_rect(Rect::from_min_max(row.min, Pos2::new(c1 - 8.0, row.max.y)))
                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                 |ui| {
-                                    ui.label(egui::RichText::new(label).font(body(14.0)).color(MIST));
+                                    ui.label(egui::RichText::new(label).font(body(13.5)).color(MIST));
                                 },
                             );
                             ui.scope_builder(
@@ -1594,14 +1778,14 @@ impl Menu {
                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                 |ui| {
                                     if pad_bind == "—" {
-                                        ui.label(egui::RichText::new("—").font(body(13.5)).color(LILAC.gamma_multiply(0.5)));
+                                        ui.label(egui::RichText::new("—").font(body(13.0)).color(LILAC.gamma_multiply(0.5)));
                                     } else {
                                         egui::Frame::NONE
                                             .fill(DUSK)
                                             .corner_radius(6.0)
                                             .inner_margin(egui::Margin::symmetric(8, 2))
                                             .show(ui, |ui| {
-                                                ui.label(egui::RichText::new(pad_bind).font(semibold(13.0)).color(ACCENT));
+                                                ui.label(egui::RichText::new(pad_bind).font(semibold(12.5)).color(ACCENT));
                                             });
                                     }
                                 },
@@ -1617,7 +1801,7 @@ impl Menu {
                                         .corner_radius(6.0)
                                         .inner_margin(egui::Margin::symmetric(8, 2))
                                         .show(ui, |ui| {
-                                            ui.label(egui::RichText::new(kb_bind).font(semibold(13.0)).color(LILAC));
+                                            ui.label(egui::RichText::new(kb_bind).font(semibold(12.5)).color(LILAC));
                                         });
                                 },
                             );
@@ -1730,6 +1914,61 @@ impl Menu {
                                 settings.rework_dir = None;
                                 self.rework_edit = settings.rework().root().display().to_string();
                                 action = Some(Action::ReloadData);
+                            }
+                        });
+
+                        ui.add_space(24.0);
+                        ui.separator();
+                        ui.add_space(16.0);
+
+                        ui.label(egui::RichText::new("Video Cutscenes (Bink .bik)").font(semibold(17.5)).color(MIST));
+                        ui.label(
+                            egui::RichText::new(
+                                "Doctor Otto, Roméo, and story FMVs decode using FFmpeg (detected automatically or stored locally).",
+                            )
+                            .font(body(13.5))
+                            .color(LILAC),
+                        );
+                        ui.add_space(6.0);
+                        let ff_ok = *self.ffmpeg_available.get_or_insert_with(video::is_ffmpeg_available);
+                        match &self.ffmpeg_installer.state {
+                            FfmpegInstallState::Working(msg) => {
+                                status_pill(ui, msg, ACCENT);
+                            }
+                            FfmpegInstallState::Failed(err) => {
+                                status_pill(ui, err, BERRY);
+                            }
+                            _ if ff_ok => {
+                                status_pill(ui, "FFmpeg ready — Bink (.bik) cutscenes enabled", EMERALD);
+                            }
+                            _ => {
+                                status_pill(ui, "FFmpeg not found — story FMVs will skip", ACCENT);
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if !ff_ok && FfmpegInstaller::can_auto_install() {
+                                let busy = self.ffmpeg_installer.is_busy();
+                                if ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(
+                                            egui::RichText::new(if busy { "Installing…" } else { "Install FFmpeg Automatically" })
+                                                .color(NIGHT)
+                                                .font(semibold(14.5)),
+                                        )
+                                        .fill(ACCENT),
+                                    )
+                                    .clicked()
+                                {
+                                    self.ffmpeg_installer.start();
+                                }
+                            }
+                            if ui.button("Re-check FFmpeg").clicked() {
+                                self.ffmpeg_available = Some(video::is_ffmpeg_available());
+                            }
+                            if !ff_ok && ui.button("FFmpeg Download Page").clicked() {
+                                open_external_url("https://ffmpeg.org/download.html");
                             }
                         });
 

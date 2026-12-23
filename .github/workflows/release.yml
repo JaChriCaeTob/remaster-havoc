@@ -81,10 +81,27 @@ jobs:
           $zipPath = Join-Path "dist" "$stageName.zip"
           Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
 
+          # Stage Inno Setup directory and build RemasterHavoc-Setup-<version>.exe
+          $innoStage = Join-Path "dist" "windows-stage"
+          if (Test-Path $innoStage) { Remove-Item $innoStage -Recurse -Force }
+          Copy-Item $stageDir $innoStage -Recurse
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) { $iscc = Get-Item $defaultIscc }
+          }
+          if ($iscc) {
+            & $iscc.Source "/DMyAppVersion=$version" "packaging\windows\remaster-havoc.iss"
+          } else {
+            Write-Warning "ISCC.exe not found; skipping Inno Setup installer build"
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows-x86_64
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/RemasterHavoc-Setup-*.exe
 
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')

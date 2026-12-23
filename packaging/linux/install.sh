@@ -284,6 +284,21 @@ EOF
     chmod 0755 "$LAUNCHER"
     printf 'abs:%s\n' "$LAUNCHER" >> "$MANIFEST"
 
+    ICON_LINE=""
+    ICON_SRC=""
+    if [[ -f "$SCRIPT_DIR/icon.png" ]]; then
+        ICON_SRC="$SCRIPT_DIR/icon.png"
+    elif [[ -n "$REPO_ROOT" && -f "$REPO_ROOT/crates/remaster-havoc/assets/icon.png" ]]; then
+        ICON_SRC="$REPO_ROOT/crates/remaster-havoc/assets/icon.png"
+    fi
+    if [[ -n "$ICON_SRC" ]]; then
+        ICON_DIR="$HOME/.local/share/icons/hicolor/256x256/apps"
+        mkdir -p "$ICON_DIR"
+        install -m 0644 "$ICON_SRC" "$ICON_DIR/remaster-havoc.png"
+        printf 'abs:%s\n' "$ICON_DIR/remaster-havoc.png" >> "$MANIFEST"
+        ICON_LINE="Icon=remaster-havoc"
+    fi
+
     DESKTOP_FILE="$APP_DIR/remaster-havoc.desktop"
     cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
@@ -295,6 +310,7 @@ Path=$TARGET_ROOT
 Terminal=false
 Categories=Game;ActionGame;
 StartupWMClass=remaster-havoc
+${ICON_LINE}
 EOF
     printf 'abs:%s\n' "$DESKTOP_FILE" >> "$MANIFEST"
 

@@ -234,12 +234,15 @@ impl ScatterPass {
         vis: Option<&VisibleSectors>,
         frustum: &Frustum,
         samples: u32,
+        dist_scale: f32,
     ) {
         if !scene.modern() || scene.scatter_batches.is_empty() {
             return;
         }
         let Some(inst_buf) = scene.scatter_buffer.as_ref() else { return };
         let pad = Vec3::splat(0.6);
+        let max_dist = 54.0 * dist_scale.clamp(0.35, 1.5);
+        let max_dist_sq = max_dist * max_dist;
 
         let mut bound = false;
         for b in &scene.scatter_batches {
@@ -251,7 +254,7 @@ impl ScatterPass {
                     continue;
                 }
             }
-            if eye.clamp(b.lo, b.hi).distance_squared(eye) > 54.0 * 54.0 {
+            if eye.clamp(b.lo, b.hi).distance_squared(eye) > max_dist_sq {
                 continue;
             }
             if !frustum.intersects_aabb(b.lo - pad, b.hi + pad) {

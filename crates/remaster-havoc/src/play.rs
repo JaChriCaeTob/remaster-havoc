@@ -223,29 +223,32 @@ impl Play {
         self.pending_mouse = [0.0, 0.0];
     }
 
-    /// Raw mouse motion in counts.
-    pub fn mouse(&mut self, dx: f32, dy: f32) {
-        self.pending_mouse[0] += dx;
-        self.pending_mouse[1] += dy;
+    /// Raw mouse motion in counts, scaled by `MouseSettings` sensitivity & axis inversion.
+    pub fn mouse(&mut self, dx: f32, dy: f32, mouse: crate::settings::MouseSettings) {
+        let mult = mouse.sensitivity.clamp(0.2, 3.0);
+        let sdx = dx * mult * if mouse.invert_x { -1.0 } else { 1.0 };
+        let sdy = dy * mult * if mouse.invert_y { -1.0 } else { 1.0 };
+        self.pending_mouse[0] += sdx;
+        self.pending_mouse[1] += sdy;
         let sens = if self.first_person { MOUSE_SENSITIVITY / self.fp_zoom.sqrt() } else { MOUSE_SENSITIVITY };
         let pitch_lim = if self.first_person { (-1.2, 1.2) } else { (-1.2, 0.9) };
-        self.yaw -= dx * sens;
-        self.pitch = (self.pitch - dy * sens).clamp(pitch_lim.0, pitch_lim.1);
-        if dx != 0.0 || dy != 0.0 {
+        self.yaw -= sdx * sens;
+        self.pitch = (self.pitch - sdy * sens).clamp(pitch_lim.0, pitch_lim.1);
+        if sdx != 0.0 || sdy != 0.0 {
             self.idle = 0.0;
         }
     }
 
-    /// Controller stick camera look (`rx > 0` turns right, `ry > 0` pitches up —
-    /// strictly non-inverted in both third-person orbit and first-person Look Mode).
-    pub fn stick_look(&mut self, rx: f32, ry: f32, dt: f32, sensitivity: f32) {
+    /// Controller stick camera look (`rx > 0` turns right, `ry > 0` pitches up unless `invert_y`).
+    pub fn stick_look(&mut self, rx: f32, ry: f32, dt: f32, sensitivity: f32, invert_y: bool) {
         if rx == 0.0 && ry == 0.0 {
             return;
         }
         let scale = sensitivity.clamp(0.4, 2.2) * if self.first_person { 1.0 / self.fp_zoom.sqrt() } else { 1.0 };
+        let y_sign = if invert_y { -1.0 } else { 1.0 };
         let pitch_lim = if self.first_person { (-1.2, 1.2) } else { (-1.2, 0.9) };
         self.yaw -= rx * STICK_YAW_RATE * scale * dt;
-        self.pitch = (self.pitch + ry * STICK_PITCH_RATE * scale * dt).clamp(pitch_lim.0, pitch_lim.1);
+        self.pitch = (self.pitch + ry * y_sign * STICK_PITCH_RATE * scale * dt).clamp(pitch_lim.0, pitch_lim.1);
         self.idle = 0.0;
     }
 
@@ -509,13 +512,17 @@ mod tests {
         let base_yaw = play.yaw;
         let base_pitch = play.pitch;
         // Pushing Right Stick right (+X) and up (+Y) must turn right (yaw decreases) and look up (pitch increases)
-        play.stick_look(1.0, 1.0, 0.1, 1.0);
+        play.stick_look(1.0, 1.0, 0.1, 1.0, false);
         assert!(play.yaw < base_yaw - 0.15, "right stick right must turn camera right");
         assert!(play.pitch > base_pitch + 0.10, "right stick up must pitch camera up (non-inverted)");
         // Pushing Right Stick down (-Y) must pitch down
         let high_pitch = play.pitch;
-        play.stick_look(0.0, -1.0, 0.2, 1.0);
+        play.stick_look(0.0, -1.0, 0.2, 1.0, false);
         assert!(play.pitch < high_pitch - 0.20, "right stick down must pitch camera down (non-inverted)");
+        // Inverted Y flips vertical pitch direction cleanly
+        let inv_base = play.pitch;
+        play.stick_look(0.0, 1.0, 0.15, 1.0, true);
+        assert!(play.pitch < inv_base - 0.10, "invert_y=true must pitch down on stick up");
         // Recenter snaps cleanly behind Rayman's current facing (-X -> pi)
         play.recenter_behind(Vec3::NEG_X);
         let cam = play.update(0.016, Vec3::ZERO, Vec3::NEG_X, false, None, &world);

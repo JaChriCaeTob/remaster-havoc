@@ -956,7 +956,7 @@ fn parse_tar_size(field: &[u8]) -> Option<u64> {
 
 /// Extracts `want_filename` from a `.zip` archive in pure Rust using the Central Directory,
 /// verifying both exact uncompressed length and IEEE CRC32.
-fn extract_binary_from_zip(zip: &[u8], want_filename: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn extract_binary_from_zip(zip: &[u8], want_filename: &str) -> Result<Vec<u8>, String> {
     const EOCD_SIG: u32 = 0x0605_4b50;
     const CD_SIG: u32 = 0x0201_4b50;
     const LFH_SIG: u32 = 0x0403_4b50;

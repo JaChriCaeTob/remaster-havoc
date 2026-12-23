@@ -93,6 +93,8 @@ struct App {
     cheats: r3_sim::Cheats,
     /// Ultra-lightweight rolling framerate counter HUD (`F3` anytime).
     fps: fps::FpsCounter,
+    /// Frame-pacing deadline for FPS cap and automatic Main Menu frame cap.
+    next_frame_deadline: Option<std::time::Instant>,
 }
 
 impl App {
@@ -276,6 +278,7 @@ impl App {
             last_pad_poll: None,
             cheats: r3_sim::Cheats::default(),
             fps: fps::FpsCounter::new(),
+            next_frame_deadline: None,
         }
     }
 
@@ -288,9 +291,47 @@ impl App {
         }
         r.egui.set_zoom_factor(self.settings.display.ui_scale);
         r.renderer.set_dlss_mode(self.settings.display.dlss);
+        r.renderer.set_quality(self.settings.display.quality);
+        r.renderer.set_render_scale(self.settings.display.render_scale);
+    }
+
+    fn pace_frame(&mut self) {
+        if self.settings.display.vsync || self.dev.screenshot.is_some() {
+            self.next_frame_deadline = None;
+            return;
+        }
+        // Automatically cap idle Main Menu at 120 FPS when VSync is off to avoid
+        // 900+ FPS GPU coil whine & power draw while keeping menus snappy.
+        let target_hz = if self.view.is_none() {
+            Some(self.settings.display.fps_cap.limit_hz().map_or(120, |c| c.min(120)))
+        } else {
+            self.settings.display.fps_cap.limit_hz()
+        };
+        let Some(hz) = target_hz else {
+            self.next_frame_deadline = None;
+            return;
+        };
+        let frame_dur = std::time::Duration::from_secs_f64(1.0 / f64::from(hz));
+        let now = std::time::Instant::now();
+        if let Some(deadline) = self.next_frame_deadline {
+            if deadline > now {
+                let rem = deadline - now;
+                if rem > std::time::Duration::from_micros(1500) {
+                    std::thread::sleep(rem - std::time::Duration::from_micros(1200));
+                }
+                while std::time::Instant::now() < deadline {
+                    std::hint::spin_loop();
+                }
+            }
+            let after = std::time::Instant::now();
+            self.next_frame_deadline = Some(if after > deadline + frame_dur { after + frame_dur } else { deadline + frame_dur });
+        } else {
+            self.next_frame_deadline = Some(now + frame_dur);
+        }
     }
 
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        self.pace_frame();
         let Some(r) = &mut self.running else { return };
         self.assets.refresh();
         let assets = self.assets.current();
@@ -349,6 +390,9 @@ impl App {
         }
         if let Some(view) = &mut self.view {
             self.cheats = view.cheats();
+            if let Some(pulse) = view.take_rumble() {
+                self.gamepad.rumble(pulse, &self.settings.controller);
+            }
             if let Some((slot, state)) = view.take_saved_sync() {
                 if slot < save::SLOT_COUNT {
                     self.saves.slots[slot] = Some(state);
@@ -368,6 +412,8 @@ impl App {
             }
             r.egui.set_zoom_factor(self.settings.display.ui_scale);
             r.renderer.set_dlss_mode(self.settings.display.dlss);
+            r.renderer.set_quality(self.settings.display.quality);
+            r.renderer.set_render_scale(self.settings.display.render_scale);
             if let Some(view) = &mut self.view {
                 let want_modern = self.settings.display.effective_modern();
                 let was_modern = view.scene().map(|s| s.modern());
@@ -822,13 +868,16 @@ impl ApplicationHandler for App {
             .with_title("Remaster Havoc")
             .with_inner_size(winit::dpi::LogicalSize::new(init_w, init_h))
             .with_min_inner_size(winit::dpi::LogicalSize::new(800.0, 480.0));
+        if let Some(icon) = load_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
         if self.settings.display.fullscreen {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
-                log::error!("could not open a window: {e}");
+                logging::show_fatal_error("Remaster Havoc — Window Error", &format!("Could not open a window:\n{e}"));
                 event_loop.exit();
                 return;
             }
@@ -836,7 +885,10 @@ impl ApplicationHandler for App {
         let gpu = match gpu::Gpu::new(window.clone(), self.settings.display.vsync) {
             Ok(g) => g,
             Err(e) => {
-                log::error!("{e}");
+                logging::show_fatal_error(
+                    "Remaster Havoc — Graphics Error",
+                    &format!("Could not initialize a Vulkan / DirectX 12 / Metal GPU device:\n{e}"),
+                );
                 event_loop.exit();
                 return;
             }
@@ -855,6 +907,8 @@ impl ApplicationHandler for App {
         let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, gpu.config.format, egui_wgpu::RendererOptions::default());
         let mut renderer = render::Renderer::new(&gpu.device, gpu.config.format);
         renderer.set_dlss_mode(self.settings.display.dlss);
+        renderer.set_quality(self.settings.display.quality);
+        renderer.set_render_scale(self.settings.display.render_scale);
         self.running = Some(Running { renderer, egui_renderer, egui_input, egui, gpu, window });
     }
 
@@ -893,7 +947,7 @@ impl ApplicationHandler for App {
         // raw mouse motion, for the camera while playing
         if let (DeviceEvent::MouseMotion { delta }, true) = (event, self.mouse_locked) {
             if let Some(view) = &mut self.view {
-                view.mouse_motion(delta.0 as f32, delta.1 as f32);
+                view.mouse_motion(delta.0 as f32, delta.1 as f32, self.settings.mouse);
             }
         }
     }
@@ -1020,16 +1074,38 @@ fn main() {
         }
         return;
     }
+    if !raw_args.iter().any(|a| a == "--screenshot") {
+        logging::enable_error_dialogs();
+    }
     let event_loop = match EventLoop::new() {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("could not start: {e}");
+            logging::show_fatal_error("Remaster Havoc — Startup Error", &format!("Could not create window event loop:\n{e}"));
             std::process::exit(1);
         }
     };
     let mut app = App::new();
     if let Err(e) = event_loop.run_app(&mut app) {
-        eprintln!("{e}");
+        logging::show_fatal_error("Remaster Havoc — Runtime Error", &format!("{e}"));
         std::process::exit(1);
     }
+}
+
+/// Decodes the embedded 256×256 RGBA PNG app icon for native window & taskbar display.
+fn load_window_icon() -> Option<winit::window::Icon> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => buf[..info.buffer_size()]
+            .chunks_exact(3)
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect(),
+        _ => return None,
+    };
+    winit::window::Icon::from_rgba(rgba, info.width, info.height).ok()
 }

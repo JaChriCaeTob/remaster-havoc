@@ -27,13 +27,16 @@ use crate::assets::Assets;
 use crate::audio::{AudioEngine, AudioEnvironment};
 use crate::climate::Climates;
 use crate::data::GameData;
-use crate::gamepad::{ControllerKind, GamepadFrame};
+use crate::gamepad::{ControllerKind, GamepadFrame, RumblePulse};
 use crate::modern::ModernMaterials;
 use crate::render::water::WaterInput;
 use crate::render::lighting::Lighting;
 use crate::render::lights::LevelLights;
 use crate::render::wind::{self, Wind, WindUniform};
-use crate::settings::{AudioSettings, Display, DlssMode, Language, LightShadows, Settings};
+use crate::settings::{
+    AudioSettings, BindAction, BindKey, Display, DlssMode, FpsCap, GraphicsQuality, KeyBindings, Language, LightShadows, MouseSettings,
+    Settings,
+};
 use crate::play::{Keys, Play};
 use crate::water_activity::WaterActivity;
 use crate::render::characters::CharacterSceneData;
@@ -221,6 +224,18 @@ pub struct LevelView {
     pause_settings_open: bool,
     /// Active tab inside Pause Settings: `0` = Display, `1` = Audio, `2` = Controls.
     pause_settings_tab: usize,
+    /// When set, Pause Settings → Controls is listening for a replacement keybind.
+    rebinding_action: Option<BindAction>,
+    /// Queued controller rumble pulse consumed each frame by `App`.
+    pending_rumble: Option<RumblePulse>,
+    /// Previous gameplay frame telemetry for detecting tactile rumble events.
+    rumble_prev_hp: Option<i32>,
+    rumble_prev_cages: Option<i32>,
+    rumble_prev_powerup: Option<Option<u8>>,
+    rumble_prev_target_hp: Option<i32>,
+    rumble_prev_vz: f32,
+    rumble_prev_shoot: bool,
+    rumble_prev_rocket: bool,
     /// Whether the embedded Cheats panel inside the Pause Menu is open.
     pause_cheats_open: bool,
     /// Focused row inside Pause Cheats for controller D-Pad/stick navigation.
@@ -333,6 +348,15 @@ impl LevelView {
             pause_requested: false,
             pause_settings_open: false,
             pause_settings_tab: 0,
+            rebinding_action: None,
+            pending_rumble: None,
+            rumble_prev_hp: None,
+            rumble_prev_cages: None,
+            rumble_prev_powerup: None,
+            rumble_prev_target_hp: None,
+            rumble_prev_vz: 0.0,
+            rumble_prev_shoot: false,
+            rumble_prev_rocket: false,
             pause_cheats_open: false,
             pause_cheats_focus: 0,
             cheats: r3_sim::Cheats::default(),
@@ -684,13 +708,18 @@ impl LevelView {
         true
     }
 
+    /// Takes any queued dual-motor controller rumble pulse from this frame.
+    pub fn take_rumble(&mut self) -> Option<RumblePulse> {
+        self.pending_rumble.take()
+    }
+
     /// Raw mouse motion, in counts.
-    pub fn mouse_motion(&mut self, dx: f32, dy: f32) {
+    pub fn mouse_motion(&mut self, dx: f32, dy: f32, mouse: MouseSettings) {
         if self.photo.active || self.paused || self.sk8_skip_prompt || self.active_video.is_some() {
             return;
         }
         if let Some(play) = &mut self.play {
-            play.mouse(dx, dy);
+            play.mouse(dx, dy, mouse);
         }
     }
 
@@ -1344,12 +1373,18 @@ impl LevelView {
             self.using_gamepad = false;
         }
 
+        // Keep gameplay camera vertical FOV synchronized with user Display settings
+        // (Photo Mode maintains its own temporary FOV slider).
+        if !self.photo.active {
+            self.camera.fov_y = settings.display.fov_deg.clamp(50.0, 105.0).to_radians();
+        }
+
         // Fullscreen Bink (`.bik`) video cutscene playback (Doctor Otto/Roméo/Art Rytus, world FMVs).
         if self.active_video.is_some() {
-            if ui.input(|i| i.key_pressed(Key::F5)) {
+            if ui.input(|i| settings.keybinds.quicksave.is_pressed(i)) {
                 self.set_quicksave_toast("Quicksave is not available during cutscenes", BERRY);
             }
-            if ui.input(|i| i.key_pressed(Key::F9)) {
+            if ui.input(|i| settings.keybinds.quickload.is_pressed(i)) {
                 if let Some(ql) = self.attempt_quickload() {
                     return (Some(ql), settings_changed);
                 }
@@ -1359,19 +1394,21 @@ impl LevelView {
             return (vid_action, settings_changed);
         }
 
-        // Global in-game Quicksave (`F5`) & Quickload (`F9`) bindings.
-        if ui.input(|i| i.key_pressed(Key::F5)) {
-            self.attempt_quicksave();
-        }
-        if ui.input(|i| i.key_pressed(Key::F9)) {
-            if let Some(ql) = self.attempt_quickload() {
-                return (Some(ql), settings_changed);
+        // Global in-game Quicksave & Quickload bindings (suppressed while capturing a new keybind).
+        if self.rebinding_action.is_none() {
+            if ui.input(|i| settings.keybinds.quicksave.is_pressed(i)) {
+                self.attempt_quicksave();
+            }
+            if ui.input(|i| settings.keybinds.quickload.is_pressed(i)) {
+                if let Some(ql) = self.attempt_quickload() {
+                    return (Some(ql), settings_changed);
+                }
             }
         }
 
         // Global in-game Classic (2003) ↔ Remastered graphics toggle (`F1`) works
         // seamlessly in Play mode, Free camera mode, and Photo Mode.
-        if ui.input(|i| i.key_pressed(Key::F1)) {
+        if self.rebinding_action.is_none() && ui.input(|i| i.key_pressed(Key::F1)) {
             settings.display.classic_graphics = !settings.display.classic_graphics;
             self.graphics_toast = Some((settings.display.classic_graphics, Instant::now()));
             settings_changed = true;
@@ -1382,21 +1419,28 @@ impl LevelView {
             );
         }
 
-        // the view has no text fields, so the keys are always the camera's
+        // Read configurable keyboard bindings + mouse & arrow fallbacks
+        let kb = settings.keybinds;
         let keys = ui.input(|i| {
-            let axis = |pos: &[Key], neg: &[Key]| {
-                let down = |ks: &[Key]| ks.iter().any(|k| i.key_down(*k));
-                down(pos) as i32 as f32 - down(neg) as i32 as f32
-            };
+            let right = kb.move_right.is_down(i) || i.key_down(Key::ArrowRight);
+            let left = kb.move_left.is_down(i) || i.key_down(Key::ArrowLeft);
+            let fwd = kb.move_forward.is_down(i) || i.key_down(Key::ArrowUp);
+            let back = kb.move_back.is_down(i) || i.key_down(Key::ArrowDown);
+            let crouch_default_ctrl = kb.crouch == BindKey::C
+                && kb.strafe != BindKey::Ctrl
+                && kb.sneak != BindKey::Ctrl
+                && kb.jump != BindKey::Ctrl
+                && i.modifiers.ctrl;
+            let grimace_default_v = kb.grimace == BindKey::G && i.key_down(Key::V);
             let keys = Keys {
-                move_axis: [axis(&[Key::D, Key::ArrowRight], &[Key::A, Key::ArrowLeft]), axis(&[Key::W, Key::ArrowUp], &[Key::S, Key::ArrowDown])],
-                jump: i.key_down(Key::Space),
-                shoot: i.pointer.primary_down() || i.key_down(Key::K),
-                strafe: i.pointer.secondary_down() || i.modifiers.shift,
-                crouch: i.key_down(Key::C) || i.modifiers.ctrl,
-                walk: i.modifiers.alt,
-                grimace: i.key_down(Key::G) || i.key_down(Key::V),
-                look: i.pointer.middle_down(),
+                move_axis: [right as i32 as f32 - left as i32 as f32, fwd as i32 as f32 - back as i32 as f32],
+                jump: kb.jump.is_down(i),
+                shoot: i.pointer.primary_down() || kb.shoot.is_down(i),
+                strafe: i.pointer.secondary_down() || kb.strafe.is_down(i),
+                crouch: kb.crouch.is_down(i) || crouch_default_ctrl,
+                walk: kb.sneak.is_down(i),
+                grimace: kb.grimace.is_down(i) || grimace_default_v,
+                look: i.pointer.middle_down() || kb.look.is_down(i),
                 confirm: i.key_down(Key::Enter),
                 back: i.key_down(Key::Backspace),
             };
@@ -1695,19 +1739,20 @@ impl LevelView {
         let now_fp = play.is_first_person();
         if pad.connected {
             let cam_sens = settings.controller.camera_sensitivity;
+            let inv_y = settings.controller.invert_y;
             if now_fp {
-                // First-person Look Mode: both Right Stick and Left Stick look around (non-inverted),
+                // First-person Look Mode: both Right Stick and Left Stick look around,
                 // and R1/R2 zooms in while L1/L2 zooms out (matching original Rayman 3).
                 let lx = (pad.right_stick[0] + pad.left_stick[0]).clamp(-1.0, 1.0);
                 let ly = (pad.right_stick[1] + pad.left_stick[1]).clamp(-1.0, 1.0);
-                play.stick_look(lx, ly, dt, cam_sens);
+                play.stick_look(lx, ly, dt, cam_sens, inv_y);
                 let zoom_delta = (pad.zoom_in - pad.zoom_out) * 1.8 * dt;
                 if zoom_delta != 0.0 {
                     play.zoom_first_person(zoom_delta);
                 }
             } else if !is_scripted {
-                // Updated modern non-inverted 360° Right Stick orbit camera + R3 recenter.
-                play.stick_look(pad.right_stick[0], pad.right_stick[1], dt, cam_sens);
+                // Updated modern 360° Right Stick orbit camera + R3 recenter.
+                play.stick_look(pad.right_stick[0], pad.right_stick[1], dt, cam_sens, inv_y);
                 if pad.r3_pressed {
                     play.recenter_behind(facing);
                 }
@@ -1747,20 +1792,20 @@ impl LevelView {
         };
         world.input = input;
         if is_shock_rocket {
-            // Updated direct non-inverted steering for Shock Rocket (mouse, Left Stick,
-            // Right Stick, or WASD: left = left, right = right, up = up, down = down).
+            // Direct steering for Shock Rocket (mouse, Left Stick, Right Stick, or movement keys;
+            // respects `controller.invert_y` on gamepad sticks and `mouse.invert_y/x` on mouse).
             let sx = (keys.move_axis[0] + pad.right_stick[0]).clamp(-1.0, 1.0);
-            let sy = (keys.move_axis[1] + pad.right_stick[1]).clamp(-1.0, 1.0);
+            let pad_y_sign = if pad.connected && settings.controller.invert_y { -1.0 } else { 1.0 };
+            let sy = (keys.move_axis[1] + pad.right_stick[1]).clamp(-1.0, 1.0) * pad_y_sign;
             let sens = settings.controller.camera_sensitivity.clamp(0.4, 2.2);
             let rocket_dx = mouse_dx + sx * 790.0 * sens * dt;
             let rocket_dy = mouse_dy - sy * 625.0 * sens * dt;
             world.steer_shock_rocket(rocket_dx, rocket_dy);
         } else if razorfly_mode.is_some() {
-            // Direct non-inverted steering for `Tower_30`'s Armaguiddon (`Mic_mRazorFly`):
-            // mouse or stick/WASD steers (left/right/up/down, no inversion), Space (Jump)
-            // or LMB (Fire) accelerates in flight and fires in turret sections.
+            // Direct steering for `Tower_30`'s Armaguiddon (`Mic_mRazorFly`).
             let sx = (keys.move_axis[0] + pad.right_stick[0]).clamp(-1.0, 1.0);
-            let sy = (keys.move_axis[1] + pad.right_stick[1]).clamp(-1.0, 1.0);
+            let pad_y_sign = if pad.connected && settings.controller.invert_y { -1.0 } else { 1.0 };
+            let sy = (keys.move_axis[1] + pad.right_stick[1]).clamp(-1.0, 1.0) * pad_y_sign;
             let sens = settings.controller.camera_sensitivity.clamp(0.4, 2.2);
             let rf_dx = mouse_dx + sx * 790.0 * sens * dt;
             let rf_dy = mouse_dy - sy * 625.0 * sens * dt;
@@ -1775,6 +1820,58 @@ impl LevelView {
             world.set_first_person_look(Some((self.camera.position, self.camera.forward(), fp_zoom)));
         } else if was_fp || world.camera.fp_view.is_some() {
             world.set_first_person_look(None);
+        }
+        // Queue tactile dual-motor controller haptics for combat, landings, cages, powerups & rockets.
+        if pad.connected && settings.controller.rumble {
+            if let Some(world) = scene.world() {
+                let mut push_rumble = |low: f32, high: f32, duration_ms: u32| {
+                    let replace = self
+                        .pending_rumble
+                        .is_none_or(|cur| low + high > cur.low + cur.high);
+                    if replace {
+                        self.pending_rumble = Some(RumblePulse { low, high, duration_ms });
+                    }
+                };
+                let snap = world.hud_snapshot();
+                if let Some(prev_hp) = self.rumble_prev_hp {
+                    if snap.hp < prev_hp {
+                        push_rumble(0.85, 0.45, 220);
+                    }
+                }
+                if let Some(prev_cages) = self.rumble_prev_cages {
+                    if snap.cages_total > prev_cages {
+                        push_rumble(0.45, 0.72, 165);
+                    }
+                }
+                if let Some(prev_pw) = self.rumble_prev_powerup {
+                    if snap.powerup_kind.is_some() && snap.powerup_kind != prev_pw {
+                        push_rumble(0.28, 0.65, 145);
+                    }
+                }
+                if let Some(prev_thp) = self.rumble_prev_target_hp {
+                    if snap.target_hp > 0 && snap.target_hp < prev_thp {
+                        push_rumble(0.38, 0.55, 110);
+                    }
+                }
+                if self.rumble_prev_vz < -7.5 && speed.z.abs() < 1.2 {
+                    let impact = ((-self.rumble_prev_vz - 7.5) / 14.0).clamp(0.22, 0.60);
+                    push_rumble(impact, impact * 0.45, 95);
+                }
+                if self.rumble_prev_rocket && !is_shock_rocket {
+                    push_rumble(0.92, 0.62, 260);
+                } else if is_shock_rocket && keys.shoot {
+                    push_rumble(0.32, 0.24, 80);
+                } else if !is_shock_rocket && !keys.shoot && self.rumble_prev_shoot {
+                    push_rumble(0.18, 0.34, 65);
+                }
+                self.rumble_prev_hp = Some(snap.hp);
+                self.rumble_prev_cages = Some(snap.cages_total);
+                self.rumble_prev_powerup = Some(snap.powerup_kind);
+                self.rumble_prev_target_hp = if snap.target_name.is_some() { Some(snap.target_hp) } else { None };
+                self.rumble_prev_vz = speed.z;
+                self.rumble_prev_shoot = keys.shoot;
+                self.rumble_prev_rocket = is_shock_rocket;
+            }
         }
         let moving = Vec3::new(speed.x, speed.y, 0.0).length() > 1.0;
         if is_skippable {
@@ -2601,11 +2698,19 @@ impl LevelView {
         controller_name: Option<&str>,
     ) -> bool {
         const MENU_SIZES: [(&str, f32); 4] = [("Small", 0.85), ("Normal", 1.0), ("Large", 1.2), ("Larger", 1.4)];
-        if pad.l1_pressed || pad.nav_left {
-            self.pause_settings_tab = (self.pause_settings_tab + 2) % 3;
-        }
-        if pad.r1_pressed || pad.nav_right {
-            self.pause_settings_tab = (self.pause_settings_tab + 1) % 3;
+        if self.rebinding_action.is_none() {
+            if pad.l1_pressed || pad.nav_left {
+                self.pause_settings_tab = (self.pause_settings_tab + 2) % 3;
+            }
+            if pad.r1_pressed || pad.nav_right {
+                self.pause_settings_tab = (self.pause_settings_tab + 1) % 3;
+            }
+        } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.rebinding_action = None;
+        } else if let Some(captured) = ui.input(BindKey::capture_from_egui) {
+            if let Some(act) = self.rebinding_action.take() {
+                act.set(&mut settings.keybinds, captured);
+            }
         }
         let card_inner_w = (720.0f32.min(screen.width() - 84.0)).max(380.0);
         let body_max_h = (screen.height() - 210.0).clamp(280.0, 500.0);
@@ -2698,6 +2803,30 @@ impl LevelView {
                                         pause_setting_row(ui, row_w, "Vertical sync", "Match display refresh rate to prevent tearing.", |ui| {
                                             toggle(ui, &mut settings.display.vsync);
                                         });
+                                        ui.add_enabled_ui(!settings.display.vsync, |ui| {
+                                            pause_setting_row(ui, row_w, "FPS limit", "Frame-rate cap when VSync is off (menus cap at 120).", |ui| {
+                                                segmented(
+                                                    ui,
+                                                    &mut settings.display.fps_cap,
+                                                    &[
+                                                        ("Off", FpsCap::Off),
+                                                        ("60", FpsCap::Fps60),
+                                                        ("120", FpsCap::Fps120),
+                                                        ("144", FpsCap::Fps144),
+                                                        ("240", FpsCap::Fps240),
+                                                    ],
+                                                );
+                                            });
+                                        });
+                                        pause_setting_row(ui, row_w, "Field of view", "Gameplay vertical camera FOV (default 65°).", |ui| {
+                                            ui.add(egui::Slider::new(&mut settings.display.fov_deg, 50.0..=105.0).show_value(false));
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                egui::RichText::new(format!("{:>3}°", settings.display.fov_deg.round() as i32))
+                                                    .font(semibold(13.0))
+                                                    .color(LILAC),
+                                            );
+                                        });
                                         pause_setting_row(ui, row_w, "Framerate counter", "Show FPS and frame time in the top-right (F3).", |ui| {
                                             toggle(ui, &mut settings.display.show_fps);
                                         });
@@ -2722,6 +2851,17 @@ impl LevelView {
                                                 );
                                             });
                                         });
+                                        let dlss_using = dlss_available && !settings.display.classic_graphics && settings.display.dlss.is_enabled();
+                                        ui.add_enabled_ui(!dlss_using, |ui| {
+                                            pause_range_slider_row(
+                                                ui,
+                                                row_w,
+                                                "Render scale",
+                                                "Internal 3D resolution when DLSS is off (lower boosts FPS).",
+                                                &mut settings.display.render_scale,
+                                                0.50..=1.00,
+                                            );
+                                        });
                                         pause_setting_row(ui, row_w, "Interface scale", "Overall size of menus and text.", |ui| {
                                             let mut size = MENU_SIZES
                                                 .iter()
@@ -2743,6 +2883,23 @@ impl LevelView {
                                             }
                                         });
                                         ui.add_enabled_ui(!settings.display.classic_graphics, |ui| {
+                                            pause_setting_row(ui, row_w, "Graphics quality", "Scales AO, reflections, god rays, foliage & shadows.", |ui| {
+                                                let mut q = settings.display.quality;
+                                                if segmented(
+                                                    ui,
+                                                    &mut q,
+                                                    &[
+                                                        ("Low", GraphicsQuality::Low),
+                                                        ("Med", GraphicsQuality::Medium),
+                                                        ("High", GraphicsQuality::High),
+                                                        ("Ultra", GraphicsQuality::Ultra),
+                                                    ],
+                                                )
+                                                .changed()
+                                                {
+                                                    q.apply_to(&mut settings.display);
+                                                }
+                                            });
                                             pause_setting_row(ui, row_w, "Remastered materials", "Refractive water, swaying foliage, cloth, parallax & PBR.", |ui| {
                                                 toggle(ui, &mut settings.display.modern_materials);
                                             });
@@ -2795,11 +2952,28 @@ impl LevelView {
                                         pause_range_slider_row(
                                             ui,
                                             row_w,
-                                            "Camera & rocket speed",
+                                            "Mouse sensitivity",
+                                            "Orbit camera, Look Mode, and Shock Rocket mouse speed.",
+                                            &mut settings.mouse.sensitivity,
+                                            0.2..=3.0,
+                                        );
+                                        pause_setting_row(ui, row_w, "Invert mouse Y", "Invert vertical mouse look and Shock Rocket pitch.", |ui| {
+                                            toggle(ui, &mut settings.mouse.invert_y);
+                                        });
+                                        pause_setting_row(ui, row_w, "Invert mouse X", "Invert horizontal mouse camera orbit.", |ui| {
+                                            toggle(ui, &mut settings.mouse.invert_x);
+                                        });
+                                        pause_range_slider_row(
+                                            ui,
+                                            row_w,
+                                            "Controller look speed",
                                             "Right Stick orbit, Look Mode & Shock Rocket steering.",
                                             &mut settings.controller.camera_sensitivity,
                                             0.4..=2.2,
                                         );
+                                        pause_setting_row(ui, row_w, "Invert controller Y", "Invert vertical Right Stick pitch.", |ui| {
+                                            toggle(ui, &mut settings.controller.invert_y);
+                                        });
                                         pause_range_slider_row(
                                             ui,
                                             row_w,
@@ -2808,43 +2982,93 @@ impl LevelView {
                                             &mut settings.controller.deadzone,
                                             0.05..=0.35,
                                         );
+                                        pause_setting_row(ui, row_w, "Controller rumble", "Tactile vibration on hits, punches, landings & boosts.", |ui| {
+                                            toggle(ui, &mut settings.controller.rumble);
+                                        });
+                                        if settings.controller.rumble {
+                                            pause_slider_row(
+                                                ui,
+                                                row_w,
+                                                "Rumble strength",
+                                                "Overall force-feedback motor intensity.",
+                                                &mut settings.controller.rumble_strength,
+                                            );
+                                        }
+                                        ui.add_space(10.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(egui::RichText::new("Keyboard Bindings").font(semibold(15.5)).color(MIST));
+                                            ui.add_space(8.0);
+                                            if ui.button("WASD").clicked() {
+                                                settings.keybinds = KeyBindings::wasd();
+                                                self.rebinding_action = None;
+                                            }
+                                            if ui.button("ZQSD (AZERTY)").clicked() {
+                                                settings.keybinds = KeyBindings::azerty();
+                                                self.rebinding_action = None;
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        for act in BindAction::ALL {
+                                            let listening = self.rebinding_action == Some(act);
+                                            let key_text = if listening {
+                                                "Press a key… (Esc cancel)".to_owned()
+                                            } else {
+                                                format!("{}{}", act.get(&settings.keybinds).label(), act.mouse_note())
+                                            };
+                                            let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, 34.0));
+                                            ui.painter().line_segment(
+                                                [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
+                                                egui::Stroke::new(1.0, DUSK.gamma_multiply(0.75)),
+                                            );
+                                            let split = row.min.x + row.width() * 0.52;
+                                            ui.scope_builder(
+                                                egui::UiBuilder::new()
+                                                    .max_rect(egui::Rect::from_min_max(row.min, egui::pos2(split - 8.0, row.max.y)))
+                                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                                |ui| {
+                                                    ui.label(egui::RichText::new(act.label()).font(body(13.5)).color(MIST));
+                                                },
+                                            );
+                                            ui.scope_builder(
+                                                egui::UiBuilder::new()
+                                                    .max_rect(egui::Rect::from_min_max(egui::pos2(split, row.min.y), row.max))
+                                                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                                                |ui| {
+                                                    let btn = egui::Button::new(
+                                                        egui::RichText::new(key_text)
+                                                            .font(semibold(12.5))
+                                                            .color(if listening { NIGHT } else { ACCENT }),
+                                                    )
+                                                    .fill(if listening { ACCENT } else { NIGHT_DEEP })
+                                                    .stroke(egui::Stroke::new(1.0, if listening { ACCENT } else { DUSK }))
+                                                    .corner_radius(6.0)
+                                                    .min_size(egui::vec2(140.0, 26.0));
+                                                    if ui.add(btn).clicked() {
+                                                        self.rebinding_action = if listening { None } else { Some(act) };
+                                                    }
+                                                },
+                                            );
+                                            ui.advance_cursor_after_rect(row);
+                                        }
                                         ui.add_space(6.0);
                                         let ps = detected_kind == ControllerKind::PlayStation;
-                                        let binds: [(&str, &str, &str); 15] = if ps {
+                                        let binds: [(&str, &str, &str); 6] = if ps {
                                             [
-                                                ("Move / Walk / Sneak", "Left Stick (light tilt)", "W A S D · Alt sneak"),
-                                                ("Camera & Zoom", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
-                                                ("Shock Rocket", "Left or Right Stick", "Mouse / W A S D"),
-                                                ("Shock Rocket Boost", "Hold Square in flight", "Hold Left Click"),
-                                                ("Jump / Helicopter", "Cross", "Space"),
-                                                ("Shoot / Charge Fist", "Square", "Left Click / K"),
-                                                ("Strafe / Lock-on", "R1 / R2", "Right Click / Shift"),
-                                                ("Crouch / Roll / Dive", "L1 / L2", "C / Ctrl"),
-                                                ("Grimace (Black Lums)", "Circle", "G / V"),
-                                                ("First-Person Look", "Triangle · L1/R1 zoom", "Middle Click + Scroll"),
                                                 ("Skip Cutscene", "Cross", "Enter / Tab"),
                                                 ("Photo Mode", "Create / Select", "F2"),
                                                 ("Pause Menu", "Options / Start", "Esc"),
                                                 ("Classic / Remastered", "—", "F1"),
                                                 ("Framerate Counter", "—", "F3"),
+                                                ("Camera Recenter", "R3", "Auto-drift"),
                                             ]
                                         } else {
                                             [
-                                                ("Move / Walk / Sneak", "Left Stick (light tilt)", "W A S D · Alt sneak"),
-                                                ("Camera & Zoom", "Right Stick · R3 recenter", "Mouse · Scroll zoom"),
-                                                ("Shock Rocket", "Left or Right Stick", "Mouse / W A S D"),
-                                                ("Shock Rocket Boost", "Hold X in flight", "Hold Left Click"),
-                                                ("Jump / Helicopter", "A / Cross", "Space"),
-                                                ("Shoot / Charge Fist", "X / Square", "Left Click / K"),
-                                                ("Strafe / Lock-on", "RB / RT (R1 / R2)", "Right Click / Shift"),
-                                                ("Crouch / Roll / Dive", "LB / LT (L1 / L2)", "C / Ctrl"),
-                                                ("Grimace (Black Lums)", "B / Circle", "G / V"),
-                                                ("First-Person Look", "Y / Triangle · LB/RB zoom", "Middle Click + Scroll"),
                                                 ("Skip Cutscene", "A / Cross", "Enter / Tab"),
                                                 ("Photo Mode", "View / Select", "F2"),
                                                 ("Pause Menu", "Menu / Start", "Esc"),
                                                 ("Classic / Remastered", "—", "F1"),
                                                 ("Framerate Counter", "—", "F3"),
+                                                ("Camera Recenter", "R3", "Auto-drift"),
                                             ]
                                         };
                                         for (label, pad_bind, kb_bind) in binds {
@@ -2858,6 +3082,7 @@ impl LevelView {
 
         if go_back {
             self.pause_settings_open = false;
+            self.rebinding_action = None;
         }
         *settings != before
     }

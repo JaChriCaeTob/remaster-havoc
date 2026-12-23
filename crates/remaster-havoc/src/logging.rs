@@ -81,8 +81,75 @@ impl Log for DualLogger {
     }
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set to `true` during interactive GUI sessions so fatal startup errors and
+/// panics display a native OS error dialog (especially critical on Windows where
+/// `windows_subsystem = "windows"` hides stderr). Stays `false` in unit tests
+/// and headless CLI modes (`--bench`, `--screenshot`, `--export-meshes`).
+static INTERACTIVE_DIALOGS: AtomicBool = AtomicBool::new(false);
+
+pub fn enable_error_dialogs() {
+    INTERACTIVE_DIALOGS.store(true, Ordering::Relaxed);
+}
+
+/// Shows a native OS modal error box (Win32 `MessageBoxW` on Windows,
+/// AppleScript critical alert on macOS, `zenity`/`kdialog` on Linux) when
+/// interactive error dialogs are enabled.
+pub fn show_fatal_error(title: &str, message: &str) {
+    let log_path = default_log_path();
+    let full = format!("{message}\n\nLog file:\n{}", log_path.display());
+    log::error!("{title}: {message}");
+    log::logger().flush();
+    eprintln!("{title}: {full}");
+    if !INTERACTIVE_DIALOGS.load(Ordering::Relaxed) {
+        return;
+    }
+    show_native_error_box(title, &full);
+}
+
+fn show_native_error_box(title: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBoxW(hwnd: *mut std::ffi::c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
+        }
+        const MB_OK: u32 = 0x0000_0000;
+        const MB_ICONERROR: u32 = 0x0000_0010;
+        let text_w: Vec<u16> = body.encode_utf16().chain([0]).collect();
+        let title_w: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), text_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("display alert \"{}\" message \"{}\" as critical", esc(title), esc(body));
+        let _ = std::process::Command::new("osascript").args(["-e", &script]).status();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        let ok = std::process::Command::new("zenity")
+            .args(["--error", "--no-markup", "--title", title, "--text", body])
+            .status()
+            .is_ok();
+        if !ok {
+            let _ = std::process::Command::new("kdialog")
+                .args(["--title", title, "--error", body])
+                .status();
+        }
+    }
+}
+
 /// Initializes stderr + file logging and installs a panic hook that writes
-/// panics into the log file before delegating to the default handler.
+/// panics into the log file and surfaces a native crash dialog during GUI play.
 /// Returns the active log file path if opening it succeeded.
 pub fn init() -> Option<PathBuf> {
     let filter = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(DEFAULT_FILTER)).build();
@@ -103,6 +170,13 @@ pub fn init() -> Option<PathBuf> {
     std::panic::set_hook(Box::new(move |info| {
         log::error!("PANIC: {info}");
         log::logger().flush();
+        if INTERACTIVE_DIALOGS.load(Ordering::Relaxed) {
+            let msg = format!(
+                "Remaster Havoc encountered an unexpected error and had to close.\n\n{info}\n\nLog file:\n{}",
+                default_log_path().display()
+            );
+            show_native_error_box("Remaster Havoc — Crash Report", &msg);
+        }
         prev_hook(info);
     }));
     if let Some(p) = &opened_path {

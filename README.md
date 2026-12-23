@@ -10,11 +10,12 @@ Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Ho
 
 ## Highlights (v1.1.0)
 
-- **Full 9-World Campaign Playable Start to Finish** — Persistent 3-slot saves, world & stage replay, auto-saving across transitions, score/combo/cage tracking, full CPA script & boss AI, and language-matched Bink (`.bik`) video cutscenes.
-- **Remastered Visuals + Instant Classic 2003 Toggle (`F1`)** — Refractive water with dynamic ripples & splashes, snow deformation, rain with sky-heightmap occlusion & wet puddles, faceted crystal/gem refraction, wind-swept foliage & 3D grass shells, cloth simulation, real-time dynamic lights & character shadows, volumetric flames/portals/lightning, bloom & tone mapping, and optional NVIDIA DLSS / DLAA (with native 4× MSAA fallback). Press **`F1`** at any time to morph smoothly between Remastered and authentic 2003 graphics.
+- **Full 9-World Campaign Playable Start to Finish** — Persistent 3-slot saves, full-state **`F5` / `F9` Quicksave & Quickload**, world & stage replay, auto-saving across transitions, score/combo/cage tracking, full CPA script & boss AI, and language-matched Bink (`.bik`) video cutscenes.
+- **Remastered Visuals + Instant Classic 2003 Toggle (`F1`)** — Refractive water with dynamic ripples & splashes, snow deformation, rain with sky-heightmap occlusion & wet puddles, faceted crystal/gem refraction, wind-swept foliage & 3D grass shells, cloth simulation, real-time dynamic lights & character shadows, volumetric flames/portals/lightning, bloom & tone mapping, **Low / Medium / High / Ultra** quality presets, **Render Scale (50%–100%)**, **Gameplay FOV**, **FPS Limit**, and optional **NVIDIA DLSS / DLAA** on Linux & Windows Vulkan (with native 4× MSAA fallback). Press **`F1`** at any time to morph smoothly between Remastered and authentic 2003 graphics.
 - **v1.1.0 Performance & VRAM Engine Overhaul** — Compact 56-byte packed GPU vertices, dynamic `Rg11b10Ufloat` HDR render targets, 16-bit shadow depth maps, lazy allocation & idle release of per-biome render passes, hardware Early-Z preservation on opaque geometry, GPU-driven rigid moving-object transforms, and bit-exact character pose caching — cutting VRAM usage by **35–38%** and CPU frame times by **28–69%** at identical visual quality.
+- **Built-in Version Check & Automatic Updater** — Checks GitHub Releases in the background on startup, displays an outdated-version warning in the Main Menu, and supports one-click (or automatic-on-startup) verified self-updates across Linux, Windows, and macOS.
 - **Native Widescreen HUD & 5-Language Support** — Crisp scaling UI across 16:9, 16:10, and ultrawide displays with English, Français, Español, Italiano, and Deutsch menus, subtitles, and spoken dialogue.
-- **Full Controller & Keyboard/Mouse Support** — Automatic PlayStation, Xbox, and Nintendo button prompts, modern non-inverted 360° orbit camera, analog tiptoe sneaking, first-person Look Mode with zoom, and hot-plug USB/Bluetooth controller support.
+- **Full Controller & Customizable Keyboard/Mouse Support** — Automatic PlayStation, Xbox, and Nintendo button prompts, **dual-motor controller rumble**, **rebindable keyboard controls** (with one-click **WASD / ZQSD AZERTY** presets), mouse sensitivity & Invert Y/X toggles, modern 360° orbit camera, analog tiptoe sneaking, first-person Look Mode with zoom, and hot-plug USB/Bluetooth controller support.
 - **Photo Mode (`F2`) & Pause Cheats** — Freeze-frame free camera with adjustable FOV, Bokeh Depth of Field, custom sun angle, and PNG capture (`F12`), plus an in-game Cheats menu (God Mode, One-Hit Kill, Infinite Suit Time, Super Jump, Low Gravity, Infinite Helicopter, Super Speed, Instant Max Charge Fist, Suit Equip, and more).
 - **Live Modding & Rework Studio** — Drop custom HD PNG textures, `.obj` mesh overrides, or TrueType/OpenType fonts into `rework/` with hot reloading and built-in **Extras → Texture Studio / Level Explorer / Custom Fonts**.
 
@@ -27,8 +28,8 @@ Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Ho
   - **Windows:** DirectX 12 or Vulkan 1.2
   - **Linux:** Vulkan 1.2
   - **macOS:** Apple Metal (macOS 12+ on Apple Silicon or Intel)
-- **Optional:** `ffmpeg` and `ffprobe` on `PATH` (or installed via Homebrew on macOS) for pre-rendered `.bik` FMV cutscenes.
-- **Optional (Linux NVIDIA):** NVIDIA NGX / DLSS runtime (`libnvidia-ngx-dlss.so*`) for DLSS / DLAA upscaling; automatically falls back to native 4× MSAA + FXAA everywhere else.
+- **Optional:** `ffmpeg` and `ffprobe` for pre-rendered `.bik` FMV cutscenes (auto-detected from system/WinGet/Scoop/Homebrew paths, or installable in one click on Windows/macOS under **Options → Data & Updates**).
+- **Optional (Linux & Windows NVIDIA RTX):** NVIDIA NGX / DLSS runtime (`libnvidia-ngx-dlss.so*` on Linux, `nvngx_dlss.dll` on Windows) for DLSS / DLAA upscaling; automatically falls back to native 4× MSAA + FXAA everywhere else.
 - **Building from source:** Stable Rust toolchain (`rustup` / `cargo`). On Linux, also install ALSA/udev/xkb dev headers (`libasound2-dev libudev-dev pkg-config libxkbcommon-dev` on Debian/Ubuntu, or `alsa-lib-devel systemd-devel libxkbcommon-devel` on Fedora).
 
 ---
@@ -116,7 +117,7 @@ To uninstall cleanly at any time:
 "/path/to/Rayman 3/uninstall-remaster-havoc.sh"
 ```
 
-> **Changing your game folder later:** You can always pick another folder inside the app via **Options → Game Folder**, or pass `--game-dir <path>` / `R3_DATA=/path/to/Gamedatabin`.
+> **Changing your game folder or checking for updates:** Configure your game path, FFmpeg codec, and automatic updates anytime inside the app via **Options → Data & Updates**, or pass `--game-dir <path>` / `R3_DATA=/path/to/Gamedatabin`.
 
 ---
 
@@ -158,7 +159,7 @@ To uninstall cleanly at any time:
 
 ## Modding & Rework Packs
 
-Custom assets live in the **Mods & Rework Folder** (loaded automatically from a `rework/` directory next to the executable if present, otherwise in your per-user app data folder, configurable under **Options → Game Folder**):
+Custom assets live in the **Mods & Rework Folder** (loaded automatically from a `rework/` directory next to the executable if present, otherwise in your per-user app data folder, configurable under **Options → Data & Updates**):
 
 ```text
 rework/
@@ -194,6 +195,6 @@ For release packaging, Inno Setup Windows builds, and CI workflows, see [`packag
 
 ---
 
-## Legal
+## Legal & License
 
-*Rayman* and *Rayman 3: Hoodlum Havoc* are trademarks of Ubisoft Entertainment. Remaster Havoc is an independent, non-commercial community project not affiliated with, endorsed by, or sponsored by Ubisoft Entertainment. It distributes no copyrighted game assets and operates strictly with a pre-installed copy of the game you already own. See [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) for bundled font and dependency licenses.
+Source code is licensed under the [MIT License](LICENSE). *Rayman* and *Rayman 3: Hoodlum Havoc* are trademarks of Ubisoft Entertainment. Remaster Havoc is an independent, non-commercial community project not affiliated with, endorsed by, or sponsored by Ubisoft Entertainment. It distributes no copyrighted game assets and operates strictly with a pre-installed copy of the game you already own. See [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt) for bundled font and dependency licenses.

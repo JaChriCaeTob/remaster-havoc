@@ -46,7 +46,7 @@ use std::collections::HashMap;
 use egui_wgpu::wgpu;
 use r3_data::level::geometry::Wrap;
 
-use crate::settings::DlssMode;
+use crate::settings::{DlssMode, GraphicsQuality};
 
 pub use camera::FlyCamera;
 pub use level::{LevelScene, LevelSceneData, UpdateProfile};
@@ -375,6 +375,8 @@ pub struct Renderer {
     tessellator: tessellate::Tessellator,
     dlss: dlss::DlssPass,
     dlss_mode: DlssMode,
+    quality: GraphicsQuality,
+    render_scale: f32,
     post: post::PostPass,
     targets: Option<Targets>,
     targets_gen: u64,
@@ -524,6 +526,8 @@ impl Renderer {
             tessellator,
             dlss,
             dlss_mode: DlssMode::Off,
+            quality: GraphicsQuality::High,
+            render_scale: 1.0,
             post,
             targets: None,
             targets_gen: 0,
@@ -578,6 +582,14 @@ impl Renderer {
             self.dlss_mode = mode;
             self.dlss.request_reset();
         }
+    }
+
+    pub fn set_quality(&mut self, quality: GraphicsQuality) {
+        self.quality = quality;
+    }
+
+    pub fn set_render_scale(&mut self, scale: f32) {
+        self.render_scale = if scale.is_finite() { scale.clamp(0.50, 1.0) } else { 1.0 };
     }
 
     /// Returns the currently active DLSS mode (or `None` when off, unavailable, or in Classic 2003 mode).
@@ -784,7 +796,15 @@ impl Renderer {
             let (j, bias) = self.dlss.next_jitter(rsz, size);
             (rsz, 1u32, j, bias)
         } else {
-            (size, SAMPLES, [0.0, 0.0], 0.0)
+            let scale = if scene.modern() { self.render_scale.clamp(0.50, 1.0) } else { 1.0 };
+            let rsz = if (scale - 1.0).abs() < 0.005 {
+                size
+            } else {
+                let rw = (((size.0 as f32 * scale).round() as u32) & !1).clamp(64, size.0.max(64));
+                let rh = (((size.1 as f32 * scale).round() as u32) & !1).clamp(64, size.1.max(64));
+                (rw, rh)
+            };
+            (rsz, SAMPLES, [0.0, 0.0], 0.0)
         };
         self.ensure_main_pipelines(device, samples);
         self.targets(device, render_size, samples);
@@ -992,7 +1012,7 @@ impl Renderer {
         let has_crystal = has_non_glass_crystal || has_glass;
         let need_scene_refract = has_crystal || has_water;
         let sun_to_light = post_overrides.sun_override.unwrap_or_else(|| scene.sun_to_light(eye));
-        self.shells.prepare(queue, scene, eye, sun_to_light, vis_opt, &main_frustum);
+        self.shells.prepare(queue, scene, eye, sun_to_light, vis_opt, &main_frustum, self.quality.shell_layer_fraction());
         self.scatter.prepare(queue, scene, eye);
         let targets = self.targets.as_ref().unwrap();
         let render_extent = wgpu::Extent3d { width: render_size.0.max(1), height: render_size.1.max(1), depth_or_array_layers: 1 };
@@ -1022,7 +1042,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.camera.group, &[]);
             draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &self.order[..split], false, samples, time);
             self.shells.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, samples, time);
-            self.scatter.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, eye, vis_opt, &main_frustum, samples);
+            self.scatter.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, eye, vis_opt, &main_frustum, samples, self.quality.scatter_distance_scale());
         }
         if scene.modern() && samples == 1 {
             encoder.copy_texture_to_texture(
@@ -1038,7 +1058,7 @@ impl Renderer {
         // `targets.color` into `targets.opaque_resolved` when crystals or refractive
         // glacier/water surfaces need the opaque backdrop.
         if scene.modern() {
-            let ssr_strength = scene.ssr_strength();
+            let ssr_strength = scene.ssr_strength() * self.quality.ssr_multiplier();
             self.ao.render(
                 device,
                 queue,
@@ -1368,7 +1388,7 @@ impl Renderer {
 
         // Quarter-resolution volumetric god rays & biome light shafts bilaterally composited onto HDR resolved
         let targets = self.targets.as_ref().unwrap();
-        if scene.modern() {
+        if scene.modern() && self.quality.godrays_enabled() {
             if let Some((half_depth, half_depth_gen)) = self.ao.half_depth_view() {
                 self.godrays.render(
                     device,
@@ -1386,6 +1406,8 @@ impl Renderer {
                     samples,
                 );
             }
+        } else if !self.quality.godrays_enabled() {
+            self.godrays.release_targets();
         }
         ts!(11);
 

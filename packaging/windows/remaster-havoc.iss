@@ -4,7 +4,9 @@
 
 #define MyAppName      "Rayman 3: Remaster Havoc"
 #define MyAppShortName "Remaster Havoc"
-#define MyAppVersion   "1.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.1.0"
+#endif
 #define MyAppExeName   "remaster-havoc.exe"
 #define StageDir       "..\..\dist\windows-stage"
 
@@ -14,6 +16,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher=Remaster Havoc Community
+SetupIconFile=..\..\crates\remaster-havoc\assets\icon.ico
 DefaultDirName={code:GetDefaultRayman3Dir}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes

@@ -82,24 +82,248 @@ fn parse_fps(raw: &str) -> f64 {
     raw.trim().parse::<f64>().ok().filter(|&v| v > 1.0).unwrap_or(25.0)
 }
 
-/// Resolves `ffmpeg` / `ffprobe` across `PATH` and standard macOS Homebrew/MacPorts
-/// paths (macOS GUI `.app` bundles do not inherit interactive shell `PATH`).
-fn tool_command(name: &str) -> Command {
+/// Per-user folder where Remaster Havoc stores an automatically downloaded
+/// `ffmpeg` + `ffprobe` pair when no system installation is found.
+pub fn managed_ffmpeg_dir() -> Option<PathBuf> {
+    dirs::data_local_dir()
+        .or_else(dirs::data_dir)
+        .map(|d| d.join("remaster-havoc").join("ffmpeg"))
+}
+
+/// Resolves `ffmpeg` / `ffprobe` across bundled/managed folders, common Windows/macOS/Linux
+/// installation directories, and system `PATH`.
+pub fn resolve_tool_path(name: &str) -> PathBuf {
+    let exe_name = if cfg!(target_os = "windows") {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            search_dirs.push(parent.to_path_buf());
+            search_dirs.push(parent.join("ffmpeg"));
+            search_dirs.push(parent.join("ffmpeg").join("bin"));
+        }
+    }
+    if let Some(dir) = managed_ffmpeg_dir() {
+        search_dirs.push(dir.clone());
+        search_dirs.push(dir.join("bin"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = dirs::data_local_dir() {
+            search_dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            search_dirs.push(home.join("scoop").join("shims"));
+        }
+        search_dirs.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
+        search_dirs.push(PathBuf::from(r"C:\ffmpeg\bin"));
+        search_dirs.push(PathBuf::from(r"C:\Program Files\ffmpeg\bin"));
+    }
     #[cfg(target_os = "macos")]
-    let program: PathBuf = {
-        let mut found = None;
-        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
-            let p = Path::new(dir).join(name);
-            if p.is_file() {
-                found = Some(p);
-                break;
+    {
+        search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        search_dirs.push(PathBuf::from("/usr/local/bin"));
+        search_dirs.push(PathBuf::from("/opt/local/bin"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            search_dirs.push(home.join(".local").join("bin"));
+        }
+        search_dirs.push(PathBuf::from("/usr/local/bin"));
+        search_dirs.push(PathBuf::from("/usr/bin"));
+    }
+
+    for dir in search_dirs {
+        let cand = dir.join(&exe_name);
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    PathBuf::from(exe_name)
+}
+
+/// Checks whether both `ffmpeg` and `ffprobe` are runnable for `.bik` video cutscenes.
+pub fn is_ffmpeg_available() -> bool {
+    let ok = |name: &str| {
+        tool_command(name)
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    ok("ffmpeg") && ok("ffprobe")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FfmpegInstallState {
+    Idle,
+    Working(String),
+    Installed,
+    Failed(String),
+}
+
+/// Background 1-click FFmpeg installer for Windows (official static essentials `.zip`)
+/// and macOS (`brew install ffmpeg` when Homebrew is present).
+pub struct FfmpegInstaller {
+    pub state: FfmpegInstallState,
+    rx: Option<Receiver<Result<(), String>>>,
+}
+
+impl FfmpegInstaller {
+    pub fn new() -> Self {
+        Self { state: FfmpegInstallState::Idle, rx: None }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(self.state, FfmpegInstallState::Working(_))
+    }
+
+    pub fn can_auto_install() -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            true
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Path::new("/opt/homebrew/bin/brew").is_file() || Path::new("/usr/local/bin/brew").is_file()
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            false
+        }
+    }
+
+    pub fn start(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        let msg = if cfg!(target_os = "windows") {
+            "Downloading FFmpeg essentials for Windows…".to_owned()
+        } else {
+            "Installing FFmpeg via Homebrew…".to_owned()
+        };
+        self.state = FfmpegInstallState::Working(msg);
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let spawned = thread::Builder::new().name("ffmpeg-install".into()).spawn(move || {
+            let res = install_ffmpeg_blocking();
+            let _ = tx.send(res);
+        });
+        if let Err(e) = spawned {
+            self.rx = None;
+            self.state = FfmpegInstallState::Failed(format!("Could not start installer: {e}"));
+        }
+    }
+
+    /// Polls installer progress. Returns `(busy, finished_ok)`.
+    pub fn poll(&mut self) -> (bool, bool) {
+        if let Some(rx) = &self.rx {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.rx = None;
+                    self.state = FfmpegInstallState::Installed;
+                    return (false, true);
+                }
+                Ok(Err(e)) => {
+                    self.rx = None;
+                    self.state = FfmpegInstallState::Failed(e);
+                    return (false, false);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.rx = None;
+                    self.state = FfmpegInstallState::Failed("Installer thread exited unexpectedly.".to_owned());
+                    return (false, false);
+                }
+                Err(mpsc::TryRecvError::Empty) => return (true, false),
             }
         }
-        found.unwrap_or_else(|| PathBuf::from(name))
-    };
-    #[cfg(not(target_os = "macos"))]
-    let program = PathBuf::from(name);
+        (false, false)
+    }
+}
 
+fn install_ffmpeg_blocking() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+
+        let dir = managed_ffmpeg_dir().ok_or_else(|| "Could not determine local app data directory.".to_owned())?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+        let zip_path = dir.join("ffmpeg-essentials.zip.part");
+        let _ = std::fs::remove_file(&zip_path);
+
+        let dl_ok = Command::new("curl.exe")
+            .args(["-fSL", "--connect-timeout", "15", "--max-time", "600", "-o"])
+            .arg(&zip_path)
+            .arg(URL)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !dl_ok {
+            let script = format!(
+                "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                 Invoke-WebRequest -UseBasicParsing -Uri '{URL}' -OutFile '{}'",
+                zip_path.display().to_string().replace('\'', "''")
+            );
+            let ps_ok = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ps_ok {
+                let _ = std::fs::remove_file(&zip_path);
+                return Err("Could not download FFmpeg essentials archive.".to_owned());
+            }
+        }
+
+        let bytes = std::fs::read(&zip_path).map_err(|e| format!("Could not read downloaded archive: {e}"))?;
+        let _ = std::fs::remove_file(&zip_path);
+        for bin in ["ffmpeg.exe", "ffprobe.exe"] {
+            let payload = crate::updater::extract_binary_from_zip(&bytes, bin)?;
+            let dest = dir.join(bin);
+            std::fs::write(&dest, payload).map_err(|e| format!("Could not write {}: {e}", dest.display()))?;
+        }
+        if is_ffmpeg_available() {
+            Ok(())
+        } else {
+            Err("Extracted FFmpeg binaries failed verification.".to_owned())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let brew = if Path::new("/opt/homebrew/bin/brew").is_file() {
+            "/opt/homebrew/bin/brew"
+        } else {
+            "/usr/local/bin/brew"
+        };
+        let st = Command::new(brew)
+            .args(["install", "ffmpeg"])
+            .status()
+            .map_err(|e| format!("Could not launch brew: {e}"))?;
+        if st.success() && is_ffmpeg_available() {
+            Ok(())
+        } else {
+            Err("Homebrew could not install ffmpeg — run `brew install ffmpeg` in Terminal.".to_owned())
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Err("Install `ffmpeg` using your distribution package manager (e.g. `sudo apt install ffmpeg` or `sudo dnf install ffmpeg`).".to_owned())
+    }
+}
+
+fn tool_command(name: &str) -> Command {
+    let program = resolve_tool_path(name);
     #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut cmd = Command::new(program);
     #[cfg(target_os = "windows")]

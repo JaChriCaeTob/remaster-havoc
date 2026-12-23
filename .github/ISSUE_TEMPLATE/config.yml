@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Releases & Downloads
+    url: https://github.com/JaChriCaeTob/remaster-havoc/releases
+    about: Check if a newer version of Remaster Havoc already fixes your issue.

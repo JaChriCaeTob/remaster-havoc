@@ -25,7 +25,20 @@ pub enum Frame {
 pub fn create_instance() -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     if std::env::var_os("WGPU_BACKEND").is_none() {
-        desc.backends = wgpu::Backends::PRIMARY;
+        #[cfg(target_os = "windows")]
+        {
+            // When an NVIDIA NGX DLSS runtime is present on Windows, prefer Vulkan so
+            // hardware NVIDIA DLSS/DLAA works out of the box (still falling back to DX12).
+            if crate::render::dlss::windows_ngx_available() {
+                desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::DX12;
+            } else {
+                desc.backends = wgpu::Backends::PRIMARY;
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            desc.backends = wgpu::Backends::PRIMARY;
+        }
     }
     wgpu::Instance::new(desc)
 }

@@ -89,22 +89,29 @@ struct PrepTargets {
     motion_tex: wgpu::Texture,
     motion_view: wgpu::TextureView,
     output_tex: wgpu::Texture,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     output_view: wgpu::TextureView,
     output_initialized: bool,
     prep_group: wgpu::BindGroup,
 }
 
+/// True on Windows when an NVIDIA NGX DLSS runtime (`nvngx_dlss.dll`) is available,
+/// allowing `gpu::create_instance` to prefer Vulkan on Windows NVIDIA GPUs for DLSS.
+#[cfg(target_os = "windows")]
+pub fn windows_ngx_available() -> bool {
+    vulkan_ngx::has_ngx_runtime_hint()
+}
+
 /// Creates a `wgpu::Device` + `wgpu::Queue`, automatically enabling NVIDIA NGX's
-/// required Vulkan device extensions on Linux NVIDIA GPUs when DLSS is present.
+/// required Vulkan device extensions on Linux & Windows NVIDIA GPUs when DLSS is present.
 /// Falls back transparently to standard `adapter.request_device(desc)` everywhere else.
 pub fn request_device_with_ngx(
     adapter: &wgpu::Adapter,
     desc: &wgpu::DeviceDescriptor<'_>,
 ) -> Result<(wgpu::Device, wgpu::Queue), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
-        if let Some(pair) = linux_ngx::try_create_device_with_ngx(adapter, desc) {
+        if let Some(pair) = vulkan_ngx::try_create_device_with_ngx(adapter, desc) {
             return Ok(pair);
         }
     }
@@ -112,8 +119,8 @@ pub fn request_device_with_ngx(
 }
 
 pub struct DlssPass {
-    #[cfg(target_os = "linux")]
-    ngx: Option<linux_ngx::NgxRuntime>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    ngx: Option<vulkan_ngx::NgxRuntime>,
     prep_layout: wgpu::BindGroupLayout,
     prep_pipeline: wgpu::RenderPipeline,
     motion_u: wgpu::Buffer,
@@ -211,11 +218,11 @@ impl DlssPass {
             mapped_at_creation: false,
         });
 
-        #[cfg(target_os = "linux")]
-        let ngx = linux_ngx::NgxRuntime::init(device);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let ngx = vulkan_ngx::NgxRuntime::init(device);
 
         Self {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             ngx,
             prep_layout,
             prep_pipeline,
@@ -232,11 +239,11 @@ impl DlssPass {
 
     /// True if hardware NVIDIA NGX DLSS initialized cleanly on this GPU.
     pub fn available(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             self.ngx.as_ref().is_some_and(|n| !n.is_dead())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             false
         }
@@ -254,7 +261,7 @@ impl DlssPass {
         if !mode.is_enabled() || !self.available() {
             return (output_size.0.max(1), output_size.1.max(1));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         if let Some(ngx) = self.ngx.as_ref() {
             if let Some(opt) = ngx.query_optimal_render_size(output_size, mode) {
                 return opt;
@@ -491,7 +498,7 @@ impl DlssPass {
 
         // 3. Split encoder cleanly: finish all pre-DLSS wgpu work, record NGX on a dedicated
         //    raw Vulkan CommandEncoder, and leave `*encoder` ready for post-processing + UI.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             let mut dlss_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("dlss ngx raw"),
@@ -530,7 +537,7 @@ impl DlssPass {
                 return Some(&self.targets.as_ref().unwrap().output_view);
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = (extra_cmds, scene_depth_tex, jitter_px, frame_dt_s, reset);
         }
@@ -538,10 +545,12 @@ impl DlssPass {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod linux_ngx {
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod vulkan_ngx {
     use std::collections::HashSet;
-    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::ffi::{CStr, CString, c_char, c_void};
+    #[cfg(target_os = "linux")]
+    use std::ffi::c_int;
     use std::mem::size_of;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
@@ -551,6 +560,11 @@ mod linux_ngx {
 
     use crate::settings::DlssMode;
 
+    #[cfg(target_os = "linux")]
+    type WChar = i32;
+    #[cfg(target_os = "windows")]
+    type WChar = u16;
+
     /// Tracks `VkDevice` handles created by `try_create_device_with_ngx` (with NGX's
     /// required Vulkan extensions enabled) so `NgxRuntime::init` never invokes NGX on
     /// a plain fallback `VkDevice` lacking `VK_NVX_binary_import` (which would segfault).
@@ -559,7 +573,9 @@ mod linux_ngx {
         SET.get_or_init(|| Mutex::new(HashSet::new()))
     }
 
+    #[cfg(target_os = "linux")]
     const RTLD_NOW: c_int = 2;
+    #[cfg(target_os = "linux")]
     const RTLD_LOCAL: c_int = 0;
 
     const NGX_SDK_VERSION: u32 = 0x0000_0015;
@@ -577,16 +593,24 @@ mod linux_ngx {
     const PROJECT_ID: &CStr = c"4f81a2c0-7e39-4d5b-b91e-8c62f4a3d109";
     const ENGINE_VERSION: &CStr = c"1.0";
 
+    #[cfg(target_os = "linux")]
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 
-    // ---- Native Linux C ABI for `libnvidia-ngx.so.1` ----
+    #[cfg(target_os = "windows")]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+    }
+
+    // ---- Native Vulkan C ABI for `libnvidia-ngx.so.1` (Linux) & `_nvngx.dll` (Windows) ----
 
     #[repr(C)]
     struct NvsdkNgxPathListInfo {
-        path: *const *const i32,
+        path: *const *const WChar,
         length: u32,
     }
     const _: () = assert!(size_of::<NvsdkNgxPathListInfo>() == 16);
@@ -627,7 +651,7 @@ mod linux_ngx {
         sdk_version: u32,
         feature_id: u32,
         identifier: NvsdkNgxApplicationIdentifier,
-        application_data_path: *const i32,
+        application_data_path: *const WChar,
         feature_info: *const NvsdkNgxFeatureCommonInfo,
     }
     const _: () = assert!(size_of::<NvsdkNgxFeatureDiscoveryInfo>() == 56);
@@ -664,6 +688,8 @@ mod linux_ngx {
         vptr: *const NvsdkNgxParameterVtbl,
     }
 
+    // Itanium C++ ABI (Linux) lays out overloaded virtual methods in declaration order.
+    #[cfg(target_os = "linux")]
     #[repr(C)]
     struct NvsdkNgxParameterVtbl {
         set_ull: unsafe extern "C" fn(*mut NvsdkNgxParameter, *const c_char, u64),
@@ -682,6 +708,30 @@ mod linux_ngx {
         get_d3d11: unsafe extern "C" fn(*const NvsdkNgxParameter, *const c_char, *mut *mut c_void) -> i32,
         get_d3d12: unsafe extern "C" fn(*const NvsdkNgxParameter, *const c_char, *mut *mut c_void) -> i32,
         get_void_ptr: unsafe extern "C" fn(*const NvsdkNgxParameter, *const c_char, *mut *mut c_void) -> i32,
+        reset: unsafe extern "C" fn(*mut NvsdkNgxParameter),
+    }
+
+    // Microsoft MSVC C++ ABI (Windows) reverses each overloaded virtual method group
+    // (`Set` group reversed, then `Get` group reversed, then `Reset`).
+    #[cfg(target_os = "windows")]
+    #[repr(C)]
+    struct NvsdkNgxParameterVtbl {
+        set_void_ptr: unsafe extern "C" fn(*mut NvsdkNgxParameter, *const c_char, *mut c_void),
+        set_d3d12: unsafe extern "C" fn(*mut NvsdkNgxParameter, *const c_char, *mut c_void),
+        set_d3d11: unsafe extern "C" fn(*mut NvsdkNgxParameter, *const c_char, *mut c_void),
+        set_i: unsafe extern "C" fn(*mut NvsdkNgxParameter, *const c_char, i32),
+        set_ui: unsafe extern "C" fn(*mut NvsdkNgxParameter, *const c_char, u32),
+        set_d: unsafe extern "C" fn(*mut NvsdkNgxParameter, *const c_char, f64),
+        set_f: unsafe extern "C" fn(*mut NvsdkNgxParameter, *const c_char, f32),
+        set_ull: unsafe extern "C" fn(*mut NvsdkNgxParameter, *const c_char, u64),
+        get_void_ptr: unsafe extern "C" fn(*const NvsdkNgxParameter, *const c_char, *mut *mut c_void) -> i32,
+        get_d3d12: unsafe extern "C" fn(*const NvsdkNgxParameter, *const c_char, *mut *mut c_void) -> i32,
+        get_d3d11: unsafe extern "C" fn(*const NvsdkNgxParameter, *const c_char, *mut *mut c_void) -> i32,
+        get_i: unsafe extern "C" fn(*const NvsdkNgxParameter, *const c_char, *mut i32) -> i32,
+        get_ui: unsafe extern "C" fn(*const NvsdkNgxParameter, *const c_char, *mut u32) -> i32,
+        get_d: unsafe extern "C" fn(*const NvsdkNgxParameter, *const c_char, *mut f64) -> i32,
+        get_f: unsafe extern "C" fn(*const NvsdkNgxParameter, *const c_char, *mut f32) -> i32,
+        get_ull: unsafe extern "C" fn(*const NvsdkNgxParameter, *const c_char, *mut u64) -> i32,
         reset: unsafe extern "C" fn(*mut NvsdkNgxParameter),
     }
 
@@ -747,7 +797,7 @@ mod linux_ngx {
         *const c_char,
         u32,
         *const c_char,
-        *const i32,
+        *const WChar,
         vk::Instance,
         vk::PhysicalDevice,
         vk::Device,
@@ -792,8 +842,19 @@ mod linux_ngx {
     unsafe impl Send for NgxFns {}
     unsafe impl Sync for NgxFns {}
 
+    unsafe fn load_sym_raw(lib: *mut c_void, name: &CStr) -> *mut c_void {
+        #[cfg(target_os = "linux")]
+        {
+            unsafe { dlsym(lib, name.as_ptr()) }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            unsafe { GetProcAddress(lib, name.as_ptr()) }
+        }
+    }
+
     unsafe fn sym<T: Copy>(lib: *mut c_void, name: &CStr) -> Result<T, String> {
-        let p = unsafe { dlsym(lib, name.as_ptr()) };
+        let p = unsafe { load_sym_raw(lib, name) };
         if p.is_null() {
             return Err(format!("missing symbol {}", name.to_string_lossy()));
         }
@@ -801,16 +862,61 @@ mod linux_ngx {
     }
 
     unsafe fn opt_sym<T: Copy>(lib: *mut c_void, name: &CStr) -> Option<T> {
-        let p = unsafe { dlsym(lib, name.as_ptr()) };
+        let p = unsafe { load_sym_raw(lib, name) };
         if p.is_null() { None } else { Some(unsafe { std::mem::transmute_copy(&p) }) }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn load_ngx_library() -> Result<*mut c_void, String> {
+        let try_load = |name: &str| -> *mut c_void {
+            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            unsafe { LoadLibraryW(wide.as_ptr()) }
+        };
+        let mut lib = try_load("_nvngx.dll");
+        if !lib.is_null() {
+            return Ok(lib);
+        }
+        let sys32 = PathBuf::from(r"C:\Windows\System32\_nvngx.dll");
+        if sys32.is_file() {
+            lib = try_load(&sys32.to_string_lossy());
+            if !lib.is_null() {
+                return Ok(lib);
+            }
+        }
+        let repo = Path::new(r"C:\Windows\System32\DriverStore\FileRepository");
+        if let Ok(entries) = std::fs::read_dir(repo) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().starts_with("nv"))
+                {
+                    let cand = p.join("_nvngx.dll");
+                    if cand.is_file() {
+                        lib = try_load(&cand.to_string_lossy());
+                        if !lib.is_null() {
+                            return Ok(lib);
+                        }
+                    }
+                }
+            }
+        }
+        Err("could not load _nvngx.dll (NVIDIA RTX driver required)".to_owned())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn load_ngx_library() -> Result<*mut c_void, String> {
+        let lib = unsafe { dlopen(c"libnvidia-ngx.so.1".as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+        if lib.is_null() {
+            return Err("could not dlopen libnvidia-ngx.so.1".to_owned());
+        }
+        Ok(lib)
     }
 
     impl NgxFns {
         fn load() -> Result<Self, String> {
-            let lib = unsafe { dlopen(c"libnvidia-ngx.so.1".as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-            if lib.is_null() {
-                return Err("could not dlopen libnvidia-ngx.so.1".to_owned());
-            }
+            let lib = load_ngx_library()?;
             unsafe {
                 Ok(Self {
                     _lib: lib,
@@ -835,23 +941,45 @@ mod linux_ngx {
         NGX_FNS.get_or_init(NgxFns::load).as_ref().map_err(Clone::clone)
     }
 
-    fn to_utf32_nul(s: &str) -> Vec<i32> {
-        let mut out: Vec<i32> = s.chars().map(|c| c as i32).collect();
-        out.push(0);
-        out
+    fn to_wchar_nul(s: &str) -> Vec<WChar> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut out: Vec<i32> = s.chars().map(|c| c as i32).collect();
+            out.push(0);
+            out
+        }
+        #[cfg(target_os = "windows")]
+        {
+            s.encode_utf16().chain([0]).collect()
+        }
     }
 
-    fn parse_dlss_so_version(name: &str) -> Option<(u32, u32, u32)> {
-        let rest = name.strip_prefix("libnvidia-ngx-dlss.so")?;
-        if rest.is_empty() {
-            return Some((0, 0, 0));
+    #[cfg(target_os = "windows")]
+    pub fn has_ngx_runtime_hint() -> bool {
+        ngx_fns().is_ok() && discover_dlss_dir().is_some()
+    }
+
+    fn parse_dlss_runtime_version(name: &str) -> Option<(u32, u32, u32)> {
+        #[cfg(target_os = "windows")]
+        {
+            if name.eq_ignore_ascii_case("nvngx_dlss.dll") {
+                return Some((1, 0, 0));
+            }
+            None
         }
-        let ver = rest.strip_prefix('.')?;
-        let mut parts = ver.split('.').map(|p| p.parse::<u32>().ok());
-        let major = parts.next()?.unwrap_or(0);
-        let minor = parts.next().flatten().unwrap_or(0);
-        let patch = parts.next().flatten().unwrap_or(0);
-        Some((major, minor, patch))
+        #[cfg(target_os = "linux")]
+        {
+            let rest = name.strip_prefix("libnvidia-ngx-dlss.so")?;
+            if rest.is_empty() {
+                return Some((0, 0, 0));
+            }
+            let ver = rest.strip_prefix('.')?;
+            let mut parts = ver.split('.').map(|p| p.parse::<u32>().ok());
+            let major = parts.next()?.unwrap_or(0);
+            let minor = parts.next().flatten().unwrap_or(0);
+            let patch = parts.next().flatten().unwrap_or(0);
+            Some((major, minor, patch))
+        }
     }
 
     fn best_dlss_so_in_dir(dir: &Path) -> Option<(u32, u32, u32)> {
@@ -860,7 +988,7 @@ mod linux_ngx {
         for e in entries.flatten() {
             let p = e.path();
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                if let Some(ver) = parse_dlss_so_version(name) {
+                if let Some(ver) = parse_dlss_runtime_version(name) {
                     if p.is_file() {
                         best = Some(best.map_or(ver, |cur| cur.max(ver)));
                     }
@@ -875,8 +1003,7 @@ mod linux_ngx {
     }
 
     /// Recursively scans `root` up to `max_depth` looking for any directory containing
-    /// `libnvidia-ngx-dlss.so*`, skipping large unrelated user data trees and keeping the
-    /// highest runtime version discovered.
+    /// the platform DLSS runtime (`libnvidia-ngx-dlss.so*` on Linux, `nvngx_dlss.dll` on Windows).
     pub(super) fn scan_for_dlss_dir(root: &Path, max_depth: usize) -> Option<(PathBuf, (u32, u32, u32))> {
         const SKIP_DIRS: &[&str] = &[
             "steam",
@@ -916,7 +1043,7 @@ mod linux_ngx {
                 let Ok(ft) = e.file_type() else { continue };
                 let p = e.path();
                 let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
-                if let Some(ver) = parse_dlss_so_version(name) {
+                if let Some(ver) = parse_dlss_runtime_version(name) {
                     if ft.is_file() || (ft.is_symlink() && p.is_file()) {
                         dir_best = Some(dir_best.map_or(ver, |cur| cur.max(ver)));
                     }
@@ -958,30 +1085,61 @@ mod linux_ngx {
         if let Some(data_dir) = dirs::data_dir() {
             direct.push(data_dir.join("remaster-havoc").join("ngx"));
         }
-        direct.push(PathBuf::from("/usr/lib64"));
-        direct.push(PathBuf::from("/usr/lib"));
-        direct.push(PathBuf::from("/usr/local/lib"));
-        direct.push(PathBuf::from("/usr/lib/x86_64-linux-gnu"));
-        direct.push(PathBuf::from("/usr/lib/nvidia"));
-        direct.push(PathBuf::from("/usr/lib64/nvidia"));
-        direct.push(PathBuf::from("/opt/nvidia"));
+        #[cfg(target_os = "linux")]
+        {
+            direct.push(PathBuf::from("/usr/lib64"));
+            direct.push(PathBuf::from("/usr/lib"));
+            direct.push(PathBuf::from("/usr/local/lib"));
+            direct.push(PathBuf::from("/usr/lib/x86_64-linux-gnu"));
+            direct.push(PathBuf::from("/usr/lib/nvidia"));
+            direct.push(PathBuf::from("/usr/lib64/nvidia"));
+            direct.push(PathBuf::from("/opt/nvidia"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(local) = dirs::data_local_dir() {
+                direct.push(local.join("remaster-havoc").join("ngx"));
+            }
+            direct.push(PathBuf::from(r"C:\Windows\System32"));
+            direct.push(PathBuf::from(r"C:\Program Files\NVIDIA Corporation\NGX"));
+        }
 
         if let Some(found) = direct.into_iter().find(|d| has_dlss_so(d)) {
             return Some(found);
         }
 
-        // Generic bounded scan of local XDG data/cache & /opt so any installed Linux
-        // NVIDIA NGX / DLSS SDK runtime is detected automatically without hardcoding
-        // tool-specific paths.
         let mut best: Option<(PathBuf, (u32, u32, u32))> = None;
         let mut scan_roots: Vec<PathBuf> = Vec::new();
-        if let Some(data_dir) = dirs::data_dir() {
-            scan_roots.push(data_dir);
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(data_dir) = dirs::data_dir() {
+                scan_roots.push(data_dir);
+            }
+            if let Some(cache_dir) = dirs::cache_dir() {
+                scan_roots.push(cache_dir);
+            }
+            scan_roots.push(PathBuf::from("/opt"));
         }
-        if let Some(cache_dir) = dirs::cache_dir() {
-            scan_roots.push(cache_dir);
+        #[cfg(target_os = "windows")]
+        {
+            scan_roots.push(PathBuf::from(r"C:\ProgramData\NVIDIA\NGX\models\dlss\versions"));
+            scan_roots.push(PathBuf::from(r"C:\ProgramData\NVIDIA\NGX"));
+            scan_roots.push(PathBuf::from(r"C:\Program Files\NVIDIA Corporation\NVIDIA App"));
+            if let Ok(entries) = std::fs::read_dir(r"C:\Windows\System32\DriverStore\FileRepository") {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase().starts_with("nv"))
+                    {
+                        if has_dlss_so(&p) {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
         }
-        scan_roots.push(PathBuf::from("/opt"));
         for root in scan_roots {
             if let Some((dir, ver)) = scan_for_dlss_dir(&root, 4) {
                 if best.as_ref().is_none_or(|(_, bver)| ver > *bver) {
@@ -994,7 +1152,7 @@ mod linux_ngx {
 
     fn ngx_cache_dir() -> PathBuf {
         dirs::cache_dir()
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .unwrap_or_else(std::env::temp_dir)
             .join("remaster-havoc")
             .join("ngx")
     }
@@ -1058,8 +1216,8 @@ mod linux_ngx {
         if let Some(get_dev_reqs) = fns.get_device_ext_reqs {
             let data_dir = ngx_cache_dir();
             let _ = std::fs::create_dir_all(&data_dir);
-            let data_w = to_utf32_nul(&data_dir.to_string_lossy());
-            let search_w = to_utf32_nul(&search_dir.to_string_lossy());
+            let data_w = to_wchar_nul(&data_dir.to_string_lossy());
+            let search_w = to_wchar_nul(&search_dir.to_string_lossy());
             let search_ptrs = [search_w.as_ptr()];
             let common = NvsdkNgxFeatureCommonInfo {
                 path_list_info: NvsdkNgxPathListInfo { path: search_ptrs.as_ptr(), length: 1 },
@@ -1187,8 +1345,8 @@ mod linux_ngx {
         eval_params: *mut NvsdkNgxParameter,
         active_feature: Option<(FeatureKey, *mut c_void)>,
         dead: bool,
-        _data_path: Vec<i32>,
-        _search_path: Vec<i32>,
+        _data_path: Vec<WChar>,
+        _search_path: Vec<WChar>,
     }
 
     impl NgxRuntime {
@@ -1201,7 +1359,7 @@ mod linux_ngx {
                 }
             };
             let Some(search_dir) = discover_dlss_dir() else {
-                log::info!("DLSS unavailable (libnvidia-ngx-dlss.so* not found; set REMASTER_HAVOC_DLSS_DIR to enable)");
+                log::info!("DLSS unavailable (DLSS runtime library not found; set REMASTER_HAVOC_DLSS_DIR to enable)");
                 return None;
             };
             let hal_dev = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
@@ -1226,8 +1384,8 @@ mod linux_ngx {
                 log::warn!("DLSS: failed to create NGX cache dir {}: {e}", data_dir.display());
                 return None;
             }
-            let data_w = to_utf32_nul(&data_dir.to_string_lossy());
-            let search_w = to_utf32_nul(&search_dir.to_string_lossy());
+            let data_w = to_wchar_nul(&data_dir.to_string_lossy());
+            let search_w = to_wchar_nul(&search_dir.to_string_lossy());
             let search_ptrs = [search_w.as_ptr()];
             let common = NvsdkNgxFeatureCommonInfo {
                 path_list_info: NvsdkNgxPathListInfo { path: search_ptrs.as_ptr(), length: 1 },
@@ -1676,7 +1834,7 @@ mod tests {
         std::fs::create_dir_all(&new_dir).unwrap();
         std::fs::write(old_dir.join("libnvidia-ngx-dlss.so.3.7.20"), b"").unwrap();
         std::fs::write(new_dir.join("libnvidia-ngx-dlss.so.310.9.16"), b"").unwrap();
-        let found = linux_ngx::scan_for_dlss_dir(&tmp, 4);
+        let found = vulkan_ngx::scan_for_dlss_dir(&tmp, 4);
         let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(found, Some((new_dir, (310, 9, 16))));
     }

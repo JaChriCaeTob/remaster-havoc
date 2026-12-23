@@ -1,0 +1,17 @@
+name: Feature Request
+description: Suggest a gameplay QoL improvement, setting, or visual enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What would you like to see?
+      description: Describe the feature or improvement and why it would help.
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional context
+      description: Any screenshots, references, or platform notes.

@@ -96,6 +96,9 @@ install -m 0755 "$REPO_ROOT/packaging/${OS_TAG}/install.sh" "$STAGE_DIR/install.
 install -m 0755 "$REPO_ROOT/packaging/${OS_TAG}/uninstall.sh" "$STAGE_DIR/uninstall.sh"
 install -m 0644 "$REPO_ROOT/README.md" "$STAGE_DIR/README.txt"
 install -m 0644 "$REPO_ROOT/THIRD_PARTY_LICENSES.txt" "$STAGE_DIR/THIRD_PARTY_LICENSES.txt"
+if [[ -f "$REPO_ROOT/crates/remaster-havoc/assets/icon.png" ]]; then
+    install -m 0644 "$REPO_ROOT/crates/remaster-havoc/assets/icon.png" "$STAGE_DIR/icon.png"
+fi
 
 if [[ -n "$REWORK_SRC" ]]; then
     if [[ ! -d "$REWORK_SRC" ]]; then

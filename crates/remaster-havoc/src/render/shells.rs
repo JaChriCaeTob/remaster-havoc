@@ -164,6 +164,7 @@ impl ShellPass {
         sun_to_light: Vec3,
         vis: Option<&VisibleSectors>,
         frustum: &Frustum,
+        layer_scale: f32,
     ) {
         self.prepared.clear();
         if !scene.modern() || scene.shell_draws.is_empty() {
@@ -171,6 +172,9 @@ impl ShellPass {
         }
         let (player_xyz, heli, player_active) = scene.player_grass_interaction();
         let pad = Vec3::splat(0.8);
+        let layer_scale = layer_scale.clamp(0.25, 1.0);
+        let max_dist = 38.0 * (0.55 + 0.45 * layer_scale);
+        let max_dist_sq = max_dist * max_dist;
 
         for (i, d) in scene.shell_draws.iter().enumerate() {
             if self.prepared.len() >= MAX_DRAWS {
@@ -185,15 +189,15 @@ impl ShellPass {
                 }
             }
             let dist_sq = eye.clamp(d.lo, d.hi).distance_squared(eye);
-            if dist_sq > 38.0 * 38.0 {
+            if dist_sq > max_dist_sq {
                 continue;
             }
             if !frustum.intersects_aabb(d.lo - pad, d.hi + pad) {
                 continue;
             }
-            // Adaptive shell count by distance: 6 smooth A2C layers up close (~30% less overdraw),
-            // 4 mid-range, 2 far — continuous curved stalks with zero floating slice gaps.
-            let layers: u32 = if d.spec.velvet {
+            // Adaptive shell count by distance & quality preset: continuous curved stalks
+            // up close while scaling cleanly down on Low/Medium presets.
+            let base_layers: u32 = if d.spec.velvet {
                 if dist_sq < 14.0 * 14.0 { 4 } else { 2 }
             } else if dist_sq < 15.0 * 15.0 {
                 6
@@ -202,6 +206,7 @@ impl ShellPass {
             } else {
                 2
             };
+            let layers = ((base_layers as f32 * layer_scale).round() as u32).clamp(2, base_layers);
             self.prepared.push((i, layers));
         }
 

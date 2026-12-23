@@ -1,0 +1,67 @@
+name: Bug Report
+description: Report a gameplay, graphical, audio, or crash issue in Remaster Havoc
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please include as much detail as you can — attaching your `latest.log` helps tremendously.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (Desktop / SteamOS)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU & Driver / Graphics Backend
+      placeholder: e.g. RTX 4070 Ti (Vulkan), RX 7800 XT (DX12), Apple M2 (Metal)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Remaster Havoc Version
+      placeholder: e.g. v1.1.0 or commit hash
+    validations:
+      required: true
+  - type: dropdown
+    id: graphics_mode
+    attributes:
+      label: Graphics Mode
+      options:
+        - Remastered (Modern)
+        - Classic (2003)
+        - Both / Happens when toggling (F1)
+    validations:
+      required: true
+  - type: input
+    id: level
+    attributes:
+      label: Level / Location
+      placeholder: e.g. Swamp_60 (Begoniax's house hallway), moor_19, Main Menu
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened & how to reproduce
+      description: Describe what went wrong and the steps to trigger it.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log excerpt or screenshots
+      description: |
+        Logs are stored at:
+        - Linux: `~/.local/share/remaster-havoc/logs/latest.log`
+        - Windows: `%APPDATA%\remaster-havoc\logs\latest.log`
+        - macOS: `~/Library/Application Support/remaster-havoc/logs/latest.log`
+      placeholder: Paste relevant log lines or drag-and-drop screenshots / latest.log here
