@@ -7,10 +7,13 @@
 //!    (`Rgba8Unorm` + `R32Float` + `Rgba8Unorm`, 11 MB total vs 88 MB full-res
 //!    4× MSAA depth + HDR color) — shared across SSAO, SSGI, SSR, volumetric
 //!    flames, and god rays.
-//! 1. Fused half-resolution MRT pass: 12-tap hemisphere SSAO + 6-step contact
+//! 1. Fused half-resolution MRT pass: 12-tap hemisphere SSAO + 8-step contact
 //!    shadows (`R8Unorm`) + 8-tap 1-bounce diffuse SSGI (`Rgba8Unorm`, 2× linear).
-//! 2. Optional half-resolution upward-floor-gated SSR (`Rgba16Float`).
-//! 3. Unified full-resolution 5-tap diamond bilateral composite onto `scene_color`.
+//! 1b/1c. Half-resolution separable 9-tap plane+normal cross-bilateral blur
+//!    (`ao_blur_view` + `gi_blur_view` ping-pong back into `ao_view` + `gi_view`)
+//!    so IGN jitter dissolves cleanly with zero checkerboarding or edge bleed.
+//! 2. Optional half-resolution upward-floor-gated SSR (`Rgba8Unorm`).
+//! 3. Unified full-resolution 4-tap exact joint bilateral upsample onto `scene_color`.
 
 use egui_wgpu::wgpu;
 use glam::{DVec4, Mat4, Vec3};
@@ -74,11 +77,15 @@ struct Target {
     half_color_view: wgpu::TextureView,
     ao_view: wgpu::TextureView,
     gi_view: wgpu::TextureView,
+    ao_blur_view: wgpu::TextureView,
+    gi_blur_view: wgpu::TextureView,
     ssr_view: wgpu::TextureView,
     depth_group: wgpu::BindGroup,
     half_gbuf_group: wgpu::BindGroup,
     bg_group: wgpu::BindGroup,
     half_bg_group: wgpu::BindGroup,
+    blur_h_group: wgpu::BindGroup,
+    blur_v_group: wgpu::BindGroup,
     composite_group: wgpu::BindGroup,
 }
 
@@ -87,10 +94,13 @@ pub struct AoPass {
     depth_layout_1x: wgpu::BindGroupLayout,
     half_gbuf_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
+    blur_tex_layout: wgpu::BindGroupLayout,
     composite_tex_layout: wgpu::BindGroupLayout,
     half_gbuf_pipeline: wgpu::RenderPipeline,
     half_gbuf_pipeline_1x: wgpu::RenderPipeline,
     ao_ssgi_pipeline: wgpu::RenderPipeline,
+    ao_blur_h_pipeline: wgpu::RenderPipeline,
+    ao_blur_v_pipeline: wgpu::RenderPipeline,
     ssr_pipeline: wgpu::RenderPipeline,
     combined_composite_pipeline: wgpu::RenderPipeline,
     combined_composite_pipeline_1x: wgpu::RenderPipeline,
@@ -200,6 +210,32 @@ impl AoPass {
             ],
         });
 
+        let blur_tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ssao+ssgi blur tex"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
         let composite_tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ssao+ssgi+ssr composite tex"),
             entries: &[
@@ -296,6 +332,35 @@ impl AoPass {
             cache: None,
         });
 
+        let blur_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ssao+ssgi blur half"),
+            bind_group_layouts: &[Some(&half_gbuf_layout), Some(&blur_tex_layout)],
+            immediate_size: 0,
+        });
+        let make_blur_pipe = |label, entry| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&blur_pipe_layout),
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[
+                        Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::RED }),
+                        Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                    ],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let ao_blur_h_pipeline = make_blur_pipe("ssao+ssgi blur h", "fs_ao_blur_h");
+        let ao_blur_v_pipeline = make_blur_pipe("ssao+ssgi blur v", "fs_ao_blur_v");
+
         let ssr_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("ssr half"),
             layout: Some(&dual_pipe_layout),
@@ -363,10 +428,13 @@ impl AoPass {
             depth_layout_1x,
             half_gbuf_layout,
             tex_layout,
+            blur_tex_layout,
             composite_tex_layout,
             half_gbuf_pipeline,
             half_gbuf_pipeline_1x,
             ao_ssgi_pipeline,
+            ao_blur_h_pipeline,
+            ao_blur_v_pipeline,
             ssr_pipeline,
             combined_composite_pipeline,
             combined_composite_pipeline_1x,
@@ -388,8 +456,8 @@ impl AoPass {
     pub fn vram_bytes(&self) -> u64 {
         let Some(t) = self.target.as_ref() else { return 0 };
         let px = t.size.0 as u64 * t.size.1 as u64;
-        // half_normal (4) + half_depth (4) + half_color (4) + ao (1) + gi (4) + ssr (4)
-        px * (4 + 4 + 4 + 1 + 4 + 4)
+        // half_normal (4) + half_depth (4) + half_color (4) + ao (1) + gi (4) + ao_blur (1) + gi_blur (4) + ssr (4)
+        px * (4 + 4 + 4 + 1 + 4 + 1 + 4 + 4)
     }
 
     /// Releases half-res AO/SSGI/SSR buffers when running in Classic 2003 mode.
@@ -441,6 +509,8 @@ impl AoPass {
             let half_color_view = make_half("ssao half color", wgpu::TextureFormat::Rgba8Unorm);
             let ao_view = make_half("ssao half", wgpu::TextureFormat::R8Unorm);
             let gi_view = make_half("ssgi half", wgpu::TextureFormat::Rgba8Unorm);
+            let ao_blur_view = make_half("ssao half blur", wgpu::TextureFormat::R8Unorm);
+            let gi_blur_view = make_half("ssgi half blur", wgpu::TextureFormat::Rgba8Unorm);
             let ssr_view = make_half("ssr half", wgpu::TextureFormat::Rgba8Unorm);
             let depth_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ssao depth"),
@@ -477,6 +547,22 @@ impl AoPass {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
+            let blur_h_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ssao+ssgi blur h"),
+                layout: &self.blur_tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&ao_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&gi_view) },
+                ],
+            });
+            let blur_v_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ssao+ssgi blur v"),
+                layout: &self.blur_tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&ao_blur_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&gi_blur_view) },
+                ],
+            });
             let composite_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ssao+ssgi+ssr composite"),
                 layout: &self.composite_tex_layout,
@@ -500,11 +586,15 @@ impl AoPass {
                 half_color_view,
                 ao_view,
                 gi_view,
+                ao_blur_view,
+                gi_blur_view,
                 ssr_view,
                 depth_group,
                 half_gbuf_group,
                 bg_group,
                 half_bg_group,
+                blur_h_group,
+                blur_v_group,
                 composite_group,
             });
         }
@@ -589,6 +679,64 @@ impl AoPass {
             pass.set_pipeline(&self.ao_ssgi_pipeline);
             pass.set_bind_group(0, &target.half_gbuf_group, &[]);
             pass.set_bind_group(1, &target.half_bg_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 1b. Half-res horizontal plane+normal cross-bilateral blur (ao_view/gi_view -> ao_blur_view/gi_blur_view)
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ssao+ssgi blur h"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &target.ao_blur_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &target.gi_blur_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    }),
+                ],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.ao_blur_h_pipeline);
+            pass.set_bind_group(0, &target.half_gbuf_group, &[]);
+            pass.set_bind_group(1, &target.blur_h_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 1c. Half-res vertical plane+normal cross-bilateral blur (ao_blur_view/gi_blur_view -> ao_view/gi_view)
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ssao+ssgi blur v"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &target.ao_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &target.gi_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    }),
+                ],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.ao_blur_v_pipeline);
+            pass.set_bind_group(0, &target.half_gbuf_group, &[]);
+            pass.set_bind_group(1, &target.blur_v_group, &[]);
             pass.draw(0..3, 0..1);
         }
 

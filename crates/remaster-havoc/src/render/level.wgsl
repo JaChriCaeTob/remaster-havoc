@@ -450,21 +450,21 @@ fn world_shadow_light(world: vec3<f32>, n_geo: vec3<f32>, baked_luma: f32, dynam
         return 1.0;
     }
     let ref_z = clamp(p.z - shadow.world_params.z, 0.0, 1.0);
-    let texel = shadow.world_params.y;
-    // Soft 5-tap Vogel-disk PCF (hardware bilinear comparison sampler adds 2×2 PCF per tap)
-    let offs = array<vec2<f32>, 5>(
-        vec2<f32>( 0.00,  0.00),
-        vec2<f32>( 1.15,  0.55),
-        vec2<f32>(-0.55,  1.15),
-        vec2<f32>(-1.15, -0.55),
-        vec2<f32>( 0.55, -1.15),
-    );
-    var lit = 0.0;
-    for (var i = 0; i < 5; i = i + 1) {
-        let at = clamp(uv + offs[i] * texel * 1.35, vec2<f32>(0.0), vec2<f32>(1.0));
-        lit += textureSampleCompareLevel(world_shadow_map, shadow_sampler, at, ref_z);
-    }
-    let occl = 1.0 - lit * 0.20;
+    let step = shadow.world_params.y * 1.05;
+    // Smooth 9-tap 3×3 Gaussian-tent PCF (hardware 2×2 bilinear comparison sampler
+    // yields continuous C²-smooth 4×4 texel support with zero cross/checkerboard gaps).
+    let lit = (
+          textureSampleCompareLevel(world_shadow_map, shadow_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), ref_z) * 4.0
+        + ( textureSampleCompareLevel(world_shadow_map, shadow_sampler, clamp(uv + vec2<f32>( step, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), ref_z)
+          + textureSampleCompareLevel(world_shadow_map, shadow_sampler, clamp(uv + vec2<f32>(-step, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), ref_z)
+          + textureSampleCompareLevel(world_shadow_map, shadow_sampler, clamp(uv + vec2<f32>(0.0,  step), vec2<f32>(0.0), vec2<f32>(1.0)), ref_z)
+          + textureSampleCompareLevel(world_shadow_map, shadow_sampler, clamp(uv + vec2<f32>(0.0, -step), vec2<f32>(0.0), vec2<f32>(1.0)), ref_z) ) * 2.0
+        + ( textureSampleCompareLevel(world_shadow_map, shadow_sampler, clamp(uv + vec2<f32>( step,  step), vec2<f32>(0.0), vec2<f32>(1.0)), ref_z)
+          + textureSampleCompareLevel(world_shadow_map, shadow_sampler, clamp(uv + vec2<f32>(-step,  step), vec2<f32>(0.0), vec2<f32>(1.0)), ref_z)
+          + textureSampleCompareLevel(world_shadow_map, shadow_sampler, clamp(uv + vec2<f32>( step, -step), vec2<f32>(0.0), vec2<f32>(1.0)), ref_z)
+          + textureSampleCompareLevel(world_shadow_map, shadow_sampler, clamp(uv + vec2<f32>(-step, -step), vec2<f32>(0.0), vec2<f32>(1.0)), ref_z) )
+    ) * (1.0 / 16.0);
+    let occl = 1.0 - lit;
     let fade = smoothstep(0.0, 0.12, edge);
     let local_soften = 1.0 - 0.60 * smoothstep(0.18, 0.85, dynamic_luma);
     return 1.0 - strength * occl * fade * sun_facing * sunlit_gate * local_soften;
@@ -489,23 +489,28 @@ fn shadow_light(world: vec3<f32>, n_geo: vec3<f32>, dynamic_luma: f32) -> f32 {
     let max_coord = dims - vec2<i32>(1);
     let depth_span = max(shadow.sun.w, 1.0);
     let sun_z = max(abs(shadow.sun.z), 0.30);
-    // 5-tap cross PCF (hardware 2×2 bilinear comparison sampler softens each tap).
-    // Defer `textureLoad(shadow_map)` and `world_shadow_map` lookup lazily to only
-    // shadowed taps (`sample_lit < 0.999`), skipping 6 depth loads + 1 mat4 on ~96% of pixels.
-    let offs = array<vec2<f32>, 5>(
-        vec2<f32>( 0.0,  0.0),
-        vec2<f32>( 1.4,  0.0),
-        vec2<f32>(-1.4,  0.0),
-        vec2<f32>( 0.0,  1.4),
-        vec2<f32>( 0.0, -1.4),
+    // Smooth 9-tap 3×3 Gaussian-tent PCF at 1.0-texel spacing (hardware 2×2 bilinear
+    // comparison sampler yields seamless C²-smooth edges with zero cross/checkerboard
+    // gaps). Defer `textureLoad(shadow_map)` and `world_shadow_map` lookup lazily to
+    // only shadowed taps (`sample_lit < 0.999`), skipping depth loads on ~96% of pixels.
+    let offs = array<vec3<f32>, 9>(
+        vec3<f32>( 0.0,  0.0, 0.2500),
+        vec3<f32>( 1.0,  0.0, 0.1250),
+        vec3<f32>(-1.0,  0.0, 0.1250),
+        vec3<f32>( 0.0,  1.0, 0.1250),
+        vec3<f32>( 0.0, -1.0, 0.1250),
+        vec3<f32>( 1.0,  1.0, 0.0625),
+        vec3<f32>(-1.0,  1.0, 0.0625),
+        vec3<f32>( 1.0, -1.0, 0.0625),
+        vec3<f32>(-1.0, -1.0, 0.0625),
     );
     var checked_world = false;
     var has_world_depth = false;
     var world_dist = 0.0;
     let ref_z = p.z - shadow.params.z;
     var occl = 0.0;
-    for (var i = 0; i < 5; i = i + 1) {
-        let at = uv + offs[i] * shadow.params.y;
+    for (var i = 0; i < 9; i = i + 1) {
+        let at = clamp(uv + offs[i].xy * shadow.params.y, vec2<f32>(0.0), vec2<f32>(1.0));
         let sample_lit = textureSampleCompareLevel(shadow_map, shadow_sampler, at, ref_z);
         if (sample_lit >= 0.999) {
             continue;
@@ -536,12 +541,11 @@ fn shadow_light(world: vec3<f32>, n_geo: vec3<f32>, dynamic_luma: f32) -> f32 {
             let floor_block = smoothstep(1.5, 2.5, world_dist) * smoothstep(0.6, 1.4, drop_dist - world_dist);
             drop_fade *= (1.0 - floor_block);
         }
-        occl += (1.0 - sample_lit) * drop_fade;
+        occl += (1.0 - sample_lit) * drop_fade * offs[i].z;
     }
     if (occl <= 0.0005) {
         return 1.0;
     }
-    occl = occl * 0.20;
     let fade = clamp(edge / 0.05, 0.0, 1.0);
     // Soften sun shadow where strong local point lights already illuminate the
     // surface (and cast their own point-light shadows), avoiding harsh double shadows.
