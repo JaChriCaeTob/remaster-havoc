@@ -121,6 +121,12 @@ impl World {
         match name {
             "SetColliderType" => {
                 let kind = arg(1).int();
+                if kind == 17 && self.actors[caller].model.as_deref() == Some("YAM_GenGratPonctuel") {
+                    let stage = self.game_flow.current_level.clone();
+                    if let Some(key) = crate::campaign::secret_key_for_trigger(&stage, &self.actors[caller].name) {
+                        self.game_flow.save.record_stage_secret(&stage, key);
+                    }
+                }
                 if let Some(m) = self.collider_to_fill(me, priority) {
                     m.kind = kind;
                     if kind == 0 {

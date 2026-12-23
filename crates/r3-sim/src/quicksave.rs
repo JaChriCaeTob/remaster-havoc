@@ -33,7 +33,7 @@ use crate::world::{
 };
 
 const MAGIC: &[u8; 4] = b"R3W1";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const MAX_COLLECTION: usize = 1 << 20;
 
 /// Models representing vehicle or special-gameplay control where quicksave is disabled.
@@ -662,7 +662,7 @@ impl World {
             return Err("Invalid quicksave snapshot magic".to_owned());
         }
         let version = r.u32()?;
-        if version != FORMAT_VERSION {
+        if version == 0 || version > FORMAT_VERSION {
             return Err(format!("Unsupported quicksave snapshot version {version}"));
         }
         let base_count = r.u32()? as usize;
@@ -1054,7 +1054,7 @@ impl World {
         let snd_marker_beat = r.u32()?;
 
         // 7. Game flow & SaveState.
-        let gf_save = r.save_state()?;
+        let gf_save = r.save_state(version)?;
         let gf_revisit_env = r.i32()?;
         let txt_len = r.count()?;
         let mut gf_texts = BTreeMap::new();
@@ -1658,6 +1658,16 @@ impl Writer {
         }
         self.f64(s.play_time_secs);
         self.u64(s.updated_epoch_secs);
+        self.u32(s.stage_progress.len() as u32);
+        for (stage, prog) in &s.stage_progress {
+            self.str(stage);
+            for set in [&prog.cages, &prog.matuvus, &prog.tribelles, &prog.secrets] {
+                self.u32(set.len() as u32);
+                for item in set {
+                    self.str(item);
+                }
+            }
+        }
     }
 }
 
@@ -1888,7 +1898,7 @@ impl<'a> Reader<'a> {
             flags: self.u32()?,
         })
     }
-    fn save_state(&mut self) -> Result<SaveState, String> {
+    fn save_state(&mut self, version: u32) -> Result<SaveState, String> {
         let sc_len = self.count()?;
         let mut scalars = BTreeMap::new();
         for _ in 0..sc_len {
@@ -1932,6 +1942,26 @@ impl<'a> Reader<'a> {
         }
         let play_time_secs = self.f64()?;
         let updated_epoch_secs = self.u64()?;
+        let mut stage_progress = BTreeMap::new();
+        if version >= 2 {
+            let sp_len = self.count()?;
+            for _ in 0..sp_len {
+                let stage = self.string()?;
+                let read_set = |this: &mut Self| -> Result<BTreeSet<String>, String> {
+                    let n = this.count()?;
+                    let mut out = BTreeSet::new();
+                    for _ in 0..n {
+                        out.insert(this.string()?);
+                    }
+                    Ok(out)
+                };
+                let cages = read_set(self)?;
+                let matuvus = read_set(self)?;
+                let tribelles = read_set(self)?;
+                let secrets = read_set(self)?;
+                stage_progress.insert(stage, crate::StageProgress { cages, matuvus, tribelles, secrets });
+            }
+        }
         let mut s = SaveState {
             scalars,
             arrays,
@@ -1946,6 +1976,7 @@ impl<'a> Reader<'a> {
             furthest_level,
             completed_levels,
             unlocked_levels,
+            stage_progress,
             play_time_secs,
             updated_epoch_secs,
             dirty: false,

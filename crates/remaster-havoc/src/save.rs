@@ -10,11 +10,42 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use r3_sim::SaveState;
+use r3_sim::{SaveState, StageProgress};
 use serde::{Deserialize, Serialize};
 
 /// Number of campaign save slots available to the player.
 pub const SLOT_COUNT: usize = 3;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct StageProgressFile {
+    cages: BTreeSet<String>,
+    matuvus: BTreeSet<String>,
+    tribelles: BTreeSet<String>,
+    secrets: BTreeSet<String>,
+}
+
+impl From<&StageProgress> for StageProgressFile {
+    fn from(p: &StageProgress) -> Self {
+        Self {
+            cages: p.cages.clone(),
+            matuvus: p.matuvus.clone(),
+            tribelles: p.tribelles.clone(),
+            secrets: p.secrets.clone(),
+        }
+    }
+}
+
+impl From<StageProgressFile> for StageProgress {
+    fn from(f: StageProgressFile) -> Self {
+        Self {
+            cages: f.cages,
+            matuvus: f.matuvus,
+            tribelles: f.tribelles,
+            secrets: f.secrets,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,6 +54,7 @@ struct SaveFile {
     furthest_level: Option<String>,
     completed_levels: BTreeSet<String>,
     unlocked_levels: BTreeSet<String>,
+    stage_progress: BTreeMap<String, StageProgressFile>,
     play_time_secs: f64,
     updated_epoch_secs: u64,
     current_env: i32,
@@ -43,6 +75,12 @@ impl From<&SaveState> for SaveFile {
             furthest_level: s.furthest_level.clone(),
             completed_levels: s.completed_levels.clone(),
             unlocked_levels: s.unlocked_levels.clone(),
+            stage_progress: s
+                .stage_progress
+                .iter()
+                .filter(|(_, p)| !p.is_empty())
+                .map(|(k, v)| (k.clone(), StageProgressFile::from(v)))
+                .collect(),
             play_time_secs: s.play_time_secs,
             updated_epoch_secs: s.updated_epoch_secs,
             current_env: s.current_env,
@@ -74,6 +112,11 @@ impl From<SaveFile> for SaveState {
             furthest_level: f.furthest_level,
             completed_levels: f.completed_levels,
             unlocked_levels: f.unlocked_levels,
+            stage_progress: f
+                .stage_progress
+                .into_iter()
+                .map(|(k, v)| (k, StageProgress::from(v)))
+                .collect(),
             play_time_secs: f.play_time_secs.max(0.0),
             updated_epoch_secs: f.updated_epoch_secs,
             dirty: false,
@@ -276,6 +319,7 @@ pub fn has_progress(s: &SaveState) -> bool {
         || s.furthest_level.is_some()
         || !s.unlocked_levels.is_empty()
         || !s.completed_levels.is_empty()
+        || !s.stage_progress.is_empty()
         || s.total_score() > 0
         || s.total_cages() > 0
         || s.end_of_game
@@ -689,6 +733,10 @@ mod tests {
         s.record_stage_completed("intro_15", Some("wood_11"), false);
         s.scores[2] = 4250;
         s.cages[2] = 3;
+        s.record_stage_cage("wood_11", "BEN_Cage_village");
+        s.record_stage_matuvu("wood_11", "Matuvu_1");
+        s.record_stage_tribelle("wood_10", "Tribelle_1");
+        s.record_stage_secret("wood_11", "wood_11_bonus_door");
         s.play_time_secs = 742.5;
         s.scalars.insert("save current life".into(), 32);
         s.arrays.insert("global save".into(), vec![1, 0, 1, 1]);
@@ -700,6 +748,12 @@ mod tests {
         assert_eq!(back.current_env, 2);
         assert_eq!(back.scores[2], 4250);
         assert_eq!(back.cages[2], 3);
+        let w11 = back.stage_counts("wood_11");
+        assert_eq!((w11.cages_found, w11.cages_total), (1, 2));
+        assert_eq!((w11.matuvus_found, w11.matuvus_total), (1, 2));
+        assert_eq!((w11.secrets_found, w11.secrets_total), (1, 1));
+        let w10 = back.stage_counts("wood_10");
+        assert_eq!((w10.tribelles_found, w10.tribelles_total), (1, 2));
         assert!(back.is_stage_unlocked("intro_10"));
         assert!(back.is_stage_unlocked("menu_00"));
         assert!(back.is_stage_unlocked("wood_11"));

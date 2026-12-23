@@ -52,6 +52,59 @@ pub enum MenuRequest {
     BonusExit,
 }
 
+/// Per-stage collectible and secret discovery sets persisted per save slot.
+///
+/// Storing unique actor names / secret keys prevents double-counting when a
+/// player replays a chapter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StageProgress {
+    pub cages: BTreeSet<String>,
+    pub matuvus: BTreeSet<String>,
+    pub tribelles: BTreeSet<String>,
+    pub secrets: BTreeSet<String>,
+}
+
+impl StageProgress {
+    pub fn is_empty(&self) -> bool {
+        self.cages.is_empty()
+            && self.matuvus.is_empty()
+            && self.tribelles.is_empty()
+            && self.secrets.is_empty()
+    }
+}
+
+/// Aggregated collectible & secret counts (found vs. total) for a stage,
+/// world, or full campaign.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CollectibleCounts {
+    pub cages_found: usize,
+    pub cages_total: usize,
+    pub matuvus_found: usize,
+    pub matuvus_total: usize,
+    pub tribelles_found: usize,
+    pub tribelles_total: usize,
+    pub secrets_found: usize,
+    pub secrets_total: usize,
+}
+
+impl CollectibleCounts {
+    pub fn found_sum(&self) -> usize {
+        self.cages_found + self.matuvus_found + self.tribelles_found + self.secrets_found
+    }
+
+    pub fn total_sum(&self) -> usize {
+        self.cages_total + self.matuvus_total + self.tribelles_total + self.secrets_total
+    }
+
+    pub fn remaining_sum(&self) -> usize {
+        self.total_sum().saturating_sub(self.found_sum())
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.total_sum() > 0 && self.found_sum() >= self.total_sum()
+    }
+}
+
 /// Persistent campaign & progression state carried across levels and saved to
 /// disk (`~/.local/share/remaster-havoc/saves/slot_N.toml`).
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +134,8 @@ pub struct SaveState {
     pub completed_levels: BTreeSet<String>,
     /// Normalized lowercase campaign stage IDs unlocked for play/replay.
     pub unlocked_levels: BTreeSet<String>,
+    /// Per-stage collectibles (cages, Matuvus, Tribelles, secrets), keyed by canonical stage ID.
+    pub stage_progress: BTreeMap<String, StageProgress>,
     /// Accumulated active campaign play time in seconds.
     pub play_time_secs: f64,
     /// Unix timestamp (seconds since epoch) when this slot was last saved.
@@ -105,6 +160,7 @@ impl Default for SaveState {
             furthest_level: None,
             completed_levels: BTreeSet::new(),
             unlocked_levels: BTreeSet::new(),
+            stage_progress: BTreeMap::new(),
             play_time_secs: 0.0,
             updated_epoch_secs: 0,
             dirty: false,
@@ -260,6 +316,161 @@ impl SaveState {
             .filter(|s| s.playable && self.completed_levels.contains(s.id))
             .count();
         (done, total)
+    }
+
+    /// Records a broken Teensie cage in `level` (deduplicated by `actor_name`).
+    pub fn record_stage_cage(&mut self, level: &str, actor_name: &str) -> bool {
+        let Some((_, _, st)) = campaign::find_stage(level) else {
+            return false;
+        };
+        if st.cages == 0 || actor_name.is_empty() {
+            return false;
+        }
+        let inserted = self
+            .stage_progress
+            .entry(st.id.to_owned())
+            .or_default()
+            .cages
+            .insert(actor_name.to_owned());
+        if inserted {
+            self.dirty = true;
+        }
+        inserted
+    }
+
+    /// Records a spotted Matuvu (`NIK_mChameleon`) in `level` (deduplicated by `actor_name`).
+    pub fn record_stage_matuvu(&mut self, level: &str, actor_name: &str) -> bool {
+        let Some((_, _, st)) = campaign::find_stage(level) else {
+            return false;
+        };
+        if st.matuvus == 0 || actor_name.is_empty() {
+            return false;
+        }
+        let inserted = self
+            .stage_progress
+            .entry(st.id.to_owned())
+            .or_default()
+            .matuvus
+            .insert(actor_name.to_owned());
+        if inserted {
+            self.dirty = true;
+        }
+        inserted
+    }
+
+    /// Records a caught Tribelle (`NIK_mTribelle`) in `level` (deduplicated by `actor_name`).
+    pub fn record_stage_tribelle(&mut self, level: &str, actor_name: &str) -> bool {
+        let Some((_, _, st)) = campaign::find_stage(level) else {
+            return false;
+        };
+        if st.tribelles == 0 || actor_name.is_empty() {
+            return false;
+        }
+        let inserted = self
+            .stage_progress
+            .entry(st.id.to_owned())
+            .or_default()
+            .tribelles
+            .insert(actor_name.to_owned());
+        if inserted {
+            self.dirty = true;
+        }
+        inserted
+    }
+
+    /// Records a discovered secret room / secret-jingle puzzle in `level`.
+    pub fn record_stage_secret(&mut self, level: &str, secret_key: &str) -> bool {
+        let Some((_, _, st)) = campaign::find_stage(level) else {
+            return false;
+        };
+        if st.secrets == 0 || secret_key.is_empty() {
+            return false;
+        }
+        let inserted = self
+            .stage_progress
+            .entry(st.id.to_owned())
+            .or_default()
+            .secrets
+            .insert(secret_key.to_owned());
+        if inserted {
+            self.dirty = true;
+        }
+        inserted
+    }
+
+    /// Collectible & secret counts for a single campaign stage.
+    pub fn stage_counts(&self, stage_id: &str) -> CollectibleCounts {
+        let Some((_, world, st)) = campaign::find_stage(stage_id) else {
+            return CollectibleCounts::default();
+        };
+        let prog = self.stage_progress.get(st.id);
+        let cages_total = usize::from(st.cages);
+        let mut cages_found = prog.map_or(0, |p| p.cages.len()).min(cages_total);
+        // Legacy-save fallback: if a pre-existing save already freed all cages
+        // in this world (`save.cages[env] >= world.total_cages()`), mark each
+        // cage-bearing stage in that world complete even before per-stage keys existed.
+        if cages_total > 0 && cages_found == 0 {
+            let world_total = world.total_cages();
+            if world_total > 0 && self.world_cages(world.env).max(0) as usize >= world_total {
+                cages_found = cages_total;
+            }
+        }
+        let matuvus_total = usize::from(st.matuvus);
+        let tribelles_total = usize::from(st.tribelles);
+        let secrets_total = usize::from(st.secrets);
+        CollectibleCounts {
+            cages_found,
+            cages_total,
+            matuvus_found: prog.map_or(0, |p| p.matuvus.len()).min(matuvus_total),
+            matuvus_total,
+            tribelles_found: prog.map_or(0, |p| p.tribelles.len()).min(tribelles_total),
+            tribelles_total,
+            secrets_found: prog.map_or(0, |p| p.secrets.len()).min(secrets_total),
+            secrets_total,
+        }
+    }
+
+    /// Aggregated collectible & secret counts across all playable stages in world `env` (`1..=9`).
+    pub fn world_counts(&self, env: u8) -> CollectibleCounts {
+        let Some(world) = campaign::world_by_env(env) else {
+            return CollectibleCounts::default();
+        };
+        let mut out = CollectibleCounts::default();
+        for st in world.stages.iter().filter(|s| s.playable) {
+            let sc = self.stage_counts(st.id);
+            out.cages_found += sc.cages_found;
+            out.cages_total += sc.cages_total;
+            out.matuvus_found += sc.matuvus_found;
+            out.matuvus_total += sc.matuvus_total;
+            out.tribelles_found += sc.tribelles_found;
+            out.tribelles_total += sc.tribelles_total;
+            out.secrets_found += sc.secrets_found;
+            out.secrets_total += sc.secrets_total;
+        }
+        // Preserve legacy world cage totals (`R3SetNbCage(env, n)`) even when
+        // individual cage IDs weren't yet tracked on older saves.
+        let legacy_cages = self.world_cages(env).max(0) as usize;
+        out.cages_found = out.cages_found.max(legacy_cages).min(out.cages_total);
+        out
+    }
+
+    /// Aggregated collectible & secret counts across all 9 worlds.
+    pub fn campaign_counts(&self) -> CollectibleCounts {
+        let mut out = CollectibleCounts::default();
+        for world in campaign::CAMPAIGN_WORLDS {
+            let wc = self.world_counts(world.env);
+            out.cages_found += wc.cages_found;
+            out.cages_total += wc.cages_total;
+            out.matuvus_found += wc.matuvus_found;
+            out.matuvus_total += wc.matuvus_total;
+            out.tribelles_found += wc.tribelles_found;
+            out.tribelles_total += wc.tribelles_total;
+            out.secrets_found += wc.secrets_found;
+            out.secrets_total += wc.secrets_total;
+        }
+        let legacy_total = self.total_cages().max(0) as usize;
+        out.cages_found = out.cages_found.max(legacy_total).min(out.cages_total);
+        out
     }
 
     /// Overall campaign completion fraction (`0.0..=1.0`).
@@ -468,6 +679,9 @@ pub struct VideoRequest {
 #[derive(Debug, Clone)]
 pub struct GameFlow {
     pub save: SaveState,
+    /// Lowercase ID of the currently loaded level (e.g. `"wood_11"`), used for
+    /// attributing per-stage cages, Matuvus, Tribelles, and secrets.
+    pub current_level: String,
     /// Non-zero (`1..=9`) when replaying a previously unlocked earlier world
     /// (`PS2_MagicBox(6002)`), so `GlobalActorModel` keeps that world's score/cages
     /// intact and returns cleanly to the menu at the end of the world.
@@ -497,6 +711,7 @@ impl Default for GameFlow {
     fn default() -> Self {
         Self {
             save: SaveState::default(),
+            current_level: String::new(),
             revisit_env: 0,
             pending_map: None,
             reload_requested: false,
@@ -1013,8 +1228,18 @@ impl World {
                 // `SetBooleanInArray(array_target, index, bool_val)`
                 if let (Some(arr_t), Some(idx_t), Some(val_t)) = (t.children.first(), t.children.get(1), t.children.get(2)) {
                     let idx = self.eval(ai, idx_t, scope).int();
-                    let val = Value::Bool(self.eval(ai, val_t, scope).truthy());
-                    self.assign_array_element(ai, arr_t, idx, val, cx);
+                    let truthy = self.eval(ai, val_t, scope).truthy();
+                    if truthy
+                        && self.actors[cx.me].model.as_deref().is_some_and(campaign::is_cage_model)
+                        && self
+                            .resolve_var_target(ai, arr_t, cx)
+                            .is_some_and(|(owner, var_idx)| var_idx == 46 && self.actors[owner].name == "global")
+                    {
+                        let stage = self.game_flow.current_level.clone();
+                        let actor_name = self.actors[cx.me].name.clone();
+                        self.game_flow.save.record_stage_cage(&stage, &actor_name);
+                    }
+                    self.assign_array_element(ai, arr_t, idx, Value::Bool(truthy), cx);
                 }
                 true
             }

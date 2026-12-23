@@ -1048,6 +1048,7 @@ impl World {
             .collect();
         let seed = level.name.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| (h ^ b as u64).wrapping_mul(0x1000_0000_01b3));
         let mut world = World::from_parts(Parts { ai, actors, states, waypoints, graphs, spos, texts, seed });
+        world.game_flow.current_level = level.name.to_ascii_lowercase();
         world.language_tables = language_tables;
         world.language_index = language_index;
         world.videos = level.fix.videos.clone();

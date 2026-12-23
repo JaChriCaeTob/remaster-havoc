@@ -672,6 +672,12 @@ impl World {
                     self.sound.music_beat_pulse = 0.85;
                     self.sound.music_bass_energy = 0.55;
                 }
+                if crate::campaign::is_trick_jingle_event(ev) {
+                    let stage = self.game_flow.current_level.clone();
+                    if let Some(key) = crate::campaign::secret_key_for_trigger(&stage, &self.actors[me].name) {
+                        self.game_flow.save.record_stage_secret(&stage, key);
+                    }
+                }
                 self.sound.emit_play(SoundCategory::Music, ev, None, None);
             }
             "SND_SendMusicRequestWithMarkers" => {
@@ -690,7 +696,14 @@ impl World {
                 self.sound.emit_play(SoundCategory::Menu, arg_ev(0), None, None);
             }
             "SND_SendJingleRequest" => {
-                self.sound.emit_play(SoundCategory::Jingle, arg_ev(0), None, None);
+                let ev = arg_ev(0);
+                if crate::campaign::is_trick_jingle_event(ev) {
+                    let stage = self.game_flow.current_level.clone();
+                    if let Some(key) = crate::campaign::secret_key_for_trigger(&stage, &self.actors[me].name) {
+                        self.game_flow.save.record_stage_secret(&stage, key);
+                    }
+                }
+                self.sound.emit_play(SoundCategory::Jingle, ev, None, None);
             }
 
             // --- Themes ---

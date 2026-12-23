@@ -3330,6 +3330,85 @@ fn skippable_stages_intro10_teensie_highways_and_boat_skip_with_full_score() {
 }
 
 #[test]
+fn campaign_manifest_totals_covers_and_collectible_tracking() {
+    use crate::campaign;
+
+    let mut cages = 0usize;
+    let mut matuvus = 0usize;
+    let mut tribelles = 0usize;
+    let mut secrets = 0usize;
+    assert_eq!(campaign::CAMPAIGN_WORLDS.len(), 9);
+    for w in campaign::CAMPAIGN_WORLDS {
+        assert!(w.cover_texture.starts_with("menu/mnu_") && w.cover_texture.ends_with(".gf"));
+        cages += w.total_cages();
+        matuvus += w.total_matuvus();
+        tribelles += w.total_tribelles();
+        secrets += w.total_secrets();
+    }
+    assert_eq!(cages, campaign::TOTAL_CAMPAIGN_CAGES as usize);
+    assert_eq!(matuvus, campaign::TOTAL_CAMPAIGN_MATUVUS);
+    assert_eq!(tribelles, campaign::TOTAL_CAMPAIGN_TRIBELLES);
+    assert_eq!(secrets, campaign::TOTAL_CAMPAIGN_SECRETS);
+
+    // Runtime Matuvu (NIK_mChameleon) + Tribelle (NIK_mTribelle) custom bit 33 tracking.
+    let mut w = world(
+        model(vec![behavior(1, vec![vec![proc("ChangeOneCustomBit", vec![int(33), int(1)])]])], vec![], &[]),
+        1,
+        2,
+        &[],
+        HashMap::new(),
+    );
+    w.game_flow.current_level = "wood_10".to_owned();
+    w.actors[0].name = "Chameleon_1".to_owned();
+    w.actors[0].model = Some("NIK_mChameleon".to_owned());
+    w.actors[1].name = "Tribelle_1".to_owned();
+    w.actors[1].model = Some("NIK_mTribelle".to_owned());
+    w.step(0.016);
+    w.step(0.016); // second tick must deduplicate
+    let sc = w.game_flow.save.stage_counts("wood_10");
+    assert_eq!((sc.matuvus_found, sc.matuvus_total), (1, 2));
+    assert_eq!((sc.tribelles_found, sc.tribelles_total), (1, 2));
+
+    // Runtime secret-jingle tracking (`SND_SendJingleRequest(Play_MJ_Rm_01TrickB)`).
+    let mut ws = world(
+        model(
+            vec![behavior(
+                1,
+                vec![vec![proc("SND_SendJingleRequest", vec![node(NodeKind::SoundEventRef, 0x003b_002d, vec![])])]],
+            )],
+            vec![],
+            &[],
+        ),
+        1,
+        1,
+        &[],
+        HashMap::new(),
+    );
+    ws.game_flow.current_level = "knaar_20".to_owned();
+    ws.actors[0].name = "OLP_GenDalleKnaaren".to_owned();
+    ws.step(0.016);
+    let k20 = ws.game_flow.save.stage_counts("knaar_20");
+    assert_eq!((k20.secrets_found, k20.secrets_total), (1, 1));
+
+    // Legacy save cage fallback: world with 10/10 cages in `save.cages[2]` reports full cages.
+    let mut legacy = crate::SaveState::new_campaign();
+    legacy.cages[2] = 10;
+    assert_eq!(legacy.world_counts(2).cages_found, 10);
+    assert_eq!(legacy.stage_counts("wood_11").cages_found, 2);
+
+    // If real game data is present, verify all 9 world cover emblems exist in `tex32_1.cnt`.
+    if let Ok(dir) = std::env::var("R3_DATA") {
+        let cnt = r3_data::cnt::CntArchive::open(std::path::Path::new(&dir).join("tex32_1.cnt")).unwrap();
+        for w in campaign::CAMPAIGN_WORLDS {
+            let entry = cnt.find(w.cover_texture).unwrap_or_else(|| panic!("missing cover {}", w.cover_texture));
+            let raw = cnt.read(entry).unwrap();
+            let gf = r3_data::gf::decode(&raw).unwrap();
+            assert!(gf.width() >= 64 && gf.height() >= 64);
+        }
+    }
+}
+
+#[test]
 fn fixe_position_zde_updates_center_and_overlap() {
     use r3_data::level::collision::ZoneKind;
     let mut set = crate::zones::ZoneSet::default();

@@ -36,7 +36,10 @@ pub use cine::CinePlayer;
 pub use collider::Collider;
 pub use controls::Controls;
 pub use effects::{BossBubbleShield, CineComboHud, Effects, HudSprite, LightningRing, ParticleEffect, ScorePopup, ShockwaveBlast, SuitBeacon, VolumetricFx, VolumetricFxKind};
-pub use game_flow::{GameFlow, HudSnapshot, HudText, MenuRequest, SaveState, TextAlign, VideoRequest};
+pub use game_flow::{
+    CollectibleCounts, GameFlow, HudSnapshot, HudText, MenuRequest, SaveState, StageProgress,
+    TextAlign, VideoRequest,
+};
 pub use sound::{SoundCategory, SoundCommand, SoundState};
 pub use subanim::{SubAnim, SubAnimInfo};
 pub use value::Value;

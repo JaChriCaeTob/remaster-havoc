@@ -1,6 +1,7 @@
 //! Main menu and front-end screens drawn with egui.
 
 mod levels;
+mod progress;
 mod textures;
 pub mod theme;
 
@@ -53,6 +54,7 @@ pub enum Action {
 enum Page {
     Home,
     Play,
+    LevelSelect,
     Options,
     Extras,
     Levels,
@@ -61,8 +63,9 @@ enum Page {
     Quit,
 }
 
-const ENTRIES: [(&str, Page); 4] = [
+const ENTRIES: [(&str, Page); 5] = [
     ("Play", Page::Play),
+    ("Level Select", Page::LevelSelect),
     ("Options", Page::Options),
     ("Extras", Page::Extras),
     ("Quit", Page::Quit),
@@ -78,6 +81,7 @@ impl Page {
     fn owner_entry(self) -> Option<Page> {
         match self {
             Page::Play => Some(Page::Play),
+            Page::LevelSelect => Some(Page::LevelSelect),
             Page::Options => Some(Page::Options),
             Page::Extras | Page::Levels | Page::Textures | Page::Fonts => Some(Page::Extras),
             Page::Quit => Some(Page::Quit),
@@ -125,8 +129,10 @@ pub struct Menu {
     confirm_delete_slot: Option<usize>,
     /// Inline confirmation state before overwriting an occupied save slot with a new campaign.
     confirm_overwrite_slot: Option<usize>,
-    /// Expanded world (`1..=9`) in the Play page campaign progression list.
-    expanded_world: Option<u8>,
+    /// Decoded official Rayman 3 world cover emblems (`menu/mnu_*.gf`, color + greyscale).
+    world_covers: progress::WorldCoverCache,
+    /// Horizontal 9-world Progress Hub (`Page::LevelSelect`).
+    level_select: progress::LevelSelectHub,
     /// Active keybind rebind listener inside Options → Controls.
     rebinding_action: Option<BindAction>,
     /// Cached FFmpeg availability for `.bik` video cutscenes (`Options → Data & Updates`).
@@ -162,7 +168,8 @@ impl Menu {
             levels: None,
             confirm_delete_slot: None,
             confirm_overwrite_slot: None,
-            expanded_world: None,
+            world_covers: progress::WorldCoverCache::default(),
+            level_select: progress::LevelSelectHub::default(),
             rebinding_action: None,
             ffmpeg_available: None,
             ffmpeg_installer: FfmpegInstaller::new(),
@@ -200,6 +207,7 @@ impl Menu {
         self.quit_focus = 0;
         self.page = match page {
             "play" => Page::Play,
+            "level-select" | "level_select" | "levelselect" | "progress" | "chapters" => Page::LevelSelect,
             "extras" => Page::Extras,
             "levels" => Page::Levels,
             "textures" => Page::Textures,
@@ -247,6 +255,14 @@ impl Menu {
                     l.select(what);
                 }
             }
+            Page::LevelSelect => {
+                let trimmed = what.trim().trim_start_matches("world-").trim_start_matches('w');
+                if let Ok(env) = trimmed.parse::<u8>() {
+                    if (1..=9).contains(&env) {
+                        self.level_select.select_world(env);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -255,6 +271,7 @@ impl Menu {
     pub fn data_changed(&mut self) {
         self.textures = None;
         self.levels = None;
+        self.world_covers.clear();
     }
 
     fn start_folder_browse(&mut self, target: BrowseTarget, title: &'static str, initial: Option<PathBuf>) {
@@ -404,8 +421,7 @@ impl Menu {
                 self.confirm_delete_slot = None;
                 self.confirm_overwrite_slot = None;
                 back_consumed = true;
-            } else if self.page == Page::Play && self.expanded_world.is_some() {
-                self.expanded_world = None;
+            } else if self.page == Page::LevelSelect && self.level_select.handle_back() {
                 back_consumed = true;
             } else if self.page != Page::Home {
                 self.page = match self.page {
@@ -487,14 +503,14 @@ impl Menu {
         }
 
         // Left navigation column
-        let y0 = top + 152.0;
-        let step = 62.0;
-        let x = left + 34.0;
+        let y0 = top + 144.0;
+        let step = 56.0;
+        let x = left + 32.0;
         let mut mouse_hover = None;
         for (i, (label, page)) in ENTRIES.iter().enumerate() {
             let pos = Pos2::new(x, y0 + i as f32 * step);
-            let galley = painter.layout_no_wrap(label.to_string(), display(40.0), MIST);
-            let rect = Rect::from_min_size(pos, galley.size() + Vec2::new(40.0, 0.0));
+            let galley = painter.layout_no_wrap(label.to_string(), display(36.0), MIST);
+            let rect = Rect::from_min_size(pos, galley.size() + Vec2::new(34.0, 0.0));
             let resp = ui.interact(rect, ui.scope_id().with(("entry", i)), egui::Sense::click());
             if resp.hovered() {
                 mouse_hover = Some(i);
@@ -511,7 +527,7 @@ impl Menu {
                 pos,
                 Align2::LEFT_TOP,
                 label,
-                display(40.0),
+                display(36.0),
                 if active { MIST } else { LILAC.gamma_multiply(0.88) },
             );
         }
@@ -529,6 +545,9 @@ impl Menu {
             self.play_focus = 0;
             self.extras_focus = 0;
             self.quit_focus = 0;
+            if page == Page::LevelSelect && self.page != Page::LevelSelect {
+                self.level_select.open_for_save(saves.active());
+            }
             self.page = if self.page == page { Page::Home } else { page };
         }
         let dot_index = if nav_open {
@@ -539,7 +558,7 @@ impl Menu {
         } else {
             self.hover
         };
-        let target = y0 + dot_index as f32 * step + 23.0;
+        let target = y0 + dot_index as f32 * step + 21.0;
         let dt = ui.input(|i| i.stable_dt).min(0.1);
         let y = self.dot_y.get_or_insert(target);
         *y += (target - *y) * (1.0 - (-dt * 14.0).exp());
@@ -551,16 +570,22 @@ impl Menu {
         glow_dot(&painter, Pos2::new(left + 11.0, *y), 7.5 * dot_alpha.max(0.75), (1.0 + 0.12 * (t * 2.4).sin()) * dot_alpha);
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
 
+        // Lazily decode the 9 official world covers once when game data is ready.
+        if let Ok(d) = data {
+            self.world_covers.ensure_loaded(ui.ctx(), d, assets);
+        }
+
         // Right content column: starts cleanly below the header, with generous horizontal room
-        let right_x = (screen.min.x + screen.width() * 0.31).max(left + 230.0);
+        let right_x = (screen.min.x + screen.width() * 0.27).max(left + 266.0);
         let right = Rect::from_min_max(
-            Pos2::new(right_x, top + 116.0),
-            Pos2::new(screen.max.x - (screen.width() * 0.05).max(32.0), screen.max.y - 54.0),
+            Pos2::new(right_x, top + 112.0),
+            Pos2::new(screen.max.x - (screen.width() * 0.045).max(30.0), screen.max.y - 54.0),
         );
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| match self.page {
             Page::Home => self.home_page(ui, settings, data, saves, page_nav, &mut actions),
             Page::Play => self.play_page(ui, data, saves, pad, page_nav, &mut actions),
+            Page::LevelSelect => self.level_select_page(ui, data, saves, pad, page_nav, &mut actions),
             Page::Extras => self.extras_page(ui, data, assets, page_nav),
             Page::Fonts => self.fonts_page(ui, assets),
             Page::Options => {
@@ -648,13 +673,21 @@ impl Menu {
                 }
                 Page::Home => format!("D-Pad ↑↓ Select · {confirm} Confirm · ← / {back} Menu"),
                 Page::Options => format!("{bumpers} Tab · D-Pad ↑↓ Row · ←→ Adjust · {confirm} Toggle · {back} Back"),
-                Page::Play => format!("{bumpers} Save Slot · D-Pad ↑↓ Select · → Expand · {confirm} Play · {back} Back"),
+                Page::Play => format!("{bumpers} Save Slot · D-Pad ↑↓ Select · {confirm} Launch · {back} Back"),
+                Page::LevelSelect => {
+                    if self.level_select.in_chapters {
+                        format!("{bumpers} Slot · D-Pad ↑↓ Chapter · ←→ World · {confirm} Play · {back} Worlds")
+                    } else {
+                        format!("{bumpers} Slot · D-Pad ←→ Worlds · ↓ / {confirm} Chapters · {back} Back")
+                    }
+                }
                 _ => format!("D-Pad / Stick Navigate · {confirm} Select · {back} Back"),
             }
         } else {
             match self.page {
                 Page::Home => "↑↓ Menu · → Right Panel · Enter Select · Esc Back".to_owned(),
                 Page::Options => "↑↓ Row · ←→ Adjust · Enter Toggle · Esc Back".to_owned(),
+                Page::LevelSelect => "←→ Scroll Worlds · Mouse Wheel Scroll · ↓ Chapters · Enter Play · Esc Back".to_owned(),
                 _ => "↑↓ Navigate · Enter Select · Esc Back".to_owned(),
             }
         };
@@ -1257,11 +1290,11 @@ impl Menu {
                                     }
                                 }
                                 let f_slots = nav.slot();
-                                let slots_resp = ui.button("Save Slots & Chapters");
+                                let slots_resp = ui.button("Level Select & Progress");
                                 if f_slots.apply_ring(ui, &slots_resp) || slots_resp.clicked() {
                                     self.home_right_focused = false;
-                                    self.play_focus = 0;
-                                    self.page = Page::Play;
+                                    self.level_select.open_for_save(saves.active());
+                                    self.page = Page::LevelSelect;
                                 }
                             });
                             if let Some(qs) = saves.quicksave.as_ref() {
@@ -2563,7 +2596,7 @@ impl Menu {
         action
     }
 
-    fn play_page(
+    fn level_select_page(
         &mut self,
         ui: &mut egui::Ui,
         data: &Result<GameData, String>,
@@ -2572,13 +2605,11 @@ impl Menu {
         page_nav: PageNav,
         actions: &mut Vec<Action>,
     ) {
-        let panel_w = ui.max_rect().width().min(820.0);
-        ui.set_max_width(panel_w);
-        ui.add_space(2.0);
-        ui.label(egui::RichText::new("Campaign").font(display(36.0)).color(MIST));
-        ui.add_space(8.0);
         let Ok(game_data) = data else {
             if let Err(e) = data {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Progress Hub").font(display(36.0)).color(MIST));
+                ui.add_space(10.0);
                 status_pill(ui, "Rayman 3 Installation Required", BERRY);
                 ui.add_space(10.0);
                 ui.colored_label(BERRY, e);
@@ -2595,19 +2626,65 @@ impl Menu {
             }
             return;
         };
+        self.level_select
+            .show(ui, game_data, saves, &self.world_covers, pad, page_nav, actions);
+    }
+
+    fn play_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &Result<GameData, String>,
+        saves: &SaveBank,
+        pad: GamepadFrame,
+        page_nav: PageNav,
+        actions: &mut Vec<Action>,
+    ) {
+        let panel_w = ui.max_rect().width().min(860.0);
+        ui.set_max_width(panel_w);
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Play").font(display(36.0)).color(MIST));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if pad.connected {
+                    let (lb, rb) = match pad.kind {
+                        ControllerKind::PlayStation => ("L1", "R1"),
+                        ControllerKind::Nintendo => ("L", "R"),
+                        _ => ("LB", "RB"),
+                    };
+                    bumper_badge(ui, rb);
+                    ui.label(egui::RichText::new("Save Slot").font(body(12.5)).color(LILAC));
+                    bumper_badge(ui, lb);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        if let Err(e) = data {
+            status_pill(ui, "Rayman 3 Installation Required", BERRY);
+            ui.add_space(10.0);
+            ui.colored_label(BERRY, e);
+            ui.add_space(10.0);
+            let resp = primary_button(ui, "Set Rayman 3 Folder");
+            if page_nav.show_focus {
+                paint_focus_ring(ui, resp.rect, 8.0);
+            }
+            if resp.clicked() || page_nav.activate {
+                self.options_tab = 3;
+                self.options_focus = 0;
+                self.page = Page::Options;
+            }
+            return;
+        }
 
         // L1 / R1 switches active save slot from anywhere on Page::Play
         if pad.l1_pressed {
             let prev = (saves.active_slot + SLOT_COUNT - 1) % SLOT_COUNT;
             self.confirm_delete_slot = None;
             self.confirm_overwrite_slot = None;
-            self.expanded_world = None;
             actions.push(Action::SelectSlot(prev));
         } else if pad.r1_pressed {
             let next = (saves.active_slot + 1) % SLOT_COUNT;
             self.confirm_delete_slot = None;
             self.confirm_overwrite_slot = None;
-            self.expanded_world = None;
             actions.push(Action::SelectSlot(next));
         }
 
@@ -2615,15 +2692,6 @@ impl Menu {
         if self.play_focus >= count {
             self.play_focus = count - 1;
         }
-        let action_bar_count = if saves.slot(saves.active_slot).is_some() {
-            1 + usize::from(saves.quicksave.is_some())
-                + if self.confirm_overwrite_slot == Some(saves.active_slot) { 2 } else { 1 }
-                + if self.confirm_delete_slot == Some(saves.active_slot) { 2 } else { 1 }
-        } else {
-            1
-        };
-        let action_bar_end = 1 + action_bar_count;
-        let in_action_bar = self.play_focus >= 1 && self.play_focus < action_bar_end;
         let mut moved = false;
         if page_nav.down {
             self.play_focus = (self.play_focus + 1) % count;
@@ -2631,10 +2699,10 @@ impl Menu {
         } else if page_nav.up {
             self.play_focus = (self.play_focus + count - 1) % count;
             moved = true;
-        } else if in_action_bar && page_nav.right && self.play_focus + 1 < action_bar_end {
+        } else if self.play_focus >= 1 && page_nav.right && self.play_focus + 1 < count {
             self.play_focus += 1;
             moved = true;
-        } else if in_action_bar && page_nav.left && self.play_focus > 1 {
+        } else if self.play_focus >= 2 && page_nav.left {
             self.play_focus -= 1;
             moved = true;
         }
@@ -2642,30 +2710,30 @@ impl Menu {
             self.play_focus,
             page_nav.show_focus,
             moved,
-            !in_action_bar && page_nav.left,
-            !in_action_bar && page_nav.right,
+            self.play_focus == 0 && page_nav.left,
+            self.play_focus == 0 && page_nav.right,
             page_nav.activate,
         );
 
-        // Row 0: 3 Campaign Save Slot Cards side-by-side (Left / Right selects slot when focused)
+        // Row 0: Compact 3 Campaign Save Slot Cards (Left / Right selects slot when focused)
         let f_slots = nav.slot();
         if f_slots.left {
             let prev = (saves.active_slot + SLOT_COUNT - 1) % SLOT_COUNT;
             self.confirm_delete_slot = None;
             self.confirm_overwrite_slot = None;
-            self.expanded_world = None;
             actions.push(Action::SelectSlot(prev));
         } else if f_slots.right {
             let next = (saves.active_slot + 1) % SLOT_COUNT;
             self.confirm_delete_slot = None;
             self.confirm_overwrite_slot = None;
-            self.expanded_world = None;
             actions.push(Action::SelectSlot(next));
         }
 
         let gap = 10.0;
-        let card_w = ((panel_w - gap * (SLOT_COUNT as f32 - 1.0)) / SLOT_COUNT as f32).floor().max(160.0);
-        let card_h = 114.0;
+        let card_w = ((panel_w - gap * (SLOT_COUNT as f32 - 1.0)) / SLOT_COUNT as f32)
+            .floor()
+            .max(160.0);
+        let card_h = 98.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for idx in 0..SLOT_COUNT {
@@ -2675,7 +2743,6 @@ impl Menu {
                 if resp.clicked() && !selected {
                     self.confirm_delete_slot = None;
                     self.confirm_overwrite_slot = None;
-                    self.expanded_world = None;
                     actions.push(Action::SelectSlot(idx));
                 }
                 let fill = if selected {
@@ -2686,7 +2753,7 @@ impl Menu {
                     DUSK
                 };
                 let stroke = if selected && f_slots.highlight {
-                    egui::Stroke::new(2.8, MIST)
+                    egui::Stroke::new(2.6, MIST)
                 } else if selected {
                     egui::Stroke::new(2.0, ACCENT)
                 } else {
@@ -2706,26 +2773,26 @@ impl Menu {
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                     |ui| {
                         ui.set_width(inner.width());
-                        ui.spacing_mut().item_spacing.y = 2.5;
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         ui.allocate_ui_with_layout(
-                            egui::vec2(inner.width(), 19.0),
+                            egui::vec2(inner.width(), 18.0),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.label(
                                     egui::RichText::new(format!("Slot {}", idx + 1))
-                                        .font(semibold(14.5))
+                                        .font(semibold(13.5))
                                         .color(if selected { MIST } else { LILAC }),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if let Some(s) = slot_state {
                                         if s.end_of_game {
-                                            ui.label(egui::RichText::new("★ 100%").font(semibold(13.0)).color(EMERALD));
+                                            ui.label(egui::RichText::new("★ 100%").font(semibold(12.5)).color(EMERALD));
                                         } else {
                                             let pct = (s.completion_fraction() * 100.0).round() as u32;
-                                            ui.label(egui::RichText::new(format!("{pct}%")).font(semibold(13.0)).color(ACCENT));
+                                            ui.label(egui::RichText::new(format!("{pct}%")).font(semibold(12.5)).color(ACCENT));
                                         }
                                     } else {
-                                        ui.label(egui::RichText::new("Empty").font(body(12.0)).color(LILAC.gamma_multiply(0.75)));
+                                        ui.label(egui::RichText::new("Empty").font(body(11.5)).color(LILAC.gamma_multiply(0.7)));
                                     }
                                 });
                             },
@@ -2735,29 +2802,28 @@ impl Menu {
                             let (world_name, stage_title) = r3_sim::campaign::find_stage(&cont)
                                 .map(|(_, w, st)| (w.name, st.title))
                                 .unwrap_or(("Rayman 3", cont.as_str()));
-                            ui.add(egui::Label::new(egui::RichText::new(world_name).font(semibold(13.5)).color(MIST)).truncate());
-                            ui.add(egui::Label::new(egui::RichText::new(stage_title).font(body(12.0)).color(LILAC)).truncate());
-                            ui.add_space(4.0);
-                            let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(inner.width(), 5.0), egui::Sense::hover());
-                            ui.painter().rect_filled(bar_rect, 2.5, NIGHT_DEEP);
+                            ui.add(egui::Label::new(egui::RichText::new(world_name).font(semibold(13.0)).color(MIST)).truncate());
+                            ui.add(egui::Label::new(egui::RichText::new(stage_title).font(body(11.5)).color(LILAC)).truncate());
+                            ui.add_space(3.0);
+                            let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(inner.width(), 4.0), egui::Sense::hover());
+                            ui.painter().rect_filled(bar_rect, 2.0, NIGHT_DEEP);
                             let frac = s.completion_fraction().max(0.03);
                             let fill_rect = egui::Rect::from_min_size(
                                 bar_rect.min,
                                 egui::vec2(bar_rect.width() * frac, bar_rect.height()),
                             );
-                            ui.painter().rect_filled(fill_rect, 2.5, if s.end_of_game { EMERALD } else { ACCENT });
-                            ui.add_space(3.0);
-                            let time = save::format_play_time(s.play_time_secs);
+                            ui.painter().rect_filled(fill_rect, 2.0, if s.end_of_game { EMERALD } else { ACCENT });
+                            ui.add_space(2.0);
                             let footer = format!(
-                                "Score {} · Cages {} · {time}",
+                                "Score {} · {}",
                                 group_digits(s.total_score().max(0) as usize),
-                                s.total_cages()
+                                save::format_play_time(s.play_time_secs)
                             );
-                            ui.add(egui::Label::new(egui::RichText::new(footer).font(body(11.5)).color(LILAC)).truncate());
+                            ui.add(egui::Label::new(egui::RichText::new(footer).font(body(11.0)).color(LILAC)).truncate());
                         } else {
-                            ui.add_space(14.0);
-                            ui.label(egui::RichText::new("No saved progress").font(body(13.0)).color(LILAC));
-                            ui.label(egui::RichText::new("Select to start here").font(body(11.5)).color(LILAC.gamma_multiply(0.7)));
+                            ui.add_space(12.0);
+                            ui.label(egui::RichText::new("No saved progress").font(body(12.5)).color(LILAC));
+                            ui.label(egui::RichText::new("Select to start here").font(body(11.0)).color(LILAC.gamma_multiply(0.7)));
                         }
                     },
                 );
@@ -2765,49 +2831,278 @@ impl Menu {
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(16.0);
         let slot = saves.active_slot;
         let active_save = saves.slot(slot);
 
-        // Primary action bar for the active save slot
-        ui.horizontal_wrapped(|ui| {
-            if let Some(s) = active_save {
-                let cont = s.continue_level();
-                let cont_title = r3_sim::campaign::find_stage(&cont)
-                    .map(|(_, _, st)| st.title)
-                    .unwrap_or(cont.as_str());
+        // Two primary launch options: 1) Start / Continue Current Chapter, 2) Quick Load (F9)
+        let option_gap = 14.0;
+        let opt_w = ((panel_w - option_gap) * 0.5).floor().max(260.0);
+        let opt_h = 222.0;
+        ui.allocate_ui_with_layout(
+            egui::vec2(panel_w, opt_h),
+            egui::Layout::left_to_right(egui::Align::Min),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = option_gap;
+
+                // Option 1: Start / Continue Current Chapter
                 let f_cont = nav.slot();
-                let r_cont = primary_button(ui, &format!("Continue · {cont_title}"));
-                if f_cont.apply_ring(ui, &r_cont) || r_cont.clicked() {
-                    self.confirm_delete_slot = None;
-                    self.confirm_overwrite_slot = None;
-                    actions.push(Action::ContinueCampaign { slot });
-                }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(opt_w, opt_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::Frame::NONE
+                            .fill(DUSK.gamma_multiply(0.95))
+                            .stroke(if f_cont.highlight {
+                                egui::Stroke::new(2.2, ACCENT)
+                            } else {
+                                egui::Stroke::new(1.4, ACCENT.gamma_multiply(0.5))
+                            })
+                            .corner_radius(14.0)
+                            .inner_margin(egui::Margin::symmetric(20, 18))
+                            .show(ui, |ui| {
+                                let inner_w = (opt_w - 40.0).max(200.0);
+                                ui.set_width(inner_w);
+                                ui.set_min_height(opt_h - 36.0);
+                                let (world_opt, stage_title, pct, summary_line, btn_label) = if let Some(s) = active_save {
+                                    let cont = s.continue_level();
+                                    let found = r3_sim::campaign::find_stage(&cont);
+                                    let world = found.map(|(_, w, _)| w);
+                                    let st_title = found.map_or(cont.as_str(), |(_, _, st)| st.title);
+                                    let pct = (s.completion_fraction() * 100.0).round() as u32;
+                                    let counts = s.campaign_counts();
+                                    let line = format!(
+                                        "Cages {}/{} · Secrets {}/{} · {}",
+                                        counts.cages_found,
+                                        counts.cages_total,
+                                        counts.secrets_found,
+                                        counts.secrets_total,
+                                        save::format_play_time(s.play_time_secs)
+                                    );
+                                    (world, st_title.to_owned(), Some(pct), line, format!("Play · {st_title}"))
+                                } else {
+                                    (
+                                        r3_sim::campaign::world_by_env(1),
+                                        "Glade of Dreams".to_owned(),
+                                        None,
+                                        "Starts a fresh campaign from World 1 with auto-save.".to_owned(),
+                                        format!("Start New Campaign (Slot {})", slot + 1),
+                                    )
+                                };
 
-                if let Some(qs) = saves.quicksave.as_ref() {
-                    let f_qs = nav.slot();
-                    let qs_accent = egui::Color32::from_rgb(132, 228, 255);
-                    let qs_btn = format!("Load Last Quicksave · {} ({})", qs.stage_title(), qs.time_label());
-                    let r_qs = ui
-                        .add(
-                            egui::Button::new(egui::RichText::new(qs_btn).font(semibold(14.5)).color(qs_accent))
-                                .fill(NIGHT_DEEP)
-                                .stroke(egui::Stroke::new(1.4, qs_accent.gamma_multiply(0.75)))
-                                .corner_radius(8.0)
-                                .min_size(egui::vec2(0.0, 38.0)),
-                        )
-                        .on_hover_text(format!("Exact spot in {} · Saved {}", qs.world_and_stage(), qs.time_label()));
-                    if f_qs.apply_ring(ui, &r_qs) || r_qs.clicked() {
-                        self.confirm_delete_slot = None;
-                        self.confirm_overwrite_slot = None;
-                        actions.push(Action::LoadQuicksave);
-                    }
-                }
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("CURRENT CHAPTER")
+                                            .font(semibold(11.5))
+                                            .color(ACCENT),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if let Some(s) = active_save {
+                                            if s.end_of_game {
+                                                ui.label(egui::RichText::new("★ Complete").font(semibold(12.0)).color(EMERALD));
+                                            } else if let Some(p) = pct {
+                                                ui.label(egui::RichText::new(format!("{p}%")).font(semibold(12.0)).color(ACCENT));
+                                            }
+                                        } else {
+                                            ui.label(egui::RichText::new("New Slot").font(semibold(12.0)).color(LILAC));
+                                        }
+                                    });
+                                });
+                                ui.add_space(10.0);
 
+                                ui.horizontal(|ui| {
+                                    if let Some(w) = world_opt {
+                                        let (art_r, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+                                        progress::paint_world_cover(
+                                            ui.painter(),
+                                            art_r,
+                                            w,
+                                            self.world_covers.texture(w.env, true),
+                                            true,
+                                            10.0,
+                                        );
+                                        ui.add_space(8.0);
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.set_width((inner_w - 80.0).max(120.0));
+                                        ui.spacing_mut().item_spacing.y = 3.0;
+                                        let w_name = world_opt.map_or("Rayman 3", |w| w.name);
+                                        ui.label(egui::RichText::new(w_name).font(semibold(18.0)).color(MIST));
+                                        ui.label(egui::RichText::new(&stage_title).font(semibold(14.5)).color(ACCENT));
+                                    });
+                                });
+
+                                ui.add_space(10.0);
+                                ui.label(egui::RichText::new(summary_line).font(body(12.5)).color(LILAC));
+                                ui.add_space(14.0);
+
+                                let r_cont = ui.add(
+                                    egui::Button::new(egui::RichText::new(btn_label).color(NIGHT).font(semibold(15.0)))
+                                        .fill(ACCENT)
+                                        .corner_radius(8.0)
+                                        .min_size(egui::vec2(inner_w, 40.0)),
+                                );
+                                if f_cont.apply_ring(ui, &r_cont) || r_cont.clicked() {
+                                    self.confirm_delete_slot = None;
+                                    self.confirm_overwrite_slot = None;
+                                    if active_save.is_some() {
+                                        actions.push(Action::ContinueCampaign { slot });
+                                    } else {
+                                        actions.push(Action::NewCampaign { slot });
+                                    }
+                                }
+                            });
+                    },
+                );
+
+                // Option 2: Quick Load (F9)
+                let qs_accent = egui::Color32::from_rgb(132, 228, 255);
+                let has_qs = saves.quicksave.is_some();
+                let f_qs = if has_qs { nav.slot() } else { SlotFocus::disabled() };
+                ui.allocate_ui_with_layout(
+                    egui::vec2(opt_w, opt_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::Frame::NONE
+                            .fill(if has_qs { DUSK.gamma_multiply(0.95) } else { NIGHT_DEEP.gamma_multiply(0.75) })
+                            .stroke(if f_qs.highlight {
+                                egui::Stroke::new(2.2, qs_accent)
+                            } else if has_qs {
+                                egui::Stroke::new(1.4, qs_accent.gamma_multiply(0.55))
+                            } else {
+                                egui::Stroke::new(1.0, DUSK_HI.gamma_multiply(0.6))
+                            })
+                            .corner_radius(14.0)
+                            .inner_margin(egui::Margin::symmetric(20, 18))
+                            .show(ui, |ui| {
+                                let inner_w = (opt_w - 40.0).max(200.0);
+                                ui.set_width(inner_w);
+                                ui.set_min_height(opt_h - 36.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("QUICK LOAD (F9)")
+                                            .font(semibold(11.5))
+                                            .color(if has_qs { qs_accent } else { LILAC.gamma_multiply(0.6) }),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if let Some(qs) = saves.quicksave.as_ref() {
+                                            if let Some(qs_slot) = qs.slot {
+                                                ui.label(
+                                                    egui::RichText::new(format!("Slot {}", qs_slot + 1))
+                                                        .font(semibold(12.0))
+                                                        .color(LILAC),
+                                                );
+                                            }
+                                        }
+                                    });
+                                });
+                                ui.add_space(10.0);
+
+                                if let Some(qs) = saves.quicksave.as_ref() {
+                                    let qs_found = r3_sim::campaign::find_stage(&qs.level);
+                                    let qs_world = qs_found.map(|(_, w, _)| w);
+                                    ui.horizontal(|ui| {
+                                        if let Some(w) = qs_world {
+                                            let (art_r, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+                                            progress::paint_world_cover(
+                                                ui.painter(),
+                                                art_r,
+                                                w,
+                                                self.world_covers.texture(w.env, true),
+                                                true,
+                                                10.0,
+                                            );
+                                            ui.add_space(8.0);
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.set_width((inner_w - 80.0).max(120.0));
+                                            ui.spacing_mut().item_spacing.y = 3.0;
+                                            let w_name = qs_world.map_or("Saved Position", |w| w.name);
+                                            ui.label(egui::RichText::new(w_name).font(semibold(18.0)).color(MIST));
+                                            ui.label(egui::RichText::new(qs.stage_title()).font(semibold(14.5)).color(qs_accent));
+                                        });
+                                    });
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        egui::RichText::new(format!("Saved {} · Exact spot on foot", qs.time_label()))
+                                            .font(body(12.5))
+                                            .color(LILAC),
+                                    );
+                                    ui.add_space(14.0);
+                                    let r_qs = ui.add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Load Quicksave").font(semibold(15.0)).color(NIGHT),
+                                        )
+                                        .fill(qs_accent)
+                                        .corner_radius(8.0)
+                                        .min_size(egui::vec2(inner_w, 40.0)),
+                                    );
+                                    if f_qs.apply_ring(ui, &r_qs) || r_qs.clicked() {
+                                        self.confirm_delete_slot = None;
+                                        self.confirm_overwrite_slot = None;
+                                        actions.push(Action::LoadQuicksave);
+                                    }
+                                } else {
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        egui::RichText::new("No Quicksave Yet")
+                                            .font(semibold(18.0))
+                                            .color(LILAC.gamma_multiply(0.75)),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Press F5 while grounded on foot in-game to capture an instant snapshot of your exact position.",
+                                        )
+                                        .font(body(13.0))
+                                        .color(LILAC.gamma_multiply(0.68)),
+                                    );
+                                    ui.add_space(24.0);
+                                    ui.add_enabled(
+                                        false,
+                                        egui::Button::new(
+                                            egui::RichText::new("No Quicksave Available")
+                                                .font(semibold(14.0))
+                                                .color(LILAC.gamma_multiply(0.55)),
+                                        )
+                                        .fill(DUSK.gamma_multiply(0.5))
+                                        .corner_radius(8.0)
+                                        .min_size(egui::vec2(inner_w, 40.0)),
+                                    );
+                                }
+                            });
+                    },
+                );
+            },
+        );
+
+        ui.add_space(14.0);
+
+        // Secondary bar: shortcut to Progress Hub (Level Select) + Slot management
+        ui.horizontal_wrapped(|ui| {
+            let f_ls = nav.slot();
+            let r_ls = ui.add(
+                egui::Button::new(egui::RichText::new("Open Level Select & Progress Hub →").font(semibold(14.0)).color(MIST))
+                    .fill(DUSK_HI)
+                    .stroke(egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.45)))
+                    .corner_radius(8.0)
+                    .min_size(egui::vec2(0.0, 34.0)),
+            );
+            if f_ls.apply_ring(ui, &r_ls) || r_ls.clicked() {
+                self.confirm_delete_slot = None;
+                self.confirm_overwrite_slot = None;
+                self.level_select.open_for_save(active_save);
+                self.page = Page::LevelSelect;
+            }
+
+            if active_save.is_some() {
                 if self.confirm_overwrite_slot == Some(slot) {
-                    ui.label(egui::RichText::new(format!("Reset Slot {}?", slot + 1)).color(ACCENT).font(semibold(14.0)));
+                    ui.label(egui::RichText::new(format!("Reset Slot {}?", slot + 1)).color(ACCENT).font(semibold(13.5)));
                     let f_cr = nav.slot();
-                    let r_cr = ui.add(egui::Button::new(egui::RichText::new("Confirm Reset").color(NIGHT).font(semibold(14.0))).fill(BERRY));
+                    let r_cr = ui.add(
+                        egui::Button::new(egui::RichText::new("Confirm Reset").color(NIGHT).font(semibold(13.5)))
+                            .fill(BERRY),
+                    );
                     if f_cr.apply_ring(ui, &r_cr) || r_cr.clicked() {
                         self.confirm_overwrite_slot = None;
                         actions.push(Action::NewCampaign { slot });
@@ -2827,9 +3122,12 @@ impl Menu {
                 }
 
                 if self.confirm_delete_slot == Some(slot) {
-                    ui.label(egui::RichText::new(format!("Delete Slot {}?", slot + 1)).color(BERRY).font(semibold(14.0)));
+                    ui.label(egui::RichText::new(format!("Delete Slot {}?", slot + 1)).color(BERRY).font(semibold(13.5)));
                     let f_cd = nav.slot();
-                    let r_cd = ui.add(egui::Button::new(egui::RichText::new("Confirm Delete").color(NIGHT).font(semibold(14.0))).fill(BERRY));
+                    let r_cd = ui.add(
+                        egui::Button::new(egui::RichText::new("Confirm Delete").color(NIGHT).font(semibold(13.5)))
+                            .fill(BERRY),
+                    );
                     if f_cd.apply_ring(ui, &r_cd) || r_cd.clicked() {
                         self.confirm_delete_slot = None;
                         actions.push(Action::DeleteSlot(slot));
@@ -2847,307 +3145,13 @@ impl Menu {
                         self.confirm_delete_slot = Some(slot);
                     }
                 }
-            } else {
-                let f_sn = nav.slot();
-                let r_sn = primary_button(ui, &format!("Start New Campaign (Slot {})", slot + 1));
-                if f_sn.apply_ring(ui, &r_sn) || r_sn.clicked() {
-                    actions.push(Action::NewCampaign { slot });
-                }
-                ui.label(
-                    egui::RichText::new("Begins at The Fairy Council. Auto-saves at every stage.")
-                        .color(LILAC)
-                        .font(body(13.0)),
-                );
             }
         });
-
-        ui.add_space(12.0);
-        let total_stages = r3_sim::campaign::playable_stage_count();
-        let done_stages = active_save.map_or(0, |s| {
-            if s.end_of_game {
-                total_stages
-            } else {
-                r3_sim::campaign::all_stages()
-                    .filter(|st| st.playable && s.completed_levels.contains(st.id))
-                    .count()
-            }
-        });
-        let total_cages = active_save.map_or(0, |s| s.total_cages());
-        ui.allocate_ui_with_layout(
-            egui::vec2(panel_w, 22.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.label(egui::RichText::new("Chapters · 9 Worlds").font(semibold(17.5)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{done_stages}/{total_stages} stages · {total_cages}/{} cages",
-                            r3_sim::campaign::TOTAL_CAMPAIGN_CAGES
-                        ))
-                        .font(body(13.0))
-                        .color(LILAC),
-                    );
-                });
-            },
-        );
-        ui.add_space(4.0);
-
-        let list_h = (ui.available_height() - 24.0).max(160.0);
-        let row_w = (panel_w - 14.0).max(300.0);
-        egui::ScrollArea::vertical()
-            .id_salt("campaign_worlds")
-            .max_height(list_h)
-            .max_width(panel_w)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_width(row_w);
-                ui.spacing_mut().item_spacing.y = 6.0;
-
-                for world in r3_sim::campaign::CAMPAIGN_WORLDS {
-                    let unlocked = active_save.map_or(world.env == 1, |s| s.is_world_unlocked(world.env));
-                    let (done, total) = active_save.map_or((0, world.playable_count()), |s| s.world_progress(world.env));
-                    let completed = active_save.is_some() && total > 0 && done >= total;
-                    let is_revisit = active_save.is_some_and(|s| s.end_of_game || world.env < s.furthest_env());
-                    let is_expanded = unlocked && self.expanded_world == Some(world.env);
-                    let w_score = active_save.map_or(0, |s| s.world_score(world.env));
-                    let w_cages = active_save.map_or(0, |s| s.world_cages(world.env));
-                    let f_world = if unlocked { nav.slot() } else { SlotFocus::disabled() };
-                    if unlocked && f_world.right {
-                        self.expanded_world = if is_expanded { None } else { Some(world.env) };
-                    } else if unlocked && f_world.left && is_expanded {
-                        self.expanded_world = None;
-                    }
-
-                    let bg = if f_world.highlight {
-                        DUSK_HI
-                    } else if unlocked {
-                        DUSK
-                    } else {
-                        NIGHT_DEEP.gamma_multiply(0.85)
-                    };
-                    let frame_resp = egui::Frame::NONE
-                        .fill(bg)
-                        .stroke(if f_world.highlight {
-                            egui::Stroke::new(2.0, ACCENT)
-                        } else {
-                            egui::Stroke::NONE
-                        })
-                        .corner_radius(8.0)
-                        .inner_margin(egui::Margin::symmetric(12, 6))
-                        .show(ui, |ui| {
-                            let inner_w = (row_w - 24.0).max(200.0);
-                            ui.set_width(inner_w);
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(inner_w, 28.0),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    let (chev_rect, chev_resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
-                                    let c = chev_rect.center();
-                                    let chev_col = if unlocked { LILAC } else { LILAC.gamma_multiply(0.4) };
-                                    if unlocked {
-                                        let pts = if is_expanded {
-                                            vec![
-                                                Pos2::new(c.x - 4.0, c.y - 2.5),
-                                                Pos2::new(c.x + 4.0, c.y - 2.5),
-                                                Pos2::new(c.x, c.y + 3.5),
-                                            ]
-                                        } else {
-                                            vec![
-                                                Pos2::new(c.x - 2.5, c.y - 4.0),
-                                                Pos2::new(c.x + 3.5, c.y),
-                                                Pos2::new(c.x - 2.5, c.y + 4.0),
-                                            ]
-                                        };
-                                        ui.painter().add(egui::Shape::convex_polygon(pts, chev_col, egui::Stroke::NONE));
-                                    } else {
-                                        ui.painter().circle_filled(c, 2.2, chev_col);
-                                    }
-
-                                    let title_text = format!("{}. {}", world.env, world.name);
-                                    let title_color = if f_world.highlight {
-                                        ACCENT
-                                    } else if unlocked {
-                                        MIST
-                                    } else {
-                                        LILAC.gamma_multiply(0.55)
-                                    };
-                                    let header_resp = ui.add(
-                                        egui::Button::new(egui::RichText::new(title_text).font(semibold(14.5)).color(title_color))
-                                            .frame(false),
-                                    );
-                                    if unlocked && (header_resp.clicked() || chev_resp.clicked()) {
-                                        self.expanded_world = if is_expanded { None } else { Some(world.env) };
-                                    }
-
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if unlocked {
-                                            let has_first = game_data
-                                                .levels
-                                                .iter()
-                                                .any(|l| l.eq_ignore_ascii_case(world.first_stage().id));
-                                            if has_first {
-                                                let btn_label = if active_save.is_none() {
-                                                    "Start"
-                                                } else if is_revisit {
-                                                    "Replay"
-                                                } else {
-                                                    "Play"
-                                                };
-                                                let btn = egui::Button::new(
-                                                    egui::RichText::new(btn_label)
-                                                        .font(semibold(13.0))
-                                                        .color(if is_revisit { MIST } else { NIGHT }),
-                                                )
-                                                .fill(if is_revisit { DUSK_HI } else { ACCENT })
-                                                .stroke(if f_world.highlight {
-                                                    egui::Stroke::new(1.5, MIST)
-                                                } else {
-                                                    egui::Stroke::NONE
-                                                })
-                                                .min_size(egui::vec2(64.0, 25.0));
-                                                if ui.add(btn).clicked() || f_world.activate {
-                                                    if active_save.is_none() {
-                                                        actions.push(Action::NewCampaign { slot });
-                                                    } else {
-                                                        let level = if !is_revisit {
-                                                            active_save
-                                                                .and_then(|s| {
-                                                                    let cont = s.continue_level();
-                                                                    r3_sim::campaign::find_stage(&cont)
-                                                                        .filter(|(_, w, _)| w.env == world.env)
-                                                                        .map(|_| cont)
-                                                                })
-                                                                .unwrap_or_else(|| world.first_stage().id.to_owned())
-                                                        } else {
-                                                            world.first_stage().id.to_owned()
-                                                        };
-                                                        actions.push(Action::PlayCampaignStage { slot, level, revisit: is_revisit });
-                                                    }
-                                                }
-                                            }
-                                            let (badge, badge_col) = if completed {
-                                                ("Complete".to_owned(), EMERALD)
-                                            } else if active_save.is_some() {
-                                                (format!("{done}/{total}"), ACCENT)
-                                            } else {
-                                                ("Ready".to_owned(), LILAC)
-                                            };
-                                            ui.label(egui::RichText::new(badge).font(semibold(12.5)).color(badge_col));
-                                            if w_score > 0 || w_cages > 0 {
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{} pts · {} cages",
-                                                        group_digits(w_score.max(0) as usize),
-                                                        w_cages
-                                                    ))
-                                                    .font(body(12.0))
-                                                    .color(LILAC),
-                                                );
-                                            }
-                                        } else {
-                                            ui.label(
-                                                egui::RichText::new("Locked")
-                                                    .font(body(12.5))
-                                                    .color(LILAC.gamma_multiply(0.55)),
-                                            );
-                                        }
-                                    });
-                                },
-                            );
-
-                            if is_expanded {
-                                ui.add_space(4.0);
-                                let cont_level = active_save.map(r3_sim::SaveState::continue_level);
-                                for stage in world.stages.iter().filter(|st| st.playable) {
-                                    let st_unlocked = active_save.map_or(stage.id == "intro_10", |s| s.is_stage_unlocked(stage.id));
-                                    let st_done = active_save.is_some_and(|s| s.end_of_game || s.completed_levels.contains(stage.id));
-                                    let st_current = cont_level.as_deref() == Some(stage.id);
-                                    let st_playable = st_unlocked
-                                        && game_data.levels.iter().any(|l| l.eq_ignore_ascii_case(stage.id));
-                                    let f_stage = if st_playable { nav.slot() } else { SlotFocus::disabled() };
-                                    if f_stage.left {
-                                        self.expanded_world = None;
-                                    }
-                                    let st_resp = ui.allocate_ui_with_layout(
-                                        egui::vec2(inner_w, 25.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            if f_stage.highlight {
-                                                ui.painter().rect_filled(ui.max_rect(), 5.0, DUSK_HI);
-                                                ui.painter().rect_stroke(ui.max_rect(), 5.0, egui::Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
-                                            }
-                                            ui.add_space(18.0);
-                                            let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                                            let dc = dot_rect.center();
-                                            if st_done {
-                                                ui.painter().circle_filled(dc, 4.0, EMERALD);
-                                            } else if st_current {
-                                                ui.painter().circle_filled(dc, 4.0, ACCENT);
-                                            } else if st_unlocked {
-                                                ui.painter().circle_stroke(dc, 3.5, egui::Stroke::new(1.4, LILAC));
-                                            } else {
-                                                ui.painter().circle_filled(dc, 2.0, LILAC.gamma_multiply(0.45));
-                                            }
-                                            ui.label(
-                                                egui::RichText::new(stage.title)
-                                                    .font(body(13.5))
-                                                    .color(if f_stage.highlight {
-                                                        ACCENT
-                                                    } else if st_unlocked {
-                                                        MIST
-                                                    } else {
-                                                        LILAC.gamma_multiply(0.5)
-                                                    }),
-                                            );
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                if st_playable {
-                                                    let s_btn = ui.add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new(if is_revisit { "Replay" } else { "Play" })
-                                                                .font(body(12.0))
-                                                                .color(if f_stage.highlight { NIGHT } else { MIST }),
-                                                        )
-                                                        .fill(if f_stage.highlight { ACCENT } else { DUSK_HI })
-                                                        .min_size(egui::vec2(56.0, 22.0)),
-                                                    );
-                                                    if s_btn.clicked() || f_stage.activate {
-                                                        if active_save.is_none() {
-                                                            actions.push(Action::NewCampaign { slot });
-                                                        } else {
-                                                            actions.push(Action::PlayCampaignStage {
-                                                                slot,
-                                                                level: stage.id.to_owned(),
-                                                                revisit: is_revisit,
-                                                            });
-                                                        }
-                                                    }
-                                                }
-                                            });
-                                        },
-                                    );
-                                    if f_stage.should_scroll {
-                                        ui.scroll_to_rect(st_resp.response.rect.expand(10.0), None);
-                                    }
-                                }
-                            }
-                        });
-                    if f_world.should_scroll {
-                        ui.scroll_to_rect(frame_resp.response.rect.expand(12.0), None);
-                    }
-                }
-            });
 
         self.play_item_count = nav.count.max(1);
         if self.play_focus >= self.play_item_count {
             self.play_focus = self.play_item_count - 1;
         }
-
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new("Looking to explore any stage freely without affecting saves? Open Extras → Level Explorer.")
-                .font(body(12.5))
-                .color(LILAC.gamma_multiply(0.8)),
-        );
     }
 }
 

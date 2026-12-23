@@ -635,7 +635,26 @@ impl World {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
         match name {
             "None" | "FinBoucle" | "Boucle" => {}
-            "ChangeMyComport" => self.change_comport(me, Some(arg(0).ptr()), None),
+            "ChangeMyComport" => {
+                let target_ptr = arg(0).ptr();
+                if self.clock.seconds > 1.0 {
+                    let is_secret_door = matches!(
+                        self.actors[me].name.as_str(),
+                        "FHF_NIK_SECRET" | "YAM_mSecretDoor_I1" | "FRG_Barque_Secrete"
+                    );
+                    if is_secret_door
+                        && target_ptr
+                            .and_then(|p| self.ai.behavior_ref(p))
+                            .is_some_and(|b| !b.reflex && b.index >= 2)
+                    {
+                        let stage = self.game_flow.current_level.clone();
+                        if let Some(key) = crate::campaign::secret_key_for_trigger(&stage, &self.actors[me].name) {
+                            self.game_flow.save.record_stage_secret(&stage, key);
+                        }
+                    }
+                }
+                self.change_comport(me, Some(target_ptr), None);
+            }
             "ChangeMyComportReflex" => self.change_comport(me, None, Some(arg(0).ptr())),
             "ChangeMyComportAndMyReflex" => self.change_comport(me, Some(arg(0).ptr()), Some(arg(1).ptr())),
             "ChangeComport" => {
@@ -846,11 +865,28 @@ impl World {
             }
             // numbered from 1 (0x4bc5e5)
             "ChangeOneCustomBit" => {
-                if let Some(bit) = custom_bit(arg(0).int()) {
-                    if arg(1).truthy() {
+                let bit_no = arg(0).int();
+                let set = arg(1).truthy();
+                if let Some(bit) = custom_bit(bit_no) {
+                    if set {
                         self.actors[me].custom_bits |= bit;
                     } else {
                         self.actors[me].custom_bits &= !bit;
+                    }
+                }
+                // Bit 33 set on `NIK_mChameleon` (rule[2]) = Matuvu spotted in Look Mode;
+                // Bit 33 set on `NIK_mTribelle` (rule[3]) = Tribelle caught cleanly (not scared).
+                if bit_no == 33 && set {
+                    let stage = self.game_flow.current_level.clone();
+                    let name = self.actors[me].name.clone();
+                    match self.actors[me].model.as_deref() {
+                        Some("NIK_mChameleon") => {
+                            self.game_flow.save.record_stage_matuvu(&stage, &name);
+                        }
+                        Some("NIK_mTribelle") => {
+                            self.game_flow.save.record_stage_tribelle(&stage, &name);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -960,6 +996,12 @@ impl World {
             }
             "KillPerso" | "KillPersoAndClearVariable" | "DeletePersoFromGame" => {
                 if let Some(a) = self.arg_actor(&args, 0) {
+                    if self.actors[a].model.as_deref() == Some("NIK_mPickup") {
+                        let stage = self.game_flow.current_level.clone();
+                        if let Some(key) = crate::campaign::secret_key_for_trigger(&stage, &self.actors[a].name) {
+                            self.game_flow.save.record_stage_secret(&stage, key);
+                        }
+                    }
                     self.kill_actor(a);
                 }
             }
