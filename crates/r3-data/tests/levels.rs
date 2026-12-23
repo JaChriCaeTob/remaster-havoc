@@ -272,3 +272,38 @@ fn zone_activations_follow_the_states_of_the_family() {
     eprintln!("{sets} collision sets, {switching} zone lists that change with the state, {missing} zones named that aren't there; shapes by kind {shapes:?}");
     assert!(sets > 1000 && switching > 0 && missing < sets / 4);
 }
+
+#[test]
+fn sphere_mapped_gem_and_chrome_materials_use_uv_map_4() {
+    let Some(dir) = data().and_then(|d| install::data_dir(&d)) else {
+        eprintln!("no installed game found, skipping");
+        return;
+    };
+    let mut gem_hits = 0usize;
+    let mut chrome_hits = 0usize;
+    for lvl_name in ["wood_11", "flash_10", "wood_10"] {
+        let level = Level::load(&dir, lvl_name).unwrap();
+        let chars = Characters::read(&level).unwrap();
+        for m in chars.materials.values() {
+            for l in &m.layers {
+                let tname = TextureInfo::read(&level.memory, l.texture)
+                    .map(|t| t.archive_path().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if tname.starts_with("sfx/gold_txy_reflect") || tname == "sfx/gold02_txy_reflect.gf" {
+                    assert!(l.is_sphere_mapped(), "{lvl_name} {tname} must have uv_map == 4");
+                    gem_hits += 1;
+                }
+            }
+        }
+        let geo = StaticGeometry::read(&level).unwrap();
+        for m in geo.materials.values() {
+            for l in &m.layers {
+                if l.is_sphere_mapped() {
+                    chrome_hits += 1;
+                }
+            }
+        }
+    }
+    assert!(gem_hits >= 9, "expected yellow/red/green gem & crown sphere-mapped materials (got {gem_hits})");
+    assert!(chrome_hits >= 3, "expected static chrome sphere-mapped materials (got {chrome_hits})");
+}

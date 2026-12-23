@@ -842,11 +842,11 @@ pub fn build_scatter_batches(device: &wgpu::Device, data: &LevelSceneData) -> (O
                     let tri_clump = meadow_clump(tri_center.x, tri_center.y);
                     // Amplify dense clumps and thin bare clearings into organic drifts.
                     let local_lambda = expected * (0.15 + 1.85 * tri_clump);
-                    sample_poisson(local_lambda, max_per_tri, tri_seed ^ ((ri as u32 + 1) * 0x9e37_79b9))
+                    sample_poisson(local_lambda, max_per_tri, tri_seed ^ (ri as u32 + 1).wrapping_mul(0x9e37_79b9))
                 } else {
                     let base_n = expected.floor() as u32;
                     let frac = expected - base_n as f32;
-                    let extra = if hash_f32(tri_seed ^ ((ri as u32 + 1) * 0x9e37_79b9)) < frac { 1 } else { 0 };
+                    let extra = if hash_f32(tri_seed ^ (ri as u32 + 1).wrapping_mul(0x9e37_79b9)) < frac { 1 } else { 0 };
                     (base_n + extra).min(max_per_tri)
                 };
 

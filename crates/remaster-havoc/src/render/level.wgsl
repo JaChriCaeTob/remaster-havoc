@@ -321,7 +321,7 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     out.world = position;
     out.normal = normal;
     // Characters pack `(wetness, sss_hint)` in `v.wind.xy`.
-    out.extra = select(vec2<f32>(0.0), v.wind.xy, material.params.w != 0u);
+    out.extra = select(vec2<f32>(0.0), v.wind.xy, (material.params.w & 1u) != 0u);
     return out;
 }
 
@@ -471,7 +471,7 @@ fn world_shadow_light(world: vec3<f32>, n_geo: vec3<f32>, baked_luma: f32, dynam
 }
 
 fn shadow_light(world: vec3<f32>, n_geo: vec3<f32>, dynamic_luma: f32) -> f32 {
-    if (shadow.params.x <= 0.0 || material.params.w != 0u) {
+    if (shadow.params.x <= 0.0 || (material.params.w & 1u) != 0u) {
         return 1.0;
     }
     let sun_facing = smoothstep(0.05, 0.35, dot(n_geo, -shadow.sun.xyz));
@@ -1827,24 +1827,11 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
     let grad_scale = exp2(mip_bias);
     let dx = dpdx(in.world);
     let dy = dpdy(in.world);
-    let duvx_raw = dpdx(in.uv0);
-    let duvy_raw = dpdy(in.uv0);
-    let duvx = duvx_raw * grad_scale;
-    let duvy = duvy_raw * grad_scale;
-    let t0_raw = textureSampleBias(tex0, samp0, in.uv0, mip_bias);
-    // Gate layer-1 texture fetch under uniform `material.params.x > 1u` (skips tex1 on ~85% of draws
-    // and eliminates the duplicate moss-detection sample later in `shade_fragment`).
-    var t1_raw = vec4<f32>(0.0);
-    if (material.params.x > 1u) {
-        t1_raw = textureSampleBias(tex1, samp1, in.uv1, mip_bias);
-    }
-    let h0 = dot(t0_raw.rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let dhx = dpdx(h0);
-    let dhy = dpdy(h0);
-    let n_edge = length(fwidth(in.normal));
 
     let modern = camera.time.y > 0.5;
-    let is_character = material.params.w != 0u;
+    let is_character = (material.params.w & 1u) != 0u;
+    let sphere0 = (material.params.w & 2u) != 0u;
+    let sphere1 = (material.params.w & 4u) != 0u;
     let is_additive = material.params.z == 1u;
     let is_crystal_refl = material.params.z == 3u;
     let is_cobweb = !is_additive && !is_crystal_refl && material.water2.x > 3.5 && material.water2.x < 4.5;
@@ -1874,6 +1861,38 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
             n_geo = -n_geo;
         }
     }
+
+    // DirectX 8 camera-space normal sphere mapping (`Rayman3.exe` `0x47f8db`:
+    // `uv_map == 4` sets `D3DTSS_TCI_CAMERASPACENORMAL` with `0.5 * N_cam + 0.5`).
+    // Gives Classic 2003 gems, crowns, bubbles, and chrome trim their authentic
+    // shiny reflections instead of sampling degenerate `(0, 0)` UVs.
+    let cam_r_raw = vec3<f32>(camera.view_proj[0].x, camera.view_proj[1].x, camera.view_proj[2].x);
+    let cam_u_raw = vec3<f32>(camera.view_proj[0].y, camera.view_proj[1].y, camera.view_proj[2].y);
+    let cam_r = cam_r_raw * inverseSqrt(max(dot(cam_r_raw, cam_r_raw), 1e-12));
+    let cam_u = cam_u_raw * inverseSqrt(max(dot(cam_u_raw, cam_u_raw), 1e-12));
+    let sphere_uv = clamp(
+        vec2<f32>(dot(n_geo, cam_r) * 0.5 + 0.5, 0.5 - dot(n_geo, cam_u) * 0.5),
+        vec2<f32>(0.002),
+        vec2<f32>(0.998),
+    );
+    let uv0_eff = select(in.uv0, sphere_uv, sphere0);
+    let uv1_eff = select(in.uv1, sphere_uv, sphere1);
+
+    let duvx_raw = dpdx(uv0_eff);
+    let duvy_raw = dpdy(uv0_eff);
+    let duvx = duvx_raw * grad_scale;
+    let duvy = duvy_raw * grad_scale;
+    let t0_raw = textureSampleBias(tex0, samp0, uv0_eff, mip_bias);
+    // Gate layer-1 texture fetch under uniform `material.params.x > 1u` (skips tex1 on ~85% of draws
+    // and eliminates the duplicate moss-detection sample later in `shade_fragment`).
+    var t1_raw = vec4<f32>(0.0);
+    if (material.params.x > 1u) {
+        t1_raw = textureSampleBias(tex1, samp1, uv1_eff, mip_bias);
+    }
+    let h0 = dot(t0_raw.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let dhx = dpdx(h0);
+    let dhy = dpdy(h0);
+    let n_edge = length(fwidth(in.normal));
 
     // Translucent `Blend::Crystal` soap bubbles and clear diamond glass rendered inside the
     // planar reflection pass (`params.z == 3`): preserve transparent rainbow iridescence
@@ -1966,7 +1985,7 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
     }
 
     // Standard material surface tuning (POM depth, SSS intensity, wetness, snow/sand deform & sparkle).
-    let pom_depth = select(0.0, material.water.x, modern && !is_character && !is_additive && !is_cobweb);
+    let pom_depth = select(0.0, material.water.x, modern && !is_character && !is_additive && !is_cobweb && !sphere0);
     let mat_sss = select(0.0, material.water.y, modern && !is_character && !is_additive && !is_cobweb);
     let mat_wet = select(0.0, material.water.z, modern && !is_character && !is_additive && !is_cobweb);
     let mat_deform = select(0.0, material.water.w, modern && !is_character && !is_additive && !is_cobweb);
@@ -2128,6 +2147,12 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
             let c_form = mix(1.0, c_dir, 0.48 + 0.36 * c_flat);
             let c_shaped = pow(max(base_lit * c_form, vec3<f32>(0.0)), vec3<f32>(1.15)) * 1.08;
             vertex_light = vec4<f32>(c_shaped, in.color.a);
+        } else if (sphere0) {
+            // DirectX 8 fixed-function lighting saturates `D3DFVF_DIFFUSE` (`Emissive + Diffuse * Light`)
+            // to `[0, 1]`: clamping Classic sphere-mapped gems, crowns, and chrome to `<= 1.0` keeps the
+            // full dark-to-bright highlight contrast of `gold_txy_reflect*.gf` instead of blowing out to flat neon.
+            let c_bounce = select(vec3<f32>(0.0), dl.diffuse * 0.20, has_lights);
+            vertex_light = vec4<f32>(clamp(in.color.rgb + c_bounce, vec3<f32>(0.0), vec3<f32>(1.0)), in.color.a);
         } else {
             // Characters carry authentic `0xB1 & 0x02` Gouraud vertex lighting plus gentle
             // local diffuse point-light bounce and clean top-key legibility in dark alcoves.

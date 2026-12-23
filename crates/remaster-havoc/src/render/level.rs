@@ -343,6 +343,9 @@ pub struct LayerData {
     pub wrap: Wrap,
     /// Texture coordinates per second.
     pub scroll: [f32; 2],
+    /// DirectX 8 camera-space normal sphere mapping (`uv_map == 4` in CPA:
+    /// gems, crowns, bubbles, and chrome trim).
+    pub sphere_map: bool,
 }
 
 /// Per-material sector fog behavior uploaded in `MaterialUniform.fog_color` / `fog_params`.
@@ -912,7 +915,7 @@ impl LevelSceneData {
                 let draw_diamond_mat = if is_flash30_platform {
                     Some(*diamond_platform_material.get_or_insert_with(|| {
                         out.materials.push(MaterialData {
-                            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+                            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false }],
                             layer0_op: 2,
                             operation: 0,
                             additive: false,
@@ -1490,7 +1493,7 @@ impl LevelSceneData {
                             out.materials.push(MaterialData {
                                 // `Rayman3.exe` (`0x485e20..0x485eaa`): layer scroll speeds are in
                                 // UV units per millisecond (`u += dt_ms * su`), so multiply by 1000.
-                                layers: vec![LayerData { texture: extra_tex, wrap: extra_layer.wrap(), scroll: [su * 1000.0, -sv * 1000.0] }],
+                                layers: vec![LayerData { texture: extra_tex, wrap: extra_layer.wrap(), scroll: [su * 1000.0, -sv * 1000.0], sphere_map: extra_layer.is_sphere_mapped() }],
                                 layer0_op: 1,
                                 operation: 0,
                                 additive: true,
@@ -1563,7 +1566,7 @@ impl LevelSceneData {
         out.texture_slots = texture_slots;
         out.sorcerer_shield_material = out.materials.len();
         out.materials.push(MaterialData {
-            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false }],
             layer0_op: 2,
             operation: 0,
             additive: false,
@@ -1586,7 +1589,7 @@ impl LevelSceneData {
         });
         out.boss_bubble_shield_material = out.materials.len();
         out.materials.push(MaterialData {
-            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false }],
             layer0_op: 2,
             operation: 0,
             additive: false,
@@ -1609,7 +1612,7 @@ impl LevelSceneData {
         });
         out.shockwave_refract_material = out.materials.len();
         out.materials.push(MaterialData {
-            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false }],
             layer0_op: 2,
             operation: 0,
             additive: false,
@@ -1628,7 +1631,7 @@ impl LevelSceneData {
         });
         out.teensie_magic_material = out.materials.len();
         out.materials.push(MaterialData {
-            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false }],
             layer0_op: 2,
             operation: 0,
             additive: true,
@@ -1685,6 +1688,7 @@ impl LevelSceneData {
                 texture: shred_tex,
                 wrap: Wrap { repeat_u: false, repeat_v: false, mirror_u: false, mirror_v: false },
                 scroll: [0.0; 2],
+                sphere_map: false,
             }],
             layer0_op: 3,
             operation: 0,
@@ -1763,6 +1767,7 @@ impl LevelSceneData {
                     texture: drop_tex,
                     wrap: Wrap { repeat_u: false, repeat_v: false, mirror_u: false, mirror_v: false },
                     scroll: [0.0; 2],
+                    sphere_map: false,
                 }],
                 layer0_op: 3,
                 operation: 0,
@@ -1893,7 +1898,7 @@ impl LevelSceneData {
         //    so depth-buffer thickness produces a natural rim meniscus & deep cauldron glow).
         let basin_mat = self.materials.len();
         self.materials.push(MaterialData {
-            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false }],
             layer0_op: 2,
             operation: 0,
             additive: false,
@@ -1912,7 +1917,7 @@ impl LevelSceneData {
         //    waterline disk, translucent rising 3D bubbles, and popping splash droplets).
         let water_mat = self.materials.len();
         self.materials.push(MaterialData {
-            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false }],
             layer0_op: 2,
             operation: 0,
             additive: false,
@@ -1951,6 +1956,7 @@ impl LevelSceneData {
                 texture: steam_tex,
                 wrap: Wrap { repeat_u: false, repeat_v: false, mirror_u: false, mirror_v: false },
                 scroll: [0.0; 2],
+                sphere_map: false,
             }],
             layer0_op: 1,
             operation: 0,
@@ -2264,7 +2270,7 @@ impl LevelSceneData {
         let glass_mat = self.materials.len();
         let clamp_wrap = Wrap { repeat_u: false, repeat_v: false, mirror_u: false, mirror_v: false };
         self.materials.push(MaterialData {
-            layers: vec![LayerData { texture: glass_tex, wrap: clamp_wrap, scroll: [0.0; 2] }],
+            layers: vec![LayerData { texture: glass_tex, wrap: clamp_wrap, scroll: [0.0; 2], sphere_map: false }],
             layer0_op: 2,
             operation: 0,
             additive: false,
@@ -3222,7 +3228,7 @@ impl LevelSceneData {
     ) -> MaterialData {
         let Some(m) = material else {
             return MaterialData {
-                layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] }],
+                layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false }],
                 layer0_op: 2,
                 operation: 0,
                 additive: false,
@@ -3248,10 +3254,15 @@ impl LevelSceneData {
             // `Rayman3.exe` (`0x485e20..0x485eaa`): layer scroll speeds are in UV
             // units per millisecond (`u += dt_ms * su`), so multiply by 1000 for
             // UV units per second; V runs the other way after the texture row flip.
-            layers.push(LayerData { texture, wrap: layer.wrap(), scroll: [su * 1000.0, -sv * 1000.0] });
+            layers.push(LayerData {
+                texture,
+                wrap: layer.wrap(),
+                scroll: [su * 1000.0, -sv * 1000.0],
+                sphere_map: layer.is_sphere_mapped(),
+            });
         }
         if layers.is_empty() {
-            layers.push(LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2] });
+            layers.push(LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false });
         }
         let first = m.layers.first();
         let layer0_op = first.map_or(2, |l| l.operation);
@@ -4899,9 +4910,12 @@ impl LevelScene {
                 };
                 let (fog_color, fog_params) = m.sector_fog.to_uniform();
                 let offset_z = if is_arcane_dissolve { self.arcane_dissolve_stage } else { sparkle };
+                let sphere0 = m.layers.first().is_some_and(|l| l.sphere_map);
+                let sphere1 = m.layers.get(1).is_some_and(|l| l.sphere_map);
+                let mat_flags = u32::from(!m.receives_shadow) | (u32::from(sphere0) << 1) | (u32::from(sphere1) << 2);
                 let u = MaterialUniform {
                     scroll: [m.layers[0].scroll[0] * scroll_mul, m.layers[0].scroll[1] * scroll_mul, scroll1[0] * scroll_mul, scroll1[1] * scroll_mul],
-                    params: [m.layers.len() as u32, m.operation, blend.shader_code(), !m.receives_shadow as u32],
+                    params: [m.layers.len() as u32, m.operation, blend.shader_code(), mat_flags],
                     water,
                     water2,
                     wind,
@@ -7493,7 +7507,7 @@ mod tests {
             light: false,
         };
         let mat = MaterialData {
-            layers: vec![LayerData { texture: 0, wrap: repeat(), scroll: [0.0; 2] }],
+            layers: vec![LayerData { texture: 0, wrap: repeat(), scroll: [0.0; 2], sphere_map: false }],
             layer0_op: 2,
             operation: 1,
             additive: false,
@@ -9284,6 +9298,45 @@ mod tests {
             let w = mat.water().expect("extracted water_surface_tris must reference water material");
             assert!(!w.lava && !w.glacier, "lava and glacier surfaces must not be included in liquid water_surface_tris");
         }
+    }
+
+    #[test]
+    fn classic_gem_materials_enable_sphere_mapping() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = Level::load(&dir, "wood_11").unwrap();
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        let mut seen = std::collections::HashSet::new();
+        for mat in chars.materials.values() {
+            let slot = data.add_material(&level, Some(mat), None, &modern, &mut |_| dummy());
+            let md = &data.materials[slot];
+            let path = data.textures[md.layers[0].texture].path.clone();
+            if matches!(
+                path.as_str(),
+                "sfx/gold_txy_reflect.gf" | "sfx/gold_txy_reflect02.gf" | "sfx/gold_txy_reflect03.gf"
+            ) {
+                assert!(
+                    md.layers[0].sphere_map,
+                    "Classic gem material {path} must enable D3D8 camera-space normal sphere mapping"
+                );
+                assert_eq!(blend_of(md, &data.textures, false), Blend::Opaque, "Classic gem {path} must use Opaque level shader");
+                assert_eq!(blend_of(md, &data.textures, true), Blend::Crystal, "Modern gem {path} must use Crystal shader");
+                seen.insert(path);
+            }
+        }
+        assert_eq!(seen.len(), 3, "expected yellow, red, and green gem materials in wood_11 (saw {seen:?})");
     }
 }
 

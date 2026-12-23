@@ -332,6 +332,13 @@ impl Layer {
         Wrap { repeat_u: p & 1 != 0, repeat_v: p & 2 != 0, mirror_u: p & 4 != 0, mirror_v: p & 8 != 0 }
     }
 
+    /// True when the layer uses DirectX 8 camera-space normal sphere mapping
+    /// (`Rayman3.exe` `0x47f8db`: `uv_map == 4` enables `D3DTSS_TCI_CAMERASPACENORMAL`
+    /// with texture matrix `0.5 * N_cam + 0.5` for gems, crowns, bubbles, and chrome).
+    pub fn is_sphere_mapped(&self) -> bool {
+        self.uv_map == 4
+    }
+
     /// Texture scrolling per second in U and V.
     pub fn scroll_speed(&self) -> [f32; 2] {
         [
