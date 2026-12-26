@@ -687,13 +687,43 @@ impl World {
                 self.sound.emit_play(SoundCategory::Music, ev, None, None);
             }
             "SND_SendMusicRequestWithMarkers" => {
+                let ev = arg_ev(0);
+                // Match each track's real embedded RIFF `cue ` beat interval from
+                // `MENU_00.HXC` (`Mback3xx` on `Play_M_DiskoOut`/`Play_M_DiskoTeuf`
+                // = ~0.465s / 129 BPM; `Mback001..016` on `Play_Play_M_Credits` =
+                // ~0.580s / 103.4 BPM), and emit the sample-0 downbeat marker right
+                // away just like the authored `cue ` chunk at sample 0.
+                let period = match ev {
+                    0x0065_000e | 0x0065_000f => 0.465,
+                    _ => 0.58,
+                };
                 self.sound.music_marker_active = true;
                 self.sound.music_marker_explicit = true;
-                self.sound.music_marker_period = 0.58;
+                self.sound.music_marker_period = period;
                 self.sound.music_marker_timer = 0.0;
                 self.sound.music_marker_beat = 0;
                 self.sound.music_markers.clear();
-                self.sound.emit_play(SoundCategory::Music, arg_ev(0), None, None);
+                self.sound.music_markers.insert(1, "beat".to_owned());
+                // `Mic_mDJ.rule[2]` (`menu_00`) sets `Float_3 = 450; Int_2 = GetTime()`
+                // right before requesting `Play_M_DiskoTeuf` (`0x65000f`) — a leftover
+                // single-beat init from before `macro` was changed to 8-beat bars (`Int_14 % 8`),
+                // whereas `Mic_mDJ.rule[0]` properly seeds a full 8-beat bar (`Float_3 = 8*period`,
+                // `Int_2 = GetTime() - Float_3`, `Float_4 = 720`, `Int_14 = 0`). Without
+                // normalizing the bar seed here, the first marker measures a single beat (~465–580 ms)
+                // into `Float_3` and every dancing Teensie & Turtle oscillates at 8×–10× speed for
+                // ~5 seconds until beat 8 finally measures an 8-beat bar.
+                if self.actors[me].model.as_deref() == Some("Mic_mDJ") {
+                    if let Some(mind) = self.actors[me].mind.as_mut() {
+                        let bar_ms = (8.0 * period * 1000.0).round();
+                        if mind.vars.len() > 14 && mind.vars[3].float() < 1000.0 {
+                            mind.vars[3] = Value::Float(bar_ms);
+                            mind.vars[2] = Value::Int((self.clock.time_ms as i32).wrapping_sub(bar_ms as i32));
+                            mind.vars[4] = Value::Float(720.0);
+                            mind.vars[14] = Value::Int(0);
+                        }
+                    }
+                }
+                self.sound.emit_play(SoundCategory::Music, ev, None, None);
             }
             "SND_SendAmbianceRequest" | "SND_SendAmbianceRequestSemaphore" => {
                 self.sound.emit_play(SoundCategory::Ambiance, arg_ev(0), None, None);

@@ -209,6 +209,17 @@ pub struct ShellLook {
     pub tip_tint: [f32; 3],
 }
 
+/// Baked PBR metallic-roughness + tangent-space normal + HDR emissive character
+/// material rendered in a single opaque pass in `level.wgsl` (`tex0`: RGB albedo +
+/// A emissive mask; `tex1`: RG tangent-space normal XY + B metallic + A roughness).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PbrCharacterLook {
+    /// Peak HDR emissive luminance when `tex0.a == 1.0`.
+    pub emissive_boost: f32,
+    /// Tangent-space normal-map perturbation strength (`1.0` = full baked depth).
+    pub normal_strength: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModernLook {
     Water(WaterLook),
@@ -224,6 +235,7 @@ pub enum ModernLook {
     Surface(SurfaceLook),
     LiquidGlass(LiquidGlassLook),
     Shell(ShellLook),
+    PbrCharacter(PbrCharacterLook),
 }
 
 #[derive(Deserialize)]

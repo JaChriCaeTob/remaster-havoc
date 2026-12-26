@@ -33,8 +33,8 @@ use super::particles::ParticlePreset;
 use super::shells::ShellDraw;
 use super::tessellate::TessInputTri;
 use crate::modern::{
-    BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, GlassLook, GoldLook, LiquidGlassLook, ModernLook, ModernMaterials, RuneShieldLook,
-    ShellLook, ShockwaveLook, SurfaceLook, WaterLook,
+    BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, GlassLook, GoldLook, LiquidGlassLook, ModernLook, ModernMaterials,
+    PbrCharacterLook, RuneShieldLook, ShellLook, ShockwaveLook, SurfaceLook, WaterLook,
 };
 use super::texture::{AlphaUse, TextureData};
 use super::shadow::{self, ShadowFit};
@@ -956,6 +956,13 @@ impl MaterialData {
         }
     }
 
+    pub fn pbr_character(&self) -> Option<PbrCharacterLook> {
+        match self.modern {
+            Some(ModernLook::PbrCharacter(p)) => Some(p),
+            _ => None,
+        }
+    }
+
     /// Whether other things can be fixed to a surface with this material
     /// (cloth, water, crystal, glass, bubble, gold, cobweb, liquid_glass, glows and fading cards can't hold anything).
     fn solid(&self) -> bool {
@@ -1016,6 +1023,9 @@ pub struct DrawData {
     /// (crease-aware PN-triangle smoothing, displacement, architectural bevels).
     /// `None` uses `vertices` directly; Classic mode always renders `vertices`.
     pub modern_vertices: Option<Range<u32>>,
+    /// Optional Modern-mode upgraded PBR material slot paired with `modern_vertices`
+    /// (active only when both Modern mode and Updated Models are enabled).
+    pub modern_material: Option<usize>,
     /// The scene node of the static object it belongs to.
     pub node: NodeId,
     /// Owning `NodeKind::Sector` ancestor for graphic-sector visibility culling.
@@ -1136,6 +1146,10 @@ pub struct LevelSceneData {
     pub level_name: String,
     /// CPU-baked world-space sky-exposure ceiling heightmap for sky-occluded rain & puddles.
     pub sky_height_map: Option<super::rain::SkyHeightMap>,
+    /// Curated showcase lineup metadata populated only in the Dev Model Showcase Playground.
+    pub dev_showcase: Vec<super::dev_playground::DevShowcaseItem>,
+    /// Explicit initial character runtimes for the Dev Model Showcase Playground.
+    pub dev_showcase_runtimes: Vec<CharacterRuntime>,
 }
 
 /// At most this many texture layers are drawn per material.
@@ -1195,6 +1209,8 @@ impl LevelSceneData {
             water_curtains: Vec::new(),
             level_name: level.name.to_ascii_lowercase(),
             sky_height_map: None,
+            dev_showcase: Vec::new(),
+            dev_showcase_runtimes: Vec::new(),
         };
         let mut texture_slots = std::mem::take(&mut out.texture_slots);
         let mut material_slots: HashMap<(Option<Ptr>, SectorFogOverride, bool), usize> = HashMap::new();
@@ -1937,6 +1953,7 @@ impl LevelSceneData {
                         legacy_cauldrons.push((inst.node, sector, center_xy, radius, mean_z));
                     }
                     let mut draw_modern_vertices = None;
+                    let mut draw_modern_material = None;
                     if let (Some(rw), Some(rcols)) = (rw_static, rw_colors.as_ref()) {
                         if let Some(rw_part) = rw.parts.iter().find(|p| p.part_index == part_idx) {
                             let m_start = out.vertices.len() as u32;
@@ -1983,10 +2000,34 @@ impl LevelSceneData {
                     // replace it, while Classic 2003 mode keeps the original SPO untouched.
                     let is_legacy_bomb_shock =
                         layer0_path == "leptys/lep_schok.gf" || layer0_path == "leptys/lep_h_shock.gf";
+                    let is_factory_crate = draw_modern_vertices.is_none()
+                        && super::factory_crate::is_standalone_factory_crate(mesh, layer0_path);
+                    if is_factory_crate {
+                        let orig_slice = &out.vertices[start as usize..end as usize];
+                        let n_v = orig_slice.len().max(1) as f32;
+                        let mut sum = [0.0f32; 3];
+                        for v in orig_slice {
+                            sum[0] += v.color[0];
+                            sum[1] += v.color[1];
+                            sum[2] += v.color[2];
+                        }
+                        let avg_lit = [
+                            (sum[0] / n_v).clamp(0.55, 1.15),
+                            (sum[1] / n_v).clamp(0.55, 1.15),
+                            (sum[2] / n_v).clamp(0.55, 1.15),
+                            1.0,
+                        ];
+                        let (crate_range, crate_mat) = super::factory_crate::append_factory_crate_modern_geometry(
+                            &mut out, mesh, inst_mat, avg_lit,
+                        );
+                        draw_modern_vertices = Some(crate_range);
+                        draw_modern_material = Some(crate_mat);
+                    }
                     mirrored.push(flipped);
                     out.draws.push(DrawData {
                         vertices: start..end,
                         modern_vertices: draw_modern_vertices,
+                        modern_material: draw_modern_material,
                         node: inst.node,
                         sector,
                         material: index,
@@ -2068,6 +2109,7 @@ impl LevelSceneData {
                                 out.draws.push(DrawData {
                                     vertices: e_start..e_end,
                                     modern_vertices: None,
+                                    modern_material: None,
                                     node: inst.node,
                                     sector,
                                     material: extra_mat,
@@ -2408,6 +2450,78 @@ impl LevelSceneData {
         }
     }
 
+    /// Creates a clean empty `LevelSceneData` initialized with the default white
+    /// texture slot (`0`) and synthetic effect materials for the Dev Model Showcase Playground.
+    pub(crate) fn new_dev_playground(level_name: &str) -> Self {
+        let mut out = LevelSceneData {
+            vertices: Vec::new(),
+            draws: Vec::new(),
+            materials: Vec::new(),
+            textures: vec![TextureSlot {
+                path: String::new(),
+                source: None,
+                data: TextureData::solid([255; 4]),
+                transparent: false,
+                light: false,
+            }],
+            bounds: None,
+            triangles: 0,
+            modern_triangles: 0,
+            plant_triangles: 0,
+            cloths: Vec::new(),
+            missing: Vec::new(),
+            environment: Environment::default(),
+            camera_collision: CollisionWorld::default(),
+            texture_slots: HashMap::new(),
+            characters: CharacterSceneData::default(),
+            lights: LevelLights::default(),
+            world: None,
+            effect_materials: HashMap::new(),
+            sorcerer_shield_material: 0,
+            boss_bubble_shield_material: 0,
+            shockwave_refract_material: 0,
+            teensie_magic_material: 0,
+            balloon_shred_material: 0,
+            flames: Vec::new(),
+            static_billboards: Vec::new(),
+            boiling_surfaces: Vec::new(),
+            cauldron_water_material: None,
+            cauldron_steam_material: None,
+            water_droplet_material: None,
+            water_curtains: Vec::new(),
+            level_name: level_name.to_ascii_lowercase(),
+            sky_height_map: None,
+            dev_showcase: Vec::new(),
+            dev_showcase_runtimes: Vec::new(),
+        };
+        let white_mat = || MaterialData {
+            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false }],
+            layer0_op: 2,
+            operation: 0,
+            additive: false,
+            weighted: false,
+            cull: true,
+            animation: Vec::new(),
+            skin_textures: Vec::new(),
+            modern: None,
+            receives_shadow: false,
+            source: None,
+            sector_fog: SectorFogOverride::Inherit,
+            glitch_wall: false,
+        };
+        out.sorcerer_shield_material = out.materials.len();
+        out.materials.push(white_mat());
+        out.boss_bubble_shield_material = out.materials.len();
+        out.materials.push(white_mat());
+        out.shockwave_refract_material = out.materials.len();
+        out.materials.push(white_mat());
+        out.teensie_magic_material = out.materials.len();
+        out.materials.push(white_mat());
+        out.balloon_shred_material = out.materials.len();
+        out.materials.push(white_mat());
+        out
+    }
+
     /// Replaces coarse legacy cauldron potion meshes (e.g. `Swamp_60` `node=213`)
     /// with a sealed deep interior cauldron basin liner and a high-resolution
     /// polar "waterline" mesh fitted snugly inside the enclosing copper cauldron
@@ -2586,6 +2700,7 @@ impl LevelSceneData {
             self.draws.push(DrawData {
                 vertices: basin_start..basin_end,
                 modern_vertices: None,
+                modern_material: None,
                 node: owner_node,
                 sector: owner_sector,
                 material: basin_mat,
@@ -2611,6 +2726,7 @@ impl LevelSceneData {
             self.draws.push(DrawData {
                 vertices: wl_start..wl_end,
                 modern_vertices: None,
+                modern_material: None,
                 node: owner_node,
                 sector: owner_sector,
                 material: water_mat,
@@ -2836,6 +2952,7 @@ impl LevelSceneData {
             self.draws.push(DrawData {
                 vertices: start..end,
                 modern_vertices: None,
+                modern_material: None,
                 node: w.node,
                 sector: w.sector,
                 material: glass_mat,
@@ -3421,6 +3538,7 @@ impl LevelSceneData {
             self.draws.push(DrawData {
                 vertices: start..end,
                 modern_vertices: None,
+                modern_material: None,
                 node,
                 sector: sec.or(lava_sector),
                 material: lava_mat,
@@ -4113,6 +4231,8 @@ pub struct LevelScene {
     by_source: HashMap<Ptr, Vec<usize>>,
     /// Modern looks from `materials.toml` are drawn.
     modern: bool,
+    /// Redesigned built-in & custom `.obj` models are drawn when modern mode is active.
+    updated_models: bool,
     /// Cloth in the wind, with the vertices it moves.
     cloths: Vec<ClothRuntime>,
     /// Boiling cauldron liquid meshes whose 3D geometry animates each frame.
@@ -4344,6 +4464,7 @@ impl Mover {
         visible: bool,
         bird_time: Option<f32>,
         modern: bool,
+        updated_models: bool,
         scratch: &mut Vec<Vertex>,
     ) -> usize {
         if let Some(slot) = self.gpu_slot {
@@ -4353,7 +4474,7 @@ impl Mover {
             for part in &self.parts {
                 let show = visible && !(modern && (part.is_cauldron_legacy || part.is_flame));
                 let active_range = if show {
-                    if modern {
+                    if modern && updated_models {
                         part.modern_range.clone().unwrap_or_else(|| part.vertices.clone())
                     } else {
                         part.vertices.clone()
@@ -4375,7 +4496,7 @@ impl Mover {
         for part in &self.parts {
             let show = visible && !(modern && (part.is_cauldron_legacy || part.is_flame));
             let Some((rest, modern_rest)) = part.cpu_rest.as_ref() else { continue };
-            let (dst_range, src_rest) = match (part.modern_range.as_ref(), modern_rest.as_deref(), modern) {
+            let (dst_range, src_rest) = match (part.modern_range.as_ref(), modern_rest.as_deref(), modern && updated_models) {
                 (Some(m_range), Some(m_rest), true) => (m_range, m_rest),
                 _ => (&part.vertices, rest.as_slice()),
             };
@@ -5083,7 +5204,11 @@ impl LevelScene {
                 by_source.entry(at).or_default().push(i);
             }
         }
-        let characters = data.characters.start();
+        let characters = if !data.dev_showcase_runtimes.is_empty() {
+            std::mem::take(&mut data.dev_showcase_runtimes)
+        } else {
+            data.characters.start()
+        };
         let world = data.world.take();
         let actor_of = data.characters.nodes().iter().map(|n| world.as_ref().and_then(|w| w.actor_for_node(*n))).collect();
         let (level_characters, level_actors) = (characters.len(), world.as_ref().map_or(0, |w| w.actors.len()));
@@ -5104,6 +5229,7 @@ impl LevelScene {
             arcane_dissolve_stage: 0.0,
             by_source,
             modern: true,
+            updated_models: true,
             cloths,
             boiling,
             cauldron_drops: Vec::new(),
@@ -5284,6 +5410,7 @@ impl LevelScene {
                     spo.visible(),
                     bird_time,
                     self.modern,
+                    self.updated_models,
                     &mut self.scratch_mover_verts,
                 );
                 updated += 1;
@@ -5376,14 +5503,15 @@ impl LevelScene {
                     ),
                     // Foliage automatically receives lush warm-green backlit subsurface scattering.
                     (None, None, None, None, None, None, None, None, None, None, Some(_)) => ([0.0, 0.72, 0.0, 0.0], [0.0, 0.68, 0.96, 0.26], None),
-                    (None, None, None, None, None, None, None, None, None, None, None) => match m.shell() {
-                        Some(sh) if !sh.velvet => {
+                    (None, None, None, None, None, None, None, None, None, None, None) => match (m.shell(), m.pbr_character()) {
+                        (Some(sh), _) if !sh.velvet => {
                             let is_stone_moss = p0.contains("road") || p0.contains("stone") || p0.contains("pave") || p0.contains("dalle");
                             let pom = if is_stone_moss { 0.034 } else { 0.014 };
                             ([pom, 0.35, 0.0, 0.0], [0.0, 0.68, 0.96, 0.28], None)
                         }
-                        Some(_) => ([0.016, 0.0, 0.0, 0.0], [0.0; 4], None),
-                        None => ([0.0; 4], [0.0; 4], None),
+                        (Some(_), _) => ([0.016, 0.0, 0.0, 0.0], [0.0; 4], None),
+                        (None, Some(pbr)) if self.modern => ([0.0; 4], [9.0, pbr.emissive_boost, pbr.normal_strength, 0.0], None),
+                        _ => ([0.0; 4], [0.0; 4], None),
                     },
                 };
                 let sparkle = m.surface().map_or(0.0, |sf| sf.sparkle);
@@ -5488,14 +5616,16 @@ impl LevelScene {
                     || (d.is_flame && self.modern)
                     || (d.is_cauldron_legacy && self.modern)
                     || (d.modern_only && !self.modern);
-                let active_material = if self.modern {
+                let active_material = if self.modern && self.updated_models {
+                    d.modern_material.or(d.diamond_material).unwrap_or(d.material)
+                } else if self.modern {
                     d.diamond_material.unwrap_or(d.material)
                 } else {
                     d.material
                 };
                 let active_vertices = if hidden_static {
                     0..0
-                } else if self.modern {
+                } else if self.modern && self.updated_models {
                     d.modern_vertices.clone().unwrap_or_else(|| d.vertices.clone())
                 } else {
                     d.vertices.clone()
@@ -5968,6 +6098,11 @@ impl LevelScene {
             .unwrap_or(eye)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_characters_mut(&mut self) -> &mut Vec<CharacterRuntime> {
+        &mut self.characters
+    }
+
     pub fn character_count(&self) -> usize {
         self.data.characters.count()
     }
@@ -6281,6 +6416,7 @@ impl LevelScene {
             eye,
             up,
             self.modern,
+            self.updated_models,
             self.rayman_wetness,
             has_liquid_glass.then_some(&slosh_map),
             visibility,
@@ -6344,6 +6480,7 @@ impl LevelScene {
                     eye,
                     up,
                     self.modern,
+                    self.updated_models,
                     0.0,
                     None,
                     visibility,
@@ -6761,6 +6898,11 @@ impl LevelScene {
         self.modern
     }
 
+    #[allow(dead_code)]
+    pub fn updated_models(&self) -> bool {
+        self.updated_models
+    }
+
     /// Switches modern materials on or off.
     pub fn set_modern(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, on: bool) {
         if self.modern != on {
@@ -6770,6 +6912,36 @@ impl LevelScene {
                 m.seen = u32::MAX;
             }
             self.update_movers(queue);
+        }
+    }
+
+    /// Switches redesigned built-in and custom `.obj` models on or off live.
+    pub fn set_updated_models(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, on: bool) {
+        if self.updated_models != on {
+            self.updated_models = on;
+            self.rebuild_materials(device, queue, renderer);
+            for m in &mut self.movers {
+                m.seen = u32::MAX;
+            }
+            self.update_movers(queue);
+        }
+    }
+
+    /// Showcase metadata for the Dev Model Showcase Playground (empty in normal levels).
+    pub fn dev_showcase(&self) -> &[super::dev_playground::DevShowcaseItem] {
+        &self.data.dev_showcase
+    }
+
+    /// Smoothly rotates showcase character pedestals around their centers when Turntable Spin is enabled.
+    pub fn set_dev_turntable_yaw(&mut self, yaw: f32) {
+        for item in &self.data.dev_showcase {
+            let Some(rt_idx) = item.runtime_index else { continue };
+            let Some(rt) = self.characters.get_mut(rt_idx) else { continue };
+            let xform = Mat4::from_translation(item.pivot)
+                * Mat4::from_rotation_z(yaw)
+                * Mat4::from_translation(-item.pivot)
+                * item.base_transform;
+            rt.set_transform_only(xform);
         }
     }
 
@@ -8914,6 +9086,7 @@ mod tests {
             &rt,
             boss_eye,
             Vec3::Z,
+            true,
             true,
             0.0,
             None,

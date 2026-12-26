@@ -291,6 +291,12 @@ pub struct LevelView {
     /// Teensie Highway skip prompt shown every 10 wipeouts (offering full score skip or 10 more tries).
     sk8_skip_prompt: bool,
     sk8_skip_focus: usize,
+    /// Dev Model Showcase Playground inspector state.
+    dev_selected_bay: usize,
+    dev_turntable: bool,
+    dev_turntable_angle: f32,
+    dev_show_labels: bool,
+    dev_animate: bool,
 }
 
 impl LevelView {
@@ -394,6 +400,11 @@ impl LevelView {
             active_video: None,
             sk8_skip_prompt: false,
             sk8_skip_focus: 0,
+            dev_selected_bay: 0,
+            dev_turntable: false,
+            dev_turntable_angle: 0.0,
+            dev_show_labels: true,
+            dev_animate: false,
         }
     }
 
@@ -993,13 +1004,22 @@ impl LevelView {
                 }
             }
             scene.set_modern(device, queue, renderer, display.effective_modern());
+            scene.set_updated_models(device, queue, renderer, display.effective_updated_models());
             scene.set_shadows(display.effective_character_shadows());
             scene.set_lights(queue, display.effective_dynamic_lights(), display.effective_light_shadow_slots());
             scene.set_character_ai(display.character_ai);
+            let is_dev_playground = self.name.eq_ignore_ascii_case(crate::render::dev_playground::DEV_PLAYGROUND_LEVEL);
+            if is_dev_playground {
+                if self.dev_turntable && !self.paused && !self.photo.active {
+                    self.dev_turntable_angle = (self.dev_turntable_angle + dt * 0.65) % std::f32::consts::TAU;
+                    scene.set_dev_turntable_yaw(self.dev_turntable_angle);
+                }
+            }
             let sim_dt = if self.paused
                 || self.sk8_skip_prompt
                 || self.active_video.is_some()
                 || (self.photo.active && self.photo.frozen)
+                || (is_dev_playground && !self.dev_animate)
             {
                 0.0
             } else {
@@ -1191,9 +1211,16 @@ impl LevelView {
                 Ok(Ok(loaded)) => {
                     let mut scene = LevelScene::upload(device, queue, renderer, loaded.data);
                     scene.set_modern(device, queue, renderer, display.effective_modern());
+            scene.set_updated_models(device, queue, renderer, display.effective_updated_models());
                     scene.set_shadows(display.effective_character_shadows());
                     scene.set_lights(queue, display.effective_dynamic_lights(), display.effective_light_shadow_slots());
                     scene.set_character_ai(display.character_ai);
+            if self.name.eq_ignore_ascii_case(crate::render::dev_playground::DEV_PLAYGROUND_LEVEL) {
+                if self.dev_turntable && !self.paused && !self.photo.active {
+                    self.dev_turntable_angle = (self.dev_turntable_angle + dt * 0.65) % std::f32::consts::TAU;
+                    scene.set_dev_turntable_yaw(self.dev_turntable_angle);
+                }
+            }
                     if let (Some(save), Some(world)) = (self.initial_save.take(), scene.world_mut()) {
                         world.load_save(save);
                         world.game_flow.revisit_env = self.session.revisit_env();
@@ -1305,6 +1332,7 @@ impl LevelView {
         self.ambient_ripples = display.ambient_ripples;
         let State::Ready(scene) = &mut self.state else { return };
         scene.set_modern(device, queue, renderer, display.effective_modern());
+            scene.set_updated_models(device, queue, renderer, display.effective_updated_models());
         scene.set_shadows(display.effective_character_shadows());
         scene.set_lights(queue, display.effective_dynamic_lights(), display.effective_light_shadow_slots());
         scene.set_character_ai(display.character_ai);
@@ -1671,11 +1699,24 @@ impl LevelView {
         }
 
         // overlay
+        let is_dev_playground = self.name.eq_ignore_ascii_case(crate::render::dev_playground::DEV_PLAYGROUND_LEVEL);
         let pad_kind = pad.kind;
         let pad = 18.0;
         let title = match &self.state {
-            State::Loading(_) => format!("Loading {}…", self.name),
-            State::Ready(_) => self.name.clone(),
+            State::Loading(_) => {
+                if is_dev_playground {
+                    "Loading Dev Model Showcase Playground…".to_owned()
+                } else {
+                    format!("Loading {}…", self.name)
+                }
+            }
+            State::Ready(_) => {
+                if is_dev_playground {
+                    "Dev Model Showcase Playground".to_owned()
+                } else {
+                    self.name.clone()
+                }
+            }
             State::Failed(_) => format!("{} could not be loaded", self.name),
         };
         let mut lines = Vec::new();
@@ -1738,7 +1779,9 @@ impl LevelView {
         let mut top = vec![(painter.layout_no_wrap(title, display(30.0), MIST), 4.0)];
         top.extend(lines.into_iter().map(|l| (painter.layout_no_wrap(l, body(14.0), LILAC), 2.0)));
         panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 8.0), top);
-        let hint = if self.using_gamepad {
+        let hint = if is_dev_playground {
+            "Drag to look · WASD move · E/Q up/down · [ / ] prev/next model · M updated models · F1 classic · T spin · F2 photo · Esc back"
+        } else if self.using_gamepad {
             let ps = pad_kind == ControllerKind::PlayStation;
             if ps {
                 "Free Camera · L-Stick move · R-Stick look · R1/L1 up/down · Square fast · D-Pad ↑↓ speed · D-Pad ← play Rayman · D-Pad → graphics · Create photo · Options back"
@@ -1751,6 +1794,11 @@ impl LevelView {
         let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
         let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
         panel(at, vec![(hint, 0.0)]);
+        if is_dev_playground {
+            if self.draw_dev_playground_hud(ui, &painter, screen, settings) {
+                settings_changed = true;
+            }
+        }
         self.draw_graphics_toast(&painter, screen);
         self.draw_quicksave_toast(&painter, screen);
         if !self.pending_hud_images.is_empty() {
@@ -1775,6 +1823,269 @@ impl LevelView {
             }
         }
         (self.pending_action.take().or(action), settings_changed)
+    }
+
+    /// Draws the interactive Model Showcase Inspector HUD and floating pedestal
+    /// labels inside the BeamNG-style Dev Test Map. Returns `true` if settings changed.
+    fn draw_dev_playground_hud(
+        &mut self,
+        ui: &mut egui::Ui,
+        painter: &egui::Painter,
+        screen: egui::Rect,
+        settings: &mut Settings,
+    ) -> bool {
+        use crate::render::dev_playground::{ShowcaseCategory, UpgradeStatus};
+
+        let mut settings_changed = false;
+        let items: Vec<crate::render::dev_playground::DevShowcaseItem> = match &self.state {
+            State::Ready(scene) => scene.dev_showcase().to_vec(),
+            _ => return false,
+        };
+        if items.is_empty() {
+            return false;
+        }
+
+        // Hotkeys: M = toggle Updated Models, T = toggle turntable spin, [ / ] = jump bay
+        let (key_m, key_t, key_prev, key_next) = ui.input(|i| {
+            (
+                i.key_pressed(Key::M),
+                i.key_pressed(Key::T),
+                i.key_pressed(Key::OpenBracket) || i.key_pressed(Key::PageUp),
+                i.key_pressed(Key::CloseBracket) || i.key_pressed(Key::PageDown),
+            )
+        });
+        if key_m {
+            settings.display.updated_models = !settings.display.updated_models;
+            if settings.display.classic_graphics && settings.display.updated_models {
+                settings.display.classic_graphics = false;
+            }
+            settings_changed = true;
+        }
+        if key_t {
+            self.dev_turntable = !self.dev_turntable;
+        }
+
+        let mut jump_to: Option<usize> = None;
+        if key_prev {
+            jump_to = Some((self.dev_selected_bay + items.len() - 1) % items.len());
+        } else if key_next {
+            jump_to = Some((self.dev_selected_bay + 1) % items.len());
+        }
+
+        // Automatically track whichever pedestal the camera is currently closest to
+        if jump_to.is_none() {
+            let cam_x = self.camera.position.x;
+            if let Some((idx, _)) = items
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| (a.pad_center.x - cam_x).abs().total_cmp(&(b.pad_center.x - cam_x).abs()))
+            {
+                self.dev_selected_bay = idx;
+            }
+        }
+
+        // Floating projected screen-space bay labels above nearby pedestals
+        if self.dev_show_labels {
+            let aspect = screen.width() / screen.height().max(1.0);
+            let vp = self.camera.view_proj(aspect);
+            for (idx, item) in items.iter().enumerate() {
+                let d2 = self.camera.position.distance_squared(item.focus);
+                if d2 > 28.0 * 28.0 {
+                    continue;
+                }
+                let world_pt = Vec3::new(item.pad_center.x, 0.0, (item.top_z + 0.32).max(1.25));
+                let clip = vp * world_pt.extend(1.0);
+                if clip.w <= 0.1 {
+                    continue;
+                }
+                let ndc = clip.truncate() / clip.w;
+                if ndc.x.abs() > 1.05 || ndc.y.abs() > 1.05 || ndc.z < 0.0 || ndc.z > 1.0 {
+                    continue;
+                }
+                let sx = screen.min.x + (ndc.x * 0.5 + 0.5) * screen.width();
+                let sy = screen.min.y + (0.5 - ndc.y * 0.5) * screen.height();
+                let dot_col = match item.status {
+                    UpgradeStatus::BuiltIn => EMERALD,
+                    UpgradeStatus::CustomObj => egui::Color32::from_rgb(92, 220, 255),
+                    UpgradeStatus::Original2003 => ACCENT,
+                };
+                let label = format!("#{:02} {}", item.bay, item.title);
+                let galley = painter.layout_no_wrap(label, semibold(12.5), MIST);
+                let pill_w = galley.size().x + 24.0;
+                let pill_h = galley.size().y + 8.0;
+                let pill = egui::Rect::from_center_size(egui::pos2(sx, sy), egui::vec2(pill_w, pill_h));
+                let active = idx == self.dev_selected_bay;
+                painter.rect_filled(pill, 6.0, NIGHT.gamma_multiply(if active { 0.88 } else { 0.68 }));
+                painter.rect_stroke(
+                    pill,
+                    6.0,
+                    egui::Stroke::new(if active { 1.5 } else { 1.0 }, if active { dot_col } else { DUSK_HI }),
+                    egui::StrokeKind::Inside,
+                );
+                painter.circle_filled(egui::pos2(pill.min.x + 9.0, pill.center().y), 3.8, dot_col);
+                painter.galley(egui::pos2(pill.min.x + 17.0, pill.min.y + 4.0), galley, MIST);
+            }
+        }
+
+        // Sleek top-center Interactive Model Inspector Card (cleanly over the open studio sky,
+        // keeping the entire BeamNG floor measurement grid and bottom hint strip 100% unobstructed!)
+        let active_idx = self.dev_selected_bay.min(items.len() - 1);
+        let item = &items[active_idx];
+        let card_w = (screen.width() - 620.0).clamp(560.0, 1080.0);
+        let card_h = 128.0;
+        let card_rect = egui::Rect::from_min_size(
+            egui::pos2(screen.center().x - card_w * 0.5, screen.min.y + 18.0),
+            egui::vec2(card_w, card_h),
+        );
+        let mut reset_spin = false;
+        let mut reset_cam = false;
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+            egui::Frame::NONE
+                .fill(NIGHT.gamma_multiply(0.86))
+                .stroke(egui::Stroke::new(1.2, DUSK_HI))
+                .corner_radius(12.0)
+                .inner_margin(egui::Margin::symmetric(16, 10))
+                .show(ui, |ui| {
+                    ui.set_width(card_w - 32.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("#{:02} / {:02}  {}", item.bay, items.len(), item.title))
+                                .font(semibold(17.0))
+                                .color(MIST),
+                        );
+                        let (badge_col, badge_txt) = match item.status {
+                            UpgradeStatus::BuiltIn => (EMERALD, item.status.label()),
+                            UpgradeStatus::CustomObj => (egui::Color32::from_rgb(92, 220, 255), item.status.label()),
+                            UpgradeStatus::Original2003 => (ACCENT, item.status.label()),
+                        };
+                        egui::Frame::NONE
+                            .fill(badge_col.gamma_multiply(0.18))
+                            .stroke(egui::Stroke::new(1.0, badge_col.gamma_multiply(0.7)))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(badge_txt).font(semibold(11.5)).color(badge_col));
+                            });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:.2}×{:.2}×{:.2} m",
+                                    item.size.x, item.size.y, item.size.z
+                                ))
+                                .font(semibold(12.5))
+                                .color(LILAC),
+                            );
+                        });
+                    });
+                    let hash_txt = if item.content_hash != 0 {
+                        format!(" · hash {:08x}", item.content_hash)
+                    } else {
+                        String::new()
+                    };
+                    let tris_txt = if item.modern_tris != item.orig_tris {
+                        format!("{} → {} tris", group_digits(item.orig_tris), group_digits(item.modern_tris))
+                    } else {
+                        format!("{} tris", group_digits(item.orig_tris))
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {} ({}){} · {} · {}",
+                            item.subtitle, item.internal_name, item.donor_level, hash_txt, tris_txt, item.usage_note
+                        ))
+                        .font(body(12.5))
+                        .color(LILAC),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("← Prev [").clicked() {
+                            jump_to = Some((active_idx + items.len() - 1) % items.len());
+                        }
+                        if ui.button("Next ] →").clicked() {
+                            jump_to = Some((active_idx + 1) % items.len());
+                        }
+                        ui.separator();
+                        for cat in [ShowcaseCategory::Upgraded, ShowcaseCategory::Props, ShowcaseCategory::Characters] {
+                            if let Some(first_idx) = items.iter().position(|x| x.category == cat) {
+                                let active_cat = item.category == cat;
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(cat.label())
+                                        .font(semibold(12.0))
+                                        .color(if active_cat { NIGHT } else { MIST }),
+                                )
+                                .fill(if active_cat { ACCENT } else { DUSK });
+                                if ui.add(btn).clicked() {
+                                    jump_to = Some(first_idx);
+                                }
+                            }
+                        }
+                        ui.separator();
+                        let um_on = settings.display.effective_updated_models();
+                        let um_btn = egui::Button::new(
+                            egui::RichText::new(if um_on { "Updated Models: ON (M)" } else { "Updated Models: OFF (M)" })
+                                .font(semibold(12.0))
+                                .color(if um_on { NIGHT } else { MIST }),
+                        )
+                        .fill(if um_on { EMERALD } else { DUSK });
+                        if ui.add(um_btn).clicked() {
+                            settings.display.updated_models = !settings.display.updated_models;
+                            if settings.display.classic_graphics && settings.display.updated_models {
+                                settings.display.classic_graphics = false;
+                            }
+                            settings_changed = true;
+                        }
+                        let cl_on = settings.display.classic_graphics;
+                        let cl_btn = egui::Button::new(
+                            egui::RichText::new(if cl_on { "Classic 2003 (F1)" } else { "Remastered (F1)" })
+                                .font(semibold(12.0))
+                                .color(if cl_on { NIGHT } else { MIST }),
+                        )
+                        .fill(if cl_on { ACCENT } else { DUSK });
+                        if ui.add(cl_btn).clicked() {
+                            settings.display.classic_graphics = !settings.display.classic_graphics;
+                            self.graphics_toast = Some((settings.display.classic_graphics, Instant::now()));
+                            settings_changed = true;
+                        }
+                        let spin_btn = egui::Button::new(
+                            egui::RichText::new(if self.dev_turntable { "Spin: ON (T)" } else { "Spin (T)" })
+                                .font(semibold(12.0))
+                                .color(if self.dev_turntable { NIGHT } else { MIST }),
+                        )
+                        .fill(if self.dev_turntable { ACCENT } else { DUSK });
+                        if ui.add(spin_btn).clicked() {
+                            self.dev_turntable = !self.dev_turntable;
+                        }
+                        if self.dev_turntable_angle.abs() > 0.01 && ui.button("0°").clicked() {
+                            reset_spin = true;
+                        }
+                        if ui.button(if self.dev_animate { "Anim: ON" } else { "Anim: OFF" }).clicked() {
+                            self.dev_animate = !self.dev_animate;
+                        }
+                        if ui.button(if self.dev_show_labels { "Labels: ON" } else { "Labels: OFF" }).clicked() {
+                            self.dev_show_labels = !self.dev_show_labels;
+                        }
+                        if ui.button("Frame").clicked() {
+                            reset_cam = true;
+                        }
+                    });
+                });
+        });
+
+        if reset_spin {
+            self.dev_turntable = false;
+            self.dev_turntable_angle = 0.0;
+            if let State::Ready(scene) = &mut self.state {
+                scene.set_dev_turntable_yaw(0.0);
+            }
+        }
+        let target_bay = jump_to.or(reset_cam.then_some(active_idx));
+        if let Some(idx) = target_bay {
+            self.dev_selected_bay = idx;
+            let tgt = &items[idx];
+            let dir = (tgt.focus - tgt.inspect_eye).normalize_or(Vec3::Y);
+            self.camera = FlyCamera::new(tgt.inspect_eye, dir.y.atan2(dir.x), dir.z.clamp(-0.99, 0.99).asin());
+        }
+        settings_changed
     }
 
     /// A frame of playing: the keys go to the game, the camera follows Rayman.
@@ -3212,6 +3523,14 @@ impl LevelView {
 
                                             let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
                                             if f.toggled() {
+                                                settings.display.updated_models = !settings.display.updated_models;
+                                            }
+                                            pause_setting_row(ui, row_w, "Updated models", "Redesigned 3D props, powerups, gems & custom .obj overrides.", f, |ui| {
+                                                toggle(ui, &mut settings.display.updated_models);
+                                            });
+
+                                            let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
+                                            if f.toggled() {
                                                 settings.display.character_shadows = !settings.display.character_shadows;
                                             }
                                             pause_setting_row(ui, row_w, "Character shadows", "Soft dynamic shadows cast by characters.", f, |ui| {
@@ -4017,8 +4336,6 @@ pub(crate) fn load(
     assets: &Assets,
     language: Language,
 ) -> Result<(LevelSceneData, HashMap<r3_data::level::memory::Ptr, crate::hud::HudSpriteImage>, FlyCamera, Option<(SoundBank, AudioArchives)>), String> {
-    let level = Level::load(dir, name).map_err(|e| e.to_string())?;
-    let geo = StaticGeometry::read(&level).map_err(|e| e.to_string())?;
     let index = texture_index(archives);
     let mut resolve = |path: &str| match index.get(path) {
         Some(&(a, e)) => {
@@ -4035,6 +4352,12 @@ pub(crate) fn load(
     };
     let modern = ModernMaterials::load(&assets.rework.materials_file());
     let mesh_rework = crate::rework_mesh::MeshReworkIndex::scan(&assets.rework.meshes_dir());
+    if name.eq_ignore_ascii_case(crate::render::dev_playground::DEV_PLAYGROUND_LEVEL) {
+        let (data, camera) = crate::render::dev_playground::build_dev_playground(dir, &modern, &mesh_rework, &mut resolve)?;
+        return Ok((data, HashMap::new(), camera, None));
+    }
+    let level = Level::load(dir, name).map_err(|e| e.to_string())?;
+    let geo = StaticGeometry::read(&level).map_err(|e| e.to_string())?;
     if !mesh_rework.is_empty() {
         log::info!("{}: loaded {} reworked mesh override(s) from {}", level.name, mesh_rework.len(), assets.rework.meshes_dir().display());
     }

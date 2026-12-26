@@ -1,0 +1,146 @@
+# Rayman 3: Remaster Havoc — High-Fidelity Shock Rocket (Sculta-Pipe, Performance-Baked)
+# Coordinate system: Z-up, nose pointing -Y (y=-0.57), exhaust tail at +Y (y=+0.39),
+# centerline at (0, y, +0.027), matching CPA `ALW_Poing` `obj[4]` (`Anim 180` flight pose).
+#
+# Architecture: Ultra-lean, watertight silhouette mesh (~1,850 triangles across 8 clean parts)
+# paired with a 1024x1024 baked PBR Albedo+Emissive & Tangent-Space Normal+Metallic+Roughness
+# atlas (`crates/remaster-havoc/src/render/rocket.rs`), rendered in ONE single opaque draw call!
+#
+# Macro 3D silhouette geometry stays in Sculta:
+#   - Smooth aero-turned fuselage with raised nose seeker cap & true concave rear exhaust bell
+#   - Recessed rear afterburner plug cone + 6 radial flameholder stator struts
+#   - 3 swept airfoil pylons & 3 streamlined booster pods with recessed concave micro-nozzles
+# Micro mechanical detail is baked into the 1024x1024 PBR + normal map material:
+#   - 12 domed collar rivets, 18 pod micro-rivets, machined panel seams & brushed metal grain
+#   - 3 recessed cyan-beveled armored viewport intakes with 6 angled dark louver slats
+#   - 6 alternating cobalt/steel tail segments, 12 overlapping jet-engine nozzle petals
+#   - Glowing cyan nose seeker reticle, pylon leading-edge steel spars & blazing HDR cores
+
+smooth(45)
+
+cz = 0.027
+hull_segs = 26
+pod_segs = 18
+
+# ==============================================================================
+# 1. CENTRAL FUSELAGE (bone 0)
+# ==============================================================================
+
+# Single continuous watertight aero-turned hull from nose impact cap (-0.572) through
+# cobalt dome, steel collar, orange fuselage, tail collar, exhaust bell lip (+0.392),
+# and deep recessed concave afterburner chamber (+0.304).
+b0_hull = revolve([
+    (0.000, -0.572),
+    (0.046, -0.570),
+    (0.068, -0.562),
+    (0.072, -0.553),
+    (0.125, -0.539),
+    (0.192, -0.509),
+    (0.248, -0.466),
+    (0.288, -0.414),
+    (0.306, -0.376),
+    (0.324, -0.312),
+    (0.334, -0.240),
+    (0.333, -0.145),
+    (0.319, -0.040),
+    (0.299,  0.072),
+    (0.276,  0.180),
+    (0.252,  0.278),
+    (0.236,  0.330),
+    (0.214,  0.342),
+    (0.208,  0.384),
+    (0.196,  0.392),
+    (0.178,  0.391),
+    (0.164,  0.376),
+    (0.136,  0.316),
+    (0.124,  0.304),
+    (0.000,  0.304)
+], segs=hull_segs) | rot(-90, 0, 0) | move(0, 0, cz)
+  | mat("mat_rocket_pbr", color=(0.95, 0.48, 0.14), metallic=0.35, roughness=0.22)
+  | group("b0_fuselage")
+
+# Recessed rear afterburner central plug cone + 6 radial flameholder stator struts
+# (real 3D parallax depth inside the exhaust throat that the player views from behind)
+_plug_cone = revolve([
+    (0.000, 0.308),
+    (0.056, 0.308),
+    (0.051, 0.346),
+    (0.030, 0.368),
+    (0.000, 0.378)
+], segs=14) | rot(-90, 0, 0)
+
+_stator = box(0.011, 0.032, 0.120) | move(0, 0.336, 0.094)
+_stators = union([
+    _stator | rot(0, i * 60, 0)
+    for i in range(6)
+])
+
+b0_plug = (_plug_cone | add(_stators)) | move(0, 0, cz)
+  | intent("seated")
+  | mat("mat_rocket_pbr", color=(0.42, 0.46, 0.54), metallic=0.85, roughness=0.26)
+  | group("b0_fuselage")
+
+
+# ==============================================================================
+# 2. THREE RADIAL BOOSTER PODS & SWEPT PYLONS (bones 1, 2, 3)
+# ==============================================================================
+
+pod_r = 0.496
+
+# Single continuous watertight booster pod: streamlined nose tip -> orange nose dome ->
+# gunmetal housing with subtle cooling ridge -> concave recessed micro-nozzle bell & core
+_pod = revolve([
+    (0.000, -0.164),
+    (0.028, -0.161),
+    (0.036, -0.153),
+    (0.072, -0.134),
+    (0.095, -0.098),
+    (0.103, -0.048),
+    (0.102,  0.022),
+    (0.098,  0.115),
+    (0.105,  0.128),
+    (0.105,  0.144),
+    (0.094,  0.156),
+    (0.083,  0.258),
+    (0.078,  0.308),
+    (0.068,  0.315),
+    (0.057,  0.311),
+    (0.046,  0.274),
+    (0.000,  0.284)
+], segs=pod_segs) | rot(-90, 0, 0) | rot(3.5, 0, 0) | move(0, 0, pod_r)
+
+# Clean low-poly swept airfoil pylon blade (embedded securely into hull & pod)
+_pylon_2d = [
+    (-0.112, 0.252),
+    ( 0.160, 0.252),
+    ( 0.150, 0.452),
+    (-0.042, 0.452)
+]
+_pylon = extrude2d(_pylon_2d, -0.024, 0.024, plane="yz") | bevel("all", 0.004, segs=1)
+
+# --- Bone 3: Top Booster Pod (0 deg) ---
+b3_pod = _pod | move(0, 0, cz)
+  | mat("mat_rocket_pbr", color=(0.72, 0.56, 0.44), metallic=0.55, roughness=0.24)
+  | group("b3_pod_top")
+b3_pylon = _pylon | move(0, 0, cz)
+  | intent("seated")
+  | mat("mat_rocket_pbr", color=(0.18, 0.44, 0.94), metallic=0.72, roughness=0.22)
+  | group("b3_pod_top")
+
+# --- Bone 1: Bottom-Right Booster Pod (+122 deg) ---
+b1_pod = _pod | rot(0, 122, 0) | move(0, 0, cz)
+  | mat("mat_rocket_pbr", color=(0.72, 0.56, 0.44), metallic=0.55, roughness=0.24)
+  | group("b1_pod_br")
+b1_pylon = _pylon | rot(0, 122, 0) | move(0, 0, cz)
+  | intent("seated")
+  | mat("mat_rocket_pbr", color=(0.18, 0.44, 0.94), metallic=0.72, roughness=0.22)
+  | group("b1_pod_br")
+
+# --- Bone 2: Bottom-Left Booster Pod (-122 deg) ---
+b2_pod = _pod | rot(0, -122, 0) | move(0, 0, cz)
+  | mat("mat_rocket_pbr", color=(0.72, 0.56, 0.44), metallic=0.55, roughness=0.24)
+  | group("b2_pod_bl")
+b2_pylon = _pylon | rot(0, -122, 0) | move(0, 0, cz)
+  | intent("seated")
+  | mat("mat_rocket_pbr", color=(0.18, 0.44, 0.94), metallic=0.72, roughness=0.22)
+  | group("b2_pod_bl")

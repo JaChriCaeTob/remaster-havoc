@@ -2,6 +2,24 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.4.0] — 2026-12-26 — Reworked 3D PBR Models, MaterialCraft Weathering & Dev Playground
+
+### Added
+- **Optional Reworked 3D PBR Models (`Updated Models` / hotkey `M`)** — First wave of single-draw-call Sculta + MaterialCraft PBR models, cleanly toggleable back to authentic 2003 meshes at any time:
+  - **Shock Rocket (Flying & 6-Part Cutscene)** — Aero-turned fuselage, 4-bone flight rigging, 6-part Rayman pickup transformation clamshells, baked 3D normal-mapped rivets, recessed glowing cyan louver intake vents, concentric HDR afterburner core, and MaterialCraft battle scratches & seam rust on metal parts.
+  - **Laser-Washing Powder Conserve Cans (All 5 Colors + Open-Lid)** — Authentic flared-skirt conserve tin silhouette with stamped concentric corrugated lids, condensation droplets, glowing interior powder vortex, stitched-grin face medallions, and MaterialCraft tinplate scratches & groove rust.
+  - **Hoodlum Factory Roundflask Shipping Crate (`factory/box.gf`)** — Mortised oak corner posts & rails, 8 forged dark-iron 3-way corner reinforcement brackets with carriage bolts, smoothly worn board edges, solid floorboards, and 44 densely packed 3D wicker-wrapped plum-juice flasks with cork stoppers.
+- **Dev Playground Model Showcase & Dedicated Dev Menu** — New **Dev** section in the Main Menu and Pause Settings housing the Texture/Mesh Rework Studio, Custom Fonts, and a BeamNG-style metric inspection arena lining up 24+ recurring Rayman 3 models in numbered bays.
+
+### Improved
+- **MaterialCraft PBR Authoring Pipeline** — Authored dedicated MaterialCraft PBR graphs (`crate_wood`, `crate_wicker`, `crate_cork`, `crate_glass`, `metal_weathered`) with proper 16-bit channel extraction and aspect-correct UV projection for crisp micro-detail at high performance.
+- **Static `PbrCharacter` Shading** — Extended static level geometry to support full tangent-space normal + metallic/roughness PBR shading matching character models.
+
+### Fixed
+- **Heart of the World (`menu_00`) DJ Beat Sync** — Matched `MENU_00.HXC` RIFF `cue ` beat intervals and normalized `Mic_mDJ`'s 8-beat bar seed so dancing Teensies & Turtles stay in sync with the music.
+
+---
+
 ## [1.3.1] — 2026-12-23 — Stat Popups, Volumetric Sanctuary FX & Collision Fixes
 
 ### Added

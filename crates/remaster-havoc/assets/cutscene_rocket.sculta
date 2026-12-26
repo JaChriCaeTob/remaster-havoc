@@ -1,0 +1,178 @@
+# Rayman 3: Remaster Havoc — First-Pickup Cutscene Shock Rocket Assembly (Sculta-Pipe)
+# Reconstructs the 6 rigid articulated pieces (`Rayman` / `Ray_Cine` slots 133..=138,
+# `fix:0x0e9a0c..0x0edbf4`, `anim=128` frames 0..95) that fly in and clamp shut around
+# Rayman's fist into the exact silhouette of our flying Shock Rocket (`shock_rocket.sculta`).
+#
+# All 6 pieces are authored here in their EXACT assembled rocket coordinates (`cz = 0.0`,
+# nose at y = -0.572, rear nozzle at y = +0.392), matching `shock_rocket.sculta` bit-for-bit,
+# except `s138_pod` which is authored directly in `slot 138`'s canonical local pod frame
+# (instanced 3x by Rayman's animation on channels 107, 108, 109).
+#
+# `rocket.rs` maps all 6 parts onto the EXACT same cached 1024x1024 Shock Rocket PBR atlas
+# (zero extra texture memory!) and shifts each piece into its exact CPA channel local frame.
+
+smooth(45)
+
+hull_segs = 26
+pod_segs = 18
+
+# Outer rear fuselage hull profile (y = -0.228 .. +0.392) with concave rear exhaust bell
+_rear_outer = revolve([
+    (0.000, -0.228),
+    (0.334, -0.228),
+    (0.333, -0.145),
+    (0.319, -0.040),
+    (0.299,  0.072),
+    (0.276,  0.180),
+    (0.252,  0.278),
+    (0.236,  0.330),
+    (0.214,  0.342),
+    (0.208,  0.384),
+    (0.196,  0.392),
+    (0.178,  0.391),
+    (0.164,  0.376),
+    (0.136,  0.316),
+    (0.124,  0.304),
+    (0.000,  0.304)
+], segs=hull_segs) | rot(-90, 0, 0)
+
+# Hollow interior core subtracted from rear fuselage so the clamshells have real thick
+# machined armor walls (~0.045m) visible when flying wide open at anim=128 frames 0..30!
+_rear_cavity = revolve([
+    (0.000, -0.245),
+    (0.288, -0.245),
+    (0.285, -0.140),
+    (0.272, -0.040),
+    (0.254,  0.072),
+    (0.232,  0.180),
+    (0.208,  0.272),
+    (0.165,  0.286),
+    (0.000,  0.286)
+], segs=hull_segs) | rot(-90, 0, 0)
+
+_rear_shell = _rear_outer | cut(_rear_cavity)
+
+# Clean horizontal split cutters at z = 0.0 (with tiny 0.002m seam clearance so closed
+# clamshells meet crisply without Z-fighting!)
+_cut_upper = box(1.2, 1.4, 0.8) | move(0, 0.05, 0.401)
+_cut_lower = box(1.2, 1.4, 0.8) | move(0, 0.05, -0.401)
+
+# 1. Slot 133 (fix:0x0e9a0c): Lower clamshell half of orange hull + tail collar + lower nozzle
+s133_lower = _rear_shell | cut(_cut_upper)
+  | mat("mat_rocket_pbr", color=(0.95, 0.48, 0.14), metallic=0.35, roughness=0.22)
+  | group("cutscene_rocket")
+
+# 2. Slot 134 (fix:0x0ea78c): Upper clamshell half + rear exhaust plug cone & stator struts
+_plug_cone = revolve([
+    (0.000, 0.308),
+    (0.056, 0.308),
+    (0.051, 0.346),
+    (0.030, 0.368),
+    (0.000, 0.378)
+], segs=14) | rot(-90, 0, 0)
+_stator = box(0.011, 0.030, 0.120) | move(0, 0.336, 0.094)
+_stators = union([_stator | rot(0, i * 60, 0) for i in range(6)])
+_rear_upper = _rear_shell | cut(_cut_lower)
+s134_upper = _rear_upper | add(_plug_cone) | add(_stators)
+  | mat("mat_rocket_pbr", color=(0.95, 0.48, 0.14), metallic=0.35, roughness=0.22)
+  | group("cutscene_rocket")
+
+# 3. Slot 135 (fix:0x0eb36c): Central vertical hydraulic telescopic core column inside the open rocket
+#    Authored directly in slot 135's local coordinates (z in [-0.165..+0.228], r <= 0.10).
+s135_core = revolve([
+    (0.000, -0.165),
+    (0.072, -0.165),
+    (0.078, -0.142),
+    (0.056, -0.130),
+    (0.056, -0.048),
+    (0.092, -0.038),
+    (0.096,  0.000),
+    (0.092,  0.038),
+    (0.058,  0.050),
+    (0.058,  0.145),
+    (0.088,  0.162),
+    (0.088,  0.214),
+    (0.068,  0.228),
+    (0.000,  0.228)
+], segs=18)
+  | mat("mat_rocket_pbr", color=(0.56, 0.64, 0.74), metallic=0.88, roughness=0.22)
+  | group("cutscene_rocket")
+
+# 4 & 5. Slots 136 & 137 (fix:0x0ebeb4 / fix:0x0ecd54): Left & Right hinged warhead nose
+#        clamshells (steel riveted collar + cobalt warhead dome + glowing cyan nose seeker cap),
+#        hollowed with thick machined armor walls for the butterfly swing-shut animation!
+_front_outer = revolve([
+    (0.000, -0.572),
+    (0.046, -0.570),
+    (0.068, -0.562),
+    (0.072, -0.553),
+    (0.125, -0.539),
+    (0.192, -0.509),
+    (0.248, -0.466),
+    (0.288, -0.414),
+    (0.306, -0.376),
+    (0.324, -0.312),
+    (0.334, -0.240),
+    (0.334, -0.228),
+    (0.000, -0.228)
+], segs=hull_segs) | rot(-90, 0, 0)
+
+_front_cavity = revolve([
+    (0.000, -0.520),
+    (0.095, -0.504),
+    (0.165, -0.470),
+    (0.220, -0.422),
+    (0.264, -0.360),
+    (0.286, -0.285),
+    (0.290, -0.212),
+    (0.000, -0.212)
+], segs=hull_segs) | rot(-90, 0, 0)
+
+_front_shell = _front_outer | cut(_front_cavity)
+
+_cut_left = box(0.8, 1.0, 1.0) | move(-0.401, -0.40, 0)
+_cut_right = box(0.8, 1.0, 1.0) | move(0.401, -0.40, 0)
+
+# Right warhead half (x_asm >= 0) -> slot 136
+s136_nose_r = _front_shell | cut(_cut_left)
+  | mat("mat_rocket_pbr", color=(0.18, 0.44, 0.94), metallic=0.72, roughness=0.22)
+  | group("cutscene_rocket")
+
+# Left warhead half (x_asm <= 0) -> slot 137
+s137_nose_l = _front_shell | cut(_cut_right)
+  | mat("mat_rocket_pbr", color=(0.18, 0.44, 0.94), metallic=0.72, roughness=0.22)
+  | group("cutscene_rocket")
+
+# 6. Slot 138 (fix:0x0edbf4): Single radial booster pod + swept pylon stub in slot 138's
+#    exact canonical local frame (y in [-0.235..+0.230], z in [-0.020..+0.304]), instanced
+#    3x around the rocket by channels 107, 108, 109 during anim=128!
+_pod138_body = revolve([
+    (0.000, -0.236),
+    (0.028, -0.233),
+    (0.036, -0.225),
+    (0.070, -0.206),
+    (0.092, -0.170),
+    (0.100, -0.120),
+    (0.099, -0.052),
+    (0.095,  0.040),
+    (0.102,  0.052),
+    (0.102,  0.068),
+    (0.091,  0.080),
+    (0.081,  0.178),
+    (0.076,  0.226),
+    (0.066,  0.233),
+    (0.055,  0.229),
+    (0.044,  0.194),
+    (0.000,  0.204)
+], segs=pod_segs) | rot(-90, 0, 0) | move(0, 0, 0.204)
+
+_pod138_pylon = extrude2d([
+    (-0.155, -0.020),
+    ( 0.115, -0.020),
+    ( 0.105,  0.172),
+    (-0.085,  0.172)
+], -0.023, 0.023, plane="yz") | bevel("all", 0.0035, segs=1)
+
+s138_pod = _pod138_body | add(_pod138_pylon)
+  | mat("mat_rocket_pbr", color=(0.72, 0.56, 0.44), metallic=0.60, roughness=0.24)
+  | group("cutscene_rocket")

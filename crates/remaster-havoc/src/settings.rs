@@ -456,6 +456,10 @@ pub struct Display {
     /// Modern looks for the materials listed in `materials.toml` (water, plants and cloth in the wind);
     /// off draws every material as the original did.
     pub modern_materials: bool,
+    /// Use redesigned high-detail 3D models (Shock Rocket, powerup conserve cans,
+    /// faceted gems, and custom `rework/meshes/` overrides) when Remastered graphics
+    /// are active; off keeps the original 2003 meshes with modern lighting/materials.
+    pub updated_models: bool,
     /// Small ripples now and then on modern water, as from insects or drips.
     pub ambient_ripples: bool,
     /// Characters cast shadows on the level.
@@ -710,6 +714,11 @@ impl Display {
         !self.classic_graphics && self.modern_materials
     }
 
+    /// Whether redesigned built-in & custom `.obj` models are active (requires Remastered mode).
+    pub fn effective_updated_models(&self) -> bool {
+        !self.classic_graphics && self.updated_models
+    }
+
     /// Whether real-time character drop shadows are active.
     /// Original 2003 Rayman 3 rendered real-time character shadows (`DynamicShadows`),
     /// while the modern static world/foliage sun cascade stays gated on `effective_modern()`.
@@ -742,6 +751,7 @@ impl Default for Display {
             ui_scale: 1.0,
             classic_graphics: false,
             modern_materials: true,
+            updated_models: true,
             ambient_ripples: true,
             character_shadows: true,
             dynamic_lights: true,
@@ -837,12 +847,14 @@ mod tests {
         let mut d = Display::default();
         assert!(!d.classic_graphics);
         assert!(d.effective_modern());
+        assert!(d.effective_updated_models());
         assert!(d.effective_character_shadows());
         assert!(d.effective_dynamic_lights());
         assert!(d.effective_light_shadow_slots() > 0);
 
         d.classic_graphics = true;
         assert!(!d.effective_modern());
+        assert!(!d.effective_updated_models());
         assert!(d.effective_character_shadows(), "Classic 2003 mode keeps authentic character drop shadows");
         assert!(d.effective_dynamic_lights(), "Classic 2003 mode keeps unshadowed diffuse sector lights");
         assert_eq!(d.effective_light_shadow_slots(), 0, "Classic 2003 mode disables modern point-light shadow cubes");
@@ -850,6 +862,10 @@ mod tests {
         // Switching back restores every configured modern preference intact.
         d.classic_graphics = false;
         assert!(d.effective_modern());
+        assert!(d.effective_updated_models());
+        d.updated_models = false;
+        assert!(d.effective_modern());
+        assert!(!d.effective_updated_models());
         assert!(d.effective_character_shadows());
         assert!(d.effective_dynamic_lights());
         assert_eq!(d.effective_light_shadow_slots(), d.light_shadows.slots());

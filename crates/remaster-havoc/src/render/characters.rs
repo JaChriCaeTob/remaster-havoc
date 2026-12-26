@@ -68,21 +68,21 @@ struct ProceduralModernMesh {
 }
 
 #[derive(Debug, Clone)]
-struct ReworkedCharPart {
-    material: usize,
-    diffuse: [f32; 4],
-    ambient: [f32; 4],
-    unlit_additive: bool,
-    corners: Vec<(u32, [f32; 2])>,
-    is_liquid_glass: bool,
+pub(super) struct ReworkedCharPart {
+    pub(super) material: usize,
+    pub(super) diffuse: [f32; 4],
+    pub(super) ambient: [f32; 4],
+    pub(super) unlit_additive: bool,
+    pub(super) corners: Vec<(u32, [f32; 2])>,
+    pub(super) is_liquid_glass: bool,
 }
 
 #[derive(Debug, Clone)]
-struct ReworkedCharacterMesh {
-    vertices: Vec<Vec3>,
-    normals: Vec<Vec3>,
-    weights: Vec<Vec<(u8, f32)>>,
-    parts: Vec<ReworkedCharPart>,
+pub(super) struct ReworkedCharacterMesh {
+    pub(super) vertices: Vec<Vec3>,
+    pub(super) normals: Vec<Vec3>,
+    pub(super) weights: Vec<Vec<(u8, f32)>>,
+    pub(super) parts: Vec<ReworkedCharPart>,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +117,11 @@ struct CharacterMesh {
     /// Optional external reworked `.obj` mesh loaded from `rework/meshes/`
     /// (with automatic K-NN skin-weight transfer onto the CPA skeleton).
     rework: Option<ReworkedCharacterMesh>,
+    /// True when `rework` came from an external user `.obj` override in `rework/meshes/`
+    /// rather than a built-in remastered model.
+    external_rework: bool,
+    /// Deterministic FNV-1a content hash of the original CPA mesh (`rework_mesh::mesh_content_hash`).
+    content_hash: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -287,6 +292,11 @@ impl CharacterRuntime {
     pub fn at(&self, transform: Mat4) -> CharacterRuntime {
         CharacterRuntime { transform: Some(transform), visible: true, ..self.clone() }
     }
+
+    /// Updates only the world transform of this character (used for Dev Playground turntable spin).
+    pub fn set_transform_only(&mut self, transform: Mat4) {
+        self.transform = Some(transform);
+    }
 }
 
 /// Reusable per-frame scratch buffers for [`CharacterSceneData::pose_into_gpu`]
@@ -320,6 +330,7 @@ struct PoseCacheKey {
     object_table: Option<Ptr>,
     cine_anim_bits: Option<(usize, u16, u32)>,
     modern: bool,
+    updated_models: bool,
     tess_band: u8,
     use_modern_mesh: bool,
 }
@@ -609,9 +620,14 @@ impl CharacterSceneData {
             } else {
                 (Vec::new(), 0)
             };
+            let content_hash = if !parts.is_empty() {
+                crate::rework_mesh::mesh_content_hash(level, mesh, &characters.materials)
+            } else {
+                0
+            };
+            let mut external_rework = false;
             let rework = if !mesh_rework.is_empty() && !parts.is_empty() {
-                let hash = crate::rework_mesh::mesh_content_hash(level, mesh, &characters.materials);
-                match mesh_rework.load(hash) {
+                match mesh_rework.load(content_hash) {
                     Some(Ok(rw)) => {
                         let rw_weights = if bones.is_empty() {
                             Vec::new()
@@ -633,15 +649,20 @@ impl CharacterSceneData {
                                 }
                             })
                             .collect();
-                        (!rw_parts.is_empty()).then_some(ReworkedCharacterMesh {
-                            vertices: rw.vertices,
-                            normals: rw.normals,
-                            weights: rw_weights,
-                            parts: rw_parts,
-                        })
+                        if !rw_parts.is_empty() {
+                            external_rework = true;
+                            Some(ReworkedCharacterMesh {
+                                vertices: rw.vertices,
+                                normals: rw.normals,
+                                weights: rw_weights,
+                                parts: rw_parts,
+                            })
+                        } else {
+                            None
+                        }
                     }
                     Some(Err(err)) => {
-                        log::warn!("rework character mesh {:08x}: {err}", hash);
+                        log::warn!("rework character mesh {:08x}: {err}", content_hash);
                         None
                     }
                     None => None,
@@ -649,6 +670,40 @@ impl CharacterSceneData {
             } else {
                 None
             };
+            let rework = rework.or_else(|| {
+                let first_mat = parts.first().and_then(|p| scene.materials.get(p.material));
+                let is_shock_rocket = first_mat
+                    .and_then(|m| m.layers.first())
+                    .and_then(|l| scene.textures.get(l.texture))
+                    .is_some_and(|t| t.path == "charact/ray_snipe_missile.gf");
+                if is_shock_rocket {
+                    if bones.len() == 4 {
+                        return super::rocket::try_build_shock_rocket_rework(*at, &bones, &characters, scene);
+                    }
+                    if bones.is_empty() {
+                        return super::rocket::try_build_cutscene_rocket_rework(*at, &bones, &characters, scene);
+                    }
+                }
+                let boxpower_layer_idx = first_mat.and_then(|m| {
+                    m.layers.iter().position(|l| {
+                        scene
+                            .textures
+                            .get(l.texture)
+                            .is_some_and(|t| t.path == "charact/boxpower.gf")
+                    })
+                });
+                if let Some(layer_idx) = boxpower_layer_idx {
+                    let uv_map = mesh
+                        .parts
+                        .first()
+                        .and_then(|p| p.material)
+                        .and_then(|mp| characters.materials.get(&mp))
+                        .and_then(|m| m.layers.get(layer_idx))
+                        .map_or(0, |l| l.uv_map as usize);
+                    return super::powerup_can::try_build_powerup_can_rework(*at, mesh, &bones, uv_map, &characters, scene);
+                }
+                None
+            });
             meshes.insert(
                 *at,
                 CharacterMesh {
@@ -665,6 +720,8 @@ impl CharacterSceneData {
                     volumetric_lum,
                     modern_mesh,
                     rework,
+                    external_rework,
+                    content_hash,
                 },
             );
         }
@@ -779,6 +836,159 @@ impl CharacterSceneData {
         self.characters.iter().map(|c| c.node).collect()
     }
 
+    /// Merges a donor `CharacterSceneData` (typically filtered to a few showcase
+    /// models from one level) into `self`, remapping all `Ptr`s with `donor_tag`
+    /// and shifting animation bank indices so multiple donor levels coexist safely
+    /// in the Dev Model Showcase Playground. Returns the new model indices in `self`.
+    pub(crate) fn merge_donor(&mut self, donor_tag: u32, donor: CharacterSceneData) -> Vec<usize> {
+        let tag_bits = (donor_tag & 0x3F) << 26;
+        let remap_ptr = |p: Ptr| Ptr {
+            file: p.file,
+            offset: tag_bits | (p.offset & 0x03FF_FFFF),
+        };
+        let bank_offset = self.banks.len();
+        self.banks.extend(donor.banks);
+        if self.lum_sphere_inner.is_none() {
+            self.lum_sphere_inner = donor.lum_sphere_inner.or_else(|| Some(UnitSphere::icosphere(1)));
+        }
+        for (ptr, mesh) in donor.meshes {
+            self.meshes.insert(remap_ptr(ptr), mesh);
+        }
+        let mut out_indices = Vec::with_capacity(donor.characters.len());
+        for (i, mut ch) in donor.characters.into_iter().enumerate() {
+            let model_idx = self.characters.len();
+            ch.node = model_idx;
+            ch.bank += bank_offset;
+            ch.state = ch.state.map(remap_ptr);
+            let mut new_states = HashMap::with_capacity(ch.states.len());
+            for (k, mut st) in ch.states {
+                st.at = remap_ptr(st.at);
+                st.next = st.next.map(remap_ptr);
+                for tr in &mut st.transitions {
+                    tr.target = remap_ptr(tr.target);
+                    tr.via = remap_ptr(tr.via);
+                }
+                for p in &mut st.prohibited {
+                    *p = remap_ptr(*p);
+                }
+                new_states.insert(remap_ptr(k), st);
+            }
+            ch.states = new_states;
+            for entry in ch.objects.iter_mut().flatten() {
+                entry.mesh = remap_ptr(entry.mesh);
+            }
+            for mt in ch.morph_targets.values_mut() {
+                mt.mesh = remap_ptr(mt.mesh);
+            }
+            let mut new_tables = HashMap::with_capacity(ch.object_tables.len());
+            for (k, mut tbl) in ch.object_tables {
+                for entry in tbl.objects.iter_mut().flatten() {
+                    entry.mesh = remap_ptr(entry.mesh);
+                }
+                for mt in tbl.morph_targets.values_mut() {
+                    mt.mesh = remap_ptr(mt.mesh);
+                }
+                new_tables.insert(remap_ptr(k), tbl);
+            }
+            ch.object_tables = new_tables;
+            self.characters.push(ch);
+            self.model_radii.push(donor.model_radii.get(i).copied().unwrap_or(16.0));
+            self.model_cacheable.push(donor.model_cacheable.get(i).copied().unwrap_or(false));
+            out_indices.push(model_idx);
+        }
+        out_indices
+    }
+
+    /// Creates a visible `CharacterRuntime` for a specific model index, state index,
+    /// animation frame, transform, and optional channel hide mask.
+    pub(crate) fn runtime_for_model(
+        &self,
+        model_idx: usize,
+        state_index: Option<u16>,
+        frame: f32,
+        transform: Mat4,
+        hidden_channels: Option<Arc<HashSet<i16>>>,
+    ) -> CharacterRuntime {
+        let model = &self.characters[model_idx];
+        let state = state_index
+            .and_then(|idx| model.states.values().find(|s| s.index == idx).map(|s| s.at))
+            .or(model.state)
+            .or_else(|| model.states.keys().next().copied());
+        CharacterRuntime {
+            node: model.node,
+            model: Some(model_idx),
+            state,
+            frame,
+            transform: Some(transform),
+            visible: true,
+            internal_light: None,
+            sub_animations: [None; MAX_SUB_ANIMATIONS],
+            blend_from: None,
+            hidden_channels,
+            channel_overrides: None,
+            object_table: None,
+            object_swaps: None,
+            cine_anim: None,
+        }
+    }
+
+    /// Returns a `hidden_channels` mask that hides every animation channel in
+    /// `(model_idx, state_index, frame)` EXCEPT those drawing one of `keep_objects`.
+    pub(crate) fn hidden_channels_except_objects(
+        &self,
+        model_idx: usize,
+        state_index: u16,
+        frame: f32,
+        keep_objects: &[u16],
+    ) -> HashSet<i16> {
+        let mut hidden = HashSet::new();
+        let Some(model) = self.characters.get(model_idx) else { return hidden };
+        let Some(st) = model.states.values().find(|s| s.index == state_index) else { return hidden };
+        let Some(anim) = st.animation else { return hidden };
+        let Some(bank) = self.banks.get(model.bank) else { return hidden };
+        let Ok(pose) = bank.pose(anim as usize, frame) else { return hidden };
+        for c in &pose.channels {
+            let keep = c.object.is_some_and(|o| keep_objects.contains(&o));
+            if !keep {
+                hidden.insert(c.id);
+            }
+        }
+        hidden
+    }
+
+    /// Inspects the active meshes drawn by `rt` to report `(has_builtin_upgrade, has_external_override, primary_hash)`.
+    pub(crate) fn inspect_runtime_upgrade(&self, rt: &CharacterRuntime) -> (bool, bool, u32) {
+        let Some(model_idx) = rt.model else { return (false, false, 0) };
+        let Some(model) = self.characters.get(model_idx) else { return (false, false, 0) };
+        let Some(st) = rt.state.and_then(|p| model.states.get(&p)) else { return (false, false, 0) };
+        let Some(anim) = st.animation else { return (false, false, 0) };
+        let Some(bank) = self.banks.get(model.bank) else { return (false, false, 0) };
+        let Ok(pose) = bank.pose(anim as usize, rt.frame) else { return (false, false, 0) };
+        let mut builtin = false;
+        let mut external = false;
+        let mut best_hash = 0u32;
+        let mut best_tris = 0usize;
+        for c in &pose.channels {
+            if rt.hidden_channels.as_ref().is_some_and(|h| h.contains(&c.id)) {
+                continue;
+            }
+            let Some(obj) = c.object else { continue };
+            let Some(entry) = model.objects.get(obj as usize).copied().flatten() else { continue };
+            let Some(mesh) = self.meshes.get(&entry.mesh) else { continue };
+            let tris: usize = mesh.parts.iter().map(|p| p.corners.len() / 3).sum();
+            if tris >= best_tris && mesh.content_hash != 0 {
+                best_tris = tris;
+                best_hash = mesh.content_hash;
+            }
+            if mesh.external_rework {
+                external = true;
+            } else if mesh.rework.is_some() || mesh.modern_mesh.is_some() {
+                builtin = true;
+            }
+        }
+        (builtin, external, best_hash)
+    }
+
     /// Advances the animations by `dt` seconds, for when no simulation does.
     pub fn advance(&self, runtime: &mut [CharacterRuntime], dt: f32) {
         for rt in runtime.iter_mut() {
@@ -801,6 +1011,54 @@ impl CharacterSceneData {
         }
     }
 
+    /// Measures the world AABB `(lo, hi)` and effective output triangle count of `runtime`
+    /// with explicit `modern` & `updated_models` flags (used by the Dev Playground & tests).
+    pub fn measure_pose(&self, runtime: &[CharacterRuntime], eye: Vec3, modern: bool, updated_models: bool) -> (Option<(Vec3, Vec3)>, usize) {
+        let mut gpu_verts = Vec::new();
+        let mut draws = Vec::new();
+        let mut tess_tris = Vec::new();
+        let mut tess_draws = Vec::new();
+        let mut tess_out_verts = 0u32;
+        let mut scratch = CharacterPoseScratch::default();
+        self.pose_into_gpu(
+            runtime,
+            eye,
+            Vec3::Z,
+            modern,
+            updated_models,
+            0.0,
+            None,
+            None,
+            None,
+            None,
+            &mut scratch,
+            &mut gpu_verts,
+            &mut draws,
+            &mut tess_tris,
+            &mut tess_draws,
+            &mut tess_out_verts,
+        );
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let mut any = false;
+        for v in &gpu_verts {
+            let p = Vec3::from(v.position);
+            lo = lo.min(p);
+            hi = hi.max(p);
+            any = true;
+        }
+        for tri in &tess_tris {
+            for p4 in [tri.p0_c0, tri.p1_c1, tri.p2_c2] {
+                let p = Vec3::new(p4[0], p4[1], p4[2]);
+                lo = lo.min(p);
+                hi = hi.max(p);
+                any = true;
+            }
+        }
+        let total_tris = gpu_verts.len() / 3 + tess_out_verts as usize / 3;
+        (any.then_some((lo, hi)), total_tris)
+    }
+
     /// Poses every character on CPU (expanding any tessellated draws on CPU for
     /// tests and offline callers that don't run the GPU compute pass).
     #[cfg(test)]
@@ -820,7 +1078,7 @@ impl CharacterSceneData {
         let mut tess_draws = Vec::new();
         let mut tess_out_verts = 0u32;
         let mut scratch = CharacterPoseScratch::default();
-        self.pose_into_gpu(runtime, eye, cam_up, modern, rayman_wetness, None, None, None, None, &mut scratch, &mut gpu_verts, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
+        self.pose_into_gpu(runtime, eye, cam_up, modern, modern, rayman_wetness, None, None, None, None, &mut scratch, &mut gpu_verts, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
         let vert_base = vertices.len() as u32;
         vertices.extend(gpu_verts.into_iter().map(GpuVertex::to_vertex));
         for d in draws.iter_mut() {
@@ -861,6 +1119,7 @@ impl CharacterSceneData {
         eye: Vec3,
         cam_up: Vec3,
         modern: bool,
+        updated_models: bool,
         rayman_wetness: f32,
         slosh_by_rt: Option<&HashMap<usize, ([f32; 2], f32)>>,
         visibility: Option<(&super::environment::Environment, &super::environment::VisibleSectors)>,
@@ -947,8 +1206,9 @@ impl CharacterSceneData {
                     object_table: rt.object_table,
                     cine_anim_bits,
                     modern,
+                    updated_models,
                     tess_band,
-                    use_modern_mesh: modern && char_dist < 58.0,
+                    use_modern_mesh: modern && updated_models && char_dist < 58.0,
                 }
             });
             if let (Some(key), Some(cache)) = (cache_key.as_ref(), pose_cache.as_deref()) {
@@ -1053,9 +1313,9 @@ impl CharacterSceneData {
                         }
                     }
                 }
-                let use_rework = modern.then_some(()).and_then(|()| mesh.rework.as_ref());
+                let use_rework = (modern && updated_models).then_some(()).and_then(|()| mesh.rework.as_ref());
                 // Use high-poly procedural gem/bubble meshes within 58u (compact base mesh beyond).
-                let use_modern_mesh = (use_rework.is_none() && modern && char_dist < 58.0)
+                let use_modern_mesh = (use_rework.is_none() && modern && updated_models && char_dist < 58.0)
                     .then_some(())
                     .and_then(|()| mesh.modern_mesh.as_ref());
                 let has_morphs = use_rework.is_none() && use_modern_mesh.is_none() && !channel.morphs.is_empty();

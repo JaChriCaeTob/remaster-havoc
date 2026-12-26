@@ -47,6 +47,44 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.4.0",
+        title: "Reworked 3D PBR Models, MaterialCraft Weathering & Dev Playground",
+        date: "2026-12-26",
+        summary: "First wave of optional high-fidelity 3D PBR prop & weapon models (Shock Rocket + Cutscene Rocket, all 5 Conserve Powerup Cans, and Factory Roundflask Crates) with MaterialCraft surface materials, a Dev Model Showcase Playground, and a dedicated Dev menu.",
+        highlights: &[
+            "Reworked 3D PBR Shock Rocket (flying + 6-part transformation cutscene), all 5 Laser-Washing Powder conserve cans, and Factory Roundflask Crates with 44 packed 3D flasks & forged iron corner brackets.",
+            "MaterialCraft-authored PBR materials: oak cathedral wood grain, hand-woven wicker, porous cork, hand-blown purple glass, and weathered steel scratches & rust across crates, rockets, and cans.",
+            "New Dev menu & BeamNG-inspired Dev Playground model showcase with metric floor grid, height ruler wall, and instant Updated Models (M) / Classic (F1) toggles.",
+            "Fixed Heart of the World (menu_00) DJ beat-marker seed so dancing Teensies & Turtles stay in sync with the soundtrack.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Dev menu in Main Menu & Pause Settings grouping the Model & Texture Rework Studio, Custom Fonts, and the new Dev Playground Model Showcase.",
+                    "Dev Playground showcase map with metric floor/wall measurement grid lining up 24+ recurring Rayman 3 models in bays for side-by-side Classic vs. Updated inspection.",
+                    "Optional Updated Models toggle (under Graphics settings and hotkey M) so every reworked 3D model can be toggled independently of Remastered shaders (F1).",
+                    "Reworked 3D PBR Shock Rocket (both 4-bone flying missile and 6-part first-pickup transformation cutscene) with single-draw baked rivets, recessed cyan louver vents, afterburner core, and MaterialCraft metal scratches & seam rust.",
+                    "Reworked 3D PBR Laser-Washing Powder Conserve Cans for all 5 powerup colors (plus rear-hinged open-lid glowing vortex) with stamped concentric tinplate lids, condensation droplets, stitched-grin emblems, and MaterialCraft tin scratches & rust specks.",
+                    "Reworked 3D PBR Hoodlum Factory Roundflask Crate (factory/box.gf) with mortised timber posts & rails, 8 forged dark-iron bolted corner brackets, smoothly worn board edges, floorboards, and 44 densely packed 3D wicker-wrapped plum-juice flasks.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "MaterialCraft PBR material pipeline for weathered oak wood grain, woven reed wicker, porous cork, hand-blown bottle glass, and scratched/rusted dark iron & steel.",
+                    "Fixed static-geometry PbrCharacter lighting & dielectric roughness shading so reworked level props match dynamic character lighting seamlessly.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Fixed Heart of the World (menu_00) Mic_mDJ beat-marker bar seed and RIFF cue tempo intervals so dancing Teensies & Turtles move on beat instead of oscillating at 8× speed.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.3.1",
         title: "Stat Popups, Volumetric Sanctuary FX & Collision Fixes",
         date: "2026-12-23",

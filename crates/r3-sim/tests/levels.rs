@@ -3214,26 +3214,80 @@ fn menu_00_dj_locks_onto_beat_markers_not_450ms() {
     let mut world = World::new(&level, ai, &characters);
     let ray = world.find("Rayman").expect("Rayman");
     let dj = world.find("Mic_TheDJ").expect("Mic_TheDJ");
+    let dj_rule_idx = |w: &World| {
+        w.actors[dj]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| w.ai().behavior_ref(r))
+            .map(|b| b.index)
+    };
     // Mirror the live audio engine (`external_driver = true`, music playing)
-    // so beat-marker generation is tested on the exact production path.
+    // and let `FRG_DeIntro_20` finish its arrival pin before Rayman walks past `Mic_TheDJ`.
+    for _ in 0..180 {
+        world.set_sound_playback_status(false, true);
+        world.step(1.0 / 60.0);
+    }
+    assert_eq!(dj_rule_idx(&world), Some(2), "Mic_TheDJ must start in rule[2] while Rayman is in the corridor");
+    // Cross `Mic_TheDJ` into the portal hall (`DistanceYToPerso < 0`) so
+    // `Mic_mDJ.rule[2]` calls `SND_SendMusicRequestWithMarkers(0x65000f)` and switches to `rule[1]`.
+    // Every single tick from entry onward (no 5-second 8x hyper-speed burst!)
+    // must keep `Float_3` locked to the 8-beat bar (~3720ms for 0.465s beats)
+    // and `Float_4` bounded smoothly within 0..760 deg.
+    let dj_pos = world.actors[dj].position();
+    world.actors[ray].set_position(glam::Vec3::new(dj_pos.x, dj_pos.y - 10.0, dj_pos.z));
+    let mut prev_phase: Option<f32> = None;
+    for tick in 0..400 {
+        world.set_sound_playback_status(false, true);
+        world.step(1.0 / 60.0);
+        assert_eq!(dj_rule_idx(&world), Some(1), "tick {tick}: Mic_TheDJ must be active in rule[1]");
+        let vars = &world.actors[dj].mind.as_ref().unwrap().vars;
+        let float_3 = vars[3].float();
+        let float_4 = vars[4].float();
+        assert!(
+            (3400.0..=4000.0).contains(&float_3),
+            "tick {tick}: menu_00 Mic_TheDJ Float_3 must stay locked to ~3720ms (never 450/583ms hyper-speed), got {float_3}"
+        );
+        assert!(
+            (-60.0..=780.0).contains(&float_4),
+            "tick {tick}: menu_00 Mic_TheDJ Float_4 must stay bounded within one 720-deg bar, got {float_4}"
+        );
+        if let Some(prev) = prev_phase {
+            // Allow the clean -720-deg wrap on beat 0; normal per-tick advance is ~3.2 deg.
+            let step = (float_4 - prev).abs();
+            let wrapped_step = (float_4 + 720.0 - prev).abs();
+            assert!(
+                step.min(wrapped_step) < 15.0,
+                "tick {tick}: menu_00 Mic_TheDJ phase jumped too fast ({prev:.1} -> {float_4:.1})"
+            );
+        }
+        prev_phase = Some(float_4);
+    }
+    // Walk back out to the entrance corridor (`DistanceYToPerso > 3`) and re-enter mid-bar:
+    // re-entering must also stay smooth without a high-speed burst.
+    world.actors[ray].set_position(glam::Vec3::new(dj_pos.x, dj_pos.y + 10.0, dj_pos.z));
     for _ in 0..10 {
         world.set_sound_playback_status(false, true);
         world.step(1.0 / 60.0);
     }
-    // Cross `Mic_TheDJ` into the portal hall (`DistanceYToPerso < 0`) so
-    // `Mic_mDJ.rule[2]` calls `SND_SendMusicRequestWithMarkers(0x65000f)` and
-    // initializes `Float_3 = 450`.
-    let dj_pos = world.actors[dj].position();
+    assert_eq!(dj_rule_idx(&world), Some(2), "Mic_TheDJ must return to rule[2] when Rayman steps back out");
     world.actors[ray].set_position(glam::Vec3::new(dj_pos.x, dj_pos.y - 10.0, dj_pos.z));
-    for _ in 0..400 {
+    for tick in 0..260 {
         world.set_sound_playback_status(false, true);
         world.step(1.0 / 60.0);
+        assert_eq!(dj_rule_idx(&world), Some(1), "re-entry tick {tick}: Mic_TheDJ must be in rule[1]");
+        let vars = &world.actors[dj].mind.as_ref().unwrap().vars;
+        let float_3 = vars[3].float();
+        let float_4 = vars[4].float();
+        assert!(
+            (3400.0..=4000.0).contains(&float_3),
+            "re-entry tick {tick}: Mic_TheDJ Float_3 must stay locked to ~3720ms, got {float_3}"
+        );
+        assert!(
+            (-60.0..=780.0).contains(&float_4),
+            "re-entry tick {tick}: Mic_TheDJ Float_4 must stay bounded, got {float_4}"
+        );
     }
-    let float_3 = world.actors[dj].mind.as_ref().unwrap().vars[3].float();
-    assert!(
-        (4200.0..=5100.0).contains(&float_3),
-        "menu_00 Mic_TheDJ Float_3 must lock to ~4640ms via music beat markers (not stay stuck at 450ms), got {float_3}"
-    );
 }
 
 #[test]

@@ -147,6 +147,24 @@ impl App {
                 // after `--page textures`: `--select bonus` or `--select bonus/ball_water.gf`;
                 // after `--page levels`: `--select wood_10`
                 "--select" => menu.select(&args.next().unwrap_or_default()),
+                // `--dev-playground`: launch directly into the BeamNG-style Model Showcase Playground
+                "--dev-playground" => {
+                    match &data {
+                        Ok(d) => {
+                            menu.open("dev", &data, &assets.current());
+                            let sandbox_save = saves.active().cloned().unwrap_or_default();
+                            view = Some(viewer::LevelView::open_session(
+                                render::dev_playground::DEV_PLAYGROUND_LEVEL,
+                                d,
+                                assets.current(),
+                                sandbox_save,
+                                viewer::PlaySession::Sandbox,
+                                settings.language,
+                            ));
+                        }
+                        Err(e) => log::warn!("{e}"),
+                    }
+                }
                 // `--view wood_10`: show a level in 3D sandbox (never mutates campaign saves)
                 "--view" => {
                     let name = args.next().unwrap_or_default();
@@ -691,6 +709,25 @@ impl App {
         for action in actions {
             match action {
                 ui::Action::Quit => event_loop.exit(),
+                ui::Action::OpenDevTestMap => {
+                    if let Some(r) = &mut self.running {
+                        r.renderer.cancel_era_transition();
+                        r.renderer.reset_dlss();
+                    }
+                    if let Ok(d) = &self.data {
+                        let sandbox_save = self.saves.active().cloned().unwrap_or_default();
+                        let mut v = viewer::LevelView::open_session(
+                            render::dev_playground::DEV_PLAYGROUND_LEVEL,
+                            d,
+                            assets.clone(),
+                            sandbox_save,
+                            viewer::PlaySession::Sandbox,
+                            self.settings.language,
+                        );
+                        v.set_cheats(self.cheats);
+                        self.view = Some(v);
+                    }
+                }
                 ui::Action::ViewLevel(name) => {
                     if let Some(r) = &mut self.running {
                         r.renderer.cancel_era_transition();

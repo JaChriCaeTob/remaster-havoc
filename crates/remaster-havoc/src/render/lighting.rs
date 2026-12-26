@@ -183,6 +183,30 @@ impl Lit {
 }
 
 impl Lighting {
+    /// Clean 3-point neutral daylight studio lighting for the Dev Model Showcase
+    /// Playground (key sun casting crisp ground shadows + soft cool fill bounce).
+    pub fn studio() -> Lighting {
+        let lo = Vec3::splat(-500.0);
+        let hi = Vec3::splat(500.0);
+        Lighting {
+            sectors: vec![SectorLights {
+                lo,
+                hi,
+                volume: (hi - lo).element_product(),
+                priority: 1,
+                lit: true,
+                ambient: Vec3::new(0.42, 0.44, 0.48),
+                parallel: vec![
+                    // Key sunlight from front-top-left casting crisp grounded shadows toward the backdrop wall
+                    (Vec3::new(0.32, 0.56, -0.76).normalize(), Vec3::new(0.86, 0.83, 0.78)),
+                    // Gentle cool studio fill from opposite upper side so dark metallic crevices stay readable
+                    (Vec3::new(-0.58, -0.35, -0.73).normalize(), Vec3::new(0.24, 0.27, 0.34)),
+                ],
+                points: Vec::new(),
+            }],
+        }
+    }
+
     pub fn new(sectors: &[Sector]) -> Lighting {
         let sectors = sectors
             .iter()

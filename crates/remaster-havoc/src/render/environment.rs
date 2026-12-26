@@ -119,6 +119,17 @@ impl Environment {
         Environment { sectors, virtual_sectors, level_links_virtual, fallback_fog }
     }
 
+    /// Clean daylight studio environment with a single uniform horizon fog for
+    /// synthetic scenes like the Dev Model Showcase Playground.
+    pub fn studio(fog: Fog) -> Environment {
+        Environment {
+            sectors: Vec::new(),
+            virtual_sectors: Vec::new(),
+            level_links_virtual: false,
+            fallback_fog: Some(fog),
+        }
+    }
+
     fn sector_at(&self, p: Vec3) -> Option<&SectorFog> {
         // Matches `Rayman3.exe` `0x4fff40` (`SECT_fn_p_stFindSectorOfPoint`):
         // highest priority among containing non-virtual sectors, breaking ties

@@ -35,6 +35,8 @@ pub enum Action {
     ReloadData,
     /// Show a level in 3D (free camera, sandboxed — never modifies campaign saves).
     ViewLevel(String),
+    /// Launch the BeamNG-style Developer Model Showcase Playground test map.
+    OpenDevTestMap,
     /// Select a save slot (`0..SLOT_COUNT`).
     SelectSlot(usize),
     /// Start playing a new campaign in `slot` from `intro_10`.
@@ -58,6 +60,7 @@ enum Page {
     LevelSelect,
     Options,
     Extras,
+    Dev,
     Levels,
     Textures,
     Fonts,
@@ -65,11 +68,12 @@ enum Page {
     Quit,
 }
 
-const ENTRIES: [(&str, Page); 5] = [
+const ENTRIES: [(&str, Page); 6] = [
     ("Play", Page::Play),
     ("Level Select", Page::LevelSelect),
     ("Options", Page::Options),
     ("Extras", Page::Extras),
+    ("Dev", Page::Dev),
     ("Quit", Page::Quit),
 ];
 
@@ -85,7 +89,8 @@ impl Page {
             Page::Play => Some(Page::Play),
             Page::LevelSelect => Some(Page::LevelSelect),
             Page::Options => Some(Page::Options),
-            Page::Extras | Page::Levels | Page::Textures | Page::Fonts => Some(Page::Extras),
+            Page::Extras | Page::Levels => Some(Page::Extras),
+            Page::Dev | Page::Textures | Page::Fonts => Some(Page::Dev),
             Page::Changelog => None,
             Page::Quit => Some(Page::Quit),
             Page::Home => None,
@@ -116,8 +121,16 @@ pub struct Menu {
     /// Focused interactive row index inside the active `Page::Options` tab.
     options_focus: usize,
     options_item_count: usize,
-    /// Focused card index inside `Page::Extras` (`0..3`).
+    /// Focused card index inside `Page::Extras` (`0..2`).
     extras_focus: usize,
+    /// Focused interactive row index inside `Page::Dev`.
+    dev_focus: usize,
+    dev_item_count: usize,
+    /// Background `.obj` mesh export status in `Page::Dev`.
+    mesh_export_rx: Option<Receiver<Result<crate::rework_mesh::MeshExportReport, String>>>,
+    mesh_export_note: Option<String>,
+    /// Cached count of active external `.obj` overrides in `<rework>/meshes/`.
+    mesh_override_count: Option<usize>,
     /// Focused button index inside `Page::Quit` (`0` = Quit, `1` = Stay).
     quit_focus: usize,
     /// True once controller or keyboard navigation has moved focus (shows crisp focus rings).
@@ -165,6 +178,11 @@ impl Menu {
             options_focus: 0,
             options_item_count: 1,
             extras_focus: 0,
+            dev_focus: 0,
+            dev_item_count: 1,
+            mesh_export_rx: None,
+            mesh_export_note: None,
+            mesh_override_count: None,
             quit_focus: 0,
             focus_visible: false,
             folder_edit: settings.game_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
@@ -223,6 +241,7 @@ impl Menu {
                 Page::Changelog
             }
             "extras" => Page::Extras,
+            "dev" | "playground" | "rework" | "models" => Page::Dev,
             "levels" => Page::Levels,
             "textures" => Page::Textures,
             "fonts" => Page::Fonts,
@@ -289,6 +308,7 @@ impl Menu {
         self.textures = None;
         self.levels = None;
         self.world_covers.clear();
+        self.mesh_override_count = None;
     }
 
     fn start_folder_browse(&mut self, target: BrowseTarget, title: &'static str, initial: Option<PathBuf>) {
@@ -364,6 +384,35 @@ impl Menu {
         }
         if ff_installed {
             self.ffmpeg_available = Some(true);
+        }
+        if let Some(rx) = &self.mesh_export_rx {
+            match rx.try_recv() {
+                Ok(Ok(rep)) => {
+                    self.mesh_export_rx = None;
+                    let mut msg = format!(
+                        "Exported {} mesh(es) across {} level(s)",
+                        rep.written, rep.levels
+                    );
+                    if rep.kept > 0 {
+                        msg += &format!(" ({} already exported, kept)", rep.kept);
+                    }
+                    if !rep.failed.is_empty() {
+                        msg += &format!(" · {} failed", rep.failed.len());
+                    }
+                    self.mesh_export_note = Some(msg);
+                    self.mesh_override_count = None;
+                }
+                Ok(Err(e)) => {
+                    self.mesh_export_rx = None;
+                    self.mesh_export_note = Some(format!("Mesh export failed: {e}"));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.mesh_export_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
         }
 
         let screen = ui.max_rect();
@@ -446,7 +495,8 @@ impl Menu {
                 back_consumed = true;
             } else if self.page != Page::Home {
                 self.page = match self.page {
-                    Page::Levels | Page::Textures | Page::Fonts => Page::Extras,
+                    Page::Levels => Page::Extras,
+                    Page::Textures | Page::Fonts => Page::Dev,
                     _ => Page::Home,
                 };
                 self.home_right_focused = false;
@@ -511,13 +561,15 @@ impl Menu {
                     });
                 }
             }
+            let back_dest = if self.page == Page::Textures { Page::Dev } else { Page::Extras };
+            let back_label = if back_dest == Page::Dev { "Back to Dev (Esc)" } else { "Back to Extras (Esc)" };
             let back_rect = Rect::from_min_size(Pos2::new(left, screen.max.y - 44.0), Vec2::new(176.0, 30.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(back_rect), |ui| {
                 if ui
-                    .add(egui::Button::new(egui::RichText::new("Back to Extras (Esc)").font(semibold(13.5)).color(MIST)).fill(DUSK))
+                    .add(egui::Button::new(egui::RichText::new(back_label).font(semibold(13.5)).color(MIST)).fill(DUSK))
                     .clicked()
                 {
-                    self.page = Page::Extras;
+                    self.page = back_dest;
                 }
             });
             return actions;
@@ -607,7 +659,8 @@ impl Menu {
             Page::Home => self.home_page(ui, settings, data, saves, page_nav, &mut actions),
             Page::Play => self.play_page(ui, data, saves, pad, page_nav, &mut actions),
             Page::LevelSelect => self.level_select_page(ui, data, saves, pad, page_nav, &mut actions),
-            Page::Extras => self.extras_page(ui, data, assets, page_nav),
+            Page::Extras => self.extras_page(ui, data, page_nav),
+            Page::Dev => self.dev_page(ui, settings, data, assets, page_nav, &mut actions),
             Page::Fonts => self.fonts_page(ui, assets),
             Page::Changelog => {
                 if self.changelog.show(ui, &mut self.updater, page_nav, &mut actions) {
@@ -1533,46 +1586,32 @@ impl Menu {
         }
     }
 
-    fn extras_page(&mut self, ui: &mut egui::Ui, data: &Result<GameData, String>, assets: &Arc<Assets>, page_nav: PageNav) {
+    fn extras_page(&mut self, ui: &mut egui::Ui, data: &Result<GameData, String>, page_nav: PageNav) {
         if page_nav.down {
-            self.extras_focus = (self.extras_focus + 1) % 4;
+            self.extras_focus = (self.extras_focus + 1) % 2;
         }
         if page_nav.up {
-            self.extras_focus = (self.extras_focus + 3) % 4;
+            self.extras_focus = (self.extras_focus + 1) % 2;
         }
         let panel_w = ui.max_rect().width().min(760.0);
         ui.set_max_width(panel_w);
         ui.add_space(4.0);
-        ui.label(egui::RichText::new("Extras & Modding").font(display(38.0)).color(MIST));
+        ui.label(egui::RichText::new("Extras").font(display(38.0)).color(MIST));
         ui.label(
-            egui::RichText::new("Explore any level freely, customize textures & fonts, or browse full release patch notes.")
+            egui::RichText::new("Explore any stage freely in 3D sandbox mode or browse full release patch notes.")
                 .font(body(14.5))
                 .color(LILAC),
         );
         ui.add_space(16.0);
 
         let ready = data.is_ok();
-        let cards: [(&str, &str, &str, bool, Page); 4] = [
+        let cards: [(&str, &str, &str, bool, Page); 2] = [
             (
                 "Level Explorer",
                 "Browse all 61 stages, inspect their scene graphs, or jump into 3D free camera and sandbox play without touching campaign saves.",
                 "Open Explorer",
                 ready,
                 Page::Levels,
-            ),
-            (
-                "Texture Studio",
-                "Inspect original and reworked textures side by side, export PNG templates, and preview custom texture packs live.",
-                "Open Studio",
-                ready,
-                Page::Textures,
-            ),
-            (
-                "Custom Fonts",
-                "Preview every text role and drop TrueType or OpenType files into your rework folder to customize typography.",
-                "View Fonts",
-                true,
-                Page::Fonts,
             ),
             (
                 "Version History & Patch Notes",
@@ -1616,14 +1655,8 @@ impl Menu {
                             }
                             if resp.clicked() || (page_nav.activate && self.extras_focus == idx && enabled) {
                                 if let Ok(d) = data {
-                                    match dest {
-                                        Page::Textures => {
-                                            self.textures.get_or_insert_with(|| textures::TextureViewer::new(d, assets.clone()));
-                                        }
-                                        Page::Levels => {
-                                            self.levels.get_or_insert_with(|| levels::LevelBrowser::new(d));
-                                        }
-                                        _ => {}
+                                    if dest == Page::Levels {
+                                        self.levels.get_or_insert_with(|| levels::LevelBrowser::new(d));
                                     }
                                 }
                                 if dest == Page::Changelog {
@@ -1639,11 +1672,342 @@ impl Menu {
         }
         if !ready {
             ui.label(
-                egui::RichText::new("Locate your Rayman 3 installation in Options → Data & Updates to unlock Level Explorer and Texture Studio.")
+                egui::RichText::new("Locate your Rayman 3 installation in Options → Data & Updates to unlock Level Explorer.")
                     .font(body(13.5))
                     .color(BERRY),
             );
         }
+    }
+
+    fn dev_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &mut Settings,
+        data: &Result<GameData, String>,
+        assets: &Arc<Assets>,
+        page_nav: PageNav,
+        actions: &mut Vec<Action>,
+    ) {
+        let count = self.dev_item_count.max(1);
+        if self.dev_focus >= count {
+            self.dev_focus = count - 1;
+        }
+        let mut moved = false;
+        if page_nav.down {
+            self.dev_focus = (self.dev_focus + 1) % count;
+            moved = true;
+        }
+        if page_nav.up {
+            self.dev_focus = (self.dev_focus + count - 1) % count;
+            moved = true;
+        }
+        let mut nav = RowNav::new(
+            self.dev_focus,
+            page_nav.show_focus,
+            moved,
+            page_nav.left,
+            page_nav.right,
+            page_nav.activate,
+        );
+
+        let panel_w = ui.max_rect().width().min(820.0);
+        ui.set_max_width(panel_w);
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Dev · Asset & Model Pipeline").font(display(38.0)).color(MIST));
+        ui.label(
+            egui::RichText::new(
+                "Inspect every updated 3D model in the measurement playground and manage the mesh, texture, and font replacement pipeline.",
+            )
+            .font(body(14.5))
+            .color(LILAC),
+        );
+        ui.add_space(12.0);
+
+        let ready = data.is_ok();
+        let override_count = *self
+            .mesh_override_count
+            .get_or_insert_with(|| crate::rework_mesh::MeshReworkIndex::scan(&settings.rework().meshes_dir()).len());
+
+        egui::ScrollArea::vertical()
+            .id_salt("dev_hub_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let row_w = (panel_w - 16.0).max(320.0);
+                ui.set_width(row_w);
+                ui.spacing_mut().item_spacing.y = 12.0;
+
+                // 1. Featured Hero Card: BeamNG-Style Dev Model Showcase Playground
+                let f_play = if ready { nav.slot() } else { SlotFocus::disabled() };
+                egui::Frame::NONE
+                    .fill(DUSK.gamma_multiply(0.95))
+                    .stroke(if f_play.highlight {
+                        egui::Stroke::new(2.2, ACCENT)
+                    } else {
+                        egui::Stroke::new(1.5, ACCENT.gamma_multiply(0.55))
+                    })
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(20, 16))
+                    .show(ui, |ui| {
+                        let inner_w = (row_w - 40.0).max(260.0);
+                        ui.set_width(inner_w);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("MODEL SHOWCASE PLAYGROUND").font(semibold(11.5)).color(ACCENT));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                status_pill(
+                                    ui,
+                                    if settings.display.effective_updated_models() {
+                                        "Updated Models: ON"
+                                    } else {
+                                        "Updated Models: OFF"
+                                    },
+                                    if settings.display.effective_updated_models() { EMERALD } else { LILAC },
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("Dev Test Map — Inspect All Updated Models").font(semibold(21.0)).color(MIST));
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Here you can take a close look at all the updated models alongside the game's most frequently used props \
+                                 (crates, barrels, cages, gems, powerup cans, Shock Rocket, and characters) lined up on a BeamNG-style \
+                                 1 m measurement grid with a 4 m height ruler wall. Toggle Updated Models (M) or Classic 2003 (F1) live to compare.",
+                            )
+                            .font(body(13.5))
+                            .color(LILAC),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Built-in upgraded: Shock Rocket · Cutscene Rocket (6-part) · 5× Conserve Powerup Cans · 3× Faceted Gems · Roundflask Crate  ·  Custom .obj overrides: {override_count}"
+                            ))
+                            .font(semibold(12.5))
+                            .color(EMERALD),
+                        );
+                        ui.add_space(12.0);
+                        let launch_resp = ui.add_enabled(
+                            ready,
+                            egui::Button::new(
+                                egui::RichText::new("Launch Dev Test Map")
+                                    .font(semibold(15.5))
+                                    .color(if ready { NIGHT } else { LILAC }),
+                            )
+                            .fill(if ready { ACCENT } else { NIGHT_DEEP })
+                            .corner_radius(8.0)
+                            .min_size(egui::vec2(220.0, 38.0)),
+                        );
+                        if (f_play.apply_ring(ui, &launch_resp) && ready) || launch_resp.clicked() {
+                            actions.push(Action::OpenDevTestMap);
+                        }
+                    });
+
+                // 2. Model Replacement Pipeline (`rework/meshes/`)
+                egui::Frame::NONE
+                    .fill(DUSK.gamma_multiply(0.9))
+                    .stroke(egui::Stroke::new(1.0, DUSK_HI))
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::symmetric(20, 16))
+                    .show(ui, |ui| {
+                        let inner_w = (row_w - 40.0).max(260.0);
+                        ui.set_width(inner_w);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("3D Model Replacement Pipeline (.obj)").font(semibold(18.5)).color(MIST));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{override_count} active override(s)"))
+                                        .font(semibold(12.5))
+                                        .color(if override_count > 0 { EMERALD } else { LILAC }),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Export original meshes by deterministic content hash into rework/meshes/exported/, edit them in Blender/Sculta, \
+                                 and place finished <name>_<hash8>.obj files inside rework/meshes/ to upgrade every instance across all levels automatically \
+                                 (with K-NN skin-weight & vertex-lighting transfer).",
+                            )
+                            .font(body(13.0))
+                            .color(LILAC),
+                        );
+                        ui.add_space(10.0);
+                        let exporting = self.mesh_export_rx.is_some();
+                        ui.horizontal_wrapped(|ui| {
+                            let f_ew = if ready && !exporting { nav.slot() } else { SlotFocus::disabled() };
+                            nav.horizontal_step(f_ew, false, true);
+                            let r_ew = ui.add_enabled(
+                                ready && !exporting,
+                                egui::Button::new(if exporting { "Exporting…" } else { "Export Wood_10 Meshes" }),
+                            );
+                            if (f_ew.apply_ring(ui, &r_ew) && ready && !exporting) || r_ew.clicked() {
+                                if let Ok(d) = data {
+                                    self.start_mesh_export(d, settings.rework(), "Wood_10");
+                                }
+                            }
+                            let f_ea = if ready && !exporting { nav.slot() } else { SlotFocus::disabled() };
+                            nav.horizontal_step(f_ea, true, true);
+                            let r_ea = ui.add_enabled(ready && !exporting, egui::Button::new("Export All 61 Levels"));
+                            if (f_ea.apply_ring(ui, &r_ea) && ready && !exporting) || r_ea.clicked() {
+                                if let Ok(d) = data {
+                                    self.start_mesh_export(d, settings.rework(), "all");
+                                }
+                            }
+                            let f_om = nav.slot();
+                            nav.horizontal_step(f_om, true, true);
+                            let r_om = ui.button("Open Meshes Folder");
+                            if f_om.apply_ring(ui, &r_om) || r_om.clicked() {
+                                let dir = settings.rework().meshes_dir();
+                                if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| textures::open_path(&dir)) {
+                                    log::warn!("could not open {}: {e}", dir.display());
+                                }
+                            }
+                            let f_rf = nav.slot();
+                            nav.horizontal_step(f_rf, true, false);
+                            let r_rf = ui.button("Rescan");
+                            if f_rf.apply_ring(ui, &r_rf) || r_rf.clicked() {
+                                self.mesh_override_count = None;
+                            }
+                        });
+                        if let Some(note) = &self.mesh_export_note {
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new(note).font(body(13.0)).color(ACCENT));
+                        }
+                    });
+
+                // 3. Texture & Font Replacement Pipeline
+                egui::Frame::NONE
+                    .fill(DUSK.gamma_multiply(0.9))
+                    .stroke(egui::Stroke::new(1.0, DUSK_HI))
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::symmetric(20, 16))
+                    .show(ui, |ui| {
+                        let inner_w = (row_w - 40.0).max(260.0);
+                        ui.set_width(inner_w);
+                        ui.label(egui::RichText::new("Texture & Font Replacement Pipeline").font(semibold(18.5)).color(MIST));
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Browse every game texture archive, export PNG templates for painting/upscaling, preview live hot-reloaded texture packs, \
+                                 and customize UI/HUD typography via TrueType or OpenType files.",
+                            )
+                            .font(body(13.0))
+                            .color(LILAC),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let f_tx = if ready { nav.slot() } else { SlotFocus::disabled() };
+                            nav.horizontal_step(f_tx, false, true);
+                            let r_tx = ui.add_enabled(
+                                ready,
+                                egui::Button::new(egui::RichText::new("Open Texture Studio").font(semibold(14.0)).color(if ready { NIGHT } else { LILAC }))
+                                    .fill(if ready { ACCENT } else { NIGHT_DEEP }),
+                            );
+                            if (f_tx.apply_ring(ui, &r_tx) && ready) || r_tx.clicked() {
+                                if let Ok(d) = data {
+                                    self.textures.get_or_insert_with(|| textures::TextureViewer::new(d, assets.clone()));
+                                }
+                                self.page = Page::Textures;
+                            }
+                            let f_fn = nav.slot();
+                            nav.horizontal_step(f_fn, true, false);
+                            let r_fn = ui.button("Open Custom Fonts");
+                            if f_fn.apply_ring(ui, &r_fn) || r_fn.clicked() {
+                                self.page = Page::Fonts;
+                            }
+                        });
+                    });
+
+                // 4. Shared Mods & Rework Folder Configuration
+                egui::Frame::NONE
+                    .fill(DUSK.gamma_multiply(0.9))
+                    .stroke(egui::Stroke::new(1.0, DUSK_HI))
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::symmetric(20, 16))
+                    .show(ui, |ui| {
+                        let inner_w = (row_w - 40.0).max(260.0);
+                        ui.set_width(inner_w);
+                        ui.label(egui::RichText::new("Rework & Mods Root Folder").font(semibold(17.5)).color(MIST));
+                        ui.label(
+                            egui::RichText::new(
+                                "Holds custom HD textures, meshes/, materials.toml, and fonts/. Automatically uses a rework/ folder next to the game if present.",
+                            )
+                            .font(body(13.0))
+                            .color(LILAC),
+                        );
+                        ui.add_space(8.0);
+                        ui.add(egui::TextEdit::singleline(&mut self.rework_edit).desired_width(inner_w - 8.0));
+                        ui.add_space(8.0);
+                        let picking = self.browse_rx.is_some();
+                        ui.horizontal_wrapped(|ui| {
+                            let has_reset = settings.rework_dir.is_some();
+                            let edit = self.rework_edit.trim();
+                            let f_ra = nav.slot();
+                            nav.horizontal_step(f_ra, false, true);
+                            let r_ra = ui.button("Apply Folder");
+                            if (f_ra.apply_ring(ui, &r_ra) || r_ra.clicked()) && !edit.is_empty() {
+                                let p = PathBuf::from(edit);
+                                settings.rework_dir = (p != crate::rework::Rework::default_root()).then_some(p);
+                                self.mesh_override_count = None;
+                                actions.push(Action::ReloadData);
+                            }
+                            let f_rb = nav.slot();
+                            nav.horizontal_step(f_rb, true, true);
+                            let r_rb = ui.add_enabled(!picking, egui::Button::new("Browse…"));
+                            if (f_rb.apply_ring(ui, &r_rb) && !picking) || r_rb.clicked() {
+                                let initial = (!self.rework_edit.trim().is_empty()).then(|| PathBuf::from(self.rework_edit.trim()));
+                                self.start_folder_browse(BrowseTarget::ReworkFolder, "Select Mods & Rework folder", initial);
+                            }
+                            let f_ro = nav.slot();
+                            nav.horizontal_step(f_ro, true, has_reset);
+                            let r_ro = ui.button("Open Folder");
+                            if f_ro.apply_ring(ui, &r_ro) || r_ro.clicked() {
+                                let root = settings.rework().root().to_path_buf();
+                                if let Err(e) = std::fs::create_dir_all(&root).and_then(|_| textures::open_path(&root)) {
+                                    log::warn!("could not open {}: {e}", root.display());
+                                }
+                            }
+                            if has_reset {
+                                let f_rr = nav.slot();
+                                nav.horizontal_step(f_rr, true, false);
+                                let r_rr = ui.button("Reset Default");
+                                if f_rr.apply_ring(ui, &r_rr) || r_rr.clicked() {
+                                    settings.rework_dir = None;
+                                    self.rework_edit = settings.rework().root().display().to_string();
+                                    self.mesh_override_count = None;
+                                    actions.push(Action::ReloadData);
+                                }
+                            }
+                        });
+                    });
+            });
+
+        self.dev_item_count = nav.count.max(1);
+        if nav.apply_horizontal_jump(&mut self.dev_focus, self.dev_item_count) {
+            ui.ctx().request_repaint();
+        }
+        if self.dev_focus >= self.dev_item_count {
+            self.dev_focus = self.dev_item_count - 1;
+        }
+    }
+
+    fn start_mesh_export(&mut self, data: &GameData, rework: crate::rework::Rework, target: &'static str) {
+        if self.mesh_export_rx.is_some() {
+            return;
+        }
+        let dir = data.dir.clone();
+        let levels = data.levels.clone();
+        let archives = data.archives.clone();
+        let (tx, rx) = mpsc::channel();
+        self.mesh_export_note = Some(format!("Exporting meshes for {target}…"));
+        std::thread::Builder::new()
+            .name("mesh-exporter".into())
+            .spawn(move || {
+                let gd = GameData { dir, levels, archives };
+                let res = crate::rework_mesh::export_level_meshes(&gd, &rework, target);
+                let _ = tx.send(res);
+            })
+            .ok();
+        self.mesh_export_rx = Some(rx);
     }
 
     fn fonts_page(&mut self, ui: &mut egui::Ui, assets: &Assets) {
@@ -1652,8 +2016,8 @@ impl Menu {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Custom Fonts").font(display(36.0)).color(MIST));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Back to Extras").clicked() {
-                    self.page = Page::Extras;
+                if ui.button("Back to Dev").clicked() {
+                    self.page = Page::Dev;
                 }
             });
         });
@@ -1987,6 +2351,21 @@ impl Menu {
                                 f,
                                 |ui| {
                                     toggle(ui, &mut settings.display.modern_materials);
+                                },
+                            );
+
+                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                            if f.toggled() {
+                                settings.display.updated_models = !settings.display.updated_models;
+                            }
+                            setting_row(
+                                ui,
+                                row_w,
+                                "Updated models",
+                                "Redesigned 3D props, powerup cans, Shock Rocket, gems, and custom rework meshes.",
+                                f,
+                                |ui| {
+                                    toggle(ui, &mut settings.display.updated_models);
                                 },
                             );
 
@@ -2423,56 +2802,21 @@ impl Menu {
                         ui.separator();
                         ui.add_space(16.0);
 
-                        ui.label(egui::RichText::new("Mods & Rework Folder").font(semibold(17.5)).color(MIST));
+                        ui.label(egui::RichText::new("Model & Texture Replacement Pipeline").font(semibold(17.5)).color(MIST));
                         ui.label(
                             egui::RichText::new(
-                                "Optional folder for custom HD textures, meshes, materials, and fonts. \
-                                 Automatically uses a rework/ folder next to the game if present.",
+                                "Manage your rework folder, export/replace 3D models & textures, and launch the Dev Model Showcase Playground under Dev.",
                             )
                             .font(body(13.5))
                             .color(LILAC),
                         );
-                        ui.add_space(8.0);
-                        ui.add(egui::TextEdit::singleline(&mut self.rework_edit).desired_width(row_w - 8.0));
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let has_reset = settings.rework_dir.is_some();
-                            let edit = self.rework_edit.trim();
-                            let f_ra = nav.slot();
-                            nav.horizontal_step(f_ra, false, true);
-                            let r_ra = ui.button("Apply Folder");
-                            if (f_ra.apply_ring(ui, &r_ra) || r_ra.clicked()) && !edit.is_empty() {
-                                let p = PathBuf::from(edit);
-                                settings.rework_dir = (p != crate::rework::Rework::default_root()).then_some(p);
-                                action = Some(Action::ReloadData);
-                            }
-                            let f_rb = nav.slot();
-                            nav.horizontal_step(f_rb, true, true);
-                            let r_rb = ui.add_enabled(!picking, egui::Button::new("Browse…"));
-                            if (f_rb.apply_ring(ui, &r_rb) && !picking) || r_rb.clicked() {
-                                let initial = (!self.rework_edit.trim().is_empty()).then(|| PathBuf::from(self.rework_edit.trim()));
-                                self.start_folder_browse(BrowseTarget::ReworkFolder, "Select Mods & Rework folder", initial);
-                            }
-                            let f_ro = nav.slot();
-                            nav.horizontal_step(f_ro, true, has_reset);
-                            let r_ro = ui.button("Open Folder");
-                            if f_ro.apply_ring(ui, &r_ro) || r_ro.clicked() {
-                                let root = settings.rework().root().to_path_buf();
-                                if let Err(e) = std::fs::create_dir_all(&root).and_then(|_| textures::open_path(&root)) {
-                                    log::warn!("could not open {}: {e}", root.display());
-                                }
-                            }
-                            if has_reset {
-                                let f_rr = nav.slot();
-                                nav.horizontal_step(f_rr, true, false);
-                                let r_rr = ui.button("Reset Default");
-                                if f_rr.apply_ring(ui, &r_rr) || r_rr.clicked() {
-                                    settings.rework_dir = None;
-                                    self.rework_edit = settings.rework().root().display().to_string();
-                                    action = Some(Action::ReloadData);
-                                }
-                            }
-                        });
+                        ui.add_space(6.0);
+                        let f_dev = nav.slot();
+                        let r_dev = ui.button("Open Dev Hub");
+                        if f_dev.apply_ring(ui, &r_dev) || r_dev.clicked() {
+                            self.page = Page::Dev;
+                            self.dev_focus = 0;
+                        }
 
                         ui.add_space(24.0);
                         ui.separator();

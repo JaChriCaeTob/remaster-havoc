@@ -1830,6 +1830,158 @@ fn shade_arcane_dissolve(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dist_
     return vec4<f32>(rgb, alpha);
 }
 
+// Single-pass baked PBR metallic-roughness + tangent-space normal + HDR emissive shader
+// (`is_character && material.water2.x > 8.5`, e.g. the Shock Rocket reworked model).
+// `tex0`: rgb = albedo, a = emissive mask (0..1); `tex1`: rg = tangent-space normal xy,
+// b = metallic (0..1), a = roughness (0..1).
+fn pbr_studio_env(dir: vec3<f32>, sky_base: vec3<f32>) -> vec3<f32> {
+    let up = dir.z;
+    let ground = sky_base * 0.20 + vec3<f32>(0.05, 0.06, 0.09);
+    let horizon = mix(sky_base * 0.92 + vec3<f32>(0.22, 0.26, 0.32), vec3<f32>(1.02, 1.00, 0.96), 0.42);
+    let zenith = mix(sky_base * 0.60, vec3<f32>(0.42, 0.58, 0.88), 0.48);
+    var col = select(
+        mix(ground, horizon, smoothstep(-0.52, 0.04, up)),
+        mix(horizon, zenith, smoothstep(0.0, 0.66, up)),
+        up > 0.0,
+    );
+    let k1 = normalize(vec3<f32>(0.36, -0.26, 0.89));
+    let k2 = normalize(vec3<f32>(-0.62, 0.46, 0.63));
+    let k3 = normalize(vec3<f32>(0.20, 0.78, 0.59));
+    col += vec3<f32>(1.55, 1.48, 1.38) * pow(max(dot(dir, k1), 0.0), 42.0);
+    col += vec3<f32>(0.90, 1.06, 1.34) * pow(max(dot(dir, k2), 0.0), 28.0);
+    col += vec3<f32>(1.00, 0.88, 0.76) * pow(max(dot(dir, k3), 0.0), 24.0);
+    return col;
+}
+
+fn shade_pbr_character(
+    in: VertexOut,
+    t0: vec4<f32>,
+    t1: vec4<f32>,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    dist_eye: f32,
+    dx: vec3<f32>,
+    dy: vec3<f32>,
+    duvx_raw: vec2<f32>,
+    duvy_raw: vec2<f32>,
+) -> vec4<f32> {
+    let emissive_boost = max(material.water2.y, 1.0);
+    let normal_strength = clamp(material.water2.z, 0.0, 2.0);
+
+    let albedo = t0.rgb;
+    let emissive_mask = t0.a;
+    let metallic = clamp(t1.b, 0.0, 1.0);
+    let roughness = clamp(t1.a, 0.08, 0.96);
+
+    // Reconstruct scale-invariant tangent-space basis via exact 2×2 UV Jacobian (Cramer's rule).
+    // Pre-scaling derivatives avoids f32 squared-magnitude underflow when viewing the rocket close-up.
+    let dp1 = (dx - n_geo * dot(dx, n_geo)) * 1024.0;
+    let dp2 = (dy - n_geo * dot(dy, n_geo)) * 1024.0;
+    let du1 = duvx_raw * 1024.0;
+    let du2 = duvy_raw * 1024.0;
+    let det_uv = du1.x * du2.y - du1.y * du2.x;
+    let det_sign = select(1.0, -1.0, det_uv < 0.0);
+    let raw_t = (dp1 * du2.y - dp2 * du1.y) * det_sign;
+    let raw_b = (dp2 * du1.x - dp1 * du2.x) * det_sign;
+    let t_len2 = dot(raw_t, raw_t);
+    let b_len2 = dot(raw_b, raw_b);
+    let uv_valid = select(0.0, 1.0, abs(det_uv) > 1e-8 && t_len2 > 1e-10 && b_len2 > 1e-10);
+    let t_uv = raw_t * inverseSqrt(max(t_len2, 1e-16));
+    let b_uv = raw_b * inverseSqrt(max(b_len2, 1e-16));
+
+    let nm_xy = (t1.rg * 2.0 - vec2<f32>(1.0)) * (normal_strength * uv_valid);
+    let nm_z = sqrt(max(1.0 - dot(nm_xy, nm_xy), 0.08));
+    var n = normalize(t_uv * nm_xy.x + b_uv * nm_xy.y + n_geo * nm_z);
+    if (dot(n, view) < 0.04) {
+        n = normalize(mix(n_geo, n, 0.45));
+    }
+    let ndv = clamp(dot(n, view), 0.0, 1.0);
+
+    // Gentle Toksvig specular AA: prevents distant aliasing without flattening close-up rivet domes.
+    let dn_x = dpdx(n);
+    let dn_y = dpdy(n);
+    let n_var = clamp(dot(dn_x, dn_x) + dot(dn_y, dn_y), 0.0, 1.0);
+    let eff_rough = clamp(sqrt(roughness * roughness + n_var * 0.20), 0.08, 0.98);
+    let spec_aa = 1.0 / (1.0 + n_var * 3.2);
+    let gloss = 1.0 - eff_rough;
+
+    // Sample sector dynamic point lights + transient explosion/bolt lights + sun shadows.
+    let has_lights = light_grid.look.x > 0.0 && light_grid.dims.x > 0u;
+    var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
+    var tdl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
+    if (has_lights) {
+        dl = dynamic_light(in.world, n, view, gloss);
+    }
+    tdl = transient_dynamic_light(in.world, n, view, max(gloss, 0.35));
+    dl.specular += tdl.specular;
+    let dl_luma = dot(dl.diffuse, vec3<f32>(0.299, 0.587, 0.114));
+    let baked_luma = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let world_sh = world_shadow_light(in.world, n_geo, baked_luma, dl_luma, true);
+
+    let sector_lit = max(in.color.rgb, vec3<f32>(0.28)) + select(vec3<f32>(0.0), dl.diffuse * 0.42, has_lights) + tdl.diffuse * 0.78;
+    let sun_len = length(shadow.sun.xyz);
+    let key_dir = select(normalize(vec3<f32>(0.30, -0.22, 0.92)), normalize(-shadow.sun.xyz), shadow.sun.w > 0.01 && sun_len > 0.1);
+    let ndl_key = clamp((dot(n, key_dir) + 0.14) / 1.14, 0.0, 1.0);
+    // Secondary directional fill aligned with upper-right of camera so baked rivets, louvers,
+    // and panel bevels always catch crisp 3D relief shading even indoors with low sun.
+    let cam_r_raw = vec3<f32>(camera.view_proj[0].x, camera.view_proj[1].x, camera.view_proj[2].x);
+    let cam_u_raw = vec3<f32>(camera.view_proj[0].y, camera.view_proj[1].y, camera.view_proj[2].y);
+    let cam_r = cam_r_raw * inverseSqrt(max(dot(cam_r_raw, cam_r_raw), 1e-12));
+    let cam_u = cam_u_raw * inverseSqrt(max(dot(cam_u_raw, cam_u_raw), 1e-12));
+    let fill_dir = normalize(view + cam_u * 0.56 + cam_r * 0.38);
+    let ndl_fill = clamp((dot(n, fill_dir) + 0.10) / 1.10, 0.0, 1.0);
+    let relief_lit = 0.28 + 0.54 * ndl_key * world_sh + 0.32 * ndl_fill;
+
+    // Physical Schlick Fresnel (`F0 = 0.04` dielectric clearcoat, `F0 = albedo` conductor).
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let om = 1.0 - ndv;
+    let fresnel = f0 + (vec3<f32>(1.0) - f0) * (om * om * om * om * om);
+
+    // High-contrast studio/sky reflection dome modulated cleanly by sector luminance.
+    let sky_base = max(mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5), vec3<f32>(0.24, 0.30, 0.42));
+    let refl_dir = reflect(-view, n);
+    let env_sharp = pbr_studio_env(refl_dir, sky_base);
+    let env_soft = mix(sky_base * 0.55 + vec3<f32>(0.16), vec3<f32>(0.72, 0.78, 0.88), 0.35 + 0.35 * clamp(refl_dir.z * 0.5 + 0.5, 0.0, 1.0));
+    let env_refl = mix(env_sharp, env_soft, eff_rough * eff_rough);
+    let env_lit_scale = mix(vec3<f32>(0.46), clamp(sector_lit, vec3<f32>(0.32), vec3<f32>(1.28)), 0.58);
+
+    // Diffuse enamel/matte + directional metallic core + glossy clearcoat & conductor IBL.
+    let diffuse = albedo * (1.0 - metallic) * sector_lit * relief_lit;
+    let metal_core = albedo * metallic * (0.16 + 0.38 * relief_lit) * sector_lit;
+    let ibl_spec = env_refl * fresnel * env_lit_scale * mix(0.45, 1.15, metallic) * (0.35 + 0.65 * gloss);
+
+    // Multi-lobe key + view-fill specular highlights (crisp on chrome & clearcoat orange/glass,
+    // physically attenuated on matte dielectrics like timber, cork, and straw wicker).
+    let h_key = normalize(key_dir + view);
+    let h_fill = normalize(fill_dir + view);
+    let spec_exp = mix(18.0, 240.0, gloss * gloss);
+    let spec_scale = mix(mix(0.06, 1.0, smoothstep(0.15, 0.72, gloss)), 1.0, metallic);
+    let spec_key = pow(max(dot(n, h_key), 0.0), spec_exp) * (0.55 + 1.55 * gloss) * spec_scale * world_sh;
+    let spec_fill = pow(max(dot(n, h_fill), 0.0), spec_exp * 0.65) * (0.32 + 0.85 * gloss) * spec_scale;
+    let clearcoat = (1.0 - metallic) * pow(max(dot(n, h_key), 0.0), 96.0) * (0.65 * gloss * gloss) * spec_scale * world_sh;
+    let spec_tint = mix(vec3<f32>(1.0, 0.99, 0.97), mix(albedo, vec3<f32>(1.0), 0.50), metallic);
+    let direct_spec = (spec_tint * (spec_key + spec_fill) + vec3<f32>(clearcoat)) * spec_aa
+        + dl.specular * (0.65 + 0.85 * gloss) * spec_scale * mix(vec3<f32>(1.0), albedo, metallic * 0.6);
+
+    // Subtle grazing sky rim scaled by gloss so matte timber stays organic while glossy glass/metal pops.
+    let rim = max(sky_base, vec3<f32>(0.30, 0.40, 0.58)) * (pow(om, 3.0) * (0.08 + 0.30 * gloss));
+
+    // Underwater caustics when flying near/under water.
+    var caustics = vec3<f32>(0.0);
+    if (camera.time.w > 0.5) {
+        caustics = underwater_caustics(in.world, n_geo, dist_eye) * world_sh;
+    }
+
+    // Blazing HDR self-emissive afterburner cores & cyan optical seeker/vent accents (unaffected by shadow!).
+    let emissive = albedo * (emissive_mask * emissive_mask * emissive_boost);
+
+    var rgb = diffuse + metal_core + ibl_spec + direct_spec + rim + albedo * caustics * 0.65 + emissive;
+    let fog = fog_amount(in.world, dist_eye);
+    let fog_rgb = fog_tint(dist_eye);
+    rgb = mix(rgb, fog_rgb, fog * (1.0 - clamp(emissive_mask * 0.75, 0.0, 0.75)));
+    return vec4<f32>(rgb, 1.0);
+}
+
 fn shade_fragment(in: VertexOut) -> vec4<f32> {
     // derivatives need every pixel of a quad: before anything is discarded
     let mip_bias = camera.eye.w;
@@ -1845,7 +1997,7 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
     let is_crystal_refl = material.params.z == 3u;
     let is_cobweb = !is_additive && !is_crystal_refl && material.water2.x > 3.5 && material.water2.x < 4.5;
     let is_glitch_wall = modern && !is_character && !is_additive && !is_crystal_refl && material.water2.x > 1.5 && material.water2.x < 2.5;
-    let is_arcane_dissolve = modern && !is_character && !is_additive && !is_crystal_refl && material.water2.x > 7.5;
+    let is_arcane_dissolve = modern && !is_character && !is_additive && !is_crystal_refl && material.water2.x > 7.5 && material.water2.x < 8.5;
     let to_eye = camera.eye.xyz - in.world;
     let dist_eye = length(to_eye);
     let view = to_eye / max(dist_eye, 1e-4);
@@ -1933,6 +2085,10 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
 
     if (is_arcane_dissolve) {
         return shade_arcane_dissolve(in, n_geo, view, dist_eye);
+    }
+
+    if (modern && !is_additive && !is_crystal_refl && material.water2.x > 8.5) {
+        return shade_pbr_character(in, t0_raw, t1_raw, n_geo, view, dist_eye, dx, dy, duvx_raw, duvy_raw);
     }
 
     // Glitchy chromatic aberration effect for no-collision illusory jump-through walls
