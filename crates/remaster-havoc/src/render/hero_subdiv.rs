@@ -644,9 +644,15 @@ fn subdivide_hero_mesh_once(
         }
     }
 
-    // 6. Compute smooth area-weighted vertex normals across the subdivided smooth parts.
+    // 6. Compute smooth area-weighted vertex normals strictly across the subdivided smooth
+    //    parts first so overlapping coarse auxiliary parts (such as Rayman's 70-triangle
+    //    `shadowlod.gf` proxy that shares vertices on his nose and cheeks!) NEVER hijack or
+    //    dent the hero's smooth surface normals. Auxiliary-only vertices fall back cleanly.
     let mut norm_acc = vec![Vec3::ZERO; total_verts];
     for part in &out_parts {
+        if !part.smoothable {
+            continue;
+        }
         for tri in part.corners.chunks_exact(3) {
             let (i0, i1, i2) = (tri[0].0 as usize, tri[1].0 as usize, tri[2].0 as usize);
             let fn_area = (vertices[i1] - vertices[i0]).cross(vertices[i2] - vertices[i0]);
@@ -654,6 +660,31 @@ fn subdivide_hero_mesh_once(
                 norm_acc[i0] += fn_area;
                 norm_acc[i1] += fn_area;
                 norm_acc[i2] += fn_area;
+            }
+        }
+    }
+    let mut fallback_acc: Vec<Vec3> = Vec::new();
+    for part in &out_parts {
+        if part.smoothable {
+            continue;
+        }
+        if fallback_acc.is_empty() {
+            fallback_acc.resize(total_verts, Vec3::ZERO);
+        }
+        for tri in part.corners.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0].0 as usize, tri[1].0 as usize, tri[2].0 as usize);
+            let fn_area = (vertices[i1] - vertices[i0]).cross(vertices[i2] - vertices[i0]);
+            if fn_area.length_squared() > 1e-16 {
+                fallback_acc[i0] += fn_area;
+                fallback_acc[i1] += fn_area;
+                fallback_acc[i2] += fn_area;
+            }
+        }
+    }
+    if !fallback_acc.is_empty() {
+        for (n, fb) in norm_acc.iter_mut().zip(fallback_acc) {
+            if n.length_squared() <= 1e-16 {
+                *n = fb;
             }
         }
     }
@@ -802,6 +833,41 @@ mod tests {
         assert!(
             max_z_morph2 > max_z_rest2 + 0.20,
             "2-iter morph target must lift subdivided apex: rest={max_z_rest2}, morph={max_z_morph2}"
+        );
+
+        // Verify a coarse non-smoothable auxiliary part (like Rayman's `shadowlod.gf` proxy)
+        // sharing a vertex with the smooth hero mesh NEVER hijacks or dents the hero's vertex normal!
+        let mut verts_with_lod = verts.clone();
+        verts_with_lod.push(Vec3::new(0.0, 5.0, -5.0)); // 7
+        verts_with_lod.push(Vec3::new(-5.0, -5.0, -5.0)); // 8
+        let mut weights_with_lod = weights.clone();
+        weights_with_lod.push(vec![(0, 1.0)]);
+        weights_with_lod.push(vec![(0, 1.0)]);
+        // Huge downward-facing shadow-LOD triangle touching the +Z apex (`vi = 0`).
+        let shadow_corners = vec![(0u16, [0.0, 1.0], [0.0, 1.0]), (7u16, [0.0, 1.0], [0.0, 1.0]), (8u16, [0.0, 1.0], [0.0, 1.0])];
+        let shadow_part = HeroSubdivPartInput {
+            material: 9,
+            diffuse: [1.0; 4],
+            ambient: [0.0; 4],
+            unlit_additive: false,
+            corners: &shadow_corners,
+            smoothable: false,
+            is_liquid_glass: false,
+            is_rune_shield: false,
+        };
+        let with_shadow = subdivide_hero_mesh(
+            &verts_with_lod,
+            &weights_with_lod,
+            &[part, shadow_part],
+            &[7, 9],
+            &[true, false],
+            None,
+        )
+        .expect("hero + shadowlod must subdivide");
+        assert!(
+            with_shadow.normals[0].z > 0.98,
+            "coarse non-smoothable shadowlod part must not corrupt hero vertex normal at apex (got {:?})",
+            with_shadow.normals[0]
         );
     }
 }

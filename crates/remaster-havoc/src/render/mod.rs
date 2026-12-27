@@ -11,7 +11,6 @@
 //! geometry, then the blended geometry and the water, which reads the
 //! opaque pass's depth.
 
-pub mod andre;
 pub mod ao;
 pub mod black_lum;
 pub mod bouncy_mushroom;
@@ -30,26 +29,18 @@ pub mod flame;
 pub mod foliage;
 pub mod fur;
 pub mod gems;
-pub mod globox;
 pub mod godrays;
-pub mod hero_globox;
 pub mod hero_pbr;
 pub mod hero_rayman;
 pub mod hero_subdiv;
 pub mod hero_teensie;
-pub mod hoodboom;
 pub mod hoodlum_balloon;
 pub mod hoodlum_dirigible;
 pub mod hoodlum_weapons;
-pub mod hoodmonger;
-pub mod hoodsorcerer;
-pub mod hoodstyler;
-pub mod knaaren;
 pub mod light_pass;
 pub mod lighting;
 pub mod lights;
 pub mod matuvu;
-pub mod murfy;
 pub mod particles;
 pub mod piggy_bank;
 pub mod plum;
@@ -62,7 +53,6 @@ pub mod shadow;
 pub mod shadow_map;
 pub mod shells;
 pub mod skin;
-pub mod slapdash;
 pub mod static_geo;
 pub mod switchball;
 pub mod teensie_cage;

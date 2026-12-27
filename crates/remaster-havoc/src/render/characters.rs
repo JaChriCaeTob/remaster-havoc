@@ -1005,50 +1005,8 @@ impl CharacterSceneData {
                     "charact/cagbomb_bottle.gf" => {
                         return super::hoodlum_weapons::try_build_hoodlum_bomb_flask_rework(mesh, &bones, scene);
                     }
-                    "charact/cagsniper.gf"
-                    | "charact/cagsniper_elite.gf"
-                    | "charact/cagsniper2.gf"
-                    | "charact/cagsniperl15.gf" => {
-                        let first_mat_idx = parts.first().map(|p| p.material);
-                        return super::hoodmonger::try_build_hoodmonger_rework(mesh, &bones, first_tex.as_str(), first_mat_idx, scene);
-                    }
-                    "charact/cagartilleur.gf" => {
-                        return super::hoodboom::try_build_hoodboom_body_rework(mesh, &bones, scene);
-                    }
-                    "charact/echasses.gf" => {
-                        return super::hoodboom::try_build_hoodboom_stilts_rework(mesh, &bones, scene);
-                    }
-                    "charact/cagoustic01.gf" | "charact/cagoustic02.gf" => {
-                        if let Some(rw) = super::hoodstyler::try_build_hoodstyler_body_rework(mesh, &bones, scene) {
-                            return Some(rw);
-                        }
-                        if let Some(rw) = super::hoodstyler::try_build_hoodstyler_pack_rework(mesh, &bones, scene) {
-                            return Some(rw);
-                        }
-                    }
-                    "charact/cagsorcier.gf" => {
-                        return super::hoodsorcerer::try_build_hoodsorcerer_rework(mesh, &bones, scene);
-                    }
-                    "charact/cagbaffe.gf" => {
-                        return super::slapdash::try_build_slapdash_body_rework(mesh, &bones, scene);
-                    }
-                    "charact/cagbaffe_baffe.gf" => {
-                        return super::slapdash::try_build_slapdash_paddle_rework(mesh, &bones, scene);
-                    }
                     "charact/teensy_cour.gf" => {
                         return super::teensie_crown::try_build_teensie_crown_rework(mesh, &bones, scene);
-                    }
-                    "charact/globox.gf" => {
-                        return super::globox::try_build_globox_rework(mesh, &bones, scene);
-                    }
-                    "charact/murfy.gf" => {
-                        return super::murfy::try_build_murfy_rework(mesh, &bones, scene);
-                    }
-                    "charact/darklumchief_01.gf" => {
-                        return super::andre::try_build_andre_rework(mesh, &bones, scene);
-                    }
-                    "charact/knaaren01.gf" => {
-                        return super::knaaren::try_build_knaaren_rework(mesh, &bones, scene);
                     }
                     _ => {}
                 }
@@ -1058,13 +1016,7 @@ impl CharacterSceneData {
                 if !morphed_meshes.contains(at) {
                     return None;
                 }
-                if let Some((bg, rg)) = super::globox::try_globox_morph_groups(mesh, &bones, &rw.vertices)
-                    .or_else(|| super::murfy::try_murfy_morph_groups(mesh, &bones, &rw.vertices))
-                {
-                    ReworkMorphStencil::build_grouped(&verts, &weights, &rw.vertices, &rw.weights, Some(&bg), Some(&rg))
-                } else {
-                    ReworkMorphStencil::build(&verts, &weights, &rw.vertices, &rw.weights)
-                }
+                ReworkMorphStencil::build(&verts, &weights, &rw.vertices, &rw.weights)
             });
             // Hero character in-place hi-poly Loop subdivision + MaterialCraft PBR/normal/SSS
             // upgrade (`Rayman`, `Globox`, `Teensies`): preserves the user's installed original

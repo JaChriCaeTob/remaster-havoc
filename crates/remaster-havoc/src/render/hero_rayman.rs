@@ -106,7 +106,7 @@ pub fn tornado_hands_pbr_spec() -> HeroPbrSpec {
 /// user's installed `charact/rayman.gf` luminance before RNM blending onto `HERO_RAYMAN_PBR_PNG`.
 ///
 /// Exact UV layout (`u` left→right `0..1`, `v` top→bottom `0..1`):
-/// - Face / nose / smile (`u < 0.4883, v < 0.3750`): `0.55`
+/// - Face / nose / smile (`u < 0.4883, v < 0.3750`): `0.15` (soft velvety skin without darkening painted smile/cheek shading)
 /// - Golden hair tufts (`u [0.4883..0.6133], v < 0.5000`): `0.40`
 /// - Chrome drawstring eyelet (`(0.9290, 0.2766)`, `r < 0.024`): `0.20`
 /// - Red hood collar & purple hoodie torso + chest "O" (`u >= 0.6133, v < 0.7461`): `0.95`
@@ -133,9 +133,10 @@ pub fn rayman_sobel_weight(u: f32, v: f32) -> f32 {
         return 0.95;
     }
 
-    // 3. Peachy face, iconic nose & painted smile crease.
+    // 3. Peachy face, iconic nose & painted smile crease: keep Sobel very gentle so
+    //    Rayman's painted cheek shading stays silky without micro-cavity smudging.
     if u < 0.4883 && v < 0.3750 {
-        return 0.55;
+        return 0.15;
     }
 
     // 4. Golden hair tufts (upper & lower vertical swatches).
@@ -376,7 +377,7 @@ mod tests {
         assert_eq!(rayman_sobel_weight(0.12, 0.62), 0.0);
 
         // Key material zones.
-        assert!((rayman_sobel_weight(0.20, 0.18) - 0.55).abs() < 1e-5); // face
+        assert!((rayman_sobel_weight(0.20, 0.18) - 0.15).abs() < 1e-5); // face
         assert!((rayman_sobel_weight(0.55, 0.25) - 0.40).abs() < 1e-5); // hair
         assert!((rayman_sobel_weight(0.75, 0.45) - 0.95).abs() < 1e-5); // hoodie
         assert!((rayman_sobel_weight(0.929, 0.2766) - 0.20).abs() < 1e-5); // chrome eyelet

@@ -480,7 +480,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Globox",
-            subtitle: "Blender 5.3 High-Poly Sculpt + OptiX Cycles PBR Bake · Rounded Amphibian Spots, Smooth Hands & Beer-Lambert SSS",
+            subtitle: "Original 2003 Model · Pending Character Texture/PBR Pass",
             category: Characters,
             donor: "wood_11",
             model: "Mic_mGlobox",
@@ -506,7 +506,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Murfy",
-            subtitle: "Blender 5.3 High-Poly Sculpt + OptiX Cycles PBR Bake · 21-Bone Rig, 10 Facial Morphs, 3D Veined Wings & Beer-Lambert SSS",
+            subtitle: "Original Character Model · Queued for Loop Smoothing + Skin/Wing PBR Texture Rework",
             category: Characters,
             donor: "intro_15",
             model: "NIN_m_MurfyIntro15",
@@ -519,7 +519,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "André (Dark Lum Chief)",
-            subtitle: "Blender 5.3 High-Poly Sculpt + 18-Layer GPU Shell Fur + OptiX PBR Bake · 19-Bone Rig, Glowing Eyes & 3D Dragonfly Wings",
+            subtitle: "Original Character Model · Queued for Loop Smoothing + Fur/Skin PBR Texture Rework",
             category: Characters,
             donor: "intro_20",
             model: "NIN_m_DarkLumChief_Intro",
@@ -533,7 +533,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         CharWithSkin(
             CharSpec {
                 title: "Hoodmonger (Standard)",
-                subtitle: "Blender 5.3 High-Poly Sculpt + OptiX PBR Bake · Sagging Burnt-Orange Burlap Cloak, Thick 3D Floppy Hat & Inset Glowing Eyes",
+                subtitle: "Original Enemy Model + Remastered PBR Blunderbuss · Queued for Fabric/Leather PBR Texture Rework",
                 category: Characters,
                 donor: "wood_11",
                 model: "YAM_M_CagouSnipeBase",
@@ -549,7 +549,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         CharWithSkin(
             CharSpec {
                 title: "Hoodmonger Officer (Elite)",
-                subtitle: "Blender 5.3 High-Poly Sculpt + OptiX PBR Bake · Slate-Blue Brocade, Flaming Gold Chevrons, Crimson Cowl & Runtime Skin Swap",
+                subtitle: "Original Enemy Model + Remastered PBR Blunderbuss · Queued for Brocade/Metal PBR Texture Rework",
                 category: Characters,
                 donor: "wood_11",
                 model: "YAM_M_CagouSnipeBase",
@@ -564,7 +564,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         ),
         Char(CharSpec {
             title: "Hoodmonger Soldier",
-            subtitle: "Blender 5.3 High-Poly Sculpt + OptiX PBR Bake · Dedicated Military Beret & Ribbons, 3D Leather Target Harness & Striped Cloak",
+            subtitle: "Original Enemy Model + Remastered PBR Blunderbuss · Queued for Fabric/Leather PBR Texture Rework",
             category: Characters,
             donor: "Wood_50",
             model: "YAM_M_CagouSnipeBase",
@@ -577,7 +577,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodmonger (Leptys L15)",
-            subtitle: "Blender 5.3 High-Poly Sculpt + OptiX PBR Bake · Tower of the Leptys Turret Sniper with Riveted Steel Canister & Brass Pressure Gauge",
+            subtitle: "Original Enemy Model · Queued for Fabric/Metal/Gauge PBR Texture Rework",
             category: Characters,
             donor: "lept_15",
             model: "NIN_m_SniperLept_15",
@@ -590,7 +590,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Slapdash (Hoodblaster)",
-            subtitle: "12-Bone Burlap Sack Cloak + Smooth Collared Eye Sockets + 3-Bone Slap Paddle · MaterialCraft PBR",
+            subtitle: "Original Enemy Model · Queued for Loop Smoothing + Burlap/Wood PBR Texture Rework",
             category: Characters,
             donor: "intro_15",
             model: "ODA_mBaffeSimple",
@@ -603,7 +603,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodboom (Artilleur)",
-            subtitle: "Blender 5.3 High-Poly Sculpt + OptiX PBR Bake · 21-Bone Grenadier, Charred 3D Crown, 4 Glass Flasks & 6-Bone Lashed Stilts",
+            subtitle: "Original Enemy Model · Queued for Loop Smoothing + Cloth/Glass/Leather/Wood PBR Texture Rework",
             category: Characters,
             donor: "wood_19",
             model: "LAU_mCagArtilleur",
@@ -616,7 +616,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodstyler (Hoodstormer)",
-            subtitle: "11-Bone Patched Cloak & Aviator Goggles + 7-Bone 3D Rotor Pack & Cannon · MaterialCraft PBR",
+            subtitle: "Original Enemy Model · Queued for Loop Smoothing + Fabric/Metal/Glass PBR Texture Rework",
             category: Characters,
             donor: "moor_00",
             model: "NIN_m_NewStic",
@@ -629,7 +629,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodsorcerer",
-            subtitle: "21-Bone Starry Wizard Robe + Thick 3D Rolled Wizard Hat + Collared Eyes · MaterialCraft PBR",
+            subtitle: "Original Enemy Model · Queued for Loop Smoothing + Starry Velvet/Cloth PBR Texture Rework",
             category: Characters,
             donor: "moor_30",
             model: "MAT_mCagouSorcier",
@@ -642,7 +642,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Knaaren Warrior",
-            subtitle: "Blender 5.3 High-Poly Sculpt + OptiX PBR Bake · 21-Bone Desert Guard, Articulated Fang Jaw, Tribal Forearm Glyph & Beer-Lambert SSS",
+            subtitle: "Original Enemy Model · Queued for Loop Smoothing + Desert Skin SSS/Cloth/Metal PBR Texture Rework",
             category: Characters,
             donor: "knaar_10",
             model: "EbK_Knaaren_Simple",
@@ -2451,7 +2451,7 @@ mod tests {
             .expect("build_dev_playground must succeed");
         assert!(data.dev_showcase.len() >= 65, "expected expanded comprehensive lineup, got {}", data.dev_showcase.len());
         let upgraded_count = data.dev_showcase.iter().filter(|i| i.status == UpgradeStatus::BuiltIn).count();
-        assert!(upgraded_count >= 34, "expected Wave 1 (21) + Wave 2 (6) + Heroes (3) + Wave 3 Hoodlums (+4 incl. separated Standard/Elite/Soldier Hoodmongers = 34) upgraded, got {upgraded_count}");
+        assert!(upgraded_count >= 25, "expected remastered props, weapons, vehicles, critters & Loop-subdiv PBR heroes upgraded, got {upgraded_count}");
         for expected in [
             "Murfy",
             "André (Dark Lum Chief)",

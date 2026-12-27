@@ -314,15 +314,18 @@ impl Move<'_> {
         // the world, with a script's proposal along the axes it gives
         let animated = motion.animated.filter(|_| flag(mech::ANIMATION)).map(|a| transform.transform_vector3(a));
         let proposal = if motion.proposed.is_empty() { animated } else { Some(motion.proposed.apply(animated.unwrap_or(Vec3::ZERO), rotation)) };
+        let proposal_own = if motion.proposed.is_empty() { animated.is_some() } else { motion.proposed.own };
         match proposal {
             Some(p) => {
                 let vertical = p.z != 0.0 || (animated.is_some() && !flag(mech::GRAVITY));
-                if !vertical && rotation.z_axis.z < 0.999 {
-                    // Actor is pitched/banked (e.g. Teensie Highway `BEN_TonyHawk`
-                    // riding a sloped rail): replace local XY velocity while keeping
-                    // local Z (`z_axis`) velocity, so the previous tick's slope
-                    // tangent `v.z` does not leak into `local_z` and compound into
-                    // an upward launch when `ImposeSpeedY` runs next.
+                if !vertical && proposal_own && rotation.z_axis.z < 0.999 {
+                    // Actor is pitched/banked with a local-axis speed proposal (e.g.
+                    // Teensie Highway `BEN_TonyHawk` riding a sloped rail via `ProposeSpeedY`):
+                    // replace local XY velocity while keeping local Z (`z_axis`) velocity,
+                    // so the previous tick's slope tangent `v.z` does not leak into `local_z`
+                    // and compound into an upward launch. World-axis proposals (e.g. tumbling
+                    // thrown plums calling `ProposeAbsoluteSpeedXY` + `ImposeAbsoluteSpeedZ`)
+                    // must stay in world axes so `v.z` never mixes into horizontal velocity.
                     let mut v_loc = rotation.transpose() * v;
                     let p_loc = rotation.transpose() * p;
                     for k in 0..2 {

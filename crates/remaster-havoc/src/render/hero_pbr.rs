@@ -285,10 +285,11 @@ pub fn build_blended_hero_pbr_image(
 }
 
 /// Returns the [`HeroPbrSpec`] matching an installed character texture path (lowercased),
-/// if this texture belongs to one of the upgraded hero characters (`Rayman`, `Globox`, `Teensies`).
+/// if this texture belongs to one of the active upgraded hero characters (`Rayman`, `Teensies`).
+/// Globox currently remains on his pure original 2003 model/texture pending the character
+/// texture-only rework pass.
 pub fn hero_pbr_spec_for_texture(tex_path: &str) -> Option<HeroPbrSpec> {
     match tex_path {
-        "charact/globox.gf" => Some(super::hero_globox::hero_pbr_spec()),
         "charact/rayman.gf" => Some(super::hero_rayman::hero_pbr_spec()),
         "charact/raybody_superheli.gf" => Some(super::hero_rayman::superheli_pbr_spec()),
         "charact/rayhands_forcefist.gf" => Some(super::hero_rayman::forcefist_hands_pbr_spec()),
@@ -503,13 +504,14 @@ mod tests {
         )
         .expect("build_dev_playground");
 
-        // Verify all 3 hero bays upgraded cleanly AND preserve Rayman's 5 powerup skin swaps!
+        // Verify Rayman & Teensie bays upgraded cleanly, Globox stays pure original,
+        // and Rayman preserves all 5 powerup skin swaps!
         let rayman_bay = data.dev_showcase.iter().find(|i| i.title == "Rayman").expect("Rayman bay").clone();
         let globox_bay = data.dev_showcase.iter().find(|i| i.title == "Globox").expect("Globox bay").clone();
         let teensie_bay = data.dev_showcase.iter().find(|i| i.title == "Teensie").expect("Teensie bay").clone();
         let hoodstyler_bay = data.dev_showcase.iter().find(|i| i.title.contains("Hoodstyler")).expect("Hoodstyler bay").clone();
 
-        for (name, bay) in [("Rayman", &rayman_bay), ("Globox", &globox_bay), ("Teensie", &teensie_bay)] {
+        for (name, bay) in [("Rayman", &rayman_bay), ("Teensie", &teensie_bay)] {
             assert_eq!(
                 bay.status,
                 super::super::dev_playground::UpgradeStatus::BuiltIn,
@@ -522,10 +524,15 @@ mod tests {
                 bay.modern_tris
             );
         }
+        assert_eq!(
+            globox_bay.status,
+            super::super::dev_playground::UpgradeStatus::Original2003,
+            "Globox must stay on his reverted original 2003 model"
+        );
 
-        // Verify all 3 Hero PBR maps AND Teensie Crown atlas are registered, and Rayman's PBR material keeps skin_textures!
+        // Verify Rayman & Teensie Hero PBR maps + Teensie Crown atlas are registered,
+        // Globox PBR is not hooked up, and Rayman's PBR material keeps skin_textures!
         for p in [
-            "procedural/hero_globox_pbr.gf",
             "procedural/hero_rayman_pbr.gf",
             "procedural/hero_teensie_pbr.gf",
             "procedural/teensie_crown_albedo.gf",
@@ -535,6 +542,10 @@ mod tests {
                 "expected hero upgrade texture {p} to be registered"
             );
         }
+        assert!(
+            !data.textures.iter().any(|t| t.path == "procedural/hero_globox_pbr.gf"),
+            "Globox PBR map should not be active while Globox is reverted to original"
+        );
         let max_rayman_skins = data
             .materials
             .iter()

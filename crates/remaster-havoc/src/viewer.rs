@@ -2994,7 +2994,225 @@ impl LevelView {
         let mut chosen: Option<PauseItem> = pad.south_pressed.then(|| items[self.pause_focus]);
 
         let card_inner_w = (360.0f32.min(screen.width() - 92.0)).max(240.0);
+        let card_outer_w = card_inner_w + 52.0;
         let mut action = None;
+
+        // Vertical Stage Collection Stats stack positioned cleanly to the left of
+        // the centered Pause Menu card whenever playing a campaign stage.
+        if let Some((_, world_info, stage_info)) = r3_sim::campaign::find_stage(&self.name) {
+            if stage_info.playable {
+                let (stage_counts, world_counts) = self
+                    .scene()
+                    .and_then(|s| s.world())
+                    .map(|w| {
+                        let st = w.save_state();
+                        (st.stage_counts(stage_info.id), st.world_counts(world_info.env))
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            r3_sim::CollectibleCounts {
+                                cages_found: 0,
+                                cages_total: usize::from(stage_info.cages),
+                                matuvus_found: 0,
+                                matuvus_total: usize::from(stage_info.matuvus),
+                                tribelles_found: 0,
+                                tribelles_total: usize::from(stage_info.tribelles),
+                                secrets_found: 0,
+                                secrets_total: usize::from(stage_info.secrets),
+                            },
+                            r3_sim::CollectibleCounts::default(),
+                        )
+                    });
+                let gap = 18.0f32;
+                let max_left_space = (screen.width() - card_outer_w) * 0.5 - gap - 16.0;
+                if max_left_space >= 196.0 {
+                    let stats_outer_w = max_left_space.min(248.0);
+                    let stats_inner_w = (stats_outer_w - 36.0).max(160.0);
+                    let offset_x = -(card_outer_w * 0.5 + gap + stats_outer_w * 0.5);
+                    let [ar, ag, ab] = world_info.accent_rgb;
+                    let world_accent = egui::Color32::from_rgb(ar, ag, ab);
+                    let found_sum = stage_counts.found_sum();
+                    let total_sum = stage_counts.total_sum();
+                    let all_done = stage_counts.is_complete();
+
+                    egui::Area::new(egui::Id::unique("pause_stage_stats_card"))
+                        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(offset_x, 0.0))
+                        .order(egui::Order::Foreground)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::NONE
+                                .fill(NIGHT.gamma_multiply(0.95))
+                                .stroke(egui::Stroke::new(1.5, DUSK))
+                                .corner_radius(14.0)
+                                .inner_margin(egui::Margin::symmetric(18, 18))
+                                .show(ui, |ui| {
+                                    ui.set_width(stats_inner_w);
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            let (dot_r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                                            ui.painter().circle_filled(dot_r.center(), 4.0, world_accent);
+                                            ui.label(
+                                                egui::RichText::new("STAGE STATS")
+                                                    .font(semibold(11.5))
+                                                    .color(LILAC),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(stage_info.title)
+                                                .font(semibold(16.0))
+                                                .color(MIST),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(world_info.name)
+                                                .font(body(12.0))
+                                                .color(world_accent),
+                                        );
+                                        ui.add_space(10.0);
+
+                                        // Overall stage collectibles progress bar
+                                        let pct = if total_sum > 0 {
+                                            (found_sum as f32 / total_sum as f32).clamp(0.0, 1.0)
+                                        } else {
+                                            1.0
+                                        };
+                                        let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(stats_inner_w, 6.0), egui::Sense::hover());
+                                        ui.painter().rect_filled(bar_rect, 3.0, NIGHT_DEEP);
+                                        if pct > 0.0 {
+                                            let fill_w = (bar_rect.width() * pct).max(4.0).min(bar_rect.width());
+                                            let fill_rect = egui::Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height()));
+                                            ui.painter().rect_filled(fill_rect, 3.0, if all_done { EMERALD } else { world_accent });
+                                        }
+                                        ui.add_space(4.0);
+                                        let summary_text = if total_sum == 0 {
+                                            "No collectibles in this stage".to_owned()
+                                        } else if all_done {
+                                            format!("100% · All {total_sum} found ✓")
+                                        } else {
+                                            let rem = stage_counts.remaining_sum();
+                                            format!("{found_sum} / {total_sum} collected · {rem} left")
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(summary_text)
+                                                .font(body(11.5))
+                                                .color(if all_done { EMERALD } else { LILAC }),
+                                        );
+                                        ui.add_space(10.0);
+
+                                        // Vertical stack of stage collection stat rows
+                                        let stat_rows = [
+                                            ("Teensie Cages", stage_counts.cages_found, stage_counts.cages_total, egui::Color32::from_rgb(0xff, 0xc8, 0x45)),
+                                            ("Matuvus", stage_counts.matuvus_found, stage_counts.matuvus_total, egui::Color32::from_rgb(0x4c, 0xe0, 0xb3)),
+                                            ("Tribelles", stage_counts.tribelles_found, stage_counts.tribelles_total, egui::Color32::from_rgb(0xd8, 0x84, 0xff)),
+                                            ("Secrets", stage_counts.secrets_found, stage_counts.secrets_total, egui::Color32::from_rgb(0xff, 0x9b, 0x54)),
+                                        ];
+                                        for (row_idx, (label, found, total, col)) in stat_rows.into_iter().enumerate() {
+                                            let has_any = total > 0;
+                                            let row_done = has_any && found >= total;
+                                            let accent = if !has_any {
+                                                LILAC.gamma_multiply(0.35)
+                                            } else if row_done {
+                                                EMERALD
+                                            } else {
+                                                col
+                                            };
+                                            let fill = if row_done {
+                                                NIGHT_DEEP.gamma_multiply(0.95)
+                                            } else if has_any {
+                                                NIGHT_DEEP.gamma_multiply(0.85)
+                                            } else {
+                                                NIGHT_DEEP.gamma_multiply(0.45)
+                                            };
+                                            let stroke = if row_done {
+                                                egui::Stroke::new(1.0, EMERALD.gamma_multiply(0.55))
+                                            } else if has_any {
+                                                egui::Stroke::new(1.0, DUSK_HI.gamma_multiply(0.70))
+                                            } else {
+                                                egui::Stroke::new(1.0, DUSK.gamma_multiply(0.45))
+                                            };
+                                            let resp = egui::Frame::NONE
+                                                .fill(fill)
+                                                .stroke(stroke)
+                                                .corner_radius(9.0)
+                                                .inner_margin(egui::Margin::symmetric(12, 9))
+                                                .show(ui, |ui| {
+                                                    ui.set_width((stats_inner_w - 24.0).max(120.0));
+                                                    ui.horizontal(|ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(label)
+                                                                    .font(semibold(13.0))
+                                                                    .color(if has_any { MIST } else { LILAC.gamma_multiply(0.55) }),
+                                                            );
+                                                            let sub = if !has_any {
+                                                                "None in stage".to_owned()
+                                                            } else if row_done {
+                                                                "Complete ✓".to_owned()
+                                                            } else {
+                                                                format!("{} remaining", total - found)
+                                                            };
+                                                            ui.label(
+                                                                egui::RichText::new(sub)
+                                                                    .font(body(11.0))
+                                                                    .color(if row_done { EMERALD } else { LILAC.gamma_multiply(0.75) }),
+                                                            );
+                                                        });
+                                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                            let val = if has_any {
+                                                                format!("{found}/{total}")
+                                                            } else {
+                                                                "—".to_owned()
+                                                            };
+                                                            ui.label(
+                                                                egui::RichText::new(val)
+                                                                    .font(semibold(16.5))
+                                                                    .color(accent),
+                                                            );
+                                                        });
+                                                    });
+                                                })
+                                                .response;
+                                            // Crisp colored accent strip on the left edge of each stat tile
+                                            let strip = egui::Rect::from_min_size(
+                                                egui::pos2(resp.rect.min.x + 1.5, resp.rect.min.y + 6.0),
+                                                egui::vec2(3.0, (resp.rect.height() - 12.0).max(8.0)),
+                                            );
+                                            ui.painter().rect_filled(strip, 1.5, accent);
+                                            if row_idx + 1 < 4 {
+                                                ui.add_space(7.0);
+                                            }
+                                        }
+
+                                        if world_counts.total_sum() > 0 {
+                                            ui.add_space(10.0);
+                                            let sep = ui.allocate_exact_size(egui::vec2(stats_inner_w, 1.0), egui::Sense::hover()).0;
+                                            ui.painter().rect_filled(sep, 0.0, DUSK_HI.gamma_multiply(0.65));
+                                            ui.add_space(7.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("World Total")
+                                                        .font(body(11.5))
+                                                        .color(LILAC),
+                                                );
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    let w_done = world_counts.is_complete();
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{} / {}",
+                                                            world_counts.found_sum(),
+                                                            world_counts.total_sum()
+                                                        ))
+                                                        .font(semibold(12.5))
+                                                        .color(if w_done { EMERALD } else { ACCENT }),
+                                                    );
+                                                });
+                                            });
+                                        }
+                                    });
+                                });
+                        });
+                }
+            }
+        }
 
         let active_note = self
             .pause_note

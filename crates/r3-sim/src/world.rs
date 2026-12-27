@@ -652,9 +652,16 @@ impl Actor {
     /// True when a script parked/disabled this actor by setting both
     /// `NO_COLLISION` (`bit 0`) and `INVISIBLE` (`bit 1`) on its SPO
     /// (e.g. unspawned wave enemies in `Tower_20`, `Tower_10`, `Wood_50`).
+    ///
+    /// Invisible SPO breakable-door controllers (`NIK_mSpoBreakDoor`, e.g.
+    /// `Wood_10`'s `BEN_Gen_break_canyon`) have no visual/ZDM body of their
+    /// own — their solid wooden planks live on separate `SuperObject_0..4`
+    /// nodes and they clear their own target/punch bits when shattered — so
+    /// they must remain hittable even if their controller SPO carries `0x3`.
     pub fn is_parked_hidden(&self) -> bool {
         let both = Spo::NO_COLLISION | Spo::INVISIBLE;
         (self.spo_flags & both) == both
+            && !self.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("NIK_mSpoBreakDoor"))
     }
 
     /// Turns it to look along `forward`, upright.

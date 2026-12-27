@@ -3840,7 +3840,11 @@ impl LevelSceneData {
                 || m.cobweb().is_some()
                 || m.liquid_glass().is_some()
                 || m.insect_wing().is_some()
-                || m.modern.is_some_and(|l| matches!(l, ModernLook::Cloth(_)))
+                // Loose hanging flags, curtains, and banners (`stiffness < 0.8`) let the camera
+                // through, while taut opaque structural tent/barn walls (`stiffness >= 0.8`, e.g.
+                // `wood/wood_tent*.gf` in `Wood_19`, `lande/lan_tente*.gf`, `mountain/mo_*tent*.gf`)
+                // must block the playing camera so it never clips outside buildings into the void.
+                || m.modern.is_some_and(|l| matches!(l, ModernLook::Cloth(c) if c.stiffness < 0.8))
                 || texture.light
                 || (texture.transparent && texture.data.alpha == AlphaUse::Blend);
             if see_through {
@@ -6132,7 +6136,13 @@ impl LevelScene {
                                 actor.position().distance_squared(world.actors[m].position()) < 2.6 * 2.6
                             })));
                 let visible = actor.visible() && !hide_in_fp && blink_visible;
-                if !visible {
+                // Keep hidden `cheap_lists` owners (e.g. `Wood_19`'s `BEN_Gen_gestion_bubble`
+                // running `MIC_mGlobAccessoire.rule[5]` -> `globox.state57` bouncy bubbles!)
+                // synchronized with their live `state`, `frame`, and `ZoomPerso` scale while
+                // keeping `visible = false`, so `owner_rt.at(...)` spawns actual bubbles instead
+                // of stale initial `state0` standing Globoxes.
+                let owns_cheap_list = world.cheap_lists.iter().any(|l| l.owner == a);
+                if !visible && !owns_cheap_list {
                     rt.set_hidden();
                     continue;
                 }
@@ -6146,7 +6156,7 @@ impl LevelScene {
                     actor.state,
                     world.display_frame(a, self.sim_time),
                     world.display_transform(a, self.sim_time, SIM_STEP),
-                    true,
+                    visible,
                     internal,
                     &self.scratch_subs,
                     world.display_blend(a, self.sim_time),
@@ -10768,6 +10778,189 @@ mod tests {
         if let Some(dir_out) = preview_dir.as_deref() {
             let _ = std::fs::create_dir_all(dir_out);
             crate::capture::save_png(&device, &queue, &tex, &dir_out.join("fp_wood10.png")).expect("save fp_wood10");
+        }
+    }
+
+    #[test]
+    fn wood_19_tent_walls_block_camera_and_globox_bubbles_render_as_bubbles() {
+        use egui_wgpu::wgpu;
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup {
+                source: None,
+                images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+            }
+        };
+
+        // 1. Wood_19 taut stitched canvas barn walls (`wood/wood_tent*.gf`, stiffness 0.9)
+        //    must be included in `camera_collision` so the playing camera cannot clip outside!
+        let w19 = Level::load(&dir, "Wood_19").unwrap();
+        let geo19 = r3_data::level::geometry::StaticGeometry::read(&w19).unwrap();
+        let chars19 = r3_data::level::character::Characters::read(&w19).unwrap();
+        let ai19 = std::sync::Arc::new(r3_data::level::ai::Ai::read(&w19).unwrap());
+        let mut data19 = LevelSceneData::build(&w19, &geo19, &modern, &mut lookup);
+        data19.characters = super::super::characters::CharacterSceneData::build(&w19, chars19.clone(), &mut data19, &modern, &mut lookup);
+        data19.world = Some(r3_sim::World::new(&w19, ai19, &chars19));
+        data19.rebuild_camera_collision();
+
+        // Inside `node 321` (orange stitched wall at y=104.6) and inside `node 323`
+        // (beige stitched wall at x=19.7), looking toward the camera outside at (15.2, 105.0, -4.8).
+        let outside = Vec3::new(15.2, 105.0, -4.8);
+        let inside_n321 = Vec3::new(15.0, 98.0, -4.5);
+        let inside_n323 = Vec3::new(24.0, 106.0, -4.5);
+        assert!(
+            data19.camera_collision.ray(inside_n321, outside, false).is_some(),
+            "Wood_19 orange stitched tent wall (node 321) between {inside_n321:?} and {outside:?} must block playing camera"
+        );
+        assert!(
+            data19.camera_collision.ray(inside_n323, outside, false).is_some(),
+            "Wood_19 beige stitched tent wall (node 323) between {inside_n323:?} and {outside:?} must block playing camera"
+        );
+
+        // 2. Wood_19 hidden `BEN_Gen_gestion_bubble` (`MIC_mGlobAccessoire.rule[5]`) spawns
+        //    cheap characters in `globox.state57` (bouncy bubble). Syncing `LevelScene` must
+        //    keep the hidden owner's `CharacterRuntime` updated to `state57` so cheap items
+        //    render with the bubble material instead of stale `state0` standing Globoxes!
+        let instance = crate::gpu::create_instance();
+        let Ok(adapter) = crate::gpu::request_adapter(&instance, None) else { return };
+        let optional_hdr = crate::gpu::select_hdr_feature(&adapter);
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("wood19_bubble_and_rayman_test"),
+            required_features: optional_hdr,
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            experimental_features: Default::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: Default::default(),
+        })) else { return };
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = super::super::Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+
+        let mut scene19 = LevelScene::upload(&device, &queue, &mut renderer, data19);
+        scene19.set_character_ai(true);
+        let bubble_owner = scene19.world().unwrap().find("BEN_Gen_gestion_bubble").expect("BEN_Gen_gestion_bubble");
+        {
+            let world = scene19.world_mut().unwrap();
+            let model = world.actors[bubble_owner].mind.as_ref().unwrap().model;
+            let rule5 = world.ai().model(model).unwrap().rules[5].at;
+            world.actors[bubble_owner].mind.as_mut().unwrap().rule = Some(rule5);
+            world.actors[bubble_owner].custom_bits &= !(1u64 << 16); // clear NO_AI so rule[5] runs!
+            for _ in 0..8 {
+                world.step(1.0 / 60.0);
+            }
+            // Trigger `MIC_mGlobAccessoire.rule[7]` (`Boolean_10 = 1`) to authentically call
+            // `AddCheapCharacter(Int_13, VectorArray_12[0])`.
+            if let Some(m) = world.actors[bubble_owner].mind.as_mut() {
+                if let Some(r3_sim::Value::Array(arr)) = m.vars.get_mut(12) {
+                    if let Some(slot) = arr.first_mut() {
+                        *slot = r3_sim::Value::Vector(Vec3::new(0.0, 0.0, 2.0));
+                    }
+                }
+                m.vars[10] = r3_sim::Value::Int(1);
+            }
+            for _ in 0..4 {
+                world.step(1.0 / 60.0);
+            }
+            assert!(
+                world.cheap_lists.iter().any(|l| l.owner == bubble_owner && !l.items.is_empty()),
+                "BEN_Gen_gestion_bubble must own an active cheap bubble list"
+            );
+        }
+        let cam = super::super::FlyCamera::new(Vec3::new(0.0, -6.0, 2.0), std::f32::consts::FRAC_PI_2, 0.0);
+        scene19.update_characters(&device, &queue, 1.0 / 60.0, &cam, false);
+        let rt_idx = scene19.actor_of.iter().position(|&o| o == Some(bubble_owner)).expect("bubble owner rt");
+        let owner_rt = &scene19.characters[rt_idx];
+        assert!(!owner_rt.visible, "BEN_Gen_gestion_bubble itself stays hidden");
+        let mut verts = Vec::new();
+        let mut draws = Vec::new();
+        let cheap_rt = owner_rt.at(Mat4::from_translation(Vec3::new(0.0, 0.0, 2.0)));
+        scene19.data.characters.pose_into(&[cheap_rt], cam.position, Vec3::Z, true, 0.0, &mut verts, &mut draws);
+        assert!(!draws.is_empty(), "cheap Globox bubble must emit geometry");
+        assert!(
+            draws.iter().all(|d| scene19.data.materials[d.material].bubble().is_some()),
+            "cheap Globox bubble must render solely with ModernLook::Bubble (not Globox body materials)"
+        );
+
+        // 3. Optional live Vulkan visual capture of Rayman's side face (fixed shadowlod normal bug!)
+        //    and reverted original Globox when `HERO_PREVIEW_DIR` is set.
+        if let Some(preview_dir) = std::env::var_os("HERO_PREVIEW_DIR").map(std::path::PathBuf::from) {
+            let size = (960, 540);
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("rayman_side_verify"),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            let (dev_data, _) = super::super::dev_playground::build_dev_playground(
+                &dir,
+                &modern,
+                &crate::rework_mesh::MeshReworkIndex::default(),
+                &mut lookup,
+            )
+            .unwrap();
+            let rf = dev_data.dev_showcase.iter().find(|i| i.title == "Rayman").unwrap().focus;
+            let gf = dev_data.dev_showcase.iter().find(|i| i.title == "Globox").unwrap().focus;
+            let mut dev_scene = LevelScene::upload(&device, &queue, &mut renderer, dev_data);
+            dev_scene.set_character_ai(false);
+            let _ = std::fs::create_dir_all(&preview_dir);
+            for (eye, tgt, fname) in [
+                (rf + Vec3::new(0.92, -0.22, 0.48), rf + Vec3::new(0.0, -0.05, 0.44), "rayman_side_fixed.png"),
+                (rf + Vec3::new(-0.92, -0.22, 0.48), rf + Vec3::new(0.0, -0.05, 0.44), "rayman_side_other_fixed.png"),
+                (gf + Vec3::new(-1.3, -3.6, 0.5), gf + Vec3::new(0.0, 0.0, 0.05), "globox_reverted_orig.png"),
+            ] {
+                let d = (tgt - eye).normalize();
+                let c = super::super::FlyCamera::new(eye, d.y.atan2(d.x), d.z.clamp(-0.99, 0.99).asin());
+                dev_scene.set_modern(&device, &queue, &mut renderer, true);
+                dev_scene.set_updated_models(&device, &queue, &mut renderer, true);
+                renderer.cancel_era_transition();
+                dev_scene.update_characters(&device, &queue, 0.0, &c, false);
+                let mut u = super::super::CameraUniform {
+                    view_proj: c.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+                    eye: [c.position.x, c.position.y, c.position.z, 1.0],
+                    time: [1.5, 1.0, 0.0, 0.0],
+                    fog_color: [0.0; 4],
+                    fog: [0.0; 4],
+                    background: [0.22, 0.14, 0.10, 1.0],
+                    clip: [0.0; 4],
+                    wind: super::super::wind::WindUniform::CALM,
+                    water_boxes: [[0.0; 4]; 4],
+                    water_zs: [-1.0e9; 4],
+                    water_mask_rect: [0.0; 4],
+                };
+                u.set_fog(dev_scene.fog_at(c.position));
+                let wi = super::super::water::WaterInput { focus: c.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+                let mut enc = device.create_command_encoder(&Default::default());
+                let pre = renderer.draw(&device, &queue, &mut enc, &view, size, &dev_scene, &u, &wi, super::super::post::PostOverrides::default());
+                queue.submit(pre.into_iter().chain([enc.finish()]));
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                crate::capture::save_png(&device, &queue, &tex, &preview_dir.join(fname)).unwrap();
+            }
         }
     }
 }

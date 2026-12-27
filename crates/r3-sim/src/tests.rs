@@ -3949,5 +3949,167 @@ fn lept_15_cutscenes_and_skips_never_softlock() {
     }
 }
 
+#[test]
+fn wood_10_canyon_breakable_door_breaks_with_heavy_metal_fist() {
+    let Some(dir) = std::env::var_os("R3_DATA")
+        .map(std::path::PathBuf::from)
+        .or_else(r3_data::install::guess)
+        .and_then(|d| r3_data::install::data_dir(&d))
+    else {
+        return;
+    };
+    let level = r3_data::level::Level::load(&dir, "Wood_10").unwrap();
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let mut w = World::new(&level, ai, &chars);
+    // Let the arrival cutscene finish so Rayman is in normal control (`rule[1]`).
+    for _ in 0..240 {
+        w.step(1.0 / 30.0);
+    }
+    let door = w.find("BEN_Gen_break_canyon").expect("BEN_Gen_break_canyon");
+    let ray = w.find("Rayman").expect("Rayman");
+    let glob = w.find("global").expect("global");
+
+    // Verify `BEN_Gen_break_canyon` (`NIK_mSpoBreakDoor`) is NEVER classified as a parked
+    // hidden enemy even when its invisible controller SPO carries flags `0x3`, because its
+    // visible solid door planks live on `SuperObject_0..4`!
+    assert!(
+        !w.actors[door].is_parked_hidden(),
+        "NIK_mSpoBreakDoor controller BEN_Gen_break_canyon must stay hittable despite spo_flags=0x{:x}",
+        w.actors[door].spo_flags
+    );
+
+    // Move Rayman right in front of the skull door, equip Heavy Metal Fist (`global.Int_0 = 4`
+    // with active timer `Int_1 = now, Int_2 = 60000`), hold Space (punch charge) for 1.5s, and release.
+    w.actors[ray].transform.w_axis = glam::Vec4::new(5.0, -39.0, 3.0, 1.0);
+    w.actors[ray].face(Vec3::new(0.0, -1.0, 0.0));
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    {
+        let now = w.clock.time_ms as i32;
+        let gm = w.actors[glob].mind.as_mut().unwrap();
+        gm.vars[0] = Value::Int(4);
+        gm.vars[1] = Value::Int(now);
+        gm.vars[2] = Value::Int(60_000);
+    }
+    let mut keys = std::collections::HashSet::new();
+    keys.insert(57u16);
+    for _ in 0..100 {
+        w.input = crate::Input { keys: keys.clone(), ..Default::default() };
+        w.step(1.0 / 60.0);
+    }
+    w.input = crate::Input::default();
+    let mut door_shattered = false;
+    let mut last_door_rule = None;
+    for _ in 0..60 {
+        w.step(1.0 / 60.0);
+        let door_rule = w.actors[door]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| w.ai.behavior_ref(r))
+            .map(|b| b.index);
+        last_door_rule = door_rule;
+        if matches!(door_rule, Some(4) | Some(1)) {
+            door_shattered = true;
+            break;
+        }
+    }
+    assert!(
+        door_shattered,
+        "Charged Heavy Metal Fist punch must break Wood_10 BEN_Gen_break_canyon skull door (last_rule={last_door_rule:?}, glob0={:?})",
+        w.actors[glob].mind.as_ref().map(|m| &m.vars[0])
+    );
+}
+
+#[test]
+fn wood_10_plum_locks_onto_stake_and_throws_without_corkscrew() {
+    let Some(dir) = std::env::var_os("R3_DATA")
+        .map(std::path::PathBuf::from)
+        .or_else(r3_data::install::guess)
+        .and_then(|d| r3_data::install::data_dir(&d))
+    else {
+        return;
+    };
+    let level = r3_data::level::Level::load(&dir, "Wood_10").unwrap();
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let mut w = World::new(&level, ai, &chars);
+    for _ in 0..40 {
+        w.step(1.0 / 60.0);
+    }
+    let ray = w.find("Rayman").expect("Rayman");
+    let magnet = w.find("BEN_plum_magnet").expect("BEN_plum_magnet");
+    let plum = w.find("BEN_Laprune").expect("BEN_Laprune");
+
+    // 1. `BEN_plum_magnet` (`NIK_mPlumMagnet`) hides itself with `spo_flags = 0x2` (INVISIBLE
+    //    only, NOT parked hidden) and sets bit 11 (`1024`) + bit 38 (lock-on when carrying plum).
+    //    `World::target()` must find it cleanly for both stake lock-on and plum homing!
+    let mpos = w.actors[magnet].position();
+    w.actors[ray].transform.w_axis = (mpos + Vec3::new(0.0, -10.0, 0.0)).extend(1.0);
+    w.actors[ray].face(Vec3::Y);
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    w.actors[magnet].custom_bits |= (1u64 << 10) | (1u64 << 37);
+    let aim_home = crate::search::Aim {
+        mask: 1024,
+        weights: [2.0, 1.0, 1.0],
+        direction: Vec3::Y,
+        cone: (45f32.to_radians().cos(), 40f32.to_radians().cos()),
+    };
+    assert_eq!(
+        w.target(ray, &aim_home),
+        Some(magnet),
+        "World::target must find invisible plum stake magnet BEN_plum_magnet (spo_flags=0x{:x})",
+        w.actors[magnet].spo_flags
+    );
+    let aim_lock = crate::search::Aim {
+        mask: 1u64 << 37,
+        weights: [2.0, 1.0, 1.0],
+        direction: Vec3::Y,
+        cone: (45f32.to_radians().cos(), 40f32.to_radians().cos()),
+    };
+    assert_eq!(
+        w.target(ray, &aim_lock),
+        Some(magnet),
+        "Rayman lock-on must find invisible plum stake magnet BEN_plum_magnet"
+    );
+
+    // 2. Throwing a tilted/tumbling plum (`NIK_mPlum.rule[9]` calling world-axis
+    //    `ProposeAbsoluteSpeedXY` + `ImposeAbsoluteSpeedZ` + `RotatePersoAroundX/Y/Z`)
+    //    must fly in a straight planar ballistic arc — never spiraling in a corkscrew!
+    let start_pos = mpos + Vec3::new(-10.0, -10.0, 6.0);
+    // Tilt the plum 65° sideways just like when carried on Rayman's head!
+    let tilted = glam::Mat4::from_translation(start_pos) * glam::Mat4::from_rotation_x(1.15);
+    w.actors[plum].transform = tilted;
+    w.actors[plum].prev_transform = tilted;
+    w.actors[plum].scale = Vec3::ONE;
+    w.actors[plum].custom_bits &= !((1u64 << 13) | (1u64 << 15) | (1u64 << 16) | (1u64 << 19)); // awake + mechanics active
+    w.actors[plum].always_active = true;
+    let p_model = w.actors[plum].mind.as_ref().unwrap().model;
+    let rule9 = w.ai.model(p_model).unwrap().rules[9].at;
+    w.actors[plum].mind.as_mut().unwrap().rule = Some(rule9);
+    w.actors[plum].mind.as_mut().unwrap().reflex = None;
+    // `Vector_10` = launch velocity straight along +X (+14 u/s) and up (+8 u/s); `Boolean_21` = tumble!
+    w.actors[plum].mind.as_mut().unwrap().vars[10] = Value::Vector(Vec3::new(14.0, 0.0, 8.0));
+    w.actors[plum].mind.as_mut().unwrap().vars[21] = Value::Int(1);
+
+    let mut max_lateral_y = 0.0f32;
+    let mut forward_x = 0.0f32;
+    for _ in 0..35 {
+        w.step(1.0 / 60.0);
+        let p = w.actors[plum].position();
+        let d = p - start_pos;
+        forward_x = forward_x.max(d.x);
+        max_lateral_y = max_lateral_y.max(d.y.abs());
+        if w.actors[plum].motion.report.ground.is_some() || w.actors[plum].motion.report.wall.is_some() {
+            break;
+        }
+    }
+    assert!(forward_x > 4.0, "thrown plum must travel forward cleanly (dx={forward_x:.2}, pos={:.2?})", w.actors[plum].position());
+    assert!(
+        max_lateral_y < 0.25,
+        "thrown tumbling plum must fly straight without corkscrewing sideways (max |dy|={max_lateral_y:.3}, dx={forward_x:.2})"
+    );
+}
+
 
 
