@@ -36,6 +36,10 @@ use crate::modern::ModernMaterials;
 #[derive(Debug, Clone)]
 struct MeshPart {
     material: usize,
+    /// Optional Character PBR + enhanced-albedo material used in Modern mode
+    /// (`modern && updated_models`), keeping `material` intact for Classic 2003 mode
+    /// with zero geometry modification!
+    modern_material: Option<usize>,
     diffuse: [f32; 4],
     /// Self-illumination (`Material.ambient`, mapped to `D3DMATERIAL8.Emissive`
     /// in `Rayman3.exe` `0x4950ca..0x4950fd`).
@@ -333,6 +337,9 @@ struct CharacterMesh {
     /// upgrade for hero characters (`Rayman`, `Globox`, `Teensies`) that preserves
     /// the user's installed original meshes, bones, morph targets, and skin swaps!
     refined: Option<RefinedCharacterMesh>,
+    /// Optional rest-pose per-vertex detail scale (`0.0..=1.0`) for `modern_material`
+    /// character meshes (e.g. masking amphibian scales smoothly off Globox's hands).
+    vertex_detail: Option<Vec<f32>>,
     /// Pre-uploaded static GPU compute-skinning slices (`skin.wgsl`), populated once
     /// during `LevelScene::upload`.
     gpu_skin: Option<GpuSkinMeshSlices>,
@@ -755,7 +762,7 @@ impl CharacterSceneData {
                     && !is_liquid_glass
                     && super::level::blend_of(mat_data, &scene.textures, true) == super::Blend::Opaque
                     && !part.triangles.is_empty();
-                parts.push(MeshPart { material: index, diffuse, ambient, unlit_additive, corners, smoothable, is_liquid_glass, is_rune_shield });
+                parts.push(MeshPart { material: index, modern_material: None, diffuse, ambient, unlit_additive, corners, smoothable, is_liquid_glass, is_rune_shield });
             }
             let (bones, weights) = match &mesh.deform {
                 Some(d) => (d.bones.iter().map(Mat4::from_cols_array_2d).collect(), d.weights.clone()),
@@ -1089,6 +1096,7 @@ impl CharacterSceneData {
                                 .into_iter()
                                 .map(|sp| MeshPart {
                                     material: sp.material,
+                                    modern_material: None,
                                     diffuse: sp.diffuse,
                                     ambient: sp.ambient,
                                     unlit_additive: sp.unlit_additive,
@@ -1106,6 +1114,34 @@ impl CharacterSceneData {
             } else {
                 None
             };
+            // Original-geometry Character & Enemy PBR Material + Enhanced Albedo upgrade:
+            // preserves 100% of original 2003 vertices, bones, morphs, and Classic materials,
+            // while attaching crisp 512×512 enhanced textures, procedural PBR/normals, cloth
+            // sheen, metal patina, skin SSS, glowing eyes, and optional roughness-masked fur!
+            let mut vertex_detail: Option<Vec<f32>> = None;
+            if rework.is_none() && refined.is_none() && modern_mesh.is_none() && mesh.look_at == 0 && !parts.is_empty() {
+                let mut detail_scale_fn: Option<fn(Vec3) -> f32> = None;
+                for part in &mut parts {
+                    let tex_path = scene
+                        .materials
+                        .get(part.material)
+                        .and_then(|m| m.layers.first())
+                        .and_then(|l| scene.textures.get(l.texture))
+                        .map(|t| t.path.clone())
+                        .unwrap_or_default();
+                    if let Some(spec) = super::char_pbr::char_pbr_spec_for_texture(&tex_path) {
+                        if let Some(up_mat) = super::char_pbr::register_char_pbr_material(part.material, &spec, scene) {
+                            part.modern_material = Some(up_mat);
+                            if detail_scale_fn.is_none() {
+                                detail_scale_fn = spec.vertex_detail_scale;
+                            }
+                        }
+                    }
+                }
+                if let Some(f) = detail_scale_fn {
+                    vertex_detail = Some(verts.iter().map(|&p| f(p).clamp(0.0, 1.0)).collect());
+                }
+            }
             meshes.insert(
                 *at,
                 CharacterMesh {
@@ -1124,6 +1160,7 @@ impl CharacterSceneData {
                     rework,
                     rework_morph,
                     refined,
+                    vertex_detail,
                     gpu_skin: None,
                     external_rework,
                     content_hash,
@@ -1332,8 +1369,9 @@ impl CharacterSceneData {
                 rest_verts.reserve(mesh.vertices.len());
                 for (i, &p) in mesh.vertices.iter().enumerate() {
                     let n = mesh.normals.get(i).copied().unwrap_or(Vec3::Z);
+                    let det = mesh.vertex_detail.as_ref().and_then(|vd| vd.get(i).copied()).unwrap_or(1.0);
                     let ws = mesh.weights.get(i).map(Vec::as_slice).unwrap_or(&[]);
-                    rest_verts.push(SkinRestVert::from_rest(p, n, 1.0, ws));
+                    rest_verts.push(SkinRestVert::from_rest(p, n, det, ws));
                 }
                 slices.classic.reserve(mesh.parts.len());
                 for part in &mesh.parts {
@@ -1570,7 +1608,11 @@ impl CharacterSceneData {
             }
             if mesh.external_rework {
                 external = true;
-            } else if mesh.rework.is_some() || mesh.modern_mesh.is_some() || mesh.refined.is_some() {
+            } else if mesh.rework.is_some()
+                || mesh.modern_mesh.is_some()
+                || mesh.refined.is_some()
+                || mesh.parts.iter().any(|p| p.modern_material.is_some())
+            {
                 builtin = true;
             }
         }
@@ -2083,11 +2125,23 @@ impl CharacterSceneData {
                                 }
                                 (scratch.skin.len() as u32, SKIN_FLAG_IS_SKINNED)
                             };
+                            let use_char_pbr = modern && updated_models && use_refined.is_none();
                             for (pi, part) in active_parts.iter().enumerate() {
                                 let Some(slice) = active_slices.get(pi) else { continue };
                                 if slice.tri_count == 0 {
                                     continue;
                                 }
+                                let part_is_pbr = use_char_pbr && part.modern_material.is_some();
+                                let part_mat = if part_is_pbr {
+                                    part.modern_material.unwrap_or(part.material)
+                                } else {
+                                    part.material
+                                };
+                                let part_char_extra = if part_is_pbr {
+                                    [char_extra[0], 1.0, char_extra[2], char_extra[3]]
+                                } else {
+                                    char_extra
+                                };
                                 let (lo, hi) = eval_bone_bounds_world(&slice.bone_bounds, aff, &scratch.skin);
                                 let center = (lo + hi) * 0.5;
                                 let mut flags = skin_flags;
@@ -2104,7 +2158,7 @@ impl CharacterSceneData {
                                     let (wob, agi) = slosh_by_rt.and_then(|m| m.get(&rt_idx).copied()).unwrap_or(([0.0, 0.0], 0.12));
                                     ([center.x, center.y, center.z, 1.0 / half_h], [wob[0], wob[1], agi, 0.0])
                                 } else {
-                                    if use_detail {
+                                    if use_detail || (part_is_pbr && mesh.vertex_detail.is_some()) {
                                         flags |= SKIN_FLAG_USE_VERTEX_DETAIL;
                                     }
                                     ([0.0; 4], [0.0; 4])
@@ -2118,7 +2172,7 @@ impl CharacterSceneData {
                                     counts: [bone_base, bone_count, par_len, pt_len],
                                     diffuse: part.diffuse,
                                     ambient: [part.ambient[0], part.ambient[1], part.ambient[2], 1.0],
-                                    char_extra,
+                                    char_extra: part_char_extra,
                                     liquid_center_inv_h,
                                     liquid_slosh,
                                     lit_ambient,
@@ -2128,7 +2182,7 @@ impl CharacterSceneData {
                                     lit_pt_col: pt_col,
                                 });
                                 batch.posed_draws.push(PosedDraw {
-                                    material: part.material,
+                                    material: part_mat,
                                     vertices: out_start..(out_start + v_cnt),
                                     center,
                                     lo,
@@ -2396,7 +2450,26 @@ impl CharacterSceneData {
                         scratch.tess_sn_lit.push((sn, lit.shade(p, sn)));
                     }
                 }
+                let use_char_pbr = modern && updated_models && use_refined.is_none();
                 for part in active_parts {
+                    let part_is_pbr = use_char_pbr && part.modern_material.is_some();
+                    let part_mat = if part_is_pbr {
+                        part.modern_material.unwrap_or(part.material)
+                    } else {
+                        part.material
+                    };
+                    let part_char_extra = if part_is_pbr {
+                        [char_extra[0], 1.0, char_extra[2], char_extra[3]]
+                    } else {
+                        char_extra
+                    };
+                    let part_extra_packed = if part_is_pbr {
+                        [char_extra_packed[0], f32_to_f16(1.0), char_extra_packed[2], char_extra_packed[3]]
+                    } else {
+                        char_extra_packed
+                    };
+                    let part_detail = refined_detail
+                        .or_else(|| part_is_pbr.then_some(()).and_then(|()| mesh.vertex_detail.as_deref()));
                     if subdiv > 1 && part.smoothable {
                         let start = *tess_out_verts;
                         let mut center = Vec3::ZERO;
@@ -2409,10 +2482,10 @@ impl CharacterSceneData {
                             active_weld_of,
                             &scratch.weld_scratch,
                             &scratch.tess_sn_lit,
-                            refined_detail,
+                            part_detail,
                             mirrored,
                             subdiv,
-                            char_extra,
+                            part_char_extra,
                             tess_tris,
                             tess_out_verts,
                             &mut center,
@@ -2423,7 +2496,7 @@ impl CharacterSceneData {
                         let end = *tess_out_verts;
                         if end > start && count > 0 {
                             tess_draws.push(PosedDraw {
-                                material: part.material,
+                                material: part_mat,
                                 vertices: start..end,
                                 center: center / count as f32,
                                 lo,
@@ -2494,11 +2567,11 @@ impl CharacterSceneData {
                                 let h_norm = ((p.z - vc.z) / half_h).clamp(-1.0, 1.0);
                                 let slosh_dz = ((p.x - vc.x) * wob[0] + (p.y - vc.y) * wob[1]) / half_h;
                                 [f32_to_f16(h_norm), f32_to_f16(slosh_dz), f32_to_f16(agi), 0x3c00]
-                            } else if let Some(vd) = refined_detail {
+                            } else if let Some(vd) = part_detail {
                                 let det = vd.get(vi as usize).copied().unwrap_or(1.0);
-                                [char_extra_packed[0], f32_to_f16(det), char_extra_packed[2], char_extra_packed[3]]
+                                [part_extra_packed[0], f32_to_f16(det), part_extra_packed[2], part_extra_packed[3]]
                             } else {
-                                char_extra_packed
+                                part_extra_packed
                             };
                             vertices.push(GpuVertex {
                                 position: p.into(),
@@ -2541,7 +2614,7 @@ impl CharacterSceneData {
                     let end = vertices.len() as u32;
                     if end > start {
                         draws.push(PosedDraw {
-                            material: part.material,
+                            material: part_mat,
                             vertices: start..end,
                             center: center / (end - start) as f32,
                             lo,
@@ -3280,6 +3353,7 @@ mod tests {
         ];
         let part = MeshPart {
             material: 0,
+            modern_material: None,
             diffuse: [1.0; 4],
             ambient: [0.0; 4],
             unlit_additive: false,

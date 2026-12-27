@@ -47,6 +47,47 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.6.0",
+        title: "Full Character & Enemy PBR Material Overhaul, Pause Stats & Gameplay Fixes",
+        date: "2026-12-27",
+        summary: "Restored authentic original 2003 models for all characters and enemies (while keeping Rayman and all remastered props/weapons/critters) and upgraded all 106 character, companion, Teensie, Hoodlum, creature, and boss textures with runtime 512×512 upscaling, procedural PBR/normal maps, microfiber cloth sheen, roughness-masked 3D shell fur, and glowing enemy eyes — plus in-game Pause Menu stage collection stats and major Wood_10/Wood_19 gameplay fixes.",
+        highlights: &[
+            "Authentic original 2003 character & enemy geometry restored (Globox, Murfy, André, Knaaren, Hoodmongers, Slapdash, Hoodboom, Hoodstyler, Hoodsorcerer) while keeping smoothed Rayman and all remastered props, weapons & critters.",
+            "106 character, companion, Teensie, Hoodlum, creature & boss textures upgraded at load time to crisp 512×512 PBR materials with Charlie microfiber cloth sheen, weathered hammered metal, leather grain, subtle amphibian scales (smooth hands on Globox), skin SSS, glowing eyes, and roughness-masked 3D GPU shell fur (André, Muddibog, Xowar & furry creatures).",
+            "In-game Pause Menu now displays a vertical Stage Collection Stats panel (Teensie Cages, Matuvus, Tribelles, Secrets & world totals) to the left of the menu.",
+            "Fixed Rayman's side-face shadow-LOD normal smudges, Wood_10 breakable canyon skull door, plum stake lock-on & corkscrew throw physics, Wood_19 Globox bubble spawning, and playing camera clipping through stitched barn walls.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Original-geometry Character & Enemy PBR Material + 512×512 Texture Enhancement pipeline covering 106 textures across all companions, allies, fairies, Teensie Doctors, regional Teensies, Gumsi, every Hoodlum class, Knaaren, creatures, and all bosses (Bégoniax, Count Razoff, Master Kaag, Céloche, Horrible Machine, Xowar, and all 3 Reflux forms) — synthesized purely at runtime with zero binary bloat.",
+                    "Charlie-style microfiber cloth sheen on high-roughness woven fabrics (Hoodlum burlap, Hoodsorcerer starry velvet, Razoff's coat, Bégoniax's dress, Teensie robes & Rayman's hoodie), self-emissive HDR glow tagging for glowing Hoodlum eyes & arcane runes, and roughness-masked 3D GPU shell fur on original André, Muddibog, Xowar, Mountain Teensie, Bat, Mouse, Flab & Padlock Creature meshes.",
+                    "Vertical Stage Collection Stats card anchored to the left of the in-game Pause Menu displaying live per-stage Teensie Cages, Matuvus, Tribelles, Secrets, overall progress bar, and world totals.",
+                    "Iridescent cockpit bubble shader on Horrible Machine (bossfly_bubble.gf).",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Restored authentic 2003 models for Globox, Murfy, André, Knaaren, Hoodmongers, Slapdash, Hoodboom, Hoodstyler, and Hoodsorcerer while preserving Rayman's smoothed hero mesh, Teensie's sculpted crown, and all remastered props, weapons, vehicles, Black Lums, Matuvu, and Tribelles.",
+                    "Preserved alpha-cutout and alpha-blend channels inside shade_pbr_character so ragged cloth hems, helmet grates, hair cards, feathers, and translucent ladybug wings render cleanly.",
+                    "Fixed Hoodoctor (cagoufiole.gf) rendering as cloth instead of purple liquid_glass, and replaced Gumsi's uniform chrome-gold crown material with carved sandstone + bronze/turquoise inlay PBR.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Removed the two dark normal smudges on Rayman's cheeks/snout by preventing his coarse invisible shadow-LOD proxy part from corrupting smooth hero vertex normals during subdivision.",
+                    "Fixed the Clearleaf Forest (Wood_10) breakable canyon skull door (BEN_Gen_break_canyon) ignoring Heavy Metal Fist punches and target lock-on.",
+                    "Fixed plum lock-on onto wooden stakes (NIK_mPlumMagnet) and fixed thrown plums spiraling in a corkscrew by gating pitched-frame projection strictly to local-axis speed proposals.",
+                    "Fixed Wood_19 Globox bubble spawning rendering floating standing Globoxes instead of bouncy bubbles by keeping hidden cheap-list owners' animation state synced.",
+                    "Prevented the playing camera from clipping through opaque stretched stitched canvas barn/tent walls (stiffness >= 0.8) in Wood_19 and other outdoor camps.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.5.0",
         title: "Sculpted Characters & Props, GPU Compute Skinning & Performance Overhaul",
         date: "2026-12-27",

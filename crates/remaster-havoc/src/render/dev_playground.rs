@@ -480,7 +480,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Globox",
-            subtitle: "Original 2003 Model · Pending Character Texture/PBR Pass",
+            subtitle: "Original 2003 Model · 512 Enhanced Texture + Subtle Scale PBR (Smooth Hands) + SSS",
             category: Characters,
             donor: "wood_11",
             model: "Mic_mGlobox",
@@ -506,7 +506,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Murfy",
-            subtitle: "Original Character Model · Queued for Loop Smoothing + Skin/Wing PBR Texture Rework",
+            subtitle: "Original 2003 Model · 512 Enhanced Texture + Velvet/Skin SSS PBR + Translucent Wings",
             category: Characters,
             donor: "intro_15",
             model: "NIN_m_MurfyIntro15",
@@ -519,7 +519,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "André (Dark Lum Chief)",
-            subtitle: "Original Character Model · Queued for Loop Smoothing + Fur/Skin PBR Texture Rework",
+            subtitle: "Original 2003 Model · 512 Enhanced Texture + Roughness-Masked 3D Fur Shells + Glossy Eye",
             category: Characters,
             donor: "intro_20",
             model: "NIN_m_DarkLumChief_Intro",
@@ -533,7 +533,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         CharWithSkin(
             CharSpec {
                 title: "Hoodmonger (Standard)",
-                subtitle: "Original Enemy Model + Remastered PBR Blunderbuss · Queued for Fabric/Leather PBR Texture Rework",
+                subtitle: "Original 2003 Model + Remastered Blunderbuss · 512 Woven Burlap/Stitch PBR + Cloth Sheen",
                 category: Characters,
                 donor: "wood_11",
                 model: "YAM_M_CagouSnipeBase",
@@ -549,7 +549,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         CharWithSkin(
             CharSpec {
                 title: "Hoodmonger Officer (Elite)",
-                subtitle: "Original Enemy Model + Remastered PBR Blunderbuss · Queued for Brocade/Metal PBR Texture Rework",
+                subtitle: "Original 2003 Model + Remastered Blunderbuss · 512 Velvet Brocade & Gold Trim PBR",
                 category: Characters,
                 donor: "wood_11",
                 model: "YAM_M_CagouSnipeBase",
@@ -564,7 +564,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         ),
         Char(CharSpec {
             title: "Hoodmonger Soldier",
-            subtitle: "Original Enemy Model + Remastered PBR Blunderbuss · Queued for Fabric/Leather PBR Texture Rework",
+            subtitle: "Original 2003 Model + Remastered Blunderbuss · 512 Woven Burlap/Stitch PBR + Cloth Sheen",
             category: Characters,
             donor: "Wood_50",
             model: "YAM_M_CagouSnipeBase",
@@ -577,7 +577,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodmonger (Leptys L15)",
-            subtitle: "Original Enemy Model · Queued for Fabric/Metal/Gauge PBR Texture Rework",
+            subtitle: "Original 2003 Model · 512 Burlap/Weathered Iron/Brass Gauge PBR + Glowing Hood Eye",
             category: Characters,
             donor: "lept_15",
             model: "NIN_m_SniperLept_15",
@@ -590,7 +590,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Slapdash (Hoodblaster)",
-            subtitle: "Original Enemy Model · Queued for Loop Smoothing + Burlap/Wood PBR Texture Rework",
+            subtitle: "Original 2003 Model · 512 Burlap/Stitch/Leather/Hewn Wood PBR + Cloth Sheen",
             category: Characters,
             donor: "intro_15",
             model: "ODA_mBaffeSimple",
@@ -603,7 +603,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodboom (Artilleur)",
-            subtitle: "Original Enemy Model · Queued for Loop Smoothing + Cloth/Glass/Leather/Wood PBR Texture Rework",
+            subtitle: "Original 2003 Model · 512 Burlap/Stitch/Metal/Wood Stilts PBR + Alyx Bomb Flask",
             category: Characters,
             donor: "wood_19",
             model: "LAU_mCagArtilleur",
@@ -616,7 +616,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodstyler (Hoodstormer)",
-            subtitle: "Original Enemy Model · Queued for Loop Smoothing + Fabric/Metal/Glass PBR Texture Rework",
+            subtitle: "Original 2003 Model · 512 Burlap/Riveted Iron/Wood Barrel/Glass Goggle PBR",
             category: Characters,
             donor: "moor_00",
             model: "NIN_m_NewStic",
@@ -629,7 +629,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodsorcerer",
-            subtitle: "Original Enemy Model · Queued for Loop Smoothing + Starry Velvet/Cloth PBR Texture Rework",
+            subtitle: "Original 2003 Model · 512 Plush Starry Velvet + Metallic Gold Embroidery PBR",
             category: Characters,
             donor: "moor_30",
             model: "MAT_mCagouSorcier",
@@ -642,7 +642,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Knaaren Warrior",
-            subtitle: "Original Enemy Model · Queued for Loop Smoothing + Desert Skin SSS/Cloth/Metal PBR Texture Rework",
+            subtitle: "Original 2003 Model · 512 Weathered Desert Hide SSS + Woven Hood/Bone PBR + Glowing Eyes",
             category: Characters,
             donor: "knaar_10",
             model: "EbK_Knaaren_Simple",

@@ -198,6 +198,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     // Sample base follicle albedo from the character atlas.
     let t0 = textureSample(tex0, samp0, in.uv0);
+    // In installed-albedo PBR mode (`material.water2.y <= 0.001`), use `tex1` roughness/metallic
+    // to grow fur strictly on fuzzy pelt zones (`roughness >= 0.76, metallic <= 0.20`), keeping
+    // glossy eyes, teeth, mouths, claws, skin, and alpha cutouts 100% fur-free!
+    if (material.water2.y <= 0.001 && material.params.x > 1u) {
+        let t1 = textureSample(tex1, samp1, in.uv0);
+        if (t0.a < 0.45 || t1.b > 0.20 || t1.a < 0.76) {
+            discard;
+        }
+    }
     // Slight grazing-angle thickening bridges concentric shell steps cleanly around silhouettes.
     let graze_boost = 1.0 + (1.0 - smoothstep(0.05, 0.45, abs_ndv)) * 0.42;
 

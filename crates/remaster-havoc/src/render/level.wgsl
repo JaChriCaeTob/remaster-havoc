@@ -1873,9 +1873,18 @@ fn shade_pbr_character(
     let vert_detail = select(1.0, clamp(in.extra.y, 0.0, 1.0), installed_albedo_mode);
 
     var albedo = t0.rgb;
-    let emissive_mask = select(t0.a, 0.0, installed_albedo_mode);
-    let metallic = clamp(t1.b, 0.0, 1.0);
-    var roughness = clamp(t1.a, 0.08, 0.96);
+    // In installed-albedo mode, `t1.a < 0.045` is a reserved emissive tag (no physical
+    // surface has roughness < 0.04; even mirror eyes use >= 0.08) with `t1.b` carrying
+    // emissive intensity (used for glowing Hoodlum eyes, arcane runes, fairy glow, gauges),
+    // leaving `t0.a` 100% free for alpha-cutout and alpha-blend character silhouettes!
+    let installed_glow = select(
+        0.0,
+        smoothstep(0.045, 0.015, t1.a) * clamp(t1.b, 0.28, 1.0),
+        installed_albedo_mode,
+    );
+    let emissive_mask = select(t0.a, installed_glow, installed_albedo_mode);
+    let metallic = select(clamp(t1.b, 0.0, 1.0), 0.0, installed_albedo_mode && t1.a < 0.045);
+    var roughness = clamp(select(t1.a, max(t1.a, 0.16), installed_albedo_mode && t1.a < 0.045), 0.08, 0.96);
     if (installed_albedo_mode) {
         roughness = mix(0.74, roughness, vert_detail);
     }
@@ -1994,13 +2003,24 @@ fn shade_pbr_character(
         let back_fill = pow(clamp(dot(view, -fill_dir + n * 0.38), 0.0, 1.0), 2.6) * 0.32;
         let edge_scatter = pow(om, 2.25) * (0.28 + 0.72 * ndl_wrap);
         let eye_gate = smoothstep(0.10, 0.22, roughness);
-        let cloth_gate = select(1.0, 1.0 - 0.68 * smoothstep(0.76, 0.88, roughness), installed_albedo_mode);
+        let cloth_gate = select(1.0, 1.0 - 0.82 * smoothstep(0.74, 0.86, roughness), installed_albedo_mode);
         let sss_amount = (terminator_band * 0.78 + back_key * 0.95 + back_fill + edge_scatter * 0.48)
             * sss_strength
             * (1.0 - metallic)
             * eye_gate
             * cloth_gate;
         sss_contrib = sss_tint * sector_lit * sss_amount;
+    }
+
+    // Physical Fabric / Burlap / Velvet Microfiber Sheen (Charlie-like grazing fuzz) on
+    // high-roughness non-metallic woven cloth (`roughness > 0.72`, `metallic < 0.14`) so
+    // Hoodlum sackcloth cloaks, velvet robes, and hoodies read as genuine woven textiles.
+    var cloth_sheen = vec3<f32>(0.0);
+    if (installed_albedo_mode) {
+        let cloth_w = (1.0 - smoothstep(0.06, 0.18, metallic)) * smoothstep(0.72, 0.86, eff_rough);
+        let sheen_col = mix(albedo * 1.26 + vec3<f32>(0.045), sky_base, 0.26);
+        let sheen_lobe = pow(om, 2.75) * (0.28 + 0.72 * ndl_key * world_sh) * (0.34 * cloth_w);
+        cloth_sheen = sheen_col * sector_lit * sheen_lobe;
     }
 
     // Multi-lobe key + view-fill specular highlights (crisp on chrome & clearcoat orange/glass,
@@ -2033,13 +2053,22 @@ fn shade_pbr_character(
         caustics = underwater_caustics(in.world, n_geo, dist_eye) * world_sh;
     }
 
-    // Blazing HDR self-emissive afterburner cores & cyan optical seeker/vent accents (unaffected by shadow!).
-    let emissive = albedo * (emissive_mask * emissive_mask * emissive_boost);
+    // Blazing HDR self-emissive afterburner cores & cyan optical seeker/vent accents (unaffected by shadow!),
+    // plus warm HDR bloom on glowing Hoodlum eyes, arcane runes, and fairy bioluminescence in installed-albedo mode.
+    let eff_emissive_boost = select(emissive_boost, 2.25, installed_albedo_mode);
+    let emissive = albedo * (emissive_mask * emissive_mask * eff_emissive_boost);
 
-    var rgb = diffuse + metal_core + sss_contrib + ibl_spec + direct_spec + rim + albedo * caustics * 0.65 + emissive;
+    var rgb = diffuse + metal_core + sss_contrib + cloth_sheen + ibl_spec + direct_spec + rim + albedo * caustics * 0.65 + emissive;
     let fog = fog_amount(in.world, dist_eye);
     let fog_rgb = fog_tint(dist_eye);
     rgb = mix(rgb, fog_rgb, fog * (1.0 - clamp(emissive_mask * 0.75, 0.0, 0.75)));
+    if (installed_albedo_mode) {
+        let out_alpha = clamp(t0.a * in.color.a, 0.0, 1.0);
+        if (material.params.z == 2u) {
+            return vec4<f32>(rgb * out_alpha, out_alpha);
+        }
+        return vec4<f32>(rgb, out_alpha);
+    }
     return vec4<f32>(rgb, 1.0);
 }
 

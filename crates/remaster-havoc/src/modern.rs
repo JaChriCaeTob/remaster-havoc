@@ -584,15 +584,16 @@ mod tests {
         ] {
             assert!(matches!(builtin.get(tex), Some(ModernLook::Water(w)) if w.lava), "{tex} should be molten lava");
         }
-        for tex in ["sfx/gold02_txy_reflect.gf", "charact/gum_crown.gf"] {
+        for tex in ["sfx/gold02_txy_reflect.gf"] {
             assert!(matches!(builtin.get(tex), Some(ModernLook::Gold(_))), "{tex} should be reflective gold");
         }
+        assert!(matches!(builtin.get("charact/bossfly_bubble.gf"), Some(ModernLook::Bubble(_))), "Horrible Machine cockpit should use iridescent bubble shader");
         assert!(matches!(builtin.get("sfx/pink_txy_reflect.gf"), Some(ModernLook::Bubble(b)) if !b.arcane), "Globox 3D bubble should use bubble shader");
         assert!(matches!(builtin.get("sfx/shockwave.gf"), Some(ModernLook::Bubble(b)) if b.arcane), "Hoodsorcerer shield sphere should use arcane bubble shader");
         assert!(matches!(builtin.get("knagrott/kna_spider_mul_effect.gf"), Some(ModernLook::Cobweb(_))), "Knaaren cobweb sheets should use procedural cobweb shader");
         assert!(matches!(builtin.get("factory/fac_tube.gf"), Some(ModernLook::Glass(g)) if g.imperfections > 0.5), "Factory glass tubes should use imperfect refractive glass");
         assert!(builtin.get("sfx/fiol.gf").is_none(), "sfx/fiol.gf is an additive trail sprite, not liquid_glass");
-        for tex in ["charact/cagbomb_bottle.gf", "charact/cagoufiole.gf", "maraisbego/mar_glass2.gf"] {
+        for tex in ["charact/cagbomb_bottle.gf", "maraisbego/mar_glass2.gf"] {
             assert!(matches!(builtin.get(tex), Some(ModernLook::LiquidGlass(_))), "{tex} should use Alyx sloshing liquid_glass shader");
         }
         m.add("[[material]]\ntexture = 'knagrott\\kna_wall.gf'\nkind = 'surface'\npom = 0.04\nsss = 0.5\nwetness = 0.3\ncolor = '#aaff44'\n", "test");

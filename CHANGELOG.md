@@ -2,6 +2,29 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.6.0] — 2026-12-27 — Full Character & Enemy PBR Material Overhaul, Pause Stats & Gameplay Fixes
+
+### Added
+- **Original-Geometry Character & Enemy PBR + 512×512 Texture Enhancement Pipeline** — Upgrades **106** character, companion, fairy, Teensie, Hoodlum, creature, and boss textures purely at runtime (clamped Catmull-Rom upscaling, adaptive edge clarity sharpening, RNM-blended multi-scale Sobel + procedural micro-normals, and zero binary bloat) while preserving authentic 2003 geometry, bones, facial morphs, and skin swaps:
+  - **Companions, Allies, Fairies, Teensies & Gumsi:** Globox (subtle smooth amphibian pebble-scales, low-specular ceiling, scale-free smooth hands & Beer-Lambert SSS, plus blinking eyes, sunglasses & frozen ice), Murfy (+ translucent ladybug wings & manual), André (matte roughness-masked 3D shell fur + fur-free glossy eye/teeth + translucent wings), Ludivine, Luisane, Fairy Lum, Ly, Otto Psi, Roméo Patti, Gonzo, Grand Minimus, Mountain & Forest Teensies, Teensie Highway Guard, Gumsi (+ carved stone/turquoise crown & Leptys sceptre), Flab, Glute & Dwarf.
+  - **All Hoodlums & Contraptions:** Hoodmongers (Standard, Officer/Elite, Soldier & Leptys L15), Slapdash (+ paddle), Hoodboom (+ wooden stilts), Hoodstyler (+ metal pack & sail), Hoodsorcerer (starry velvet + gold embroidery), Grim Keeper (+ timber shield), Heckler (+ riveted iron helmet & leather harness), Spinneroo, Lavomatrix, Hoodoctor, Funkyboard, Armaguiddon Shuttle & machines.
+  - **Knaaren, Creatures & All Bosses:** Knaaren Warrior & Gong, Muddibog (3D fur + glowing eyes), Ninja Crab, Swamp Piranhas, Toad, Giant Turtle, Cave Bat, Mouse, Water Bug, Bird, Verdule, Padlock Creature, Francesco, Bégoniax, Count Razoff, Master Kaag, Céloche, Horrible Machine (with iridescent cockpit bubble) & Razorfly, Xowar (3D fur), and all 3 Reflux boss forms.
+- **Upgraded Character PBR & Fur Shaders (`level.wgsl` & `fur.wgsl`)** — Added Charlie-style microfiber cloth sheen for woven fabrics, reserved HDR self-emissive tagging for glowing Hoodlum eyes/runes/bioluminescence, alpha-cutout/blend preservation, and roughness-masked 3D GPU shell fur that keeps eyes, teeth, skin, and alpha cutouts fur-free.
+- **In-Game Pause Menu Stage Collection Stats** — Anchored a vertical collection stats panel to the left of the Pause Menu displaying live stage Teensie Cages, Matuvus, Tribelles, Secrets, overall progress bar, and world totals.
+
+### Improved
+- **Authentic Character Geometry Restored** — Restored original 2003 character & enemy models (Globox, Murfy, André, Knaaren, Hoodmongers, Slapdash, Hoodboom, Hoodstyler, Hoodsorcerer) while keeping smoothed Rayman, Teensie's sculpted crown, and all remastered props, weapons, vehicles, Black Lums, Matuvu, and Tribelles.
+- **Material Fixes** — Fixed Hoodoctor (`charact/cagoufiole.gf`) so it renders as Hoodlum cloth instead of purple `liquid_glass`, and upgraded Gumsi's crown (`charact/gum_crown.gf`) to carved desert sandstone + bronze/turquoise inlay PBR.
+
+### Fixed
+- **Rayman Side-Face Dark Smudges** — Fixed Rayman's coarse invisible `shadowlod.gf` proxy part corrupting smooth snout/cheek vertex normals during hero subdivision and toned down face cavity Sobel weight.
+- **Clearleaf Forest (`Wood_10`) Breakable Skull Door** — Fixed `BEN_Gen_break_canyon` (`NIK_mSpoBreakDoor`) ignoring Heavy Metal Fist punches and target lock-on.
+- **Plum Stake Lock-On & Throw Physics** — Fixed Rayman/plum lock-on onto invisible wooden stakes (`NIK_mPlumMagnet`) and fixed thrown plums spiraling in a corkscrew by gating pitched-axis projection to local-axis speed proposals.
+- **Clearleaf Forest (`Wood_19`) Globox Bubble Spawning** — Kept hidden `cheap_lists` owners synced so Globox's bouncy plum-juice bubbles render as bubbles instead of floating standing Globoxes.
+- **Stitched Canvas Barn Wall Camera Collision (`Wood_19`)** — Kept stretched structural tent/barn walls (`stiffness >= 0.8`) solid to the playing camera while allowing loose hanging curtains/banners (`stiffness < 0.8`) to stay camera-transparent.
+
+---
+
 ## [1.5.0] — 2026-12-27 — Sculpted Characters & Props, GPU Compute Skinning & Performance Overhaul
 
 ### Added

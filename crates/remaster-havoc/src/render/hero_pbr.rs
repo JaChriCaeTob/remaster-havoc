@@ -526,26 +526,25 @@ mod tests {
         }
         assert_eq!(
             globox_bay.status,
-            super::super::dev_playground::UpgradeStatus::Original2003,
-            "Globox must stay on his reverted original 2003 model"
+            super::super::dev_playground::UpgradeStatus::BuiltIn,
+            "Globox must be upgraded via the original-geometry Character PBR pipeline"
         );
 
-        // Verify Rayman & Teensie Hero PBR maps + Teensie Crown atlas are registered,
-        // Globox PBR is not hooked up, and Rayman's PBR material keeps skin_textures!
+        // Verify Rayman & Teensie Hero PBR maps, Teensie Crown atlas, and Globox's
+        // original-geometry Character PBR + enhanced albedo maps are registered,
+        // and Rayman's PBR material preserves all 5 powerup suit skin_textures!
         for p in [
             "procedural/hero_rayman_pbr.gf",
             "procedural/hero_teensie_pbr.gf",
             "procedural/teensie_crown_albedo.gf",
+            "procedural_char_pbr/globox",
+            "enhanced/charact/globox.gf",
         ] {
             assert!(
                 data.textures.iter().any(|t| t.path == p),
-                "expected hero upgrade texture {p} to be registered"
+                "expected character upgrade texture {p} to be registered"
             );
         }
-        assert!(
-            !data.textures.iter().any(|t| t.path == "procedural/hero_globox_pbr.gf"),
-            "Globox PBR map should not be active while Globox is reverted to original"
-        );
         let max_rayman_skins = data
             .materials
             .iter()

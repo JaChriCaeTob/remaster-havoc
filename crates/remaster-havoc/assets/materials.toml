@@ -936,21 +936,15 @@ texture = 'knagrott/kna_bouclier.gf'
 kind = 'rune_shield'
 arcane = true
 
-# Teensie Highway / Fairy Council golden crowns (`LAU_mKey` / `sfx/gold02_txy_reflect.gf`)
-# and Gumsi's royal crown (`charact/gum_crown.gf`): gleaming reflective 24k metallic gold
+# Teensie Highway / Fairy Council golden crowns (`LAU_mKey` / `sfx/gold02_txy_reflect.gf`):
+# gleaming reflective 24k metallic gold. (`charact/gum_crown.gf` is carved Knaaren sandstone +
+# turquoise/bronze inlay and is handled by the Character PBR material pipeline.)
 [[material]]
 texture = 'sfx/gold02_txy_reflect.gf'
 kind = 'gold'
 color = '#ffd646'
 polish = 0.90
 specular = 1.75
-
-[[material]]
-texture = 'charact/gum_crown.gf'
-kind = 'gold'
-color = '#f8ca42'
-polish = 0.82
-specular = 1.55
 
 # Desert of the Knaaren hanging cave cobwebs (`Knaar_30`, `Knaar_69`): replaces
 # legacy broken multiply sheet with procedural backlit silk cobwebs
@@ -1009,9 +1003,9 @@ scale = 2.4
 imperfections = 0.40
 
 # Half-Life: Alyx–style sloshing liquid-in-glass vessels:
-# Hoodboomer bottles (`charact/cagbomb_bottle.gf`), potion flasks (`charact/cagoufiole.gf`),
-# and Bégoniax's shelf potion bottles (`mar_glass2.gf`).
-# Note: `sfx/fiol.gf` is a 2D additive fiery trail sprite (`op=1`), NOT a 3D bottle!
+# Hoodboomer bottles (`charact/cagbomb_bottle.gf`) and Bégoniax's shelf potion bottles (`mar_glass2.gf`).
+# Note: `charact/cagoufiole.gf` is the Hoodoctor carrier's cloth body texture (handled by `char_pbr.rs`),
+# and `sfx/fiol.gf` is a 2D additive fiery trail sprite (`op=1`), NOT a 3D bottle!
 [[material]]
 texture = 'charact/cagbomb_bottle.gf'
 kind = 'liquid_glass'
@@ -1021,14 +1015,14 @@ fill = 0.64
 ior = 1.52
 wobble = 1.45
 
+# Iridescent cockpit bubble dome on Horrible Machine (`SET_mTwinBF`)
 [[material]]
-texture = 'charact/cagoufiole.gf'
-kind = 'liquid_glass'
-color = '#b248ff'
-foam_color = '#f0ccff'
-fill = 0.66
-ior = 1.50
-wobble = 1.25
+texture = 'charact/bossfly_bubble.gf'
+kind = 'bubble'
+ior = 1.38
+iridescence = 1.45
+dispersion = 0.78
+specular = 1.85
 
 [[material]]
 texture = 'maraisbego/mar_glass2.gf'

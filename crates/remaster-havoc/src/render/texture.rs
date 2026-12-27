@@ -9,6 +9,7 @@ use egui_wgpu::wgpu;
 use r3_data::gf::Image;
 
 /// A texture ready for upload: its format and every mip level, largest first.
+#[derive(Clone)]
 pub struct TextureData {
     pub format: wgpu::TextureFormat,
     pub width: u32,
