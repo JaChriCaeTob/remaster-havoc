@@ -1,0 +1,171 @@
+# Rayman 3: Remaster Havoc — Forest Teensie's Carved Woodland Crook Staff (`teensie_staff`)
+# Performance-baked lean Sculta hard-surface silhouette (~1,050 tris, 1 draw call!):
+#   orig bounds: x[-0.228..+0.340], y[-0.371..+0.134], z[-0.661..+1.827]
+#   - Lean silhouette geometry: gnarled 10-sided S-sway woodland oak shaft, smooth 24-station
+#     fluted spiraling shepherd's crook scroll + carved woodland acorn finial, organic side
+#     twig sprout, beveled brass throat collar, single contoured leather grip sleeve, and
+#     forged octagonal ground ferrule.
+#   - ALL fine detail (7 diagonal overlapping cross-wrapped saddle-leather strap seams +
+#     whip-stitching, brass throat collar pins & chased grooves, gnarly bark fissures &
+#     peeled heartwood grain) is BAKED into the 1024x1024 MaterialCraft PBR + OpenGL normal
+#     atlas (`gear_sculta`)!
+
+smooth(44)
+
+def st_cx(z) = (
+    -0.014
+    - 0.024 * clamp((z + 0.66) / 0.46, 0.0, 1.0)
+    + 0.072 * clamp((z + 0.20) / 0.62, 0.0, 1.0)
+    - 0.048 * clamp((z - 0.42) / 0.56, 0.0, 1.0)
+    + 0.025 * clamp((z - 0.98) / 0.30, 0.0, 1.0)
+)
+def st_cy(z) = (
+    -0.068
+    + 0.022 * clamp((z + 0.66) / 0.46, 0.0, 1.0)
+    - 0.056 * clamp((z + 0.20) / 0.62, 0.0, 1.0)
+    + 0.044 * clamp((z - 0.42) / 0.56, 0.0, 1.0)
+    - 0.015 * clamp((z - 0.98) / 0.30, 0.0, 1.0)
+)
+
+def wood_ring(z, rx, ry, kn, fl) = (z, [
+    (
+        st_cx(z) + rx * (1.0 + kn * 0.065 * cos(3.0 * i * pi / 5.0) + fl * 0.045 * sin(5.0 * i * pi / 5.0)) * cos(i * pi / 5.0),
+        st_cy(z) + ry * (1.0 + kn * 0.065 * cos(3.0 * i * pi / 5.0) + fl * 0.045 * sin(5.0 * i * pi / 5.0)) * sin(i * pi / 5.0)
+    )
+    for i in range(10)
+])
+
+# 1. Gnarled Hand-Carved Crooked Woodland Oak Shaft (`staff_shaft`)
+staff_shaft = loft([
+    wood_ring(-0.54, 0.036, 0.035,  0.5,  0.4),
+    wood_ring(-0.24, 0.040, 0.038, -0.6,  0.6),
+    wood_ring( 0.06, 0.044, 0.042,  0.7, -0.5),
+    wood_ring( 0.42, 0.044, 0.042, -0.5,  0.5),
+    wood_ring( 0.80, 0.048, 0.046,  0.7, -0.6),
+    wood_ring( 1.08, 0.052, 0.050, -0.6,  0.5),
+    wood_ring( 1.24, 0.055, 0.052,  0.4, -0.4)
+])
+  | deform("noise", amount=0.0028, scale=7.5, octaves=2, seed=11)
+  | mat("mat_staff_wood", color=(0.30, 0.18, 0.09), metallic=0.02, roughness=0.84)
+  | group("teensie_staff")
+
+# 2. Sculpted Spiral Shepherd's Crook Scroll (`staff_crook`) + Acorn Bud Finial + Side Twig
+ux = 0.76
+uy = -0.65
+c_x0 = st_cx(1.22)
+c_y0 = st_cy(1.22)
+
+_crook_ctrl = [
+    (c_x0 + ux * 0.000, c_y0 + uy * 0.000, 1.20),
+    (c_x0 - ux * 0.055, c_y0 - uy * 0.055, 1.38),
+    (c_x0 - ux * 0.105, c_y0 - uy * 0.105, 1.56),
+    (c_x0 - ux * 0.045, c_y0 - uy * 0.045, 1.74),
+    (c_x0 + ux * 0.105, c_y0 + uy * 0.105, 1.82),
+    (c_x0 + ux * 0.255, c_y0 + uy * 0.255, 1.75),
+    (c_x0 + ux * 0.330, c_y0 + uy * 0.330, 1.58),
+    (c_x0 + ux * 0.275, c_y0 + uy * 0.275, 1.40),
+    (c_x0 + ux * 0.145, c_y0 + uy * 0.145, 1.35),
+    (c_x0 + ux * 0.055, c_y0 + uy * 0.055, 1.43),
+    (c_x0 + ux * 0.068, c_y0 + uy * 0.068, 1.54),
+    (c_x0 + ux * 0.142, c_y0 + uy * 0.142, 1.56)
+]
+_crook_path = nurbs(_crook_ctrl, degree=3, segs=24)
+
+_crook_sec = [
+    (0.052 * cos(i * pi / 4.0) * (1.06 if i % 2 == 0 else 0.94),
+     0.046 * sin(i * pi / 4.0) * (1.06 if i % 2 == 0 else 0.94))
+    for i in range(8)
+]
+_crook_scales = [
+    1.04 - 0.56 * (k / 23.0) + 0.14 * (1.0 if k >= 21 else 0.0)
+    for k in range(24)
+]
+
+staff_crook = sweep(_crook_sec, _crook_path, scales=_crook_scales, cap="round_tip", up=(0.65, 0.76, 0.0))
+  | deform("noise", amount=0.0020, scale=9.0, octaves=2, seed=23)
+  | intent("seated")
+  | mat("mat_staff_crook", color=(0.38, 0.24, 0.11), metallic=0.02, roughness=0.76)
+  | group("teensie_staff")
+
+_tip_p = _crook_ctrl[-1]
+staff_finial = revolve([
+    (0.000, -0.044),
+    (0.036, -0.034),
+    (0.045, -0.010),
+    (0.038,  0.018),
+    (0.022,  0.044),
+    (0.000,  0.056)
+], segs=10)
+  | rot(42, 74, -36)
+  | move(_tip_p[0] + ux * 0.015, _tip_p[1] + uy * 0.015, _tip_p[2] + 0.004)
+  | intent("seated")
+  | mat("mat_staff_brass", color=(0.76, 0.58, 0.22), metallic=0.90, roughness=0.28)
+  | group("teensie_staff")
+
+_twig_path = nurbs([
+    (st_cx(0.96),               st_cy(0.96),               0.96),
+    (st_cx(0.96) - ux * 0.055,  st_cy(0.96) - uy * 0.055,  1.02),
+    (st_cx(0.96) - ux * 0.105,  st_cy(0.96) - uy * 0.105,  1.10),
+    (st_cx(0.96) - ux * 0.118,  st_cy(0.96) - uy * 0.118,  1.17)
+], degree=3, segs=7)
+staff_twig = sweep(
+    [(0.024 * cos(i * pi / 3.0), 0.022 * sin(i * pi / 3.0)) for i in range(6)],
+    _twig_path,
+    scales=[1.0, 0.84, 0.68, 0.54, 0.42, 0.30, 0.18],
+    cap="round_tip",
+    up=(0.65, 0.76, 0.0)
+)
+  | intent("seated")
+  | mat("mat_staff_wood", color=(0.32, 0.20, 0.10), metallic=0.02, roughness=0.82)
+  | group("teensie_staff")
+
+# 3. Lean Ornate Beveled Antique-Brass Throat Collar (`staff_collar`, 4 pins & grooves BAKED!)
+staff_collar = revolve([
+    (0.042, -0.072),
+    (0.068, -0.062),
+    (0.062, -0.026),
+    (0.065,  0.000),
+    (0.062,  0.026),
+    (0.068,  0.062),
+    (0.042,  0.072),
+    (0.042, -0.072)
+], segs=10)
+  | move(st_cx(1.18), st_cy(1.18), 1.18)
+  | intent("seated")
+  | mat("mat_staff_brass", color=(0.78, 0.60, 0.22), metallic=0.92, roughness=0.26)
+  | group("teensie_staff")
+
+# 4. Single Contoured Saddle-Leather Hand Grip Sleeve (`staff_grip`, ~140 tris!
+#    All 7 cross-wrapped beveled leather seams & whip-stitching BAKED into Tile C7 normal map!)
+def grip_ring(z, r) = (z, [
+    (st_cx(z) + r * cos(i * pi / 6.0), st_cy(z) + r * sin(i * pi / 6.0))
+    for i in range(12)
+])
+
+staff_grip = loft([
+    grip_ring(0.02, 0.044),
+    grip_ring(0.05, 0.058),
+    grip_ring(0.13, 0.055),
+    grip_ring(0.21, 0.059),
+    grip_ring(0.29, 0.056),
+    grip_ring(0.37, 0.058),
+    grip_ring(0.40, 0.044)
+])
+  | deform("noise", amount=0.0022, scale=12.0, octaves=2, seed=37)
+  | intent("seated")
+  | mat("mat_staff_leather", color=(0.44, 0.28, 0.14), metallic=0.0, roughness=0.82)
+  | group("teensie_staff")
+
+# 5. Forged Octagonal Bronze-Iron Ground Ferrule Shoe (`staff_ferrule`)
+staff_ferrule = revolve([
+    (0.000, -0.661),
+    (0.024, -0.648),
+    (0.038, -0.610),
+    (0.048, -0.520),
+    (0.044, -0.495),
+    (0.000, -0.505)
+], segs=8)
+  | move(st_cx(-0.58), st_cy(-0.58), 0.0)
+  | intent("seated")
+  | mat("mat_staff_brass", color=(0.62, 0.46, 0.20), metallic=0.88, roughness=0.34)
+  | group("teensie_staff")

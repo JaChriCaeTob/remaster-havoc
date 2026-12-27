@@ -1,10 +1,11 @@
 //! BeamNG-style Developer Model Showcase Playground (`__dev_playground`).
 //!
 //! Synthesizes a clean studio measurement grid floor (`1 m` / `0.5 m` / `10 cm`
-//! BeamNG-style tile with safety-orange crosshairs and scale markings) plus a
-//! vertical `0.5 m .. 4.0 m` height-ruler backdrop wall, then lines up the
-//! game's upgraded models and most frequently reused props & characters in a
-//! clean sequential inspection row.
+//! BeamNG-style tile with safety-orange crosshairs and scale markings) plus
+//! per-row vertical height-ruler backdrop walls, then organizes every distinct
+//! renderable model in Rayman 3 across 6 compact, scale-matched showroom rows
+//! so the map stays compact and easy to navigate while every model keeps a
+//! crisp ruler right behind it.
 //!
 //! Every model passes through the exact same `CharacterSceneData::build_with_rework`
 //! and static `MeshReworkIndex` pipelines used in normal levels, so toggling
@@ -43,16 +44,41 @@ pub enum ShowcaseCategory {
     Upgraded,
     Props,
     Characters,
+    Creatures,
     Bosses,
+    Titans,
 }
 
 impl ShowcaseCategory {
+    pub const ALL: [Self; 6] = [
+        Self::Upgraded,
+        Self::Props,
+        Self::Characters,
+        Self::Creatures,
+        Self::Bosses,
+        Self::Titans,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Upgraded => "Upgraded",
-            Self::Props => "Recurring Props",
-            Self::Characters => "Characters & Enemies",
+            Self::Upgraded => "Powerups",
+            Self::Props => "Props & Gear",
+            Self::Characters => "Heroes & Hoodlums",
+            Self::Creatures => "Creatures & Craft",
             Self::Bosses => "Bosses",
+            Self::Titans => "Titans",
+        }
+    }
+
+    /// 0-based showroom row index for this category (6 compact scale-matched rows).
+    pub fn row_index(self) -> usize {
+        match self {
+            Self::Upgraded => 0,
+            Self::Props => 1,
+            Self::Characters => 2,
+            Self::Creatures => 3,
+            Self::Bosses => 4,
+            Self::Titans => 5,
         }
     }
 }
@@ -78,6 +104,8 @@ impl UpgradeStatus {
 #[derive(Debug, Clone)]
 pub struct DevShowcaseItem {
     pub bay: usize,
+    /// 1-based showroom row (`1..=6`).
+    pub row: usize,
     pub title: String,
     pub subtitle: String,
     pub category: ShowcaseCategory,
@@ -88,7 +116,7 @@ pub struct DevShowcaseItem {
     pub status: UpgradeStatus,
     pub orig_tris: usize,
     pub modern_tris: usize,
-    /// Center of the pedestal floor pad `(bay_x, 0.0, 0.0)`.
+    /// Center of the pedestal floor pad `(bay_x, row_y, 0.0)`.
     pub pad_center: Vec3,
     /// Visual center of the model for camera focus & screen-space labels.
     pub focus: Vec3,
@@ -104,6 +132,30 @@ pub struct DevShowcaseItem {
     pub pivot: Vec3,
     /// Base world transform before turntable yaw is applied.
     pub base_transform: Mat4,
+}
+
+/// Picks the showcase pedestal bay that a camera at `cam_pos` looking along
+/// `cam_fwd` is inspecting across the multi-row showroom layout.
+pub fn pick_bay_for_camera(cam_pos: Vec3, cam_fwd: Vec3, items: &[DevShowcaseItem]) -> Option<usize> {
+    let fwd = cam_fwd.normalize_or(Vec3::Y);
+    let mut best: Option<(usize, f32)> = None;
+    for (idx, item) in items.iter().enumerate() {
+        let to = item.focus - cam_pos;
+        let dist = to.length();
+        let along = to.dot(fwd);
+        let score = if along > 0.0 {
+            let ray_pt = cam_pos + fwd * along;
+            let perp = ray_pt.distance(item.focus);
+            let radius = (item.size.x.max(item.size.y).max(item.size.z) * 0.45).max(0.8);
+            (perp / radius) * 3.0 + perp + dist * 0.22
+        } else {
+            10_000.0 + dist
+        };
+        if best.is_none_or(|(_, s)| score < s) {
+            best = Some((idx, score));
+        }
+    }
+    best.map(|(i, _)| i)
 }
 
 struct CharSpec {
@@ -186,6 +238,58 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             hover_z: Some(0.85),
             yaw_deg: 18.0,
             usage_note: "First-pickup transformation cutscene",
+        }),
+        Char(CharSpec {
+            title: "Classic Fist",
+            subtitle: "Rayman's Default Throwing Glove (`YAM_Poing`)",
+            category: Upgraded,
+            donor: "wood_10",
+            model: "YAM_Poing",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.95),
+            yaw_deg: 24.0,
+            usage_note: "All 61 levels · Default punch projectile",
+        }),
+        Char(CharSpec {
+            title: "Heavy Metal Fist",
+            subtitle: "Spiked Armored Red-Can Powerup Gauntlet (`YAM_Poing`)",
+            category: Upgraded,
+            donor: "wood_10",
+            model: "YAM_Poing",
+            state: Some(1),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.95),
+            yaw_deg: 24.0,
+            usage_note: "All 61 levels · Heavy Metal Fist projectile",
+        }),
+        Char(CharSpec {
+            title: "LockJaw Claw",
+            subtitle: "Electric Grapple-Jaw Blue-Can Gauntlet (`YAM_Poing`)",
+            category: Upgraded,
+            donor: "wood_10",
+            model: "YAM_Poing",
+            state: Some(3),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.95),
+            yaw_deg: 24.0,
+            usage_note: "All 61 levels · LockJaw grapple projectile",
+        }),
+        Char(CharSpec {
+            title: "Vortex Tornado Fist",
+            subtitle: "Spinning Green-Can Vortex Gauntlet (`YAM_Poing`)",
+            category: Upgraded,
+            donor: "wood_10",
+            model: "YAM_Poing",
+            state: Some(4),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.95),
+            yaw_deg: 24.0,
+            usage_note: "All 61 levels · Vortex tornado projectile",
         }),
         Char(CharSpec {
             title: "Powerup Can — Red",
@@ -304,6 +408,45 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             yaw_deg: 0.0,
             usage_note: "45 levels · 778+ instances",
         }),
+        Char(CharSpec {
+            title: "Red Lum",
+            subtitle: "Restorative Red Lum Health Collectible (`LAU_mLumGrappin`)",
+            category: Upgraded,
+            donor: "wood_10",
+            model: "LAU_mLumGrappin",
+            state: Some(1),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.85),
+            yaw_deg: 0.0,
+            usage_note: "39 levels · 860+ lum instances",
+        }),
+        Char(CharSpec {
+            title: "LockJaw Grapple Ring",
+            subtitle: "Flying Mechanical Grapple Hook Ring (`LAU_mLumGrappin`)",
+            category: Upgraded,
+            donor: "wood_10",
+            model: "LAU_mLumGrappin",
+            state: Some(2),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.95),
+            yaw_deg: 18.0,
+            usage_note: "39 levels · LockJaw swing anchor",
+        }),
+        Char(CharSpec {
+            title: "Golden Teensie Key",
+            subtitle: "Ornate Reflective Gold Lock Key (`LAU_mKey`)",
+            category: Upgraded,
+            donor: "Flash_20",
+            model: "LAU_mKey",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.85),
+            yaw_deg: 20.0,
+            usage_note: "3 levels · Longest Shortcut door keys",
+        }),
 
         // =====================================================================
         // 2. HIGH-FREQUENCY RECURRING PROPS & COLLECTIBLES (Sequential Upgrade Queue!)
@@ -359,7 +502,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         Char(CharSpec {
             title: "Black Lum",
             subtitle: "13-Bone Shaggy Fur Tufts + Glowing Yellow Eyes + Veined Wings · MaterialCraft PBR",
-            category: Props,
+            category: Characters,
             donor: "intro_15",
             model: "ODA_mDarkLum",
             state: Some(0),
@@ -385,7 +528,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         Char(CharSpec {
             title: "Matuvu (Chameleon)",
             subtitle: "Blender Organic Sculpt · OptiX Baked Bead-Scales + Gecko Suction Pads + Beer-Lambert SSS",
-            category: Props,
+            category: Creatures,
             donor: "intro_15",
             model: "NIK_mChameleon",
             state: Some(0),
@@ -398,7 +541,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         Char(CharSpec {
             title: "Tribelle",
             subtitle: "Velvety Crimson-Gold Wings + Baroque Cheek Spirals + Nectar Orbs · MaterialCraft PBR",
-            category: Props,
+            category: Creatures,
             donor: "intro_20",
             model: "NIK_mTribelle",
             state: Some(0),
@@ -461,13 +604,156 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             yaw_deg: 0.0,
             usage_note: "3 levels · Throwable / impaleable plum",
         }),
+        Char(CharSpec {
+            title: "Hoodboom Bomb Bottle",
+            subtitle: "Strapped Plum-Juice Grenade Flask · Alyx Glass + Raised Leather Normal Map",
+            category: Props,
+            donor: "wood_19",
+            model: "LAU_mFioleCag_Sht",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.85),
+            yaw_deg: 18.0,
+            usage_note: "12 levels · Hoodboom & Sentinel grenade",
+        }),
+        Char(CharSpec {
+            title: "Bégoniax's Potion Glob",
+            subtitle: "Bubbling Swamp Transformation Brew Splash (`SET_mPotion`)",
+            category: Props,
+            donor: "Swamp_60",
+            model: "SET_mPotion",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.75),
+            yaw_deg: 0.0,
+            usage_note: "Swamp_60 · Bégoniax toad-curse projectile",
+        }),
+        Char(CharSpec {
+            title: "Hoodmonger Blunderbuss Shot",
+            subtitle: "Glowing Hoodlum Projectile Bolt (`YAM_CagProjectile`)",
+            category: Props,
+            donor: "intro_15",
+            model: "YAM_CagProjectile",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.95),
+            yaw_deg: 35.0,
+            usage_note: "30 levels · Hoodmonger gunfire bolt",
+        }),
+        Char(CharSpec {
+            title: "Razoff's Harpoon",
+            subtitle: "Barbed Iron Mansion Hunting Spear (`NIN_m_Harpoon`)",
+            category: Props,
+            donor: "Swamp_50",
+            model: "NIN_m_Harpoon",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: Some(&[0]),
+            hover_z: Some(0.95),
+            yaw_deg: 55.0,
+            usage_note: "Swamp_50 · Razoff's Mansion weapon",
+        }),
+        Char(CharSpec {
+            title: "Céloche Homing Torpedo",
+            subtitle: "Riveted Iron Underwater Missile (`SET_mTargetTorpedo`)",
+            category: Props,
+            donor: "moor_19",
+            model: "SET_mTargetTorpedo",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.95),
+            yaw_deg: 35.0,
+            usage_note: "moor_19 · Céloche underwater torpedo",
+        }),
+        Char(CharSpec {
+            title: "Hoodlum Cannonball",
+            subtitle: "Heavy Riveted Warship Shell (`NIK_mCanonBall`)",
+            category: Props,
+            donor: "Sea_10",
+            model: "NIK_mCanonBall",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: None,
+            yaw_deg: 0.0,
+            usage_note: "Sea_10 · Looming Sea warship projectile",
+        }),
+        Char(CharSpec {
+            title: "Swamp Thorny Bramble",
+            subtitle: "Retractable Bog of Murk Thorn Stalk (`ODA_mNewBramble`)",
+            category: Props,
+            donor: "Swamp_81",
+            model: "ODA_mNewBramble",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: None,
+            yaw_deg: 0.0,
+            usage_note: "Swamp_81 · Bog of Murk vine hazard",
+        }),
+        Char(CharSpec {
+            title: "Hoodlum Ship Flag",
+            subtitle: "Tattered Mountain & Warship Pennant (`MAT_mFlag`)",
+            category: Props,
+            donor: "Sea_10",
+            model: "MAT_mFlag",
+            state: Some(2),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: None,
+            yaw_deg: 20.0,
+            usage_note: "Sea_10 · Looming Sea banner prop",
+        }),
+        Char(CharSpec {
+            title: "Factory Steam Grate",
+            subtitle: "Hoodlum HQ Pressurized Steam Vent Wall (`MAT_mSteamWall`)",
+            category: Props,
+            donor: "Fact_55",
+            model: "MAT_mSteamWall",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: None,
+            yaw_deg: 0.0,
+            usage_note: "3 levels · Hoodlum Headquarters hazard",
+        }),
+        Char(CharSpec {
+            title: "Teensie Highway Plank",
+            subtitle: "Floating Interdimensional Track Segment (`Mic_mHiddenPlank`)",
+            category: Props,
+            donor: "sk8_00",
+            model: "Mic_mHiddenPlank",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.55),
+            yaw_deg: 24.0,
+            usage_note: "3 levels · 297 Teensie Highway planks",
+        }),
+        Char(CharSpec {
+            title: "Rayman's Shoe Kart",
+            subtitle: "Miniaturized Rayman Driving His Oversized Shoe (`Mic_mRayKart`)",
+            category: Props,
+            donor: "moor_00",
+            model: "Mic_mRayKart",
+            state: Some(1),
+            frame: 0.0,
+            keep_objects: Some(&[4]),
+            hover_z: None,
+            yaw_deg: 28.0,
+            usage_note: "4 levels · Shoe-chasing & Kart minigame",
+        }),
 
         // =====================================================================
         // 3. CORE HEROES & RECURRING ENEMIES
         // =====================================================================
         Char(CharSpec {
             title: "Rayman",
-            subtitle: "4× Loop-Subdivided Hero Mesh + 22 Morphs & 5 Powerup Skins · MaterialCraft Cloth/Leather/Hair PBR + SSS",
+            subtitle: "4× Loop-Subdivided Hero Mesh + 22 Morphs & 5 Powerup Skins · 1024px Cloth/Leather/Hair PBR + SSS",
             category: Characters,
             donor: "wood_10",
             model: "YLT_RaymanModel",
@@ -480,7 +766,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Globox",
-            subtitle: "Original 2003 Model · 512 Enhanced Texture + Subtle Scale PBR (Smooth Hands) + SSS",
+            subtitle: "Loop-Subdivided Original Rig · 1024px Enhanced Texture + Subtle Scale PBR (Smooth Hands) + SSS",
             category: Characters,
             donor: "wood_11",
             model: "Mic_mGlobox",
@@ -490,6 +776,19 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             hover_z: None,
             yaw_deg: 0.0,
             usage_note: "20 levels · Main companion",
+        }),
+        Char(CharSpec {
+            title: "Ice-Block Globox",
+            subtitle: "Frozen Sliding Ice-Cube Globox (`Mic_mIceGlob`)",
+            category: Characters,
+            donor: "mount_4x",
+            model: "Mic_mIceGlob",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: None,
+            yaw_deg: 18.0,
+            usage_note: "mount_4x · Summit Avalanche Run",
         }),
         Char(CharSpec {
             title: "Teensie",
@@ -505,8 +804,21 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             usage_note: "18 levels across wood & temple cages",
         }),
         Char(CharSpec {
+            title: "Forest Teensie (Freed)",
+            subtitle: "Loop-Subdivided Woodland Teensie + Sculpted 3D Carved Crook Staff (OptiX Cycles PBR)",
+            category: Characters,
+            donor: "wood_11",
+            model: "ODA_mTeenWoodCage",
+            state: Some(2),
+            frame: 0.0,
+            keep_objects: Some(&[0, 2]),
+            hover_z: None,
+            yaw_deg: 0.0,
+            usage_note: "10 levels · Freed forest cage Teensie",
+        }),
+        Char(CharSpec {
             title: "Murfy",
-            subtitle: "Original 2003 Model · 512 Enhanced Texture + Velvet/Skin SSS PBR + Translucent Wings",
+            subtitle: "Loop-Subdivided Original Rig · 1024px Enhanced Texture + Velvet/Skin SSS PBR + Translucent Wings",
             category: Characters,
             donor: "intro_15",
             model: "NIN_m_MurfyIntro15",
@@ -519,7 +831,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "André (Dark Lum Chief)",
-            subtitle: "Original 2003 Model · 512 Enhanced Texture + Roughness-Masked 3D Fur Shells + Glossy Eye",
+            subtitle: "Loop-Subdivided Original Rig · 1024px Enhanced Texture + Roughness-Masked 3D Fur Shells + Wet Eye",
             category: Characters,
             donor: "intro_20",
             model: "NIN_m_DarkLumChief_Intro",
@@ -533,7 +845,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         CharWithSkin(
             CharSpec {
                 title: "Hoodmonger (Standard)",
-                subtitle: "Original 2003 Model + Remastered Blunderbuss · 512 Woven Burlap/Stitch PBR + Cloth Sheen",
+                subtitle: "Loop-Subdivided Original Rig + Remastered Blunderbuss · 1024px Woven Burlap/Stitch PBR + Sheen",
                 category: Characters,
                 donor: "wood_11",
                 model: "YAM_M_CagouSnipeBase",
@@ -549,7 +861,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         CharWithSkin(
             CharSpec {
                 title: "Hoodmonger Officer (Elite)",
-                subtitle: "Original 2003 Model + Remastered Blunderbuss · 512 Velvet Brocade & Gold Trim PBR",
+                subtitle: "Loop-Subdivided Original Rig + Remastered Blunderbuss · 1024px Velvet Brocade & Gold Trim PBR",
                 category: Characters,
                 donor: "wood_11",
                 model: "YAM_M_CagouSnipeBase",
@@ -564,7 +876,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         ),
         Char(CharSpec {
             title: "Hoodmonger Soldier",
-            subtitle: "Original 2003 Model + Remastered Blunderbuss · 512 Woven Burlap/Stitch PBR + Cloth Sheen",
+            subtitle: "Loop-Subdivided Original Rig + Remastered Blunderbuss · 1024px Woven Burlap/Stitch PBR + Sheen",
             category: Characters,
             donor: "Wood_50",
             model: "YAM_M_CagouSnipeBase",
@@ -577,7 +889,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodmonger (Leptys L15)",
-            subtitle: "Original 2003 Model · 512 Burlap/Weathered Iron/Brass Gauge PBR + Glowing Hood Eye",
+            subtitle: "Loop-Subdivided Original Rig · 1024px Burlap/Weathered Iron/Brass Gauge PBR + Glowing Hood Eye",
             category: Characters,
             donor: "lept_15",
             model: "NIN_m_SniperLept_15",
@@ -590,7 +902,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Slapdash (Hoodblaster)",
-            subtitle: "Original 2003 Model · 512 Burlap/Stitch/Leather/Hewn Wood PBR + Cloth Sheen",
+            subtitle: "Loop-Subdivided Original Rig · 1024px Burlap/Stitch/Leather/Hewn Wood PBR + Cloth Sheen",
             category: Characters,
             donor: "intro_15",
             model: "ODA_mBaffeSimple",
@@ -603,7 +915,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodboom (Artilleur)",
-            subtitle: "Original 2003 Model · 512 Burlap/Stitch/Metal/Wood Stilts PBR + Alyx Bomb Flask",
+            subtitle: "Loop-Subdivided Original Rig · 1024px Burlap/Stitch/Metal/Wood Stilts PBR + Bomb Flask",
             category: Characters,
             donor: "wood_19",
             model: "LAU_mCagArtilleur",
@@ -616,7 +928,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodstyler (Hoodstormer)",
-            subtitle: "Original 2003 Model · 512 Burlap/Riveted Iron/Wood Barrel/Glass Goggle PBR",
+            subtitle: "Loop-Subdivided Original Rig · 1024px Burlap/Riveted Iron/Wood Barrel/Glass Goggle PBR",
             category: Characters,
             donor: "moor_00",
             model: "NIN_m_NewStic",
@@ -629,7 +941,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodsorcerer",
-            subtitle: "Original 2003 Model · 512 Plush Starry Velvet + Metallic Gold Embroidery PBR",
+            subtitle: "Loop-Subdivided Original Rig · 1024px Plush Starry Velvet + Metallic Gold Embroidery PBR",
             category: Characters,
             donor: "moor_30",
             model: "MAT_mCagouSorcier",
@@ -642,7 +954,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Knaaren Warrior",
-            subtitle: "Original 2003 Model · 512 Weathered Desert Hide SSS + Woven Hood/Bone PBR + Glowing Eyes",
+            subtitle: "Loop-Subdivided Original Rig · 1024px Weathered Desert Hide SSS + Woven Hood/Bone PBR + Glowing Eyes",
             category: Characters,
             donor: "knaar_10",
             model: "EbK_Knaaren_Simple",
@@ -656,7 +968,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         Char(CharSpec {
             title: "Hoodlum Dirigible",
             subtitle: "10-Bone Stitched Bat-Emblem Blimp + Planked Gondola + Bow Lantern · MaterialCraft PBR",
-            category: Characters,
+            category: Titans,
             donor: "wood_11",
             model: "YAM_mDirigible2",
             state: Some(0),
@@ -673,7 +985,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         Char(CharSpec {
             title: "Ludivine Fairy",
             subtitle: "Fairy Council Winged Sprite · Translucent Ladybug Wing Shader (`ludi_wing.gf`)",
-            category: Characters,
+            category: Creatures,
             donor: "intro_20",
             model: "NIN_m_Ludivine_Cine",
             state: Some(0),
@@ -686,7 +998,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         Char(CharSpec {
             title: "Fairy Lum",
             subtitle: "Glowing Fairy Council Guide Sprite",
-            category: Characters,
+            category: Creatures,
             donor: "intro_20",
             model: "NIN_m_FairyIntro",
             state: Some(0),
@@ -699,7 +1011,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         Char(CharSpec {
             title: "Luisane (Blue Forest Fairy)",
             subtitle: "Luminous Blue Butterfly Fairy of Clearleaf Forest",
-            category: Characters,
+            category: Creatures,
             donor: "intro_15",
             model: "NIK_mLuisanes",
             state: Some(0),
@@ -711,7 +1023,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Grim Keeper (Bouclius)",
-            subtitle: "Shield-Bearing Hoodlum Defender",
+            subtitle: "Loop-Subdivided Hoodlum Defender + Sculpted 3D Iron-Banded Timber Shield (OptiX Cycles PBR)",
             category: Characters,
             donor: "Moor_30",
             model: "MAT_mBouclius",
@@ -737,7 +1049,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodlum Spinneroo",
-            subtitle: "Armored Spinning Hoodlum Guard (`Mic_mCaggarde`)",
+            subtitle: "Loop-Subdivided Chainmail Guard + Sculpted 3D Cast-Iron Wrecking Kettlebells (OptiX PBR)",
             category: Characters,
             donor: "Fact_40",
             model: "Mic_mCaggarde",
@@ -777,7 +1089,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         Char(CharSpec {
             title: "Muddibog",
             subtitle: "Bog of Murk Mud-Slinging Swamp Creature",
-            category: Characters,
+            category: Creatures,
             donor: "Swamp_81",
             model: "NIN_m_Muddy",
             state: Some(0),
@@ -790,7 +1102,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         Char(CharSpec {
             title: "Ninja Crab",
             subtitle: "Clearleaf Forest Headband Martial-Arts Crab",
-            category: Characters,
+            category: Creatures,
             donor: "intro_15",
             model: "NIK_mNinjaCrab",
             state: Some(1),
@@ -803,7 +1115,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         Char(CharSpec {
             title: "Swamp Piranha",
             subtitle: "Snapping Bayou Carnivorous Fish",
-            category: Characters,
+            category: Creatures,
             donor: "Swamp_81",
             model: "SET_mPiranhaSolo",
             state: Some(0),
@@ -814,9 +1126,35 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             usage_note: "4 levels · Bog of Murk & Clearleaf",
         }),
         Char(CharSpec {
+            title: "Mini Piranha Swarm",
+            subtitle: "School of Snapping Bayou Baby Piranhas (`SET_mPiranhaBanc`)",
+            category: Creatures,
+            donor: "Swamp_60",
+            model: "SET_mPiranhaBanc",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.65),
+            yaw_deg: 18.0,
+            usage_note: "4 levels · Bog of Murk waters",
+        }),
+        Char(CharSpec {
+            title: "Bayou Fish",
+            subtitle: "Ambient Underwater Fish (`ODA_ENV_Fish`)",
+            category: Creatures,
+            donor: "moor_19",
+            model: "ODA_ENV_Fish",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.85),
+            yaw_deg: 30.0,
+            usage_note: "moor_19 · Land of the Livid Dead lake",
+        }),
+        Char(CharSpec {
             title: "Swamp Toad",
             subtitle: "Giant Bog of Murk / Fairy Forest Toad",
-            category: Characters,
+            category: Creatures,
             donor: "intro_10",
             model: "NIN_m_ToadIntro",
             state: Some(0),
@@ -827,9 +1165,22 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             usage_note: "4 levels · Intro & Bégoniax's Bayou",
         }),
         Char(CharSpec {
+            title: "Crushed Minigame Toad",
+            subtitle: "Bonus Crush Minigame Squatting Toad (`Mic_mCrushed`)",
+            category: Creatures,
+            donor: "crush",
+            model: "Mic_mCrushed",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: None,
+            yaw_deg: 0.0,
+            usage_note: "crush · Bonus minigame character",
+        }),
+        Char(CharSpec {
             title: "Giant Forest Turtle",
             subtitle: "Rideable Clearleaf Forest Shell Turtle",
-            category: Characters,
+            category: Creatures,
             donor: "intro_15",
             model: "ODA_mNewTurtle",
             state: Some(0),
@@ -842,7 +1193,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         Char(CharSpec {
             title: "Cave Bat",
             subtitle: "Subterranean Cavern & Dungeon Bat",
-            category: Characters,
+            category: Creatures,
             donor: "Intro_17",
             model: "ODA_ENV_Bat",
             state: Some(0),
@@ -853,9 +1204,22 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             usage_note: "5 levels · Caves & Knaaren Tunnels",
         }),
         Char(CharSpec {
+            title: "Moor Flock Birds (Zozio)",
+            subtitle: "Spooky Flock of Livid Dead Crows (`ODA_mZozioBase`)",
+            category: Creatures,
+            donor: "moor_00",
+            model: "ODA_mZozioBase",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(1.15),
+            yaw_deg: 12.0,
+            usage_note: "moor_00 · Land of the Livid Dead sky flock",
+        }),
+        Char(CharSpec {
             title: "Verdule (Forest Creature)",
             subtitle: "Clearleaf Forest Amphibian Creature (`ODA_mVerduleBase`)",
-            category: Characters,
+            category: Creatures,
             donor: "intro_15",
             model: "ODA_mVerduleBase",
             state: Some(0),
@@ -866,9 +1230,35 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             usage_note: "intro_15 · Clearleaf Forest",
         }),
         Char(CharSpec {
+            title: "Mansion Mouse",
+            subtitle: "Scurrying Dungeon & Council Mouse (`Mic_mMouse`)",
+            category: Creatures,
+            donor: "Swamp_50",
+            model: "Mic_mMouse",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: None,
+            yaw_deg: 24.0,
+            usage_note: "5 levels · 34 instances",
+        }),
+        Char(CharSpec {
+            title: "Swamp Water Strider",
+            subtitle: "Skimming Bog Surface Insect (`Mic_WaterBug`)",
+            category: Creatures,
+            donor: "Swamp_60",
+            model: "Mic_WaterBug",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: None,
+            yaw_deg: 20.0,
+            usage_note: "Swamp_60 · Bog of Murk ambient critter",
+        }),
+        Char(CharSpec {
             title: "Swamp Padlock Creature",
             subtitle: "Razoff's Mansion Padlock Critter (`ODA_mUglyThing`)",
-            category: Characters,
+            category: Creatures,
             donor: "Swamp_50",
             model: "ODA_mUglyThing",
             state: Some(4),
@@ -877,6 +1267,58 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             hover_z: None,
             yaw_deg: 0.0,
             usage_note: "Swamp_50 · Razoff's Mansion",
+        }),
+        Char(CharSpec {
+            title: "Francesco (Moor Critter)",
+            subtitle: "Moor & Ship-Map Floating Creature (`NIN_m_FrancescoGoUp`)",
+            category: Creatures,
+            donor: "moor_19",
+            model: "NIN_m_FrancescoGoUp",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.85),
+            yaw_deg: 0.0,
+            usage_note: "2 levels · Moor & Ship Minigame",
+        }),
+        Char(CharSpec {
+            title: "Glute (Secret Critter)",
+            subtitle: "Tower of the Leptys Secret Room Companion (`YAM_pBestGlute`)",
+            category: Creatures,
+            donor: "Tower_40",
+            model: "YAM_pBestGlute",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: None,
+            yaw_deg: 20.0,
+            usage_note: "Tower_40 · Xowar Secret Room Easter Egg",
+        }),
+        Char(CharSpec {
+            title: "Flabar (Secret Monster)",
+            subtitle: "Tower of the Leptys Secret Room Creature (`MAT_mFlabarBase`)",
+            category: Creatures,
+            donor: "Tower_40",
+            model: "MAT_mFlabarBase",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: None,
+            yaw_deg: 18.0,
+            usage_note: "Tower_40 · Xowar Secret Room Easter Egg",
+        }),
+        Char(CharSpec {
+            title: "Knaaren Shadow Spirit",
+            subtitle: "Spectral Desert Cavern Apparition (`Mic_mEvilShadow`)",
+            category: Creatures,
+            donor: "knaar_10",
+            model: "Mic_mEvilShadow",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.60),
+            yaw_deg: 0.0,
+            usage_note: "3 levels · 17 Knaaren Tunnel apparitions",
         }),
         Char(CharSpec {
             title: "Teensie Ghost",
@@ -932,7 +1374,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Gumsi (Knaaren Child King)",
-            subtitle: "Crowned Child King of the Desert of the Knaaren",
+            subtitle: "Loop-Subdivided Child King + Sculpted 3D Sandstone/Gold Crown & Leptys Sceptre (OptiX PBR)",
             category: Characters,
             donor: "Knaar_60",
             model: "LAU_mGumsi",
@@ -998,7 +1440,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         Char(CharSpec {
             title: "Armaguiddon Shuttle",
             subtitle: "Globox & Rayman's Flying Rocket-Ship (`Mic_mShuttleTower30`)",
-            category: Props,
+            category: Creatures,
             donor: "Tower_30",
             model: "Mic_mShuttleTower30",
             state: Some(0),
@@ -1009,8 +1451,34 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             usage_note: "2 levels · Tower_30 & Ship Minigame",
         }),
         Char(CharSpec {
+            title: "Armored Ship (Razorfly)",
+            subtitle: "Globox & Rayman's Final-Battle Armored Gunship (`Mic_mRazorFly`)",
+            category: Creatures,
+            donor: "Tower_30",
+            model: "Mic_mRazorFly",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.85),
+            yaw_deg: 22.0,
+            usage_note: "4 levels · Tower_30, Tower_40 & lept_15",
+        }),
+        Char(CharSpec {
+            title: "Giant Rolling Snowball",
+            subtitle: "Colossal Avalanche Boulder (`SET_mGenSnowBall`)",
+            category: Creatures,
+            donor: "Sea_10",
+            model: "SET_mGenSnowBall",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: None,
+            yaw_deg: 0.0,
+            usage_note: "2 levels · Summit & Looming Sea",
+        }),
+        Char(CharSpec {
             title: "Knaaren Gong",
-            subtitle: "Bronze Acoustic Distraction Gong (`ODA_mGong`)",
+            subtitle: "Sculpted 3D Hammered Oxidized Bronze Acoustic Gong & Braided Ropes (OptiX Cycles PBR)",
             category: Props,
             donor: "Knaar_10",
             model: "ODA_mGong",
@@ -1040,7 +1508,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         // =====================================================================
         Char(CharSpec {
             title: "Bégoniax",
-            subtitle: "Bog of Murk Potion-Brewing Swamp Witch Boss",
+            subtitle: "Loop-Subdivided Swamp Witch + Sculpted 3D Copper Cauldron Hat & Forged Pitchfork (OptiX PBR)",
             category: Bosses,
             donor: "Swamp_60",
             model: "SET_mBego",
@@ -1053,7 +1521,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Count Razoff",
-            subtitle: "Mansion Big-Game Hunter Boss",
+            subtitle: "Loop-Subdivided Hunter Boss + Sculpted 3D Victorian Sniper Rifle & Brass Scope (OptiX PBR)",
             category: Bosses,
             donor: "Swamp_50",
             model: "NIN_m_Razoff",
@@ -1092,7 +1560,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Reflux (Knaaren Champion)",
-            subtitle: "Phase 1 Desert of the Knaaren Arena Champion Boss",
+            subtitle: "Loop-Subdivided Arena Champion + Sculpted 3D Leptys Sceptre & Glowing Orb (OptiX PBR)",
             category: Bosses,
             donor: "Knaar_60",
             model: "LAU_mRefluxPremier",
@@ -1102,6 +1570,19 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             hover_z: None,
             yaw_deg: 0.0,
             usage_note: "Knaar_60 · Knaaren Arena Boss",
+        }),
+        Char(CharSpec {
+            title: "Giant Crane Hand (Mano)",
+            subtitle: "Massive Mechanical Rescue & Dungeon Crane (`ODA_ENV_Mano`)",
+            category: Bosses,
+            donor: "Swamp_60",
+            model: "ODA_ENV_Mano",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: None,
+            yaw_deg: 18.0,
+            usage_note: "4 levels · Intro, Swamp & Looming Sea",
         }),
         Char(CharSpec {
             title: "Master Kaag",
@@ -1118,7 +1599,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Reflux (Leptys Final — Tower)",
-            subtitle: "Tower of the Leptys Mutated Giant Final Boss",
+            subtitle: "Loop-Subdivided Mutated Giant + Sculpted 3D Leptys Sceptre & Glowing Orb (OptiX PBR)",
             category: Bosses,
             donor: "Tower_40",
             model: "YAM_mRefluxTow40",
@@ -1130,9 +1611,22 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             usage_note: "Tower_40 · Final Boss Phases 1–3",
         }),
         Char(CharSpec {
+            title: "Hoodlum Warship (Subcag)",
+            subtitle: "Colossal Armored Hoodlum Battleship & Submarine (`NIK_mSubcagSea10`)",
+            category: Titans,
+            donor: "Sea_10",
+            model: "NIK_mSubcagSea10",
+            state: Some(0),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: None,
+            yaw_deg: 24.0,
+            usage_note: "2 levels · Looming Sea & Moor",
+        }),
+        Char(CharSpec {
             title: "Reflux (Winged Leptys — Finale)",
             subtitle: "Final Aerial Battle Winged Leptys Reflux",
-            category: Bosses,
+            category: Titans,
             donor: "lept_15",
             model: "NIN_m_RefluxLept15",
             state: Some(0),
@@ -1145,7 +1639,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         Char(CharSpec {
             title: "Céloche",
             subtitle: "Colossal Amphibious Mechanical Tripod Submarine Boss",
-            category: Bosses,
+            category: Titans,
             donor: "moor_19",
             model: "SET_mCeloche",
             state: Some(1),
@@ -1618,12 +2112,12 @@ pub fn build_dev_playground(
 ) -> Result<(LevelSceneData, FlyCamera), String> {
     let mut out = LevelSceneData::new_dev_playground(DEV_PLAYGROUND_LEVEL);
 
-    // Neutral studio daylight sky & gentle horizon mist (wide range so tall recessed wall & bosses stay crisp)
+    // Neutral studio daylight sky & gentle horizon mist (wide range so multi-row showroom & titans stay crisp)
     out.environment = Environment::studio(Fog {
         color: [0.76, 0.82, 0.89],
         background: [0.64, 0.75, 0.88],
-        near: 185.0,
-        far: 440.0,
+        near: 220.0,
+        far: 540.0,
         blend_near: 0.0,
         blend_far: 0.65,
     });
@@ -1638,49 +2132,53 @@ pub fn build_dev_playground(
 
     let catalog = showcase_catalog();
 
-    // Group catalog requirements by donor level so each donor `.lvl` is opened ONCE!
-    let mut donor_order: Vec<&'static str> = Vec::new();
-    let mut donor_char_reqs: HashMap<&'static str, Vec<(&'static str, Option<&'static str>)>> = HashMap::new();
-    let mut donor_needs_static: HashSet<&'static str> = HashSet::new();
+    // Group catalog requirements by case-normalized donor level so each `.lvl` is opened ONCE!
+    let mut donor_order: Vec<(String, &'static str)> = Vec::new();
+    let mut donor_seen: HashSet<String> = HashSet::new();
+    let mut donor_char_reqs: HashMap<String, Vec<(&'static str, Option<&'static str>)>> = HashMap::new();
+    let mut donor_needs_static: HashSet<String> = HashSet::new();
     for entry in &catalog {
-        let donor = match entry {
+        let donor_raw = match entry {
             ShowcaseEntry::Char(c) => {
-                let list = donor_char_reqs.entry(c.donor).or_default();
+                let dkey = c.donor.to_ascii_lowercase();
+                let list = donor_char_reqs.entry(dkey).or_default();
                 let key = (c.model, None);
-                if !list.contains(&key) {
+                if !list.iter().any(|&(m, s)| m.eq_ignore_ascii_case(key.0) && s == key.1) {
                     list.push(key);
                 }
                 c.donor
             }
             ShowcaseEntry::CharWithSkin(c, skin) => {
-                let list = donor_char_reqs.entry(c.donor).or_default();
+                let dkey = c.donor.to_ascii_lowercase();
+                let list = donor_char_reqs.entry(dkey).or_default();
                 let key = (c.model, Some(*skin));
-                if !list.contains(&key) {
+                if !list.iter().any(|&(m, s)| m.eq_ignore_ascii_case(key.0) && s == key.1) {
                     list.push(key);
                 }
                 c.donor
             }
             ShowcaseEntry::Static(s) => {
-                donor_needs_static.insert(s.donor);
+                donor_needs_static.insert(s.donor.to_ascii_lowercase());
                 s.donor
             }
         };
-        if !donor_order.contains(&donor) {
-            donor_order.push(donor);
+        let dkey = donor_raw.to_ascii_lowercase();
+        if donor_seen.insert(dkey.clone()) {
+            donor_order.push((dkey, donor_raw));
         }
     }
 
     // Load each donor level once: merge filtered characters into `out.characters` and
     // cache static geometry / levels for any static prop entries.
-    let mut merged_models: HashMap<(&'static str, String, Option<&'static str>), usize> = HashMap::new();
-    let mut donor_levels: HashMap<&'static str, (Level, Option<StaticGeometry>)> = HashMap::new();
+    let mut merged_models: HashMap<(String, String, Option<&'static str>), usize> = HashMap::new();
+    let mut donor_levels: HashMap<String, (Level, Option<StaticGeometry>)> = HashMap::new();
 
-    for (donor_idx, &donor_name) in donor_order.iter().enumerate() {
+    for (donor_idx, (donor_key, donor_name)) in donor_order.iter().enumerate() {
         let Ok(level) = Level::load(dir, donor_name) else {
             log::warn!("dev playground: donor level {donor_name} unavailable, skipping");
             continue;
         };
-        if let Some(wanted_reqs) = donor_char_reqs.get(donor_name) {
+        if let Some(wanted_reqs) = donor_char_reqs.get(donor_key) {
             if let Ok(mut chars) = Characters::read(&level) {
                 let tex_paths: HashMap<Ptr, String> = level
                     .textures()
@@ -1782,26 +2280,57 @@ pub fn build_dev_playground(
                     let donor_scene = CharacterSceneData::build_with_rework(&level, chars, &mut out, modern, mesh_rework, resolve);
                     let new_indices = out.characters.merge_donor((donor_idx + 1) as u32, donor_scene);
                     for ((mname, skin), idx) in picked_keys.into_iter().zip(new_indices) {
-                        merged_models.insert((donor_name, mname, skin), idx);
+                        merged_models.insert((donor_key.clone(), mname, skin), idx);
                     }
                 }
             }
         }
-        if donor_needs_static.contains(donor_name) {
+        if donor_needs_static.contains(donor_key) {
             let geo = StaticGeometry::read(&level).ok();
-            donor_levels.insert(donor_name, (level, geo));
+            donor_levels.insert(donor_key.clone(), (level, geo));
         }
     }
 
     out.characters.set_lighting(Lighting::studio());
 
-    // Place every showcase item along the straight X-axis inspection line (`y = 0`),
-    // automatically widening bay spacing for oversized models (e.g. Hoodlum Dirigible) so
-    // nothing ever crowds or overlaps a neighbor's pedestal!
-    let mut bay_idx = 0usize;
-    let mut cursor_x = 0.0f32;
-    let mut prev_half_x = 1.6f32;
-    let mut pad_placements: Vec<(f32, f32, f32, UpgradeStatus)> = Vec::new();
+    // =========================================================================
+    // Pass 1: Measure every showcase entry and bucket into its showroom row
+    //         (6 compact, scale-matched rows so the map never gets too wide!)
+    // =========================================================================
+    enum MeasuredKind<'a> {
+        Char {
+            spec: &'a CharSpec,
+            model_idx: usize,
+            hidden: Option<Arc<HashSet<i16>>>,
+            rot_z: Mat4,
+            tris_orig: usize,
+            tris_mod: usize,
+            status: UpgradeStatus,
+            content_hash: u32,
+        },
+        Static {
+            spec: &'a StaticSpec,
+            donor_key: String,
+            best_ptr: Ptr,
+            tex_name: String,
+            hash: u32,
+        },
+    }
+
+    struct MeasuredBay<'a> {
+        kind: MeasuredKind<'a>,
+        lo: Vec3,
+        hi: Vec3,
+        size: Vec3,
+        target_bottom_z: f32,
+        half_x: f32,
+        half_y: f32,
+        top_z: f32,
+        inspect_dist: f32,
+    }
+
+    const NUM_ROWS: usize = 6;
+    let mut row_buckets: [Vec<MeasuredBay<'_>>; NUM_ROWS] = std::array::from_fn(|_| Vec::new());
 
     for entry in &catalog {
         match entry {
@@ -1810,7 +2339,8 @@ pub fn build_dev_playground(
                     ShowcaseEntry::CharWithSkin(_, s) => Some(*s),
                     _ => None,
                 };
-                let Some(&model_idx) = merged_models.get(&(spec.donor, spec.model.to_ascii_lowercase(), skin_key)) else {
+                let key = (spec.donor.to_ascii_lowercase(), spec.model.to_ascii_lowercase(), skin_key);
+                let Some(&model_idx) = merged_models.get(&key) else {
                     continue;
                 };
                 let hidden = spec.keep_objects.and_then(|keep| {
@@ -1826,24 +2356,11 @@ pub fn build_dev_playground(
                     continue;
                 };
                 let size = (hi - lo).max(Vec3::splat(0.15));
-                let half_x = (size.x * 0.5 + 0.65).max(1.6);
-                let bay_x = if bay_idx == 0 {
-                    0.0
-                } else {
-                    cursor_x + (prev_half_x + half_x + 0.6).max(BAY_SPACING)
-                };
-                cursor_x = bay_x;
-                prev_half_x = half_x;
-
-                let cx = (lo.x + hi.x) * 0.5;
-                let cy = (lo.y + hi.y) * 0.5;
-                // Keep EVERY inspection bay on ONE dead-straight row at `y = 0.0`;
-                // the background height wall moves back and rises tall behind the whole line!
-                let bay_y = 0.0f32;
                 let target_bottom_z = spec.hover_z.unwrap_or(0.015);
-                let offset = Vec3::new(bay_x - cx, bay_y - cy, target_bottom_z - lo.z);
-                let base_transform = Mat4::from_translation(offset) * rot_z;
-
+                let half_x = (size.x * 0.5 + 0.65).max(1.6);
+                let half_y = size.y * 0.5;
+                let top_z = target_bottom_z + size.z;
+                let inspect_dist = (size.x.max(size.y).max(size.z) * 1.75).clamp(2.35, 86.0);
                 let (has_builtin, has_external, content_hash) = out.characters.inspect_runtime_upgrade(&probe_rt);
                 let status = if has_external {
                     UpgradeStatus::CustomObj
@@ -1852,42 +2369,30 @@ pub fn build_dev_playground(
                 } else {
                     UpgradeStatus::Original2003
                 };
-
-                let placed_rt = out.characters.runtime_for_model(model_idx, spec.state, spec.frame, base_transform, hidden);
-                let rt_index = out.dev_showcase_runtimes.len();
-                out.dev_showcase_runtimes.push(placed_rt);
-
-                let top_z = target_bottom_z + size.z;
-                let focus = Vec3::new(bay_x, bay_y, target_bottom_z + size.z * 0.5);
-                let dist = (size.x.max(size.y).max(size.z) * 1.75).clamp(2.35, 86.0);
-                let inspect_eye = Vec3::new(bay_x - dist * 0.22, bay_y - dist, (focus.z + dist * 0.22).clamp(1.15, 42.0));
-
-                out.dev_showcase.push(DevShowcaseItem {
-                    bay: bay_idx + 1,
-                    title: spec.title.to_owned(),
-                    subtitle: spec.subtitle.to_owned(),
-                    category: spec.category,
-                    donor_level: spec.donor.to_owned(),
-                    internal_name: spec.model.to_owned(),
-                    usage_note: spec.usage_note.to_owned(),
-                    content_hash,
-                    status,
-                    orig_tris: tris_orig,
-                    modern_tris: tris_mod,
-                    pad_center: Vec3::new(bay_x, bay_y, 0.0),
-                    focus,
+                row_buckets[spec.category.row_index()].push(MeasuredBay {
+                    kind: MeasuredKind::Char {
+                        spec,
+                        model_idx,
+                        hidden,
+                        rot_z,
+                        tris_orig,
+                        tris_mod,
+                        status,
+                        content_hash,
+                    },
+                    lo,
+                    hi,
                     size,
+                    target_bottom_z,
+                    half_x,
+                    half_y,
                     top_z,
-                    inspect_eye,
-                    runtime_index: Some(rt_index),
-                    pivot: Vec3::new(bay_x, bay_y, focus.z),
-                    base_transform,
+                    inspect_dist,
                 });
-                pad_placements.push((bay_x, bay_y, half_x.clamp(1.45, 16.0), status));
-                bay_idx += 1;
             }
             ShowcaseEntry::Static(spec) => {
-                let Some((level, Some(geo))) = donor_levels.get(spec.donor) else { continue };
+                let donor_key = spec.donor.to_ascii_lowercase();
+                let Some((level, Some(geo))) = donor_levels.get(&donor_key) else { continue };
                 // Pick the most compact standalone prop mesh matching `tex_substr` (avoiding giant merged room walls!)
                 let mut best_static: Option<((usize, u32, u32), Ptr, &r3_data::level::geometry::Mesh, String, Vec3, Vec3)> = None;
                 for (&ptr, m) in &geo.meshes {
@@ -1932,7 +2437,6 @@ pub fn build_dev_playground(
                     if max_dim > 5.2 || max_dim < 0.2 {
                         continue;
                     }
-                    // Deterministically prefer compact human-scale standalone props (breaks HashMap ties cleanly)
                     let score = (tris, (max_dim * 100.0) as u32, ptr.offset);
                     if best_static.as_ref().is_none_or(|b| score < b.0) {
                         best_static = Some((score, ptr, m, tex, lo, hi));
@@ -1940,29 +2444,145 @@ pub fn build_dev_playground(
                 }
                 let Some((_, best_ptr, mesh, tex_name, lo, hi)) = best_static else { continue };
                 let hash = crate::rework_mesh::mesh_content_hash(level, mesh, &geo.materials);
-                let rw_static = mesh_rework.load(hash).and_then(|r| r.ok());
-                let is_oil_lamp = super::factory_oil_lamp::is_standalone_factory_oil_lamp(mesh, &tex_name);
-                let raw_size = (hi - lo).max(Vec3::splat(0.15));
-                let half_x = (raw_size.x * 0.5 + 0.65).max(1.6);
-                let bay_x = if bay_idx == 0 {
-                    0.0
-                } else {
-                    cursor_x + (prev_half_x + half_x + 0.6).max(BAY_SPACING)
-                };
-                cursor_x = bay_x;
-                prev_half_x = half_x;
-
-                let cx = (lo.x + hi.x) * 0.5;
-                let cy = (lo.y + hi.y) * 0.5;
+                let size = (hi - lo).max(Vec3::splat(0.15));
                 let target_bottom_z = spec.hover_z.unwrap_or(0.015);
-                let offset = Vec3::new(bay_x - cx, -cy, target_bottom_z - lo.z);
-                let xform = Mat4::from_translation(offset);
-                let nmat = Mat3::IDENTITY;
+                let half_x = (size.x * 0.5 + 0.65).max(1.6);
+                let half_y = size.y * 0.5;
+                let top_z = target_bottom_z + size.z;
+                let inspect_dist = (size.x.max(size.y).max(size.z) * 1.95).clamp(2.5, 8.6);
+                row_buckets[spec.category.row_index()].push(MeasuredBay {
+                    kind: MeasuredKind::Static { spec, donor_key, best_ptr, tex_name, hash },
+                    lo,
+                    hi,
+                    size,
+                    target_bottom_z,
+                    half_x,
+                    half_y,
+                    top_z,
+                    inspect_dist,
+                });
+            }
+        }
+    }
 
-                let mut orig_tris = 0usize;
-                let mut modern_tris = 0usize;
-                let mut has_custom = false;
-                let mut has_builtin = false;
+    // =========================================================================
+    // Pass 2: Compute exact per-row Y aisles, backdrop walls, and place bays!
+    //         Each row starts cleanly at `x = 0.0` with its own height-ruler
+    //         wall right behind its models, and enough aisle clearance that
+    //         every bay's inspect camera sits strictly in front of the prior wall.
+    // =========================================================================
+    struct RowLayout {
+        wall_y: f32,
+        wall_h: f32,
+        x_min: f32,
+        x_max: f32,
+    }
+
+    let mut row_layouts: Vec<RowLayout> = Vec::new();
+    let mut pad_placements: Vec<(f32, f32, f32, UpgradeStatus)> = Vec::new();
+    let mut prev_wall_y = 0.0f32;
+    let mut bay_idx = 0usize;
+
+    for (row_idx, bays) in row_buckets.into_iter().enumerate() {
+        if bays.is_empty() {
+            continue;
+        }
+        let mut bay_xs = Vec::with_capacity(bays.len());
+        let mut cursor_x = 0.0f32;
+        let mut prev_half_x = 1.6f32;
+        let mut max_half_y = 1.5f32;
+        let mut max_top_z = 2.0f32;
+        let mut max_dist = 3.5f32;
+
+        for (i, b) in bays.iter().enumerate() {
+            let bx = if i == 0 {
+                0.0
+            } else {
+                cursor_x + (prev_half_x + b.half_x + 0.6).max(BAY_SPACING)
+            };
+            cursor_x = bx;
+            prev_half_x = b.half_x;
+            bay_xs.push(bx);
+            max_half_y = max_half_y.max(b.half_y);
+            max_top_z = max_top_z.max(b.top_z);
+            max_dist = max_dist.max(b.inspect_dist);
+        }
+
+        let row_y = if row_layouts.is_empty() {
+            0.0
+        } else {
+            ((prev_wall_y + max_dist.max(max_half_y + 6.0) + 5.0) * 0.5).ceil() * 2.0
+        };
+        let wall_y = ((row_y + max_half_y + 2.5).max(row_y + 3.5) * 0.5).ceil() * 2.0;
+        let wall_h = if max_top_z <= 3.6 {
+            4.0
+        } else {
+            ((max_top_z + 1.8) * 0.5).ceil() * 2.0
+        };
+        prev_wall_y = wall_y;
+
+        let row_x_min = -(bays[0].half_x + 6.0).ceil().max(8.0);
+        let row_x_max = (cursor_x + prev_half_x + 8.0).ceil();
+        row_layouts.push(RowLayout { wall_y, wall_h, x_min: row_x_min, x_max: row_x_max });
+
+        let display_row = row_idx + 1;
+        for (b, bay_x) in bays.into_iter().zip(bay_xs) {
+            let cx = (b.lo.x + b.hi.x) * 0.5;
+            let cy = (b.lo.y + b.hi.y) * 0.5;
+            let offset = Vec3::new(bay_x - cx, row_y - cy, b.target_bottom_z - b.lo.z);
+            let focus = Vec3::new(bay_x, row_y, b.target_bottom_z + b.size.z * 0.5);
+            let dist = b.inspect_dist;
+
+            match b.kind {
+                MeasuredKind::Char { spec, model_idx, hidden, rot_z, tris_orig, tris_mod, status, content_hash } => {
+                    let base_transform = Mat4::from_translation(offset) * rot_z;
+                    let placed_rt = out.characters.runtime_for_model(model_idx, spec.state, spec.frame, base_transform, hidden);
+                    let rt_index = out.dev_showcase_runtimes.len();
+                    out.dev_showcase_runtimes.push(placed_rt);
+
+                    let inspect_eye = Vec3::new(bay_x - dist * 0.22, row_y - dist, (focus.z + dist * 0.22).clamp(1.15, 42.0));
+                    out.dev_showcase.push(DevShowcaseItem {
+                        bay: bay_idx + 1,
+                        row: display_row,
+                        title: spec.title.to_owned(),
+                        subtitle: spec.subtitle.to_owned(),
+                        category: spec.category,
+                        donor_level: spec.donor.to_owned(),
+                        internal_name: spec.model.to_owned(),
+                        usage_note: spec.usage_note.to_owned(),
+                        content_hash,
+                        status,
+                        orig_tris: tris_orig,
+                        modern_tris: tris_mod,
+                        pad_center: Vec3::new(bay_x, row_y, 0.0),
+                        focus,
+                        size: b.size,
+                        top_z: b.top_z,
+                        inspect_eye,
+                        runtime_index: Some(rt_index),
+                        pivot: Vec3::new(bay_x, row_y, focus.z),
+                        base_transform,
+                    });
+                    pad_placements.push((bay_x, row_y, b.half_x.clamp(1.45, 16.0), status));
+                    bay_idx += 1;
+                }
+                MeasuredKind::Static { spec, donor_key, best_ptr, tex_name, hash } => {
+                    let Some((level, Some(geo))) = donor_levels.get(&donor_key) else { continue };
+                    let Some(mesh) = geo.meshes.get(&best_ptr) else { continue };
+                    let rw_static = mesh_rework.load(hash).and_then(|r| r.ok());
+                    let is_oil_lamp = super::factory_oil_lamp::is_standalone_factory_oil_lamp(mesh, &tex_name);
+                    let lo = b.lo;
+                    let hi = b.hi;
+                    let raw_size = b.size;
+                    let half_x = b.half_x;
+                    let top_z = b.top_z;
+                    let xform = Mat4::from_translation(offset);
+                    let nmat = Mat3::IDENTITY;
+
+                    let mut orig_tris = 0usize;
+                    let mut modern_tris = 0usize;
+                    let mut has_custom = false;
+                    let mut has_builtin = false;
 
                 // In `Fact_22`, each 2003 Factory Oil Lamp is split across TWO meshes: the 60-tri
                 // frosted glass globe (`best_ptr`, missing 2 vertical 30° strips) AND ~286 tris of
@@ -2238,79 +2858,60 @@ pub fn build_dev_playground(
                     }
                 }
 
-                let status = if has_custom {
-                    UpgradeStatus::CustomObj
-                } else if has_builtin {
-                    UpgradeStatus::BuiltIn
-                } else {
-                    UpgradeStatus::Original2003
-                };
-                let top_z = target_bottom_z + raw_size.z;
-                let focus = Vec3::new(bay_x, 0.0, target_bottom_z + raw_size.z * 0.5);
-                let dist = (raw_size.x.max(raw_size.y).max(raw_size.z) * 1.95).clamp(2.5, 8.6);
-                let inspect_eye = Vec3::new(bay_x - dist * 0.22, -dist, (focus.z + dist * 0.24).clamp(1.15, 5.8));
+                    let status = if has_custom {
+                        UpgradeStatus::CustomObj
+                    } else if has_builtin {
+                        UpgradeStatus::BuiltIn
+                    } else {
+                        UpgradeStatus::Original2003
+                    };
+                    let inspect_eye = Vec3::new(bay_x - dist * 0.22, row_y - dist, (focus.z + dist * 0.24).clamp(1.15, 5.8));
 
-                out.dev_showcase.push(DevShowcaseItem {
-                    bay: bay_idx + 1,
-                    title: spec.title.to_owned(),
-                    subtitle: spec.subtitle.to_owned(),
-                    category: spec.category,
-                    donor_level: spec.donor.to_owned(),
-                    internal_name: tex_name,
-                    usage_note: spec.usage_note.to_owned(),
-                    content_hash: hash,
-                    status,
-                    orig_tris,
-                    modern_tris,
-                    pad_center: Vec3::new(bay_x, 0.0, 0.0),
-                    focus,
-                    size: raw_size,
-                    top_z,
-                    inspect_eye,
-                    runtime_index: None,
-                    pivot: Vec3::new(bay_x, 0.0, focus.z),
-                    base_transform: xform,
-                });
-                pad_placements.push((bay_x, 0.0, half_x.min(3.2).max(1.45), status));
-                bay_idx += 1;
+                    out.dev_showcase.push(DevShowcaseItem {
+                        bay: bay_idx + 1,
+                        row: display_row,
+                        title: spec.title.to_owned(),
+                        subtitle: spec.subtitle.to_owned(),
+                        category: spec.category,
+                        donor_level: spec.donor.to_owned(),
+                        internal_name: tex_name,
+                        usage_note: spec.usage_note.to_owned(),
+                        content_hash: hash,
+                        status,
+                        orig_tris,
+                        modern_tris,
+                        pad_center: Vec3::new(bay_x, row_y, 0.0),
+                        focus,
+                        size: raw_size,
+                        top_z,
+                        inspect_eye,
+                        runtime_index: None,
+                        pivot: Vec3::new(bay_x, row_y, focus.z),
+                        base_transform: xform,
+                    });
+                    pad_placements.push((bay_x, row_y, half_x.min(3.2).max(1.45), status));
+                    bay_idx += 1;
+                }
             }
         }
     }
 
-    // Build the BeamNG measurement floor, tall recessed vertical height-ruler backdrop wall, and bay pads!
-    // Every pedestal stays in ONE straight row at `y = 0.0`, while the backdrop wall steps back cleanly
-    // behind the deepest colossal boss and rises tall above the highest boss with accurate meter bands!
-    let max_half_y = out
-        .dev_showcase
-        .iter()
-        .map(|b| b.size.y * 0.5)
-        .fold(3.0f32, f32::max);
-    let max_top_z = out
-        .dev_showcase
-        .iter()
-        .map(|b| b.top_z)
-        .fold(4.0f32, f32::max);
-
-    let line_len = (cursor_x + prev_half_x + 12.0).max(24.0);
-    let wall_y = (max_half_y + 4.0).ceil().max(18.0);
-    // Lower precision band = 0..4 m, followed by 16 m labeled upper bands (`4..20`, `20..36`, ...)
-    let upper_bands = (((max_top_z + 2.0 - 4.0).max(16.0)) / 16.0).ceil() as usize;
-    let wall_h = 4.0 + (upper_bands * 16) as f32;
-
-    let x_min = -32.0;
-    let x_max = line_len + 64.0;
-    let y_min = -(max_half_y + 56.0).max(60.0);
-    let y_max = wall_y + 12.0;
+    // Build the BeamNG measurement floor, per-row height-ruler backdrop walls, and pedestal pads!
+    let global_x_min = row_layouts.iter().map(|r| r.x_min).fold(-24.0f32, f32::min) - 16.0;
+    let global_x_max = row_layouts.iter().map(|r| r.x_max).fold(32.0f32, f32::max) + 24.0;
+    let global_y_min = -24.0f32;
+    let global_y_max = row_layouts.iter().map(|r| r.wall_y).fold(16.0f32, f32::max) + 16.0;
+    let max_wall_h = row_layouts.iter().map(|r| r.wall_h).fold(4.0f32, f32::max);
 
     // 1. BeamNG Measurement Grid Floor (`1 tile = 2.0 m × 2.0 m` exact!)
     //    Flip V (`-fy * 0.5`) so baked `"1M"` / `"0.5M"` / `"10CM"` labels read right-side-up!
     let tile_step = 16.0f32;
-    let mut fx = x_min;
-    while fx < x_max {
-        let fx1 = (fx + tile_step).min(x_max);
-        let mut fy = y_min;
-        while fy < y_max {
-            let fy1 = (fy + tile_step).min(y_max);
+    let mut fx = global_x_min;
+    while fx < global_x_max {
+        let fx1 = (fx + tile_step).min(global_x_max);
+        let mut fy = global_y_min;
+        while fy < global_y_max {
+            let fy1 = (fy + tile_step).min(global_y_max);
             let u0 = fx * 0.5;
             let u1 = fx1 * 0.5;
             let v0 = -fy * 0.5;
@@ -2332,59 +2933,28 @@ pub fn build_dev_playground(
         fx = fx1;
     }
 
-    // 2. Tall Recessed Vertical Height Measurement Backdrop Wall (`y = wall_y`, `z = 0..wall_h`)
-    //    Spans the entire BeamNG floor width edge-to-edge so even colossal bosses never extend past the wall!
-    //    Tier 0 (`0..4 m`): 0.5 m precision ruler + hazard baseboard (`4 m × 4 m` tile)
-    //    Tiers 1..N (`4..20 m`, `20..36 m`, ...): calm 5 m / 10 m real-meter elevation bands (`16 m × 16 m` tile)
-    let wall_x0 = x_min;
-    let wall_x1 = x_max;
-    let mut wx = wall_x0;
-    while wx < wall_x1 {
-        let wx1 = (wx + 16.0).min(wall_x1);
-        let u0 = (wx - wall_x0) / 4.0;
-        let u1 = (wx1 - wall_x0) / 4.0;
-        push_quad(
-            &mut out,
-            wall_mat,
-            [
-                (Vec3::new(wx, wall_y, 0.0), [u0, 1.0]),
-                (Vec3::new(wx1, wall_y, 0.0), [u1, 1.0]),
-                (Vec3::new(wx1, wall_y, 4.0), [u1, 0.0]),
-                (Vec3::new(wx, wall_y, 4.0), [u0, 0.0]),
-            ],
-            -Vec3::Y,
-            [0.96, 0.96, 0.96, 1.0],
-        );
-        if let Some(last) = out.draws.last_mut() {
-            last.double_sided = true;
-        }
-        wx = wx1;
-    }
-
-    for band in 0..upper_bands {
-        let z0_m = 4 + band * 16;
-        let z0 = z0_m as f32;
-        let z1 = (z0_m + 16) as f32;
-        let upper_mat = register_dev_material(
-            &mut out,
-            &format!("procedural/dev_height_wall_{z0_m}_{}.gf", z0_m + 16),
-            bake_upper_height_wall_texture(z0_m),
-            true,
-            false,
-        );
-        let mut ux = wall_x0;
-        while ux < wall_x1 {
-            let ux1 = (ux + 32.0).min(wall_x1);
-            let u0 = (ux - wall_x0) / 16.0;
-            let u1 = (ux1 - wall_x0) / 16.0;
+    // 2. Per-Row Vertical Height Measurement Backdrop Walls (`y = row.wall_y`, `z = 0..row.wall_h`)
+    //    Each row gets a right-sized wall right behind its models so small props have a crisp
+    //    0.5 m .. 3.5 m precision ruler directly behind them while tall rows & colossal titans
+    //    scale up smoothly in 16 m elevation bands (sharing cached upper-band textures across rows!).
+    let mut upper_mats: HashMap<usize, usize> = HashMap::new();
+    for rl in &row_layouts {
+        let wall_x0 = rl.x_min;
+        let wall_x1 = rl.x_max;
+        let wall_y = rl.wall_y;
+        let mut wx = wall_x0;
+        while wx < wall_x1 {
+            let wx1 = (wx + 16.0).min(wall_x1);
+            let u0 = (wx - wall_x0) / 4.0;
+            let u1 = (wx1 - wall_x0) / 4.0;
             push_quad(
                 &mut out,
-                upper_mat,
+                wall_mat,
                 [
-                    (Vec3::new(ux, wall_y, z0), [u0, 1.0]),
-                    (Vec3::new(ux1, wall_y, z0), [u1, 1.0]),
-                    (Vec3::new(ux1, wall_y, z1), [u1, 0.0]),
-                    (Vec3::new(ux, wall_y, z1), [u0, 0.0]),
+                    (Vec3::new(wx, wall_y, 0.0), [u0, 1.0]),
+                    (Vec3::new(wx1, wall_y, 0.0), [u1, 1.0]),
+                    (Vec3::new(wx1, wall_y, 4.0), [u1, 0.0]),
+                    (Vec3::new(wx, wall_y, 4.0), [u0, 0.0]),
                 ],
                 -Vec3::Y,
                 [0.96, 0.96, 0.96, 1.0],
@@ -2392,11 +2962,55 @@ pub fn build_dev_playground(
             if let Some(last) = out.draws.last_mut() {
                 last.double_sided = true;
             }
-            ux = ux1;
+            wx = wx1;
+        }
+
+        if rl.wall_h > 4.0 {
+            let upper_bands = ((rl.wall_h - 4.0) / 16.0).ceil() as usize;
+            for band in 0..upper_bands {
+                let z0_m = 4 + band * 16;
+                let z0 = z0_m as f32;
+                let z1 = (z0 + 16.0).min(rl.wall_h);
+                if z1 <= z0 + 0.05 {
+                    break;
+                }
+                let v_top = 1.0 - (z1 - z0) / 16.0;
+                let upper_mat = *upper_mats.entry(z0_m).or_insert_with(|| {
+                    register_dev_material(
+                        &mut out,
+                        &format!("procedural/dev_height_wall_{z0_m}_{}.gf", z0_m + 16),
+                        bake_upper_height_wall_texture(z0_m),
+                        true,
+                        false,
+                    )
+                });
+                let mut ux = wall_x0;
+                while ux < wall_x1 {
+                    let ux1 = (ux + 32.0).min(wall_x1);
+                    let u0 = (ux - wall_x0) / 16.0;
+                    let u1 = (ux1 - wall_x0) / 16.0;
+                    push_quad(
+                        &mut out,
+                        upper_mat,
+                        [
+                            (Vec3::new(ux, wall_y, z0), [u0, 1.0]),
+                            (Vec3::new(ux1, wall_y, z0), [u1, 1.0]),
+                            (Vec3::new(ux1, wall_y, z1), [u1, v_top]),
+                            (Vec3::new(ux, wall_y, z1), [u0, v_top]),
+                        ],
+                        -Vec3::Y,
+                        [0.96, 0.96, 0.96, 1.0],
+                    );
+                    if let Some(last) = out.draws.last_mut() {
+                        last.double_sided = true;
+                    }
+                    ux = ux1;
+                }
+            }
         }
     }
 
-    // 3. Flush Inspection Bay Pedestal Pads with status color bars (all in one straight row at `y = 0.0`!)
+    // 3. Flush Inspection Bay Pedestal Pads with status color bars across all rows
     for &(px, py, pad_half, status) in &pad_placements {
         let mat = match status {
             UpgradeStatus::BuiltIn => pad_upgraded_mat,
@@ -2417,7 +3031,10 @@ pub fn build_dev_playground(
         );
     }
 
-    out.bounds = Some((Vec3::new(x_min, y_min, -1.0), Vec3::new(x_max, y_max, wall_h + 12.0)));
+    out.bounds = Some((
+        Vec3::new(global_x_min, global_y_min, -1.0),
+        Vec3::new(global_x_max, global_y_max, max_wall_h + 12.0),
+    ));
 
     // Start camera framing the opening row of Upgraded Models (Shock Rocket, Cutscene Rocket, Conserve Cans!)
     let eye = Vec3::new(5.5, -6.2, 2.35);
@@ -2449,10 +3066,20 @@ mod tests {
         };
         let (data, _cam) = build_dev_playground(&dir, &modern, &mesh_rework, &mut |_| dummy())
             .expect("build_dev_playground must succeed");
-        assert!(data.dev_showcase.len() >= 65, "expected expanded comprehensive lineup, got {}", data.dev_showcase.len());
+        assert!(data.dev_showcase.len() >= 100, "expected full multi-row Rayman 3 model roster, got {}", data.dev_showcase.len());
         let upgraded_count = data.dev_showcase.iter().filter(|i| i.status == UpgradeStatus::BuiltIn).count();
         assert!(upgraded_count >= 25, "expected remastered props, weapons, vehicles, critters & Loop-subdiv PBR heroes upgraded, got {upgraded_count}");
         for expected in [
+            "Heavy Metal Fist",
+            "LockJaw Claw",
+            "Vortex Tornado Fist",
+            "Red Lum",
+            "LockJaw Grapple Ring",
+            "Golden Teensie Key",
+            "Hoodboom Bomb Bottle",
+            "Rayman's Shoe Kart",
+            "Ice-Block Globox",
+            "Forest Teensie (Freed)",
             "Murfy",
             "André (Dark Lum Chief)",
             "Hoodmonger (Standard)",
@@ -2461,9 +3088,16 @@ mod tests {
             "Hoodmonger (Leptys L15)",
             "Ludivine Fairy",
             "Grim Keeper (Bouclius)",
+            "Knaaren Shadow Spirit",
+            "Mansion Mouse",
+            "Flabar (Secret Monster)",
+            "Glute (Secret Critter)",
+            "Armored Ship (Razorfly)",
+            "Giant Crane Hand (Mano)",
             "Master Kaag",
             "Bégoniax",
             "Count Razoff",
+            "Hoodlum Warship (Subcag)",
             "Céloche",
             "Reflux (Knaaren Champion)",
             "Xowar (Secret Monster)",
@@ -2477,39 +3111,53 @@ mod tests {
         let open_can = data.dev_showcase.iter().find(|i| i.title.contains("Open Lid")).expect("Open Lid bay");
         assert!(open_can.size.z < 2.0, "Open Lid bay should exclude tall beam billboard, got size={:?}", open_can.size);
         // Verify updated_models=true vs false toggles geometry live on upgraded models
-        // (our performance-baked updated models bypass 16x PN-tessellation and stay ultra-lean,
-        // so compare both against classic untessellated meshes and against the toggled modern pass!)
         let (_, tris_on) = data.characters.measure_pose(&data.dev_showcase_runtimes, Vec3::new(5.0, -6.0, 2.0), true, true);
         let (_, tris_off) = data.characters.measure_pose(&data.dev_showcase_runtimes, Vec3::new(5.0, -6.0, 2.0), true, false);
         let (_, tris_classic) = data.characters.measure_pose(&data.dev_showcase_runtimes, Vec3::new(5.0, -6.0, 2.0), false, false);
         assert_ne!(tris_on, tris_off, "toggling updated_models must swap upgraded geometry live");
         assert!(
-            tris_on > tris_classic + 5_000 && tris_on < 420_000,
+            tris_on > tris_classic + 5_000 && tris_on < 460_000,
             "updated_models=true ({tris_on} tris) must upgrade over classic ({tris_classic} tris) while staying performance-lean!"
         );
-        // Verify every bay sits in ONE straight row at `pad_center.y == 0.0` AND that its
-        // inspect camera looks directly at its own pedestal!
+
+        // Verify multi-row layout: 6 distinct parallel rows, compact horizontal width per row,
+        // consistent `pad_center.y` within each row, zero camera/wall occlusion, and exact
+        // `pick_bay_for_camera` selection for EVERY single bay across ALL rows!
+        let mut row_ys: std::collections::BTreeMap<usize, f32> = Default::default();
+        let mut row_max_x: std::collections::BTreeMap<usize, f32> = Default::default();
         for (i, bay) in data.dev_showcase.iter().enumerate() {
-            assert!(
-                bay.pad_center.y.abs() < 1e-4,
-                "bay #{} ({}) must sit on the straight y=0 row, got pad_center={:?}",
-                bay.bay, bay.title, bay.pad_center
-            );
+            if let Some(&ry) = row_ys.get(&bay.row) {
+                assert!(
+                    (bay.pad_center.y - ry).abs() < 1e-4,
+                    "bay #{} ({}) must share row {} y={ry}, got {:?}",
+                    bay.bay, bay.title, bay.row, bay.pad_center
+                );
+            } else {
+                row_ys.insert(bay.row, bay.pad_center.y);
+            }
+            let mx = row_max_x.entry(bay.row).or_insert(0.0);
+            *mx = mx.max(bay.pad_center.x);
+
             let dir = (bay.focus - bay.inspect_eye).normalize_or(Vec3::Y);
             assert!(dir.y > 0.2, "bay #{} ({}) inspect camera must face +Y toward pedestal", bay.bay, bay.title);
-            let t = (bay.pad_center.y - bay.inspect_eye.y) / dir.y;
-            let aim_x = bay.inspect_eye.x + dir.x * t;
-            let nearest = data
-                .dev_showcase
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| (a.pad_center.x - aim_x).abs().total_cmp(&(b.pad_center.x - aim_x).abs()))
-                .map(|(idx, _)| idx)
-                .unwrap();
+            let picked = pick_bay_for_camera(bay.inspect_eye, dir, &data.dev_showcase);
             assert_eq!(
-                nearest, i,
-                "bay #{} ({}) aim_x={aim_x:.2} resolved to bay #{} instead of itself!",
-                bay.bay, bay.title, data.dev_showcase[nearest].bay
+                picked,
+                Some(i),
+                "bay #{} ({}) on row {} resolved to {:?} instead of itself!",
+                bay.bay,
+                bay.title,
+                bay.row,
+                picked.map(|p| &data.dev_showcase[p].title)
+            );
+        }
+        assert_eq!(row_ys.len(), 6, "expected 6 multi-row showroom aisles, got {row_ys:?}");
+        // Non-titan rows (rows 1..=5) must stay compact horizontally (< 220 m wide, vs 560+ m in single row!)
+        for r in 1..=5 {
+            assert!(
+                row_max_x[&r] < 220.0,
+                "row {r} should stay compact horizontally, got max_x={:.1}",
+                row_max_x[&r]
             );
         }
         // Verify Factory Oil Lamp bay includes the full 2003 copper housing + frosted glass globe (~346 tris)
@@ -2519,29 +3167,43 @@ mod tests {
             "Factory Oil Lamp classic model must include companion 2003 copper housing + glass globe, got {} tris",
             oil_lamp.orig_tris
         );
-        // Verify the backdrop wall moved cleanly behind the deepest bay and rises above the tallest bay
-        let max_half_y = data.dev_showcase.iter().map(|b| b.size.y * 0.5).fold(0.0f32, f32::max);
-        let max_top_z = data.dev_showcase.iter().map(|b| b.top_z).fold(0.0f32, f32::max);
-        let wall_y_max = data
+        // Verify every row has a height-ruler backdrop wall strictly behind its deepest model
+        // and rising above its tallest model, AND strictly behind the next row's inspect cameras!
+        let wall_draws: Vec<_> = data
             .draws
             .iter()
             .filter(|d| data.textures[data.materials[d.material].layers[0].texture].path.contains("dev_height_wall"))
-            .map(|d| d.lo[1])
-            .fold(0.0f32, f32::max);
-        let wall_z_max = data
-            .draws
-            .iter()
-            .filter(|d| data.textures[data.materials[d.material].layers[0].texture].path.contains("dev_height_wall"))
-            .map(|d| d.hi[2])
-            .fold(0.0f32, f32::max);
-        assert!(
-            wall_y_max >= max_half_y + 3.0,
-            "backdrop wall_y={wall_y_max:.1} must clear deepest bay half_y={max_half_y:.1}"
-        );
-        assert!(
-            wall_z_max >= max_top_z,
-            "backdrop wall_h={wall_z_max:.1} must rise above tallest bay top_z={max_top_z:.1}"
-        );
+            .collect();
+        let mut prev_wall_y: Option<f32> = None;
+        for (&row, &ry) in &row_ys {
+            let row_bays: Vec<_> = data.dev_showcase.iter().filter(|b| b.row == row).collect();
+            let max_half_y = row_bays.iter().map(|b| b.size.y * 0.5).fold(0.0f32, f32::max);
+            let max_top_z = row_bays.iter().map(|b| b.top_z).fold(0.0f32, f32::max);
+            if let Some(pwy) = prev_wall_y {
+                for b in &row_bays {
+                    assert!(
+                        b.inspect_eye.y > pwy + 1.0,
+                        "row {row} bay {} inspect_eye.y={:.1} must clear previous row wall_y={pwy:.1}",
+                        b.title, b.inspect_eye.y
+                    );
+                }
+            }
+            let next_ry = row_ys.get(&(row + 1)).copied().unwrap_or(f32::INFINITY);
+            let row_walls: Vec<_> = wall_draws.iter().filter(|d| d.lo[1] > ry && d.lo[1] < next_ry).collect();
+            assert!(!row_walls.is_empty(), "row {row} must have its own height-ruler backdrop wall");
+            let wy = row_walls[0].lo[1];
+            let wz = row_walls.iter().map(|d| d.hi[2]).fold(0.0f32, f32::max);
+            assert!(
+                wy >= ry + max_half_y + 2.0,
+                "row {row} wall_y={wy:.1} must clear deepest model back={:.1}",
+                ry + max_half_y
+            );
+            assert!(
+                wz >= max_top_z,
+                "row {row} wall_h={wz:.1} must rise above tallest model top_z={max_top_z:.1}"
+            );
+            prev_wall_y = Some(wy);
+        }
     }
 
     #[test]
@@ -2668,18 +3330,28 @@ mod tests {
         render_shot(&mut renderer, &mut scene, &start_cam, true, true, preview_dir.as_deref().map(|d| d.join("dev_playground_upgraded_on.png")).as_deref());
         // 2. Exact same camera with Modern Lighting ON + Updated Models OFF (original 2003 meshes!)
         render_shot(&mut renderer, &mut scene, &start_cam, true, false, preview_dir.as_deref().map(|d| d.join("dev_playground_upgraded_off.png")).as_deref());
-        // 3. Props & Recurring Queue camera (Crates, Barrel, Teensie Cage, Black Lum, Balloon, Matuvu!)
-        let props_eye = Vec3::new(50.0, -7.8, 2.8);
-        let props_tgt = Vec3::new(55.5, 0.0, 1.2);
+        // 3. Row 2 Props camera (Piggy Bank, Factory Crate, Barrel, Teensie Cage, Balloon!)
+        let props_anchor = scene.dev_showcase().iter().find(|b| b.title == "Piggy Bank").map(|b| b.pad_center).unwrap_or(Vec3::ZERO);
+        let props_eye = props_anchor + Vec3::new(4.5, -8.5, 2.8);
+        let props_tgt = props_anchor + Vec3::new(9.5, 0.0, 1.4);
         let pd = (props_tgt - props_eye).normalize();
         let cam_props = FlyCamera::new(props_eye, pd.y.atan2(pd.x), pd.z.clamp(-0.99, 0.99).asin());
         render_shot(&mut renderer, &mut scene, &cam_props, true, true, preview_dir.as_deref().map(|d| d.join("dev_playground_props.png")).as_deref());
-        // 4. Characters & Hoodlums row camera (Rayman, Globox, Teensie, Hoodmonger, Slapdash, Hoodboom!)
-        let chars_eye = Vec3::new(94.0, -8.2, 2.7);
-        let chars_tgt = Vec3::new(101.0, 0.0, 1.3);
+        // 4. Row 3 Characters & Hoodlums camera (Rayman, Globox, Teensie, Hoodmongers!)
+        let chars_anchor = scene.dev_showcase().iter().find(|b| b.title == "Rayman").map(|b| b.pad_center).unwrap_or(Vec3::ZERO);
+        let chars_eye = chars_anchor + Vec3::new(4.5, -8.5, 2.7);
+        let chars_tgt = chars_anchor + Vec3::new(10.5, 0.0, 1.4);
         let cd = (chars_tgt - chars_eye).normalize();
         let cam_chars = FlyCamera::new(chars_eye, cd.y.atan2(cd.x), cd.z.clamp(-0.99, 0.99).asin());
         render_shot(&mut renderer, &mut scene, &cam_chars, true, true, preview_dir.as_deref().map(|d| d.join("dev_playground_chars.png")).as_deref());
+        // 4b. High aerial multi-row overview when capturing previews!
+        if preview_dir.is_some() {
+            let aerial_eye = Vec3::new(-22.0, -28.0, 42.0);
+            let aerial_tgt = Vec3::new(48.0, 62.0, 2.0);
+            let ad = (aerial_tgt - aerial_eye).normalize();
+            let cam_aerial = FlyCamera::new(aerial_eye, ad.y.atan2(ad.x), ad.z.clamp(-0.99, 0.99).asin());
+            render_shot(&mut renderer, &mut scene, &cam_aerial, true, true, preview_dir.as_deref().map(|d| d.join("dev_playground_multi_row_aerial.png")).as_deref());
+        }
 
         // 5. Optional Wave 3 close-up captures (Rayman smooth hands, Slapdash smooth eye rims,
         //    Hoodmonger, Hoodboom, Hoodstyler, Hoodsorcerer) when `WAVE3_PREVIEW_DIR` is set.

@@ -1908,38 +1908,38 @@ impl LevelView {
             jump_to = Some((self.dev_selected_bay + 1) % items.len());
         }
 
-        // Automatically track whichever pedestal the user flies to — but stay locked on the
-        // explicitly jumped bay until the camera actually moves, so tall models whose angled
-        // `inspect_eye.x` sits closer to the previous bay (e.g. Teensie Cage after Plum Barrel)
-        // never snap the selection backwards and jam `[` / `]` cycling!
+        // Automatically track whichever pedestal the user flies to across all rows —
+        // staying locked on the explicitly jumped bay until the camera actually moves
+        // so tall models whose angled `inspect_eye` sits slightly off-center never snap
+        // the selection backwards and jam `[` / `]` cycling!
         let cam_moved = self
             .dev_locked_cam_pos
             .map_or(true, |p| self.camera.position.distance_squared(p) > 0.04);
         if jump_to.is_none() && cam_moved {
             self.dev_locked_cam_pos = None;
-            let fwd = self.camera.forward();
-            let probe_x = if fwd.y.abs() > 0.15 {
-                let t = ((0.0 - self.camera.position.y) / fwd.y).clamp(0.0, 48.0);
-                self.camera.position.x + fwd.x * t
-            } else {
-                self.camera.position.x
-            };
-            if let Some((idx, _)) = items
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| (a.pad_center.x - probe_x).abs().total_cmp(&(b.pad_center.x - probe_x).abs()))
-            {
+            if let Some(idx) = crate::render::dev_playground::pick_bay_for_camera(
+                self.camera.position,
+                self.camera.forward(),
+                &items,
+            ) {
                 self.dev_selected_bay = idx;
             }
         }
 
-        // Floating projected screen-space bay labels above nearby pedestals
+        // Floating projected screen-space bay labels above nearby pedestals (keep focus row crisp
+        // and show close neighbors without cluttering the view with far-away rows behind walls).
+        let active_row = items[self.dev_selected_bay.min(items.len() - 1)].row;
         if self.dev_show_labels {
             let aspect = screen.width() / screen.height().max(1.0);
             let vp = self.camera.view_proj(aspect);
             for (idx, item) in items.iter().enumerate() {
                 let d2 = self.camera.position.distance_squared(item.focus);
-                if d2 > 68.0 * 68.0 {
+                let max_d = if item.row == active_row {
+                    (item.size.length() * 2.2).clamp(38.0, 150.0)
+                } else {
+                    24.0
+                };
+                if d2 > max_d * max_d {
                     continue;
                 }
                 let world_pt = Vec3::new(item.pad_center.x, item.pad_center.y, (item.top_z + 0.32).max(1.25));
@@ -1980,14 +1980,16 @@ impl LevelView {
         // keeping the entire BeamNG floor measurement grid and bottom hint strip 100% unobstructed!)
         let active_idx = self.dev_selected_bay.min(items.len() - 1);
         let item = &items[active_idx];
-        let card_w = (screen.width() - 620.0).clamp(560.0, 1080.0);
-        let card_h = 128.0;
+        let total_rows = items.iter().map(|i| i.row).max().unwrap_or(1);
+        let card_w = (screen.width() - 480.0).clamp(660.0, 1260.0);
+        let card_h = 188.0;
         let card_rect = egui::Rect::from_min_size(
-            egui::pos2(screen.center().x - card_w * 0.5, screen.min.y + 18.0),
+            egui::pos2(screen.center().x - card_w * 0.5, screen.min.y + 16.0),
             egui::vec2(card_w, card_h),
         );
         let mut reset_spin = false;
         let mut reset_cam = false;
+        let mut overview_cam = false;
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
             egui::Frame::NONE
@@ -1999,9 +2001,16 @@ impl LevelView {
                     ui.set_width(card_w - 32.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(format!("#{:02} / {:02}  {}", item.bay, items.len(), item.title))
-                                .font(semibold(17.0))
-                                .color(MIST),
+                            egui::RichText::new(format!(
+                                "#{:02} / {:02}  [Row {}/{}]  {}",
+                                item.bay,
+                                items.len(),
+                                item.row,
+                                total_rows,
+                                item.title
+                            ))
+                            .font(semibold(16.5))
+                            .color(MIST),
                         );
                         let (badge_col, badge_txt) = match item.status {
                             UpgradeStatus::BuiltIn => (EMERALD, item.status.label()),
@@ -2054,16 +2063,12 @@ impl LevelView {
                             jump_to = Some((active_idx + 1) % items.len());
                         }
                         ui.separator();
-                        for cat in [
-                            ShowcaseCategory::Upgraded,
-                            ShowcaseCategory::Props,
-                            ShowcaseCategory::Characters,
-                            ShowcaseCategory::Bosses,
-                        ] {
+                        for cat in ShowcaseCategory::ALL {
                             if let Some(first_idx) = items.iter().position(|x| x.category == cat) {
                                 let active_cat = item.category == cat;
+                                let row_num = cat.row_index() + 1;
                                 let btn = egui::Button::new(
-                                    egui::RichText::new(cat.label())
+                                    egui::RichText::new(format!("R{row_num}: {}", cat.label()))
                                         .font(semibold(12.0))
                                         .color(if active_cat { NIGHT } else { MIST }),
                                 )
@@ -2072,6 +2077,9 @@ impl LevelView {
                                     jump_to = Some(first_idx);
                                 }
                             }
+                        }
+                        if ui.button("Overview").clicked() {
+                            overview_cam = true;
                         }
                         ui.separator();
                         let um_on = settings.display.effective_updated_models();
@@ -2133,7 +2141,15 @@ impl LevelView {
             }
         }
         let target_bay = jump_to.or(reset_cam.then_some(active_idx));
-        if let Some(idx) = target_bay {
+        if overview_cam {
+            let max_y = items.iter().map(|i| i.pad_center.y).fold(0.0f32, f32::max);
+            let max_x = items.iter().map(|i| i.pad_center.x).fold(20.0f32, f32::max);
+            let eye = Vec3::new(-18.0, -32.0, 42.0);
+            let tgt = Vec3::new(max_x * 0.32, max_y * 0.45, 4.0);
+            let dir = (tgt - eye).normalize_or(Vec3::Y);
+            self.camera = FlyCamera::new(eye, dir.y.atan2(dir.x), dir.z.clamp(-0.99, 0.99).asin());
+            self.dev_locked_cam_pos = Some(eye);
+        } else if let Some(idx) = target_bay {
             self.dev_selected_bay = idx;
             let tgt = &items[idx];
             let dir = (tgt.focus - tgt.inspect_eye).normalize_or(Vec3::Y);

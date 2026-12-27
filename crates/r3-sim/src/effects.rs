@@ -1322,6 +1322,102 @@ impl Effects {
             return true;
         }
 
+        // Fist-charge accumulation glow & hit sparks (`LaunchAGO(10025, pos, dir, mat, value)`):
+        // - `value < 0.0`: CPA stop/kill signal (`YLT_RaymanModel` `macro@fix:0x111504`,
+        //   called every tick in first-person look mode `StdCam.rule[9]` and on
+        //   fist cancels). Clear active hand-charge glows and spawn nothing.
+        // - `value > 0.0`: active fist-charge glow refreshed every tick; update
+        //   in place with a short TTL instead of stacking additive copies.
+        // - `value == 0.0`: one-shot sparkle burst (`YLT_RaymanModel.rule[9]`,
+        //   `LAU_mLumGrappin`, `YAM_mRefluxTow40`), handled via `particle_spec`.
+        if kind == 10025 {
+            if value < 0.0 {
+                self.particles
+                    .retain(|p| !(p.kind == 10025 && (material.is_none() || p.material == material)));
+                self.alloc_handle();
+                return true;
+            }
+            if value > 0.0 {
+                let size = (0.28 * value.clamp(0.5, 2.0)).clamp(0.18, 0.56);
+                if let Some(existing) = self
+                    .particles
+                    .iter_mut()
+                    .find(|p| p.kind == 10025 && p.material == material)
+                {
+                    existing.position = position;
+                    existing.age = 0.0;
+                    existing.size = size;
+                    existing.lifetime = 0.08;
+                    self.last_handle = existing.handle;
+                    return true;
+                }
+                let handle = self.alloc_handle();
+                if self.particles.len() >= 256 {
+                    self.particles.remove(0);
+                }
+                self.particles.push(ParticleEffect {
+                    handle,
+                    kind: 10025,
+                    position,
+                    velocity: Vec3::ZERO,
+                    material,
+                    size,
+                    color: [0.95, 0.9, 1.0, 0.85],
+                    age: 0.0,
+                    total_age: 0.0,
+                    lifetime: 0.08,
+                    persistent: false,
+                });
+                return true;
+            }
+        }
+
+        // Flat ground-projected decals (`LaunchAGO(157, pos, dir, mat, size)`):
+        // used by `wood_50`'s `LAU_mGrosseTache` (squashed Hoodlum juice stain
+        // `sfx/cagjuice.gf`, `value = Float_1` shrinking `2.0 -> 0.0`) and
+        // `intro_15`'s `Mic_GlobBarrelIntro` (`sfx/shadow.gf`). Deduplicate in
+        // place per decal location with a short TTL so continuous per-tick calls
+        // render one clean flat floor decal instead of stacking ~29 billboards.
+        if kind == 157 {
+            if value <= 0.02 {
+                self.alloc_handle();
+                return true;
+            }
+            let half_size = (value.abs() * 0.65).clamp(0.12, 2.2);
+            let alpha = value.abs().clamp(0.0, 1.0) * 0.92;
+            if let Some(existing) = self.particles.iter_mut().find(|p| {
+                p.kind == 157
+                    && p.material == material
+                    && p.position.distance_squared(position) < 1.0
+            }) {
+                existing.position = position;
+                existing.age = 0.0;
+                existing.size = half_size;
+                existing.color = [1.0, 1.0, 1.0, alpha];
+                existing.lifetime = 0.08;
+                self.last_handle = existing.handle;
+                return true;
+            }
+            let handle = self.alloc_handle();
+            if self.particles.len() >= 256 {
+                self.particles.remove(0);
+            }
+            self.particles.push(ParticleEffect {
+                handle,
+                kind: 157,
+                position,
+                velocity: Vec3::ZERO,
+                material,
+                size: half_size,
+                color: [1.0, 1.0, 1.0, alpha],
+                age: 0.0,
+                total_age: 0.0,
+                lifetime: 0.08,
+                persistent: false,
+            });
+            return true;
+        }
+
         // 3D billboard particles: arrival swirls (55, 68, 105), sparkles/auras
         // (0, 2, 7, 30, 50, 60, 69, 10021, 10025), explosions/sparks/dust/fire jets.
         if let Some((size, lifetime, color)) = particle_spec(kind, value) {
@@ -2582,7 +2678,12 @@ impl Effects {
                 continue;
             }
             let t = if p.persistent { 0.0 } else { (p.age / p.lifetime.max(1e-3)).clamp(0.0, 1.0) };
-            let alpha = if p.kind == 7005 {
+            let alpha = if p.kind == 157 {
+                // Flat ground decals refreshed per tick stay steady while active,
+                // then fade smoothly over the remaining short TTL once despawned.
+                let fade = ((p.age - 0.03).max(0.0) / (p.lifetime - 0.03).max(0.02)).clamp(0.0, 1.0);
+                p.color[3] * (1.0 - fade)
+            } else if p.kind == 7005 {
                 // Smooth fade-in then long gentle fade-out as the ripple ring expands.
                 p.color[3] * (t * 4.0).min(1.0) * (1.0 - t) * (1.0 - t)
             } else if p.kind == 9 {
@@ -2597,7 +2698,7 @@ impl Effects {
             } else {
                 p.color[3] * (1.0 - t)
             };
-            let scale = if p.persistent {
+            let scale = if p.persistent || p.kind == 157 {
                 p.size
             } else if p.kind == 7005 {
                 // Expanding horizontal ripple ring at the foot of a waterfall.
@@ -2624,7 +2725,7 @@ impl Effects {
             } else {
                 p.position
             };
-            let (look, axes) = if p.kind == 7005 {
+            let (look, axes) = if p.kind == 7005 || p.kind == 157 {
                 (TrailLook::Across, [Vec3::X, Vec3::Y])
             } else if p.kind == 3500 && p.material.is_none() {
                 // Tumbling 3D torn balloon-rubber shreds spinning as they flutter down.
@@ -3059,5 +3160,59 @@ mod tests {
         assert!(e.shockwaves.is_empty());
         assert!(e.volumetric_fx.is_empty());
         assert!(e.lightning_rings.is_empty());
+    }
+
+    #[test]
+    fn fist_charge_10025_negative_kills_glow_and_positive_dedups() {
+        let mut e = Effects::default();
+        let hand_mat = Ptr::new(r3_data::level::memory::FileId::Fix, 0x116c30);
+        let spark_mat = Ptr::new(r3_data::level::memory::FileId::Fix, 0x101e18);
+        // Repeated `LaunchAGO(10025, ..., -1.0)` (from `YLT_RaymanModel` `macro@fix:0x111504`
+        // during first-person look mode) must NEVER spawn stray teardrop flames!
+        for _ in 0..20 {
+            assert!(e.launch(10025, Vec3::new(1.0, 2.0, 3.0), Vec3::new(25.0, 1.0, 3.0), Some(hand_mat), -1.0));
+            e.update(1.0 / 60.0);
+        }
+        assert!(e.particles.is_empty(), "LaunchAGO(10025, ..., -1f) must never spawn stray flames");
+        // Charging fist (`value > 0.0`) deduplicates in place without stacking copies.
+        for i in 0..10 {
+            assert!(e.launch(10025, Vec3::new(i as f32 * 0.1, 2.0, 3.0), Vec3::ZERO, Some(hand_mat), 1.0));
+            e.update(1.0 / 60.0);
+        }
+        assert_eq!(e.particles.iter().filter(|p| p.kind == 10025).count(), 1);
+        // One-shot sparkle burst (`value == 0.0`, different material) coexists cleanly.
+        assert!(e.launch(10025, Vec3::new(5.0, 0.0, 2.0), Vec3::new(20.0, 0.0, 3.0), Some(spark_mat), 0.0));
+        assert_eq!(e.particles.len(), 2);
+        // Negative cancel signal clears the hand-charge glow without wiping unrelated hit sparks.
+        assert!(e.launch(10025, Vec3::ZERO, Vec3::ZERO, Some(hand_mat), -1.0));
+        assert_eq!(e.particles.len(), 1);
+        assert_eq!(e.particles[0].material, Some(spark_mat));
+    }
+
+    #[test]
+    fn ground_decal_157_deduplicates_flat_on_floor_and_scales_with_value() {
+        let mut e = Effects::default();
+        let juice_mat = Ptr::new(r3_data::level::memory::FileId::Lvl, 0x0fce6c);
+        let floor_pos = Vec3::new(12.0, -4.0, -3.1);
+        // Calling `LaunchAGO(157, ..., 2.0)` every frame for 30 frames must keep ONE flat decal.
+        for _ in 0..30 {
+            assert!(e.launch(157, floor_pos, Vec3::ZERO, Some(juice_mat), 2.0));
+            e.update(1.0 / 60.0);
+        }
+        assert_eq!(e.particles.iter().filter(|p| p.kind == 157).count(), 1, "157 floor decal must deduplicate in place");
+        let sp = e.sprites();
+        assert_eq!(sp.len(), 1);
+        assert_eq!(sp[0].look, TrailLook::Across, "157 floor decal must lie flat horizontally, not billboard");
+        assert_eq!(sp[0].axes, [Vec3::X, Vec3::Y]);
+        let full_size = sp[0].size;
+        // Shrinking `Float_1` from 2.0 -> 0.5 shrinks the floor decal smoothly.
+        assert!(e.launch(157, floor_pos, Vec3::ZERO, Some(juice_mat), 0.5));
+        let shrunk = e.sprites();
+        assert!(shrunk[0].size < full_size * 0.5, "157 decal must shrink with Float_1");
+        // Expires cleanly once `LAU_mGrosseTache` finishes.
+        for _ in 0..10 {
+            e.update(1.0 / 60.0);
+        }
+        assert!(e.particles.is_empty());
     }
 }

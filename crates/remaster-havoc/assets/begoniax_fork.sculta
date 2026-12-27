@@ -1,0 +1,183 @@
+# Rayman 3: Remaster Havoc — Bégoniax's Giant Hand-Forged Pitchfork (`begoniax_fork`)
+# Performance-baked lean Sculta hard-surface silhouette (~1,250 tris, 1 draw call!):
+#   orig bounds: x[-0.410..+0.517], y[-0.088..+0.626], z[-2.297..+3.073]
+#   - Lean silhouette geometry: gnarled oak shaft, beveled iron butt ferrule, flared tang
+#     socket, sculpted blacksmith yoke + spine boss, 3 diamond-blade forged prongs, and
+#     3 contoured hemp lashing sleeves.
+#   - ALL fine detail (forged dome rivets, square tang nails, individual coiled rope turns,
+#     3-ply braided hemp strands, hammer dings, blade grinding marks, bark splits & moss)
+#     is BAKED into the 1024x1024 MaterialCraft PBR + OpenGL normal atlas (`boss_sculta`)!
+
+smooth(44)
+
+def shaft_cx(z) = 0.007 + 0.044 * clamp((z + 2.30) / 3.80, 0.0, 1.0)
+def shaft_cy(z) = (
+    -0.048 + 0.026 * clamp((z + 2.30) / 2.50, 0.0, 1.0)
+    + 0.190 * clamp((z - 0.18) / 0.74, 0.0, 1.0)
+    + 0.295 * clamp((z - 0.92) / 0.56, 0.0, 1.0)
+)
+
+def bark_ring(z, rx, ry, kn, fl) = (z, [
+    (
+        shaft_cx(z) + rx * (1.0 + kn * 0.055 * cos(3.0 * i * pi / 6.0) + fl * 0.045 * sin(5.0 * i * pi / 6.0)) * cos(i * pi / 6.0),
+        shaft_cy(z) + ry * (1.0 + kn * 0.055 * cos(3.0 * i * pi / 6.0) + fl * 0.045 * sin(5.0 * i * pi / 6.0)) * sin(i * pi / 6.0)
+    )
+    for i in range(12)
+])
+
+# 1. Gnarled Hand-Hewn Swamp-Oak Shaft (`fork_shaft`)
+fork_shaft = loft([
+    bark_ring(-2.14, 0.098, 0.094,  0.5,  0.4),
+    bark_ring(-1.70, 0.092, 0.088, -0.6,  0.6),
+    bark_ring(-1.15, 0.088, 0.085,  0.7, -0.5),
+    bark_ring(-0.55, 0.092, 0.088, -0.7,  0.6),
+    bark_ring( 0.05, 0.080, 0.078, -0.4,  0.5),
+    bark_ring( 0.45, 0.084, 0.081,  0.5, -0.4),
+    bark_ring( 0.85, 0.094, 0.090, -0.7,  0.6),
+    bark_ring( 1.20, 0.098, 0.092,  0.5, -0.5),
+    bark_ring( 1.44, 0.086, 0.076,  0.3, -0.3)
+])
+  | deform("noise", amount=0.0050, scale=3.8, octaves=2, seed=11)
+  | mat("mat_fork_wood", color=(0.30, 0.19, 0.10), metallic=0.02, roughness=0.88)
+  | group("begoniax_fork")
+
+# 2. Forged Beveled Iron Ground Butt-Cap Ferrule (`fork_butt_cap`, rivets baked in normal map)
+fork_butt_cap = revolve([
+    (0.000, -2.297),
+    (0.090, -2.292),
+    (0.118, -2.255),
+    (0.116, -2.095),
+    (0.124, -2.065),
+    (0.112, -2.042),
+    (0.000, -2.048)
+], segs=10)
+  | deform("noise", amount=0.0032, scale=7.5, octaves=2, seed=17)
+  | move(shaft_cx(-2.18), shaft_cy(-2.18), 0.0)
+  | intent("seated")
+  | mat("mat_fork_iron", color=(0.21, 0.19, 0.18), metallic=0.86, roughness=0.44)
+  | group("begoniax_fork")
+
+# 3. Hand-Forged Blacksmith Tang Socket Collar (`fork_socket`, square nails baked in normal map)
+def socket_ring(z, rx, ry) = (z, [
+    (shaft_cx(z) + rx * cos(i * pi / 5.0), shaft_cy(z) + ry * sin(i * pi / 5.0))
+    for i in range(10)
+])
+
+fork_socket = loft([
+    socket_ring(1.06, 0.110, 0.104),
+    socket_ring(1.11, 0.124, 0.118),
+    socket_ring(1.22, 0.120, 0.112),
+    socket_ring(1.38, 0.156, 0.114),
+    socket_ring(1.50, 0.215, 0.110),
+    socket_ring(1.58, 0.242, 0.092)
+])
+  | deform("noise", amount=0.0040, scale=6.2, octaves=2, seed=23)
+  | intent("seated")
+  | mat("mat_fork_iron", color=(0.22, 0.20, 0.19), metallic=0.86, roughness=0.42)
+  | group("begoniax_fork")
+
+# 4. Sculpted Beveled Forged-Iron Pitchfork Yoke & Anvil Boss (`fork_yoke`, `fork_yoke_boss`)
+_yoke_2d = fillet2d([
+    (-0.145, 1.38, 0.03),
+    ( 0.225, 1.39, 0.03),
+    ( 0.445, 1.54, 0.05),
+    ( 0.468, 1.76, 0.035),
+    ( 0.320, 1.79, 0.03),
+    ( 0.245, 1.66, 0.04),
+    ( 0.130, 1.65, 0.03),
+    ( 0.136, 1.80, 0.03),
+    (-0.032, 1.79, 0.03),
+    (-0.028, 1.64, 0.03),
+    (-0.140, 1.64, 0.04),
+    (-0.222, 1.77, 0.03),
+    (-0.368, 1.73, 0.035),
+    (-0.352, 1.51, 0.05)
+], segs=2)
+
+fork_yoke = extrude2d(_yoke_2d, 0.422, 0.514, plane="xz")
+  | bevel("sharp:60", 0.012, segs=1)
+  | deform("noise", amount=0.0040, scale=5.5, octaves=2, seed=31)
+  | intent("seated")
+  | mat("mat_fork_tine", color=(0.48, 0.21, 0.14), metallic=0.84, roughness=0.38)
+  | group("begoniax_fork")
+
+fork_yoke_boss = loft([
+    (1.38, [(-0.02, 0.394), (0.12, 0.394), (0.16, 0.468), (0.12, 0.542), (-0.02, 0.542), (-0.06, 0.468)]),
+    (1.56, [(-0.08, 0.380), (0.18, 0.380), (0.24, 0.468), (0.18, 0.556), (-0.08, 0.556), (-0.14, 0.468)]),
+    (1.74, [(-0.02, 0.402), (0.12, 0.402), (0.15, 0.468), (0.12, 0.534), (-0.02, 0.534), (-0.05, 0.468)])
+])
+  | intent("seated")
+  | mat("mat_fork_iron", color=(0.22, 0.19, 0.18), metallic=0.86, roughness=0.40)
+  | group("begoniax_fork")
+
+# 5. Three Broad Forged Diamond-Blade Pitchfork Prongs (`fork_tine_*`)
+def diamond_sec(z, cx, cy, hw, th_f, th_b) = (z, [
+    (cx + hw,        cy),
+    (cx + hw * 0.42, cy + th_b),
+    (cx - hw * 0.42, cy + th_b),
+    (cx - hw,        cy),
+    (cx - hw * 0.42, cy - th_f),
+    (cx + hw * 0.42, cy - th_f)
+])
+
+fork_tine_left = loft([
+    diamond_sec(1.62, -0.300, 0.468, 0.082, 0.052, 0.052),
+    diamond_sec(1.88, -0.336, 0.465, 0.073, 0.046, 0.046),
+    diamond_sec(2.30, -0.366, 0.458, 0.056, 0.036, 0.036),
+    diamond_sec(2.70, -0.388, 0.451, 0.034, 0.023, 0.023),
+    diamond_sec(2.96, -0.398, 0.444, 0.005, 0.005, 0.005)
+])
+  | deform("noise", amount=0.0036, scale=6.0, octaves=2, seed=41)
+  | intent("seated")
+  | mat("mat_fork_tine", color=(0.54, 0.19, 0.13), metallic=0.85, roughness=0.35)
+  | group("begoniax_fork")
+
+fork_tine_mid = loft([
+    diamond_sec(1.66,  0.052, 0.472, 0.086, 0.056, 0.056),
+    diamond_sec(1.96,  0.056, 0.474, 0.075, 0.048, 0.048),
+    diamond_sec(2.38,  0.063, 0.469, 0.056, 0.036, 0.036),
+    diamond_sec(2.78,  0.068, 0.463, 0.033, 0.023, 0.023),
+    diamond_sec(3.07,  0.072, 0.456, 0.005, 0.005, 0.005)
+])
+  | deform("noise", amount=0.0036, scale=6.0, octaves=2, seed=43)
+  | intent("seated")
+  | mat("mat_fork_tine", color=(0.54, 0.19, 0.13), metallic=0.85, roughness=0.35)
+  | group("begoniax_fork")
+
+fork_tine_right = loft([
+    diamond_sec(1.64,  0.395, 0.468, 0.082, 0.052, 0.052),
+    diamond_sec(1.92,  0.424, 0.466, 0.073, 0.046, 0.046),
+    diamond_sec(2.34,  0.448, 0.461, 0.056, 0.036, 0.036),
+    diamond_sec(2.74,  0.466, 0.456, 0.034, 0.023, 0.023),
+    diamond_sec(3.01,  0.476, 0.450, 0.005, 0.005, 0.005)
+])
+  | deform("noise", amount=0.0036, scale=6.0, octaves=2, seed=47)
+  | intent("seated")
+  | mat("mat_fork_tine", color=(0.54, 0.19, 0.13), metallic=0.85, roughness=0.35)
+  | group("begoniax_fork")
+
+# 6. Lean Contoured Hemp Rope Binding Sleeves (`fork_lash_*`)
+#    Single-piece tapered organically ridged cuffs (~120 tris each); deep coil turns
+#    & 3-ply twisted hemp strand relief are BAKED into Tile A4 normal & AO maps!
+def lash_sleeve(zc, r_in, r_out, h_half, tilt_x, tilt_y, sd) = (
+    revolve([
+        (r_in,         -h_half),
+        (r_out * 0.94, -h_half * 0.94),
+        (r_out,        -h_half * 0.50),
+        (r_out * 0.96,  0.0),
+        (r_out,         h_half * 0.50),
+        (r_out * 0.94,  h_half * 0.94),
+        (r_in,          h_half),
+        (r_in,         -h_half)
+    ], segs=12)
+    | deform("noise", amount=0.0045, scale=9.5, octaves=2, seed=sd)
+    | rot(tilt_x, tilt_y, 0)
+    | move(shaft_cx(zc), shaft_cy(zc), zc)
+    | intent("seated")
+    | mat("mat_fork_rope", color=(0.58, 0.44, 0.19), metallic=0.0, roughness=0.90)
+    | group("begoniax_fork")
+)
+
+fork_lash_top = lash_sleeve( 0.94, 0.080, 0.122, 0.165,  14.0,  2.0, 51)
+fork_lash_mid = lash_sleeve(-0.14, 0.072, 0.108, 0.130,   4.0, -3.0, 61)
+fork_lash_bot = lash_sleeve(-1.17, 0.078, 0.114, 0.135,  -4.0,  3.0, 71)

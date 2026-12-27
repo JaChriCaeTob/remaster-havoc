@@ -12,7 +12,8 @@
 //!   `ChangeSkin` powerup swaps, texture offsets, and quicksave restores continue to work
 //!   seamlessly on both Classic and Modern materials.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use r3_data::gf::Image;
 use r3_data::level::geometry::Wrap;
@@ -27,7 +28,8 @@ pub const HERO_PBR_SIZE: u32 = 1024;
 /// modern MaterialCraft PBR + RNM Sobel-blended normal + Beer-Lambert SSS material.
 #[derive(Clone, Copy)]
 pub struct HeroPbrSpec {
-    /// Lowercase archive path of the installed hero texture (e.g. `"charact/globox.gf"`).
+    /// Lowercase archive path of the installed hero texture (e.g. `"charact/rayman.gf"`).
+    #[allow(dead_code)]
     pub target_tex: &'static str,
     /// Virtual texture slot path for the blended 1024×1024 PBR map.
     pub pbr_tex_path: &'static str,
@@ -300,10 +302,62 @@ pub fn hero_pbr_spec_for_texture(tex_path: &str) -> Option<HeroPbrSpec> {
     }
 }
 
-/// Clones `orig_mat_idx` into a modern Hero PBR material slot in `scene`, preserving
-/// `tex0`, `source`, `animation`, and ALL `skin_textures` (e.g. Rayman's 5 powerup suits!),
-/// while attaching the RNM-blended 1024×1024 MaterialCraft PBR+Normal map as layer 1 and
-/// setting `ModernLook::PbrCharacterOrganic` with `emissive_boost: 0.0` (installed-albedo mode).
+fn hero_albedo_cache() -> &'static Mutex<HashMap<(String, u32, usize), Arc<TextureData>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, u32, usize), Arc<TextureData>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ensure_enhanced_hero_albedo(orig_tex_slot: usize, out_size: u32, scene: &mut LevelSceneData) -> usize {
+    let Some((orig_path, orig_transparent, orig_light, src_bytes, sw, sh)) = scene.textures.get(orig_tex_slot).and_then(|t| {
+        if t.data.format == egui_wgpu::wgpu::TextureFormat::Rgba8Unorm && t.data.width >= 16 && t.data.height >= 16 {
+            t.data.mips.first().map(|m| {
+                (
+                    t.path.clone(),
+                    t.transparent,
+                    t.light,
+                    m.clone(),
+                    t.data.width as usize,
+                    t.data.height as usize,
+                )
+            })
+        } else {
+            None
+        }
+    }) else {
+        return orig_tex_slot;
+    };
+    let enh_path = format!("enhanced_hero/{}", orig_path);
+    if let Some(pos) = scene.textures.iter().position(|t| t.path == enh_path) {
+        return pos;
+    }
+    let key = (orig_path, out_size, src_bytes.len());
+    let data = if let Some(hit) = hero_albedo_cache().lock().ok().and_then(|g| g.get(&key).cloned()) {
+        (*hit).clone()
+    } else {
+        let img = super::char_pbr::upscale_enhanced_albedo(&src_bytes, sw, sh, out_size, 0.24);
+        let Some(td) = TextureData::from_images(vec![img]) else {
+            return orig_tex_slot;
+        };
+        if let Ok(mut g) = hero_albedo_cache().lock() {
+            g.insert(key, Arc::new(td.clone()));
+        }
+        td
+    };
+    let slot = scene.textures.len();
+    scene.textures.push(TextureSlot {
+        path: enh_path,
+        source: None,
+        data,
+        transparent: orig_transparent,
+        light: orig_light,
+    });
+    slot
+}
+
+/// Clones `orig_mat_idx` into a modern Hero PBR material slot in `scene`, upgrading
+/// `tex0` AND ALL `skin_textures` (e.g. Rayman's 5 Laser-Washing Powder powerup suits!)
+/// to crisp bicubic-enhanced 1024px albedos while preserving `source`, `animation`,
+/// and attaching the RNM-blended 1024×1024 MaterialCraft PBR+Normal map as layer 1!
 pub fn register_hero_pbr_material(
     orig_mat_idx: usize,
     spec: &HeroPbrSpec,
@@ -326,13 +380,23 @@ pub fn register_hero_pbr_material(
             orig.sector_fog,
         )
     };
-    let tex0_slot = layer0.texture;
+    let orig_tex0_slot = layer0.texture;
+    let alb_size = if spec.flat_pbr.is_some() { 512 } else { HERO_PBR_SIZE };
+    let tex0_slot = ensure_enhanced_hero_albedo(orig_tex0_slot, alb_size, scene);
+    let enh_skins: Vec<usize> = orig_skins
+        .iter()
+        .map(|&sk| ensure_enhanced_hero_albedo(sk, alb_size, scene))
+        .collect();
+    let enh_anim: Vec<(usize, f32)> = orig_anim
+        .iter()
+        .map(|&(an, dur)| (ensure_enhanced_hero_albedo(an, alb_size, scene), dur))
+        .collect();
 
     // Reuse an already-registered blended Hero PBR texture slot in this level if present.
     let pbr_slot = if let Some(pos) = scene.textures.iter().position(|t| t.path == spec.pbr_tex_path) {
         pos
     } else {
-        let src_info = scene.textures.get(tex0_slot).and_then(|t| {
+        let src_info = scene.textures.get(orig_tex0_slot).and_then(|t| {
             if t.data.format == egui_wgpu::wgpu::TextureFormat::Rgba8Unorm {
                 t.data.mips.first().map(|m| (m.as_slice(), t.data.width as usize, t.data.height as usize))
             } else {
@@ -355,7 +419,7 @@ pub fn register_hero_pbr_material(
     // Avoid duplicating identical modern hero materials when multiple meshes share `orig_mat_idx`.
     if let Some(existing) = scene.materials.iter().position(|m| {
         m.source == orig_source
-            && m.skin_textures.len() == orig_skins.len()
+            && m.skin_textures == enh_skins
             && m.layers.len() == 2
             && m.layers[0].texture == tex0_slot
             && m.layers[1].texture == pbr_slot
@@ -370,10 +434,12 @@ pub fn register_hero_pbr_material(
         mirror_u: false,
         mirror_v: false,
     };
+    let mut l0_upgraded = layer0;
+    l0_upgraded.texture = tex0_slot;
     let mat_idx = scene.materials.len();
     scene.materials.push(MaterialData {
         layers: vec![
-            layer0,
+            l0_upgraded,
             LayerData {
                 texture: pbr_slot,
                 wrap: clamp_wrap,
@@ -386,8 +452,8 @@ pub fn register_hero_pbr_material(
         additive: false,
         weighted: false,
         cull: orig_cull,
-        animation: orig_anim,
-        skin_textures: orig_skins,
+        animation: enh_anim,
+        skin_textures: enh_skins,
         modern: Some(ModernLook::PbrCharacterOrganic(PbrCharacterOrganicLook {
             emissive_boost: 0.0, // installed-albedo PBR mode: never treat tex0.a as emissive glow!
             normal_strength: spec.normal_strength,
@@ -404,6 +470,7 @@ pub fn register_hero_pbr_material(
 }
 
 /// Helper for tests that inspect decoded hero PBR PNGs without re-decoding repeatedly.
+#[allow(dead_code)]
 pub fn cached_decode_once(slot: &'static OnceLock<(u32, u32, Vec<u8>)>, bytes: &[u8]) -> &'static (u32, u32, Vec<u8>) {
     slot.get_or_init(|| decode_rgba_png(bytes))
 }
@@ -535,6 +602,7 @@ mod tests {
         // and Rayman's PBR material preserves all 5 powerup suit skin_textures!
         for p in [
             "procedural/hero_rayman_pbr.gf",
+            "enhanced_hero/charact/rayman.gf",
             "procedural/hero_teensie_pbr.gf",
             "procedural/teensie_crown_albedo.gf",
             "procedural_char_pbr/globox",
@@ -553,7 +621,7 @@ mod tests {
                     && m.layers
                         .first()
                         .and_then(|l| data.textures.get(l.texture))
-                        .is_some_and(|t| t.path == "charact/rayman.gf")
+                        .is_some_and(|t| t.path == "enhanced_hero/charact/rayman.gf")
             })
             .map(|m| m.skin_textures.len())
             .max()

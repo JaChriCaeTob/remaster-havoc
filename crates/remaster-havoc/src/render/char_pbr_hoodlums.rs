@@ -78,15 +78,9 @@ pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
             sss_tint: [0.0, 0.0, 0.0],
             fur: None,
             vertex_detail_scale: None,
-            classify: |u, v, rgb, _| {
+            classify: |_, v, rgb, _| {
                 if v < 0.22 {
                     MatSample::new(MatKind::WoodHewn, 1.20)
-                } else if u >= 0.56 {
-                    if is_gold_brass_pixel(rgb) {
-                        MatSample::new(MatKind::MetalBrassGold, 1.15)
-                    } else {
-                        MatSample::new(MatKind::WoodHewn, 1.15)
-                    }
                 } else if is_stitch_accent(rgb) {
                     MatSample::new(MatKind::Stitching, 1.40)
                 } else {
@@ -225,7 +219,7 @@ pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
         // =====================================================================
         "charact/caggarde_bodymul.gf" => CharPbrSpec {
             key: "caggarde_bodymul",
-            normal_strength: 1.20,
+            normal_strength: 1.16,
             sss: 0.0,
             sss_tint: [0.0, 0.0, 0.0],
             fur: None,
@@ -234,12 +228,12 @@ pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
         },
         "charact/caggarde_ball_mul.gf" => CharPbrSpec {
             key: "caggarde_ball_mul",
-            normal_strength: 1.15,
+            normal_strength: 1.08,
             sss: 0.0,
             sss_tint: [0.0, 0.0, 0.0],
             fur: None,
             vertex_detail_scale: None,
-            classify: |_, _, _, _| MatSample::new(MatKind::MetalIron, 1.15),
+            classify: |_, _, _, _| MatSample::new(MatKind::MetalIron, 0.72),
         },
 
         // =====================================================================
@@ -264,17 +258,19 @@ pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
         },
         "charact/cagflap_wing.gf" => CharPbrSpec {
             key: "cagflap_wing",
-            normal_strength: 1.16,
+            normal_strength: 1.14,
             sss: 0.0,
             sss_tint: [0.0, 0.0, 0.0],
             fur: None,
             vertex_detail_scale: None,
             classify: |u, v, rgb, _| {
-                if u < 0.44 && v > 0.56 {
-                    MatSample::new(MatKind::MetalBrassGold, 1.10)
-                } else if u > 0.68 && v > 0.74 {
-                    if is_hoodlum_glow_eye(rgb) {
-                        MatSample::glow(0.80)
+                if u < 0.44 && v > 0.54 {
+                    MatSample::with_intensity(MatKind::MetalBrassGold, 0.48, 0.85)
+                } else if u > 0.66 && v > 0.72 {
+                    if (0.68..0.84).contains(&u) && (0.82..0.96).contains(&v) && (is_hoodlum_glow_eye(rgb) || is_white_eye_pixel(rgb)) {
+                        MatSample::glow(0.84)
+                    } else if is_stitch_accent(rgb) {
+                        MatSample::new(MatKind::Stitching, 1.32)
                     } else {
                         MatSample::new(MatKind::BurlapCloth, 1.10)
                     }
@@ -491,18 +487,26 @@ fn classify_slapdash(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
 }
 
 fn classify_hoodboom(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
-    // Center glossy eyeball (`(0.415, 0.560)`)
-    if (u - 0.415).hypot(v - 0.560) < 0.055 {
+    // Center glossy eyeball (`(0.415, 0.455)` — verified on UV sheet!)
+    if (u - 0.415).hypot(v - 0.455) < 0.048 {
         return MatSample::eye();
     }
-    // Upper-right iron mesh & steel plates (`u > 0.75, v < 0.42`)
+    // Upper-right grenade bottle icon (`u > 0.75, v < 0.25`): blue glass & crossed leather straps
+    if u > 0.75 && v < 0.25 {
+        return if rgb[2] > rgb[0] * 1.15 {
+            MatSample::eye()
+        } else {
+            MatSample::new(MatKind::Leather, 0.95)
+        };
+    }
+    // Upper-right iron grate (`u > 0.75, v 0.25..0.42`)
     if u > 0.75 && v < 0.42 {
-        return MatSample::new(MatKind::MetalIron, 1.28);
+        return MatSample::new(MatKind::MetalIron, 0.75);
     }
     // Bottom decorative leather & brass trim strip (`v > 0.78, u < 0.75`)
     if v > 0.78 && u < 0.75 {
         return if is_gold_brass_pixel(rgb) {
-            MatSample::new(MatKind::MetalBrassGold, 1.12)
+            MatSample::new(MatKind::MetalBrassGold, 0.72)
         } else {
             MatSample::new(MatKind::Leather, 1.05)
         };
@@ -519,9 +523,17 @@ fn classify_hoodstyler_body(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample
     if (u - 0.68).hypot(v - 0.14) < 0.052 {
         return MatSample::eye();
     }
+    // Upper-left leather belt & brass buckle (`u < 0.50, v < 0.14`)
+    if u < 0.50 && v < 0.14 {
+        return if is_gold_brass_pixel(rgb) {
+            MatSample::new(MatKind::MetalBrassGold, 0.70)
+        } else {
+            MatSample::new(MatKind::Leather, 1.05)
+        };
+    }
     // Bottom-right riveted steel propeller housing (`u >= 0.46, v >= 0.72`)
     if u >= 0.46 && v >= 0.72 {
-        return MatSample::new(MatKind::MetalIron, 1.30);
+        return MatSample::new(MatKind::MetalIron, 0.68);
     }
     // Mid-right coopered wooden barrel staves (`u >= 0.46, v 0.38..0.72`)
     if u >= 0.46 && (0.38..0.72).contains(&v) {
@@ -535,26 +547,29 @@ fn classify_hoodstyler_body(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample
 }
 
 fn classify_hoodsorcerer(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
-    // Glossy eyeball (`u 0.68..0.80, v 0.56..0.70`)
-    if (0.68..0.80).contains(&u) && (0.56..0.70).contains(&v) {
+    // Glossy eyeball (`u 0.56..0.67, v 0.56..0.70` — verified on UV sheet!)
+    if (0.56..0.67).contains(&u) && (0.56..0.70).contains(&v) {
         return MatSample::eye();
     }
-    // Bottom-right metallic clasps/teeth
-    if u > 0.76 && v > 0.80 {
-        return MatSample::new(MatKind::MetalBrassGold, 1.05);
+    // Bottom-right snarling mouth & teeth strip (`u > 0.75, v > 0.78`)
+    if u > 0.75 && v > 0.78 {
+        return MatSample::new(MatKind::TeethMouth, 0.55);
     }
-    // Gleaming embroidered golden moons & stars strictly on the crimson starry robe panels
-    // (`u < 0.27` or `u 0.27..0.54, v > 0.52`), keeping the yellow-green scalloped cloth
-    // shoulder cape, collar & gloves plush woven fabric instead of shiny metal!
-    let on_crimson_robe = u < 0.27 || (u < 0.54 && v > 0.52);
+    // Gleaming embroidered golden moons & stars strictly on the 3 crimson starry robe panels
+    // (`u < 0.25`, `u 0.27..0.55 & v >= 0.52`, `u 0.55..0.75 & v >= 0.74`).
+    // Keeps the yellow-green scalloped cloth shoulder cape (`u >= 0.65, v < 0.76`) and stitched
+    // gloves (`u 0.25..0.60, v < 0.36`) 100% plush woven fabric instead of shiny metal!
+    let on_crimson_robe = u < 0.25 || ((0.27..0.55).contains(&u) && v >= 0.52) || ((0.55..0.75).contains(&u) && v >= 0.74);
     if on_crimson_robe && is_gold_brass_pixel(rgb) && luma(rgb) > 0.46 {
-        return MatSample::new(MatKind::MetalBrassGold, 1.00);
+        return MatSample::new(MatKind::MetalBrassGold, 0.72);
     }
-    // Plush starry velvet wizard robe & stitched hood/collar/gloves
-    if u >= 0.68 && v < 0.56 {
-        MatSample::new(MatKind::BurlapCloth, 1.08)
+    // Plush starry velvet wizard robe vs rustic burlap hood, cape & stitched gloves
+    if on_crimson_robe {
+        MatSample::new(MatKind::VelvetCloth, 1.06)
+    } else if is_stitch_accent(rgb) {
+        MatSample::new(MatKind::Stitching, 1.35)
     } else {
-        MatSample::new(MatKind::VelvetCloth, 1.04)
+        MatSample::new(MatKind::BurlapCloth, 1.08)
     }
 }
 
@@ -565,11 +580,11 @@ fn classify_grim_keeper(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
     }
     // Mid-left hammered bronze pauldron orb (`u < 0.28, v 0.48..0.76`)
     if u < 0.28 && (0.48..0.76).contains(&v) {
-        return MatSample::new(MatKind::MetalBrassGold, 1.12);
+        return MatSample::with_intensity(MatKind::MetalBrassGold, 0.45, 0.85);
     }
     // Center metal grill / teeth clasp (`u 0.44..0.74, v 0.50..0.74`)
     if (0.44..0.74).contains(&u) && (0.50..0.74).contains(&v) {
-        return MatSample::new(MatKind::MetalIron, 1.25);
+        return MatSample::new(MatKind::MetalIron, 0.72);
     }
     if is_stitch_accent(rgb) {
         MatSample::new(MatKind::Stitching, 1.40)
@@ -579,17 +594,17 @@ fn classify_grim_keeper(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
 }
 
 fn classify_heckler_body(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
-    // Center glossy eye (`u 0.34..0.46, v 0.48..0.60`)
-    if (0.34..0.46).contains(&u) && (0.48..0.60).contains(&v) && (is_white_eye_pixel(rgb) || luma(rgb) < 0.20) {
+    // Center glossy eye (`u 0.34..0.46, v 0.52..0.66`)
+    if (0.34..0.46).contains(&u) && (0.52..0.66).contains(&v) && (is_white_eye_pixel(rgb) || luma(rgb) < 0.20) {
         return MatSample::eye();
     }
-    // Heavy stitched hemp waist band (`v 0.28..0.46`)
-    if (0.28..0.46).contains(&v) && is_stitch_accent(rgb) {
+    // Heavy twisted hemp waist belt (`v 0.24..0.42`)
+    if (0.24..0.42).contains(&v) && is_stitch_accent(rgb) {
         return MatSample::new(MatKind::Stitching, 1.45);
     }
     // Bronze armor rim (`u 0.40..0.52, v 0.58..0.88`)
     if (0.40..0.52).contains(&u) && (0.58..0.88).contains(&v) {
-        return MatSample::new(MatKind::MetalBrassGold, 1.15);
+        return MatSample::new(MatKind::MetalBrassGold, 0.65);
     }
     if is_stitch_accent(rgb) {
         MatSample::new(MatKind::Stitching, 1.40)
@@ -599,40 +614,49 @@ fn classify_heckler_body(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
 }
 
 fn classify_heckler_helmet(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
-    // Upper-right riveted iron helmet faceplate (`u >= 0.48, v < 0.50`)
+    // Upper-right perforated riveted iron helmet faceplate (`u >= 0.48, v < 0.50`):
+    // moderate high-pass Sobel keeps rivets & holes crisp while dark hole occlusion
+    // inside `MetalIron` turns painted black air-holes into genuine deep shadowed holes!
     if u >= 0.48 && v < 0.50 {
-        return MatSample::new(MatKind::MetalIron, 1.36);
+        return MatSample::new(MatKind::MetalIron, 0.65);
     }
-    // Lower-right weathered iron neck guard (`u >= 0.48, v >= 0.50`)
+    // Lower-right weathered forged iron neck cowl (`u >= 0.48, v >= 0.50`)
     if u >= 0.48 {
-        return MatSample::new(MatKind::MetalIron, 1.28);
+        return MatSample::new(MatKind::MetalIron, 0.60);
     }
-    // Left half: riveted iron armor ribs over thick worn leather harness straps
-    if is_cool_metal_pixel(rgb) || u < 0.12 {
-        MatSample::new(MatKind::MetalIron, 1.30)
+    // Left half: riveted forged steel armor ribs over thick stitched brown saddle-leather harness
+    if is_cool_metal_pixel(rgb) || u < 0.08 {
+        MatSample::new(MatKind::MetalIron, 0.68)
     } else {
-        MatSample::new(MatKind::Leather, 1.16)
+        MatSample::new(MatKind::Leather, 1.05)
     }
 }
 
-fn classify_spinneroo(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
-    // Glowing yellow hoodlum eyes peering under armor (`u 0.64..0.84, v 0.62..0.74`)
-    if (0.64..0.84).contains(&u) && (0.62..0.74).contains(&v) && is_hoodlum_glow_eye(rgb) {
-        return MatSample::glow(0.86);
+fn classify_spinneroo(u: f32, v: f32, rgb: [f32; 3], a: f32) -> MatSample {
+    // Glowing yellow hoodlum eyes peering under chainmail hood (`u 0.64..0.88, v 0.72..0.90`)
+    if (0.64..0.88).contains(&u) && (0.72..0.90).contains(&v) && (is_hoodlum_glow_eye(rgb) || is_white_eye_pixel(rgb)) {
+        return MatSample::glow(0.88);
     }
-    // Upper leather belt & brass buckle (`v < 0.28`)
-    if v < 0.28 {
-        return if is_gold_brass_pixel(rgb) {
-            MatSample::new(MatKind::MetalBrassGold, 1.18)
+    // Thick brown leather waist belt & forged steel buckle (`v 0.24..0.46`)
+    if (0.24..0.46).contains(&v) {
+        return if (0.20..0.35).contains(&u) && (is_cool_metal_pixel(rgb) || a < 0.72) {
+            MatSample::new(MatKind::MetalIron, 0.72)
         } else {
-            MatSample::new(MatKind::Leather, 1.10)
+            MatSample::new(MatKind::Leather, 1.08)
         };
     }
-    // Steel armor plates & chainmail vs stitched dark cloth
-    if is_cool_metal_pixel(rgb) {
-        MatSample::new(MatKind::MetalIron, 1.28)
+    // Authentic interlocking steel chainmail zones (verified on `caggarde_bodymul.gf`!)
+    let in_chainmail = v < 0.24 || (u >= 0.50 && (0.48..0.72).contains(&v)) || (u < 0.42 && (0.48..0.72).contains(&v));
+    if in_chainmail && (a < 0.88 || is_cool_metal_pixel(rgb)) {
+        return MatSample::new(MatKind::Chainmail, 0.65);
+    }
+    // Ubisoft's artist-authored chrome alpha mask (`a < 0.72`) identifies steel armor bands precisely!
+    if a < 0.72 || is_cool_metal_pixel(rgb) {
+        MatSample::new(MatKind::MetalIron, 0.68)
     } else if is_gold_brass_pixel(rgb) {
-        MatSample::new(MatKind::MetalBrassGold, 1.15)
+        MatSample::new(MatKind::MetalBrassGold, 0.70)
+    } else if is_stitch_accent(rgb) {
+        MatSample::new(MatKind::Stitching, 1.38)
     } else {
         MatSample::new(MatKind::BurlapCloth, 1.12)
     }

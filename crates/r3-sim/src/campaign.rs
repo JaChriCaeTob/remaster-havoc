@@ -86,7 +86,7 @@ pub const TOTAL_CAMPAIGN_MATUVUS: usize = 40;
 pub const TOTAL_CAMPAIGN_TRIBELLES: usize = 13;
 
 /// Total number of tracked optional secret rooms / secret-jingle puzzles across all 9 worlds.
-pub const TOTAL_CAMPAIGN_SECRETS: usize = 26;
+pub const TOTAL_CAMPAIGN_SECRETS: usize = 24;
 
 /// Complete, ordered Rayman 3 campaign graph from `intro_10` to `endgame`.
 pub const CAMPAIGN_WORLDS: &[CampaignWorld] = &[
@@ -203,7 +203,7 @@ pub const CAMPAIGN_WORLDS: &[CampaignWorld] = &[
         cover_texture: "menu/mnu_donj.gf",
         accent_rgb: [0xc0, 0x86, 0xff],
         stages: &[
-            CampaignStage { id: "tower_10", title: "Tower Ascent", env: 9, playable: true, cages: 4, matuvus: 0, tribelles: 0, secrets: 2 },
+            CampaignStage { id: "tower_10", title: "Tower Ascent", env: 9, playable: true, cages: 4, matuvus: 0, tribelles: 0, secrets: 0 },
             CampaignStage { id: "tower_20", title: "Hoodlum Bastion", env: 9, playable: true, cages: 6, matuvus: 0, tribelles: 0, secrets: 1 },
             CampaignStage { id: "tower_30", title: "Upper Spire", env: 9, playable: true, cages: 0, matuvus: 0, tribelles: 0, secrets: 0 },
             CampaignStage { id: "tower_40", title: "Reflux's Awakening", env: 9, playable: true, cages: 0, matuvus: 1, tribelles: 0, secrets: 1 },
@@ -233,7 +233,16 @@ pub fn secret_key_for_trigger(stage_id: &str, actor_name: &str) -> Option<&'stat
         ("wood_10", "BEN_Gen_grat_superpick") => Some("wood_10_superpick"),
         ("wood_19", "MAN_mGenSoundJingle_BonusTrappouille") => Some("wood_19_trapdoor"),
         ("wood_19", "MAN_mGenSoundJingle_BreakDoor_Bonus") => Some("wood_19_bonus_door"),
-        ("menu_10", "FHF_NIK_SECRET") => Some("menu_10_secret"),
+        (
+            "menu_10",
+            "FHF_NIK_SECRET"
+            | "FRG_Pickup_Green"
+            | "FRG_Pickup_Red_01"
+            | "FRG_Pickup_Red_02"
+            | "FRG_Pickup_Yellow_01"
+            | "FRG_Pickup_Yellow_02"
+            | "NIK_CamSecret",
+        ) => Some("menu_10_secret"),
         (
             "swamp_81",
             "FRG_Barque_Secrete"
@@ -261,8 +270,9 @@ pub fn secret_key_for_trigger(stage_id: &str, actor_name: &str) -> Option<&'stat
         ("fact_40", "AHO_mGenSoundJingle_01Breakable") => Some("fact_40_secret_1"),
         ("fact_40", "AHO_mGenSoundJingle_05BreakableArt01") => Some("fact_40_secret_2"),
         ("fact_50", "AHO_mGenSoundJingle_01BreakDoor") => Some("fact_50_secret"),
-        ("tower_10", "AHO_mGenSoundJingle_01BreakDoorBegin") => Some("tower_10_secret_1"),
-        ("tower_10", "AHO_mGenSoundJingle_02BreakDoorEnd") => Some("tower_10_secret_2"),
+        // Note: `tower_10`'s `AHO_mGenSoundJingle_01BreakDoorBegin` (`PSY_NIK_mSpoBreakDoor_firstdoor`)
+        // and `AHO_mGenSoundJingle_02BreakDoorEnd` (`PSY_NIK_mSpoBreakDoor_ForceEND`) are mandatory
+        // main-path Heavy Metal Fist progression doors, NOT optional secret rooms.
         ("tower_20", "AHO_mGenSoundJingle_BreakDoorBonus") => Some("tower_20_secret"),
         (
             "tower_40",

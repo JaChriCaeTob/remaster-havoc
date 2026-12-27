@@ -1,0 +1,253 @@
+# Rayman 3: Remaster Havoc — Reflux's Ceremonial Leptys War-Sceptre (`reflux_sceptre`)
+# Performance-baked lean Sculta hard-surface silhouette (~1,850 tris, 1 draw call!):
+#   orig bounds: x[-0.856..+0.943], y[-0.804..+1.066], z[-4.656..+7.407]
+#   - Lean silhouette geometry: bifurcated swallowtail tail-spike, 8-fluted architectural
+#     shafts, 6 stepped octagonal gold collars, lotus orb cage sockets + 4 sickle claw
+#     blades + octagonal astrolabe + faceted crystal orb, horned Knaaren chalice crown.
+#   - ALL surface studs, rivets, chased Knaaren chevron engravings, carved shaft runes,
+#     hammered bronze dimples, and glowing arcane crystal facets are BAKED into the
+#     1024x1024 MaterialCraft PBR + OpenGL normal atlas (`boss_sculta`)!
+
+smooth(40)
+
+def sc_cx(z) = -0.04 + 0.10 * clamp((z + 4.65) / 11.2, 0.0, 1.0)
+def sc_cy(z) =  0.04 + 0.06 * clamp((z + 4.65) / 11.2, 0.0, 1.0)
+orb_x = 0.035
+orb_y = 0.080
+orb_z = 1.380
+
+def fluted_ring(z, r_ridge, r_flute) = (z, [
+    (
+        sc_cx(z) + (r_ridge if i % 2 == 0 else r_flute) * cos(i * pi / 8.0),
+        sc_cy(z) + (r_ridge if i % 2 == 0 else r_flute) * sin(i * pi / 8.0)
+    )
+    for i in range(16)
+])
+
+# 1. Bifurcated Knaaren Swallowtail War-Spike Finial (`sceptre_butt_blade`)
+_butt_2d = fillet2d([
+    (-0.22, -3.52, 0.03),
+    ( 0.22, -3.52, 0.03),
+    ( 0.34, -3.96, 0.04),
+    ( 0.42, -4.46, 0.03),
+    ( 0.28, -4.65, 0.02),
+    ( 0.09, -4.24, 0.04),
+    ( 0.00, -4.16, 0.03),
+    (-0.09, -4.24, 0.04),
+    (-0.28, -4.65, 0.02),
+    (-0.42, -4.46, 0.03),
+    (-0.34, -3.96, 0.04)
+], segs=1)
+
+sceptre_butt_blade = extrude2d(_butt_2d, -0.14, 0.14, plane="xz")
+  | bevel("sharp:60", 0.014, segs=1)
+  | rot(0, 0, -28)
+  | move(sc_cx(-4.05), sc_cy(-4.05), 0.0)
+  | deform("noise", amount=0.008, scale=2.2, octaves=2, seed=11)
+  | mat("mat_sceptre_bronze", color=(0.34, 0.25, 0.17), metallic=0.82, roughness=0.38)
+  | group("reflux_sceptre")
+
+# 2. Deeply 8-Fluted Carved Knaaren Column Shafts
+sceptre_shaft_lower = loft([
+    fluted_ring(-3.60, 0.32, 0.25),
+    fluted_ring(-2.60, 0.26, 0.21),
+    fluted_ring(-1.10, 0.28, 0.23),
+    fluted_ring( 0.62, 0.37, 0.30)
+])
+  | deform("noise", amount=0.007, scale=1.8, octaves=2, seed=19)
+  | intent("seated")
+  | mat("mat_sceptre_wood", color=(0.21, 0.16, 0.13), metallic=0.14, roughness=0.66)
+  | group("reflux_sceptre")
+
+sceptre_shaft_upper = loft([
+    fluted_ring(2.12, 0.38, 0.31),
+    fluted_ring(3.30, 0.34, 0.28),
+    fluted_ring(4.70, 0.40, 0.33),
+    fluted_ring(5.82, 0.50, 0.41)
+])
+  | deform("noise", amount=0.007, scale=1.8, octaves=2, seed=23)
+  | intent("seated")
+  | mat("mat_sceptre_wood", color=(0.21, 0.16, 0.13), metallic=0.14, roughness=0.66)
+  | group("reflux_sceptre")
+
+# 3. Six Lean Stepped Octagonal Cast-Bronze Collars (radial studs & chevron grooves BAKED in Tile B3!)
+def bronze_collar(zc, r_base, h_half) = (
+    revolve([
+        (r_base * 0.80, -h_half),
+        (r_base * 1.18, -h_half * 0.85),
+        (r_base * 1.24, -h_half * 0.38),
+        (r_base * 1.14,  0.0),
+        (r_base * 1.24,  h_half * 0.38),
+        (r_base * 1.18,  h_half * 0.85),
+        (r_base * 0.80,  h_half),
+        (r_base * 0.80, -h_half)
+    ], segs=8)
+    | move(sc_cx(zc), sc_cy(zc), zc)
+    | intent("seated")
+    | mat("mat_sceptre_gold", color=(0.74, 0.56, 0.22), metallic=0.90, roughness=0.28)
+    | group("reflux_sceptre")
+)
+
+sceptre_collar_1 = bronze_collar(-3.55, 0.33, 0.22)
+sceptre_collar_2 = bronze_collar(-1.75, 0.29, 0.24)
+sceptre_collar_3 = bronze_collar(-0.12, 0.33, 0.24)
+sceptre_collar_4 = bronze_collar( 2.88, 0.36, 0.24)
+sceptre_collar_5 = bronze_collar( 4.35, 0.39, 0.24)
+sceptre_collar_6 = bronze_collar( 5.62, 0.47, 0.26)
+
+# 4. Sculpted Octagonal Lotus-Chalice Orb Cage Sockets
+def orb_socket(sgn, sd) = (
+    revolve([
+        (0.24, sgn * 0.90),
+        (0.50, sgn * 0.84),
+        (0.48, sgn * 0.62),
+        (0.76, sgn * 0.44),
+        (0.68, sgn * 0.34),
+        (0.44, sgn * 0.52),
+        (0.24, sgn * 0.90)
+    ], segs=8)
+    | deform("noise", amount=0.007, scale=2.6, octaves=2, seed=sd)
+    | move(orb_x, orb_y, orb_z)
+    | intent("seated")
+    | mat("mat_sceptre_gold", color=(0.76, 0.58, 0.22), metallic=0.90, roughness=0.26)
+    | group("reflux_sceptre")
+)
+
+sceptre_cage_bot = orb_socket(-1.0, 31)
+sceptre_cage_top = orb_socket( 1.0, 33)
+
+# 5. Four Lean Sickle-Bladed Knaaren Cage Claws + Notched Astrolabe Ring (cardinal bosses BAKED!)
+_claw_2d = fillet2d([
+    (0.42, -0.68, 0.03),
+    (0.66, -0.66, 0.03),
+    (0.86, -0.34, 0.04),
+    (0.96,  0.00, 0.04),
+    (0.86,  0.34, 0.04),
+    (0.66,  0.66, 0.03),
+    (0.42,  0.68, 0.03),
+    (0.44,  0.52, 0.03),
+    (0.66,  0.26, 0.04),
+    (0.72,  0.00, 0.04),
+    (0.66, -0.26, 0.04),
+    (0.44, -0.52, 0.03)
+], segs=1)
+
+def cage_claw(ang_deg) = (
+    extrude2d(_claw_2d, -0.065, 0.065, plane="xz")
+    | bevel("sharp:60", 0.012, segs=1)
+    | rot(0, 0, ang_deg)
+    | move(orb_x, orb_y, orb_z)
+    | intent("seated")
+    | mat("mat_sceptre_bronze", color=(0.38, 0.28, 0.18), metallic=0.84, roughness=0.34)
+    | group("reflux_sceptre")
+)
+
+sceptre_claw_1 = cage_claw( 45.0)
+sceptre_claw_2 = cage_claw(135.0)
+sceptre_claw_3 = cage_claw(225.0)
+sceptre_claw_4 = cage_claw(315.0)
+
+sceptre_astrolabe = revolve([
+    (0.74, -0.105),
+    (0.86, -0.095),
+    (0.92,  0.000),
+    (0.86,  0.095),
+    (0.74,  0.105),
+    (0.74, -0.105)
+], segs=8)
+  | rot(0, 0, 22.5)
+  | move(orb_x, orb_y, orb_z)
+  | intent("seated")
+  | mat("mat_sceptre_gold", color=(0.78, 0.60, 0.24), metallic=0.92, roughness=0.24)
+  | group("reflux_sceptre")
+
+# 6. Faceted Arcane Leptys Crystal Orb (`sceptre_orb`) — Crisp Polyhedral Crystal (80 tris!)
+sceptre_orb = icosphere(0.50, subdiv=1)
+  | scale(1.0, 1.0, 1.08)
+  | move(orb_x, orb_y, orb_z)
+  | intent("seated")
+  | mat("mat_sceptre_orb", color=(0.76, 0.42, 1.0), metallic=0.05, roughness=0.12)
+  | group("reflux_sceptre")
+
+# 7. Ceremonial Knaaren Horned Chalice Crown Finial
+def finial_ring(z, rx, ry) = (z, [
+    (sc_cx(z) + rx * cos(i * pi / 4.0), sc_cy(z) + ry * sin(i * pi / 4.0))
+    for i in range(8)
+])
+
+sceptre_finial_core = loft([
+    finial_ring(5.68, 0.46, 0.42),
+    finial_ring(6.02, 0.62, 0.56),
+    finial_ring(6.46, 0.72, 0.64),
+    finial_ring(6.82, 0.66, 0.58),
+    finial_ring(7.08, 0.48, 0.42)
+])
+  | deform("noise", amount=0.009, scale=2.0, octaves=2, seed=47)
+  | intent("seated")
+  | mat("mat_sceptre_bronze", color=(0.36, 0.26, 0.17), metallic=0.84, roughness=0.36)
+  | group("reflux_sceptre")
+
+sceptre_finial_rim = revolve([
+    (0.32, 6.94),
+    (0.56, 6.96),
+    (0.62, 7.06),
+    (0.52, 7.16),
+    (0.30, 7.10),
+    (0.32, 6.94)
+], segs=8)
+  | move(sc_cx(7.04), sc_cy(7.04), 0.0)
+  | intent("seated")
+  | mat("mat_sceptre_gold", color=(0.78, 0.60, 0.22), metallic=0.92, roughness=0.25)
+  | group("reflux_sceptre")
+
+def horn_sec(z, cx, cy, ux, uy, r_along, r_perp) = (z, [
+    (cx + ux * r_along,                         cy + uy * r_along),
+    (cx + ux * r_along * 0.35 - uy * r_perp,    cy + uy * r_along * 0.35 + ux * r_perp),
+    (cx - ux * r_along * 0.35 - uy * r_perp,    cy - uy * r_along * 0.35 + ux * r_perp),
+    (cx - ux * r_along,                         cy - uy * r_along),
+    (cx - ux * r_along * 0.35 + uy * r_perp,    cy - uy * r_along * 0.35 - ux * r_perp),
+    (cx + ux * r_along * 0.35 + uy * r_perp,    cy + uy * r_along * 0.35 - ux * r_perp)
+])
+
+hx = 0.72
+hy = 0.69
+fx0 = sc_cx(6.55)
+fy0 = sc_cy(6.55)
+
+sceptre_horn_a = loft([
+    horn_sec(6.08, fx0 + hx * 0.24, fy0 + hy * 0.24, hx, hy, 0.30, 0.24),
+    horn_sec(6.46, fx0 + hx * 0.56, fy0 + hy * 0.56, hx, hy, 0.28, 0.21),
+    horn_sec(6.88, fx0 + hx * 0.84, fy0 + hy * 0.84, hx, hy, 0.20, 0.14),
+    horn_sec(7.24, fx0 + hx * 0.88, fy0 + hy * 0.88, hx, hy, 0.08, 0.06),
+    horn_sec(7.41, fx0 + hx * 0.82, fy0 + hy * 0.82, hx, hy, 0.014, 0.012)
+])
+  | deform("noise", amount=0.007, scale=2.4, octaves=2, seed=53)
+  | intent("seated")
+  | mat("mat_sceptre_gold", color=(0.78, 0.60, 0.22), metallic=0.90, roughness=0.26)
+  | group("reflux_sceptre")
+
+sceptre_horn_b = loft([
+    horn_sec(6.12, fx0 - hx * 0.24, fy0 - hy * 0.24, -hx, -hy, 0.27, 0.22),
+    horn_sec(6.48, fx0 - hx * 0.52, fy0 - hy * 0.52, -hx, -hy, 0.24, 0.18),
+    horn_sec(6.86, fx0 - hx * 0.74, fy0 - hy * 0.74, -hx, -hy, 0.16, 0.11),
+    horn_sec(7.16, fx0 - hx * 0.76, fy0 - hy * 0.76, -hx, -hy, 0.06, 0.045),
+    horn_sec(7.31, fx0 - hx * 0.70, fy0 - hy * 0.70, -hx, -hy, 0.012, 0.010)
+])
+  | deform("noise", amount=0.007, scale=2.4, octaves=2, seed=59)
+  | intent("seated")
+  | mat("mat_sceptre_gold", color=(0.74, 0.56, 0.21), metallic=0.90, roughness=0.28)
+  | group("reflux_sceptre")
+
+sceptre_gem_f = icosphere(0.21, subdiv=0)
+  | scale(1.0, 0.65, 1.25)
+  | move(sc_cx(6.48), sc_cy(6.48) - 0.52, 6.48)
+  | intent("seated")
+  | mat("mat_sceptre_orb", color=(0.78, 0.44, 1.0), metallic=0.05, roughness=0.12)
+  | group("reflux_sceptre")
+
+sceptre_gem_b = icosphere(0.21, subdiv=0)
+  | scale(1.0, 0.65, 1.25)
+  | move(sc_cx(6.48), sc_cy(6.48) + 0.52, 6.48)
+  | intent("seated")
+  | mat("mat_sceptre_orb", color=(0.78, 0.44, 1.0), metallic=0.05, roughness=0.12)
+  | group("reflux_sceptre")

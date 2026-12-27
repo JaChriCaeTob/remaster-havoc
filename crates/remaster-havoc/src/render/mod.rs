@@ -13,6 +13,7 @@
 
 pub mod ao;
 pub mod black_lum;
+pub mod boss_props;
 pub mod bouncy_mushroom;
 pub mod camera;
 pub mod char_pbr;
@@ -21,6 +22,7 @@ pub mod char_pbr_bosses;
 pub mod char_pbr_hoodlums;
 pub mod characters;
 pub mod effects;
+pub mod enemy_gear;
 pub mod environment;
 pub mod cloth;
 pub mod crystal;

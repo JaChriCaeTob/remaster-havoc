@@ -1968,43 +1968,39 @@ fn shade_pbr_character(
     let env_lit_scale = mix(vec3<f32>(0.46), clamp(sector_lit, vec3<f32>(0.32), vec3<f32>(1.28)), 0.58);
 
     // Diffuse enamel/matte + directional metallic core + glossy clearcoat & conductor IBL.
-    // In installed-albedo hero PBR mode, apply subtle normal-slope micro-cavity darkening so
-    // fine amphibian dermal bumps, cloth twill, and gold embroidery read with crisp 3D depth
-    // even inside soft ambient fill areas without darkening smooth eyeballs or flat skin.
-    let micro_cavity = select(1.0, mix(0.76, 1.0, nm_z), installed_albedo_mode);
+    // In installed-albedo character PBR mode, apply subtle normal-slope micro-cavity darkening
+    // AND specular cavity occlusion so fine amphibian dermal bumps, plain-weave cloth threads,
+    // stitched seams, rivets, and gold embroidery read with crisp 3D depth without wet specular leaks.
+    let micro_cavity = select(1.0, mix(0.72, 1.0, nm_z), installed_albedo_mode);
+    let spec_cavity = select(1.0, mix(0.48, 1.0, nm_z), installed_albedo_mode);
     let diffuse = albedo * (1.0 - metallic) * sector_lit * relief_lit * micro_cavity;
-    let metal_core = albedo * metallic * (0.16 + 0.38 * relief_lit) * sector_lit * mix(0.86, 1.0, nm_z);
-    let ibl_spec_cap = select(1.0, mix(0.44, 1.0, metallic), installed_albedo_mode);
-    let ibl_spec = env_refl * fresnel * env_lit_scale * mix(0.45, 1.15, metallic) * (0.35 + 0.65 * gloss) * ibl_spec_cap;
+    let metal_core = albedo * metallic * (0.16 + 0.38 * relief_lit) * sector_lit * mix(0.84, 1.0, nm_z);
+    let ibl_spec_cap = select(1.0, mix(0.42, 1.0, metallic), installed_albedo_mode);
+    let ibl_spec = env_refl * fresnel * env_lit_scale * mix(0.45, 1.15, metallic) * (0.35 + 0.65 * gloss) * ibl_spec_cap * spec_cavity;
 
     // Organic Beer-Lambert Subsurface Scattering (`material.water.w` = strength, `xyz` = optional custom tint).
-    // When `sss_custom` is zero, derives a physical per-texel transmission tint directly from `albedo`
-    // (so deep purple fruit glows ruby-magenta along edges while green leaves glow translucent chartreuse,
-    // and Globox's blue lizard skin / yellow belly glow with warm translucent amphibian subsurface light!).
-    // Suppress SSS on mirror-glossy eye corneas (`roughness < 0.14`) and attenuate gently on thick matte
-    // woven hoodie/robe fabric (`roughness > 0.78`) in installed-albedo mode so skin & flesh pop naturally.
+    // Combines sun wrap + back-lit transmission + dynamic point-light wrap so standing near
+    // torches, glowing Lums, or blasts warmly illuminates Rayman, Globox, Murfy, Teensies, Fairies & Knaaren!
     var sss_contrib = vec3<f32>(0.0);
     let sss_strength = clamp(material.water.w, 0.0, 1.5);
     if (sss_strength > 0.001) {
         let sss_custom = material.water.xyz;
         let auto_tint_raw = pow(max(albedo, vec3<f32>(0.015)), vec3<f32>(0.56)) * vec3<f32>(1.24, 1.10, 0.96);
-        // In installed-albedo hero mode, keep Beer-Lambert transmission rich and chromatic on
-        // amphibian blue skin / peach flesh / noses while attenuating near-white areas (such as
-        // Globox's cream belly) so SSS never overshoots into an artificial HDR bloom halo.
         let alb_luma = dot(albedo, vec3<f32>(0.299, 0.587, 0.114));
-        let hero_sss_tint = mix(auto_tint_raw, albedo * vec3<f32>(1.04, 0.96, 0.86), 0.35)
+        let hero_sss_tint = mix(auto_tint_raw, albedo * vec3<f32>(1.06, 0.96, 0.84), 0.34)
             * (1.0 - 0.58 * smoothstep(0.62, 0.94, alb_luma));
         let auto_tint = select(auto_tint_raw, hero_sss_tint, installed_albedo_mode);
         let sss_tint = select(auto_tint, sss_custom, dot(sss_custom, sss_custom) > 0.001);
-        let wrap = 0.50 * min(sss_strength, 1.0);
+        let wrap = 0.52 * min(sss_strength, 1.0);
         let ndl_wrap = clamp((dot(n, key_dir) + wrap) / (1.0 + wrap), 0.0, 1.0);
         let terminator_band = max(ndl_wrap - ndl_key, 0.0);
         let back_key = pow(clamp(dot(view, -key_dir + n * 0.44), 0.0, 1.0), 3.0) * (0.55 + 0.45 * world_sh);
         let back_fill = pow(clamp(dot(view, -fill_dir + n * 0.38), 0.0, 1.0), 2.6) * 0.32;
         let edge_scatter = pow(om, 2.25) * (0.28 + 0.72 * ndl_wrap);
+        let dyn_wrap = dot(dl.diffuse + tdl.diffuse, vec3<f32>(0.333)) * (0.34 + 0.46 * om);
         let eye_gate = smoothstep(0.10, 0.22, roughness);
-        let cloth_gate = select(1.0, 1.0 - 0.82 * smoothstep(0.74, 0.86, roughness), installed_albedo_mode);
-        let sss_amount = (terminator_band * 0.78 + back_key * 0.95 + back_fill + edge_scatter * 0.48)
+        let cloth_gate = select(1.0, 1.0 - 0.85 * smoothstep(0.74, 0.86, roughness), installed_albedo_mode);
+        let sss_amount = (terminator_band * 0.82 + back_key * 0.95 + back_fill + edge_scatter * 0.48 + dyn_wrap)
             * sss_strength
             * (1.0 - metallic)
             * eye_gate
@@ -2012,40 +2008,65 @@ fn shade_pbr_character(
         sss_contrib = sss_tint * sector_lit * sss_amount;
     }
 
-    // Physical Fabric / Burlap / Velvet Microfiber Sheen (Charlie-like grazing fuzz) on
-    // high-roughness non-metallic woven cloth (`roughness > 0.72`, `metallic < 0.14`) so
-    // Hoodlum sackcloth cloaks, velvet robes, and hoodies read as genuine woven textiles.
-    var cloth_sheen = vec3<f32>(0.0);
-    if (installed_albedo_mode) {
-        let cloth_w = (1.0 - smoothstep(0.06, 0.18, metallic)) * smoothstep(0.72, 0.86, eff_rough);
-        let sheen_col = mix(albedo * 1.26 + vec3<f32>(0.045), sky_base, 0.26);
-        let sheen_lobe = pow(om, 2.75) * (0.28 + 0.72 * ndl_key * world_sh) * (0.34 * cloth_w);
-        cloth_sheen = sheen_col * sector_lit * sheen_lobe;
-    }
-
-    // Multi-lobe key + view-fill specular highlights (crisp on chrome & clearcoat orange/glass,
-    // physically attenuated on matte dielectrics like timber, cork, and straw wicker).
+    // Physical Fabric / Burlap / Velvet Microfiber Sheen (Estevez-Kulla Charlie NDF + grazing fuzz)
+    // on high-roughness non-metallic woven cloth (`roughness > 0.72`, `metallic < 0.14`) so
+    // Hoodlum sackcloth cloaks, velvet robes, witch dresses, and Rayman's hoodie read as real textiles.
     let h_key = normalize(key_dir + view);
     let h_fill = normalize(fill_dir + view);
+    var cloth_sheen = vec3<f32>(0.0);
+    if (installed_albedo_mode) {
+        let cloth_w = (1.0 - smoothstep(0.06, 0.16, metallic)) * smoothstep(0.72, 0.86, eff_rough);
+        if (cloth_w > 0.005) {
+            let ndh_c = clamp(dot(n, h_key), 0.0, 1.0);
+            let sin2_h = max(1.0 - ndh_c * ndh_c, 0.0);
+            let inv_r = 1.0 / max(eff_rough * 0.72, 0.35);
+            let charlie = (2.0 + inv_r) * pow(sin2_h, inv_r * 0.5) * 0.062;
+            let sheen_col = mix(albedo * 1.28 + vec3<f32>(0.05), sky_base, 0.24);
+            let graze_fuzz = pow(om, 2.60) * (0.28 + 0.72 * ndl_key * world_sh) * 0.30;
+            let charlie_key = charlie * (0.35 + 0.65 * ndl_key) * world_sh * 0.32;
+            cloth_sheen = sheen_col * sector_lit * ((graze_fuzz + charlie_key) * cloth_w);
+        }
+    }
+
+    // Multi-lobe key + view-fill specular highlights + subtle anisotropic brushed-metal/hair sheen
+    // + wet cornea twin catchlights on mirror eyes + delicate pearlescent chitin iridescence!
     let spec_exp = mix(18.0, 240.0, gloss * gloss);
     let spec_scale = mix(mix(0.06, 1.0, smoothstep(0.15, 0.72, gloss)), 1.0, metallic);
-    // Keep dielectric specular physically restrained on installed-albedo organic heroes so
-    // lizard scales, skin, leather, and cloth never turn slimy/plastic while metallic chrome
-    // eyelets & hammered gold trim keep full crisp conductor specular!
-    let hero_spec_cap = select(1.0, mix(0.30, 1.0, metallic), installed_albedo_mode);
+    let hero_spec_cap = select(1.0, mix(0.28, 1.0, metallic), installed_albedo_mode);
     let spec_key = pow(max(dot(n, h_key), 0.0), spec_exp) * (0.55 + 1.55 * gloss) * spec_scale * hero_spec_cap * world_sh;
     let spec_fill = pow(max(dot(n, h_fill), 0.0), spec_exp * 0.65) * (0.32 + 0.85 * gloss) * spec_scale * hero_spec_cap;
-    // Reserve dielectric clearcoat on installed-albedo heroes strictly for mirror-glossy eyes/gems
-    // (`eff_rough < 0.16`), eliminating any wet/slimy varnish layer across organic skin & scales.
-    let coat_scale = select(0.65, 0.50 * smoothstep(0.18, 0.10, eff_rough), installed_albedo_mode);
-    let clearcoat = (1.0 - metallic) * pow(max(dot(n, h_key), 0.0), 96.0) * (coat_scale * gloss * gloss) * spec_scale * world_sh;
+
+    // Subtle anisotropic tangent-stretched glint on brushed conductors & combed silky hair.
+    var aniso_spec = 0.0;
+    if (installed_albedo_mode && uv_valid > 0.5) {
+        let aniso_w = max(smoothstep(0.45, 0.78, metallic), (1.0 - smoothstep(0.04, 0.12, metallic)) * smoothstep(0.32, 0.42, eff_rough) * (1.0 - smoothstep(0.50, 0.60, eff_rough)) * 0.38);
+        let ht = dot(h_key, t_uv);
+        let ndh_a = max(dot(n, h_key), 0.0);
+        aniso_spec = exp(-ht * ht * 7.5) * pow(ndh_a, 16.0) * (0.28 * aniso_w * world_sh);
+    }
+
+    // Wet eye cornea clearcoat + crisp twin catchlights strictly on mirror-smooth eyes (`eff_rough < 0.13`).
+    let coat_scale = select(0.65, 0.55 * smoothstep(0.16, 0.09, eff_rough), installed_albedo_mode);
+    let eye_wet = select(0.0, smoothstep(0.12, 0.07, eff_rough) * (1.0 - smoothstep(0.02, 0.08, metallic)), installed_albedo_mode);
+    let eye_catchlight = (pow(max(dot(n, h_key), 0.0), 360.0) * 0.72 * world_sh + pow(max(dot(n, h_fill), 0.0), 220.0) * 0.36) * eye_wet;
+    let clearcoat = (1.0 - metallic) * pow(max(dot(n, h_key), 0.0), 96.0) * (coat_scale * gloss * gloss) * spec_scale * world_sh + eye_catchlight;
+
     let spec_tint = mix(vec3<f32>(1.0, 0.99, 0.97), mix(albedo, vec3<f32>(1.0), 0.50), metallic);
-    let direct_spec = (spec_tint * (spec_key + spec_fill) + vec3<f32>(clearcoat)) * spec_aa
-        + dl.specular * (0.65 + 0.85 * gloss) * spec_scale * hero_spec_cap * mix(vec3<f32>(1.0), albedo, metallic * 0.6);
+    var direct_spec = (spec_tint * (spec_key + spec_fill + aniso_spec) + vec3<f32>(clearcoat)) * spec_aa * spec_cavity
+        + dl.specular * (0.65 + 0.85 * gloss) * spec_scale * hero_spec_cap * spec_cavity * mix(vec3<f32>(1.0), albedo, metallic * 0.6);
+
+    // Subtle pearlescent thin-film iridescence on organic chitin shells, fish scales & ice crystals
+    // (`installed_albedo_mode`, `metallic` tagged in `0.05..0.15`, `eff_rough < 0.50`).
+    if (installed_albedo_mode && metallic > 0.045 && metallic < 0.16 && eff_rough < 0.50) {
+        let chitin_w = smoothstep(0.045, 0.075, metallic) * (1.0 - smoothstep(0.11, 0.16, metallic)) * (1.0 - smoothstep(0.36, 0.50, eff_rough));
+        let opd = 410.0 + 235.0 * ndv + 75.0 * sin(in.uv0.x * 16.0 + in.uv0.y * 12.0);
+        let irid = bubble_irid_refl(opd);
+        direct_spec += irid * sector_lit * (pow(om, 1.85) * 0.34 * chitin_w * spec_cavity);
+    }
 
     // Subtle grazing sky rim scaled by gloss so matte skin/timber stays organic while metal pops.
-    let rim_cap = select(1.0, mix(0.45, 1.0, metallic), installed_albedo_mode);
-    let rim = max(sky_base, vec3<f32>(0.30, 0.40, 0.58)) * (pow(om, 3.0) * (0.08 + 0.30 * gloss) * rim_cap);
+    let rim_cap = select(1.0, mix(0.42, 1.0, metallic), installed_albedo_mode);
+    let rim = max(sky_base, vec3<f32>(0.30, 0.40, 0.58)) * (pow(om, 3.0) * (0.08 + 0.28 * gloss) * rim_cap);
 
     // Underwater caustics when flying near/under water.
     var caustics = vec3<f32>(0.0);

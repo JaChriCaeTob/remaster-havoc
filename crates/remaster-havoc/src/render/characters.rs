@@ -659,7 +659,7 @@ impl CharacterSceneData {
             let total_tris: usize = mesh.parts.iter().map(|p| p.triangles.len()).sum();
             let eligible_tess = mesh.look_at == 0
                 && mesh.vertices.len() >= 8
-                && (is_rayman_mesh || (12..=4500).contains(&total_tris));
+                && (is_rayman_mesh || (12..=8000).contains(&total_tris));
             let mut parts = Vec::new();
             for part in &mesh.parts {
                 let material = part.material.and_then(|p| characters.materials.get(&p));
@@ -753,15 +753,25 @@ impl CharacterSceneData {
                     && !is_rune_shield
                     && mat_data.insect_wing().is_none();
                 let is_liquid_glass = mat_data.liquid_glass().is_some();
+                let first_tex_path = mat_data
+                    .layers
+                    .first()
+                    .and_then(|l| scene.textures.get(l.texture))
+                    .map(|t| t.path.as_str())
+                    .unwrap_or("");
+                let is_shadow_lod = first_tex_path.contains("shadowlod");
+                let part_blend = super::level::blend_of(mat_data, &scene.textures, true);
                 let smoothable = eligible_tess
+                    && !is_shadow_lod
                     && !mat_data.additive
                     && !mat_data.weighted
                     && !mat_data.reflective()
                     && mat_data.bubble().is_none()
+                    && mat_data.insect_wing().is_none()
                     && !is_rune_shield
                     && !is_liquid_glass
-                    && super::level::blend_of(mat_data, &scene.textures, true) == super::Blend::Opaque
-                    && !part.triangles.is_empty();
+                    && matches!(part_blend, super::Blend::Opaque | super::Blend::Cutout)
+                    && part.triangles.len() > 6;
                 parts.push(MeshPart { material: index, modern_material: None, diffuse, ambient, unlit_additive, corners, smoothable, is_liquid_glass, is_rune_shield });
             }
             let (bones, weights) = match &mesh.deform {
@@ -990,6 +1000,11 @@ impl CharacterSceneData {
                     .and_then(|l| scene.textures.get(l.texture))
                     .map(|t| t.path.clone())
                     .unwrap_or_default();
+                let second_tex = first_mat
+                    .and_then(|m| m.layers.get(1))
+                    .and_then(|l| scene.textures.get(l.texture))
+                    .map(|t| t.path.clone())
+                    .unwrap_or_default();
                 match first_tex.as_str() {
                     "charact/plum_01.gf" => {
                         return super::plum::try_build_plum_rework(mesh, &bones, scene);
@@ -1015,6 +1030,41 @@ impl CharacterSceneData {
                     "charact/teensy_cour.gf" => {
                         return super::teensie_crown::try_build_teensie_crown_rework(mesh, &bones, scene);
                     }
+                    // High-fidelity Blender-sculpted Boss Inorganic Props Pack
+                    "charact/razoff_gun.gf" => {
+                        return super::boss_props::try_build_razoff_rifle_rework(mesh, &bones, scene);
+                    }
+                    "charact/beg_clothing.gf" => {
+                        return super::boss_props::try_build_begoniax_fork_rework(mesh, &bones, scene);
+                    }
+                    "charact/beg_cauldronheadmember.gf" => {
+                        return super::boss_props::try_build_begoniax_cauldron_rework(mesh, &bones, scene);
+                    }
+                    "charact/ref_sceptre.gf" | "charact/sceptreshine.gf" => {
+                        return super::boss_props::try_build_reflux_sceptre_rework(mesh, &bones, scene);
+                    }
+                    // High-fidelity Blender-sculpted Enemy & World Inorganic Gear Pack
+                    "charact/bouclius_shield.gf" => {
+                        return super::enemy_gear::try_build_bouclius_shield_rework(mesh, &bones, scene);
+                    }
+                    "sfx/reflet_chrome01.gf" if second_tex == "charact/caggarde_ball_mul.gf" => {
+                        return super::enemy_gear::try_build_spinneroo_kettlebell_rework(mesh, &bones, scene);
+                    }
+                    "charact/echasses.gf" => {
+                        return super::enemy_gear::try_build_hoodboom_stilts_rework(mesh, &verts, &weights, &bones, scene);
+                    }
+                    "charact/gong.gf" => {
+                        return super::enemy_gear::try_build_knaaren_gong_rework(mesh, &bones, scene);
+                    }
+                    "charact/twood_stick.gf" => {
+                        return super::enemy_gear::try_build_teensie_staff_rework(mesh, &bones, scene);
+                    }
+                    "charact/gum_crown.gf" => {
+                        return super::enemy_gear::try_build_gumsi_crown_rework(mesh, &bones, scene);
+                    }
+                    "charact/sceptre.gf" => {
+                        return super::enemy_gear::try_build_gumsi_sceptre_rework(mesh, &bones, scene);
+                    }
                     _ => {}
                 }
                 None
@@ -1025,123 +1075,182 @@ impl CharacterSceneData {
                 }
                 ReworkMorphStencil::build(&verts, &weights, &rw.vertices, &rw.weights)
             });
-            // Hero character in-place hi-poly Loop subdivision + MaterialCraft PBR/normal/SSS
-            // upgrade (`Rayman`, `Globox`, `Teensies`): preserves the user's installed original
-            // mesh topology, bones, all morph targets, and all runtime powerup skin swaps!
+            // Unified in-place morph-preserving Loop Subdivision + PBR/Enhanced-Texture
+            // upgrade for ALL characters, companions, Teensies, Hoodlums, creatures & bosses:
+            // preserves 100% of the user's installed original skeleton, animations, facial morph
+            // targets, and runtime skin swaps while smoothing low-poly facets and upgrading materials!
+            let mut vertex_detail: Option<Vec<f32>> = None;
             let refined = if rework.is_none() && modern_mesh.is_none() && mesh.look_at == 0 && !parts.is_empty() {
                 let mut mat_overrides = Vec::with_capacity(parts.len());
-                let mut part_is_hero = Vec::with_capacity(parts.len());
-                let mut any_hero = false;
+                let mut part_is_upgraded = Vec::with_capacity(parts.len());
+                let mut part_smoothable = Vec::with_capacity(parts.len());
+                let mut part_profiles = Vec::with_capacity(parts.len());
+                let mut part_use_uv1 = Vec::with_capacity(parts.len());
+                let mut any_upgraded = false;
                 let mut detail_scale_fn: Option<fn(Vec3) -> f32> = None;
-                for part in &parts {
-                    let tex_path = scene
-                        .materials
-                        .get(part.material)
+
+                for part in &mut parts {
+                    let mat_ref = scene.materials.get(part.material);
+                    let tex0_path = mat_ref
                         .and_then(|m| m.layers.first())
                         .and_then(|l| scene.textures.get(l.texture))
-                        .map(|t| t.path.as_str())
-                        .unwrap_or("");
-                    if let Some(spec) = super::hero_pbr::hero_pbr_spec_for_texture(tex_path) {
+                        .map(|t| t.path.clone())
+                        .unwrap_or_default();
+                    let is_shadow_lod = tex0_path.contains("shadowlod");
+
+                    if let Some(spec) = super::hero_pbr::hero_pbr_spec_for_texture(&tex0_path) {
                         let upgraded_mat = super::hero_pbr::register_hero_pbr_material(part.material, &spec, scene);
+                        part.modern_material = Some(upgraded_mat);
                         mat_overrides.push(upgraded_mat);
-                        part_is_hero.push(true);
-                        any_hero = true;
+                        part_is_upgraded.push(true);
+                        part_smoothable.push(part.smoothable);
+                        part_profiles.push(super::hero_subdiv::SubdivProfile::Organic);
+                        part_use_uv1.push(false);
+                        any_upgraded = true;
                         if detail_scale_fn.is_none() {
                             detail_scale_fn = spec.vertex_detail_scale;
                         }
+                    } else if let Some((_, is_chrome_overlay, target_tex)) =
+                        mat_ref.and_then(|m| super::char_pbr::char_pbr_target_layer(m, &scene.textures))
+                    {
+                        let target_owned = target_tex.to_owned();
+                        if let Some(spec) = super::char_pbr::char_pbr_spec_for_texture(&target_owned) {
+                            if let Some(up_mat) = super::char_pbr::register_char_pbr_material(part.material, &spec, scene) {
+                                part.modern_material = Some(up_mat);
+                                mat_overrides.push(up_mat);
+                                part_is_upgraded.push(true);
+                                part_smoothable.push(part.smoothable);
+                                part_profiles.push(super::char_pbr::subdiv_profile_for_texture(&target_owned));
+                                part_use_uv1.push(is_chrome_overlay);
+                                any_upgraded = true;
+                                if detail_scale_fn.is_none() {
+                                    detail_scale_fn = spec.vertex_detail_scale;
+                                }
+                            } else {
+                                mat_overrides.push(part.material);
+                                part_is_upgraded.push(false);
+                                part_smoothable.push(false);
+                                part_profiles.push(super::hero_subdiv::SubdivProfile::Organic);
+                                part_use_uv1.push(false);
+                            }
+                        } else {
+                            mat_overrides.push(part.material);
+                            part_is_upgraded.push(false);
+                            part_smoothable.push(false);
+                            part_profiles.push(super::hero_subdiv::SubdivProfile::Organic);
+                            part_use_uv1.push(false);
+                        }
+                    } else if !is_shadow_lod
+                        && eligible_tess
+                        && part.corners.len() / 3 >= 24
+                        && matches!(
+                            tex0_path.as_str(),
+                            "charact/evilshadow.gf"
+                                | "charact/iceglob.gf"
+                                | "charact/fairylum.gf"
+                                | "charact/luisanes.gf"
+                                | "charact/sceptreshine.gf"
+                                | "charact/skate_guard02.gf"
+                        )
+                    {
+                        // Smooth 3D additive spectral/crystal character meshes (Knaaren Shadow Spirit,
+                        // Ice-Block Globox, Fairy Lum, Luisane, Reflux Sceptre Shine) while preserving
+                        // their authentic CPA additive/translucent material!
+                        mat_overrides.push(part.material);
+                        part_is_upgraded.push(true);
+                        part_smoothable.push(true);
+                        part_profiles.push(super::char_pbr::subdiv_profile_for_texture(&tex0_path));
+                        part_use_uv1.push(false);
+                        any_upgraded = true;
                     } else {
                         mat_overrides.push(part.material);
-                        part_is_hero.push(false);
+                        part_is_upgraded.push(false);
+                        part_smoothable.push(false);
+                        part_profiles.push(super::hero_subdiv::SubdivProfile::Organic);
+                        part_use_uv1.push(false);
                     }
                 }
-                if any_hero {
+
+                if let Some(f) = detail_scale_fn {
+                    vertex_detail = Some(verts.iter().map(|&p| f(p).clamp(0.0, 1.0)).collect());
+                }
+
+                if any_upgraded {
                     let inputs: Vec<super::hero_subdiv::HeroSubdivPartInput<'_>> = parts
                         .iter()
-                        .map(|p| super::hero_subdiv::HeroSubdivPartInput {
+                        .enumerate()
+                        .map(|(pi, p)| super::hero_subdiv::HeroSubdivPartInput {
                             material: p.material,
                             diffuse: p.diffuse,
                             ambient: p.ambient,
                             unlit_additive: p.unlit_additive,
                             corners: &p.corners,
-                            smoothable: p.smoothable,
+                            smoothable: part_smoothable[pi],
                             is_liquid_glass: p.is_liquid_glass,
                             is_rune_shield: p.is_rune_shield,
+                            profile: part_profiles[pi],
+                            use_uv1_as_uv0: part_use_uv1[pi],
                         })
                         .collect();
                     let base_smooth_tris: usize = inputs
                         .iter()
                         .enumerate()
-                        .filter(|&(i, p)| p.smoothable && part_is_hero[i])
+                        .filter(|&(i, p)| p.smoothable && part_is_upgraded[i])
                         .map(|(_, p)| p.corners.len() / 3)
                         .sum();
-                    // Compact hero meshes (e.g. Rayman's detached gloves/fists & shoes <= 260 base tris)
-                    // receive 2 Loop iterations (16× C² smooth triangles) directly via GPU compute skinning
-                    // with NO redundant 4× PN pass on top (avoids 64× triangle explosion & shadow bloat).
-                    // Larger hero meshes (> 260 base tris) receive 1 Loop iteration (4×) + GPU PN up close (16×).
-                    let loop_iters = if base_smooth_tris <= 260 { 2 } else { 1 };
+                    let any_hard_surface = inputs
+                        .iter()
+                        .enumerate()
+                        .any(|(i, p)| p.smoothable && part_is_upgraded[i] && p.profile == super::hero_subdiv::SubdivProfile::HardSurface);
+                    // Compact low-poly meshes (<= 380 organic or <= 240 hard-surface base tris:
+                    // Rayman fists, Bégoniax cauldron+head, Heckler helmet, Hoodstyler, Piranha,
+                    // Muddibog, Bat, Mouse, Razoff hat/gun, Gumsi crown/sceptre, Snowball, etc.)
+                    // receive 2 Loop iterations (16× C² smooth triangles, 100% GPU compute skinned!).
+                    // Medium/large characters receive 1 Loop iteration (4× C² triangles, with
+                    // optional close-up PN on purely organic medium characters <= 3,400 subdiv tris).
+                    let loop_iters = if verts.len() >= 12
+                        && base_smooth_tris >= 24
+                        && ((!any_hard_surface && base_smooth_tris <= 380) || (any_hard_surface && base_smooth_tris <= 240))
+                    {
+                        2
+                    } else {
+                        1
+                    };
                     super::hero_subdiv::subdivide_hero_mesh_iters(
                         &verts,
                         &weights,
                         &inputs,
                         &mat_overrides,
-                        &part_is_hero,
+                        &part_is_upgraded,
                         detail_scale_fn,
                         loop_iters,
                     )
-                        .map(|mut inner| {
-                            if loop_iters >= 2 {
-                                inner.can_tessellate = false;
-                            }
-                            let rf_parts: Vec<MeshPart> = std::mem::take(&mut inner.parts)
-                                .into_iter()
-                                .map(|sp| MeshPart {
-                                    material: sp.material,
-                                    modern_material: None,
-                                    diffuse: sp.diffuse,
-                                    ambient: sp.ambient,
-                                    unlit_additive: sp.unlit_additive,
-                                    corners: sp.corners,
-                                    smoothable: sp.smoothable,
-                                    is_liquid_glass: sp.is_liquid_glass,
-                                    is_rune_shield: sp.is_rune_shield,
-                                })
-                                .collect();
-                            RefinedCharacterMesh { inner, parts: rf_parts }
-                        })
+                    .map(|mut inner| {
+                        if loop_iters >= 2 {
+                            inner.can_tessellate = false;
+                        }
+                        let rf_parts: Vec<MeshPart> = std::mem::take(&mut inner.parts)
+                            .into_iter()
+                            .map(|sp| MeshPart {
+                                material: sp.material,
+                                modern_material: None,
+                                diffuse: sp.diffuse,
+                                ambient: sp.ambient,
+                                unlit_additive: sp.unlit_additive,
+                                corners: sp.corners,
+                                smoothable: sp.smoothable,
+                                is_liquid_glass: sp.is_liquid_glass,
+                                is_rune_shield: sp.is_rune_shield,
+                            })
+                            .collect();
+                        RefinedCharacterMesh { inner, parts: rf_parts }
+                    })
                 } else {
                     None
                 }
             } else {
                 None
             };
-            // Original-geometry Character & Enemy PBR Material + Enhanced Albedo upgrade:
-            // preserves 100% of original 2003 vertices, bones, morphs, and Classic materials,
-            // while attaching crisp 512×512 enhanced textures, procedural PBR/normals, cloth
-            // sheen, metal patina, skin SSS, glowing eyes, and optional roughness-masked fur!
-            let mut vertex_detail: Option<Vec<f32>> = None;
-            if rework.is_none() && refined.is_none() && modern_mesh.is_none() && mesh.look_at == 0 && !parts.is_empty() {
-                let mut detail_scale_fn: Option<fn(Vec3) -> f32> = None;
-                for part in &mut parts {
-                    let tex_path = scene
-                        .materials
-                        .get(part.material)
-                        .and_then(|m| m.layers.first())
-                        .and_then(|l| scene.textures.get(l.texture))
-                        .map(|t| t.path.clone())
-                        .unwrap_or_default();
-                    if let Some(spec) = super::char_pbr::char_pbr_spec_for_texture(&tex_path) {
-                        if let Some(up_mat) = super::char_pbr::register_char_pbr_material(part.material, &spec, scene) {
-                            part.modern_material = Some(up_mat);
-                            if detail_scale_fn.is_none() {
-                                detail_scale_fn = spec.vertex_detail_scale;
-                            }
-                        }
-                    }
-                }
-                if let Some(f) = detail_scale_fn {
-                    vertex_detail = Some(verts.iter().map(|&p| f(p).clamp(0.0, 1.0)).collect());
-                }
-            }
             meshes.insert(
                 *at,
                 CharacterMesh {
@@ -1799,7 +1908,7 @@ impl CharacterSceneData {
                 }
             }
             let char_dist = char_dist_sq.sqrt();
-            let rework_lod_dist = (cull_r * 7.5).clamp(58.0, 140.0);
+            let rework_lod_dist = (cull_r * 7.5).clamp(64.0, 160.0);
             let use_rework_lod = modern && updated_models && char_dist < rework_lod_dist;
             let can_cache = pose_cache.is_some()
                 && self.model_cacheable.get(model_idx).copied().unwrap_or(false)
@@ -1952,7 +2061,7 @@ impl CharacterSceneData {
                     }
                 }
                 let use_rework = use_rework_lod.then_some(()).and_then(|()| mesh.rework.as_ref());
-                let use_refined = (use_rework.is_none() && modern && updated_models && char_dist < 58.0)
+                let use_refined = (use_rework.is_none() && use_rework_lod)
                     .then_some(())
                     .and_then(|()| mesh.refined.as_ref());
                 // Use high-poly procedural gem/bubble meshes within 58u (compact base mesh beyond).
@@ -2118,6 +2227,12 @@ impl CharacterSceneData {
                             let (bone_count, skin_flags) = if !is_skinned || active_weights_empty {
                                 batch.bones.push(GpuSkinBone::from_affine(aff, None));
                                 (1u32, 0u32)
+                            } else if use_refined.is_some() {
+                                batch.bones.reserve(scratch.skin.len());
+                                for &m in &scratch.skin {
+                                    batch.bones.push(GpuSkinBone::from_affine(m, affine_to_dual_quat(m)));
+                                }
+                                (scratch.skin.len() as u32, SKIN_FLAG_IS_SKINNED | SKIN_FLAG_USE_DQS)
                             } else {
                                 batch.bones.reserve(scratch.skin.len());
                                 for &m in &scratch.skin {
@@ -2257,9 +2372,9 @@ impl CharacterSceneData {
                     }
                 } else {
                     let skin_max = scratch.skin.len() - 1;
-                    // Volume-preserving Dual-Quaternion Skinning for multi-bone sculpted `use_rework`
-                    // meshes (prevents candy-wrapper shoulder/armpit/elbow pinch during deep folds!).
-                    let use_dqs = use_rework.is_some();
+                    // Volume-preserving Dual-Quaternion Skinning for sculpted & Loop-subdivided
+                    // multi-bone meshes (prevents candy-wrapper shoulder/armpit/elbow/knee pinch!).
+                    let use_dqs = use_rework.is_some() || use_refined.is_some();
                     if use_dqs {
                         scratch.skin_dq.clear();
                         scratch.skin_dq.reserve(scratch.skin.len());

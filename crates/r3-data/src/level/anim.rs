@@ -346,6 +346,33 @@ impl AnimBank {
         self.quaternions.get(of.quaternion as usize).copied()
     }
 
+    /// Whether `old_a3d` (at `old_frame`) and `new_a3d` (at `new_frame`) have
+    /// compatible channel counts and channel hierarchies for `ChangeActionSmooth`
+    /// morph blending, matching `Rayman3.exe` `0x458920..0x4589bb`.
+    ///
+    /// Blending across incompatible rigs (such as `Wood_50` Master Kaag's
+    /// 35-channel walking state `state12` with parented feet `ch5 -> ch1`,
+    /// `ch6 -> ch2` into 7-channel slumped `state8` with unparented feet
+    /// `ch5 -> None`, `ch6 -> None`) mixes parent-local offsets into unparented
+    /// world channels, sinking the feet into the floor and gliding the rig.
+    pub fn can_smooth_blend(&self, old_a3d: usize, old_frame: f32, new_a3d: usize, new_frame: f32) -> bool {
+        let (Ok(old), Ok(new)) = (self.at(old_a3d, old_frame), self.at(new_a3d, new_frame)) else {
+            return false;
+        };
+        if old.a.num_channels != new.a.num_channels || new.a.num_channels < 2 {
+            return false;
+        }
+        let old_h = self.hierarchies.get(
+            old.of.start_hierarchies as usize
+                ..old.of.start_hierarchies as usize + old.of.num_hierarchies as usize,
+        );
+        let new_h = self.hierarchies.get(
+            new.of.start_hierarchies as usize
+                ..new.of.start_hierarchies as usize + new.of.num_hierarchies as usize,
+        );
+        old_h.is_some() && old_h == new_h
+    }
+
     /// The channels of animation `a3d` at `frame` (wrapped to its length);
     /// between whole frames the keyframes blend smoothly.
     pub fn pose(&self, a3d: usize, frame: f32) -> Result<Pose> {
@@ -418,8 +445,22 @@ impl AnimBank {
             }
             if let Some((o, frame, weight)) = from.filter(|f| f.2 < 1.0) {
                 let old = self.at(o, frame)?;
+                let old_h = self
+                    .hierarchies
+                    .get(old.of.start_hierarchies as usize..old.of.start_hierarchies as usize + old.of.num_hierarchies as usize)
+                    .unwrap_or(&[]);
+                let new_h = self
+                    .hierarchies
+                    .get(of.start_hierarchies as usize..of.start_hierarchies as usize + of.num_hierarchies as usize)
+                    .unwrap_or(&[]);
+                let parent_of = |hs: &[(i16, i16)], child_id: i16| {
+                    hs.iter().rfind(|&&(c, _)| c == child_id).map(|&(_, p)| p)
+                };
                 for i in 0..old.a.num_channels as usize {
                     let (id, local, _) = self.channel(&old, i)?;
+                    if parent_of(old_h, id) != parent_of(new_h, id) {
+                        continue;
+                    }
                     for (j, c) in pose_out.channels.iter().enumerate() {
                         if c.id == id {
                             scratch.locals[j] = local.blend(&scratch.locals[j], weight.max(0.0));

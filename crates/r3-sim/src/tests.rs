@@ -4111,5 +4111,157 @@ fn wood_10_plum_locks_onto_stake_and_throws_without_corkscrew() {
     );
 }
 
+#[test]
+fn wood_10_first_person_toggle_never_spawns_stray_10025_flame() {
+    let Some(dir) = std::env::var_os("R3_DATA")
+        .map(std::path::PathBuf::from)
+        .or_else(r3_data::install::guess)
+        .and_then(|d| r3_data::install::data_dir(&d))
+    else {
+        return;
+    };
+    let level = r3_data::level::Level::load(&dir, "Wood_10").unwrap();
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let mut w = World::new(&level, ai, &chars);
+    for _ in 0..30 {
+        w.step(1.0 / 60.0);
+    }
+    // Enter first-person look mode for 30 ticks (triggers `YLT_RaymanModel`
+    // `macro@fix:0x1115ac` -> `macro@fix:0x111504` -> `LaunchAGO(10025, ..., -1f)` every tick).
+    w.camera.mode = 1;
+    for _ in 0..30 {
+        w.step(1.0 / 60.0);
+    }
+    assert!(
+        w.effects.particles.iter().all(|p| p.kind != 10025),
+        "first-person mode must not spawn stray 10025 teardrop flames"
+    );
+    // Switch back to third-person: still zero 10025 flames!
+    w.camera.mode = 0;
+    for _ in 0..10 {
+        w.step(1.0 / 60.0);
+    }
+    assert!(
+        w.effects.particles.iter().all(|p| p.kind != 10025),
+        "exiting first-person mode must leave zero stray 10025 flames beside Rayman's hand"
+    );
+}
+
+#[test]
+fn wood_50_master_kaag_ending_rejects_incompatible_smooth_blend_and_keeps_feet_on_floor() {
+    let Some(dir) = std::env::var_os("R3_DATA")
+        .map(std::path::PathBuf::from)
+        .or_else(r3_data::install::guess)
+        .and_then(|d| r3_data::install::data_dir(&d))
+    else {
+        return;
+    };
+    let level = r3_data::level::Level::load(&dir, "wood_50").unwrap();
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let mut w = World::new(&level, ai, &chars);
+    for _ in 0..450 {
+        w.step(1.0 / 60.0);
+    }
+    let mc_id = w.find("LAU_mMastercagSnipe_I1").expect("Master Kaag");
+    let main_id = w.main_actor.expect("Rayman");
+    let mc_model = w.actors[mc_id].mind.as_ref().unwrap().model;
+    let mc_rule23 = w.ai.model(mc_model).unwrap().rules[23].at;
+    let mc_ch = chars.characters.iter().find(|c| c.node == w.actors[mc_id].node).unwrap();
+    let mc_state12 = mc_ch.states.keys().find(|&&p| mc_ch.states[&p].animation == Some(204)).copied().unwrap();
+    let mc_state8 = mc_ch.states.keys().find(|&&p| mc_ch.states[&p].animation == Some(200)).copied().unwrap();
+    assert!(
+        !chars.banks[mc_ch.bank].can_smooth_blend(204, 0.0, 200, 0.0),
+        "35-channel parented-foot state12 must not smooth-blend into 7-channel unparented state8"
+    );
+    w.actors[mc_id].mind.as_mut().unwrap().rule = Some(mc_rule23);
+    w.actors[mc_id].state = Some(mc_state12);
+    w.actors[mc_id].action_root = Some(mc_state12);
+    let mc_pos = w.actors[mc_id].position();
+    w.actors[main_id].set_position(mc_pos + Vec3::Z * 5.0);
+    w.step(1.0 / 60.0);
+
+    // Signal wave-manager (`Perso_8`) bit 17 (all Hoodlums defeated) to trigger `macro@lvl:0x151e04`.
+    let p8_ptr = w.actors[mc_id].mind.as_ref().unwrap().vars[8].ptr().unwrap();
+    let p8_id = (0..w.actors.len()).find(|&i| {
+        let n = &level.scene.nodes[w.actors[i].node];
+        n.at == p8_ptr || n.data == Some(p8_ptr)
+    }).unwrap();
+    w.actors[p8_id].custom_bits |= 1u64 << 16;
+
+    for tick in 0..60 {
+        w.step(1.0 / 60.0);
+        assert_eq!(w.actors[mc_id].state, Some(mc_state8), "Master Kaag must enter slumped state8 (tick {tick})");
+        assert_eq!(
+            w.actors[mc_id].blend, None,
+            "ChangeActionSmooth(state8, 128) must not create an 8.5s incompatible morph blend"
+        );
+        let f5z = w.channel_transform(mc_id, 5).expect("ch5").w_axis.z;
+        let f6z = w.channel_transform(mc_id, 6).expect("ch6").w_axis.z;
+        assert!(
+            f5z > -1.8 && f6z > -1.8,
+            "Master Kaag feet must stay on the arena floor, never sinking below sand (tick {tick}: f5z={f5z:.2}, f6z={f6z:.2})"
+        );
+    }
+}
+
+#[test]
+fn menu_10_secret_room_and_gem_pickup_trigger_stats_popup() {
+    let Some(dir) = std::env::var_os("R3_DATA")
+        .map(std::path::PathBuf::from)
+        .or_else(r3_data::install::guess)
+        .and_then(|d| r3_data::install::data_dir(&d))
+    else {
+        return;
+    };
+    let level = r3_data::level::Level::load(&dir, "menu_10").unwrap();
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+
+    // 1. Entering the basement secret room (`z < -145` near `FHF_NIK_SECRET`) fires the secret popup.
+    let mut w = World::new(&level, Arc::clone(&ai), &chars);
+    for _ in 0..75 {
+        w.step(1.0 / 60.0);
+    }
+    assert!(
+        w.game_flow.take_stat_updates().iter().all(|e| e.kind != crate::game_flow::StatUpdateKind::Secret),
+        "menu_10 must not spuriously trigger its secret in the main office"
+    );
+    let main_id = w.main_actor.expect("Rayman");
+    let secret_pos = w.find("FHF_NIK_SECRET").map(|a| w.actors[a].position()).unwrap();
+    w.actors[main_id].set_position(secret_pos + Vec3::new(0.0, 2.0, 0.5));
+    w.step(1.0 / 60.0);
+    let updates = w.game_flow.take_stat_updates();
+    assert!(
+        updates.iter().any(|e| e.kind == crate::game_flow::StatUpdateKind::Secret && e.stage_id == "menu_10" && e.stage_found == 1 && e.stage_total == 1),
+        "entering menu_10's secret room must emit Secret (1/1) stat popup (got {updates:?})"
+    );
+
+    // 2. Every secret gem pickup in `menu_10` also maps to `"menu_10_secret"`.
+    for gem in ["FRG_Pickup_Green", "FRG_Pickup_Red_01", "FRG_Pickup_Red_02", "FRG_Pickup_Yellow_01", "FRG_Pickup_Yellow_02"] {
+        assert_eq!(crate::campaign::secret_key_for_trigger("menu_10", gem), Some("menu_10_secret"));
+    }
+}
+
+#[test]
+fn tower_10_progression_breakdoors_do_not_trigger_secret() {
+    let stage = crate::campaign::find_stage("tower_10").expect("tower_10 stage");
+    assert_eq!(stage.2.secrets, 0, "Tower_10 has no optional secret rooms");
+    for actor in [
+        "AHO_mGenSoundJingle_01BreakDoorBegin",
+        "AHO_mGenSoundJingle_02BreakDoorEnd",
+        "PSY_NIK_mSpoBreakDoor_firstdoor",
+        "PSY_NIK_mSpoBreakDoor_ForceEND",
+    ] {
+        assert_eq!(
+            crate::campaign::secret_key_for_trigger("tower_10", actor),
+            None,
+            "Tower_10 mandatory progression door {actor} must NOT trigger a secret"
+        );
+    }
+}
+
+
 
 

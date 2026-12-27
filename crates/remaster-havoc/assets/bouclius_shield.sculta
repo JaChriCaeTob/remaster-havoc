@@ -1,0 +1,147 @@
+# Rayman 3: Remaster Havoc — Grim Keeper's Battle-Scarred Timber Shield (`bouclius_shield`)
+# Performance-baked lean Sculta hard-surface silhouette (~1,450 tris, 1 draw call!):
+#   orig bounds: x[-1.710..+1.728], y[-0.063..+0.339], z[-1.680..+1.695]
+#   CRITICAL ORIENTATION: `-Y` faces OUTWARD toward player/enemy; `+Y` faces INWARD toward arm!
+#   - Lean silhouette geometry: 5 jagged hand-split beveled oak shield planks with real
+#     outer rim axe-bite V-notches, 2 spade-tipped wrought-iron horizontal brace straps,
+#     4 U-folded iron rim reinforcement clips, flanged conical medieval iron umbo with war
+#     spike, and rear oak battens + curved grip handle.
+#   - ALL surface hardware & battle micro-detail (10 square-washer carriage bolts on straps,
+#     8 domed flange rivets & hammer dents on the conical umbo, 8 rim-clip rivets, sword-slash
+#     wood gouges, split-oak grain, iron rust & silver edge scratches) are BAKED into the
+#     1024x1024 MaterialCraft PBR + OpenGL normal atlas (`gear_sculta`)!
+
+smooth(36)
+
+# 1. Five Separate Hand-Split Flat-Beveled Oak Shield Boards (`shield_plank_1..5`)
+def make_plank(x0, x1, zb0, zb1, zt0, zt1, y_off, sd) = (
+    extrude2d(
+        fillet2d([
+            (x0, zb0, 0.028),
+            (x1, zb1, 0.028),
+            (x1, zt1, 0.028),
+            (x0, zt0, 0.028)
+        ], segs=1),
+        y_off,
+        y_off + 0.200,
+        plane="xz"
+    )
+    | bevel("sharp:60", 0.014, segs=1)
+    | deform("noise", amount=0.008, scale=1.9, octaves=2, seed=sd)
+)
+
+# Real outer-rim axe-bite V-notches (sword face gouges baked crisply into Tile C1 normal map!)
+_chop_l = box(0.26, 0.55, 0.24) | rot(0,  36, 0) | move(-1.73, 0.14,  0.46)
+_chop_r = box(0.24, 0.55, 0.22) | rot(0, -32, 0) | move( 1.75, 0.14, -0.32)
+_chop_b = box(0.22, 0.55, 0.22) | rot(0,  42, 0) | move( 0.44, 0.10, -1.66)
+
+shield_plank_1 = (make_plank(-1.70, -1.06, -0.82, -1.36,  0.86,  1.38, 0.070, 11) | cut(_chop_l))
+  | mat("mat_shield_oak", color=(0.34, 0.21, 0.11), metallic=0.02, roughness=0.86)
+  | group("bouclius_shield")
+
+shield_plank_2 = make_plank(-1.02, -0.36, -1.42, -1.64,  1.24,  1.66, 0.022, 17)
+  | mat("mat_shield_oak", color=(0.38, 0.24, 0.12), metallic=0.02, roughness=0.85)
+  | group("bouclius_shield")
+
+shield_plank_3 = make_plank(-0.32,  0.35, -1.67, -1.64,  1.68,  1.64, 0.000, 23)
+  | mat("mat_shield_oak", color=(0.36, 0.23, 0.12), metallic=0.02, roughness=0.86)
+  | group("bouclius_shield")
+
+shield_plank_4 = (make_plank( 0.39,  1.04, -1.65, -1.38,  1.58,  1.20, 0.022, 29) | cut(_chop_b))
+  | mat("mat_shield_oak", color=(0.33, 0.20, 0.11), metallic=0.02, roughness=0.87)
+  | group("bouclius_shield")
+
+shield_plank_5 = (make_plank( 1.08,  1.72, -1.34, -0.78,  1.22,  0.76, 0.070, 37) | cut(_chop_r))
+  | mat("mat_shield_oak", color=(0.37, 0.23, 0.12), metallic=0.02, roughness=0.86)
+  | group("bouclius_shield")
+
+# 2. Two Forged Wrought-Iron Horizontal Brace Straps (10 square-washer bolts BAKED into Tile C3b!)
+def iron_strap(zc, x_span, y_front, sd) = (
+    extrude2d(
+        fillet2d([
+            (-x_span,        zc - 0.082, 0.024),
+            (-x_span + 0.18, zc - 0.136, 0.028),
+            ( x_span - 0.18, zc - 0.136, 0.028),
+            ( x_span,        zc - 0.082, 0.024),
+            ( x_span,        zc + 0.082, 0.024),
+            ( x_span - 0.18, zc + 0.136, 0.028),
+            (-x_span + 0.18, zc + 0.136, 0.028),
+            (-x_span,        zc + 0.082, 0.024)
+        ], segs=1),
+        y_front,
+        y_front + 0.105,
+        plane="xz"
+    )
+    | bevel("sharp:60", 0.016, segs=1)
+    | deform("noise", amount=0.005, scale=4.2, octaves=2, seed=sd)
+    | intent("seated")
+    | mat("mat_shield_iron", color=(0.25, 0.26, 0.28), metallic=0.86, roughness=0.44)
+    | group("bouclius_shield")
+)
+
+shield_strap_top = iron_strap( 0.84, 1.46, -0.045, 41)
+shield_strap_bot = iron_strap(-0.84, 1.46, -0.045, 43)
+
+# 3. Four Sleek U-Folded Forged Wrought-Iron Rim Clips (rivets BAKED!)
+def rim_clip(cx, cz, ang_y, y_base) = (
+    extrude2d(
+        fillet2d([
+            (-0.19, -0.11, 0.018),
+            ( 0.19, -0.11, 0.018),
+            ( 0.19,  0.11, 0.018),
+            (-0.19,  0.11, 0.018)
+        ], segs=1),
+        y_base - 0.032,
+        y_base + 0.232,
+        plane="xz"
+    )
+    | bevel("sharp:60", 0.012, segs=1)
+    | rot(0, ang_y, 0)
+    | move(cx, 0.0, cz)
+    | intent("seated")
+    | mat("mat_shield_iron", color=(0.22, 0.23, 0.25), metallic=0.86, roughness=0.46)
+    | group("bouclius_shield")
+)
+
+shield_clip_l = rim_clip(-1.66, -0.06,  90, 0.070)
+shield_clip_r = rim_clip( 1.68,  0.04, -90, 0.070)
+shield_clip_t = rim_clip( 0.01,  1.62,   0, 0.000)
+shield_clip_b = rim_clip( 0.01, -1.62, 180, 0.000)
+
+# 4. Flanged Conical Medieval Iron Shield Boss (`shield_umbo`, 8 flange rivets BAKED polar 1:1!)
+_umbo_profile = [
+    (0.000,  0.030),
+    (0.660,  0.030),
+    (0.655, -0.042),
+    (0.490, -0.058),
+    (0.455, -0.185),
+    (0.320, -0.315),
+    (0.125, -0.395),
+    (0.095, -0.448),
+    (0.000, -0.502)
+]
+shield_umbo = revolve([ (r, -z) for r, z in _umbo_profile ], segs=18)
+  | rot(90, 0, 0)
+  | deform("noise", amount=0.006, scale=4.8, octaves=2, seed=53)
+  | intent("seated")
+  | mat("mat_shield_steel", color=(0.34, 0.36, 0.39), metallic=0.88, roughness=0.36)
+  | group("bouclius_shield")
+
+# 5. Rear (`+Y`) Oak Cross-Battens & Curved Forged Arm Handle
+shield_batten_top = box(2.48, 0.085, 0.19)
+  | move(0.0, 0.232,  0.84)
+  | intent("seated")
+  | mat("mat_shield_oak", color=(0.28, 0.18, 0.10), metallic=0.04, roughness=0.88)
+  | group("bouclius_shield")
+
+shield_batten_bot = box(2.48, 0.085, 0.19)
+  | move(0.0, 0.232, -0.84)
+  | intent("seated")
+  | mat("mat_shield_oak", color=(0.28, 0.18, 0.10), metallic=0.04, roughness=0.88)
+  | group("bouclius_shield")
+
+shield_handle = arc_tube(center=(0.0, 0.20, 0.0), rx=0.18, rz=0.42, start=-82, end=82, r=0.056, segs=8)
+  | rot(0, 0, 90)
+  | intent("seated")
+  | mat("mat_shield_iron", color=(0.24, 0.24, 0.26), metallic=0.84, roughness=0.46)
+  | group("bouclius_shield")

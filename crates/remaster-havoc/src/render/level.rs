@@ -3996,9 +3996,26 @@ impl LevelSceneData {
             layers.push(LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false });
         }
         let first = m.layers.first();
-        let layer0_op = first.map_or(2, |l| l.operation);
-        let additive = first.is_some_and(|l| l.operation == 1)
-            || m.layers.iter().any(|l| l.properties & 0x20 != 0 && (l.properties as u32) & 0x8000_0000 == 0);
+        let is_cagjuice = layers.first().is_some_and(|l| self.textures[l.texture].path == "sfx/cagjuice.gf");
+        // `Knaar_60` `LAU_mRefluxPremier`'s head (`charact/ref_head.gf`, full-frame opaque
+        // skin atlas `a=255`) is authored with `op=1`, which turned Reflux's head into a
+        // transparent glowing hologram. Render it as opaque skin like his body and arms.
+        let is_ref_head = layers.first().is_some_and(|l| self.textures[l.texture].path == "charact/ref_head.gf");
+        // `wood_50` `LAU_mGrosseTache` (`LaunchAGO(157)`) uses `sfx/cagjuice.gf`
+        // (dark rusty-brown/cyan squashed Hoodlum juice with a clean alpha mask)
+        // authored with `op=1` / `props=0x20`. Force alpha blending so stomped
+        // enemies leave a dark floor stain rather than a glowing additive flame.
+        let layer0_op = if is_cagjuice {
+            0
+        } else if is_ref_head {
+            2
+        } else {
+            first.map_or(2, |l| l.operation)
+        };
+        let additive = !is_cagjuice
+            && !is_ref_head
+            && (first.is_some_and(|l| l.operation == 1)
+                || m.layers.iter().any(|l| l.properties & 0x20 != 0 && (l.properties as u32) & 0x8000_0000 == 0));
         // Only treat per-vertex layer-0 weights as alpha-blended when layer 0
         // actually uses a blended operation (`layer0_op != 2`) and contains
         // fractional fade values. Opaque base layers (`layer0_op == 2`, such as
@@ -4068,16 +4085,18 @@ impl LevelSceneData {
         let data = resolved.images.and_then(TextureData::from_images);
         let slot = match data {
             Some(data) => {
+                let is_cagjuice = path == "sfx/cagjuice.gf";
                 self.textures.push(TextureSlot {
                     path: path.clone(),
                     source: resolved.source,
                     data,
-                    transparent: info.flags & (1 << 3) != 0,
+                    transparent: is_cagjuice || info.flags & (1 << 3) != 0,
                     // Bit 5 (`0x20`): light sprite. Bit 19 (`0x80000`): CPA `*_reflect2`
                     // black-background reflection glow cards (`lan_reflect2.gf`,
                     // `mar_moon_reflect2.gf`, etc.) that blend additively so their pure
                     // black edges disappear instead of rendering as opaque dark 2D cards.
-                    light: info.flags & ((1 << 5) | (1 << 19)) != 0,
+                    // Never mark `sfx/cagjuice.gf` as an additive light card.
+                    light: !is_cagjuice && info.flags & ((1 << 5) | (1 << 19)) != 0,
                 });
                 self.textures.len() - 1
             }
@@ -10961,6 +10980,63 @@ mod tests {
                 let _ = device.poll(wgpu::PollType::wait_indefinitely());
                 crate::capture::save_png(&device, &queue, &tex, &preview_dir.join(fname)).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn wood_50_cagjuice_splat_material_blends_as_alpha_not_additive_flame() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = Level::load(&dir, "wood_50").unwrap();
+        let geo = StaticGeometry::read(&level).unwrap();
+        let modern = ModernMaterials::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modern").as_path());
+        let mut lookup = |path: &str| {
+            let rgba = if path == "sfx/cagjuice.gf" {
+                vec![0, 0, 0, 0, 91, 26, 0, 253, 91, 26, 0, 128, 0, 0, 0, 0]
+            } else {
+                vec![255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+            };
+            TextureLookup {
+                source: None,
+                images: Some(vec![r3_data::gf::Image { width: 2, height: 2, rgba }]),
+            }
+        };
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+        let ai = r3_data::level::ai::Ai::read(&level).unwrap();
+        for at in ai.references().visual_materials {
+            if let Ok(m) = r3_data::level::geometry::Material::read(&level.memory, at) {
+                data.add_material(&level, Some(&m), None, &modern, &mut lookup);
+            }
+        }
+        let juice_mats: Vec<_> = data
+            .materials
+            .iter()
+            .filter(|m| {
+                m.layers
+                    .first()
+                    .is_some_and(|l| data.textures[l.texture].path == "sfx/cagjuice.gf")
+            })
+            .collect();
+        assert!(!juice_mats.is_empty(), "wood_50 must load sfx/cagjuice.gf material");
+        for m in juice_mats {
+            let tex = &data.textures[m.layers[0].texture];
+            assert!(!m.additive, "sfx/cagjuice.gf must not be marked additive (would glow like a floor flame)");
+            assert!(!tex.light, "sfx/cagjuice.gf texture must not be marked as additive light card");
+            assert_eq!(
+                blend_of(m, &data.textures, true),
+                Blend::Alpha,
+                "sfx/cagjuice.gf must render with Blend::Alpha as a dark floor stain"
+            );
+            assert_eq!(
+                blend_of(m, &data.textures, false),
+                Blend::Alpha,
+                "sfx/cagjuice.gf must also render with Blend::Alpha in Classic graphics"
+            );
         }
     }
 }

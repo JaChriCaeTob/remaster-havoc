@@ -1,0 +1,118 @@
+# Rayman 3: Remaster Havoc — Knaaren Ceremonial Cast-Bronze Acoustic Gong (`knaaren_gong`)
+# Performance-baked lean Sculta hard-surface silhouette (~1,350 tris, 1 draw call!):
+#   orig bounds: x[-2.215..+2.083], y[-0.188..+0.103], z[-5.668..+0.128]
+#   Disc center: cx = -0.065, cy = -0.042, cz = -3.620, outer radius = 2.145
+#   - Lean silhouette geometry: rolled flanged tam-tam bronze dish + bold double-sided
+#     central nipple boss (`28 segs`), 2 forged riveted rim lugs + suspension rings,
+#     2 contoured suspension ropes + whipped knot collars, and Knaaren apex yoke cap.
+#   - ALL surface ornaments & fine relief (16 embossed radial beveled Knaaren bronze diamond
+#     studs on BOTH faces, stepped concentric acoustic channels, lathe-turning micro-grooves,
+#     hand-hammered planishing craters, lug rivets, and 3-ply twisted braided rope strands)
+#     are BAKED 1:1 into the 1024x1024 MaterialCraft PBR + OpenGL normal atlas (`gear_sculta`)!
+
+smooth(40)
+
+cx = -0.065
+cy = -0.042
+cz = -3.620
+
+# 1. Lean Cast-Bronze Tam-Tam Acoustic Gong Silhouette Dish (`gong_disc`)
+#    Rolled outer skirt rim + gently dished resonant field + sculpted double-sided central boss;
+#    concentric tonal channels, 16 beveled diamond bosses & hammer dimples BAKED polar 1:1!
+_gong_profile = [
+    (0.000,  0.355),
+    (0.300,  0.335),
+    (0.480,  0.245),
+    (0.600,  0.105),
+    (1.420,  0.115),
+    (1.940,  0.108),
+    (2.055,  0.195),
+    (2.142,  0.165),
+    (2.148,  0.000),
+    (2.142, -0.165),
+    (2.055, -0.195),
+    (1.940, -0.108),
+    (1.420, -0.115),
+    (0.600, -0.105),
+    (0.480, -0.245),
+    (0.300, -0.335),
+    (0.000, -0.355)
+]
+
+gong_disc = revolve(_gong_profile, segs=28)
+  | deform("noise", amount=0.009, scale=3.2, octaves=2, seed=17)
+  | rot(90, 0, 0)
+  | move(cx, cy, cz)
+  | mat("mat_gong_bronze", color=(0.74, 0.56, 0.22), metallic=0.88, roughness=0.34)
+  | group("knaaren_gong")
+
+# 2. Heavy Cast-Bronze Suspension Lugs & Forged Rings (`gong_eyelet_l/r`, rivets BAKED!)
+def gong_lug(sgn) = (
+    union([
+        extrude2d(
+            fillet2d([(-0.15, -0.22, 0.025), (0.15, -0.22, 0.025), (0.12, 0.24, 0.03), (-0.12, 0.24, 0.03)], segs=1),
+            -0.220, 0.220, plane="xz"
+        ) | bevel("sharp:60", 0.015, segs=1),
+        torus(0.145, 0.046, segs=12, rings=8) | rot(90, 0, 0) | move(0.0, 0.0, 0.28)
+    ])
+    | rot(0, sgn * 24.0, 0)
+    | move(cx + sgn * 0.90, cy, cz + 1.94)
+    | intent("seated")
+    | mat("mat_gong_iron", color=(0.30, 0.24, 0.17), metallic=0.86, roughness=0.40)
+    | group("knaaren_gong")
+)
+
+gong_eyelet_l = gong_lug(-1.0)
+gong_eyelet_r = gong_lug( 1.0)
+
+# 3. Lean Suspension Ropes + Seated Knot Collars (`gong_rope_l/r`, 3-ply twisted braid BAKED!)
+_knot_collar = revolve([
+    (0.042, -0.12),
+    (0.108, -0.09),
+    (0.116,  0.00),
+    (0.108,  0.09),
+    (0.042,  0.12),
+    (0.042, -0.12)
+], segs=10) | deform("noise", amount=0.005, scale=10.0, octaves=2, seed=41)
+
+def rope_side(sgn) = (
+    tube(
+        [
+            (
+                (cx + sgn * 0.99) * (1.0 - t) + (cx + sgn * 0.12) * t,
+                cy,
+                (cz + 2.20) * (1.0 - t) + (-0.18) * t
+            )
+            for t in (0.0, 0.33, 0.67, 1.0)
+        ],
+        0.062, segs=8
+    )
+    | add(_knot_collar | rot(0, -sgn * 34.0, 0) | move(cx + sgn * 0.88, cy, cz + 2.38))
+    | intent("seated")
+    | mat("mat_gong_rope", color=(0.54, 0.42, 0.22), metallic=0.0, roughness=0.90)
+    | group("knaaren_gong")
+)
+
+gong_rope_l = rope_side(-1.0)
+gong_rope_r = rope_side( 1.0)
+
+# 4. Carved Knaaren Forged-Bronze Suspension Yoke Cap (`gong_hanger`)
+_apex_yoke = extrude2d(
+    fillet2d([
+        (-0.34, -0.26, 0.03),
+        ( 0.34, -0.26, 0.03),
+        ( 0.24,  0.04, 0.04),
+        ( 0.00,  0.12, 0.04),
+        (-0.24,  0.04, 0.04)
+    ], segs=1),
+    -0.115, 0.115, plane="xz"
+) | bevel("sharp:60", 0.016, segs=1)
+
+gong_hanger = union([
+    _apex_yoke | move(cx, cy, 0.0),
+    torus(0.125, 0.040, segs=12, rings=8) | rot(90, 0, 0) | move(cx, cy, -0.22)
+])
+  | deform("noise", amount=0.005, scale=6.0, octaves=2, seed=59)
+  | intent("seated")
+  | mat("mat_gong_iron", color=(0.28, 0.22, 0.16), metallic=0.86, roughness=0.42)
+  | group("knaaren_gong")

@@ -48,8 +48,8 @@ pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
         // =====================================================================
         "charact/globox.gf" => CharPbrSpec {
             key: "globox",
-            normal_strength: 0.62,
-            sss: 0.72,
+            normal_strength: 0.72,
+            sss: 0.76,
             sss_tint: [0.0, 0.0, 0.0],
             fur: None,
             vertex_detail_scale: Some(globox_vertex_detail_scale),
@@ -506,6 +506,53 @@ pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
         // =====================================================================
         // Rayman Extras
         // =====================================================================
+        "charact/teen_ghost01_ad.gf" => CharPbrSpec {
+            key: "teen_ghost01",
+            normal_strength: 0.68,
+            sss: 0.85,
+            sss_tint: [0.32, 0.88, 1.0],
+            fur: None,
+            vertex_detail_scale: None,
+            classify: |u, v, rgb, _| {
+                if (0.64..0.80).contains(&u) && (0.20..0.40).contains(&v) && luma(rgb) < 0.34 {
+                    MatSample::eye()
+                } else if u < 0.46 || luma(rgb) > 0.74 {
+                    MatSample::glow(0.48)
+                } else {
+                    MatSample::new(MatKind::VelvetCloth, 0.62)
+                }
+            },
+        },
+        "charact/teen_ghost02_ad.gf" => CharPbrSpec {
+            key: "teen_ghost02",
+            normal_strength: 0.55,
+            sss: 0.85,
+            sss_tint: [0.32, 0.88, 1.0],
+            fur: None,
+            vertex_detail_scale: None,
+            classify: |_, _, rgb, _| {
+                if luma(rgb) > 0.58 {
+                    MatSample::glow(0.42)
+                } else {
+                    MatSample::new(MatKind::IceCrystal, 0.45)
+                }
+            },
+        },
+        "charact/ray_heli_rotor.gf" => CharPbrSpec {
+            key: "ray_heli_rotor",
+            normal_strength: 0.95,
+            sss: 0.0,
+            sss_tint: [0.0, 0.0, 0.0],
+            fur: None,
+            vertex_detail_scale: None,
+            classify: |_, _, rgb, _| {
+                if is_gold_brass_pixel(rgb) {
+                    MatSample::new(MatKind::MetalBrassGold, 0.60)
+                } else {
+                    MatSample::new(MatKind::MetalIron, 0.65)
+                }
+            },
+        },
         "charact/ray_tongue.gf" => CharPbrSpec {
             key: "ray_tongue",
             normal_strength: 0.45,
@@ -544,10 +591,10 @@ fn classify_globox(u: f32, v: f32, _rgb: [f32; 3], _a: f32) -> MatSample {
     let du_belly = u.min(1.0 - u);
     let d_belly = (du_belly / 0.238).hypot((v - 0.768) / 0.220);
     if d_belly < 1.0 {
-        return MatSample::with_intensity(MatKind::SkinAmphibian, 0.32, 0.36);
+        return MatSample::with_intensity(MatKind::SkinAmphibian, 0.36, 0.42);
     }
     // 6. Blue amphibian dorsal & flank skin (subtle smooth pebble scales, satin crowns, matte grooves)
-    MatSample::with_intensity(MatKind::SkinAmphibian, 0.62, 0.66)
+    MatSample::with_intensity(MatKind::SkinAmphibian, 0.68, 0.78)
 }
 
 fn classify_globox_eyes(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
@@ -623,27 +670,31 @@ fn classify_ludivine(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
 }
 
 fn classify_teensie_doc(u: f32, v: f32, rgb: [f32; 3], is_otto: bool) -> MatSample {
-    // Right half: hospital scrubs / coat
-    if u >= 0.48 {
-        return MatSample::new(MatKind::VelvetCloth, 0.82);
+    // Otto Psi's circular silver head-mirror tucked in the bottom-right corner (`u > 0.88, v > 0.86`)
+    if is_otto && u > 0.88 && v > 0.86 {
+        return MatSample::new(MatKind::MetalIron, 0.55);
     }
-    // Upper-left: Teensie nose & face
-    if u < 0.28 && v < 0.50 {
-        if (0.10..0.24).contains(&u) && (0.10..0.28).contains(&v) && luma(rgb) < 0.30 {
+    // Right half: crisp woven hospital lab coat
+    if u >= 0.47 {
+        return MatSample::new(MatKind::VelvetCloth, 0.86);
+    }
+    // Upper-left: Teensie nose & face with glossy dark eye (`u 0.12..0.22, v 0.08..0.24`)
+    if u < 0.25 && v < 0.48 {
+        if (0.12..0.23).contains(&u) && (0.08..0.24).contains(&v) && luma(rgb) < 0.30 {
             return MatSample::eye();
         }
-        return MatSample::new(MatKind::SkinSoft, 0.40);
+        return MatSample::new(MatKind::SkinSoft, 0.42);
     }
-    // Upper-center (`u 0.28..0.48, v < 0.50`): Otto's metal head mirror & dark leather, or hats
-    if v < 0.50 {
-        if is_otto && (is_cool_metal_pixel(rgb) || luma(rgb) > 0.58) {
-            return MatSample::new(MatKind::MetalIron, 1.05);
+    // Upper-center (`u 0.25..0.47, v < 0.52`): dark leather coat/hat or velvet beanie
+    if v < 0.52 {
+        if is_otto && is_cool_metal_pixel(rgb) && luma(rgb) > 0.55 {
+            return MatSample::new(MatKind::MetalIron, 0.65);
         }
-        return MatSample::new(MatKind::Leather, 0.88);
+        return MatSample::new(MatKind::Leather, 0.90);
     }
-    // Lower-left tunic/accents
+    // Lower-left trousers, vest & brass belt accents
     if is_gold_brass_pixel(rgb) {
-        MatSample::new(MatKind::MetalBrassGold, 1.05)
+        MatSample::new(MatKind::VelvetCloth, 0.96)
     } else {
         MatSample::new(MatKind::VelvetCloth, 0.92)
     }

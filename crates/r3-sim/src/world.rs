@@ -2198,6 +2198,7 @@ impl World {
             self.stabilize_knaaren_and_floors();
             self.guard_mount_50_sequence();
             self.ground_mastercag_feet(dt);
+            self.check_menu_10_secret();
             self.update_sector_audio();
             self.sample_actor_cine_camera();
             self.apply_cine_camera();
@@ -2921,7 +2922,9 @@ impl World {
             .filter(|b| !b.reflex)
             .map(|b| b.index);
         // Skip intro/defeat/flight cutscenes where the contraption is lifted or falling.
-        if matches!(mc_rule, Some(0..=4 | 11 | 12 | 15 | 25 | 26 | 33 | 34)) {
+        // Keep `rule[15]` and `rule[34]` (post-battle slumped `state8`) grounded so
+        // Master Kaag's boots rest flush on the arena sand everywhere.
+        if matches!(mc_rule, Some(0..=4 | 11 | 12 | 25 | 26 | 33)) {
             return;
         }
         let root_z = self.actors[mc].position().z;
@@ -2981,6 +2984,31 @@ impl World {
             // outer dirt rise back to the central hatch) without snapping jumps.
             let drop = min_clearance.min(10.0 * dt);
             self.actors[mc].transform.w_axis.z -= drop;
+        }
+    }
+
+    /// Detects entry into `menu_10` (Otto Psi's Office)'s basement secret room.
+    /// Unlike other levels, `menu_10` has no trick-jingle actor and `FHF_NIK_SECRET`
+    /// is a passive rotating sculpture that starts spinning at `t = 0`. Fire the
+    /// `"menu_10_secret"` stat popup as soon as Rayman drops into the secret
+    /// chamber around `FHF_NIK_SECRET` (`z ≈ -160` vs main office `z ≈ -110`).
+    fn check_menu_10_secret(&mut self) {
+        if self.clock.seconds <= 1.0 || !self.game_flow.current_level.eq_ignore_ascii_case("menu_10") {
+            return;
+        }
+        let Some(main) = self.main_actor else { return };
+        let pos = self.actors[main].position();
+        if pos.z >= -145.0 {
+            return;
+        }
+        let anchor = self
+            .find("FHF_NIK_SECRET")
+            .map(|a| self.actors[a].position())
+            .unwrap_or(Vec3::new(140.9, -347.9, -159.1));
+        let dx = pos.x - anchor.x;
+        let dy = pos.y - anchor.y;
+        if dx * dx + dy * dy <= 30.0 * 30.0 {
+            self.game_flow.record_secret("menu_10_secret");
         }
     }
 
@@ -4879,18 +4907,33 @@ impl World {
         };
         let new = self.states[&to];
         let frames = new.frames;
-        let old = current.and_then(|s| self.states.get(&s)).and_then(|i| i.animation);
+        let new_frame = if frames > 0.0 { (progress * frames).min(frames - 1e-3).max(0.0) } else { 0.0 };
+        let old_info = current.and_then(|s| self.states.get(&s)).copied();
+        let old = old_info.and_then(|i| i.animation);
+        // `Rayman3.exe` `0x458a8e`: morph transitions run at the old animation's
+        // frame rate, and `0x458920` rejects morphing when channel counts or
+        // channel hierarchies differ (e.g. `Wood_50` Master Kaag's 35-channel
+        // walking `state12` -> 7-channel slumped `state8` with `smooth = 128`).
+        let blend_speed = old_info.map(|i| i.speed).filter(|&s| s > 0.0).unwrap_or(new.speed);
+        let banks = &self.banks;
         let actor = &mut self.actors[a];
         actor.blend = match (old, new.animation) {
-            (Some((bank, animation)), Some((new_bank, _))) if smooth > 0.0 && bank == new_bank && current != Some(to) => {
-                Some(BlendFrom { animation, frame: actor.frame, frames: smooth, speed: new.speed * actor.anim_rate, elapsed: 0.0 })
+            (Some((bank, animation)), Some((new_bank, new_animation)))
+                if smooth > 0.0
+                    && bank == new_bank
+                    && current != Some(to)
+                    && banks.get(bank).is_none_or(|b| {
+                        b.can_smooth_blend(animation as usize, actor.frame, new_animation as usize, new_frame)
+                    }) =>
+            {
+                Some(BlendFrom { animation, frame: actor.frame, frames: smooth, speed: blend_speed * actor.anim_rate, elapsed: 0.0 })
             }
             _ => None,
         };
         actor.state = Some(to);
         // `Rayman3.exe` `0x4571cc` records `target` (not `via`) in `3DData->0x08`.
         actor.action_root = Some(target);
-        actor.frame = if frames > 0.0 { (progress * frames).min(frames - 1e-3).max(0.0) } else { 0.0 };
+        actor.frame = new_frame;
         actor.action_ended = false;
         actor.motion.overrides = Default::default();
         if current != Some(to) {
