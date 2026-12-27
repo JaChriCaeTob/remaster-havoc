@@ -209,6 +209,24 @@ pub struct ShellLook {
     pub tip_tint: [f32; 3],
 }
 
+/// 3D instanced multi-layer shell fur / fuzzy hair rendered over animated
+/// skinned character meshes (`render/fur.rs` + `fur.wgsl`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FurLook {
+    /// Max hair strand extrusion length in game units (`0.035` plush fuzz, `0.11..0.15` spiky Lum hair).
+    pub length: f32,
+    /// UV-space hair tuft density (higher = finer strands; typical `36.0..64.0`).
+    pub density: f32,
+    /// Strand tip taper exponent (`1.2..2.2`; higher = sharper spiky tips).
+    pub taper: f32,
+    /// Subtle quadratic gravity / fluff droop in game units (`0.008..0.025`).
+    pub droop: f32,
+    /// Backlit fuzzy halo / hair-tip sheen tint (linear RGB).
+    pub tip_tint: [f32; 3],
+    /// Concentric instanced hair shell count (`8..24`, scaled by graphics quality).
+    pub layers: u32,
+}
+
 /// Baked PBR metallic-roughness + tangent-space normal + HDR emissive character
 /// material rendered in a single opaque pass in `level.wgsl` (`tex0`: RGB albedo +
 /// A emissive mask; `tex1`: RG tangent-space normal XY + B metallic + A roughness).
@@ -217,6 +235,40 @@ pub struct PbrCharacterLook {
     /// Peak HDR emissive luminance when `tex0.a == 1.0`.
     pub emissive_boost: f32,
     /// Tangent-space normal-map perturbation strength (`1.0` = full baked depth).
+    pub normal_strength: f32,
+}
+
+/// Organic PBR character material extending `PbrCharacterLook` with physical
+/// Beer-Lambert Subsurface Scattering (`sss` / `sss_tint`) and optional
+/// 3D instanced GPU shell fur (`fur`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PbrCharacterOrganicLook {
+    /// Peak HDR emissive luminance when `tex0.a == 1.0`.
+    pub emissive_boost: f32,
+    /// Tangent-space normal-map perturbation strength (`1.0` = full baked depth).
+    pub normal_strength: f32,
+    /// Subsurface translucency & wrap-diffuse strength (`0.0..1.5`).
+    pub sss: f32,
+    /// Optional custom subsurface transmission tint (`[0.0; 3]` derives a
+    /// physical per-texel Beer-Lambert tint directly from `albedo`!).
+    pub sss_tint: [f32; 3],
+    /// Optional 3D instanced GPU shell-fur coat rendered over this material.
+    pub fur: Option<FurLook>,
+}
+
+/// Translucent ladybug / dragonfly / fairy chitin wing shader rendered via
+/// premultiplied `Blend::Alpha` in `level.wgsl`: semi-transparent tinted
+/// membrane, denser raised structural veins, backlit sunlight transmission,
+/// and delicate grazing-angle thin-film iridescence.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PbrInsectWingLook {
+    /// Base membrane opacity at straight-on incidence (`0.12..0.85`, e.g. `0.38`).
+    pub opacity: f32,
+    /// Extra opacity added along sculpted chitin veins and darker wing spars (`0.0..0.75`).
+    pub vein_opacity: f32,
+    /// Thin-film chitin rainbow iridescence intensity (`0.0..1.5`).
+    pub iridescence: f32,
+    /// Tangent-space normal-map perturbation strength (`0.0` for single-layer 2003 wing cards).
     pub normal_strength: f32,
 }
 
@@ -236,6 +288,8 @@ pub enum ModernLook {
     LiquidGlass(LiquidGlassLook),
     Shell(ShellLook),
     PbrCharacter(PbrCharacterLook),
+    PbrCharacterOrganic(PbrCharacterOrganicLook),
+    PbrInsectWing(PbrInsectWingLook),
 }
 
 #[derive(Deserialize)]
@@ -285,6 +339,8 @@ struct Entry {
     height: Option<f32>,
     taper: Option<f32>,
     velvet: Option<bool>,
+    opacity: Option<f32>,
+    vein_opacity: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -402,6 +458,12 @@ impl ModernMaterials {
                     sway: e.sway.unwrap_or(0.28).clamp(0.0, 1.5),
                     velvet: e.velvet.unwrap_or(false),
                     tip_tint: e.color.as_deref().and_then(parse_color).unwrap_or([1.14, 1.20, 0.88]),
+                }),
+                "insect_wing" => ModernLook::PbrInsectWing(PbrInsectWingLook {
+                    opacity: e.opacity.unwrap_or(0.36).clamp(0.12, 0.85),
+                    vein_opacity: e.vein_opacity.unwrap_or(0.45).clamp(0.0, 0.75),
+                    iridescence: e.iridescence.unwrap_or(0.48).clamp(0.0, 1.5),
+                    normal_strength: 0.0,
                 }),
                 other => {
                     log::warn!("{source}: {}: unknown kind {other:?}", e.texture);
@@ -540,6 +602,12 @@ mod tests {
         assert!(matches!(builtin.get("maraisbego/raz_carpet1.gf"), Some(ModernLook::Shell(sh)) if sh.velvet));
         assert!(matches!(builtin.get("mountain/mo_snow.gf"), Some(ModernLook::Surface(sf)) if sf.deform > 0.8 && sf.sparkle > 0.8));
         assert!(matches!(builtin.get("lande/lan_waterfx.gf"), Some(ModernLook::Water(_))), "moor waterfall pool should use water shader");
+        for tex in ["charact/ludi_wing.gf", "charact/lumgen_wing_adnzw.gf"] {
+            assert!(
+                matches!(builtin.get(tex), Some(ModernLook::PbrInsectWing(_))),
+                "{tex} should use translucent insect_wing shader"
+            );
+        }
     }
 
     #[test]

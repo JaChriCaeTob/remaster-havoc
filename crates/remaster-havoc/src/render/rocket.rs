@@ -427,14 +427,14 @@ impl BakedSample {
 
 /// Evaluates our procedural Shock Rocket PBR surface & micro-heightfield at atlas UV `(u, v)`.
 fn sample_rocket_atlas(u: f32, v: f32) -> BakedSample {
-    // Palette anchored faithfully to Rayman 3's iconic Shock Rocket (`charact/ray_snipe_missile.gf`)
-    const ORANGE: [f32; 3] = [1.00, 0.42, 0.03];
-    const ORANGE_DARK: [f32; 3] = [0.68, 0.22, 0.01];
-    const COBALT: [f32; 3] = [0.13, 0.39, 0.97];
-    const STEEL: [f32; 3] = [0.64, 0.69, 0.78];
-    const CHROME: [f32; 3] = [0.90, 0.94, 1.00];
-    const DARK: [f32; 3] = [0.11, 0.13, 0.18];
-    const CYAN: [f32; 3] = [0.60, 0.94, 1.00];
+    // Palette anchored faithfully to Rayman 3's weathered industrial Shock Rocket (`charact/ray_snipe_missile.gf`)
+    const ORANGE: [f32; 3] = [0.85, 0.38, 0.07];
+    const ORANGE_DARK: [f32; 3] = [0.56, 0.20, 0.03];
+    const COBALT: [f32; 3] = [0.16, 0.36, 0.80];
+    const STEEL: [f32; 3] = [0.54, 0.58, 0.65];
+    const CHROME: [f32; 3] = [0.78, 0.82, 0.88];
+    const DARK: [f32; 3] = [0.10, 0.12, 0.16];
+    const CYAN: [f32; 3] = [0.56, 0.88, 0.96];
 
     let theta = u * TAU;
     let brush_u = (value_noise(u * 64.0, v * 480.0) - 0.5) * 0.075
@@ -1051,8 +1051,25 @@ fn baked_rocket_textures() -> &'static BakedRocketTextures {
                             s.height -= 0.11 * scratch;
                         }
                     } else if s.metallic < 0.20 {
-                        // Keep glossy Shock Rocket orange enamel vibrant & smooth with only ultra-subtle patina
-                        s.roughness = (s.roughness + 0.045 * mc_grime).clamp(0.14, 0.34);
+                        // Battle-worn Shock Rocket orange industrial enamel: subtle paint chips along seams,
+                        // soot streaking near the rear exhaust bell & hand-worn roughness variation!
+                        let rear_soot = if v < 0.50 {
+                            smoothstep(0.36, 0.46, v) * (0.45 + 0.55 * mc_grime)
+                        } else if v < 0.75 {
+                            smoothstep(0.58, 0.68, v) * (0.35 + 0.65 * mc_grime)
+                        } else {
+                            0.0
+                        };
+                        let paint_chip = smoothstep(0.42, 0.88, mc_scratch);
+                        if paint_chip > 0.01 {
+                            s.albedo = lerp3(s.albedo, [0.56, 0.59, 0.64], paint_chip * 0.58);
+                            s.metallic = lerp(s.metallic, 0.82, paint_chip * 0.85);
+                            s.roughness = lerp(s.roughness, 0.28, paint_chip);
+                            s.height -= 0.10 * paint_chip;
+                        }
+                        let soot_mix = (rear_soot * 0.48 + mc_grime * 0.14).clamp(0.0, 0.62);
+                        s.albedo = lerp3(s.albedo, [0.11, 0.09, 0.08], soot_mix);
+                        s.roughness = (s.roughness + 0.12 * mc_grime + 0.24 * rear_soot + 0.05).clamp(0.18, 0.68);
                     }
                 }
 
@@ -1701,7 +1718,7 @@ mod tests {
 
         assert_eq!(rw.parts.len(), 1, "Shock Rocket must batch into ONE single opaque draw call");
         let tri_count = rw.parts[0].corners.len() / 3;
-        assert!((2400..=3600).contains(&tri_count), "expected lean ~3,160-tri rocket, got {tri_count}");
+        assert!((2000..=3000).contains(&tri_count), "expected lean ~2,500-tri rocket, got {tri_count}");
         assert_eq!(rw.vertices.len(), rw.normals.len());
         assert_eq!(rw.vertices.len(), rw.weights.len());
 
@@ -1833,7 +1850,7 @@ mod tests {
         let (v_classic, d_classic) = cs.pose(&rt, Vec3::new(0.0, 3.0, 0.5), Vec3::Z, false, 0.0);
 
         assert_eq!(d_modern.len(), 1, "Modern Shock Rocket must draw in 1 single opaque draw call");
-        assert_eq!(v_modern.len() / 3, 3160, "Modern Shock Rocket must emit all 3,160 triangulated Sculta faces");
+        assert_eq!(v_modern.len() / 3, 2500, "Modern Shock Rocket must emit all 2,500 triangulated Sculta faces");
         let mat = &scene.materials[d_modern[0].material];
         assert_eq!(mat.layers.len(), 2);
         assert!(mat.pbr_character().is_some());

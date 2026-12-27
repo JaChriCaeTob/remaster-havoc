@@ -1865,13 +1865,26 @@ fn shade_pbr_character(
     duvx_raw: vec2<f32>,
     duvy_raw: vec2<f32>,
 ) -> vec4<f32> {
-    let emissive_boost = max(material.water2.y, 1.0);
+    let emissive_boost = max(material.water2.y, 0.0);
     let normal_strength = clamp(material.water2.z, 0.0, 2.0);
+    let installed_albedo_mode = emissive_boost <= 0.001;
+    // Per-vertex detail mask packed in `in.extra.y` on installed-albedo heroes (`1.0` default;
+    // smoothly `0.0` on Globox's hands so shared belly UVs never add lizard scales to his hands).
+    let vert_detail = select(1.0, clamp(in.extra.y, 0.0, 1.0), installed_albedo_mode);
 
-    let albedo = t0.rgb;
-    let emissive_mask = t0.a;
+    var albedo = t0.rgb;
+    let emissive_mask = select(t0.a, 0.0, installed_albedo_mode);
     let metallic = clamp(t1.b, 0.0, 1.0);
-    let roughness = clamp(t1.a, 0.08, 0.96);
+    var roughness = clamp(t1.a, 0.08, 0.96);
+    if (installed_albedo_mode) {
+        roughness = mix(0.74, roughness, vert_detail);
+    }
+    // Support dynamic water wetness (`in.extra.x`) on installed-albedo heroes (e.g. Rayman stepping out of water).
+    if (installed_albedo_mode && (material.params.w & 1u) != 0u) {
+        let wetness = clamp(in.extra.x, 0.0, 1.0);
+        albedo *= 1.0 - wetness * 0.16;
+        roughness = mix(roughness, 0.14, wetness * 0.62);
+    }
 
     // Reconstruct scale-invariant tangent-space basis via exact 2×2 UV Jacobian (Cramer's rule).
     // Pre-scaling derivatives avoids f32 squared-magnitude underflow when viewing the rocket close-up.
@@ -1889,7 +1902,7 @@ fn shade_pbr_character(
     let t_uv = raw_t * inverseSqrt(max(t_len2, 1e-16));
     let b_uv = raw_b * inverseSqrt(max(b_len2, 1e-16));
 
-    let nm_xy = (t1.rg * 2.0 - vec2<f32>(1.0)) * (normal_strength * uv_valid);
+    let nm_xy = (t1.rg * 2.0 - vec2<f32>(1.0)) * (normal_strength * uv_valid * vert_detail);
     let nm_z = sqrt(max(1.0 - dot(nm_xy, nm_xy), 0.08));
     var n = normalize(t_uv * nm_xy.x + b_uv * nm_xy.y + n_geo * nm_z);
     if (dot(n, view) < 0.04) {
@@ -1946,9 +1959,49 @@ fn shade_pbr_character(
     let env_lit_scale = mix(vec3<f32>(0.46), clamp(sector_lit, vec3<f32>(0.32), vec3<f32>(1.28)), 0.58);
 
     // Diffuse enamel/matte + directional metallic core + glossy clearcoat & conductor IBL.
-    let diffuse = albedo * (1.0 - metallic) * sector_lit * relief_lit;
-    let metal_core = albedo * metallic * (0.16 + 0.38 * relief_lit) * sector_lit;
-    let ibl_spec = env_refl * fresnel * env_lit_scale * mix(0.45, 1.15, metallic) * (0.35 + 0.65 * gloss);
+    // In installed-albedo hero PBR mode, apply subtle normal-slope micro-cavity darkening so
+    // fine amphibian dermal bumps, cloth twill, and gold embroidery read with crisp 3D depth
+    // even inside soft ambient fill areas without darkening smooth eyeballs or flat skin.
+    let micro_cavity = select(1.0, mix(0.76, 1.0, nm_z), installed_albedo_mode);
+    let diffuse = albedo * (1.0 - metallic) * sector_lit * relief_lit * micro_cavity;
+    let metal_core = albedo * metallic * (0.16 + 0.38 * relief_lit) * sector_lit * mix(0.86, 1.0, nm_z);
+    let ibl_spec_cap = select(1.0, mix(0.44, 1.0, metallic), installed_albedo_mode);
+    let ibl_spec = env_refl * fresnel * env_lit_scale * mix(0.45, 1.15, metallic) * (0.35 + 0.65 * gloss) * ibl_spec_cap;
+
+    // Organic Beer-Lambert Subsurface Scattering (`material.water.w` = strength, `xyz` = optional custom tint).
+    // When `sss_custom` is zero, derives a physical per-texel transmission tint directly from `albedo`
+    // (so deep purple fruit glows ruby-magenta along edges while green leaves glow translucent chartreuse,
+    // and Globox's blue lizard skin / yellow belly glow with warm translucent amphibian subsurface light!).
+    // Suppress SSS on mirror-glossy eye corneas (`roughness < 0.14`) and attenuate gently on thick matte
+    // woven hoodie/robe fabric (`roughness > 0.78`) in installed-albedo mode so skin & flesh pop naturally.
+    var sss_contrib = vec3<f32>(0.0);
+    let sss_strength = clamp(material.water.w, 0.0, 1.5);
+    if (sss_strength > 0.001) {
+        let sss_custom = material.water.xyz;
+        let auto_tint_raw = pow(max(albedo, vec3<f32>(0.015)), vec3<f32>(0.56)) * vec3<f32>(1.24, 1.10, 0.96);
+        // In installed-albedo hero mode, keep Beer-Lambert transmission rich and chromatic on
+        // amphibian blue skin / peach flesh / noses while attenuating near-white areas (such as
+        // Globox's cream belly) so SSS never overshoots into an artificial HDR bloom halo.
+        let alb_luma = dot(albedo, vec3<f32>(0.299, 0.587, 0.114));
+        let hero_sss_tint = mix(auto_tint_raw, albedo * vec3<f32>(1.04, 0.96, 0.86), 0.35)
+            * (1.0 - 0.58 * smoothstep(0.62, 0.94, alb_luma));
+        let auto_tint = select(auto_tint_raw, hero_sss_tint, installed_albedo_mode);
+        let sss_tint = select(auto_tint, sss_custom, dot(sss_custom, sss_custom) > 0.001);
+        let wrap = 0.50 * min(sss_strength, 1.0);
+        let ndl_wrap = clamp((dot(n, key_dir) + wrap) / (1.0 + wrap), 0.0, 1.0);
+        let terminator_band = max(ndl_wrap - ndl_key, 0.0);
+        let back_key = pow(clamp(dot(view, -key_dir + n * 0.44), 0.0, 1.0), 3.0) * (0.55 + 0.45 * world_sh);
+        let back_fill = pow(clamp(dot(view, -fill_dir + n * 0.38), 0.0, 1.0), 2.6) * 0.32;
+        let edge_scatter = pow(om, 2.25) * (0.28 + 0.72 * ndl_wrap);
+        let eye_gate = smoothstep(0.10, 0.22, roughness);
+        let cloth_gate = select(1.0, 1.0 - 0.68 * smoothstep(0.76, 0.88, roughness), installed_albedo_mode);
+        let sss_amount = (terminator_band * 0.78 + back_key * 0.95 + back_fill + edge_scatter * 0.48)
+            * sss_strength
+            * (1.0 - metallic)
+            * eye_gate
+            * cloth_gate;
+        sss_contrib = sss_tint * sector_lit * sss_amount;
+    }
 
     // Multi-lobe key + view-fill specular highlights (crisp on chrome & clearcoat orange/glass,
     // physically attenuated on matte dielectrics like timber, cork, and straw wicker).
@@ -1956,15 +2009,23 @@ fn shade_pbr_character(
     let h_fill = normalize(fill_dir + view);
     let spec_exp = mix(18.0, 240.0, gloss * gloss);
     let spec_scale = mix(mix(0.06, 1.0, smoothstep(0.15, 0.72, gloss)), 1.0, metallic);
-    let spec_key = pow(max(dot(n, h_key), 0.0), spec_exp) * (0.55 + 1.55 * gloss) * spec_scale * world_sh;
-    let spec_fill = pow(max(dot(n, h_fill), 0.0), spec_exp * 0.65) * (0.32 + 0.85 * gloss) * spec_scale;
-    let clearcoat = (1.0 - metallic) * pow(max(dot(n, h_key), 0.0), 96.0) * (0.65 * gloss * gloss) * spec_scale * world_sh;
+    // Keep dielectric specular physically restrained on installed-albedo organic heroes so
+    // lizard scales, skin, leather, and cloth never turn slimy/plastic while metallic chrome
+    // eyelets & hammered gold trim keep full crisp conductor specular!
+    let hero_spec_cap = select(1.0, mix(0.30, 1.0, metallic), installed_albedo_mode);
+    let spec_key = pow(max(dot(n, h_key), 0.0), spec_exp) * (0.55 + 1.55 * gloss) * spec_scale * hero_spec_cap * world_sh;
+    let spec_fill = pow(max(dot(n, h_fill), 0.0), spec_exp * 0.65) * (0.32 + 0.85 * gloss) * spec_scale * hero_spec_cap;
+    // Reserve dielectric clearcoat on installed-albedo heroes strictly for mirror-glossy eyes/gems
+    // (`eff_rough < 0.16`), eliminating any wet/slimy varnish layer across organic skin & scales.
+    let coat_scale = select(0.65, 0.50 * smoothstep(0.18, 0.10, eff_rough), installed_albedo_mode);
+    let clearcoat = (1.0 - metallic) * pow(max(dot(n, h_key), 0.0), 96.0) * (coat_scale * gloss * gloss) * spec_scale * world_sh;
     let spec_tint = mix(vec3<f32>(1.0, 0.99, 0.97), mix(albedo, vec3<f32>(1.0), 0.50), metallic);
     let direct_spec = (spec_tint * (spec_key + spec_fill) + vec3<f32>(clearcoat)) * spec_aa
-        + dl.specular * (0.65 + 0.85 * gloss) * spec_scale * mix(vec3<f32>(1.0), albedo, metallic * 0.6);
+        + dl.specular * (0.65 + 0.85 * gloss) * spec_scale * hero_spec_cap * mix(vec3<f32>(1.0), albedo, metallic * 0.6);
 
-    // Subtle grazing sky rim scaled by gloss so matte timber stays organic while glossy glass/metal pops.
-    let rim = max(sky_base, vec3<f32>(0.30, 0.40, 0.58)) * (pow(om, 3.0) * (0.08 + 0.30 * gloss));
+    // Subtle grazing sky rim scaled by gloss so matte skin/timber stays organic while metal pops.
+    let rim_cap = select(1.0, mix(0.45, 1.0, metallic), installed_albedo_mode);
+    let rim = max(sky_base, vec3<f32>(0.30, 0.40, 0.58)) * (pow(om, 3.0) * (0.08 + 0.30 * gloss) * rim_cap);
 
     // Underwater caustics when flying near/under water.
     var caustics = vec3<f32>(0.0);
@@ -1975,11 +2036,145 @@ fn shade_pbr_character(
     // Blazing HDR self-emissive afterburner cores & cyan optical seeker/vent accents (unaffected by shadow!).
     let emissive = albedo * (emissive_mask * emissive_mask * emissive_boost);
 
-    var rgb = diffuse + metal_core + ibl_spec + direct_spec + rim + albedo * caustics * 0.65 + emissive;
+    var rgb = diffuse + metal_core + sss_contrib + ibl_spec + direct_spec + rim + albedo * caustics * 0.65 + emissive;
     let fog = fog_amount(in.world, dist_eye);
     let fog_rgb = fog_tint(dist_eye);
     rgb = mix(rgb, fog_rgb, fog * (1.0 - clamp(emissive_mask * 0.75, 0.0, 0.75)));
     return vec4<f32>(rgb, 1.0);
+}
+
+// Mode 10 (`ModernLook::PbrInsectWing`): translucent ladybug / dragonfly / fairy chitin wings
+// rendered via premultiplied `Blend::Alpha`. Supports both 2-layer baked PBR wing atlases
+// (Murfy, André, Black Lum, Tribelle) and 1-layer classic 2003 wing cards (`ludi_wing.gf`,
+// `lumgen_wing_adnzw.gf`), combining translucent tinted membranes, denser sculpted chitin veins,
+// warm backlit sunlight transmission, and delicate thin-film grazing iridescence.
+fn shade_pbr_insect_wing(
+    in: VertexOut,
+    t0: vec4<f32>,
+    t1: vec4<f32>,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    dist_eye: f32,
+    dx: vec3<f32>,
+    dy: vec3<f32>,
+    duvx_raw: vec2<f32>,
+    duvy_raw: vec2<f32>,
+) -> vec4<f32> {
+    let base_opacity = clamp(material.water.x, 0.12, 0.85);
+    let vein_opacity = clamp(material.water.y, 0.0, 0.75);
+    let irid_strength = clamp(material.water.z, 0.0, 1.5);
+    let has_pbr = material.water.w > 0.5;
+    let normal_strength = clamp(material.water2.z, 0.0, 2.0);
+
+    var albedo = t0.rgb;
+    var n = n_geo;
+    var roughness = 0.22;
+    var vein_relief = 0.0;
+    var wing_mask = 1.0;
+
+    if (has_pbr) {
+        // Reconstruct scale-invariant tangent-space basis for sculpted wing veins & leading spars.
+        let dp1 = (dx - n_geo * dot(dx, n_geo)) * 1024.0;
+        let dp2 = (dy - n_geo * dot(dy, n_geo)) * 1024.0;
+        let du1 = duvx_raw * 1024.0;
+        let du2 = duvy_raw * 1024.0;
+        let det_uv = du1.x * du2.y - du1.y * du2.x;
+        let det_sign = select(1.0, -1.0, det_uv < 0.0);
+        let raw_t = (dp1 * du2.y - dp2 * du1.y) * det_sign;
+        let raw_b = (dp2 * du1.x - dp1 * du2.x) * det_sign;
+        let t_len2 = dot(raw_t, raw_t);
+        let b_len2 = dot(raw_b, raw_b);
+        let uv_valid = select(0.0, 1.0, abs(det_uv) > 1e-8 && t_len2 > 1e-10 && b_len2 > 1e-10);
+        let t_uv = raw_t * inverseSqrt(max(t_len2, 1e-16));
+        let b_uv = raw_b * inverseSqrt(max(b_len2, 1e-16));
+
+        let raw_nm = t1.rg * 2.0 - vec2<f32>(1.0);
+        let nm_xy = raw_nm * (normal_strength * uv_valid);
+        let nm_z = sqrt(max(1.0 - dot(nm_xy, nm_xy), 0.08));
+        n = normalize(t_uv * nm_xy.x + b_uv * nm_xy.y + n_geo * nm_z);
+        if (dot(n, view) < 0.04) {
+            n = normalize(mix(n_geo, n, 0.45));
+        }
+        roughness = clamp(t1.a, 0.14, 0.56);
+        let luma = dot(albedo, vec3<f32>(0.299, 0.587, 0.114));
+        let dark_rib = smoothstep(0.46, 0.14, luma) * 0.48;
+        vein_relief = clamp(max(length(raw_nm) * 2.10, dark_rib), 0.0, 1.0);
+    } else {
+        // Original 2003 single-layer wing cards (`ludi_wing.gf`, `lumgen_wing_adnzw.gf`):
+        // black exterior around the oval wing silhouette keys cleanly to zero alpha.
+        let peak = max(t0.r, max(t0.g, t0.b));
+        wing_mask = t0.a * smoothstep(0.03, 0.15, peak);
+        albedo = clamp(t0.rgb * 1.48, vec3<f32>(0.0), vec3<f32>(1.0));
+        vein_relief = smoothstep(0.18, 0.50, peak);
+    }
+
+    let ndv = clamp(abs(dot(n, view)), 0.0, 1.0);
+    let om = 1.0 - ndv;
+    let fresnel_rim = pow(om, 2.15);
+    let schlick = 0.05 + 0.95 * pow(om, 4.2);
+
+    // Ladybug-wing optical thickness: delicate see-through membrane cells + denser chitin veins + grazing Fresnel edge.
+    let raw_alpha = clamp(base_opacity + vein_opacity * vein_relief + fresnel_rim * 0.34, 0.18, 0.93);
+    let alpha = raw_alpha * wing_mask;
+
+    // Subtle pearlescent thin-film ladybug/dragonfly chitin iridescence (shifts softly with view angle & camber).
+    let opd = 380.0 + 245.0 * ndv + 90.0 * sin(in.uv0.x * 14.0 + in.uv0.y * 11.0 + dot(in.world, vec3<f32>(1.2, 1.6, 1.0)));
+    let irid = bubble_irid_refl(opd);
+
+    let has_lights = light_grid.look.x > 0.0 && light_grid.dims.x > 0u;
+    var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
+    var tdl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
+    let gloss = 1.0 - roughness;
+    if (has_lights) {
+        dl = dynamic_light(in.world, n, view, gloss);
+    }
+    tdl = transient_dynamic_light(in.world, n, view, max(gloss, 0.45));
+    dl.specular += tdl.specular;
+
+    let sector_lit = max(in.color.rgb, vec3<f32>(0.34))
+        + select(vec3<f32>(0.0), dl.diffuse * 0.40, has_lights)
+        + tdl.diffuse * 0.72;
+    let sun_len = length(shadow.sun.xyz);
+    let key_dir = select(normalize(vec3<f32>(0.30, -0.22, 0.92)), normalize(-shadow.sun.xyz), shadow.sun.w > 0.01 && sun_len > 0.1);
+    let ndl_key = clamp((abs(dot(n, key_dir)) + 0.18) / 1.18, 0.0, 1.0);
+
+    let cam_r_raw = vec3<f32>(camera.view_proj[0].x, camera.view_proj[1].x, camera.view_proj[2].x);
+    let cam_u_raw = vec3<f32>(camera.view_proj[0].y, camera.view_proj[1].y, camera.view_proj[2].y);
+    let cam_r = cam_r_raw * inverseSqrt(max(dot(cam_r_raw, cam_r_raw), 1e-12));
+    let cam_u = cam_u_raw * inverseSqrt(max(dot(cam_u_raw, cam_u_raw), 1e-12));
+    let fill_dir = normalize(view + cam_u * 0.56 + cam_r * 0.38);
+    let ndl_fill = clamp((abs(dot(n, fill_dir)) + 0.14) / 1.14, 0.0, 1.0);
+
+    // Diffuse membrane pigment + warm backlit sunlight transmission through the translucent cells.
+    let membrane_diffuse = albedo * sector_lit * (0.40 + 0.46 * ndl_key + 0.28 * ndl_fill);
+    let back_key = pow(clamp(dot(view, -key_dir + n * 0.35), 0.0, 1.0), 2.2);
+    let back_fill = pow(clamp(dot(view, -fill_dir + n * 0.30), 0.0, 1.0), 2.0);
+    let membrane_clear = 1.0 - vein_relief * 0.52;
+    let backlit = albedo * vec3<f32>(1.18, 1.13, 1.00) * sector_lit * (0.26 + 0.58 * back_key + 0.26 * back_fill) * membrane_clear;
+
+    // Crisp chitin specular glints + subtle pearlescent iridescent reflection layered additively over transparent membrane.
+    let sky_base = max(mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5), vec3<f32>(0.26, 0.32, 0.44));
+    let refl_dir = reflect(-view, n);
+    let env_refl = pbr_studio_env(refl_dir, sky_base);
+    let irid_tint = mix(vec3<f32>(1.0), irid * 1.28, clamp(irid_strength * 0.72, 0.0, 0.88));
+    let ibl_sheen = env_refl * irid_tint * (schlick * (0.34 + 0.44 * gloss));
+
+    let h_key = normalize(key_dir + view);
+    let h_fill = normalize(fill_dir + view);
+    let spec_exp = mix(28.0, 165.0, gloss * gloss);
+    let spec_key = pow(max(abs(dot(n, h_key)), 0.0), spec_exp) * (0.48 + 0.95 * gloss);
+    let spec_fill = pow(max(abs(dot(n, h_fill)), 0.0), spec_exp * 0.65) * (0.26 + 0.52 * gloss);
+    let direct_spec = mix(vec3<f32>(1.0, 0.99, 0.97), irid, clamp(irid_strength * 0.45, 0.0, 0.55)) * (spec_key + spec_fill)
+        + dl.specular * (0.55 + 0.65 * gloss);
+    let rim_irid = mix(sky_base * 0.95, irid * 1.15, clamp(irid_strength * 0.68, 0.0, 0.85)) * (fresnel_rim * 0.28);
+
+    // Subtle soft sparkle on Tribelle's golden spots if `has_pbr` carries emissive in `t0.a`.
+    let spot_glow = select(vec3<f32>(0.0), albedo * (t0.a * t0.a * 0.65), has_pbr);
+
+    let premul_rgb = (membrane_diffuse + backlit) * alpha + (ibl_sheen + direct_spec + rim_irid + spot_glow) * wing_mask;
+    let fog = fog_amount(in.world, dist_eye);
+    let fog_rgb = fog_tint(dist_eye);
+    return vec4<f32>(mix(premul_rgb, fog_rgb * alpha, fog), alpha);
 }
 
 fn shade_fragment(in: VertexOut) -> vec4<f32> {
@@ -2037,7 +2232,7 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
         vec2<f32>(0.998),
     );
     let uv0_eff = select(in.uv0, sphere_uv, sphere0);
-    let uv1_eff = select(in.uv1, sphere_uv, sphere1);
+    let uv1_eff = select(select(in.uv1, sphere_uv, sphere1), uv0_eff, material.water2.x > 8.5);
 
     let duvx_raw = dpdx(uv0_eff);
     let duvy_raw = dpdy(uv0_eff);
@@ -2085,6 +2280,10 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
 
     if (is_arcane_dissolve) {
         return shade_arcane_dissolve(in, n_geo, view, dist_eye);
+    }
+
+    if (modern && !is_additive && !is_crystal_refl && material.water2.x > 9.5) {
+        return shade_pbr_insect_wing(in, t0_raw, t1_raw, n_geo, view, dist_eye, dx, dy, duvx_raw, duvy_raw);
     }
 
     if (modern && !is_additive && !is_crystal_refl && material.water2.x > 8.5) {

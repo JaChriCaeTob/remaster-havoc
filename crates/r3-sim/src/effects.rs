@@ -1393,6 +1393,9 @@ impl Effects {
             }
             return;
         }
+        if matches!(kind, 110 | 125 | 262 | 4606 | 5606 | 10027 | 10028 | 10029) {
+            return;
+        }
         // If the handle wasn't created yet (or was recycled), spawn a short-TTL
         // particle under that handle so it tracks cleanly while refreshed and
         // despawns once refreshes stop.

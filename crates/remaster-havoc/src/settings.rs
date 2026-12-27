@@ -812,14 +812,7 @@ impl Settings {
             log::warn!("could not serialize settings to TOML");
             return;
         };
-        let tmp = path.with_extension("toml.tmp");
-        let result = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| std::fs::write(&tmp, text))
-            .and_then(|_| std::fs::rename(&tmp, &path));
-        if let Err(e) = result {
-            let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = crate::save::write_atomic(&path, &text) {
             log::warn!("could not save {}: {e}", path.display());
         }
     }

@@ -315,9 +315,9 @@ fn compute_crate_tri_uvs(part: &ParsedCratePart, p: [Vec3; 3], n: [Vec3; 3]) -> 
             let sx = if c.x >= 0.0 { 1.0 } else { -1.0 };
             let sy = if c.y >= 0.0 { 1.0 } else { -1.0 };
             let sz = if c.z >= 0.0 { 1.0 } else { -1.0 };
-            let clx = (1.02 - c.x * sx).clamp(0.0, 0.48);
-            let cly = (1.02 - c.y * sy).clamp(0.0, 0.48);
-            let clz = (1.02 - c.z * sz).clamp(0.0, 0.48);
+            let clx = (1.04 - c.x * sx).clamp(0.0, 0.50);
+            let cly = (1.04 - c.y * sy).clamp(0.0, 0.50);
+            let clz = (1.04 - c.z * sz).clamp(0.0, 0.50);
             let an = navg.abs();
             let axis_pair = if an.z >= an.x && an.z >= an.y {
                 if clx >= cly { (0u8, 1u8) } else { (1u8, 0u8) }
@@ -331,12 +331,12 @@ fn compute_crate_tri_uvs(part: &ParsedCratePart, p: [Vec3; 3], n: [Vec3; 3]) -> 
             let mut out = [[0.0; 2]; 3];
             for i in 0..3 {
                 let coords = [
-                    (1.02 - p[i].x * sx).clamp(0.0, 0.48),
-                    (1.02 - p[i].y * sy).clamp(0.0, 0.48),
-                    (1.02 - p[i].z * sz).clamp(0.0, 0.48),
+                    (1.04 - p[i].x * sx).clamp(0.0, 0.50),
+                    (1.04 - p[i].y * sy).clamp(0.0, 0.50),
+                    (1.04 - p[i].z * sz).clamp(0.0, 0.50),
                 ];
-                let su = (coords[axis_pair.0 as usize] / 0.46).clamp(0.0, 1.0);
-                let sv = (coords[axis_pair.1 as usize] / 0.30).clamp(0.0, 1.0);
+                let su = (coords[axis_pair.0 as usize] / 0.48).clamp(0.0, 1.0);
+                let sv = (coords[axis_pair.1 as usize] / 0.34).clamp(0.0, 1.0);
                 out[i] = [0.562 + su * 0.426, 0.562 + sv * 0.206];
             }
             let bid = 40u8
@@ -404,10 +404,10 @@ fn compute_crate_tri_uvs(part: &ParsedCratePart, p: [Vec3; 3], n: [Vec3; 3]) -> 
                     (0.00f32, 0.142f32, 0.892f32, 13u8)
                 }
             } else {
-                // 5 bottom crate floorboards at y = -0.630, -0.315, 0.0, +0.315, +0.630
-                let idx = (((c.y + 0.7875) / 0.315).floor() as i32).clamp(0, 4);
-                let sy = -0.630 + (idx as f32) * 0.315;
-                (sy, 0.155f32, -0.872f32, 15u8 + idx as u8)
+                // 3 wider solid bottom crate floorboards at y = -0.52, 0.0, +0.52
+                let idx = if c.y < -0.26 { 0 } else if c.y > 0.26 { 2 } else { 1 };
+                let sy = -0.52 + (idx as f32) * 0.52;
+                (sy, 0.255f32, -0.872f32, 15u8 + idx as u8)
             };
             let is_broad = navg.z.abs() >= 0.72;
             let mut out = [[0.0; 2]; 3];
@@ -781,7 +781,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sculta_factory_crate_parses_organic_wood_and_44_packed_roundflasks() {
+    fn sculta_factory_crate_parses_lean_wonky_wood_and_28_packed_roundflasks() {
         let parsed = parsed_crate_obj();
         let frame = parsed.parts.iter().filter(|p| p.kind == CratePartKind::Frame).count();
         let brackets = parsed.parts.iter().filter(|p| p.kind == CratePartKind::Bracket).count();
@@ -791,13 +791,13 @@ mod tests {
             .filter(|p| matches!(p.kind, CratePartKind::SlatVert | CratePartKind::SlatDiag | CratePartKind::SlatCap))
             .count();
         let bottles = parsed.parts.iter().filter(|p| p.kind == CratePartKind::Bottle).count();
-        assert_eq!(frame, 1, "expected 1 organic chamfered outer timber frame");
+        assert_eq!(frame, 1, "expected 1 wonky hand-hewn chamfered outer timber frame");
         assert_eq!(brackets, 1, "expected 1 forged iron corner brackets group (8 corners)");
         assert_eq!(slats, 3, "expected 3 named slat groups (vert/diag/cap)");
-        assert_eq!(bottles, 44, "expected 44 densely packed 3D roundflasks (zero black interior wall)");
+        assert_eq!(bottles, 28, "expected 28 lean visible 3D roundflasks (zero black interior wall)");
 
         let total_tris: usize = parsed.parts.iter().map(|p| p.tris.len()).sum();
-        assert!((8_000..=24_000).contains(&total_tris), "unexpected crate tri count {total_tris}");
+        assert!((2_000..=5_000).contains(&total_tris), "expected lean ~3,200-tri crate, got {total_tris}");
 
         // Every bottle must resolve an EXACT right-side-up symmetry axis (cork narrow at z_max, belly wide near z_min)
         for p in parsed.parts.iter().filter(|p| p.kind == CratePartKind::Bottle) {
@@ -932,7 +932,7 @@ mod tests {
             .clone();
         assert_eq!(crate_bay.status, super::super::dev_playground::UpgradeStatus::BuiltIn);
         assert!(
-            crate_bay.modern_tris > 8_000 && (10..=14).contains(&crate_bay.orig_tris),
+            crate_bay.modern_tris >= 2_000 && (10..=14).contains(&crate_bay.orig_tris),
             "unexpected crate bay tris: orig={} modern={}",
             crate_bay.orig_tris,
             crate_bay.modern_tris

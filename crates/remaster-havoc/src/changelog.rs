@@ -47,6 +47,47 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.5.0",
+        title: "Sculpted Characters & Props, GPU Compute Skinning & Performance Overhaul",
+        date: "2026-12-27",
+        summary: "Massive wave of optional Blender-sculpted & MaterialCraft 3D PBR characters and props (Globox, André, Murfy, Matuvu, Knaaren, Hoodboom, all Hoodmonger variants, Hoodstyler, Hoodsorcerer, Slapdash, Black Lums, Tribelles, Piggy Bank, Plum Barrel, Teensie Cage & more) paired with full GPU Compute Character Skinning and normal-baked mesh optimization for 3x–20x higher frame rates.",
+        highlights: &[
+            "20+ reworked optional 3D PBR characters & props (Globox, André, Murfy, Knaaren, Hoodboom, all Hoodmongers, Hoodstyler, Hoodsorcerer, Slapdash, Black Lums, Matuvu, Tribelles, Piggy Bank, Plum Barrel, Teensie Cage, Forest Plum, Balloon, Dirigible & more).",
+            "Full GPU Compute Character Skinning (skin.wgsl) + normal-baked mesh decimation delivering 3x–20x faster CPU frame times in crowded scenes (Wood_11 133 -> 440 FPS, Dev Playground 47 -> 988 FPS).",
+            "New shell-fur shader for Black Lums & André, translucent fairy wings, and strongly raised normal-mapped leather straps on all grenade bottles.",
+            "Expanded single-row Dev Playground (70+ bays), smoothed Rayman hands, fixed Classic oil lamp, fixed first-person flames, and fixed bay cycling.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Blender high-poly sculpted + OptiX normal-baked PBR character reworks: Globox (subtle SSS & amphibian bump skin), André (shell-fur Black Lum leader), Murfy (translucent veined wings), Matuvu, Knaaren Warrior, Hoodboom / Artilleur (with 6-bone lashed cedar stilts & 4 raised-strap grenades), all Hoodmonger variants (Standard, Elite, Officer, Soldier) with Blunderbuss & Plum-Juice Grenade Flask, Hoodstyler, Hoodsorcerer, Slapdash, Black Lums, Tribelles, and smoothed Rayman/Teensies + sculpted Teensie Crown.",
+                    "Reworked world props & vehicles: Piggy Bank, Plum Juice Barrel (brass tap & squiggly plum painting), Teensie Cage (flush dark interior inset), Forest Plum (fruit & leaf SSS), Hoodlum Balloon, Hoodlum Dirigible, Factory Oil Lamp, Bouncy Mushroom, Switchball, and Wooden Stake.",
+                    "Multi-shell fuzzy hair/fur rendering pipeline (fur.wgsl) with automatic distance LOD for Black Lums and André.",
+                    "Expanded single-row Dev Playground with a taller pushed-back metric ruler wall showcasing 70+ models including separated Hoodmonger variants, André, and Globox.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Full GPU Compute Character Skinning (skin.wgsl) moving rigid, LBS, and dual-quaternion skinning plus sector lighting onto the GPU for a 3x–20x CPU frame-time reduction in character-dense levels.",
+                    "Decimated the 11 heaviest reworked meshes (135k -> 96.5k total triangles) while re-baking 100% of sculpted surface detail into tangent-space normal/PBR atlases, plus radius-scaled distance LOD and tighter shadow AABB culling.",
+                    "Added steep chamfered normal bevels, contact drop-shadows, over/under X-crossing relief, and recessed saddle stitching to the leather straps on both Hoodboom's 4 grenades and the standalone Plum-Juice Grenade Flask.",
+                    "Added subtle ladybug-style wing translucency across Murfy, Tribelles, and flying fairies.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Prevented PN-triangle double-tessellation on subdivided hero meshes and smoothed Rayman's hands and hard geometric edges.",
+                    "Removed two stray small flame sprites that appeared when entering first-person view.",
+                    "Fixed the Classic 2003 Factory Oil Lamp model when switching off Updated Models or Remastered graphics.",
+                    "Fixed Dev Playground model cycling getting stuck after the Plum Juice Barrel.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.4.0",
         title: "Reworked 3D PBR Models, MaterialCraft Weathering & Dev Playground",
         date: "2026-12-26",

@@ -1069,10 +1069,11 @@ mod tests {
         let mut hud = HudSnapshot::default();
         hud.combo_active = true;
         hud.combo_points = 500;
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter();
             draw_stat_popups(painter, screen, &popups, &hud, true, false);
         });
         assert!(!out.shapes.is_empty(), "stat popups must emit painted HUD shapes");
+        out.textures_delta.clear();
     }
 }

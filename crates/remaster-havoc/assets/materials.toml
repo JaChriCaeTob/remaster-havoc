@@ -972,15 +972,11 @@ specular = 1.70
 scale = 3.2
 imperfections = 1.0
 
-[[material]]
-texture = 'factory/fac_oillamp.gf'
-kind = 'glass'
-ior = 1.52
-transparency = 0.68
-bump = 0.45
-specular = 1.45
-scale = 2.6
-imperfections = 0.75
+# NOTE: `factory/fac_oillamp.gf` is intentionally NOT `kind = 'glass'`: it is a mixed
+# atlas containing opaque hammered copper (reservoir, side struts, chimney hood) in the
+# right/bottom-left quadrants and alpha-blended frosted glass only in the top-left
+# quadrant. Applying `kind = 'glass'` turned the opaque 2003 copper lamp into translucent
+# wavy glass and punched `a < 0.04` holes out of the frosted globe.
 
 [[material]]
 texture = 'factory/fac_lantern1.gf'
@@ -1433,3 +1429,18 @@ sss = 0.0
 wetness = 0.06
 deform = 0.0
 sparkle = 0.08
+
+# Translucent ladybug / dragonfly chitin wings for flying fairies & Lums
+[[material]]
+texture = 'charact/ludi_wing.gf'
+kind = 'insect_wing'
+opacity = 0.34
+vein_opacity = 0.46
+iridescence = 0.52
+
+[[material]]
+texture = 'charact/lumgen_wing_adnzw.gf'
+kind = 'insect_wing'
+opacity = 0.32
+vein_opacity = 0.44
+iridescence = 0.50

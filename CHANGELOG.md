@@ -2,6 +2,29 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.5.0] — 2026-12-27 — Sculpted Characters & Props, GPU Compute Skinning & Performance Overhaul
+
+### Added
+- **Major Wave of Optional Sculpted & MaterialCraft 3D PBR Models (`Updated Models` / hotkey `M`)** — All toggleable back to classic 2003 meshes at any time:
+  - **Sculpted Organic Characters & Enemies (Blender High-Poly Sculpt → Retopo → OptiX Cycles Normal/AO/PBR Bake):** **Globox** (amphibian skin with subtle subsurface scattering), **André** (fuzzy shell-fur Black Lum leader), **Murfy** (translucent ladybug-style veined wings), **Matuvu** (smooth leg/foot rigging & SSS), **Knaaren Warrior** (chiseled gaunt anatomy, attached jaw & baked surface relief), **Hoodboom / Artilleur** (21-bone grenadier, charred 3D crown hat, 6-bone lashed stilts & raised-strap grenades), **Hoodmongers (Standard, Elite, Officer & Soldier)** with reworked Blunderbuss & Plum-Juice Grenade Flask, **Hoodstyler**, **Hoodsorcerer**, **Slapdash**, **Black Lums**, **Tribelles**, and **Hero Upgrades** (smoothed Rayman & Teensies with sculpted Teensie Crown).
+  - **Reworked World Props & Vehicles:** **Piggy Bank** (beveled crude wooden legs & riveted iron bands), **Plum Juice Barrel** (brass tap, squiggly plum drawing & integrated staves), **Teensie Cage** (flush dark interior inset & beveled corner brackets), **Forest Plum** (fruit & leaf subsurface scattering), **Hoodlum Balloon**, **Hoodlum Dirigible**, **Factory Oil Lamp**, **Bouncy Mushroom**, **Switchball**, and **Wooden Stake**.
+- **Shell-Fur Rendering Pipeline** — Multi-shell fuzzy hair shader (`fur.wgsl`) with distance LOD for Black Lums and André.
+- **Expanded Single-Row Dev Playground** — Taller, pushed-back metric wall lining up 70+ characters, enemy variants (all Hoodmongers, André, Globox, Hoodboom, Knaaren), and props in a single continuous row.
+
+### Improved
+- **GPU Compute Character Skinning (`skin.wgsl`) & Massive CPU Speedup** — Offloaded rigid, linear-blend, and dual-quaternion character skinning plus sector lighting onto a single GPU compute pass, boosting frame rates up to 3×–20× in character-heavy scenes (Dev Playground 71 bays: `47 → ~988 FPS`; `Wood_11`: `133 → 440 FPS`; `Wood_50`: `178 → 732 FPS`; `Knaar_10`: `245 → 742 FPS`).
+- **Normal-Baked Mesh Optimization & Smart LOD** — Decimated the 11 heaviest sculpted models (`135k → 96.5k` triangles total) while re-baking 100% of their sculpted surface detail into tangent-space normal/PBR atlases, paired with radius-scaled reworked-model distance LOD and tighter shadow-pass AABB culling.
+- **Raised Leather-Strap Normal Relief on Grenade Bottles** — Re-baked Hoodboom's 4 grenades and updated the standalone Plum-Juice Grenade Flask with steep chamfered bevel normals, contact shadows, overlapped X-crossings, and recessed saddle stitching so the leather straps visibly stand off the glass bottles.
+- **Translucent Wings** — Added subtle ladybug-style wing translucency across Murfy, Tribelles, and flying fairies.
+
+### Fixed
+- **Hero Double-Tessellation & Rayman Smoothing** — Prevented double PN-triangle subdivision on hero meshes and smoothed Rayman's hands and hard geometric edges.
+- **First-Person Camera Stray Flames** — Fixed two stray small flame sprites appearing in first-person view.
+- **Classic 2003 Factory Oil Lamp** — Fixed broken geometry when playing with Classic graphics (`F1` / `M`).
+- **Dev Playground Bay Cycling** — Fixed cycling through showcase models getting stuck after the Plum Juice Barrel.
+
+---
+
 ## [1.4.0] — 2026-12-26 — Reworked 3D PBR Models, MaterialCraft Weathering & Dev Playground
 
 ### Added

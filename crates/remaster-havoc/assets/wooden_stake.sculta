@@ -1,0 +1,232 @@
+# Rayman 3: Remaster Havoc — Wooden Stake / Plum-Post (`charact/pieu2.gf`)
+# Performance-baked lean silhouette (~1,800–2,100 tris, 6 watertight parts, 1 draw call!):
+#   - Faithful to original 2003 `charact/pieu2.gf` (`Wood_10`, `Moor_00`, `moor_60`, Bay #24)
+#     in isotropic unit space strictly inside `[-1..+1]^3` (`Z = -1.00 .. +1.00`, `1 unit = 2.274 m`):
+#       1. `stake_base`: chunky battered chamfered square timber pedestal plinth (`z=-1.00..-0.88`)
+#          with hand-hewn uneven edges, soft bevels, and the signature front-right chipped notch
+#          (4 corner slotted steel screws + wood grain baked into the 1024x1024 PBR/normal atlas!)
+#       2. `stake_collar`: domed hammered brushed-steel circular plum-stake socket collar bolted
+#          onto the center of the square base (`z=-0.89..-0.785`, matching `pieu2.png` bottom-right!)
+#       3. `stake_band`: thin crooked forged-iron reinforcing collar band gripping the upper neck
+#          right beneath the peeled-bark shoulder (`z=+0.45..+0.55`)
+#       4. `stake_post`: crooked, gnarled, hand-hewn leaning wooden stake widening upward from
+#          the steel base collar to a beefy knotted bark shoulder (`z=+0.60`), stepping across
+#          a peeled-bark rim into an axe-whittled sharpened pale-wood plum-impaler spike tip (`z=+0.60..+1.00`)
+#       5. `stake_poster`: proud gently wrapped & billowing tattered parchment Plum-on-Stake
+#          tutorial poster (`z=-0.72..+0.27`, facing `-Y`) hugging the stake snugly behind the pin
+#          with smooth organic curl & ragged torn-edge notches
+#       6. `stake_pin`: chunky hammered iron/wooden boss tack-pin pinning the top-center of the
+#          poster directly into the wooden stake (`z=+0.205`)
+#   - ALL fine detail (bark ridges, splits, wood knots, 4 slotted corner screws on the base
+#     timber, iron band rivets, parchment creases, bullet/moth holes, corner tacks & squiggly
+#     hand-painted grumpy Plum-with-gloves-and-shoes poster) is BAKED into the 1024x1024
+#     MaterialCraft PBR + OpenGL tangent-space normal atlas!
+
+smooth(44)
+
+# -----------------------------------------------------------------------------
+# 1. Battered Hand-Hewn Square Timber Base Plinth (`stake_base`)
+#    20-point hand-irregularized chamfered square profile (ZERO sterile CAD edges!),
+#    tapered sides, generous beveled rim, and signature front-right axe-chipped notch!
+# -----------------------------------------------------------------------------
+def rough_sq(s, ch, wob) = [
+    (-s + ch, -s + wob*0.4),
+    (-s*0.45, -s - wob*0.6),
+    ( s*0.05, -s + wob*0.5),
+    ( s*0.48, -s - wob*0.3),
+    ( s - ch, -s + wob*0.4),
+    ( s - wob*0.3, -s + ch),
+    ( s + wob*0.6, -s*0.42),
+    ( s - wob*0.4,  s*0.08),
+    ( s + wob*0.5,  s*0.50),
+    ( s - wob*0.3,  s - ch),
+    ( s - ch,  s - wob*0.5),
+    ( s*0.45,  s + wob*0.4),
+    (-s*0.05,  s - wob*0.6),
+    (-s*0.50,  s + wob*0.5),
+    (-s + ch,  s - wob*0.3),
+    (-s + wob*0.4,  s - ch),
+    (-s - wob*0.5,  s*0.44),
+    (-s + wob*0.4, -s*0.06),
+    (-s - wob*0.5, -s*0.48),
+    (-s + wob*0.3, -s + ch)
+]
+
+_base_raw = loft([
+    (-1.000, rough_sq(0.304, 0.044, 0.006)),
+    (-0.948, rough_sq(0.296, 0.042, 0.007)),
+    (-0.904, rough_sq(0.284, 0.040, 0.006)),
+    (-0.882, rough_sq(0.264, 0.038, 0.005))
+]) | deform("noise", amount=0.0045, scale=4.8, octaves=2, seed=17)
+
+# Signature chipped-out wedge notch along the front-right edge (matching orig_mesh_1.obj v62..64!)
+_base_notch = box(0.082, 0.105, 0.195) | rot(0, 7, 32) | move(0.128, -0.312, -0.922)
+
+stake_base = (_base_raw | cut(_base_notch))
+  | mat("mat_stake_base", color=(0.44, 0.31, 0.18), metallic=0.03, roughness=0.88)
+  | group("wooden_stake")
+
+# -----------------------------------------------------------------------------
+# 2. Domed Hammered Steel Circular Base Socket Collar (`stake_collar`)
+#    Bolted right onto the square timber base (`pieu2.png` bottom-right steel ring!)
+# -----------------------------------------------------------------------------
+stake_collar = revolve([
+    (0.042, -0.892),
+    (0.178, -0.892),
+    (0.176, -0.874),
+    (0.164, -0.858),
+    (0.138, -0.842),
+    (0.108, -0.824),
+    (0.088, -0.802),
+    (0.076, -0.788),
+    (0.056, -0.786),
+    (0.044, -0.805),
+    (0.042, -0.892)
+], segs=22)
+  | deform("noise", amount=0.0024, scale=9.5, octaves=2, seed=29)
+  | move(-0.015, 0.025, 0.0)
+  | intent("seated")
+  | mat("mat_stake_steel", color=(0.58, 0.60, 0.63), metallic=0.88, roughness=0.38)
+  | group("wooden_stake")
+
+# -----------------------------------------------------------------------------
+# 3. Thin Crooked Hammered-Iron Upper Neck Reinforcing Band (`stake_band`)
+#    Grips the gnarled upper stake neck tightly right beneath the whittled shoulder!
+# -----------------------------------------------------------------------------
+stake_band = revolve([
+    (0.086, -0.044),
+    (0.124, -0.046),
+    (0.130, -0.035),
+    (0.133,  0.033),
+    (0.126,  0.044),
+    (0.088,  0.042),
+    (0.086, -0.044)
+], segs=20)
+  | scale(1.03, 0.97, 1.0)
+  | deform("noise", amount=0.0030, scale=8.5, octaves=2, seed=37)
+  | rot(4.2, -5.6, 12.0)
+  | move(-0.118, 0.044, 0.498)
+  | intent("seated")
+  | mat("mat_stake_iron", color=(0.24, 0.25, 0.27), metallic=0.84, roughness=0.48)
+  | group("wooden_stake")
+
+# -----------------------------------------------------------------------------
+# 4. Crooked Gnarled Pointed Wooden Stake (`stake_post`)
+#    16-sided organically fluted hand-hewn trunk leaning gracefully left/forward,
+#    swelling to a beefy knotted shoulder (`z=+0.605`), stepping inward across a
+#    peeled-bark lip into an axe-whittled sharpened wooden spike tip (`z=+0.61..+1.00`)!
+# -----------------------------------------------------------------------------
+def bark_ring(cx, cy, rx, ry, kn, fl) = [
+    (cx + rx * ( 1.00 + kn*0.05 + fl*0.04), cy + ry * ( 0.00 - kn*0.03)),
+    (cx + rx * ( 0.91 - kn*0.06 - fl*0.03), cy + ry * ( 0.38 + kn*0.05)),
+    (cx + rx * ( 0.70 + kn*0.07 + fl*0.05), cy + ry * ( 0.71 - kn*0.04)),
+    (cx + rx * ( 0.37 - kn*0.05 - fl*0.04), cy + ry * ( 0.92 + kn*0.06)),
+    (cx + rx * (-0.01 + kn*0.06 + fl*0.03), cy + ry * ( 0.99 - kn*0.05)),
+    (cx + rx * (-0.39 - kn*0.04 - fl*0.05), cy + ry * ( 0.91 + kn*0.07)),
+    (cx + rx * (-0.72 + kn*0.08 + fl*0.04), cy + ry * ( 0.69 - kn*0.04)),
+    (cx + rx * (-0.92 - kn*0.05 - fl*0.03), cy + ry * ( 0.37 + kn*0.05)),
+    (cx + rx * (-0.99 + kn*0.06 + fl*0.05), cy + ry * (-0.02 - kn*0.06)),
+    (cx + rx * (-0.91 - kn*0.07 - fl*0.04), cy + ry * (-0.40 + kn*0.04)),
+    (cx + rx * (-0.70 + kn*0.05 + fl*0.03), cy + ry * (-0.72 - kn*0.05)),
+    (cx + rx * (-0.37 - kn*0.06 - fl*0.05), cy + ry * (-0.92 + kn*0.06)),
+    (cx + rx * ( 0.02 + kn*0.05 + fl*0.04), cy + ry * (-0.99 - kn*0.04)),
+    (cx + rx * ( 0.40 - kn*0.05 - fl*0.03), cy + ry * (-0.91 + kn*0.05)),
+    (cx + rx * ( 0.72 + kn*0.06 + fl*0.05), cy + ry * (-0.69 - kn*0.06)),
+    (cx + rx * ( 0.92 - kn*0.04 - fl*0.04), cy + ry * (-0.37 + kn*0.04))
+]
+
+stake_post = loft([
+    (-0.895, bark_ring(-0.015,  0.025, 0.062, 0.060,  0.3,  0.5)),
+    (-0.700, bark_ring(-0.021,  0.038, 0.065, 0.062, -0.5, -0.4)),
+    (-0.460, bark_ring(-0.034,  0.052, 0.072, 0.068,  0.6,  0.6)),
+    (-0.200, bark_ring(-0.052,  0.064, 0.082, 0.078, -0.7, -0.5)),
+    ( 0.040, bark_ring(-0.070,  0.068, 0.094, 0.089,  0.8,  0.7)),
+    ( 0.240, bark_ring(-0.088,  0.064, 0.102, 0.098, -0.6, -0.6)),
+    ( 0.440, bark_ring(-0.110,  0.049, 0.112, 0.106,  0.7,  0.5)),
+    ( 0.560, bark_ring(-0.128,  0.035, 0.124, 0.118, -0.5,  0.8)),
+    ( 0.608, bark_ring(-0.138,  0.026, 0.134, 0.126,  0.9, -0.7)),
+    ( 0.635, bark_ring(-0.143,  0.020, 0.120, 0.114, -0.8,  0.6)),
+    ( 0.720, bark_ring(-0.153,  0.008, 0.098, 0.092,  0.7, -0.8)),
+    ( 0.820, bark_ring(-0.162, -0.004, 0.068, 0.064, -0.6,  0.7)),
+    ( 0.915, bark_ring(-0.169, -0.014, 0.035, 0.033,  0.5, -0.5)),
+    ( 0.988, bark_ring(-0.173, -0.020, 0.011, 0.010, -0.2,  0.2)),
+    ( 1.000, bark_ring(-0.174, -0.021, 0.003, 0.003,  0.0,  0.0))
+])
+  | deform("noise", amount=0.0052, scale=5.8, octaves=2, seed=43)
+  | intent("seated")
+  | mat("mat_stake_bark", color=(0.30, 0.21, 0.13), metallic=0.02, roughness=0.92)
+  | group("wooden_stake")
+
+# -----------------------------------------------------------------------------
+# 5. Proud Draped & Curled Tattered Parchment Plum-Tutorial Poster (`stake_poster`)
+#    Smoothly curved 7-column parchment sheet hugging the front of the wooden stake
+#    snugly behind the top pin (`z=+0.205, y_back=-0.032`) and draping organically
+#    down to `z=-0.72` with natural billowing wave & tattered torn-edge notches!
+#    ZERO floating gap behind the pin & ZERO sharp kinks in top view!
+# -----------------------------------------------------------------------------
+def curved_poster_row(x0, x1, y_c, arch, tilt, th) = [
+    (x0 + (x1 - x0)*0.00, y_c + arch*1.00 - tilt*0.50 - th),
+    (x0 + (x1 - x0)*0.17, y_c + arch*0.44 - tilt*0.33 - th),
+    (x0 + (x1 - x0)*0.33, y_c + arch*0.11 - tilt*0.17 - th),
+    (x0 + (x1 - x0)*0.50, y_c                         - th),
+    (x0 + (x1 - x0)*0.67, y_c + arch*0.11 + tilt*0.17 - th),
+    (x0 + (x1 - x0)*0.83, y_c + arch*0.44 + tilt*0.33 - th),
+    (x0 + (x1 - x0)*1.00, y_c + arch*1.00 + tilt*0.50 - th),
+    (x0 + (x1 - x0)*1.00, y_c + arch*1.00 + tilt*0.50),
+    (x0 + (x1 - x0)*0.83, y_c + arch*0.44 + tilt*0.33),
+    (x0 + (x1 - x0)*0.67, y_c + arch*0.11 + tilt*0.17),
+    (x0 + (x1 - x0)*0.50, y_c),
+    (x0 + (x1 - x0)*0.33, y_c + arch*0.11 - tilt*0.17),
+    (x0 + (x1 - x0)*0.17, y_c + arch*0.44 - tilt*0.33),
+    (x0 + (x1 - x0)*0.00, y_c + arch*1.00 - tilt*0.50)
+]
+
+# Check stake front-most Y at each Z:
+#   z=+0.26 -> y_stake=-0.034;  z=+0.04 -> y_stake=-0.021;
+#   z=-0.20 -> y_stake=-0.014;  z=-0.46 -> y_stake=-0.016;  z=-0.70 -> y_stake=-0.024.
+# So keeping y_c (back of poster) at -0.028..-0.072 kisses the stake cleanly behind the pin
+# and billows gracefully forward with ZERO awkward gap and ZERO wood clipping!
+_poster_raw = loft([
+    (-0.720, curved_poster_row(-0.330, 0.195, -0.052, 0.024, -0.028, 0.015)),
+    (-0.560, curved_poster_row(-0.324, 0.206, -0.044, 0.022, -0.022, 0.015)),
+    (-0.380, curved_poster_row(-0.328, 0.214, -0.056, 0.028, -0.014, 0.016)),
+    (-0.200, curved_poster_row(-0.338, 0.218, -0.068, 0.034, -0.006, 0.016)),
+    (-0.020, curved_poster_row(-0.342, 0.208, -0.064, 0.036,  0.002, 0.016)),
+    ( 0.115, curved_poster_row(-0.330, 0.192, -0.074, 0.042,  0.006, 0.016)),
+    ( 0.195, curved_poster_row(-0.305, 0.168, -0.058, 0.044,  0.005, 0.015)),
+    ( 0.248, curved_poster_row(-0.275, 0.142, -0.036, 0.036,  0.002, 0.015)),
+    ( 0.276, curved_poster_row(-0.244, 0.114, -0.024, 0.026,  0.000, 0.014))
+]) | deform("noise", amount=0.0040, scale=5.0, octaves=2, seed=61)
+
+# Subtle ragged torn-paper edge notches along left, right & bottom hems (matching pieu2.png!)
+_tear_l1 = box(0.052, 0.18, 0.044) | rot(0,  26, 0) | move(-0.354, -0.035, -0.16)
+_tear_l2 = box(0.044, 0.18, 0.038) | rot(0, -22, 0) | move(-0.340, -0.030, -0.52)
+_tear_r1 = box(0.050, 0.18, 0.042) | rot(0, -28, 0) | move( 0.228, -0.040, -0.40)
+_tear_b1 = box(0.054, 0.18, 0.048) | rot(0,  32, 0) | move( 0.035, -0.050, -0.722)
+_tear_b2 = box(0.046, 0.18, 0.042) | rot(0, -24, 0) | move(-0.195, -0.040, -0.722)
+
+stake_poster = (_poster_raw | cut(_tear_l1) | cut(_tear_l2) | cut(_tear_r1) | cut(_tear_b1) | cut(_tear_b2))
+  | intent("seated")
+  | mat("mat_stake_poster", color=(0.76, 0.67, 0.50), metallic=0.01, roughness=0.90)
+  | group("wooden_stake")
+
+# -----------------------------------------------------------------------------
+# 6. Chunky Hammered Iron/Bronze Boss Tack-Pin Knob (`stake_pin`)
+#    Pinned tightly through the top-center crest of the poster straight into the stake!
+# -----------------------------------------------------------------------------
+stake_pin = revolve([
+    (0.000, -0.032),
+    (0.018, -0.032),
+    (0.020,  0.022),
+    (0.038,  0.030),
+    (0.042,  0.052),
+    (0.032,  0.068),
+    (0.014,  0.076),
+    (0.000,  0.078)
+], segs=12)
+  | deform("noise", amount=0.0020, scale=14.0, octaves=2, seed=79)
+  | rot(86.0, 0.0, 0.0)
+  | move(-0.082, -0.024, 0.205)
+  | intent("seated")
+  | mat("mat_stake_pin", color=(0.44, 0.36, 0.24), metallic=0.76, roughness=0.44)
+  | group("wooden_stake")

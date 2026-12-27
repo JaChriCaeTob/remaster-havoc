@@ -24,6 +24,11 @@ use super::level::Vertex;
 const WEIGHTS_ONE_F16: [u16; 2] = [0x3c00, 0x3c00]; // [1.0, 1.0] in IEEE-754 binary16
 use super::lighting::{sun_of, Lighting};
 use super::shadow::Sun;
+use super::skin::{
+    eval_bone_bounds_world, GpuSkinBatch, GpuSkinBone, GpuSkinDraw, GpuSkinPool, SkinRestCorner, SkinRestVert,
+    SKIN_FLAG_IS_LIQUID_GLASS, SKIN_FLAG_IS_SKINNED, SKIN_FLAG_MIRRORED, SKIN_FLAG_UNLIT_ADDITIVE, SKIN_FLAG_USE_DQS,
+    SKIN_FLAG_USE_VERTEX_DETAIL,
+};
 use super::tessellate::TessInputTri;
 use crate::modern::ModernMaterials;
 
@@ -86,6 +91,210 @@ pub(super) struct ReworkedCharacterMesh {
 }
 
 #[derive(Debug, Clone)]
+struct RefinedCharacterMesh {
+    inner: super::hero_subdiv::RefinedHeroMesh,
+    parts: Vec<MeshPart>,
+}
+
+/// Sparse bone-aware morph-target transfer stencil for Blender-sculpted organic
+/// `ReworkedCharacterMesh` characters (Globox, Murfy, André, etc.) so 100% of
+/// Rayman 3's CPA facial morph animations deform sculpted meshes seamlessly!
+#[derive(Debug, Clone)]
+struct ReworkMorphStencil {
+    base_weld_of: Vec<u16>,
+    base_weld_count: usize,
+    links: Vec<[(u16, f32); 4]>,
+}
+
+impl ReworkMorphStencil {
+    pub(super) fn build(
+        base_verts: &[Vec3],
+        base_weights: &[Vec<(u8, f32)>],
+        rw_verts: &[Vec3],
+        rw_weights: &[Vec<(u8, f32)>],
+    ) -> Option<Self> {
+        Self::build_grouped(base_verts, base_weights, rw_verts, rw_weights, None, None)
+    }
+
+    /// Bone- and optional anatomical-group-aware morph-target stencil so eyelid skin (`group 0`)
+    /// never mixes with retracting eyeballs (`group 1`) even when both share the same eye bone!
+    pub(super) fn build_grouped(
+        base_verts: &[Vec3],
+        base_weights: &[Vec<(u8, f32)>],
+        rw_verts: &[Vec3],
+        rw_weights: &[Vec<(u8, f32)>],
+        base_groups: Option<&[u8]>,
+        rw_groups: Option<&[u8]>,
+    ) -> Option<Self> {
+        if base_verts.is_empty() || rw_verts.is_empty() {
+            return None;
+        }
+        let (base_weld_of, base_weld_count) = precompute_weld_groups(base_verts);
+        if base_weld_count == 0 {
+            return None;
+        }
+        let mut weld_pos = vec![Vec3::ZERO; base_weld_count];
+        let mut weld_cnt = vec![0u32; base_weld_count];
+        let mut weld_bone_mask = vec![0u64; base_weld_count];
+        let mut weld_group_mask = vec![0u16; base_weld_count];
+        for (vi, &p) in base_verts.iter().enumerate() {
+            let w = base_weld_of[vi] as usize;
+            weld_pos[w] += p;
+            weld_cnt[w] += 1;
+            if let Some(ws) = base_weights.get(vi) {
+                for &(b, wt) in ws {
+                    if wt > 0.15 && (b as usize) < 64 {
+                        weld_bone_mask[w] |= 1u64 << b;
+                    }
+                }
+            }
+            if let Some(bg) = base_groups.and_then(|g| g.get(vi)).copied() {
+                if bg < 16 {
+                    weld_group_mask[w] |= 1u16 << bg;
+                }
+            }
+        }
+        for w in 0..base_weld_count {
+            if weld_cnt[w] > 0 {
+                weld_pos[w] /= weld_cnt[w] as f32;
+            }
+        }
+
+        let mut links = Vec::with_capacity(rw_verts.len());
+        for (ri, &p) in rw_verts.iter().enumerate() {
+            let req_gbit = rw_groups
+                .and_then(|g| g.get(ri))
+                .copied()
+                .filter(|&g| g < 16)
+                .map_or(0u16, |g| 1u16 << g);
+            let prim_bit = rw_weights
+                .get(ri)
+                .and_then(|ws| ws.first())
+                .filter(|&&(b, wt)| wt > 0.20 && (b as usize) < 64)
+                .map_or(0u64, |&(b, _)| 1u64 << b);
+            let mut best = [(0u16, f32::INFINITY); 4];
+            let mut any_match = false;
+            // Pass 1: match BOTH anatomical morph group AND primary bone (highest fidelity).
+            // Pass 2: match anatomical morph group alone (e.g. pupils retracting with eyeball group 1!).
+            // Pass 3: match primary bone alone. Pass 4: unrestricted nearest neighbor.
+            for pass in 0..4u8 {
+                if any_match {
+                    break;
+                }
+                if (pass == 0 || pass == 1) && req_gbit == 0 {
+                    continue;
+                }
+                if (pass == 0 || pass == 2) && prim_bit == 0 {
+                    continue;
+                }
+                for w in 0..base_weld_count {
+                    if (pass == 0 || pass == 1) && (weld_group_mask[w] & req_gbit) == 0 {
+                        continue;
+                    }
+                    if (pass == 0 || pass == 2) && (weld_bone_mask[w] & prim_bit) == 0 {
+                        continue;
+                    }
+                    any_match = true;
+                    let d2 = p.distance_squared(weld_pos[w]);
+                    if d2 < best[3].1 {
+                        best[3] = (w as u16, d2);
+                        for k in (1..4).rev() {
+                            if best[k].1 < best[k - 1].1 {
+                                best.swap(k, k - 1);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut sum = 0.0f32;
+            let mut entry = [(0u16, 0.0f32); 4];
+            for k in 0..4 {
+                if best[k].1.is_finite() {
+                    let wt = 1.0 / (best[k].1 + 1e-4);
+                    entry[k] = (best[k].0, wt);
+                    sum += wt;
+                }
+            }
+            if sum > 0.0 {
+                let inv = 1.0 / sum;
+                for e in &mut entry {
+                    e.1 *= inv;
+                }
+            }
+            links.push(entry);
+        }
+        Some(Self { base_weld_of, base_weld_count, links })
+    }
+
+    fn eval_morphed_positions(
+        &self,
+        mesh_ptr: Ptr,
+        rw_rest: &[Vec3],
+        morphs: &[(u16, f32)],
+        targets: &HashMap<u16, MorphTarget>,
+        out: &mut Vec<Vec3>,
+    ) -> bool {
+        let mut weld_delta = vec![Vec3::ZERO; self.base_weld_count];
+        let mut weld_delta_cnt = vec![0u16; self.base_weld_count];
+        let mut any_delta = false;
+        for &(obj, progress) in morphs {
+            if progress.abs() <= 1e-6 {
+                continue;
+            }
+            let Some(target) = targets.get(&obj) else { continue };
+            if target.mesh != mesh_ptr {
+                continue;
+            }
+            for &(vi, offset) in &target.vertices {
+                let Some(&w) = self.base_weld_of.get(vi as usize) else { continue };
+                let d = Vec3::from(offset) * progress;
+                if d.length_squared() > 1e-12 {
+                    weld_delta[w as usize] += d;
+                    weld_delta_cnt[w as usize] = weld_delta_cnt[w as usize].saturating_add(1);
+                    any_delta = true;
+                }
+            }
+        }
+        if !any_delta {
+            return false;
+        }
+        for w in 0..self.base_weld_count {
+            let cnt = weld_delta_cnt[w];
+            if cnt > 0 {
+                weld_delta[w] /= cnt as f32;
+            }
+        }
+        out.clear();
+        out.reserve(rw_rest.len());
+        for (ri, &rest_p) in rw_rest.iter().enumerate() {
+            let mut delta = Vec3::ZERO;
+            for &(bw, wt) in &self.links[ri] {
+                if wt > 0.0 {
+                    delta += weld_delta[bw as usize] * wt;
+                }
+            }
+            out.push(rest_p + delta);
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GpuSkinPartSlice {
+    corner_base: u32,
+    tri_count: u32,
+    bone_bounds: Vec<(u8, Vec3, Vec3)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct GpuSkinMeshSlices {
+    rework: Vec<GpuSkinPartSlice>,
+    refined: Vec<GpuSkinPartSlice>,
+    modern_mesh: Option<GpuSkinPartSlice>,
+    classic: Vec<GpuSkinPartSlice>,
+}
+
+#[derive(Debug, Clone)]
 struct CharacterMesh {
     vertices: Vec<Vec3>,
     normals: Vec<Vec3>,
@@ -114,9 +323,19 @@ struct CharacterMesh {
     /// cushion-brilliant ruby, and celestial sunburst marquise cuts) in Modern
     /// mode, keeping the exact original 2003 polygon mesh intact for Classic mode.
     modern_mesh: Option<ProceduralModernMesh>,
-    /// Optional external reworked `.obj` mesh loaded from `rework/meshes/`
-    /// (with automatic K-NN skin-weight transfer onto the CPA skeleton).
+    /// Optional reworked mesh (built-in Blender/Sculta upgrade or external `.obj`
+    /// override from `rework/meshes/`) with automatic CPA skin-weight transfer.
     rework: Option<ReworkedCharacterMesh>,
+    /// Optional sparse bone-aware morph-target stencil for sculpted organic `rework`
+    /// characters (e.g. Globox's 5 facial morph targets).
+    rework_morph: Option<ReworkMorphStencil>,
+    /// Optional morph-preserving runtime Loop-subdivided + MaterialCraft PBR
+    /// upgrade for hero characters (`Rayman`, `Globox`, `Teensies`) that preserves
+    /// the user's installed original meshes, bones, morph targets, and skin swaps!
+    refined: Option<RefinedCharacterMesh>,
+    /// Pre-uploaded static GPU compute-skinning slices (`skin.wgsl`), populated once
+    /// during `LevelScene::upload`.
+    gpu_skin: Option<GpuSkinMeshSlices>,
     /// True when `rework` came from an external user `.obj` override in `rework/meshes/`
     /// rather than a built-in remastered model.
     external_rework: bool,
@@ -308,6 +527,9 @@ pub struct CharacterPoseScratch {
     channel_worlds: Vec<Mat4>,
     weld_scratch: Vec<(Vec3, f32)>,
     skin: Vec<Affine3A>,
+    /// Precomputed Dual-Quaternion representations `(q_real, q_dual, uniform_scale)` per bone
+    /// for volume-preserving skinning of high-poly sculpted organic characters!
+    skin_dq: Vec<Option<(glam::Quat, glam::Quat, f32)>>,
     posed: Vec<(Vec3, Vec3)>,
     posed_lit: Vec<Vec3>,
     posed_norm_packed: Vec<[i16; 4]>,
@@ -333,6 +555,7 @@ struct PoseCacheKey {
     updated_models: bool,
     tess_band: u8,
     use_modern_mesh: bool,
+    use_rework_lod: bool,
 }
 
 struct CachedCharPose {
@@ -403,6 +626,21 @@ impl CharacterSceneData {
                     for entry in table.objects.iter().flatten() {
                         rayman_meshes.insert(entry.mesh);
                     }
+                }
+            }
+        }
+
+        // Identify all meshes referenced by CPA facial morph targets so sculpted organic
+        // `rework` meshes (e.g. Globox's 5 morph targets) automatically build a sparse
+        // bone-aware morph transfer stencil at level load time.
+        let mut morphed_meshes: HashSet<Ptr> = HashSet::new();
+        for ch in &characters.characters {
+            for mt in ch.morph_targets.values() {
+                morphed_meshes.insert(mt.mesh);
+            }
+            for table in ch.object_tables.values() {
+                for mt in table.morph_targets.values() {
+                    morphed_meshes.insert(mt.mesh);
                 }
             }
         }
@@ -503,7 +741,10 @@ impl CharacterSceneData {
                         }
                     }
                 }
-                let unlit_additive = mat_data.layer0_op == 1 && mat_data.bubble().is_none() && !is_rune_shield;
+                let unlit_additive = mat_data.layer0_op == 1
+                    && mat_data.bubble().is_none()
+                    && !is_rune_shield
+                    && mat_data.insect_wing().is_none();
                 let is_liquid_glass = mat_data.liquid_glass().is_some();
                 let smoothable = eligible_tess
                     && !mat_data.additive
@@ -702,8 +943,217 @@ impl CharacterSceneData {
                         .map_or(0, |l| l.uv_map as usize);
                     return super::powerup_can::try_build_powerup_can_rework(*at, mesh, &bones, uv_map, &characters, scene);
                 }
+                let is_piggy_bank = first_mat
+                    .and_then(|m| m.layers.first())
+                    .and_then(|l| scene.textures.get(l.texture))
+                    .is_some_and(|t| t.path == "charact/cagboxes.gf");
+                if is_piggy_bank {
+                    return super::piggy_bank::try_build_piggy_bank_rework(mesh, &bones, scene);
+                }
+                let is_plum_barrel = first_mat
+                    .and_then(|m| m.layers.first())
+                    .and_then(|l| scene.textures.get(l.texture))
+                    .is_some_and(|t| t.path == "objets/plumbarrel.gf");
+                if is_plum_barrel {
+                    return super::plum_barrel::try_build_plum_barrel_rework(mesh, &bones, scene);
+                }
+                let is_teensie_cage = first_mat
+                    .and_then(|m| m.layers.first())
+                    .and_then(|l| scene.textures.get(l.texture))
+                    .is_some_and(|t| t.path == "charact/cage.gf");
+                if is_teensie_cage {
+                    return super::teensie_cage::try_build_teensie_cage_rework(mesh, &bones, scene);
+                }
+                let is_hoodlum_balloon = first_mat
+                    .and_then(|m| m.layers.first())
+                    .and_then(|l| scene.textures.get(l.texture))
+                    .is_some_and(|t| t.path == "charact/cag_ballon.gf");
+                if is_hoodlum_balloon {
+                    return super::hoodlum_balloon::try_build_hoodlum_balloon_rework(mesh, &bones, scene);
+                }
+                let is_bouncy_mushroom = first_mat
+                    .and_then(|m| m.layers.first())
+                    .and_then(|l| scene.textures.get(l.texture))
+                    .is_some_and(|t| t.path == "charact/champi.gf");
+                if is_bouncy_mushroom {
+                    return super::bouncy_mushroom::try_build_bouncy_mushroom_rework(mesh, &bones, scene);
+                }
+                let first_tex = first_mat
+                    .and_then(|m| m.layers.first())
+                    .and_then(|l| scene.textures.get(l.texture))
+                    .map(|t| t.path.clone())
+                    .unwrap_or_default();
+                match first_tex.as_str() {
+                    "charact/plum_01.gf" => {
+                        return super::plum::try_build_plum_rework(mesh, &bones, scene);
+                    }
+                    "charact/darklum.gf" => {
+                        return super::black_lum::try_build_black_lum_rework(mesh, &bones, scene);
+                    }
+                    "charact/cham_body.gf" | "charact/cham_foot.gf" => {
+                        return super::matuvu::try_build_matuvu_rework(mesh, &bones, scene);
+                    }
+                    "charact/tribelle.gf" => {
+                        return super::tribelle::try_build_tribelle_rework(mesh, &bones, scene);
+                    }
+                    "charact/dirigible.gf" => {
+                        return super::hoodlum_dirigible::try_build_hoodlum_dirigible_rework(mesh, &bones, scene);
+                    }
+                    "charact/cagsniper_gun.gf" => {
+                        return super::hoodlum_weapons::try_build_hoodlum_blunderbuss_rework(mesh, &bones, scene);
+                    }
+                    "charact/cagbomb_bottle.gf" => {
+                        return super::hoodlum_weapons::try_build_hoodlum_bomb_flask_rework(mesh, &bones, scene);
+                    }
+                    "charact/cagsniper.gf"
+                    | "charact/cagsniper_elite.gf"
+                    | "charact/cagsniper2.gf"
+                    | "charact/cagsniperl15.gf" => {
+                        let first_mat_idx = parts.first().map(|p| p.material);
+                        return super::hoodmonger::try_build_hoodmonger_rework(mesh, &bones, first_tex.as_str(), first_mat_idx, scene);
+                    }
+                    "charact/cagartilleur.gf" => {
+                        return super::hoodboom::try_build_hoodboom_body_rework(mesh, &bones, scene);
+                    }
+                    "charact/echasses.gf" => {
+                        return super::hoodboom::try_build_hoodboom_stilts_rework(mesh, &bones, scene);
+                    }
+                    "charact/cagoustic01.gf" | "charact/cagoustic02.gf" => {
+                        if let Some(rw) = super::hoodstyler::try_build_hoodstyler_body_rework(mesh, &bones, scene) {
+                            return Some(rw);
+                        }
+                        if let Some(rw) = super::hoodstyler::try_build_hoodstyler_pack_rework(mesh, &bones, scene) {
+                            return Some(rw);
+                        }
+                    }
+                    "charact/cagsorcier.gf" => {
+                        return super::hoodsorcerer::try_build_hoodsorcerer_rework(mesh, &bones, scene);
+                    }
+                    "charact/cagbaffe.gf" => {
+                        return super::slapdash::try_build_slapdash_body_rework(mesh, &bones, scene);
+                    }
+                    "charact/cagbaffe_baffe.gf" => {
+                        return super::slapdash::try_build_slapdash_paddle_rework(mesh, &bones, scene);
+                    }
+                    "charact/teensy_cour.gf" => {
+                        return super::teensie_crown::try_build_teensie_crown_rework(mesh, &bones, scene);
+                    }
+                    "charact/globox.gf" => {
+                        return super::globox::try_build_globox_rework(mesh, &bones, scene);
+                    }
+                    "charact/murfy.gf" => {
+                        return super::murfy::try_build_murfy_rework(mesh, &bones, scene);
+                    }
+                    "charact/darklumchief_01.gf" => {
+                        return super::andre::try_build_andre_rework(mesh, &bones, scene);
+                    }
+                    "charact/knaaren01.gf" => {
+                        return super::knaaren::try_build_knaaren_rework(mesh, &bones, scene);
+                    }
+                    _ => {}
+                }
                 None
             });
+            let rework_morph = rework.as_ref().and_then(|rw| {
+                if !morphed_meshes.contains(at) {
+                    return None;
+                }
+                if let Some((bg, rg)) = super::globox::try_globox_morph_groups(mesh, &bones, &rw.vertices)
+                    .or_else(|| super::murfy::try_murfy_morph_groups(mesh, &bones, &rw.vertices))
+                {
+                    ReworkMorphStencil::build_grouped(&verts, &weights, &rw.vertices, &rw.weights, Some(&bg), Some(&rg))
+                } else {
+                    ReworkMorphStencil::build(&verts, &weights, &rw.vertices, &rw.weights)
+                }
+            });
+            // Hero character in-place hi-poly Loop subdivision + MaterialCraft PBR/normal/SSS
+            // upgrade (`Rayman`, `Globox`, `Teensies`): preserves the user's installed original
+            // mesh topology, bones, all morph targets, and all runtime powerup skin swaps!
+            let refined = if rework.is_none() && modern_mesh.is_none() && mesh.look_at == 0 && !parts.is_empty() {
+                let mut mat_overrides = Vec::with_capacity(parts.len());
+                let mut part_is_hero = Vec::with_capacity(parts.len());
+                let mut any_hero = false;
+                let mut detail_scale_fn: Option<fn(Vec3) -> f32> = None;
+                for part in &parts {
+                    let tex_path = scene
+                        .materials
+                        .get(part.material)
+                        .and_then(|m| m.layers.first())
+                        .and_then(|l| scene.textures.get(l.texture))
+                        .map(|t| t.path.as_str())
+                        .unwrap_or("");
+                    if let Some(spec) = super::hero_pbr::hero_pbr_spec_for_texture(tex_path) {
+                        let upgraded_mat = super::hero_pbr::register_hero_pbr_material(part.material, &spec, scene);
+                        mat_overrides.push(upgraded_mat);
+                        part_is_hero.push(true);
+                        any_hero = true;
+                        if detail_scale_fn.is_none() {
+                            detail_scale_fn = spec.vertex_detail_scale;
+                        }
+                    } else {
+                        mat_overrides.push(part.material);
+                        part_is_hero.push(false);
+                    }
+                }
+                if any_hero {
+                    let inputs: Vec<super::hero_subdiv::HeroSubdivPartInput<'_>> = parts
+                        .iter()
+                        .map(|p| super::hero_subdiv::HeroSubdivPartInput {
+                            material: p.material,
+                            diffuse: p.diffuse,
+                            ambient: p.ambient,
+                            unlit_additive: p.unlit_additive,
+                            corners: &p.corners,
+                            smoothable: p.smoothable,
+                            is_liquid_glass: p.is_liquid_glass,
+                            is_rune_shield: p.is_rune_shield,
+                        })
+                        .collect();
+                    let base_smooth_tris: usize = inputs
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, p)| p.smoothable && part_is_hero[i])
+                        .map(|(_, p)| p.corners.len() / 3)
+                        .sum();
+                    // Compact hero meshes (e.g. Rayman's detached gloves/fists & shoes <= 260 base tris)
+                    // receive 2 Loop iterations (16× C² smooth triangles) directly via GPU compute skinning
+                    // with NO redundant 4× PN pass on top (avoids 64× triangle explosion & shadow bloat).
+                    // Larger hero meshes (> 260 base tris) receive 1 Loop iteration (4×) + GPU PN up close (16×).
+                    let loop_iters = if base_smooth_tris <= 260 { 2 } else { 1 };
+                    super::hero_subdiv::subdivide_hero_mesh_iters(
+                        &verts,
+                        &weights,
+                        &inputs,
+                        &mat_overrides,
+                        &part_is_hero,
+                        detail_scale_fn,
+                        loop_iters,
+                    )
+                        .map(|mut inner| {
+                            if loop_iters >= 2 {
+                                inner.can_tessellate = false;
+                            }
+                            let rf_parts: Vec<MeshPart> = std::mem::take(&mut inner.parts)
+                                .into_iter()
+                                .map(|sp| MeshPart {
+                                    material: sp.material,
+                                    diffuse: sp.diffuse,
+                                    ambient: sp.ambient,
+                                    unlit_additive: sp.unlit_additive,
+                                    corners: sp.corners,
+                                    smoothable: sp.smoothable,
+                                    is_liquid_glass: sp.is_liquid_glass,
+                                    is_rune_shield: sp.is_rune_shield,
+                                })
+                                .collect();
+                            RefinedCharacterMesh { inner, parts: rf_parts }
+                        })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             meshes.insert(
                 *at,
                 CharacterMesh {
@@ -720,6 +1170,9 @@ impl CharacterSceneData {
                     volumetric_lum,
                     modern_mesh,
                     rework,
+                    rework_morph,
+                    refined,
+                    gpu_skin: None,
                     external_rework,
                     content_hash,
                 },
@@ -787,6 +1240,189 @@ impl CharacterSceneData {
 
     pub fn count(&self) -> usize {
         self.characters.len()
+    }
+
+    /// Packs all static rest-pose character meshes (reworked, refined, and classic)
+    /// into GPU storage buffers once on level upload so `skin.wgsl` can skin and
+    /// light characters directly on the GPU with zero CPU vertex expansion.
+    pub fn build_gpu_skin_pool(&mut self, device: &egui_wgpu::wgpu::Device, pool_gen: u64) -> Option<GpuSkinPool> {
+        use egui_wgpu::wgpu::util::DeviceExt;
+        let mut rest_verts: Vec<SkinRestVert> = Vec::new();
+        let mut rest_corners: Vec<SkinRestCorner> = Vec::new();
+
+        let compute_bone_bounds = |verts: &[Vec3], weights: &[Vec<(u8, f32)>], is_skinned: bool, vis: &mut dyn Iterator<Item = usize>| -> Vec<(u8, Vec3, Vec3)> {
+            if !is_skinned || weights.is_empty() {
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                for vi in vis {
+                    if let Some(&p) = verts.get(vi) {
+                        lo = lo.min(p);
+                        hi = hi.max(p);
+                    }
+                }
+                return if lo.x.is_finite() { vec![(u8::MAX, lo, hi)] } else { Vec::new() };
+            }
+            let mut per_bone: HashMap<u8, (Vec3, Vec3)> = HashMap::new();
+            for vi in vis {
+                let Some(&p) = verts.get(vi) else { continue };
+                match weights.get(vi) {
+                    Some(ws) if !ws.is_empty() => {
+                        for &(b, w) in ws {
+                            if w > 0.0 {
+                                per_bone
+                                    .entry(b)
+                                    .and_modify(|(lo, hi)| {
+                                        *lo = lo.min(p);
+                                        *hi = hi.max(p);
+                                    })
+                                    .or_insert((p, p));
+                            }
+                        }
+                    }
+                    _ => {
+                        per_bone
+                            .entry(u8::MAX)
+                            .and_modify(|(lo, hi)| {
+                                *lo = lo.min(p);
+                                *hi = hi.max(p);
+                            })
+                            .or_insert((p, p));
+                    }
+                }
+            }
+            per_bone.into_iter().map(|(b, (lo, hi))| (b, lo, hi)).collect()
+        };
+
+        for mesh in self.meshes.values_mut() {
+            let is_skinned = !mesh.bones.is_empty();
+            let mut slices = GpuSkinMeshSlices::default();
+
+            if let Some(rw) = mesh.rework.as_ref() {
+                let v_base = rest_verts.len() as u32;
+                rest_verts.reserve(rw.vertices.len());
+                for (i, &p) in rw.vertices.iter().enumerate() {
+                    let n = rw.normals.get(i).copied().unwrap_or(Vec3::Z);
+                    let ws = rw.weights.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                    rest_verts.push(SkinRestVert::from_rest(p, n, 1.0, ws));
+                }
+                slices.rework.reserve(rw.parts.len());
+                for part in &rw.parts {
+                    let tri_count = (part.corners.len() / 3) as u32;
+                    let corner_base = rest_corners.len() as u32;
+                    rest_corners.reserve(tri_count as usize * 3);
+                    for &(vi, uv0) in &part.corners[..tri_count as usize * 3] {
+                        rest_corners.push(SkinRestCorner {
+                            vert_idx: v_base + vi,
+                            _pad: 0,
+                            uv0,
+                            uv1: uv0,
+                        });
+                    }
+                    let mut iter = part.corners[..tri_count as usize * 3].iter().map(|&(vi, _)| vi as usize);
+                    let bone_bounds = compute_bone_bounds(&rw.vertices, &rw.weights, is_skinned, &mut iter);
+                    slices.rework.push(GpuSkinPartSlice { corner_base, tri_count, bone_bounds });
+                }
+            }
+
+            if let Some(rf) = mesh.refined.as_ref() {
+                let v_base = rest_verts.len() as u32;
+                rest_verts.reserve(rf.inner.vertices.len());
+                for (i, &p) in rf.inner.vertices.iter().enumerate() {
+                    let n = rf.inner.normals.get(i).copied().unwrap_or(Vec3::Z);
+                    let det = rf.inner.vertex_detail.get(i).copied().unwrap_or(1.0);
+                    let ws = rf.inner.weights.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                    rest_verts.push(SkinRestVert::from_rest(p, n, det, ws));
+                }
+                slices.refined.reserve(rf.parts.len());
+                for part in &rf.parts {
+                    let tri_count = (part.corners.len() / 3) as u32;
+                    let corner_base = rest_corners.len() as u32;
+                    rest_corners.reserve(tri_count as usize * 3);
+                    for &(vi, uv0, uv1) in &part.corners[..tri_count as usize * 3] {
+                        rest_corners.push(SkinRestCorner {
+                            vert_idx: v_base + vi as u32,
+                            _pad: 0,
+                            uv0,
+                            uv1,
+                        });
+                    }
+                    let mut iter = part.corners[..tri_count as usize * 3].iter().map(|&(vi, _, _)| vi as usize);
+                    let bone_bounds = compute_bone_bounds(&rf.inner.vertices, &rf.inner.weights, is_skinned, &mut iter);
+                    slices.refined.push(GpuSkinPartSlice { corner_base, tri_count, bone_bounds });
+                }
+            }
+
+            if let Some(pm) = mesh.modern_mesh.as_ref() {
+                let v_base = rest_verts.len() as u32;
+                rest_verts.reserve(pm.vertices.len());
+                for (i, &p) in pm.vertices.iter().enumerate() {
+                    let n = pm.normals.get(i).copied().unwrap_or(Vec3::Z);
+                    rest_verts.push(SkinRestVert::from_rest(p, n, 1.0, &[]));
+                }
+                let tri_count = (pm.corners.len() / 3) as u32;
+                let corner_base = rest_corners.len() as u32;
+                rest_corners.reserve(tri_count as usize * 3);
+                for &(vi, uv0, uv1) in &pm.corners[..tri_count as usize * 3] {
+                    rest_corners.push(SkinRestCorner {
+                        vert_idx: v_base + vi as u32,
+                        _pad: 0,
+                        uv0,
+                        uv1,
+                    });
+                }
+                let mut iter = pm.corners[..tri_count as usize * 3].iter().map(|&(vi, _, _)| vi as usize);
+                let bone_bounds = compute_bone_bounds(&pm.vertices, &[], false, &mut iter);
+                slices.modern_mesh = Some(GpuSkinPartSlice { corner_base, tri_count, bone_bounds });
+            }
+
+            if !mesh.parts.is_empty() && !mesh.vertices.is_empty() {
+                let v_base = rest_verts.len() as u32;
+                rest_verts.reserve(mesh.vertices.len());
+                for (i, &p) in mesh.vertices.iter().enumerate() {
+                    let n = mesh.normals.get(i).copied().unwrap_or(Vec3::Z);
+                    let ws = mesh.weights.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                    rest_verts.push(SkinRestVert::from_rest(p, n, 1.0, ws));
+                }
+                slices.classic.reserve(mesh.parts.len());
+                for part in &mesh.parts {
+                    let tri_count = (part.corners.len() / 3) as u32;
+                    let corner_base = rest_corners.len() as u32;
+                    rest_corners.reserve(tri_count as usize * 3);
+                    for &(vi, uv0, uv1) in &part.corners[..tri_count as usize * 3] {
+                        rest_corners.push(SkinRestCorner {
+                            vert_idx: v_base + vi as u32,
+                            _pad: 0,
+                            uv0,
+                            uv1,
+                        });
+                    }
+                    let mut iter = part.corners[..tri_count as usize * 3].iter().map(|&(vi, _, _)| vi as usize);
+                    let bone_bounds = compute_bone_bounds(&mesh.vertices, &mesh.weights, is_skinned, &mut iter);
+                    slices.classic.push(GpuSkinPartSlice { corner_base, tri_count, bone_bounds });
+                }
+            }
+
+            mesh.gpu_skin = Some(slices);
+        }
+
+        if rest_verts.is_empty() || rest_corners.is_empty() {
+            return None;
+        }
+        let rest_verts_buf = device.create_buffer_init(&egui_wgpu::wgpu::util::BufferInitDescriptor {
+            label: Some("character skin rest verts"),
+            contents: bytemuck::cast_slice(&rest_verts),
+            usage: egui_wgpu::wgpu::BufferUsages::STORAGE,
+        });
+        let rest_corners_buf = device.create_buffer_init(&egui_wgpu::wgpu::util::BufferInitDescriptor {
+            label: Some("character skin rest corners"),
+            contents: bytemuck::cast_slice(&rest_corners),
+            usage: egui_wgpu::wgpu::BufferUsages::STORAGE,
+        });
+        Some(GpuSkinPool {
+            rest_verts: rest_verts_buf,
+            rest_corners: rest_corners_buf,
+            gen: pool_gen,
+        })
     }
 
     /// The sun at a place (the strongest parallel light of the sector there).
@@ -982,7 +1618,7 @@ impl CharacterSceneData {
             }
             if mesh.external_rework {
                 external = true;
-            } else if mesh.rework.is_some() || mesh.modern_mesh.is_some() {
+            } else if mesh.rework.is_some() || mesh.modern_mesh.is_some() || mesh.refined.is_some() {
                 builtin = true;
             }
         }
@@ -1027,6 +1663,7 @@ impl CharacterSceneData {
             modern,
             updated_models,
             0.0,
+            None,
             None,
             None,
             None,
@@ -1078,7 +1715,7 @@ impl CharacterSceneData {
         let mut tess_draws = Vec::new();
         let mut tess_out_verts = 0u32;
         let mut scratch = CharacterPoseScratch::default();
-        self.pose_into_gpu(runtime, eye, cam_up, modern, modern, rayman_wetness, None, None, None, None, &mut scratch, &mut gpu_verts, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
+        self.pose_into_gpu(runtime, eye, cam_up, modern, modern, rayman_wetness, None, None, None, None, None, &mut scratch, &mut gpu_verts, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
         let vert_base = vertices.len() as u32;
         vertices.extend(gpu_verts.into_iter().map(GpuVertex::to_vertex));
         for d in draws.iter_mut() {
@@ -1125,6 +1762,7 @@ impl CharacterSceneData {
         visibility: Option<(&super::environment::Environment, &super::environment::VisibleSectors)>,
         cull_frustums: Option<(&super::camera::Frustum, Option<&super::camera::Frustum>)>,
         mut pose_cache: Option<&mut CharacterPoseCache>,
+        mut gpu_skin: Option<&mut GpuSkinBatch>,
         scratch: &mut CharacterPoseScratch,
         vertices: &mut Vec<GpuVertex>,
         draws: &mut Vec<PosedDraw>,
@@ -1167,6 +1805,8 @@ impl CharacterSceneData {
                 }
             }
             let char_dist = char_dist_sq.sqrt();
+            let rework_lod_dist = (cull_r * 7.5).clamp(58.0, 140.0);
+            let use_rework_lod = modern && updated_models && char_dist < rework_lod_dist;
             let can_cache = pose_cache.is_some()
                 && self.model_cacheable.get(model_idx).copied().unwrap_or(false)
                 && rt.hidden_channels.is_none()
@@ -1209,6 +1849,7 @@ impl CharacterSceneData {
                     updated_models,
                     tess_band,
                     use_modern_mesh: modern && updated_models && char_dist < 58.0,
+                    use_rework_lod,
                 }
             });
             if let (Some(key), Some(cache)) = (cache_key.as_ref(), pose_cache.as_deref()) {
@@ -1247,6 +1888,7 @@ impl CharacterSceneData {
             let rec_tt_start = tess_tris.len();
             let rec_td_start = tess_draws.len();
             let rec_tv_start = *tess_out_verts;
+            let rec_sd_start = gpu_skin.as_deref().map_or(0, |b| b.draws.len());
             if let Some((bank_idx, a3d, frame)) = rt.cine_anim {
                 let Some(bank) = self.banks.get(bank_idx) else { continue };
                 if bank.pose_with_into(a3d as usize, frame, &[], None, &mut scratch.pose, &mut scratch.anim_scratch).is_err() {
@@ -1270,7 +1912,9 @@ impl CharacterSceneData {
             if let Some((ambient, direction, color)) = rt.internal_light {
                 lit.add_own_light(ambient, direction, color);
             }
+            let lit_gpu = gpu_skin.is_some().then(|| lit.pack_gpu());
             r3_sim::apply_channel_overrides_into(character, &scratch.pose, rt.channel_overrides.as_deref(), &mut scratch.channel_worlds);
+            solve_matuvu_leg_ik(&scratch.pose, &mut scratch.channel_worlds);
             let (objects, morph_targets) = rt
                 .object_table
                 .and_then(|p| model.object_tables.get(&p))
@@ -1313,20 +1957,267 @@ impl CharacterSceneData {
                         }
                     }
                 }
-                let use_rework = (modern && updated_models).then_some(()).and_then(|()| mesh.rework.as_ref());
+                let use_rework = use_rework_lod.then_some(()).and_then(|()| mesh.rework.as_ref());
+                let use_refined = (use_rework.is_none() && modern && updated_models && char_dist < 58.0)
+                    .then_some(())
+                    .and_then(|()| mesh.refined.as_ref());
                 // Use high-poly procedural gem/bubble meshes within 58u (compact base mesh beyond).
-                let use_modern_mesh = (use_rework.is_none() && modern && updated_models && char_dist < 58.0)
+                let use_modern_mesh = (use_rework.is_none() && use_refined.is_none() && modern && updated_models && char_dist < 58.0)
                     .then_some(())
                     .and_then(|()| mesh.modern_mesh.as_ref());
-                let has_morphs = use_rework.is_none() && use_modern_mesh.is_none() && !channel.morphs.is_empty();
-                if has_morphs {
-                    morph_into(entry.mesh, &mesh.vertices, &channel.morphs, morph_targets, &mut scratch.morphed);
+                let has_active_morph = !channel.morphs.is_empty()
+                    && channel.morphs.iter().any(|&(obj, progress)| {
+                        progress.abs() > 1e-6 && morph_targets.get(&obj).is_some_and(|t| t.mesh == entry.mesh)
+                    });
+                // Fast path: GPU compute skinning (`skin.wgsl`) for all non-morphed,
+                // non-billboard, non-PN-tessellated character meshes (reworked, refined, modern_mesh, & classic).
+                // Uploads only ~1-2 KB of bone matrices + draw descriptors instead of MBs of vertices!
+                if let (Some(batch), Some(slices), Some(lit_packed)) = (gpu_skin.as_deref_mut(), mesh.gpu_skin.as_ref(), lit_gpu) {
+                    if mesh.look_at == 0 && !(modern && mesh.volumetric_lum.is_some()) && !has_active_morph {
+                        let mirrored = object.determinant() < 0.0;
+                        let char_extra = if modern {
+                            if use_refined.is_some() {
+                                [if mesh.is_rayman { rayman_wetness.clamp(0.0, 1.0) } else { 0.0 }, 1.0, 0.0, 0.0]
+                            } else if mesh.is_rayman {
+                                [rayman_wetness.clamp(0.0, 1.0), 0.36, 0.0, 0.0]
+                            } else {
+                                [0.0, 0.16, 0.0, 0.0]
+                            }
+                        } else {
+                            [0.0; 4]
+                        };
+                        let (lit_ambient, par_len, par_dir, par_col, pt_len, pt_pos_reach, pt_col) = lit_packed;
+                        if let Some(rw) = use_rework {
+                            let bone_base = batch.bones.len() as u32;
+                            let (bone_count, skin_flags) = if !is_skinned || rw.weights.is_empty() {
+                                batch.bones.push(GpuSkinBone::from_affine(aff, None));
+                                (1u32, 0u32)
+                            } else {
+                                batch.bones.reserve(scratch.skin.len());
+                                for &m in &scratch.skin {
+                                    batch.bones.push(GpuSkinBone::from_affine(m, affine_to_dual_quat(m)));
+                                }
+                                (scratch.skin.len() as u32, SKIN_FLAG_IS_SKINNED | SKIN_FLAG_USE_DQS)
+                            };
+                            for (pi, part) in rw.parts.iter().enumerate() {
+                                let Some(slice) = slices.rework.get(pi) else { continue };
+                                if slice.tri_count == 0 {
+                                    continue;
+                                }
+                                let (lo, hi) = eval_bone_bounds_world(&slice.bone_bounds, aff, &scratch.skin);
+                                let center = (lo + hi) * 0.5;
+                                let mut flags = skin_flags;
+                                if mirrored {
+                                    flags |= SKIN_FLAG_MIRRORED;
+                                }
+                                if part.unlit_additive {
+                                    flags |= SKIN_FLAG_UNLIT_ADDITIVE;
+                                }
+                                let (liquid_center_inv_h, liquid_slosh) = if part.is_liquid_glass {
+                                    flags |= SKIN_FLAG_IS_LIQUID_GLASS;
+                                    let half_h = ((hi.z - lo.z) * 0.5).max(0.08);
+                                    let (wob, agi) = slosh_by_rt.and_then(|m| m.get(&rt_idx).copied()).unwrap_or(([0.0, 0.0], 0.12));
+                                    ([center.x, center.y, center.z, 1.0 / half_h], [wob[0], wob[1], agi, 0.0])
+                                } else {
+                                    ([0.0; 4], [0.0; 4])
+                                };
+                                let out_start = batch.total_out_verts;
+                                let v_cnt = slice.tri_count * 3;
+                                batch.total_tris += slice.tri_count;
+                                batch.total_out_verts += v_cnt;
+                                batch.draws.push(GpuSkinDraw {
+                                    range: [batch.total_tris, slice.corner_base, out_start, flags],
+                                    counts: [bone_base, bone_count, par_len, pt_len],
+                                    diffuse: part.diffuse,
+                                    ambient: [part.ambient[0], part.ambient[1], part.ambient[2], 1.0],
+                                    char_extra,
+                                    liquid_center_inv_h,
+                                    liquid_slosh,
+                                    lit_ambient,
+                                    lit_par_dir: par_dir,
+                                    lit_par_col: par_col,
+                                    lit_pt_pos_reach: pt_pos_reach,
+                                    lit_pt_col: pt_col,
+                                });
+                                batch.posed_draws.push(PosedDraw {
+                                    material: part.material,
+                                    vertices: out_start..(out_start + v_cnt),
+                                    center,
+                                    lo,
+                                    hi,
+                                    force_double_sided: false,
+                                });
+                            }
+                            continue;
+                        }
+                        if let (Some(_pm), Some(slice)) = (use_modern_mesh, slices.modern_mesh.as_ref()) {
+                            if slice.tri_count > 0 && !mesh.parts.is_empty() {
+                                let bone_base = batch.bones.len() as u32;
+                                batch.bones.push(GpuSkinBone::from_affine(aff, None));
+                                let (lo, hi) = eval_bone_bounds_world(&slice.bone_bounds, aff, &[]);
+                                let center = (lo + hi) * 0.5;
+                                for part in &mesh.parts {
+                                    let mut flags = if mirrored { SKIN_FLAG_MIRRORED } else { 0u32 };
+                                    if part.unlit_additive {
+                                        flags |= SKIN_FLAG_UNLIT_ADDITIVE;
+                                    }
+                                    let is_liq = modern && part.is_liquid_glass;
+                                    let (liquid_center_inv_h, liquid_slosh) = if is_liq {
+                                        flags |= SKIN_FLAG_IS_LIQUID_GLASS;
+                                        let half_h = ((hi.z - lo.z) * 0.5).max(0.08);
+                                        let (wob, agi) = slosh_by_rt.and_then(|m| m.get(&rt_idx).copied()).unwrap_or(([0.0, 0.0], 0.12));
+                                        ([center.x, center.y, center.z, 1.0 / half_h], [wob[0], wob[1], agi, 0.0])
+                                    } else {
+                                        ([0.0; 4], [0.0; 4])
+                                    };
+                                    let out_start = batch.total_out_verts;
+                                    let v_cnt = slice.tri_count * 3;
+                                    batch.total_tris += slice.tri_count;
+                                    batch.total_out_verts += v_cnt;
+                                    batch.draws.push(GpuSkinDraw {
+                                        range: [batch.total_tris, slice.corner_base, out_start, flags],
+                                        counts: [bone_base, 1, par_len, pt_len],
+                                        diffuse: part.diffuse,
+                                        ambient: [part.ambient[0], part.ambient[1], part.ambient[2], 1.0],
+                                        char_extra,
+                                        liquid_center_inv_h,
+                                        liquid_slosh,
+                                        lit_ambient,
+                                        lit_par_dir: par_dir,
+                                        lit_par_col: par_col,
+                                        lit_pt_pos_reach: pt_pos_reach,
+                                        lit_pt_col: pt_col,
+                                    });
+                                    batch.posed_draws.push(PosedDraw {
+                                        material: part.material,
+                                        vertices: out_start..(out_start + v_cnt),
+                                        center,
+                                        lo,
+                                        hi,
+                                        force_double_sided: is_liq || part.is_rune_shield,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        let (active_parts, active_slices, active_weights_empty, active_can_tess, max_subdiv, use_detail) = match use_refined {
+                            Some(rf) => (
+                                rf.parts.as_slice(),
+                                slices.refined.as_slice(),
+                                rf.inner.weights.is_empty(),
+                                rf.inner.can_tessellate,
+                                2u32,
+                                true,
+                            ),
+                            None => (
+                                mesh.parts.as_slice(),
+                                slices.classic.as_slice(),
+                                mesh.weights.is_empty(),
+                                mesh.can_tessellate,
+                                3u32,
+                                false,
+                            ),
+                        };
+                        let subdiv = tessellation_lod(modern && active_can_tess, mesh.is_rayman, char_dist).min(max_subdiv);
+                        if subdiv == 1 || !active_parts.iter().any(|p| p.smoothable) {
+                            let bone_base = batch.bones.len() as u32;
+                            let (bone_count, skin_flags) = if !is_skinned || active_weights_empty {
+                                batch.bones.push(GpuSkinBone::from_affine(aff, None));
+                                (1u32, 0u32)
+                            } else {
+                                batch.bones.reserve(scratch.skin.len());
+                                for &m in &scratch.skin {
+                                    batch.bones.push(GpuSkinBone::from_affine(m, None));
+                                }
+                                (scratch.skin.len() as u32, SKIN_FLAG_IS_SKINNED)
+                            };
+                            for (pi, part) in active_parts.iter().enumerate() {
+                                let Some(slice) = active_slices.get(pi) else { continue };
+                                if slice.tri_count == 0 {
+                                    continue;
+                                }
+                                let (lo, hi) = eval_bone_bounds_world(&slice.bone_bounds, aff, &scratch.skin);
+                                let center = (lo + hi) * 0.5;
+                                let mut flags = skin_flags;
+                                if mirrored {
+                                    flags |= SKIN_FLAG_MIRRORED;
+                                }
+                                if part.unlit_additive {
+                                    flags |= SKIN_FLAG_UNLIT_ADDITIVE;
+                                }
+                                let is_liq = modern && part.is_liquid_glass;
+                                let (liquid_center_inv_h, liquid_slosh) = if is_liq {
+                                    flags |= SKIN_FLAG_IS_LIQUID_GLASS;
+                                    let half_h = ((hi.z - lo.z) * 0.5).max(0.08);
+                                    let (wob, agi) = slosh_by_rt.and_then(|m| m.get(&rt_idx).copied()).unwrap_or(([0.0, 0.0], 0.12));
+                                    ([center.x, center.y, center.z, 1.0 / half_h], [wob[0], wob[1], agi, 0.0])
+                                } else {
+                                    if use_detail {
+                                        flags |= SKIN_FLAG_USE_VERTEX_DETAIL;
+                                    }
+                                    ([0.0; 4], [0.0; 4])
+                                };
+                                let out_start = batch.total_out_verts;
+                                let v_cnt = slice.tri_count * 3;
+                                batch.total_tris += slice.tri_count;
+                                batch.total_out_verts += v_cnt;
+                                batch.draws.push(GpuSkinDraw {
+                                    range: [batch.total_tris, slice.corner_base, out_start, flags],
+                                    counts: [bone_base, bone_count, par_len, pt_len],
+                                    diffuse: part.diffuse,
+                                    ambient: [part.ambient[0], part.ambient[1], part.ambient[2], 1.0],
+                                    char_extra,
+                                    liquid_center_inv_h,
+                                    liquid_slosh,
+                                    lit_ambient,
+                                    lit_par_dir: par_dir,
+                                    lit_par_col: par_col,
+                                    lit_pt_pos_reach: pt_pos_reach,
+                                    lit_pt_col: pt_col,
+                                });
+                                batch.posed_draws.push(PosedDraw {
+                                    material: part.material,
+                                    vertices: out_start..(out_start + v_cnt),
+                                    center,
+                                    lo,
+                                    hi,
+                                    force_double_sided: is_liq || part.is_rune_shield,
+                                });
+                            }
+                            continue;
+                        }
+                    }
                 }
-                let (source, source_normals, active_weights): (&[Vec3], &[Vec3], &[Vec<(u8, f32)>]) = match (use_rework, use_modern_mesh) {
-                    (Some(rw), _) => (&rw.vertices, &rw.normals, &rw.weights),
-                    (None, Some(pm)) => (&pm.vertices, &pm.normals, &[]),
-                    (None, None) => (if has_morphs { &scratch.morphed } else { &mesh.vertices }, &mesh.normals, &mesh.weights),
-                };
+                let mut rework_morphed = false;
+                let has_morphs = use_rework.is_none() && use_modern_mesh.is_none() && has_active_morph;
+                if let Some(rw) = use_rework {
+                    if !channel.morphs.is_empty() {
+                        if let Some(st) = mesh.rework_morph.as_ref() {
+                            rework_morphed = st.eval_morphed_positions(entry.mesh, &rw.vertices, &channel.morphs, morph_targets, &mut scratch.morphed);
+                        }
+                    }
+                } else if has_morphs {
+                    if let Some(rf) = use_refined {
+                        rf.inner.eval_morphed_positions(entry.mesh, &mesh.vertices, &channel.morphs, morph_targets, &mut scratch.morphed);
+                    } else {
+                        morph_into(entry.mesh, &mesh.vertices, &channel.morphs, morph_targets, &mut scratch.morphed);
+                    }
+                }
+                let (source, source_normals, active_weights): (&[Vec3], &[Vec3], &[Vec<(u8, f32)>]) =
+                    match (use_rework, use_refined, use_modern_mesh) {
+                        (Some(rw), _, _) => (
+                            if rework_morphed { &scratch.morphed } else { &rw.vertices },
+                            &rw.normals,
+                            &rw.weights,
+                        ),
+                        (None, Some(rf), _) => (
+                            if has_morphs { &scratch.morphed } else { &rf.inner.vertices },
+                            &rf.inner.normals,
+                            &rf.inner.weights,
+                        ),
+                        (None, None, Some(pm)) => (&pm.vertices, &pm.normals, &[]),
+                        (None, None, None) => (if has_morphs { &scratch.morphed } else { &mesh.vertices }, &mesh.normals, &mesh.weights),
+                    };
                 scratch.posed.clear();
                 scratch.posed.reserve(source.len());
                 if !is_skinned || active_weights.is_empty() {
@@ -1360,18 +2251,46 @@ impl CharacterSceneData {
                     }
                 } else {
                     let skin_max = scratch.skin.len() - 1;
+                    // Volume-preserving Dual-Quaternion Skinning for multi-bone sculpted `use_rework`
+                    // meshes (prevents candy-wrapper shoulder/armpit/elbow pinch during deep folds!).
+                    let use_dqs = use_rework.is_some();
+                    if use_dqs {
+                        scratch.skin_dq.clear();
+                        scratch.skin_dq.reserve(scratch.skin.len());
+                        for m in &scratch.skin {
+                            scratch.skin_dq.push(affine_to_dual_quat(*m));
+                        }
+                    }
                     for i in 0..source.len() {
                         let v = source[i];
                         let n = source_normals.get(i).copied().unwrap_or(Vec3::Z);
                         let pair = match active_weights.get(i) {
+                            Some(ws) if ws.len() == 1 => {
+                                let m = scratch.skin[(ws[0].0 as usize).min(skin_max)];
+                                (m.transform_point3(v), m.transform_vector3(n).normalize_or(Vec3::Z))
+                            }
                             Some(ws) if !ws.is_empty() => {
-                                let (mut p, mut nn) = (Vec3::ZERO, Vec3::ZERO);
-                                for &(b, w) in ws {
-                                    let m = scratch.skin[(b as usize).min(skin_max)];
-                                    p += m.transform_point3(v) * w;
-                                    nn += m.transform_vector3(n) * w;
+                                if use_dqs {
+                                    if let Some(res) = skin_vert_dqs(v, n, ws, &scratch.skin_dq, skin_max) {
+                                        res
+                                    } else {
+                                        let (mut p, mut nn) = (Vec3::ZERO, Vec3::ZERO);
+                                        for &(b, w) in ws {
+                                            let m = scratch.skin[(b as usize).min(skin_max)];
+                                            p += m.transform_point3(v) * w;
+                                            nn += m.transform_vector3(n) * w;
+                                        }
+                                        (p, nn.normalize_or(Vec3::Z))
+                                    }
+                                } else {
+                                    let (mut p, mut nn) = (Vec3::ZERO, Vec3::ZERO);
+                                    for &(b, w) in ws {
+                                        let m = scratch.skin[(b as usize).min(skin_max)];
+                                        p += m.transform_point3(v) * w;
+                                        nn += m.transform_vector3(n) * w;
+                                    }
+                                    (p, nn.normalize_or(Vec3::Z))
                                 }
-                                (p, nn.normalize_or(Vec3::Z))
                             }
                             _ => (aff.transform_point3(v), aff.transform_vector3(n).normalize_or(Vec3::Z)),
                         };
@@ -1381,7 +2300,9 @@ impl CharacterSceneData {
                 // a mirrored object (negative scale) winds the other way
                 let mirrored = object.determinant() < 0.0;
                 let char_extra = if modern {
-                    if mesh.is_rayman {
+                    if use_refined.is_some() {
+                        [if mesh.is_rayman { rayman_wetness.clamp(0.0, 1.0) } else { 0.0 }, 1.0, 0.0, 0.0]
+                    } else if mesh.is_rayman {
                         [rayman_wetness.clamp(0.0, 1.0), 0.36, 0.0, 0.0]
                     } else {
                         [0.0, 0.16, 0.0, 0.0]
@@ -1389,6 +2310,7 @@ impl CharacterSceneData {
                 } else {
                     [0.0; 4]
                 };
+                let refined_detail = use_refined.map(|rf| rf.inner.vertex_detail.as_slice());
                 let char_extra_packed = [
                     f32_to_f16(char_extra[0]),
                     f32_to_f16(char_extra[1]),
@@ -1484,19 +2406,34 @@ impl CharacterSceneData {
                 }
                 // Distance-adaptive tessellation LOD:
                 //   - subdiv 3 (9× tris): Rayman within 26u, any character within 18u
-                //   - subdiv 2 (4× tris): mid-range 18..42u
+                //   - subdiv 2 (4× tris): mid-range 18..42u (and cap for already 4× Loop-subdivided heroes -> 16× total!)
                 //   - subdiv 1 (pass-through): far characters >= 42u (zero GPU tessellation cost)
-                let subdiv = tessellation_lod(modern && mesh.can_tessellate, mesh.is_rayman, char_dist);
+                let (active_parts, active_weld_of, active_weld_count, active_can_tess, max_subdiv) = match use_refined {
+                    Some(rf) => (
+                        rf.parts.as_slice(),
+                        rf.inner.weld_of.as_slice(),
+                        rf.inner.weld_count,
+                        rf.inner.can_tessellate,
+                        2u32,
+                    ),
+                    None => (
+                        mesh.parts.as_slice(),
+                        mesh.weld_of.as_slice(),
+                        mesh.weld_count,
+                        mesh.can_tessellate,
+                        3u32,
+                    ),
+                };
+                let subdiv = tessellation_lod(modern && active_can_tess, mesh.is_rayman, char_dist).min(max_subdiv);
                 let mut plain_lit_ready = false;
                 let mut plain_norm_ready = false;
                 if subdiv > 1 {
-                    compute_welded_normals_fast(&scratch.posed, &mesh.parts, &mesh.weld_of, mesh.weld_count, mirrored, &mut scratch.weld_scratch);
+                    compute_welded_normals_fast(&scratch.posed, active_parts, active_weld_of, active_weld_count, mirrored, &mut scratch.weld_scratch);
                     // Precompute crease-aware shading normal & lighting ONCE per unique vertex.
                     scratch.tess_sn_lit.clear();
                     scratch.tess_sn_lit.reserve(scratch.posed.len());
                     for (vi, &(p, an)) in scratch.posed.iter().enumerate() {
-                        let wn = mesh
-                            .weld_of
+                        let wn = active_weld_of
                             .get(vi)
                             .and_then(|&g| scratch.weld_scratch.get(g as usize))
                             .copied()
@@ -1507,7 +2444,7 @@ impl CharacterSceneData {
                         scratch.tess_sn_lit.push((sn, lit.shade(p, sn)));
                     }
                 }
-                for part in &mesh.parts {
+                for part in active_parts {
                     if subdiv > 1 && part.smoothable {
                         let start = *tess_out_verts;
                         let mut center = Vec3::ZERO;
@@ -1517,9 +2454,10 @@ impl CharacterSceneData {
                         queue_tess_part(
                             part,
                             &scratch.posed,
-                            &mesh.weld_of,
+                            active_weld_of,
                             &scratch.weld_scratch,
                             &scratch.tess_sn_lit,
+                            refined_detail,
                             mirrored,
                             subdiv,
                             char_extra,
@@ -1604,6 +2542,9 @@ impl CharacterSceneData {
                                 let h_norm = ((p.z - vc.z) / half_h).clamp(-1.0, 1.0);
                                 let slosh_dz = ((p.x - vc.x) * wob[0] + (p.y - vc.y) * wob[1]) / half_h;
                                 [f32_to_f16(h_norm), f32_to_f16(slosh_dz), f32_to_f16(agi), 0x3c00]
+                            } else if let Some(vd) = refined_detail {
+                                let det = vd.get(vi as usize).copied().unwrap_or(1.0);
+                                [char_extra_packed[0], f32_to_f16(det), char_extra_packed[2], char_extra_packed[3]]
                             } else {
                                 char_extra_packed
                             };
@@ -1658,7 +2599,8 @@ impl CharacterSceneData {
                     }
                 }
             }
-            if let (Some(key), Some(cache)) = (cache_key, pose_cache.as_deref_mut()) {
+            let used_gpu_skin = gpu_skin.as_deref().is_some_and(|b| b.draws.len() > rec_sd_start);
+            if let (false, Some(key), Some(cache)) = (used_gpu_skin, cache_key, pose_cache.as_deref_mut()) {
                 let v_base = rec_v_start as u32;
                 let verts = vertices[rec_v_start..].to_vec();
                 let mut c_draws = Vec::with_capacity(draws.len() - rec_d_start);
@@ -1728,6 +2670,134 @@ pub(crate) fn billboard_matrix(object: Mat4, look_at: u32, eye: Vec3, cam_up: Ve
 /// how far it is morphed, are added — ONLY when `target.mesh == mesh` so
 /// swapped suit/helmet meshes never inherit facial morphs authored for Rayman's
 /// bare head mesh.
+/// Converts a proper right-handed uniform-scale `Affine3A` into a Dual Quaternion `(q_real, q_dual, scale)`.
+/// Returns `None` for mirrored (`det < 0`) or strongly non-uniformly scaled bones so callers fall back cleanly to LBS.
+#[inline]
+fn affine_to_dual_quat(m: Affine3A) -> Option<(glam::Quat, glam::Quat, f32)> {
+    let x = Vec3::from(m.matrix3.x_axis);
+    let y = Vec3::from(m.matrix3.y_axis);
+    let z = Vec3::from(m.matrix3.z_axis);
+    let sx = x.length();
+    let sy = y.length();
+    let sz = z.length();
+    if sx < 1e-4 || sy < 1e-4 || sz < 1e-4 {
+        return None;
+    }
+    let s_avg = (sx + sy + sz) * (1.0 / 3.0);
+    if (sx - s_avg).abs() > s_avg * 0.12 || (sy - s_avg).abs() > s_avg * 0.12 || (sz - s_avg).abs() > s_avg * 0.12 {
+        return None;
+    }
+    let rx = x / sx;
+    let ry = y / sy;
+    let rz = z / sz;
+    if rx.cross(ry).dot(rz) <= 0.5 {
+        return None;
+    }
+    let qr = glam::Quat::from_mat3(&glam::Mat3::from_cols(rx, ry, rz)).normalize();
+    let t = Vec3::from(m.translation);
+    // `q_dual = 0.5 * (t_quat * q_real)`
+    let tq = glam::Quat::from_xyzw(t.x, t.y, t.z, 0.0);
+    let qd = (tq * qr) * 0.5;
+    Some((qr, qd, s_avg))
+}
+
+#[inline]
+fn skin_vert_dqs(
+    v: Vec3,
+    n: Vec3,
+    ws: &[(u8, f32)],
+    dqs: &[Option<(glam::Quat, glam::Quat, f32)>],
+    skin_max: usize,
+) -> Option<(Vec3, Vec3)> {
+    let (r0, d0, s0) = dqs[(ws[0].0 as usize).min(skin_max)]?;
+    let mut qr = r0 * ws[0].1;
+    let mut qd = d0 * ws[0].1;
+    let mut sc = s0 * ws[0].1;
+    for &(b, w) in &ws[1..] {
+        let (rb, db, sb) = dqs[(b as usize).min(skin_max)]?;
+        let sign = if r0.dot(rb) < 0.0 { -w } else { w };
+        qr += rb * sign;
+        qd += db * sign;
+        sc += sb * w;
+    }
+    let len = qr.length();
+    if len < 1e-6 {
+        return None;
+    }
+    let inv = 1.0 / len;
+    let qr = qr * inv;
+    let qd = qd * inv;
+    let t_q = (qd * qr.conjugate()) * 2.0;
+    let t = Vec3::new(t_q.x, t_q.y, t_q.z);
+    let p = qr * (v * sc) + t;
+    let nn = (qr * n).normalize_or(Vec3::Z);
+    Some((p, nn))
+}
+
+/// Exact analytical 2-bone leg IK for 14-channel `NIK_mChameleon` (Matuvu) animations where
+/// the 4 grounded feet (`ch[4,7,10,13]`) are unparented world roots: solves exact `(hip -> knee -> ankle)`
+/// geometry preserving the animated knee pole plane so ALL 4 lower legs lock onto ALL 4 foot ankle hubs
+/// with zero gap on every frame (fixing the rear-foot detachment in `anim=30` and slight drift in `anim=31/32`).
+fn solve_matuvu_leg_ik(pose: &Pose, channel_worlds: &mut [Mat4]) {
+    if pose.channels.len() != 14 || channel_worlds.len() != 14 {
+        return;
+    }
+    const CHAINS: [(usize, usize, usize); 4] = [(2, 3, 4), (5, 6, 7), (8, 9, 10), (11, 12, 13)];
+    for &(u, l, f) in &CHAINS {
+        if pose.channels[l].parent != Some(u) || pose.channels[f].parent.is_some() {
+            return;
+        }
+        if !matches!(pose.channels[u].object, Some(5 | 13))
+            || !matches!(pose.channels[l].object, Some(4 | 12))
+            || !matches!(pose.channels[f].object, Some(3 | 11))
+        {
+            return;
+        }
+    }
+    for &(u, l, f) in &CHAINS {
+        let w_u = channel_worlds[u];
+        let w_l = channel_worlds[l];
+        let w_f = channel_worlds[f];
+        let hip = w_u.w_axis.truncate();
+        let orig_knee = w_l.w_axis.truncate();
+        let ankle_tgt = w_f.transform_point3(Vec3::new(0.0, 0.010, 0.020));
+        let su = w_u.z_axis.truncate().length().max(1e-4);
+        let sl = w_l.z_axis.truncate().length().max(1e-4);
+        let l1 = 0.261 * su;
+        let l2 = 0.234 * sl;
+        let to_tgt = ankle_tgt - hip;
+        let dist = to_tgt.length();
+        if dist < 1e-4 {
+            continue;
+        }
+        let dir = to_tgt / dist;
+        let raw_pole = (orig_knee - hip) - dir * (orig_knee - hip).dot(dir);
+        let pole = raw_pole.normalize_or(Vec3::Z);
+        let d = dist.clamp((l1 - l2).abs() + 0.01, (l1 + l2) * 0.998);
+        let cos_a = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-1.0, 1.0);
+        let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+        let knee = hip + dir * (l1 * cos_a) + pole * (l1 * sin_a);
+
+        let orig_u_dir = (-w_u.z_axis.truncate()).normalize_or(Vec3::NEG_Z);
+        let new_u_dir = (knee - hip).normalize_or(orig_u_dir);
+        let rot_u = Mat4::from_quat(glam::Quat::from_rotation_arc(orig_u_dir, new_u_dir));
+        let mut u_lin = w_u;
+        u_lin.w_axis = glam::Vec4::W;
+        let mut new_w_u = rot_u * u_lin;
+        new_w_u.w_axis = hip.extend(1.0);
+        channel_worlds[u] = new_w_u;
+
+        let orig_l_dir = (-w_l.z_axis.truncate()).normalize_or(Vec3::NEG_Z);
+        let new_l_dir = (ankle_tgt - knee).normalize_or(orig_l_dir);
+        let rot_l = Mat4::from_quat(glam::Quat::from_rotation_arc(orig_l_dir, new_l_dir));
+        let mut l_lin = w_l;
+        l_lin.w_axis = glam::Vec4::W;
+        let mut new_w_l = rot_l * l_lin;
+        new_w_l.w_axis = knee.extend(1.0);
+        channel_worlds[l] = new_w_l;
+    }
+}
+
 fn morph_into(mesh: Ptr, vertices: &[Vec3], morphs: &[(u16, f32)], targets: &HashMap<u16, MorphTarget>, out: &mut Vec<Vec3>) {
     out.clear();
     out.extend_from_slice(vertices);
@@ -1833,6 +2903,7 @@ fn queue_tess_part(
     weld_of: &[u16],
     welded_groups: &[(Vec3, f32)],
     tess_sn_lit: &[(Vec3, Vec3)],
+    vertex_detail: Option<&[f32]>,
     mirrored: bool,
     subdiv: u32,
     char_extra: [f32; 4],
@@ -1871,6 +2942,14 @@ fn queue_tess_part(
         let (sn2, l2) = tess_sn_lit[i2 as usize];
         let out_base = *tess_out_verts;
         *tess_out_verts += out_per_tri;
+        let tri_extra = if let Some(vd) = vertex_detail {
+            let d0 = vd.get(i0 as usize).copied().unwrap_or(1.0);
+            let d1 = vd.get(i1 as usize).copied().unwrap_or(1.0);
+            let d2 = vd.get(i2 as usize).copied().unwrap_or(1.0);
+            [char_extra[0], (d0 + d1 + d2) * (1.0 / 3.0), char_extra[2], char_extra[3]]
+        } else {
+            char_extra
+        };
         tess_tris.push(TessInputTri {
             p0_c0: [p0.x, p0.y, p0.z, c0],
             p1_c1: [p1.x, p1.y, p1.z, c1],
@@ -1887,7 +2966,7 @@ fn queue_tess_part(
             uv01_0: [uv0_0[0], uv0_0[1], uv1_0[0], uv1_0[1]],
             uv01_1: [uv0_1[0], uv0_1[1], uv1_1[0], uv1_1[1]],
             uv01_2: [uv0_2[0], uv0_2[1], uv1_2[0], uv1_2[1]],
-            extra: char_extra,
+            extra: tri_extra,
             meta: [out_base, subdiv, 0, 0],
         });
         for p in [p0, p1, p2] {
@@ -2286,7 +3365,7 @@ mod tests {
         let mut count = 0u32;
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
-        queue_tess_part(&part, &posed, &weld_of, &welded, &tess_sn_lit, false, 3, [0.0; 4], &mut tess_tris, &mut out_verts, &mut center, &mut count, &mut lo, &mut hi);
+        queue_tess_part(&part, &posed, &weld_of, &welded, &tess_sn_lit, None, false, 3, [0.0; 4], &mut tess_tris, &mut out_verts, &mut center, &mut count, &mut lo, &mut hi);
         assert_eq!(out_verts, 2 * 9 * 3, "2 triangles × 9 sub-tris × 3 verts");
         let mut verts = vec![Vertex { position: [0.0; 3], color: [1.0; 4], uv0: [0.0; 2], uv1: [0.0; 2], weights: [1.0; 2], wind: [0.0; 4], normal: [0.0, 0.0, 1.0] }; out_verts as usize];
         for t in &tess_tris {

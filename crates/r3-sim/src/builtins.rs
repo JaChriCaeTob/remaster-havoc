@@ -1053,11 +1053,20 @@ impl World {
                 self.actors[me].prev_transform = self.actors[me].transform;
             }
             "ACT_SetDrawFlag" => {
-                if let Some(mask) = u32::try_from(arg(0).int()).ok().filter(|b| *b < 32).map(|b| 1u32 << b) {
-                    if arg(1).truthy() {
-                        self.actors[me].spo_flags |= mask;
-                    } else {
-                        self.actors[me].spo_flags &= !mask;
+                // Both 2-arg `(flag, val)` on `me` and 3-arg `(actor, flag, val)`
+                // (e.g. `StdCam.rule[9]` calling `ACT_SetDrawFlag(MainActor, 24, 1)`).
+                let (target, flag_arg, val_arg) = if args.len() >= 3 {
+                    (self.arg_actor(&args, 0), 1, 2)
+                } else {
+                    (Some(me), 0, 1)
+                };
+                if let Some(who) = target {
+                    if let Some(mask) = u32::try_from(arg(flag_arg).int()).ok().filter(|b| *b < 32).map(|b| 1u32 << b) {
+                        if arg(val_arg).truthy() {
+                            self.actors[who].spo_flags |= mask;
+                        } else {
+                            self.actors[who].spo_flags &= !mask;
+                        }
                     }
                 }
             }

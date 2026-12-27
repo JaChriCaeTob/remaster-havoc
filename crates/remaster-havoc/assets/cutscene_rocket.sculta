@@ -13,8 +13,8 @@
 
 smooth(45)
 
-hull_segs = 26
-pod_segs = 18
+hull_segs = 20
+pod_segs = 14
 
 # Outer rear fuselage hull profile (y = -0.228 .. +0.392) with concave rear exhaust bell
 _rear_outer = revolve([
@@ -69,7 +69,7 @@ _plug_cone = revolve([
     (0.051, 0.346),
     (0.030, 0.368),
     (0.000, 0.378)
-], segs=14) | rot(-90, 0, 0)
+], segs=10) | rot(-90, 0, 0)
 _stator = box(0.011, 0.030, 0.120) | move(0, 0.336, 0.094)
 _stators = union([_stator | rot(0, i * 60, 0) for i in range(6)])
 _rear_upper = _rear_shell | cut(_cut_lower)
@@ -94,7 +94,7 @@ s135_core = revolve([
     (0.088,  0.214),
     (0.068,  0.228),
     (0.000,  0.228)
-], segs=18)
+], segs=14)
   | mat("mat_rocket_pbr", color=(0.56, 0.64, 0.74), metallic=0.88, roughness=0.22)
   | group("cutscene_rocket")
 

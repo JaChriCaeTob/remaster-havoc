@@ -1,0 +1,202 @@
+# Rayman 3: Remaster Havoc — Black Lum / Darklum (`ODA_mDarkLum` obj[0], `charact/darklum.gf`, 32 levels!)
+# Unified continuous organic silhouette (~2,250 tris, 7 watertight parts):
+#   - Driven by our real-time 20-layer GPU Instanced Shell-Fur Pipeline (`fur.rs` + `fur.wgsl`)!
+#     * NO disconnected polygon fur cones — real-time 20-shell fuzzy charcoal hair blooms
+#       dynamically all around the continuous body (`fur_long_mat`: 0.135u, 20 layers) with
+#       neat shorter fuzz on brows, lower jaw chin & face margin (`fur_short_mat`: 0.044u, 12 layers),
+#       and ZERO fur on bare glowing eyes, obsidian pupils, smooth frog-lips, inner mouth & wings!
+#   - 100% Continuous Connected Anatomy matching `orig_obj0.obj` & `ingame_black_lum_classic.png`:
+#     * `lum_body`: ONE single continuous watertight mesh uniting squat plump fuzzy skull,
+#       flush sculpted overhanging V-scowl brows (`bone[3]`/`bone[4]`), eye-socket rims, plump
+#       cheeks/mouth corners (`bone[9]`/`bone[10]`), protruding rolled curled upper frog-lip
+#       (`bone[0]`), deep wide empty grinning frog-mouth cavity (NO tongue `bone[6]`, NO fangs!),
+#       AND continuous rolled lower lip / lower jaw / compact rounded chin (`bone[5]`)!
+#     * `lum_eye_r` / `lum_eye_l` (`bone[1]`/`bone[2]`): huge expressive pale-yellow oval eyes
+#       nearly touching at the center bridge, deeply rooted into `lum_body` (rear half buried
+#       deep inside the skull behind continuous brow & cheek rims -> ZERO floating seam!).
+#     * `lum_pupil_r` / `lum_pupil_l` (`bone[7]`/`bone[8]`): glossy obsidian cornea domes flush on eyes.
+#     * `lum_wing_r` / `lum_wing_l` (`bone[11]`/`bone[12]`): tattered scalloped curled-tip smoky
+#       lilac veined insect wings anchored deeply inside the solid back of `lum_body`.
+#   - Front faces `-Y` (toward player / Bay), back faces `+Y`, crown is `+Z`.
+
+smooth(75)
+
+# =============================================================================
+# 1. ONE Single Continuous Sculpted Body + Brows + Cheeks + Rolled Frog-Lips +
+#    Wide Hollow Grinning Mouth Cavity + Continuous Lower Jaw & Chin (`lum_body`)
+# =============================================================================
+
+# 1a. Core squat, plump mischievous imp-head base (`X ±0.232, Y [-0.215..+0.228], Z [-0.244..+0.204]`)
+_skull_core = sphere(1.0, segs=28, rings=18)
+  | scale(0.232, 0.222, 0.218)
+  | move(0.000, 0.006, -0.018)
+
+# 1b. Plump wide cheeks & upper-face outer eye-socket bolsters wrapping smoothly around eyes & mouth corners
+_cheek_r = sphere(1.0, segs=18, rings=12)
+  | scale(0.118, 0.132, 0.112)
+  | move(0.136, -0.072, -0.036)
+_cheek_l = _cheek_r | scale(-1.0, 1.0, 1.0)
+
+# 1c. Wide protruding rolled upper frog-lip snout arch (`y -> -0.292` at `z = -0.020`, plump rounded rim!)
+_upper_lip_path = bezier([
+    (-0.208, -0.128, -0.058),
+    (-0.124, -0.258, -0.014),
+    ( 0.124, -0.258, -0.014),
+    ( 0.208, -0.128, -0.058)
+], segs=20)
+_upper_lip_arch = sweep(ellipse2d(0.048, 0.042, segs=12), _upper_lip_path, scales=[0.68, 0.98, 1.10, 1.10, 0.98, 0.68], cap="round", up=(0, 0, 1))
+
+# 1d. Continuous wide protruding rolled lower jaw & lower frog-lip (`y -> -0.308` at `z = -0.118`)
+_lower_lip_path = bezier([
+    (-0.206, -0.126, -0.072),
+    (-0.128, -0.278, -0.122),
+    ( 0.128, -0.278, -0.122),
+    ( 0.206, -0.126, -0.072)
+], segs=20)
+_lower_lip_arch = sweep(ellipse2d(0.052, 0.044, segs=12), _lower_lip_path, scales=[0.68, 0.98, 1.12, 1.12, 0.98, 0.68], cap="round", up=(0, 0, 1))
+
+# Compact plump rounded chin seamlessly merging lower jaw into belly (`z -> -0.246`)
+_chin_mass = sphere(1.0, segs=20, rings=14)
+  | scale(0.194, 0.172, 0.104)
+  | move(0.000, -0.088, -0.146)
+
+# 1e. Smooth, flush overhanging V-scowl fur brow ridges hugging the forehead & eye tops (ZERO horn gaps!)
+_brow_path_r = bezier([
+    (0.006, -0.204, 0.136),
+    (0.068, -0.198, 0.158),
+    (0.132, -0.150, 0.176),
+    (0.172, -0.078, 0.178)
+], segs=12)
+_brow_r = sweep(ellipse2d(0.036, 0.026, segs=10), _brow_path_r, scales=[0.74, 1.04, 1.08, 0.94, 0.64], cap="round", up=(0, 0, 1))
+_brow_l = _brow_r | scale(-1.0, 1.0, 1.0)
+
+# 1f. Wide, deep, smooth empty grinning frog-mouth cavity (NO tongue, NO fangs!)
+#     Opens wide across X[-0.192..+0.192], Z[-0.044..-0.104], leaving rolled plump lips!
+_maw_path = bezier([
+    (-0.192, -0.126, -0.064),
+    (-0.114, -0.254, -0.074),
+    ( 0.114, -0.254, -0.074),
+    ( 0.192, -0.126, -0.064)
+], segs=18)
+_maw_cut_front = sweep(ellipse2d(0.064, 0.031, segs=12), _maw_path, scales=[0.38, 0.96, 1.12, 1.12, 0.96, 0.38], cap="round", up=(0, 0, 1))
+
+_maw_cut_throat = sphere(1.0, segs=18, rings=12)
+  | scale(0.172, 0.132, 0.044)
+  | rot(6.0, 0.0, 0.0)
+  | move(0.000, -0.184, -0.076)
+
+# 1g. Gentle concave upper-face eye-orbit cradles framing the huge oval eyes seamlessly
+_orbit_r = sphere(1.0, segs=14, rings=10)
+  | scale(0.068, 0.044, 0.076)
+  | rot(8.0, 0.0, 14.0)
+  | move(0.075, -0.204, 0.090)
+_orbit_l = _orbit_r | scale(-1.0, 1.0, 1.0)
+
+lum_body = _skull_core
+  | smooth_add(_cheek_r, 0.032, voxel_size=0.0105)
+  | smooth_add(_cheek_l, 0.032, voxel_size=0.0105)
+  | smooth_add(_upper_lip_arch, 0.024, voxel_size=0.0105)
+  | smooth_add(_lower_lip_arch, 0.024, voxel_size=0.0105)
+  | smooth_add(_chin_mass, 0.028, voxel_size=0.0105)
+  | smooth_add(_brow_r, 0.026, voxel_size=0.0105)
+  | smooth_add(_brow_l, 0.026, voxel_size=0.0105)
+  | smooth_cut(_maw_cut_front, 0.016, voxel_size=0.0105)
+  | smooth_cut(_maw_cut_throat, 0.015, voxel_size=0.0105)
+  | smooth_cut(_orbit_r, 0.012, voxel_size=0.0105)
+  | smooth_cut(_orbit_l, 0.012, voxel_size=0.0105)
+  | decimate(faces=1520)
+  | mat("mat_lum_body", color=(0.14, 0.13, 0.16), metallic=0.02, roughness=0.86)
+  | group("black_lum")
+
+# =============================================================================
+# 2. Huge Expressive Deeply-Seated Pale-Yellow Oval Eyeballs (`lum_eye_r`, `lum_eye_l`)
+#    Nearly touching across the narrow center furrow (`X[±0.003..±0.149]`, `Z[+0.012..+0.168]`)
+#    just like `ingame_black_lum_classic.png`! Smooth ovoid globe buried deep inside
+#    `lum_body` (`Y[-0.234..-0.092]`) behind continuous brow & cheek rims -> ZERO gap!
+# =============================================================================
+def mk_eyeball() = (
+    sphere(1.0, segs=14, rings=8)
+    | scale(0.073, 0.072, 0.081)
+)
+
+lum_eye_r = mk_eyeball()
+  | rot(8.0, 0.0, 14.0) | move(0.074, -0.160, 0.090)
+  | intent("seated")
+  | mat("mat_lum_eye", color=(0.96, 0.94, 0.68), metallic=0.0, roughness=0.12)
+  | group("black_lum")
+
+lum_eye_l = mk_eyeball()
+  | rot(8.0, 0.0, -14.0) | move(-0.074, -0.160, 0.090)
+  | intent("seated")
+  | mat("mat_lum_eye", color=(0.96, 0.94, 0.68), metallic=0.0, roughness=0.12)
+  | group("black_lum")
+
+# =============================================================================
+# 3. Flush Glossy Obsidian Pupils (`lum_pupil_r` bone 7, `lum_pupil_l` bone 8)
+#    Slightly inward manic gaze matching `ingame_black_lum_classic.png`, deeply
+#    seated into front cornea (`y = -0.244..-0.208`) so ZERO gap in side profile!
+# =============================================================================
+def mk_pupil() = (
+    sphere(1.0, segs=10, rings=6)
+    | scale(0.023, 0.018, 0.028)
+)
+
+lum_pupil_r = mk_pupil()
+  | rot(8.0, 0.0, 14.0) | move(0.068, -0.226, 0.080)
+  | intent("seated")
+  | mat("mat_lum_pupil", color=(0.04, 0.04, 0.07), metallic=0.06, roughness=0.09)
+  | group("black_lum")
+
+lum_pupil_l = mk_pupil()
+  | rot(8.0, 0.0, -14.0) | move(-0.068, -0.226, 0.080)
+  | intent("seated")
+  | mat("mat_lum_pupil", color=(0.04, 0.04, 0.07), metallic=0.06, roughness=0.09)
+  | group("black_lum")
+
+# =============================================================================
+# 4. Tattered, Scalloped, Curled Veined Insect Wings (`lum_wing_r`, `lum_wing_l`)
+#    Exact rest span: X[±0.634], Y[+0.17..+0.455], Z[-0.01..+0.300]
+#    Wing roots deeply anchored inside back of `lum_body` with clean spine separation!
+# =============================================================================
+_wing_poly_r = [
+    (-0.036, -0.036),   #  0: deeply anchored root trailing edge (inside lum_body, X>0!)
+    ( 0.078, -0.076),   #  1: Lobe 1 inner scalloped point
+    ( 0.148, -0.046),   #  2: shallow notch 1-2
+    ( 0.176, -0.094),   #  3: Lobe 2 inner edge
+    ( 0.228, -0.116),   #  4: Lobe 2 mid jagged point
+    ( 0.292, -0.052),   #  5: deep V-notch 2-3
+    ( 0.320, -0.140),   #  6: Lobe 3 trailing edge
+    ( 0.386, -0.158),   #  7: Lobe 3 longest dramatic torn pennant tip!
+    ( 0.424, -0.046),   #  8: deep V-notch 3-4
+    ( 0.456, -0.116),   #  9: Lobe 4 trailing corner
+    ( 0.506, -0.106),   # 10: Lobe 4 outer torn tip (below curl!)
+    ( 0.526, -0.036),   # 11: spiral inner curl notch
+    ( 0.556, -0.056),   # 12: spiral hook tip curving inward!
+    ( 0.606, -0.058),   # 13: curled spiral lower belly
+    ( 0.642, -0.012),   # 14: outer curled spiral nose (`X -> ±0.634`!)
+    ( 0.638,  0.056),   # 15: outer tip crest
+    ( 0.586,  0.104),   # 16: pre-tip curve
+    ( 0.496,  0.128),   # 17: outer leading arch
+    ( 0.386,  0.136),   # 18: upper-outer arch
+    ( 0.268,  0.132),   # 19: peak dorsal leading arch
+    ( 0.152,  0.108),   # 20: mid-inner leading arch
+    ( 0.044,  0.070),   # 21: inner leading arch
+    (-0.036,  0.034)    # 22: deeply anchored root leading edge (inside lum_body, X>0!)
+]
+
+def mk_wing_r() = (
+    extrude2d(_wing_poly_r, -0.0065, 0.0065, plane="xz")
+)
+
+lum_wing_r = mk_wing_r()
+  | rot(-35.0, -17.5, 20.0) | move(0.054, 0.204, 0.034)
+  | intent("seated")
+  | mat("mat_lum_wing", color=(0.56, 0.52, 0.64), metallic=0.04, roughness=0.42)
+  | group("black_lum")
+
+lum_wing_l = mk_wing_r()
+  | rot(-35.0, -17.5, 20.0) | move(0.054, 0.204, 0.034)
+  | scale(-1.0, 1.0, 1.0)
+  | intent("seated")
+  | mat("mat_lum_wing", color=(0.56, 0.52, 0.64), metallic=0.04, roughness=0.42)
+  | group("black_lum")

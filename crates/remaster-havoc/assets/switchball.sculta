@@ -1,0 +1,135 @@
+# Rayman 3: Remaster Havoc — Mechanical Puzzle Switchball (`objets/switchball.gf`)
+# Performance-baked lean silhouette (~1,650 tris, 7 watertight parts, 1 single opaque draw call!):
+#   - Normalized bounds `[-1..+1]^3` fitted to exact original `orig_mesh_1.obj` bounds
+#     `lo=(-0.270,-0.254,-0.254)..hi=(+0.270,+0.254,+0.254)` (polar axle along X!).
+#   - Crude, hand-hammered ancient/Hoodlum mechanical puzzle orb:
+#       * Two slightly uneven hammered enamel/glass hemispheres (`orb_left` on -X,
+#         `orb_right` on +X, r ≈ 0.942) tucked cleanly beneath the equatorial belt
+#         so dual-sided Amber-Red / Emerald-Teal states have ZERO UV bleed & ZERO seam!
+#       * Hand-forged crooked wrought-iron equatorial clamping belt (`iron_belt`, r ≈ 0.995)
+#         encircling x = 0 in the YZ plane
+#       * Two beveled forged-iron overlap clasp brackets (`iron_clasp_top`, `iron_clasp_bot`)
+#         straddling the belt seam with slight handmade asymmetry
+#       * Two stepped hammered-iron polar axle socket bosses (`iron_pole_left`,
+#         `iron_pole_right`) at x = ±1.00 with clean dark recessed pivot bores
+#   - ALL hammered craters/dimples, iron rivets/bolts, brushed scuffs, oxidation, and
+#     muted storybook inner glow are BAKED into the 1024x1024 PBR + OpenGL normal atlas!
+
+smooth(42)
+
+# -----------------------------------------------------------------------------
+# 1. Left & Right Slightly Irregular Hammered Orb Hemispheres (~384 tris each)
+#    Revolved around Z then rotated +90° around Y so poles sit along ±X.
+#    Polar tips recessed slightly (`|x|=0.892`) inside the iron axle collar so
+#    ZERO orb surface ever pokes into the recessed polar pivot bore!
+#    Equatorial cuts stop at `|x|=0.005` inside `iron_belt` (`±0.114`).
+# -----------------------------------------------------------------------------
+orb_left = revolve([
+    (0.000, -0.892),
+    (0.244, -0.896),
+    (0.442, -0.832),
+    (0.630, -0.700),
+    (0.781, -0.527),
+    (0.885, -0.322),
+    (0.933, -0.131),
+    (0.942, -0.025),
+    (0.000, -0.025)
+], segs=24)
+  | rot(0, 90, 0)
+  | deform("noise", amount=0.015, scale=1.95, octaves=2, seed=17)
+  | mat("mat_orb_amber", color=(0.82, 0.30, 0.08), metallic=0.12, roughness=0.34)
+  | group("switchball")
+
+orb_right = revolve([
+    (0.000,  0.025),
+    (0.942,  0.025),
+    (0.933,  0.131),
+    (0.885,  0.322),
+    (0.781,  0.527),
+    (0.630,  0.700),
+    (0.442,  0.832),
+    (0.244,  0.896),
+    (0.000,  0.892)
+], segs=24)
+  | rot(0, 90, 0)
+  | deform("noise", amount=0.015, scale=1.95, octaves=2, seed=29)
+  | mat("mat_orb_teal", color=(0.14, 0.56, 0.44), metallic=0.12, roughness=0.34)
+  | group("switchball")
+
+# -----------------------------------------------------------------------------
+# 2. Hand-Forged Crooked Iron Equatorial Clamping Belt (~336 tris)
+#    Encircles the x = 0 seam in the YZ plane (r ≈ 0.994), beveled forged edges
+#    gripping both orb hemispheres tightly with subtle handmade tilt & hammer wobble.
+# -----------------------------------------------------------------------------
+iron_belt = revolve([
+    (0.865, -0.114),
+    (0.946, -0.114),
+    (0.984, -0.084),
+    (0.994,  0.000),
+    (0.984,  0.084),
+    (0.946,  0.114),
+    (0.865,  0.114),
+    (0.865, -0.114)
+], segs=24)
+  | rot(0, 90, 0)
+  | rot(0, 1.8, -1.6)
+  | deform("noise", amount=0.011, scale=2.6, octaves=2, seed=41)
+  | intent("seated")
+  | mat("mat_forged_iron", color=(0.24, 0.25, 0.27), metallic=0.84, roughness=0.46)
+  | group("switchball")
+
+# -----------------------------------------------------------------------------
+# 3. Two Beveled Hand-Forged Overlap Clasp Brackets (~60 tris each)
+#    Lofted along X with chamfered outer lips gripping the belt at top (+Z, tilted
+#    16° toward front -Y so hero shots catch the clasp) and bottom (-Z).
+# -----------------------------------------------------------------------------
+def mk_clasp(ang_x, sd) = (
+    loft([
+        (-0.146, [(-0.195, 0.895), ( 0.195, 0.895), ( 0.205, 0.948), ( 0.148, 0.978),
+                  ( 0.030, 0.988), (-0.036, 0.988), (-0.148, 0.976), (-0.205, 0.946)]),
+        (-0.120, [(-0.212, 0.890), ( 0.212, 0.890), ( 0.226, 0.954), ( 0.165, 0.994),
+                  ( 0.036, 1.006), (-0.044, 1.006), (-0.165, 0.992), (-0.226, 0.952)]),
+        ( 0.120, [(-0.212, 0.890), ( 0.212, 0.890), ( 0.226, 0.954), ( 0.165, 0.994),
+                  ( 0.036, 1.006), (-0.044, 1.006), (-0.165, 0.992), (-0.226, 0.952)]),
+        ( 0.146, [(-0.195, 0.895), ( 0.195, 0.895), ( 0.205, 0.948), ( 0.148, 0.978),
+                  ( 0.030, 0.988), (-0.036, 0.988), (-0.148, 0.976), (-0.205, 0.946)])
+    ])
+    | deform("noise", amount=0.007, scale=4.2, octaves=2, seed=sd)
+    | rot(0, 90, 0)
+    | rot(ang_x, 0, 0)
+    | intent("seated")
+    | mat("mat_forged_iron", color=(0.24, 0.25, 0.27), metallic=0.84, roughness=0.46)
+    | group("switchball")
+)
+
+iron_clasp_top = mk_clasp(106.0, 53)
+iron_clasp_bot = mk_clasp(-78.0, 59)
+
+# -----------------------------------------------------------------------------
+# 4. Two Hammered Iron Polar Axle Socket Bosses (~224 tris each)
+#    Chunky 14-sided hand-forged collar flanges + stepped axle hubs + clean dark
+#    recessed mechanical pivot bores sitting at x = ±1.00 (matching X elongation!).
+# -----------------------------------------------------------------------------
+def mk_pole_cap(rot_y, tilt_x, tilt_z, sd) = (
+    revolve([
+        (0.000, 0.790),
+        (0.320, 0.790),
+        (0.380, 0.862),
+        (0.362, 0.908),
+        (0.224, 0.934),
+        (0.204, 0.982),
+        (0.166, 0.996),
+        (0.098, 0.996),
+        (0.084, 0.936),
+        (0.000, 0.936)
+    ], segs=14)
+    | rot(0, rot_y, 0)
+    | rot(tilt_x, 0, tilt_z)
+    | deform("noise", amount=0.007, scale=4.5, octaves=2, seed=sd)
+    | intent("seated")
+    | mat("mat_forged_iron", color=(0.24, 0.25, 0.27), metallic=0.84, roughness=0.46)
+    | group("switchball")
+)
+
+iron_pole_right = mk_pole_cap( 90.0,  1.4, -1.5, 67)
+iron_pole_left  = mk_pole_cap(-90.0, -1.5,  1.4, 73)

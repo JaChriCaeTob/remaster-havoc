@@ -19,8 +19,8 @@
 smooth(45)
 
 cz = 0.027
-hull_segs = 26
-pod_segs = 18
+hull_segs = 20
+pod_segs = 14
 
 # ==============================================================================
 # 1. CENTRAL FUSELAGE (bone 0)
@@ -55,7 +55,7 @@ b0_hull = revolve([
     (0.136,  0.316),
     (0.124,  0.304),
     (0.000,  0.304)
-], segs=hull_segs) | rot(-90, 0, 0) | move(0, 0, cz)
+], segs=hull_segs) | rot(-90, 0, 0) | deform("noise", amount=0.0030, scale=3.2, octaves=2, seed=21) | move(0, 0, cz)
   | mat("mat_rocket_pbr", color=(0.95, 0.48, 0.14), metallic=0.35, roughness=0.22)
   | group("b0_fuselage")
 
@@ -67,7 +67,7 @@ _plug_cone = revolve([
     (0.051, 0.346),
     (0.030, 0.368),
     (0.000, 0.378)
-], segs=14) | rot(-90, 0, 0)
+], segs=10) | rot(-90, 0, 0)
 
 _stator = box(0.011, 0.032, 0.120) | move(0, 0.336, 0.094)
 _stators = union([
@@ -107,7 +107,7 @@ _pod = revolve([
     (0.057,  0.311),
     (0.046,  0.274),
     (0.000,  0.284)
-], segs=pod_segs) | rot(-90, 0, 0) | rot(3.5, 0, 0) | move(0, 0, pod_r)
+], segs=pod_segs) | rot(-90, 0, 0) | deform("noise", amount=0.0022, scale=4.2, octaves=2, seed=31) | rot(3.5, 0, 0) | move(0, 0, pod_r)
 
 # Clean low-poly swept airfoil pylon blade (embedded securely into hull & pod)
 _pylon_2d = [

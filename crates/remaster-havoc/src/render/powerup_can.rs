@@ -55,32 +55,33 @@ impl CanColor {
     const ALL: [Self; 5] = [Self::Red, Self::Blue, Self::Yellow, Self::Orange, Self::Green];
 
     fn label_rgb(self) -> [f32; 3] {
+        // Authentic vintage weathered Rayman 3 conserve-tin enamel (rich yet earthy, not neon!)
         match self {
-            Self::Red => [0.94, 0.10, 0.09],
-            Self::Blue => [0.08, 0.44, 0.98],
-            Self::Yellow => [1.00, 0.80, 0.05],
-            Self::Orange => [1.00, 0.45, 0.03],
-            Self::Green => [0.08, 0.74, 0.22],
+            Self::Red => [0.78, 0.15, 0.13],
+            Self::Blue => [0.13, 0.39, 0.78],
+            Self::Yellow => [0.86, 0.67, 0.11],
+            Self::Orange => [0.85, 0.40, 0.08],
+            Self::Green => [0.14, 0.60, 0.22],
         }
     }
 
     fn emblem_inner_rgb(self) -> [f32; 3] {
         match self {
-            Self::Red => [0.68, 0.06, 0.06],
-            Self::Blue => [0.05, 0.27, 0.72],
-            Self::Yellow => [0.85, 0.58, 0.02],
-            Self::Orange => [0.80, 0.27, 0.02],
-            Self::Green => [0.04, 0.52, 0.14],
+            Self::Red => [0.54, 0.09, 0.08],
+            Self::Blue => [0.08, 0.24, 0.56],
+            Self::Yellow => [0.68, 0.47, 0.06],
+            Self::Orange => [0.64, 0.25, 0.05],
+            Self::Green => [0.08, 0.40, 0.14],
         }
     }
 
     fn glow_rgb(self) -> [f32; 3] {
         match self {
-            Self::Red => [1.00, 0.24, 0.18],
-            Self::Blue => [0.28, 0.74, 1.00],
-            Self::Yellow => [1.00, 0.92, 0.28],
-            Self::Orange => [1.00, 0.60, 0.12],
-            Self::Green => [0.24, 1.00, 0.44],
+            Self::Red => [0.95, 0.28, 0.20],
+            Self::Blue => [0.30, 0.68, 0.94],
+            Self::Yellow => [0.96, 0.85, 0.28],
+            Self::Orange => [0.95, 0.54, 0.14],
+            Self::Green => [0.28, 0.88, 0.40],
         }
     }
 
@@ -428,12 +429,11 @@ fn eval_powerup_emblem(ex: f32, ey: f32) -> (f32, f32, f32, f32) {
 }
 
 fn sample_can_atlas(u: f32, v: f32) -> CanSample {
-    // Rich vintage brushed pewter / gunmetal conserve tinplate (matches `charact/boxpower.gf`
-    // dark-steel rim contrast so the vibrant powerup labels & concentric stamped lid rings pop!)
-    const TIN_LIGHT: [f32; 3] = [0.54, 0.57, 0.63];
-    const TIN_DARK: [f32; 3] = [0.22, 0.24, 0.28];
-    const CHROME: [f32; 3] = [0.80, 0.84, 0.90];
-    const DARK: [f32; 3] = [0.06, 0.07, 0.09];
+    // Rich vintage worn pewter / galvanized conserve tinplate (slightly mellowed & battered!)
+    const TIN_LIGHT: [f32; 3] = [0.47, 0.49, 0.53];
+    const TIN_DARK: [f32; 3] = [0.18, 0.19, 0.22];
+    const CHROME: [f32; 3] = [0.68, 0.71, 0.76];
+    const DARK: [f32; 3] = [0.055, 0.06, 0.075];
 
     let theta = u * TAU;
     let brush = (value_noise(u * 96.0, v * 520.0) - 0.5) * 0.09
@@ -724,23 +724,29 @@ fn baked_can_textures() -> &'static BakedCanTextures {
                             s.height -= 0.24 * scratch;
                         }
                     } else if v < 0.55 {
-                        // Colored conserve enamel label: keep cheeky grin medallions vivid while adding
-                        // delicate shipping scuff micro-scratches & faint rim-edge wear!
+                        // Vintage conserve enamel label: keep cheeky grin medallions readable while adding
+                        // authentic shipping scuffs, paint chips exposing bare tin, grime & rim-edge rust!
                         let tv = ((v % 0.11) / 0.11).clamp(0.0, 1.0);
-                        let near_rim = 1.0 - smoothstep(0.04, 0.15, tv.min(1.0 - tv));
-                        let chip = smoothstep(0.36, 0.88, mc_scratch);
+                        let near_rim = 1.0 - smoothstep(0.04, 0.18, tv.min(1.0 - tv));
+                        let chip = smoothstep(0.28, 0.82, mc_scratch);
                         if chip > 0.01 {
-                            s.albedo = lerp3(s.albedo, [0.76, 0.80, 0.85], chip * 0.55);
-                            s.metallic = lerp(s.metallic, 0.85, chip * 0.80);
-                            s.roughness = lerp(s.roughness, 0.22, chip);
-                            s.height -= 0.16 * chip;
+                            s.albedo = lerp3(s.albedo, [0.66, 0.69, 0.74], chip * 0.68);
+                            s.metallic = lerp(s.metallic, 0.86, chip * 0.85);
+                            s.roughness = lerp(s.roughness, 0.26, chip);
+                            s.height -= 0.18 * chip;
                         }
                         if near_rim > 0.01 {
-                            let edge_rust = smoothstep(0.30, 0.88, mc_rust) * near_rim * 0.55;
-                            s.albedo = lerp3(s.albedo, [0.46, 0.19, 0.07], edge_rust);
-                            s.roughness = lerp(s.roughness, 0.78, edge_rust);
+                            let edge_rust = smoothstep(0.24, 0.84, mc_rust) * near_rim * 0.65;
+                            s.albedo = lerp3(s.albedo, [0.40, 0.16, 0.06], edge_rust);
+                            s.roughness = lerp(s.roughness, 0.82, edge_rust);
                         }
-                        s.roughness = (s.roughness + 0.06 * mc_grime).clamp(0.12, 0.45);
+                        let grime_dark = 1.0 - 0.14 * mc_grime;
+                        s.albedo = [
+                            s.albedo[0] * grime_dark,
+                            s.albedo[1] * grime_dark,
+                            s.albedo[2] * grime_dark,
+                        ];
+                        s.roughness = (s.roughness + 0.14 * mc_grime + 0.05).clamp(0.18, 0.58);
                     }
                 }
 
@@ -1018,7 +1024,7 @@ mod tests {
         let rw = build_powerup_can_geometry(0, CanColor::Orange, &[Mat4::IDENTITY; 4]);
         assert_eq!(rw.parts.len(), 1, "Powerup Can must draw in ONE single opaque draw call");
         let tris = rw.parts[0].corners.len() / 3;
-        assert!((1200..=2400).contains(&tris), "expected lean ~1,800-tri conserve can, got {tris}");
+        assert!((1000..=2000).contains(&tris), "expected lean ~1,452-tri conserve can, got {tris}");
         assert_eq!(rw.vertices.len(), rw.normals.len());
         assert_eq!(rw.vertices.len(), rw.weights.len());
 

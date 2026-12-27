@@ -227,34 +227,51 @@ impl SaveBank {
         }
     }
 
-    /// Saves `state` into `slot` (updating timestamp and writing atomically to disk).
+    /// Saves `state` into `slot`, monotonically preserving any previously
+    /// collected cages/Matuvus/Tribelles/secrets already stored on disk in
+    /// `slot`, updating timestamp, and writing atomically with a `.bak` backup.
     pub fn save_slot(&mut self, slot: usize, mut state: SaveState) -> bool {
         if slot >= SLOT_COUNT {
             return false;
         }
+        if let Some(existing) = self.slots[slot].as_ref() {
+            state.merge_persistent_progress(existing);
+        }
         state.normalize_progression();
         state.touch_timestamp();
         state.dirty = false;
-        let ok = write_slot_state(slot, &state);
+        let ok = write_slot_state_merged(slot, &mut state);
         self.slots[slot] = Some(state);
         self.select_slot(slot);
         ok
     }
 
-    /// Starts a brand-new campaign in `slot` at `intro_10` and saves immediately.
+    /// Starts a brand-new campaign in `slot` at `intro_10` and saves immediately
+    /// (intentionally resetting the slot instead of merging previous campaign progress).
     pub fn start_new_campaign(&mut self, slot: usize) -> SaveState {
-        let fresh = SaveState::new_campaign();
-        self.save_slot(slot, fresh.clone());
+        let mut fresh = SaveState::new_campaign();
+        if slot < SLOT_COUNT {
+            fresh.normalize_progression();
+            fresh.touch_timestamp();
+            fresh.dirty = false;
+            if let Some(path) = slot_path(slot) {
+                let _ = std::fs::remove_file(backup_path(&path));
+                let _ = write_save_file(&path, &fresh);
+            }
+            self.slots[slot] = Some(fresh.clone());
+            self.select_slot(slot);
+        }
         fresh
     }
 
-    /// Deletes a save slot both in memory and on disk.
+    /// Deletes a save slot both in memory and on disk (including its `.bak` backup).
     pub fn delete_slot(&mut self, slot: usize) -> bool {
         if slot >= SLOT_COUNT {
             return false;
         }
         self.slots[slot] = None;
         if let Some(path) = slot_path(slot) {
+            let _ = std::fs::remove_file(backup_path(&path));
             if path.exists() {
                 if let Err(e) = std::fs::remove_file(&path) {
                     log::warn!("save: could not delete {}: {e}", path.display());
@@ -327,7 +344,19 @@ pub fn has_progress(s: &SaveState) -> bool {
         || !s.arrays.is_empty()
 }
 
-fn read_save_file(path: &Path) -> Option<SaveState> {
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
+fn temp_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".tmp.{}", std::process::id()));
+    PathBuf::from(name)
+}
+
+fn parse_save_file(path: &Path) -> Option<SaveState> {
     let text = std::fs::read_to_string(path).ok()?;
     match toml::from_str::<SaveFile>(&text) {
         Ok(file) => Some(SaveState::from(file)),
@@ -338,13 +367,100 @@ fn read_save_file(path: &Path) -> Option<SaveState> {
     }
 }
 
-fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+fn read_save_file(path: &Path) -> Option<SaveState> {
+    if let Some(state) = parse_save_file(path) {
+        return Some(state);
+    }
+    let bak = backup_path(path);
+    if bak.exists() {
+        if let Some(state) = parse_save_file(&bak) {
+            log::warn!(
+                "save: recovered {} from backup {}",
+                path.display(),
+                bak.display()
+            );
+            return Some(state);
+        }
+    }
+    None
+}
+
+/// Reads the current persistent [`SaveState`] for `slot` from disk (falling back
+/// to its `.bak` backup if the primary file is missing or damaged).
+pub fn read_slot_state(slot: usize) -> Option<SaveState> {
+    let path = slot_path(slot)?;
+    read_save_file(&path)
+}
+
+#[cfg(windows)]
+fn replace_file_atomically(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
+    }
+
+    let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+
+    // Retry briefly in case Windows Defender or Explorer briefly locks the file on overwrite.
+    let mut last_err = None;
+    for attempt in 0..6 {
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        last_err = Some(std::io::Error::last_os_error());
+        if attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("MoveFileExW failed")))
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomically(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, dst)
+}
+
+pub(crate) fn write_atomic_bytes(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)
+    // Keep a rolling `.bak` copy of the last good file before overwriting.
+    if path.exists() {
+        let _ = std::fs::copy(path, backup_path(path));
+    }
+    let tmp = temp_path(path);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(contents)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = replace_file_atomically(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    write_atomic_bytes(path, contents.as_bytes())
 }
 
 fn write_save_file(path: &Path, state: &SaveState) -> bool {
@@ -370,13 +486,18 @@ fn write_save_file(path: &Path, state: &SaveState) -> bool {
     }
 }
 
-/// Writes `state` directly to `slot` (`0..SLOT_COUNT`) on disk atomically.
-pub fn write_slot_state(slot: usize, state: &SaveState) -> bool {
+/// Monotonically merges `state` with any existing on-disk progress in `slot`
+/// (preserving all previously discovered cages, Matuvus, Tribelles, secrets,
+/// scores, and unlocks), writes atomically with `.bak` backup, and updates
+/// `state` in place with the merged result.
+pub fn write_slot_state_merged(slot: usize, state: &mut SaveState) -> bool {
     let Some(path) = slot_path(slot) else { return false };
-    let mut stamped = state.clone();
-    stamped.normalize_progression();
-    stamped.touch_timestamp();
-    write_save_file(&path, &stamped)
+    if let Some(existing) = read_save_file(&path) {
+        state.merge_persistent_progress(&existing);
+    }
+    state.normalize_progression();
+    state.touch_timestamp();
+    write_save_file(&path, state)
 }
 
 /// Formats accumulated campaign playtime concisely (e.g. `"1h 24m"`, `"12m"`, `"45s"`).
@@ -606,15 +727,6 @@ pub fn quicksave_path() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join("remaster-havoc").join("saves").join("quicksave.r3qs"))
 }
 
-fn write_atomic_bytes(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("r3qs.tmp");
-    std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)
-}
-
 /// Encodes `meta` and `world_bytes` into the `R3QS` container format.
 pub fn encode_quicksave(meta: &QuicksaveMeta, world_bytes: &[u8]) -> Option<Vec<u8>> {
     let meta_toml = toml::to_string(meta).ok()?;
@@ -681,7 +793,7 @@ pub fn load_quicksave_meta() -> Option<QuicksaveMeta> {
     load_quicksave_meta_from_path(&path)
 }
 
-pub fn load_quicksave_meta_from_path(path: &Path) -> Option<QuicksaveMeta> {
+fn parse_quicksave_meta_from_file(path: &Path) -> Option<QuicksaveMeta> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
     let mut head = [0u8; 12];
@@ -704,16 +816,24 @@ pub fn load_quicksave_meta_from_path(path: &Path) -> Option<QuicksaveMeta> {
     (!meta.level.is_empty()).then_some(meta)
 }
 
+pub fn load_quicksave_meta_from_path(path: &Path) -> Option<QuicksaveMeta> {
+    parse_quicksave_meta_from_file(path).or_else(|| parse_quicksave_meta_from_file(&backup_path(path)))
+}
+
 /// Loads the complete quicksave (metadata + world snapshot bytes) from disk.
 pub fn load_quicksave() -> Option<QuicksaveFile> {
     let path = quicksave_path()?;
     load_quicksave_from_path(&path)
 }
 
-pub fn load_quicksave_from_path(path: &Path) -> Option<QuicksaveFile> {
+fn parse_quicksave_from_file(path: &Path) -> Option<QuicksaveFile> {
     let bytes = std::fs::read(path).ok()?;
     let (meta, off) = parse_quicksave_header(&bytes)?;
     Some(QuicksaveFile { meta, world_bytes: bytes[off..].to_vec() })
+}
+
+pub fn load_quicksave_from_path(path: &Path) -> Option<QuicksaveFile> {
+    parse_quicksave_from_file(path).or_else(|| parse_quicksave_from_file(&backup_path(path)))
 }
 
 pub fn now_epoch_secs() -> u64 {
@@ -858,5 +978,61 @@ cages = [5, 3, 2]
         assert_eq!(full.meta, meta);
         assert_eq!(full.world_bytes, payload);
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(backup_path(&path));
+    }
+
+    #[test]
+    fn persistent_save_merge_never_loses_collectibles_across_overwrites_and_recovers_backup() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("rh_persist_test_{unique}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("slot_1.toml");
+
+        // 1. Initial rich save with cages, Matuvus, Tribelles, secrets, and global bits.
+        let mut rich = SaveState::new_campaign();
+        rich.record_stage_completed("intro_10", Some("wood_11"), false);
+        rich.record_stage_cage("wood_11", "BEN_Cage_1");
+        rich.record_stage_matuvu("wood_11", "Matuvu_A");
+        rich.record_stage_tribelle("wood_10", "Tribelle_A");
+        rich.record_stage_secret("wood_11", "wood_11_secret");
+        rich.scores[2] = 9500;
+        rich.cages[2] = 3;
+        rich.arrays.insert("global save".into(), vec![0b0101]);
+        assert!(write_save_file(&path, &rich));
+
+        // 2. Simulate loading a pre-update / older quicksave whose `stage_progress` is empty
+        //    and merging before writing back to disk: NONE of the earlier collectibles may be lost!
+        let mut older_qs = SaveState::new_campaign();
+        older_qs.record_stage_entered("intro_15", false);
+        older_qs.record_stage_matuvu("intro_15", "Matuvu_B");
+        older_qs.scores[1] = 2200;
+        older_qs.arrays.insert("global save".into(), vec![0b1010]);
+        if let Some(existing) = read_save_file(&path) {
+            older_qs.merge_persistent_progress(&existing);
+        }
+        assert!(write_save_file(&path, &older_qs));
+        assert!(backup_path(&path).exists(), "overwriting a save must retain a .bak backup");
+
+        let reloaded = read_save_file(&path).expect("reloaded merged save");
+        assert_eq!(reloaded.stage_counts("wood_11").cages_found, 1);
+        assert_eq!(reloaded.stage_counts("wood_11").matuvus_found, 1);
+        assert_eq!(reloaded.stage_counts("wood_11").secrets_found, 1);
+        assert_eq!(reloaded.stage_counts("wood_10").tribelles_found, 1);
+        assert_eq!(reloaded.stage_counts("intro_15").matuvus_found, 1);
+        assert_eq!(reloaded.scores[1], 2200);
+        assert_eq!(reloaded.scores[2], 9500);
+        assert_eq!(reloaded.furthest_level.as_deref(), Some("wood_11"));
+        assert_eq!(reloaded.arrays.get("global save").map(Vec::as_slice), Some(&[0b1111][..]));
+
+        // 3. Corrupt primary file and verify `.bak` automatic recovery preserves progress!
+        std::fs::write(&path, "corrupted = [[[").unwrap();
+        let recovered = read_save_file(&path).expect("should recover from .bak when primary is corrupt");
+        assert_eq!(recovered.stage_counts("wood_11").cages_found, 1);
+        assert_eq!(recovered.stage_counts("wood_11").matuvus_found, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

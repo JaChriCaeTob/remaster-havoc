@@ -1,0 +1,260 @@
+# Rayman 3: Remaster Havoc — Hoodlum Wooden Piggy Bank (`Mic_mCrateToBreak`, `CagBoxes`)
+# Performance-baked lean silhouette (~2,300 faces, 1 single opaque draw call!):
+#   - All 46 hoop/coin-slot/leg-collar/rosette rivets, hammered metal dents, wood staves,
+#     knots, cracks, rust & hand-painted goofy eyes are BAKED into the 1024x1024 PBR +
+#     OpenGL normal map!
+#   - Crude, wonky, handmade Hoodlum craft: zero ruler-straight edges or 90° CAD corners —
+#     hand-beaten uneven barrel hoops, wonky lofted coin-slot bezel, crooked hand-whittled
+#     wooden peg legs with rounded beveled hooves, rolled steel collars, asymmetric wooden
+#     ears, and crude bent iron cheek staples!
+
+smooth(45)
+
+# -----------------------------------------------------------------------------
+# 1. Wonky Coopered Wooden Barrel Body (`piggy_body`) — segs=20, smooth normals
+# -----------------------------------------------------------------------------
+_barrel_raw = revolve([
+    (0.000, -0.878),
+    (0.348, -0.878),
+    (0.372, -0.926),
+    (0.426, -0.932),
+    (0.482, -0.818),
+    (0.558, -0.600),
+    (0.628, -0.300),
+    (0.658,  0.000),
+    (0.648,  0.320),
+    (0.596,  0.600),
+    (0.526,  0.818),
+    (0.476,  0.930),
+    (0.422,  0.924),
+    (0.398,  0.876),
+    (0.000,  0.876)
+], segs=20) | scale(1.01, 1.095, 1.00) | deform("noise", amount=0.017, scale=1.7, octaves=2, seed=41)
+
+_slot_pocket = box(0.088, 0.25, 0.56) | move(0.0, -0.70, 0.025)
+
+piggy_body = (_barrel_raw | cut(_slot_pocket))
+  | rot(-80.4, 0, 0) | move(0.028, -0.010, 0.235)
+  | mat("mat_piggy_wood", color=(0.46, 0.31, 0.17), metallic=0.04, roughness=0.84)
+  | group("piggy_bank")
+
+# -----------------------------------------------------------------------------
+# 2. Two Hand-Beaten Wonky Forged-Steel Barrel Hoops (`piggy_hoops`) — segs=24
+#    Rolled edges + hammer irregularity + slight crooked Hoodlum tilt!
+#    `segs=24` (exact multiple of 8) aligns 1:1 with 8-half-period ping-pong UVs!
+#    (All 20 hoop rivets & clasp rivets baked into the 1024x1024 normal map!)
+# -----------------------------------------------------------------------------
+_hoop_front = revolve([
+    (0.392, -0.938),
+    (0.448, -0.954),
+    (0.486, -0.940),
+    (0.538, -0.802),
+    (0.592, -0.642),
+    (0.578, -0.622),
+    (0.520, -0.628),
+    (0.452, -0.816),
+    (0.392, -0.938)
+], segs=24) | scale(1.015, 1.105, 1.00) | rot(1.2, -1.4, 0) | deform("noise", amount=0.011, scale=3.4, octaves=2, seed=71)
+
+_hoop_rear = revolve([
+    (0.542,  0.606),
+    (0.608,  0.604),
+    (0.634,  0.620),
+    (0.584,  0.814),
+    (0.536,  0.938),
+    (0.498,  0.954),
+    (0.444,  0.938),
+    (0.494,  0.808),
+    (0.542,  0.606)
+], segs=24) | scale(1.010, 1.110, 1.00) | rot(-1.4, 1.2, 0) | deform("noise", amount=0.011, scale=3.4, octaves=2, seed=73)
+
+_clasp_one = extrude2d([
+    (-0.012, -0.052), ( 0.014, -0.052), ( 0.020, -0.036),
+    ( 0.020,  0.036), ( 0.014,  0.052), (-0.012,  0.052),
+    (-0.018,  0.036), (-0.018, -0.036)
+], -0.11, 0.11) | deform("noise", amount=0.005, scale=5.0, octaves=2, seed=79)
+
+_clasp_f = _clasp_one | rot(2, -17, 0) | move(0.524, -0.02, -0.785)
+_clasp_r = _clasp_one | rot(-2, 16, 0) | move(-0.576, -0.02, 0.775)
+
+piggy_hoops = union([_hoop_front, _hoop_rear, _clasp_f, _clasp_r])
+  | rot(-80.4, 0, 0) | move(0.028, -0.010, 0.235)
+  | intent("seated")
+  | mat("mat_piggy_steel", color=(0.52, 0.54, 0.56), metallic=0.84, roughness=0.44)
+  | group("piggy_bank")
+
+# -----------------------------------------------------------------------------
+# 3. Crude Hand-Forged Beveled Coin-Slot Bezel (`piggy_slot`) — ~150 faces
+#    Generously beveled loft + chamfered coin-mouth funnel + crooked hammer wobble!
+#    (6 corner/side rivets baked cleanly into the normal map!)
+# -----------------------------------------------------------------------------
+def slot_ring(hx, hy, c, z) = (z, [
+    (-hx + c, -hy), ( hx - c, -hy),
+    ( hx, -hy + c), ( hx,  hy - c),
+    ( hx - c,  hy), (-hx + c,  hy),
+    (-hx,  hy - c), (-hx, -hy + c)
+])
+
+_slot_body = loft([
+    slot_ring(0.190, 0.365, 0.050, -0.095),
+    slot_ring(0.172, 0.342, 0.046,  0.028),
+    slot_ring(0.150, 0.314, 0.044,  0.062),
+    slot_ring(0.118, 0.280, 0.038,  0.082)
+]) | deform("noise", amount=0.009, scale=4.2, octaves=2, seed=83)
+
+_slot_cut_deep   = box(0.068, 0.485, 0.28)
+_slot_cut_funnel = loft([
+    slot_ring(0.034, 0.242, 0.008, 0.054),
+    slot_ring(0.056, 0.262, 0.012, 0.110)
+])
+_slot_inner_floor = box(0.11, 0.52, 0.028) | move(0.0, 0.0, -0.088)
+
+_slot_shell = _slot_body | cut(_slot_cut_deep) | cut(_slot_cut_funnel)
+
+piggy_slot = union([_slot_shell, _slot_inner_floor])
+  | rot(90, 1.8, -1.5) | move(0.004, -0.712, 0.025)
+  | rot(-80.4, 0, 0) | move(0.028, -0.010, 0.235)
+  | intent("seated")
+  | mat("mat_piggy_steel", color=(0.52, 0.54, 0.56), metallic=0.84, roughness=0.44)
+  | group("piggy_bank")
+
+# -----------------------------------------------------------------------------
+# 4. Two Hand-Whittled Wonky Wooden Pig Ears (`piggy_ears`) — segs=8 (~180 faces)
+#    No heavy boolean sphere cut; organic forward bend + asymmetric whittled wood!
+# -----------------------------------------------------------------------------
+def mk_ear(sd, bend_a, sc_x) = (
+    revolve([
+        (0.000, -0.080),
+        (0.128, -0.080),
+        (0.132,  0.040),
+        (0.112,  0.175),
+        (0.078,  0.315),
+        (0.038,  0.420),
+        (0.000,  0.448)
+    ], segs=8)
+    | scale(sc_x, 0.62, 1.00)
+    | deform("bend", axis=z, angle=bend_a, subdivs=1)
+    | deform("noise", amount=0.011, scale=4.0, octaves=2, seed=sd)
+)
+
+_ear_right = mk_ear(53, 18.0, 1.10) | rot(10,  36, -15) | move( 0.480, -0.200, 0.662)
+_ear_left  = mk_ear(59, 14.0, 1.04) | rot( 5, -42,  17) | move(-0.432, -0.214, 0.672)
+
+piggy_ears = union([_ear_right, _ear_left])
+  | intent("seated")
+  | mat("mat_piggy_wood", color=(0.46, 0.31, 0.17), metallic=0.04, roughness=0.84)
+  | group("piggy_bank")
+
+# -----------------------------------------------------------------------------
+# 5. Four Wonky Hand-Whittled Beveled Wooden Peg Legs (`piggy_legs`) +
+#    Four Rolled Hammered Steel Collars (`piggy_collars`) — segs=8/12 (~600 faces total!)
+#    ZERO sharp 90° edges — rounded beveled hooves, crooked whittled bends & rolled lips!
+#    (`segs=12` on collars is an exact multiple of 4 for clean 4-rivet ping-pong UVs!)
+# -----------------------------------------------------------------------------
+def mk_peg_wood(sd, bend_a, sc) = (
+    revolve([
+        (0.000, -0.520),
+        (0.056, -0.520),
+        (0.084, -0.506),
+        (0.098, -0.468),
+        (0.095, -0.330),
+        (0.104, -0.180),
+        (0.106,  0.040),
+        (0.000,  0.045)
+    ], segs=8)
+    | scale(1.06 * sc, 0.88 * sc, 1.00)
+    | deform("bend", axis=z, angle=bend_a, subdivs=1)
+    | deform("noise", amount=0.011, scale=4.2, octaves=2, seed=sd)
+)
+
+def mk_collar(sd, sc) = (
+    revolve([
+        (0.000, -0.252),
+        (0.098, -0.252),
+        (0.118, -0.238),
+        (0.115, -0.205),
+        (0.120, -0.080),
+        (0.130,  0.045),
+        (0.120,  0.068),
+        (0.000,  0.068)
+    ], segs=12)
+    | scale(1.06 * sc, 0.90 * sc, 1.00)
+    | deform("noise", amount=0.010, scale=5.2, octaves=2, seed=sd)
+)
+
+_leg_fr = mk_peg_wood(67,  6.5, 1.02) | rot(  9, -29,  2) | move( 0.272, -0.145, -0.282)
+_leg_fl = mk_peg_wood(71, -7.0, 0.98) | rot(  7,  27, -3) | move(-0.214, -0.136, -0.282)
+_leg_br = mk_peg_wood(73,  5.5, 1.00) | rot(-11, -25,  3) | move( 0.298,  0.455, -0.272)
+_leg_bl = mk_peg_wood(79, -6.5, 1.03) | rot( -9,  28, -2) | move(-0.244,  0.444, -0.272)
+
+piggy_legs = union([_leg_fr, _leg_fl, _leg_br, _leg_bl])
+  | intent("seated")
+  | mat("mat_piggy_wood", color=(0.46, 0.31, 0.17), metallic=0.04, roughness=0.84)
+  | group("piggy_bank")
+
+_col_fr = mk_collar(81, 1.02) | rot(  9, -29,  2) | move( 0.272, -0.145, -0.282)
+_col_fl = mk_collar(83, 0.98) | rot(  7,  27, -3) | move(-0.214, -0.136, -0.282)
+_col_br = mk_collar(87, 1.00) | rot(-11, -25,  3) | move( 0.298,  0.455, -0.272)
+_col_bl = mk_collar(89, 1.03) | rot( -9,  28, -2) | move(-0.244,  0.444, -0.272)
+
+piggy_collars = union([_col_fr, _col_fl, _col_br, _col_bl])
+  | intent("seated")
+  | mat("mat_piggy_steel", color=(0.52, 0.54, 0.56), metallic=0.84, roughness=0.44)
+  | group("piggy_bank")
+
+# -----------------------------------------------------------------------------
+# 6. Four Crude Bent Forged-Iron Cheek Staples (`piggy_staples`) — ultra-lean (~140 faces)
+# -----------------------------------------------------------------------------
+_staple_one = union([
+    box(0.026, 0.032, 0.142) | deform("bend", axis=z, angle=8, subdivs=2),
+    box(0.095, 0.028, 0.028) | move(-0.040, 0.0, -0.056),
+    box(0.095, 0.028, 0.028) | move(-0.040, 0.0,  0.056)
+])
+_st_r1 = _staple_one | rot(-30,  -6, 18)  | move( 0.632, 0.145, -0.220)
+_st_r2 = _staple_one | rot(-36,  -4, 24)  | move( 0.618, 0.268, -0.105)
+_st_l1 = _staple_one | rot(-34,   6, 162) | move(-0.632, 0.145, -0.220)
+_st_l2 = _staple_one | rot(-28,   4, 156) | move(-0.618, 0.268, -0.105)
+
+piggy_staples = union([_st_r1, _st_r2, _st_l1, _st_l2])
+  | rot(-80.4, 0, 0) | move(0.028, -0.010, 0.235)
+  | intent("seated")
+  | mat("mat_piggy_iron", color=(0.25, 0.26, 0.28), metallic=0.85, roughness=0.46)
+  | group("piggy_bank")
+
+# -----------------------------------------------------------------------------
+# 7. Lean Hand-Bent 3D Corkscrew Forged-Steel Ribbon Tail (`piggy_tail`) — ~280 faces
+# -----------------------------------------------------------------------------
+_tail_flange = revolve([
+    (0.000, -0.032),
+    (0.125, -0.032),
+    (0.124,  0.006),
+    (0.092,  0.030),
+    (0.045,  0.042),
+    (0.000,  0.045)
+], segs=10) | rot(80.4, 0, 0) | move(0.028, 0.885, 0.426)
+
+_tail_ribbon = sweep(
+    [(-0.015, -0.052), (0.015, -0.052), (0.019, 0.000), (0.015, 0.052), (-0.015, 0.052), (-0.019, 0.000)],
+    [
+        ( 0.028, 0.870, 0.435),
+        (-0.010, 0.965, 0.420),
+        (-0.128, 1.060, 0.488),
+        (-0.135, 1.155, 0.625),
+        ( 0.045, 1.228, 0.690),
+        ( 0.225, 1.252, 0.585),
+        ( 0.238, 1.268, 0.425),
+        ( 0.065, 1.308, 0.368),
+        (-0.115, 1.375, 0.485),
+        (-0.125, 1.458, 0.675),
+        ( 0.065, 1.530, 0.785),
+        ( 0.248, 1.578, 0.730),
+        ( 0.312, 1.612, 0.578)
+    ],
+    scale_end=1.32,
+    cap="round_tip"
+) | deform("noise", amount=0.009, scale=3.8, octaves=2, seed=91)
+
+piggy_tail = union([_tail_flange, _tail_ribbon])
+  | intent("seated")
+  | mat("mat_piggy_steel", color=(0.52, 0.54, 0.56), metallic=0.84, roughness=0.44)
+  | group("piggy_bank")

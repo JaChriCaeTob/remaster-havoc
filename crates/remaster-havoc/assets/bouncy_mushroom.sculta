@@ -1,0 +1,249 @@
+# Rayman 3: Remaster Havoc — Grumpy Spiky Bouncy Mushroom / Podocrock (`Mic_mMushtrap`, `charact/champi.gf`)
+# Performance-baked lean organic silhouette (~2,100-2,200 tris, 11 watertight parts, 1 single opaque draw call!):
+#   - Exact 5-bone rest space matching `Mic_mMushtrap` obj[0] (97 verts / 180 tris, 5 bones):
+#       * `bone[0]` (`mushroom_body` + 6 named spikes):  lo=[-0.380, -0.266, -0.250] .. hi=[+0.378, +0.441, +0.364]
+#       * `bone[1]` (`foot_br`, +X rear heel/instep):    lo=[+0.057, -0.058, -0.359] .. hi=[+0.237, +0.174, -0.263]
+#       * `bone[2]` (`foot_bl`, -X rear heel/instep):    lo=[-0.239, -0.058, -0.359] .. hi=[-0.060, +0.174, -0.263]
+#       * `bone[3]` (`foot_fr`, +X front 3-toed paw):    lo=[+0.134, -0.225, -0.364] .. hi=[+0.275, -0.011, -0.273]
+#       * `bone[4]` (`foot_fl`, -X front 3-toed paw):    lo=[-0.277, -0.225, -0.364] .. hi=[-0.137, -0.011, -0.273]
+#   - Front faces `-Y` (toward player & Bay #21 camera), back faces `+Y`, top is `+Z`.
+#   - Organic, wonky, lumpy fairy-tale Podocrock silhouette:
+#       * Lush 24-segment x 15-ring sculpted hunched mushroom-creature body with smooth
+#         overhanging angry V-brow shelf, softly recessed glaring eye pockets, pouting
+#         lower jowl/chin bulge, wide flared cheek eaves & tucked radial-gill underside
+#       * 6 individually named curved, muscularly flared fibrous mushroom-wood spikes
+#         hitting the exact iconic Podocrock crown, upper-rear, wide cheek-wing & tail tips
+#       * 2 Rayman-style floating splayed chunky feet (each smoothly interlocked from
+#         front 3-lobed clawed forefoot + plump rounded heel pad for authentic toe-roll!)
+#   - ALL spongy fungal pores, mottled ochre-amber spots, woody spike striations, pleated
+#     radial underside gills, hand-painted glaring eyes + brow wrinkles + frown mouth, and
+#     wrinkled clawed toes are BAKED into the 1024x1024 MaterialCraft PBR + OpenGL normal atlas!
+
+smooth(65)
+
+# =============================================================================
+# 1. Plump Lumpy Grumpy Podocrock Mushroom Body (`mushroom_body`, bone 0)
+#    24-point x 15-ring organic sculpted loft (~716 tris):
+#      - Smooth organic roundness with zero boxy facet steps or sharp equator creases
+#      - Gently arched underside (lower front chin at z=-0.248, tucked rear at z=-0.195)
+#      - Expressive pouting cheek jowls & overhanging angry V-shaped brow ridge
+#      - Organic multi-octave lumpy fungal cap deformation
+# =============================================================================
+def body_ring(z, rx, yc, ryf, ryb, pinch, eye_in, brow_out, flank_out, rump_taper) = (z, [
+    # 24 CCW perimeter points around (0, yc) with positive ryf (front -Y) and ryb (back +Y)
+    ( 0.000,                             yc - ryf - pinch),                                         #  0: front center
+    ( rx * 0.2588,                       yc - ryf * 0.9659 - brow_out * 0.55 + eye_in * 0.50),      #  1: inner brow/eye
+    ( rx * 0.5000,                       yc - ryf * 0.8660 - brow_out * 0.85 + eye_in * 1.00),      #  2: mid eye/brow
+    ( rx * 0.7071,                       yc - ryf * 0.7071 - brow_out * 0.45 + eye_in * 0.60),      #  3: outer eye/cheek
+    ( rx * (0.8660 + flank_out * 0.55),  yc - ryf * 0.5000),                                        #  4: front cheek eave
+    ( rx * (0.9659 + flank_out * 0.90),  yc - ryf * 0.2588),                                        #  5: cheek wing root
+    ( rx * (1.0000 + flank_out),         yc),                                                       #  6: widest right flank
+    ( rx * (0.9659 + flank_out * 0.35),  yc + ryb * 0.2588),                                        #  7: mid-rear flank
+    ( rx * (0.8660 - rump_taper * 0.20), yc + ryb * 0.5000),                                        #  8: rear shoulder
+    ( rx * (0.7071 - rump_taper * 0.45), yc + ryb * 0.7071),                                        #  9: rear-right haunch
+    ( rx * (0.5000 - rump_taper * 0.35), yc + ryb * 0.8660),                                        # 10: rear-right rump
+    ( rx * (0.2588 - rump_taper * 0.15), yc + ryb * 0.9659),                                        # 11: inner-right rump
+    ( 0.000,                             yc + ryb),                                                 # 12: back center (+Y)
+    (-rx * (0.2588 - rump_taper * 0.15), yc + ryb * 0.9659),                                        # 13: inner-left rump
+    (-rx * (0.5000 - rump_taper * 0.35), yc + ryb * 0.8660),                                        # 14: rear-left rump
+    (-rx * (0.7071 - rump_taper * 0.45), yc + ryb * 0.7071),                                        # 15: rear-left haunch
+    (-rx * (0.8660 - rump_taper * 0.20), yc + ryb * 0.5000),                                        # 16: left shoulder
+    (-rx * (0.9659 + flank_out * 0.35),  yc + ryb * 0.2588),                                        # 17: left mid-rear flank
+    (-rx * (1.0000 + flank_out),         yc),                                                       # 18: widest left flank
+    (-rx * (0.9659 + flank_out * 0.90),  yc - ryf * 0.2588),                                        # 19: left cheek wing root
+    (-rx * (0.8660 + flank_out * 0.55),  yc - ryf * 0.5000),                                        # 20: left front cheek eave
+    (-rx * 0.7071,                       yc - ryf * 0.7071 - brow_out * 0.45 + eye_in * 0.60),      # 21: left outer eye/cheek
+    (-rx * 0.5000,                       yc - ryf * 0.8660 - brow_out * 0.85 + eye_in * 1.00),      # 22: left mid eye/brow
+    (-rx * 0.2588,                       yc - ryf * 0.9659 - brow_out * 0.55 + eye_in * 0.50)       # 23: left inner brow/eye
+])
+
+mushroom_body = loft([
+    # Smoothly rounded tucked underside & plump front chin (strictly positive ryf/ryb!)
+    body_ring(-0.248, 0.068, -0.140, 0.048, 0.048,  0.000, 0.000, 0.000, 0.000, 0.000),
+    body_ring(-0.240, 0.128, -0.104, 0.114, 0.116,  0.002, 0.000, 0.000, 0.005, 0.010),
+    body_ring(-0.224, 0.180, -0.060, 0.176, 0.182,  0.003, 0.000, 0.000, 0.016, 0.024),
+    body_ring(-0.200, 0.214, -0.018, 0.230, 0.236,  0.005, 0.000, 0.000, 0.030, 0.040),
+    # Plump pouting lower chin & wide mushroom jowls
+    body_ring(-0.170, 0.236,  0.010, 0.264, 0.272,  0.006, 0.000, 0.002, 0.046, 0.056),
+    body_ring(-0.138, 0.248,  0.026, 0.284, 0.292,  0.005, 0.000, 0.002, 0.058, 0.070),
+    # Widest cheek-flange waist & smoothly rounded rump
+    body_ring(-0.104, 0.252,  0.034, 0.286, 0.298,  0.004, 0.005, 0.000, 0.062, 0.080),
+    # Softly recessed glaring eye pockets flanking central furrowed nasal ridge
+    body_ring(-0.068, 0.238,  0.034, 0.278, 0.290,  0.006, 0.013, 0.000, 0.042, 0.080),
+    body_ring(-0.036, 0.222,  0.028, 0.264, 0.272,  0.008, 0.012, 0.004, 0.022, 0.072),
+    # Expressive smooth overhanging angry brow ridge!
+    body_ring(-0.004, 0.208,  0.020, 0.246, 0.250,  0.010, 0.000, 0.012, 0.006, 0.062),
+    body_ring( 0.026, 0.196,  0.016, 0.220, 0.222,  0.007, 0.000, 0.010, 0.000, 0.050),
+    # Sloping mottled fungal cap dome & hunched back
+    body_ring( 0.058, 0.182,  0.014, 0.188, 0.188,  0.003, 0.000, 0.003, 0.000, 0.038),
+    body_ring( 0.092, 0.160,  0.014, 0.150, 0.150,  0.000, 0.000, 0.000, 0.000, 0.025),
+    body_ring( 0.124, 0.124,  0.016, 0.110, 0.110,  0.000, 0.000, 0.000, 0.000, 0.012),
+    body_ring( 0.148, 0.068,  0.015, 0.066, 0.066,  0.000, 0.000, 0.000, 0.000, 0.000)
+])
+  | deform("noise", amount=0.0095, scale=5.4, octaves=2, seed=17)
+  | mat("mat_mushroom_cap", color=(0.82, 0.56, 0.22), metallic=0.02, roughness=0.78)
+  | group("bouncy_mushroom")
+
+# =============================================================================
+# 2. Six Individually Named Curved Organic Woody-Mushroom Spikes (bone 0)
+#    Lean 8-segment organic curved horns (~112 tris each, ~672 tris total!) with
+#    muscular flared bases rooted deeply inside `mushroom_body` and tips matching
+#    every original Podocrock horn tip (`v39, v38/v84, v40/v85, v86`)!
+# =============================================================================
+def mk_horn(r_base, length, bend_deg, sy, segs, sd) = (
+    revolve([
+        (0.000,         -0.018),
+        (r_base * 1.15, -0.018),
+        (r_base * 0.94,  length * 0.16),
+        (r_base * 0.66,  length * 0.40),
+        (r_base * 0.39,  length * 0.68),
+        (r_base * 0.15,  length * 0.90),
+        (0.000,          length)
+    ], segs=segs)
+    | scale(1.0, sy, 1.0)
+    | deform("bend", axis=z, angle=bend_deg, subdivs=1)
+    | deform("noise", amount=0.0040, scale=11.0, octaves=2, seed=sd)
+)
+
+# 2a. Tall central dorsal crown horn -> tip near (-0.001, -0.061, +0.364)
+spike_top = mk_horn(0.084, 0.270, -10.0, 1.10, 8, 23)
+  | rot(11.0, 0.0, 0.0) | move(0.000, 0.012, 0.098)
+  | intent("seated")
+  | mat("mat_mushroom_spikes", color=(0.56, 0.34, 0.16), metallic=0.02, roughness=0.82)
+  | group("bouncy_mushroom")
+
+# 2b. Pair of upper-rear swept diagonal horns -> tips near (±0.333, +0.248, +0.205)
+spike_back_r = mk_horn(0.080, 0.320, 10.0, 1.02, 8, 29)
+  | rot(-32.0, 38.0, -28.0) | move(0.112, 0.102, 0.004)
+  | intent("seated")
+  | mat("mat_mushroom_spikes", color=(0.56, 0.34, 0.16), metallic=0.02, roughness=0.82)
+  | group("bouncy_mushroom")
+
+spike_back_l = mk_horn(0.080, 0.320, -10.0, 1.02, 8, 31)
+  | rot(-32.0, -38.0, 28.0) | move(-0.112, 0.102, 0.004)
+  | intent("seated")
+  | mat("mat_mushroom_spikes", color=(0.56, 0.34, 0.16), metallic=0.02, roughness=0.82)
+  | group("bouncy_mushroom")
+
+# 2c. Pair of wide flared cheek / side wing-horns -> tips near (±0.378, -0.183, -0.117)
+spike_side_r = mk_horn(0.084, 0.285, -8.0, 0.78, 8, 37)
+  | rot(0.0, 105.0, -27.0) | move(0.130, -0.058, -0.048)
+  | intent("seated")
+  | mat("mat_mushroom_spikes", color=(0.56, 0.34, 0.16), metallic=0.02, roughness=0.82)
+  | group("bouncy_mushroom")
+
+spike_side_l = mk_horn(0.084, 0.285, 8.0, 0.78, 8, 41)
+  | rot(0.0, -105.0, 27.0) | move(-0.130, -0.058, -0.048)
+  | intent("seated")
+  | mat("mat_mushroom_spikes", color=(0.56, 0.34, 0.16), metallic=0.02, roughness=0.82)
+  | group("bouncy_mushroom")
+
+# 2d. Upturned rear tail-thorn -> tip near (-0.010, +0.441, +0.011)
+spike_tail = mk_horn(0.064, 0.200, 12.0, 0.92, 8, 43)
+  | rot(-70.0, 0.0, 0.0) | move(-0.004, 0.252, -0.062)
+  | intent("seated")
+  | mat("mat_mushroom_spikes", color=(0.56, 0.34, 0.16), metallic=0.02, roughness=0.82)
+  | group("bouncy_mushroom")
+
+# =============================================================================
+# 3. Four Interlocking Articulated Clawed Root-Feet (`foot_fr`, `foot_fl`, `foot_br`, `foot_bl`)
+#    Authentic Rayman 3 floating splayed chunky feet (splayed ±23° outward from -Y):
+#      - Front paw parts (`foot_fr` bone 3, `foot_fl` bone 4) sculpt 3 plump chunky
+#        projecting toe-knuckle lobes + flat ground sole at z=-0.362
+#      - Rear heel parts (`foot_br` bone 1, `foot_bl` bone 2) interlock snugly inside
+#        the mid-foot ball crease so side/3/4 views read as ONE cohesive articulated foot!
+# =============================================================================
+
+# 18-point CCW perimeter sculpting 3 distinct chunky projecting toes (inner, big middle, outer)
+def front_paw_ring(z, sx, sy, toe_proj, y_off) = (z, [
+    (-0.046 * sx, -0.072 * sy - 0.026 * toe_proj + y_off),   #  0: inner toe tip
+    (-0.032 * sx, -0.074 * sy - 0.016 * toe_proj + y_off),   #  1: inner toe outer-corner
+    (-0.021 * sx, -0.068 * sy + 0.008 * toe_proj + y_off),   #  2: valley 1-2
+    (-0.010 * sx, -0.078 * sy - 0.022 * toe_proj + y_off),   #  3: middle toe inner-corner
+    ( 0.002 * sx, -0.084 * sy - 0.032 * toe_proj + y_off),   #  4: big middle toe tip!
+    ( 0.015 * sx, -0.076 * sy - 0.020 * toe_proj + y_off),   #  5: middle toe outer-corner
+    ( 0.026 * sx, -0.066 * sy + 0.008 * toe_proj + y_off),   #  6: valley 2-3
+    ( 0.040 * sx, -0.070 * sy - 0.022 * toe_proj + y_off),   #  7: outer toe tip
+    ( 0.056 * sx, -0.058 * sy - 0.008 * toe_proj + y_off),   #  8: outer toe side
+    ( 0.063 * sx, -0.024 * sy + y_off),                      #  9: outer forefoot flank
+    ( 0.060 * sx,  0.032 * sy + y_off),                      # 10: outer mid-foot hinge
+    ( 0.046 * sx,  0.082 * sy + y_off),                      # 11: outer rear interlock
+    ( 0.018 * sx,  0.104 * sy + y_off),                      # 12: rear interlock right
+    (-0.018 * sx,  0.104 * sy + y_off),                      # 13: rear interlock left
+    (-0.046 * sx,  0.080 * sy + y_off),                      # 14: inner rear interlock
+    (-0.059 * sx,  0.030 * sy + y_off),                      # 15: inner mid-foot hinge
+    (-0.060 * sx, -0.022 * sy + y_off),                      # 16: inner forefoot flank
+    (-0.055 * sx, -0.056 * sy - 0.008 * toe_proj + y_off)    # 17: inner toe flank
+])
+
+def mk_front_foot(sd) = (
+    loft([
+        front_paw_ring(-0.362, 0.88, 0.90, 0.55,  0.000),
+        front_paw_ring(-0.352, 0.98, 0.99, 0.96,  0.000),
+        front_paw_ring(-0.332, 1.00, 1.00, 1.00,  0.002),
+        front_paw_ring(-0.308, 0.90, 0.92, 0.72,  0.006),
+        front_paw_ring(-0.286, 0.68, 0.72, 0.34,  0.012),
+        front_paw_ring(-0.274, 0.38, 0.42, 0.08,  0.016)
+    ])
+    | deform("noise", amount=0.0030, scale=15.0, octaves=2, seed=sd)
+)
+
+# 14-point CCW plump heel & instep arch interlocking smoothly into front paw!
+def rear_heel_ring(z, sx, sy, shift_y) = (z, [
+    ( 0.000,      -0.112 * sy + shift_y),
+    ( 0.034 * sx, -0.104 * sy + shift_y),
+    ( 0.056 * sx, -0.072 * sy + shift_y),
+    ( 0.062 * sx, -0.020 * sy + shift_y),
+    ( 0.058 * sx,  0.042 * sy + shift_y),
+    ( 0.044 * sx,  0.094 * sy + shift_y),
+    ( 0.022 * sx,  0.118 * sy + shift_y),
+    ( 0.000,       0.126 * sy + shift_y),
+    (-0.022 * sx,  0.118 * sy + shift_y),
+    (-0.044 * sx,  0.094 * sy + shift_y),
+    (-0.058 * sx,  0.042 * sy + shift_y),
+    (-0.062 * sx, -0.020 * sy + shift_y),
+    (-0.056 * sx, -0.072 * sy + shift_y),
+    (-0.034 * sx, -0.104 * sy + shift_y)
+])
+
+def mk_rear_foot(sd) = (
+    loft([
+        rear_heel_ring(-0.359, 0.86, 0.90,  0.000),
+        rear_heel_ring(-0.346, 0.98, 1.00,  0.002),
+        rear_heel_ring(-0.320, 0.96, 0.96,  0.008),
+        rear_heel_ring(-0.292, 0.78, 0.80,  0.016),
+        rear_heel_ring(-0.272, 0.50, 0.54,  0.024),
+        rear_heel_ring(-0.263, 0.24, 0.28,  0.030)
+    ])
+    | deform("noise", amount=0.0030, scale=15.0, octaves=2, seed=sd)
+)
+
+# +X Right Foot (splayed +23° outward around Z!)
+#   bone[3] (`foot_fr`): X[+0.134..+0.275], Y[-0.225..-0.011], Z[-0.364..-0.273]
+#   bone[1] (`foot_br`): X[+0.057..+0.237], Y[-0.058..+0.174], Z[-0.359..-0.263]
+foot_fr = mk_front_foot(51)
+  | rot(0, 0, 23) | move(0.200, -0.116, 0.0)
+  | intent("seated")
+  | mat("mat_mushroom_feet", color=(0.74, 0.56, 0.34), metallic=0.02, roughness=0.84)
+  | group("bouncy_mushroom")
+
+foot_br = mk_rear_foot(53)
+  | rot(0, 0, 23) | move(0.137, 0.054, 0.0)
+  | intent("seated")
+  | mat("mat_mushroom_feet", color=(0.74, 0.56, 0.34), metallic=0.02, roughness=0.84)
+  | group("bouncy_mushroom")
+
+# -X Left Foot (splayed -23° outward around Z, mirrored toe symmetry!)
+#   bone[4] (`foot_fl`): X[-0.277..-0.137], Y[-0.225..-0.011], Z[-0.364..-0.273]
+#   bone[2] (`foot_bl`): X[-0.239..-0.060], Y[-0.058..+0.174], Z[-0.359..-0.263]
+foot_fl = mk_front_foot(57)
+  | scale(-1, 1, 1) | rot(0, 0, -23) | move(-0.202, -0.116, 0.0)
+  | intent("seated")
+  | mat("mat_mushroom_feet", color=(0.74, 0.56, 0.34), metallic=0.02, roughness=0.84)
+  | group("bouncy_mushroom")
+
+foot_bl = mk_rear_foot(59)
+  | scale(-1, 1, 1) | rot(0, 0, -23) | move(-0.139, 0.054, 0.0)
+  | intent("seated")
+  | mat("mat_mushroom_feet", color=(0.74, 0.56, 0.34), metallic=0.02, roughness=0.84)
+  | group("bouncy_mushroom")

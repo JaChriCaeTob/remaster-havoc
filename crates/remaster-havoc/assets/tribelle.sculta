@@ -1,0 +1,262 @@
+# Rayman 3: Remaster Havoc — Tribelle (`NIK_mTribelle`, `charact/tribelle.gf`)
+# 10 levels · 13 instances · 5 unique watertight rigid parts cleanly spaced in ONE scene:
+#   - `tribelle_head`   at layout offset ( 0.00, 0.0, 0.0) -> `orig_obj8.obj` (42v/80t)
+#   - `tribelle_wing_a` at layout offset (-0.65, 0.0, 0.0) -> `orig_obj6.obj` (11v/10t)
+#   - `tribelle_wing_b` at layout offset (+0.65, 0.0, 0.0) -> `orig_obj9.obj` (11v/10t)
+#   - `tribelle_orb_lg` at layout offset (-1.15, 0.0, 0.0) -> `orig_obj0..2`  (29v/54t, large glossy eyeball)
+#   - `tribelle_orb_sm` at layout offset (+1.15, 0.0, 0.0) -> `orig_obj3..5`  (29v/54t, small glossy eyeball)
+# (`tribelle.rs` subtracts each part's exact X layout offset so every rigid mesh sits at
+# its exact original local origin & animation pivot, while `orig_obj7.obj` `tribelle_eye.gf`
+# remains untouched as the indigo-purple pupil floating cleanly on the glossy white cornea!)
+#
+# Lean macro silhouette (~2,200 tris total across all 5 unique parts, ALL watertight):
+#   - Organic sculpted butterfly-fairy head/torso with plump curled golden temple-scroll crests
+#     and cute upturned comma-tail abdomen echoing `tribelle.png`'s iconic yellow spiral motif
+#   - Smoothly scalloped, gracefully cambered, thin watertight butterfly-petal wings anchored
+#     seamlessly at their z = 0 calyx root pivot (matching `orig_obj6` & `orig_obj9` arches)
+#   - Smooth plump slightly-organic glossy pearl-white eyeballs (`r ≈ 0.085` & `r ≈ 0.056`)
+#     so the purple `tribelle_eye.gf` pupil sits cleanly flush right on the cornea with zero clipping
+#   - ALL crimson-vermilion velvet scales, delicate branching wing veins, iconic golden tummy
+#     & crimson spiral markings, shimmering golden-amber wing spots, and glossy pearl-white
+#     eyeball sclera are BAKED into ONE shared 1024x1024 MaterialCraft PBR + OpenGL normal atlas!
+
+smooth(62)
+
+# =============================================================================
+# 1. `tribelle_head` — Plump Curved Teardrop Fairy Head/Torso + Curled Swirl Crests
+#    Exact `orig_obj8.obj` envelope: X[-0.116..+0.126], Y[-0.048..+0.269], Z[-0.340..+0.078]
+#    Front face is `-Y` (kept cleanly at y >= -0.048 so blinking `tribelle_eye.gf` never clips),
+#    curled comma-shaped fairy abdomen sweeps gracefully back toward `+Y, -Z`!
+# =============================================================================
+def _head_pt(i, cx, cy, rx, ry_f, ry_b, cheek, belly_ridge) = (
+    cx + rx * (1.0 + cheek * (sin(i * 2.0 * pi / 16.0) * sin(i * 2.0 * pi / 16.0)) * (1.0 if cos(i * 2.0 * pi / 16.0) < 0.25 else 0.35))
+            * cos(i * 2.0 * pi / 16.0),
+    cy + ((ry_f + belly_ridge) if sin(i * 2.0 * pi / 16.0) < 0.0 else ry_b) * sin(i * 2.0 * pi / 16.0)
+)
+
+def _head_ring(z, cx, cy, rx, ry_f, ry_b, cheek=0.0, belly_ridge=0.0) = (z, [
+    _head_pt(i, cx, cy, rx, ry_f, ry_b, cheek, belly_ridge) for i in range(16)
+])
+
+_head_body = loft([
+    # Graceful upturned fairy comma-tail tip (`orig_obj8` apex: +0.0105, +0.2692, -0.3399)
+    _head_ring(-0.338, 0.010, 0.256, 0.012, 0.014, 0.014, 0.00, 0.000),
+    _head_ring(-0.318, 0.009, 0.214, 0.032, 0.040, 0.044, 0.00, 0.000),
+    _head_ring(-0.288, 0.009, 0.172, 0.056, 0.068, 0.072, 0.00, 0.003),
+    # Softly segmented organic fairy abdomen / curved belly
+    _head_ring(-0.252, 0.008, 0.142, 0.078, 0.086, 0.088, 0.02, 0.000),
+    _head_ring(-0.210, 0.007, 0.118, 0.100, 0.098, 0.102, 0.03, 0.005),
+    _head_ring(-0.168, 0.006, 0.102, 0.114, 0.106, 0.110, 0.04, 0.000),
+    _head_ring(-0.124, 0.005, 0.088, 0.118, 0.113, 0.116, 0.05, 0.004),
+    # Plump cheeks & upper chest (`y_min ≈ -0.047`, matches orig_obj8 front face!)
+    _head_ring(-0.078, 0.005, 0.074, 0.116, 0.118, 0.118, 0.06, 0.000),
+    _head_ring(-0.034, 0.005, 0.062, 0.108, 0.108, 0.112, 0.05, 0.000),
+    _head_ring( 0.004, 0.004, 0.050, 0.092, 0.094, 0.098, 0.03, 0.000),
+    _head_ring( 0.036, 0.003, 0.036, 0.072, 0.072, 0.076, 0.01, 0.000),
+    _head_ring( 0.060, 0.002, 0.022, 0.046, 0.044, 0.048, 0.00, 0.000),
+    _head_ring( 0.076, -0.001, 0.005, 0.014, 0.014, 0.014, 0.00, 0.000)
+])
+  | deform("noise", amount=0.0024, scale=14.0, octaves=2, seed=11)
+
+# Twin graceful organic spiral swirl crests echoing `tribelle.png`'s iconic yellow spiral!
+# Rooted cleanly inside the upper brow (`cap="round_tip"`), emerging smoothly across each
+# plump cheek (`g=0`, zero gaps, zero micro-slivers) and coiling into a 310° fairy volute!
+_swirl_r_pts = [
+    ( 0.0560,  0.0080,  0.0120),
+    ( 0.0815,  0.0440,  0.0220),
+    ( 0.0790,  0.0795,  0.0165),
+    ( 0.0865,  0.1055, -0.0065),
+    ( 0.1015,  0.1162, -0.0385),
+    ( 0.1125,  0.1120, -0.0700),
+    ( 0.1202,  0.0955, -0.0925),
+    ( 0.1210,  0.0735, -0.0972),
+    ( 0.1185,  0.0550, -0.0850),
+    ( 0.1165,  0.0520, -0.0640)
+]
+
+_swirl_l_pts = [
+    (-0.0480,  0.0080,  0.0120),
+    (-0.0735,  0.0440,  0.0220),
+    (-0.0710,  0.0795,  0.0165),
+    (-0.0785,  0.1055, -0.0065),
+    (-0.0925,  0.1162, -0.0385),
+    (-0.1035,  0.1120, -0.0700),
+    (-0.1112,  0.0955, -0.0925),
+    (-0.1120,  0.0735, -0.0972),
+    (-0.1095,  0.0550, -0.0850),
+    (-0.1075,  0.0520, -0.0640)
+]
+
+_swirl_r = sweep(regpoly2d(6, 0.0148), _swirl_r_pts, scale_end=0.46, cap="round_tip")
+_swirl_l = sweep(regpoly2d(6, 0.0148), _swirl_l_pts, scale_end=0.46, cap="round_tip")
+
+tribelle_head = union([_head_body, _swirl_r, _swirl_l])
+  | intent("display")
+  | mat("mat_tribelle_head", color=(0.82, 0.24, 0.14), metallic=0.02, roughness=0.72)
+  | group("tribelle")
+
+# =============================================================================
+# 2. Cambered, Smoothly Scalloped Watertight Butterfly-Petal Wing Helper
+#    Constructs a 14-point closed airfoil-crescent cross-section in XY at height `z`:
+#      - Strictly CCW winding in XY (left margin -> ventral `-Y` -> right margin -> dorsal `+Y`)
+#      - Smooth transverse arch camber along `(-ty, tx)` matching `orig_obj6` & `orig_obj9`
+#      - Gently raised organic botanical central midrib tapering smoothly to delicate petal margins
+# =============================================================================
+def _wing_pt(s, side, xL, yL, xR, yR, cam, h_mid) = (
+    (0.5 * (xL + xR)
+     + 0.5 * s * (xR - xL)
+     + (-(yR - yL) / max(sqrt((xR - xL) * (xR - xL) + (yR - yL) * (yR - yL)), 0.001))
+       * (cam * (1.0 - s * s)
+          + side * h_mid * (sqrt(max(0.08, 1.0 - s * s)) * (1.0 + 0.24 * exp(-s * s * 10.0))))),
+    (0.5 * (yL + yR)
+     + 0.5 * s * (yR - yL)
+     + ( (xR - xL) / max(sqrt((xR - xL) * (xR - xL) + (yR - yL) * (yR - yL)), 0.001))
+       * (cam * (1.0 - s * s)
+          + side * h_mid * (sqrt(max(0.08, 1.0 - s * s)) * (1.0 + 0.24 * exp(-s * s * 10.0)))))
+)
+
+def _wing_ring(z, xL, yL, xR, yR, cam, h_mid) = (z, [
+    # 14 CCW points: left margin -> 6 ventral (-1) -> right margin -> 6 dorsal (+1)
+    _wing_pt(-1.00,  0.0, xL, yL, xR, yR, cam, h_mid),
+    _wing_pt(-0.82, -1.0, xL, yL, xR, yR, cam, h_mid),
+    _wing_pt(-0.50, -1.0, xL, yL, xR, yR, cam, h_mid),
+    _wing_pt(-0.16, -1.0, xL, yL, xR, yR, cam, h_mid),
+    _wing_pt( 0.16, -1.0, xL, yL, xR, yR, cam, h_mid),
+    _wing_pt( 0.50, -1.0, xL, yL, xR, yR, cam, h_mid),
+    _wing_pt( 0.82, -1.0, xL, yL, xR, yR, cam, h_mid),
+    _wing_pt( 1.00,  0.0, xL, yL, xR, yR, cam, h_mid),
+    _wing_pt( 0.82,  1.0, xL, yL, xR, yR, cam, h_mid),
+    _wing_pt( 0.50,  1.0, xL, yL, xR, yR, cam, h_mid),
+    _wing_pt( 0.16,  1.0, xL, yL, xR, yR, cam, h_mid),
+    _wing_pt(-0.16,  1.0, xL, yL, xR, yR, cam, h_mid),
+    _wing_pt(-0.50,  1.0, xL, yL, xR, yR, cam, h_mid),
+    _wing_pt(-0.82,  1.0, xL, yL, xR, yR, cam, h_mid)
+])
+
+# =============================================================================
+# 3. `tribelle_wing_a` — Tall Domed Scalloped Butterfly-Petal Wing A
+#    Exact `orig_obj6.obj` silhouette & arch camber:
+#      lo=[-0.241,-0.010,-0.002]..hi=[+0.203,+0.248,+1.174]
+#      Smooth flowing 3-lobe scalloped floral petal contour with zero angular knees!
+#    Placed at layout offset (-0.65, 0.0, 0.0) in scene (`tribelle.rs` subtracts it).
+# =============================================================================
+tribelle_wing_a = loft([
+    # Sturdy botanical calyx stem root anchored at z = -0.002
+    _wing_ring(-0.002, -0.013, -0.010,  0.013, -0.009, 0.000, 0.008),
+    _wing_ring( 0.048, -0.044, -0.006,  0.042,  0.032, 0.014, 0.013),
+    _wing_ring( 0.125, -0.104,  0.000,  0.098,  0.094, 0.030, 0.013),
+    # Graceful lower botanical petal lobe (z = 0.22..0.34)
+    _wing_ring( 0.225, -0.172,  0.013,  0.156,  0.164, 0.048, 0.012),
+    _wing_ring( 0.335, -0.208,  0.021,  0.184,  0.198, 0.064, 0.011),
+    # Soft organic scalloped waist pinch (z = 0.44)
+    _wing_ring( 0.445, -0.202,  0.024,  0.178,  0.208, 0.072, 0.011),
+    # Broadest lush mid-blade butterfly lobe (z = 0.56..0.68)
+    _wing_ring( 0.565, -0.232,  0.029,  0.198,  0.234, 0.076, 0.010),
+    _wing_ring( 0.675, -0.241,  0.033,  0.202,  0.244, 0.074, 0.010),
+    # Smooth scalloped curve into rounded upper petal shoulder (z = 0.78..0.96)
+    _wing_ring( 0.780, -0.214,  0.042,  0.174,  0.210, 0.064, 0.009),
+    _wing_ring( 0.875, -0.198,  0.050,  0.164,  0.184, 0.052, 0.009),
+    _wing_ring( 0.955, -0.152,  0.047,  0.142,  0.146, 0.040, 0.008),
+    # Smooth, continuous botanical taper into glowing golden petal tip (z = 1.174)
+    _wing_ring( 1.030, -0.088,  0.038,  0.112,  0.104, 0.026, 0.007),
+    _wing_ring( 1.095, -0.022,  0.030,  0.088,  0.064, 0.014, 0.006),
+    _wing_ring( 1.146,  0.028,  0.023,  0.072,  0.036, 0.006, 0.005),
+    _wing_ring( 1.174,  0.053,  0.020,  0.068,  0.021, 0.000, 0.004)
+])
+  | deform("noise", amount=0.0020, scale=6.5, octaves=2, seed=23)
+  | move(-0.65, 0.0, 0.0)
+  | intent("display")
+  | mat("mat_tribelle_wing", color=(0.86, 0.28, 0.10), metallic=0.02, roughness=0.68)
+  | group("tribelle")
+
+# =============================================================================
+# 4. `tribelle_wing_b` — Tall S-Curved Flared Scalloped Butterfly-Petal Wing B
+#    Exact `orig_obj9.obj` silhouette & flared backward tip S-curve:
+#      lo=[-0.241,-0.128,-0.002]..hi=[+0.203,+0.393,+1.085]
+#      Smooth flowing 3-lobe scalloped floral petal contour with gracefully flared tip!
+#    Placed at layout offset (+0.65, 0.0, 0.0) in scene (`tribelle.rs` subtracts it).
+# =============================================================================
+tribelle_wing_b = loft([
+    # Sturdy botanical calyx stem root anchored at z = -0.002
+    _wing_ring(-0.002, -0.013, -0.010,  0.013, -0.010, 0.000, 0.008),
+    _wing_ring( 0.048, -0.044, -0.028,  0.042,  0.004, 0.007, 0.013),
+    _wing_ring( 0.125, -0.106, -0.056,  0.100,  0.025, 0.016, 0.013),
+    # Graceful lower lobe sweeping gently forward (`-Y`)
+    _wing_ring( 0.220, -0.164, -0.100,  0.150,  0.029, 0.026, 0.012),
+    _wing_ring( 0.325, -0.198, -0.124,  0.184,  0.032, 0.034, 0.011),
+    # Soft organic scalloped waist pinch (z = 0.435)
+    _wing_ring( 0.435, -0.194, -0.110,  0.178,  0.056, 0.038, 0.011),
+    # Broadest lush mid-blade butterfly lobe curving upward/back (z = 0.56..0.68)
+    _wing_ring( 0.560, -0.228, -0.098,  0.198,  0.088, 0.040, 0.010),
+    _wing_ring( 0.675, -0.241, -0.086,  0.202,  0.124, 0.038, 0.010),
+    # Smooth scalloped curve into flared backward shoulder lobe (z = 0.78..0.95)
+    _wing_ring( 0.775, -0.214, -0.032,  0.174,  0.182, 0.032, 0.009),
+    _wing_ring( 0.870, -0.198,  0.028,  0.154,  0.238, 0.025, 0.009),
+    _wing_ring( 0.945, -0.166,  0.118,  0.096,  0.288, 0.018, 0.008),
+    # Graceful flared S-curved golden petal tip (z = 1.085, y = +0.391)
+    _wing_ring( 1.005, -0.124,  0.226,  0.024,  0.332, 0.011, 0.007),
+    _wing_ring( 1.048, -0.094,  0.314, -0.024,  0.364, 0.006, 0.006),
+    _wing_ring( 1.072, -0.078,  0.366, -0.048,  0.382, 0.003, 0.005),
+    _wing_ring( 1.085, -0.072,  0.391, -0.058,  0.392, 0.000, 0.004)
+])
+  | deform("noise", amount=0.0020, scale=6.5, octaves=2, seed=29)
+  | move(0.65, 0.0, 0.0)
+  | intent("display")
+  | mat("mat_tribelle_wing", color=(0.86, 0.28, 0.10), metallic=0.02, roughness=0.68)
+  | group("tribelle")
+
+# =============================================================================
+# 5. `tribelle_orb_lg` — Smooth Plump Glossy Pearl-White Eyeball (Large Sclera)
+#    Exact `orig_obj0..2` bounds: lo=[-0.085,-0.087,-0.081]..hi=[+0.085,+0.087,+0.086]
+#    Smooth, slightly-organic cartoon eyeball (`r ≈ 0.085`, front `-Y` cleanly at -0.0846)
+#    with ZERO bumpy ribbing or noise so `tribelle_eye.gf`'s purple pupil rides flush on
+#    the glossy white cornea with zero clipping!
+#    Placed at layout offset (-1.15, 0.0, 0.0) in scene (`tribelle.rs` subtracts it).
+# =============================================================================
+def _eye_pt(i, n_pts, r, sx, sy_f, sy_b) = (
+    r * sx * cos(i * 2.0 * pi / n_pts),
+    r * (sy_f if sin(i * 2.0 * pi / n_pts) < 0.0 else sy_b) * sin(i * 2.0 * pi / n_pts)
+)
+
+def _eye_ring(z, n_pts, r, sx=1.00, sy_f=0.995, sy_b=1.015) = (z, [
+    _eye_pt(i, n_pts, r, sx, sy_f, sy_b) for i in range(n_pts)
+])
+
+tribelle_orb_lg = loft([
+    # Smooth cosine-latitude rings with subtle cartoon upper-front plumpness & clean poles
+    _eye_ring(-0.0818, 16, 0.0150),
+    _eye_ring(-0.0745, 16, 0.0372),
+    _eye_ring(-0.0574, 16, 0.0608),
+    _eye_ring(-0.0308, 16, 0.0785),
+    _eye_ring( 0.0005, 16, 0.0850),
+    _eye_ring( 0.0320, 16, 0.0794),
+    _eye_ring( 0.0590, 16, 0.0616),
+    _eye_ring( 0.0760, 16, 0.0374),
+    _eye_ring( 0.0835, 16, 0.0148)
+])
+  | move(-1.15, 0.0, 0.0)
+  | intent("display")
+  | mat("mat_tribelle_eye", color=(0.96, 0.96, 0.98), metallic=0.00, roughness=0.12)
+  | group("tribelle")
+
+# =============================================================================
+# 6. `tribelle_orb_sm` — Smooth Plump Glossy Pearl-White Eyeball (Small Sclera)
+#    Exact `orig_obj3..5` bounds: lo=[-0.056,-0.058,-0.054]..hi=[+0.056,+0.058,+0.057]
+#    Smooth, slightly-organic cartoon eyeball (`r ≈ 0.056`, front `-Y` cleanly at -0.0557)
+#    matching the iconic asymmetrical Rayman 3 Tribelle right eye!
+#    Placed at layout offset (+1.15, 0.0, 0.0) in scene (`tribelle.rs` subtracts it).
+# =============================================================================
+tribelle_orb_sm = loft([
+    _eye_ring(-0.0538, 16, 0.0118),
+    _eye_ring(-0.0456, 16, 0.0314),
+    _eye_ring(-0.0306, 16, 0.0464),
+    _eye_ring(-0.0102, 16, 0.0552),
+    _eye_ring( 0.0110, 16, 0.0558),
+    _eye_ring( 0.0316, 16, 0.0468),
+    _eye_ring( 0.0468, 16, 0.0316),
+    _eye_ring( 0.0552, 16, 0.0116)
+])
+  | move(1.15, 0.0, 0.0)
+  | intent("display")
+  | mat("mat_tribelle_eye", color=(0.96, 0.96, 0.98), metallic=0.00, roughness=0.12)
+  | group("tribelle")

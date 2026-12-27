@@ -1,0 +1,247 @@
+# Rayman 3: Remaster Havoc — Royal Teensie Crown (`charact/teensy_cour.gf`,
+# `obj[2]`, rigid 0 bones, worn by `SET_mTeensy` / `NIK_mTeensy_*`)
+# Performance-baked lean beveled forged-gold silhouette (~860 tris, 11 watertight
+# solid 3D parts, ZERO paper-thin sheets, 1 single opaque draw call!):
+#   - Faithful flared royal jester-fleur-de-lis crown matching `orig_obj2.obj`
+#     & `teensy_cour.png`:
+#       orig bounds: lo = [-0.251, -0.236, -0.027], hi = [+0.251, +0.186, +0.861]
+#       * `crown_body`: forged antique gold lower brow circlet with proud rolled
+#         bottom & upper collar moldings flaring gracefully into a solid 4-lobed
+#         royal trumpet cup (strictly monotonic Z loft)
+#       * `crown_rim`: thick beveled undulating solid gold upper lip seamlessly
+#         crowning `crown_body` (rises beneath all 4 spires, dips in 4 valleys)
+#       * `crown_velvet`: recessed plush dark burgundy-mahogany velvet inner dome
+#         cap nested inside `crown_rim` so top-down views NEVER expose hollow backfaces
+#       * `crown_spire_front`: tall iconic curving beveled front spire with royal
+#         scroll shoulders & sculpted finial pear-bulb peaking at (0.000, -0.234, +0.855)
+#       * `crown_spire_rear`: medium curving beveled rear spire peaking at
+#         (0.000, +0.184, +0.625)
+#       * `crown_spire_left`, `crown_spire_right`: flared beveled fleur-de-lis side
+#         spires with subtle forward flame-tip lean peaking at (+/-0.248, -0.012, +0.534)
+#       * `crown_lobe_lf`, `crown_lobe_lb`, `crown_lobe_rf`, `crown_lobe_rb`: four
+#         sculpted curved royal trefoil petals forming the iconic `teensy_cour.png`
+#         fleur-de-lis keyhole notches!
+#   - Fine hammered gold facets, chased brow filigree, chevron collar engraving &
+#     forged gold rivets are BAKED into the MaterialCraft PBR + OpenGL normal atlas.
+
+smooth(48)
+
+# =============================================================================
+# 1. Forged Royal Gold Brow Circlet & Flared Trumpet Body (`crown_body`) — 252 tris
+#    16-point x 8-ring strictly monotonic Z loft (`z = -0.032` to `+0.348`).
+#    Proud rolled bottom & upper brow moldings + graceful concave royal flare.
+# =============================================================================
+def _body_pt(i, rx, ry_pos, ry_neg, lobe) = (
+    rx * (1.0 + lobe * cos(4.0 * i * pi / 8.0)) * cos(i * pi / 8.0),
+    (
+        (0.5 * (ry_pos + ry_neg)) * (1.0 + lobe * cos(4.0 * i * pi / 8.0)) * sin(i * pi / 8.0)
+        + 0.5 * (ry_pos - ry_neg)
+    )
+)
+
+def _body_ring(z, rx, ry_pos, ry_neg, lobe) = (z, [
+    _body_pt(i, rx, ry_pos, ry_neg, lobe)
+    for i in range(16)
+])
+
+crown_body = loft([
+    # Bottom tucked lip seating solidly onto the Teensie's scalp (`z = -0.032`)
+    _body_ring(-0.032, 0.088, 0.090, 0.090, 0.000),
+    # Proud rolled lower brow rim bead molding
+    _body_ring(-0.010, 0.107, 0.108, 0.108, 0.004),
+    # Concave chased lower brow circlet band
+    _body_ring( 0.044, 0.096, 0.097, 0.098, 0.008),
+    # Proud rolled upper brow collar molding (matches chevron collar in teensy_cour.png!)
+    _body_ring( 0.094, 0.116, 0.115, 0.118, 0.012),
+    # Crisp throat tuck directly above the brow collar
+    _body_ring( 0.126, 0.108, 0.106, 0.112, 0.016),
+    # Graceful royal trumpet belly flare
+    _body_ring( 0.214, 0.144, 0.128, 0.142, 0.024),
+    _body_ring( 0.296, 0.180, 0.146, 0.164, 0.030),
+    # Seamless upper trumpet rim seat matching `crown_rim` outer perimeter
+    _body_ring( 0.348, 0.194, 0.152, 0.172, 0.034)
+])
+  | deform("noise", amount=0.0020, scale=4.5, octaves=2, seed=17)
+  | mat("mat_crown_gold", color=(0.86, 0.65, 0.26), metallic=0.92, roughness=0.26)
+  | group("teensie_crown")
+
+# =============================================================================
+# 2. Thick Beveled Undulating Upper Gold Crown Rim (`crown_rim`) — 128 tris
+#    16-station closed sweep seated flush onto the top perimeter of `crown_body`
+#    (zero overhang step!) with chunky beveled cast-gold wall thickness framing
+#    the recessed burgundy velvet inner cap.
+# =============================================================================
+_rim_path = [
+    (
+        0.184 * (1.0 + 0.034 * cos(4.0 * i * pi / 8.0)) * cos(i * pi / 8.0),
+        0.154 * (1.0 + 0.034 * cos(4.0 * i * pi / 8.0)) * sin(i * pi / 8.0) - 0.010,
+        0.354 + 0.016 * cos(4.0 * i * pi / 8.0)
+    )
+    for i in range(16)
+]
+
+crown_rim = sweep(
+    [
+        (-0.022,  0.004),
+        ( 0.000,  0.022),
+        ( 0.017, -0.004),
+        (-0.004, -0.026)
+    ],
+    _rim_path,
+    closed=true,
+    up=(0, 0, 1)
+)
+  | deform("noise", amount=0.0016, scale=5.2, octaves=2, seed=23)
+  | intent("seated")
+  | mat("mat_crown_gold", color=(0.88, 0.67, 0.28), metallic=0.93, roughness=0.24)
+  | group("teensie_crown")
+
+# =============================================================================
+# 3. Recessed Plush Royal Burgundy Velvet Inner Cap (`crown_velvet`) — 68 tris
+#    12-point x 3-ring strictly monotonic Z dome tucked cleanly inside `crown_rim`
+#    (recessed below the thick golden lip, closing the interior 100% solid!).
+# =============================================================================
+def _velvet_ring(z, rx, ry_pos, ry_neg) = (z, [
+    (
+        rx * cos(i * pi / 6.0),
+        0.5 * (ry_pos + ry_neg) * sin(i * pi / 6.0) + 0.5 * (ry_pos - ry_neg)
+    )
+    for i in range(12)
+])
+
+crown_velvet = loft([
+    # Buried cleanly inside `crown_body` & beneath `crown_rim` inner wall
+    _velvet_ring(0.312, 0.172, 0.132, 0.152),
+    # Soft recessed velvet shoulder hugging the inner gold lip
+    _velvet_ring(0.344, 0.144, 0.110, 0.126),
+    # Gently puffed central royal velvet cushion recessed inside the rim
+    _velvet_ring(0.358, 0.064, 0.050, 0.056)
+])
+  | intent("seated")
+  | mat("mat_crown_velvet", color=(0.30, 0.07, 0.10), metallic=0.0, roughness=0.86)
+  | group("teensie_crown")
+
+# =============================================================================
+# 4. Sculpted Thick Beveled Royal Gold Spires (curved 6-point diamond-hex profile)
+#    `arc_in` bends the outer-left/right chamfer vertices gently inward around the
+#    crown's curved circumference so spire bases merge SEAMLESSLY into `crown_body`
+#    and `crown_rim` with ZERO jutting corners or stepped ledges!
+# =============================================================================
+def _spire_ring(z, cx, cy, rx, ry, hw, t_out, t_in, arc_in) = (z, [
+    # 0: outer central forged spine ridge
+    (cx + rx * t_out,                                                cy + ry * t_out),
+    # 1: outer-right beveled edge (curved gently inward by `arc_in`)
+    (cx - ry * hw          + rx * (t_out * 0.22 - arc_in),           cy + rx * hw          + ry * (t_out * 0.22 - arc_in)),
+    # 2: inner-right beveled edge
+    (cx - ry * (hw * 0.82) - rx * (t_in * 0.38 + arc_in * 0.7),      cy + rx * (hw * 0.82) - ry * (t_in * 0.38 + arc_in * 0.7)),
+    # 3: inner central spine ridge
+    (cx - rx * t_in,                                                 cy - ry * t_in),
+    # 4: inner-left beveled edge
+    (cx + ry * (hw * 0.82) - rx * (t_in * 0.38 + arc_in * 0.7),      cy - rx * (hw * 0.82) - ry * (t_in * 0.38 + arc_in * 0.7)),
+    # 5: outer-left beveled edge (curved gently inward by `arc_in`)
+    (cx + ry * hw          + rx * (t_out * 0.22 - arc_in),           cy - rx * hw          + ry * (t_out * 0.22 - arc_in))
+])
+
+# 4a. Tall Iconic Front Spire (`crown_spire_front`) — 92 tris
+#     Merges flush out of the front trumpet wall and sweeps up to (0.000, -0.234, +0.855)!
+crown_spire_front = loft([
+    # Deeply tucked root inside `crown_body` (strictly inside wall contour — zero jut!)
+    _spire_ring(0.285, 0.0, -0.142, 0.0, -1.0, 0.072, 0.020, 0.018, 0.024),
+    # Emerging cleanly through `crown_rim` tangent to the flaring front wall
+    _spire_ring(0.365, 0.0, -0.172, 0.0, -1.0, 0.070, 0.025, 0.020, 0.018),
+    # Subtle royal scroll-shoulder barb above the curved keyhole notches
+    _spire_ring(0.440, 0.0, -0.186, 0.0, -1.0, 0.078, 0.024, 0.019, 0.014),
+    _spire_ring(0.550, 0.0, -0.200, 0.0, -1.0, 0.050, 0.021, 0.016, 0.007),
+    _spire_ring(0.678, 0.0, -0.215, 0.0, -1.0, 0.030, 0.017, 0.014, 0.003),
+    # Slender neck beneath royal finial bulb
+    _spire_ring(0.784, 0.0, -0.227, 0.0, -1.0, 0.014, 0.012, 0.010, 0.000),
+    # Sculpted royal gold finial pear-bulb
+    _spire_ring(0.825, 0.0, -0.229, 0.0, -1.0, 0.021, 0.016, 0.015, 0.000),
+    # Crowned apex at (0.000, -0.234, +0.855)
+    _spire_ring(0.855, 0.0, -0.231, 0.0, -1.0, 0.005, 0.005, 0.005, 0.000)
+])
+  | deform("noise", amount=0.0015, scale=6.0, octaves=2, seed=31)
+  | intent("seated")
+  | mat("mat_crown_gold", color=(0.88, 0.67, 0.27), metallic=0.93, roughness=0.23)
+  | group("teensie_crown")
+
+# 4b. Medium Curving Rear Spire (`crown_spire_rear`) — 80 tris
+#     Merges flush out of the rear trumpet wall and sweeps up to (0.000, +0.184, +0.625)!
+crown_spire_rear = loft([
+    # Deeply tucked root strictly inside rear `crown_body` wall (zero jut!)
+    _spire_ring(0.285, 0.0, 0.122, 0.0, 1.0, 0.064, 0.019, 0.017, 0.022),
+    # Emerging cleanly through `crown_rim` tangent to the rear flare
+    _spire_ring(0.362, 0.0, 0.147, 0.0, 1.0, 0.064, 0.024, 0.019, 0.016),
+    # Subtle rear royal scroll-shoulder flare
+    _spire_ring(0.426, 0.0, 0.159, 0.0, 1.0, 0.069, 0.023, 0.017, 0.012),
+    _spire_ring(0.508, 0.0, 0.171, 0.0, 1.0, 0.042, 0.019, 0.015, 0.005),
+    _spire_ring(0.576, 0.0, 0.178, 0.0, 1.0, 0.015, 0.012, 0.010, 0.000),
+    # Subtle rear royal finial bulb
+    _spire_ring(0.602, 0.0, 0.180, 0.0, 1.0, 0.019, 0.014, 0.013, 0.000),
+    # Crowned rear peak at (0.000, +0.184, +0.625)
+    _spire_ring(0.625, 0.0, 0.181, 0.0, 1.0, 0.005, 0.005, 0.005, 0.000)
+])
+  | deform("noise", amount=0.0015, scale=6.0, octaves=2, seed=37)
+  | intent("seated")
+  | mat("mat_crown_gold", color=(0.86, 0.65, 0.26), metallic=0.92, roughness=0.25)
+  | group("teensie_crown")
+
+# 4c. Flared Ornate Fleur-de-lis Side Spires (`crown_spire_right`, `crown_spire_left`) — 80 tris each
+#     Graceful outward flare + subtle forward royal flame-tip lean matching `teensy_cour.png`,
+#     peaking cleanly at (+/-0.248, -0.012, +0.534)!
+def _mk_side_spire(sx, sd) = (
+    loft([
+        # Deeply tucked root strictly inside side `crown_body` wall (zero jut!)
+        _spire_ring(0.285, sx * 0.156, -0.008, sx, 0.0, 0.056, 0.019, 0.016, 0.020),
+        # Emerging cleanly through `crown_rim` with graceful fleur-de-lis waist
+        _spire_ring(0.354, sx * 0.190, -0.007, sx, 0.0, 0.044, 0.023, 0.018, 0.012),
+        # Sculpted fleur-de-lis diamond belly where flanking scrolled trefoil petals emerge
+        _spire_ring(0.404, sx * 0.208, -0.005, sx, 0.0, 0.056, 0.022, 0.017, 0.008),
+        _spire_ring(0.458, sx * 0.226, -0.006, sx, 0.0, 0.036, 0.019, 0.015, 0.004),
+        # Graceful storybook forward flame-curve approaching the peak
+        _spire_ring(0.498, sx * 0.238, -0.010, sx, 0.0, 0.017, 0.013, 0.011, 0.000),
+        _spire_ring(0.518, sx * 0.243, -0.012, sx, 0.0, 0.017, 0.013, 0.012, 0.000),
+        # Crowned fleur-de-lis flame apex at (+/-0.248, -0.014, +0.534)
+        _spire_ring(0.534, sx * 0.245, -0.014, sx, 0.0, 0.005, 0.005, 0.005, 0.000)
+    ])
+    | deform("noise", amount=0.0014, scale=6.5, octaves=2, seed=sd)
+    | intent("seated")
+    | mat("mat_crown_gold", color=(0.87, 0.66, 0.27), metallic=0.92, roughness=0.24)
+    | group("teensie_crown")
+)
+
+crown_spire_right = _mk_side_spire( 1.0, 41)
+crown_spire_left  = _mk_side_spire(-1.0, 43)
+
+# =============================================================================
+# 5. Four Sculpted Flanking Scrolled Fleur-de-lis Trefoil Petals — 20 tris each (80 tris total)
+#    Plump beveled royal trefoil side-petals curling smoothly out of the side spire
+#    waist into the curved keyhole valleys (`teensy_cour.png`), curving gently along
+#    the crown's rounded silhouette so they stay cleanly inside the radial profile!
+# =============================================================================
+def _lobe_ring(z, cx, cy, rx, ry, w, th) = (z, [
+    (cx + rx * th, cy + ry * th),
+    (cx - ry * w,  cy + rx * w),
+    (cx - rx * th, cy - ry * th),
+    (cx + ry * w,  cy - rx * w)
+])
+
+def _mk_trefoil_lobe(sx, sy, sd) = (
+    loft([
+        # Rooted deeply & flush inside the side spire waist & crown rim (`z = 0.346`)
+        _lobe_ring(0.346, sx * 0.184, -0.007 + sy * 0.014, sx, 0.0, 0.022, 0.018),
+        # Plump scrolled trefoil lobe curling gently around the crown arc toward front/back
+        _lobe_ring(0.394, sx * 0.206, -0.007 + sy * 0.056, sx, 0.0, 0.021, 0.014),
+        # Crisp rounded royal scroll barb tip (`z = 0.428`)
+        _lobe_ring(0.428, sx * 0.214, -0.007 + sy * 0.075, sx, 0.0, 0.007, 0.006)
+    ])
+    | deform("noise", amount=0.0010, scale=8.0, octaves=2, seed=sd)
+    | intent("seated")
+    | mat("mat_crown_gold", color=(0.87, 0.66, 0.27), metallic=0.92, roughness=0.25)
+    | group("teensie_crown")
+)
+
+crown_lobe_rf = _mk_trefoil_lobe( 1.0, -1.0, 51)
+crown_lobe_rb = _mk_trefoil_lobe( 1.0,  1.0, 53)
+crown_lobe_lf = _mk_trefoil_lobe(-1.0, -1.0, 57)
+crown_lobe_lb = _mk_trefoil_lobe(-1.0,  1.0, 59)

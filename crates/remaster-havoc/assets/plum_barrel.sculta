@@ -1,0 +1,210 @@
+# Rayman 3: Remaster Havoc — Hoodlum Plum Juice Barrel (`Mic_mBarrel`, `Mic_GlobBarrelIntro`)
+# Performance-baked lean silhouette (~2,610 tris, 1 single opaque draw call!):
+#   - Faithful pear-bellied Rayman 3 Hoodlum oak cask matching exact `objets/plumbarrel.gf`
+#     local bounds: radius <= 1.325 (labels <= 1.365), Z = -1.553 (flat floor) .. +1.553 (rear-left stave peak).
+#   - 14 REAL individual continuous coopered wooden staves (`barrel_stave_00..13`) aligned 1:1
+#     with the 14 stave grooves in Region A of `plum_barrel_albedo.png`!
+#     * Each continuous lofted curved stave plank runs uninterrupted from its OWN individual
+#       bottom foot height (`z_bot` -1.553 .. -1.380, naturally forming the iconic broken/short
+#       front-bottom stave notch on stave 13!) all the way through the pear belly up to its
+#       OWN hand-chopped top height (`z_top` +1.355 front-left dip .. +1.553 rear-left peak!).
+#     * ZERO tacked-on rim chunks or fake added bottom pieces!
+#   - Recessed circular oak top cavity head (`z = +1.235`) & bottom head (`z = -1.345`)
+#     forming `barrel_core` tucked cleanly inside the stave walls.
+#   - Two thin crooked hand-forged iron cooperage bands (`barrel_band_top`, `barrel_band_bot`)
+#     with `segs = 24` (exact multiple of 12 half-periods in `ping_pong_u` -> ZERO fold-crossing
+#     stretching on ANY segment!), tilted around their own ring centers so they hug all 14 staves evenly.
+#   - Two proud curved parchment Plum Sign plaques (`barrel_label_front`, `barrel_label_back`),
+#     tarnished antique brass plum-juice tap spigot (`barrel_spigot`), and top cork bung (`barrel_bung`).
+
+smooth(45)
+
+# -----------------------------------------------------------------------------
+# 1. 14 Real Individual Continuous Coopered Oak Staves (`barrel_stave_00..13`)
+#    Stave k spans u in [k/14, (k+1)/14], centered at ang = (k + 0.5) * 360 / 14 deg
+#    measured CCW from -Y (front). Each stave is ONE unbroken curved plank with subtle
+#    3D chamfered V-groove joints aligned right on u = k/14.
+# -----------------------------------------------------------------------------
+_ha = pi / 14.0
+_a_ov = _ha * 1.028
+_a_sh = _ha * 0.780
+
+def r_barrel(z) = 1.304 - 0.113*z - 0.212*z*z + 0.026*z*z*z + 0.014*z*z*z*z
+
+def stave_slice(z, dr_o, dr_i, bow) = [
+    (-(r_barrel(z) + dr_o + bow - 0.015) * sin(_a_ov), -(r_barrel(z) + dr_o + bow - 0.015) * cos(_a_ov)),
+    (-(r_barrel(z) + dr_o + bow)         * sin(_a_sh), -(r_barrel(z) + dr_o + bow)         * cos(_a_sh)),
+    (0.0,                                               -(r_barrel(z) + dr_o + bow + 0.005)),
+    ( (r_barrel(z) + dr_o + bow)         * sin(_a_sh), -(r_barrel(z) + dr_o + bow)         * cos(_a_sh)),
+    ( (r_barrel(z) + dr_o + bow - 0.015) * sin(_a_ov), -(r_barrel(z) + dr_o + bow - 0.015) * cos(_a_ov)),
+    ( (r_barrel(z) - 0.098 + dr_i)       * sin(_a_ov), -(r_barrel(z) - 0.098 + dr_i)       * cos(_a_ov)),
+    (-(r_barrel(z) - 0.098 + dr_i)       * sin(_a_ov), -(r_barrel(z) - 0.098 + dr_i)       * cos(_a_ov))
+]
+
+def mk_stave(k, z_bot, z_top, dr_o, dr_i, bow_amp) = (
+    loft([
+        (z_bot + (i / 7.0) * (z_top - z_bot),
+         stave_slice(z_bot + (i / 7.0) * (z_top - z_bot), dr_o, dr_i, bow_amp * sin((i / 7.0) * pi)))
+        for i in range(8)
+    ])
+    | rot(0, 0, (k + 0.5) * 360.0 / 14.0)
+    | intent("seated")
+    | mat("mat_barrel_wood", color=(0.48, 0.34, 0.19), metallic=0.04, roughness=0.86)
+    | group("plum_barrel")
+)
+
+# Natural organic Rayman 3 Hoodlum stave height sweep (NOT alternating crenellations!):
+#   - Iconic tallest rear-left crest: staves 8 (+1.553) & 9 (+1.530), flanked by 7 (+1.500)
+#   - Natural proud right-side stave: stave 3 (+1.505)
+#   - Iconic low front-left dip: stave 12 (+1.355), flanked by 13 (+1.380) & 0 (+1.395)
+#   - Iconic broken/short bottom-front stave notch: stave 13 ends at z_bot = -1.380!
+#   - Subtle chipped/short rear feet on staves 4 (-1.505) & 9 (-1.515); 11 staves solidly grounded at -1.553!
+barrel_stave_00 = mk_stave( 0, -1.553, 1.395, -0.003, -0.003,  0.004)
+barrel_stave_01 = mk_stave( 1, -1.553, 1.420,  0.004,  0.003, -0.003)
+barrel_stave_02 = mk_stave( 2, -1.553, 1.445, -0.002, -0.003,  0.005)
+barrel_stave_03 = mk_stave( 3, -1.553, 1.505,  0.005,  0.004, -0.004)
+barrel_stave_04 = mk_stave( 4, -1.505, 1.440, -0.004, -0.003,  0.003)
+barrel_stave_05 = mk_stave( 5, -1.553, 1.425,  0.003,  0.003,  0.004)
+barrel_stave_06 = mk_stave( 6, -1.553, 1.470, -0.003, -0.004, -0.003)
+barrel_stave_07 = mk_stave( 7, -1.553, 1.500,  0.004,  0.003,  0.005)
+barrel_stave_08 = mk_stave( 8, -1.553, 1.553, -0.002, -0.003, -0.002)
+barrel_stave_09 = mk_stave( 9, -1.515, 1.530,  0.005,  0.004,  0.004)
+barrel_stave_10 = mk_stave(10, -1.553, 1.460, -0.004, -0.003, -0.004)
+barrel_stave_11 = mk_stave(11, -1.553, 1.410,  0.003,  0.003,  0.005)
+barrel_stave_12 = mk_stave(12, -1.553, 1.355, -0.003, -0.004, -0.003)
+barrel_stave_13 = mk_stave(13, -1.380, 1.380,  0.004,  0.003,  0.003)
+
+# Recessed circular oak top cavity head (z=+1.235) & recessed underside bottom head (z=-1.345)
+# Bottom sits cleanly ABOVE stave 13's short broken end (-1.380) so the front-bottom notch
+# shows authentic recessed depth without any core wall poking below the broken stave!
+barrel_core = revolve([
+    (0.000, -1.345),
+    (0.975, -1.345),
+    (1.160, -0.100),
+    (0.855,  1.235),
+    (0.000,  1.235)
+], segs=14)
+  | intent("seated")
+  | mat("mat_barrel_wood", color=(0.48, 0.34, 0.19), metallic=0.04, roughness=0.86)
+  | group("plum_barrel")
+
+# -----------------------------------------------------------------------------
+# 2. Two Thin Crooked Hand-Forged Iron Cooperage Bands (`barrel_band_top`, `barrel_band_bot`)
+#    segs=24 (EXACT multiple of 12 half-periods in `ping_pong_u` -> ZERO fold crossing
+#    or horizontal stretching on ANY segment!). Tilted around each ring's OWN Z-center
+#    so both bands stay centered and hug all 14 staves snugly around 360 deg.
+# -----------------------------------------------------------------------------
+barrel_band_top = revolve([
+    (0.955, 1.045),
+    (1.038, 1.050),
+    (1.048, 1.072),
+    (0.990, 1.215),
+    (0.975, 1.236),
+    (0.892, 1.230),
+    (0.955, 1.045)
+], segs=24)
+  | move(0, 0, -1.140)
+  | rot(1.5, -1.2, 0)
+  | move(0, 0,  1.140)
+  | deform("noise", amount=0.007, scale=2.4, octaves=2, seed=53)
+  | intent("seated")
+  | mat("mat_barrel_iron", color=(0.24, 0.25, 0.27), metallic=0.84, roughness=0.50)
+  | group("plum_barrel")
+
+barrel_band_bot = revolve([
+    (1.015, -1.320),
+    (1.132, -1.315),
+    (1.146, -1.290),
+    (1.224, -1.115),
+    (1.210, -1.092),
+    (1.095, -1.095),
+    (1.015, -1.320)
+], segs=24)
+  | move(0, 0,  1.205)
+  | rot(-1.4, 1.5, 0)
+  | move(0, 0, -1.205)
+  | deform("noise", amount=0.007, scale=2.4, octaves=2, seed=59)
+  | intent("seated")
+  | mat("mat_barrel_iron", color=(0.24, 0.25, 0.27), metallic=0.84, roughness=0.50)
+  | group("plum_barrel")
+
+# -----------------------------------------------------------------------------
+# 3. Two Proud Gently Curved Warped Parchment Plum Sign Plaques
+#    (`barrel_label_front` facing -Y, `barrel_label_back` facing +Y)
+#    Clear ~2.5-3.5cm proud across all 4 edges so ZERO wood ever pokes through!
+# -----------------------------------------------------------------------------
+def mk_label(ang_z, tilt_y, sd) = (
+    loft([
+        (-0.56, [(-0.56, 1.21), (-0.28, 1.30), (0.00, 1.335), (0.28, 1.30), (0.56, 1.21),
+                 ( 0.56, 1.09), ( 0.28, 1.18), (0.00, 1.22),  (-0.28, 1.18), (-0.56, 1.08)]),
+        (-0.18, [(-0.58, 1.25), (-0.29, 1.34), (0.00, 1.365), (0.29, 1.34), (0.57, 1.25),
+                 ( 0.57, 1.14), ( 0.29, 1.24), (0.00, 1.27),  (-0.29, 1.24), (-0.58, 1.14)]),
+        ( 0.22, [(-0.56, 1.21), (-0.28, 1.295), (0.00, 1.325), (0.28, 1.295), (0.55, 1.21),
+                 ( 0.55, 1.10), ( 0.28, 1.19),  (0.00, 1.22),  (-0.28, 1.19), (-0.56, 1.10)]),
+        ( 0.55, [(-0.53, 1.11), (-0.26, 1.195), (0.00, 1.225), (0.26, 1.195), (0.52, 1.11),
+                 ( 0.52, 1.00), ( 0.26, 1.09),  (0.00, 1.12),  (-0.26, 1.09), (-0.53, 1.00)])
+    ])
+    | deform("noise", amount=0.007, scale=2.2, octaves=2, seed=sd)
+    | rot(0, tilt_y, ang_z)
+)
+
+barrel_label_front = mk_label(180.0,  2.4, 71)
+  | intent("seated")
+  | mat("mat_barrel_parchment", color=(0.82, 0.74, 0.58), metallic=0.02, roughness=0.88)
+  | group("plum_barrel")
+
+barrel_label_back = mk_label(0.0, -2.0, 73)
+  | intent("seated")
+  | mat("mat_barrel_parchment", color=(0.82, 0.74, 0.58), metallic=0.02, roughness=0.88)
+  | group("plum_barrel")
+
+# -----------------------------------------------------------------------------
+# 4. Rustic Antique Brass Plum-Juice Tap Spigot (`barrel_spigot`) & Top Cork Bung (`barrel_bung`)
+# -----------------------------------------------------------------------------
+_spigot_body = revolve([
+    (0.000, -0.06),
+    (0.095, -0.06),
+    (0.088,  0.04),
+    (0.062,  0.09),
+    (0.056,  0.22),
+    (0.068,  0.25),
+    (0.052,  0.27),
+    (0.000,  0.27)
+], segs=8) | rot(-90, 0, 0)
+
+_spigot_spout = revolve([
+    (0.000, -0.10),
+    (0.036, -0.10),
+    (0.042, -0.02),
+    (0.046,  0.06),
+    (0.000,  0.06)
+], segs=8) | move(0.0, 0.19, -0.05)
+
+_spigot_handle = revolve([
+    (0.000,  0.02),
+    (0.024,  0.02),
+    (0.034,  0.14),
+    (0.054,  0.17),
+    (0.040,  0.20),
+    (0.000,  0.20)
+], segs=8) | rot(0, 14, 0) | move(0.0, 0.15, 0.02)
+
+barrel_spigot = union([_spigot_body, _spigot_spout, _spigot_handle])
+  | deform("noise", amount=0.005, scale=5.0, octaves=2, seed=83)
+  | rot(-6, 4, -142) | move(0.75, -0.94, -0.84)
+  | intent("seated")
+  | mat("mat_barrel_brass", color=(0.68, 0.52, 0.22), metallic=0.88, roughness=0.32)
+  | group("plum_barrel")
+
+barrel_bung = revolve([
+    (0.000, -0.06),
+    (0.092, -0.06),
+    (0.108,  0.06),
+    (0.102,  0.09),
+    (0.000,  0.095)
+], segs=10)
+  | deform("noise", amount=0.006, scale=4.8, octaves=2, seed=89)
+  | rot(5, -7, 0) | move(0.28, -0.22, 1.255)
+  | intent("seated")
+  | mat("mat_barrel_cork", color=(0.44, 0.31, 0.18), metallic=0.02, roughness=0.90)
+  | group("plum_barrel")

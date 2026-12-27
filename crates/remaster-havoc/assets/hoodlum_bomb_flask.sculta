@@ -1,0 +1,149 @@
+# Rayman 3: Remaster Havoc — Plum-Juice Grenade Flask (`charact/cagbomb_bottle.gf`)
+# Performance-baked lean silhouette (~950–1,080 tris, 1 single opaque draw call!):
+#   - Exact 1:1 bounds match to `orig_obj12.obj` (23 verts / 42 tris, 0 bones):
+#       * X = [-0.294, +0.286] (plump oval belly width)
+#       * Y = [-0.264, +0.253] (front -Y / back +Y belly depth)
+#       * Z = [-0.412, +0.726] (flat glass foot -> neck lip -> crooked cork stopper top)
+#   - Iconic Rayman 3 Hoodboom / Hoodmonger explosive plum-juice bottle (`cagbomb_bottle.png`):
+#       1. `flask_glass`  — Plump slightly lopsided hand-blown moody dark-plum glass flask
+#          with subtle recessed punt base, thick rounded shoulders, tapered bottle neck,
+#          and rolled flared glass mouth lip.
+#       2. `flask_cork`   — Chunky tapered porous natural cork stopper wedged slightly
+#          crooked into the flared mouth (`Z = +0.525..+0.725`).
+#       3. `flask_cord`   — 2-turn braided twisted hemp cord wrapped snugly around the
+#          bottle neck (`Z = +0.445..+0.550`) with a chunky tied knot & short dangling stub.
+#       4. `flask_straps` — Iconic crossed tan leather X-harness straps hugging 360°
+#          skin-tight around the plump glass belly on BOTH front (-Y) and back (+Y) sides,
+#          with strap B passing proudly over strap A right at the center X-crossing!
+#   - ALL blown-glass internal violet glow/depth, porous cork pitting + plum stains,
+#     stitched leather belt margins, and 3-ply twisted hemp rope fibers are BAKED into
+#     the shared 1024x1024 MaterialCraft PBR + OpenGL normal atlas!
+
+smooth(45)
+
+# -----------------------------------------------------------------------------
+# 1. Plump Hand-Blown Dark-Plum Glass Flask (`flask_glass`) — segs=16 (~416 tris)
+#    Matches `orig_obj12.obj` plump pear-bellied glass silhouette (`X ±0.282, Y ±0.250`,
+#    `Z = -0.412..+0.610`) with thick rolled flared glass lip & recessed cork seat!
+# -----------------------------------------------------------------------------
+flask_glass = revolve([
+    (0.000, -0.392),
+    (0.162, -0.408),
+    (0.200, -0.398),
+    (0.244, -0.265),
+    (0.274, -0.115),
+    (0.284,  0.045),
+    (0.270,  0.185),
+    (0.210,  0.325),
+    (0.098,  0.455),
+    (0.082,  0.535),
+    (0.106,  0.576),
+    (0.102,  0.606),
+    (0.072,  0.604),
+    (0.068,  0.528),
+    (0.000,  0.528)
+], segs=16)
+  | scale(1.00, 0.89, 1.00)
+  | deform("noise", amount=0.006, scale=2.6, octaves=2, seed=13)
+  | rot(-2.4, 2.0, 0)
+  | move(0.000, 0.005, 0.000)
+  | mat("mat_flask_glass", color=(0.34, 0.14, 0.50), metallic=0.06, roughness=0.14)
+  | group("hoodlum_bomb_flask")
+
+# -----------------------------------------------------------------------------
+# 2. Chunky Rough Natural Cork Stopper (`flask_cork`) — segs=10 (~80 tris)
+#    Wedged slightly askew into the flared glass lip (`Z = +0.525..+0.725`),
+#    matching the original cheeky tilted top silhouette (`orig_obj12.obj`)!
+# -----------------------------------------------------------------------------
+flask_cork = revolve([
+    (0.000, -0.072),
+    (0.068, -0.072),
+    (0.076,  0.006),
+    (0.094,  0.098),
+    (0.084,  0.128),
+    (0.000,  0.134)
+], segs=10)
+  | deform("noise", amount=0.006, scale=5.2, octaves=2, seed=29)
+  | rot(-6.2, 5.2, 0)
+  | move(0.014, 0.034, 0.592)
+  | intent("seated")
+  | mat("mat_flask_cork", color=(0.66, 0.49, 0.29), metallic=0.02, roughness=0.92)
+  | group("hoodlum_bomb_flask")
+
+# -----------------------------------------------------------------------------
+# 3. Braided 2-Turn Hemp Neck Cord & Side Knot (`flask_cord`) — lean (~284 tris)
+#    Snugly cinched around the bottle neck (`Z = +0.445..+0.550`) with a chunky
+#    tied side knot & short dangling cord tail resting on the front-right shoulder!
+# -----------------------------------------------------------------------------
+_cord_wrap = revolve([
+    (0.068, 0.450),
+    (0.118, 0.458),
+    (0.126, 0.482),
+    (0.108, 0.500),
+    (0.120, 0.522),
+    (0.104, 0.546),
+    (0.068, 0.542),
+    (0.068, 0.450)
+], segs=12)
+  | scale(1.00, 0.91, 1.00)
+  | deform("noise", amount=0.004, scale=5.5, octaves=2, seed=41)
+  | rot(-2.4, 2.0, 0)
+  | move(0.000, 0.005, 0.000)
+
+_cord_knot = revolve([
+    (0.000, -0.038),
+    (0.044, -0.024),
+    (0.050,  0.004),
+    (0.040,  0.032),
+    (0.000,  0.040)
+], segs=6)
+  | scale(1.12, 0.96, 1.00)
+  | move(0.106, -0.050, 0.492)
+
+_cord_tail = loft([
+    (0.492, [(0.088, -0.066), (0.124, -0.066), (0.124, -0.036), (0.088, -0.036)]),
+    (0.432, [(0.114, -0.090), (0.150, -0.090), (0.150, -0.060), (0.114, -0.060)]),
+    (0.370, [(0.146, -0.114), (0.178, -0.114), (0.178, -0.086), (0.146, -0.086)])
+])
+
+flask_cord = union([_cord_wrap, _cord_knot, _cord_tail])
+  | intent("seated")
+  | mat("mat_flask_hemp", color=(0.74, 0.61, 0.34), metallic=0.02, roughness=0.90)
+  | group("hoodlum_bomb_flask")
+
+# -----------------------------------------------------------------------------
+# 4. Crossed Tan Leather X-Harness Straps (`flask_straps`) — lean (~296 tris)
+#    Skin-tight elliptical diagonal belts tilted ±36° around Y so they wrap 360°
+#    proud (~1.0–1.5 cm) over the curved glass belly with crisp smooth leather edges,
+#    ZERO glass kissing, and bold X-crossings on BOTH front (-Y) and back (+Y)!
+# -----------------------------------------------------------------------------
+_strap_a = revolve([
+    (0.232, -0.036),
+    (0.299, -0.036),
+    (0.299,  0.036),
+    (0.232,  0.036),
+    (0.232, -0.036)
+], segs=14)
+  | scale(1.135, 0.916, 1.00)
+  | rot(0, 36.0, 0)
+  | deform("noise", amount=0.0025, scale=4.5, octaves=2, seed=53)
+  | rot(-2.4, 2.0, 0)
+  | move(0.000, 0.005, 0.006)
+
+_strap_b = revolve([
+    (0.242, -0.036),
+    (0.306, -0.036),
+    (0.306,  0.036),
+    (0.242,  0.036),
+    (0.242, -0.036)
+], segs=14)
+  | scale(1.135, 0.916, 1.00)
+  | rot(0, -36.0, 0)
+  | deform("noise", amount=0.0025, scale=4.5, octaves=2, seed=59)
+  | rot(-2.4, 2.0, 0)
+  | move(0.000, 0.005, 0.006)
+
+flask_straps = union([_strap_a, _strap_b])
+  | intent("seated")
+  | mat("mat_flask_leather", color=(0.64, 0.42, 0.18), metallic=0.04, roughness=0.68)
+  | group("hoodlum_bomb_flask")

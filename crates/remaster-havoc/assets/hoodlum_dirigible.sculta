@@ -1,0 +1,440 @@
+# Rayman 3: Remaster Havoc — Hoodlum Dirigible (`YAM_mDirigible2` obj[0], `charact/dirigible.gf`)
+# Performance-baked lean 10-bone silhouette (~3,700–3,900 tris, 100% watertight, 0 warnings, 1 draw call!):
+#   - Exact `orig_obj0.obj` rest-space bounds:
+#       lo = [-8.306, -13.989, -16.373], hi = [+8.285, +14.382, +8.249]
+#   - Exact 10-bone anatomical rig:
+#       * `dirigible_gasbag` (bones 4->3->0->1->2 along Y): plump 32-pt 8-gore quilted
+#         Hoodlum blimp envelope with gentle dorsal crown arch + gathered ruffled belly
+#         valve skirt (`z = -7.1..-8.25`)
+#       * `dirigible_gondola` (bone 9): hollow hand-built curved wooden airship rowboat hull
+#         with upturned pointed bow prow (`y = -6.33`), interior floorboards & 2 cross-thwart
+#         benches, curved timber keel beam, and iconic twin upturned stern posts (`z = -12.50`)
+#       * `tail_spar_mast`, `tail_spar_brace`, `tail_spar_lower`, `tail_spar_upper` (bone 7):
+#         4 crossed hand-hewn tapered timber airship rigging spars (`z = -16.37..-6.51`)
+#       * `dirigible_rudder` (bones 7->5->6 along Y): articulated gently billowing stitched-canvas
+#         rudder sail flag suspended between the rear wooden spars (`y = +9.28..+14.38`)
+#       * `dirigible_bow_rig` (bone 8): iconic swinging octagonal Hoodlum bow lantern hanging
+#         on a long iron rod from the front belly (`y = -7.15, z = -10.97..-5.02`)
+#       * `rope_fr`, `rope_fl`, `rope_rr`, `rope_rl` (bones 3/1->9 smooth blend): 4 taut
+#         continuous braided hemp suspension cables with flared upper anchor collars & hanging
+#         lower knots
+#       * `rope_belly_cinch` (bone 0) & `lash_hub`, `lash_upper_fore`, `lash_upper_aft` (bone 7):
+#         braided hemp belly valve cinch collar + 3 chunky spar-crossing twine lashings
+#       * `iron_nose_cap` (bone 4), `iron_tail_cap` (bone 2), `iron_anchor_*` (bones 3/1),
+#         `iron_prow_shoe` & `iron_gondola_r/l` (bone 9): riveted weathered galvanized steel
+#         hub caps, flush curved flank rope-anchor grommets, prow armor shoe & gondola side
+#         strake rub-rails with raised porthole rings!
+
+smooth(46)
+
+# -----------------------------------------------------------------------------
+# 1. Quilted Slightly Lopsided Hoodlum Blimp Gasbag + Belly Valve Skirt (`dirigible_gasbag`)
+#    32-pt ring = 8 subtle quilted longitudinal gores (4 pts/gore, seam crease at i%4==0).
+#    14 longitudinal rings aligned across all 5 gasbag bone zones (`4, 3, 0, 1, 2`).
+# -----------------------------------------------------------------------------
+def _gb_pt(i, rx, rz_top, rz_bot, puff, z_off, x_bias) = (
+    (rx * (1.0 - puff if (i % 4) == 0 else (1.0 + puff * 0.40 if (i % 4) != 2 else 1.0 + puff * 0.78))
+     * (1.0 + 0.011 * sin(i * 0.589 + 0.6) + 0.007 * cos(i * 1.178 - 0.4)))
+     * cos(i * pi / 16.0) + x_bias,
+    -((rz_top if sin(i * pi / 16.0) >= 0.0 else rz_bot)
+      * (1.0 - puff if (i % 4) == 0 else (1.0 + puff * 0.40 if (i % 4) != 2 else 1.0 + puff * 0.78))
+      * (1.0 + 0.009 * cos(i * 0.589 - 0.3)))
+      * sin(i * pi / 16.0) - z_off
+)
+
+def _gb_ring(rx, rz_top, rz_bot, puff, z_off=0.234, x_bias=-0.010) = [
+    _gb_pt(i, rx, rz_top, rz_bot, puff, z_off, x_bias) for i in range(32)
+]
+
+_gasbag_body = loft([
+    (-13.84, _gb_ring(0.45, 0.42, 0.42, 0.006, 0.234, -0.010)),
+    (-12.75, _gb_ring(2.12, 1.98, 1.95, 0.011, 0.234, -0.010)),
+    (-11.45, _gb_ring(3.52, 3.22, 3.15, 0.014, 0.234, -0.010)),
+    ( -9.40, _gb_ring(5.32, 4.92, 4.74, 0.016, 0.234, -0.010)),
+    ( -6.80, _gb_ring(6.82, 6.32, 6.18, 0.017, 0.234, -0.010)),
+    ( -3.85, _gb_ring(7.72, 7.36, 7.04, 0.018, 0.234, -0.010)),
+    ( -1.85, _gb_ring(8.18, 7.86, 7.38, 0.018, 0.234, -0.010)),
+    (  0.07, _gb_ring(8.29, 8.04, 7.50, 0.018, 0.234, -0.010)),
+    (  1.95, _gb_ring(8.18, 7.86, 7.38, 0.018, 0.234, -0.010)),
+    (  3.95, _gb_ring(7.72, 7.36, 7.04, 0.018, 0.234, -0.010)),
+    (  6.90, _gb_ring(6.82, 6.32, 6.18, 0.017, 0.234, -0.010)),
+    (  9.50, _gb_ring(5.32, 4.92, 4.74, 0.016, 0.234, -0.010)),
+    ( 11.60, _gb_ring(3.52, 3.22, 3.15, 0.014, 0.234, -0.010)),
+    ( 12.90, _gb_ring(2.12, 1.98, 1.95, 0.011, 0.234, -0.010)),
+    ( 13.98, _gb_ring(0.45, 0.42, 0.42, 0.006, 0.234, -0.010))
+])
+  | rot(-90, 0, 0)
+  | deform("noise", amount=0.10, scale=0.14, octaves=2, seed=17)
+
+def _skirt_ring(r_x, r_y, ruff) = [
+    (r_x * (1.0 + ruff * (1.0 if (i % 2) == 0 else -0.85)) * cos(i * pi / 8.0) - 0.010,
+     r_y * (1.0 + ruff * (1.0 if (i % 2) == 0 else -0.85)) * sin(i * pi / 8.0) + 0.070)
+    for i in range(16)
+]
+
+_belly_skirt = loft([
+    (-8.24, _skirt_ring(1.62, 1.88, 0.11)),
+    (-8.00, _skirt_ring(2.12, 2.34, 0.12)),
+    (-7.74, _skirt_ring(0.92, 1.04, 0.07)),
+    (-7.52, _skirt_ring(0.84, 0.96, 0.06)),
+    (-7.05, _skirt_ring(1.55, 1.72, 0.04))
+]) | deform("noise", amount=0.05, scale=0.65, octaves=2, seed=23)
+
+dirigible_gasbag = union([_gasbag_body, _belly_skirt])
+  | intent("seated")
+  | mat("mat_dirigible_canvas", color=(0.76, 0.56, 0.42), metallic=0.02, roughness=0.84)
+  | group("hoodlum_dirigible")
+
+# -----------------------------------------------------------------------------
+# 2. Wonky Hand-Built Wooden Airship Gondola Boat (`dirigible_gondola`, bone 9)
+#    Exact `orig_obj0.obj` Comp 2 bounds: x=[-3.21..+3.18], y=[-6.33..+4.83], z=[-16.00..-12.50]
+# -----------------------------------------------------------------------------
+def _boat_sec(hw, z_top, z_mid, z_bot) = [
+    (-hw * 0.96, -z_top),
+    ( hw * 0.96, -z_top),
+    ( hw * 1.00, -z_top + 0.14),
+    ( hw * 0.92, -z_mid),
+    ( hw * 0.54, -(z_mid * 0.25 + z_bot * 0.75)),
+    ( hw * 0.14, -z_bot),
+    (-hw * 0.14, -z_bot),
+    (-hw * 0.54, -(z_mid * 0.25 + z_bot * 0.75)),
+    (-hw * 0.92, -z_mid),
+    (-hw * 1.00, -z_top + 0.14)
+]
+
+_hull_outer = loft([
+    (-6.26, _boat_sec(0.14, -12.66, -12.88, -13.02)),
+    (-5.55, _boat_sec(0.94, -13.06, -13.52, -13.94)),
+    (-4.50, _boat_sec(1.88, -13.42, -14.24, -14.86)),
+    (-3.00, _boat_sec(2.58, -13.84, -14.90, -15.66)),
+    (-1.20, _boat_sec(2.94, -14.12, -15.26, -15.98)),
+    ( 0.80, _boat_sec(3.16, -14.08, -15.24, -15.98)),
+    ( 2.40, _boat_sec(3.04, -13.82, -14.92, -15.60)),
+    ( 3.65, _boat_sec(2.24, -13.58, -14.42, -14.92)),
+    ( 4.45, _boat_sec(1.22, -13.68, -14.14, -14.52)),
+    ( 4.82, _boat_sec(0.28, -13.88, -14.16, -14.34))
+])
+  | rot(-90, 0, 0)
+  | move(-0.018, 0.0, 0.0)
+
+def _cav_sec(hw, z_bot) = [
+    (-hw * 0.96, 11.40),
+    ( hw * 0.96, 11.40),
+    ( hw * 0.92, -z_bot - 0.58),
+    ( hw * 0.60, -z_bot - 0.12),
+    ( hw * 0.20, -z_bot),
+    (-hw * 0.20, -z_bot),
+    (-hw * 0.60, -z_bot - 0.12),
+    (-hw * 0.92, -z_bot - 0.58)
+]
+
+_hull_cavity = loft([
+    (-5.40, _cav_sec(0.32, -13.42)),
+    (-4.35, _cav_sec(1.38, -14.32)),
+    (-2.90, _cav_sec(2.12, -15.12)),
+    (-1.10, _cav_sec(2.48, -15.44)),
+    ( 0.80, _cav_sec(2.68, -15.44)),
+    ( 2.35, _cav_sec(2.54, -15.08)),
+    ( 3.55, _cav_sec(1.72, -14.48)),
+    ( 4.20, _cav_sec(0.70, -14.12))
+])
+  | rot(-90, 0, 0)
+  | move(-0.018, 0.0, 0.0)
+
+_hull_hollow = (_hull_outer | cut(_hull_cavity))
+  | deform("noise", amount=0.055, scale=0.45, octaves=2, seed=37)
+
+_bench_fore = box(4.62, 0.72, 0.24)
+  | deform("noise", amount=0.03, scale=1.2, octaves=2, seed=41)
+  | move(-0.018, -2.15, -14.56)
+
+_bench_aft = box(5.48, 0.76, 0.24)
+  | deform("noise", amount=0.03, scale=1.2, octaves=2, seed=43)
+  | move(-0.018, 1.25, -14.58)
+
+_keel_beam = loft([
+    (-5.40, [(-0.14, 13.78), (0.14, 13.78), (0.12, 14.08), (-0.12, 14.08)]),
+    (-3.00, [(-0.18, 15.42), (0.18, 15.42), (0.14, 15.76), (-0.14, 15.76)]),
+    ( 0.00, [(-0.20, 15.70), (0.20, 15.70), (0.15, 16.01), (-0.15, 16.01)]),
+    ( 2.40, [(-0.18, 15.32), (0.18, 15.32), (0.14, 15.66), (-0.14, 15.66)]),
+    ( 4.30, [(-0.14, 14.28), (0.14, 14.28), (0.12, 14.56), (-0.12, 14.56)])
+]) | rot(-90, 0, 0) | move(-0.018, 0.0, 0.0)
+
+def _stern_horn(sx, sd) = (
+    loft([
+        (-0.85, [(-0.22, -0.32), (0.22, -0.32), (0.24, 0.30), (-0.24, 0.30)]),
+        (-0.10, [(-0.23, -0.34), (0.23, -0.34), (0.22, 0.32), (-0.22, 0.32)]),
+        ( 0.65, [(-0.20, -0.30), (0.20, -0.30), (0.17, 0.26), (-0.17, 0.26)]),
+        ( 0.90, [(-0.15, -0.22), (0.15, -0.22), (0.12, 0.18), (-0.12, 0.18)])
+    ])
+    | deform("noise", amount=0.03, scale=1.8, octaves=2, seed=sd)
+    | rot(-16.0, sx * 12.0, sx * -8.0)
+    | move(sx * 0.62 - 0.018, 3.86, -13.38)
+)
+
+dirigible_gondola = union([_hull_hollow, _bench_fore, _bench_aft, _keel_beam, _stern_horn(1.0, 47), _stern_horn(-1.0, 53)])
+  | intent("seated")
+  | mat("mat_dirigible_wood", color=(0.45, 0.28, 0.14), metallic=0.03, roughness=0.86)
+  | group("hoodlum_dirigible")
+
+# -----------------------------------------------------------------------------
+# 3. Four Crossed Hand-Hewn Wooden Tail Boom Spars (bone 7, ZERO boolean bloat!)
+#    Each spar is a clean tapered 6-sided rough-hewn timber loft (~32 tris each!)
+# -----------------------------------------------------------------------------
+def _hex_r(r) = [
+    (r * 1.02 * cos(i * pi / 3.0), r * 0.98 * sin(i * pi / 3.0)) for i in range(6)
+]
+
+def _taper_pole(len_h, r0, r1, rx_deg, ty, tz, sd) = (
+    loft([
+        (-len_h * 0.50, _hex_r(r0)),
+        (-len_h * 0.16, _hex_r(r0 * 0.68 + r1 * 0.32)),
+        ( len_h * 0.18, _hex_r(r0 * 0.32 + r1 * 0.68)),
+        ( len_h * 0.50, _hex_r(r1))
+    ])
+    | deform("noise", amount=0.022, scale=0.95, octaves=2, seed=sd)
+    | rot(rx_deg, 0.0, 0.0)
+    | move(-0.025, ty, tz)
+    | intent("seated")
+    | mat("mat_dirigible_spars", color=(0.44, 0.28, 0.14), metallic=0.03, roughness=0.88)
+    | group("hoodlum_dirigible")
+)
+
+# Comp 3: main steep diagonal mast (5.76,-16.35) -> (10.31,-6.56), len=10.80, tilt=-24.9 deg around X
+tail_spar_mast  = _taper_pole(10.80, 0.14, 0.22,  -24.9,  8.035, -11.455, 103)
+# Comp 4: diagonal upper-rear V-brace (7.18,-13.36) -> (11.02,-9.78), len=5.25, tilt=-47.0 deg around X
+tail_spar_brace = _taper_pole( 5.25, 0.14, 0.19,  -47.0,  9.100, -11.570, 107)
+# Comp 5: long lower sloped keel boom (4.75,-12.24) -> (12.61,-15.65), len=8.57, tilt=-113.5 deg around X
+tail_spar_lower = _taper_pole( 8.57, 0.10, 0.14, -113.5,  8.680, -13.945, 109)
+# Comp 6: upper horizontal sail boom (7.78,-10.58) -> (13.01,-11.04), len=5.25, tilt=-95.0 deg around X
+tail_spar_upper = _taper_pole( 5.25, 0.12, 0.18,  -95.0, 10.395, -10.810, 113)
+
+# -----------------------------------------------------------------------------
+# 4. Articulated Billowing Patched-Canvas Rudder Sail (`dirigible_rudder`, bones 7->5->6)
+# -----------------------------------------------------------------------------
+def _sail_col(z_bot, z_top, x_off, half_t) = [
+    (x_off,                  -z_bot),
+    (x_off + half_t * 0.85, -(z_bot * 0.80 + z_top * 0.20)),
+    (x_off + half_t,        -(z_bot * 0.56 + z_top * 0.44)),
+    (x_off + half_t,        -(z_bot * 0.34 + z_top * 0.66)),
+    (x_off + half_t * 0.85, -(z_bot * 0.15 + z_top * 0.85)),
+    (x_off,                  -z_top),
+    (x_off - half_t * 0.85, -(z_bot * 0.15 + z_top * 0.85)),
+    (x_off - half_t,        -(z_bot * 0.34 + z_top * 0.66)),
+    (x_off - half_t,        -(z_bot * 0.56 + z_top * 0.44)),
+    (x_off - half_t * 0.85, -(z_bot * 0.80 + z_top * 0.20))
+]
+
+dirigible_rudder = loft([
+    ( 9.32, _sail_col(-14.12, -10.92,  0.03, 0.11)),
+    (10.35, _sail_col(-14.28, -11.04,  0.11, 0.11)),
+    (11.38, _sail_col(-14.44, -11.18,  0.14, 0.10)),
+    (12.40, _sail_col(-14.59, -11.29,  0.05, 0.09)),
+    (13.40, _sail_col(-14.72, -11.38, -0.05, 0.08)),
+    (14.36, _sail_col(-14.83, -11.44,  0.07, 0.06))
+])
+  | rot(-90, 0, 0)
+  | deform("noise", amount=0.045, scale=0.65, octaves=2, seed=127)
+  | intent("seated")
+  | mat("mat_dirigible_rudder", color=(0.74, 0.42, 0.24), metallic=0.02, roughness=0.86)
+  | group("hoodlum_dirigible")
+
+# -----------------------------------------------------------------------------
+# 5. Iconic Swinging Octagonal Hoodlum Bow Lantern (`dirigible_bow_rig`, bone 8)
+# -----------------------------------------------------------------------------
+dirigible_bow_rig = revolve([
+    (0.000, -10.972),
+    (0.165, -10.790),
+    (0.352, -10.560),
+    (0.252, -10.390),
+    (0.392,  -9.870),
+    (0.460,  -9.220),
+    (0.684,  -9.140),
+    (0.680,  -8.960),
+    (0.360,  -8.680),
+    (0.210,  -8.400),
+    (0.108,  -8.260),
+    (0.105,  -5.160),
+    (0.195,  -5.080),
+    (0.185,  -5.024),
+    (0.000,  -5.024)
+], segs=8)
+  | move(-0.047, -7.153, 0.0)
+  | intent("seated")
+  | mat("mat_dirigible_lantern", color=(0.56, 0.50, 0.36), metallic=0.55, roughness=0.42)
+  | group("hoodlum_dirigible")
+
+# -----------------------------------------------------------------------------
+# 6. Four Taut Continuous Braided Hemp Suspension Cables + Flared Knots
+#    12 rings x 6 pts -> 140 tris each, smooth gasbag->gondola skinning!
+# -----------------------------------------------------------------------------
+def _r_ring(cx, cy, r) = [
+    (cx + r * cos(i * pi / 3.0), cy + r * sin(i * pi / 3.0)) for i in range(6)
+]
+
+def _susp_rope_loft(x0, y0, x1, y1, sd) = (
+    loft([
+        (-14.95, _r_ring(x1, y1, 0.14)),
+        (-14.78, _r_ring(x1, y1, 0.44)),
+        (-14.48, _r_ring(x1, y1, 0.46)),
+        (-14.16, _r_ring(x1, y1, 0.18)),
+        (-12.35, _r_ring(x1 * 0.80 + x0 * 0.20, y1 * 0.80 + y0 * 0.20, 0.175)),
+        (-10.55, _r_ring(x1 * 0.60 + x0 * 0.40, y1 * 0.60 + y0 * 0.40, 0.175)),
+        ( -8.75, _r_ring(x1 * 0.40 + x0 * 0.60, y1 * 0.40 + y0 * 0.60, 0.175)),
+        ( -6.95, _r_ring(x1 * 0.20 + x0 * 0.80, y1 * 0.20 + y0 * 0.80, 0.175)),
+        ( -5.42, _r_ring(x0, y0, 0.19)),
+        ( -5.06, _r_ring(x0, y0, 0.44)),
+        ( -4.70, _r_ring(x0, y0, 0.42)),
+        ( -4.54, _r_ring(x0, y0, 0.16))
+    ])
+    | deform("noise", amount=0.022, scale=1.8, octaves=2, seed=sd)
+    | intent("seated")
+    | mat("mat_dirigible_rope", color=(0.66, 0.56, 0.40), metallic=0.02, roughness=0.92)
+    | group("hoodlum_dirigible")
+)
+
+rope_fr = _susp_rope_loft( 5.30, -4.66,  2.47, -2.78, 61)
+rope_fl = _susp_rope_loft(-5.28, -4.66, -2.47, -2.78, 67)
+rope_rr = _susp_rope_loft( 5.30,  4.54,  3.12,  1.94, 71)
+rope_rl = _susp_rope_loft(-5.28,  4.54, -3.12,  1.94, 73)
+
+rope_belly_cinch = revolve([
+    (0.00, -0.22),
+    (0.86, -0.22),
+    (1.18, -0.10),
+    (1.22,  0.02),
+    (1.14,  0.16),
+    (0.86,  0.22),
+    (0.00,  0.22)
+], segs=10)
+  | scale(0.94, 1.06, 1.0)
+  | deform("noise", amount=0.03, scale=2.5, octaves=2, seed=79)
+  | move(-0.010, 0.070, -7.62)
+  | intent("seated")
+  | mat("mat_dirigible_rope", color=(0.66, 0.56, 0.40), metallic=0.02, roughness=0.92)
+  | group("hoodlum_dirigible")
+
+def _spar_lash(ty, tz, sd) = (
+    revolve([
+        (0.00, -0.32),
+        (0.28, -0.24),
+        (0.36,  0.00),
+        (0.28,  0.24),
+        (0.00,  0.32)
+    ], segs=6)
+    | scale(1.06, 1.22, 1.00)
+    | deform("noise", amount=0.025, scale=3.5, octaves=2, seed=sd)
+    | rot(18.0, -12.0, 10.0)
+    | move(-0.025, ty, tz)
+    | intent("seated")
+    | mat("mat_dirigible_rope", color=(0.66, 0.56, 0.40), metallic=0.02, roughness=0.92)
+    | group("hoodlum_dirigible")
+)
+
+lash_hub        = _spar_lash(7.18, -13.36, 83)
+lash_upper_fore = _spar_lash(8.42, -10.64, 89)
+lash_upper_aft  = _spar_lash(9.98, -10.77, 97)
+
+# -----------------------------------------------------------------------------
+# 7. Riveted Galvanized Weathered Steel Hardware (each a clean single watertight shell!)
+# -----------------------------------------------------------------------------
+iron_nose_cap = revolve([
+    (0.00, -0.56),
+    (1.20, -0.56),
+    (1.24, -0.34),
+    (0.86, -0.14),
+    (0.44,  0.00),
+    (0.30,  0.14),
+    (0.00,  0.17)
+], segs=8)
+  | rot(90, 0, 0)
+  | move(-0.010, -13.82, 0.234)
+  | intent("seated")
+  | mat("mat_dirigible_steel", color=(0.50, 0.55, 0.60), metallic=0.80, roughness=0.44)
+  | group("hoodlum_dirigible")
+
+iron_tail_cap = revolve([
+    (0.00, -0.56),
+    (1.20, -0.56),
+    (1.24, -0.34),
+    (0.86, -0.14),
+    (0.44,  0.00),
+    (0.30,  0.14),
+    (0.00,  0.17)
+], segs=8)
+  | rot(-90, 0, 0)
+  | move(-0.010, 13.96, 0.234)
+  | intent("seated")
+  | mat("mat_dirigible_steel", color=(0.50, 0.55, 0.60), metallic=0.80, roughness=0.44)
+  | group("hoodlum_dirigible")
+
+def _anchor_boss(sx, sy_pos, rx_tilt) = (
+    revolve([
+        (0.00, -0.34),
+        (0.76, -0.34),
+        (0.78, -0.12),
+        (0.68,  0.06),
+        (0.42,  0.16),
+        (0.00,  0.18)
+    ], segs=8)
+    | scale(1.08, 0.92, 1.0)
+    | rot(rx_tilt, sx * 134.0, 0.0)
+    | move(sx * 5.20 - 0.010, sy_pos, -4.60)
+    | intent("seated")
+    | mat("mat_dirigible_steel", color=(0.50, 0.55, 0.60), metallic=0.80, roughness=0.44)
+    | group("hoodlum_dirigible")
+)
+
+iron_anchor_fr = _anchor_boss( 1.0, -4.66,  14.0)
+iron_anchor_fl = _anchor_boss(-1.0, -4.66,  14.0)
+iron_anchor_rr = _anchor_boss( 1.0,  4.54, -14.0)
+iron_anchor_rl = _anchor_boss(-1.0,  4.54, -14.0)
+
+iron_prow_shoe = loft([
+    (-6.34, [(-0.16, 12.66), (0.16, 12.66), (0.15, 13.04), (-0.15, 13.04)]),
+    (-5.86, [(-0.62, 12.90), (0.62, 12.90), (0.44, 13.72), (-0.44, 13.72)]),
+    (-5.46, [(-0.98, 13.10), (0.98, 13.10), (0.68, 14.08), (-0.68, 14.08)])
+])
+  | rot(-90, 0, 0)
+  | move(-0.018, 0.0, 0.0)
+  | intent("seated")
+  | mat("mat_dirigible_steel", color=(0.50, 0.55, 0.60), metallic=0.80, roughness=0.44)
+  | group("hoodlum_dirigible")
+
+# Lean riveted steel side hull rub-rail + front/rear strake clamp plates + recessed midship porthole boss
+def _gondola_flank_iron(sx) = (
+    union([
+        sweep(
+            [(-0.10, -0.14), (0.10, -0.14), (0.10, 0.14), (-0.10, 0.14)],
+            bezier([
+                (sx * 2.34 - 0.018, -3.45, -14.42),
+                (sx * 2.74 - 0.018, -1.60, -14.78),
+                (sx * 3.06 - 0.018,  0.65, -14.78),
+                (sx * 2.86 - 0.018,  2.65, -14.42)
+            ], segs=4),
+            cap="flat"
+        ),
+        extrude2d([(-0.14, -0.58), (0.14, -0.58), (0.14, 0.58), (-0.14, 0.58)], -0.38, 0.38)
+        | rot(0.0, sx * -22.0, sx * -14.0)
+        | move(sx * 2.52 - 0.018, -2.74, -14.56),
+        extrude2d([(-0.14, -0.58), (0.14, -0.58), (0.14, 0.58), (-0.14, 0.58)], -0.38, 0.38)
+        | rot(0.0, sx * -20.0, sx * 10.0)
+        | move(sx * 2.98 - 0.018,  1.90, -14.56),
+        revolve([
+            (0.00, -0.14),
+            (0.45, -0.14),
+            (0.46,  0.08),
+            (0.30,  0.10),
+            (0.26,  0.00),
+            (0.00,  0.00)
+        ], segs=8)
+        | rot(0.0, sx * 70.0, 0.0)
+        | move(sx * 2.90 - 0.018, -0.35, -14.78)
+    ])
+    | intent("seated")
+    | mat("mat_dirigible_steel", color=(0.50, 0.55, 0.60), metallic=0.80, roughness=0.44)
+    | group("hoodlum_dirigible")
+)
+
+iron_gondola_r = _gondola_flank_iron( 1.0)
+iron_gondola_l = _gondola_flank_iron(-1.0)

@@ -29,6 +29,7 @@ pub fn run(
     size: (u32, u32),
     frames: usize,
     modern: bool,
+    updated_models: bool,
     dlss_mode: DlssMode,
     screenshot_path: Option<&Path>,
     era_transition: Option<f32>,
@@ -80,6 +81,7 @@ pub fn run(
     let upload_t0 = Instant::now();
     let mut scene = LevelScene::upload(&device, &queue, &mut renderer, scene_data);
     scene.set_modern(&device, &queue, &mut renderer, modern);
+    scene.set_updated_models(&device, &queue, &mut renderer, updated_models);
     scene.set_shadows(true);
     scene.set_lights(&queue, true, settings.display.effective_light_shadow_slots());
     scene.set_character_ai(true);
@@ -184,10 +186,11 @@ pub fn run(
     let m_gpu = mean(&gpu_total_us);
     let p50_gpu = pct_of(&gpu_total_us, 0.50);
     let p95_gpu = pct_of(&gpu_total_us, 0.95);
+    let upd_tag = if modern && !updated_models { ", Classic Models" } else { "" };
     let mode_tag = match renderer.active_dlss_mode(modern) {
-        Some(m) => format!("Modern + DLSS {}", m.label()),
-        None if modern && dlss_mode.is_enabled() => format!("Modern (DLSS {} unavailable -> 4x MSAA)", dlss_mode.label()),
-        None if modern => "Modern 4x MSAA".to_owned(),
+        Some(m) => format!("Modern + DLSS {}{upd_tag}", m.label()),
+        None if modern && dlss_mode.is_enabled() => format!("Modern (DLSS {} unavailable -> 4x MSAA){upd_tag}", dlss_mode.label()),
+        None if modern => format!("Modern 4x MSAA{upd_tag}"),
         None => "Classic".to_owned(),
     };
 

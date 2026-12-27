@@ -268,8 +268,12 @@ impl LightPass {
             for (f, m) in slot.faces.iter().enumerate() {
                 self.visible_scratch.clear();
                 for &d in &self.casters_scratch {
-                    let c = scene.draws[d].center;
-                    if lights::box_in_view(m, c - Vec3::splat(CHARACTER_RADIUS), c + Vec3::splat(CHARACTER_RADIUS)) {
+                    let draw = &scene.draws[d];
+                    let ext = draw.hi - draw.lo;
+                    if ext.max_element() < 0.08 {
+                        continue;
+                    }
+                    if lights::box_in_view(m, draw.lo, draw.hi) {
                         self.visible_scratch.push(d);
                     }
                 }

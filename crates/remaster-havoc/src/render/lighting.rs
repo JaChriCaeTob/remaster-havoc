@@ -180,6 +180,34 @@ impl Lit {
             light
         }
     }
+
+    /// Packs this sector's lighting state into GPU compute-skinning uniform arrays
+    /// matching [`Self::shade`] bit-for-bit.
+    #[inline]
+    pub(crate) fn pack_gpu(&self) -> ([f32; 4], u32, [[f32; 4]; 6], [[f32; 4]; 6], u32, [[f32; 4]; 4], [[f32; 4]; 4]) {
+        let mut par_dir = [[0.0f32; 4]; 6];
+        let mut par_col = [[0.0f32; 4]; 6];
+        for (i, &(travels, color)) in self.parallel[..self.parallel_len].iter().enumerate() {
+            let d = -travels;
+            par_dir[i] = [d.x, d.y, d.z, 0.0];
+            par_col[i] = [color.x, color.y, color.z, 0.0];
+        }
+        let mut pt_pos_reach = [[0.0f32; 4]; 4];
+        let mut pt_col = [[0.0f32; 4]; 4];
+        for (i, &(point, reach)) in self.points[..self.points_len].iter().enumerate() {
+            pt_pos_reach[i] = [point.position.x, point.position.y, point.position.z, reach];
+            pt_col[i] = [point.color.x, point.color.y, point.color.z, 0.0];
+        }
+        (
+            [self.ambient.x, self.ambient.y, self.ambient.z, 0.0],
+            self.parallel_len as u32,
+            par_dir,
+            par_col,
+            self.points_len as u32,
+            pt_pos_reach,
+            pt_col,
+        )
+    }
 }
 
 impl Lighting {

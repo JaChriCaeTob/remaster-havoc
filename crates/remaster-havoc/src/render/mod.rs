@@ -11,7 +11,10 @@
 //! geometry, then the blended geometry and the water, which reads the
 //! opaque pass's depth.
 
+pub mod andre;
 pub mod ao;
+pub mod black_lum;
+pub mod bouncy_mushroom;
 pub mod camera;
 pub mod characters;
 pub mod effects;
@@ -22,14 +25,35 @@ pub mod deform;
 pub mod dev_playground;
 pub mod dlss;
 pub mod factory_crate;
+pub mod factory_oil_lamp;
 pub mod flame;
 pub mod foliage;
+pub mod fur;
 pub mod gems;
+pub mod globox;
 pub mod godrays;
+pub mod hero_globox;
+pub mod hero_pbr;
+pub mod hero_rayman;
+pub mod hero_subdiv;
+pub mod hero_teensie;
+pub mod hoodboom;
+pub mod hoodlum_balloon;
+pub mod hoodlum_dirigible;
+pub mod hoodlum_weapons;
+pub mod hoodmonger;
+pub mod hoodsorcerer;
+pub mod hoodstyler;
+pub mod knaaren;
 pub mod light_pass;
 pub mod lighting;
 pub mod lights;
+pub mod matuvu;
+pub mod murfy;
 pub mod particles;
+pub mod piggy_bank;
+pub mod plum;
+pub mod plum_barrel;
 pub mod powerup_can;
 pub mod rain;
 pub mod rocket;
@@ -37,13 +61,20 @@ pub mod scatter;
 pub mod shadow;
 pub mod shadow_map;
 pub mod shells;
+pub mod skin;
+pub mod slapdash;
 pub mod static_geo;
+pub mod switchball;
+pub mod teensie_cage;
+pub mod teensie_crown;
+pub mod tribelle;
 pub mod level;
 pub mod post;
 pub mod tessellate;
 pub mod texture;
 pub mod water;
 pub mod wind;
+pub mod wooden_stake;
 
 use std::collections::HashMap;
 
@@ -370,6 +401,7 @@ pub struct Renderer {
     shadow: shadow_map::ShadowMap,
     deform: deform::DeformField,
     shells: shells::ShellPass,
+    fur: fur::FurPass,
     scatter: scatter::ScatterPass,
     pub(crate) lights: light_pass::LightPass,
     water: water::Water,
@@ -379,6 +411,7 @@ pub struct Renderer {
     godrays: godrays::GodRayPass,
     particles: particles::AtmosphericParticles,
     rain: rain::RainSystem,
+    skinner: skin::CharacterSkinner,
     tessellator: tessellate::Tessellator,
     dlss: dlss::DlssPass,
     dlss_mode: DlssMode,
@@ -482,6 +515,7 @@ impl Renderer {
         let rain = rain::RainSystem::new(device, hdr_format);
         let shadow = shadow_map::ShadowMap::new(device, &camera_layout, &material_layout, &mover_buf, &deform, &rain);
         let shells = shells::ShellPass::new(device, hdr_format, &camera_layout, &material_layout, &shadow.receive_layout);
+        let fur = fur::FurPass::new(device, hdr_format, &camera_layout, &material_layout, &shadow.receive_layout);
         let lights = light_pass::LightPass::new(device, &camera_layout, &material_layout, &mover_buf);
         let scatter = scatter::ScatterPass::new(device, hdr_format, &camera_layout, &shadow.receive_layout, &lights.layout);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -503,6 +537,7 @@ impl Renderer {
         let ao = ao::AoPass::new(device, hdr_format);
         let godrays = godrays::GodRayPass::new(device, hdr_format);
         let particles = particles::AtmosphericParticles::new(device, hdr_format);
+        let skinner = skin::CharacterSkinner::new(device);
         let tessellator = tessellate::Tessellator::new(device);
         let dlss = dlss::DlssPass::new(device);
         let post = post::PostPass::new(device, format, hdr_format);
@@ -521,6 +556,7 @@ impl Renderer {
             shadow,
             deform,
             shells,
+            fur,
             scatter,
             lights,
             water,
@@ -530,6 +566,7 @@ impl Renderer {
             godrays,
             particles,
             rain,
+            skinner,
             tessellator,
             dlss,
             dlss_mode: DlssMode::Off,
@@ -877,8 +914,11 @@ impl Renderer {
         }
         ts!(0);
 
-        // GPU adaptive character PN-Triangle tessellation runs first so shadow,
-        // point-light shadow, reflection, and main passes all read smooth vertices.
+        // GPU compute character skinning + adaptive PN-Triangle tessellation run first
+        // so shadow, point-light shadow, reflection, and main passes all read live vertices.
+        if let Some((rv, rc, bones, draws, out, tri_count, draw_count, gens)) = scene.skin_buffers() {
+            self.skinner.dispatch(device, queue, encoder, rv, rc, bones, draws, out, tri_count, draw_count, gens);
+        }
         if let Some((tess_in, tess_out, tri_count, buf_gens)) = scene.tess_buffers() {
             self.tessellator.dispatch(device, queue, encoder, tess_in, tess_out, tri_count, buf_gens);
         }
@@ -1026,6 +1066,7 @@ impl Renderer {
         let need_scene_refract = has_crystal || has_water;
         let sun_to_light = post_overrides.sun_override.unwrap_or_else(|| scene.sun_to_light(eye));
         self.shells.prepare(queue, scene, eye, sun_to_light, vis_opt, &main_frustum, self.quality.shell_layer_fraction());
+        self.fur.prepare(queue, scene, &self.order[..split], eye, sun_to_light, self.quality.shell_layer_fraction());
         self.scatter.prepare(queue, scene, eye);
         let targets = self.targets.as_ref().unwrap();
         let render_extent = wgpu::Extent3d { width: render_size.0.max(1), height: render_size.1.max(1), depth_or_array_layers: 1 };
@@ -1055,6 +1096,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.camera.group, &[]);
             draw_list(&mut pass, &self.pipelines, self.shadow.receive_group(shadow_receive_idx), scene, &self.order[..split], false, samples, time);
             self.shells.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, samples, time);
+            self.fur.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, samples, time);
             self.scatter.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, eye, vis_opt, &main_frustum, samples, self.quality.scatter_distance_scale());
         }
         if scene.modern() && samples == 1 {
@@ -1647,13 +1689,14 @@ mod tests {
         let flame_1x = include_str!("flame.wgsl").replace("texture_depth_multisampled_2d", "texture_depth_2d");
         let godrays_1x = include_str!("godrays.wgsl").replace("texture_depth_multisampled_2d", "texture_depth_2d");
 
-        let shaders: [(&str, &str); 21] = [
+        let shaders: [(&str, &str); 22] = [
             ("ao.wgsl", include_str!("ao.wgsl")),
             ("ao.wgsl (1x)", &ao_1x),
             ("crystal.wgsl", include_str!("crystal.wgsl")),
             ("deform.wgsl", include_str!("deform.wgsl")),
             ("flame.wgsl", include_str!("flame.wgsl")),
             ("flame.wgsl (1x)", &flame_1x),
+            ("fur.wgsl", include_str!("fur.wgsl")),
             ("godrays.wgsl", include_str!("godrays.wgsl")),
             ("godrays.wgsl (1x)", &godrays_1x),
             ("level.wgsl", include_str!("level.wgsl")),

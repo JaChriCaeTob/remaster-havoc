@@ -1,0 +1,304 @@
+# Rayman 3: Remaster Havoc — Hoodmonger Blunderbuss (`charact/cagsniper_gun.gf`)
+# Performance-baked lean silhouette (~1,650–2,000 tris, 1 single opaque draw call!):
+#   - Faithful 1:1 axis & grip alignment to `orig_obj22.obj` (68 verts / 122 tris, 0 bones):
+#       * X = [-0.308, +0.307] (left +X / right -X; pressure gauge & tank on outboard -X!)
+#       * Y = [-0.424, +0.397] (down -Y trigger & stock drop / up +Y barrel & breech ridge)
+#       * Z = [-1.555, +3.114] (stock buttplate at -Z -> flared funnel muzzle mouth at +Z)
+#   - Wonky hand-cobbled Hoodlum patchwork rifle inspired directly by `cagsniper_gun.png`:
+#       1. `gun_stock`         — Carved crooked wooden rifle stock, slender wrist grip for
+#          Hoodmonger hand fit, chunky breech receiver, and tapered wooden forend.
+#       2. `gun_burlap_wrap`   — Proud stitched olive/khaki burlap cloth sleeve wrapped
+#          askew around the buttstock comb & waist.
+#       3. `gun_burlap_forend` — Secondary crooked stitched khaki patch band around forend.
+#       4. `gun_funnel_barrel` — Drooping iron barrel & dramatic flared dented bronze-iron
+#          blunderbuss funnel bell with thick rolled rim and deep hollow recessed bore.
+#       5. `gun_muzzle_collar` — Crooked hammered copper-iron riveted reinforcement band
+#          hugging the outer flared funnel mouth.
+#       6. `gun_spring_collar` — Chunky stepped compression sleeve with 3 cream bone/ivory
+#          spacer collars & coiled metallic recoil spring ridges along the barrel neck.
+#       7. `gun_gauge`         — Round tarnished brass pressure-dial gauge housing mounted
+#          on the outboard -X breech flank (displaying the crisp vintage red/green/ivory dial).
+#       8. `gun_pressure_cyl`  — Side horizontal banded brass pressure cylinder + crooked
+#          bent iron cocking lever & ball knob on the -X receiver flank.
+#       9. `gun_trigger_guard` — Chunky forged-iron curved trigger guard & trigger blade.
+#      10. `gun_side_plate`    — Forged bronze-iron riveted inspection boss on the +X flank.
+#   - ALL copper plate overlaps, iron rivets, wood splits, burlap whip-stitches, coiled
+#     spring valleys, and vintage pressure-gauge dial art are BAKED into the shared
+#     1024x1024 MaterialCraft PBR + OpenGL normal atlas!
+
+smooth(45)
+
+# -----------------------------------------------------------------------------
+# 1. Crooked Carved Wooden Stock, Slender Wrist Grip & Chunky Receiver (`gun_stock`)
+#    Matches `orig_obj22.obj` Z-profile 1:1 so Hoodmonger hands seat with zero clip:
+#      buttplate Z=-1.552 (Y=-0.422..-0.048) -> wrist Z=-0.59 (X=±0.068, Y=-0.115..+0.065)
+#      -> chunky breech Z=-0.08 (X=-0.145..+0.105, Y=-0.112..+0.302) -> forend Z=+0.86
+# -----------------------------------------------------------------------------
+def stock_sec(z, xl, xr, yb, yt, bevel) = (z, [
+    (xl + bevel, yb),
+    (xr - bevel, yb),
+    (xr,         yb + bevel),
+    (xr,         yt - bevel),
+    (xr - bevel, yt),
+    (xl + bevel, yt),
+    (xl,         yt - bevel),
+    (xl,         yb + bevel)
+])
+
+gun_stock = loft([
+    stock_sec(-1.552, -0.154,  0.134, -0.418, -0.056, 0.026),
+    stock_sec(-1.440, -0.158,  0.138, -0.402, -0.044, 0.028),
+    stock_sec(-1.140, -0.126,  0.112, -0.312, -0.008, 0.024),
+    stock_sec(-0.840, -0.094,  0.086, -0.214,  0.028, 0.020),
+    stock_sec(-0.600, -0.068,  0.068, -0.115,  0.064, 0.018),
+    stock_sec(-0.430, -0.096,  0.092, -0.116,  0.198, 0.024),
+    stock_sec(-0.100, -0.146,  0.106, -0.112,  0.305, 0.032),
+    stock_sec( 0.240, -0.132,  0.104, -0.068,  0.296, 0.030),
+    stock_sec( 0.500, -0.110,  0.096, -0.012,  0.276, 0.026),
+    stock_sec( 0.770, -0.090,  0.088, -0.058,  0.236, 0.022),
+    stock_sec( 0.875, -0.082,  0.082,  0.028,  0.226, 0.020)
+])
+  | deform("noise", amount=0.007, scale=2.2, octaves=2, seed=11)
+  | mat("mat_gun_wood", color=(0.42, 0.27, 0.14), metallic=0.04, roughness=0.84)
+  | group("hoodlum_blunderbuss")
+
+# -----------------------------------------------------------------------------
+# 2. Stitched Olive/Khaki Burlap Stock Wrap (`gun_burlap_wrap`)
+#    Proud ~1.5 cm hand-sewn cloth patch sleeve hugging the buttstock comb & waist
+#    (-1.36..-0.70) with soft cloth folds & crooked cuff profile!
+# -----------------------------------------------------------------------------
+gun_burlap_wrap = loft([
+    stock_sec(-1.365, -0.162,  0.144, -0.390, -0.022, 0.030),
+    stock_sec(-1.200, -0.148,  0.132, -0.344,  0.000, 0.028),
+    stock_sec(-1.020, -0.128,  0.118, -0.288,  0.024, 0.026),
+    stock_sec(-0.840, -0.108,  0.100, -0.224,  0.044, 0.022),
+    stock_sec(-0.700, -0.092,  0.086, -0.168,  0.064, 0.020)
+])
+  | deform("noise", amount=0.010, scale=3.6, octaves=2, seed=19)
+  | intent("seated")
+  | mat("mat_gun_burlap", color=(0.48, 0.45, 0.28), metallic=0.02, roughness=0.92)
+  | group("hoodlum_blunderbuss")
+
+# -----------------------------------------------------------------------------
+# 3. Crooked Stitched Khaki Forend Patch Wrap (`gun_burlap_forend`)
+#    Proud ~1.3 cm stitched cloth cuff hugging the wooden forend (`Z = +0.26..+0.68`)
+# -----------------------------------------------------------------------------
+gun_burlap_forend = loft([
+    stock_sec( 0.255, -0.142,  0.118, -0.072,  0.308, 0.030),
+    stock_sec( 0.465, -0.124,  0.110, -0.024,  0.292, 0.028),
+    stock_sec( 0.675, -0.106,  0.102, -0.042,  0.262, 0.024)
+])
+  | deform("noise", amount=0.009, scale=3.8, octaves=2, seed=23)
+  | intent("seated")
+  | mat("mat_gun_burlap_lt", color=(0.58, 0.54, 0.40), metallic=0.02, roughness=0.90)
+  | group("hoodlum_blunderbuss")
+
+# -----------------------------------------------------------------------------
+# 4. Flared Dented Bronze-Iron Blunderbuss Funnel Barrel (`gun_funnel_barrel`)
+#    Built relative to breech Z=0.66, given subtle cartoon downward droop (-1.2 deg),
+#    then placed at `(0, 0.148, 0.66)` so muzzle sits DEAD-CENTER at `X=±0.302`,
+#    `Y=[-0.21..+0.395]`, `Z=+3.112`, matching `orig_obj22.obj` 1:1!
+# -----------------------------------------------------------------------------
+gun_funnel_barrel = revolve([
+    (0.000, 0.000),
+    (0.090, 0.000),
+    (0.090, 0.230),
+    (0.078, 0.300),
+    (0.076, 1.060),
+    (0.074, 1.170),
+    (0.118, 1.440),
+    (0.184, 1.820),
+    (0.252, 2.180),
+    (0.300, 2.428),
+    (0.294, 2.452),
+    (0.268, 2.452),
+    (0.220, 2.220),
+    (0.110, 1.920),
+    (0.000, 1.855)
+], segs=16)
+  | deform("noise", amount=0.009, scale=2.2, octaves=2, seed=31)
+  | rot(1.20, 0.0, 0.0)
+  | move(0.000, 0.148, 0.660)
+  | intent("seated")
+  | mat("mat_gun_barrel", color=(0.45, 0.36, 0.25), metallic=0.84, roughness=0.42)
+  | group("hoodlum_blunderbuss")
+
+# -----------------------------------------------------------------------------
+# 5. Crooked Riveted Copper-Iron Muzzle Collar Band (`gun_muzzle_collar`)
+#    Built centered at z=0, tilted subtly askew (2.6 deg) around its OWN center,
+#    then positioned right on the outer funnel bell (`Z = +2.68..+3.08`, `Y = +0.100`)
+#    so it hugs the flared copper mouth snugly with ZERO off-center swing!
+# -----------------------------------------------------------------------------
+gun_muzzle_collar = revolve([
+    (0.212, -0.195),
+    (0.246, -0.192),
+    (0.254, -0.165),
+    (0.306,  0.168),
+    (0.300,  0.195),
+    (0.274,  0.190),
+    (0.212, -0.195)
+], segs=16)
+  | deform("noise", amount=0.008, scale=2.9, octaves=2, seed=37)
+  | rot(2.8, -1.8, 0.0)
+  | move(0.000, 0.102, 2.885)
+  | intent("seated")
+  | mat("mat_gun_copper", color=(0.56, 0.27, 0.18), metallic=0.80, roughness=0.48)
+  | group("hoodlum_blunderbuss")
+
+# -----------------------------------------------------------------------------
+# 6. Coiled Steel Recoil Spring & 3 Ivory-Bone Spacer Collars (`gun_spring_collar`)
+#    Directly inspired by `cagsniper_gun.png` top-right! Seated around barrel neck
+#    (`Z = +0.94..+1.78`): 3 chunky beveled ivory rings framing sculpted spring coils!
+# -----------------------------------------------------------------------------
+gun_spring_collar = revolve([
+    (0.068, 0.280),
+    (0.114, 0.295),
+    (0.118, 0.355),
+    (0.112, 0.405),
+    (0.086, 0.422),
+    (0.106, 0.478),
+    (0.086, 0.535),
+    (0.106, 0.592),
+    (0.086, 0.648),
+    (0.114, 0.665),
+    (0.118, 0.725),
+    (0.112, 0.775),
+    (0.086, 0.792),
+    (0.106, 0.848),
+    (0.086, 0.905),
+    (0.106, 0.962),
+    (0.086, 1.015),
+    (0.114, 1.032),
+    (0.118, 1.092),
+    (0.110, 1.135),
+    (0.068, 1.145),
+    (0.068, 0.280)
+], segs=10)
+  | deform("noise", amount=0.004, scale=4.5, octaves=2, seed=43)
+  | rot(1.20, 0.0, 0.0)
+  | move(0.000, 0.148, 0.660)
+  | intent("seated")
+  | mat("mat_gun_spring", color=(0.76, 0.72, 0.56), metallic=0.55, roughness=0.42)
+  | group("hoodlum_blunderbuss")
+
+# -----------------------------------------------------------------------------
+# 7. Round Brass Pressure-Dial Gauge Housing (`gun_gauge`)
+#    Mounted proudly on outboard -X breech flank (`Z = -0.175`, `Y = +0.105`, `X = -0.10..-0.23`),
+#    facing -X with chunky beveled brass bezel & crisp recessed circular dial face!
+# -----------------------------------------------------------------------------
+gun_gauge = revolve([
+    (0.000, -0.062),
+    (0.112, -0.062),
+    (0.118, -0.008),
+    (0.114,  0.034),
+    (0.104,  0.048),
+    (0.088,  0.048),
+    (0.084,  0.036),
+    (0.000,  0.036)
+], segs=12)
+  | deform("noise", amount=0.003, scale=5.0, octaves=2, seed=51)
+  | rot(0, -90, 0)
+  | rot(0, 0, -4)
+  | move(-0.180, 0.105, -0.175)
+  | intent("seated")
+  | mat("mat_gun_gauge", color=(0.82, 0.72, 0.44), metallic=0.65, roughness=0.32)
+  | group("hoodlum_blunderbuss")
+
+# -----------------------------------------------------------------------------
+# 8. Side Brass Pressure Cylinder & Crooked Cocking Lever (`gun_pressure_cyl`)
+#    Horizontal banded brass pressure vessel mounted forward of `gun_gauge` on -X flank
+#    (`Z = -0.05..+0.64`, `X = -0.10..-0.24`, `Y = +0.105`) with a bent iron cocking
+#    lever & turned knob extending forward (`Z = +0.62..+0.88`)!
+# -----------------------------------------------------------------------------
+_pcyl = revolve([
+    (0.000, -0.055),
+    (0.056, -0.046),
+    (0.074,  0.010),
+    (0.078,  0.145),
+    (0.084,  0.160),
+    (0.084,  0.195),
+    (0.078,  0.210),
+    (0.078,  0.420),
+    (0.084,  0.435),
+    (0.084,  0.470),
+    (0.078,  0.485),
+    (0.074,  0.595),
+    (0.052,  0.640),
+    (0.000,  0.652)
+], segs=10) | deform("noise", amount=0.003, scale=4.8, octaves=2, seed=59) | move(-0.168, 0.105, 0.000)
+
+_lever_arm = loft([
+    (0.615, [(-0.190, 0.084), (-0.146, 0.084), (-0.146, 0.126), (-0.190, 0.126)]),
+    (0.725, [(-0.196, 0.094), (-0.158, 0.094), (-0.158, 0.132), (-0.196, 0.132)]),
+    (0.815, [(-0.238, 0.124), (-0.200, 0.124), (-0.200, 0.162), (-0.238, 0.162)]),
+    (0.880, [(-0.262, 0.152), (-0.214, 0.152), (-0.214, 0.200), (-0.262, 0.200)])
+]) | deform("noise", amount=0.003, scale=5.5, octaves=2, seed=61)
+
+gun_pressure_cyl = union([_pcyl, _lever_arm])
+  | intent("seated")
+  | mat("mat_gun_brass", color=(0.68, 0.52, 0.24), metallic=0.86, roughness=0.36)
+  | group("hoodlum_blunderbuss")
+
+# -----------------------------------------------------------------------------
+# 9. Chunky Forged-Iron Trigger Guard & Curved Trigger (`gun_trigger_guard`)
+#    Matches `orig_obj22.obj` comp 1 (`X=[-0.038..+0.036], Y=[-0.264..-0.060], Z=[-0.572..-0.327]`)
+#    extruded cleanly with open finger loop + chunky bent iron trigger!
+# -----------------------------------------------------------------------------
+_guard_raw = extrude2d([
+    ( 0.575, -0.080),
+    ( 0.575, -0.165),
+    ( 0.505, -0.265),
+    ( 0.370, -0.272),
+    ( 0.270, -0.195),
+    ( 0.265, -0.075),
+    ( 0.315, -0.075),
+    ( 0.322, -0.172),
+    ( 0.392, -0.226),
+    ( 0.482, -0.218),
+    ( 0.528, -0.145),
+    ( 0.528, -0.080)
+], -0.030, 0.030) | rot(0, 90, 0)
+
+_trigger_blade = extrude2d([
+    ( 0.465, -0.075),
+    ( 0.430, -0.190),
+    ( 0.455, -0.212),
+    ( 0.415, -0.216),
+    ( 0.392, -0.172),
+    ( 0.412, -0.075)
+], -0.016, 0.016) | rot(0, 90, 0)
+
+_tang_bar = box(0.052, 0.036, 0.310) | move(0.0, -0.085, -0.420)
+
+gun_trigger_guard = union([_guard_raw, _trigger_blade, _tang_bar])
+  | intent("seated")
+  | mat("mat_gun_iron", color=(0.22, 0.21, 0.20), metallic=0.86, roughness=0.48)
+  | group("hoodlum_blunderbuss")
+
+# -----------------------------------------------------------------------------
+# 10. Riveted Bronze-Iron Side Inspection Plate (`gun_side_plate`)
+#     Mounted on the opposite +X breech flank (`cagsniper_gun.png` upper wood strip!):
+#     horizontal oval inspection plate (`Z = +0.02..+0.44`) + rear round bolt boss!
+# -----------------------------------------------------------------------------
+_plate_oval = revolve([
+    (0.000, -0.035),
+    (0.078, -0.035),
+    (0.078,  0.014),
+    (0.068,  0.024),
+    (0.000,  0.024)
+], segs=10) | scale(2.40, 0.88, 1.0) | rot(0, 90, 0) | move(0.110, 0.112, 0.195)
+
+_plate_boss = revolve([
+    (0.000, -0.035),
+    (0.090, -0.035),
+    (0.092,  0.016),
+    (0.080,  0.028),
+    (0.000,  0.028)
+], segs=10) | rot(0, 90, 0) | move(0.110, 0.108, -0.155)
+
+_plate_bridge = box(0.032, 0.058, 0.220) | move(0.104, 0.110, 0.015)
+
+gun_side_plate = union([_plate_oval, _plate_boss, _plate_bridge])
+  | intent("seated")
+  | mat("mat_gun_iron", color=(0.28, 0.24, 0.21), metallic=0.84, roughness=0.46)
+  | group("hoodlum_blunderbuss")

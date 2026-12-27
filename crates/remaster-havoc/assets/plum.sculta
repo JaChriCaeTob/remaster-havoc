@@ -1,0 +1,188 @@
+# Rayman 3: Remaster Havoc — Forest Plum (`NIK_mPlum` obj[0], `charact/plum_01.gf`,
+# `wood_10` / `moor_00` / `moor_60`)
+# Performance-baked lean organic silhouette (~1,704 tris, 8 watertight parts, 1 draw call!):
+#   - Faithful plump, slightly lopsided Rayman 3 Forest Plum fruit matching `orig_obj0.obj`:
+#       orig bounds: lo = [-0.716, -0.720, -0.676], hi = [+0.721, +0.784, +0.625]
+#       * `plum_body`: 24-pt x 16-ring organic plump fruit with lush rounded bottom,
+#         subtle cheek asymmetry, natural botanical vertical plum suture crease & plump
+#         flanking cheeks facing the 3/4 hero view, smooth domed upper shoulders and
+#         sunken crown calyx stem cavity (`z=+0.488`)
+#       * `plum_stem`: chunky crooked gnarled fibrous wooden stem & swollen calyx collar
+#         emerging from the crown cavity and curving organically to a snapped twig knuckle
+#       * `plum_leaf_0`..`plum_leaf_5`: 6 lush, thick, watertight, arched & subtly curled
+#         3D calyx leaves nestled snugly over the plum shoulders with alternating layered
+#         overlap fanning around the exact 6 iconic Rayman 3 star-leaf angles!
+#   - ALL waxy lavender fruit bloom, lenticel micro-pores, subtle forest bruises, raised
+#     pale leaf midribs, branching lateral veins, serrated leaf margins & twisted olive-brown
+#     bark ridges are BAKED into the 1024x1024 MaterialCraft PBR + OpenGL normal atlas.
+
+smooth(64)
+
+# =============================================================================
+# 1. Plump Organic Rayman 3 Forest Plum Body (`plum_body`) — 764 tris
+#    24-point x 16-ring sculpted fruit loft centered near (+0.004, 0.000):
+#      - STRICTLY monotonic Z from blossom base (`z=-0.676`) to crown dome (`z=+0.580`)
+#        so Sculta's `loft()` never reorders/pinches the top or bottom rings!
+#      - Characteristic botanical vertical plum suture crease at azimuth -58 deg
+#        (front-right 3/4 hero view) with flanking plump cheeks
+#      - Lush rounded plump plum base & full organic domed upper crown (`z=+0.580`)
+# =============================================================================
+def _ang_wrap(a) = atan2(sin(a), cos(a))
+
+def _plum_r(i, r_base, suture_depth, asym) = (
+    r_base * (
+        1.0
+        - suture_depth * exp(-((_ang_wrap(i * pi / 12.0 + 1.012)) / 0.34) ** 2)
+        + suture_depth * 0.28 * exp(-((_ang_wrap(i * pi / 12.0 + 1.012 - 0.56)) / 0.36) ** 2)
+        + suture_depth * 0.26 * exp(-((_ang_wrap(i * pi / 12.0 + 1.012 + 0.56)) / 0.36) ** 2)
+        + asym * (0.018 * cos(i * pi / 12.0 - 0.50) + 0.013 * sin(i * pi / 6.0 + 0.85) + 0.008 * cos(i * pi / 4.0 - 1.15))
+    )
+)
+
+def _plum_ring(z, r_base, sx, sy, ox, oy, suture_depth, asym) = (z, [
+    (
+        _plum_r(i, r_base, suture_depth, asym) * sx * cos(i * pi / 12.0) + ox,
+        _plum_r(i, r_base, suture_depth, asym) * sy * sin(i * pi / 12.0) + oy
+    )
+    for i in range(24)
+])
+
+plum_body = loft([
+    # Lush softly rounded plum blossom base resting cleanly at z=-0.676 (strictly monotonic Z!)
+    _plum_ring(-0.676, 0.048, 1.00, 1.00, -0.004, -0.004, 0.000, 0.00),
+    _plum_ring(-0.668, 0.140, 1.01, 0.99, -0.004, -0.004, 0.005, 0.20),
+    _plum_ring(-0.636, 0.282, 1.01, 0.99, -0.003, -0.003, 0.016, 0.48),
+    _plum_ring(-0.562, 0.424, 1.01, 0.99, -0.002, -0.002, 0.028, 0.72),
+    _plum_ring(-0.454, 0.548, 1.006, 0.995, -0.001, -0.001, 0.042, 0.88),
+    _plum_ring(-0.320, 0.648, 1.003, 0.998,  0.000,  0.000, 0.054, 0.96),
+    _plum_ring(-0.170, 0.703, 1.000, 1.002,  0.001,  0.002, 0.062, 1.00),
+    _plum_ring(-0.018, 0.718, 0.998, 1.004,  0.002,  0.003, 0.064, 1.00),
+    _plum_ring( 0.130, 0.712, 0.998, 1.004,  0.003,  0.004, 0.058, 0.98),
+    _plum_ring( 0.272, 0.668, 1.000, 1.002,  0.004,  0.004, 0.046, 0.90),
+    _plum_ring( 0.398, 0.578, 1.002, 0.998,  0.004,  0.005, 0.034, 0.78),
+    _plum_ring( 0.494, 0.450, 1.004, 0.996,  0.004,  0.005, 0.020, 0.58),
+    _plum_ring( 0.548, 0.308, 1.002, 0.998,  0.004,  0.005, 0.010, 0.34),
+    # Smooth, continuous, plump upper crown dome (strictly monotonic Z — zero pinch or gap!)
+    _plum_ring( 0.570, 0.190, 1.00,  1.00,   0.004,  0.005, 0.003, 0.14),
+    _plum_ring( 0.578, 0.105, 1.00,  1.00,   0.004,  0.005, 0.000, 0.00),
+    _plum_ring( 0.580, 0.048, 1.00,  1.00,   0.004,  0.005, 0.000, 0.00)
+])
+  | deform("noise", amount=0.0105, scale=2.10, octaves=2, seed=19)
+  | mat("mat_plum_skin", color=(0.24, 0.16, 0.36), metallic=0.02, roughness=0.52)
+  | group("forest_plum")
+
+# =============================================================================
+# 2. Crooked Gnarled Wooden Stem & Swollen Calyx Receptacle (`plum_stem`) — 196 tris
+#    10-point fluted woody loft rooted deeply inside the plum flesh (`z=0.512`),
+#    with its swollen woody calyx receptacle collar plugged solidly & flush into
+#    the plum crown (`z=0.556..0.594`, ZERO floating gap!), then bending crookedly
+#    into a gnarly woody hook with a snapped twig knuckle (`z=+0.742`)!
+# =============================================================================
+def _stem_ring(z, r, flute, ox, oy, twist) = (z, [
+    (
+        r * (1.0 + flute * cos(i * pi * 0.6 + twist) + 0.06 * sin(i * pi * 0.4 - twist)) * cos(i * pi / 5.0) + ox,
+        r * (1.0 + flute * cos(i * pi * 0.6 + twist) + 0.06 * sin(i * pi * 0.4 - twist)) * sin(i * pi / 5.0) + oy
+    )
+    for i in range(10)
+])
+
+plum_stem = loft([
+    # Deeply rooted inside the plum flesh beneath the crown dome (`z=0.512`)
+    _stem_ring(0.512, 0.095, 0.05, 0.004,  0.005, 0.0),
+    # Swollen woody calyx receptacle collar plugged solidly & flush into the plum crown
+    _stem_ring(0.556, 0.168, 0.10, 0.004,  0.005, 0.2),
+    _stem_ring(0.594, 0.144, 0.11, 0.005,  0.006, 0.5),
+    _stem_ring(0.618, 0.086, 0.09, 0.010,  0.008, 0.8),
+    # Gnarled fibrous woody stem curving playfully toward +X/+Y (visible in front & 3/4!)
+    _stem_ring(0.644, 0.068, 0.10, 0.023,  0.012, 1.2),
+    _stem_ring(0.672, 0.058, 0.11, 0.045,  0.019, 1.6),
+    _stem_ring(0.696, 0.054, 0.10, 0.074,  0.026, 2.0),
+    # Expressive flared snapped-branch knuckle tip!
+    _stem_ring(0.718, 0.068, 0.12, 0.104,  0.032, 2.4),
+    _stem_ring(0.734, 0.058, 0.09, 0.118,  0.035, 2.7),
+    _stem_ring(0.742, 0.024, 0.03, 0.122,  0.036, 2.9)
+])
+  | deform("noise", amount=0.0055, scale=8.5, octaves=2, seed=31)
+  | intent("seated")
+  | mat("mat_plum_stem", color=(0.46, 0.43, 0.16), metallic=0.02, roughness=0.88)
+  | group("forest_plum")
+
+# =============================================================================
+# 3. Six Lush, Thick, Watertight, Flush-Draped 3D Calyx Leaves (`plum_leaf_0..5`) — 744 tris
+#    8 longitudinal stations x 8-point dome-hugging V-creased botanical cross-section
+#    (124 tris/leaf). Each leaf emerges directly out of the stem calyx receptacle
+#    and drapes tightly downward along the EXACT azimuth-compensated curved upper
+#    contour of `plum_body` (both midrib AND outer margins wrap cleanly around the
+#    convex plum dome along the inner 75% length — ZERO floating gap and ZERO skin
+#    poke-through from ANY angle!), with only the sleek pointed outer tips curling
+#    delicately free by ~1.5-2.5cm off the curving upper cheek!
+# =============================================================================
+def _plum_dome_z(rho) = (
+    0.580
+    - 0.26 * rho * rho
+    - 0.60 * rho * rho * rho * rho
+    - 0.80 * rho * rho * rho * rho * rho * rho
+)
+
+def _leaf_surf_z(x, z_r, r_sc, tip_curl) = (
+    _plum_dome_z(min(sqrt(x * x + max(z_r, 0.0) * max(z_r, 0.0)) / r_sc, 0.575))
+    - 0.72 * max(sqrt(x * x + max(z_r, 0.0) * max(z_r, 0.0)) / r_sc - 0.575, 0.0)
+    + (1.85 + tip_curl) * (max(sqrt(x * x + max(z_r, 0.0) * max(z_r, 0.0)) / r_sc - 0.575, 0.0) ** 2)
+)
+
+def _slope_k(x, z_r, r_sc) = (
+    1.0 + 1.25 * (min(sqrt(x * x + max(z_r, 0.0) * max(z_r, 0.0)) / r_sc, 0.60) ** 2)
+)
+
+def _leaf_sec(z_r, hw, th, z_off, r_sc, tip_curl, cup, x_sway, roll_tilt) = (z_r, [
+    # 0: right beveled margin hugging the curved dome cleanly above skin bumps
+    ( hw + x_sway,        _leaf_surf_z(hw,        z_r, r_sc, tip_curl) + z_off + (th * 0.30 + cup * 0.25) * _slope_k(hw,        z_r, r_sc) + hw * roll_tilt),
+    # 1: right upper fleshy lobe
+    ( hw * 0.50 + x_sway, _leaf_surf_z(hw * 0.50, z_r, r_sc, tip_curl) + z_off + (th * 0.86 + cup)        * _slope_k(hw * 0.50, z_r, r_sc) + hw * 0.50 * roll_tilt),
+    # 2: upper midrib V-gutter
+    ( x_sway,             _leaf_surf_z(0.0,       z_r, r_sc, tip_curl) + z_off + (th * 0.54)              * _slope_k(0.0,       z_r, r_sc)),
+    # 3: left upper fleshy lobe
+    (-hw * 0.50 + x_sway, _leaf_surf_z(hw * 0.50, z_r, r_sc, tip_curl) + z_off + (th * 0.86 + cup)        * _slope_k(hw * 0.50, z_r, r_sc) - hw * 0.50 * roll_tilt),
+    # 4: left beveled margin hugging the curved dome cleanly above skin bumps
+    (-hw + x_sway,        _leaf_surf_z(hw,        z_r, r_sc, tip_curl) + z_off + (th * 0.30 + cup * 0.25) * _slope_k(hw,        z_r, r_sc) - hw * roll_tilt),
+    # 5: left underside embedded flush onto/into plum skin (zero floating gap!)
+    (-hw * 0.46 + x_sway, _leaf_surf_z(hw * 0.46, z_r, r_sc, tip_curl) + z_off - (th * 0.56)              * _slope_k(hw * 0.46, z_r, r_sc) - hw * 0.46 * roll_tilt),
+    # 6: underside midrib keel seated solidly onto plum crown
+    ( x_sway,             _leaf_surf_z(0.0,       z_r, r_sc, tip_curl) + z_off - (th * 0.94)              * _slope_k(0.0,       z_r, r_sc)),
+    # 7: right underside embedded flush onto/into plum skin (zero floating gap!)
+    ( hw * 0.46 + x_sway, _leaf_surf_z(hw * 0.46, z_r, r_sc, tip_curl) + z_off - (th * 0.56)              * _slope_k(hw * 0.46, z_r, r_sc) + hw * 0.46 * roll_tilt)
+])
+
+def mk_leaf(length, w_sc, z_inner, z_outer, r_sc, tip_curl, sway, roll_t, yaw_deg, sd) = (
+    loft([
+        # Petiole root anchored deeply inside the swollen woody calyx receptacle
+        _leaf_sec(-0.03 * length, 0.048 * w_sc, 0.032, z_inner - 0.004, r_sc, tip_curl, 0.001, 0.000,       0.00),
+        # Emerging directly out of the stem collar flush onto the rounded crown dome
+        _leaf_sec( 0.13 * length, 0.114 * w_sc, 0.028, z_inner,         r_sc, tip_curl, 0.004, sway * 0.14, roll_t * 0.08),
+        # Hugging the plump crown dome tightly along the inner 75% length!
+        _leaf_sec( 0.30 * length, 0.190 * w_sc, 0.025, z_inner,         r_sc, tip_curl, 0.006, sway * 0.36, roll_t * 0.16),
+        _leaf_sec( 0.47 * length, 0.218 * w_sc, 0.023, z_inner * 0.55 + z_outer * 0.45, r_sc, tip_curl, 0.006, sway * 0.60, roll_t * 0.22),
+        _leaf_sec( 0.64 * length, 0.188 * w_sc, 0.020, z_outer,         r_sc, tip_curl, 0.005, sway * 0.82, roll_t * 0.30),
+        # End of the inner 75% flush-hug zone — still kissing the curved plum shoulder!
+        _leaf_sec( 0.79 * length, 0.122 * w_sc, 0.017, z_outer,         r_sc, tip_curl, 0.004, sway * 0.94, roll_t * 0.50),
+        # Sleek tapered botanical tip lifting gently ~1.5-2cm free off the curving cheek
+        _leaf_sec( 0.91 * length, 0.056 * w_sc, 0.013, z_outer,         r_sc, tip_curl, 0.002, sway * 1.00, roll_t * 0.80),
+        _leaf_sec( 1.00 * length, 0.009 * w_sc, 0.009, z_outer,         r_sc, tip_curl, 0.001, sway * 1.04, roll_t * 1.00)
+    ])
+    | deform("noise", amount=0.0030, scale=4.8, octaves=2, seed=sd)
+    | rot(90.0, 0.0, 0.0)
+    | rot(0.0, 0.0, yaw_deg)
+    | move(0.004, 0.005, 0.0)
+    | intent("seated")
+    | mat("mat_plum_leaves", color=(0.38, 0.50, 0.19), metallic=0.02, roughness=0.66)
+    | group("forest_plum")
+)
+
+# Exact 6 asymmetric star-leaf directions matching `orig_obj0.obj` (yaw_deg = target_ang + 90),
+# azimuth-compensated (`r_sc`) so ALL 6 hug the plump fruit shoulder flush with ZERO gap & ZERO clipping!
+plum_leaf_0 = mk_leaf(0.71, 0.96, 0.004, 0.005, 0.997, 0.15,  0.040,  0.03, 245.6, 41)
+plum_leaf_1 = mk_leaf(0.76, 1.04, 0.014, 0.006, 0.995, 0.25, -0.036, -0.03, 179.8, 47)
+plum_leaf_2 = mk_leaf(0.68, 0.94, 0.004, 0.005, 1.028, 0.20,  0.032,  0.03, 124.0, 53)
+plum_leaf_3 = mk_leaf(0.75, 1.02, 0.014, 0.006, 1.012, 0.25, -0.042, -0.03,  65.4, 59)
+plum_leaf_4 = mk_leaf(0.70, 0.98, 0.004, 0.005, 0.994, 0.10,  0.028,  0.03,   5.8, 67)
+plum_leaf_5 = mk_leaf(0.73, 1.00, 0.014, 0.006, 0.992, 0.35, -0.038, -0.03, -55.2, 73)

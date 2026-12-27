@@ -13,11 +13,12 @@
 
 smooth(45)
 
-segs = 28
+segs = 22
 
 # 1. Hollow-mouthed vintage metal conserve tin body (z = -0.148 .. +0.686)
-#    Heavy double-seamed rolled bottom & top tin-can rim beads, subtle conserve-can
-#    beaded shoulder ridges, gentle cartoon belly waist, and real recessed glowing interior!
+#    Heavy double-seamed rolled bottom & top tin-can rim beads, subtle battered-tin
+#    irregularity (hand-made Hoodlum feel, no ruler-perfect CAD cylinder!), and a real
+#    recessed glowing interior!
 can_body = revolve([
     (0.000, -0.132),
     (0.282, -0.132),
@@ -43,6 +44,7 @@ can_body = revolve([
     (0.236,  0.436),
     (0.000,  0.436)
 ], segs=segs)
+  | deform("noise", amount=0.0045, scale=3.8, octaves=2, seed=17)
   | mat("mat_can_pbr", color=(0.88, 0.28, 0.14), metallic=0.35, roughness=0.22)
   | group("powerup_can")
 
@@ -65,6 +67,8 @@ can_lid = revolve([
     (0.032, 0.696),
     (0.000, 0.700)
 ], segs=segs)
+  | rot(0.9, -0.7, 0)
+  | deform("noise", amount=0.0025, scale=4.5, octaves=2, seed=29)
   | intent("seated")
   | mat("mat_can_pbr", color=(0.76, 0.80, 0.86), metallic=0.92, roughness=0.19)
   | group("powerup_can")

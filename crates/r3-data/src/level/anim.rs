@@ -99,6 +99,7 @@ pub struct Keyframe {
     pub frame: u16,
     pub flags: u16,
     pub quaternion: u16,
+    pub quaternion2: u16,
     pub scale: u16,
     pub position: u16,
 }
@@ -245,11 +246,11 @@ impl AnimBank {
                     let frame = a.u16()?;
                     let flags = a.u16()?;
                     let quaternion = a.u16()?;
-                    a.u16()?;
+                    let quaternion2 = a.u16()?;
                     let scale = a.u16()?;
                     let position = a.u16()?;
                     a.u16()?;
-                    bank.keyframes.push(Keyframe { frame, flags, quaternion, scale, position });
+                    bank.keyframes.push(Keyframe { frame, flags, quaternion, quaternion2, scale, position });
                 }
             }
             if let Some((mut a, n)) = array(11)? {
@@ -440,14 +441,14 @@ impl AnimBank {
                     }
                 }
             }
-            scratch.local_mats.extend(scratch.locals.iter().map(|l| trs(l.position, l.rotation, l.scale)));
+            scratch.local_mats.extend(scratch.locals.iter().map(|l| trs_scaled(l.position, l.rotation, l.scale_rotation, l.scale)));
         } else {
             // Fast path (~98% of characters): compute TRS matrices directly without intermediate `Local` Vec.
             scratch.local_mats.reserve(n);
             pose_out.channels.reserve(n);
             for i in 0..n {
                 let (id, local, object) = self.channel(&at, i)?;
-                scratch.local_mats.push(trs(local.position, local.rotation, local.scale));
+                scratch.local_mats.push(trs_scaled(local.position, local.rotation, local.scale_rotation, local.scale));
                 pose_out.channels.push(ChannelPose { id, parent: None, world: IDENTITY, object, morphs: Vec::new() });
             }
         }
@@ -514,18 +515,26 @@ struct At {
     of: OnlyFrame,
 }
 
-/// A channel's place relative to its parent.
+/// A channel's place relative to its parent (3ds Max / CPA affine parts:
+/// translation `position`, orientation `rotation`, scale-axis rotation `scale_rotation`
+/// from `Keyframe::quaternion2`, and principal scale `scale`).
 #[derive(Debug, Clone, Copy)]
 struct Local {
     position: [f32; 3],
     rotation: [f32; 4],
+    scale_rotation: [f32; 4],
     scale: [f32; 3],
 }
 
 impl Local {
     fn blend(&self, to: &Local, t: f32) -> Local {
         let lerp3 = |a: [f32; 3], b: [f32; 3]| [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t);
-        Local { position: lerp3(self.position, to.position), rotation: nlerp(self.rotation, to.rotation, t), scale: lerp3(self.scale, to.scale) }
+        Local {
+            position: lerp3(self.position, to.position),
+            rotation: nlerp(self.rotation, to.rotation, t),
+            scale_rotation: nlerp(self.scale_rotation, to.scale_rotation, t),
+            scale: lerp3(self.scale, to.scale),
+        }
     }
 }
 
@@ -562,11 +571,26 @@ impl AnimBank {
         let quat = |i: u16| self.quaternions.get(i as usize).copied().ok_or_else(|| bad("quaternion"));
         let number = *self.ntto_numbers.get(ch.ntto_number as usize + at.of.ntto_number as usize).ok_or_else(|| bad("NTTO number"))?;
         let (flags, object) = *self.ntto.get(number as usize).ok_or_else(|| bad("NTTO"))?;
-        let from = Local { position: vec(kf.position)?, rotation: quat(kf.quaternion)?, scale: vec(kf.scale)? };
-        if t <= 1e-6 || (kf.position == next.position && kf.quaternion == next.quaternion && kf.scale == next.scale) {
+        let from = Local {
+            position: vec(kf.position)?,
+            rotation: quat(kf.quaternion)?,
+            scale_rotation: quat(kf.quaternion2)?,
+            scale: vec(kf.scale)?,
+        };
+        if t <= 1e-6
+            || (kf.position == next.position
+                && kf.quaternion == next.quaternion
+                && kf.quaternion2 == next.quaternion2
+                && kf.scale == next.scale)
+        {
             return Ok((ch.id, from, (flags & 0xFF == 0).then_some(object)));
         }
-        let to = Local { position: vec(next.position)?, rotation: quat(next.quaternion)?, scale: vec(next.scale)? };
+        let to = Local {
+            position: vec(next.position)?,
+            rotation: quat(next.quaternion)?,
+            scale_rotation: quat(next.quaternion2)?,
+            scale: vec(next.scale)?,
+        };
         Ok((ch.id, from.blend(&to, t), (flags & 0xFF == 0).then_some(object)))
     }
 }
@@ -602,17 +626,65 @@ fn nlerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 /// the other way round from the usual convention, so the rotation is that
 /// of the conjugate (checked against the bind poses of skinned meshes).
 pub fn trs(t: [f32; 3], q: [f32; 4], s: [f32; 3]) -> Mat4 {
-    let [x, y, z, w] = [-q[0], -q[1], -q[2], q[3]];
-    let r = [
-        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)],
-        [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)],
-        [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)],
-    ];
+    let r = quat_to_mat3_conj(q);
     [
         [r[0][0] * s[0], r[0][1] * s[0], r[0][2] * s[0], 0.0],
         [r[1][0] * s[1], r[1][1] * s[1], r[1][2] * s[1], 0.0],
         [r[2][0] * s[2], r[2][1] * s[2], r[2][2] * s[2], 0.0],
         [t[0], t[1], t[2], 1.0],
+    ]
+}
+
+/// Full 3ds Max / CPA affine-parts channel matrix:
+/// `T * R(q) * R(q2)^T * S * R(q2)`, where `q2` (`Keyframe::quaternion2`) is
+/// the stretch-axis rotation quaternion used whenever a channel carries
+/// non-uniform stretch/shear (e.g. cancelling a non-uniformly scaled parent
+/// torso on `NIK_mChameleon` / Matuvu so the head and limbs stay isotropic and
+/// properly joined!). Reduces identically to [`trs`] when `q2` is identity.
+pub fn trs_scaled(t: [f32; 3], q: [f32; 4], q2: [f32; 4], s: [f32; 3]) -> Mat4 {
+    if q2[0].abs() < 1e-6 && q2[1].abs() < 1e-6 && q2[2].abs() < 1e-6 {
+        return trs(t, q, s);
+    }
+    let r1 = quat_to_mat3_conj(q);
+    let r2 = quat_to_mat3_conj(q2);
+    // Column-major 3x3 multiply: `a * b`
+    let mul3 = |a: [[f32; 3]; 3], b: [[f32; 3]; 3]| -> [[f32; 3]; 3] {
+        let mut o = [[0.0; 3]; 3];
+        for c in 0..3 {
+            for r in 0..3 {
+                o[c][r] = a[0][r] * b[c][0] + a[1][r] * b[c][1] + a[2][r] * b[c][2];
+            }
+        }
+        o
+    };
+    // `r2_t = R(q2)^T` (transpose of column-major 3x3)
+    let r2_t = [
+        [r2[0][0], r2[1][0], r2[2][0]],
+        [r2[0][1], r2[1][1], r2[2][1]],
+        [r2[0][2], r2[1][2], r2[2][2]],
+    ];
+    // `u_s = R(q2)^T * S` (scale each column of `r2_t` by `s[c]`)
+    let u_s = [
+        [r2_t[0][0] * s[0], r2_t[0][1] * s[0], r2_t[0][2] * s[0]],
+        [r2_t[1][0] * s[1], r2_t[1][1] * s[1], r2_t[1][2] * s[1]],
+        [r2_t[2][0] * s[2], r2_t[2][1] * s[2], r2_t[2][2] * s[2]],
+    ];
+    let lin = mul3(r1, mul3(u_s, r2));
+    [
+        [lin[0][0], lin[0][1], lin[0][2], 0.0],
+        [lin[1][0], lin[1][1], lin[1][2], 0.0],
+        [lin[2][0], lin[2][1], lin[2][2], 0.0],
+        [t[0], t[1], t[2], 1.0],
+    ]
+}
+
+#[inline]
+fn quat_to_mat3_conj(q: [f32; 4]) -> [[f32; 3]; 3] {
+    let [x, y, z, w] = [-q[0], -q[1], -q[2], q[3]];
+    [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)],
+        [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)],
+        [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)],
     ]
 }
 
@@ -636,5 +708,24 @@ mod tests {
         let a = [0.0, 0.0, 0.0, 1.0];
         let b = [0.0, 0.0, 0.0, -1.0];
         assert_eq!(nlerp(a, b, 0.5), [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn trs_scaled_cancels_parent_non_uniform_scale() {
+        // Reproduces Matuvu's Torso (s=[1.64, 2.64, 1.12]) -> Head (s=[0.79, 0.49, 1.16], q1==q2):
+        // With `q2` applied as `T * R(q1) * R(q2)^T * S * R(q2)`, parent*child has exact uniform scale ~1.30!
+        let parent = trs_scaled([0.0; 3], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0], [1.64, 2.64, 1.12]);
+        let q = [0.3826834, 0.0, 0.0, 0.9238795];
+        let child = trs_scaled([0.0; 3], q, q, [1.30 / 1.64, 1.30 / 2.64, 1.30 / 1.12]);
+        let world = mul(&parent, &child);
+        for col in 0..3 {
+            let len = (world[col][0].powi(2) + world[col][1].powi(2) + world[col][2].powi(2)).sqrt();
+            assert!((len - 1.30).abs() < 1e-4, "col {col} length {len} expected 1.30");
+        }
+        // Identity q2 matches `trs` bit-for-bit.
+        assert_eq!(
+            trs_scaled([1.0, 2.0, 3.0], q, [0.0, 0.0, 0.0, 1.0], [1.5, 0.8, 2.0]),
+            trs([1.0, 2.0, 3.0], q, [1.5, 0.8, 2.0]),
+        );
     }
 }

@@ -625,6 +625,84 @@ impl SaveState {
             }
         }
     }
+
+    /// Monotonically merges all persistent collectibles, unlocks, completions,
+    /// high scores, cage totals, and `"global save"` discovery flags from `other`
+    /// into `self` so quickloads (including older pre-update quicksaves), revisits,
+    /// crashes, or updates can NEVER erase already-collected progress.
+    pub fn merge_persistent_progress(&mut self, other: &SaveState) {
+        // 1. Union all per-stage collectibles & secrets (`stage_progress`).
+        for (stage, op) in &other.stage_progress {
+            if op.is_empty() {
+                continue;
+            }
+            let sp = self.stage_progress.entry(stage.clone()).or_default();
+            sp.cages.extend(op.cages.iter().cloned());
+            sp.matuvus.extend(op.matuvus.iter().cloned());
+            sp.tribelles.extend(op.tribelles.iter().cloned());
+            sp.secrets.extend(op.secrets.iter().cloned());
+        }
+
+        // 2. Union completed & unlocked levels and advance furthest_level monotonically.
+        self.completed_levels.extend(other.completed_levels.iter().cloned());
+        self.unlocked_levels.extend(other.unlocked_levels.iter().cloned());
+        if let Some(other_f) = other.furthest_campaign_index() {
+            if self.furthest_campaign_index().is_none_or(|f| other_f > f) {
+                if let Some(st) = campaign::all_stages().nth(other_f) {
+                    self.furthest_level = Some(st.id.to_owned());
+                    self.current_env = self.current_env.max(i32::from(st.env));
+                }
+            }
+        }
+        if self.last_level.is_none() {
+            self.last_level = other.last_level.clone();
+        }
+
+        // 3. Keep highest per-world & total scores, cage totals, cinematics, bonuses, and playtime.
+        for i in 0..self.scores.len() {
+            self.scores[i] = self.scores[i].max(other.scores[i]);
+            self.cages[i] = self.cages[i].max(other.cages[i]);
+        }
+        // Keep world cage counts at least as large as the deduplicated per-stage cage sets.
+        for world in campaign::CAMPAIGN_WORLDS {
+            let env = world.env as usize;
+            let tracked: usize = world
+                .stages
+                .iter()
+                .filter_map(|st| self.stage_progress.get(st.id))
+                .map(|p| p.cages.len())
+                .sum();
+            self.cages[env] = self.cages[env].max(tracked as i32);
+        }
+        let sum_cages: i32 = self.cages[1..=9].iter().sum();
+        self.cages[0] = self.cages[0].max(sum_cages);
+        let sum_scores: i32 = self.scores[1..=9].iter().sum();
+        self.scores[0] = self.scores[0].max(sum_scores);
+
+        self.cine_open = self.cine_open.max(other.cine_open);
+        self.bonus_open = self.bonus_open.max(other.bonus_open);
+        self.end_of_game |= other.end_of_game;
+        self.play_time_secs = self.play_time_secs.max(other.play_time_secs);
+        self.updated_epoch_secs = self.updated_epoch_secs.max(other.updated_epoch_secs);
+
+        // 4. Bitwise-OR `"global save"` bitfield words so discovered flags never clear.
+        if let Some(other_gs) = other.arrays.get("global save") {
+            let dst = self.arrays.entry("global save".to_owned()).or_default();
+            if dst.len() < other_gs.len() {
+                dst.resize(other_gs.len(), 0);
+            }
+            for (d, &s) in dst.iter_mut().zip(other_gs.iter()) {
+                *d |= s;
+            }
+        }
+        // Preserve higher max life if earned via cages.
+        if let Some(&other_max) = other.scalars.get("save max life") {
+            let entry = self.scalars.entry("save max life".to_owned()).or_insert(other_max);
+            *entry = (*entry).max(other_max);
+        }
+
+        self.normalize_progression();
+    }
 }
 
 /// Live HUD snapshot extracted from [`World`] each frame for the viewer.

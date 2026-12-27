@@ -33,8 +33,8 @@ use super::particles::ParticlePreset;
 use super::shells::ShellDraw;
 use super::tessellate::TessInputTri;
 use crate::modern::{
-    BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, GlassLook, GoldLook, LiquidGlassLook, ModernLook, ModernMaterials,
-    PbrCharacterLook, RuneShieldLook, ShellLook, ShockwaveLook, SurfaceLook, WaterLook,
+    BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, FurLook, GlassLook, GoldLook, LiquidGlassLook, ModernLook, ModernMaterials,
+    PbrCharacterLook, PbrInsectWingLook, RuneShieldLook, ShellLook, ShockwaveLook, SurfaceLook, WaterLook,
 };
 use super::texture::{AlphaUse, TextureData};
 use super::shadow::{self, ShadowFit};
@@ -959,12 +959,37 @@ impl MaterialData {
     pub fn pbr_character(&self) -> Option<PbrCharacterLook> {
         match self.modern {
             Some(ModernLook::PbrCharacter(p)) => Some(p),
+            Some(ModernLook::PbrCharacterOrganic(o)) => Some(PbrCharacterLook {
+                emissive_boost: o.emissive_boost,
+                normal_strength: o.normal_strength,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn pbr_sss(&self) -> [f32; 4] {
+        match self.modern {
+            Some(ModernLook::PbrCharacterOrganic(o)) => [o.sss_tint[0], o.sss_tint[1], o.sss_tint[2], o.sss],
+            _ => [0.0; 4],
+        }
+    }
+
+    pub fn fur(&self) -> Option<FurLook> {
+        match self.modern {
+            Some(ModernLook::PbrCharacterOrganic(o)) => o.fur,
+            _ => None,
+        }
+    }
+
+    pub fn insect_wing(&self) -> Option<PbrInsectWingLook> {
+        match self.modern {
+            Some(ModernLook::PbrInsectWing(w)) => Some(w),
             _ => None,
         }
     }
 
     /// Whether other things can be fixed to a surface with this material
-    /// (cloth, water, crystal, glass, bubble, gold, cobweb, liquid_glass, glows and fading cards can't hold anything).
+    /// (cloth, water, crystal, glass, bubble, gold, cobweb, liquid_glass, insect_wing, glows and fading cards can't hold anything).
     fn solid(&self) -> bool {
         self.cloth().is_none()
             && self.water().is_none()
@@ -976,6 +1001,7 @@ impl MaterialData {
             && self.gold().is_none()
             && self.cobweb().is_none()
             && self.liquid_glass().is_none()
+            && self.insect_wing().is_none()
             && !self.reflective()
             && !self.additive
             && !self.weighted
@@ -2000,9 +2026,53 @@ impl LevelSceneData {
                     // replace it, while Classic 2003 mode keeps the original SPO untouched.
                     let is_legacy_bomb_shock =
                         layer0_path == "leptys/lep_schok.gf" || layer0_path == "leptys/lep_h_shock.gf";
-                    let is_factory_crate = draw_modern_vertices.is_none()
-                        && super::factory_crate::is_standalone_factory_crate(mesh, layer0_path);
-                    if is_factory_crate {
+                    let static_rework = if draw_modern_vertices.is_none() {
+                        if super::factory_crate::is_standalone_factory_crate(mesh, layer0_path) {
+                            Some(0u8)
+                        } else if super::factory_oil_lamp::is_standalone_factory_oil_lamp(mesh, layer0_path) {
+                            Some(1u8)
+                        } else if super::switchball::is_standalone_switchball(mesh, layer0_path) {
+                            Some(2u8)
+                        } else if super::wooden_stake::is_standalone_wooden_stake(mesh, layer0_path) {
+                            Some(3u8)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let mut draw_material = index;
+                    if static_rework == Some(1) {
+                        // Standalone 60-tri `factory/fac_oillamp` globes map strictly onto the
+                        // top-left frosted-glass quadrant (`alpha ≈ 16..127`), sitting inside the
+                        // opaque copper struts of the parent room mesh. Give their classic draw
+                        // smooth translucent alpha (`layer0_op = 0`, `cull = false`) so Classic
+                        // 2003 and Modern + Updated Models OFF render smooth frosted glass at both
+                        // 1× DLSS and 4× MSAA without `a < 0.48` discard holes or stipple.
+                        let src = &out.materials[index];
+                        let globe_mat = MaterialData {
+                            layers: src
+                                .layers
+                                .iter()
+                                .map(|l| LayerData { texture: l.texture, wrap: l.wrap, scroll: l.scroll, sphere_map: l.sphere_map })
+                                .collect(),
+                            layer0_op: 0,
+                            operation: src.operation,
+                            additive: src.additive,
+                            weighted: true,
+                            cull: false,
+                            animation: src.animation.clone(),
+                            skin_textures: src.skin_textures.clone(),
+                            modern: None,
+                            receives_shadow: src.receives_shadow,
+                            source: src.source,
+                            sector_fog: src.sector_fog,
+                            glitch_wall: src.glitch_wall,
+                        };
+                        draw_material = out.materials.len();
+                        out.materials.push(globe_mat);
+                    }
+                    if let Some(kind) = static_rework {
                         let orig_slice = &out.vertices[start as usize..end as usize];
                         let n_v = orig_slice.len().max(1) as f32;
                         let mut sum = [0.0f32; 3];
@@ -2017,11 +2087,22 @@ impl LevelSceneData {
                             (sum[2] / n_v).clamp(0.55, 1.15),
                             1.0,
                         ];
-                        let (crate_range, crate_mat) = super::factory_crate::append_factory_crate_modern_geometry(
-                            &mut out, mesh, inst_mat, avg_lit,
-                        );
-                        draw_modern_vertices = Some(crate_range);
-                        draw_modern_material = Some(crate_mat);
+                        let (prop_range, prop_mat) = match kind {
+                            0 => super::factory_crate::append_factory_crate_modern_geometry(
+                                &mut out, mesh, inst_mat, avg_lit,
+                            ),
+                            1 => super::factory_oil_lamp::append_factory_oil_lamp_modern_geometry(
+                                &mut out, mesh, inst_mat, avg_lit,
+                            ),
+                            2 => super::switchball::append_switchball_modern_geometry(
+                                &mut out, mesh, inst_mat, avg_lit,
+                            ),
+                            _ => super::wooden_stake::append_wooden_stake_modern_geometry(
+                                &mut out, mesh, inst_mat, avg_lit,
+                            ),
+                        };
+                        draw_modern_vertices = Some(prop_range);
+                        draw_modern_material = Some(prop_mat);
                     }
                     mirrored.push(flipped);
                     out.draws.push(DrawData {
@@ -2030,7 +2111,7 @@ impl LevelSceneData {
                         modern_material: draw_modern_material,
                         node: inst.node,
                         sector,
-                        material: index,
+                        material: draw_material,
                         center: (center / (end - start) as f32).into(),
                         lo: lo.into(),
                         hi: hi.into(),
@@ -3758,6 +3839,7 @@ impl LevelSceneData {
                 || m.gold().is_some()
                 || m.cobweb().is_some()
                 || m.liquid_glass().is_some()
+                || m.insect_wing().is_some()
                 || m.modern.is_some_and(|l| matches!(l, ModernLook::Cloth(_)))
                 || texture.light
                 || (texture.transparent && texture.data.alpha == AlphaUse::Blend);
@@ -4131,6 +4213,7 @@ pub struct GpuMaterial {
     /// Active 0-based skin index when selected by script, overriding `animation`.
     active_skin: Option<usize>,
     pub blend: Blend,
+    pub fur: Option<FurLook>,
 }
 
 impl GpuMaterial {
@@ -4250,9 +4333,20 @@ pub struct LevelScene {
     /// Compact 2D XY triangle lists for static horizontal water surfaces (preserved before
     /// `data.vertices` is freed after GPU upload so `water_surface_at` works accurately at runtime).
     water_surface_tris: HashMap<usize, Vec<[Vec2; 3]>>,
-    /// Posed characters, rebuilt every frame (plain vertices first, GPU-tessellated tail after).
+    /// Posed characters, rebuilt every frame (plain vertices first, GPU-skinned next, GPU-tessellated tail after).
     pub dynamic_buffer: Option<wgpu::Buffer>,
     dynamic_buf_gen: u64,
+    /// Static rest-pose character geometry pool for `skin.wgsl` compute skinning.
+    skin_pool: Option<super::skin::GpuSkinPool>,
+    /// Per-frame animated bone transforms uploaded for `skin.wgsl`.
+    skin_bones_buffer: Option<wgpu::Buffer>,
+    skin_bones_buf_gen: u64,
+    /// Per-frame draw descriptors uploaded for `skin.wgsl`.
+    skin_draws_buffer: Option<wgpu::Buffer>,
+    skin_draws_buf_gen: u64,
+    /// Number of character triangles & draws to skin on the GPU this frame (`0` skips compute pass).
+    skin_tri_count: u32,
+    skin_draw_count: u32,
     /// Compact base triangles uploaded for GPU PN-Triangle character tessellation.
     tess_input_buffer: Option<wgpu::Buffer>,
     tess_buf_gen: u64,
@@ -4335,6 +4429,7 @@ pub struct LevelScene {
     scratch_posed: Vec<PosedDraw>,
     scratch_tess_tris: Vec<TessInputTri>,
     scratch_tess_draws: Vec<PosedDraw>,
+    scratch_skin: super::skin::GpuSkinBatch,
     scratch_cheap_rts: Vec<CharacterRuntime>,
     scratch_slosh: HashMap<usize, ([f32; 2], f32)>,
     scratch_vis: VisibleSectors,
@@ -5216,6 +5311,7 @@ impl LevelScene {
         let empty_water_cov = WaterCoverageMap::empty();
         let (init_water_mask_tex, init_water_mask_view) = empty_water_cov.upload(device, queue);
         let init_water_mask_gen = NEXT_WATER_MASK_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let skin_pool = data.characters.build_gpu_skin_pool(device, next_gpu_buf_gen());
         let mut scene = LevelScene {
             vertex_buffer,
             draws: Vec::new(),
@@ -5240,6 +5336,13 @@ impl LevelScene {
             water_surface_tris,
             dynamic_buffer: None,
             dynamic_buf_gen: 0,
+            skin_pool,
+            skin_bones_buffer: None,
+            skin_bones_buf_gen: 0,
+            skin_draws_buffer: None,
+            skin_draws_buf_gen: 0,
+            skin_tri_count: 0,
+            skin_draw_count: 0,
             tess_input_buffer: None,
             tess_buf_gen: 0,
             tess_tri_count: 0,
@@ -5292,6 +5395,7 @@ impl LevelScene {
             scratch_posed: Vec::new(),
             scratch_tess_tris: Vec::new(),
             scratch_tess_draws: Vec::new(),
+            scratch_skin: super::skin::GpuSkinBatch::default(),
             scratch_cheap_rts: Vec::new(),
             scratch_slosh: HashMap::new(),
             scratch_vis: VisibleSectors::default(),
@@ -5503,14 +5607,18 @@ impl LevelScene {
                     ),
                     // Foliage automatically receives lush warm-green backlit subsurface scattering.
                     (None, None, None, None, None, None, None, None, None, None, Some(_)) => ([0.0, 0.72, 0.0, 0.0], [0.0, 0.68, 0.96, 0.26], None),
-                    (None, None, None, None, None, None, None, None, None, None, None) => match (m.shell(), m.pbr_character()) {
-                        (Some(sh), _) if !sh.velvet => {
+                    (None, None, None, None, None, None, None, None, None, None, None) => match (m.shell(), m.pbr_character(), m.insect_wing()) {
+                        (Some(sh), _, _) if !sh.velvet => {
                             let is_stone_moss = p0.contains("road") || p0.contains("stone") || p0.contains("pave") || p0.contains("dalle");
                             let pom = if is_stone_moss { 0.034 } else { 0.014 };
                             ([pom, 0.35, 0.0, 0.0], [0.0, 0.68, 0.96, 0.28], None)
                         }
-                        (Some(_), _) => ([0.016, 0.0, 0.0, 0.0], [0.0; 4], None),
-                        (None, Some(pbr)) if self.modern => ([0.0; 4], [9.0, pbr.emissive_boost, pbr.normal_strength, 0.0], None),
+                        (Some(_), _, _) => ([0.016, 0.0, 0.0, 0.0], [0.0; 4], None),
+                        (None, Some(pbr), _) if self.modern => (m.pbr_sss(), [9.0, pbr.emissive_boost, pbr.normal_strength, 0.0], None),
+                        (None, None, Some(w)) if self.modern => {
+                            let has_pbr_tex1 = if m.layers.len() > 1 { 1.0 } else { 0.0 };
+                            ([w.opacity, w.vein_opacity, w.iridescence, has_pbr_tex1], [10.0, 0.0, w.normal_strength, 0.0], None)
+                        }
                         _ => ([0.0; 4], [0.0; 4], None),
                     },
                 };
@@ -5599,7 +5707,8 @@ impl LevelScene {
                     (m.animation.iter().map(|a| group(a.0)).collect(), ends.collect())
                 };
                 let skin_groups = m.skin_textures.iter().map(|&slot| group(slot)).collect();
-                GpuMaterial { bind_groups, frame_ends, skin_groups, active_skin: self.skins[i], blend }
+                let fur = if self.modern { m.fur() } else { None };
+                GpuMaterial { bind_groups, frame_ends, skin_groups, active_skin: self.skins[i], blend, fur }
             })
             .collect();
         if let Some(s) = &mut self.shadow {
@@ -6016,7 +6125,12 @@ impl LevelScene {
                 // invincibility blink (`YLT_RaymanModel` `macro@fix:0x1113bc`).
                 let invuln_blink = light.mode == 4;
                 let blink_visible = !invuln_blink || (world.clock.time_ms / 65) % 2 == 0;
-                let hide_in_fp = world.camera.mode == 1 && world.main_actor == Some(a);
+                let hide_in_fp = world.camera.mode == 1
+                    && (world.main_actor == Some(a)
+                        || (actor.model.as_deref() == Some("YAM_Poing")
+                            && world.main_actor.is_some_and(|m| {
+                                actor.position().distance_squared(world.actors[m].position()) < 2.6 * 2.6
+                            })));
                 let visible = actor.visible() && !hide_in_fp && blink_visible;
                 if !visible {
                     rt.set_hidden();
@@ -6356,6 +6470,7 @@ impl LevelScene {
         let mut posed = std::mem::take(&mut self.scratch_posed);
         let mut tess_tris = std::mem::take(&mut self.scratch_tess_tris);
         let mut tess_draws = std::mem::take(&mut self.scratch_tess_draws);
+        let mut skin_batch = std::mem::take(&mut self.scratch_skin);
         let mut cheap_rts = std::mem::take(&mut self.scratch_cheap_rts);
         let mut slosh_map = std::mem::take(&mut self.scratch_slosh);
         let mut vis_buf = std::mem::take(&mut self.scratch_vis);
@@ -6364,9 +6479,11 @@ impl LevelScene {
         posed.clear();
         tess_tris.clear();
         tess_draws.clear();
+        skin_batch.clear();
         cheap_rts.clear();
         slosh_map.clear();
         let mut tess_out_verts = 0u32;
+        let use_gpu_skin = self.skin_pool.is_some();
         // Step 2D spring-pendulum slosh physics only for visible nearby characters
         // when modern mode is active and the level actually contains liquid-glass materials.
         let has_liquid_glass = self.modern && self.has_liquid_glass;
@@ -6422,6 +6539,7 @@ impl LevelScene {
             visibility,
             cull_frustums,
             Some(&mut self.pose_cache),
+            use_gpu_skin.then_some(&mut skin_batch),
             &mut self.pose_scratch,
             &mut gpu_verts,
             &mut posed,
@@ -6436,6 +6554,11 @@ impl LevelScene {
         let t_fx0 = prof.then(std::time::Instant::now);
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
             let mut sprites = world.effects.sprites_with_options(self.modern);
+            if world.camera.mode == 1 {
+                // In first-person look mode, suppress close-range self-attached particles
+                // (e.g. powerup hand sparkles/flames right inside Rayman's head/hands volume).
+                sprites.retain(|s| s.position.distance_squared(eye) >= 1.35 * 1.35);
+            }
             for list in &world.cheap_lists {
                 if let Some(rt_idx) = self.actor_of.iter().position(|&o| o == Some(list.owner)) {
                     let owner_rt = &self.characters[rt_idx];
@@ -6486,6 +6609,7 @@ impl LevelScene {
                     visibility,
                     cull_frustums,
                     Some(&mut self.cheap_pose_cache),
+                    use_gpu_skin.then_some(&mut skin_batch),
                     &mut self.pose_scratch,
                     &mut gpu_verts,
                     &mut posed,
@@ -6563,8 +6687,10 @@ impl LevelScene {
         }
         let fx2_base_vert = gpu_verts.len() as u32;
         let fx2_base_draw = posed.len();
-        // Glistening water droplets dripping off Rayman after climbing out of water.
-        if self.modern && !self.rayman_in_water && self.rayman_wetness > 0.12 {
+        // Glistening water droplets dripping off Rayman after climbing out of water
+        // (hidden in first-person look mode so drops never pop across the camera lens).
+        let in_fp = self.world.as_ref().is_some_and(|w| w.camera.mode == 1);
+        if self.modern && !in_fp && !self.rayman_in_water && self.rayman_wetness > 0.12 {
             if let (Some(pos), Some(drop_mat)) = (player_now, self.data.water_droplet_material) {
                 super::effects::wet_drips(pos, self.rayman_wetness, self.elapsed, drop_mat, eye, right, up, &mut vertices, &mut posed);
             }
@@ -6659,9 +6785,12 @@ impl LevelScene {
         let t_up0 = prof.then(std::time::Instant::now);
         self.draws.truncate(self.static_draws);
         self.shadow = None;
+        self.skin_tri_count = 0;
+        self.skin_draw_count = 0;
         self.tess_tri_count = 0;
         let plain_verts = gpu_verts.len() as u32;
-        let total_verts = plain_verts + tess_out_verts;
+        let skin_out_verts = skin_batch.total_out_verts;
+        let total_verts = plain_verts + skin_out_verts + tess_out_verts;
         if total_verts > 0 {
             let total_bytes = (total_verts as u64) * std::mem::size_of::<GpuVertex>() as u64;
             if self.dynamic_buffer.as_ref().is_none_or(|b| b.size() < total_bytes) {
@@ -6676,12 +6805,49 @@ impl LevelScene {
             if !gpu_verts.is_empty() {
                 queue.write_buffer(self.dynamic_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&gpu_verts));
             }
+            if skin_batch.total_tris > 0 && !skin_batch.draws.is_empty() {
+                if plain_verts > 0 {
+                    for d in &mut skin_batch.draws {
+                        d.range[2] += plain_verts;
+                    }
+                }
+                for mut d in skin_batch.posed_draws.drain(..) {
+                    d.vertices = (d.vertices.start + plain_verts)..(d.vertices.end + plain_verts);
+                    posed.push(d);
+                }
+                let bones_bytes: &[u8] = bytemuck::cast_slice(&skin_batch.bones);
+                if self.skin_bones_buffer.as_ref().is_none_or(|b| b.size() < bones_bytes.len() as u64) {
+                    self.skin_bones_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("character skin bones"),
+                        size: (bones_bytes.len() as u64 * 3 / 2).max(256).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                    self.skin_bones_buf_gen = next_gpu_buf_gen();
+                }
+                queue.write_buffer(self.skin_bones_buffer.as_ref().unwrap(), 0, bones_bytes);
+
+                let draws_bytes: &[u8] = bytemuck::cast_slice(&skin_batch.draws);
+                if self.skin_draws_buffer.as_ref().is_none_or(|b| b.size() < draws_bytes.len() as u64) {
+                    self.skin_draws_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("character skin draws"),
+                        size: (draws_bytes.len() as u64 * 3 / 2).max(256).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+                    self.skin_draws_buf_gen = next_gpu_buf_gen();
+                }
+                queue.write_buffer(self.skin_draws_buffer.as_ref().unwrap(), 0, draws_bytes);
+                self.skin_tri_count = skin_batch.total_tris;
+                self.skin_draw_count = skin_batch.draws.len() as u32;
+            }
             if !tess_tris.is_empty() {
+                let tess_base = plain_verts + skin_out_verts;
                 for tri in &mut tess_tris {
-                    tri.meta[0] += plain_verts;
+                    tri.meta[0] += tess_base;
                 }
                 for mut d in tess_draws.drain(..) {
-                    d.vertices = (d.vertices.start + plain_verts)..(d.vertices.end + plain_verts);
+                    d.vertices = (d.vertices.start + tess_base)..(d.vertices.end + tess_base);
                     posed.push(d);
                 }
                 let tess_bytes: &[u8] = bytemuck::cast_slice(&tess_tris);
@@ -6756,6 +6922,7 @@ impl LevelScene {
         self.scratch_posed = posed;
         self.scratch_tess_tris = tess_tris;
         self.scratch_tess_draws = tess_draws;
+        self.scratch_skin = skin_batch;
         self.scratch_cheap_rts = cheap_rts;
         self.scratch_slosh = slosh_map;
         self.scratch_vis = vis_buf;
@@ -6878,10 +7045,13 @@ impl LevelScene {
         let geo = self.vertex_buffer.size()
             + self.shell_buffer.as_ref().map_or(0, |b| b.size())
             + self.scatter_buffer.as_ref().map_or(0, |b| b.size())
+            + self.skin_pool.as_ref().map_or(0, |p| p.vram_bytes())
             + (self.uniforms.len() as u64) * std::mem::size_of::<MaterialUniform>() as u64;
         let tex: u64 = self.data.textures.iter().map(|t| t.data.gpu_bytes()).sum::<u64>()
             + self.water_coverage.vram_bytes();
         let dyn_bufs = self.dynamic_buffer.as_ref().map_or(0, |b| b.size())
+            + self.skin_bones_buffer.as_ref().map_or(0, |b| b.size())
+            + self.skin_draws_buffer.as_ref().map_or(0, |b| b.size())
             + self.tess_input_buffer.as_ref().map_or(0, |b| b.size());
         (geo, tex, dyn_bufs)
     }
@@ -7308,6 +7478,36 @@ impl LevelScene {
 
     pub fn missing(&self) -> &[String] {
         &self.data.missing
+    }
+
+    /// Buffers and generation keys for the GPU compute character skinning pass (`skin.wgsl`).
+    #[allow(clippy::type_complexity)]
+    pub fn skin_buffers(
+        &self,
+    ) -> Option<(
+        &wgpu::Buffer,
+        &wgpu::Buffer,
+        &wgpu::Buffer,
+        &wgpu::Buffer,
+        &wgpu::Buffer,
+        u32,
+        u32,
+        (u64, u64, u64, u64),
+    )> {
+        if self.skin_tri_count == 0 || self.skin_draw_count == 0 {
+            return None;
+        }
+        let pool = self.skin_pool.as_ref()?;
+        Some((
+            &pool.rest_verts,
+            &pool.rest_corners,
+            self.skin_bones_buffer.as_ref()?,
+            self.skin_draws_buffer.as_ref()?,
+            self.dynamic_buffer.as_ref()?,
+            self.skin_tri_count,
+            self.skin_draw_count,
+            (pool.gen, self.skin_bones_buf_gen, self.skin_draws_buf_gen, self.dynamic_buf_gen),
+        ))
     }
 
     /// Buffers and generation keys for the GPU PN-Triangle character tessellation pass.
@@ -8141,7 +8341,7 @@ pub(crate) fn is_arcane_dissolve_tex(path: &str) -> bool {
 }
 
 pub(crate) fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
-    if modern && m.cobweb().is_some() {
+    if modern && (m.cobweb().is_some() || m.insect_wing().is_some()) {
         return Blend::Alpha;
     }
     if modern && is_arcane_dissolve_tex(&textures[m.layers[0].texture].path) {
@@ -9093,6 +9293,7 @@ mod tests {
             has_vis.then_some((&data.environment, &vis)),
             None,
             None,
+            None,
             &mut scratch,
             &mut verts,
             &mut draws,
@@ -9115,7 +9316,7 @@ mod tests {
                 if tex.contains("masterportic") {
                     mastercag_casts = true;
                 }
-                if tex.contains("cagsniper") {
+                if tex.contains("cagsniper") || tex.contains("hoodmonger") {
                     sniper_casters += 1;
                 }
                 for &x in &[d.lo.x, d.hi.x] {
@@ -10434,6 +10635,140 @@ mod tests {
             shaft_clusters >= 3,
             "menu_00 secret spiral shaft (node 74) must emit stacked volumetric stardust columns (got {shaft_clusters})"
         );
+    }
+
+    #[test]
+    fn gpu_first_person_view_has_no_stray_flames_near_camera() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let instance = crate::gpu::create_instance();
+        let Ok(adapter) = crate::gpu::request_adapter(&instance, None) else { return };
+        let optional_hdr = crate::gpu::select_hdr_feature(&adapter);
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("fp_verify_gpu_test"),
+            required_features: optional_hdr,
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            experimental_features: Default::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: Default::default(),
+        })) else {
+            return;
+        };
+        let preview_dir = std::env::var_os("WAVE3_PREVIEW_DIR").map(std::path::PathBuf::from);
+        let size = if preview_dir.is_some() { (1280, 720) } else { (320, 240) };
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fp_verify_target"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let mut renderer = super::super::Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+
+        let level = r3_data::level::Level::load(&dir, "wood_10").expect("load wood_10");
+        let geo = StaticGeometry::read(&level).expect("wood_10 geo");
+        let modern = ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup {
+                source: None,
+                images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+            }
+        };
+        let chars = r3_data::level::character::Characters::read(&level).expect("wood_10 chars");
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).expect("wood_10 ai"));
+        let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).expect("wood_10 sectors");
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+        data.characters = super::super::characters::CharacterSceneData::build(&level, chars.clone(), &mut data, &modern, &mut lookup);
+        data.environment = crate::render::environment::Environment::new(&sectors);
+        data.world = Some(r3_sim::World::new(&level, ai, &chars));
+        let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+        scene.set_modern(&device, &queue, &mut renderer, true);
+        scene.set_updated_models(&device, &queue, &mut renderer, true);
+        renderer.cancel_era_transition();
+
+        // Advance past arrival into normal playable ground state, then enter first-person look mode.
+        let mut cam = FlyCamera::new(Vec3::ZERO, 0.0, 0.0);
+        for _ in 0..90 {
+            scene.update_characters(&device, &queue, 1.0 / 60.0, &cam, false);
+        }
+        let (pos, facing, _) = scene.player().expect("wood_10 main actor");
+        let fwd = Vec3::new(facing.x, facing.y, 0.0).normalize_or(Vec3::X);
+        let eye = pos + Vec3::Z * 1.85 + fwd * 0.25;
+        cam = FlyCamera::new(eye, fwd.y.atan2(fwd.x), 0.0);
+        for _ in 0..45 {
+            if let Some(world) = scene.world_mut() {
+                world.set_first_person_look(Some((eye, fwd, 1.0)));
+            }
+            scene.update_characters(&device, &queue, 1.0 / 60.0, &cam, false);
+        }
+
+        // Verify zero volumetric flames sit near Rayman's first-person eye!
+        let mut vis_flames = Vec::new();
+        scene.visible_flames_into(eye, None, None, &mut vis_flames);
+        let near_flames: Vec<_> = vis_flames.iter().filter(|f| f.center.distance(eye) < 4.0).collect();
+        assert!(
+            near_flames.is_empty(),
+            "first-person view must not spawn flames near the camera eye: {near_flames:?}"
+        );
+
+        let mut u = super::super::CameraUniform {
+            view_proj: cam.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+            eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+            time: [1.5, 1.0, 0.0, 0.0],
+            fog_color: [0.0; 4],
+            fog: [0.0; 4],
+            background: [0.55, 0.72, 0.90, 1.0],
+            clip: [0.0; 4],
+            wind: super::super::wind::WindUniform::CALM,
+            water_boxes: [[0.0; 4]; 4],
+            water_zs: [-1.0e9; 4],
+            water_mask_rect: [0.0; 4],
+        };
+        u.set_fog(scene.fog_at(cam.position));
+        let wi = super::super::water::WaterInput { focus: cam.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+        let mut enc = device.create_command_encoder(&Default::default());
+        let pre = renderer.draw(
+            &device,
+            &queue,
+            &mut enc,
+            &view,
+            size,
+            &scene,
+            &u,
+            &wi,
+            super::super::post::PostOverrides::default(),
+        );
+        queue.submit(pre.into_iter().chain([enc.finish()]));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        if let Some(dir_out) = preview_dir.as_deref() {
+            let _ = std::fs::create_dir_all(dir_out);
+            crate::capture::save_png(&device, &queue, &tex, &dir_out.join("fp_wood10.png")).expect("save fp_wood10");
+        }
     }
 }
 

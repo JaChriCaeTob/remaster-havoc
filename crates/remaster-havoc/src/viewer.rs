@@ -284,6 +284,9 @@ pub struct LevelView {
     pending_quicksave_orbit: Option<(f32, f32, f32)>,
     /// Set after an in-place `F9` quickload so `update()` re-syncs GPU movers & materials.
     needs_quicksave_scene_sync: bool,
+    /// Set on the exact frame first-person look mode toggles so Rayman's visibility
+    /// resynchronizes before `renderer.draw(...)` (eliminating 1-frame hair/head clipping).
+    needs_fp_scene_sync: bool,
     /// Latest quicksave metadata written this session so `App::saves` stays in sync.
     quicksave_sync: Option<crate::save::QuicksaveMeta>,
     /// Active fullscreen Bink (`.bik`) video cutscene (Doctor interludes, world FMVs).
@@ -293,6 +296,7 @@ pub struct LevelView {
     sk8_skip_focus: usize,
     /// Dev Model Showcase Playground inspector state.
     dev_selected_bay: usize,
+    dev_locked_cam_pos: Option<Vec3>,
     dev_turntable: bool,
     dev_turntable_angle: f32,
     dev_show_labels: bool,
@@ -396,11 +400,13 @@ impl LevelView {
             pending_quicksave: None,
             pending_quicksave_orbit: None,
             needs_quicksave_scene_sync: false,
+            needs_fp_scene_sync: false,
             quicksave_sync: None,
             active_video: None,
             sk8_skip_prompt: false,
             sk8_skip_focus: 0,
             dev_selected_bay: 0,
+            dev_locked_cam_pos: None,
             dev_turntable: false,
             dev_turntable_angle: 0.0,
             dev_show_labels: true,
@@ -529,11 +535,27 @@ impl LevelView {
         if !qs.meta.level.eq_ignore_ascii_case(&self.name) || !matches!(self.state, State::Ready(_)) {
             return Some(ViewAction::LoadQuicksave);
         }
+        let prev_session = self.session;
         let restore_res = match &mut self.state {
             State::Ready(scene) => match scene.world_mut() {
                 Some(world) => {
+                    let pre_save = world.save_state().clone();
                     let r = world.restore_quicksave_bytes(&qs.world_bytes);
                     if r.is_ok() {
+                        // Never regress collectibles/unlocks/scores on quickload (including
+                        // pre-update v1 quicksaves that lacked `stage_progress`!): merge both
+                        // the persistent on-disk slot and live session progress back in.
+                        if let Some(slot) = qs.meta.slot.filter(|&s| s < crate::save::SLOT_COUNT) {
+                            if prev_session.campaign_slot() == Some(slot) {
+                                world.game_flow.save.merge_persistent_progress(&pre_save);
+                            }
+                            if let Some(disk_save) = crate::save::read_slot_state(slot) {
+                                world.game_flow.save.merge_persistent_progress(&disk_save);
+                            }
+                            if crate::save::write_slot_state_merged(slot, &mut world.game_flow.save) {
+                                self.saved_sync = Some((slot, world.game_flow.save.clone()));
+                            }
+                        }
                         world.cheats = self.cheats;
                         scene.reset_generated_characters();
                     }
@@ -1089,7 +1111,7 @@ impl LevelView {
                         let is_revisit = world.game_flow.revisit_env != 0;
                         world.sync_live_progress_to_save();
                         world.game_flow.save.record_stage_entered(&self.name, is_revisit);
-                        if crate::save::write_slot_state(slot, &world.game_flow.save) {
+                        if crate::save::write_slot_state_merged(slot, &mut world.game_flow.save) {
                             self.last_saved = Some(Instant::now());
                             self.saved_sync = Some((slot, world.game_flow.save.clone()));
                         }
@@ -1256,6 +1278,16 @@ impl LevelView {
                         if let Some(world) = scene.world_mut() {
                             match world.restore_quicksave_bytes(&qs.world_bytes) {
                                 Ok(()) => {
+                                    // Preserve all persistent collectibles/unlocks from disk across
+                                    // quickloads & pre-update quicksaves.
+                                    if let Some(slot) = qs.meta.slot.filter(|&s| s < crate::save::SLOT_COUNT) {
+                                        if let Some(disk_save) = crate::save::read_slot_state(slot) {
+                                            world.game_flow.save.merge_persistent_progress(&disk_save);
+                                        }
+                                        if crate::save::write_slot_state_merged(slot, &mut world.game_flow.save) {
+                                            self.saved_sync = Some((slot, world.game_flow.save.clone()));
+                                        }
+                                    }
                                     world.cheats = self.cheats;
                                     world.set_language(self.language.fix_name());
                                     scene.sync_after_quicksave(queue);
@@ -1313,15 +1345,19 @@ impl LevelView {
         }
     }
 
-    /// Flushes any pending in-place quicksave GPU sync (`F9`) immediately
-    /// before `renderer.draw(...)` so the restored frame renders with zero
-    /// 1-frame flash of pre-load poses or SPO positions.
+    /// Flushes any pending in-place quicksave GPU sync (`F9`) or first-person
+    /// entry/exit visibility toggle immediately before `renderer.draw(...)` so
+    /// the frame renders with zero 1-frame flash of pre-load poses or Rayman's head.
     pub fn sync_quicksave_if_needed(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if !std::mem::take(&mut self.needs_quicksave_scene_sync) {
+        let qs_sync = std::mem::take(&mut self.needs_quicksave_scene_sync);
+        let fp_sync = std::mem::take(&mut self.needs_fp_scene_sync);
+        if !qs_sync && !fp_sync {
             return;
         }
         let State::Ready(scene) = &mut self.state else { return };
-        scene.sync_after_quicksave(queue);
+        if qs_sync {
+            scene.sync_after_quicksave(queue);
+        }
         scene.update_characters(device, queue, 0.0, &self.camera, false);
     }
 
@@ -1663,7 +1699,7 @@ impl LevelView {
         self.camera.fly(input, dt, fast || pad.shoot);
         if let State::Ready(scene) = &mut self.state {
             let splash = std::mem::take(&mut self.splash) || splash_key;
-            if let Some(hit) = self.water.update(scene, self.camera.position, self.camera.forward(), dt, splash, self.ambient_ripples, false) {
+            if let Some(hit) = self.water.update(scene, self.camera.position, self.camera.forward(), dt, splash, self.ambient_ripples, None) {
                 scene.trigger_water_splash(hit, Vec3::ZERO, Vec3::Z, 1.15, false);
             }
         }
@@ -1872,13 +1908,26 @@ impl LevelView {
             jump_to = Some((self.dev_selected_bay + 1) % items.len());
         }
 
-        // Automatically track whichever pedestal the camera is currently closest to
-        if jump_to.is_none() {
-            let cam_x = self.camera.position.x;
+        // Automatically track whichever pedestal the user flies to — but stay locked on the
+        // explicitly jumped bay until the camera actually moves, so tall models whose angled
+        // `inspect_eye.x` sits closer to the previous bay (e.g. Teensie Cage after Plum Barrel)
+        // never snap the selection backwards and jam `[` / `]` cycling!
+        let cam_moved = self
+            .dev_locked_cam_pos
+            .map_or(true, |p| self.camera.position.distance_squared(p) > 0.04);
+        if jump_to.is_none() && cam_moved {
+            self.dev_locked_cam_pos = None;
+            let fwd = self.camera.forward();
+            let probe_x = if fwd.y.abs() > 0.15 {
+                let t = ((0.0 - self.camera.position.y) / fwd.y).clamp(0.0, 48.0);
+                self.camera.position.x + fwd.x * t
+            } else {
+                self.camera.position.x
+            };
             if let Some((idx, _)) = items
                 .iter()
                 .enumerate()
-                .min_by(|(_, a), (_, b)| (a.pad_center.x - cam_x).abs().total_cmp(&(b.pad_center.x - cam_x).abs()))
+                .min_by(|(_, a), (_, b)| (a.pad_center.x - probe_x).abs().total_cmp(&(b.pad_center.x - probe_x).abs()))
             {
                 self.dev_selected_bay = idx;
             }
@@ -1890,10 +1939,10 @@ impl LevelView {
             let vp = self.camera.view_proj(aspect);
             for (idx, item) in items.iter().enumerate() {
                 let d2 = self.camera.position.distance_squared(item.focus);
-                if d2 > 28.0 * 28.0 {
+                if d2 > 68.0 * 68.0 {
                     continue;
                 }
-                let world_pt = Vec3::new(item.pad_center.x, 0.0, (item.top_z + 0.32).max(1.25));
+                let world_pt = Vec3::new(item.pad_center.x, item.pad_center.y, (item.top_z + 0.32).max(1.25));
                 let clip = vp * world_pt.extend(1.0);
                 if clip.w <= 0.1 {
                     continue;
@@ -2005,7 +2054,12 @@ impl LevelView {
                             jump_to = Some((active_idx + 1) % items.len());
                         }
                         ui.separator();
-                        for cat in [ShowcaseCategory::Upgraded, ShowcaseCategory::Props, ShowcaseCategory::Characters] {
+                        for cat in [
+                            ShowcaseCategory::Upgraded,
+                            ShowcaseCategory::Props,
+                            ShowcaseCategory::Characters,
+                            ShowcaseCategory::Bosses,
+                        ] {
                             if let Some(first_idx) = items.iter().position(|x| x.category == cat) {
                                 let active_cat = item.category == cat;
                                 let btn = egui::Button::new(
@@ -2084,6 +2138,7 @@ impl LevelView {
             let tgt = &items[idx];
             let dir = (tgt.focus - tgt.inspect_eye).normalize_or(Vec3::Y);
             self.camera = FlyCamera::new(tgt.inspect_eye, dir.y.atan2(dir.x), dir.z.clamp(-0.99, 0.99).asin());
+            self.dev_locked_cam_pos = Some(tgt.inspect_eye);
         }
         settings_changed
     }
@@ -2249,6 +2304,9 @@ impl LevelView {
             let cam_fwd = Vec3::new(self.camera.yaw.cos(), self.camera.yaw.sin(), 0.0);
             world.orient_player_to(cam_fwd, dt);
         }
+        if now_fp != was_fp {
+            self.needs_fp_scene_sync = true;
+        }
         if now_fp {
             world.set_first_person_look(Some((self.camera.position, self.camera.forward(), fp_zoom)));
         } else if was_fp || world.camera.fp_view.is_some() {
@@ -2386,10 +2444,23 @@ impl LevelView {
             }
         }
         self.last_play_pos = Some((position, self.camera.position));
-        // Rayman wading leaves a wake; hovering with helicopter hair ripples water within fixed height
+        // Rayman footsteps in shallow & deep water, landings, wading wakes, and helicopter downdrafts
         let splash = std::mem::take(&mut self.splash);
         let helicoptering = scene.world().is_some_and(|w| w.is_player_helicoptering());
-        if let Some(hit) = self.water.update(scene, position + Vec3::Z * 0.4, self.camera.forward(), dt, splash, self.ambient_ripples, helicoptering) {
+        let grounded = scene.world().is_some_and(|w| {
+            w.main_actor.is_some_and(|a| {
+                let m = &w.actors[a].motion;
+                m.on_ground || m.report.ground.is_some() || m.report.water.is_some()
+            })
+        });
+        let player_water = crate::water_activity::PlayerWaterState {
+            feet: position,
+            facing,
+            velocity: speed,
+            grounded,
+            helicoptering,
+        };
+        if let Some(hit) = self.water.update(scene, self.camera.position, self.camera.forward(), dt, splash, self.ambient_ripples, Some(player_water)) {
             scene.trigger_water_splash(hit, Vec3::ZERO, Vec3::Z, 1.15, false);
         }
         if let Some(wind) = &mut self.wind {
@@ -3097,7 +3168,7 @@ impl LevelView {
                             let is_revisit = world.game_flow.revisit_env != 0;
                             world.sync_live_progress_to_save();
                             world.game_flow.save.record_stage_entered(&self.name, is_revisit);
-                            if crate::save::write_slot_state(slot, &world.game_flow.save) {
+                            if crate::save::write_slot_state_merged(slot, &mut world.game_flow.save) {
                                 self.last_saved = Some(Instant::now());
                                 self.saved_sync = Some((slot, world.game_flow.save.clone()));
                                 self.pause_note = Some((format!("Saved to Slot {}!", slot + 1), Instant::now()));
@@ -3127,11 +3198,16 @@ impl LevelView {
                 });
             }
             Some(PauseItem::Restart) => {
-                let save = self
-                    .scene()
-                    .and_then(|s| s.world())
-                    .map(|w| w.save_state().clone())
-                    .unwrap_or_default();
+                let save = if let State::Ready(scene) = &mut self.state {
+                    if let Some(world) = scene.world_mut() {
+                        world.sync_live_progress_to_save();
+                        world.save_state().clone()
+                    } else {
+                        SaveState::default()
+                    }
+                } else {
+                    SaveState::default()
+                };
                 action = Some(ViewAction::ChangeLevel {
                     name: self.name.clone(),
                     play: true,

@@ -1,194 +1,192 @@
 # Rayman 3: Remaster Havoc — Hoodlum Factory Roundflask Crate (`factory/box.gf`)
-# Clean timber joinery (prouder vertical corner posts + recessed horizontal rails +
-# 8 forged dark-iron corner reinforcement brackets) + smooth worn organic lumber boards
-# + 44 smaller, densely packed 3D plum-juice flasks (ZERO black interior wall!)
+# Performance-baked lean silhouette (~4,800–5,600 tris, down 4× from 20k, 1 draw call!):
+#   - Crude, wonky, hand-nailed Hoodlum carpentry: ZERO ruler-straight boards or CNC cuts!
+#     Every timber post, rail & slat uses lean `subdivs=2` chamfered planks with genuine
+#     handmade bow, twist, taper, crooked tilt, and surface irregularity; ALL wood knots,
+#     splinters, cracks, edge chips & hammered nails are baked into the 1024x1024 normal map!
+#   - 8 hand-beaten uneven forged dark-iron 3-way corner brackets hiding all timber joints
+#     (bolts, scratches & rust baked cleanly into the normal map!).
+#   - 28 lean smooth-normal 3D wicker-wrapped plum-juice flasks (`8×10` revolve) densely
+#     filling every visible window & top brim (dropping buried invisible core flasks!).
 
-smooth(35)
+smooth(38)
 
-# Smoothly chamfered rough-hewn timber board along Z (`-h/2 .. +h/2`), width `w` on X, thickness `th` on Y.
-# Uses gentle organic bow, twist, subtle taper, and smooth multi-octave surface waviness (no sharp cube cuts!).
-def rough_board(w, th, h, ch, bend_a, twist_a, tap, sd) = extrude2d([(-w/2 + ch, -th/2), (w/2 - ch, -th/2), (w/2, -th/2 + ch), (w/2, th/2 - ch), (w/2 - ch, th/2), (-w/2 + ch, th/2), (-w/2, th/2 - ch), (-w/2, -th/2 + ch)], -h/2, h/2) | deform("taper", axis=z, factor=tap, subdivs=2) | deform("twist", axis=z, angle=twist_a, subdivs=2) | deform("bend", axis=z, angle=bend_a, subdivs=3) | deform("noise", amount=ch * 0.42, scale=1.9, octaves=3, seed=sd)
-
-# Soft organic worn edge scoop (shallow elongated ellipsoid grazing an edge — smooth worn wood, NOT a sharp CAD cube bite!)
-def soft_dent(cx, cy, cz, rx, ry, rz) = sphere(1.0, segs=10) | scale(rx, ry, rz) | move(cx, cy, cz)
+# Ultra-lean chamfered rough-hewn Hoodlum timber plank (NO high-poly boolean sphere cuts!)
+def rough_board(w, th, h, ch, bend_a, twist_a, tap, sd) = extrude2d([(-w/2 + ch, -th/2), (w/2 - ch, -th/2), (w/2, -th/2 + ch), (w/2, th/2 - ch), (w/2 - ch, th/2), (-w/2 + ch, th/2), (-w/2, th/2 - ch), (-w/2, -th/2 + ch)], -h/2, h/2) | deform("taper", axis=z, factor=tap, subdivs=1) | deform("twist", axis=z, angle=twist_a, subdivs=1) | deform("bend", axis=z, angle=bend_a, subdivs=1) | deform("noise", amount=ch * 0.58, scale=1.7, octaves=2, seed=sd)
 
 # -----------------------------------------------------------------------------
-# 1. Clean Structural Timber Frame (`crate_frame`)
-#    4 proud chunky vertical corner posts (0.256 x 0.256) run full height (-1..+1);
-#    8 slightly slimmer horizontal rails (0.214 x 0.214, length 1.60) run cleanly INTO
-#    the vertical posts — ZERO overlapping/interpenetrating wooden corner miters!
+# 1. Wonky Hand-Hewn Timber Frame (`crate_frame`)
+#    4 proud chunky vertical posts + 8 slimmer mortised rails with rustic bow/twist!
 # -----------------------------------------------------------------------------
-_post_fl = rough_board(0.256, 0.256, 1.98, 0.024,  0.9,  1.2, -0.025, 11) | cut(soft_dent(-0.155, -0.155,  0.24, 0.070, 0.070, 0.19)) | move(-0.870, -0.870, 0.0)
-_post_fr = rough_board(0.254, 0.256, 1.98, 0.024, -1.0, -1.1,  0.025, 17) | cut(soft_dent( 0.155, -0.155, -0.22, 0.068, 0.068, 0.18)) | move( 0.870, -0.870, 0.0)
-_post_br = rough_board(0.256, 0.254, 1.98, 0.024,  0.9,  1.3, -0.020, 23) | cut(soft_dent( 0.155,  0.155,  0.32, 0.068, 0.068, 0.17)) | move( 0.870,  0.870, 0.0)
-_post_bl = rough_board(0.254, 0.256, 1.98, 0.024, -0.9, -1.2,  0.020, 29) | cut(soft_dent(-0.155,  0.155, -0.28, 0.068, 0.068, 0.18)) | move(-0.870,  0.870, 0.0)
+_post_fl = rough_board(0.258, 0.254, 1.98, 0.028,  2.2,  2.4, -0.045, 11) | move(-0.870, -0.870, 0.0)
+_post_fr = rough_board(0.252, 0.258, 1.98, 0.028, -2.5, -2.2,  0.040, 17) | move( 0.870, -0.870, 0.0)
+_post_br = rough_board(0.258, 0.252, 1.98, 0.028,  2.0,  2.6, -0.035, 23) | move( 0.870,  0.870, 0.0)
+_post_bl = rough_board(0.254, 0.258, 1.98, 0.028, -2.3, -2.4,  0.040, 29) | move(-0.870,  0.870, 0.0)
 
-# Horizontal top & bottom rails (slimmer 0.212 cross-section, cleanly mortised into the corner posts!)
-_rail_tf = rough_board(0.212, 0.212, 1.60, 0.020,  1.0,  1.2, -0.025, 31) | rot(0, 90, 0) | cut(soft_dent(-0.18, -0.140,  0.135, 0.19, 0.065, 0.065)) | move(0.0, -0.872,  0.872)
-_rail_bf = rough_board(0.212, 0.212, 1.60, 0.020, -0.9, -1.1,  0.025, 37) | rot(0, 90, 0) | move(0.0, -0.872, -0.872)
-_rail_tb = rough_board(0.212, 0.212, 1.60, 0.020, -1.0,  1.1,  0.020, 41) | rot(0, 90, 0) | move(0.0,  0.872,  0.872)
-_rail_bb = rough_board(0.212, 0.212, 1.60, 0.020,  0.9, -1.2, -0.020, 43) | rot(0, 90, 0) | move(0.0,  0.872, -0.872)
+_rail_tf = rough_board(0.214, 0.210, 1.56, 0.024,  2.4,  2.2, -0.045, 31) | rot(0, 90, 0) | move(0.0, -0.872,  0.872)
+_rail_bf = rough_board(0.210, 0.214, 1.56, 0.024, -2.0, -2.0,  0.040, 37) | rot(0, 90, 0) | move(0.0, -0.872, -0.872)
+_rail_tb = rough_board(0.214, 0.212, 1.56, 0.024, -2.2,  2.3,  0.035, 41) | rot(0, 90, 0) | move(0.0,  0.872,  0.872)
+_rail_bb = rough_board(0.210, 0.214, 1.56, 0.024,  2.1, -2.2, -0.040, 43) | rot(0, 90, 0) | move(0.0,  0.872, -0.872)
 
-_rail_tr = rough_board(0.212, 0.212, 1.60, 0.020,  1.0, -1.2, -0.020, 47) | rot(90, 0, 0) | cut(soft_dent( 0.140,  0.22,  0.135, 0.065, 0.19, 0.065)) | move( 0.872, 0.0,  0.872)
-_rail_br = rough_board(0.212, 0.212, 1.60, 0.020, -0.9,  1.1,  0.025, 53) | rot(90, 0, 0) | move( 0.872, 0.0, -0.872)
-_rail_tl = rough_board(0.212, 0.212, 1.60, 0.020, -1.0,  1.3,  0.020, 59) | rot(90, 0, 0) | move(-0.872, 0.0,  0.872)
-_rail_bl = rough_board(0.212, 0.212, 1.60, 0.020,  0.9, -1.1, -0.025, 61) | rot(90, 0, 0) | move(-0.872, 0.0, -0.872)
+_rail_tr = rough_board(0.204, 0.208, 1.56, 0.024,  2.3, -2.4, -0.040, 47) | rot(90, 0, 0) | move( 0.872, 0.0,  0.872)
+_rail_br = rough_board(0.208, 0.204, 1.56, 0.024, -2.1,  2.2,  0.045, 53) | rot(90, 0, 0) | move( 0.872, 0.0, -0.872)
+_rail_tl = rough_board(0.204, 0.208, 1.56, 0.024, -2.4,  2.5,  0.035, 59) | rot(90, 0, 0) | move(-0.872, 0.0,  0.872)
+_rail_bl = rough_board(0.208, 0.204, 1.56, 0.024,  2.2, -2.1, -0.040, 61) | rot(90, 0, 0) | move(-0.872, 0.0, -0.872)
 
 crate_frame = union([
     _post_fl, _post_fr, _post_br, _post_bl,
     _rail_tf, _rail_bf, _rail_tb, _rail_bb,
     _rail_tr, _rail_br, _rail_tl, _rail_bl
 ])
-  | mat("mat_crate_frame", color=(0.56, 0.34, 0.17), metallic=0.04, roughness=0.82)
+  | mat("mat_crate_frame", color=(0.45, 0.30, 0.17), metallic=0.04, roughness=0.86)
   | group("factory_crate")
 
 # -----------------------------------------------------------------------------
-# 2. 8 Forged Dark-Iron 3-Way Corner Reinforcement Brackets (`crate_brackets`)
-#    Chunky chamfered iron corner caps + 3-axis bolted reinforcement straps hugging
-#    every outer crate corner — hides all timber joints & adds industrial Hoodlum weight!
+# 2. 8 Hand-Beaten Beveled Forged Dark-Iron Corner Brackets (`crate_brackets`)
+#    Real physical 45° forged bevels along EVERY outer edge of the corner cap
+#    AND all 3 strap arms (including beveled strap tips!) + subtle hammered noise.
+#    Arm cross-sections staggered (`0.288 / 0.278 / 0.274`) & nested cleanly
+#    inside `_b_cap`'s flat faces for 100% exact CSG (`WT=ok NM=0 B=0`)!
 # -----------------------------------------------------------------------------
-# Single canonical corner bracket at (-1, -1, -1) spanning [-1.022 .. -0.68]:
-# Solid chamfered corner cube cap + 3 extended strap arms hugging X, Y, Z beams!
-_b_cap  = box(0.32, 0.32, 0.32) | move(-0.865, -0.865, -0.865)
-_b_armx = box(0.46, 0.275, 0.275) | move(-0.790, -0.880, -0.880)
-_b_army = box(0.275, 0.46, 0.275) | move(-0.880, -0.790, -0.880)
-_b_armz = box(0.275, 0.275, 0.46) | move(-0.880, -0.880, -0.790)
-# Hollow out the interior cavity so it wraps cleanly around the outer timber corner like a real iron bracket!
-_b_hollow = box(0.70, 0.70, 0.70) | move(-0.415, -0.415, -0.415)
-# Bevel the very outer sharp corner point slightly for rugged forged-iron silhouette!
-_b_chamfer = box(0.30, 0.30, 0.30) | rot(35, 45, 0) | move(-1.145, -1.145, -1.145)
-_br_blf = union([_b_cap, _b_armx, _b_army, _b_armz]) | cut(_b_hollow) | cut(_b_chamfer)
+def _br_oct(hx, hy, c, z) = (z, [
+    (-hx + c, -hy), ( hx - c, -hy),
+    ( hx, -hy + c), ( hx,  hy - c),
+    ( hx - c,  hy), (-hx + c,  hy),
+    (-hx,  hy - c), (-hx, -hy + c)
+])
 
-_br_bot = union([_br_blf, _br_blf | rot(0, 0, 90), _br_blf | rot(0, 0, 180), _br_blf | rot(0, 0, 270)])
-_br_top = _br_bot | rot(180, 0, 0)
+def _br_cap_loft(sx, sy, sz, ch) = loft([
+    _br_oct(sx/2 - ch, sy/2 - ch, ch * 0.55, -sz/2),
+    _br_oct(sx/2,      sy/2,      ch,        -sz/2 + ch),
+    _br_oct(sx/2,      sy/2,      ch,         sz/2 - ch),
+    _br_oct(sx/2 - ch, sy/2 - ch, ch * 0.55,  sz/2)
+])
+
+def _br_arm_loft(sx, sy, sz, ch, tb) = loft([
+    _br_oct(sx/2,      sy/2,      ch,        -sz/2),
+    _br_oct(sx/2,      sy/2,      ch,         sz/2 - tb),
+    _br_oct(sx/2 - tb, sy/2 - tb, ch * 0.72,  sz/2)
+])
+
+_b_cap  = _br_cap_loft(0.336, 0.336, 0.336, 0.022) | move(-0.869, -0.869, -0.869)
+_b_armx = _br_arm_loft(0.276, 0.278, 0.184, 0.024, 0.018) | rot(0, 90, 0)  | move(-0.648, -0.872, -0.872)
+_b_army = _br_arm_loft(0.274, 0.272, 0.184, 0.024, 0.018) | rot(-90, 0, 0) | move(-0.872, -0.648, -0.872)
+_b_armz = _br_arm_loft(0.288, 0.286, 0.184, 0.024, 0.010)                  | move(-0.870, -0.870, -0.648)
+_br_raw = union([_b_cap, _b_armx, _b_army, _b_armz])
+
+_br_bot = union([
+    _br_raw | deform("noise", amount=0.005, scale=3.2, octaves=2, seed=11),
+    _br_raw | rot(0, 0,  90) | deform("noise", amount=0.005, scale=3.2, octaves=2, seed=19),
+    _br_raw | rot(0, 0, 180) | deform("noise", amount=0.005, scale=3.2, octaves=2, seed=27),
+    _br_raw | rot(0, 0, 270) | deform("noise", amount=0.005, scale=3.2, octaves=2, seed=35)
+])
+_br_top = union([
+    _br_raw | rot(180, 0,   0) | deform("noise", amount=0.005, scale=3.2, octaves=2, seed=43),
+    _br_raw | rot(180, 0,  90) | deform("noise", amount=0.005, scale=3.2, octaves=2, seed=51),
+    _br_raw | rot(180, 0, 180) | deform("noise", amount=0.005, scale=3.2, octaves=2, seed=59),
+    _br_raw | rot(180, 0, 270) | deform("noise", amount=0.005, scale=3.2, octaves=2, seed=67)
+])
 
 crate_brackets = union([_br_bot, _br_top])
   | intent("seated")
-  | mat("mat_crate_iron", color=(0.24, 0.25, 0.28), metallic=0.82, roughness=0.44)
+  | mat("mat_crate_iron", color=(0.22, 0.23, 0.25), metallic=0.82, roughness=0.48)
   | group("factory_crate")
 
 # -----------------------------------------------------------------------------
-# 3. Smoothly Worn Recessed Vertical Slats (`crate_slats_vert`)
-#    Organic bow, twist, subtle taper, and gentle rounded edge scoops (no sharp cuts!)
+# 3. Crooked Hand-Nailed Recessed Vertical Slats (`crate_slats_vert`)
 # -----------------------------------------------------------------------------
-_sv_f1 = rough_board(0.214, 0.056, 1.62, 0.011,  1.8,  2.2, -0.05, 71) | cut(soft_dent( 0.140, -0.01,  0.22, 0.052, 0.06, 0.16)) | rot(0,  1.9, 0) | move(-0.56, -0.872, 0.0)
-_sv_f2 = rough_board(0.206, 0.055, 1.62, 0.011, -2.0, -1.9,  0.05, 73) | cut(soft_dent(-0.135, -0.01, -0.28, 0.050, 0.06, 0.15)) | rot(0, -1.6, 0) | move(-0.14, -0.878, 0.0)
-_sv_f3 = rough_board(0.216, 0.056, 1.62, 0.011,  1.6, -2.2, -0.04, 79) | rot(0,  1.4, 0) | move( 0.56, -0.870, 0.0)
+_sv_f1 = rough_board(0.214, 0.056, 1.62, 0.014,  3.2,  3.4, -0.07, 71) | rot(0,  3.1, 0) | move(-0.56, -0.872, 0.0)
+_sv_f2 = rough_board(0.204, 0.055, 1.62, 0.014, -3.5, -3.0,  0.07, 73) | rot(0, -2.6, 0) | move(-0.14, -0.878, 0.0)
+_sv_f3 = rough_board(0.218, 0.056, 1.62, 0.014,  2.8, -3.4, -0.06, 79) | rot(0,  2.4, 0) | move( 0.56, -0.870, 0.0)
 _sv_front = union([_sv_f1, _sv_f2, _sv_f3])
 
-_sv_r1 = rough_board(0.208, 0.056, 1.62, 0.011, -1.7,  2.0,  0.04, 83) | cut(soft_dent( 0.138, -0.01, -0.18, 0.050, 0.06, 0.16)) | rot(0,  1.4, 0) | move(-0.55, -0.876, 0.0)
-_sv_r2 = rough_board(0.216, 0.056, 1.62, 0.011,  1.9, -2.0, -0.05, 89) | rot(0, -1.8, 0) | move(-0.13, -0.870, 0.0)
-_sv_r3 = rough_board(0.206, 0.055, 1.62, 0.011, -1.8,  1.8,  0.04, 97) | cut(soft_dent(-0.136, -0.01,  0.30, 0.050, 0.06, 0.15)) | rot(0,  1.2, 0) | move( 0.55, -0.875, 0.0)
+_sv_r1 = rough_board(0.208, 0.056, 1.62, 0.014, -3.0,  3.2,  0.06, 83) | rot(0,  2.5, 0) | move(-0.55, -0.876, 0.0)
+_sv_r2 = rough_board(0.216, 0.056, 1.62, 0.014,  3.3, -3.2, -0.07, 89) | rot(0, -2.8, 0) | move(-0.13, -0.870, 0.0)
+_sv_r3 = rough_board(0.204, 0.055, 1.62, 0.014, -2.9,  3.0,  0.06, 97) | rot(0,  2.2, 0) | move( 0.55, -0.875, 0.0)
 _sv_right = union([_sv_r1, _sv_r2, _sv_r3]) | rot(0, 0, 90)
 
 crate_slats_vert = union([_sv_front, _sv_right, _sv_front | rot(0, 0, 180), _sv_right | rot(0, 0, 180)])
   | intent("seated")
-  | mat("mat_crate_slat", color=(0.50, 0.29, 0.14), metallic=0.04, roughness=0.84)
+  | mat("mat_crate_slat", color=(0.41, 0.27, 0.15), metallic=0.04, roughness=0.86)
   | group("factory_crate")
 
 # -----------------------------------------------------------------------------
-# 4. Proud Smoothly Worn `/` Diagonal Brace Planks (`crate_slats_diag`)
+# 4. Proud Crooked `/` Diagonal Brace Planks (`crate_slats_diag`)
 # -----------------------------------------------------------------------------
-_sd_f = rough_board(0.222, 0.056, 1.88, 0.012,  1.9,  2.2, -0.04, 101) | cut(soft_dent(-0.142, -0.01,  0.16, 0.052, 0.06, 0.18)) | rot(0, 22.5, 0) | move(0.19, -0.928, 0.0) | intersect(box(1.62, 2.00, 1.60))
-_sd_r = rough_board(0.218, 0.056, 1.88, 0.012, -1.8, -2.0,  0.04, 107) | cut(soft_dent( 0.140, -0.01, -0.24, 0.050, 0.06, 0.17)) | rot(0, 22.5, 0) | move(0.19, -0.928, 0.0) | intersect(box(1.62, 2.00, 1.60)) | rot(0, 0, 90)
+_sd_f = rough_board(0.222, 0.056, 1.88, 0.014,  3.2,  3.5, -0.06, 101) | rot(0, 23.0, 0) | move(0.19, -0.928, 0.0) | intersect(box(1.62, 2.00, 1.60))
+_sd_r = rough_board(0.216, 0.056, 1.88, 0.014, -3.0, -3.2,  0.06, 107) | rot(0, 21.8, 0) | move(0.19, -0.928, 0.0) | intersect(box(1.62, 2.00, 1.60)) | rot(0, 0, 90)
 
 crate_slats_diag = union([_sd_f, _sd_r, _sd_f | rot(0, 0, 180), _sd_r | rot(0, 0, 180)])
   | intent("seated")
-  | mat("mat_crate_diag", color=(0.54, 0.32, 0.15), metallic=0.04, roughness=0.82)
+  | mat("mat_crate_diag", color=(0.44, 0.29, 0.16), metallic=0.04, roughness=0.85)
   | group("factory_crate")
 
 # -----------------------------------------------------------------------------
-# 5. Flat Smoothly Worn Top Deck Slats & Solid Bottom Floorboards (`crate_slats_cap`)
+# 5. Wonky Top Deck Slats & Solid Bottom Floorboards (`crate_slats_cap`)
 # -----------------------------------------------------------------------------
-_ct1 = rough_board(0.275, 0.058, 1.60, 0.012,  1.6,  2.0, -0.04, 113) | cut(soft_dent( 0.172, 0.01, -0.22, 0.055, 0.06, 0.18)) | rot(90, 0, 90) | move(0.0, -0.50, 0.888)
-_ct2 = rough_board(0.282, 0.058, 1.60, 0.012, -1.8, -1.8,  0.04, 127) | cut(soft_dent(-0.175, 0.01,  0.28, 0.055, 0.06, 0.18)) | rot(90, 0, 90) | move(0.0,  0.00, 0.892)
-_ct3 = rough_board(0.272, 0.058, 1.60, 0.012,  1.5, -2.0, -0.03, 131) | rot(90, 0, 90) | move(0.0,  0.50, 0.886)
+_ct1 = rough_board(0.275, 0.058, 1.60, 0.014,  2.6,  3.0, -0.06, 113) | rot(90, 0, 91.5) | move(0.0, -0.50, 0.888)
+_ct2 = rough_board(0.282, 0.058, 1.60, 0.014, -2.8, -2.8,  0.06, 127) | rot(90, 0, 88.2) | move(0.0,  0.00, 0.892)
+_ct3 = rough_board(0.272, 0.058, 1.60, 0.014,  2.5, -3.0, -0.05, 131) | rot(90, 0, 91.0) | move(0.0,  0.50, 0.886)
 
-_cb1 = rough_board(0.305, 0.060, 1.64, 0.010,  0.8,  0.9, -0.02, 137) | rot(90, 0, 90) | move(0.0, -0.630, -0.872)
-_cb2 = rough_board(0.305, 0.060, 1.64, 0.010, -0.8, -0.9,  0.02, 139) | rot(90, 0, 90) | move(0.0, -0.315, -0.872)
-_cb3 = rough_board(0.305, 0.060, 1.64, 0.010,  0.7,  1.0, -0.02, 149) | rot(90, 0, 90) | move(0.0,  0.000, -0.872)
-_cb4 = rough_board(0.305, 0.060, 1.64, 0.010, -0.7, -1.0,  0.02, 151) | rot(90, 0, 90) | move(0.0,  0.315, -0.872)
-_cb5 = rough_board(0.305, 0.060, 1.64, 0.010,  0.8, -0.9, -0.02, 157) | rot(90, 0, 90) | move(0.0,  0.630, -0.872)
+# 3 wider bottom floorboards (solid floor with zero black wall, 40% fewer tris!)
+_cb1 = rough_board(0.510, 0.060, 1.64, 0.012,  1.2,  1.2, -0.03, 137) | rot(90, 0, 90) | move(0.0, -0.52, -0.872)
+_cb2 = rough_board(0.510, 0.060, 1.64, 0.012, -1.2, -1.2,  0.03, 149) | rot(90, 0, 90) | move(0.0,  0.00, -0.872)
+_cb3 = rough_board(0.510, 0.060, 1.64, 0.012,  1.1, -1.1, -0.03, 157) | rot(90, 0, 90) | move(0.0,  0.52, -0.872)
 
-crate_slats_cap = union([_ct1, _ct2, _ct3, _cb1, _cb2, _cb3, _cb4, _cb5])
+crate_slats_cap = union([_ct1, _ct2, _ct3, _cb1, _cb2, _cb3])
   | intent("seated")
-  | mat("mat_crate_cap", color=(0.52, 0.30, 0.14), metallic=0.04, roughness=0.83)
+  | mat("mat_crate_cap", color=(0.43, 0.28, 0.15), metallic=0.04, roughness=0.85)
   | group("factory_crate")
 
 # -----------------------------------------------------------------------------
-# 6. 44 Smaller, Densely Packed 3D Globular Plum-Juice Flasks (`bottle_01`..`bottle_44`)
+# 6. 28 Lean Smooth-Normal 3D Plum-Juice Flasks (`bottle_01`..`bottle_28`)
+#    8-ring x 9-seg revolved silhouette (~110 tris/flask!) filling all 4 outer
+#    perimeter windows + brimming upper tier (zero wasted invisible core bottles!)
 # -----------------------------------------------------------------------------
 _flask = revolve([
     (0.000, -0.220),
-    (0.115, -0.208),
-    (0.195, -0.132),
-    (0.222, -0.025),
-    (0.214,  0.082),
-    (0.165,  0.165),
-    (0.092,  0.228),
-    (0.056,  0.278),
-    (0.068,  0.340),
-    (0.050,  0.352),
-    (0.056,  0.432),
+    (0.145, -0.195),
+    (0.222, -0.030),
+    (0.205,  0.105),
+    (0.115,  0.210),
+    (0.058,  0.285),
+    (0.066,  0.345),
+    (0.054,  0.432),
     (0.000,  0.438)
-], segs=12)
+], segs=9)
 
-def mk_flask(tx, ty, tz, rx, ry, rz, sc) = _flask | scale(sc) | rot(rx, ry, rz) | move(tx, ty, tz) | intent("seated") | mat("mat_flask", color=(0.48, 0.14, 0.78), metallic=0.06, roughness=0.10) | group("factory_crate")
+def mk_flask(tx, ty, tz, rx, ry, rz, sc) = _flask | scale(sc) | rot(rx, ry, rz) | move(tx, ty, tz) | intent("seated") | mat("mat_flask", color=(0.38, 0.14, 0.56), metallic=0.05, roughness=0.14) | group("factory_crate")
 
-# --- TIER 1: Bottom 4x4 = 16 flasks ---
-bottle_01 = mk_flask(-0.56, -0.57, -0.60,   8,  12,  15, 0.76)
-bottle_02 = mk_flask(-0.19, -0.60, -0.58,  -6,  14,  62, 0.78)
-bottle_03 = mk_flask( 0.19, -0.59, -0.60,  10, -12, 118, 0.77)
-bottle_04 = mk_flask( 0.56, -0.56, -0.58,   6, -15, 204, 0.76)
+# --- TIER 1: Bottom perimeter ring (10 visible flasks!) ---
+bottle_01 = mk_flask(-0.55, -0.56, -0.60,   9,  14,  15, 0.78)
+bottle_02 = mk_flask(-0.16, -0.59, -0.58,  -8,  15,  62, 0.80)
+bottle_03 = mk_flask( 0.24, -0.58, -0.60,  11, -13, 118, 0.79)
+bottle_04 = mk_flask( 0.56, -0.54, -0.58,   7, -16, 204, 0.78)
+bottle_05 = mk_flask(-0.58, -0.04, -0.59,  13,   9,  45, 0.80)
+bottle_06 = mk_flask( 0.58,  0.04, -0.59, -12,  -9, 310, 0.79)
+bottle_07 = mk_flask(-0.55,  0.55, -0.60, -11,  -9,  28, 0.78)
+bottle_08 = mk_flask(-0.16,  0.58, -0.58,   9, -15, 105, 0.80)
+bottle_09 = mk_flask( 0.24,  0.59, -0.60, -10,  14, 192, 0.79)
+bottle_10 = mk_flask( 0.55,  0.55, -0.58,  -9,  13, 285, 0.78)
 
-bottle_05 = mk_flask(-0.59, -0.19, -0.59,  12,   8,  45, 0.78)
-bottle_06 = mk_flask(-0.18, -0.19, -0.60,  -8,  -9, 132, 0.77)
-bottle_07 = mk_flask( 0.19, -0.18, -0.58,   9,  10, 225, 0.78)
-bottle_08 = mk_flask( 0.59, -0.19, -0.59, -11,  -8, 310, 0.76)
+# --- TIER 2: Middle perimeter ring (10 visible flasks!) ---
+bottle_11 = mk_flask(-0.54, -0.56, -0.07,  13,  17,  35, 0.79)
+bottle_12 = mk_flask(-0.14, -0.59, -0.04,  11,  19,  92, 0.81)
+bottle_13 = mk_flask( 0.25, -0.58, -0.09,   9, -19, 155, 0.80)
+bottle_14 = mk_flask( 0.55, -0.54, -0.05, -11, -16, 240, 0.78)
+bottle_15 = mk_flask(-0.58,  0.02, -0.06,  17, -11,  70, 0.80)
+bottle_16 = mk_flask( 0.58, -0.02, -0.05, -17,  11, 298, 0.80)
+bottle_17 = mk_flask(-0.54,  0.55, -0.06, -13, -17,  55, 0.78)
+bottle_18 = mk_flask(-0.16,  0.58, -0.09, -10,  18, 136, 0.80)
+bottle_19 = mk_flask( 0.22,  0.59, -0.04, -11, -19, 228, 0.81)
+bottle_20 = mk_flask( 0.54,  0.56, -0.07,  12,  16, 308, 0.79)
 
-bottle_09 = mk_flask(-0.59,  0.19, -0.58,  -9,  11,  88, 0.77)
-bottle_10 = mk_flask(-0.19,  0.18, -0.60,  10,  -7, 174, 0.78)
-bottle_11 = mk_flask( 0.18,  0.19, -0.59,  -7, -12, 260, 0.76)
-bottle_12 = mk_flask( 0.59,  0.19, -0.58,  12,   9, 340, 0.78)
-
-bottle_13 = mk_flask(-0.56,  0.56, -0.60, -10,  -8,  28, 0.76)
-bottle_14 = mk_flask(-0.19,  0.59, -0.58,   8, -14, 105, 0.78)
-bottle_15 = mk_flask( 0.19,  0.60, -0.60,  -9,  13, 192, 0.77)
-bottle_16 = mk_flask( 0.56,  0.57, -0.58,  -8,  12, 285, 0.76)
-
-# --- TIER 2: Middle 4x4 = 16 flasks ---
-bottle_17 = mk_flask(-0.55, -0.57, -0.08,  12,  16,  35, 0.77)
-bottle_18 = mk_flask(-0.17, -0.60, -0.04,  10,  18,  92, 0.79)
-bottle_19 = mk_flask( 0.21, -0.59, -0.10,   8, -18, 155, 0.78)
-bottle_20 = mk_flask( 0.55, -0.56, -0.06, -10, -15, 240, 0.76)
-
-bottle_21 = mk_flask(-0.59, -0.17, -0.06,  16, -10,  70, 0.78)
-bottle_22 = mk_flask(-0.18, -0.18, -0.08, -12,  11, 148, 0.77)
-bottle_23 = mk_flask( 0.18, -0.18, -0.10,  14, -12, 212, 0.78)
-bottle_24 = mk_flask( 0.59, -0.17, -0.04, -16,  10, 298, 0.78)
-
-bottle_25 = mk_flask(-0.59,  0.18, -0.10, -15,  12,  18, 0.77)
-bottle_26 = mk_flask(-0.18,  0.18, -0.06,  11, -14, 120, 0.78)
-bottle_27 = mk_flask( 0.18,  0.18, -0.08, -13,  12, 205, 0.77)
-bottle_28 = mk_flask( 0.59,  0.18, -0.08,  15,  -9, 322, 0.78)
-
-bottle_29 = mk_flask(-0.55,  0.56, -0.06, -12, -16,  55, 0.76)
-bottle_30 = mk_flask(-0.20,  0.59, -0.10,  -9,  17, 136, 0.78)
-bottle_31 = mk_flask( 0.18,  0.60, -0.04, -10, -18, 228, 0.79)
-bottle_32 = mk_flask( 0.55,  0.57, -0.08,  11,  15, 308, 0.77)
-
-# --- TIER 3: Upper 12 brimming flasks ---
-bottle_33 = mk_flask(-0.54, -0.56,  0.42,  14,  18,  22, 0.75)
-bottle_34 = mk_flask(-0.14, -0.59,  0.46,  12, -16,  84, 0.77)
-bottle_35 = mk_flask( 0.24, -0.58,  0.40,  -8,  20, 142, 0.76)
-bottle_36 = mk_flask( 0.56, -0.54,  0.44,  10, -14, 215, 0.75)
-
-bottle_37 = mk_flask(-0.58,  0.00,  0.45,  18,  12,  65, 0.77)
-bottle_38 = mk_flask(-0.18, -0.12,  0.48,  66,  16,  20, 0.76)
-bottle_39 = mk_flask( 0.18,  0.12,  0.48, -66, -18, 198, 0.76)
-bottle_40 = mk_flask( 0.58,  0.00,  0.45, -18, -12, 285, 0.77)
-
-bottle_41 = mk_flask(-0.54,  0.55,  0.44, -12,  15,  48, 0.75)
-bottle_42 = mk_flask(-0.20,  0.58,  0.40,  10, -18, 128, 0.76)
-bottle_43 = mk_flask( 0.16,  0.59,  0.46, -14,  16, 220, 0.77)
-bottle_44 = mk_flask( 0.54,  0.55,  0.42, -10, -16, 312, 0.75)
+# --- TIER 3: Brimming top layer (8 flasks packed right under the top slats!) ---
+bottle_21 = mk_flask(-0.52, -0.52,  0.43,  15,  19,  22, 0.78)
+bottle_22 = mk_flask( 0.04, -0.57,  0.46,  13, -17,  84, 0.80)
+bottle_23 = mk_flask( 0.54, -0.48,  0.43,  11, -15, 215, 0.78)
+bottle_24 = mk_flask(-0.56,  0.05,  0.45,  19,  13,  65, 0.80)
+bottle_25 = mk_flask(-0.08, -0.06,  0.40,  68,  18,  25, 0.79)
+bottle_26 = mk_flask( 0.16,  0.14,  0.38, -64, -18, 205, 0.79)
+bottle_27 = mk_flask( 0.55,  0.04,  0.44, -19, -13, 285, 0.80)
+bottle_28 = mk_flask(-0.06,  0.56,  0.45, -15,  17, 132, 0.80)

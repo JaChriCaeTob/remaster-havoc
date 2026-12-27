@@ -871,6 +871,9 @@ impl App {
                     self.menu.data_changed();
                 }
                 ui::Action::RestartAfterUpdate(exe_path) => {
+                    if let Some((slot, state)) = self.view.as_mut().and_then(|v| v.flush_campaign_save()) {
+                        self.saves.save_slot(slot, state);
+                    }
                     self.settings.save();
                     match updater::relaunch_updated(&exe_path) {
                         Ok(()) => event_loop.exit(),
@@ -1075,6 +1078,7 @@ fn main() {
             .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
             .unwrap_or((1920, 1080));
         let modern = !raw_args.iter().any(|a| a == "--classic");
+        let updated_models = !raw_args.iter().any(|a| a == "--no-updated-models");
         let dlss_mode = raw_args
             .iter()
             .position(|a| a == "--dlss")
@@ -1111,6 +1115,7 @@ fn main() {
             size,
             frames,
             modern,
+            updated_models,
             dlss_mode,
             screenshot_path.as_deref(),
             era_transition,

@@ -1,0 +1,219 @@
+# Rayman 3: Remaster Havoc — Hoodlum Factory Oil Lamp (`factory/fac_oillamp.gf`)
+# Performance-baked lean silhouette (~2,000–2,150 tris, 1 single opaque draw call!):
+#   - Exact normalized bounds `[-1..+1]^3` fitted cleanly to each static instance's local
+#     `(lo, hi)` bounding box in `Fact_22` (22 standalone hanging lamps, ~1.46×1.46×1.85 m)
+#     and Dev Playground Bay #22!
+#   - Wonky, battered, hand-soldered Hoodlum Factory copper/bronze industrial lantern:
+#       1. `lamp_reservoir` — Wide flared battered copper oil fount (`z = -1.00..-0.42`,
+#          widest lip `r = 0.99` at `z = -0.55`, matching `orig_mesh_3.obj` Z-profile!)
+#          with recessed circular hammered underside medallion & stepped burner collar.
+#       2. `lamp_globe`     — Tall bulbous hand-blown smoky frosted lantern glass globe
+#          (`z = -0.46..+0.62`, `r ≈ 0.50..0.65`) seated securely in burner & hood throat.
+#       3. `lamp_hood`      — Slightly lopsided, battered conical riveted copper chimney
+#          hood (`z = +0.54..+0.86`, `r = 0.89 -> 0.31`) with tall smoke-vent turret & cap.
+#       4. `lamp_cage`      — 4 individually bent hand-forged wrought-iron protective cage
+#          bars arching clear around the globe + 1 sagging battered mid guard ring.
+#       5. `lamp_bail`      — Chunky crooked forged-iron hanging bail loop + crown eyelet
+#          lug (`z = +0.83..+1.00`) clearly readable with open hanging hole in silhouette!
+#       6. `lamp_filler` & `lamp_wick` — Asymmetric tarnished brass oil-filler plug and
+#          wick-adjuster thumbwheel tucked onto the reservoir shoulder & burner collar.
+#   - ALL rivets, hand-soldered seams, hammer dents, vent slots, soot streaks, verdigris,
+#     oil drips, glass grime & warm flickering oil-wick core glow (`tex0.a` emissive) are
+#     BAKED into the shared 1024x1024 MaterialCraft PBR + OpenGL normal atlas!
+
+smooth(45)
+
+# -----------------------------------------------------------------------------
+# 1. Battered Hammered Copper Oil Reservoir Base (`lamp_reservoir`) — segs=18
+#    Exact Z profile matching `orig_mesh_3.obj`:
+#      bottom medallion z=-0.99 (r=0.62) -> stepped foot z=-0.85 (r=0.84) ->
+#      widest flared copper lip z=-0.55 (r=0.99) -> rolled rim -> burner collar (-0.42)
+# -----------------------------------------------------------------------------
+lamp_reservoir = revolve([
+    (0.000, -0.962),
+    (0.515, -0.962),
+    (0.575, -0.984),
+    (0.655, -0.984),
+    (0.842, -0.848),
+    (0.820, -0.808),
+    (0.988, -0.578),
+    (0.992, -0.530),
+    (0.935, -0.498),
+    (0.742, -0.488),
+    (0.715, -0.432),
+    (0.625, -0.422),
+    (0.540, -0.448),
+    (0.000, -0.448)
+], segs=18)
+  | deform("noise", amount=0.015, scale=2.4, octaves=2, seed=17)
+  | rot(1.2, -1.0, 0)
+  | mat("mat_lamp_copper", color=(0.56, 0.27, 0.14), metallic=0.82, roughness=0.44)
+  | group("factory_oil_lamp")
+
+# -----------------------------------------------------------------------------
+# 2. Tall Bulbous Hand-Blown Smoky Lantern Glass Globe (`lamp_globe`) — segs=18
+#    Seated deep inside the burner collar (z=-0.46) up into the chimney hood (z=+0.63)
+#    so ZERO seams or gaps appear from any angle. Warm organic lantern swell!
+# -----------------------------------------------------------------------------
+lamp_globe = revolve([
+    (0.000, -0.460),
+    (0.535, -0.460),
+    (0.598, -0.320),
+    (0.648, -0.115),
+    (0.642,  0.110),
+    (0.602,  0.335),
+    (0.550,  0.500),
+    (0.495,  0.625),
+    (0.000,  0.625)
+], segs=18)
+  | deform("noise", amount=0.008, scale=2.5, octaves=2, seed=29)
+  | rot(-0.9, 1.0, 0)
+  | intent("seated")
+  | mat("mat_lamp_glass", color=(0.94, 0.72, 0.38), metallic=0.05, roughness=0.22)
+  | group("factory_oil_lamp")
+
+# -----------------------------------------------------------------------------
+# 3. Lopsided Battered Conical Copper Chimney Hood (`lamp_hood`) — segs=18
+#    Dramatic conical riveted industrial shade (r=0.89 -> 0.36) + closed solid
+#    underside reflector + tall soot-darkened smoke-vent turret + crooked rain cap!
+# -----------------------------------------------------------------------------
+lamp_hood = revolve([
+    (0.000,  0.595),
+    (0.490,  0.595),
+    (0.838,  0.544),
+    (0.888,  0.542),
+    (0.898,  0.566),
+    (0.855,  0.598),
+    (0.625,  0.686),
+    (0.395,  0.762),
+    (0.308,  0.768),
+    (0.316,  0.828),
+    (0.422,  0.830),
+    (0.402,  0.850),
+    (0.245,  0.864),
+    (0.000,  0.868)
+], segs=18)
+  | deform("noise", amount=0.016, scale=2.5, octaves=2, seed=41)
+  | rot(-3.2, 2.6, 0)
+  | intent("seated")
+  | mat("mat_lamp_copper", color=(0.56, 0.27, 0.14), metallic=0.82, roughness=0.44)
+  | group("factory_oil_lamp")
+
+# -----------------------------------------------------------------------------
+# 4. Protective Hand-Forged Wrought-Iron Cage Bars + Sagging Mid Ring (`lamp_cage`)
+#    4 chunky, individually bent hand-forged iron rods rising from the flared
+#    reservoir rim (z=-0.55) bowing organically outside the globe (r~0.79) up into
+#    the underside of the conical hood (r=0.69, z=+0.585 — zero top poke-through!),
+#    bound together by 1 sagging battered mid guard ring!
+# -----------------------------------------------------------------------------
+def bar_ring(cx, cy, r, z) = (z, [
+    (cx + r,        cy),
+    (cx,            cy + r * 0.92),
+    (cx - r,        cy),
+    (cx,            cy - r * 0.92)
+])
+
+def mk_cage_bar(ang_z, bow_mid, sway_y, r_bar, sd) = (
+    loft([
+        bar_ring(0.855,          0.000,        r_bar * 1.16, -0.548),
+        bar_ring(0.812,          sway_y * 0.4, r_bar,        -0.310),
+        bar_ring(bow_mid,        sway_y,       r_bar,        -0.020),
+        bar_ring(bow_mid - 0.01, sway_y * 0.6, r_bar,         0.240),
+        bar_ring(0.752,         -sway_y * 0.4, r_bar,         0.435),
+        bar_ring(0.688,          0.000,        r_bar * 1.12,  0.585)
+    ])
+    | deform("noise", amount=0.009, scale=3.6, octaves=2, seed=sd)
+    | rot(0, 0, ang_z)
+)
+
+_bar0 = mk_cage_bar(  4.0, 0.802,  0.032, 0.043, 51)
+_bar1 = mk_cage_bar( 93.0, 0.786, -0.036, 0.041, 53)
+_bar2 = mk_cage_bar(176.5, 0.816,  0.028, 0.044, 57)
+_bar3 = mk_cage_bar(274.0, 0.794, -0.025, 0.042, 59)
+
+# Sagging battered circular mid guard band wrapping all 4 bent cage bars (~z=+0.03)
+_mid_ring = revolve([
+    (0.766,  0.002),
+    (0.824, -0.002),
+    (0.830,  0.032),
+    (0.822,  0.064),
+    (0.766,  0.060),
+    (0.766,  0.002)
+], segs=20)
+  | deform("noise", amount=0.012, scale=2.8, octaves=2, seed=67)
+  | rot(3.2, -2.6, 0)
+
+lamp_cage = union([_bar0, _bar1, _bar2, _bar3, _mid_ring])
+  | intent("seated")
+  | mat("mat_lamp_iron", color=(0.22, 0.21, 0.20), metallic=0.84, roughness=0.52)
+  | group("factory_oil_lamp")
+
+# -----------------------------------------------------------------------------
+# 5. Chunky Crooked Forged-Iron Hanging Bail Ring (`lamp_bail`)
+#    Distinct open forged-iron suspension loop rising clearly from z=+0.84 to z=+1.00!
+# -----------------------------------------------------------------------------
+_eyelet_boss = revolve([
+    (0.000, 0.835),
+    (0.125, 0.835),
+    (0.100, 0.868),
+    (0.068, 0.882),
+    (0.000, 0.882)
+], segs=8) | deform("noise", amount=0.006, scale=5.0, octaves=2, seed=71)
+
+# Chunky open forged oval hanging loop centered at z=0.916 -> clean open hole, top at z=+1.00!
+_bail_loop = revolve([
+    (0.078, -0.024),
+    (0.114,  0.000),
+    (0.078,  0.024),
+    (0.056,  0.000),
+    (0.078, -0.024)
+], segs=12)
+  | rot(90, 0, 0)
+  | scale(1.38, 1.00, 0.86)
+  | deform("noise", amount=0.006, scale=4.2, octaves=2, seed=73)
+  | rot(5.0, -6.0, 24.0)
+  | move(0.006, -0.005, 0.908)
+
+lamp_bail = union([_eyelet_boss, _bail_loop])
+  | intent("seated")
+  | mat("mat_lamp_iron", color=(0.22, 0.21, 0.20), metallic=0.84, roughness=0.52)
+  | group("factory_oil_lamp")
+
+# -----------------------------------------------------------------------------
+# 6. Asymmetric Tarnished Brass Oil-Filler Cap (`lamp_filler`) & Wick Thumbwheel (`lamp_wick`)
+#    Seated deeply & squarely into the battered copper reservoir shoulder & vertical
+#    burner collar wall (with flanged mounting bushing & round knurled wheel, ZERO gap!).
+# -----------------------------------------------------------------------------
+lamp_filler = revolve([
+    (0.000, -0.045),
+    (0.074, -0.045),
+    (0.068,  0.020),
+    (0.092,  0.028),
+    (0.088,  0.062),
+    (0.000,  0.072)
+], segs=12)
+  | deform("noise", amount=0.004, scale=5.5, octaves=2, seed=79)
+  | rot(24, -14, 0)
+  | move(0.54, -0.54, -0.525)
+  | intent("seated")
+  | mat("mat_lamp_brass", color=(0.66, 0.48, 0.20), metallic=0.88, roughness=0.38)
+  | group("factory_oil_lamp")
+
+lamp_wick = revolve([
+    (0.000, -0.100),
+    (0.036, -0.100),
+    (0.048,  0.045),
+    (0.048,  0.072),
+    (0.024,  0.076),
+    (0.024,  0.128),
+    (0.068,  0.134),
+    (0.070,  0.154),
+    (0.056,  0.160),
+    (0.000,  0.162)
+], segs=14)
+  | deform("noise", amount=0.003, scale=6.0, octaves=2, seed=83)
+  | rot(90, 0, -45)
+  | move(-0.46, -0.46, -0.482)
+  | intent("seated")
+  | mat("mat_lamp_brass", color=(0.66, 0.48, 0.20), metallic=0.88, roughness=0.38)
+  | group("factory_oil_lamp")
