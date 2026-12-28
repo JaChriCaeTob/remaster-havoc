@@ -310,6 +310,56 @@ fn hero_albedo_cache() -> &'static Mutex<HashMap<(String, u32, usize), Arc<Textu
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn hero_pbr_map_cache() -> &'static Mutex<HashMap<(String, u64), Arc<TextureData>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, u64), Arc<TextureData>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn fnv1a_u64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Pre-warms the global 1024px enhanced hero albedo cache on a worker thread.
+pub fn warm_hero_albedo(orig_path: &str, out_size: u32, src_bytes: &[u8], sw: usize, sh: usize) {
+    let key = (orig_path.to_owned(), out_size, src_bytes.len());
+    if hero_albedo_cache().lock().ok().is_some_and(|g| g.contains_key(&key)) {
+        return;
+    }
+    let img = super::char_pbr::upscale_enhanced_albedo(src_bytes, sw, sh, out_size, 0.24);
+    if let Some(td) = TextureData::from_images(vec![img]) {
+        if let Ok(mut g) = hero_albedo_cache().lock() {
+            g.insert(key, Arc::new(td));
+        }
+    }
+}
+
+/// Returns a globally cached 1024×1024 blended Hero PBR + mip chain (`TextureData`),
+/// eliminating redundant PNG decode, 1M-pixel Sobel/RNM blending, and mip generation
+/// on every level transition and quicksave reload.
+pub fn cached_blended_hero_pbr(
+    spec: &HeroPbrSpec,
+    src_info: Option<(&[u8], usize, usize)>,
+) -> TextureData {
+    let src_hash = src_info.map_or(0u64, |(b, sw, sh)| {
+        fnv1a_u64(b) ^ ((sw as u64) << 32) ^ (sh as u64)
+    });
+    let key = (spec.pbr_tex_path.to_owned(), src_hash);
+    if let Some(hit) = hero_pbr_map_cache().lock().ok().and_then(|g| g.get(&key).cloned()) {
+        return (*hit).clone();
+    }
+    let img = build_blended_hero_pbr_image(spec, src_info);
+    let td = TextureData::from_images(vec![img]).expect("hero PBR mip chain");
+    if let Ok(mut g) = hero_pbr_map_cache().lock() {
+        g.insert(key, Arc::new(td.clone()));
+    }
+    td
+}
+
 fn ensure_enhanced_hero_albedo(orig_tex_slot: usize, out_size: u32, scene: &mut LevelSceneData) -> usize {
     let Some((orig_path, orig_transparent, orig_light, src_bytes, sw, sh)) = scene.textures.get(orig_tex_slot).and_then(|t| {
         if t.data.format == egui_wgpu::wgpu::TextureFormat::Rgba8Unorm && t.data.width >= 16 && t.data.height >= 16 {
@@ -448,8 +498,7 @@ pub fn register_hero_pbr_material(
                     None
                 }
             });
-            let img = build_blended_hero_pbr_image(spec, src_info);
-            let data = TextureData::from_images(vec![img]).expect("hero PBR mip chain");
+            let data = cached_blended_hero_pbr(spec, src_info);
             let slot = scene.textures.len();
             scene.textures.push(TextureSlot {
                 path: spec.pbr_tex_path.into(),

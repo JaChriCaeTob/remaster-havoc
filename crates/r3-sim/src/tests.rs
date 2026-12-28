@@ -4245,20 +4245,68 @@ fn menu_10_secret_room_and_gem_pickup_trigger_stats_popup() {
 }
 
 #[test]
-fn tower_10_progression_breakdoors_do_not_trigger_secret() {
-    let stage = crate::campaign::find_stage("tower_10").expect("tower_10 stage");
-    assert_eq!(stage.2.secrets, 0, "Tower_10 has no optional secret rooms");
-    for actor in [
-        "AHO_mGenSoundJingle_01BreakDoorBegin",
-        "AHO_mGenSoundJingle_02BreakDoorEnd",
-        "PSY_NIK_mSpoBreakDoor_firstdoor",
-        "PSY_NIK_mSpoBreakDoor_ForceEND",
+fn progression_breakdoors_do_not_trigger_secret() {
+    for (stage_id, expected_secrets, forbidden_actors) in [
+        (
+            "wood_10",
+            0u8,
+            &[
+                "MAN_mGenSoundJingle_Breakable_DoorGrotte",
+                "BEN_Gen_break_door_grotte",
+                "BEN_Gen_grat_superpick",
+                "BEN_Gen_break_canyon",
+            ][..],
+        ),
+        (
+            "moor_60",
+            1,
+            &["MAN_NIK_mGenSoundJingle_BreakableDebut", "XAP_SpoBreakDoor_Debut"][..],
+        ),
+        (
+            "knaar_70",
+            1,
+            &["AHO_mGenSoundJingle_01BreakDoor", "XAP_Porte_01"][..],
+        ),
+        (
+            "mount_50",
+            0,
+            &["AHO_mGenSoundJingle_01Breakable1", "AHO_mGenSoundJingle_02BreakDoor2"][..],
+        ),
+        (
+            "fact_40",
+            0,
+            &["AHO_mGenSoundJingle_01Breakable", "AHO_mGenSoundJingle_05BreakableArt01"][..],
+        ),
+        ("fact_50", 0, &["AHO_mGenSoundJingle_01BreakDoor"][..]),
+        (
+            "tower_10",
+            0,
+            &[
+                "AHO_mGenSoundJingle_01BreakDoorBegin",
+                "AHO_mGenSoundJingle_02BreakDoorEnd",
+                "PSY_NIK_mSpoBreakDoor_firstdoor",
+                "PSY_NIK_mSpoBreakDoor_ForceEND",
+            ][..],
+        ),
     ] {
-        assert_eq!(
-            crate::campaign::secret_key_for_trigger("tower_10", actor),
-            None,
-            "Tower_10 mandatory progression door {actor} must NOT trigger a secret"
-        );
+        let stage = crate::campaign::find_stage(stage_id).expect(stage_id);
+        assert_eq!(stage.2.secrets, expected_secrets, "{stage_id} secret count mismatch");
+        for actor in forbidden_actors {
+            assert_eq!(
+                crate::campaign::secret_key_for_trigger(stage_id, actor),
+                None,
+                "{stage_id} mandatory progression/orphan actor {actor} must NOT trigger a secret"
+            );
+        }
+    }
+    // Wood_19 trapdoor secret maps both its jingle and its actual barn trapdoor / switch / gem.
+    for actor in [
+        "MAN_mGenSoundJingle_BonusTrappouille",
+        "DS1_Gen_levier_bonus_snipe",
+        "BEN_Gen_trapouille",
+        "BEN_superpicksnipe",
+    ] {
+        assert_eq!(crate::campaign::secret_key_for_trigger("wood_19", actor), Some("wood_19_trapdoor"));
     }
 }
 

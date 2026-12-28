@@ -47,6 +47,48 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.8.0",
+        title: "Ray-Tracing Stability, Mirrors & CRT Monitor, Dancing Flame Lights, Cast Bronze Statues & Realistic Water Foley",
+        date: "2026-12-28",
+        summary: "Major visual, lighting, reflection, and audio polish release: rock-solid zero-splotch RT lighting & reflections with a per-pixel material G-buffer, smooth motionless cast-bronze statues with clear reflections, live CRT security monitor, antique mirror reflections & camera collision, broken mirror shards, game-wide dancing fire & candle lights/shadows, aspect-correct spider-silk cobwebs, pitch-black peeking-eye hollows, matte Rayman skin/hair, realistic fluid water foley, and UI/secrets fixes.",
+        highlights: &[
+            "Rock-solid RT lighting, shadows & reflections: per-pixel material G-buffer removes square reflection artifacts, eliminates Wood_10 black shadow splotches and abrupt pop-in, and keeps dry wood floors & Rayman's skin/hair naturally matte.",
+            "Swamp_50 Mansion overhaul: motionless smoothed cast-bronze statues with clear reflections, in-bounds CRT security monitor, antique wall mirror (with warps, scratches, smudges & camera collision), reflective broken mirror shards, transparent lattice window reflections, and tile-grout floor transitions.",
+            "Game-wide dancing fire & candle light sources casting live moving 768² shadows through fireplace grates and rooms, plus aspect-correct gossamer spider-silk cobwebs everywhere they appear.",
+            "Pitch-black recessed hollows around peeking eyes (intro_15 & game-wide), realistic multi-band fluid water splash/run/walk audio, fixed language pill borders, and audited stage secrets.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Authentic CRT security surveillance monitor in Swamp_50 (curved barrel distortion, rounded tube bezel, RGB triad phosphor grille, scanlines, hum bar, and an in-bounds Grand Hall CCTV view with zero void).",
+                    "Live planar mirror reflections with subtle glass scratches on Swamp_50's shattered floor mirror shards.",
+                    "Game-wide automated flame-to-light alignment and animated dancing light sources + live 768² shadow cubemaps for all fires/hearths/torches (lively flicker) and candles/candelabras (gentler, slower sway).",
+                    "Realistic fluid water foley (Paul-Kellet pink-noise fluid turbulence, multi-band splash/swish/spray, droplet tails & stride jitter) with distinct variants for jumping into, running through, and walking in water.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Smoothed Count Razoff's cast-bronze statues on curved contours while keeping flat pedestals and rifle plates razor-flat, fixed accidental wind-sway breathing, and upgraded full-resolution bronze reflections with anti-self-hit biasing.",
+                    "Upgraded Swamp_50's vanity wall mirror with live 4× MSAA reflections, subtle antique glass warps, hairline scratches, smudges, edge silvering patina, and playing-camera collision blocking.",
+                    "Rewrote spider-silk cobweb shading with a world-space 2×2 UV Jacobian so circular orb-webs and catenary silk drapes scale and repeat cleanly across rafters, corridors, and staircases everywhere in the game.",
+                    "Added a per-pixel material G-buffer for RT Reflections, eliminated coarse surfel shadow splotches and abrupt lighting/shadow pop-in, and toned Rayman's skin & hair to natural matte shading alongside matte dry wood floors.",
+                    "Split Swamp_50's doorway floor matte-to-reflective transition cleanly along the tile grout contour.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Fixed solid black floor-reflection cutout on Swamp_50's wrought-iron lattice window so the iron grille and hall behind it reflect transparently.",
+                    "Darkened inward-facing hollow cavities around peeking eyes (intro_15 & game-wide) to pure pitch black while keeping outer tree bark untouched so rectangular eye borders never show.",
+                    "Fixed the segmented Language selector overflowing past the top and bottom borders of its settings row container.",
+                    "Audited stage secrets & Secret Finder to eliminate false break-door secrets (Hoodlum Outpost) and empty phantom highlights (Doctor's Trail).",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.7.0",
         title: "Experimental Ray Tracing Suite, Redesigned Powerup Suits, Display/Graphics Settings & Secret Finder",
         date: "2026-12-28",

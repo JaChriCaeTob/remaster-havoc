@@ -19,7 +19,7 @@ pub struct CampaignStage {
     pub matuvus: u8,
     /// Verified number of hidden Tribelles (`NIK_mTribelle`) in this stage (13 total).
     pub tribelles: u8,
-    /// Verified number of optional secrets / secret-jingle rooms in this stage (26 total).
+    /// Verified number of optional secrets / secret-jingle rooms in this stage (16 total).
     pub secrets: u8,
 }
 
@@ -86,7 +86,7 @@ pub const TOTAL_CAMPAIGN_MATUVUS: usize = 40;
 pub const TOTAL_CAMPAIGN_TRIBELLES: usize = 13;
 
 /// Total number of tracked optional secret rooms / secret-jingle puzzles across all 9 worlds.
-pub const TOTAL_CAMPAIGN_SECRETS: usize = 24;
+pub const TOTAL_CAMPAIGN_SECRETS: usize = 16;
 
 /// Complete, ordered Rayman 3 campaign graph from `intro_10` to `endgame`.
 pub const CAMPAIGN_WORLDS: &[CampaignWorld] = &[
@@ -111,7 +111,7 @@ pub const CAMPAIGN_WORLDS: &[CampaignWorld] = &[
         accent_rgb: [0x5d, 0xd8, 0x7e],
         stages: &[
             CampaignStage { id: "wood_11", title: "Forest Clearing", env: 2, playable: true, cages: 2, matuvus: 2, tribelles: 0, secrets: 1 },
-            CampaignStage { id: "wood_10", title: "Hoodlum Outpost", env: 2, playable: true, cages: 3, matuvus: 2, tribelles: 2, secrets: 2 },
+            CampaignStage { id: "wood_10", title: "Hoodlum Outpost", env: 2, playable: true, cages: 3, matuvus: 2, tribelles: 2, secrets: 0 },
             CampaignStage { id: "wood_19", title: "Doctor's Trail", env: 2, playable: true, cages: 4, matuvus: 2, tribelles: 2, secrets: 2 },
             CampaignStage { id: "wood_50", title: "Master Kaag", env: 2, playable: true, cages: 1, matuvus: 0, tribelles: 0, secrets: 0 },
             CampaignStage { id: "menu_10", title: "Otto Psi's Office", env: 2, playable: true, cages: 0, matuvus: 0, tribelles: 0, secrets: 1 },
@@ -140,7 +140,7 @@ pub const CAMPAIGN_WORLDS: &[CampaignWorld] = &[
         stages: &[
             CampaignStage { id: "moor_00", title: "Livid Shores", env: 4, playable: true, cages: 4, matuvus: 1, tribelles: 0, secrets: 0 },
             CampaignStage { id: "moor_30", title: "Tower of the Dead", env: 4, playable: true, cages: 2, matuvus: 1, tribelles: 1, secrets: 0 },
-            CampaignStage { id: "moor_60", title: "Céloche's Lake", env: 4, playable: true, cages: 3, matuvus: 2, tribelles: 0, secrets: 2 },
+            CampaignStage { id: "moor_60", title: "Céloche's Lake", env: 4, playable: true, cages: 3, matuvus: 2, tribelles: 0, secrets: 1 },
             CampaignStage { id: "moor_19", title: "Roméo's Courtyard", env: 4, playable: true, cages: 0, matuvus: 0, tribelles: 0, secrets: 0 },
             CampaignStage { id: "menu_20", title: "Roméo Patti's Office", env: 4, playable: true, cages: 0, matuvus: 0, tribelles: 0, secrets: 1 },
             CampaignStage { id: "sk8_20", title: "Teensie Highway III", env: 4, playable: true, cages: 0, matuvus: 0, tribelles: 0, secrets: 0 },
@@ -180,7 +180,7 @@ pub const CAMPAIGN_WORLDS: &[CampaignWorld] = &[
         accent_rgb: [0x9c, 0xe8, 0xff],
         stages: &[
             CampaignStage { id: "sea_10", title: "The Looming Sea", env: 7, playable: true, cages: 0, matuvus: 0, tribelles: 0, secrets: 0 },
-            CampaignStage { id: "mount_50", title: "Snowy Slopes", env: 7, playable: true, cages: 2, matuvus: 2, tribelles: 0, secrets: 2 },
+            CampaignStage { id: "mount_50", title: "Snowy Slopes", env: 7, playable: true, cages: 2, matuvus: 2, tribelles: 0, secrets: 0 },
             CampaignStage { id: "mount_4x", title: "Avalanche Run", env: 7, playable: true, cages: 1, matuvus: 0, tribelles: 0, secrets: 0 },
         ],
     },
@@ -190,8 +190,8 @@ pub const CAMPAIGN_WORLDS: &[CampaignWorld] = &[
         cover_texture: "menu/mnu_blac.gf",
         accent_rgb: [0xff, 0x7c, 0x45],
         stages: &[
-            CampaignStage { id: "fact_40", title: "Outer Refinery", env: 8, playable: true, cages: 3, matuvus: 2, tribelles: 1, secrets: 2 },
-            CampaignStage { id: "fact_50", title: "Plum Juice Factory", env: 8, playable: true, cages: 2, matuvus: 2, tribelles: 1, secrets: 1 },
+            CampaignStage { id: "fact_40", title: "Outer Refinery", env: 8, playable: true, cages: 3, matuvus: 2, tribelles: 1, secrets: 0 },
+            CampaignStage { id: "fact_50", title: "Plum Juice Factory", env: 8, playable: true, cages: 2, matuvus: 2, tribelles: 1, secrets: 0 },
             CampaignStage { id: "fact_55", title: "Lava Foundry", env: 8, playable: true, cages: 2, matuvus: 1, tribelles: 1, secrets: 0 },
             CampaignStage { id: "fact_34", title: "Boiler Room", env: 8, playable: true, cages: 0, matuvus: 0, tribelles: 0, secrets: 0 },
             CampaignStage { id: "fact_22", title: "Horrible Machine", env: 8, playable: true, cages: 0, matuvus: 0, tribelles: 0, secrets: 0 },
@@ -229,9 +229,16 @@ pub fn secret_key_for_trigger(stage_id: &str, actor_name: &str) -> Option<&'stat
         ("intro_17", "MAN_mGenSoundJingle_MagicDoor_sctBiblio") => Some("intro_17_library"),
         ("menu_00", "FRG_GenGratPonctuel" | "FRG_SecreteDoor") => Some("menu_00_statue"),
         ("wood_11", "MAN_mGenSoundJingle_BreakDoor_Bonus") => Some("wood_11_bonus_door"),
-        ("wood_10", "MAN_mGenSoundJingle_Breakable_DoorGrotte") => Some("wood_10_grotto"),
-        ("wood_10", "BEN_Gen_grat_superpick") => Some("wood_10_superpick"),
-        ("wood_19", "MAN_mGenSoundJingle_BonusTrappouille") => Some("wood_19_trapdoor"),
+        // Note: `wood_10`'s `MAN_mGenSoundJingle_Breakable_DoorGrotte` (`BEN_Gen_break_door_grotte`)
+        // is a mandatory main-path Heavy Metal Fist progression cave door, and
+        // `BEN_Gen_grat_superpick` is an unused self-referencing actor (no secret room).
+        (
+            "wood_19",
+            "MAN_mGenSoundJingle_BonusTrappouille"
+            | "DS1_Gen_levier_bonus_snipe"
+            | "BEN_Gen_trapouille"
+            | "BEN_superpicksnipe",
+        ) => Some("wood_19_trapdoor"),
         ("wood_19", "MAN_mGenSoundJingle_BreakDoor_Bonus") => Some("wood_19_bonus_door"),
         (
             "menu_10",
@@ -250,29 +257,37 @@ pub fn secret_key_for_trigger(stage_id: &str, actor_name: &str) -> Option<&'stat
             | "FRG_Pickup_Secret_Red_01"
             | "FRG_Pickup_Secret_Red_02",
         ) => Some("swamp_81_secret_barge"),
-        ("moor_60", "MAN_NIK_mGenSoundJingle_BreakableDebut") => Some("moor_60_start_wall"),
+        // Note: `moor_60`'s `MAN_NIK_mGenSoundJingle_BreakableDebut` (`XAP_SpoBreakDoor_Debut`)
+        // is the mandatory start-of-level wooden barrier, NOT a secret room.
         ("moor_60", "IDA_mGenSoundJingle_SnipePower01") => Some("moor_60_snipe_secret"),
         ("menu_20", "FRG_GenGratPonctuel_Secret" | "FRG_SpoAutomaticDoor_Secret_Door") => {
             Some("menu_20_secret")
         }
         ("knaar_10", "OLP_SwitchDalle_DoorSnipe") => Some("knaar_10_snipe_door"),
         ("knaar_20", "OLP_GenDalleKnaaren") => Some("knaar_20_floor_riddle"),
-        ("knaar_70", "FRG_GenGratPonctuel_Secret" | "AHO_mGenSoundJingle_01BreakDoor") => {
-            Some("knaar_70_secret")
-        }
+        // Note: `knaar_70`'s `AHO_mGenSoundJingle_01BreakDoor` (`XAP_Porte_01`) is a
+        // mandatory progression breakable door, NOT the secret chamber (`FRG_GenGratPonctuel_Secret`).
+        (
+            "knaar_70",
+            "FRG_GenGratPonctuel_Secret"
+            | "FRG_CamSecret"
+            | "FRG_Pickup_Red_A"
+            | "FRG_Pickup_Red_B"
+            | "FRG_Pickup_Yellow_A"
+            | "FRG_Pickup_Yellow_B"
+            | "FRG_Pickup_Yellow_C"
+            | "FRG_Pickup_Yellow_D"
+            | "FRG_Pickup_Yellow_E",
+        ) => Some("knaar_70_secret"),
         ("menu_30", "FRG_GenGratPonctuel_Secret") => Some("menu_30_secret"),
         (
             "flash_10",
             "FRG_SwitchPafAccu" | "FRG_GratPonctuel_Secret" | "FRG_SecretDoor" | "FRG_SecretFound",
         ) => Some("flash_10_secret"),
-        ("mount_50", "AHO_mGenSoundJingle_01Breakable1") => Some("mount_50_secret_1"),
-        ("mount_50", "AHO_mGenSoundJingle_02BreakDoor2") => Some("mount_50_secret_2"),
-        ("fact_40", "AHO_mGenSoundJingle_01Breakable") => Some("fact_40_secret_1"),
-        ("fact_40", "AHO_mGenSoundJingle_05BreakableArt01") => Some("fact_40_secret_2"),
-        ("fact_50", "AHO_mGenSoundJingle_01BreakDoor") => Some("fact_50_secret"),
-        // Note: `tower_10`'s `AHO_mGenSoundJingle_01BreakDoorBegin` (`PSY_NIK_mSpoBreakDoor_firstdoor`)
-        // and `AHO_mGenSoundJingle_02BreakDoorEnd` (`PSY_NIK_mSpoBreakDoor_ForceEND`) are mandatory
-        // main-path Heavy Metal Fist progression doors, NOT optional secret rooms.
+        // Note: `mount_50` (`PSY_NIK_mSpoBreakDoor_GI` / `PSY_NIK_mSpoBreakDoor_sorcier`),
+        // `fact_40` (`OLP_BreakDoor_PONT` / `OLP_GenSpoBreakDoor`), `fact_50` (`OLP_SpoBreakDoor`),
+        // and `tower_10` (`PSY_NIK_mSpoBreakDoor_firstdoor` / `PSY_NIK_mSpoBreakDoor_ForceEND`)
+        // are mandatory main-path Heavy Metal Fist progression doors, NOT optional secret rooms.
         ("tower_20", "AHO_mGenSoundJingle_BreakDoorBonus") => Some("tower_20_secret"),
         (
             "tower_40",

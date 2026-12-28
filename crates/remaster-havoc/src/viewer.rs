@@ -301,6 +301,10 @@ pub struct LevelView {
     dev_turntable_angle: f32,
     dev_show_labels: bool,
     dev_animate: bool,
+    /// Temporally smoothed sector fog & sky background so crossing CPA sector
+    /// boundaries in open spaces glides smoothly instead of snapping in 1 frame.
+    smoothed_fog: Option<crate::render::environment::Fog>,
+    last_fog_eye: Vec3,
 }
 
 impl LevelView {
@@ -411,6 +415,8 @@ impl LevelView {
             dev_turntable_angle: 0.0,
             dev_show_labels: true,
             dev_animate: false,
+            smoothed_fog: None,
+            last_fog_eye: Vec3::ZERO,
         }
     }
 
@@ -1343,6 +1349,32 @@ impl LevelView {
                 self.assets = assets.clone();
             }
         }
+        self.update_smoothed_fog(dt);
+    }
+
+    fn update_smoothed_fog(&mut self, dt: f32) {
+        let Some(target) = self.scene().and_then(|s| s.fog_at(self.camera.position)) else {
+            self.smoothed_fog = None;
+            return;
+        };
+        let eye = self.camera.position;
+        let cut = self.smoothed_fog.is_none() || self.last_fog_eye.distance_squared(eye) > 15.0 * 15.0 || dt <= 1e-5;
+        self.last_fog_eye = eye;
+        if cut {
+            self.smoothed_fog = Some(target);
+            return;
+        }
+        let cur = self.smoothed_fog.unwrap();
+        let alpha = (1.0 - (-dt.min(0.1) / 0.45).exp()).clamp(0.0, 1.0);
+        let lerp = |a: f32, b: f32| a + (b - a) * alpha;
+        self.smoothed_fog = Some(crate::render::environment::Fog {
+            color: [lerp(cur.color[0], target.color[0]), lerp(cur.color[1], target.color[1]), lerp(cur.color[2], target.color[2])],
+            background: [lerp(cur.background[0], target.background[0]), lerp(cur.background[1], target.background[1]), lerp(cur.background[2], target.background[2])],
+            near: lerp(cur.near, target.near),
+            far: lerp(cur.far, target.far),
+            blend_near: lerp(cur.blend_near, target.blend_near),
+            blend_far: lerp(cur.blend_far, target.blend_far),
+        });
     }
 
     /// Flushes any pending in-place quicksave GPU sync (`F9`) or first-person
@@ -1357,6 +1389,7 @@ impl LevelView {
         let State::Ready(scene) = &mut self.state else { return };
         if qs_sync {
             scene.sync_after_quicksave(queue);
+            self.smoothed_fog = None;
         }
         scene.update_characters(device, queue, 0.0, &self.camera, false);
     }
@@ -1506,7 +1539,7 @@ impl LevelView {
             water_zs: [-1.0e9; 4],
             water_mask_rect: [0.0; 4],
         };
-        u.set_fog(self.scene().and_then(|s| s.fog_at(p)));
+        u.set_fog(self.smoothed_fog.or_else(|| self.scene().and_then(|s| s.fog_at(p))));
         u
     }
 
@@ -1724,6 +1757,11 @@ impl LevelView {
             let splash = std::mem::take(&mut self.splash) || splash_key;
             if let Some(hit) = self.water.update(scene, self.camera.position, self.camera.forward(), dt, splash, self.ambient_ripples, None) {
                 scene.trigger_water_splash(hit, Vec3::ZERO, Vec3::Z, 1.15, false);
+            }
+            for ev in self.water.take_sounds() {
+                if let Some(audio) = &mut self.audio {
+                    audio.play_water_sound(ev);
+                }
             }
         }
         if let Some(wind) = &mut self.wind {
@@ -2501,6 +2539,11 @@ impl LevelView {
         };
         if let Some(hit) = self.water.update(scene, self.camera.position, self.camera.forward(), dt, splash, self.ambient_ripples, Some(player_water)) {
             scene.trigger_water_splash(hit, Vec3::ZERO, Vec3::Z, 1.15, false);
+        }
+        for ev in self.water.take_sounds() {
+            if let Some(audio) = &mut self.audio {
+                audio.play_water_sound(ev);
+            }
         }
         if let Some(wind) = &mut self.wind {
             wind.update(dt, self.camera.position);
@@ -4816,7 +4859,7 @@ pub(crate) fn load(
     let sectors = Sector::read_all(&level.memory, &level.scene).map_err(|e| e.to_string())?;
     data.environment = Environment::new(&sectors);
     data.characters.set_lighting(Lighting::new(&sectors));
-    data.lights = LevelLights::new(&sectors);
+    data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
     let camera = start_camera(&level, &data);
     let sound = match (SoundBank::load_for_level(dir, name), AudioArchives::open(dir)) {
         (Ok(bank), Ok(archives)) => Some((bank, archives)),

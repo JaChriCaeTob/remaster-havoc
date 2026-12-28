@@ -138,14 +138,14 @@ pub fn rayman_sobel_weight(u: f32, v: f32) -> f32 {
     }
 
     // 3. Peachy face, iconic nose & painted smile crease: keep Sobel very gentle so
-    //    Rayman's painted cheek shading stays silky without micro-cavity smudging.
+    //    Rayman's painted cheek shading stays velvety-matte without micro-cavity smudging.
     if u < 0.4883 && v < 0.3750 {
-        return 0.15;
+        return 0.08;
     }
 
     // 4. Golden hair tufts (upper & lower vertical swatches).
     if (0.4883..0.6133).contains(&u) && v < 0.5000 {
-        return 0.40;
+        return 0.26;
     }
 
     // 5. Middle-upper strip (`v in [0.3750..0.5000]`): drawstring cord vs glossy black pupils.
@@ -189,9 +189,9 @@ pub fn rayman_sobel_weight(u: f32, v: f32) -> f32 {
         return 0.85;
     }
 
-    // 7. White Rayman gloves (`u < 0.5781, v >= 0.7500`).
+    // 7. White Rayman gloves (`u < 0.5781, v >= 0.7500`): plush matte cotton.
     if v >= 0.7500 {
-        return 0.70;
+        return 0.32;
     }
 
     // 8. Middle-lower strip (`v in [0.5000..0.7500]`, `u < 0.6133`):
@@ -206,7 +206,7 @@ pub fn rayman_sobel_weight(u: f32, v: f32) -> f32 {
             0.35 // wet inner mouth
         }
     } else if u < 0.4727 {
-        0.40 // small skin strip
+        0.14 // small skin strip
     } else {
         1.45 // molded vulcanized rubber sneaker sole tread
     }
@@ -292,17 +292,17 @@ mod tests {
         assert_eq!((w, h), (HERO_PBR_SIZE, HERO_PBR_SIZE));
         assert_eq!(rgba.len(), (HERO_PBR_SIZE * HERO_PBR_SIZE * 4) as usize);
 
-        // 1. Face / nose / smile: warm velvety SSS roughness (~0.48..0.55), dielectric, delicate pores.
+        // 1. Face / nose / smile: velvety matte skin roughness (~0.80..0.86), dielectric, ultra-fine pores.
         let (r_face, m_face, _, nz_face) = region_stats(&rgba, w, h, 0.02, 0.02, 0.46, 0.35);
-        assert!((0.48..=0.55).contains(&r_face), "face roughness {r_face} out of expected [0.48..0.55]");
+        assert!((0.80..=0.87).contains(&r_face), "face roughness {r_face} out of expected [0.80..0.87]");
         assert!(m_face < 0.01, "face must be non-metallic, got {m_face}");
-        assert!(nz_face > 0.99, "face micro-pores should remain delicate/velvety, got nz={nz_face}");
+        assert!(nz_face > 0.995, "face micro-pores should remain delicate/velvety, got nz={nz_face}");
 
-        // 2. Golden hair tufts: glossy vertical hair strands (~0.28..0.38).
+        // 2. Golden hair tufts: natural silky-matte vertical hair strands (~0.63..0.73).
         let (r_hair, m_hair, _, nz_hair) = region_stats(&rgba, w, h, 0.50, 0.02, 0.60, 0.48);
-        assert!((0.28..=0.38).contains(&r_hair), "hair roughness {r_hair} out of expected [0.28..0.38]");
+        assert!((0.63..=0.73).contains(&r_hair), "hair roughness {r_hair} out of expected [0.63..0.73]");
         assert!(m_hair < 0.01);
-        assert!(nz_hair < 0.995, "hair should have longitudinal strand normal relief, got nz={nz_hair}");
+        assert!(nz_hair < 0.996, "hair should have longitudinal strand normal relief, got nz={nz_hair}");
 
         // 3a. Hoodie cotton-fleece twill fabric: plush matte (~0.82..0.88), non-metallic.
         let (r_hood, m_hood, _, nz_hood) = region_stats(&rgba, w, h, 0.63, 0.02, 0.85, 0.22);
@@ -343,9 +343,9 @@ mod tests {
         assert!((0.14..=0.19).contains(&r_teeth), "teeth roughness {r_teeth} out of range");
         assert!((0.12..=0.17).contains(&r_mouth), "mouth roughness {r_mouth} out of range");
 
-        // 7. Small skin strip (~0.50).
+        // 7. Small skin strip (~0.80..0.87).
         let (r_strip, _, _, _) = region_stats(&rgba, w, h, 0.39, 0.52, 0.46, 0.73);
-        assert!((0.47..=0.54).contains(&r_strip), "skin strip roughness {r_strip} out of range");
+        assert!((0.80..=0.87).contains(&r_strip), "skin strip roughness {r_strip} out of range");
 
         // 8. Rubber sneaker sole tread (~0.75..0.82) with crisp tread relief.
         let (r_sole, m_sole, _, nz_sole) = region_stats(&rgba, w, h, 0.49, 0.53, 0.59, 0.72);
@@ -353,9 +353,9 @@ mod tests {
         assert!(m_sole < 0.01);
         assert!(nz_sole < 0.96, "sole should have crisp tread bar normals, got nz={nz_sole}");
 
-        // 9. White Rayman gloves (~0.50..0.58) pebbled glove leather.
+        // 9. White Rayman gloves (~0.82..0.90) plush matte cotton.
         let (r_glv, m_glv, _, _) = region_stats(&rgba, w, h, 0.02, 0.77, 0.56, 0.98);
-        assert!((0.50..=0.58).contains(&r_glv), "glove roughness {r_glv} out of [0.50..0.58]");
+        assert!((0.82..=0.90).contains(&r_glv), "glove roughness {r_glv} out of [0.82..0.90]");
         assert!(m_glv < 0.01);
 
         // 10. Sneaker yellow vamp (~0.56..0.66), white rubber bumper (~0.40..0.48),
@@ -381,16 +381,16 @@ mod tests {
         assert_eq!(rayman_sobel_weight(0.12, 0.62), 0.0);
 
         // Key material zones.
-        assert!((rayman_sobel_weight(0.20, 0.18) - 0.15).abs() < 1e-5); // face
-        assert!((rayman_sobel_weight(0.55, 0.25) - 0.40).abs() < 1e-5); // hair
+        assert!((rayman_sobel_weight(0.20, 0.18) - 0.08).abs() < 1e-5); // face
+        assert!((rayman_sobel_weight(0.55, 0.25) - 0.26).abs() < 1e-5); // hair
         assert!((rayman_sobel_weight(0.75, 0.45) - 0.95).abs() < 1e-5); // hoodie
         assert!((rayman_sobel_weight(0.929, 0.2766) - 0.20).abs() < 1e-5); // chrome eyelet
         assert!((rayman_sobel_weight(0.20, 0.43) - 0.90).abs() < 1e-5); // drawstring cord
         assert!((rayman_sobel_weight(0.31, 0.56) - 0.45).abs() < 1e-5); // teeth
         assert!((rayman_sobel_weight(0.31, 0.68) - 0.35).abs() < 1e-5); // mouth
-        assert!((rayman_sobel_weight(0.42, 0.62) - 0.40).abs() < 1e-5); // small skin strip
+        assert!((rayman_sobel_weight(0.42, 0.62) - 0.14).abs() < 1e-5); // small skin strip
         assert!((rayman_sobel_weight(0.54, 0.62) - 1.45).abs() < 1e-5); // rubber sole tread
-        assert!((rayman_sobel_weight(0.25, 0.88) - 0.70).abs() < 1e-5); // white gloves
+        assert!((rayman_sobel_weight(0.25, 0.88) - 0.32).abs() < 1e-5); // white gloves
         assert!((rayman_sobel_weight(0.72, 0.82) - 1.15).abs() < 1e-5); // yellow sneaker vamp
         assert!((rayman_sobel_weight(0.8746, 0.9377) - 0.15).abs() < 1e-5); // crimson heel gem
         assert!((rayman_sobel_weight(0.959, 0.7836) - 0.30).abs() < 1e-5); // metallic vent clasp

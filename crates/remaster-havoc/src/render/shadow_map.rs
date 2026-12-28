@@ -47,6 +47,20 @@ pub struct Casters {
 
 impl Casters {
     pub fn new(device: &wgpu::Device, camera_layout: &wgpu::BindGroupLayout, material_layout: &wgpu::BindGroupLayout) -> Casters {
+        Self::new_with_bias(device, camera_layout, material_layout, 2, 2.0)
+    }
+
+    /// Creates depth-caster pipelines with explicit raster depth bias. Point-light
+    /// perspective cubemaps use a gentler bias (`1, 1.15`) than wide ortho sun maps
+    /// so thin iron fireplace grates, railings, and chandelier arms cast crisp,
+    /// grounded shadows without peter-panning away.
+    pub fn new_with_bias(
+        device: &wgpu::Device,
+        camera_layout: &wgpu::BindGroupLayout,
+        material_layout: &wgpu::BindGroupLayout,
+        constant_bias: i32,
+        slope_scale: f32,
+    ) -> Casters {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shadow"), source: wgpu::ShaderSource::Wgsl(include_str!("shadow.wgsl").into()) });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadow"), bind_group_layouts: &[Some(camera_layout), Some(material_layout)], immediate_size: 0 });
         let make = |cutout: bool| {
@@ -70,7 +84,7 @@ impl Casters {
                     depth_write_enabled: Some(true),
                     depth_compare: Some(wgpu::CompareFunction::Less),
                     stencil: Default::default(),
-                    bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
+                    bias: wgpu::DepthBiasState { constant: constant_bias, slope_scale, clamp: 0.0 },
                 }),
                 multisample: wgpu::MultisampleState::default(),
                 fragment: cutout.then_some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_cutout"), compilation_options: Default::default(), targets: &[] }),
@@ -343,6 +357,7 @@ impl ShadowMap {
         scene: &LevelScene,
         camera: &CameraUniform,
         eye: Vec3,
+        world_sun: super::shadow::Sun,
         vis: Option<&VisibleSectors>,
         time: f32,
     ) {
@@ -353,7 +368,6 @@ impl ShadowMap {
 
         // 1. Fit & render static world + wind-swaying foliage cascade in Modern mode
         let world_focus = scene.shadow_focus(eye);
-        let world_sun = scene.sun_at(world_focus);
         let world_fit = if scene.modern() && scene.world_shadows_enabled() {
             fit_world(world_focus, world_sun)
         } else {

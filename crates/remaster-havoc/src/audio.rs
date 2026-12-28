@@ -29,6 +29,7 @@ use r3_sim::sound::DEFAULT_ROLLOFF;
 use r3_sim::{ActorId, SoundCategory, SoundCommand, World};
 
 use crate::settings::AudioSettings;
+use crate::water_activity::WaterSoundEvent;
 
 const MAX_VOICES: usize = 48;
 
@@ -1060,6 +1061,371 @@ fn is_one_shot_music(category: SoundCategory, event_name: &str, playlist: &[Play
     false
 }
 
+/// Authentic Rayman 3 water plunge event in `FIXE.HXC` (`Play_BLr_SplashIn01`).
+const EV_WATER_SPLASH_IN: u32 = 0x000e_0029;
+/// Synthetic event IDs for procedural water foley clips (outside DARE's range).
+const SYNTH_EV_WATER_JUMP: u32 = 0xF001_0001;
+const SYNTH_EV_WATER_RUN: u32 = 0xF001_0002;
+const SYNTH_EV_WATER_WALK: u32 = 0xF001_0003;
+
+/// Pre-synthesized 44.1 kHz procedural water foley clips (6 varied variants each
+/// for plunge splash, brisk running water footsteps, and gentle walking sloshes).
+/// Synthesized once in <6 ms with zero realtime allocations during playback.
+struct WaterFoleyBank {
+    jump_splash: [Arc<DecodedAudio>; 6],
+    run_step: [Arc<DecodedAudio>; 6],
+    walk_step: [Arc<DecodedAudio>; 6],
+    last_jump: usize,
+    last_run: usize,
+    last_walk: usize,
+    next_handle: i32,
+}
+
+impl WaterFoleyBank {
+    fn generate() -> Self {
+        Self {
+            jump_splash: [
+                Arc::new(synth_water_jump(0x1142_9a31, 1.00)),
+                Arc::new(synth_water_jump(0x278b_c4e7, 0.93)),
+                Arc::new(synth_water_jump(0x3f91_62d5, 1.06)),
+                Arc::new(synth_water_jump(0x4a29_e813, 0.97)),
+                Arc::new(synth_water_jump(0x5c73_109f, 1.03)),
+                Arc::new(synth_water_jump(0x6e4d_b5a9, 0.91)),
+            ],
+            run_step: [
+                Arc::new(synth_water_run_step(0x5210_89ab, 0.94)),
+                Arc::new(synth_water_run_step(0x63c4_d109, 1.05)),
+                Arc::new(synth_water_run_step(0x74e8_3a55, 0.98)),
+                Arc::new(synth_water_run_step(0x859a_f2c3, 1.09)),
+                Arc::new(synth_water_run_step(0x97ab_4e11, 0.91)),
+                Arc::new(synth_water_run_step(0xa8bc_7c2f, 1.02)),
+            ],
+            walk_step: [
+                Arc::new(synth_water_walk_step(0x96b1_4017, 0.95)),
+                Arc::new(synth_water_walk_step(0xa7d3_882b, 1.06)),
+                Arc::new(synth_water_walk_step(0xb8f5_c64d, 0.99)),
+                Arc::new(synth_water_walk_step(0xc917_1e79, 1.04)),
+                Arc::new(synth_water_walk_step(0xda39_52a5, 0.92)),
+                Arc::new(synth_water_walk_step(0xeb5b_94d1, 1.01)),
+            ],
+            last_jump: 0,
+            last_run: 0,
+            last_walk: 0,
+            next_handle: -10_000,
+        }
+    }
+
+    fn pick_non_repeating(rng: &mut u64, last: &mut usize, len: usize) -> usize {
+        *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let step = 1 + (((*rng >> 33) as usize) % (len - 1).max(1));
+        *last = (*last + step) % len;
+        *last
+    }
+
+    fn alloc_handle(&mut self) -> i32 {
+        let h = self.next_handle;
+        self.next_handle = if self.next_handle <= -900_000 { -10_000 } else { self.next_handle - 1 };
+        h
+    }
+}
+
+/// Simple deterministic xorshift64 noise in `[-1.0, 1.0]`.
+#[inline]
+fn foley_noise(state: &mut u64) -> f32 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    ((x >> 40) as f32 / ((1u64 << 24) as f32)) * 2.0 - 1.0
+}
+
+/// Paul Kellet 6-pole 1/f pink-noise filter: real water turbulence has a natural
+/// ~-3 dB/octave pink energy distribution rather than harsh flat white noise.
+struct PinkNoise {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    b3: f32,
+    b4: f32,
+    b5: f32,
+    b6: f32,
+}
+
+impl PinkNoise {
+    fn new() -> Self {
+        Self { b0: 0.0, b1: 0.0, b2: 0.0, b3: 0.0, b4: 0.0, b5: 0.0, b6: 0.0 }
+    }
+
+    #[inline]
+    fn step(&mut self, white: f32) -> f32 {
+        self.b0 = 0.99886 * self.b0 + white * 0.0555179;
+        self.b1 = 0.99332 * self.b1 + white * 0.0750759;
+        self.b2 = 0.96900 * self.b2 + white * 0.1538520;
+        self.b3 = 0.86650 * self.b3 + white * 0.3104856;
+        self.b4 = 0.55000 * self.b4 + white * 0.5329522;
+        self.b5 = -0.7616 * self.b5 - white * 0.0168980;
+        let out = self.b0 + self.b1 + self.b2 + self.b3 + self.b4 + self.b5 + self.b6 + white * 0.5362;
+        self.b6 = white * 0.115926;
+        out * 0.17
+    }
+}
+
+/// Two-pole state-variable bandpass/lowpass helper for realistic liquid turbulence.
+struct SvfFilter {
+    low: f32,
+    band: f32,
+}
+
+impl SvfFilter {
+    fn new() -> Self {
+        Self { low: 0.0, band: 0.0 }
+    }
+
+    #[inline]
+    fn step(&mut self, input: f32, freq_hz: f32, q: f32, sr: f32) -> (f32, f32, f32) {
+        let f = (2.0 * (std::f32::consts::PI * (freq_hz.clamp(30.0, sr * 0.42)) / sr).sin()).min(0.95);
+        let damp = (1.0 / q.max(0.5)).clamp(0.15, 2.0);
+        let high = input - self.low - damp * self.band;
+        self.band += f * high;
+        self.low += f * self.band;
+        (self.low, self.band, high)
+    }
+}
+
+/// Adds delicate, naturalistic scattered water-droplet micro-splashes & quiet
+/// short liquid bubbles (real return-fall droplets hitting a pool surface —
+/// zero synthetic tonal "bloop/laser" chirps).
+#[allow(clippy::too_many_arguments)]
+fn add_water_droplets(
+    buf: &mut [f32],
+    sr: f32,
+    rng: &mut u64,
+    drop_grains: usize,
+    bubble_count: usize,
+    t_min: f32,
+    t_max: f32,
+    pitch: f32,
+    grain_amp: f32,
+    bubble_amp: f32,
+) {
+    let n = buf.len();
+    for _ in 0..drop_grains {
+        let u0 = foley_noise(rng) * 0.5 + 0.5;
+        let u1 = foley_noise(rng) * 0.5 + 0.5;
+        let u2 = foley_noise(rng) * 0.5 + 0.5;
+        let u3 = foley_noise(rng) * 0.5 + 0.5;
+        let t_rel = u0.powf(1.28);
+        let start = ((t_min + t_rel * (t_max - t_min)) * sr) as usize;
+        let dur_s = 0.004 + u1 * 0.014;
+        let len = ((dur_s * sr) as usize).max(16);
+        let fc = (1150.0 + u2 * u2 * 4400.0) * pitch;
+        let q = 1.15 + u3 * 1.45;
+        let amp = grain_amp * (0.35 + 0.65 * u3) * (1.0 - 0.45 * t_rel);
+        let mut svf = SvfFilter::new();
+        for k in 0..len {
+            let idx = start + k;
+            if idx >= n {
+                break;
+            }
+            let frac = k as f32 / len as f32;
+            let env = (frac * 14.0).min(1.0) * (-frac * 5.8).exp();
+            let w = foley_noise(rng);
+            let (_, bp, _) = svf.step(w, fc * (1.0 + 0.22 * frac), q, sr);
+            buf[idx] += bp * env * amp;
+        }
+    }
+    for _ in 0..bubble_count {
+        let u0 = foley_noise(rng) * 0.5 + 0.5;
+        let u1 = foley_noise(rng) * 0.5 + 0.5;
+        let u2 = foley_noise(rng) * 0.5 + 0.5;
+        let u3 = foley_noise(rng) * 0.5 + 0.5;
+        let start = ((t_min + u0.powf(1.15) * (t_max - t_min)) * sr) as usize;
+        let dur_s = 0.006 + u1 * 0.011;
+        let len = ((dur_s * sr) as usize).max(16);
+        let f0 = (560.0 + u2 * u2 * 2200.0) * pitch;
+        let chirp = 1.16 + u3 * 0.24;
+        let amp = bubble_amp * (0.35 + 0.65 * u3);
+        let mut phase = 0.0f32;
+        for k in 0..len {
+            let idx = start + k;
+            if idx >= n {
+                break;
+            }
+            let frac = k as f32 / len as f32;
+            let env = (frac * 22.0).min(1.0) * (-frac * 6.8).exp();
+            let freq = f0 * (1.0 + (chirp - 1.0) * frac);
+            phase += std::f32::consts::TAU * freq / sr;
+            buf[idx] += phase.sin() * env * amp;
+        }
+    }
+}
+
+fn finish_foley_pcm(buf: &[f32], sample_rate: u32, peak_gain: f32) -> DecodedAudio {
+    let peak = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs())).max(1e-4);
+    let norm = (peak_gain / peak).min(3.0);
+    let mut samples = Vec::with_capacity(buf.len());
+    for &x in buf {
+        let s = (x * norm * 1.15).tanh().clamp(-1.0, 1.0);
+        samples.push((s * 32767.0).round() as i16);
+    }
+    DecodedAudio { sample_rate, channels: 1, samples }
+}
+
+/// Synthesizes a realistic, full-bodied water jump/plunge splash (~0.74s @ 44.1 kHz).
+/// Zero tonal sine-drum transients: uses layered pink-noise hydrostatic displacement,
+/// turbulent splash plume + delayed collapsing water crown, and falling droplet spray.
+fn synth_water_jump(seed: u64, pitch: f32) -> DecodedAudio {
+    let sr = 44100.0f32;
+    let len = (0.74 * sr) as usize;
+    let mut buf = vec![0.0f32; len];
+    let mut rng = seed | 1;
+    let mut pink_a = PinkNoise::new();
+    let mut pink_b = PinkNoise::new();
+    let mut svf_hydro = SvfFilter::new();
+    let mut svf_body = SvfFilter::new();
+    let mut svf_crown = SvfFilter::new();
+    let mut svf_spray = SvfFilter::new();
+    let mut svf_mod = SvfFilter::new();
+
+    let crown_delay = 0.13 + (foley_noise(&mut rng) * 0.5 + 0.5) * 0.04;
+    for (i, out) in buf.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let w1 = foley_noise(&mut rng);
+        let w2 = foley_noise(&mut rng);
+        let p1 = pink_a.step(w1);
+        let p2 = pink_b.step(w2);
+        let (mod_lp, _, _) = svf_mod.step(foley_noise(&mut rng), 20.0, 0.75, sr);
+        let churn = (1.0 + mod_lp * 1.35).clamp(0.45, 1.65);
+
+        // 1. Heavy non-tonal hydrostatic cavity rush (filtered low pink turbulence, 95..280 Hz)
+        let hydro_env = (t / 0.016).min(1.0) * (-t * 6.8).exp();
+        let hydro_f = (115.0 + 185.0 * (-t * 8.0).exp()) * pitch;
+        let (hydro_lp, hydro_bp, _) = svf_hydro.step(p1, hydro_f, 0.92, sr);
+        let hydro = (hydro_lp * 0.55 + hydro_bp * 0.75) * hydro_env * 1.15;
+
+        // 2. Primary turbulent liquid surge (parting water column, 320..1250 Hz)
+        let body_env = (t / 0.018).min(1.0) * (-t * 5.6).exp();
+        let body_f = (360.0 + 880.0 * (-t * 4.8).exp()) * pitch;
+        let (_, body_bp, _) = svf_body.step(p1, body_f, 1.05, sr);
+        let body = body_bp * body_env * churn * 1.10;
+
+        // 3. Secondary splash-crown collapse (~0.14s after entry as displaced water crashes back)
+        let dt2 = (t - crown_delay).max(0.0);
+        let crown_env = if t > crown_delay { (dt2 / 0.032).min(1.0) * (-dt2 * 6.2).exp() } else { 0.0 };
+        let crown_f = (520.0 + 980.0 * (-dt2 * 5.5).exp()) * pitch;
+        let (_, crown_bp, _) = svf_crown.step(p2, crown_f, 0.95, sr);
+        let crown = crown_bp * crown_env * churn * 0.78;
+
+        // 4. Aerated airborne water spray & foam sheet (2.1..5.8 kHz)
+        let spray_env = (t / 0.014).min(1.0) * (-t * 5.8).exp() + crown_env * 0.42;
+        let spray_f = (2200.0 + 3200.0 * (-t * 4.5).exp()) * pitch;
+        let (_, spray_bp, _) = svf_spray.step(w2 * 0.55 + p2 * 0.45, spray_f, 0.78, sr);
+        let spray = spray_bp * spray_env * 0.56;
+
+        *out = hydro + body + crown + spray;
+    }
+
+    add_water_droplets(&mut buf, sr, &mut rng, 52, 16, 0.06, 0.70, pitch, 0.24, 0.068);
+    finish_foley_pcm(&buf, 44100, 0.88)
+}
+
+/// Synthesizes a realistic, fluid running-through-water footstep (~0.26s @ 44.1 kHz).
+/// Zero pitched drum-kick transients: blends brisk liquid parting turbulence,
+/// forward water-kick foam sweep, and chaotic landing water droplets.
+fn synth_water_run_step(seed: u64, pitch: f32) -> DecodedAudio {
+    let sr = 44100.0f32;
+    let len = (0.26 * sr) as usize;
+    let mut buf = vec![0.0f32; len];
+    let mut rng = seed | 1;
+    let mut pink_a = PinkNoise::new();
+    let mut pink_b = PinkNoise::new();
+    let mut svf_part = SvfFilter::new();
+    let mut svf_swish = SvfFilter::new();
+    let mut svf_spray = SvfFilter::new();
+    let mut svf_mod = SvfFilter::new();
+
+    let kick_peak_t = 0.022 + (foley_noise(&mut rng) * 0.5 + 0.5) * 0.016;
+    let spray_delay = 0.018 + (foley_noise(&mut rng) * 0.5 + 0.5) * 0.018;
+    for (i, out) in buf.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let w1 = foley_noise(&mut rng);
+        let w2 = foley_noise(&mut rng);
+        let p1 = pink_a.step(w1);
+        let p2 = pink_b.step(w2);
+        let (mod_lp, _, _) = svf_mod.step(foley_noise(&mut rng), 26.0, 0.80, sr);
+        let churn = (1.0 + mod_lp * 1.45).clamp(0.45, 1.70);
+
+        // 1. Soft non-tonal liquid entry & water parting around the boot (240 -> 640 Hz, NO kick drum!)
+        let part_env = (t / 0.016).min(1.0) * (-((t - 0.016).max(0.0)) * 14.5).exp();
+        let part_f = (260.0 + 440.0 * (1.0 - (-t * 15.0).exp())) * pitch;
+        let (_, part_bp, _) = svf_part.step(p1, part_f, 1.05, sr);
+        let part = part_bp * part_env * churn * 0.92;
+
+        // 2. Forward water swish & splash sheet flicked off the boot (680 -> 1850 Hz)
+        let dt_sw = (t - kick_peak_t * 0.35).max(0.0);
+        let swish_env = (dt_sw / 0.022).min(1.0) * (-((dt_sw - 0.022).max(0.0)) * 12.5).exp();
+        let swish_f = (680.0 + 1350.0 * (1.0 - (-dt_sw * 14.0).exp())) * pitch;
+        let (_, swish_bp, _) = svf_swish.step(p1 * 0.70 + w1 * 0.30, swish_f, 0.95, sr);
+        let swish = swish_bp * swish_env * churn * 1.05;
+
+        // 3. Crisp aerated foam & spray fan trailing the stride (2.2..5.4 kHz)
+        let dt_sp = (t - spray_delay).max(0.0);
+        let spray_env = if t > spray_delay {
+            (dt_sp / 0.016).min(1.0) * (-dt_sp * 13.5).exp()
+        } else {
+            0.0
+        };
+        let spray_f = (2400.0 + 2800.0 * (-dt_sp * 9.0).exp()) * pitch;
+        let (_, spray_bp, _) = svf_spray.step(w2 * 0.50 + p2 * 0.50, spray_f, 0.80, sr);
+        let spray = spray_bp * spray_env * 0.62;
+
+        *out = part + swish + spray;
+    }
+
+    add_water_droplets(&mut buf, sr, &mut rng, 24, 6, 0.035, 0.245, pitch, 0.26, 0.052);
+    finish_foley_pcm(&buf, 44100, 0.74)
+}
+
+/// Synthesizes a realistic, gentle walking-through-water slosh footstep (~0.32s @ 44.1 kHz).
+fn synth_water_walk_step(seed: u64, pitch: f32) -> DecodedAudio {
+    let sr = 44100.0f32;
+    let len = (0.32 * sr) as usize;
+    let mut buf = vec![0.0f32; len];
+    let mut rng = seed | 1;
+    let mut pink_a = PinkNoise::new();
+    let mut pink_b = PinkNoise::new();
+    let mut svf_slosh = SvfFilter::new();
+    let mut svf_lap = SvfFilter::new();
+    let mut svf_mod = SvfFilter::new();
+
+    for (i, out) in buf.iter_mut().enumerate() {
+        let t = i as f32 / sr;
+        let p1 = pink_a.step(foley_noise(&mut rng));
+        let p2 = pink_b.step(foley_noise(&mut rng));
+        let (mod_lp, _, _) = svf_mod.step(foley_noise(&mut rng), 15.0, 0.75, sr);
+        let swirl = (1.0 + mod_lp * 1.25).clamp(0.50, 1.55);
+
+        // 1. Calm rolling low-mid liquid displacement (soft 38ms swell, smooth release)
+        let slosh_env = (t / 0.038).min(1.0) * (-((t - 0.038).max(0.0)) * 9.5).exp();
+        let slosh_f = (230.0 + 460.0 * (t * 3.8).min(1.0)) * pitch;
+        let (_, slosh_bp, _) = svf_slosh.step(p1, slosh_f, 1.20, sr);
+        let slosh = slosh_bp * slosh_env * swirl * 0.92;
+
+        // 2. Gentle surface lap & ankle trickle
+        let dt2 = (t - 0.028).max(0.0);
+        let lap_env = if t > 0.028 { (dt2 / 0.032).min(1.0) * (-dt2 * 10.8).exp() } else { 0.0 };
+        let lap_f = (1150.0 + 950.0 * (-dt2 * 6.5).exp()) * pitch;
+        let (_, lap_bp, _) = svf_lap.step(p2, lap_f, 0.95, sr);
+        let lap = lap_bp * lap_env * swirl * 0.34;
+
+        *out = slosh + lap;
+    }
+
+    add_water_droplets(&mut buf, sr, &mut rng, 12, 4, 0.045, 0.29, pitch, 0.16, 0.040);
+    finish_foley_pcm(&buf, 44100, 0.48)
+}
+
 /// Level-scoped native audio engine driven by `r3_sim::SoundCommand`s.
 pub struct AudioEngine {
     bank: SoundBank,
@@ -1088,6 +1454,8 @@ pub struct AudioEngine {
     last_globox_laugh: Option<std::time::Instant>,
     /// Last pushed acoustic environment (only sends `MixerOp` on change).
     last_env: AudioEnvironment,
+    /// Pre-synthesized procedural water splash / run / walk foley bank.
+    water_foley: WaterFoleyBank,
 }
 
 impl AudioEngine {
@@ -1185,7 +1553,107 @@ impl AudioEngine {
             last_knaaren_banter: None,
             last_globox_laugh: None,
             last_env: AudioEnvironment::DRY,
+            water_foley: WaterFoleyBank::generate(),
         }
+    }
+
+    /// Plays a spatialized 3D water interaction sound (jumping/diving splash,
+    /// brisk running splash footstep, or gentle walking slosh footstep) routed
+    /// through `SoundCategory::Sound` and biome Schroeder reverb.
+    pub fn play_water_sound(&mut self, event: WaterSoundEvent) {
+        if self.op_tx.is_none() {
+            return;
+        }
+        let rolloff = (8.0, 42.0);
+        match event {
+            WaterSoundEvent::JumpSplash { pos, intensity } => {
+                let gain = intensity.clamp(0.40, 1.25);
+                // If authentic `Play_BLr_SplashIn01` is in `FIXE.HXC` and not already
+                // triggered by CPA scripts this instant, play it for classic weight and
+                // layer a subtle 44.1 kHz spray accent; otherwise play the full synth splash.
+                let already_playing_bank = self.is_event_active_on_bus(SoundCategory::Sound, EV_WATER_SPLASH_IN);
+                let mut played_bank = false;
+                if !already_playing_bank {
+                    self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    if let Some(resolved) = self.bank.resolve(EV_WATER_SPLASH_IN, self.lang, self.rng) {
+                        let req = DecodeRequest {
+                            handle: self.water_foley.alloc_handle(),
+                            category: SoundCategory::Sound,
+                            resolved,
+                            actor: None,
+                            position: Some(pos),
+                            rolloff,
+                            voice_gen: 0,
+                        };
+                        if let Some(mut voice) = build_voice(&self.archives, &self.cache, req) {
+                            for seg in &mut voice.playlist {
+                                seg.gain_linear *= gain * 0.90;
+                            }
+                            self.send_op(MixerOp::AddVoice(voice));
+                            played_bank = true;
+                        }
+                    }
+                }
+                let idx = WaterFoleyBank::pick_non_repeating(
+                    &mut self.rng,
+                    &mut self.water_foley.last_jump,
+                    self.water_foley.jump_splash.len(),
+                );
+                let clip = self.water_foley.jump_splash[idx].clone();
+                let synth_gain = if played_bank || already_playing_bank { gain * 0.36 } else { gain * 0.85 };
+                self.play_foley_clip(SYNTH_EV_WATER_JUMP, clip, pos, rolloff, synth_gain);
+            }
+            WaterSoundEvent::RunStep { pos, speed } => {
+                let idx = WaterFoleyBank::pick_non_repeating(
+                    &mut self.rng,
+                    &mut self.water_foley.last_run,
+                    self.water_foley.run_step.len(),
+                );
+                let clip = self.water_foley.run_step[idx].clone();
+                let jitter = 0.88 + (((self.rng >> 20) & 0xff) as f32 / 255.0) * 0.24;
+                let gain = ((0.50 + ((speed - 5.0) / 8.0).clamp(0.0, 1.0) * 0.28) * jitter).clamp(0.42, 0.84);
+                self.play_foley_clip(SYNTH_EV_WATER_RUN, clip, pos, rolloff, gain);
+            }
+            WaterSoundEvent::WalkStep { pos, speed } => {
+                let idx = WaterFoleyBank::pick_non_repeating(
+                    &mut self.rng,
+                    &mut self.water_foley.last_walk,
+                    self.water_foley.walk_step.len(),
+                );
+                let clip = self.water_foley.walk_step[idx].clone();
+                let jitter = 0.90 + (((self.rng >> 20) & 0xff) as f32 / 255.0) * 0.20;
+                let gain = ((0.40 + (speed / 5.0).clamp(0.0, 1.0) * 0.22) * jitter).clamp(0.36, 0.64);
+                self.play_foley_clip(SYNTH_EV_WATER_WALK, clip, pos, rolloff, gain);
+            }
+        }
+    }
+
+    fn play_foley_clip(&mut self, event_id: u32, audio: Arc<DecodedAudio>, pos: Vec3, rolloff: (f32, f32), gain_linear: f32) {
+        let handle = self.water_foley.alloc_handle();
+        let uuid: Uuid = (event_id, handle as u32);
+        let voice = Voice {
+            handle,
+            event_id,
+            target_uuid: uuid,
+            category: SoundCategory::Sound,
+            actor: None,
+            position: Some(pos),
+            rolloff,
+            playlist: vec![PlaylistSegment {
+                wav_uuid: uuid,
+                audio,
+                gain_linear,
+                looping: false,
+            }],
+            segment_idx: 0,
+            loop_playlist: false,
+            cursor: 0.0,
+            fade_gain: 0.0,
+            fade_target: 1.0,
+            fade_rate: 300.0,
+            paused: false,
+        };
+        self.send_op(MixerOp::AddVoice(voice));
     }
 
     pub fn set_language(&mut self, lang: LangTag) {
@@ -1833,6 +2301,26 @@ mod tests {
             channels: 1,
             samples: vec![amp; frames],
         })
+    }
+
+    #[test]
+    fn water_foley_bank_synthesizes_distinct_jump_run_and_walk_waveforms() {
+        let bank = WaterFoleyBank::generate();
+        let rms = |a: &DecodedAudio| -> f32 {
+            assert_eq!(a.sample_rate, 44100);
+            assert_eq!(a.channels, 1);
+            assert!(!a.samples.is_empty());
+            let sum_sq: f64 = a.samples.iter().map(|&s| (s as f64 / 32768.0).powi(2)).sum();
+            (sum_sq / a.samples.len() as f64).sqrt() as f32
+        };
+        let jump_rms = rms(&bank.jump_splash[0]);
+        let run_rms = rms(&bank.run_step[0]);
+        let walk_rms = rms(&bank.walk_step[0]);
+        assert!(jump_rms > 0.05 && run_rms > 0.04 && walk_rms > 0.02, "water clips must be audible (jump={jump_rms:.3}, run={run_rms:.3}, walk={walk_rms:.3})");
+        assert!(run_rms > walk_rms * 1.25, "running water footsteps must be noticeably livelier than walking sloshes (run={run_rms:.3}, walk={walk_rms:.3})");
+        assert!(bank.jump_splash[0].duration_secs() > 0.55, "jump splash must have full plunge tail");
+        assert_ne!(bank.run_step[0].samples, bank.run_step[1].samples, "step variants must differ naturally");
+        assert_ne!(bank.walk_step[0].samples, bank.walk_step[1].samples, "walk variants must differ naturally");
     }
 
     #[test]

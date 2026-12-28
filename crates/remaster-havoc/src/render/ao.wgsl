@@ -57,13 +57,14 @@ struct RainInfo {
     params: vec4<f32>,
 };
 
-// Group 0 (`depth_layout` uses bindings 0, 1; `half_gbuf_layout` uses bindings 0, 2, 3, 4, 5)
+// Group 0 (`depth_layout` uses bindings 0, 1; `half_gbuf_layout` uses bindings 0, 2, 3, 4, 5, 6)
 @group(0) @binding(0) var<uniform> ao: AoUniform;
 @group(0) @binding(1) var scene_depth: texture_depth_multisampled_2d;
 @group(0) @binding(2) var<uniform> rain_info: RainInfo;
 @group(0) @binding(3) var rain_map: texture_2d<f32>;
 @group(0) @binding(4) var half_depth: texture_2d<f32>;
 @group(0) @binding(5) var half_normal: texture_2d<f32>;
+@group(0) @binding(6) var half_mat: texture_2d<f32>;
 
 // Group 1 auxiliary bindings:
 // - `fs_ao_ssgi` / `fs_ssr`: binding 0 = half_color, binding 1 = linear_clamp, binding 2 = prev gi_hist
@@ -98,6 +99,7 @@ struct HalfGbufOut {
     @location(0) normal: vec4<f32>,
     @location(1) depth: f32,
     @location(2) color: vec4<f32>,
+    @location(3) mat: vec4<f32>,
 };
 
 struct AoSsgiOut {
@@ -245,14 +247,16 @@ fn gather_gi_cascade(
     let inv_w = 1.0 / w_sum;
     let edge_xy = min(min(rel.x, 15.0 - rel.x), min(rel.y, 15.0 - rel.y));
     let edge_z = min(rel.z, 7.0 - rel.z);
-    let fade = smoothstep(0.0, 1.5, min(edge_xy, edge_z));
+    // Wide 3-cell (~10.5u) Cascade 0 edge feather ensures 3.5u toroidal scrolls glide
+    // smoothly into Cascade 1 instead of stepping visibly across walls 25u ahead.
+    let fade = smoothstep(0.0, select(3.0, 1.8, cascade == 1), min(edge_xy, edge_z));
     return GiSh(acc_r * inv_w, acc_g * inv_w, acc_b * inv_w, vec2<f32>(fade, acc_sky * inv_w));
 }
 
 // Fetches the 2-cascade World-Space SH-L1 RT Probe Clipmap ONCE per pixel.
 fn eval_gi_sh(p: vec3<f32>, n: vec3<f32>, view: vec3<f32>) -> GiSh {
     let c0 = gather_gi_cascade(0, gi_probe.c0_origin.xyz, gi_probe.c0_origin.w, p, n, view);
-    if (c0.info.x > 0.94) {
+    if (c0.info.x > 0.98) {
         return c0;
     }
     let c1 = gather_gi_cascade(1, gi_probe.c1_origin.xyz, gi_probe.c1_origin.w, p, n, view);
@@ -296,56 +300,14 @@ fn sample_gi_probe_fast(p: vec3<f32>, n: vec3<f32>, dir: vec3<f32>) -> vec3<f32>
     return vec3<f32>(r, g, b) * pmeta.w;
 }
 
-// Shades a static surfel hit by a world-space RT reflection ray.
-fn rt_shade_surfel(sf: RtSurfel) -> vec3<f32> {
-    let p = sf.pos_radius.xyz;
-    let n = sf.normal_emissive.xyz;
-    let alb = sf.albedo_baked.rgb;
-    let baked = sf.albedo_baked.w;
-    let em = sf.normal_emissive.w;
-
-    let ndl_sun = max(dot(n, gi_probe.sun_dir.xyz), 0.0);
-    let sun_lit = gi_probe.sun_color_lights.rgb * (ndl_sun * gi_probe.sun_dir.w * clamp(baked * 1.4, 0.05, 1.0));
-
-    var dyn_lit = vec3<f32>(0.0);
-    let n_lights = min(u32(gi_probe.sun_color_lights.w), 20u);
-    for (var li = 0u; li < n_lights; li = li + 1u) {
-        let pl = rt_point_lights[li];
-        if (any(p < pl.box_lo.xyz) || any(p > pl.box_hi.xyz)) {
-            continue;
-        }
-        let to_l = pl.pos_near.xyz - p;
-        let d2 = dot(to_l, to_l);
-        let far = pl.color_far.w;
-        if (d2 >= far * far || d2 < 1e-4) {
-            continue;
-        }
-        let d = sqrt(d2);
-        let ndl = max(dot(n, to_l / d), 0.0);
-        if (ndl <= 0.0) {
-            continue;
-        }
-        let t = clamp((d - pl.pos_near.w) / max(far - pl.pos_near.w, 0.25), 0.0, 1.0);
-        let att = (1.0 - t) * (1.0 - t);
-        let gain = select(1.25, 1.85, pl.box_lo.w > 0.5);
-        dyn_lit += pl.color_far.rgb * (ndl * att * gain);
-    }
-    dyn_lit = dyn_lit / (vec3<f32>(1.0) + dyn_lit * 0.55);
-
-    let dyn_peak = max(dyn_lit.r, max(dyn_lit.g, dyn_lit.b));
-    let baked_lit = clamp(baked, 0.06, 1.05) * (1.05 - clamp(dyn_peak * 0.40, 0.0, 0.55));
-    let rad = alb * (sun_lit + dyn_lit + vec3<f32>(baked_lit)) + alb * (em * 2.00);
-    let safe_r = rad / (vec3<f32>(1.0) + max(rad - vec3<f32>(1.35), vec3<f32>(0.0)) * 0.65);
-    // Gentle perceptual lift so off-screen linear surfel reflections match Rayman 3's gamma-space SSR seamlessly!
-    return pow(max(safe_r, vec3<f32>(0.0)), vec3<f32>(0.82)) * 1.04;
-}
-
-// Non-skipping world-space spatial-hash surfel shadow ray traversal (`0.0` = occluded, `1.0` = clear).
-// Stride stays strictly `< SURFEL_CELL` (`5.0u`) across all 10 steps so bridges, arches, and roofs are never missed!
+// Soft world-space spatial-hash surfel shadow ray traversal (`0.0` = occluded, `1.0` = clear).
+// Uses radial penumbra falloff across each surfel disc & smooth distance fade so shadows never
+// show hard 2u disc or spatial-hash cell cutoffs!
 fn trace_surfel_shadow(orig: vec3<f32>, surf_n: vec3<f32>, dir: vec3<f32>, max_t: f32) -> f32 {
     let cell_sz = max(gi_probe.sky_zenith_cell.w, 1.0);
     let step_ts = array<f32, 10>(1.2, 3.6, 6.4, 9.6, 13.0, 16.6, 20.4, 24.4, 28.6, 33.0);
     var prev_hc = vec3<i32>(999999, 999999, 999999);
+    var vis = 1.0;
 
     for (var s = 0u; s < 10u; s = s + 1u) {
         let st = step_ts[s];
@@ -370,69 +332,69 @@ fn trace_surfel_shadow(orig: vec3<f32>, surf_n: vec3<f32>, dir: vec3<f32>, max_t
                 continue;
             }
             let thit = dot(sf.pos_radius.xyz - orig, sn) / denom;
-            if (thit <= 0.42 || thit >= max_t) {
+            if (thit <= 0.45 || thit >= max_t) {
                 continue;
             }
             // Prevent curved-wall self-shadowing from coplanar surfels right next to origin
-            if (thit < 1.30 && abs(dot(sn, surf_n)) > 0.80) {
+            if (thit < 1.50 && abs(dot(sn, surf_n)) > 0.78) {
                 continue;
             }
             let off = (orig + dir * thit) - sf.pos_radius.xyz;
-            let rad = sf.pos_radius.w * 1.18;
-            if (dot(off, off) <= rad * rad) {
-                return 0.0;
+            let rad = sf.pos_radius.w * 1.15;
+            let d2 = dot(off, off);
+            if (d2 < rad * rad) {
+                let radial = smoothstep(rad, rad * 0.38, sqrt(d2));
+                let end_fade = 1.0 - smoothstep(max_t * 0.72, max_t, thit);
+                vis = min(vis, 1.0 - radial * end_fade);
+                if (vis < 0.04) {
+                    return 0.0;
+                }
             }
         }
     }
-    return 1.0;
+    return vis;
 }
 
-// Non-skipping world-space surfel reflection ray trace (`w > 0.5` when hit, `rgb` = shaded radiance).
-fn trace_surfel_radiance(orig: vec3<f32>, dir: vec3<f32>, max_t: f32) -> vec4<f32> {
-    let cell_sz = max(gi_probe.sky_zenith_cell.w, 1.0);
-    let step_ts = array<f32, 10>(1.4, 4.0, 7.0, 10.4, 14.0, 18.0, 22.2, 26.6, 31.2, 36.0);
-    var prev_hc = vec3<i32>(999999, 999999, 999999);
-    var best_t = max_t;
-    var best_si: i32 = -1;
+// Smooth trilinear directional reflection radiance from the 2-cascade RT SH-L1 probe field
+// plus open-sky dome and nearby point-light specular reflections (ZERO surfel squares/circles!).
+fn eval_smooth_env_reflection(p: vec3<f32>, refl_n: vec3<f32>, view: vec3<f32>, refl: vec3<f32>) -> vec3<f32> {
+    let sh = eval_gi_sh(p, refl_n, view);
+    let probe_lin = eval_sh_dir(sh, refl) * (1.28 * ao.gi_cfg.w);
+    // Bridge linear probe irradiance smoothly into gamma-space SSR luminance
+    let probe_col = pow(max(probe_lin, vec3<f32>(0.0)), vec3<f32>(0.82)) * 1.05;
+    let sky_luma = ao.rt_flags.z;
+    let up_t = clamp(refl.z * 0.5 + 0.5, 0.0, 1.0);
+    let sky_r = mix(gi_probe.sky_horizon_div.rgb * 0.85, gi_probe.sky_zenith_cell.rgb * 1.15, up_t * up_t)
+        * smoothstep(0.08, 0.28, sky_luma) * smoothstep(-0.05, 0.35, refl.z) * smoothstep(0.22, 0.65, sh.info.y);
+    var col = max(probe_col, sky_r);
 
-    for (var s = 0u; s < 10u; s = s + 1u) {
-        let st = step_ts[s];
-        if (st > best_t + cell_sz * 0.5) {
-            break;
-        }
-        let hc = vec3<i32>(floor((orig + dir * min(st, best_t)) / cell_sz));
-        if (all(hc == prev_hc)) {
+    // Add smooth glossy specular glints from nearby candles/torches/point lights along `refl`
+    let n_lights = min(u32(gi_probe.sun_color_lights.w), 64u);
+    var lspec = vec3<f32>(0.0);
+    for (var li = 0u; li < n_lights; li = li + 1u) {
+        let pl = rt_point_lights[li];
+        if (any(p < pl.box_lo.xyz) || any(p > pl.box_hi.xyz)) {
             continue;
         }
-        prev_hc = hc;
-
-        let b = rt_hash_buckets[rt_hash_cell(hc)];
-        let start = b.x;
-        let cnt = min(b.y, 10u);
-        for (var k = 0u; k < cnt; k = k + 1u) {
-            let si = rt_surfel_indices[start + k];
-            let sf = rt_surfels[si];
-            let sn = sf.normal_emissive.xyz;
-            let denom = dot(dir, sn);
-            if (denom > -0.06) {
-                continue;
-            }
-            let thit = dot(sf.pos_radius.xyz - orig, sn) / denom;
-            if (thit <= 0.45 || thit >= best_t) {
-                continue;
-            }
-            let off = (orig + dir * thit) - sf.pos_radius.xyz;
-            let rad = sf.pos_radius.w * 1.24;
-            if (dot(off, off) <= rad * rad) {
-                best_t = thit;
-                best_si = i32(si);
-            }
+        let to_l = pl.pos_near.xyz - p;
+        let d2 = dot(to_l, to_l);
+        let far = pl.color_far.w;
+        if (d2 >= far * far || d2 < 0.04) {
+            continue;
         }
+        let d = sqrt(d2);
+        let ldir = to_l / d;
+        let align = max(dot(refl, ldir), 0.0);
+        if (align <= 0.72) {
+            continue;
+        }
+        let t = clamp((d - pl.pos_near.w) / max(far - pl.pos_near.w, 0.25), 0.0, 1.0);
+        let att = (1.0 - t) * (1.0 - t);
+        let lobe = pow(align, 28.0);
+        lspec += pl.color_far.rgb * (lobe * att * 0.85);
     }
-    if (best_si >= 0) {
-        return vec4<f32>(rt_shade_surfel(rt_surfels[u32(best_si)]), 1.0);
-    }
-    return vec4<f32>(0.0);
+    col += lspec / (vec3<f32>(1.0) + lspec * 0.65);
+    return col;
 }
 
 @vertex
@@ -554,9 +516,11 @@ fn trace_ss_shadow(
             let thick = ray_dist - occ_dist;
             let max_thick = 0.55 + march_d * 0.14;
             if (thick > 0.025 && thick < max_thick) {
-                let dist_w = 1.0 - (march_d / max_len) * 0.55;
-                let thick_w = smoothstep(0.025, 0.08, thick) * (1.0 - smoothstep(max_thick * 0.55, max_thick, thick));
-                occ = max(occ, dist_w * thick_w);
+                let edge_m = min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y));
+                let edge_w = smoothstep(0.004, 0.060, edge_m);
+                let dist_w = 1.0 - smoothstep(max_len * 0.52, max_len, march_d);
+                let thick_w = smoothstep(0.025, 0.09, thick) * (1.0 - smoothstep(max_thick * 0.52, max_thick, thick));
+                occ = max(occ, dist_w * thick_w * edge_w);
                 if (occ > 0.95) {
                     return 0.0;
                 }
@@ -566,7 +530,7 @@ fn trace_ss_shadow(
     return 1.0 - occ;
 }
 
-// ---- Pass 0: Shared Half-Res World Normal + Depth + L2-Hot Color Pre-Pass --
+// ---- Pass 0: Shared Half-Res World Normal + Depth + L2-Hot Color + Mat Pre-Pass --
 @fragment
 fn fs_half_gbuf(in: VsOut) -> HalfGbufOut {
     let hpx = vec2<i32>(in.clip.xy);
@@ -575,12 +539,13 @@ fn fs_half_gbuf(in: VsOut) -> HalfGbufOut {
     let enc_col = src_col / (vec3<f32>(1.0) + src_col);
     let d = depth_at(full_px);
     if (d <= 0.0) {
-        return HalfGbufOut(vec4<f32>(0.5, 0.5, 1.0, 0.0), 0.0, vec4<f32>(enc_col, 1.0));
+        return HalfGbufOut(vec4<f32>(0.5, 0.5, 1.0, 0.0), 0.0, vec4<f32>(enc_col, 1.0), vec4<f32>(0.0));
     }
+    let src_mat = textureLoad(gi_tex, full_px, 0);
     let uv_c = (vec2<f32>(full_px) + 0.5) / ao.screen.xy;
     let p = world_pos(uv_c, d);
     let n = reconstruct_normal(full_px, p, d);
-    return HalfGbufOut(vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0), d, vec4<f32>(enc_col, 1.0));
+    return HalfGbufOut(vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0), d, vec4<f32>(enc_col, 1.0), src_mat);
 }
 
 // ---- Pass 1: Fused Half-Res SSAO + Contact/RT Shadows + SSGI / Full RT-GI -
@@ -684,15 +649,10 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
             let s_b = cross(sun_l, s_t);
             let j_sun = normalize(sun_l + (s_t * cos(ang) + s_b * sin(ang)) * rad_c);
 
-            // Near-field 12-step screen-space contact shadow (characters, props, foliage)
-            let ss_max = clamp(2.0 + dist_eye * 0.08, 2.0, 5.5);
-            let ss_vis = trace_ss_shadow(offset_eye, p_clip, vp_n, n, j_sun, ss_max, 12u, st_jitter);
-            // Far-field non-skipping world-space surfel shadow ray (bridges, cliffs, arches, off-screen roofs!)
-            var ws_vis = 1.0;
-            if (ss_vis > 0.12) {
-                ws_vis = trace_surfel_shadow(p + n * 0.32 + j_sun * 0.12, n, j_sun, 34.0);
-            }
-            let sun_vis = min(ss_vis, ws_vis);
+            // Near-field 14-step soft-cone screen-space contact shadow (characters, props, foliage, ledges)
+            // paired with crisp full-geometry `world_shadow_map` in `level.wgsl` (zero coarse surfel polka dots!).
+            let ss_max = clamp(2.4 + dist_eye * 0.09, 2.4, 6.2);
+            let sun_vis = trace_ss_shadow(offset_eye, p_clip, vp_n, n, j_sun, ss_max, 14u, st_jitter);
             rt_shadow_vis = mix(1.0, sun_vis, sh_fade);
         }
     } else {
@@ -711,10 +671,12 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
     // 2b. Evaluate real-time local torch / flame / point-light direct irradiance & local RT shadow
     var torch_direct = vec3<f32>(0.0);
     if (rt_gi_on || rt_shadows_on) {
-        let n_lights = min(u32(gi_probe.sun_color_lights.w), 20u);
+        let n_lights = min(u32(gi_probe.sun_color_lights.w), 64u);
+        var total_l_score = 0.0;
         var best_l_score = 0.0;
         var best_l_dir = vec3<f32>(0.0, 0.0, 1.0);
         var best_l_dist = 0.0;
+        var best_l_cubemap_w = 0.0;
         for (var li = 0u; li < n_lights; li = li + 1u) {
             let pl = rt_point_lights[li];
             if (any(p < pl.box_lo.xyz) || any(p > pl.box_hi.xyz)) {
@@ -736,6 +698,7 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
             let lt = clamp((ld - near) / max(far - near, 0.25), 0.0, 1.0);
             let att = (1.0 - lt) * (1.0 - lt);
             let is_flame = pl.box_lo.w > 0.5;
+            let cubemap_w = clamp(pl.box_hi.w, 0.0, 1.0);
             let contrib = pl.color_far.rgb * (ndl * att * select(1.10, 1.45, is_flame));
             // Only add direct irradiance here for volumetric flame/torch emitters (`box_lo.w > 0.5`);
             // static `level_lights` and transient lights are ALREADY directly shaded in `level.wgsl`!
@@ -743,15 +706,21 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
                 torch_direct += contrib;
             }
             let sc = max(contrib.r, max(contrib.g, contrib.b));
+            total_l_score += sc;
             if (sc > best_l_score) {
                 best_l_score = sc;
                 best_l_dir = ldir;
                 best_l_dist = ld;
+                best_l_cubemap_w = cubemap_w;
             }
         }
         torch_direct = torch_direct / (vec3<f32>(1.0) + torch_direct * 0.55);
-        // Trace real-time soft shadow toward the strongest visible torch / point light!
-        if (rt_shadows_on && best_l_score > 0.025 && best_l_dist > 0.7 && dist_eye < 58.0) {
+        // Trace real-time soft shadow toward the strongest unshadowed local light/torch!
+        // Smoothly hand off via `(1.0 - best_l_cubemap_w)` as `LightPass` fades a light
+        // into/out of a 360° cubemap slot so there is zero double-shadowing and zero pop!
+        let dominance = smoothstep(0.42, 0.86, best_l_score / max(total_l_score, 1e-4));
+        let rt_handoff = 1.0 - best_l_cubemap_w;
+        if (rt_shadows_on && rt_handoff > 0.01 && dominance > 0.02 && best_l_score > 0.03 && best_l_dist > 0.8 && dist_eye < 58.0) {
             let lang = st_jitter2 * 6.2831853;
             let lrad = sqrt(st_jitter) * 0.042;
             let l_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(best_l_dir.z) > 0.92);
@@ -759,16 +728,10 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
             let l_b = cross(best_l_dir, l_t);
             let j_ldir = normalize(best_l_dir + (l_t * cos(lang) + l_b * sin(lang)) * lrad);
 
-            let l_ss = trace_ss_shadow(offset_eye, p_clip, vp_n, n, j_ldir, min(best_l_dist - 0.30, 5.2), 10u, st_jitter2);
-            var l_ws = 1.0;
-            if (l_ss > 0.15 && best_l_dist > 1.6) {
-                l_ws = trace_surfel_shadow(p + n * 0.30 + j_ldir * 0.12, n, j_ldir, best_l_dist - 0.60);
-            }
-            let local_vis = min(l_ss, l_ws);
-            let local_w = smoothstep(0.025, 0.16, best_l_score) * (1.0 - smoothstep(40.0, 58.0, dist_eye));
-            // Shadow the direct torch contribution itself AND fold into `rt_shadow_vis`
-            torch_direct *= mix(1.0, local_vis, 0.86);
-            rt_shadow_vis = min(rt_shadow_vis, mix(1.0, local_vis, local_w * 0.85));
+            let local_vis = trace_ss_shadow(offset_eye, p_clip, vp_n, n, j_ldir, min(best_l_dist - 0.30, 5.8), 12u, st_jitter2);
+            let local_w = smoothstep(0.03, 0.18, best_l_score) * dominance * rt_handoff * (1.0 - smoothstep(40.0, 58.0, dist_eye));
+            torch_direct *= mix(1.0, local_vis, 0.80 * dominance * rt_handoff);
+            rt_shadow_vis = min(rt_shadow_vis, mix(1.0, local_vis, local_w * 0.78));
         }
     }
 
@@ -855,9 +818,12 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
                 rt_acc += hit_rad;
             }
 
-            // Pure demodulated HDR irradiance (indirect bounce + world probes + live flickering torches!)
+            // Pure demodulated HDR irradiance (indirect bounce + world probes + live flickering torches!).
+            // Gently restrain outdoor sky-lit bounce (`sky_luma > 0.08`) so bright sunlit meadows (`Wood_10`)
+            // stay crisp and balanced without overexposing while caves & night arenas keep full bounce.
+            let outdoor_gi_scale = mix(1.0, 0.72, smoothstep(0.08, 0.30, ao.rt_flags.z));
             let probe_amb = eval_sh_dir(sh, n) * (0.64 * ao.gi_cfg.w * (0.38 + 0.62 * ao_vis));
-            let raw_irrad = ((rt_acc * (1.18 / 4.0)) + probe_amb + torch_direct) * gi_fade;
+            let raw_irrad = ((rt_acc * (1.18 / 4.0)) + probe_amb + torch_direct) * (gi_fade * outdoor_gi_scale);
             let safe_irrad = raw_irrad / (vec3<f32>(1.0) + raw_irrad * 0.48);
             // Pack linear 0..2.4 irradiance cleanly into Rgba8Unorm (unpacked * 2.4 at full-res composite)
             gi_packed = clamp(safe_irrad * (1.0 / 2.4), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -1035,20 +1001,26 @@ fn fs_gi_temporal(in: VsOut) -> @location(0) vec4<f32> {
             a2 += sample4.a * sample4.a;
         }
     }
+    // Camera-motion-aware temporal stabilization: when standing still (`cam_motion -> 0`),
+    // widen variance clamp and raise temporal weight to `0.96` so RT-GI & RT Shadows are
+    // rock-solid with zero shimmering/boiling; when turning/walking, relax to prevent ghosting.
+    let cam_motion = clamp(ao.rt_flags.w, 0.0, 1.0);
+    let gi_sigma_k = mix(2.90, 1.55, cam_motion);
+    let sh_sigma_k = mix(2.55, 1.50, cam_motion);
     let mean = m1 * (1.0 / 9.0);
     let sigma = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, vec3<f32>(0.0)));
-    let lo = mean - sigma * 1.45;
-    let hi = mean + sigma * 1.45;
+    let lo = mean - sigma * gi_sigma_k;
+    let hi = mean + sigma * gi_sigma_k;
 
     let amean = a1 * (1.0 / 9.0);
     let asigma = sqrt(max(a2 * (1.0 / 9.0) - amean * amean, 0.0));
-    let alo = clamp(amean - asigma * 1.50, 0.0, 1.0);
-    let ahi = clamp(amean + asigma * 1.50, 0.0, 1.0);
+    let alo = clamp(amean - asigma * sh_sigma_k, 0.0, 1.0);
+    let ahi = clamp(amean + asigma * sh_sigma_k, 0.0, 1.0);
 
     let raw_hist = textureSampleLevel(gi_tex, linear_clamp, prev_uv, 0.0);
     let clamped_rgb = ycocg_to_rgb(clamp(rgb_to_ycocg(raw_hist.rgb), lo, hi));
     let clamped_a = clamp(raw_hist.a, alo, ahi);
-    let blend = 0.84 * disocc;
+    let blend = mix(0.96, 0.84, cam_motion) * disocc;
     return vec4<f32>(mix(cur.rgb, clamped_rgb, blend), mix(cur.a, clamped_a, blend));
 }
 
@@ -1128,48 +1100,71 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
     if (d <= 0.0) {
         return vec4<f32>(0.0);
     }
-    let n = load_half_normal(hpx);
-    // Standard SSR only reflects upward-facing floors; RT Reflections traces glossy/wet/metallic surfaces at ANY angle!
-    if (!rt_refl_on && n.z < 0.82) {
+    let sm = textureLoad(half_mat, hpx, 0);
+    // Metallic surfaces (`shade_static_metal`) pack exact smooth world normal in `sm.rgb`
+    // and reflectivity in `sm.a in [0.05..0.46]` so curved bronze is silky smooth and flat
+    // bronze faces are razor-flat mirrors with zero triangle faceting!
+    let is_metal_smooth_n = sm.a > 0.02 && sm.a < 0.50;
+    let mat_refl = select(sm.r, clamp((0.45 - sm.a) / 0.38, 0.45, 0.98), is_metal_smooth_n);
+    let mat_metal = select(sm.g, 0.98, is_metal_smooth_n);
+    let is_metal = is_metal_smooth_n || mat_metal > 0.35;
+    let n_depth = load_half_normal(hpx);
+    var n = select(n_depth, normalize(sm.rgb * 2.0 - vec3<f32>(1.0)), is_metal_smooth_n);
+    // Standard SSR reflects upward wet/icy floors & polished metallic statues; RT Reflections traces any reflective/metallic surface!
+    if (!rt_refl_on && !is_metal && n.z < 0.82) {
         return vec4<f32>(0.0);
     }
     let full_px = min(hpx * 2, vec2<i32>(ao.screen.xy) - vec2<i32>(1, 1));
     let offset_eye = world_ray((vec2<f32>(full_px) + 0.5) / ao.screen.xy) / d;
     let dist_eye = length(offset_eye);
-    let max_dist = select(38.0, 56.0, rt_refl_on);
+    let max_dist = select(42.0, 62.0, rt_refl_on);
     if (dist_eye > max_dist || dist_eye < 0.4) {
         return vec4<f32>(0.0);
     }
     let p = ao.eye.xyz + offset_eye;
     let view = -offset_eye / dist_eye;
+    if (dot(n, view) < 0.02) {
+        n = normalize(mix(n, view, 0.06));
+    }
     let ndv = clamp(dot(n, view), 0.0, 1.0);
     let surf_col = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, in.uv, 0.0).rgb);
     let moss_excess = surf_col.g - max(surf_col.r * 0.96, surf_col.b * 0.94);
     let moss_mask = smoothstep(0.015, 0.085, moss_excess) * smoothstep(0.08, 0.24, surf_col.g);
     let surf_luma = dot(surf_col, vec3<f32>(0.299, 0.587, 0.114));
-    let puddle = select(0.0, ao_puddle_mask(p, moss_mask, surf_luma), n.z > 0.72);
-    if (!rt_refl_on && ndv > 0.88 && puddle < 0.10) {
+    let puddle = select(0.0, ao_puddle_mask(p, moss_mask, surf_luma), n.z > 0.72 && !is_metal);
+    if (!rt_refl_on && !is_metal && ndv > 0.88 && puddle < 0.10) {
         return vec4<f32>(0.0);
     }
 
     let is_floor = smoothstep(0.72, 0.90, n.z);
-    var eff_strength = base_strength;
-    if (ao.ssr.z > 0.5 && n.z > 0.70) {
+    var shore_w = 0.0;
+    if (ao.ssr.z > 0.5 && n.z > 0.70 && !is_metal) {
         let above_w = p.z - ao.ssr.y;
         if (above_w > -0.25 && above_w < 1.35) {
-            eff_strength = max(eff_strength, 0.68 * (1.0 - smoothstep(0.05, 1.35, above_w)));
+            shore_w = 0.68 * (1.0 - smoothstep(0.05, 1.35, above_w));
         }
     }
-    let glossy_level = smoothstep(0.05, 0.30, eff_strength);
-    if (rt_refl_on) {
-        // Respect the biome's actual surface glossiness: polished tiles, wet dungeon stone,
-        // ice, metal, shorelines & rain puddles get crisp mirror-like RT reflections, while dry
-        // outdoor meadows and rough rock cliffs keep subtle grazing Fresnel sheen (never plastic!).
-        let floor_refl = mix(0.14, clamp(eff_strength * 1.55, 0.32, 0.72), glossy_level);
-        let wall_refl = mix(0.07, eff_strength * mix(0.32, 0.68, smoothstep(0.08, 0.45, surf_luma)), glossy_level);
-        eff_strength = max(mix(wall_refl, floor_refl, is_floor) * (1.0 - moss_mask * 0.94), puddle * 0.94);
+    // Physically driven by per-pixel material G-buffer (`half_mat`):
+    // - Metallic conductors (bronze statues, iron armor, steel weapons) get full-angle conductor RT reflections!
+    // - Dry wooden plank floors, plaster walls, carpets, dirt, and skin have `mat_refl == 0` -> ZERO wet-glass shine!
+    // - Wet stone, ice, polished marble, shorelines, and outdoor rain puddles get crisp dielectric Fresnel RT reflections!
+    var eff_strength = 0.0;
+    if (is_metal) {
+        // Gently damp metallic SSR on 1-pixel ultra-high-curvature silhouettes (e.g. thin statue arms)
+        // using neighbor `half_mat` normals so smooth curved contours & flat planes stay crystal-clear
+        // without thin-edge sparkle dots.
+        let hmax = vec2<i32>(ao.screen.zw) - vec2<i32>(1, 1);
+        let mr = textureLoad(half_mat, min(hpx + vec2<i32>(1, 0), hmax), 0);
+        let md = textureLoad(half_mat, min(hpx + vec2<i32>(0, 1), hmax), 0);
+        let nr = select(n, normalize(mr.rgb * 2.0 - vec3<f32>(1.0)), mr.a > 0.02 && mr.a < 0.50);
+        let nd_n = select(n, normalize(md.rgb * 2.0 - vec3<f32>(1.0)), md.a > 0.02 && md.a < 0.50);
+        let n_curv = length(nr - n) + length(nd_n - n);
+        let curv_aa = 1.0 / (1.0 + n_curv * n_curv * 2.2);
+        eff_strength = clamp(mat_refl * curv_aa * select(0.55, 1.0, rt_refl_on), 0.0, 0.98);
     } else {
-        eff_strength = max(eff_strength * (1.0 - moss_mask), puddle * 0.86);
+        let dielec = max(max(mat_refl, shore_w), puddle * 0.94);
+        let floor_scale = select(1.0, mix(0.60, 1.15, is_floor), rt_refl_on);
+        eff_strength = max(dielec * floor_scale * (1.0 - moss_mask * 0.94), puddle * 0.94);
     }
     if (eff_strength <= 0.015) {
         return vec4<f32>(0.0);
@@ -1177,24 +1172,27 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
 
     let refl_n = normalize(mix(n, vec3<f32>(0.0, 0.0, 1.0), puddle * 0.90));
     let refl = reflect(-view, refl_n);
-    if (!rt_refl_on && refl.z < -0.05) {
+    if (!rt_refl_on && !is_metal && refl.z < -0.05) {
         return vec4<f32>(0.0);
     }
 
-    let jitter = ign(floor(in.clip.xy));
-    let max_ray = clamp(select(12.0, 16.0, rt_refl_on) + dist_eye * 0.40, 12.0, select(24.0, 32.0, rt_refl_on));
-    let origin = p + n * 0.06;
+    // Zero jitter on metallic conductors so bronze/chrome reflections stay rock-solid & mirror-clear!
+    let jitter = select(ign(floor(in.clip.xy)), 0.0, is_metal);
+    let max_ray = clamp(select(14.0, select(20.0, 38.0, is_metal), rt_refl_on) + dist_eye * 0.45, 14.0, select(28.0, 48.0, rt_refl_on));
+    let origin_bias = select(0.07, 0.11, is_metal);
+    let origin = p + n * origin_bias;
     let orig_clip = ao.view_proj * vec4<f32>(origin, 1.0);
     let refl_clip = ao.view_proj * vec4<f32>(refl, 0.0);
     var hit_uv = vec2<f32>(0.0);
     var hit_t = 0.0;
     var found = false;
-    var prev_t = 0.0;
+    let min_ray_t = select(0.0, 0.32, is_metal);
+    var prev_t = min_ray_t;
 
-    let num_steps = select(12u, 16u, rt_refl_on);
+    let num_steps = select(12u, select(16u, 32u, is_metal), rt_refl_on || is_metal);
     for (var i = 1u; i <= num_steps; i++) {
         let frac = (f32(i) - 0.5 + jitter * 0.5) / f32(num_steps);
-        let t = max_ray * frac * frac;
+        let t = min_ray_t + (max_ray - min_ray_t) * frac * frac;
         let clip = orig_clip + refl_clip * t;
         if (clip.w <= 0.0) {
             break;
@@ -1211,14 +1209,25 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
             continue;
         }
         if (sd > ndc_z) {
-            let ray_dist = length(offset_eye + n * 0.06 + refl * t);
+            let ray_dist = length(offset_eye + n * origin_bias + refl * t);
             let occ_dist = length(world_ray(suv)) / sd;
             let thick = ray_dist - occ_dist;
-            if (thick > 0.0 && thick < 1.35 + t * 0.14) {
+            let min_thick = select(0.0, 0.045, is_metal);
+            if (thick > min_thick && thick < 1.50 + t * 0.16) {
+                if (is_metal && t < 1.15) {
+                    let hdim = vec2<i32>(ao.screen.zw);
+                    let hcoord = clamp(vec2<i32>(suv * ao.screen.zw), vec2<i32>(0), hdim - vec2<i32>(1));
+                    let hmat = textureLoad(half_mat, hcoord, 0);
+                    if (hmat.a > 0.02 && hmat.a < 0.50) {
+                        prev_t = t;
+                        continue;
+                    }
+                }
                 var lo = prev_t;
                 var hi = t;
                 var best_uv = suv;
-                for (var b = 0u; b < 4u; b++) {
+                let bisects = select(4u, 5u, is_metal);
+                for (var b = 0u; b < bisects; b++) {
                     let mid = 0.5 * (lo + hi);
                     let mc = orig_clip + refl_clip * mid;
                     let m_inv_w = 1.0 / max(mc.w, 1e-5);
@@ -1241,32 +1250,30 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
         prev_t = t;
     }
 
-    let dist_fade = 1.0 - smoothstep(max_dist * 0.62, max_dist, dist_eye);
-    let fresnel_base = mix(pow(1.0 - ndv, 3.2), 0.14 + 0.86 * pow(1.0 - ndv, 2.6), puddle);
-    let fresnel_rt = mix(pow(1.0 - ndv, 3.8), 0.14 + 0.86 * pow(1.0 - ndv, 2.5), max(puddle, is_floor * glossy_level));
-    let fresnel = select(fresnel_base, fresnel_rt, rt_refl_on);
+    let dist_fade = 1.0 - smoothstep(max_dist * 0.65, max_dist, dist_eye);
+    // Conductor Fresnel stays high even at normal incidence (`0.70..0.98`), while
+    // dielectrics obey Schlick Fresnel (`pow(1 - ndv, 3.0)`).
+    let metal_fres = mix(0.68, 0.96, pow(1.0 - ndv, 3.0));
+    let dielec_fres = mix(pow(1.0 - ndv, 3.2), 0.14 + 0.86 * pow(1.0 - ndv, 2.5), max(puddle, is_floor * smoothstep(0.18, 0.50, eff_strength)));
+    let fresnel = select(dielec_fres, metal_fres, is_metal);
+
+    // Metallic reflections take on the conductor's F0 hue (rich antique golden-bronze on Razoff's statues,
+    // silver-steel on weapons/helmets), without amplifying into neon-orange glare.
+    let s_peak = max(surf_col.r, max(surf_col.g, surf_col.b));
+    let s_hue = clamp(surf_col / max(s_peak, 0.08), vec3<f32>(0.28), vec3<f32>(1.0));
+    let metal_tint = mix(vec3<f32>(0.92, 0.74, 0.44), s_hue * vec3<f32>(1.04, 0.94, 0.78), 0.35);
+    let refl_tint = select(vec3<f32>(1.0), metal_tint, is_metal);
 
     if (!found) {
-        if (rt_refl_on) {
-            // World-space surfel ray trace for off-screen walls, ceilings, stained glass, and behind-camera geometry!
-            let ws_hit = trace_surfel_radiance(p + n * 0.25, refl, 38.0);
-            var ws_col = ws_hit.rgb;
-            if (ws_hit.w < 0.5) {
-                // Smooth fallback to 2-cascade RT probe directional SH-L1 + open sky dome
-                let probe_r = sample_gi_probe_fast(p, refl_n, refl) * (1.35 * ao.gi_cfg.w);
-                let sky_luma = ao.rt_flags.z;
-                let up_t = clamp(refl.z * 0.5 + 0.5, 0.0, 1.0);
-                let sky_r = mix(gi_probe.sky_horizon_div.rgb * 0.85, gi_probe.sky_zenith_cell.rgb * 1.15, up_t * up_t)
-                    * smoothstep(0.08, 0.28, sky_luma) * smoothstep(-0.05, 0.35, refl.z);
-                ws_col = max(probe_r, sky_r);
-            }
-            let alpha_cap = mix(mix(0.16, 0.34, glossy_level), mix(0.54, 0.72, puddle), is_floor);
-            let alpha = clamp(eff_strength * fresnel * dist_fade * mix(0.62, 0.92, is_floor), 0.0, alpha_cap);
+        if (rt_refl_on || is_metal) {
+            let ws_col = eval_smooth_env_reflection(p, refl_n, view, refl) * refl_tint * select(1.0, 1.04, is_metal);
+            let alpha_cap = select(mix(0.32, mix(0.56, 0.74, puddle), is_floor), 0.58, is_metal);
+            let alpha = clamp(eff_strength * fresnel * dist_fade * select(mix(0.65, 0.92, is_floor), 0.72, is_metal), 0.0, alpha_cap);
             let safe_col = ws_col / (vec3<f32>(1.0) + max(ws_col - vec3<f32>(1.25), vec3<f32>(0.0)) * 0.65);
             return vec4<f32>(clamp(safe_col * alpha * 0.5, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
         }
         if (ao.gi_cfg.x > 0.5) {
-            let probe_refl = sample_gi_probe_fast(p, refl_n, refl) * (1.25 * ao.gi_cfg.w);
+            let probe_refl = eval_smooth_env_reflection(p, refl_n, view, refl);
             let floor_mask = smoothstep(0.82, 0.94, n.z);
             let alpha = clamp(eff_strength * fresnel * dist_fade * floor_mask * mix(0.42, 0.64, puddle), 0.0, 0.42);
             let safe_col = probe_refl / (vec3<f32>(1.0) + max(probe_refl - vec3<f32>(1.25), vec3<f32>(0.0)) * 0.65);
@@ -1275,23 +1282,37 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let hit_col = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, hit_uv, 0.0).rgb);
+    // Sample full-resolution `opaque_resolved` (bound at `gi_tex` for `fs_ssr`) on metallic hits
+    // for crystal-clear mirror-sharp bronze reflections!
+    let hit_col = select(
+        decode_half_color(textureSampleLevel(aux_tex, linear_clamp, hit_uv, 0.0).rgb),
+        max(textureSampleLevel(gi_tex, linear_clamp, hit_uv, 0.0).rgb, vec3<f32>(0.0)),
+        is_metal,
+    );
     let edge = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
-    let edge_fade = smoothstep(0.01, 0.12, edge);
-    let ray_fade = 1.0 - smoothstep(max_ray * 0.55, max_ray, hit_t);
-    let angle_mask = select(smoothstep(0.82, 0.94, n.z), 1.0, rt_refl_on);
-    let max_alpha = select(mix(0.44, 0.66, puddle), mix(mix(0.18, 0.36, glossy_level), mix(0.60, 0.76, puddle), is_floor), rt_refl_on);
-    let alpha = clamp(eff_strength * fresnel * edge_fade * ray_fade * dist_fade * angle_mask * mix(0.76, 1.05, max(puddle, select(0.0, 0.40 * glossy_level, rt_refl_on))), 0.0, max_alpha);
+    let edge_fade = smoothstep(0.01, 0.14, edge);
+    let ray_fade = 1.0 - smoothstep(max_ray * 0.65, max_ray, hit_t);
+    let angle_mask = select(smoothstep(0.82, 0.94, n.z), 1.0, rt_refl_on || is_metal);
+    let max_alpha = select(
+        select(mix(0.44, 0.66, puddle), mix(0.38, mix(0.62, 0.76, puddle), is_floor), rt_refl_on),
+        0.82,
+        is_metal,
+    );
 
-    // Blend seamlessly into world-space surfel hit near screen edges when RT Reflections is active!
     var final_hit_col = hit_col;
-    if (rt_refl_on && edge_fade < 0.85) {
-        let ws_edge = trace_surfel_radiance(p + n * 0.25, refl, 34.0);
-        if (ws_edge.w > 0.5) {
-            final_hit_col = mix(ws_edge.rgb, hit_col, edge_fade);
-        }
+    var eff_edge = edge_fade;
+    if ((rt_refl_on || is_metal) && edge_fade < 0.98) {
+        let env_edge = eval_smooth_env_reflection(p, refl_n, view, refl);
+        final_hit_col = mix(env_edge, hit_col, edge_fade);
+        eff_edge = mix(0.88, 1.0, edge_fade);
     }
-    let safe_col = final_hit_col / (vec3<f32>(1.0) + max(final_hit_col - vec3<f32>(1.35), vec3<f32>(0.0)) * 0.65);
+    let tinted_col = final_hit_col * refl_tint * select(1.0, 1.08, is_metal);
+    let alpha = clamp(
+        eff_strength * fresnel * eff_edge * ray_fade * dist_fade * angle_mask * select(mix(0.76, 1.05, puddle), 0.96, is_metal),
+        0.0,
+        max_alpha,
+    );
+    let safe_col = tinted_col / (vec3<f32>(1.0) + max(tinted_col - vec3<f32>(1.35), vec3<f32>(0.0)) * 0.65);
     return vec4<f32>(clamp(safe_col * alpha * 0.5, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
 }
 
@@ -1348,19 +1369,15 @@ fn fs_combined_composite(in: VsOut) -> @location(0) vec4<f32> {
 
     var smooth_ssr = vec4<f32>(0.0);
     if (use_ssr) {
-        let ssr_offs = array<vec2<i32>, 9>(
-            vec2<i32>( 0,  0),
-            vec2<i32>( 1,  0), vec2<i32>(-1,  0), vec2<i32>( 0,  1), vec2<i32>( 0, -1),
-            vec2<i32>( 1,  1), vec2<i32>(-1,  1), vec2<i32>( 1, -1), vec2<i32>(-1, -1),
-        );
-        let ssr_gw = array<f32, 9>(1.0, 0.65, 0.65, 0.65, 0.65, 0.42, 0.42, 0.42, 0.42);
+        // Sharp 4-tap depth-aware joint bilateral upsample keeps metallic statue & polished floor
+        // reflections razor-crisp without 3×3 box blur smudging!
         var ssr_acc = vec4<f32>(0.0);
         var ssr_w = 0.0;
-        for (var i = 0; i < 9; i = i + 1) {
-            let sc = clamp(h0 + ssr_offs[i], vec2<i32>(0), max_hpx);
+        for (var i = 0; i < 4; i = i + 1) {
+            let sc = coords[i];
             let sd = textureLoad(comp_half_depth, sc, 0).r;
             let dz = abs(sd - d0) * inv_d0;
-            let w = ssr_gw[i] / (1.0 + dz * dz * 360.0);
+            let w = (bws[i] + 1e-4) / (1.0 + dz * dz * 1200.0);
             ssr_acc += textureLoad(ssr_tex, sc, 0) * w;
             ssr_w += w;
         }
@@ -1387,7 +1404,7 @@ fn fs_combined_composite(in: VsOut) -> @location(0) vec4<f32> {
         let full_peak = max(full_col.r, max(full_col.g, full_col.b));
         let full_luma = dot(full_col, vec3<f32>(0.2126, 0.7152, 0.0722));
         let albedo_full = clamp(full_col / max(full_peak, 0.24), vec3<f32>(0.0), vec3<f32>(1.0))
-            * smoothstep(0.003, 0.028, full_peak);
+            * smoothstep(0.015, 0.068, full_peak);
         let bright_metric = max(full_luma, full_peak * 0.85);
         let headroom = 1.0 - smoothstep(0.36, 1.02, bright_metric) * 0.78;
 
@@ -1405,7 +1422,7 @@ fn fs_combined_composite(in: VsOut) -> @location(0) vec4<f32> {
         final_gi = raw_add * (room_left / (room_left + raw_add * 0.52));
     }
 
-    let refl_a = clamp(smooth_ssr.a, 0.0, select(0.60, 0.72, rt_refl_on));
+    let refl_a = clamp(smooth_ssr.a, 0.0, select(0.76, 0.92, rt_refl_on));
     let out_a = 1.0 - (1.0 - dark) * (1.0 - refl_a);
     let out_rgb = final_gi + smooth_ssr.rgb * 2.0;
     return vec4<f32>(out_rgb, out_a);

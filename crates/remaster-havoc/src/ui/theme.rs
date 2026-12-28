@@ -136,29 +136,83 @@ pub fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 /// A compact row of choices, one of them selected.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, choices: &[(&str, T)]) -> egui::Response {
     let mut changed = false;
-    let inner = egui::Frame::new().fill(DUSK).corner_radius(10.0).inner_margin(3.0).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            for (label, v) in choices {
-                let sel = *value == *v;
-                let text = egui::RichText::new(*label).font(semibold(13.5)).color(if sel { NIGHT } else { MIST });
-                let button = egui::Button::new(text)
-                    .fill(if sel { ACCENT } else { Color32::TRANSPARENT })
-                    .corner_radius(7.0)
-                    .min_size(egui::vec2(0.0, 26.0));
-                if ui.add(button).clicked() && !sel {
-                    *value = *v;
-                    changed = true;
+    // Lower `interact_size.y` inside the pill (global theme uses `34.0`) and wrap
+    // in a vertical centering scope so the pill stays strictly 30px tall (24px buttons
+    // + 3px top/bottom margin) and never touches or interrupts 54px/60px row borders.
+    let inner = ui.vertical(|ui| {
+        let pill_h = 30.0;
+        let avail_h = ui.available_height();
+        if avail_h > pill_h + 1.0 && avail_h < 200.0 {
+            ui.add_space(((avail_h - pill_h) * 0.5).floor());
+        }
+        egui::Frame::new().fill(DUSK).corner_radius(9.0).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.spacing_mut().interact_size.y = 24.0;
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+            ui.horizontal(|ui| {
+                for (label, v) in choices {
+                    let sel = *value == *v;
+                    let text = egui::RichText::new(*label).font(semibold(13.0)).color(if sel { NIGHT } else { MIST });
+                    let button = egui::Button::new(text)
+                        .fill(if sel { ACCENT } else { Color32::TRANSPARENT })
+                        .corner_radius(6.0)
+                        .min_size(egui::vec2(0.0, 24.0));
+                    if ui.add(button).clicked() && !sel {
+                        *value = *v;
+                        changed = true;
+                    }
                 }
-            }
-        });
+            });
+        })
     });
-    let mut resp = inner.response;
+    let mut resp = inner.inner.response;
     if changed {
         resp.mark_changed();
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segmented_pill_fits_strictly_inside_settings_row_borders() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        for row_h in [54.0f32, 60.0f32] {
+            let mut val = 0u8;
+            let choices = [("EN", 0u8), ("FR", 1), ("ES", 2), ("IT", 3), ("DE", 4)];
+            let mut pill_rect = egui::Rect::NOTHING;
+            let row = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(640.0, row_h));
+            let bg = row.shrink2(egui::vec2(0.0, 2.0));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let ctrl = egui::Rect::from_min_max(egui::pos2(row.min.x + row.width() * 0.46, row.min.y), row.max);
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(ctrl).layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            pill_rect = segmented(ui, &mut val, &choices).rect;
+                        },
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            assert!(
+                pill_rect.height() <= 32.0,
+                "row_h={row_h}: segmented pill height {} exceeds 32px",
+                pill_rect.height()
+            );
+            assert!(
+                pill_rect.min.y >= bg.min.y + 6.0 && pill_rect.max.y <= bg.max.y - 6.0,
+                "row_h={row_h}: pill y=({:.1}..{:.1}) must stay strictly inside focus border y=({:.1}..{:.1})",
+                pill_rect.min.y,
+                pill_rect.max.y,
+                bg.min.y,
+                bg.max.y
+            );
+        }
+    }
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {

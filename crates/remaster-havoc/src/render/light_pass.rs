@@ -19,21 +19,39 @@ use super::shadow::WorldShadowPassUniform;
 use super::shadow_map::Casters;
 use super::{Blend, LevelScene, SHADOW_DEPTH_FORMAT};
 
-/// Shadow maps drawn per frame, at most (each is six passes).
-const MAKE_PER_FRAME: usize = 2;
+/// Shadow maps drawn per frame during steady movement (each is six passes).
+const MAKE_PER_FRAME: usize = 3;
+/// Shadow maps drawn per frame right after a level load or large camera cut.
+const MAKE_PER_FRAME_WARM: usize = 6;
+/// Maximum active visible dancing fire/candle shadow cubemaps refreshed per frame
+/// so fireplace grates & candelabras cast live moving shadows at 150+ FPS.
+const FLAME_REBAKES_PER_FRAME: usize = 2;
+/// Duration (seconds) over which a point-light shadow slot smoothly fades out/in
+/// when swapping lights, completely eliminating 1-frame shadow pop-in.
+const FADE_SECONDS: f32 = 0.42;
 /// How far a character reaches from its centre, for the light it shadows.
 const CHARACTER_RADIUS: f32 = 10.0;
 
 static NEXT_SCENE: AtomicU64 = AtomicU64::new(1);
 
 struct Slot {
+    /// Currently baked/rendered light index in this cubemap slot.
     light: Option<u32>,
+    /// Desired light index chosen for this slot (`!= light` while fading out).
+    target: Option<u32>,
+    /// Current temporal fade weight (`0.0..=1.0`).
+    weight: f32,
+    /// Effective weight (including distance feather) uploaded on the last frame.
+    eff_weight: f32,
     /// The cache holds the level as this light sees it.
     ready: bool,
     /// True when `live` differs from `cache` (characters were drawn or cache just rebuilt).
     live_dirty: bool,
     /// Fingerprint of the dynamic casters last drawn into `live` (`0` = empty/clean).
     last_casters_hash: u64,
+    /// World position and timestamp at which this slot's static shadow cache was baked.
+    last_baked_pos: Vec3,
+    last_baked_time: f32,
     faces: [Mat4; 6],
 }
 
@@ -58,6 +76,12 @@ pub struct LightPass {
     slots: Vec<Slot>,
     /// The scene the slots belong to.
     scene: u64,
+    /// Last camera position (for detecting teleports / camera cuts that should snap instantly).
+    last_eye: Vec3,
+    /// Per-frame animated point lights (moving fire/candle positions & flicker) uploaded to GPU.
+    animated_lights: Vec<GpuLight>,
+    /// Round-robin cursor for live visible dancing flame shadow cubemap updates.
+    flame_rebake_cursor: usize,
     casters_scratch: Vec<usize>,
     visible_scratch: Vec<usize>,
     current_scratch: Vec<Option<u32>>,
@@ -148,7 +172,18 @@ impl LightPass {
             })
             .collect();
         let slots = (0..MAX_SLOTS)
-            .map(|_| Slot { light: None, ready: false, live_dirty: true, last_casters_hash: u64::MAX, faces: [Mat4::IDENTITY; 6] })
+            .map(|_| Slot {
+                light: None,
+                target: None,
+                weight: 0.0,
+                eff_weight: 0.0,
+                ready: false,
+                live_dirty: true,
+                last_casters_hash: u64::MAX,
+                last_baked_pos: Vec3::ZERO,
+                last_baked_time: -1.0e9,
+                faces: [Mat4::IDENTITY; 6],
+            })
             .collect();
         LightPass {
             layout,
@@ -160,9 +195,12 @@ impl LightPass {
             sampler,
             slots_buffer,
             faces,
-            casters: Casters::new(device, camera_layout, material_layout),
+            casters: Casters::new_with_bias(device, camera_layout, material_layout, 1, 1.15),
             slots,
             scene: 0,
+            last_eye: Vec3::ZERO,
+            animated_lights: Vec::new(),
+            flame_rebake_cursor: 0,
             casters_scratch: Vec::with_capacity(64),
             visible_scratch: Vec::with_capacity(64),
             current_scratch: Vec::with_capacity(MAX_SLOTS),
@@ -170,7 +208,8 @@ impl LightPass {
     }
 
     /// Draws this frame's shadow maps (for `slots` lights at most) and uploads
-    /// which light has which.
+    /// which light has which, smoothly cross-fading slots over [`FADE_SECONDS`]
+    /// so room/hall shadows never pop in or out in a single frame.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -181,51 +220,208 @@ impl LightPass {
         frustum: &Frustum,
         refl_frustum: Option<&Frustum>,
         time: f32,
+        dt: f32,
         rt: crate::settings::RayTracingConfig,
     ) {
         let wanted = if scene.lights.on { scene.lights.shadow_slots.min(MAX_SLOTS) } else { 0 };
-        if self.scene != scene.lights.id {
+        let scene_changed = self.scene != scene.lights.id;
+        let teleported = scene_changed || self.last_eye.distance_squared(eye) > 20.0 * 20.0;
+        self.last_eye = eye;
+        let has_flames = scene.lights.cpu.has_animated_flames();
+        if has_flames && scene.lights.on {
+            scene.lights.cpu.eval_animated_into(time, &mut self.animated_lights);
+            if !self.animated_lights.is_empty() {
+                queue.write_buffer(&scene.lights.lights_buffer, 0, bytemuck::cast_slice(&self.animated_lights));
+            }
+        } else if scene_changed || !self.animated_lights.is_empty() {
+            self.animated_lights.clear();
+        }
+        if scene_changed {
             self.scene = scene.lights.id;
             for s in &mut self.slots {
                 s.light = None;
+                s.target = None;
+                s.weight = 0.0;
+                s.eff_weight = 0.0;
                 s.ready = false;
                 s.live_dirty = true;
                 s.last_casters_hash = u64::MAX;
+                s.last_baked_pos = Vec3::ZERO;
+                s.last_baked_time = -1.0e9;
             }
         }
-        // choose the lights; a slot beyond the wanted count stays empty
+        // Choose desired lights using frustum + impact weighting; slots beyond `wanted` fade out.
         self.current_scratch.clear();
-        self.current_scratch.extend(self.slots[..wanted].iter().map(|s| s.light));
-        let chosen = if wanted > 0 { scene.lights.cpu.choose_shadowed(eye, &self.current_scratch) } else { Vec::new() };
+        self.current_scratch.extend(self.slots[..wanted].iter().map(|s| s.target.or(s.light)));
+        let mut chosen = if wanted > 0 {
+            scene.lights.cpu.choose_shadowed_with_frustum(eye, Some(frustum), &self.current_scratch)
+        } else {
+            Vec::new()
+        };
+        chosen.resize(self.slots.len(), None);
+
+        // If a newly chosen light `x` is still fading out in another slot `j`, keep it in slot `j`
+        // so it smoothly cancels its fade-out with zero cubemap rebake and zero pop!
+        for i in 0..self.slots.len() {
+            let Some(want) = chosen[i] else { continue };
+            if self.slots[i].light == Some(want) {
+                continue;
+            }
+            if let Some(j) = self.slots.iter().position(|s| s.light == Some(want) && s.weight > 0.01) {
+                if chosen[j] != Some(want) {
+                    chosen.swap(i, j);
+                }
+            }
+        }
+
+        let dt_eff = if dt > 1e-4 { dt.min(0.1) } else { 1.0 / 60.0 };
+        let fade_step = dt_eff / FADE_SECONDS;
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            let light = chosen.get(i).copied().flatten();
-            if slot.light != light {
-                *slot = Slot { light, ready: false, live_dirty: true, last_casters_hash: u64::MAX, faces: [Mat4::IDENTITY; 6] };
+            let desired = chosen[i];
+            slot.target = desired;
+            if teleported {
+                if slot.light != desired {
+                    *slot = Slot {
+                        light: desired,
+                        target: desired,
+                        weight: if desired.is_some() { 1.0 } else { 0.0 },
+                        eff_weight: 0.0,
+                        ready: false,
+                        live_dirty: true,
+                        last_casters_hash: u64::MAX,
+                        last_baked_pos: Vec3::ZERO,
+                        last_baked_time: -1.0e9,
+                        faces: [Mat4::IDENTITY; 6],
+                    };
+                } else if desired.is_some() {
+                    slot.weight = 1.0;
+                }
+            } else if slot.light == desired {
+                if desired.is_some() && slot.ready {
+                    slot.weight = (slot.weight + fade_step).min(1.0);
+                } else if desired.is_none() {
+                    slot.weight = 0.0;
+                }
+            } else if slot.light.is_none() || slot.weight <= 0.001 {
+                *slot = Slot {
+                    light: desired,
+                    target: desired,
+                    weight: 0.0,
+                    eff_weight: 0.0,
+                    ready: false,
+                    live_dirty: true,
+                    last_casters_hash: u64::MAX,
+                    last_baked_pos: Vec3::ZERO,
+                    last_baked_time: -1.0e9,
+                    faces: [Mat4::IDENTITY; 6],
+                };
+            } else {
+                slot.weight = (slot.weight - fade_step).max(0.0);
+                if slot.weight <= 0.001 {
+                    *slot = Slot {
+                        light: desired,
+                        target: desired,
+                        weight: 0.0,
+                        eff_weight: 0.0,
+                        ready: false,
+                        live_dirty: true,
+                        last_casters_hash: u64::MAX,
+                        last_baked_pos: Vec3::ZERO,
+                        last_baked_time: -1.0e9,
+                        faces: [Mat4::IDENTITY; 6],
+                    };
+                }
             }
         }
 
         // level into the caches of the slots that have none yet
+        let budget = if teleported || self.slots.iter().filter(|s| s.light.is_some() && !s.ready).count() > MAKE_PER_FRAME {
+            MAKE_PER_FRAME_WARM
+        } else {
+            MAKE_PER_FRAME
+        };
         let mut made = 0;
         for i in 0..self.slots.len() {
-            if made >= MAKE_PER_FRAME {
+            if made >= budget {
                 break;
             }
             let Some(light) = self.slots[i].light.filter(|_| !self.slots[i].ready) else { continue };
             self.draw_level(queue, encoder, scene, i, light, time);
+            if teleported {
+                self.slots[i].weight = 1.0;
+            } else {
+                self.slots[i].weight = (self.slots[i].weight + fade_step).min(1.0);
+            }
             made += 1;
+        }
+
+        // Refresh active visible dancing fire & candle shadow cubemaps smoothly
+        // (up to `FLAME_REBAKES_PER_FRAME` per frame, prioritizing roaring fires over
+        // slower candles) so fireplace grates, torches, and candelabras cast living,
+        // dancing shadows throughout the entire game!
+        if has_flames && !self.animated_lights.is_empty() && made < budget {
+            let mut flame_rebakes = 0usize;
+            let n_slots = self.slots.len();
+            // Pass 0: roaring fires (`hi[3] < 1.5`), Pass 1: gentler candles (`hi[3] >= 1.5`).
+            for pass_kind in 0..2u8 {
+                for step in 0..n_slots {
+                    if flame_rebakes >= FLAME_REBAKES_PER_FRAME || made >= budget {
+                        break;
+                    }
+                    let i = (self.flame_rebake_cursor + step) % n_slots;
+                    let slot = &self.slots[i];
+                    let (Some(light), true) = (slot.light, slot.ready) else { continue };
+                    let Some(&al) = self.animated_lights.get(light as usize) else { continue };
+                    let mode = al.hi[3];
+                    if mode < 0.5 {
+                        continue;
+                    }
+                    let is_fire = mode < 1.5;
+                    if (pass_kind == 0) != is_fire {
+                        continue;
+                    }
+                    let (pos, far) = (al.position(), al.far());
+                    let in_view = frustum.intersects_sphere(pos, far)
+                        || refl_frustum.is_some_and(|rf| rf.intersects_sphere(pos, far));
+                    if !in_view {
+                        continue;
+                    }
+                    let (min_move, min_dt) = if is_fire { (0.025f32, 0.042f32) } else { (0.016f32, 0.095f32) };
+                    let moved = pos.distance_squared(slot.last_baked_pos) >= min_move * min_move;
+                    let aged = (time - slot.last_baked_time).abs() >= min_dt;
+                    if moved && aged {
+                        self.draw_level(queue, encoder, scene, i, light, time);
+                        flame_rebakes += 1;
+                        made += 1;
+                        self.flame_rebake_cursor = (i + 1) % n_slots;
+                    }
+                }
+            }
         }
 
         // caches to the maps, and the characters over them
         let mut uniform = SlotsUniform::NONE;
         let static_draws = scene.static_draw_count();
         for (i, slot) in self.slots.iter_mut().enumerate() {
+            slot.eff_weight = 0.0;
             let (Some(light), true) = (slot.light, slot.ready) else { continue };
-            uniform.slots[i] = [light as f32, 1.0, 0.0, 0.0];
+            let l = self.animated_lights.get(light as usize).unwrap_or(&scene.lights.cpu.lights[light as usize]);
+            let (position, far) = (l.position(), l.far());
+            // Smoothly feather shadow weight over the last 8 units before `far + SHADOW_REACH`
+            // so distant shadows glide out imperceptibly instead of snapping off at the boundary.
+            let dist = eye.distance(position);
+            let reach_end = far + lights::SHADOW_REACH;
+            let t_dist = ((reach_end - dist) / 8.0).clamp(0.0, 1.0);
+            let dist_fade = t_dist * t_dist * (3.0 - 2.0 * t_dist);
+            let eff_w = (slot.weight * dist_fade).clamp(0.0, 1.0);
+            slot.eff_weight = eff_w;
+            if eff_w <= 0.001 {
+                continue;
+            }
+            uniform.slots[i] = [light as f32, eff_w, 0.0, 0.0];
             for (f, m) in slot.faces.iter().enumerate() {
                 uniform.faces[i * 6 + f] = m.to_cols_array_2d();
             }
-            let l = &scene.lights.cpu.lights[light as usize];
-            let (position, far) = (l.position(), l.far());
             // Skip per-frame 6 MB dynamic depth copies + character passes for point lights
             // whose entire sphere of influence sits outside both main and reflection frustums.
             let in_view = frustum.intersects_sphere(position, far)
@@ -322,7 +518,7 @@ impl LightPass {
 
     /// Draws the level as `light` sees it into the cache of slot `i`.
     fn draw_level(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, scene: &LevelScene, i: usize, light: u32, time: f32) {
-        let l = &scene.lights.cpu.lights[light as usize];
+        let l = self.animated_lights.get(light as usize).unwrap_or(&scene.lights.cpu.lights[light as usize]);
         let (position, far) = (l.position(), l.far());
         let faces = lights::face_matrices(position, far);
         let static_draws = &scene.draws[..scene.static_draw_count()];
@@ -367,12 +563,36 @@ impl LightPass {
         self.slots[i].ready = true;
         self.slots[i].live_dirty = true;
         self.slots[i].last_casters_hash = u64::MAX;
+        self.slots[i].last_baked_pos = position;
+        self.slots[i].last_baked_time = time;
+    }
+
+    /// Returns this frame's live animated point lights (or static base lights when
+    /// no animated flame lights exist) so `GiProbePass` bounces dance in sync with fire.
+    pub fn current_lights<'a>(&'a self, scene: &'a LevelScene) -> &'a [GpuLight] {
+        if !self.animated_lights.is_empty() && self.animated_lights.len() == scene.lights.cpu.lights.len() {
+            &self.animated_lights
+        } else {
+            &scene.lights.cpu.lights
+        }
     }
 
     pub fn vram_bytes(&self) -> u64 {
         let layers = (MAX_SLOTS * 6) as u64;
         // cache + live Depth16Unorm shadow textures (2 bytes/texel)
         2 * MAP_SIZE as u64 * MAP_SIZE as u64 * layers * 2
+    }
+
+    /// Returns `(light_index, effective_shadow_weight)` for each active 360° cubemap slot
+    /// so `AoPass` RT Shadows smoothly hands off to cubemap shadows without binary popping.
+    pub fn active_shadowed_lights(&self) -> [(Option<u32>, f32); MAX_SLOTS] {
+        let mut out = [(None, 0.0); MAX_SLOTS];
+        for (i, slot) in self.slots.iter().take(MAX_SLOTS).enumerate() {
+            if slot.ready && slot.eff_weight > 0.001 {
+                out[i] = (slot.light, slot.eff_weight);
+            }
+        }
+        out
     }
 }
 
@@ -382,6 +602,7 @@ pub struct SceneLights {
     pub id: u64,
     /// The lights (the grid itself lives on the GPU only).
     pub cpu: LevelLights,
+    lights_buffer: wgpu::Buffer,
     grid_buffer: wgpu::Buffer,
     origin_cell: [f32; 4],
     dims: [u32; 4],
@@ -403,7 +624,11 @@ impl SceneLights {
         let storage = |label, contents: &[u8]| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
         };
-        let lights_buffer = storage("point lights", bytemuck::cast_slice(&lights));
+        let lights_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("point lights"),
+            contents: bytemuck::cast_slice(&lights),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
         let cells_buffer = storage("light cells", bytemuck::cast_slice(&cells));
         let indices_buffer = storage("light indices", bytemuck::cast_slice(&indices));
         let origin_cell = if grid.cells.is_empty() { [0.0, 0.0, 0.0, 1.0] } else { [grid.origin.x, grid.origin.y, grid.origin.z, grid.cell] };
@@ -437,7 +662,7 @@ impl SceneLights {
             s.fullest_cell,
             s.cut
         );
-        let scene = SceneLights { id: NEXT_SCENE.fetch_add(1, Ordering::Relaxed), cpu, grid_buffer, origin_cell, dims, on: true, shadow_slots: MAX_SLOTS, bind_group };
+        let scene = SceneLights { id: NEXT_SCENE.fetch_add(1, Ordering::Relaxed), cpu, lights_buffer, grid_buffer, origin_cell, dims, on: true, shadow_slots: MAX_SLOTS, bind_group };
         scene.write(queue);
         scene
     }

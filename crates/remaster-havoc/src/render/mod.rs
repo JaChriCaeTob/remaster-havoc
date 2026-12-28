@@ -258,6 +258,13 @@ struct Targets {
     /// `crystal.wgsl` for screen-space refraction.
     opaque_resolved_tex: wgpu::Texture,
     opaque_resolved: wgpu::TextureView,
+    /// Per-pixel opaque material G-buffer (`r = reflectivity, g = metallic, b = roughness, a = 1`),
+    /// driving physically accurate RT Reflections on bronze/metal/wet/ice surfaces while keeping
+    /// rough aged wood, plaster walls, carpets, and skin completely matte.
+    mat_tex: wgpu::Texture,
+    mat: wgpu::TextureView,
+    mat_resolved_tex: wgpu::Texture,
+    mat_resolved: wgpu::TextureView,
     _resolved_tex: Option<wgpu::Texture>,
     resolved: wgpu::TextureView,
     depth_tex: wgpu::Texture,
@@ -433,6 +440,11 @@ pub struct Renderer {
     order_rest: Vec<usize>,
     flames_buf: Vec<flame::FlameInstance>,
     heat_buf: Vec<[f32; 4]>,
+    /// Temporally smoothed sun direction/strength so crossing sector boundaries
+    /// glides world/character/RT shadows smoothly instead of snapping in 1 frame.
+    smoothed_sun: Option<shadow::Sun>,
+    last_sun_scene: u64,
+    last_sun_focus: glam::Vec3,
 }
 
 impl Renderer {
@@ -534,7 +546,7 @@ impl Renderer {
         }
         let camera = CameraSlot::new(device, &camera_layout, &mover_buf, "camera");
         let reflection_camera = CameraSlot::new(device, &camera_layout, &mover_buf, "reflection camera");
-        let water = water::Water::new(device, hdr_format, &camera_layout, &material_layout);
+        let water = water::Water::new(device, hdr_format, &camera_layout, &material_layout, &lights.layout);
         let crystal = crystal::Crystal::new(device, hdr_format, &camera_layout, &material_layout);
         let flame = flame::FlamePass::new(device, hdr_format, &camera_layout);
         let gi_probes = gi_probes::GiProbePass::new(device);
@@ -593,6 +605,9 @@ impl Renderer {
             order_rest: Vec::with_capacity(128),
             flames_buf: Vec::with_capacity(64),
             heat_buf: Vec::with_capacity(post::MAX_HEAT_EMITTERS),
+            smoothed_sun: None,
+            last_sun_scene: 0,
+            last_sun_focus: glam::Vec3::ZERO,
         }
     }
 
@@ -775,6 +790,18 @@ impl Renderer {
                     attachment | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     "scene hdr opaque 1x",
                 );
+                let (mat_tex, mat) = make_tex(
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    1,
+                    attachment | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                    "scene mat gbuf 1x",
+                );
+                let (mat_resolved_tex, mat_resolved) = make_tex(
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    1,
+                    attachment | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    "scene mat resolved 1x",
+                );
                 let (depth_tex, depth) = make_tex(
                     DEPTH_FORMAT,
                     1,
@@ -789,6 +816,10 @@ impl Renderer {
                     color,
                     opaque_resolved_tex,
                     opaque_resolved,
+                    mat_tex,
+                    mat,
+                    mat_resolved_tex,
+                    mat_resolved,
                     _resolved_tex: None,
                     resolved,
                     depth_tex,
@@ -801,6 +832,18 @@ impl Renderer {
                     1,
                     attachment | wgpu::TextureUsages::TEXTURE_BINDING,
                     "scene hdr opaque resolved",
+                );
+                let (mat_tex, mat) = make_tex(
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    samples,
+                    attachment,
+                    "scene mat gbuf",
+                );
+                let (mat_resolved_tex, mat_resolved) = make_tex(
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    1,
+                    attachment | wgpu::TextureUsages::TEXTURE_BINDING,
+                    "scene mat resolved",
                 );
                 let (resolved_tex, resolved) = make_tex(
                     self.hdr_format,
@@ -823,6 +866,10 @@ impl Renderer {
                     color,
                     opaque_resolved_tex,
                     opaque_resolved,
+                    mat_tex,
+                    mat,
+                    mat_resolved_tex,
+                    mat_resolved,
                     _resolved_tex: Some(resolved_tex),
                     resolved,
                     depth_tex,
@@ -975,16 +1022,48 @@ impl Renderer {
             self.godrays.release_targets();
             self.flame.release_targets();
         }
+        let crt_cam = if has_water { scene.active_crt_monitor_camera(eye, vis_opt) } else { None };
         let plane = if has_water { scene.reflection_plane_fast(eye, vis_opt) } else { None };
         let any_solid_mirror = has_water && scene.any_solid_mirror_draws();
-        let mirrored_cam = plane.map(|p| water::mirrored_camera(&unjittered_cam, p));
+        let mirrored_cam = if let Some((sec_eye, sec_target, sec_fov, sec_aspect)) = crt_cam {
+            Some(water::security_monitor_camera(&unjittered_cam, sec_eye, sec_target, sec_fov, sec_aspect))
+        } else {
+            plane.map(|p| water::mirrored_camera(&unjittered_cam, p))
+        };
         let refl_frustum = mirrored_cam.map(|mc| camera::Frustum::from_view_proj(glam::Mat4::from_cols_array_2d(&mc.view_proj)));
 
         // characters' + static world/foliage sun shadows first: every pass below reads the maps
         let rt_cfg = if scene.modern() { self.ray_tracing } else { crate::settings::RayTracingConfig::OFF };
-        self.shadow.render(queue, encoder, scene, &cam, eye, vis_opt, time);
+        let world_focus = scene.shadow_focus(eye);
+        let target_sun = scene.sun_at(world_focus);
+        let dt = scene.last_dt();
+        let sun_cut = self.last_sun_scene != scene.scene_id()
+            || self.last_sun_focus.distance_squared(world_focus) > 18.0 * 18.0
+            || dt <= 1e-5;
+        self.last_sun_scene = scene.scene_id();
+        self.last_sun_focus = world_focus;
+        let world_sun = if sun_cut {
+            self.smoothed_sun = Some(target_sun);
+            target_sun
+        } else {
+            let cur = self.smoothed_sun.unwrap_or(target_sun);
+            let d_dir = (target_sun.travel - cur.travel).length_squared();
+            let d_str = (target_sun.strength - cur.strength).abs();
+            if d_dir < 1e-6 && d_str < 1e-4 {
+                self.smoothed_sun = Some(target_sun);
+                target_sun
+            } else {
+                let alpha = (1.0 - (-dt.min(0.1) / 0.38).exp()).clamp(0.0, 1.0);
+                let travel = cur.travel.lerp(target_sun.travel, alpha).normalize_or(target_sun.travel);
+                let strength = cur.strength + (target_sun.strength - cur.strength) * alpha;
+                let next = shadow::Sun { travel, strength };
+                self.smoothed_sun = Some(next);
+                next
+            }
+        };
+        self.shadow.render(queue, encoder, scene, &cam, eye, world_sun, vis_opt, time);
         ts!(3);
-        self.lights.render(queue, encoder, scene, eye, &main_frustum, refl_frustum.as_ref(), time, rt_cfg);
+        self.lights.render(queue, encoder, scene, eye, &main_frustum, refl_frustum.as_ref(), time, dt, rt_cfg);
         ts!(4);
 
         if scene.has_real_water() {
@@ -1008,9 +1087,15 @@ impl Renderer {
                     }
                 }
                 queue.write_buffer(&self.reflection_camera.buffer, 0, bytemuck::bytes_of(&mirrored));
+                let mut crt_vis = environment::VisibleSectors::default();
+                let refl_vis_opt = if let Some((sec_eye, _, _, _)) = crt_cam {
+                    scene.visible_sectors_into(sec_eye, &mut crt_vis).then_some(&crt_vis)
+                } else {
+                    vis_opt
+                };
                 scene.draw_order_into(
                     glam::Vec3::from_slice(&mirrored.eye[..3]),
-                    vis_opt,
+                    refl_vis_opt,
                     refl_frustum.as_ref(),
                     Some(mirrored.clip),
                     true,
@@ -1081,7 +1166,14 @@ impl Renderer {
         }
         let has_crystal = has_non_glass_crystal || has_glass;
         let need_scene_refract = has_crystal || has_water;
-        let sun_to_light = post_overrides.sun_override.unwrap_or_else(|| scene.sun_to_light(eye));
+        let sun_to_light = post_overrides.sun_override.unwrap_or_else(|| {
+            let dir = -world_sun.travel;
+            if dir.length_squared() > 1e-4 && dir.z > 0.08 {
+                dir.normalize()
+            } else {
+                glam::Vec3::new(0.26, 0.22, 0.94).normalize()
+            }
+        });
         self.shells.prepare(queue, scene, eye, sun_to_light, vis_opt, &main_frustum, self.quality.shell_layer_fraction(), rt_cfg.gi);
         self.fur.prepare(queue, scene, &self.order[..split], eye, sun_to_light, self.quality.shell_layer_fraction());
         self.scatter.prepare(queue, scene, eye, rt_cfg.gi);
@@ -1095,12 +1187,20 @@ impl Renderer {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("level opaque"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.color,
-                    depth_slice: None,
-                    resolve_target: (scene.modern() && samples > 1).then_some(&targets.opaque_resolved),
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
-                })],
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.color,
+                        depth_slice: None,
+                        resolve_target: (scene.modern() && samples > 1).then_some(&targets.opaque_resolved),
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.mat,
+                        depth_slice: None,
+                        resolve_target: (scene.modern() && samples > 1).then_some(&targets.mat_resolved),
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    }),
+                ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &targets.depth,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
@@ -1120,6 +1220,11 @@ impl Renderer {
             encoder.copy_texture_to_texture(
                 targets.color_tex.as_image_copy(),
                 targets.opaque_resolved_tex.as_image_copy(),
+                render_extent,
+            );
+            encoder.copy_texture_to_texture(
+                targets.mat_tex.as_image_copy(),
+                targets.mat_resolved_tex.as_image_copy(),
                 render_extent,
             );
         }
@@ -1148,12 +1253,14 @@ impl Renderer {
                 scene.collect_gi_flame_lights(eye, cam.time[0], &mut flame_list);
                 let sky_zenith = [cam.background[0], cam.background[1], cam.background[2]];
                 let sky_horizon = [cam.fog_color[0], cam.fog_color[1], cam.fog_color[2]];
+                let shadowed_lights = self.lights.active_shadowed_lights();
                 self.gi_probes.update(
                     device,
                     queue,
                     encoder,
                     &scene.gi_surfels,
-                    &scene.lights.cpu.lights,
+                    self.lights.current_lights(scene),
+                    &shadowed_lights,
                     &dyn_list,
                     &flame_list,
                     eye,
@@ -1178,6 +1285,7 @@ impl Renderer {
                 &targets.depth,
                 &targets.color,
                 &targets.opaque_resolved,
+                &targets.mat_resolved,
                 &self.rain,
                 targets.gen,
                 samples,
@@ -1218,6 +1326,7 @@ impl Renderer {
                 });
                 pass.set_bind_group(0, &self.camera.group, &[]);
                 pass.set_bind_group(2, group, &[]);
+                pass.set_bind_group(3, &scene.lights.bind_group, &[]);
                 let mut current_cull = None;
                 let mut current_mat = None;
                 let mut buffer = None;
@@ -1670,6 +1779,25 @@ fn pipeline(
         (true, wgpu::FrontFace::Ccw) => wgpu::FrontFace::Cw,
         (true, wgpu::FrontFace::Cw) => wgpu::FrontFace::Ccw,
     };
+    let is_opaque_mrt = !mirrored && matches!(blend, Blend::Opaque | Blend::Cutout);
+    let target_single = [Some(wgpu::ColorTargetState { format, blend: color_blend, write_mask: wgpu::ColorWrites::ALL })];
+    let target_mrt = [
+        Some(wgpu::ColorTargetState { format, blend: color_blend, write_mask: wgpu::ColorWrites::ALL }),
+        Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+    ];
+    let entry_point = if is_opaque_mrt {
+        if blend == Blend::Cutout && samples == 1 {
+            "fs_opaque_cutout_1x"
+        } else {
+            "fs_opaque"
+        }
+    } else if blend == Blend::Cutout && samples == 1 {
+        "fs_cutout_1x"
+    } else if mirrored {
+        "fs_clipped"
+    } else {
+        "fs_main"
+    };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(&format!("level {blend:?}{}{}", if cull { " culled" } else { "" }, if mirrored { " mirrored" } else { "" })),
         layout: Some(layout),
@@ -1705,15 +1833,9 @@ fn pipeline(
         multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: blend == Blend::Cutout && samples > 1 },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some(if blend == Blend::Cutout && samples == 1 {
-                "fs_cutout_1x"
-            } else if mirrored {
-                "fs_clipped"
-            } else {
-                "fs_main"
-            }),
+            entry_point: Some(entry_point),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState { format, blend: color_blend, write_mask: wgpu::ColorWrites::ALL })],
+            targets: if is_opaque_mrt { &target_mrt } else { &target_single },
         }),
         multiview_mask: None,
         cache: None,

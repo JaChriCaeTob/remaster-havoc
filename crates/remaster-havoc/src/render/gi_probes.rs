@@ -40,7 +40,7 @@ pub const C1_SPACING: f32 = 10.5;
 const SURFEL_CELL: f32 = 5.0;
 const HASH_BUCKETS: usize = 16_384;
 const MAX_SURFELS: usize = 16_384;
-const MAX_ACTIVE_LIGHTS: usize = 20;
+const MAX_ACTIVE_LIGHTS: usize = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -412,7 +412,9 @@ pub struct GiProbePass {
     last_eye: Vec3,
     initialized: bool,
     slice_idx: u32,
-    scratch_lights: Vec<(f32, GpuGiPointLight)>,
+    scratch_lights: Vec<(f32, Option<u32>, GpuGiPointLight)>,
+    /// Static `LevelLights` indices active on the previous frame (hysteresis prevents 1-frame light-list flicker).
+    prev_light_ids: Vec<u32>,
 }
 
 impl GiProbePass {
@@ -683,6 +685,7 @@ impl GiProbePass {
             initialized: false,
             slice_idx: 0,
             scratch_lights: Vec::with_capacity(128),
+            prev_light_ids: Vec::with_capacity(MAX_ACTIVE_LIGHTS),
         }
     }
 
@@ -706,6 +709,7 @@ impl GiProbePass {
         encoder: &mut wgpu::CommandEncoder,
         surfels: &SceneGiSurfels,
         level_lights: &[GpuLight],
+        shadowed_lights: &[(Option<u32>, f32)],
         dynamic_lights: &[(Vec3, Vec3, f32)],
         flame_lights: &[(Vec3, Vec3, f32)],
         eye: Vec3,
@@ -767,6 +771,9 @@ impl GiProbePass {
         let prev_c0 = if teleported { new_c0 } else { self.c0_origin };
         let prev_c1 = if teleported { new_c1 } else { self.c1_origin };
 
+        if scene_changed {
+            self.prev_light_ids.clear();
+        }
         // Gather up to MAX_ACTIVE_LIGHTS brightest nearby point lights:
         // - `flame_lights` (`box_lo.w = 1.0`): volumetric torches/flames/bulbs/portals NOT in `level.wgsl`'s
         //   point-light grid, so `ao.wgsl` supplies their direct illumination + shadows + probe bounce.
@@ -781,6 +788,7 @@ impl GiProbePass {
                 let score = (b * rad) / (d + 4.0) + 4.0;
                 self.scratch_lights.push((
                     score,
+                    None,
                     GpuGiPointLight {
                         pos_near: [pos.x, pos.y, pos.z, rad * 0.12],
                         color_far: [safe_col.x.min(2.4), safe_col.y.min(2.4), safe_col.z.min(2.4), rad],
@@ -799,6 +807,7 @@ impl GiProbePass {
                 let clamped = safe_col / (Vec3::ONE + safe_col * 0.45);
                 self.scratch_lights.push((
                     score,
+                    None,
                     GpuGiPointLight {
                         pos_near: [pos.x, pos.y, pos.z, rad * 0.12],
                         color_far: [clamped.x, clamped.y, clamped.z, rad],
@@ -808,7 +817,7 @@ impl GiProbePass {
                 ));
             }
         }
-        for l in level_lights {
+        for (idx, l) in level_lights.iter().enumerate() {
             if l.lo_intensity[3] <= 0.02 {
                 continue;
             }
@@ -825,15 +834,29 @@ impl GiProbePass {
             if b <= 0.02 {
                 continue;
             }
-            let score = (b.min(2.0) * far.min(40.0)) / (d + 6.0);
+            let id_u32 = idx as u32;
+            let cubemap_w = shadowed_lights
+                .iter()
+                .find_map(|&(o, w)| (o == Some(id_u32)).then_some(w))
+                .unwrap_or(0.0);
+            let mut score = (b.min(2.0) * far.min(40.0)) / (d + 6.0) + cubemap_w * 1.5;
+            if self.prev_light_ids.contains(&id_u32) {
+                score *= 1.35;
+            }
             let clamped = col / (Vec3::ONE + col * 0.60);
             self.scratch_lights.push((
                 score,
+                Some(id_u32),
                 GpuGiPointLight {
                     pos_near: l.position_near,
                     color_far: [clamped.x, clamped.y, clamped.z, far],
                     box_lo: [l.lo_intensity[0] - 1.5, l.lo_intensity[1] - 1.5, l.lo_intensity[2] - 1.5, 0.0],
-                    box_hi: [l.hi[0] + 1.5, l.hi[1] + 1.5, l.hi[2] + 1.5, 0.0],
+                    box_hi: [
+                        l.hi[0] + 1.5,
+                        l.hi[1] + 1.5,
+                        l.hi[2] + 1.5,
+                        cubemap_w,
+                    ],
                 },
             ));
         }
@@ -841,10 +864,14 @@ impl GiProbePass {
             self.scratch_lights.select_nth_unstable_by(MAX_ACTIVE_LIGHTS, |a, b| b.0.total_cmp(&a.0));
             self.scratch_lights.truncate(MAX_ACTIVE_LIGHTS);
         }
+        self.prev_light_ids.clear();
         let light_count = self.scratch_lights.len();
         let mut gpu_lights = [GpuGiPointLight::zeroed(); MAX_ACTIVE_LIGHTS];
-        for (i, (_, l)) in self.scratch_lights.iter().enumerate() {
+        for (i, (_, id_opt, l)) in self.scratch_lights.iter().enumerate() {
             gpu_lights[i] = *l;
+            if let Some(id) = id_opt {
+                self.prev_light_ids.push(*id);
+            }
         }
         queue.write_buffer(&self.lights_buf, 0, bytemuck::cast_slice(&gpu_lights));
 
@@ -1016,7 +1043,7 @@ mod tests {
             ("Wood_10", "Wood_10", Vec3::new(29.1, -10.5, -6.7), 171.0f32.to_radians(), -7.0f32.to_radians(), [0.42f32, 0.64, 0.88]),
             ("Tower_10", "Tower_10", Vec3::new(20.0, -49.8, 2.6), 190.0f32.to_radians(), -10.0f32.to_radians(), [0.04f32, 0.08, 0.06]),
             ("Tower_10", "Tower_10_torch", Vec3::new(6.0, -52.3, 2.6), 192.0f32.to_radians(), -8.0f32.to_radians(), [0.04f32, 0.08, 0.06]),
-            ("Swamp_50", "Swamp_50", Vec3::new(-72.9, -12.3, -0.4), 285.0f32.to_radians(), -24.0f32.to_radians(), [0.16f32, 0.14, 0.18]),
+            ("Swamp_50", "Swamp_50", Vec3::new(-10.3, -42.1, -17.1), 76.0f32.to_radians(), -7.0f32.to_radians(), [0.16f32, 0.14, 0.18]),
         ];
 
         for (lvl_name, shot_name, eye, yaw, pitch, bg) in levels {
@@ -1025,7 +1052,7 @@ mod tests {
             let mut data = super::super::level::LevelSceneData::build(&level, &geo, &modern, &mut lookup);
             if let Ok(sectors) = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene) {
                 data.environment = super::super::environment::Environment::new(&sectors);
-                data.lights = super::super::lights::LevelLights::new(&sectors);
+                data.lights = super::super::lights::LevelLights::new_with_flames(&sectors, &data.flames);
             }
             let flame_cnt = data.flames.len();
             let mut scene = super::super::level::LevelScene::upload(&device, &queue, &mut renderer, data);

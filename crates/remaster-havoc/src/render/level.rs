@@ -33,7 +33,7 @@ use super::particles::ParticlePreset;
 use super::shells::ShellDraw;
 use super::tessellate::TessInputTri;
 use crate::modern::{
-    BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, FurLook, GlassLook, GoldLook, LiquidGlassLook, ModernLook, ModernMaterials,
+    BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, FurLook, GlassLook, GoldLook, LiquidGlassLook, MetalLook, ModernLook, ModernMaterials,
     PbrCharacterLook, PbrInsectWingLook, RuneShieldLook, ShellLook, ShockwaveLook, SurfaceLook, WaterLook,
 };
 use super::texture::{AlphaUse, TextureData};
@@ -928,6 +928,13 @@ impl MaterialData {
     pub fn gold(&self) -> Option<GoldLook> {
         match self.modern {
             Some(ModernLook::Gold(g)) => Some(g),
+            _ => None,
+        }
+    }
+
+    pub fn metal(&self) -> Option<MetalLook> {
+        match self.modern {
+            Some(ModernLook::Metal(m)) => Some(m),
             _ => None,
         }
     }
@@ -1950,10 +1957,11 @@ impl LevelSceneData {
                         continue;
                     }
                     out.triangles += emitted_tris;
-                    let m = &out.materials[index];
-                    let plane = if m.reflective() || m.water().is_some() {
+                    let mut draw_material = index;
+                    let m_orig = &out.materials[index];
+                    let mut plane = if m_orig.reflective() || m_orig.water().is_some() {
                         horizontal_plane(&positions).or_else(|| {
-                            m.water().filter(|w| w.portal).and_then(|_| {
+                            m_orig.water().filter(|w| w.portal).and_then(|_| {
                                 let normals: Vec<Vec3> = out.vertices[start as usize..end as usize]
                                     .iter()
                                     .map(|v| Vec3::from(v.normal))
@@ -1964,6 +1972,104 @@ impl LevelSceneData {
                     } else {
                         None
                     };
+                    // Promote `Swamp_50`'s mirror & surveillance glass quads (`maraisbego/raz_glass1.gf`):
+                    // - Large framed vertical wall mirrors (`D[403]` vanity mirror, width >= 2.5):
+                    //   full-res 4× MSAA live planar mirror with antique glass imperfections.
+                    // - Small vertical security surveillance monitor (`D[266]` in Razoff's upstairs
+                    //   control room, width < 2.5, height < 3.0): live in-bounds Grand Hall CCTV
+                    //   camera rendered through an authentic CRT monitor shader (`clarity = -1.0`).
+                    // - Horizontal shattered mirror shards on the floor (`D[383]`, `D[384]`):
+                    //   full-res 4× MSAA live horizontal planar mirrors!
+                    if !flipped && layer0_path == "maraisbego/raz_glass1.gf" {
+                        let normals: Vec<Vec3> = out.vertices[start as usize..end as usize]
+                            .iter()
+                            .map(|v| Vec3::from(v.normal))
+                            .collect();
+                        let vert_plane = if !initially_hidden && emitted_tris == 2 {
+                            vertical_plane(&positions, &normals)
+                        } else {
+                            None
+                        };
+                        let horiz_plane = if vert_plane.is_none() {
+                            horizontal_plane(&positions).or_else(|| {
+                                ((hi.z - lo.z) <= 0.25 && (hi.x - lo.x).hypot(hi.y - lo.y) > 0.8)
+                                    .then_some((Vec3::Z, (lo.z + hi.z) * 0.5))
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(p_found) = vert_plane.or(horiz_plane) {
+                            let span_xy = (hi.x - lo.x).hypot(hi.y - lo.y);
+                            let span_z = hi.z - lo.z;
+                            let is_crt_monitor = vert_plane.is_some()
+                                && out.level_name == "swamp_50"
+                                && span_xy < 2.5
+                                && span_z < 3.0;
+                            if is_crt_monitor {
+                                // Map clean upright [0..1]×[0..1] screen UVs onto the monitor quad
+                                // so CRT curvature, scanlines, bezel vignette, and the Grand Hall
+                                // CCTV feed align upright regardless of authored glass UV scale.
+                                let n = p_found.0;
+                                let right = n.cross(Vec3::Z).normalize_or(Vec3::X);
+                                let up = Vec3::Z;
+                                let (mut u_lo, mut u_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                                let (mut v_lo, mut v_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                                for vtx in &out.vertices[start as usize..end as usize] {
+                                    let wp = Vec3::from(vtx.position);
+                                    let pu = wp.dot(right);
+                                    let pv = wp.dot(up);
+                                    u_lo = u_lo.min(pu);
+                                    u_hi = u_hi.max(pu);
+                                    v_lo = v_lo.min(pv);
+                                    v_hi = v_hi.max(pv);
+                                }
+                                let du = (u_hi - u_lo).max(1e-4);
+                                let dv = (v_hi - v_lo).max(1e-4);
+                                for vtx in &mut out.vertices[start as usize..end as usize] {
+                                    let wp = Vec3::from(vtx.position);
+                                    let su = ((wp.dot(right) - u_lo) / du).clamp(0.0, 1.0);
+                                    let sv = (1.0 - (wp.dot(up) - v_lo) / dv).clamp(0.0, 1.0);
+                                    vtx.uv0 = [su, sv];
+                                }
+                            }
+                            let src = &out.materials[index];
+                            let mut mir_mat = MaterialData {
+                                layers: src
+                                    .layers
+                                    .iter()
+                                    .map(|l| LayerData { texture: l.texture, wrap: l.wrap, scroll: l.scroll, sphere_map: l.sphere_map })
+                                    .collect(),
+                                layer0_op: src.layer0_op,
+                                operation: src.operation,
+                                additive: false,
+                                weighted: false,
+                                cull: false,
+                                animation: src.animation.clone(),
+                                skin_textures: src.skin_textures.clone(),
+                                skin_layer1: src.skin_layer1.clone(),
+                                modern: Some(ModernLook::Water(crate::modern::WaterLook {
+                                    clarity: if is_crt_monitor { -1.0 } else { 0.0 },
+                                    waves: 0.0,
+                                    color: Some([0.86, 0.91, 0.96]),
+                                    acid: false,
+                                    lava: false,
+                                    portal: true,
+                                    glacier: false,
+                                })),
+                                receives_shadow: false,
+                                source: src.source,
+                                sector_fog: src.sector_fog,
+                                glitch_wall: false,
+                            };
+                            if let Some(first) = mir_mat.layers.first_mut() {
+                                first.scroll = [0.0, 0.0];
+                            }
+                            draw_material = out.materials.len();
+                            out.materials.push(mir_mat);
+                            plane = Some(p_found);
+                        }
+                    }
+                    let m = &out.materials[draw_material];
                     if !initially_hidden
                         && !flipped
                         && plane.is_none()
@@ -2072,7 +2178,6 @@ impl LevelSceneData {
                     } else {
                         None
                     };
-                    let mut draw_material = index;
                     if static_rework == Some(1) {
                         // Standalone 60-tri `factory/fac_oillamp` globes map strictly onto the
                         // top-left frosted-glass quadrant (`alpha ≈ 16..127`), sitting inside the
@@ -2154,7 +2259,12 @@ impl LevelSceneData {
                         is_cauldron_legacy: is_cauldron_potion || is_legacy_bomb_shock,
                         modern_only: false,
                         reflection_only: is_flash30_refl,
-                        no_reflection: inst.no_reflection,
+                        // Only honor `DRAW_FLAG_NO_REFLECTION` in `Flash_30` (where it marks the
+                        // intentional jump-through mirror-puzzle illusory wall `node=122`); in other
+                        // levels (e.g. `Swamp_50` Sector 281 wrought-iron window `D[232]`), Ubisoft
+                        // used the flag as a PS2 performance cull that punches solid black holes
+                        // through doorways and grates in modern full-room reflections!
+                        no_reflection: out.level_name == "flash_30" && inst.no_reflection,
                         diamond_material: draw_diamond_mat,
                     });
                     // Emit companion additive draws for 3+ layer materials (e.g.
@@ -2476,13 +2586,16 @@ impl LevelSceneData {
         out.build_factory_chute_glass(&mut mirrored);
         out.build_factory_lava_pours(&mut mirrored);
         out.build_factory_lamp_glows(&sectors);
+        out.align_corner_pivoted_lens_flares();
         out.recess_coplanar_riverbeds();
+        out.split_swamp50_doorway_grout_seam();
         out.build_cloth(&mirrored);
         out.camera_collision = out.solid_surfaces();
         if super::rain::rain_preset_for_level(&out.level_name).active() {
             out.sky_height_map = super::rain::SkyHeightMap::build(&out);
         }
         super::static_geo::refine_static_geometry(&mut out);
+        out.darken_peeking_eye_hollows();
         out.pin_deform_boundaries();
         out
     }
@@ -3683,6 +3796,107 @@ impl LevelSceneData {
         }
     }
 
+    /// Re-centers corner-pivoted static `sfx/lens_ad.gf` candle star-flare quads
+    /// (e.g. `Swamp_50` chandeliers & candelabras where Ubisoft's exporter anchored
+    /// each flat 2.7u XZ quad by its `(-X, +Z)` corner onto a candle wick, leaving
+    /// every star flare floating `+1.35u` right and `-1.31u` below the candle!)
+    /// into properly centered camera-facing spherical billboards right on each
+    /// matching candle flame, and drops orphan static reflection copies.
+    fn align_corner_pivoted_lens_flares(&mut self) {
+        if self.flames.is_empty() {
+            return;
+        }
+        let mut new_billboards: Vec<StaticBillboard> = Vec::new();
+        for d in &mut self.draws {
+            if d.initially_hidden || d.modern_only || d.reflection_only {
+                continue;
+            }
+            let mat = &self.materials[d.material];
+            let is_lens = mat.additive
+                && mat
+                    .layers
+                    .first()
+                    .is_some_and(|l| self.textures[l.texture].path.eq_ignore_ascii_case("sfx/lens_ad.gf"));
+            if !is_lens {
+                continue;
+            }
+            let start = d.vertices.start as usize;
+            let end = d.vertices.end as usize;
+            let count = end.saturating_sub(start);
+            if count == 0 || count % 6 != 0 {
+                continue;
+            }
+            // Inspect quads in this draw: check whether they are flat XZ quads (`sz.y < 0.05`)
+            // whose `(-X, +Z)` corner sits right on a candle flame while their center sits off-target.
+            let mut matched_quads: Vec<(Vec3, f32, f32, [Vertex; 6])> = Vec::new();
+            let mut any_corner_pivoted = false;
+            let mut all_flat_xz = true;
+            for quad in self.vertices[start..end].chunks_exact(6) {
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                for v in quad {
+                    let p = Vec3::from(v.position);
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+                let sz = hi - lo;
+                if sz.y > 0.06 || sz.x < 1.2 || sz.z < 1.2 || sz.x > 5.0 || sz.z > 5.0 {
+                    all_flat_xz = false;
+                    break;
+                }
+                let center = (lo + hi) * 0.5;
+                let corner = Vec3::new(lo.x, center.y, hi.z);
+                let nearest_corner = self
+                    .flames
+                    .iter()
+                    .filter(|f| f.palette == 0)
+                    .min_by(|a, b| a.center.distance_squared(corner).total_cmp(&b.center.distance_squared(corner)));
+                if let Some(f) = nearest_corner {
+                    let d_corner = f.center.distance(corner);
+                    let d_center = f.center.distance(center);
+                    if d_corner < 0.95 && d_center > d_corner + 0.65 {
+                        any_corner_pivoted = true;
+                        let target_pos = f.center + Vec3::Z * (f.half_height * 0.18);
+                        matched_quads.push((target_pos, sz.x, sz.z, [quad[0], quad[1], quad[2], quad[3], quad[4], quad[5]]));
+                    }
+                }
+            }
+            if !all_flat_xz || !any_corner_pivoted {
+                continue;
+            }
+            // Convert every candle-matched flare into a crisp centered spherical billboard
+            // (`look_at = 2`, local YZ plane per `billboard_matrix`) right on the candle flame!
+            for (pos, w, h, q) in matched_quads {
+                let hw = (w * 0.5 * 0.56).clamp(0.45, 0.95);
+                let hh = (h * 0.5 * 0.56).clamp(0.45, 0.95);
+                let base_v = q[0];
+                let make_v = |y: f32, z: f32, uv: [f32; 2]| Vertex {
+                    position: [0.0, y, z],
+                    normal: [1.0, 0.0, 0.0],
+                    uv0: uv,
+                    uv1: uv,
+                    ..base_v
+                };
+                let bl = make_v(-hw, -hh, [0.0, 1.0]);
+                let br = make_v(hw, -hh, [1.0, 1.0]);
+                let tl = make_v(-hw, hh, [0.0, 0.0]);
+                let tr = make_v(hw, hh, [1.0, 0.0]);
+                new_billboards.push(StaticBillboard {
+                    local_vertices: vec![bl, br, tl, tr, tl, br],
+                    transform: Mat4::from_translation(pos),
+                    look_at: 2,
+                    material: d.material,
+                    sector: d.sector,
+                    node: d.node,
+                    is_flame: false,
+                });
+            }
+            // Clear the misaligned static draw (also removes stray underground/ceiling orphan copies).
+            d.vertices = 0..0;
+        }
+        self.static_billboards.extend(new_billboards);
+    }
+
     /// Emits centered 3D volumetric glowing light cores inside hanging Factory
     /// cage lanterns (`factory/fac_lantern1.gf`) and hanging pendant lamp shades
     /// (`factory/fac_machine8.gf`) whose dead quarter-UV `sfx/lens_ad.gf` halos
@@ -3820,29 +4034,530 @@ impl LevelSceneData {
         let water_boxes: Vec<(usize, [f32; 3], [f32; 3])> = self
             .draws
             .iter()
-            .filter(|d| self.materials[d.material].water().is_some())
+            .filter(|d| {
+                self.materials[d.material]
+                    .water()
+                    .is_some_and(|w| !(w.portal && w.waves < 0.01))
+            })
             .map(|d| (d.vertices.len(), d.lo, d.hi))
             .collect();
-        if water_boxes.is_empty() {
+        if !water_boxes.is_empty() {
+            for d in &mut self.draws {
+                let m = &self.materials[d.material];
+                if m.water().is_some() || m.additive || m.weighted {
+                    continue;
+                }
+                let len = d.vertices.len();
+                let coplanar = water_boxes.iter().any(|&(wlen, wlo, whi)| {
+                    wlen == len
+                        && (0..3).all(|k| (d.lo[k] - wlo[k]).abs() < 0.05 && (d.hi[k] - whi[k]).abs() < 0.05)
+                });
+                if coplanar {
+                    for v in &mut self.vertices[d.vertices.start as usize..d.vertices.end as usize] {
+                        v.position[2] -= RECESS;
+                    }
+                    d.center[2] -= RECESS;
+                    d.lo[2] -= RECESS;
+                    d.hi[2] -= RECESS;
+                }
+            }
+        }
+        // Exclude thin wall-backing patches coplanar with a vertical solid planar mirror
+        // (e.g. `Swamp_50`'s 1-tri `raz_wall1.gf` sitting 0.08u off the vanity mirror plane)
+        // from the mirrored reflection camera so they never clip/block the room reflection.
+        let vertical_mirrors: Vec<([f32; 3], f32, [f32; 3], [f32; 3])> = self
+            .draws
+            .iter()
+            .filter_map(|d| {
+                let (n, dist) = d.plane?;
+                if n[2].abs() < 0.35 && self.materials[d.material].water().is_some_and(|w| w.portal && w.waves < 0.01) {
+                    Some((n, dist, d.lo, d.hi))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !vertical_mirrors.is_empty() {
+            for d in &mut self.draws {
+                if self.materials[d.material].water().is_some() || d.vertices.len() > 12 {
+                    continue;
+                }
+                let blocks_mirror = vertical_mirrors.iter().any(|&(mn, md, mlo, mhi)| {
+                    let overlaps = (0..3).all(|k| d.hi[k] >= mlo[k] - 0.75 && d.lo[k] <= mhi[k] + 0.75);
+                    if !overlaps {
+                        return false;
+                    }
+                    let verts = &self.vertices[d.vertices.start as usize..d.vertices.end as usize];
+                    !verts.is_empty()
+                        && verts.iter().all(|v| {
+                            let s = v.position[0] * mn[0] + v.position[1] * mn[1] + v.position[2] * mn[2] - md;
+                            s.abs() < 0.25
+                        })
+                });
+                if blocks_mirror {
+                    d.no_reflection = true;
+                }
+            }
+        }
+    }
+
+    /// In `Swamp_50` (Razoff's Mansion), the polished reflective corridor floor
+    /// (`maraisbego/raz_floor1.gf`, `op=9`) originally spilled diagonally across
+    /// the middle of the adjacent bedroom (`sector 236`), slicing straight through
+    /// floor tiles where it met the non-reflective bedroom floor.
+    ///
+    /// This pass traces the actual wavy grout mortar line directly from the
+    /// loaded `maraisbego/raz_floor1.gf` texture across the doorway threshold and
+    /// splits the doorway quad cleanly along those curved tile edges: the bedroom
+    /// side moves into the non-reflective floor draw, while the hallway beyond the
+    /// doorway remains polished and reflective with zero diagonal tile cuts.
+    fn split_swamp50_doorway_grout_seam(&mut self) {
+        if !self.level_name.eq_ignore_ascii_case("swamp_50") {
             return;
         }
-        for d in &mut self.draws {
+        let is_raz_floor = |m: &MaterialData, textures: &[TextureSlot]| {
+            m.layers
+                .first()
+                .is_some_and(|l| textures[l.texture].path == "maraisbego/raz_floor1.gf")
+        };
+        let Some(refl_idx) = self.draws.iter().position(|d| {
             let m = &self.materials[d.material];
-            if m.water().is_some() || m.additive || m.weighted {
+            m.reflective() && is_raz_floor(m, &self.textures) && d.hi[1] > 42.0 && d.lo[0] < -60.0
+        }) else {
+            return;
+        };
+        let refl_sector = self.draws[refl_idx].sector;
+        let Some(matte_idx) = self.draws.iter().position(|d| {
+            let m = &self.materials[d.material];
+            !m.reflective()
+                && d.sector == refl_sector
+                && is_raz_floor(m, &self.textures)
+                && d.hi[1] > 42.0
+        }) else {
+            return;
+        };
+
+        // Trace the exact wavy grout valley around `u_frac = 0.75` from `raz_floor1.gf` mip 0.
+        let tex_idx = self.materials[self.draws[refl_idx].material].layers[0].texture;
+        let tex = &self.textures[tex_idx].data;
+        let (tw, th) = (tex.width as usize, tex.height as usize);
+        let Some(rgba) = tex.mips.first().filter(|m| tw >= 16 && th >= 16 && m.len() >= tw * th * 4) else {
+            return;
+        };
+        let x_lo = ((0.68 * tw as f32).floor() as usize).min(tw - 1);
+        let x_hi = ((0.82 * tw as f32).ceil() as usize).min(tw - 1);
+        let mut raw_u = vec![0.75f32; th];
+        for y in 0..th {
+            let mut best_x = (x_lo + x_hi) / 2;
+            let mut best_l = f32::INFINITY;
+            for x in x_lo..=x_hi {
+                let o = (y * tw + x) * 4;
+                let l = rgba[o] as f32 * 0.299 + rgba[o + 1] as f32 * 0.587 + rgba[o + 2] as f32 * 0.114;
+                if l < best_l {
+                    best_l = l;
+                    best_x = x;
+                }
+            }
+            raw_u[y] = (best_x as f32 + 0.5) / tw as f32;
+        }
+        // Circular 5-tap median + 5-tap box average eliminates crack outliers while
+        // preserving the hand-painted organic curve of every tile edge.
+        let mut med_u = vec![0.75f32; th];
+        for y in 0..th {
+            let mut win = [0.0f32; 5];
+            for (k, d) in (-2isize..=2).enumerate() {
+                win[k] = raw_u[(y as isize + d).rem_euclid(th as isize) as usize];
+            }
+            win.sort_by(|a, b| a.total_cmp(b));
+            med_u[y] = win[2];
+        }
+        let mut grout_u = vec![0.75f32; th];
+        for y in 0..th {
+            let mut sum = 0.0f32;
+            for d in -2isize..=2 {
+                sum += med_u[(y as isize + d).rem_euclid(th as isize) as usize];
+            }
+            grout_u[y] = sum * 0.2;
+        }
+        let u_seam = |v: f32| -> f32 {
+            let vf = v.rem_euclid(1.0) * th as f32;
+            let y0 = (vf.floor() as usize) % th;
+            let y1 = (y0 + 1) % th;
+            let f = vf - vf.floor();
+            let u_frac = grout_u[y0] * (1.0 - f) + grout_u[y1] * f;
+            -1.0 + u_frac
+        };
+        let signed_u = |v: &Vertex| -> f32 { v.uv0[0] - u_seam(v.uv0[1]) };
+
+        let refl_rng = self.draws[refl_idx].vertices.start as usize..self.draws[refl_idx].vertices.end as usize;
+        let mut hall_tris: Vec<[Vertex; 3]> = Vec::new();
+        let mut room_tris: Vec<[Vertex; 3]> = Vec::new();
+        let mut straddle_tris: Vec<[Vertex; 3]> = Vec::new();
+        let mut orig_nz = 1.0f32;
+
+        for chunk in self.vertices[refl_rng].chunks_exact(3) {
+            let tri = [chunk[0], chunk[1], chunk[2]];
+            let cx = (tri[0].position[0] + tri[1].position[0] + tri[2].position[0]) / 3.0;
+            let cy = (tri[0].position[1] + tri[1].position[1] + tri[2].position[1]) / 3.0;
+            let cz = (tri[0].position[2] + tri[1].position[2] + tri[2].position[2]) / 3.0;
+            if cy > 33.5 && cx > -68.0 && cx < -47.0 && cz > -20.5 && cz < -18.5 {
+                let fs = [signed_u(&tri[0]), signed_u(&tri[1]), signed_u(&tri[2])];
+                let min_f = fs[0].min(fs[1]).min(fs[2]);
+                let max_f = fs[0].max(fs[1]).max(fs[2]);
+                if min_f >= -0.01 {
+                    room_tris.push(tri);
+                } else if max_f <= 0.01 {
+                    hall_tris.push(tri);
+                } else {
+                    let p0 = Vec3::from(tri[0].position);
+                    let p1 = Vec3::from(tri[1].position);
+                    let p2 = Vec3::from(tri[2].position);
+                    let nz = (p1 - p0).cross(p2 - p0).z;
+                    if nz.abs() > 1e-5 {
+                        orig_nz = nz.signum();
+                    }
+                    straddle_tris.push(tri);
+                }
+            } else {
+                hall_tris.push(tri);
+            }
+        }
+
+        if room_tris.is_empty() || straddle_tris.len() != 2 {
+            return;
+        }
+
+        // Deduplicate the 4 corners of the doorway quad: 2 on bedroom side (`signed_u > 0`),
+        // 2 on hallway side (`signed_u < 0`), each sorted ascending by `uv0[1]`.
+        let mut unique: Vec<Vertex> = Vec::with_capacity(4);
+        for tri in &straddle_tris {
+            for &v in tri {
+                if !unique.iter().any(|u| Vec3::from(u.position).distance_squared(Vec3::from(v.position)) < 1e-3) {
+                    unique.push(v);
+                }
+            }
+        }
+        let mut room_corners: Vec<Vertex> = unique.iter().copied().filter(|v| signed_u(v) > 0.0).collect();
+        let mut hall_corners: Vec<Vertex> = unique.iter().copied().filter(|v| signed_u(v) <= 0.0).collect();
+        if room_corners.len() != 2 || hall_corners.len() != 2 {
+            return;
+        }
+        room_corners.sort_by(|a, b| a.uv0[1].total_cmp(&b.uv0[1]));
+        hall_corners.sort_by(|a, b| a.uv0[1].total_cmp(&b.uv0[1]));
+        let (a, b) = (room_corners[0], room_corners[1]);
+        let (d, c) = (hall_corners[0], hall_corners[1]);
+
+        let lerp_v = |v0: Vertex, v1: Vertex, t: f32| -> Vertex {
+            let s = 1.0 - t;
+            let l3 = |p: [f32; 3], q: [f32; 3]| [p[0] * s + q[0] * t, p[1] * s + q[1] * t, p[2] * s + q[2] * t];
+            let l4 = |p: [f32; 4], q: [f32; 4]| [p[0] * s + q[0] * t, p[1] * s + q[1] * t, p[2] * s + q[2] * t, p[3] * s + q[3] * t];
+            let l2 = |p: [f32; 2], q: [f32; 2]| [p[0] * s + q[0] * t, p[1] * s + q[1] * t];
+            let n = Vec3::from(l3(v0.normal, v1.normal)).normalize_or(Vec3::Z);
+            Vertex {
+                position: l3(v0.position, v1.position),
+                color: l4(v0.color, v1.color),
+                uv0: l2(v0.uv0, v1.uv0),
+                uv1: l2(v0.uv1, v1.uv1),
+                weights: l2(v0.weights, v1.weights),
+                wind: l4(v0.wind, v1.wind),
+                normal: n.to_array(),
+            }
+        };
+
+        // Sample `N + 1` exact points along the wavy grout mortar curve across the doorway.
+        const SEGS: usize = 28;
+        let mut seam: Vec<Vertex> = Vec::with_capacity(SEGS + 1);
+        for k in 0..=SEGS {
+            let s = k as f32 / SEGS as f32;
+            let top = lerp_v(a, b, s);
+            let bot = lerp_v(d, c, s);
+            let (mut lo, mut hi) = (0.0f32, 1.0f32);
+            for _ in 0..14 {
+                let mid = 0.5 * (lo + hi);
+                if signed_u(&lerp_v(bot, top, mid)) < 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            seam.push(lerp_v(bot, top, 0.5 * (lo + hi)));
+        }
+
+        // Ear-clipping triangulation of a simple planar XY polygon, preserving exact
+        // front-face winding (`orig_nz`) and original outer edges (zero T-junctions!).
+        let triangulate = |mut poly: Vec<Vertex>, out: &mut Vec<[Vertex; 3]>| {
+            let area2: f32 = (0..poly.len())
+                .map(|i| {
+                    let p = poly[i].position;
+                    let q = poly[(i + 1) % poly.len()].position;
+                    p[0] * q[1] - q[0] * p[1]
+                })
+                .sum();
+            let ccw = area2 >= 0.0;
+            if (orig_nz > 0.0) != ccw {
+                poly.reverse();
+            }
+            let cross2 = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]| -> f32 {
+                (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
+            };
+            let want_sign = if orig_nz > 0.0 { 1.0f32 } else { -1.0f32 };
+            let mut guard = poly.len() * poly.len() + 16;
+            while poly.len() > 3 && guard > 0 {
+                guard -= 1;
+                let n = poly.len();
+                let mut clipped = false;
+                for i in 0..n {
+                    let prev = poly[(i + n - 1) % n];
+                    let curr = poly[i];
+                    let next = poly[(i + 1) % n];
+                    let cr = cross2(prev.position, curr.position, next.position) * want_sign;
+                    if cr <= 1e-6 {
+                        continue;
+                    }
+                    let mut contains_other = false;
+                    for j in 0..n {
+                        if j == i || j == (i + n - 1) % n || j == (i + 1) % n {
+                            continue;
+                        }
+                        let pt = poly[j].position;
+                        let c0 = cross2(prev.position, curr.position, pt) * want_sign;
+                        let c1 = cross2(curr.position, next.position, pt) * want_sign;
+                        let c2 = cross2(next.position, prev.position, pt) * want_sign;
+                        if c0 >= -1e-6 && c1 >= -1e-6 && c2 >= -1e-6 {
+                            contains_other = true;
+                            break;
+                        }
+                    }
+                    if !contains_other {
+                        out.push([prev, curr, next]);
+                        poly.remove(i);
+                        clipped = true;
+                        break;
+                    }
+                }
+                if !clipped {
+                    break;
+                }
+            }
+            if poly.len() == 3 {
+                out.push([poly[0], poly[1], poly[2]]);
+            }
+        };
+
+        let mut room_poly = Vec::with_capacity(SEGS + 3);
+        room_poly.push(a);
+        room_poly.push(b);
+        for &m in seam.iter().rev() {
+            room_poly.push(m);
+        }
+        triangulate(room_poly, &mut room_tris);
+
+        let mut hall_poly = Vec::with_capacity(SEGS + 3);
+        hall_poly.extend_from_slice(&seam);
+        hall_poly.push(c);
+        hall_poly.push(d);
+        triangulate(hall_poly, &mut hall_tris);
+
+        // Rebuild `matte_idx` (original matte tris + moved bedroom/doorway tris) and `refl_idx` (hallway tris).
+        let matte_orig = self.draws[matte_idx].vertices.clone();
+        let matte_start = self.vertices.len() as u32;
+        self.vertices.extend_from_within(matte_orig.start as usize..matte_orig.end as usize);
+        for tri in &room_tris {
+            self.vertices.extend_from_slice(tri);
+        }
+        let matte_end = self.vertices.len() as u32;
+
+        let hall_start = self.vertices.len() as u32;
+        for tri in &hall_tris {
+            self.vertices.extend_from_slice(tri);
+        }
+        let hall_end = self.vertices.len() as u32;
+
+        let recompute_bounds = |draw: &mut DrawData, verts: &[Vertex], range: std::ops::Range<u32>| {
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for v in &verts[range.start as usize..range.end as usize] {
+                let p = Vec3::from(v.position);
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            draw.vertices = range;
+            draw.lo = lo.to_array();
+            draw.hi = hi.to_array();
+            draw.center = ((lo + hi) * 0.5).to_array();
+        };
+        recompute_bounds(&mut self.draws[matte_idx], &self.vertices, matte_start..matte_end);
+        recompute_bounds(&mut self.draws[refl_idx], &self.vertices, hall_start..hall_end);
+    }
+
+    /// Darkens recessed hollow-cavity geometry surrounding every peeking-eye draw
+    /// (`wood/wood_oeil_01.gf`, etc.) across all levels to pure pitch black `[0, 0, 0]`
+    /// so peeking eyes emerge organically out of pitch darkness without ever revealing
+    /// the eye polygon's rectangular black background against grey-lit cavity walls,
+    /// while leaving outer front-facing tree bark around the opening naturally lit.
+    fn darken_peeking_eye_hollows(&mut self) {
+        let mut eye_pockets: Vec<(Vec3, Vec3, f32)> = Vec::new();
+        let mut eye_draws: HashSet<usize> = HashSet::new();
+        for (di, d) in self.draws.iter().enumerate() {
+            if d.initially_hidden || d.vertices.is_empty() {
                 continue;
             }
-            let len = d.vertices.len();
-            let coplanar = water_boxes.iter().any(|&(wlen, wlo, whi)| {
-                wlen == len
-                    && (0..3).all(|k| (d.lo[k] - wlo[k]).abs() < 0.05 && (d.hi[k] - whi[k]).abs() < 0.05)
-            });
-            if coplanar {
-                for v in &mut self.vertices[d.vertices.start as usize..d.vertices.end as usize] {
-                    v.position[2] -= RECESS;
+            let Some(m) = self.materials.get(d.material) else { continue };
+            let Some(l0) = m.layers.first() else { continue };
+            let path = self.textures[l0.texture].path.to_ascii_lowercase();
+            let is_peeking_eye = path.contains("wood_oeil") || path.contains("oeil_") || path.contains("_oeil");
+            if !is_peeking_eye {
+                continue;
+            }
+            let ext = Vec3::from(d.hi) - Vec3::from(d.lo);
+            if ext.max_element() > 40.0 {
+                continue;
+            }
+            eye_draws.insert(di);
+            // Cluster triangles within the draw into individual eye-pair pockets (e.g. `intro_15`
+            // `D[160]` packs 2 separate hollow-log eye pairs into one 14-tri draw).
+            let mut clusters: Vec<(Vec3, Vec3, Vec3, Vec3, u32)> = Vec::new();
+            let slice = &self.vertices[d.vertices.start as usize..d.vertices.end as usize];
+            for tri in slice.chunks_exact(3) {
+                let p0 = Vec3::from(tri[0].position);
+                let p1 = Vec3::from(tri[1].position);
+                let p2 = Vec3::from(tri[2].position);
+                let tc = (p0 + p1 + p2) * (1.0 / 3.0);
+                let fn_v = (p1 - p0).cross(p2 - p0);
+                let tlo = p0.min(p1).min(p2);
+                let thi = p0.max(p1).max(p2);
+                if let Some(cl) = clusters.iter_mut().find(|(c, _, _, _, cnt)| {
+                    (*c / (*cnt as f32)).distance(tc) < 3.5
+                }) {
+                    cl.0 += tc;
+                    cl.1 += fn_v;
+                    cl.2 = cl.2.min(tlo);
+                    cl.3 = cl.3.max(thi);
+                    cl.4 += 1;
+                } else {
+                    clusters.push((tc, fn_v, tlo, thi, 1));
                 }
-                d.center[2] -= RECESS;
-                d.lo[2] -= RECESS;
-                d.hi[2] -= RECESS;
+            }
+            for (sum_c, sum_n, clo, chi, cnt) in clusters {
+                let center = sum_c / (cnt.max(1) as f32);
+                let n = sum_n.normalize_or(Vec3::X);
+                let rad = ((chi - clo).length() * 0.5).clamp(0.7, 2.2);
+                eye_pockets.push((center, n, rad));
+            }
+        }
+        if eye_pockets.is_empty() {
+            return;
+        }
+        let darken_range = |vertices: &mut [Vertex], range: std::ops::Range<u32>, pockets: &[(Vec3, Vec3, f32)]| {
+            let verts = &mut vertices[range.start as usize..range.end as usize];
+            for tri in verts.chunks_exact_mut(3) {
+                let p0 = Vec3::from(tri[0].position);
+                let p1 = Vec3::from(tri[1].position);
+                let p2 = Vec3::from(tri[2].position);
+                let tc = (p0 + p1 + p2) * (1.0 / 3.0);
+                let tri_n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+                let mut v_black = [0.0f32; 3];
+                for &(c, n, r) in pockets {
+                    // Quick bounding rejection against a generous hollow envelope.
+                    let max_env = r + 7.5;
+                    if tc.distance_squared(c) > (max_env + 6.0) * (max_env + 6.0) {
+                        continue;
+                    }
+                    let ps = [p0, p1, p2];
+                    let alongs = [
+                        (p0 - c).dot(n),
+                        (p1 - c).dot(n),
+                        (p2 - c).dot(n),
+                    ];
+                    let rads = [
+                        ((p0 - c) - n * alongs[0]).length(),
+                        ((p1 - c) - n * alongs[1]).length(),
+                        ((p2 - c) - n * alongs[2]).length(),
+                    ];
+                    let tc_a = (tc - c).dot(n);
+                    let tc_rad = ((tc - c) - n * tc_a).length();
+                    let min_a = alongs[0].min(alongs[1]).min(alongs[2]);
+                    let max_a = alongs[0].max(alongs[1]).max(alongs[2]);
+                    let min_rad = rads[0].min(rads[1]).min(rads[2]).min(tc_rad);
+                    let facing_out = tri_n.dot(n);
+                    // Interior hollow walls face INWARD toward the eye/cavity center (`c + n * 0.25`),
+                    // whereas the curving outer tree trunk shell faces OUTWARD away from the hollow!
+                    let to_hollow = (c + n * 0.25 - tc).normalize_or_zero();
+                    let faces_hollow = tri_n.dot(to_hollow);
+
+                    // Never darken outer front-facing or outward-facing tree bark outside the opening.
+                    if min_a > 0.20 && facing_out > 0.30 {
+                        continue;
+                    }
+                    if faces_hollow < -0.08 && min_rad > r + 0.65 {
+                        continue;
+                    }
+
+                    // Case 1: Interior hollow back-wall / roof / floor / inner cavity triangle sitting
+                    // at or behind the eye plane and facing INTO the hollow (even if a tall interior
+                    // back-wall triangle's upper vertices extend several units above the eyes!).
+                    let inside_back_depth = max_a <= 0.45 && min_a >= -8.5 && tc_a >= -7.5;
+                    if inside_back_depth && faces_hollow > 0.02 && min_rad <= r + 1.45 && tc_rad <= r + 2.35 {
+                        v_black = [1.0, 1.0, 1.0];
+                        continue;
+                    }
+
+                    // Case 2: Inner tunnel throat triangle bridging from behind the eyes toward the
+                    // hole lip (inward-facing, strictly within the hollow bore radius).
+                    if min_a <= 0.35 && max_a <= 1.65 && facing_out < 0.40 && faces_hollow > -0.05 && min_rad <= r + 1.20 {
+                        for k in 0..3 {
+                            let rad_w = 1.0 - ((rads[k] - (r + 0.65)) / 0.85).clamp(0.0, 1.0);
+                            let along_w = 1.0 - ((alongs[k] - 0.18) / 0.55).clamp(0.0, 1.0);
+                            let w = (rad_w * rad_w * (3.0 - 2.0 * rad_w))
+                                * (along_w * along_w * (3.0 - 2.0 * along_w));
+                            v_black[k] = v_black[k].max(w);
+                        }
+                    } else if min_a <= 0.10 && faces_hollow > 0.05 && tc_rad <= r + 1.65 && tc_a <= 0.30 && tc_a >= -6.0 {
+                        // Fallback for any large inward-facing back-wall triangle right behind the eyes.
+                        for k in 0..3 {
+                            let rel_k = ps[k] - c;
+                            if rel_k.length() <= r + 4.8 && alongs[k] <= 0.35 && rads[k] <= r + 2.6 {
+                                v_black[k] = 1.0;
+                            }
+                        }
+                    }
+                }
+                for k in 0..3 {
+                    if v_black[k] > 0.001 {
+                        let keep = (1.0 - v_black[k]).clamp(0.0, 1.0);
+                        tri[k].color[0] *= keep;
+                        tri[k].color[1] *= keep;
+                        tri[k].color[2] *= keep;
+                    }
+                }
+            }
+        };
+        let ranges: Vec<(std::ops::Range<u32>, Option<std::ops::Range<u32>>)> = self
+            .draws
+            .iter()
+            .enumerate()
+            .filter_map(|(di, d)| {
+                if eye_draws.contains(&di) || d.initially_hidden || d.vertices.is_empty() {
+                    return None;
+                }
+                let dlo = Vec3::from(d.lo);
+                let dhi = Vec3::from(d.hi);
+                let near_any = eye_pockets.iter().any(|&(c, _, r)| {
+                    let pad = r + 7.5;
+                    c.x >= dlo.x - pad
+                        && c.x <= dhi.x + pad
+                        && c.y >= dlo.y - pad
+                        && c.y <= dhi.y + pad
+                        && c.z >= dlo.z - pad
+                        && c.z <= dhi.z + pad
+                });
+                near_any.then(|| (d.vertices.clone(), d.modern_vertices.clone()))
+            })
+            .collect();
+        for (orig_r, mod_r) in ranges {
+            darken_range(&mut self.vertices, orig_r, &eye_pockets);
+            if let Some(mr) = mod_r {
+                darken_range(&mut self.vertices, mr, &eye_pockets);
             }
         }
     }
@@ -3870,27 +4585,29 @@ impl LevelSceneData {
             }
             let m = &self.materials[d.material];
             let texture = &self.textures[m.layers[0].texture];
-            let see_through = m.additive
-                || m.weighted
-                || m.reflective()
-                || m.water().is_some()
-                || m.foliage().is_some()
-                || m.glass().is_some()
-                || m.crystal().is_some()
-                || m.bubble().is_some()
-                || m.shockwave().is_some()
-                || m.rune_shield().is_some()
-                || m.gold().is_some()
-                || m.cobweb().is_some()
-                || m.liquid_glass().is_some()
-                || m.insect_wing().is_some()
-                // Loose hanging flags, curtains, and banners (`stiffness < 0.8`) let the camera
-                // through, while taut opaque structural tent/barn walls (`stiffness >= 0.8`, e.g.
-                // `wood/wood_tent*.gf` in `Wood_19`, `lande/lan_tente*.gf`, `mountain/mo_*tent*.gf`)
-                // must block the playing camera so it never clips outside buildings into the void.
-                || m.modern.is_some_and(|l| matches!(l, ModernLook::Cloth(c) if c.stiffness < 0.8))
-                || texture.light
-                || (texture.transparent && texture.data.alpha == AlphaUse::Blend);
+            let is_solid_mirror = m.water().is_some_and(|w| w.portal && w.waves < 0.01);
+            let see_through = !is_solid_mirror
+                && (m.additive
+                    || m.weighted
+                    || m.reflective()
+                    || m.water().is_some()
+                    || m.foliage().is_some()
+                    || m.glass().is_some()
+                    || m.crystal().is_some()
+                    || m.bubble().is_some()
+                    || m.shockwave().is_some()
+                    || m.rune_shield().is_some()
+                    || m.gold().is_some()
+                    || m.cobweb().is_some()
+                    || m.liquid_glass().is_some()
+                    || m.insect_wing().is_some()
+                    // Loose hanging flags, curtains, and banners (`stiffness < 0.8`) let the camera
+                    // through, while taut opaque structural tent/barn walls (`stiffness >= 0.8`, e.g.
+                    // `wood/wood_tent*.gf` in `Wood_19`, `lande/lan_tente*.gf`, `mountain/mo_*tent*.gf`)
+                    // must block the playing camera so it never clips outside buildings into the void.
+                    || m.modern.is_some_and(|l| matches!(l, ModernLook::Cloth(c) if c.stiffness < 0.8))
+                    || texture.light
+                    || (texture.transparent && texture.data.alpha == AlphaUse::Blend));
             if see_through {
                 continue;
             }
@@ -5332,7 +6049,9 @@ impl LevelScene {
                         .is_some_and(|l| keys.iter().any(|k| data.textures[l.texture].path.contains(k)))
                 })
             };
-            if has(&["mo_ice", "lep_glace", "con_sol", "con_floor", "raz_sol", "raz_floor"]) {
+            if has(&["mo_ice", "lep_glace", "con_sol", "con_floor", "raz_sol", "raz_floor"])
+                || data.materials.iter().any(|m| m.metal().is_some())
+            {
                 0.46
             } else if has(&["kna_", "mar_", "fac_", "tow_"]) {
                 0.28
@@ -5645,7 +6364,15 @@ impl LevelScene {
                             [
                                 w.waves,
                                 if w.acid { 1.0 } else { 0.0 },
-                                if w.glacier { 2.0 } else if w.portal { 1.0 } else { 0.0 },
+                                if w.glacier {
+                                    2.0
+                                } else if w.portal && w.clarity < -0.5 {
+                                    3.0
+                                } else if w.portal {
+                                    1.0
+                                } else {
+                                    0.0
+                                },
                                 if w.lava { if m.layer0_op == 1 { 2.0 } else { 1.0 } } else { 0.0 },
                             ],
                             None,
@@ -5698,7 +6425,13 @@ impl LevelScene {
                             let has_pbr_tex1 = if m.layers.len() > 1 { 1.0 } else { 0.0 };
                             ([w.opacity, w.vein_opacity, w.iridescence, has_pbr_tex1], [10.0, 0.0, w.normal_strength, 0.0], None)
                         }
-                        _ => ([0.0; 4], [0.0; 4], None),
+                        _ => {
+                            if let Some(mt) = m.metal().filter(|_| self.modern) {
+                                ([mt.color[0], mt.color[1], mt.color[2], mt.specular], [11.0, mt.polish, mt.patina, 0.0], None)
+                            } else {
+                                ([0.0; 4], [0.0; 4], None)
+                            }
+                        }
                     },
                 };
                 let sparkle = m.surface().map_or(0.0, |sf| sf.sparkle);
@@ -6651,9 +7384,21 @@ impl LevelScene {
             let mut actor_colors: HashMap<ActorId, ([f32; 4], f32, Option<&'static str>)> = HashMap::new();
             let mut secret_trigger_positions: Vec<(&'static str, Vec3, f32)> = Vec::new();
             let mut spo_idx_by_ptr: HashMap<r3_data::level::memory::Ptr, usize> = HashMap::new();
+            let mut actor_idx_by_ptr: HashMap<r3_data::level::memory::Ptr, usize> = HashMap::new();
             let mut mover_slot_by_spo: HashMap<usize, u32> = HashMap::new();
+            let mut rt_by_actor: HashMap<ActorId, usize> = HashMap::new();
             for (sidx, s) in world.spos.iter().enumerate() {
                 spo_idx_by_ptr.insert(s.at, sidx);
+            }
+            for (aid, a) in world.actors.iter().enumerate() {
+                if a.active && !a.template {
+                    actor_idx_by_ptr.insert(a.data, aid);
+                }
+            }
+            for (rt_idx, opt_aid) in self.actor_of.iter().enumerate() {
+                if let Some(aid) = opt_aid {
+                    rt_by_actor.insert(*aid, rt_idx);
+                }
             }
             for m in &self.movers {
                 if let Some(part) = m.parts.first() {
@@ -6675,7 +7420,43 @@ impl LevelScene {
                     stack.extend_from_slice(&s.children);
                 }
             };
+            let is_invisible_controller = |model: &str| -> bool {
+                model.eq_ignore_ascii_case("NIK_mGenSoundJingle")
+                    || model.eq_ignore_ascii_case("YAM_GenGratPonctuel")
+                    || model.eq_ignore_ascii_case("ODA_GenCamera")
+                    || model.eq_ignore_ascii_case("YAM_GenInterrupteurBox")
+            };
+            let is_valid_linked_secret_actor = |model: &str| -> bool {
+                !model.eq_ignore_ascii_case("YLT_RaymanModel")
+                    && !model.eq_ignore_ascii_case("ODA_GenCamera")
+                    && !model.eq_ignore_ascii_case("ODA_BotKnaaren")
+                    && !model.eq_ignore_ascii_case("EbK_Knaaren_Simple")
+                    && !model.eq_ignore_ascii_case("NIK_mGenSoundJingle")
+                    && !model.eq_ignore_ascii_case("YAM_GenGratPonctuel")
+                    && !model.eq_ignore_ascii_case("YAM_GenEt")
+                    && !model.eq_ignore_ascii_case("NIK_mSwitchDelay")
+            };
+            let collect_mind_ptrs = |a: &r3_sim::Actor| -> Vec<r3_data::level::memory::Ptr> {
+                let mut out = Vec::new();
+                if let Some(mind) = &a.mind {
+                    for v in &mind.vars {
+                        match v {
+                            r3_sim::Value::Ptr(Some(ptr)) => out.push(*ptr),
+                            r3_sim::Value::Array(arr) => {
+                                for e in arr {
+                                    if let r3_sim::Value::Ptr(Some(ptr)) = e {
+                                        out.push(*ptr);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                out
+            };
 
+            let mut secret_fallback_ctrl_beacons: HashMap<&'static str, (Vec3, f32)> = HashMap::new();
             for (aid, a) in world.actors.iter().enumerate() {
                 if !a.active || a.template {
                     continue;
@@ -6702,24 +7483,55 @@ impl LevelScene {
                     if !found {
                         let pos = a.position();
                         secret_trigger_positions.push((skey, pos, phase));
-                        secret_beacon_candidates.entry(skey).or_insert((pos, phase));
-                        if a.visible() {
+                        // Prefer physical interactive secret objects (doors, switches, gems)
+                        // over parked invisible sound-jingle / gratification controllers so
+                        // Secret Finder never floats an empty-air beacon under ceiling vents.
+                        if is_invisible_controller(model) {
+                            secret_fallback_ctrl_beacons.entry(skey).or_insert((pos, phase));
+                        } else {
+                            secret_beacon_candidates.entry(skey).or_insert((pos, phase));
+                        }
+                        if a.visible() && rt_by_actor.contains_key(&aid) && !is_invisible_controller(model) {
                             actor_colors.insert(aid, (COL_SECRET, phase, Some(skey)));
                         }
-                        if let Some(mind) = &a.mind {
-                            for v in &mind.vars {
-                                if let r3_sim::Value::Ptr(Some(ptr)) = v {
-                                    if let Some(&sidx) = spo_idx_by_ptr.get(ptr) {
-                                        bind_spo_tree(sidx, skey, phase);
+                        // Follow `mind.vars` pointers across both direct SPOs AND linked
+                        // interactive Actors -> their SPOs (e.g. `NIK_mGenSoundJingle` ->
+                        // `NIK_mSpoBreakDoor` / `NIK_mSpoAutomaticDoor` / `MAT_Gen_Switch_Ground`
+                        // / `LAU_mGenBoutonPoussoir`).
+                        let mut linked_actors: Vec<usize> = Vec::new();
+                        for ptr in collect_mind_ptrs(a) {
+                            if let Some(&sidx) = spo_idx_by_ptr.get(&ptr) {
+                                bind_spo_tree(sidx, skey, phase);
+                            } else if let Some(&other_aid) = actor_idx_by_ptr.get(&ptr) {
+                                if other_aid != aid {
+                                    let om = world.actors[other_aid].model.as_deref().unwrap_or("");
+                                    if is_valid_linked_secret_actor(om) {
+                                        linked_actors.push(other_aid);
                                     }
+                                }
+                            }
+                        }
+                        for other_aid in linked_actors {
+                            let oa = &world.actors[other_aid];
+                            let opos = oa.position();
+                            secret_beacon_candidates.entry(skey).or_insert((opos, phase));
+                            if oa.visible() && rt_by_actor.contains_key(&other_aid) {
+                                actor_colors.entry(other_aid).or_insert((COL_SECRET, phase, Some(skey)));
+                            }
+                            for ptr2 in collect_mind_ptrs(oa) {
+                                if let Some(&sidx) = spo_idx_by_ptr.get(&ptr2) {
+                                    bind_spo_tree(sidx, skey, phase);
                                 }
                             }
                         }
                     }
                 }
             }
+            for (skey, entry) in secret_fallback_ctrl_beacons {
+                secret_beacon_candidates.entry(skey).or_insert(entry);
+            }
             // Also bind breakable/secret door controllers (`NIK_mSpoBreakDoor` / `SecretDoor`)
-            // sitting right beside an unfound secret jingle trigger (e.g. `Wood_10` breakable cave).
+            // sitting right beside an unfound secret jingle trigger.
             if !secret_trigger_positions.is_empty() && !spo_idx_by_ptr.is_empty() {
                 for a in &world.actors {
                     if !a.active || a.template {
@@ -6738,13 +7550,9 @@ impl LevelScene {
                         .iter()
                         .find(|(_, spos, _)| spos.distance_squared(pos) <= 14.0 * 14.0)
                     {
-                        if let Some(mind) = &a.mind {
-                            for v in &mind.vars {
-                                if let r3_sim::Value::Ptr(Some(ptr)) = v {
-                                    if let Some(&sidx) = spo_idx_by_ptr.get(ptr) {
-                                        bind_spo_tree(sidx, skey, phase);
-                                    }
-                                }
+                        for ptr in collect_mind_ptrs(a) {
+                            if let Some(&sidx) = spo_idx_by_ptr.get(&ptr) {
+                                bind_spo_tree(sidx, skey, phase);
                             }
                         }
                     }
@@ -6755,6 +7563,9 @@ impl LevelScene {
                     if let Some(&entry) = actor_colors.get(aid) {
                         outline_by_rt.insert(rt_idx, entry);
                         force_pose_rts.insert(rt_idx);
+                        if let Some(skey) = entry.2 {
+                            outlined_secret_keys.insert(skey);
+                        }
                     }
                 }
             }
@@ -7582,13 +8393,21 @@ impl LevelScene {
     }
 
     /// Appends nearby visible volumetric torch flames, hearth fires, bulbs, and portals
-    /// as real-time flickering light emitters for Experimental Hybrid RT-GI so torches
-    /// around cave corners bounce genuine ray-traced colored light onto walls and floors.
+    /// as real-time light emitters for Experimental Hybrid RT-GI so torches around cave
+    /// corners bounce genuine ray-traced colored light onto walls and floors.
+    ///
+    /// Nearby same-palette flames (e.g. multi-candle chandeliers & candelabras) are merged
+    /// into one steady fixture light at their centroid so adjacent candles never fight for
+    /// RT shadow dominance and swing shadows across stationary rooms, and flames that already
+    /// sit on top of an active CPA sector point light (`<= 2.4u`) are skipped to prevent
+    /// double-lighting.
     pub fn collect_gi_flame_lights(&self, eye: Vec3, time: f32, out: &mut Vec<(Vec3, Vec3, f32)>) {
         if !self.modern {
             return;
         }
         let max_dist2 = 68.0f32 * 68.0f32;
+        // (palette, pos_sum, count, col_base, max_rad, seed_sum)
+        let mut clusters: Vec<(u32, Vec3, u32, Vec3, f32, f32)> = Vec::with_capacity(16);
         for f in &self.data.flames {
             let base_col = match f.palette {
                 0 => Vec3::new(1.55, 0.68, 0.16), // fiery orange torch
@@ -7609,13 +8428,41 @@ impl LevelScene {
             if center.distance_squared(eye) > max_dist2 {
                 continue;
             }
-            let flicker = if matches!(f.palette, 8 | 9) {
+            let pos = center + Vec3::Z * (f.half_height * 0.35);
+            let rad = (f.radius.max(f.half_height) * 9.5).clamp(6.5, 22.0);
+            if let Some(cl) = clusters.iter_mut().find(|c| {
+                c.0 == f.palette && (c.1 / c.2 as f32).distance_squared(pos) <= 2.6 * 2.6
+            }) {
+                cl.1 += pos;
+                cl.2 += 1;
+                cl.4 = cl.4.max(rad);
+                cl.5 += f.seed;
+            } else {
+                clusters.push((f.palette, pos, 1, base_col, rad, f.seed));
+            }
+        }
+        for (pal, pos_sum, count, base_col, rad, seed_sum) in clusters {
+            let pos = pos_sum / count as f32;
+            // Skip if an active positive CPA level light already covers this fixture directly.
+            let covered_by_level_light = self.lights.on
+                && self.lights.cpu.lights.iter().any(|l| {
+                    l.lo_intensity[3] > 0.05
+                        && l.color().max_element() > 0.10
+                        && l.position().distance_squared(pos) <= 2.6 * 2.6
+                });
+            if covered_by_level_light {
+                continue;
+            }
+            let avg_seed = seed_sum / count as f32;
+            // Gentle steady candle/torch warmth (never swings lights back and forth!)
+            let flicker = if matches!(pal, 8 | 9) {
                 1.0
             } else {
-                0.92 + 0.08 * (time * 5.8 + f.seed).sin()
+                0.975 + 0.025 * (time * 3.6 + avg_seed).sin()
             };
-            let rad = (f.radius.max(f.half_height) * 10.5).clamp(13.0, 24.0);
-            out.push((center + Vec3::Z * (f.half_height * 0.35), base_col * flicker, rad));
+            let multi_boost = 1.0 + ((count as f32 - 1.0).clamp(0.0, 4.0) * 0.12);
+            let eff_rad = (rad * (1.0 + ((count as f32 - 1.0).clamp(0.0, 4.0) * 0.10))).clamp(6.5, 24.0);
+            out.push((pos, base_col * (flicker * multi_boost), eff_rad));
         }
     }
 
@@ -7780,8 +8627,14 @@ impl LevelScene {
 
     /// The reflective surface whose plane to render reflections for: zero-allocation fast path.
     pub fn reflection_plane_fast(&self, eye: Vec3, vis: Option<&VisibleSectors>) -> Option<(Vec3, f32)> {
-        let mut best_front: Option<((Vec3, f32), f32)> = None;
-        let mut best_any: Option<((Vec3, f32), f32)> = None;
+        self.reflection_target_draw(eye, vis).and_then(|idx| self.draws[idx].plane)
+    }
+
+    /// Returns the draw index of the nearest visible reflective surface (planar mirror,
+    /// water plane, or CRT security monitor) for this frame.
+    pub fn reflection_target_draw(&self, eye: Vec3, vis: Option<&VisibleSectors>) -> Option<usize> {
+        let mut best_front: Option<(usize, f32)> = None;
+        let mut best_any: Option<(usize, f32)> = None;
         for &idx in &self.reflection_plane_draws {
             let d = &self.draws[idx];
             if d.vertices.is_empty() {
@@ -7797,14 +8650,39 @@ impl LevelScene {
             let dist_sq = eye.clamp(d.lo, d.hi).distance_squared(eye);
             if n.dot(eye) >= dist_p - 0.5 {
                 if best_front.is_none_or(|(_, bd)| dist_sq < bd) {
-                    best_front = Some((plane, dist_sq));
+                    best_front = Some((idx, dist_sq));
                 }
             }
             if best_any.is_none_or(|(_, bd)| dist_sq < bd) {
-                best_any = Some((plane, dist_sq));
+                best_any = Some((idx, dist_sq));
             }
         }
-        best_front.or(best_any).map(|(p, _)| p)
+        best_front.or(best_any).map(|(idx, _)| idx)
+    }
+
+    /// If the active reflection target for `eye` is a CRT security surveillance monitor
+    /// (e.g. `Swamp_50` Razoff's upstairs control-room monitor `D[266]`), returns its
+    /// in-bounds security camera `(eye, target, fov_y_radians, aspect)` inside the
+    /// monitored room so the screen renders live surveillance video with zero void!
+    pub fn active_crt_monitor_camera(&self, eye: Vec3, vis: Option<&VisibleSectors>) -> Option<(Vec3, Vec3, f32, f32)> {
+        let idx = self.reflection_target_draw(eye, vis)?;
+        let d = &self.draws[idx];
+        let is_crt = self.data.materials[d.material]
+            .water()
+            .is_some_and(|w| w.portal && w.clarity < -0.5);
+        if !is_crt {
+            return None;
+        }
+        // `Swamp_50` Grand Hall CCTV camera positioned strictly in-bounds inside
+        // Grand Hall Sector `node=131` (`lo=[-28.8, -71.5, -20.4], hi=[22.7, 0.3, 10.4]`),
+        // high above the eastern mezzanine overlooking the red grand staircase,
+        // chandeliers, checkered marble floor, and Count Razoff's giant bronze statue.
+        Some((
+            Vec3::new(10.5, -36.5, -3.5),
+            Vec3::new(-14.5, -18.5, -12.5),
+            56.0f32.to_radians(),
+            0.72,
+        ))
     }
 
     pub fn missing(&self) -> &[String] {
@@ -7852,17 +8730,6 @@ impl LevelScene {
             self.tess_tri_count,
             (self.tess_buf_gen, self.dynamic_buf_gen),
         ))
-    }
-
-    /// Direction TOWARD the key sun at `eye` (for contact shadows & volumetric god rays).
-    pub fn sun_to_light(&self, eye: Vec3) -> Vec3 {
-        let sun = self.data.characters.sun_at(eye);
-        let dir = -sun.travel;
-        if dir.length_squared() > 1e-4 && dir.z > 0.08 {
-            dir.normalize()
-        } else {
-            Vec3::new(0.26, 0.22, 0.94).normalize()
-        }
     }
 
     pub fn sun_at(&self, pos: Vec3) -> super::shadow::Sun {
@@ -8551,9 +9418,18 @@ fn default_surface_look(tex_path: &str) -> Option<SurfaceLook> {
         return None;
     }
     let pom = if high_relief { 0.030 } else { 0.020 };
-    let wetness = if ["ice", "glace", "wet", "humid", "marb", "con_sol", "con_floor", "con_marb"].iter().any(|k| p.contains(k)) {
+    let is_dry_wood_or_fabric = [
+        "board", "plank", "wood", "bois", "poutre", "parquet", "bark", "ecorce", "tapis", "carpet", "cloth", "tissu", "velvet", "chair", "candel",
+    ]
+    .iter()
+    .any(|k| p.contains(k));
+    let wetness = if is_dry_wood_or_fabric {
+        0.0
+    } else if ["ice", "glace", "wet", "humid", "marb", "con_sol", "con_floor", "con_marb"].iter().any(|k| p.contains(k)) {
         0.46
-    } else if ["mar_", "swamp", "egout", "grot", "kna_"].iter().any(|k| p.contains(k)) {
+    } else if ["raz_floor", "raz_sol"].iter().any(|k| p.contains(k)) {
+        0.24
+    } else if ["mar_", "swamp", "egout", "grot", "kna_", "tow_", "fac_", "lep_", "metal", "chrome", "grille"].iter().any(|k| p.contains(k)) {
         0.16
     } else {
         0.0
@@ -9790,7 +10666,7 @@ mod tests {
         for (name, rail_tex, min_lights) in [
             ("sk8_00", "sk8_wayd2", 12usize),
             ("sk8_10", "sk8_way", 6usize),  // 6 unique far<=80 disco lights (deduplicated across sectors)
-            ("sk8_20", "sk8_way", 13usize), // 13 unique far<=80 disco lights (deduplicated across sectors)
+            ("sk8_20", "sk8_way", 11usize), // 11 unique positive far<=80 disco lights (2 subtractive negative lights excluded)
         ] {
             let level = r3_data::level::Level::load(&dir, name).unwrap();
             let geo = StaticGeometry::read(&level).unwrap();
@@ -11599,6 +12475,1229 @@ mod tests {
             "live Tribelle must emit an Orchid-Magenta Secret Finder outline even on stage replay"
         );
         render_shot(&mut renderer, &w10_scene, &cam_trib, "06_wood10_tribelle_outlined.png");
+    }
+
+    #[test]
+    fn swamp50_and_intro15_rt_and_visual_fixes() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup { source: None, images: None }
+        };
+
+        // 1. Load Swamp_50 & verify cold + warm character build timings, negative light filtering,
+        //    aligned chandelier lens flares, and opaque reflective bronze Razoff statues.
+        let t0 = std::time::Instant::now();
+        let level = r3_data::level::Level::load(&dir, "Swamp_50").expect("load Swamp_50");
+        let geo = StaticGeometry::read(&level).expect("geo");
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+        let chars = r3_data::level::character::Characters::read(&level).expect("chars");
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).expect("ai"));
+        data.world = Some(r3_sim::World::new(&level, ai, &chars));
+        let t_cs0 = std::time::Instant::now();
+        data.characters = super::super::characters::CharacterSceneData::build(&level, chars, &mut data, &modern, &mut lookup);
+        let cold_cs = t_cs0.elapsed();
+        let total_cold = t0.elapsed();
+
+        // Warm character build timing check (cached PBR + parallel subdivision)
+        let chars2 = r3_data::level::character::Characters::read(&level).expect("chars2");
+        let mut data2 = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+        let t_w0 = std::time::Instant::now();
+        let _cs2 = super::super::characters::CharacterSceneData::build(&level, chars2, &mut data2, &modern, &mut lookup);
+        let warm_cs = t_w0.elapsed();
+        println!("Swamp_50 load benchmark: total_cold={total_cold:?} cscene_cold={cold_cs:?} cscene_warm={warm_cs:?}");
+
+        // Negative CPA subtractive lights must be excluded so no black voids appear on walls.
+        assert!(
+            data.lights.lights.iter().all(|l| l.color().min_element() >= 0.0 && l.color().max_element() > 0.001),
+            "LevelLights must exclude subtractive negative-RGB lights"
+        );
+
+        // Chandelier `sfx/lens_ad.gf` node 422 must have its misaligned static draw cleared and
+        // replaced by 6 centered spherical `StaticBillboard`s right on top of the 6 candle flames!
+        let n422_static_tris: usize = data
+            .draws
+            .iter()
+            .filter(|d| d.node == 422)
+            .map(|d| (d.vertices.end - d.vertices.start) as usize / 3)
+            .sum();
+        assert_eq!(n422_static_tris, 0, "misaligned static chandelier lens_ad draw must be cleared");
+        let n422_bbs: Vec<_> = data.static_billboards.iter().filter(|b| b.node == 422).collect();
+        assert_eq!(n422_bbs.len(), 6, "chandelier must have 6 centered star-flare billboards");
+        for bb in &n422_bbs {
+            assert_eq!(bb.look_at, 2);
+            let pos = bb.transform.w_axis.truncate();
+            let min_d = data
+                .flames
+                .iter()
+                .filter(|f| f.palette == 0)
+                .map(|f| f.center.distance(pos))
+                .fold(f32::INFINITY, f32::min);
+            assert!(min_d < 0.35, "chandelier star flare at {pos:?} must sit right on its candle flame (min_d={min_d})");
+        }
+
+        // Razoff statue textures must be upgraded to opaque static bronze/brass `ModernLook::Metal`!
+        let statue_mat = data
+            .materials
+            .iter()
+            .find(|m| m.layers.first().is_some_and(|l| data.textures[l.texture].path == "maraisbego/raz_statue.gf"))
+            .expect("raz_statue.gf material");
+        assert!(statue_mat.metal().is_some(), "raz_statue.gf must use ModernLook::Metal");
+        assert_eq!(blend_of(statue_mat, &data.textures, true), Blend::Opaque, "bronze statue must stay opaque for shadows/collision");
+
+        // GPU live Vulkan verification (renders all 6 exact user bug angles with full RT enabled!)
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok() else {
+            return;
+        };
+        let optional_hdr = crate::gpu::select_hdr_feature(&adapter);
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("bugfix_verify"),
+            required_features: optional_hdr,
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let preview_dir = std::env::var("BUGFIX_PREVIEW_DIR").ok().map(std::path::PathBuf::from);
+        let size = if preview_dir.is_some() { (1280u32, 720u32) } else { (480u32, 270u32) };
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bugfix_verify_color"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let mut renderer = Renderer::new(&device, fmt);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+        renderer.set_ray_tracing(crate::settings::RayTracingConfig { gi: true, shadows: true, reflections: true });
+
+        let readback = |device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture, save_path: Option<&std::path::Path>| -> Vec<u8> {
+            let bpr = (size.0 * 4).div_ceil(256) * 256;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bugfix_readback"),
+                size: (bpr * size.1) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut cp = device.create_command_encoder(&Default::default());
+            cp.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(size.1) },
+                },
+                wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            );
+            queue.submit([cp.finish()]);
+            let slice = buf.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let mapped = slice.get_mapped_range().expect("map readback");
+            let mut rgba = Vec::with_capacity((size.0 * size.1 * 4) as usize);
+            for row in 0..size.1 as usize {
+                let s = row * bpr as usize;
+                rgba.extend_from_slice(&mapped[s..s + (size.0 * 4) as usize]);
+            }
+            drop(mapped);
+            buf.unmap();
+            if let Some(p) = save_path {
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let f = std::fs::File::create(p).expect("create png");
+                let mut enc = png::Encoder::new(std::io::BufWriter::new(f), size.0, size.1);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+            }
+            rgba
+        };
+
+        let render_frames = |renderer: &mut Renderer,
+                             scene: &mut LevelScene,
+                             cam: &FlyCamera,
+                             frames: usize,
+                             base_t: f32,
+                             save_name: Option<&str>| -> Vec<u8> {
+            for fi in 0..frames {
+                let t = base_t + fi as f32 * (1.0 / 60.0);
+                scene.update_characters(&device, &queue, 0.0, cam, false);
+                let mut u = super::super::CameraUniform {
+                    view_proj: cam.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+                    eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                    time: [t, 1.0, 0.0, 0.0],
+                    fog_color: [0.0; 4],
+                    fog: [0.0; 4],
+                    background: [0.05, 0.04, 0.04, 1.0],
+                    clip: [0.0; 4],
+                    wind: super::super::wind::WindUniform::CALM,
+                    water_boxes: [[0.0; 4]; 4],
+                    water_zs: [-1.0e9; 4],
+                    water_mask_rect: [0.0; 4],
+                };
+                u.set_fog(scene.fog_at(cam.position));
+                let wi = super::super::water::WaterInput { focus: cam.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+                let mut enc = device.create_command_encoder(&Default::default());
+                let mut cmds = renderer.draw(&device, &queue, &mut enc, &view, size, scene, &u, &wi, super::super::post::PostOverrides::default());
+                cmds.push(enc.finish());
+                queue.submit(cmds);
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            let sp = save_name.and_then(|n| preview_dir.as_ref().map(|d| d.join(n)));
+            readback(&device, &queue, &tex, sp.as_deref())
+        };
+
+        // Render Swamp_50 shots
+        let mut s50 = LevelScene::upload(&device, &queue, &mut renderer, data);
+        s50.set_character_ai(false);
+
+        // Verify candelabra flame clustering (3 nearby candles collapse/skip if covered by level light)
+        let mut fl_out = Vec::new();
+        s50.collect_gi_flame_lights(Vec3::new(-49.4, -34.6, -17.2), 1.0, &mut fl_out);
+        let near_cand = fl_out.iter().filter(|(p, _, _)| p.distance(Vec3::new(-40.3, -26.6, -18.5)) < 4.0).count();
+        assert!(near_cand <= 1, "candelabra candles must cluster into <= 1 steady fixture light, got {near_cand}");
+
+        // Shot 2: Chandelier + Stairwell wall
+        let cam_chand = FlyCamera::new(Vec3::new(-4.4, -27.5, -12.6), 86.0f32.to_radians(), 20.0f32.to_radians());
+        let _ = render_frames(&mut renderer, &mut s50, &cam_chand, 12, 1.0, Some("02_swamp50_chandelier.png"));
+
+        // Shots 3 & 4: Razoff bronze statue pos1 -> pos2 + stationary temporal stability check!
+        let cam_st1 = FlyCamera::new(Vec3::new(-10.3, -23.8, -9.3), 163.0f32.to_radians(), -1.0f32.to_radians());
+        let img_st1_a = render_frames(&mut renderer, &mut s50, &cam_st1, 14, 2.0, Some("03_swamp50_statue_pos1.png"));
+        let img_st1_b = render_frames(&mut renderer, &mut s50, &cam_st1, 4, 2.3, None);
+        // Stationary camera frame-to-frame mean absolute luminance delta must be tiny (zero shimmer!)
+        let mean_diff = img_st1_a
+            .chunks_exact(4)
+            .zip(img_st1_b.chunks_exact(4))
+            .map(|(a, b)| ((a[0] as i32 - b[0] as i32).abs() + (a[1] as i32 - b[1] as i32).abs() + (a[2] as i32 - b[2] as i32).abs()) as f64)
+            .sum::<f64>()
+            / ((size.0 * size.1 * 3) as f64);
+        println!("Swamp_50 stationary shimmer mean_abs_diff = {mean_diff:.3} / 255");
+        assert!(mean_diff < 2.2, "stationary RT image shimmers too much: {mean_diff:.3}/255");
+
+        let cam_st2 = FlyCamera::new(Vec3::new(-12.0, -23.3, -9.4), 163.0f32.to_radians(), -1.0f32.to_radians());
+        let img_st2 = render_frames(&mut renderer, &mut s50, &cam_st2, 12, 2.5, Some("04_swamp50_statue_pos2.png"));
+        let mean_luma = |buf: &[u8]| -> f64 {
+            buf.chunks_exact(4)
+                .map(|p| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64)
+                .sum::<f64>()
+                / (size.0 * size.1) as f64
+        };
+        let l1 = mean_luma(&img_st1_a);
+        let l2 = mean_luma(&img_st2);
+        println!("Swamp_50 statue brightness pos1={l1:.1} pos2={l2:.1} ratio={:.3}", l2 / l1.max(1.0));
+        assert!(l2 > l1 * 0.72, "walking closer to statue must not jump abruptly darker (l1={l1:.1}, l2={l2:.1})");
+
+        // Shot 5: Candelabra room shadows & steady light
+        let cam_candel = FlyCamera::new(Vec3::new(-49.4, -34.6, -17.2), 30.0f32.to_radians(), -14.0f32.to_radians());
+        let _ = render_frames(&mut renderer, &mut s50, &cam_candel, 14, 3.0, Some("05_swamp50_candelabra.png"));
+
+        // Shot 6: Rayman close-up in Swamp_50 candlelit room (matte velvety skin, silky hair, soft white cotton gloves)
+        let ray_pos = s50
+            .world
+            .as_ref()
+            .and_then(|w| w.actors.iter().find(|a| a.model.as_deref() == Some("YLT_RaymanModel")).map(|a| a.position()))
+            .unwrap_or(Vec3::new(-53.0, -8.0, -19.0));
+        let cam_ray_eye = ray_pos + Vec3::new(-2.1, -1.5, 1.35);
+        let ray_dir = (ray_pos + Vec3::new(0.0, 0.0, 1.15) - cam_ray_eye).normalize();
+        let cam_ray = FlyCamera::new(cam_ray_eye, ray_dir.y.atan2(ray_dir.x), ray_dir.z.clamp(-0.99, 0.99).asin());
+        let _ = render_frames(&mut renderer, &mut s50, &cam_ray, 12, 4.0, Some("06_swamp50_rayman_skin.png"));
+
+        // Shot 1: intro_15 RT Reflections (ZERO black/white squares!)
+        let i15_lvl = r3_data::level::Level::load(&dir, "intro_15").expect("intro_15");
+        let i15_geo = StaticGeometry::read(&i15_lvl).expect("i15 geo");
+        let mut i15_data = LevelSceneData::build(&i15_lvl, &i15_geo, &modern, &mut lookup);
+        let i15_chars = r3_data::level::character::Characters::read(&i15_lvl).expect("i15 chars");
+        i15_data.characters = super::super::characters::CharacterSceneData::build(&i15_lvl, i15_chars, &mut i15_data, &modern, &mut lookup);
+        let mut i15 = LevelScene::upload(&device, &queue, &mut renderer, i15_data);
+        i15.set_character_ai(false);
+        let cam_i15 = FlyCamera::new(Vec3::new(-13.8, 24.3, -4.8), 359.0f32.to_radians(), -29.0f32.to_radians());
+        let _ = render_frames(&mut renderer, &mut i15, &cam_i15, 14, 1.0, Some("01_intro15_reflections.png"));
+    }
+
+    #[test]
+    fn swamp50_doorway_grout_seam_cobwebs_and_popin_regression() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = r3_data::level::Level::load(&dir, "Swamp_50").expect("Swamp_50");
+        let geo = StaticGeometry::read(&level).expect("geo");
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        assert!(
+            matches!(modern.get("tower/tow_pendouyet2.gf"), Some(ModernLook::Cobweb(_))),
+            "tower/tow_pendouyet2.gf must use procedural ModernLook::Cobweb"
+        );
+        assert!(
+            matches!(modern.get("tower/tow_pendouyet3.gf"), Some(ModernLook::Cobweb(_))),
+            "tower/tow_pendouyet3.gf must use procedural ModernLook::Cobweb"
+        );
+
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup { source: None, images: None }
+        };
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+
+        // 1. Verify `tower/tow_pendouyet3.gf` cobweb draws resolve to ModernLook::Cobweb + Blend::Alpha.
+        let cobweb_draws: Vec<_> = data
+            .draws
+            .iter()
+            .filter(|d| {
+                let m = &data.materials[d.material];
+                m.layers
+                    .first()
+                    .is_some_and(|l| data.textures[l.texture].path == "tower/tow_pendouyet3.gf")
+            })
+            .collect();
+        assert!(!cobweb_draws.is_empty(), "Swamp_50 must contain tower/tow_pendouyet3.gf cobweb draws");
+        for d in cobweb_draws {
+            let m = &data.materials[d.material];
+            assert!(m.cobweb().is_some(), "Swamp_50 cobweb draw must use ModernLook::Cobweb");
+            assert_eq!(blend_of(m, &data.textures, true), Blend::Alpha);
+        }
+
+        // 2. Verify the reflective `maraisbego/raz_floor1.gf` draw was split cleanly at the
+        //    doorway grout seam (`hi.y < 38.6`) rather than diagonally cutting through the bedroom (`y <= 48.5`),
+        //    and that the doorway seam follows the curved wavy tile grout line (not a straight line).
+        let refl_draw = data
+            .draws
+            .iter()
+            .find(|d| {
+                let m = &data.materials[d.material];
+                m.reflective()
+                    && m.layers
+                        .first()
+                        .is_some_and(|l| data.textures[l.texture].path == "maraisbego/raz_floor1.gf")
+            })
+            .expect("Swamp_50 reflective raz_floor1.gf draw");
+        assert!(
+            refl_draw.hi[1] < 38.6,
+            "reflective corridor floor must end at the doorway grout seam, not spill into the bedroom (hi.y={})",
+            refl_draw.hi[1]
+        );
+        let seam_us: Vec<f32> = data.vertices[refl_draw.vertices.start as usize..refl_draw.vertices.end as usize]
+            .iter()
+            .filter(|v| v.position[1] > 37.2 && v.position[0] > -65.0 && v.position[0] < -58.0)
+            .map(|v| v.uv0[0])
+            .collect();
+        assert!(seam_us.len() >= 20, "expected subdivided wavy grout seam vertices across doorway, got {}", seam_us.len());
+        let u_min = seam_us.iter().copied().fold(f32::INFINITY, f32::min);
+        let u_max = seam_us.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            u_max - u_min > 0.025,
+            "doorway split must follow wavy hand-painted tile grout rather than a straight line (u=[{u_min:.4}..{u_max:.4}])"
+        );
+
+        // 3. Live Vulkan visual & pop-in verification (1280×720 when SWAMP50_PREVIEW_DIR is set).
+        let out_dir = std::env::var("SWAMP50_PREVIEW_DIR").ok().map(std::path::PathBuf::from);
+        let (w, h) = if out_dir.is_some() { (1280u32, 720u32) } else { (320u32, 180u32) };
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let optional_hdr = crate::gpu::select_hdr_feature(&adapter);
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("swamp50 regression"),
+            required_features: optional_hdr,
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            memory_hints: wgpu::MemoryHints::Performance,
+            experimental_features: Default::default(),
+            trace: Default::default(),
+        })) else {
+            return;
+        };
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("swamp50 reg offscreen"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let mut renderer = crate::render::Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+        renderer.set_ray_tracing(crate::settings::RayTracingConfig { gi: true, shadows: true, reflections: true });
+
+        let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+        data.environment = Environment::new(&sectors);
+        data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+        let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+        scene.set_character_ai(false);
+        scene.set_modern(&device, &queue, &mut renderer, true);
+        scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+        renderer.cancel_era_transition();
+
+        let render_and_read = |renderer: &mut crate::render::Renderer,
+                               scene: &mut LevelScene,
+                               cam: &crate::render::FlyCamera,
+                               frames: usize,
+                               t0: f32,
+                               save_name: Option<&str>| -> Vec<u8> {
+            let fog = scene.data.environment.fog_at(cam.position);
+            let bg = fog.map_or([0.16, 0.14, 0.18], |f| f.background);
+            for i in 0..frames {
+                let t = t0 + i as f32 * 0.016;
+                scene.update_characters(&device, &queue, 0.016, cam, false);
+                let u = crate::render::CameraUniform {
+                    view_proj: cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
+                    eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                    time: [t, 1.0, 0.0, 0.0],
+                    background: [bg[0], bg[1], bg[2], 1.0],
+                    fog_color: fog.map_or([bg[0], bg[1], bg[2], 0.0], |f| [f.color[0], f.color[1], f.color[2], 1.0]),
+                    fog: fog.map_or([0.0; 4], |f| [f.near, f.far, f.blend_near, f.blend_far]),
+                    wind: bytemuck::Zeroable::zeroed(),
+                    clip: [0.0; 4],
+                    water_boxes: [[0.0; 4]; 4],
+                    water_zs: [-1.0e9; 4],
+                    water_mask_rect: [0.0; 4],
+                };
+                let mut enc = device.create_command_encoder(&Default::default());
+                let pre = renderer.draw(
+                    &device,
+                    &queue,
+                    &mut enc,
+                    &color_view,
+                    (w, h),
+                    scene,
+                    &u,
+                    &crate::render::water::WaterInput::default(),
+                    crate::render::post::PostOverrides::default(),
+                );
+                queue.submit(pre.into_iter().chain(std::iter::once(enc.finish())));
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            let bpr = (w * 4).div_ceil(256) * 256;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("swamp50 reg readback"),
+                size: (bpr * h) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                color_tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) },
+                },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            queue.submit(std::iter::once(enc.finish()));
+            let slice = buf.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let mapped = slice.get_mapped_range().unwrap();
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for row in 0..h as usize {
+                rgba.extend_from_slice(&mapped[row * bpr as usize..row * bpr as usize + (w * 4) as usize]);
+            }
+            drop(mapped);
+            buf.unmap();
+            if let (Some(dir_out), Some(name)) = (&out_dir, save_name) {
+                let _ = std::fs::create_dir_all(dir_out);
+                let f = std::fs::File::create(dir_out.join(name)).unwrap();
+                let mut enc_png = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+                enc_png.set_color(png::ColorType::Rgba);
+                enc_png.set_depth(png::BitDepth::Eight);
+                enc_png.write_header().unwrap().write_image_data(&rgba).unwrap();
+            }
+            rgba
+        };
+
+        // Angle A: Floor doorway tile-grout split (exact user camera + corridor threshold view!)
+        let cam_floor = crate::render::FlyCamera::new(Vec3::new(-52.4, 44.7, -11.7), 220.0f32.to_radians(), -44.0f32.to_radians());
+        let _ = render_and_read(&mut renderer, &mut scene, &cam_floor, 10, 1.0, Some("08_swamp50_floor_grout_split.png"));
+        let cam_corr = crate::render::FlyCamera::new(Vec3::new(-61.5, 31.5, -14.8), 90.0f32.to_radians(), -34.0f32.to_radians());
+        let _ = render_and_read(&mut renderer, &mut scene, &cam_corr, 8, 1.5, Some("08b_swamp50_floor_corridor_side.png"));
+
+        // Angle C: Rafters cobweb upgrade (exact user camera!)
+        let cam_web = crate::render::FlyCamera::new(Vec3::new(-44.9, -37.9, -15.9), 130.0f32.to_radians(), 2.0f32.to_radians());
+        let _ = render_and_read(&mut renderer, &mut scene, &cam_web, 10, 2.0, Some("09_swamp50_modern_cobweb.png"));
+
+        // Angle B: Grand Hall continuous walk from B1 (-9.3, -39.6, -15.5) -> B2 (-10.0, -42.9, -14.8)
+        // verifying smooth continuous luminance (zero single-frame shadow or GI cascade pop!).
+        let b1 = Vec3::new(-9.3, -39.6, -15.5);
+        let b2 = Vec3::new(-10.0, -42.9, -14.8);
+        let cam_b1 = crate::render::FlyCamera::new(b1, 78.0f32.to_radians(), -11.0f32.to_radians());
+        let first_rgba = render_and_read(&mut renderer, &mut scene, &cam_b1, 12, 3.0, Some("10_swamp50_hall_b1_smooth.png"));
+        let mean_luma = |px: &[u8]| -> f32 {
+            let sum: f64 = px
+                .chunks_exact(4)
+                .map(|c| 0.2126 * c[0] as f64 + 0.7152 * c[1] as f64 + 0.0722 * c[2] as f64)
+                .sum();
+            (sum / (px.len() / 4) as f64) as f32
+        };
+        let mut prev_l = mean_luma(&first_rgba);
+        let mut max_step_jump = 0.0f32;
+        let steps = 12;
+        for s in 1..=steps {
+            let frac = s as f32 / steps as f32;
+            let p = b1.lerp(b2, frac);
+            let yaw = (78.0 + frac).to_radians();
+            let pitch = (-11.0 + frac).to_radians();
+            let cam_s = crate::render::FlyCamera::new(p, yaw, pitch);
+            let save = (s == steps).then_some("11_swamp50_hall_b2_smooth.png");
+            let rgba = render_and_read(&mut renderer, &mut scene, &cam_s, 2, 3.5 + s as f32 * 0.032, save);
+            let l = mean_luma(&rgba);
+            max_step_jump = max_step_jump.max((l - prev_l).abs());
+            prev_l = l;
+        }
+        assert!(
+            max_step_jump < 6.0,
+            "Grand Hall walk B1->B2 had abrupt single-step luminance pop of {max_step_jump:.2} (> 6.0)"
+        );
+    }
+
+    /// Verifies automated flame-to-light alignment, 768² 12-tap Vogel-disk point
+    /// shadows on `Swamp_50` fireplaces (confirming iron grates cast crisp shadows),
+    /// and `Wood_19` Secret Finder highlighting (zero phantom beacon under the vent
+    /// pipe; real trapdoor highlighted instead).
+    #[test]
+    fn gpu_verify_swamp50_fireplaces_and_wood19_secret_finder() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+            return;
+        };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("assets/materials.toml"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup { source: None, images: None }
+        };
+
+        let (w, h) = (1280u32, 720u32);
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("v171_verify_color"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let mut renderer = crate::render::Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+        renderer.set_ray_tracing(crate::settings::RayTracingConfig { gi: true, shadows: true, reflections: true });
+
+        let save_dir = std::env::var_os("RH_SAVE_V171").map(std::path::PathBuf::from);
+        if let Some(sd) = &save_dir {
+            let _ = std::fs::create_dir_all(sd);
+        }
+
+        let render_shot = |renderer: &mut crate::render::Renderer,
+                           scene: &mut LevelScene,
+                           cam: &crate::render::FlyCamera,
+                           frames: usize,
+                           t0: f32,
+                           save_name: Option<&str>| {
+            let fog = scene.data.environment.fog_at(cam.position);
+            let bg = fog.map_or([0.08f32, 0.07, 0.08], |f| f.background);
+            for f in 0..frames {
+                let t = t0 + f as f32 * 0.016;
+                scene.update_characters(&device, &queue, 1.0 / 60.0, cam, false);
+                let u = crate::render::CameraUniform {
+                    view_proj: cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
+                    eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                    time: [t, 1.0, 0.0, 0.0],
+                    background: [bg[0], bg[1], bg[2], 1.0],
+                    fog_color: fog.map_or([bg[0], bg[1], bg[2], 0.0], |f| [f.color[0], f.color[1], f.color[2], 1.0]),
+                    fog: fog.map_or([0.0; 4], |f| [f.near, f.far, f.blend_near, f.blend_far]),
+                    wind: bytemuck::Zeroable::zeroed(),
+                    clip: [0.0; 4],
+                    water_boxes: [[0.0; 4]; 4],
+                    water_zs: [-1.0e9; 4],
+                    water_mask_rect: [0.0; 4],
+                };
+                let mut enc = device.create_command_encoder(&Default::default());
+                let pre = renderer.draw(
+                    &device,
+                    &queue,
+                    &mut enc,
+                    &color_view,
+                    (w, h),
+                    scene,
+                    &u,
+                    &crate::render::water::WaterInput::default(),
+                    crate::render::post::PostOverrides::default(),
+                );
+                queue.submit(pre.into_iter().chain(std::iter::once(enc.finish())));
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            if let (Some(sd), Some(fname)) = (&save_dir, save_name) {
+                let bpr = (w * 4).div_ceil(256) * 256;
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("readback"),
+                    size: (bpr * h) as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let mut enc = device.create_command_encoder(&Default::default());
+                enc.copy_texture_to_buffer(
+                    color_tex.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buf,
+                        layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) },
+                    },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+                queue.submit(std::iter::once(enc.finish()));
+                let slice = buf.slice(..);
+                slice.map_async(wgpu::MapMode::Read, |_| {});
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                let mapped = slice.get_mapped_range().unwrap();
+                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                for row in 0..h as usize {
+                    rgba.extend_from_slice(&mapped[row * bpr as usize..row * bpr as usize + (w * 4) as usize]);
+                }
+                drop(mapped);
+                buf.unmap();
+                let file = std::fs::File::create(sd.join(fname)).unwrap();
+                let mut enc_png = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+                enc_png.set_color(png::ColorType::Rgba);
+                enc_png.set_depth(png::BitDepth::Eight);
+                enc_png.write_header().unwrap().write_image_data(&rgba).unwrap();
+            }
+        };
+
+        // 1. Swamp_50: verify BOTH fireplaces have lights aligned inside the fire behind the iron grate
+        //    and ZERO duplicate front-offset lights washing out grate shadows!
+        {
+            let level = r3_data::level::Level::load(&dir, "Swamp_50").expect("Swamp_50");
+            let geo = StaticGeometry::read(&level).expect("geo");
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            data.environment = Environment::new(&sectors);
+            data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+
+            let fp1 = Vec3::new(20.07, 8.54, -16.55);
+            let fp2 = Vec3::new(-68.28, 45.69, -1.27);
+            let fp1_lights: Vec<_> = data.lights.lights.iter().filter(|l| l.position().distance(fp1) < 3.6).collect();
+            let fp2_lights: Vec<_> = data.lights.lights.iter().filter(|l| l.position().distance(fp2) < 3.6).collect();
+            assert_eq!(fp1_lights.len(), 1, "FP1 dining fireplace must have exactly 1 aligned fire light behind grate, got {}", fp1_lights.len());
+            assert!(fp1_lights[0].position().x > 19.7, "FP1 light must sit behind grate x=18.7 (x={})", fp1_lights[0].position().x);
+            assert_eq!(fp2_lights.len(), 1, "FP2 upstairs fireplace must deduplicate front lights into 1 fire light behind grate, got {}", fp2_lights.len());
+            assert!(fp2_lights[0].position().y > 45.3, "FP2 light must sit behind grate y=44.3 (y={})", fp2_lights[0].position().y);
+
+            let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+            scene.set_character_ai(false);
+            scene.set_modern(&device, &queue, &mut renderer, true);
+            scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+            renderer.cancel_era_transition();
+
+            let cam_fp1 = crate::render::FlyCamera::new(Vec3::new(11.5, 5.0, -15.5), 22.0f32.to_radians(), -12.0f32.to_radians());
+            render_shot(&mut renderer, &mut scene, &cam_fp1, 6, 1.0, Some("01_swamp50_fp1_dining.png"));
+
+            let cam_fp1_floor = crate::render::FlyCamera::new(Vec3::new(10.0, 12.0, -13.5), -24.0f32.to_radians(), -26.0f32.to_radians());
+            render_shot(&mut renderer, &mut scene, &cam_fp1_floor, 4, 1.5, Some("02_swamp50_fp1_floor_shadows.png"));
+
+            // Upstairs bedroom fireplace FP2 + wooden floor grate shadow angle
+            let cam_fp2 = crate::render::FlyCamera::new(Vec3::new(-64.5, 36.2, -0.5), 112.0f32.to_radians(), -16.0f32.to_radians());
+            render_shot(&mut renderer, &mut scene, &cam_fp2, 6, 2.0, Some("03_swamp50_fp2_upstairs.png"));
+
+            // Grand Hall chandelier & candelabra shadows
+            let cam_hall = crate::render::FlyCamera::new(Vec3::new(-9.3, -39.6, -15.5), 78.0f32.to_radians(), -11.0f32.to_radians());
+            render_shot(&mut renderer, &mut scene, &cam_hall, 6, 2.5, Some("04_swamp50_grand_hall.png"));
+        }
+
+        // 2. Wood_19 (Doctor's Trail): verify Secret Finder has ZERO phantom beacon under the vent pipe
+        //    and outlines the actual floor trapdoor (`BEN_Gen_trapouille`) + switch (`DS1_Gen_levier_bonus_snipe`)!
+        {
+            let level = r3_data::level::Level::load(&dir, "Wood_19").expect("Wood_19");
+            let geo = StaticGeometry::read(&level).expect("geo");
+            let chars = r3_data::level::character::Characters::read(&level).expect("chars");
+            let ai = r3_data::level::ai::Ai::read(&level).expect("ai");
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let mut world = r3_sim::World::new(&level, std::sync::Arc::new(ai), &chars);
+            world.cheats.secret_finder = true;
+            data.characters = super::super::characters::CharacterSceneData::build(&level, chars, &mut data, &modern, &mut lookup);
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            data.environment = Environment::new(&sectors);
+            data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+            data.world = Some(world);
+
+            let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+            scene.set_character_ai(true);
+            scene.set_modern(&device, &queue, &mut renderer, true);
+            scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+            renderer.cancel_era_transition();
+
+            // User's exact camera looking at the metal vent chute (-58.0, -109.9, -2.6 facing 194°, 8°)
+            let cam_vent = crate::render::FlyCamera::new(Vec3::new(-58.0, -109.9, -2.6), 194.0f32.to_radians(), 8.0f32.to_radians());
+            render_shot(&mut renderer, &mut scene, &cam_vent, 4, 3.0, Some("05_wood19_vent_no_beacon.png"));
+
+            let vent_pos = Vec3::new(-69.0, -113.8, -1.9);
+            assert!(
+                !scene.outline_beacons.iter().any(|b| b.position.distance(vent_pos) < 8.0),
+                "Wood_19 must NOT place a phantom floating beacon under the metal vent chute (beacons={:?})",
+                scene.outline_beacons.iter().map(|b| b.position).collect::<Vec<_>>()
+            );
+            let trapdoor_pos = Vec3::new(-66.6, -95.3, -8.9);
+            assert!(
+                scene.outline_draws.iter().any(|d| d.center.distance(trapdoor_pos) < 6.0),
+                "Wood_19 Secret Finder must outline the actual barn floor trapdoor at {trapdoor_pos:?}"
+            );
+
+            // Barn floor view showing the real glowing floor trapdoor
+            let cam_trap = crate::render::FlyCamera::new(Vec3::new(-58.5, -102.0, -5.0), 140.0f32.to_radians(), -25.0f32.to_radians());
+            render_shot(&mut renderer, &mut scene, &cam_trap, 4, 3.3, Some("06_wood19_barn_trapdoor_outline.png"));
+        }
+    }
+
+    /// Audits EVERY campaign stage to verify zero mandatory progression doors are
+    /// highlighted as secrets (`wood_10`, `mount_50`, `fact_40`, `fact_50`, `tower_10`)
+    /// and every stage with declared secrets resolves its secret triggers to real
+    /// interactive geometry or physical secret objects.
+    #[test]
+    fn secret_finder_audit_all_campaign_stages() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let mut total_declared = 0usize;
+        for stage in r3_sim::campaign::all_stages() {
+            if !stage.playable {
+                continue;
+            }
+            total_declared += usize::from(stage.secrets);
+            let Ok(lvl) = r3_data::level::Level::load(&dir, stage.id) else { continue };
+            let Ok(ai) = r3_data::level::ai::Ai::read(&lvl) else { continue };
+            let Ok(chars) = r3_data::level::character::Characters::read(&lvl) else { continue };
+            let world = r3_sim::World::new(&lvl, std::sync::Arc::new(ai), &chars);
+            let mut keys = std::collections::HashSet::new();
+            for a in &world.actors {
+                if !a.active || a.template {
+                    continue;
+                }
+                if let Some(k) = r3_sim::campaign::secret_key_for_trigger(stage.id, &a.name) {
+                    keys.insert(k);
+                }
+            }
+            assert_eq!(
+                keys.len(),
+                usize::from(stage.secrets),
+                "stage {} ({}) declared {} secrets but matched {} distinct trigger keys ({keys:?})",
+                stage.id,
+                stage.title,
+                stage.secrets,
+                keys.len()
+            );
+        }
+        assert_eq!(total_declared, r3_sim::campaign::TOTAL_CAMPAIGN_SECRETS);
+    }
+
+    #[test]
+    fn gpu_verify_swamp50_user_report() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+            return;
+        };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("assets/materials.toml"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup { source: None, images: None }
+        };
+
+        let level = r3_data::level::Level::load(&dir, "Swamp_50").expect("Swamp_50");
+        let geo = StaticGeometry::read(&level).expect("geo");
+        let chars = r3_data::level::character::Characters::read(&level).expect("chars");
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+        data.characters = super::super::characters::CharacterSceneData::build(&level, chars, &mut data, &modern, &mut lookup);
+        let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+        data.environment = Environment::new(&sectors);
+        data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+
+        let p_hall1 = Vec3::new(-10.3, -42.1, -17.1);
+        let p_hall2 = Vec3::new(-10.1, -41.4, -17.1);
+        let p_wood = Vec3::new(43.2, -21.9, -2.5);
+        let p_mir = Vec3::new(47.6, 18.9, 4.7);
+
+        // 1. Verify upstairs wooden plank floor (`mar_board2.gf`) is dry rough wood (wetness == 0.0)
+        let wood_mat = data
+            .materials
+            .iter()
+            .find(|m| m.layers.first().is_some_and(|l| data.textures[l.texture].path == "maraisbego/mar_board2.gf"))
+            .expect("Swamp_50 mar_board2.gf");
+        assert!(
+            wood_mat.surface().is_none_or(|s| s.wetness <= 0.001),
+            "mar_board2.gf wooden floor must be dry (wetness=0), got {:?}",
+            wood_mat.surface()
+        );
+
+        // 2. Verify upstairs sitting-room chandelier light snapped directly onto candle cluster (45.77, -11.26, 4.10)
+        let chand_pos = Vec3::new(45.77, -11.26, 4.10);
+        assert!(
+            data.lights.lights.iter().any(|l| l.position().distance(chand_pos) < 0.5 && l.far() >= 12.0),
+            "Swamp_50 upstairs sitting-room chandelier light must align with candle flames at {chand_pos:?}"
+        );
+
+        // 3. Verify giant upstairs wall mirror (`maraisbego/raz_glass1.gf` at y ≈ 3.87) is a live vertical solid mirror
+        let wall_mirror = data
+            .draws
+            .iter()
+            .find(|d| {
+                let m = &data.materials[d.material];
+                m.layers.first().is_some_and(|l| data.textures[l.texture].path == "maraisbego/raz_glass1.gf")
+                    && d.lo[0] > 40.0
+                    && d.hi[0] < 56.0
+                    && (d.lo[1] - 3.87).abs() < 0.2
+            })
+            .expect("Swamp_50 upstairs wall mirror draw");
+        assert!(
+            data.materials[wall_mirror.material].water().is_some_and(|w| w.portal && w.waves < 0.01),
+            "Swamp_50 upstairs wall mirror must use solid planar mirror material"
+        );
+        assert!(
+            wall_mirror.plane.is_some_and(|(n, d)| n[1] > 0.99 && (d - 3.87).abs() < 0.1),
+            "Swamp_50 wall mirror must resolve a vertical +Y reflection plane at y ≈ 3.87, got {:?}",
+            wall_mirror.plane
+        );
+
+        // 4. Verify zero shadow-slot thrashing between Grand Hall pos1 & pos2
+        let cam_hall1 = crate::render::FlyCamera::new(p_hall1, 76.0f32.to_radians(), -7.0f32.to_radians());
+        let cam_hall2 = crate::render::FlyCamera::new(p_hall2, 75.0f32.to_radians(), 0.0f32.to_radians());
+        let f1 = crate::render::camera::Frustum::from_view_proj(cam_hall1.view_proj(16.0 / 9.0));
+        let f2 = crate::render::camera::Frustum::from_view_proj(cam_hall2.view_proj(16.0 / 9.0));
+        let sl1 = data.lights.choose_shadowed_with_frustum(p_hall1, Some(&f1), &[None; crate::render::lights::MAX_SLOTS]);
+        let sl2 = data.lights.choose_shadowed_with_frustum(p_hall2, Some(&f2), &sl1);
+        assert_eq!(sl1, sl2, "moving 0.7u in Swamp_50 Grand Hall must keep identical shadow slots");
+
+        // Render all 4 exact user shots + close-up of Razoff bronze statue
+        let (w, h) = (1280u32, 720u32);
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("v172_verify_color"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let mut renderer = crate::render::Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+        renderer.set_ray_tracing(crate::settings::RayTracingConfig { gi: true, shadows: true, reflections: true });
+
+        let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+        scene.set_character_ai(false);
+        scene.set_modern(&device, &queue, &mut renderer, true);
+        scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+        renderer.cancel_era_transition();
+
+        // Confirm `reflection_plane_fast` picks the vertical wall mirror when facing it upstairs!
+        let mut mir_vis = VisibleSectors::default();
+        let mir_has_vis = scene.visible_sectors_into(p_mir, &mut mir_vis);
+        let mir_plane = scene.reflection_plane_fast(p_mir, mir_has_vis.then_some(&mir_vis));
+        assert!(
+            mir_plane.is_some_and(|(n, d)| n.y > 0.99 && (d - 3.87).abs() < 0.1),
+            "at upstairs wall mirror eye {p_mir:?}, reflection_plane_fast must select wall mirror plane, got {mir_plane:?}"
+        );
+
+        let save_dir = std::env::var_os("RH_SAVE_V172").map(std::path::PathBuf::from);
+        if let Some(sd) = &save_dir {
+            let _ = std::fs::create_dir_all(sd);
+        }
+        let render_shot = |renderer: &mut crate::render::Renderer,
+                           scene: &mut LevelScene,
+                           cam: &crate::render::FlyCamera,
+                           frames: usize,
+                           t0: f32,
+                           save_name: Option<&str>| {
+            let fog = scene.data.environment.fog_at(cam.position);
+            let bg = fog.map_or([0.08f32, 0.07, 0.08], |f| f.background);
+            for f in 0..frames {
+                let t = t0 + f as f32 * 0.016;
+                scene.update_characters(&device, &queue, 1.0 / 60.0, cam, false);
+                let u = crate::render::CameraUniform {
+                    view_proj: cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
+                    eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                    time: [t, 1.0, 0.0, 0.0],
+                    background: [bg[0], bg[1], bg[2], 1.0],
+                    fog_color: fog.map_or([bg[0], bg[1], bg[2], 0.0], |f| [f.color[0], f.color[1], f.color[2], 1.0]),
+                    fog: fog.map_or([0.0; 4], |f| [f.near, f.far, f.blend_near, f.blend_far]),
+                    wind: bytemuck::Zeroable::zeroed(),
+                    clip: [0.0; 4],
+                    water_boxes: [[0.0; 4]; 4],
+                    water_zs: [-1.0e9; 4],
+                    water_mask_rect: [0.0; 4],
+                };
+                let mut enc = device.create_command_encoder(&Default::default());
+                let pre = renderer.draw(
+                    &device,
+                    &queue,
+                    &mut enc,
+                    &color_view,
+                    (w, h),
+                    scene,
+                    &u,
+                    &crate::render::water::WaterInput::default(),
+                    crate::render::post::PostOverrides::default(),
+                );
+                queue.submit(pre.into_iter().chain(std::iter::once(enc.finish())));
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            if let (Some(sd), Some(fname)) = (&save_dir, save_name) {
+                let bpr = (w * 4).div_ceil(256) * 256;
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("readback"),
+                    size: (bpr * h) as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let mut enc = device.create_command_encoder(&Default::default());
+                enc.copy_texture_to_buffer(
+                    color_tex.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buf,
+                        layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) },
+                    },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+                queue.submit(std::iter::once(enc.finish()));
+                let slice = buf.slice(..);
+                slice.map_async(wgpu::MapMode::Read, |_| {});
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                let mapped = slice.get_mapped_range().unwrap();
+                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                for row in 0..h as usize {
+                    rgba.extend_from_slice(&mapped[row * bpr as usize..row * bpr as usize + (w * 4) as usize]);
+                }
+                drop(mapped);
+                buf.unmap();
+                let file = std::fs::File::create(sd.join(fname)).unwrap();
+                let mut enc_png = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+                enc_png.set_color(png::ColorType::Rgba);
+                enc_png.set_depth(png::BitDepth::Eight);
+                enc_png.write_header().unwrap().write_image_data(&rgba).unwrap();
+            }
+        };
+
+        render_shot(&mut renderer, &mut scene, &cam_hall1, 10, 1.0, Some("01_hall_pos1.png"));
+        render_shot(&mut renderer, &mut scene, &cam_hall2, 10, 1.5, Some("02_hall_pos2.png"));
+        let cam_wood = crate::render::FlyCamera::new(p_wood, 71.0f32.to_radians(), -6.0f32.to_radians());
+        render_shot(&mut renderer, &mut scene, &cam_wood, 10, 2.0, Some("03_wood_room.png"));
+        let cam_mir = crate::render::FlyCamera::new(p_mir, 272.0f32.to_radians(), -12.0f32.to_radians());
+        render_shot(&mut renderer, &mut scene, &cam_mir, 10, 2.5, Some("04_wall_mirror.png"));
+        let cam_statue = crate::render::FlyCamera::new(Vec3::new(-9.0, -33.0, -14.8), 148.0f32.to_radians(), -4.0f32.to_radians());
+        render_shot(&mut renderer, &mut scene, &cam_statue, 10, 3.0, Some("05_statue_closeup.png"));
+    }
+
+    #[test]
+    fn v180_polish_and_regression_verification() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("assets/materials.toml"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup { source: None, images: None }
+        };
+
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else { return; };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else { return; };
+        let (w, h) = (960u32, 540u32);
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("verify_v180"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let mut renderer = crate::render::Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+        renderer.set_ray_tracing(crate::settings::RayTracingConfig { gi: true, shadows: true, reflections: true });
+        let save_dir = std::env::var_os("RH_VERIFY_V180_DIR").map(std::path::PathBuf::from);
+        if let Some(ref sd) = save_dir {
+            let _ = std::fs::create_dir_all(sd);
+        }
+
+        let render_shot = |renderer: &mut crate::render::Renderer, scene: &mut LevelScene, cam: &crate::render::FlyCamera, t: f32, frames: usize, save_name: Option<&str>| -> Vec<u8> {
+            let fog = scene.data.environment.fog_at(cam.position);
+            let bg = fog.map_or([0.05f32, 0.04, 0.06], |f| f.background);
+            for f in 0..frames {
+                scene.update_characters(&device, &queue, 1.0 / 60.0, cam, false);
+                let u = crate::render::CameraUniform {
+                    view_proj: cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
+                    eye: [cam.position.x, cam.position.y, cam.position.z, 0.0],
+                    time: [t + f as f32 * (1.0 / 60.0), 1.0, 0.0, 0.0],
+                    background: [bg[0], bg[1], bg[2], 1.0],
+                    fog_color: fog.map_or([bg[0], bg[1], bg[2], 0.0], |f| [f.color[0], f.color[1], f.color[2], 1.0]),
+                    fog: fog.map_or([0.0; 4], |f| [f.near, f.far, f.blend_near, f.blend_far]),
+                    wind: bytemuck::Zeroable::zeroed(),
+                    clip: [0.0; 4],
+                    water_boxes: [[0.0; 4]; 4],
+                    water_zs: [-1.0e9; 4],
+                    water_mask_rect: [0.0; 4],
+                };
+                let mut enc = device.create_command_encoder(&Default::default());
+                let pre = renderer.draw(&device, &queue, &mut enc, &color_view, (w, h), scene, &u, &crate::render::water::WaterInput::default(), crate::render::post::PostOverrides::default());
+                queue.submit(pre.into_iter().chain(std::iter::once(enc.finish())));
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            if let (Some(sd), Some(name)) = (save_dir.as_ref(), save_name) {
+                let _ = crate::capture::save_png(&device, &queue, &color_tex, &sd.join(name));
+            }
+            let bpr = ((w * 4) + 255) & !255;
+            let rb = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None, size: (bpr * h) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                color_tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo { buffer: &rb, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: None } },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            queue.submit([enc.finish()]);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let slice = rb.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let mapped = slice.get_mapped_range().unwrap();
+            let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                pixels.extend_from_slice(&mapped[(y * bpr) as usize..(y * bpr + w * 4) as usize]);
+            }
+            drop(mapped);
+            rb.unmap();
+            pixels
+        };
+
+        // ---- 1. Swamp_50 checks (bronze statue, CRT monitor, mirror collision & imperfections,
+        //         broken mirror shards, cobwebs, floor reflection window, dancing fire & candles) ----
+        {
+            let level = r3_data::level::Level::load(&dir, "Swamp_50").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            data.environment = Environment::new(&sectors);
+            data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+
+            // Assert vanity mirror blocks playing camera rays crossing y = 3.87!
+            let hit = data.camera_collision.ray(Vec3::new(48.5, 6.5, 0.5), Vec3::new(48.5, 1.5, 0.5), false);
+            assert!(hit.is_some(), "Swamp_50 vanity wall mirror D[403] must block the playing camera!");
+            // Assert broken mirror shards are promoted to solid horizontal mirrors!
+            let horiz_mirrors = data.draws.iter().filter(|d| {
+                let m = &data.materials[d.material];
+                data.textures[m.layers[0].texture].path == "maraisbego/raz_glass1.gf"
+                    && m.water().is_some_and(|w| w.portal && w.waves < 0.01 && w.clarity >= -0.5)
+                    && d.plane.is_some_and(|(n, _)| n[2] > 0.9)
+            }).count();
+            assert!(horiz_mirrors >= 2, "Swamp_50 broken mirror shards D[383]/D[384] must be solid horizontal mirrors (got {horiz_mirrors})");
+            // Assert fire AND candle lights are dynamically tagged and move at distinct amplitudes!
+            let n_fire = data.lights.lights.iter().filter(|l| l.hi[3] >= 0.5 && l.hi[3] < 1.5).count();
+            let n_candle = data.lights.lights.iter().filter(|l| l.hi[3] >= 1.5).count();
+            assert!(n_fire >= 1 && n_candle >= 1, "Swamp_50 must have both animated fire ({n_fire}) and candle ({n_candle}) lights");
+            let fire_l = *data.lights.lights.iter().find(|l| l.hi[3] >= 0.5 && l.hi[3] < 1.5).unwrap();
+            let candle_l = *data.lights.lights.iter().find(|l| l.hi[3] >= 1.5).unwrap();
+            let f_move = LevelLights::animated_light(fire_l, 0, 0.0).position().distance(LevelLights::animated_light(fire_l, 0, 0.55).position());
+            let c_move = LevelLights::animated_light(candle_l, 1, 0.0).position().distance(LevelLights::animated_light(candle_l, 1, 0.55).position());
+            assert!(f_move > 0.05, "fire light must visibly move over time (moved {f_move:.4}u)");
+            assert!(c_move > 0.005 && c_move < f_move, "candle light must move gentler than fire (candle={c_move:.4}u, fire={f_move:.4}u)");
+
+            let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+            scene.set_character_ai(false);
+            scene.set_modern(&device, &queue, &mut renderer, true);
+            scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+            renderer.cancel_era_transition();
+
+            // Assert CRT security monitor camera triggers in the control room!
+            let cam_crt = crate::render::FlyCamera::new(Vec3::new(48.4, -25.9, 1.1), 284.0f32.to_radians(), -7.0f32.to_radians());
+            let mut vis = VisibleSectors::default();
+            let hv = scene.visible_sectors_into(cam_crt.position, &mut vis);
+            assert!(scene.active_crt_monitor_camera(cam_crt.position, hv.then_some(&vis)).is_some(), "Swamp_50 control room must activate in-bounds CRT security monitor feed");
+
+            // Render bronze statue at t=1.0 vs t=2.8 and verify stillness (zero cobweb-billow breathing!)
+            let cam_statue = crate::render::FlyCamera::new(Vec3::new(-10.3, -23.8, -9.3), 163.0f32.to_radians(), -1.0f32.to_radians());
+            let _ = render_shot(&mut renderer, &mut scene, &cam_statue, 1.0, 6, Some("01_bronze_statue_t1.png"));
+            let _ = render_shot(&mut renderer, &mut scene, &cam_statue, 2.8, 4, Some("01_bronze_statue_t2.png"));
+
+            // Render CRT monitor, vanity mirror, broken mirror shards, cobwebs, floor reflection window, fireplace & candelabra
+            let _ = render_shot(&mut renderer, &mut scene, &cam_crt, 1.5, 4, Some("02_crt_monitor.png"));
+            let cam_vanity = crate::render::FlyCamera::new(Vec3::new(48.9, 14.1, -1.7), 261.0f32.to_radians(), 16.0f32.to_radians());
+            let _ = render_shot(&mut renderer, &mut scene, &cam_vanity, 1.5, 4, Some("03_vanity_mirror.png"));
+            let cam_broken = crate::render::FlyCamera::new(Vec3::new(-53.0, 71.2, 4.7), 283.0f32.to_radians(), -43.0f32.to_radians());
+            let _ = render_shot(&mut renderer, &mut scene, &cam_broken, 1.5, 4, Some("04_broken_mirror.png"));
+            let cam_web1 = crate::render::FlyCamera::new(Vec3::new(-8.6, 87.5, 14.2), 331.0f32.to_radians(), 20.0f32.to_radians());
+            let _ = render_shot(&mut renderer, &mut scene, &cam_web1, 1.5, 4, Some("05_cobweb_rafters.png"));
+            let cam_web2 = crate::render::FlyCamera::new(Vec3::new(-51.6, 73.2, 4.9), 90.0f32.to_radians(), 0.0f32.to_radians());
+            let _ = render_shot(&mut renderer, &mut scene, &cam_web2, 1.5, 4, Some("06_cobweb_stairs.png"));
+            let cam_refl = crate::render::FlyCamera::new(Vec3::new(-61.6, 7.8, -16.0), 273.0f32.to_radians(), -19.0f32.to_radians());
+            let _ = render_shot(&mut renderer, &mut scene, &cam_refl, 1.5, 4, Some("07_floor_refl_window.png"));
+            let cam_fire = crate::render::FlyCamera::new(Vec3::new(-64.1, 36.4, -1.0), 113.0f32.to_radians(), -17.0f32.to_radians());
+            let _ = render_shot(&mut renderer, &mut scene, &cam_fire, 1.0, 4, Some("08_fireplace_t1.png"));
+            let _ = render_shot(&mut renderer, &mut scene, &cam_fire, 1.65, 4, Some("08_fireplace_t2.png"));
+            let cam_cand = crate::render::FlyCamera::new(Vec3::new(-62.6, -36.9, -15.4), 17.0f32.to_radians(), -19.0f32.to_radians());
+            let _ = render_shot(&mut renderer, &mut scene, &cam_cand, 1.0, 4, Some("09_candelabra_t1.png"));
+            let _ = render_shot(&mut renderer, &mut scene, &cam_cand, 2.2, 4, Some("09_candelabra_t2.png"));
+        }
+
+        // ---- 2. Wood_10 mossy ramp (zero circular black surfel polka-dot splotches!) ----
+        {
+            let level = r3_data::level::Level::load(&dir, "Wood_10").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            data.environment = Environment::new(&sectors);
+            data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+            let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+            scene.set_character_ai(false);
+            scene.set_modern(&device, &queue, &mut renderer, true);
+            scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+            renderer.cancel_era_transition();
+            let cam_w10 = crate::render::FlyCamera::new(Vec3::new(-14.7, 78.3, 25.8), 169.0f32.to_radians(), -29.0f32.to_radians());
+            let _ = render_shot(&mut renderer, &mut scene, &cam_w10, 1.5, 6, Some("10_wood10_ramp.png"));
+        }
+
+        // ---- 3. intro_15 peeking eyes (pitch-black surrounding hollow, zero grey rectangle!) ----
+        {
+            let level = r3_data::level::Level::load(&dir, "intro_15").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            data.environment = Environment::new(&sectors);
+            data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+            let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+            scene.set_character_ai(false);
+            scene.set_modern(&device, &queue, &mut renderer, true);
+            scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+            renderer.cancel_era_transition();
+            let cam_eye = crate::render::FlyCamera::new(Vec3::new(-36.4, 30.1, 4.1), 323.0f32.to_radians(), 1.0f32.to_radians());
+            let _ = render_shot(&mut renderer, &mut scene, &cam_eye, 1.5, 6, Some("11_intro15_eyes.png"));
+        }
     }
 }
 

@@ -59,6 +59,33 @@ struct MoverTransform {
 @group(2) @binding(4) var linear_clamp: sampler;
 @group(2) @binding(5) var scene_color: texture_2d<f32>;
 
+// Dynamic point lights + shadow cubemaps (bound at group 3 on `mirror_pipeline`
+// for `fs_solid_mirror` only; `fs_main` does not reference group 3).
+struct MirrorLightGrid {
+    origin_cell: vec4<f32>,
+    dims: vec4<u32>,
+    look: vec4<f32>,
+};
+struct MirrorPointLight {
+    position_near: vec4<f32>,
+    color_far: vec4<f32>,
+    lo_intensity: vec4<f32>,
+    hi: vec4<f32>,
+};
+struct MirrorPointShadows {
+    slots: array<vec4<f32>, 12>,
+    faces: array<mat4x4<f32>, 72>,
+    dyn_pos_radius: array<vec4<f32>, 4>,
+    dyn_color_intensity: array<vec4<f32>, 4>,
+};
+@group(3) @binding(0) var<uniform> light_grid: MirrorLightGrid;
+@group(3) @binding(1) var<storage, read> point_lights: array<MirrorPointLight>;
+@group(3) @binding(2) var<storage, read> light_cells: array<vec2<u32>>;
+@group(3) @binding(3) var<storage, read> light_indices: array<u32>;
+@group(3) @binding(4) var<uniform> point_shadows: MirrorPointShadows;
+@group(3) @binding(5) var point_shadow_maps: texture_depth_2d_array;
+@group(3) @binding(6) var point_shadow_sampler: sampler_comparison;
+
 // Farthest reverse-Z sample at pixel `px` (handles 4x MSAA and 1x DLSS identically).
 fn load_scene_depth(px: vec2<i32>) -> f32 {
     let dims = vec2<i32>(water.screen.xy);
@@ -450,6 +477,78 @@ fn shade_acid(
     return vec4<f32>(out_rgb, solid_alpha);
 }
 
+// Authentic retro CRT security-surveillance monitor shader (`material.water2.z > 2.5`,
+// e.g. `Swamp_50` Count Razoff's Grand Hall spy monitor): barrel curvature, rounded
+// inner glass bezel mask, RGB phosphor convergence offset, crisp scanlines & triad
+// aperture grille, subtle analog rolling hum bar & static grain, and curved glass glare.
+fn shade_crt_monitor(in: VertexOut, t: f32, n_smooth: vec3<f32>, view: vec3<f32>) -> vec4<f32> {
+    let uv = clamp(in.uv0, vec2<f32>(0.0), vec2<f32>(1.0));
+    let centered = uv * 2.0 - vec2<f32>(1.0);
+    // Barrel CRT tube curvature
+    let r2 = dot(centered, centered);
+    let warped = centered * (1.0 + 0.14 * r2 + 0.04 * r2 * r2);
+    let cuv = warped * 0.5 + vec2<f32>(0.5);
+
+    // Rounded black glass CRT bezel border
+    let edge_d = max(abs(warped.x), abs(warped.y));
+    let corner_box = max(abs(warped) - vec2<f32>(0.84, 0.86), vec2<f32>(0.0));
+    let corner_r = length(corner_box);
+    let bezel_mask = (1.0 - smoothstep(0.95, 1.00, edge_d)) * (1.0 - smoothstep(0.11, 0.15, corner_r));
+
+    // Curved CRT tube surface normal for overhead glass specular reflection
+    let m_right = normalize(cross(vec3<f32>(0.0, 0.0, 1.0), n_smooth) + vec3<f32>(1e-4, 0.0, 0.0));
+    let m_up = normalize(cross(n_smooth, m_right));
+    let tube_n = normalize(n_smooth + m_right * (centered.x * 0.20) - m_up * (centered.y * 0.16));
+    let ndv = clamp(dot(tube_n, view), 0.0, 1.0);
+    let light_dir = normalize(vec3<f32>(0.25, 0.35, 0.90));
+    let glass_spec = pow(max(dot(tube_n, normalize(light_dir + view)), 0.0), 96.0) * 0.32
+        + pow(1.0 - ndv, 3.0) * 0.12;
+
+    if (bezel_mask <= 0.005 || any(cuv < vec2<f32>(0.0)) || any(cuv > vec2<f32>(1.0))) {
+        let bezel_col = vec3<f32>(0.015, 0.018, 0.022) + vec3<f32>(0.42, 0.48, 0.54) * glass_spec;
+        return vec4<f32>(mix(bezel_col, fog_tint(in.world), fog_amount(in.world)), 1.0);
+    }
+
+    // Security feed rendered with horizontal X-flip (`mirrored = true` culling); un-flip U here!
+    let su = 1.0 - cuv.x;
+    let sv = cuv.y;
+    let ca = 0.0032 * (0.45 + 0.55 * r2);
+    var feed = vec3<f32>(0.04, 0.08, 0.06);
+    if (water.screen.z > 0.0) {
+        let r = textureSampleLevel(reflection, linear_clamp, clamp(vec2<f32>(su + ca, sv), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).r;
+        let g = textureSampleLevel(reflection, linear_clamp, clamp(vec2<f32>(su, sv), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).g;
+        let b = textureSampleLevel(reflection, linear_clamp, clamp(vec2<f32>(su - ca, sv), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).b;
+        feed = vec3<f32>(r, g, b);
+    }
+
+    // Crisp horizontal CRT scanlines (~190 lines) + vertical RGB phosphor shadow mask
+    let scan_phase = cuv.y * 190.0 * 6.2831853;
+    let scanline = 0.72 + 0.28 * (0.5 + 0.5 * cos(scan_phase));
+    let triad_x = cuv.x * 260.0;
+    let triad_mask = vec3<f32>(
+        0.86 + 0.14 * cos(triad_x * 6.2831853),
+        0.86 + 0.14 * cos((triad_x + 0.333) * 6.2831853),
+        0.86 + 0.14 * cos((triad_x + 0.667) * 6.2831853),
+    );
+
+    // Subtle rolling CCTV sync hum bar + faint analog grain + slight phosphor boost
+    let hum_pos = fract(cuv.y - t * 0.14);
+    let hum_bar = 1.0 + 0.09 * exp(-pow((hum_pos - 0.5) * 14.0, 2.0));
+    let flicker = 0.97 + 0.03 * sin(t * 47.0 + sin(t * 13.0));
+    let grain_cell = vec2<i32>(floor(cuv * vec2<f32>(220.0, 280.0))) + vec2<i32>(i32(t * 24.0) * 13, i32(t * 17.0) * 7);
+    let grain = (f32(pcg(bitcast<u32>(grain_cell.x) ^ pcg(bitcast<u32>(grain_cell.y)))) / 4294967295.0 - 0.5) * 0.055;
+
+    // Slight cool phosphor CCTV color grade + gentle CRT edge vignette
+    let vig = clamp(1.0 - r2 * 0.30, 0.38, 1.0);
+    let luma = dot(feed, vec3<f32>(0.299, 0.587, 0.114));
+    let graded = mix(vec3<f32>(luma) * vec3<f32>(0.90, 1.06, 0.96), feed * vec3<f32>(0.96, 1.05, 1.00), 0.84);
+    var rgb = max(graded * (1.14 * scanline * hum_bar * flicker * vig) * triad_mask + vec3<f32>(grain), vec3<f32>(0.015, 0.024, 0.020));
+    rgb = mix(vec3<f32>(0.015, 0.018, 0.022), rgb, bezel_mask);
+    rgb += vec3<f32>(0.76, 0.88, 0.94) * glass_spec;
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
+    return vec4<f32>(rgb, 1.0);
+}
+
 // Enchanted vertical magic mirror portal (`Swamp_60` Bégoniax's mirror): live planar
 // reflection of Rayman and the room through gently rippling liquid glass, framed by
 // iridescent violet-aqua-silver arcane wisps.
@@ -459,7 +558,13 @@ fn shade_mirror_portal(
     n_smooth: vec3<f32>,
     view: vec3<f32>,
     screen_uv: vec2<f32>,
+    dyn_diff: vec3<f32>,
+    dyn_spec: vec3<f32>,
+    baked_share: f32,
 ) -> vec4<f32> {
+    if (material.water2.z > 2.5) {
+        return shade_crt_monitor(in, t, n_smooth, view);
+    }
     // Solid polished temple mirror surface (`waves == 0.0`, e.g. `Flash_30` obsidian
     // mirror floors & mirror wall) or opaque polished `REFLECTION_MASK` floor
     // (`Swamp_50` Razoff's Mansion checkered marble hall, `Tower_30` temple floor):
@@ -472,8 +577,13 @@ fn shade_mirror_portal(
         let plane = water.reflect_plane;
         if (is_masked_floor) {
             let t1 = textureSample(tex1, samp1, in.uv1);
-            let base_col = t0.rgb * in.color.rgb;
+            let baked = in.color.rgb;
+            let baked_luma = dot(baked, vec3<f32>(0.299, 0.587, 0.114));
+            let room = 1.0 - 0.65 * clamp(baked_luma, 0.0, 1.0);
+            let lit_floor = max(baked * baked_share + dyn_diff * room, vec3<f32>(0.0));
             let tile_luma = dot(t0.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            let polish = smoothstep(0.06, 0.28, tile_luma);
+            let base_col = t0.rgb * lit_floor + dyn_spec * mix(0.25, 1.0, polish);
             let grout_grad = clamp(vec2<f32>(dpdx(tile_luma), dpdy(tile_luma)) * 18.0, vec2<f32>(-1.0), vec2<f32>(1.0));
             let bevel_uv = clamp(screen_uv + grout_grad * 0.0022, vec2<f32>(0.002), vec2<f32>(0.998));
             var reflected = base_col * 0.72 + vec3<f32>(0.03, 0.025, 0.02);
@@ -491,7 +601,6 @@ fn shade_mirror_portal(
             // realistic Schlick-Fresnel response across polished marble squares,
             // damping reflection inside darker recessed grout seams (`tile_luma`).
             let raw_mask = clamp(t1.a * in.weights.y * material.offset.w, 0.0, 1.0);
-            let polish = smoothstep(0.06, 0.28, tile_luma);
             let fres = pow(1.0 - ndv, 2.6);
             let refl_w = clamp((raw_mask * mix(0.38, 0.78, fres) + fres * 0.16) * mix(0.35, 1.0, polish), 0.0, 0.82) * has_refl;
             var rgb = mix(base_col, reflected, refl_w);
@@ -504,24 +613,94 @@ fn shade_mirror_portal(
             rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
             return vec4<f32>(rgb, 1.0);
         }
+        let is_vertical_mirror = abs(n_smooth.z) < 0.35;
+        let is_glass_mirror = !is_masked_floor;
         let base_tex = t0.rgb * max(in.color.rgb, vec3<f32>(0.38));
-        var reflected = base_tex * 0.55 + vec3<f32>(0.04, 0.07, 0.13);
+
+        // Subtle antique glass surface imperfections (poured-glass optical warp, hairline scratches,
+        // soft dusty smudges, and aged silvering patina along edges) on vertical & broken glass mirrors!
+        let m_up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_smooth.z) > 0.92);
+        let m_right = normalize(cross(m_up_ref, n_smooth));
+        let m_up = normalize(cross(n_smooth, m_right));
+        let mp = vec2<f32>(dot(in.world, m_right), dot(in.world, m_up));
+
+        // 1. Gentle poured antique glass waviness (subtle reflection warp)
+        let warp_lo = noised(mp * 0.42 + vec2<f32>(3.7, -2.1));
+        let warp_mid = noised(mp * 1.15 + vec2<f32>(-5.3, 4.9));
+        let warp_grad = warp_lo.yz * 0.0022 + warp_mid.yz * 0.0009;
+        let refl_uv = clamp(screen_uv + warp_grad, vec2<f32>(0.002), vec2<f32>(0.998));
+
+        // 2. Soft cloudy finger smudges & dusty mansion film patches
+        let sm_a = noised(mp * 0.72 + vec2<f32>(11.2, 6.4)).x * 0.5 + 0.5;
+        let sm_b = noised(mp * 2.10 + vec2<f32>(-4.8, 9.7)).x * 0.5 + 0.5;
+        let smudge = smoothstep(0.56, 0.86, sm_a * 0.68 + sm_b * 0.32) * select(0.32, 0.40, is_vertical_mirror);
+
+        // 3. Delicate diagonal hairline scratches across the silvered glass
+        let s1_p = vec2<f32>(mp.x * 0.82 - mp.y * 0.57, mp.x * 0.57 + mp.y * 0.82);
+        let s2_p = vec2<f32>(mp.x * 0.44 + mp.y * 0.90, -mp.x * 0.90 + mp.y * 0.44);
+        let sc1_env = smoothstep(0.58, 0.84, noised(s1_p * vec2<f32>(0.55, 1.35) + vec2<f32>(2.1, 8.3)).x * 0.5 + 0.5);
+        let sc1_line = pow(clamp(1.0 - abs(noised(s1_p * vec2<f32>(0.95, 14.5) + vec2<f32>(1.4, -3.2)).x) * 11.5, 0.0, 1.0), 3.0);
+        let sc2_env = smoothstep(0.62, 0.88, noised(s2_p * vec2<f32>(0.65, 1.50) + vec2<f32>(-7.4, 3.1)).x * 0.5 + 0.5);
+        let sc2_line = pow(clamp(1.0 - abs(noised(s2_p * vec2<f32>(1.15, 18.0) + vec2<f32>(6.2, 5.1)).x) * 12.5, 0.0, 1.0), 3.0);
+        let scratches = clamp(sc1_line * sc1_env + sc2_line * sc2_env * 0.85, 0.0, 1.0);
+
+        // 4. Aged mirror-edge silvering foxing/tarnish (stronger near vertical vanity mirror frame)
+        let edge_min = min(min(in.uv0.x, 1.0 - in.uv0.x), min(in.uv0.y, 1.0 - in.uv0.y));
+        let fox_n = noised(mp * 2.6 + vec2<f32>(8.1, -6.3)).x * 0.5 + 0.5;
+        let edge_fox = select(0.0, smoothstep(0.08, 0.0, edge_min) * smoothstep(0.32, 0.72, fox_n) * 0.48, is_vertical_mirror);
+
+        var reflected = base_tex * 0.45 + vec3<f32>(0.05, 0.07, 0.11);
         var has_refl = 0.0;
         if (water.screen.z > 0.0) {
             let plane_dist = abs(dot(plane.xyz, in.world) - plane.w);
             if (plane_dist < 2.6) {
-                let sampled = textureSampleLevel(reflection, linear_clamp, clamp(screen_uv, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+                let sampled_sharp = textureSampleLevel(reflection, linear_clamp, refl_uv, 0.0).rgb;
+                // Slightly soften reflection inside dusty smudges so smudges look physically frosted
+                var sampled = sampled_sharp;
+                if (smudge > 0.04) {
+                    let b_off = vec2<f32>(0.0045, 0.0045);
+                    let blur_c = (
+                        textureSampleLevel(reflection, linear_clamp, clamp(refl_uv + vec2<f32>( b_off.x, 0.0), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb +
+                        textureSampleLevel(reflection, linear_clamp, clamp(refl_uv + vec2<f32>(-b_off.x, 0.0), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb +
+                        textureSampleLevel(reflection, linear_clamp, clamp(refl_uv + vec2<f32>(0.0,  b_off.y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb +
+                        textureSampleLevel(reflection, linear_clamp, clamp(refl_uv + vec2<f32>(0.0, -b_off.y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb
+                    ) * 0.25;
+                    sampled = mix(sampled_sharp, blur_c, clamp(smudge * 1.4, 0.0, 0.65));
+                }
                 let plane_w = 1.0 - smoothstep(0.4, 2.6, plane_dist);
-                reflected = mix(reflected, sampled * 1.15, plane_w);
+                let refl_gain = select(1.06, 1.02, is_vertical_mirror);
+                reflected = mix(reflected, sampled * refl_gain, plane_w);
                 has_refl = plane_w;
             }
         }
-        let refl_w = mix(0.76, 0.94, pow(1.0 - ndv, 1.8)) * max(has_refl, 0.35);
-        var rgb = mix(base_tex * 0.78, reflected, refl_w);
+        let fres_m = pow(1.0 - ndv, 1.8);
+        let refl_w = select(
+            mix(0.84, 0.96, fres_m) * max(has_refl, 0.35),
+            mix(0.93, 0.98, fres_m) * max(has_refl, 0.35),
+            is_vertical_mirror,
+        ) * (1.0 - edge_fox * 0.55 - smudge * 0.22);
+        let edge_bevel = select(
+            0.0,
+            smoothstep(0.045, 0.0, edge_min) * 0.14,
+            is_vertical_mirror,
+        );
+        let glass_tint = select(vec3<f32>(0.96, 0.99, 1.02), vec3<f32>(0.97, 0.99, 1.00), is_vertical_mirror);
+        let smudge_film = vec3<f32>(0.30, 0.28, 0.25) * max(in.color.rgb, vec3<f32>(0.42));
+        let tarnish_col = vec3<f32>(0.09, 0.08, 0.07);
+        var rgb = mix(base_tex * select(0.28, 0.14, is_vertical_mirror), reflected * glass_tint, refl_w);
+        if (is_glass_mirror) {
+            rgb = mix(rgb, smudge_film, smudge * 0.26);
+            rgb = mix(rgb, tarnish_col, edge_fox * 0.62);
+            rgb += vec3<f32>(0.76, 0.80, 0.84) * (scratches * (0.18 + 0.22 * fres_m));
+        }
+        rgb += vec3<f32>(0.78, 0.86, 0.94) * edge_bevel;
         if (camera.time.y > 0.5) {
+            let warp_n = normalize(n_smooth + m_right * (-warp_lo.y * 0.04) + m_up * (-warp_lo.z * 0.04));
             let light_dir = normalize(vec3<f32>(0.25, 0.35, 0.90));
-            let spec = pow(max(dot(n_smooth, normalize(light_dir + view)), 0.0), 110.0) * 0.32;
-            rgb += vec3<f32>(0.82, 0.91, 1.0) * spec;
+            let ndh = max(dot(warp_n, normalize(light_dir + view)), 0.0);
+            let spec = pow(ndh, 110.0) * select(0.32, 0.24, is_vertical_mirror) * (1.0 - smudge * 0.45)
+                + pow(ndh, 18.0) * (smudge * 0.08 + scratches * 0.14);
+            rgb += vec3<f32>(0.88, 0.93, 0.98) * spec;
         }
         rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
         return vec4<f32>(rgb, 1.0);
@@ -902,12 +1081,136 @@ fn fog_tint(world: vec3<f32>) -> vec3<f32> {
     return base_rgb;
 }
 
+fn mirror_point_shadow(slot: u32, light: MirrorPointLight, world: vec3<f32>, normal: vec3<f32>, clip_xy: vec2<f32>) -> f32 {
+    let to = world - light.position_near.xyz;
+    let a = abs(to);
+    var face = 5u;
+    if (a.x >= a.y && a.x >= a.z) {
+        face = select(1u, 0u, to.x > 0.0);
+    } else if (a.y >= a.z) {
+        face = select(3u, 2u, to.y > 0.0);
+    } else {
+        face = select(5u, 4u, to.z > 0.0);
+    }
+    let depth = max(a.x, max(a.y, a.z));
+    let texel = 2.0 * depth / 768.0;
+    let p = point_shadows.faces[slot * 6u + face] * vec4<f32>(world + normal * (texel * 1.15), 1.0);
+    if (p.w <= 0.0) {
+        return 1.0;
+    }
+    let ndc = p.xyz / p.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let near = 0.15;
+    let far = light.color_far.w;
+    let slope = far * near / ((far - near) * depth * depth);
+    let ldir = -to / max(length(to), 1e-4);
+    let ndl = clamp(dot(normal, ldir), 0.0, 1.0);
+    let reference = ndc.z - slope * (0.014 + texel * (0.35 + 0.55 * (1.0 - ndl)));
+    let layer = i32(slot * 6u + face);
+    let ign = fract(52.9829189 * fract(dot(floor(clip_xy), vec2<f32>(0.06711056, 0.00583715))));
+    let base_angle = ign * 6.2831853;
+    let filter_r = (1.75 / 768.0) * clamp(0.85 + 0.055 * depth, 0.85, 1.75);
+    let uv_min = vec2<f32>(0.5 / 768.0);
+    let uv_max = vec2<f32>(1.0 - 0.5 / 768.0);
+    var lit = 0.0;
+    for (var i = 0u; i < 12u; i++) {
+        let r = sqrt((f32(i) + 0.5) / 12.0) * filter_r;
+        let theta = f32(i) * 2.3999632 + base_angle;
+        let off = vec2<f32>(cos(theta), sin(theta)) * r;
+        let suv = clamp(uv + off, uv_min, uv_max);
+        lit += textureSampleCompareLevel(point_shadow_maps, point_shadow_sampler, suv, layer, reference);
+    }
+    return lit * (1.0 / 12.0);
+}
+
+struct MirrorDynLight {
+    diffuse: vec3<f32>,
+    specular: vec3<f32>,
+    baked_share: f32,
+    shadow_occl: f32,
+};
+
+fn mirror_dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32, clip_xy: vec2<f32>) -> MirrorDynLight {
+    if (light_grid.look.x <= 0.0 || light_grid.dims.x == 0u) {
+        return MirrorDynLight(vec3<f32>(0.0), vec3<f32>(0.0), 1.0, 0.0);
+    }
+    let c = floor((world - light_grid.origin_cell.xyz) / light_grid.origin_cell.w);
+    if (any(c < vec3<f32>(0.0)) || any(c >= vec3<f32>(light_grid.dims.xyz))) {
+        return MirrorDynLight(vec3<f32>(0.0), vec3<f32>(0.0), light_grid.look.y, 0.0);
+    }
+    let ci = vec3<u32>(c);
+    let cell = light_cells[(ci.z * light_grid.dims.y + ci.y) * light_grid.dims.x + ci.x];
+    var diff_sum = vec3<f32>(0.0);
+    var spec_sum = vec3<f32>(0.0);
+    var sh_blocked = 0.0;
+    var sh_total = 0.0;
+    for (var k = 0u; k < cell.y; k++) {
+        let index = light_indices[cell.x + k];
+        let l = point_lights[index];
+        if (l.lo_intensity.w <= 0.0) {
+            continue;
+        }
+        let to = l.position_near.xyz - world;
+        let d2 = dot(to, to);
+        let far = l.color_far.w;
+        if (d2 >= far * far) {
+            continue;
+        }
+        let e = min(world - l.lo_intensity.xyz, l.hi.xyz - world);
+        let inside = clamp(min(e.x, min(e.y, e.z)) * 0.5, 0.0, 1.0);
+        if (inside <= 0.001) {
+            continue;
+        }
+        let d = sqrt(d2);
+        let near = l.position_near.w;
+        let reach = 1.0 - smoothstep(near * 0.5, far, d);
+        let ldir = to / max(d, 1e-4);
+        let ndl = dot(n, ldir);
+        let facing = clamp((ndl + 0.5) * (1.0 / 1.5), 0.0, 1.0);
+        let strength = l.lo_intensity.w * reach * facing * inside;
+        if (strength <= 0.002) {
+            continue;
+        }
+        var visible = 1.0;
+        var has_sh = 0.0;
+        for (var s = 0u; s < 12u; s++) {
+            let slot = point_shadows.slots[s];
+            if (slot.y > 0.001 && u32(slot.x) == index) {
+                visible = mix(1.0, mirror_point_shadow(s, l, world, n, clip_xy), slot.y);
+                has_sh = slot.y;
+                break;
+            }
+        }
+        let col = max(l.color_far.rgb, vec3<f32>(0.0));
+        let raw_c = col * strength;
+        diff_sum += raw_c * visible;
+        let lum = dot(raw_c, vec3<f32>(0.299, 0.587, 0.114));
+        sh_total += lum;
+        sh_blocked += lum * (1.0 - visible) * has_sh;
+        if (gloss > 0.01 && ndl > 0.0) {
+            let half_v = normalize(ldir + view);
+            let ndh = max(dot(n, half_v), 0.0);
+            let p2 = ndh * ndh;
+            let p4 = p2 * p2;
+            let p8 = p4 * p4;
+            let spec = (p8 * p8 * p4) * gloss * reach * inside * visible * l.lo_intensity.w;
+            spec_sum += col * spec;
+        }
+    }
+    let s = diff_sum * light_grid.look.x;
+    let diff = s / (1.0 + 0.75 * max(s, vec3<f32>(0.0)));
+    let sp = spec_sum * light_grid.look.x * 0.32;
+    let spec = sp / (1.0 + 0.5 * sp);
+    let shadow_cov = smoothstep(0.08, 0.55, sh_total * light_grid.look.x);
+    let shadow_occl = clamp(sh_blocked / max(sh_total, 1e-4), 0.0, 1.0) * shadow_cov;
+    return MirrorDynLight(diff, spec, light_grid.look.y, shadow_occl);
+}
+
 // Opaque depth-writing fragment entry point for solid polished planar mirrors
-// (`Flash_30` mirror floors & walls: `portal && waves == 0.0`). Does not read
-// `scene_depth` or `ripples`, allowing `depth_write_enabled = true` so DLSS
-// motion vectors, Bokeh DoF auto-focus, godrays, and particles receive true
-// floor/wall depth, and never multiplies by `edge_mask` (CPA's `blend_weights = 0.3`
-// on `Ipo2` mirrors means 30% stone tile over 70% reflection, not 70% void!).
+// (`Flash_30` mirror floors & walls: `portal && waves == 0.0`, and polished
+// `REFLECTION_MASK` floors like `Swamp_50` & `Tower_30`). Evaluates the same
+// dynamic point lights & smooth cubemap shadows as `level.wgsl` so transitions
+// across grout seams between matte and reflective tiles match seamlessly.
 @fragment
 fn fs_solid_mirror(in: VertexOut) -> @location(0) vec4<f32> {
     let t = camera.time.x;
@@ -926,7 +1229,8 @@ fn fs_solid_mirror(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
     let screen_uv = in.clip.xy / water.screen.xy;
-    return shade_mirror_portal(in, t, n_smooth, view, screen_uv);
+    let dl = mirror_dynamic_light(in.world, n_smooth, view, select(0.0, 0.38, camera.time.y > 0.5), in.clip.xy);
+    return shade_mirror_portal(in, t, n_smooth, view, screen_uv, dl.diffuse, dl.specular, dl.baked_share * (1.0 - 0.54 * dl.shadow_occl));
 }
 
 // Voronoi cell edge-distance fracture helper for alpine glacier ice (`F2 - F1`, cell hash).
@@ -1376,10 +1680,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             n_smooth = -n_smooth;
         }
     }
-    // Solid polished temple mirrors (`Flash_30` mirror floors & walls: `portal && waves == 0.0`):
-    // always 100% opaque regardless of horizontal vs vertical orientation or `in.weights.x`.
-    if (material.water2.w <= 0.5 && material.water2.y <= 0.5 && material.water2.z < 1.5 && material.water2.z > 0.5 && material.water2.x < 0.01) {
-        return shade_mirror_portal(in, t, n_smooth, view, screen_uv);
+    // Solid polished temple mirrors (`Flash_30` mirror floors & walls: `portal && waves == 0.0`)
+    // and live CRT security surveillance monitors (`water2.z > 2.5`): always 100% opaque.
+    if (material.water2.w <= 0.5 && material.water2.y <= 0.5 && ((material.water2.z > 0.5 && material.water2.x < 0.01 && material.water2.z < 1.5) || material.water2.z > 2.5)) {
+        return shade_mirror_portal(in, t, n_smooth, view, screen_uv, vec3<f32>(0.0), vec3<f32>(0.0), 1.0);
     }
     let is_lava = material.water2.w > 0.5;
     let edge_mask = smoothstep(0.01, 0.96, in.weights.x);
@@ -1389,7 +1693,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Vertical magic mirror portal (`Swamp_60` Bégoniax's mirror): live planar reflection
     // + liquid-glass ripples instead of falling waterfall streaks.
     if (material.water2.w <= 0.5 && material.water2.y <= 0.5 && material.water2.z > 0.5 && material.water2.z < 1.5 && abs(n_smooth.z) < 0.45) {
-        return shade_mirror_portal(in, t, n_smooth, view, screen_uv) * edge_mask;
+        return shade_mirror_portal(in, t, n_smooth, view, screen_uv, vec3<f32>(0.0), vec3<f32>(0.0), 1.0) * edge_mask;
     }
 
     // what lies behind the surface, from the depth buffer

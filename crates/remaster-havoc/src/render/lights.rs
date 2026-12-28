@@ -39,18 +39,18 @@ const MAX_CELLS: usize = 1_500_000;
 pub const MAX_PER_CELL: usize = 24;
 
 /// Lights that cast shadows at once, at most.
-pub const MAX_SLOTS: usize = 6;
+pub const MAX_SLOTS: usize = 12;
 /// Transient real-time dynamic point lights (bomb explosion flashes, shockwaves,
 /// boss shield impact flares) passed alongside shadow slots every frame.
 pub const MAX_DYNAMIC_LIGHTS: usize = 4;
 /// Width and height of one face of a light's shadow map, in texels.
-pub const MAP_SIZE: u32 = 512;
+pub const MAP_SIZE: u32 = 768;
 /// Nearest distance a point light's shadow map sees (units).
 pub const NEAR: f32 = 0.15;
 /// A little more than 90°, so the soft edge of a shadow has room at a seam.
 const FOV: f32 = 92.0 * std::f32::consts::PI / 180.0;
 /// Lights farther from the eye than their own reach plus this get no shadow.
-const SHADOW_REACH: f32 = 36.0;
+pub(crate) const SHADOW_REACH: f32 = 36.0;
 
 /// How strongly the lights shine on the level.
 pub const STRENGTH: f32 = 0.52;
@@ -122,7 +122,82 @@ pub struct LevelLights {
     pub stats: Stats,
 }
 
+/// Packed in `GpuLight::hi[3]`: roaring fireplace / hearth / brazier / torch motion.
+pub const FLAME_MOTION_FIRE: f32 = 1.0;
+/// Packed in `GpuLight::hi[3]`: slower, gentler candle / candelabra / chandelier flicker.
+pub const FLAME_MOTION_CANDLE: f32 = 2.0;
+
 impl LevelLights {
+    /// Returns true when at least one point light in this level is linked to a
+    /// live flickering fire or candle flame.
+    pub fn has_animated_flames(&self) -> bool {
+        self.lights.iter().any(|l| l.hi[3] >= 0.5)
+    }
+
+    /// Evaluates organic multi-harmonic flame position sway & warm brightness
+    /// flicker for a single point light at elapsed timestamp `time`.
+    /// Static non-flame lights (`hi[3] < 0.5`) are returned bit-identically unchanged.
+    #[inline]
+    pub fn animated_light(base: GpuLight, index: usize, time: f32) -> GpuLight {
+        let mode = base.hi[3];
+        if mode < 0.5 || base.lo_intensity[3] <= 0.0 {
+            return base;
+        }
+        let seed = (index as f32) * 3.713
+            + base.position_near[0] * 0.43
+            + base.position_near[1] * 0.71
+            + base.position_near[2] * 0.29;
+        let is_fire = mode < 1.5;
+        let (dx, dy, dz, flare) = if is_fire {
+            // Lively organic fire tongue dance: irregular multi-frequency sway + ember flare
+            let dx = 0.16 * (time * 4.3 + seed).sin()
+                + 0.085 * (time * 9.7 + seed * 1.73).sin()
+                + 0.040 * (time * 15.1 + seed * 2.91).cos();
+            let dy = 0.16 * (time * 3.9 + seed * 1.31).cos()
+                + 0.085 * (time * 8.9 + seed * 2.27).sin()
+                + 0.040 * (time * 14.3 + seed * 0.77).sin();
+            let dz = 0.13 * (time * 5.6 + seed * 0.93).sin()
+                + 0.065 * (time * 11.3 + seed * 1.89).cos();
+            let flare = 0.11 * (time * 6.2 + seed * 1.13).sin()
+                + 0.058 * (time * 13.7 + seed * 2.41).sin()
+                + 0.028 * (time * 21.3 + seed * 0.53).cos();
+            (dx, dy, dz, flare)
+        } else {
+            // Gentler, slower candle/candelabra flame breath (weaker amplitude & half frequency)
+            let dx = 0.048 * (time * 2.1 + seed).sin() + 0.024 * (time * 4.7 + seed * 1.81).sin();
+            let dy = 0.048 * (time * 1.9 + seed * 1.39).cos() + 0.024 * (time * 4.3 + seed * 2.19).sin();
+            let dz = 0.032 * (time * 2.7 + seed * 0.83).sin() + 0.015 * (time * 5.5 + seed * 1.61).cos();
+            let flare = 0.040 * (time * 3.1 + seed * 1.17).sin() + 0.020 * (time * 6.8 + seed * 2.47).sin();
+            (dx, dy, dz, flare)
+        };
+        let lo = Vec3::from_slice(&base.lo_intensity[..3]) + Vec3::splat(0.25);
+        let hi = Vec3::from_slice(&base.hi[..3]) - Vec3::splat(0.25);
+        let p = (base.position() + Vec3::new(dx, dy, dz)).clamp(lo.min(hi), hi.max(lo));
+        // Subtle warm color shift: flares brighten golden-yellow, dips deepen amber-orange.
+        let r_mul = (1.0 + flare * 0.85).clamp(0.75, 1.25);
+        let g_mul = (1.0 + flare * 1.05).clamp(0.70, 1.30);
+        let b_mul = (1.0 + flare * 1.25).clamp(0.65, 1.35);
+        let mut out = base;
+        out.position_near[0] = p.x;
+        out.position_near[1] = p.y;
+        out.position_near[2] = p.z;
+        out.color_far[0] = (base.color_far[0] * r_mul).max(0.0);
+        out.color_far[1] = (base.color_far[1] * g_mul).max(0.0);
+        out.color_far[2] = (base.color_far[2] * b_mul).max(0.0);
+        out
+    }
+
+    /// Evaluates all point lights at elapsed timestamp `time` into `out`.
+    pub fn eval_animated_into(&self, time: f32, out: &mut Vec<GpuLight>) {
+        out.clear();
+        out.extend(
+            self.lights
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| Self::animated_light(l, i, time)),
+        );
+    }
+
     pub fn new(sectors: &[Sector]) -> LevelLights {
         let mut lights: Vec<GpuLight> = Vec::new();
         let mut by_ptr: HashMap<r3_data::level::memory::Ptr, usize> = HashMap::new();
@@ -143,9 +218,12 @@ impl LevelLights {
                 if !matches!(l.kind, LightKind::Spherical | LightKind::Hotspot | LightKind::Other(7)) {
                     continue;
                 }
-                let color = Vec3::new(l.color[0], l.color[1], l.color[2]);
+                let color = Vec3::new(l.color[0], l.color[1], l.color[2]).max(Vec3::ZERO);
                 let far = l.far.max(l.near);
-                if color == Vec3::ZERO || far < 0.1 {
+                // Skip zero and CPA subtractive (negative-RGB) shadow-blob lights
+                // (e.g. `Swamp_50` stairwell/corner negative lights) which carve
+                // pitch-black circular holes out of modern lit walls.
+                if color.max_element() <= 0.001 || far < 0.1 {
                     continue;
                 }
                 let max_range = if l.object_lighted & 0x01 != 0 { MAX_STATIC_RANGE } else { MAX_RANGE };
@@ -171,7 +249,10 @@ impl LevelLights {
                 let p = l.transform.position();
                 by_ptr.insert(l.at, lights.len());
                 lights.push(GpuLight {
-                    position_near: [p[0], p[1], p[2], l.near.max(0.0)],
+                    // Cap overly flat CPA `near` plateaus (e.g. `near=8, far=10`) to `0.42 * far`
+                    // so room fill lights fall off naturally instead of forming flat washout balls
+                    // that erase nearby fireplace/chandelier shadows.
+                    position_near: [p[0], p[1], p[2], l.near.max(0.0).min(far * 0.42)],
                     color_far: [color.x, color.y, color.z, far],
                     lo_intensity: [s_lo.x, s_lo.y, s_lo.z, if l.on { 1.0 } else { 0.0 }],
                     hi: [s_hi.x, s_hi.y, s_hi.z, 0.0],
@@ -186,10 +267,381 @@ impl LevelLights {
         LevelLights { lights, grid, stats }
     }
 
+    /// Builds level point lights from CPA sectors and automatically aligns
+    /// fire/hearth/brazier/chandelier point lights to their true volumetric
+    /// flame sources (`data.flames`) across all levels, merging duplicate
+    /// front-offset hearth lights so fireplace grates and cages cast crisp
+    /// shadows, and synthesizing warm/cyan/green lights for unlit braziers.
+    pub fn new_with_flames(sectors: &[Sector], flames: &[super::flame::FlameInstance]) -> LevelLights {
+        let mut ll = Self::new(sectors);
+        ll.align_to_flames(flames, sectors);
+        ll
+    }
+
+    /// Automatically snaps offset fire/hearth/chandelier point lights onto
+    /// their volumetric flame centroids, deduplicates stacked front-offset
+    /// hearth lights that would wash out grate shadows, and synthesizes point
+    /// lights for unlit large hearths/braziers/torches.
+    pub fn align_to_flames(&mut self, flames: &[super::flame::FlameInstance], sectors: &[Sector]) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Hue {
+            Warm,
+            CoolCyan,
+            Green,
+        }
+        impl Hue {
+            fn from_palette(p: u32) -> Option<Self> {
+                match p {
+                    0 => Some(Self::Warm),
+                    1 | 7 => Some(Self::CoolCyan),
+                    2 => Some(Self::Green),
+                    _ => None,
+                }
+            }
+            fn matches_light(self, c: Vec3) -> bool {
+                match self {
+                    Self::Warm => c.x >= c.z * 0.85,
+                    Self::CoolCyan => c.z >= c.x * 0.80 || c.y >= c.x * 0.85,
+                    Self::Green => c.y >= c.x * 0.85 && c.y >= c.z * 0.85,
+                }
+            }
+            fn synth_color(self) -> [f32; 3] {
+                match self {
+                    Self::Warm => [1.45, 0.88, 0.38],
+                    Self::CoolCyan => [0.42, 1.10, 1.42],
+                    Self::Green => [0.48, 1.32, 0.44],
+                }
+            }
+        }
+        struct FlameCluster {
+            hue: Hue,
+            sum_pos: Vec3,
+            sum_hh: f32,
+            count: usize,
+            max_r: f32,
+            max_hh: f32,
+        }
+        impl FlameCluster {
+            fn centroid(&self) -> Vec3 {
+                self.sum_pos / (self.count.max(1) as f32)
+            }
+            fn target_pos(&self) -> Vec3 {
+                let mean_hh = self.sum_hh / (self.count.max(1) as f32);
+                let z_lift = if self.is_hearth() { mean_hh * 0.04 } else { mean_hh * 0.12 };
+                self.centroid() + Vec3::Z * z_lift
+            }
+            fn is_hearth(&self) -> bool {
+                self.max_r >= 0.75 || self.max_hh >= 1.15
+            }
+        }
+
+        // 1. Cluster nearby luminous flames of the same hue into physical
+        //    fixtures (multi-flame fireplaces, braziers, chandelier candle rings).
+        let mut clusters: Vec<FlameCluster> = Vec::new();
+        for f in flames {
+            let Some(hue) = Hue::from_palette(f.palette) else { continue };
+            let mut merged = false;
+            for c in &mut clusters {
+                if c.hue != hue {
+                    continue;
+                }
+                let center = c.centroid();
+                let dxy = (f.center.truncate() - center.truncate()).length();
+                let dz = (f.center.z - center.z).abs();
+                if dxy <= 3.2 && dz <= 2.2 {
+                    c.sum_pos += f.center;
+                    c.sum_hh += f.half_height;
+                    c.count += 1;
+                    c.max_r = c.max_r.max(f.radius);
+                    c.max_hh = c.max_hh.max(f.half_height);
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                clusters.push(FlameCluster {
+                    hue,
+                    sum_pos: f.center,
+                    sum_hh: f.half_height,
+                    count: 1,
+                    max_r: f.radius,
+                    max_hh: f.half_height,
+                });
+            }
+        }
+        if clusters.is_empty() {
+            return;
+        }
+
+        // 2. Match each active CPA light to its single closest compatible flame cluster.
+        let mut claimed: Vec<Vec<(usize, f32)>> = vec![Vec::new(); clusters.len()];
+        for (li, l) in self.lights.iter().enumerate() {
+            if l.lo_intensity[3] <= 0.0 {
+                continue;
+            }
+            let pos = l.position();
+            let col = l.color();
+            let far = l.far();
+            let mut best: Option<(usize, f32)> = None;
+            for (ci, c) in clusters.iter().enumerate() {
+                if !c.hue.matches_light(col) {
+                    continue;
+                }
+                let is_hearth = c.is_hearth();
+                let max_far = if is_hearth { 32.0 } else { 24.0 };
+                if far > max_far {
+                    continue;
+                }
+                let search_r = 4.6;
+                let d = pos.distance(c.target_pos());
+                if d <= search_r && best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((ci, d));
+                }
+            }
+            if let Some((ci, d)) = best {
+                claimed[ci].push((li, d));
+            }
+        }
+
+        // 3. Snap matched lights onto their true volumetric flame centers,
+        //    deduplicating stacked front-offset hearth lights so fireplace
+        //    grates/cages cast clean, unwashed shadows.
+        let mut remove_mask = vec![false; self.lights.len()];
+        let mut synth_lights: Vec<GpuLight> = Vec::new();
+        let mut changed = false;
+
+        for (ci, c) in clusters.iter().enumerate() {
+            let target = c.target_pos();
+            let is_hearth = c.is_hearth();
+            let matches = &claimed[ci];
+            if !matches.is_empty() {
+                // Pick the highest-impact light for hearths, or closest/broadest for chandeliers.
+                let primary_idx = if is_hearth {
+                    matches
+                        .iter()
+                        .copied()
+                        .max_by(|&(ia, _), &(ib, _)| {
+                            let la = &self.lights[ia];
+                            let lb = &self.lights[ib];
+                            let sa = la.far() * la.brightness().sqrt() + if la.far() >= 6.0 { 10.0 } else { 0.0 };
+                            let sb = lb.far() * lb.brightness().sqrt() + if lb.far() >= 6.0 { 10.0 } else { 0.0 };
+                            sa.total_cmp(&sb)
+                        })
+                        .unwrap()
+                        .0
+                } else {
+                    matches
+                        .iter()
+                        .copied()
+                        .min_by(|&(ia, da), &(ib, db)| {
+                            let ka = da - if self.lights[ia].far() >= 6.0 { 0.8 } else { 0.0 };
+                            let kb = db - if self.lights[ib].far() >= 6.0 { 0.8 } else { 0.0 };
+                            ka.total_cmp(&kb)
+                        })
+                        .unwrap()
+                        .0
+                };
+
+                // Fold duplicate nearby lights belonging to the same fixture into the primary.
+                let mut combined_col = self.lights[primary_idx].color();
+                let mut combined_far = self.lights[primary_idx].far();
+                let mut combined_lo = Vec3::from_slice(&self.lights[primary_idx].lo_intensity[..3]);
+                let mut combined_hi = Vec3::from_slice(&self.lights[primary_idx].hi[..3]);
+                let dedup_r = if is_hearth { 3.8 } else { 1.4 };
+                for &(other_idx, dist) in matches {
+                    if other_idx == primary_idx {
+                        continue;
+                    }
+                    if dist <= dedup_r {
+                        let ol = self.lights[other_idx];
+                        combined_col = combined_col.max(ol.color());
+                        combined_far = combined_far.max(ol.far());
+                        combined_lo = combined_lo.min(Vec3::from_slice(&ol.lo_intensity[..3]));
+                        combined_hi = combined_hi.max(Vec3::from_slice(&ol.hi[..3]));
+                        remove_mask[other_idx] = true;
+                    }
+                }
+
+                let p = &mut self.lights[primary_idx];
+                if is_hearth {
+                    // Large fireplaces/hearths: pull light directly inside the fire,
+                    // tighten flat CPA `near` so shadow falloff looks physical, and
+                    // keep reach generous enough to cast grate shadows across the room.
+                    let min_far = if c.max_r >= 1.1 { 16.0 } else { 11.5 };
+                    combined_far = combined_far.max(min_far);
+                    let peak = combined_col.max_element();
+                    if c.max_r >= 1.1 && peak > 0.01 && peak < 2.35 {
+                        combined_col *= 2.35 / peak;
+                    } else if peak > 2.75 {
+                        combined_col *= 2.75 / peak;
+                    }
+                    p.position_near = [target.x, target.y, target.z, p.position_near[3].min(1.6)];
+                    p.color_far = [combined_col.x, combined_col.y, combined_col.z, combined_far];
+                    p.hi[3] = FLAME_MOTION_FIRE;
+                } else {
+                    // Chandeliers / candelabras / wall sconces: snap cleanly into the
+                    // candle cluster centroid and tighten overly flat `near` plateaus.
+                    p.position_near = [target.x, target.y, target.z, p.position_near[3].min(combined_far * 0.35)];
+                    p.color_far = [combined_col.x, combined_col.y, combined_col.z, combined_far];
+                    p.hi[3] = FLAME_MOTION_CANDLE;
+                }
+                let pad = Vec3::splat(if is_hearth { 2.5 } else { 1.5 });
+                let lo = combined_lo.min(target - pad);
+                let hi = combined_hi.max(target + pad);
+                p.lo_intensity[0] = lo.x;
+                p.lo_intensity[1] = lo.y;
+                p.lo_intensity[2] = lo.z;
+                p.hi[0] = hi.x;
+                p.hi[1] = hi.y;
+                p.hi[2] = hi.z;
+                changed = true;
+            } else if c.max_r >= 0.55 || c.max_hh >= 0.90 || c.count >= 2 {
+                // Unlit brazier/hearth/torch or multi-candle candelabra cluster with no
+                // matched CPA light within 4.6u: check if an active light already sits
+                // nearby (tag it with flame motion!), otherwise synthesize a live flame light.
+                let nearest_existing = self
+                    .lights
+                    .iter()
+                    .enumerate()
+                    .filter(|&(li, l)| {
+                        !remove_mask[li]
+                            && l.lo_intensity[3] > 0.0
+                            && c.hue.matches_light(l.color())
+                            && l.position().distance(target) <= 5.6
+                    })
+                    .min_by(|(_, a), (_, b)| {
+                        a.position().distance_squared(target).total_cmp(&b.position().distance_squared(target))
+                    })
+                    .map(|(li, _)| li);
+                if let Some(ei) = nearest_existing {
+                    let motion = if is_hearth || c.max_r >= 0.55 || c.max_hh >= 0.90 {
+                        FLAME_MOTION_FIRE
+                    } else {
+                        FLAME_MOTION_CANDLE
+                    };
+                    if self.lights[ei].hi[3] < 0.5 || (motion == FLAME_MOTION_FIRE && self.lights[ei].hi[3] > 1.5) {
+                        self.lights[ei].hi[3] = motion;
+                        changed = true;
+                    }
+                } else {
+                    let is_fire = is_hearth || c.max_r >= 0.55 || c.max_hh >= 0.90;
+                    let far = if is_fire {
+                        (8.5 + c.max_r * 4.5).clamp(9.5, 16.0)
+                    } else {
+                        (7.5 + (c.count as f32) * 0.8).clamp(8.0, 11.5)
+                    };
+                    // Find tightest enclosing non-virtual sector box (so light stays in its room).
+                    let mut best_box: Option<(f32, Vec3, Vec3)> = None;
+                    for s in sectors {
+                        if s.is_virtual {
+                            continue;
+                        }
+                        let lo = Vec3::from(s.border.0) - Vec3::ONE;
+                        let hi = Vec3::from(s.border.1) + Vec3::ONE;
+                        if lo.cmple(target).all() && target.cmple(hi).all() {
+                            let vol = (hi - lo).element_product();
+                            if best_box.is_none_or(|(bv, _, _)| vol < bv) {
+                                best_box = Some((vol, lo, hi));
+                            }
+                        }
+                    }
+                    let (s_lo, s_hi) = best_box
+                        .map(|(_, lo, hi)| (lo, hi))
+                        .unwrap_or_else(|| (target - Vec3::splat(far), target + Vec3::splat(far)));
+                    let base_rgb = c.hue.synth_color();
+                    let rgb = if is_fire { base_rgb } else { [base_rgb[0] * 0.78, base_rgb[1] * 0.76, base_rgb[2] * 0.72] };
+                    synth_lights.push(GpuLight {
+                        position_near: [target.x, target.y, target.z, if is_fire { 0.8 } else { 0.55 }],
+                        color_far: [rgb[0], rgb[1], rgb[2], far],
+                        lo_intensity: [s_lo.x, s_lo.y, s_lo.z, 1.0],
+                        hi: [s_hi.x, s_hi.y, s_hi.z, if is_fire { FLAME_MOTION_FIRE } else { FLAME_MOTION_CANDLE }],
+                    });
+                    changed = true;
+                }
+            }
+        }
+
+        // 3b. Tame unclaimed front-of-hearth fake bounce fill lights (e.g. `Swamp_50`
+        //     `light[2]` floating 7.4u in front of the dining fireplace at `col=(3,3,1.5)`):
+        //     in 2003 (with no shadows) Ubisoft dropped floating warm fill spheres in
+        //     front of fireplaces, which shine *backward* onto the grate and wash out
+        //     the hearth's cast shadows. Keeping them as gentle warm room bounce
+        //     lets the true behind-the-grate firelight cast crisp grate shadows!
+        let mut any_claimed = vec![false; self.lights.len()];
+        for list in &claimed {
+            for &(li, _) in list {
+                any_claimed[li] = true;
+            }
+        }
+        for c in &clusters {
+            if c.max_r < 1.1 {
+                continue;
+            }
+            let target = c.target_pos();
+            for (li, l) in self.lights.iter_mut().enumerate() {
+                if remove_mask[li] || any_claimed[li] || l.lo_intensity[3] <= 0.0 {
+                    continue;
+                }
+                let lp = l.position();
+                let d = lp.distance(target);
+                let dz = (lp.z - target.z).abs();
+                if d > 3.6 && d <= 8.5 && dz <= 2.4 && d < l.far() && c.hue.matches_light(l.color()) {
+                    // Check light's sector box actually overlaps the hearth.
+                    let lo = Vec3::from_slice(&l.lo_intensity[..3]);
+                    let hi = Vec3::from_slice(&l.hi[..3]);
+                    if lo.cmple(target).all() && target.cmple(hi).all() {
+                        let mut col = l.color() * 0.25;
+                        let peak = col.max_element();
+                        if peak > 0.55 {
+                            col *= 0.55 / peak;
+                        }
+                        l.color_far[0] = col.x;
+                        l.color_far[1] = col.y;
+                        l.color_far[2] = col.z;
+                        l.position_near[3] = l.position_near[3].min(1.5);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if !changed {
+            return;
+        }
+        let mut kept: Vec<GpuLight> = self
+            .lights
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &l)| (!remove_mask[i]).then_some(l))
+            .collect();
+        kept.extend(synth_lights);
+        kept.sort_by(|a, b| b.brightness().total_cmp(&a.brightness()));
+        let too_far = self.stats.too_far;
+        let (grid, mut stats) = build_grid(&kept);
+        stats.lights = kept.len();
+        stats.too_far = too_far;
+        self.lights = kept;
+        self.grid = grid;
+        self.stats = stats;
+    }
+
     /// Chooses which lights cast shadows from the eye's place. `current` holds
     /// the light in each slot now; a light that still qualifies keeps its slot
     /// (a shadow map is expensive to make), and the others go to free slots.
+    #[cfg(test)]
     pub fn choose_shadowed(&self, eye: Vec3, current: &[Option<u32>]) -> Vec<Option<u32>> {
+        self.choose_shadowed_with_frustum(eye, None, current)
+    }
+
+    /// Frustum- and impact-aware shadow slot selector: prioritizes large, bright
+    /// room lights intersecting the camera frustum over tiny behind-the-wall lamps
+    /// and applies strong stickiness hysteresis so room shadows stay rock-solid.
+    pub fn choose_shadowed_with_frustum(
+        &self,
+        eye: Vec3,
+        frustum: Option<&super::camera::Frustum>,
+        current: &[Option<u32>],
+    ) -> Vec<Option<u32>> {
         let slots = current.len();
         let mut ranked: Vec<(f32, u32)> = Vec::new();
         for (i, l) in self.lights.iter().enumerate() {
@@ -197,11 +649,20 @@ impl LevelLights {
             if l.lo_intensity[3] <= 0.0 || l.brightness() < 0.15 || dist > l.far() + SHADOW_REACH {
                 continue;
             }
-            // the light whose volume the eye is nearest to comes first; strong ones before weak
-            let mut key = (dist - l.far() * 0.5).max(0.0) / l.brightness().clamp(0.3, 2.0).sqrt();
-            // a light that has a shadow keeps it unless another clearly beats it
+            // Balance distance to the light's lit volume against total room impact
+            // (`brightness * reach`) so major chandeliers (`far=25..30`) beat tiny `far=5` bulbs.
+            let reach_weight = (l.far() / 10.0).clamp(0.55, 2.60);
+            let impact = (l.brightness().clamp(0.25, 2.8) * reach_weight).sqrt();
+            let mut key = (dist - l.far() * 0.65).max(0.0) / impact;
+            if let Some(f) = frustum {
+                if f.intersects_sphere(l.position(), l.far()) {
+                    key *= 0.62;
+                }
+            }
+            // Strong hysteresis: an already-shadowed light keeps its slot unless
+            // another light clearly dominates, eliminating shadow-slot thrashing.
             if current.contains(&Some(i as u32)) {
-                key *= 0.6;
+                key *= 0.45;
             }
             ranked.push((key, i as u32));
         }
@@ -490,6 +951,20 @@ mod tests {
     }
 
     #[test]
+    fn high_impact_frustum_room_light_beats_tiny_behind_camera_bulb() {
+        let l = lights(vec![
+            // Tiny bulb 12u behind the camera (`-Y`)
+            light(Vec3::new(0.0, -12.0, 0.0), 1.0, 1.0, 5.0),
+            // Massive room chandelier 24u ahead in front of the camera (`+Y`)
+            light(Vec3::new(0.0, 24.0, 4.0), 4.5, 4.0, 30.0),
+        ]);
+        let cam = super::super::camera::FlyCamera::new(Vec3::ZERO, std::f32::consts::FRAC_PI_2, 0.0);
+        let frustum = super::super::camera::Frustum::from_view_proj(cam.view_proj(16.0 / 9.0));
+        let slots = l.choose_shadowed_with_frustum(Vec3::ZERO, Some(&frustum), &[None]);
+        assert_eq!(slots, vec![Some(1)], "in-frustum high-impact chandelier must win over tiny behind-camera bulb");
+    }
+
+    #[test]
     fn every_direction_lands_in_its_face() {
         let p = Vec3::new(5.0, -3.0, 2.0);
         let faces = face_matrices(p, 20.0);
@@ -537,11 +1012,12 @@ mod tests {
             std::mem::size_of::<SlotsUniform>(),
             MAX_SLOTS * 16 + MAX_SLOTS * 6 * 64 + MAX_DYNAMIC_LIGHTS * 32
         );
-        // the shader has the same numbers written out
-        let shader = include_str!("level.wgsl");
-        assert!(shader.contains(&format!("array<vec4<f32>, {MAX_SLOTS}>")) && shader.contains(&format!("array<mat4x4<f32>, {}>", MAX_SLOTS * 6)));
-        assert!(shader.contains(&format!("dyn_pos_radius: array<vec4<f32>, {MAX_DYNAMIC_LIGHTS}>")));
-        assert!(shader.contains(&format!("{MAP_SIZE}.0")) && shader.contains(&format!("{NEAR}")));
+        // both shaders have the same numbers written out
+        for shader in [include_str!("level.wgsl"), include_str!("water.wgsl")] {
+            assert!(shader.contains(&format!("array<vec4<f32>, {MAX_SLOTS}>")) && shader.contains(&format!("array<mat4x4<f32>, {}>", MAX_SLOTS * 6)));
+            assert!(shader.contains(&format!("dyn_pos_radius: array<vec4<f32>, {MAX_DYNAMIC_LIGHTS}>")));
+            assert!(shader.contains(&format!("{MAP_SIZE}.0")) && shader.contains(&format!("{NEAR}")));
+        }
     }
 
     /// Every level's lights make a grid within the limits (skipped without an install).
@@ -569,6 +1045,64 @@ mod tests {
             worst.cells = worst.cells.max(s.cells);
         }
         eprintln!("most cells {}, most entries {}", worst.cells, worst.entries);
+    }
+
+    #[test]
+    fn align_to_flames_snaps_hearth_dedups_front_lights_and_synthesizes_unlit_brazier() {
+        let flames = vec![
+            // 3-flame fireplace cluster at (20, 8.5, -16.5) behind an iron grate at x=18.7
+            super::super::flame::FlameInstance {
+                center: Vec3::new(20.1, 8.9, -16.5),
+                radius: 1.45,
+                half_height: 1.80,
+                palette: 0,
+                seed: 1.0,
+                sector: None,
+                node: None,
+            },
+            super::super::flame::FlameInstance {
+                center: Vec3::new(19.6, 8.3, -16.5),
+                radius: 1.45,
+                half_height: 1.80,
+                palette: 0,
+                seed: 2.0,
+                sector: None,
+                node: None,
+            },
+            super::super::flame::FlameInstance {
+                center: Vec3::new(20.5, 8.3, -16.5),
+                radius: 1.45,
+                half_height: 1.80,
+                palette: 0,
+                seed: 3.0,
+                sector: None,
+                node: None,
+            },
+            // Separate unlit cyan brazier far away at (80, 0, 0)
+            super::super::flame::FlameInstance {
+                center: Vec3::new(80.0, 0.0, 0.0),
+                radius: 1.10,
+                half_height: 1.50,
+                palette: 7,
+                seed: 4.0,
+                sector: None,
+                node: None,
+            },
+        ];
+        // Two offset front-of-grate lights sitting in front of x=18.7 (would wash out grate shadows!)
+        let mut ll = lights(vec![
+            light(Vec3::new(17.9, 8.4, -14.2), 1.3, 9.0, 13.8),
+            light(Vec3::new(18.1, 8.6, -16.2), 1.9, 0.5, 5.0),
+        ]);
+        ll.align_to_flames(&flames, &[]);
+        // Duplicate front lights collapsed into 1 centered inside the hearth + 1 synthesized cyan brazier = 2 lights.
+        assert_eq!(ll.lights.len(), 2, "expected 1 merged hearth light + 1 synthesized brazier light");
+        let hearth = ll.lights.iter().find(|l| l.position().x < 40.0).expect("hearth light");
+        assert!(hearth.position().x > 19.8, "hearth light must sit behind grate inside fire (x={})", hearth.position().x);
+        assert!(hearth.position_near[3] <= 1.61, "hearth near plateau must be tightened (near={})", hearth.position_near[3]);
+        assert!(hearth.far() >= 15.9, "hearth reach must cover room (far={})", hearth.far());
+        let brazier = ll.lights.iter().find(|l| l.position().x > 60.0).expect("synthesized brazier light");
+        assert!(brazier.color().z > brazier.color().x, "cyan brazier must synthesize cyan light");
     }
 
     #[test]

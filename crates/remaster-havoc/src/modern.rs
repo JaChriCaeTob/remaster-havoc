@@ -162,6 +162,22 @@ pub struct GoldLook {
     pub specular: f32,
 }
 
+/// Static opaque cast-bronze / burnished-brass / gold metallic PBR surface
+/// rendered inside `level.wgsl` so architectural statues (e.g. Count Razoff's
+/// mansion statues) keep full camera collision, real point-light shadows, RT-GI,
+/// and RT Reflections while gleaming as reflective brushed metal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MetalLook {
+    /// Base metallic conductor tint F0 (gamma RGB, e.g. warm brass/bronze `#e0ab4e`).
+    pub color: [f32; 3],
+    /// Surface mirror polish (`0..1`; higher = tighter reflections & sharper highlights).
+    pub polish: f32,
+    /// Crevice patina darkening/roughening amount (`0..1`).
+    pub patina: f32,
+    /// Specular highlight intensity multiplier.
+    pub specular: f32,
+}
+
 /// Procedural translucent cave cobwebs replacing legacy broken multiply banners
 /// (e.g. `knagrott/kna_spider_mul_effect.gf` in Desert of the Knaaren).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -283,6 +299,7 @@ pub enum ModernLook {
     Shockwave(ShockwaveLook),
     RuneShield(RuneShieldLook),
     Gold(GoldLook),
+    Metal(MetalLook),
     Cobweb(CobwebLook),
     Surface(SurfaceLook),
     LiquidGlass(LiquidGlassLook),
@@ -326,6 +343,7 @@ struct Entry {
     iridescence: Option<f32>,
     arcane: Option<bool>,
     polish: Option<f32>,
+    patina: Option<f32>,
     density: Option<f32>,
     pom: Option<f32>,
     sss: Option<f32>,
@@ -437,6 +455,12 @@ impl ModernMaterials {
                 "gold" => ModernLook::Gold(GoldLook {
                     color: e.color.as_deref().and_then(parse_color).unwrap_or([1.0, 0.82, 0.28]),
                     polish: e.polish.unwrap_or(0.88).clamp(0.0, 1.0),
+                    specular: e.specular.unwrap_or(1.65).clamp(0.0, 4.0),
+                }),
+                "metal" => ModernLook::Metal(MetalLook {
+                    color: e.color.as_deref().and_then(parse_color).unwrap_or([0.88, 0.67, 0.30]),
+                    polish: e.polish.unwrap_or(0.82).clamp(0.0, 1.0),
+                    patina: e.patina.unwrap_or(0.38).clamp(0.0, 1.0),
                     specular: e.specular.unwrap_or(1.65).clamp(0.0, 4.0),
                 }),
                 "cobweb" => ModernLook::Cobweb(CobwebLook {

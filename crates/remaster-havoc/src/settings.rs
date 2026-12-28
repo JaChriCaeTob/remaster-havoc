@@ -714,7 +714,7 @@ impl LightShadows {
     pub fn slots(self) -> usize {
         match self {
             LightShadows::Off => 0,
-            LightShadows::Few => 3,
+            LightShadows::Few => 6,
             LightShadows::Many => crate::render::lights::MAX_SLOTS,
         }
     }

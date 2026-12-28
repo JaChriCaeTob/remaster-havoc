@@ -180,8 +180,13 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     return out;
 }
 
+struct FurFragOut {
+    @location(0) color: vec4<f32>,
+    @location(1) mat: vec4<f32>,
+};
+
 @fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOut) -> FurFragOut {
     let h = in.fur_info.x;
     let dist_eye = in.fur_info.y;
     let dist_fade = 1.0 - smoothstep(46.0, 72.0, dist_eye);
@@ -266,5 +271,5 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var rgb = base_col * sector_lit * diffuse_lit + fuzzy_rim * sector_lit + sheen;
     let fog = fog_amount(in.world, dist_eye);
     rgb = mix(rgb, camera.fog_color.rgb, fog);
-    return vec4<f32>(rgb, alpha);
+    return FurFragOut(vec4<f32>(rgb, alpha), vec4<f32>(0.0, 0.0, 0.96, alpha));
 }

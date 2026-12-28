@@ -244,13 +244,13 @@ fn eval_suit_pixel(
         // Detect warm peachy skin vs colored suit hair-root/bandana triangle in top-right!
         let is_skin = smoothstep(0.06, 0.18, r - b) * smoothstep(-0.08, 0.06, r - g * 0.85);
         if is_skin > 0.5 {
-            // Smooth velvety skin with delicate micro-pores, zero smudges
-            let pore = (value_noise(u * 260.0, v * 260.0) - 0.5) * 0.04;
-            return (0.5 + pore, 0.0, 0.50, [1.0, 1.0, 1.0], [0.0; 3]);
+            // Smooth velvety matte skin with delicate micro-pores, zero sweaty plastic shine
+            let pore = (value_noise(u * 260.0, v * 260.0) - 0.5) * 0.024;
+            return (0.5 + pore, 0.0, 0.83, [1.0, 1.0, 1.0], [0.0; 3]);
         } else {
-            // Suit hair/bandana edge in top-right corner of face quad: silky hair / woven trim
-            let strand = (v * 95.0 + value_noise(u * 40.0, v * 12.0) * 1.5).sin() * 0.14;
-            return (0.5 + strand, 0.02, 0.36, [1.0 + strand * 0.08; 3], [0.0; 3]);
+            // Suit hair/bandana edge in top-right corner of face quad: soft silky-matte hair / trim
+            let strand = (v * 95.0 + value_noise(u * 40.0, v * 12.0) * 1.5).sin() * 0.10;
+            return (0.5 + strand, 0.0, 0.67, [1.0 + strand * 0.06; 3], [0.0; 3]);
         }
     }
 
@@ -258,9 +258,9 @@ fn eval_suit_pixel(
     if (0.4883..0.6133).contains(&u) && v < 0.5000 {
         let s1 = (u * 380.0 + value_noise(u * 30.0, v * 8.0) * 3.2).sin();
         let s2 = (u * 760.0 + value_noise(u * 55.0, v * 14.0) * 2.0).sin();
-        let h = 0.5 + s1 * 0.18 + s2 * 0.09;
-        let sheen = 1.0 + s1 * 0.05;
-        return (h, 0.0, 0.31, [sheen; 3], [0.0; 3]);
+        let h = 0.5 + s1 * 0.12 + s2 * 0.06;
+        let sheen = 1.0 + s1 * 0.04;
+        return (h, 0.0, 0.67, [sheen; 3], [0.0; 3]);
     }
 
     // 3. Glossy black pupils (`u in [0.3672..0.4883], v in [0.3750..0.5000]`) & eyeballs (`u < 0.25, v in [0.50..0.75]`)
@@ -287,8 +287,8 @@ fn eval_suit_pixel(
 
     // 6. Small skin/trim strip (`u in [0.375..0.4727], v in [0.50..0.75]`)
     if (0.3750..0.4727).contains(&u) && v >= 0.5000 && v < 0.7500 {
-        let grain = (fbm2(u * 140.0, v * 140.0) - 0.5) * 0.12;
-        return (0.5 + grain, 0.0, 0.52, [1.0; 3], [0.0; 3]);
+        let grain = (fbm2(u * 140.0, v * 140.0) - 0.5) * 0.06;
+        return (0.5 + grain, 0.0, 0.83, [1.0; 3], [0.0; 3]);
     }
 
     // 7. Bespoke Rubber Sneaker Sole Tread (`u in [0.4727..0.6133], v in [0.50..0.75]`)

@@ -661,6 +661,202 @@ impl CharacterSceneData {
         }
 
         let mut material_slots: HashMap<Option<Ptr>, usize> = HashMap::new();
+        // Pre-pass 1: register all character materials so raw `.gf` textures are decoded up front.
+        for mesh in characters.meshes.values() {
+            for part in &mesh.parts {
+                let material = part.material.and_then(|p| characters.materials.get(&p));
+                material_slots
+                    .entry(part.material)
+                    .or_insert_with(|| scene.add_material(level, material, Some(mesh), modern, resolve));
+            }
+        }
+        // Pre-pass 2: synthesize all uncached Hero PBR, Redesigned Suit, and Character PBR
+        // 512px/1024px maps in parallel across CPU cores so entering new areas and loading
+        // quicksaves never stall on single-threaded procedural texture generation!
+        {
+            enum PbrWarmJob {
+                SuitPair {
+                    path: String,
+                    rgba: Vec<u8>,
+                    w: usize,
+                    h: usize,
+                },
+                HeroAlbedo {
+                    path: String,
+                    out_size: u32,
+                    rgba: Vec<u8>,
+                    w: usize,
+                    h: usize,
+                },
+                HeroPbr {
+                    spec: super::hero_pbr::HeroPbrSpec,
+                    src: Option<(Vec<u8>, usize, usize)>,
+                },
+                CharPbr {
+                    spec: super::char_pbr::CharPbrSpec,
+                    path: String,
+                    rgba: Vec<u8>,
+                    w: usize,
+                    h: usize,
+                    force_opaque: bool,
+                },
+            }
+            let mut seen_suits: HashSet<String> = HashSet::new();
+            let mut seen_hero_alb: HashSet<(String, u32)> = HashSet::new();
+            let mut seen_hero_pbr: HashSet<(&'static str, usize)> = HashSet::new();
+            let mut seen_char_pbr: HashSet<(&'static str, String, bool)> = HashSet::new();
+            let mut jobs: Vec<PbrWarmJob> = Vec::new();
+
+            let is_suit_tex = |p: &str| {
+                super::suit_costumes::SuitKind::from_texture_path(p).is_some()
+                    || p == "charact/rayhands_forcefist.gf"
+                    || p == "charact/rayhands_tornado.gf"
+            };
+            let tex_rgba = |scene: &LevelSceneData, slot: usize| -> Option<(String, Vec<u8>, usize, usize)> {
+                let t = scene.textures.get(slot)?;
+                if t.data.format == egui_wgpu::wgpu::TextureFormat::Rgba8Unorm && t.data.width >= 16 && t.data.height >= 16 {
+                    t.data
+                        .mips
+                        .first()
+                        .map(|m| (t.path.clone(), m.clone(), t.data.width as usize, t.data.height as usize))
+                } else {
+                    None
+                }
+            };
+
+            for &mat_idx in material_slots.values() {
+                let Some(mat) = scene.materials.get(mat_idx) else { continue };
+                let tex0_slot = mat.layers.first().map(|l| l.texture);
+                let tex0_path = tex0_slot
+                    .and_then(|s| scene.textures.get(s))
+                    .map(|t| t.path.as_str())
+                    .unwrap_or("");
+                if let Some(spec) = super::hero_pbr::hero_pbr_spec_for_texture(tex0_path) {
+                    let alb_size = if spec.flat_pbr.is_some() { 512 } else { super::hero_pbr::HERO_PBR_SIZE };
+                    if let Some(s0) = tex0_slot {
+                        if let Some((path, rgba, w, h)) = tex_rgba(scene, s0) {
+                            if is_suit_tex(&path) {
+                                if seen_suits.insert(path.clone()) {
+                                    jobs.push(PbrWarmJob::SuitPair { path, rgba, w, h });
+                                }
+                            } else {
+                                if seen_hero_alb.insert((path.clone(), alb_size)) {
+                                    jobs.push(PbrWarmJob::HeroAlbedo { path, out_size: alb_size, rgba: rgba.clone(), w, h });
+                                }
+                                if seen_hero_pbr.insert((spec.pbr_tex_path, s0)) {
+                                    jobs.push(PbrWarmJob::HeroPbr { spec, src: Some((rgba, w, h)) });
+                                }
+                            }
+                        }
+                    }
+                    for &sk in &mat.skin_textures {
+                        if let Some((path, rgba, w, h)) = tex_rgba(scene, sk) {
+                            if is_suit_tex(&path) {
+                                if seen_suits.insert(path.clone()) {
+                                    jobs.push(PbrWarmJob::SuitPair { path, rgba, w, h });
+                                }
+                            } else if seen_hero_alb.insert((path.clone(), alb_size)) {
+                                jobs.push(PbrWarmJob::HeroAlbedo { path, out_size: alb_size, rgba, w, h });
+                            }
+                        }
+                    }
+                    for &(an, _) in &mat.animation {
+                        if let Some((path, rgba, w, h)) = tex_rgba(scene, an) {
+                            if seen_hero_alb.insert((path.clone(), alb_size)) {
+                                jobs.push(PbrWarmJob::HeroAlbedo { path, out_size: alb_size, rgba, w, h });
+                            }
+                        }
+                    }
+                } else if let Some((target_layer, is_chrome_overlay, target_tex)) =
+                    super::char_pbr::char_pbr_target_layer(mat, &scene.textures)
+                {
+                    if let Some(spec) = super::char_pbr::char_pbr_spec_for_texture(target_tex) {
+                        let t_slot = mat.layers[target_layer].texture;
+                        if let Some((path, rgba, w, h)) = tex_rgba(scene, t_slot) {
+                            if seen_char_pbr.insert((spec.key, path.clone(), is_chrome_overlay)) {
+                                jobs.push(PbrWarmJob::CharPbr { spec, path, rgba, w, h, force_opaque: is_chrome_overlay });
+                            }
+                        }
+                        for &sk in &mat.skin_textures {
+                            if let Some((path, rgba, w, h)) = tex_rgba(scene, sk) {
+                                let sk_spec = super::char_pbr::char_pbr_spec_for_texture(&path).unwrap_or(spec);
+                                if seen_char_pbr.insert((sk_spec.key, path.clone(), is_chrome_overlay)) {
+                                    jobs.push(PbrWarmJob::CharPbr { spec: sk_spec, path, rgba, w, h, force_opaque: is_chrome_overlay });
+                                }
+                            }
+                        }
+                        for &(an, _) in &mat.animation {
+                            if let Some((path, rgba, w, h)) = tex_rgba(scene, an) {
+                                let an_spec = super::char_pbr::char_pbr_spec_for_texture(&path).unwrap_or(spec);
+                                if seen_char_pbr.insert((an_spec.key, path.clone(), is_chrome_overlay)) {
+                                    jobs.push(PbrWarmJob::CharPbr { spec: an_spec, path, rgba, w, h, force_opaque: is_chrome_overlay });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if jobs.len() > 1 {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(jobs.len())
+                    .max(1);
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let jobs_ref = &jobs;
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        s.spawn(|| loop {
+                            let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= jobs_ref.len() {
+                                break;
+                            }
+                            match &jobs_ref[i] {
+                                PbrWarmJob::SuitPair { path, rgba, w, h } => {
+                                    let _ = super::suit_costumes::cached_redesigned_suit_pair(path, rgba, *w, *h);
+                                }
+                                PbrWarmJob::HeroAlbedo { path, out_size, rgba, w, h } => {
+                                    super::hero_pbr::warm_hero_albedo(path, *out_size, rgba, *w, *h);
+                                }
+                                PbrWarmJob::HeroPbr { spec, src } => {
+                                    let src_ref = src.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h));
+                                    let _ = super::hero_pbr::cached_blended_hero_pbr(spec, src_ref);
+                                }
+                                PbrWarmJob::CharPbr { spec, path, rgba, w, h, force_opaque } => {
+                                    super::char_pbr::warm_char_pbr_pair(spec, path, rgba, *w, *h, *force_opaque);
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        }
+
+        struct OwnedSubdivPart {
+            material: usize,
+            diffuse: [f32; 4],
+            ambient: [f32; 4],
+            unlit_additive: bool,
+            corners: Vec<(u16, [f32; 2], [f32; 2])>,
+            smoothable: bool,
+            is_liquid_glass: bool,
+            is_rune_shield: bool,
+            profile: super::hero_subdiv::SubdivProfile,
+            use_uv1_as_uv0: bool,
+        }
+        struct SubdivJob {
+            at: Ptr,
+            verts: Vec<Vec3>,
+            weights: Vec<Vec<(u8, f32)>>,
+            parts: Vec<OwnedSubdivPart>,
+            mat_overrides: Vec<usize>,
+            part_is_upgraded: Vec<bool>,
+            detail_scale_fn: Option<fn(Vec3) -> f32>,
+            loop_iters: u8,
+            powerup_attach: Option<&'static str>,
+        }
+        let mut subdiv_jobs: Vec<SubdivJob> = Vec::new();
         let mut meshes = HashMap::new();
         for (at, mesh) in &characters.meshes {
             let is_rayman_mesh = rayman_meshes.contains(at);
@@ -1248,15 +1444,15 @@ impl CharacterSceneData {
                         })
                         .collect();
 
-                    let inputs: Vec<super::hero_subdiv::HeroSubdivPartInput<'_>> = parts
+                    let owned_parts: Vec<OwnedSubdivPart> = parts
                         .iter()
                         .enumerate()
-                        .map(|(pi, p)| super::hero_subdiv::HeroSubdivPartInput {
+                        .map(|(pi, p)| OwnedSubdivPart {
                             material: p.material,
                             diffuse: p.diffuse,
                             ambient: p.ambient,
                             unlit_additive: p.unlit_additive,
-                            corners: filtered_corners[pi].as_deref().unwrap_or(&p.corners),
+                            corners: filtered_corners[pi].clone().unwrap_or_else(|| p.corners.clone()),
                             smoothable: part_smoothable[pi],
                             is_liquid_glass: p.is_liquid_glass,
                             is_rune_shield: p.is_rune_shield,
@@ -1264,13 +1460,13 @@ impl CharacterSceneData {
                             use_uv1_as_uv0: part_use_uv1[pi],
                         })
                         .collect();
-                    let base_smooth_tris: usize = inputs
+                    let base_smooth_tris: usize = owned_parts
                         .iter()
                         .enumerate()
                         .filter(|&(i, p)| p.smoothable && part_is_upgraded[i])
                         .map(|(_, p)| p.corners.len() / 3)
                         .sum();
-                    let any_hard_surface = inputs
+                    let any_hard_surface = owned_parts
                         .iter()
                         .enumerate()
                         .any(|(i, p)| p.smoothable && part_is_upgraded[i] && p.profile == super::hero_subdiv::SubdivProfile::HardSurface);
@@ -1288,41 +1484,18 @@ impl CharacterSceneData {
                     } else {
                         1
                     };
-                    super::hero_subdiv::subdivide_hero_mesh_iters(
-                        &verts,
-                        &weights,
-                        &inputs,
-                        &mat_overrides,
-                        &part_is_upgraded,
+                    subdiv_jobs.push(SubdivJob {
+                        at: *at,
+                        verts: verts.clone(),
+                        weights: weights.clone(),
+                        parts: owned_parts,
+                        mat_overrides,
+                        part_is_upgraded,
                         detail_scale_fn,
                         loop_iters,
-                    )
-                    .map(|mut inner| {
-                        if loop_iters >= 2 {
-                            inner.can_tessellate = false;
-                        }
-                        let rf_parts: Vec<MeshPart> = std::mem::take(&mut inner.parts)
-                            .into_iter()
-                            .map(|sp| MeshPart {
-                                material: sp.material,
-                                modern_material: None,
-                                diffuse: sp.diffuse,
-                                ambient: sp.ambient,
-                                unlit_additive: sp.unlit_additive,
-                                corners: sp.corners,
-                                smoothable: sp.smoothable,
-                                is_liquid_glass: sp.is_liquid_glass,
-                                is_rune_shield: sp.is_rune_shield,
-                            })
-                            .collect();
-                        let mut rf = RefinedCharacterMesh { inner, parts: rf_parts };
-                        match powerup_attach {
-                            Some("throttle_helmet") => super::powerup_gear::append_throttle_helmet_to_refined(&mut rf, scene),
-                            Some("lockjaw_worn") => super::powerup_gear::append_lockjaw_worn_to_refined(&mut rf, scene),
-                            _ => {}
-                        }
-                        rf
-                    })
+                        powerup_attach,
+                    });
+                    None
                 } else {
                     None
                 }
@@ -1353,6 +1526,88 @@ impl CharacterSceneData {
                     content_hash,
                 },
             );
+        }
+        // Execute Loop subdivision across all upgraded character meshes in parallel across CPU cores!
+        if !subdiv_jobs.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(subdiv_jobs.len())
+                .max(1);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let jobs_ref = &subdiv_jobs;
+            let built: Vec<(Ptr, RefinedCharacterMesh, Option<&'static str>)> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        s.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= jobs_ref.len() {
+                                    break;
+                                }
+                                let job = &jobs_ref[i];
+                                let inputs: Vec<super::hero_subdiv::HeroSubdivPartInput<'_>> = job
+                                    .parts
+                                    .iter()
+                                    .map(|p| super::hero_subdiv::HeroSubdivPartInput {
+                                        material: p.material,
+                                        diffuse: p.diffuse,
+                                        ambient: p.ambient,
+                                        unlit_additive: p.unlit_additive,
+                                        corners: &p.corners,
+                                        smoothable: p.smoothable,
+                                        is_liquid_glass: p.is_liquid_glass,
+                                        is_rune_shield: p.is_rune_shield,
+                                        profile: p.profile,
+                                        use_uv1_as_uv0: p.use_uv1_as_uv0,
+                                    })
+                                    .collect();
+                                if let Some(mut inner) = super::hero_subdiv::subdivide_hero_mesh_iters(
+                                    &job.verts,
+                                    &job.weights,
+                                    &inputs,
+                                    &job.mat_overrides,
+                                    &job.part_is_upgraded,
+                                    job.detail_scale_fn,
+                                    job.loop_iters,
+                                ) {
+                                    if job.loop_iters >= 2 {
+                                        inner.can_tessellate = false;
+                                    }
+                                    let rf_parts: Vec<MeshPart> = std::mem::take(&mut inner.parts)
+                                        .into_iter()
+                                        .map(|sp| MeshPart {
+                                            material: sp.material,
+                                            modern_material: None,
+                                            diffuse: sp.diffuse,
+                                            ambient: sp.ambient,
+                                            unlit_additive: sp.unlit_additive,
+                                            corners: sp.corners,
+                                            smoothable: sp.smoothable,
+                                            is_liquid_glass: sp.is_liquid_glass,
+                                            is_rune_shield: sp.is_rune_shield,
+                                        })
+                                        .collect();
+                                    local.push((job.at, RefinedCharacterMesh { inner, parts: rf_parts }, job.powerup_attach));
+                                }
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+            });
+            for (at, mut rf, powerup_attach) in built {
+                match powerup_attach {
+                    Some("throttle_helmet") => super::powerup_gear::append_throttle_helmet_to_refined(&mut rf, scene),
+                    Some("lockjaw_worn") => super::powerup_gear::append_lockjaw_worn_to_refined(&mut rf, scene),
+                    _ => {}
+                }
+                if let Some(m) = meshes.get_mut(&at) {
+                    m.refined = Some(rf);
+                }
+            }
         }
         let characters_list: Vec<_> = characters
             .characters

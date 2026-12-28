@@ -2208,7 +2208,7 @@ impl Menu {
                                 ui,
                                 row_w,
                                 "FPS limit",
-                                "Frame-rate cap when VSync is off (Main Menu caps at 120).",
+                                "Frame-rate cap when VSync is off (menu caps at 120).",
                                 f,
                                 |ui| {
                                     segmented(ui, &mut settings.display.fps_cap, &fps_opts);

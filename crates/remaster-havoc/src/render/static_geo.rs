@@ -523,6 +523,7 @@ struct TriPatch<'a> {
     disp: DispSpec,
     heightmap: Option<&'a HeightMap>,
     wrap0: Wrap,
+    is_metal: bool,
 }
 
 impl<'a> TriPatch<'a> {
@@ -541,6 +542,7 @@ impl<'a> TriPatch<'a> {
         disp: DispSpec,
         heightmap: Option<&'a HeightMap>,
         wrap0: Wrap,
+        is_metal: bool,
     ) -> Self {
         let p_orig = [Vec3::from(v[0].position), Vec3::from(v[1].position), Vec3::from(v[2].position)];
         let (b210, b120) = if g[0] < g[1] { (e01.b_lo_hi, e01.b_hi_lo) } else { (e01.b_hi_lo, e01.b_lo_hi) };
@@ -575,6 +577,7 @@ impl<'a> TriPatch<'a> {
             disp,
             heightmap,
             wrap0,
+            is_metal,
         }
     }
 
@@ -630,6 +633,12 @@ impl<'a> TriPatch<'a> {
     /// interior normals to continuous chamfer normals right along architectural creases.
     #[inline]
     fn sample_normal(&self, u: f32, v: f32, w: f32) -> Vec3 {
+        // Polished metallic statues (`ModernLook::Metal`) always use pure crease-aware
+        // smooth normals (silky smooth across curved cast bronze, razor-flat on planes)
+        // without architectural corner chamfer tilting.
+        if self.is_metal {
+            return (self.sn[0] * u + self.sn[1] * v + self.sn[2] * w).normalize_or(self.sn[0]);
+        }
         // Exact corners keep canonical corner bevel normal (matches across shared diagonals).
         if w == 0.0 && v == 0.0 {
             return self.bevel_corner_n[0];
@@ -1060,6 +1069,11 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
     }
 
     // Pass 1: Global spatial welding, incident face list (CSR), and undirected edge topology.
+    let draw_is_metal: Vec<bool> = data
+        .draws
+        .iter()
+        .map(|d| data.materials.get(d.material).is_some_and(|m| m.metal().is_some()))
+        .collect();
     let est_verts: usize = eligible.iter().map(|&i| data.draws[i].vertices.len()).sum();
     struct DecalTri {
         lo: Vec3,
@@ -1342,7 +1356,9 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
     for (&(ga, gb), topo) in &edges {
         let len = (topo.p_hi - topo.p_lo).length();
         let is_boundary = topo.count != 2;
-        let is_crease = topo.count == 2 && topo.min_dot <= CREASE_COS && topo.min_dot >= -0.35;
+        let is_metal_edge = data.materials.get(topo.first_mat).is_some_and(|m| m.metal().is_some());
+        let crease_cos = if is_metal_edge { 0.20 } else { CREASE_COS };
+        let is_crease = topo.count == 2 && topo.min_dot <= crease_cos && topo.min_dot >= -0.35;
         let edge_mid = (topo.p_lo + topo.p_hi) * 0.5;
         let is_convex_crease = is_crease && (topo.first_opp - edge_mid).dot(topo.second_n) < -1e-4;
         let bevel_normal = if is_crease {
@@ -1358,27 +1374,41 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
             weld_disp_locked[gb as usize] = true;
         }
 
-        let p_lo = topo.p_lo + weld_bevel_shift[ga as usize];
-        let p_hi = topo.p_hi + weld_bevel_shift[gb as usize];
-        let can_curve = !is_boundary && !edge_decal_pinned && topo.min_dot > CREASE_COS && topo.min_dot < 0.9985 && (0.08..=45.0).contains(&len);
+        let p_lo = if is_metal_edge { topo.p_lo } else { topo.p_lo + weld_bevel_shift[ga as usize] };
+        let p_hi = if is_metal_edge { topo.p_hi } else { topo.p_hi + weld_bevel_shift[gb as usize] };
+        let can_curve = !is_boundary && !edge_decal_pinned && topo.min_dot > crease_cos && topo.min_dot < 0.9985 && (0.04..=45.0).contains(&len);
 
         let (k, b_lo_hi, b_hi_lo, curve_subdiv) = if can_curve {
             let na = weld_wn[ga as usize];
             let nb = weld_wn[gb as usize];
             let ca = weld_coh[ga as usize];
             let cb = weld_coh[gb as usize];
-            let k = smoothstep(0.62, 0.86, ca.min(cb))
-                * smoothstep(0.40, 0.72, na.dot(nb))
-                * smoothstep(CREASE_COS, 0.66, topo.min_dot)
-                * 0.85;
+            let k = if is_metal_edge {
+                smoothstep(0.36, 0.72, ca.min(cb))
+                    * smoothstep(0.30, 0.68, na.dot(nb))
+                    * smoothstep(crease_cos, 0.64, topo.min_dot)
+                    * 0.94
+            } else {
+                smoothstep(0.62, 0.86, ca.min(cb))
+                    * smoothstep(0.40, 0.72, na.dot(nb))
+                    * smoothstep(CREASE_COS, 0.66, topo.min_dot)
+                    * 0.85
+            };
             if k > 0.05 {
                 let b_lo_hi = proj_cp(p_lo, na, p_hi, k);
                 let b_hi_lo = proj_cp(p_hi, nb, p_lo, k);
                 let bez_mid = p_lo * 0.125 + b_lo_hi * 0.375 + b_hi_lo * 0.375 + p_hi * 0.125;
                 let chord_mid = (p_lo + p_hi) * 0.5;
                 let sagitta = (bez_mid - chord_mid).length();
-                if sagitta > 0.015 {
-                    let s = if sagitta > 0.075 || (sagitta > 0.032 && len > 2.2) { 3 } else { 2 };
+                let sag_min = if is_metal_edge { 0.003 } else { 0.015 };
+                if sagitta > sag_min {
+                    let s = if is_metal_edge {
+                        if sagitta > 0.018 || len > 0.6 { 3 } else { 2 }
+                    } else if sagitta > 0.075 || (sagitta > 0.032 && len > 2.2) {
+                        3
+                    } else {
+                        2
+                    };
                     (k, b_lo_hi, b_hi_lo, s)
                 } else {
                     (0.0, proj_cp(p_lo, na, p_hi, 0.0), proj_cp(p_hi, nb, p_lo, 0.0), 1)
@@ -1451,27 +1481,35 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
         let mut any_displaced = false;
 
         for (tri_verts, cached) in src.chunks_exact(3).zip(tris) {
+            let is_metal_draw = draw_is_metal[di];
             let v = [tri_verts[0], tri_verts[1], tri_verts[2]];
             let g = cached.g;
             let p_orig = [Vec3::from(v[0].position), Vec3::from(v[1].position), Vec3::from(v[2].position)];
-            let p_outer = std::array::from_fn(|k| p_orig[k] + weld_bevel_shift[g[k] as usize]);
+            let p_outer = if is_metal_draw {
+                p_orig
+            } else {
+                std::array::from_fn(|k| p_orig[k] + weld_bevel_shift[g[k] as usize])
+            };
 
             let e01 = lookup_edge(g[0], g[1], p_outer[0], p_outer[1]);
             let e12 = lookup_edge(g[1], g[2], p_outer[1], p_outer[2]);
             let e20 = lookup_edge(g[2], g[0], p_outer[2], p_outer[0]);
 
+            let shade_crease = if is_metal_draw { 0.20 } else { SHADING_CREASE_COS };
             let sn = std::array::from_fn(|k| {
                 let id = g[k] as usize;
                 let a = csr_offsets[id] as usize;
                 let b = csr_offsets[id + 1] as usize;
                 let mut acc = Vec3::ZERO;
                 for &inc in &csr_faces[a..b] {
-                    if inc.normalize_or_zero().dot(cached.fn_unit) > SHADING_CREASE_COS {
+                    if inc.normalize_or_zero().dot(cached.fn_unit) > shade_crease {
                         acc += inc;
                     }
                 }
                 if acc.length_squared() > 1e-12 {
                     acc.normalize()
+                } else if is_metal_draw {
+                    cached.fn_unit
                 } else {
                     let existing = Vec3::from(v[k].normal);
                     if existing.length_squared() > 0.25 { existing.normalize() } else { cached.fn_unit }
@@ -1482,23 +1520,29 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
 
             // Corner bevel normal: tilts toward the welded corner normal ONLY on closed
             // crease corners, staying consistent across shared interior diagonals.
-            let bevel_corner_n = std::array::from_fn(|k| {
-                let acc = &weld_acc[g[k] as usize];
-                if !acc.touches_boundary && acc.convex_creases > 0 {
-                    let w = if acc.concave_creases == 0 { 0.72 } else { 0.35 };
-                    (sn[k] * (1.0 - w) + wn[k] * w).normalize_or(sn[k])
-                } else if !acc.touches_boundary && acc.concave_creases > 0 {
-                    (sn[k] * 0.72 + wn[k] * 0.28).normalize_or(sn[k])
-                } else {
-                    sn[k]
-                }
-            });
+            // On polished metallic statues (`ModernLook::Metal`), keep flat faces razor-flat
+            // (`sn[k]`) so flat pedestals, plinths, and rifle facets reflect like true mirrors!
+            let bevel_corner_n = if is_metal_draw {
+                sn
+            } else {
+                std::array::from_fn(|k| {
+                    let acc = &weld_acc[g[k] as usize];
+                    if !acc.touches_boundary && acc.convex_creases > 0 {
+                        let w = if acc.concave_creases == 0 { 0.72 } else { 0.35 };
+                        (sn[k] * (1.0 - w) + wn[k] * w).normalize_or(sn[k])
+                    } else if !acc.touches_boundary && acc.concave_creases > 0 {
+                        (sn[k] * 0.72 + wn[k] * 0.28).normalize_or(sn[k])
+                    } else {
+                        sn[k]
+                    }
+                })
+            };
 
             let has_crease = e01.is_crease || e12.is_crease || e20.is_crease;
-            let has_corner_shift =
-                weld_bevel_shift[g[0] as usize].length_squared() > 0.0
+            let has_corner_shift = !is_metal_draw
+                && (weld_bevel_shift[g[0] as usize].length_squared() > 0.0
                     || weld_bevel_shift[g[1] as usize].length_squared() > 0.0
-                    || weld_bevel_shift[g[2] as usize].length_squared() > 0.0;
+                    || weld_bevel_shift[g[2] as usize].length_squared() > 0.0);
 
             if e01.subdiv == 1 && e12.subdiv == 1 && e20.subdiv == 1 {
                 // Stage 3: Emit a 7-triangle micro-bevel ring on architectural faces
@@ -1509,11 +1553,11 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
                     .max((p_orig[2] - p_orig[1]).length())
                     .max((p_orig[0] - p_orig[2]).length());
                 let min_alt = if max_edge > 1e-4 { area2 / max_edge } else { 0.0 };
-                let can_bevel_ring = !cached.decal_pinned && (has_crease || has_corner_shift) && min_alt >= 0.22;
+                let can_bevel_ring = !is_metal_draw && !cached.decal_pinned && (has_crease || has_corner_shift) && min_alt >= 0.22;
 
                 if can_bevel_ring {
                     any_changed = true;
-                    let patch = TriPatch::new(v, p_outer, g, sn, wn, bevel_corner_n, v_locked, e01, e12, e20, DispSpec::NONE, None, wrap0);
+                    let patch = TriPatch::new(v, p_outer, g, sn, wn, bevel_corner_n, v_locked, e01, e12, e20, DispSpec::NONE, None, wrap0, is_metal_draw);
                     let r_inset = (BEVEL_STRIP_WIDTH / min_alt).clamp(0.03, 0.20);
                     emit_bevel_ring(&patch, r_inset, &mut draw_out);
                 } else {
@@ -1536,7 +1580,7 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
             if tri_dspec.amplitude > 1e-4 {
                 any_displaced = true;
             }
-            let patch = TriPatch::new(v, p_outer, g, sn, wn, bevel_corner_n, v_locked, e01, e12, e20, tri_dspec, hm, wrap0);
+            let patch = TriPatch::new(v, p_outer, g, sn, wn, bevel_corner_n, v_locked, e01, e12, e20, tri_dspec, hm, wrap0, is_metal_draw);
             tessellate_barycentric(e01.subdiv, e12.subdiv, e20.subdiv, |ba, bb, bc| {
                 draw_out.push(patch.sample(ba[0], ba[1], ba[2]));
                 draw_out.push(patch.sample(bb[0], bb[1], bb[2]));
@@ -1725,6 +1769,7 @@ mod tests {
             DispSpec::NONE,
             None,
             Wrap { repeat_u: true, repeat_v: true, mirror_u: false, mirror_v: false },
+            false,
         );
         let mut out = Vec::new();
         emit_bevel_ring(&patch, 0.08, &mut out);

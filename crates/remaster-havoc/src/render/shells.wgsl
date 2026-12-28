@@ -576,7 +576,13 @@ fn shade_shell(in: VertexOut) -> vec4<f32> {
     return vec4<f32>(rgb, clamp(alpha, 0.0, 1.0));
 }
 
+struct ShellFragOut {
+    @location(0) color: vec4<f32>,
+    @location(1) mat: vec4<f32>,
+};
+
 @fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    return shade_shell(in);
+fn fs_main(in: VertexOut) -> ShellFragOut {
+    let c = shade_shell(in);
+    return ShellFragOut(c, vec4<f32>(0.0, 0.0, 0.96, c.a));
 }

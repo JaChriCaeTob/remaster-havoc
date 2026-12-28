@@ -1163,6 +1163,18 @@ fn synthesis_cache() -> &'static Mutex<HashMap<(String, String, u64), Arc<(Textu
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Pre-warms the global character PBR synthesis cache (safe to call from parallel worker threads).
+pub fn warm_char_pbr_pair(
+    spec: &CharPbrSpec,
+    src_path: &str,
+    src_rgba: &[u8],
+    sw: usize,
+    sh: usize,
+    force_opaque_alpha: bool,
+) {
+    let _ = get_or_synthesize_pair(spec, src_path, src_rgba, sw, sh, force_opaque_alpha);
+}
+
 fn get_or_synthesize_pair(
     spec: &CharPbrSpec,
     src_path: &str,

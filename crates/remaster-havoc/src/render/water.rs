@@ -110,7 +110,13 @@ pub struct Water {
 }
 
 impl Water {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, camera_layout: &wgpu::BindGroupLayout, material_layout: &wgpu::BindGroupLayout) -> Water {
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        camera_layout: &wgpu::BindGroupLayout,
+        material_layout: &wgpu::BindGroupLayout,
+        lights_layout: &wgpu::BindGroupLayout,
+    ) -> Water {
         let fragment = wgpu::ShaderStages::FRAGMENT;
         let make_layout = |label, multisampled| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -189,7 +195,7 @@ impl Water {
         });
         let mirror_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("solid mirror"),
-            bind_group_layouts: &[Some(camera_layout), Some(material_layout), Some(&mirror_layout)],
+            bind_group_layouts: &[Some(camera_layout), Some(material_layout), Some(&mirror_layout), Some(lights_layout)],
             immediate_size: 0,
         });
         let mut pipelines = HashMap::new();
@@ -474,12 +480,52 @@ pub fn mirrored_camera(camera: &CameraUniform, plane: (Vec3, f32)) -> CameraUnif
     ]);
     let view_proj = Mat4::from_cols_array_2d(&camera.view_proj) * reflect;
     let eye = Vec3::from_slice(&camera.eye[..3]);
-    let mirrored_eye = eye - 2.0 * (n.dot(eye) - d) * n;
+    let dist_to_plane = n.dot(eye) - d;
+    let mirrored_eye = eye - 2.0 * dist_to_plane * n;
     let mut out = *camera;
     out.view_proj = view_proj.to_cols_array_2d();
-    out.eye = [mirrored_eye.x, mirrored_eye.y, mirrored_eye.z, 1.0];
+    out.eye = [mirrored_eye.x, mirrored_eye.y, mirrored_eye.z, 0.0];
+    // Tag reflection pass via `time[1] = 2.0` (`> 1.5` in `level.wgsl`) so RT-GI
+    // lighting strip never dims planar reflections (where `AoPass` does not run).
+    if out.time[1] > 0.5 {
+        out.time[1] = 2.0;
+    }
+    // For vertical indoor wall mirrors (e.g. `Swamp_50` Razoff's vanity mirror),
+    // the mirror shader applies room fog once on the mirror glass; suppress
+    // redundant distance fog from the virtual eye behind the wall so reflected
+    // room walls retain their exact rich candlelit color instead of washing out.
+    if n.z.abs() < 0.35 && dist_to_plane > 0.0 {
+        out.fog[0] += dist_to_plane * 2.0;
+        out.fog[1] += dist_to_plane * 2.5;
+        out.fog[3] *= 0.35;
+    }
     // a little below the surface, so the shore meets its reflection
     out.clip = [n.x, n.y, n.z, d - 0.05];
+    out
+}
+
+/// Builds a live in-bounds security-camera `CameraUniform` (with horizontal X-flip so
+/// it renders cleanly through the existing `mirrored = true` single-target reflection
+/// pipelines with exact backface culling, then un-flips U inside `shade_crt_monitor`).
+pub fn security_monitor_camera(
+    camera: &CameraUniform,
+    sec_eye: Vec3,
+    sec_target: Vec3,
+    fov_y: f32,
+    aspect: f32,
+) -> CameraUniform {
+    let mut cam = super::camera::FlyCamera::looking_at(sec_eye, sec_target);
+    cam.fov_y = fov_y;
+    // Flip NDC X so `mirrored = true` (`CW` front-face) preserves exact triangle culling.
+    let flip_x = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+    let view_proj = flip_x * cam.view_proj(aspect);
+    let mut out = *camera;
+    out.view_proj = view_proj.to_cols_array_2d();
+    out.eye = [sec_eye.x, sec_eye.y, sec_eye.z, 0.0];
+    if out.time[1] > 0.5 {
+        out.time[1] = 2.0;
+    }
+    out.clip = [0.0; 4];
     out
 }
 

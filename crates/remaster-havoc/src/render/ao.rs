@@ -48,7 +48,7 @@ struct AoUniform {
     ssr: [f32; 4],
     /// x: rt_gi (0 or 1), y: temporal frame index (0..63), z: history valid (0 or 1), w: probe strength
     gi_cfg: [f32; 4],
-    /// x: rt_shadows (0 or 1), y: rt_reflections (0 or 1), z: sky luminance (0..1), w: reserved
+    /// x: rt_shadows (0 or 1), y: rt_reflections (0 or 1), z: sky luminance (0..1), w: camera motion (0=still, 1=moving)
     rt_flags: [f32; 4],
 }
 
@@ -82,6 +82,7 @@ struct Target {
     half_depth_view: wgpu::TextureView,
     prev_half_depth_tex: wgpu::Texture,
     half_color_view: wgpu::TextureView,
+    half_mat_view: wgpu::TextureView,
     ao_view: wgpu::TextureView,
     gi_view: wgpu::TextureView,
     ao_blur_view: wgpu::TextureView,
@@ -93,6 +94,8 @@ struct Target {
     bg_group: wgpu::BindGroup,
     /// `[0]` reads `gi_hist_views[0]` (previous), `[1]` reads `gi_hist_views[1]` (previous)
     half_bg_groups: [wgpu::BindGroup; 2],
+    /// Dedicated SSR bind group: binding 0 = half_color, binding 2 = full-res `opaque_resolved` for crisp metal reflections!
+    ssr_bg_group: wgpu::BindGroup,
     blur_h_group: wgpu::BindGroup,
     blur_v_group: wgpu::BindGroup,
     /// `[0]` reads `gi_hist_views[0]` (writes `[1]`), `[1]` reads `gi_hist_views[1]` (writes `[0]`)
@@ -124,6 +127,8 @@ pub struct AoPass {
     target: Option<Target>,
     half_depth_seq: u64,
     prev_view_proj: [[f32; 4]; 4],
+    prev_eye: Vec3,
+    prev_fwd: Vec3,
     gi_ping: usize,
     gi_frame: u32,
     gi_history_valid: bool,
@@ -208,6 +213,16 @@ impl AoPass {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -224,6 +239,12 @@ impl AoPass {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                     count: None,
                 },
             ],
@@ -379,6 +400,7 @@ impl AoPass {
                     targets: &[
                         Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
                         Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Float, blend: None, write_mask: wgpu::ColorWrites::RED }),
+                        Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
                         Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
                     ],
                 }),
@@ -551,6 +573,8 @@ impl AoPass {
             target: None,
             half_depth_seq: 0,
             prev_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            prev_eye: Vec3::ZERO,
+            prev_fwd: Vec3::Y,
             gi_ping: 0,
             gi_frame: 0,
             gi_history_valid: false,
@@ -568,8 +592,8 @@ impl AoPass {
     pub fn vram_bytes(&self) -> u64 {
         let Some(t) = self.target.as_ref() else { return 0 };
         let px = t.size.0 as u64 * t.size.1 as u64;
-        // half_normal(4)+half_depth(4)+prev_half_depth(4)+half_color(4)+ao(1)+gi(4)+ao_blur(1)+gi_blur(4)+gi_hist(8)+ssr(4)
-        px * (4 + 4 + 4 + 4 + 1 + 4 + 1 + 4 + 8 + 4)
+        // half_normal(4)+half_depth(4)+prev_half_depth(4)+half_color(4)+half_mat(4)+ao(1)+gi(4)+ao_blur(1)+gi_blur(4)+gi_hist(8)+ssr(4)
+        px * (4 + 4 + 4 + 4 + 4 + 1 + 4 + 1 + 4 + 8 + 4)
     }
 
     /// Releases half-res AO/SSGI/SSR buffers when running in Classic 2003 mode.
@@ -598,6 +622,7 @@ impl AoPass {
         scene_depth: &wgpu::TextureView,
         scene_color: &wgpu::TextureView,
         opaque_resolved: &wgpu::TextureView,
+        mat_resolved: &wgpu::TextureView,
         rain: &super::rain::RainSystem,
         targets_gen: u64,
         samples: u32,
@@ -629,6 +654,7 @@ impl AoPass {
             let (half_depth_tex, half_depth_view) = make_half_tex("ssao half depth", wgpu::TextureFormat::R32Float, wgpu::TextureUsages::COPY_SRC);
             let (prev_half_depth_tex, prev_half_depth_view) = make_half_tex("ssao prev half depth", wgpu::TextureFormat::R32Float, wgpu::TextureUsages::COPY_DST);
             let half_color_view = make_half("ssao half color", wgpu::TextureFormat::Rgba8Unorm);
+            let half_mat_view = make_half("ssao half mat", wgpu::TextureFormat::Rgba8Unorm);
             let ao_view = make_half("ssao half", wgpu::TextureFormat::R8Unorm);
             let gi_view = make_half("ssgi half", wgpu::TextureFormat::Rgba8Unorm);
             let ao_blur_view = make_half("ssao half blur", wgpu::TextureFormat::R8Unorm);
@@ -655,6 +681,7 @@ impl AoPass {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(rain.rain_map_view()) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&half_depth_view) },
                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&half_normal_view) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&half_mat_view) },
                 ],
             });
             let bg_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -663,6 +690,7 @@ impl AoPass {
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(opaque_resolved) },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(mat_resolved) },
                 ],
             });
             let make_half_bg = |hist_idx: usize| {
@@ -677,6 +705,15 @@ impl AoPass {
                 })
             };
             let half_bg_groups = [make_half_bg(0), make_half_bg(1)];
+            let ssr_bg_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ssr half + full opaque"),
+                layout: &self.rt_tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&half_color_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(opaque_resolved) },
+                ],
+            });
             let blur_h_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ssao+ssgi blur h"),
                 layout: &self.blur_tex_layout,
@@ -734,6 +771,7 @@ impl AoPass {
                 half_depth_view,
                 prev_half_depth_tex,
                 half_color_view,
+                half_mat_view,
                 ao_view,
                 gi_view,
                 ao_blur_view,
@@ -744,6 +782,7 @@ impl AoPass {
                 half_gbuf_group,
                 bg_group,
                 half_bg_groups,
+                ssr_bg_group,
                 blur_h_group,
                 blur_v_group,
                 temporal_groups,
@@ -760,6 +799,16 @@ impl AoPass {
         let prev_ping = self.gi_ping;
         let cur_ping = 1 - self.gi_ping;
         let hist_valid = need_temporal && self.gi_history_valid;
+        // Measure frame-to-frame camera movement so stationary views lock temporal GI & shadows
+        // rock-solid (zero shimmering/boiling) while fast turns stay responsive without ghosting.
+        let cam_fwd = Vec3::new(vp.col(0).z, vp.col(1).z, vp.col(2).z).normalize_or(Vec3::Y);
+        let cam_motion = if hist_valid {
+            let pos_move = (eye - self.prev_eye).length() * 6.0;
+            let rot_move = (1.0 - cam_fwd.dot(self.prev_fwd).clamp(-1.0, 1.0)) * 260.0;
+            (pos_move + rot_move).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let sky_luma = (0.2126 * camera.background[0] + 0.7152 * camera.background[1] + 0.0722 * camera.background[2]).clamp(0.0, 1.0);
         let u = AoUniform {
             view_proj: camera.view_proj,
@@ -782,7 +831,7 @@ impl AoPass {
                 if rt.shadows { 1.0 } else { 0.0 },
                 if rt.reflections { 1.0 } else { 0.0 },
                 sky_luma,
-                0.0,
+                cam_motion,
             ],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
@@ -807,6 +856,12 @@ impl AoPass {
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &target.half_color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &target.half_mat_view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
@@ -966,7 +1021,7 @@ impl AoPass {
             });
             pass.set_pipeline(&self.ssr_pipeline);
             pass.set_bind_group(0, &target.half_gbuf_group, &[]);
-            pass.set_bind_group(1, &target.half_bg_groups[prev_ping], &[]);
+            pass.set_bind_group(1, &target.ssr_bg_group, &[]);
             pass.set_bind_group(2, gi_probes, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -1012,6 +1067,8 @@ impl AoPass {
 
         if need_temporal {
             self.prev_view_proj = camera.view_proj;
+            self.prev_eye = eye;
+            self.prev_fwd = cam_fwd;
             self.gi_ping = cur_ping;
             self.gi_frame = self.gi_frame.wrapping_add(1);
             self.gi_history_valid = true;

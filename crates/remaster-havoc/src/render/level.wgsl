@@ -117,10 +117,10 @@ struct PointLight {
     hi: vec4<f32>,
 };
 struct PointShadows {
-    // per slot: x the light's index, y 1 when its map is ready
-    slots: array<vec4<f32>, 6>,
+    // per slot: x the light's index, y smooth shadow weight (0..1)
+    slots: array<vec4<f32>, 12>,
     // per slot six faces: +x -x +y -y +z -z
-    faces: array<mat4x4<f32>, 36>,
+    faces: array<mat4x4<f32>, 72>,
     // Up to 4 transient real-time dynamic lights (explosions, shockwaves, shield flares):
     // xyz = world position, w = reach radius (<= 0 off)
     dyn_pos_radius: array<vec4<f32>, 4>,
@@ -294,7 +294,7 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     }
     if (material.wind.x > 0.0 && camera.wind_steady.w > 0.0) {
         position += wind_offset(position, v.wind);
-    } else if (material.params.z != 1u && material.params.z != 3u && material.water2.x > 3.5 && material.water.y > 0.0) {
+    } else if (material.params.z != 1u && material.params.z != 3u && material.water2.x > 3.5 && material.water2.x < 4.5 && material.water.y > 0.0) {
         // Gentle cave-draft billow on hanging cobweb curtains: top edge (uv0.y == 0)
         // stays anchored to the rock vault while lower tattered drapes drift softly.
         let t = camera.time.x;
@@ -557,11 +557,12 @@ fn shadow_light(world: vec3<f32>, n_geo: vec3<f32>, dynamic_luma: f32) -> f32 {
     return 1.0 - shadow.params.x * occl * fade * sun_facing * local_soften;
 }
 
-// How much of a point light's light reaches a point (0..1): the shadow map
-// of the face that looks at it, with soft edges (nine taps). The surface leans
-// away from the light a little, by about the size of a texel, so it doesn't
-// shadow itself.
-fn point_shadow(slot: u32, light: PointLight, world: vec3<f32>, normal: vec3<f32>) -> f32 {
+// How much of a point light's light reaches a point (0..1): the 768² shadow map
+// of the face that looks at it, filtered with a spatially-rotated 12-tap Vogel
+// disk PCF (temporally rock-steady via screen-space IGN) and contact-grounded
+// slope bias so thin fireplace grates, railings, and chandeliers cast crisp,
+// soft-edged shadows without staircase aliasing or peter-panning.
+fn point_shadow(slot: u32, light: PointLight, world: vec3<f32>, normal: vec3<f32>, clip_xy: vec2<f32>) -> f32 {
     let to = world - light.position_near.xyz;
     let a = abs(to);
     var face = 5u;
@@ -573,43 +574,67 @@ fn point_shadow(slot: u32, light: PointLight, world: vec3<f32>, normal: vec3<f32
         face = select(5u, 4u, to.z > 0.0);
     }
     let depth = max(a.x, max(a.y, a.z));
-    let texel = 2.0 * depth / 512.0;
-    let p = point_shadows.faces[slot * 6u + face] * vec4<f32>(world + normal * (texel * 2.0), 1.0);
+    let texel = 2.0 * depth / 768.0;
+    let p = point_shadows.faces[slot * 6u + face] * vec4<f32>(world + normal * (texel * 1.15), 1.0);
     if (p.w <= 0.0) {
         return 1.0;
     }
     let ndc = p.xyz / p.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    // depth is not linear: a bias in units, turned into one in depth
+    // depth is not linear: convert a small world-space contact bias into depth-buffer space
     let near = 0.15;
     let far = light.color_far.w;
     let slope = far * near / ((far - near) * depth * depth);
-    let reference = ndc.z - slope * (0.04 + texel);
+    let ldir = -to / max(length(to), 1e-4);
+    let ndl = clamp(dot(normal, ldir), 0.0, 1.0);
+    let reference = ndc.z - slope * (0.014 + texel * (0.35 + 0.55 * (1.0 - ndl)));
     let layer = i32(slot * 6u + face);
-    let step = 1.0 / 512.0;
-    var lit = textureSampleCompareLevel(point_shadow_maps, point_shadow_sampler, uv, layer, reference)
-        + textureSampleCompareLevel(point_shadow_maps, point_shadow_sampler, uv + vec2<f32>( step, 0.0), layer, reference)
-        + textureSampleCompareLevel(point_shadow_maps, point_shadow_sampler, uv + vec2<f32>(-step, 0.0), layer, reference)
-        + textureSampleCompareLevel(point_shadow_maps, point_shadow_sampler, uv + vec2<f32>(0.0,  step), layer, reference)
-        + textureSampleCompareLevel(point_shadow_maps, point_shadow_sampler, uv + vec2<f32>(0.0, -step), layer, reference);
-    return lit * 0.20;
+
+    // Spatially-stable IGN rotation angle (zero frame-to-frame shimmer when standing still).
+    let ign = fract(52.9829189 * fract(dot(floor(clip_xy), vec2<f32>(0.06711056, 0.00583715))));
+    let base_angle = ign * 6.2831853;
+    // Distance-adaptive penumbra: crisp contact shadows close to grates/furniture,
+    // smoothly softer across wider rooms.
+    let filter_r = (1.75 / 768.0) * clamp(0.85 + 0.055 * depth, 0.85, 1.75);
+    let uv_min = vec2<f32>(0.5 / 768.0);
+    let uv_max = vec2<f32>(1.0 - 0.5 / 768.0);
+
+    var lit = 0.0;
+    for (var i = 0u; i < 12u; i++) {
+        let r = sqrt((f32(i) + 0.5) / 12.0) * filter_r;
+        let theta = f32(i) * 2.3999632 + base_angle;
+        let off = vec2<f32>(cos(theta), sin(theta)) * r;
+        let suv = clamp(uv + off, uv_min, uv_max);
+        lit += textureSampleCompareLevel(point_shadow_maps, point_shadow_sampler, suv, layer, reference);
+    }
+    return lit * (1.0 / 12.0);
 }
 
 struct DynamicLight {
     diffuse: vec3<f32>,
     specular: vec3<f32>,
+    /// Shadow occlusion (`0..1`) specifically from shadowed point lights whose
+    /// real geometry blocks this pixel, weighted by local light dominance so
+    /// baked 2003 radiosity never fills back in inside real cast shadows.
+    shadow_occl: f32,
+    /// Unshadowed point-light peak so RT-GI `hotspot` suppression stays steady
+    /// across lit and shadowed regions instead of popping bright inside shadows.
+    unshadowed_peak: f32,
 };
 
 // The diffuse and specular light the level's point lights add at a point on a
 // surface facing `n`.
-fn dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32) -> DynamicLight {
+fn dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32, clip_xy: vec2<f32>) -> DynamicLight {
     let c = floor((world - light_grid.origin_cell.xyz) / light_grid.origin_cell.w);
     if (any(c < vec3<f32>(0.0)) || any(c >= vec3<f32>(light_grid.dims.xyz))) {
-        return DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
+        return DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
     }
     let ci = vec3<u32>(c);
     let cell = light_cells[(ci.z * light_grid.dims.y + ci.y) * light_grid.dims.x + ci.x];
     var diff_sum = vec3<f32>(0.0);
+    var unsh_sum = vec3<f32>(0.0);
+    var sh_blocked = 0.0;
+    var sh_total = 0.0;
     var spec_sum = vec3<f32>(0.0);
     for (var k = 0u; k < cell.y; k++) {
         let index = light_indices[cell.x + k];
@@ -642,15 +667,22 @@ fn dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32) ->
             continue;
         }
         var visible = 1.0;
-        for (var s = 0u; s < 6u; s++) {
+        var has_sh = 0.0;
+        for (var s = 0u; s < 12u; s++) {
             let slot = point_shadows.slots[s];
-            if (slot.y > 0.5 && u32(slot.x) == index) {
-                visible = point_shadow(s, l, world, n);
+            if (slot.y > 0.001 && u32(slot.x) == index) {
+                visible = mix(1.0, point_shadow(s, l, world, n, clip_xy), slot.y);
+                has_sh = slot.y;
                 break;
             }
         }
-        let contrib = l.color_far.rgb * (strength * visible);
-        diff_sum += contrib;
+        let col = max(l.color_far.rgb, vec3<f32>(0.0));
+        let raw_c = col * strength;
+        unsh_sum += raw_c;
+        diff_sum += raw_c * visible;
+        let lum = dot(raw_c, vec3<f32>(0.299, 0.587, 0.114));
+        sh_total += lum;
+        sh_blocked += lum * (1.0 - visible) * has_sh;
         if (gloss > 0.01 && ndl > 0.0) {
             let half_v = normalize(ldir + view);
             let ndh = max(dot(n, half_v), 0.0);
@@ -658,16 +690,21 @@ fn dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32) ->
             let p4 = p2 * p2;
             let p8 = p4 * p4;
             let spec = (p8 * p8 * p4) * gloss * reach * inside * visible * l.lo_intensity.w;
-            spec_sum += max(l.color_far.rgb, vec3<f32>(0.0)) * spec;
+            spec_sum += col * spec;
         }
     }
     // strong lights (some are four times brighter than white) bend over
     // instead of burning out to white
     let s = diff_sum * light_grid.look.x;
     let diff = s / (1.0 + 0.75 * max(s, vec3<f32>(0.0)));
+    let su = unsh_sum * light_grid.look.x;
+    let unsh_diff = su / (1.0 + 0.75 * max(su, vec3<f32>(0.0)));
+    let unsh_peak = max(unsh_diff.r, max(unsh_diff.g, unsh_diff.b));
+    let shadow_cov = smoothstep(0.08, 0.55, sh_total * light_grid.look.x);
+    let shadow_occl = clamp(sh_blocked / max(sh_total, 1e-4), 0.0, 1.0) * shadow_cov;
     let sp = spec_sum * light_grid.look.x * 0.32;
     let spec = sp / (1.0 + 0.5 * sp);
-    return DynamicLight(diff, spec);
+    return DynamicLight(diff, spec, shadow_occl, unsh_peak);
 }
 
 // Real-time transient point lights (missile explosions, shockwaves, boss shield flares).
@@ -676,7 +713,7 @@ fn dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32) ->
 fn transient_dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, gloss: f32) -> DynamicLight {
     // Active transient lights are packed starting at slot 0; early-out skips loop on 99%+ of frames.
     if (point_shadows.dyn_pos_radius[0].w <= 0.01) {
-        return DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
+        return DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
     }
     var diff_sum = vec3<f32>(0.0);
     var spec_sum = vec3<f32>(0.0);
@@ -711,7 +748,7 @@ fn transient_dynamic_light(world: vec3<f32>, n: vec3<f32>, view: vec3<f32>, glos
     }
     let diff = diff_sum / (1.0 + 0.35 * max(diff_sum, vec3<f32>(0.0)));
     let spec = spec_sum / (1.0 + 0.30 * max(spec_sum, vec3<f32>(0.0)));
-    return DynamicLight(diff, spec);
+    return DynamicLight(diff, spec, 0.0, 0.0);
 }
 
 // Procedural screen-space bump perturbation from texture luminance derivatives
@@ -807,115 +844,160 @@ fn fbm2(p: vec2<f32>) -> f32 {
     return sum;
 }
 
-fn orb_web_layer(p: vec2<f32>, center: vec2<f32>, radius: f32, spokes: f32, rings: f32, seed: f32) -> f32 {
+fn orb_web_layer(p: vec2<f32>, center: vec2<f32>, radius: f32, spokes: f32, rings: f32, seed: f32, aa: f32) -> f32 {
     let d = p - center;
     let r = length(d);
     if (r > radius * 1.15) {
         return 0.0;
     }
     let ang = atan2(d.y, d.x);
-    let wob = (noise2(d * 8.5 + vec2<f32>(seed, seed * 1.7)) - 0.5) * 0.055;
+    let wob = (noise2(d * 9.0 + vec2<f32>(seed, seed * 1.7)) - 0.5) * 0.048;
     let rw = max(r + wob * r, 0.001);
+    // Keep spider silk airy & hair-thin at every distance (sub-pixel dimming instead of chalky thick lines)
+    let fine_cov = clamp(0.00145 / max(aa, 0.00145), 0.68, 1.0);
 
-    // Radial anchor spokes from the hub outward
+    // Radial anchor spokes from the hub outward (crisp delicate gossamer silk width)
     let sp_raw = fract((ang / 6.2831853) * spokes + 0.5 + wob * 0.35) - 0.5;
-    let spoke_dist = abs(sp_raw) * 6.2831853 * max(r, 0.035) / spokes;
-    let spoke_w = 0.0022 + 0.0012 * (1.0 - clamp(r / radius, 0.0, 1.0));
-    let spoke = (1.0 - smoothstep(spoke_w, spoke_w * 2.7, spoke_dist))
-        * (1.0 - smoothstep(radius * 0.72, radius * 1.06, r));
+    let spoke_dist = abs(sp_raw) * 6.2831853 * max(r, 0.032) / spokes;
+    let spoke_w = max(0.00080 + 0.00035 * (1.0 - clamp(r / radius, 0.0, 1.0)), aa * 0.58);
+    let spoke = (1.0 - smoothstep(spoke_w * 0.45, spoke_w * 1.92, spoke_dist))
+        * (1.0 - smoothstep(radius * 0.72, radius * 1.05, r));
 
     // Concentric silk capture spirals with authentic catenary sag between spokes
-    let sag = (0.5 - abs(sp_raw)) * 0.36;
+    let sag = (0.5 - abs(sp_raw)) * 0.34;
     let ring_coord = (rw / radius) * rings + sag;
     let ring_dist = abs(fract(ring_coord) - 0.5) * (radius / rings);
-    let ring = (1.0 - smoothstep(0.0018, 0.0056, ring_dist))
-        * smoothstep(0.025, 0.075, r)
+    let ring_w = max(0.00068, aa * 0.52);
+    let ring = (1.0 - smoothstep(ring_w * 0.45, ring_w * 1.92, ring_dist))
+        * smoothstep(0.022, 0.068, r)
         * (1.0 - smoothstep(radius * 0.78, radius, r));
 
     // Organic ancient tears so webs feel weathered rather than stamped circles
-    let tear = smoothstep(0.24, 0.54, fbm2(p * 5.2 + vec2<f32>(seed * 3.1, 2.3)));
-    return clamp(max(spoke * 0.95, ring * 0.88) * tear, 0.0, 1.0);
+    let tear = smoothstep(0.22, 0.52, fbm2(p * 5.2 + vec2<f32>(seed * 3.1, 2.3)));
+    return clamp(max(spoke * 0.94, ring * 0.86) * tear * fine_cov, 0.0, 1.0);
 }
 
-fn catenary_strand(u: f32, v: f32, span_freq: f32, phase: f32, top_y: f32, sag: f32, thickness: f32, wobble: f32) -> f32 {
+fn catenary_strand(u: f32, v: f32, span_freq: f32, phase: f32, top_y: f32, sag: f32, thickness: f32, wobble: f32, aa: f32) -> f32 {
     let x = fract(u * span_freq + phase);
-    let arch = 4.0 * x * (1.0 - x);
+    // Smooth cosine-draped catenary swag (zero harsh upward V-cusp spikes in mid-air!)
+    let arch = 0.5 - 0.5 * cos(x * 6.2831853);
     let curve_y = top_y + sag * arch + wobble;
     let d = abs(v - curve_y);
-    let main_thread = 1.0 - smoothstep(thickness, thickness * 2.6, d);
+    let fine_cov = clamp(0.00155 / max(aa, 0.00155), 0.72, 1.0);
+    let tw = max(thickness, aa * 0.60);
+    let main_thread = 1.0 - smoothstep(tw * 0.45, tw * 1.95, d);
     // Delicate secondary cobweb filament clinging slightly beneath the main cord
-    let sub_d = abs(v - (curve_y + 0.024 + 0.014 * arch));
-    let sub_thread = (1.0 - smoothstep(thickness * 0.7, thickness * 2.1, sub_d)) * 0.62;
-    return max(main_thread, sub_thread);
+    let sub_d = abs(v - (curve_y + 0.015 + 0.010 * arch));
+    let sub_w = max(thickness * 0.65, aa * 0.48);
+    let sub_thread = (1.0 - smoothstep(sub_w * 0.45, sub_w * 1.85, sub_d)) * 0.54;
+    // Gently break strands near upper anchor inflection points so webs look naturally torn
+    let anchor_soft = 0.45 + 0.55 * smoothstep(0.0, 0.14, min(x, 1.0 - x));
+    return max(main_thread, sub_thread) * anchor_soft * fine_cov;
 }
 
 fn shade_cobweb(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dl: DynamicLight, modern: bool) -> vec4<f32> {
     let t = camera.time.x;
-    let u = clamp(in.uv0.x, 0.0, 1.0);
+    let raw_u = in.uv0.x;
     let v = clamp(in.uv0.y, 0.0, 1.0);
+    let u_edge_dist = min(clamp(raw_u, 0.0, 1.0), 1.0 - clamp(raw_u, 0.0, 1.0));
+    let du_dx = dpdx(raw_u);
+    let du_dy = dpdy(raw_u);
+    let dv_dx = dpdx(in.uv0.y);
+    let dv_dy = dpdy(in.uv0.y);
+    let dx = dpdx(in.world);
+    let dy = dpdy(in.world);
 
-    // Seamless per-location variation so every corridor web looks unique
+    // Derive true physical world-space aspect ratio (`|dP/du| / |dP/dv|`) via the 2×2 UV Jacobian
+    // so orb webs are ALWAYS true circular webs tiled/scaled cleanly across narrow doorways,
+    // wide mansion rafters, and repeating UV curtains — never squished ovals or stretched bands!
+    let det_uv = du_dx * dv_dy - du_dy * dv_dx;
+    var aspect = 1.45;
+    if (abs(det_uv) > 1e-8) {
+        let inv_det = 1.0 / det_uv;
+        let dp_du = (dx * dv_dy - dy * dv_dx) * inv_det;
+        let dp_dv = (dy * du_dx - dx * du_dy) * inv_det;
+        let span_u = length(dp_du);
+        let span_v = length(dp_dv);
+        if (span_u > 0.05 && span_v > 0.05) {
+            aspect = clamp(span_u / span_v, 0.55, 5.5);
+        }
+    }
+
+    // Metric-space horizontal coordinate: 1.0 unit of `xm` equals 1.0 unit of `v` in world space!
+    let xm_raw = raw_u * aspect;
+    let aa_x = length(vec2<f32>(dpdx(xm_raw), dpdy(xm_raw)));
+    let aa_y = length(vec2<f32>(dv_dx, dv_dy));
+    let uv_aa = clamp(0.5 * (aa_x + aa_y), 0.00045, 0.0022);
+
+    // Seamless per-location variation so every corridor & rafter cobweb looks unique
     let wseed = vec2<f32>(in.world.x * 0.065 + in.world.y * 0.045, in.world.z * 0.05);
-    let draft = (noise2(vec2<f32>(u * 3.8 + wseed.x, t * 0.42 + wseed.y)) - 0.5) * 0.032 * v * material.water.y;
-    let uw = clamp(u + draft, 0.0, 1.0);
+    let draft = (noise2(vec2<f32>(xm_raw * 2.4 + wseed.x, t * 0.42 + wseed.y)) - 0.5) * 0.028 * v * material.water.y;
+    let xm = xm_raw + draft;
+    let p = vec2<f32>(xm, v);
 
-    // Ragged scalloped hanging silhouette: deeper near walls/corners, arched higher
-    // over the corridor center, and ALWAYS zero before v = 0.95 (no rectangular box!).
-    let edge_hang = 0.24 * pow(abs(uw * 2.0 - 1.0), 1.55);
-    let scallop_a = 0.13 * abs(sin(uw * 6.2831853 + 0.4));
-    let scallop_b = 0.08 * abs(sin(uw * 9.424778 + 1.3));
-    let tatter = 0.20 * fbm2(vec2<f32>(uw * 6.5 + wseed.x * 1.4, wseed.y * 1.4 + 2.1));
-    let max_v = clamp(0.42 + edge_hang + scallop_a + scallop_b + tatter, 0.24, 0.88);
-    let bottom_guard = 1.0 - smoothstep(0.84, 0.96, v);
-    let curtain_mask = (1.0 - smoothstep(max_v - 0.20, max_v, v)) * bottom_guard;
+    // Ragged scalloped hanging silhouette: deeper near anchor ends, arched smoothly across spans,
+    // with zero hard bottom box edge and soft side taper only on narrow single-tile cards.
+    let single_u = clamp(raw_u, 0.0, 1.0);
+    let edge_hang = 0.18 * pow(abs(single_u * 2.0 - 1.0), 1.65);
+    let scallop_a = 0.14 * abs(sin(xm * 3.1415927 + 0.55));
+    let scallop_b = 0.08 * abs(sin(xm * 5.236 + 1.45));
+    let tatter = 0.18 * fbm2(vec2<f32>(xm * 4.2 + wseed.x * 1.4, wseed.y * 1.4 + 2.1));
+    let max_v = clamp(0.48 + edge_hang + scallop_a + scallop_b + tatter, 0.28, 0.91);
+    let bottom_guard = 1.0 - smoothstep(0.84, 0.97, v);
+    let side_guard = select(1.0, smoothstep(0.0, 0.018, u_edge_dist), raw_u >= 0.0 && raw_u <= 1.0 && aspect < 1.35);
+    let curtain_mask = (1.0 - smoothstep(max_v - 0.22, max_v, v)) * bottom_guard * side_guard;
 
-    // 1. Radial spider orb-web clusters anchored near the cave ceiling & upper corners
-    let p = vec2<f32>(uw * 1.55, v);
-    let orb_l = orb_web_layer(p, vec2<f32>(0.22, 0.17), 0.54, 13.0, 10.0, 1.7 + wseed.x);
-    let orb_r = orb_web_layer(p, vec2<f32>(1.33, 0.19), 0.52, 12.0, 9.5, 4.3 + wseed.y);
-    let orb_m = orb_web_layer(p, vec2<f32>(0.78, 0.11), 0.42, 11.0, 8.0, 7.9 + wseed.x);
-    let orbs = max(max(orb_l, orb_r), orb_m);
+    // 1. Aspect-correct seamlessly tiled circular spider orb-webs (each metric tile ~0.78 wide).
+    //    Checking current cell + 2 immediate neighbors allows organic overlap with zero clipping seams!
+    let tile_w = 0.78;
+    let base_cell = floor(xm / tile_w);
+    var orbs = 0.0;
+    for (var dc = -1; dc <= 1; dc = dc + 1) {
+        let cid = base_cell + f32(dc);
+        let h0 = hash2(vec2<i32>(i32(cid), 17));
+        let h1 = hash2(vec2<i32>(i32(cid) * 3 + 11, 41));
+        let h2 = hash2(vec2<i32>(i32(cid) * 7 + 5, 73));
+        let cx = (cid + 0.22 + 0.56 * h0) * tile_w;
+        let cy = 0.12 + 0.16 * h1;
+        let rad = 0.34 + 0.18 * h2;
+        let spokes = 12.0 + floor(h0 * 5.0);
+        let rings = 10.0 + floor(h1 * 6.0);
+        orbs = max(orbs, orb_web_layer(p, vec2<f32>(cx, cy), rad, spokes, rings, 1.7 + cid * 2.9, uv_aa));
+    }
 
-    // 2. Sweeping catenary silk festoons & dangling vertical tendrils
-    let wob1 = (noise2(vec2<f32>(uw * 11.0 + wseed.x, v * 7.0 + 3.1)) - 0.5) * 0.028;
-    let wob2 = (noise2(vec2<f32>(uw * 17.0 - wseed.y, v * 10.0 + 9.4)) - 0.5) * 0.020;
+    // 2. Metric-scaled sweeping catenary silk festoons (scaled to real span width — zero vertical streaks!)
+    let wob1 = (noise2(vec2<f32>(xm * 7.5 + wseed.x, v * 7.0 + 3.1)) - 0.5) * 0.022;
+    let wob2 = (noise2(vec2<f32>(xm * 11.5 - wseed.y, v * 10.0 + 9.4)) - 0.5) * 0.014;
     var festoons = 0.0;
-    festoons = max(festoons, catenary_strand(uw, v, 1.0, 0.0, 0.05, 0.34, 0.0038, wob1));
-    festoons = max(festoons, catenary_strand(uw, v, 2.0, 0.12, 0.04, 0.40, 0.0034, wob2));
-    festoons = max(festoons, catenary_strand(uw, v, 3.0, 0.55, 0.08, 0.30, 0.0028, wob1 * 0.8));
-    festoons = max(festoons, catenary_strand(uw, v, 1.5, 0.72, 0.12, 0.44, 0.0032, wob2));
-    // Trailing fine vertical cobweb wisps dripping below the draped arch
-    let wisp_col = noise2(vec2<f32>(uw * 44.0 + wseed.x * 2.0, 1.9));
-    let wisp_line = smoothstep(0.76, 0.94, wisp_col)
-        * smoothstep(max_v - 0.28, max_v - 0.04, v)
-        * (1.0 - smoothstep(max_v - 0.02, min(max_v + 0.13, 0.94), v))
-        * (0.55 + 0.45 * noise2(vec2<f32>(uw * 14.0, v * 18.0)));
-    festoons = max(festoons, wisp_line * 0.78);
+    festoons = max(festoons, catenary_strand(xm, v, 0.76, 0.05, 0.04, 0.36, 0.00120, wob1, uv_aa));
+    festoons = max(festoons, catenary_strand(xm, v, 1.32, 0.27, 0.03, 0.42, 0.00105, wob2, uv_aa));
+    festoons = max(festoons, catenary_strand(xm, v, 2.05, 0.61, 0.07, 0.28, 0.00095, wob1 * 0.8, uv_aa));
+    festoons = max(festoons, catenary_strand(xm, v, 1.02, 0.78, 0.11, 0.44, 0.00100, wob2, uv_aa));
 
     // 3. Torn dusty gossamer silk membrane concentrated near ceiling anchor & corners
-    let veil_n = fbm2(vec2<f32>(uw * 5.2 + wseed.x, v * 6.0 + wseed.y));
-    let holes = fbm2(vec2<f32>(uw * 12.5 - wseed.y, v * 11.0 + 4.7));
-    let top_drape = 1.0 - smoothstep(0.08, 0.62, v);
-    let corner_drape = pow(abs(uw * 2.0 - 1.0), 1.9) * (1.0 - smoothstep(0.25, 0.80, v));
-    let tattered = smoothstep(0.34, 0.68, veil_n) * smoothstep(0.32, 0.62, holes);
-    let gossamer = tattered * clamp(top_drape * 0.85 + corner_drape * 0.70 + 0.18, 0.0, 1.0) * curtain_mask;
+    let veil_n = fbm2(vec2<f32>(xm * 3.6 + wseed.x, v * 5.6 + wseed.y));
+    let holes = fbm2(vec2<f32>(xm * 8.5 - wseed.y, v * 10.2 + 4.7));
+    let top_drape = 1.0 - smoothstep(0.08, 0.58, v);
+    let corner_drape = pow(abs(single_u * 2.0 - 1.0), 1.9) * (1.0 - smoothstep(0.25, 0.76, v));
+    let tattered = smoothstep(0.36, 0.68, veil_n) * smoothstep(0.32, 0.62, holes);
+    let gossamer = tattered * clamp(top_drape * 0.82 + corner_drape * 0.58 + 0.14, 0.0, 1.0) * curtain_mask;
 
     // Fine dusty micro-filaments inside the veil
-    let micro_s = smoothstep(0.66, 0.92, noise2(vec2<f32>(uw * 26.0 + wob1 * 12.0, v * 22.0 + wseed.x)));
-    let threads = clamp(max(orbs, festoons) * (0.35 + 0.65 * curtain_mask) + micro_s * gossamer * 0.55, 0.0, 1.0) * bottom_guard;
+    let micro_s = smoothstep(0.68, 0.92, noise2(vec2<f32>(xm * 20.0 + wob1 * 10.0, v * 23.0 + wseed.x)));
+    let threads = clamp(max(orbs, festoons) * (0.48 + 0.52 * curtain_mask) + micro_s * gossamer * 0.45, 0.0, 1.0) * bottom_guard * side_guard;
 
-    let alpha = clamp((threads * 0.82 + gossamer * 0.34) * material.water.x, 0.0, 0.86);
+    let alpha = clamp((threads * 0.78 + gossamer * 0.26) * material.water.x, 0.0, 0.80);
     if (alpha < 0.015) {
         return vec4<f32>(0.0);
     }
 
-    // Backlit dusty-ivory silk shading: picks up cave ambient + nearby warm torch lights
+    // Backlit dusty-ivory silk shading: picks up cave/mansion ambient + nearby warm torch lights
     let rim = pow(1.0 - abs(dot(n_geo, view)), 2.0);
-    let silk_base = mix(vec3<f32>(0.76, 0.74, 0.70), vec3<f32>(0.96, 0.94, 0.90), threads);
-    let ambient = max(in.color.rgb, vec3<f32>(0.36, 0.34, 0.32));
-    let torch_scatter = dl.diffuse * 0.95;
-    let backlight = select(vec3<f32>(0.0), vec3<f32>(0.26, 0.25, 0.24) * rim + torch_scatter * (0.38 + 0.45 * rim), modern);
-    var rgb = silk_base * (ambient * 0.86 + torch_scatter * 0.58) + backlight * (0.45 + 0.55 * threads);
+    let silk_base = mix(vec3<f32>(0.72, 0.70, 0.65), vec3<f32>(0.90, 0.87, 0.82), threads);
+    let ambient = max(in.color.rgb, vec3<f32>(0.34, 0.32, 0.30));
+    let torch_scatter = dl.diffuse * 0.88;
+    let backlight = select(vec3<f32>(0.0), vec3<f32>(0.22, 0.21, 0.19) * rim + torch_scatter * (0.34 + 0.40 * rim), modern);
+    var rgb = silk_base * (ambient * 0.84 + torch_scatter * 0.54) + backlight * (0.42 + 0.52 * threads);
 
     let dist_cb = distance(in.world, camera.eye.xyz);
     let fog = fog_amount(in.world, dist_cb);
@@ -1830,6 +1912,120 @@ fn shade_arcane_dissolve(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dist_
     return vec4<f32>(rgb, alpha);
 }
 
+struct FragOut {
+    @location(0) color: vec4<f32>,
+    @location(1) mat: vec4<f32>,
+};
+
+// Opaque cast-bronze / burnished-brass / gold metallic PBR shader for architectural
+// statues (`water2.x > 10.5`, e.g. Count Razoff's statues in `Swamp_50`). Renders in
+// the main opaque pass so statues retain full collision, 360° point-light shadows,
+// RT-GI bounce, and RT Reflections while gleaming as authentic reflective brushed metal.
+fn shade_static_metal(
+    in: VertexOut,
+    t0: vec4<f32>,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    dist_eye: f32,
+    dx: vec3<f32>,
+    dy: vec3<f32>,
+    dhx: f32,
+    dhy: f32,
+) -> FragOut {
+    let base_tint = material.water.rgb;
+    let spec_mul = max(material.water.w, 0.5);
+    let polish = clamp(material.water2.y, 0.1, 0.98);
+    let patina = clamp(material.water2.z, 0.0, 1.0);
+
+    // Use crease-aware smooth vertex normal `n_geo` directly (ZERO bumpy noise wobble!)
+    // so curved bronze contours reflect smoothly and flat pedestals/plinths/rifle faces
+    // stay razor-flat mirror-bronze.
+    var n = n_geo;
+    if (dot(n, view) < 0.04) {
+        n = normalize(mix(n_geo, view, 0.08));
+    }
+
+    let ndv = clamp(dot(n, view), 0.0, 1.0);
+    let om = 1.0 - ndv;
+    let fres5 = om * om * om * om * om;
+
+    // Separate raised burnished bronze highlights from darkened aged-bronze crevices using `t0` luminance
+    let tex_luma = dot(t0.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let raised = smoothstep(0.10, 0.62, tex_luma);
+    let metallic = mix(1.0 - patina * 0.22, 0.99, raised);
+    let base_rough = clamp(mix(0.20, 0.04, polish * (0.62 + 0.38 * raised)) + patina * (1.0 - raised) * 0.08, 0.04, 0.34);
+    let dn_x = dpdx(n);
+    let dn_y = dpdy(n);
+    let n_var = clamp(dot(dn_x, dn_x) + dot(dn_y, dn_y), 0.0, 1.0);
+    let eff_rough = clamp(sqrt(base_rough * base_rough + n_var * 0.20), 0.04, 0.62);
+    let spec_aa = 1.0 / (1.0 + n_var * 6.5);
+    let gloss = 1.0 - eff_rough;
+
+    // Conductor F0: preserve sculpted texture character while infusing rich polished antique bronze/brass hue
+    let bronze_dark = base_tint * vec3<f32>(0.36, 0.28, 0.18);
+    let bronze_bright = mix(base_tint, vec3<f32>(1.0, 0.90, 0.58), 0.34);
+    let metal_col = mix(bronze_dark, bronze_bright, clamp(tex_luma * 1.15 + 0.16, 0.0, 1.0)) * mix(vec3<f32>(1.0), t0.rgb / max(tex_luma, 0.18), 0.22);
+    let f0 = mix(vec3<f32>(0.04), metal_col, metallic);
+    let fresnel = f0 + (vec3<f32>(1.0) - f0) * fres5;
+
+    // Live sector point lights (with real 360° shadow cubemaps!) + transient lights + shadows
+    let has_lights = light_grid.look.x > 0.0 && light_grid.dims.x > 0u;
+    var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
+    if (has_lights) {
+        dl = dynamic_light(in.world, n, view, max(gloss, 0.78), in.clip.xy);
+    }
+    let tdl = transient_dynamic_light(in.world, n, view, max(gloss, 0.78));
+    dl.specular += tdl.specular;
+
+    let dl_luma = dot(dl.diffuse, vec3<f32>(0.299, 0.587, 0.114));
+    let baked_luma = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let rt_gi_replace = point_shadows.slots[0].z > 0.5;
+    let rt_shadows_on = point_shadows.slots[0].w > 0.5;
+    let char_sh = shadow_light(in.world, n_geo, dl_luma);
+    let world_sh_raw = world_shadow_light(in.world, n_geo, baked_luma, dl_luma, false);
+    let world_sh = select(world_sh_raw, mix(world_sh_raw, 1.0, 0.45), rt_shadows_on);
+    let shadow_vis = min(char_sh, world_sh);
+
+    let room_lit_std = max(in.color.rgb * 0.68, vec3<f32>(0.16, 0.12, 0.09)) + dl.diffuse * 0.85 + tdl.diffuse;
+    let room_lit_rt = vec3<f32>(0.18, 0.13, 0.10) + dl.diffuse * 0.95 + tdl.diffuse + in.color.rgb * 0.24;
+    let room_lit = select(room_lit_std, room_lit_rt, rt_gi_replace);
+    let room_lit_clamped = room_lit / (vec3<f32>(1.0) + max(room_lit - vec3<f32>(1.15), vec3<f32>(0.0)) * 0.55);
+
+    // Sharp mirror-bronze reflection dome tinted by room lighting (real RT Reflections layer cleanly on top!)
+    let refl = reflect(-view, n);
+    let env_tint = max(mix(camera.fog_color.rgb, room_lit_clamped, 0.72), vec3<f32>(0.24, 0.16, 0.12));
+    let env_sharp = pbr_studio_env(refl, env_tint);
+    let env_soft = mix(env_tint * 0.55, vec3<f32>(0.96, 0.78, 0.50), 0.35 + 0.35 * clamp(refl.z * 0.5 + 0.5, 0.0, 1.0));
+    let env_refl = mix(env_sharp, env_soft, eff_rough * eff_rough);
+
+    // Crisp candle-key & fill specular highlights across Razoff's sculpted bronze nose, hat brim, and rifle
+    let key_dir = select(normalize(vec3<f32>(0.36, -0.28, 0.88)), normalize(-shadow.sun.xyz), shadow.sun.w > 0.01 && length(shadow.sun.xyz) > 0.1);
+    let h_key = normalize(key_dir + view);
+    let ndl_key = clamp((dot(n, key_dir) + 0.22) / 1.22, 0.0, 1.0);
+    let spec_exp = mix(48.0, 280.0, gloss * gloss);
+    let key_spec = pow(max(dot(n, h_key), 0.0), spec_exp) * (0.40 + 0.95 * gloss) * spec_mul * spec_aa * shadow_vis;
+
+    let diffuse = metal_col * (1.0 - metallic) * room_lit_clamped * (0.38 + 0.58 * ndl_key * shadow_vis);
+    let metal_body = metal_col * metallic * room_lit_clamped * (0.14 + 0.24 * ndl_key * shadow_vis);
+    let ibl_refl = env_refl * fresnel * mix(vec3<f32>(0.34, 0.26, 0.18), room_lit_clamped, 0.60) * (0.34 + 0.42 * gloss) * spec_aa;
+    let point_spec = dl.specular * metal_col * (0.88 * spec_mul * spec_aa) * shadow_vis;
+    let key_spec_rgb = mix(metal_col, vec3<f32>(1.0, 0.95, 0.82), 0.42) * key_spec * room_lit_clamped;
+    let rim = bronze_bright * (pow(om, 2.8) * 0.24 * (0.45 + 0.55 * gloss)) * room_lit_clamped;
+
+    var rgb = (diffuse + metal_body) * shadow_vis + ibl_refl + point_spec + key_spec_rgb + rim;
+    // Soft highlight compression keeps cast bronze rich and glossy without blowing out into neon orange.
+    rgb = rgb / (vec3<f32>(1.0) + max(rgb - vec3<f32>(1.05), vec3<f32>(0.0)) * 0.55);
+    let fog = fog_amount(in.world, dist_eye);
+    let fog_rgb = fog_tint(dist_eye);
+    rgb = mix(rgb, fog_rgb, fog);
+    let mat_refl = clamp(mix(0.72, 0.98, gloss * metallic), 0.55, 0.98);
+    // Pack exact crease-aware smooth world normal in RGB and metallic reflectivity in A (`0.06..0.45`),
+    // unambiguously tagging `is_metal_smooth_normal` for `ao.wgsl::fs_ssr` so bronze statues get
+    // crisp, smooth-on-curves, razor-flat-on-planes full-res reflections with zero triangle faceting!
+    let packed_a = clamp(0.45 - mat_refl * 0.38, 0.06, 0.45);
+    return FragOut(vec4<f32>(rgb, t0.a * in.color.a), vec4<f32>(n * 0.5 + vec3<f32>(0.5), packed_a));
+}
+
 // Single-pass baked PBR metallic-roughness + tangent-space normal + HDR emissive shader
 // (`is_character && material.water2.x > 8.5`, e.g. the Shock Rocket reworked model).
 // `tex0`: rgb = albedo, a = emissive mask (0..1); `tex1`: rg = tangent-space normal xy,
@@ -1864,7 +2060,7 @@ fn shade_pbr_character(
     dy: vec3<f32>,
     duvx_raw: vec2<f32>,
     duvy_raw: vec2<f32>,
-) -> vec4<f32> {
+) -> FragOut {
     let emissive_boost = max(material.water2.y, 0.0);
     let normal_strength = clamp(material.water2.z, 0.0, 2.0);
     let installed_albedo_mode = emissive_boost <= 0.001;
@@ -1929,10 +2125,10 @@ fn shade_pbr_character(
 
     // Sample sector dynamic point lights + transient explosion/bolt lights + sun shadows.
     let has_lights = light_grid.look.x > 0.0 && light_grid.dims.x > 0u;
-    var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
-    var tdl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
+    var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
+    var tdl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
     if (has_lights) {
-        dl = dynamic_light(in.world, n, view, gloss);
+        dl = dynamic_light(in.world, n, view, gloss, in.clip.xy);
     }
     tdl = transient_dynamic_light(in.world, n, view, max(gloss, 0.35));
     dl.specular += tdl.specular;
@@ -1978,18 +2174,20 @@ fn shade_pbr_character(
     let env_sharp = pbr_studio_env(refl_dir, sky_base);
     let env_soft = mix(sky_base * 0.55 + vec3<f32>(0.16), vec3<f32>(0.72, 0.78, 0.88), 0.35 + 0.35 * clamp(refl_dir.z * 0.5 + 0.5, 0.0, 1.0));
     let env_refl = mix(env_sharp, env_soft, eff_rough * eff_rough);
-    let env_lit_scale = mix(vec3<f32>(0.46), clamp(sector_lit, vec3<f32>(0.32), vec3<f32>(1.28)), 0.58);
+    let env_floor = mix(vec3<f32>(0.18), vec3<f32>(0.42), metallic);
+    let env_lit_scale = mix(env_floor, clamp(sector_lit, vec3<f32>(0.16), vec3<f32>(1.28)), mix(0.72, 0.58, metallic));
 
     // Diffuse enamel/matte + directional metallic core + glossy clearcoat & conductor IBL.
-    // In installed-albedo character PBR mode, apply subtle normal-slope micro-cavity darkening
-    // AND specular cavity occlusion so fine amphibian dermal bumps, plain-weave cloth threads,
-    // stitched seams, rivets, and gold embroidery read with crisp 3D depth without wet specular leaks.
-    let micro_cavity = select(1.0, mix(0.72, 1.0, nm_z), installed_albedo_mode);
-    let spec_cavity = select(1.0, mix(0.48, 1.0, nm_z), installed_albedo_mode);
+    // In installed-albedo character PBR mode, scale dielectric IBL by `gloss * gloss` so matte
+    // skin, hair, cloth, and plush cotton gloves NEVER show sweaty plastic studio-spotlight glare
+    // in dim rooms, while mirror-wet eyes (`gloss ~ 0.92`) and brushed metals stay dazzling!
+    let micro_cavity = select(1.0, mix(0.84, 1.0, nm_z), installed_albedo_mode);
+    let spec_cavity = select(1.0, mix(0.56, 1.0, nm_z), installed_albedo_mode);
     let diffuse = albedo * (1.0 - metallic) * sector_lit * relief_lit * micro_cavity;
     let metal_core = albedo * metallic * (0.16 + 0.38 * relief_lit) * sector_lit * mix(0.84, 1.0, nm_z);
     let ibl_spec_cap = select(1.0, mix(0.42, 1.0, metallic), installed_albedo_mode);
-    let ibl_spec = env_refl * fresnel * env_lit_scale * mix(0.45, 1.15, metallic) * (0.35 + 0.65 * gloss) * ibl_spec_cap * spec_cavity;
+    let ibl_gloss_w = select(0.35 + 0.65 * gloss, mix(gloss * gloss * 0.72, 0.35 + 0.65 * gloss, metallic), installed_albedo_mode);
+    let ibl_spec = env_refl * fresnel * env_lit_scale * mix(0.45, 1.15, metallic) * ibl_gloss_w * ibl_spec_cap * spec_cavity;
 
     // Organic Beer-Lambert Subsurface Scattering (`material.water.w` = strength, `xyz` = optional custom tint).
     // Combines sun wrap + back-lit transmission + dynamic point-light wrap so standing near
@@ -2012,7 +2210,7 @@ fn shade_pbr_character(
         let edge_scatter = pow(om, 2.25) * (0.28 + 0.72 * ndl_wrap);
         let dyn_wrap = dot(dl.diffuse + tdl.diffuse, vec3<f32>(0.333)) * (0.34 + 0.46 * om);
         let eye_gate = smoothstep(0.10, 0.22, roughness);
-        let cloth_gate = select(1.0, 1.0 - 0.85 * smoothstep(0.74, 0.86, roughness), installed_albedo_mode);
+        let cloth_gate = select(1.0, 1.0 - 0.78 * smoothstep(0.86, 0.93, roughness), installed_albedo_mode);
         let sss_amount = (terminator_band * 0.82 + back_key * 0.95 + back_fill + edge_scatter * 0.48 + dyn_wrap)
             * sss_strength
             * (1.0 - metallic)
@@ -2028,15 +2226,15 @@ fn shade_pbr_character(
     let h_fill = normalize(fill_dir + view);
     var cloth_sheen = vec3<f32>(0.0);
     if (installed_albedo_mode) {
-        let cloth_w = (1.0 - smoothstep(0.06, 0.16, metallic)) * smoothstep(0.72, 0.86, eff_rough);
+        let cloth_w = (1.0 - smoothstep(0.06, 0.16, metallic)) * smoothstep(0.76, 0.88, eff_rough);
         if (cloth_w > 0.005) {
             let ndh_c = clamp(dot(n, h_key), 0.0, 1.0);
             let sin2_h = max(1.0 - ndh_c * ndh_c, 0.0);
             let inv_r = 1.0 / max(eff_rough * 0.72, 0.35);
-            let charlie = (2.0 + inv_r) * pow(sin2_h, inv_r * 0.5) * 0.062;
-            let sheen_col = mix(albedo * 1.28 + vec3<f32>(0.05), sky_base, 0.24);
-            let graze_fuzz = pow(om, 2.60) * (0.28 + 0.72 * ndl_key * world_sh) * 0.30;
-            let charlie_key = charlie * (0.35 + 0.65 * ndl_key) * world_sh * 0.32;
+            let charlie = (2.0 + inv_r) * pow(sin2_h, inv_r * 0.5) * 0.052;
+            let sheen_col = mix(albedo * 1.24 + vec3<f32>(0.04), sector_lit, 0.22);
+            let graze_fuzz = pow(om, 2.85) * (0.28 + 0.72 * ndl_key * world_sh) * 0.24;
+            let charlie_key = charlie * (0.35 + 0.65 * ndl_key) * world_sh * 0.26;
             cloth_sheen = sheen_col * sector_lit * ((graze_fuzz + charlie_key) * cloth_w);
         }
     }
@@ -2044,23 +2242,27 @@ fn shade_pbr_character(
     // Multi-lobe key + view-fill specular highlights + subtle anisotropic brushed-metal/hair sheen
     // + wet cornea twin catchlights on mirror eyes + delicate pearlescent chitin iridescence!
     let spec_exp = mix(18.0, 240.0, gloss * gloss);
-    let spec_scale = mix(mix(0.06, 1.0, smoothstep(0.15, 0.72, gloss)), 1.0, metallic);
-    let hero_spec_cap = select(1.0, mix(0.28, 1.0, metallic), installed_albedo_mode);
+    let dielec_gloss_t = smoothstep(0.16, 0.72, gloss);
+    let spec_scale = mix(mix(0.02, 1.0, dielec_gloss_t * dielec_gloss_t), 1.0, metallic);
+    let hero_spec_cap = select(1.0, mix(0.24, 1.0, metallic), installed_albedo_mode);
+    let fill_dielec_damp = select(1.0, mix(0.28, 1.0, metallic), installed_albedo_mode);
     let spec_key = pow(max(dot(n, h_key), 0.0), spec_exp) * (0.55 + 1.55 * gloss) * spec_scale * hero_spec_cap * world_sh;
-    let spec_fill = pow(max(dot(n, h_fill), 0.0), spec_exp * 0.65) * (0.32 + 0.85 * gloss) * spec_scale * hero_spec_cap;
+    let spec_fill = pow(max(dot(n, h_fill), 0.0), spec_exp * 0.65) * (0.32 + 0.85 * gloss) * spec_scale * hero_spec_cap * fill_dielec_damp;
 
     // Dual-light anisotropic tangent-stretched glint on brushed conductors & combed silky hair.
-    var aniso_spec = 0.0;
+    var aniso_spec_rgb = vec3<f32>(0.0);
     if (installed_albedo_mode && uv_valid > 0.5) {
         let metal_aniso = smoothstep(0.45, 0.78, metallic);
-        let hair_aniso = (1.0 - smoothstep(0.04, 0.12, metallic)) * smoothstep(0.32, 0.42, eff_rough) * (1.0 - smoothstep(0.50, 0.60, eff_rough)) * 0.38;
-        let aniso_w = max(metal_aniso, hair_aniso);
+        let hair_aniso = (1.0 - smoothstep(0.04, 0.12, metallic)) * smoothstep(0.56, 0.65, eff_rough) * (1.0 - smoothstep(0.72, 0.80, eff_rough)) * 0.22;
         let ht_k = dot(h_key, t_uv);
         let ndh_k = max(dot(n, h_key), 0.0);
         let ht_f = dot(h_fill, t_uv);
         let ndh_f = max(dot(n, h_fill), 0.0);
-        aniso_spec = exp(-ht_k * ht_k * 7.5) * pow(ndh_k, 16.0) * (0.34 * aniso_w * world_sh)
+        let metal_lobe = exp(-ht_k * ht_k * 7.5) * pow(ndh_k, 16.0) * (0.34 * metal_aniso * world_sh)
             + exp(-ht_f * ht_f * 7.0) * pow(ndh_f, 14.0) * (0.20 * metal_aniso);
+        let hair_lobe = exp(-ht_k * ht_k * 5.2) * pow(ndh_k, 12.0) * (0.24 * hair_aniso * world_sh);
+        let hair_tint = mix(albedo * 1.15, vec3<f32>(1.0, 0.96, 0.88), 0.28);
+        aniso_spec_rgb = mix(albedo, vec3<f32>(1.0), 0.50) * metal_lobe + hair_tint * hair_lobe * sector_lit;
     }
 
     // Wet eye cornea clearcoat + crisp twin catchlights on mirror-smooth eyes (`eff_rough < 0.13`),
@@ -2076,7 +2278,7 @@ fn shade_pbr_character(
         + eye_catchlight + armor_clearcoat;
 
     let spec_tint = mix(vec3<f32>(1.0, 0.99, 0.97), mix(albedo, vec3<f32>(1.0), 0.50), metallic);
-    var direct_spec = (spec_tint * (spec_key + spec_fill + aniso_spec) + vec3<f32>(clearcoat)) * spec_aa * spec_cavity
+    var direct_spec = (spec_tint * (spec_key + spec_fill) + aniso_spec_rgb + vec3<f32>(clearcoat)) * spec_aa * spec_cavity
         + dl.specular * (0.65 + 0.85 * gloss) * spec_scale * hero_spec_cap * spec_cavity * mix(vec3<f32>(1.0), albedo, metallic * 0.6);
     if (armor_coat_w > 0.005) {
         // Grazing automotive clearcoat sky Fresnel glint on lacquered metallic armor
@@ -2093,9 +2295,10 @@ fn shade_pbr_character(
         direct_spec += irid * sector_lit * (pow(om, 1.85) * 0.34 * chitin_w * spec_cavity);
     }
 
-    // Subtle grazing sky rim scaled by gloss so matte skin/timber stays organic while metal pops.
-    let rim_cap = select(1.0, mix(0.42, 1.0, metallic), installed_albedo_mode);
-    let rim = max(sky_base, vec3<f32>(0.30, 0.40, 0.58)) * (pow(om, 3.0) * (0.08 + 0.28 * gloss) * rim_cap);
+    // Subtle grazing rim scaled cleanly by room luminance & gloss so matte skin stays organic in dim rooms!
+    let rim_cap = select(1.0, mix(0.26, 1.0, metallic), installed_albedo_mode);
+    let rim_col = select(max(sky_base, vec3<f32>(0.30, 0.40, 0.58)), mix(sky_base, sector_lit, 0.58) * clamp(dot(sector_lit, vec3<f32>(0.333)), 0.24, 1.15), installed_albedo_mode);
+    let rim = rim_col * (pow(om, 3.2) * (0.05 + 0.24 * gloss * gloss) * rim_cap);
 
     // Underwater caustics when flying near/under water.
     var caustics = vec3<f32>(0.0);
@@ -2112,14 +2315,20 @@ fn shade_pbr_character(
     let fog = fog_amount(in.world, dist_eye);
     let fog_rgb = fog_tint(dist_eye);
     rgb = mix(rgb, fog_rgb, fog * (1.0 - clamp(emissive_mask * 0.75, 0.0, 0.75)));
+    let char_refl = select(
+        0.0,
+        clamp((1.0 - eff_rough) * (1.0 - eff_rough) * (0.28 + 0.72 * metallic), 0.0, 0.94),
+        eff_rough < 0.44 || metallic > 0.35,
+    );
+    let char_mat = vec4<f32>(char_refl, metallic, eff_rough, 1.0);
     if (installed_albedo_mode) {
         let out_alpha = clamp(t0.a * in.color.a, 0.0, 1.0);
         if (material.params.z == 2u) {
-            return vec4<f32>(rgb * out_alpha, out_alpha);
+            return FragOut(vec4<f32>(rgb * out_alpha, out_alpha), char_mat);
         }
-        return vec4<f32>(rgb, out_alpha);
+        return FragOut(vec4<f32>(rgb, out_alpha), char_mat);
     }
-    return vec4<f32>(rgb, 1.0);
+    return FragOut(vec4<f32>(rgb, 1.0), char_mat);
 }
 
 // Mode 10 (`ModernLook::PbrInsectWing`): translucent ladybug / dragonfly / fairy chitin wings
@@ -2201,11 +2410,11 @@ fn shade_pbr_insect_wing(
     let irid = bubble_irid_refl(opd);
 
     let has_lights = light_grid.look.x > 0.0 && light_grid.dims.x > 0u;
-    var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
-    var tdl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
+    var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
+    var tdl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
     let gloss = 1.0 - roughness;
     if (has_lights) {
-        dl = dynamic_light(in.world, n, view, gloss);
+        dl = dynamic_light(in.world, n, view, gloss, in.clip.xy);
     }
     tdl = transient_dynamic_light(in.world, n, view, max(gloss, 0.45));
     dl.specular += tdl.specular;
@@ -2256,7 +2465,8 @@ fn shade_pbr_insect_wing(
     return vec4<f32>(mix(premul_rgb, fog_rgb * alpha, fog), alpha);
 }
 
-fn shade_fragment(in: VertexOut) -> vec4<f32> {
+fn shade_fragment(in: VertexOut) -> FragOut {
+    let matte_mat = vec4<f32>(0.0, 0.0, 0.92, 1.0);
     // derivatives need every pixel of a quad: before anything is discarded
     let mip_bias = camera.eye.w;
     let grad_scale = exp2(mip_bias);
@@ -2335,13 +2545,13 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
     // fall through to solid opaque stained-glass shading so exterior void never bleeds through.
     if (modern && is_crystal_refl) {
         if (material.water2.x > 5.5) {
-            return vec4<f32>(0.0);
+            return FragOut(vec4<f32>(0.0), matte_mat);
         }
         if (material.water2.x > 1.5 && material.water2.x < 2.5) {
-            return shade_bubble_reflection(in, n_geo, view, dist_eye);
+            return FragOut(shade_bubble_reflection(in, n_geo, view, dist_eye), matte_mat);
         }
         if (material.water2.x > 4.5) {
-            return shade_glass_reflection(in, n_geo, view, dist_eye);
+            return FragOut(shade_glass_reflection(in, n_geo, view, dist_eye), matte_mat);
         }
     }
 
@@ -2349,20 +2559,24 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
     // ghost stairs & ghost walls, and volumetric light shafts).
     if (modern && is_additive && material.water2.x > 4.5) {
         if (material.water2.x < 5.5) {
-            return shade_ghost_lights(in, n_geo, view, dist_eye);
+            return FragOut(shade_ghost_lights(in, n_geo, view, dist_eye), matte_mat);
         }
         if (material.water2.x < 6.5) {
-            return shade_ghost_arch(in, h0, n_geo, n_edge, view, dx, dy, dhx, dhy, duvx, duvy, dist_eye);
+            return FragOut(shade_ghost_arch(in, h0, n_geo, n_edge, view, dx, dy, dhx, dhy, duvx, duvy, dist_eye), matte_mat);
         }
-        return shade_light_shaft(in, h0, n_geo, view, dist_eye);
+        return FragOut(shade_light_shaft(in, h0, n_geo, view, dist_eye), matte_mat);
     }
 
     if (is_arcane_dissolve) {
-        return shade_arcane_dissolve(in, n_geo, view, dist_eye);
+        return FragOut(shade_arcane_dissolve(in, n_geo, view, dist_eye), matte_mat);
+    }
+
+    if (modern && !is_additive && !is_crystal_refl && material.water2.x > 10.5) {
+        return shade_static_metal(in, t0_raw, n_geo, view, dist_eye, dx, dy, dhx, dhy);
     }
 
     if (modern && !is_additive && !is_crystal_refl && material.water2.x > 9.5) {
-        return shade_pbr_insect_wing(in, t0_raw, t1_raw, n_geo, view, dist_eye, dx, dy, duvx_raw, duvy_raw);
+        return FragOut(shade_pbr_insect_wing(in, t0_raw, t1_raw, n_geo, view, dist_eye, dx, dy, duvx_raw, duvy_raw), matte_mat);
     }
 
     if (modern && !is_additive && !is_crystal_refl && material.water2.x > 8.5) {
@@ -2424,7 +2638,7 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
         wall_rgb = wall_rgb * scan + chroma_fringe * (0.65 + 0.45 * burst) + pulse_tint * (phase_bar * 0.45 + slice2 * 0.14) + rim;
         let fog = fog_amount(in.world, dist_eye);
         let fog_rgb = fog_tint(dist_eye);
-        return vec4<f32>(mix(wall_rgb, fog_rgb, fog), sg.a * in.color.a);
+        return FragOut(vec4<f32>(mix(wall_rgb, fog_rgb, fog), sg.a * in.color.a), matte_mat);
     }
 
     // Standard material surface tuning (POM depth, SSS intensity, wetness, snow/sand deform & sparkle).
@@ -2534,11 +2748,11 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
     let gloss = select(0.0, clamp(base_gloss + wetness * 0.52, 0.10, 0.96) * (1.0 - moss_mask * 0.86), modern && !is_additive);
 
     let has_lights = light_grid.look.x > 0.0 && light_grid.dims.x > 0u;
-    var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
-    var tdl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0));
+    var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
+    var tdl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
     if (!is_additive) {
         if (has_lights) {
-            dl = dynamic_light(in.world, n, view, gloss);
+            dl = dynamic_light(in.world, n, view, gloss, in.clip.xy);
         }
         if (modern) {
             tdl = transient_dynamic_light(in.world, n, view, max(gloss, 0.28));
@@ -2547,20 +2761,27 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
     }
 
     if (is_cobweb) {
-        return shade_cobweb(in, n_geo, view, dl, modern);
+        return FragOut(shade_cobweb(in, n_geo, view, dl, modern), matte_mat);
     }
 
     var vertex_light = in.color;
     let baked_luma_in = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let rt_gi_replace = modern && point_shadows.slots[0].z > 0.5;
-    let rt_shadows_on = modern && point_shadows.slots[0].w > 0.5;
+    let in_reflection_pass = camera.time.y > 1.5;
+    let rt_gi_replace = modern && !in_reflection_pass && point_shadows.slots[0].z > 0.5;
+    let rt_shadows_on = modern && !in_reflection_pass && point_shadows.slots[0].w > 0.5;
     let is_skybox = material.fog_color.a < -0.5;
     let rt_dist_w = select(1.0 - smoothstep(75.0, 125.0, dist_eye), 0.0, is_skybox);
+    let baked_peak_in = max(in.color.r, max(in.color.g, in.color.b));
+    let pitch_black_gate = smoothstep(0.004, 0.055, baked_peak_in);
     if (modern) {
         if (!is_character && !is_additive) {
             let baked = in.color.rgb;
             let room = 1.0 - 0.65 * clamp(baked_luma_in, 0.0, 1.0);
-            let std_base = select(baked, max(baked * light_grid.look.y + dl.diffuse * room, vec3<f32>(0.0)), has_lights) + tdl.diffuse;
+            // Attenuate unshadowed 2003 baked vertex radiosity where a real shadowed point light
+            // (fireplace, torch, chandelier) is actively occluded by geometry so grates, railings,
+            // and furniture cast crisp, believable shadows even over bright 2003 vertex colors.
+            let baked_sh = 1.0 - 0.54 * dl.shadow_occl;
+            let std_base = select(baked, max(baked * (light_grid.look.y * baked_sh) + dl.diffuse * (mix(room, 1.0, 0.35 * (1.0 - dl.shadow_occl)) * pitch_black_gate), vec3<f32>(0.0)), has_lights) + tdl.diffuse * pitch_black_gate;
             if (rt_gi_replace && rt_dist_w > 0.005) {
                 // Full RT-GI Lighting Replacement: strip Rayman 3's flat 2003 baked ambient while
                 // preserving artistic vertex surface hue, real outdoor directional sun, live
@@ -2574,20 +2795,24 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
                 let outdoor_sun = smoothstep(0.08, 0.30, sky_luma);
                 let ndl_sun = max(dot(n, sun_l), 0.0);
                 let baked_sun_mask = smoothstep(0.28, 0.88, baked_peak);
-                let dl_rt = select(vec3<f32>(0.0), dl.diffuse * mix(0.88, 0.60, outdoor_sun), has_lights);
-                let dl_peak = max(dl_rt.r, max(dl_rt.g, dl_rt.b));
-                let direct_sun = vec3<f32>(0.98, 0.92, 0.80) * (ndl_sun * outdoor_sun * baked_sun_mask * 0.54 * (1.0 - clamp(dl_peak * 0.45, 0.0, 0.40)));
-                // Suppress baked hotspot where live sector point lights already illuminate the surface
-                // so light-dense arenas (`intro_15`) and sunlit glades (`Wood_10`) never double-count!
-                let hotspot = baked * (smoothstep(0.68, 1.25, baked_peak) * mix(0.42, 0.20, outdoor_sun) * (1.0 - clamp(dl_peak * 0.85, 0.0, 0.75)));
+                let dl_scale = mix(0.88, 0.60, outdoor_sun);
+                let dl_rt = select(vec3<f32>(0.0), dl.diffuse * dl_scale, has_lights);
+                let unsh_peak_rt = select(0.0, dl.unshadowed_peak * dl_scale, has_lights);
+                let direct_sun = vec3<f32>(0.98, 0.92, 0.80) * (ndl_sun * outdoor_sun * baked_sun_mask * 0.54 * (1.0 - clamp(unsh_peak_rt * 0.45, 0.0, 0.40)));
+                // Gate baked 2003 hotspot suppression on UNSHADOWED point-light reach (`unsh_peak_rt`)
+                // and attenuate inside cast point shadows so fireplace grates & chandeliers never
+                // have their shadows erased by baked 2003 vertex glow.
+                let hotspot = baked * (smoothstep(0.68, 1.25, baked_peak) * mix(0.42, 0.20, outdoor_sun) * (1.0 - clamp(unsh_peak_rt * 0.90, 0.0, 0.82)) * (1.0 - 0.65 * dl.shadow_occl));
                 // Preserve a sculptural trace of authored lighting contrast while stripping ~65% of flat
                 // 2003 baked ambient so RT-GI dominates shadows and colored indirect bounce cleanly.
+                // Respect intentionally pitch-black authored cavities (`pitch_black_gate`, e.g. peeking-eye
+                // tree hollows in `intro_15`) so dark recesses stay truly pitch black!
                 let ambient_floor = mix(
                     mix(0.18, 0.40, smoothstep(0.08, 0.72, baked_peak)),
                     mix(0.18, 0.28, smoothstep(0.08, 0.72, baked_peak)),
                     outdoor_sun,
-                );
-                let rt_raw = art_tint * (ambient_floor + direct_sun) + hotspot + dl_rt + tdl.diffuse * 0.95;
+                ) * (1.0 - 0.48 * dl.shadow_occl) * pitch_black_gate;
+                let rt_raw = art_tint * (ambient_floor + direct_sun * pitch_black_gate) + hotspot + dl_rt * pitch_black_gate + tdl.diffuse * (0.95 * pitch_black_gate);
                 let rt_base = rt_raw / (vec3<f32>(1.0) + max(rt_raw - vec3<f32>(0.88), vec3<f32>(0.0)) * 0.75);
                 vertex_light = vec4<f32>(mix(std_base, rt_base, rt_dist_w), in.color.a);
             } else {
@@ -2654,9 +2879,9 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
         let baked_luma = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
         let char_sh = shadow_light(in.world, n_geo, dl_luma);
         let world_sh_raw = select(1.0, world_shadow_light(in.world, n_geo, baked_luma, dl_luma, is_character), modern);
-        // When RT Shadows is enabled, soften the coarse static world shadow map so crisp
-        // ray-traced sun & torch soft shadows lead without double-darkening or acne.
-        let world_sh = select(world_sh_raw, mix(world_sh_raw, 1.0, 0.45), rt_shadows_on);
+        // Keep full geometric `world_shadow_map` crispness when RT Shadows is enabled
+        // (paired with soft screen-space contact shadows in `ao.wgsl`, zero coarse surfel dots!).
+        let world_sh = world_sh_raw;
         let shadow_vis = min(char_sh, world_sh);
         c = vec4<f32>(c.rgb * (shadow_vis * pom_shadow), c.a);
 
@@ -2710,8 +2935,8 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
                 let rim_lift = 1.0 + def_detail.rim * 0.14;
                 let half_k = normalize(key_dir + view);
                 let wet_pow = mix(46.0, 14.0, clamp(n_var * 3.2, 0.0, 1.0));
-                let wet_spec = pow(max(dot(n, half_k), 0.0), wet_pow) * (0.34 * wetness + 0.12 * def_detail.rim) * spec_aa * shadow_vis * (1.0 - moss_mask);
-                let rough_grazing = select(1.0, 0.42, is_rough_stone) * (1.0 - moss_mask * 0.88);
+                let wet_spec = pow(max(dot(n, half_k), 0.0), wet_pow) * (0.34 * wetness + 0.12 * def_detail.rim) * spec_aa * shadow_vis * (1.0 - moss_mask) * pitch_black_gate;
+                let rough_grazing = select(1.0, 0.42, is_rough_stone) * (1.0 - moss_mask * 0.88) * pitch_black_gate * smoothstep(0.015, 0.085, h_eff);
                 let grazing = sky_tint * (fresnel * 0.085 + wet_fresnel * 0.34) * clamp(dot(in.color.rgb, vec3<f32>(0.333)) + 0.25, 0.0, 1.0) * rough_grazing;
                 // Soft velvety matte micro-fuzz grazing on green moss seams (organic moss, never glassy)
                 let moss_velvet = c.rgb * moss_mask * pow(1.0 - ndv, 2.2) * 0.14;
@@ -2735,7 +2960,7 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
                     + sss_contrib
                     + moss_velvet
                     + sparkle
-                    + dl.specular * (shadow_vis * spec_aa * rough_spec_mul * (1.0 + 0.85 * wetness + 0.95 * puddle))
+                    + dl.specular * (shadow_vis * spec_aa * rough_spec_mul * (1.0 + 0.85 * wetness + 0.95 * puddle) * pitch_black_gate)
                     + vec3<f32>(wet_spec)
                     + grazing;
                 if (puddle > 0.01) {
@@ -2750,12 +2975,20 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
         }
     }
 
+    let surf_refl = select(
+        clamp(max(wetness * 1.15, puddle * 0.94) * (1.0 - moss_mask * 0.94), 0.0, 0.94),
+        clamp(wetness * 0.45, 0.0, 0.45),
+        is_character,
+    );
+    let surf_rough = clamp(0.92 - surf_refl * 0.82, 0.08, 0.95);
+    let surf_mat = select(matte_mat, vec4<f32>(surf_refl, 0.0, surf_rough, 1.0), modern);
+
     switch material.params.z {
         // additive: `shade()` already scaled each layer once by its alpha & weight;
         // `Rayman3.exe` (`0x47f42e`) disables fog (`D3DRS_FOGENABLE = 0`) on additive
         // passes so distant stars, galaxies, flames, and neon highway rails glow cleanly.
         case 1u: {
-            return vec4<f32>(c.rgb, 1.0);
+            return FragOut(vec4<f32>(c.rgb, 1.0), matte_mat);
         }
         // alpha: premultiplied for the blend state
         case 2u: {
@@ -2773,27 +3006,44 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
                 r.a = clamp(mix(r_base, r_puddle, puddle) * (1.0 - moss_mask), 0.0, 1.0);
             }
             let rgb = mix(mix(c.rgb, r.rgb, r.a), fog_rgb, fog);
-            return vec4<f32>(rgb * c.a, c.a * (1.0 - r.a));
+            return FragOut(vec4<f32>(rgb * c.a, c.a * (1.0 - r.a)), matte_mat);
         }
         default: {
             let fog = fog_amount(in.world, dist_eye);
             let fog_rgb = fog_tint(dist_eye);
-            return vec4<f32>(mix(c.rgb, fog_rgb, fog), c.a);
+            return FragOut(vec4<f32>(mix(c.rgb, fog_rgb, fog), c.a), surf_mat);
         }
     }
 }
 
-// Main-pass entry point: ZERO `discard` anywhere in `shade_fragment`'s call graph so
-// Vulkan/DX12/Metal drivers enable full hardware Early-Z rejection on all opaque draws.
+// Main opaque-pass entry point (2 MRT targets: HDR color + material G-buffer).
+// ZERO `discard` anywhere in `shade_fragment`'s call graph so Vulkan/DX12/Metal
+// drivers enable full hardware Early-Z rejection on all opaque draws.
+@fragment
+fn fs_opaque(in: VertexOut) -> FragOut {
+    return shade_fragment(in);
+}
+
+// Single-sample opaque cutout entry point (1× DLSS mode) writing color + material G-buffer.
+@fragment
+fn fs_opaque_cutout_1x(in: VertexOut) -> FragOut {
+    let out = shade_fragment(in);
+    if (out.color.a < 0.48) {
+        discard;
+    }
+    return out;
+}
+
+// Single-target entry point for blended (`Alpha` / `Additive`) passes.
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    return shade_fragment(in);
+    return shade_fragment(in).color;
 }
 
 // Planar-reflection entry point: enforces the reflection clip plane (`camera.clip`).
 @fragment
 fn fs_clipped(in: VertexOut) -> @location(0) vec4<f32> {
-    let out = shade_fragment(in);
+    let out = shade_fragment(in).color;
     if (dot(camera.clip.xyz, in.world) < camera.clip.w) {
         discard;
     }
@@ -2804,7 +3054,7 @@ fn fs_clipped(in: VertexOut) -> @location(0) vec4<f32> {
 // water reflections (replaces 4× MSAA alpha-to-coverage with crisp alpha-test).
 @fragment
 fn fs_cutout_1x(in: VertexOut) -> @location(0) vec4<f32> {
-    let out = shade_fragment(in);
+    let out = shade_fragment(in).color;
     if (dot(camera.clip.xyz, in.world) < camera.clip.w || out.a < 0.48) {
         discard;
     }

@@ -395,8 +395,13 @@ fn fog_amount(d: f32) -> f32 {
     return mix(f.z, f.w, t);
 }
 
+struct ScatterFragOut {
+    @location(0) color: vec4<f32>,
+    @location(1) mat: vec4<f32>,
+};
+
 @fragment
-fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> ScatterFragOut {
     var n = normalize(in.normal);
     if (!front) {
         n = -n;
@@ -441,5 +446,6 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
 
     let rgb = mix(lit, camera.fog_color.rgb, in.params.w);
-    return vec4<f32>(rgb, 1.0);
+    let mat_refl = clamp(crystal * 0.55, 0.0, 0.65);
+    return ScatterFragOut(vec4<f32>(rgb, 1.0), vec4<f32>(mat_refl, 0.0, 1.0 - mat_refl * 0.8, 1.0));
 }

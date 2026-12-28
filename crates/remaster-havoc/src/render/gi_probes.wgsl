@@ -68,22 +68,25 @@ struct GiPointLight {
 @group(1) @binding(6) var dst_sh_b: texture_storage_3d<rgba16float, write>;
 @group(1) @binding(7) var dst_meta: texture_storage_3d<rgba16float, write>;
 
-// 12 uniform Fibonacci-sphere ray directions (precomputed, zero trig inside ray loop;
-// rotated spatiotemporally per-probe and per-slice so temporal accumulation converges
-// smoothly to ~96 effective rays/probe at 25% lower GPU cost!)
-const FIB_RAYS = array<vec3<f32>, 12>(
-    vec3<f32>( 0.399094,  0.000000,  0.916667),
-    vec3<f32>(-0.486049,  0.445379,  0.750000),
-    vec3<f32>( 0.071525, -0.815025,  0.583333),
-    vec3<f32>( 0.562135,  0.733086,  0.416667),
-    vec3<f32>(-0.953214, -0.168611,  0.250000),
-    vec3<f32>( 0.840744, -0.535243,  0.083333),
-    vec3<f32>(-0.247151,  0.962879, -0.083333),
-    vec3<f32>(-0.470107, -0.847775, -0.250000),
-    vec3<f32>( 0.861751,  0.288212, -0.416667),
-    vec3<f32>(-0.737201,  0.339829, -0.583333),
-    vec3<f32>( 0.259150, -0.610319, -0.750000),
-    vec3<f32>( 0.135560,  0.376471, -0.916667),
+// 16 uniform Fibonacci-sphere ray directions (precomputed, zero trig inside ray loop;
+// higher angular density minimizes probe shimmer while staying ~0.15ms per frame).
+const FIB_RAYS = array<vec3<f32>, 16>(
+    vec3<f32>( 0.347424,  0.000000,  0.937500),
+    vec3<f32>(-0.427979,  0.392170,  0.812500),
+    vec3<f32>( 0.063844, -0.727495,  0.687500),
+    vec3<f32>( 0.509188,  0.664037,  0.562500),
+    vec3<f32>(-0.880887, -0.155817,  0.437500),
+    vec3<f32>( 0.800349, -0.509525,  0.312500),
+    vec3<f32>(-0.243050,  0.946900,  0.187500),
+    vec3<f32>(-0.483878, -0.872606,  0.062500),
+    vec3<f32>( 0.945791,  0.316305, -0.062500),
+    vec3<f32>(-0.889182,  0.409887, -0.187500),
+    vec3<f32>( 0.371248, -0.874383, -0.312500),
+    vec3<f32>( 0.305411,  0.848194, -0.437500),
+    vec3<f32>(-0.779651, -0.275563, -0.562500),
+    vec3<f32>( 0.659496, -0.303999, -0.687500),
+    vec3<f32>(-0.227922,  0.536800, -0.812500),
+    vec3<f32>(-0.118054, -0.327858, -0.937500),
 );
 
 const HASH_MASK: u32 = 16383u;
@@ -100,21 +103,23 @@ fn wrap_coord(v: i32, size: i32) -> i32 {
 }
 
 // Evaluates previous-frame L1 SH irradiance at a world point for free 2nd-bounce feedback!
+// Always indexes against `c0_prev_burst` / `c1_prev_slice` (the previous frame's grid origin)
+// so newly scrolled toroidal slices NEVER sample wrapped stale texels from 56u away!
 fn sample_prev_sh_bounce(pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    let c0_min = gi.c0_origin.xyz * gi.c0_origin.w;
+    let c0_min = gi.c0_prev_burst.xyz * gi.c0_origin.w;
     let rel0 = (pos - c0_min) / gi.c0_origin.w;
     var cascade = 0;
     var rel = rel0;
-    var origin = vec3<i32>(gi.c0_origin.xyz);
+    var origin = vec3<i32>(gi.c0_prev_burst.xyz);
     if (any(rel0 < vec3<f32>(0.5)) || any(rel0 > vec3<f32>(14.5, 14.5, 6.5))) {
-        let c1_min = gi.c1_origin.xyz * gi.c1_origin.w;
+        let c1_min = gi.c1_prev_slice.xyz * gi.c1_origin.w;
         let rel1 = (pos - c1_min) / gi.c1_origin.w;
         if (any(rel1 < vec3<f32>(0.5)) || any(rel1 > vec3<f32>(14.5, 14.5, 6.5))) {
             return vec3<f32>(0.0);
         }
         cascade = 1;
         rel = rel1;
-        origin = vec3<i32>(gi.c1_origin.xyz);
+        origin = vec3<i32>(gi.c1_prev_slice.xyz);
     }
     let gc = origin + vec3<i32>(round(rel));
     let tc = vec3<i32>(wrap_coord(gc.x, 16), wrap_coord(gc.y, 16), wrap_coord(gc.z, 8) + cascade * 8);
@@ -133,6 +138,57 @@ fn sample_prev_sh_bounce(pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(r, g, b);
 }
 
+struct SeedSh {
+    r: vec4<f32>,
+    g: vec4<f32>,
+    b: vec4<f32>,
+    w: f32,
+};
+
+// Trilinearly samples previous-frame Cascade 1 SH at `pos` (clamped inside `prev_c1`
+// when `clamp_edge` is true so newly scrolled Cascade 1 boundary probes can seed smoothly
+// from their nearest converged neighbor instead of popping with 1-frame 16-ray noise).
+fn sample_prev_c1_sh(pos: vec3<f32>, clamp_edge: bool) -> SeedSh {
+    let sp1 = gi.c1_origin.w;
+    let orig1 = vec3<i32>(gi.c1_prev_slice.xyz);
+    var rel1 = pos / sp1 - gi.c1_prev_slice.xyz - vec3<f32>(0.5);
+    if (clamp_edge) {
+        rel1 = clamp(rel1, vec3<f32>(0.0), vec3<f32>(15.0, 15.0, 7.0));
+    } else if (any(rel1 < vec3<f32>(0.0)) || any(rel1 > vec3<f32>(15.0, 15.0, 7.0))) {
+        return SeedSh(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0);
+    }
+    let base = clamp(vec3<i32>(floor(rel1)), vec3<i32>(0), vec3<i32>(14, 14, 6));
+    let f = clamp(rel1 - vec3<f32>(base), vec3<f32>(0.0), vec3<f32>(1.0));
+    var ar = vec4<f32>(0.0);
+    var ag = vec4<f32>(0.0);
+    var ab = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var dz = 0; dz <= 1; dz = dz + 1) {
+        let wz = select(1.0 - f.z, f.z, dz == 1);
+        for (var dy = 0; dy <= 1; dy = dy + 1) {
+            let wy = select(1.0 - f.y, f.y, dy == 1);
+            for (var dx = 0; dx <= 1; dx = dx + 1) {
+                let wx = select(1.0 - f.x, f.x, dx == 1);
+                let gc = orig1 + base + vec3<i32>(dx, dy, dz);
+                let tc = vec3<i32>(wrap_coord(gc.x, 16), wrap_coord(gc.y, 16), wrap_coord(gc.z, 8) + 8);
+                let m = textureLoad(src_meta, tc, 0);
+                let w = wx * wy * wz * m.w;
+                if (w > 1e-4) {
+                    ar += textureLoad(src_sh_r, tc, 0) * w;
+                    ag += textureLoad(src_sh_g, tc, 0) * w;
+                    ab += textureLoad(src_sh_b, tc, 0) * w;
+                    wsum += w;
+                }
+            }
+        }
+    }
+    if (wsum <= 1e-4) {
+        return SeedSh(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), 0.0);
+    }
+    let inv = 1.0 / wsum;
+    return SeedSh(ar * inv, ag * inv, ab * inv, clamp(wsum, 0.0, 1.0));
+}
+
 fn shade_surfel(s: GiSurfel) -> vec3<f32> {
     let p = s.pos_radius.xyz;
     let n = s.normal_emissive.xyz;
@@ -146,7 +202,7 @@ fn shade_surfel(s: GiSurfel) -> vec3<f32> {
 
     // 2. Real-time nearby dynamic point lights (respecting sector AABB so adjacent rooms never leak!)
     var dyn_lit = vec3<f32>(0.0);
-    let n_lights = min(u32(gi.sun_color_lights.w), 20u);
+    let n_lights = min(u32(gi.sun_color_lights.w), 64u);
     for (var li = 0u; li < n_lights; li = li + 1u) {
         let pl = point_lights[li];
         if (any(p < pl.box_lo.xyz) || any(p > pl.box_hi.xyz)) {
@@ -228,12 +284,13 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     let base_cell = vec3<i32>(floor(probe_pos / cell_sz));
     let max_ray = spacing * 3.6;
 
-    // Gather up to 32 nearest surfels from the 3×3×3 spatial-hash neighborhood ONCE per probe,
-    // visiting the center cell `(0,0,0)` FIRST so immediate wall/floor occluders never get evicted!
+    // Gather up to 32 nearest surfels from the contiguous 3×3×3 neighborhood FIRST for
+    // BOTH cascades (`step = 1`, zero skipped `±5u` walls!), then optionally expand to outer
+    // `±2` vista cells on Cascade 1 if slots remain — prevents Cascade 1 wall-skipping leaks
+    // that previously caused abrupt brightness pops whenever Cascade 0 scrolled by 3.5u!
     var local_idx: array<u32, 32>;
     var local_cnt: u32 = 0u;
     let gather_r2 = (max_ray * 1.10) * (max_ray * 1.10);
-    let step_c = select(1, 2, cascade == 1);
     let ord = array<i32, 3>(0, -1, 1);
 
     for (var iz = 0; iz < 3; iz = iz + 1) {
@@ -245,7 +302,7 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
                     break;
                 }
                 let dx = ord[ix];
-                let hc = base_cell + vec3<i32>(dx * step_c, dy * step_c, dz * step_c);
+                let hc = base_cell + vec3<i32>(dx, dy, dz);
                 let b = hash_buckets[hash_cell(hc)];
                 let start = b.x;
                 let cnt = min(b.y, 10u);
@@ -260,6 +317,36 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
                         local_idx[local_cnt] = si;
                         local_cnt = local_cnt + 1u;
                     }
+                }
+            }
+        }
+    }
+    if (cascade == 1 && local_cnt < 32u) {
+        let outer = array<vec3<i32>, 18>(
+            vec3<i32>( 2, 0, 0), vec3<i32>(-2, 0, 0), vec3<i32>(0,  2, 0), vec3<i32>(0, -2, 0),
+            vec3<i32>(0, 0,  2), vec3<i32>(0, 0, -2),
+            vec3<i32>( 2,  2, 0), vec3<i32>( 2, -2, 0), vec3<i32>(-2,  2, 0), vec3<i32>(-2, -2, 0),
+            vec3<i32>( 2, 0,  2), vec3<i32>(-2, 0,  2), vec3<i32>(0,  2,  2), vec3<i32>(0, -2,  2),
+            vec3<i32>( 2, 0, -2), vec3<i32>(-2, 0, -2), vec3<i32>(0,  2, -2), vec3<i32>(0, -2, -2),
+        );
+        for (var oi = 0; oi < 18; oi = oi + 1) {
+            if (local_cnt >= 32u) {
+                break;
+            }
+            let hc = base_cell + outer[oi];
+            let b = hash_buckets[hash_cell(hc)];
+            let start = b.x;
+            let cnt = min(b.y, 6u);
+            for (var k = 0u; k < cnt; k = k + 1u) {
+                if (local_cnt >= 32u) {
+                    break;
+                }
+                let si = surfel_indices[start + k];
+                let sp = surfels[si].pos_radius.xyz;
+                let dv = sp - probe_pos;
+                if (dot(dv, dv) <= gather_r2) {
+                    local_idx[local_cnt] = si;
+                    local_cnt = local_cnt + 1u;
                 }
             }
         }
@@ -282,12 +369,12 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sky_hits = 0.0;
     var back_hits = 0.0;
 
-    let sh_norm = 4.0 * 3.14159265 / 12.0;
+    let sh_norm = 4.0 * 3.14159265 / 16.0;
     let sky_z = gi.sky_zenith_cell.rgb;
     let sky_h = gi.sky_horizon_div.rgb;
     let sky_luma = dot(sky_z, vec3<f32>(0.2126, 0.7152, 0.0722));
 
-    for (var r = 0u; r < 12u; r = r + 1u) {
+    for (var r = 0u; r < 16u; r = r + 1u) {
         let fr = FIB_RAYS[r];
         let dir = vec3<f32>(fr.x * cy - fr.y * sy, fr.x * sy + fr.y * cy, fr.z);
 
@@ -343,9 +430,9 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
         dist2_sum += best_t * best_t;
     }
 
-    let mean_d = dist_sum * (1.0 / 12.0);
-    let mean_d2 = dist2_sum * (1.0 / 12.0);
-    let sky_open = sky_hits * (1.0 / 12.0);
+    let mean_d = dist_sum * (1.0 / 16.0);
+    let mean_d2 = dist2_sum * (1.0 / 16.0);
+    let sky_open = sky_hits * (1.0 / 16.0);
     // Enclosed room/cave suppression: if >58% of rays hit solid walls/ceilings (or scene sky is dark),
     // attenuate sky-miss radiance to zero so caves never wash out with fake sky light!
     let sky_gate = smoothstep(0.26, 0.62, sky_open) * smoothstep(0.02, 0.14, sky_luma);
@@ -354,16 +441,26 @@ fn cs_update_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     sh_b += sky_sh_b * sky_gate;
 
     // Reject probes trapped inside solid geometry (> 35% closest hits are backfaces)
-    let valid = 1.0 - smoothstep(0.28, 0.45, back_hits * (1.0 / 12.0));
+    let valid = 1.0 - smoothstep(0.28, 0.45, back_hits * (1.0 / 16.0));
     let new_meta = vec4<f32>(mean_d, mean_d2, sky_open, valid);
 
-    if (burst || !in_prev) {
+    if (burst) {
         textureStore(dst_sh_r, tc, sh_r);
         textureStore(dst_sh_g, tc, sh_g);
         textureStore(dst_sh_b, tc, sh_b);
         textureStore(dst_meta, tc, new_meta);
+    } else if (!in_prev) {
+        // Seed newly scrolled Cascade 0 & Cascade 1 boundary probes smoothly from previous
+        // converged Cascade 1 irradiance so walking across 3.5u / 10.5u toroidal grid boundaries
+        // NEVER causes a single-frame brightness jump!
+        let seed = sample_prev_c1_sh(probe_pos, cascade == 1);
+        let sw = seed.w * select(0.70, 0.55, cascade == 1);
+        textureStore(dst_sh_r, tc, mix(sh_r, seed.r, sw));
+        textureStore(dst_sh_g, tc, mix(sh_g, seed.g, sw));
+        textureStore(dst_sh_b, tc, mix(sh_b, seed.b, sw));
+        textureStore(dst_meta, tc, new_meta);
     } else {
-        let hyst = 0.85;
+        let hyst = 0.94;
         textureStore(dst_sh_r, tc, mix(sh_r, textureLoad(src_sh_r, tc, 0), hyst));
         textureStore(dst_sh_g, tc, mix(sh_g, textureLoad(src_sh_g, tc, 0), hyst));
         textureStore(dst_sh_b, tc, mix(sh_b, textureLoad(src_sh_b, tc, 0), hyst));

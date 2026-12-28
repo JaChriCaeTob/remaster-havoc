@@ -2,6 +2,30 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.8.0] — 2026-12-28 — Ray-Tracing Stability, Mirrors & CRT Monitor, Dancing Flame Lights, Cast Bronze Statues & Realistic Water Foley
+
+### Added
+- **Live CRT Security Monitor (`Swamp_50` Control Room)** — Upgraded Count Razoff's surveillance screen (`water.wgsl::shade_crt_monitor`) with authentic curved-tube barrel distortion, rounded black bezel, RGB triad phosphor aperture grille, horizontal scanlines, subtle chroma convergence, rolling hum bar, and an in-bounds Grand Hall CCTV camera that never reveals outer void.
+- **Shattered Floor Mirror Reflections (`Swamp_50`)** — Promoted Razoff's broken mirror shards (`maraisbego/raz_glass1.gf`) to live planar mirrors with subtle glass hairline scratches.
+- **Game-Wide Dancing Flame & Candle Light Sources (`lights.rs`, `light_pass.rs`)** — Automatically aligned light sources to fire, hearth, torch, brazier, candle, and candelabra meshes across all levels and animated their light positions and live 768² shadow cubemaps (lively flickering motion for fires and fireplaces; slower, gentler sway for candles and candelabras) so grates, railings, and furniture cast naturally dancing shadows.
+- **Realistic Fluid Water Foley (`audio.rs`, `water_activity.rs`)** — Synthesizes organic Paul-Kellet pink-noise fluid turbulence, multi-band water parting/swish/spray, scattered falling water-droplet splashes, and natural stride jitter with distinct non-repeating variants for jumping into water, running through water, and wading/walking.
+
+### Improved
+- **Polished Cast-Bronze Statues (`static_geo.rs`, `level.wgsl`, `ao.wgsl`)** — Eliminated accidental cobweb wind-billow sway on metallic statues, smoothed curved bronze contours (`78°` crease-aware PN-triangle refinement) while keeping flat pedestals and rifle plates razor-flat, and routed full-resolution reflections via packed smooth normals with anti-self-hit biasing.
+- **Antique Vanity Wall Mirror (`Swamp_50`)** — Upgraded Razoff's wall mirror with live 4× MSAA planar reflections, subtle optical glass warps, diagonal hairline scratches, dusty smudges, aged silvering edge patina, and solid playing-camera collision so the camera can no longer clip behind the mirror.
+- **Aspect-Correct Gossamer Spider-Silk Cobwebs (`level.wgsl`)** — Rewrote cobweb rendering with a 2×2 world-space UV Jacobian so circular orb-webs and draped catenary silk strands scale and tile cleanly across arbitrary doorway, stairwell, and rafter aspect ratios throughout the game without vertical stretching.
+- **Natural Matte Skin & Hair for Rayman (`hero_rayman.rs`, `hero_pbr.rs`)** — Reworked Rayman's skin and hair roughness/specular response to look like soft organic skin and matte hair instead of sweaty plastic, while keeping dry wooden plank floors (`materials.toml`) authentically matte instead of wet glass.
+- **Per-Pixel Material G-Buffer & Rock-Solid RT Stability (`ao.rs`, `ao.wgsl`, `gi_probes.rs`)** — Added an `Rgba8Unorm` material G-buffer preventing black-and-white reflection checkerboard artifacts and dry-wood shine, replaced coarse surfel shadow discs with crisp geometric + soft-cone screen-space contact shadows (eliminating `Wood_10` black polka-dot splotches and shadow pop-in), eliminated abrupt open-space lighting shifts, and made sector/quicksave transitions stutter-free.
+- **Tile-Grout Doorway Floor Split (`Swamp_50`)** — Split the `Swamp_50` reflective-to-matte doorway floor transition precisely along the tile grout contour rather than an abrupt straight vertical band.
+
+### Fixed
+- **Floor Reflection Lattice Transparency (`Swamp_50`)** — Fixed the wrought-iron diamond lattice window and adjacent hall rendering as a solid black rectangle in checkered floor reflections (`no_reflection` scoped cleanly so Sector 281 reflects transparently).
+- **Pitch-Black Peeking-Eye Hollows (`intro_15` & Game-Wide)** — Darkened inward-facing hollow interior geometry behind peeking-eye cards (`wood_oeil_01.gf`, etc.) to pure pitch black while leaving outer tree bark untouched so peeking eyes emerge organically out of darkness without exposing rectangular card borders.
+- **Language Selector Pill Borders (`ui/theme.rs`)** — Fixed the segmented language selector overflowing past the top and bottom borders of its settings row container.
+- **Secrets & Secret Finder Audit (`campaign.rs`)** — Audited per-stage secret definitions so mandatory breakable doors (e.g. Hoodlum Outpost) and phantom empty spots (e.g. Doctor's Trail vent pipe) are no longer counted or highlighted as false secrets.
+
+---
+
 ## [1.7.0] — 2026-12-28 — Experimental Ray Tracing Suite, Redesigned Powerup Suits, Display/Graphics Settings & Secret Finder
 
 ### Added

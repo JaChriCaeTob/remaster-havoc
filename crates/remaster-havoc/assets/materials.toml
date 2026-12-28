@@ -787,15 +787,6 @@ specular = 1.10
 scale = 2.0
 
 [[material]]
-texture = 'maraisbego/raz_glass1.gf'
-kind = 'glass'
-ior = 1.53
-transparency = 0.74
-bump = 0.52
-specular = 1.15
-scale = 2.0
-
-[[material]]
 texture = 'maraisbego/raz_vitrail01.gf'
 kind = 'glass'
 ior = 1.54
@@ -946,10 +937,23 @@ color = '#ffd646'
 polish = 0.90
 specular = 1.75
 
-# Desert of the Knaaren hanging cave cobwebs (`Knaar_30`, `Knaar_69`): replaces
-# legacy broken multiply sheet with procedural backlit silk cobwebs
+# Desert of the Knaaren hanging cave cobwebs (`Knaar_30`, `Knaar_69`) & Razoff's Mansion /
+# Tower hanging tattered cobwebs (`Swamp_50`, `Tower_*`): replaces legacy blurry sheets
+# with procedural backlit silk cobwebs
 [[material]]
 texture = 'knagrott/kna_spider_mul_effect.gf'
+kind = 'cobweb'
+density = 1.0
+sway = 1.0
+
+[[material]]
+texture = 'tower/tow_pendouyet2.gf'
+kind = 'cobweb'
+density = 1.0
+sway = 1.0
+
+[[material]]
+texture = 'tower/tow_pendouyet3.gf'
 kind = 'cobweb'
 density = 1.0
 sway = 1.0
@@ -1298,6 +1302,38 @@ deform = 0.0
 sparkle = 0.68
 
 # Phase 5: Sand & Swamp Mud (relief & wetness only — terrain deformation kept snow-only)
+[[material]]
+texture = 'maraisbego/raz_statue.gf'
+kind = 'metal'
+color = '#eeb956'
+polish = 0.98
+patina = 0.10
+specular = 2.25
+
+[[material]]
+texture = 'maraisbego/raz_statue4.gf'
+kind = 'metal'
+color = '#eab250'
+polish = 0.97
+patina = 0.12
+specular = 2.15
+
+[[material]]
+texture = 'maraisbego/raz_statue5.gf'
+kind = 'metal'
+color = '#eab250'
+polish = 0.97
+patina = 0.12
+specular = 2.15
+
+[[material]]
+texture = 'maraisbego/raz_statue6.gf'
+kind = 'metal'
+color = '#eab250'
+polish = 0.97
+patina = 0.12
+specular = 2.15
+
 [[material]]
 texture = 'maraisbego/raz_sand.gf'
 kind = 'surface'
