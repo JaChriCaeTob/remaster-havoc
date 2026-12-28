@@ -1359,6 +1359,7 @@ pub fn register_char_pbr_material(
         cull: orig_cull,
         animation: enh_anim,
         skin_textures: enh_skins,
+        skin_layer1: Vec::new(),
         modern: Some(ModernLook::PbrCharacterOrganic(PbrCharacterOrganicLook {
             emissive_boost: 0.0, // installed-albedo PBR mode (preserves alpha cutouts & enables cloth sheen / glow tags!)
             normal_strength: spec.normal_strength,

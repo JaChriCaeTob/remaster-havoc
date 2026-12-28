@@ -53,7 +53,7 @@ pub fn squares_with_water(
                     hi = hi.max(p);
                 }
                 let center = sum / (end - start) as f32;
-                draws.push(PosedDraw { material, vertices: start..end, center, lo, hi, force_double_sided: true });
+                draws.push(PosedDraw { material, vertices: start..end, center, lo, hi, force_double_sided: true, rt_index: None });
             }
         }
     };
@@ -155,6 +155,7 @@ pub fn sorcerer_bubbles(
                 lo: center - Vec3::splat(radius),
                 hi: center + Vec3::splat(radius),
                 force_double_sided: false,
+                rt_index: None,
             });
         }
     };
@@ -275,6 +276,7 @@ pub fn sorcerer_bubbles(
                     lo,
                     hi,
                     force_double_sided: false,
+                    rt_index: None,
                 });
             }
         }
@@ -324,6 +326,7 @@ pub fn boss_bubble_shields(
                 lo: sh.center - Vec3::splat(r),
                 hi: sh.center + Vec3::splat(r),
                 force_double_sided: false,
+                rt_index: None,
             });
         }
     }
@@ -382,6 +385,7 @@ pub fn shockwave_domes(
                 lo: sw.position - radii,
                 hi: sw.position + radii,
                 force_double_sided: false,
+                rt_index: None,
             });
         }
     }
@@ -1176,6 +1180,7 @@ pub fn teensie_magic(
             lo,
             hi,
             force_double_sided: true,
+            rt_index: None,
         });
     }
 }
@@ -1225,6 +1230,7 @@ pub fn cauldron_effects(
                 lo: pos - radii,
                 hi: pos + radii,
                 force_double_sided: false,
+                rt_index: None,
             });
         }
     };
@@ -1360,6 +1366,7 @@ pub fn cauldron_effects(
             lo: s_lo,
             hi: s_hi,
             force_double_sided: true,
+            rt_index: None,
         });
     }
 }
@@ -1445,6 +1452,7 @@ pub fn wet_drips(
             lo,
             hi,
             force_double_sided: true,
+            rt_index: None,
         });
     }
 }
@@ -1631,6 +1639,7 @@ pub fn water_splashes(
             lo,
             hi,
             force_double_sided: true,
+            rt_index: None,
         });
     }
 }

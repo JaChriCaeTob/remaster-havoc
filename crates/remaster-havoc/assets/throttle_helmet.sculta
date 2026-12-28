@@ -1,0 +1,177 @@
+# Rayman 3: Remaster Havoc — High-Fidelity Multi-Part Throttle Copter Helmet (Sculta-Pipe, Pass 2)
+# Coordinate system: Z-up, -Y forward (toward Rayman's nose & eyes), authored directly in
+# `YLT_RaymanModel` `slot 37` (`bone 11` Head) rest-pose space:
+#   - Rayman's eyes:   X [-0.186..+0.179], Y [-0.017..+0.141], Z [0.836..1.089]
+#   - Rayman's pupils: X [-0.064..+0.056], Y [-0.011..+0.006], Z [0.917..0.980]
+#   - Rayman's nose:   extends forward to Y = -0.355 below Z = 0.86
+#   - Helmet envelope: X [-0.41..+0.41], Y [-0.18..+0.42], Z [0.68..1.22]
+
+smooth(45)
+
+# ==============================================================================
+# 1. HOLLOW SCULPTED AVIATOR CROWN SHELL (`crown_shell`)
+# ==============================================================================
+# Sleek, continuously rounded jet-pilot helmet shell formed by overlapping smooth
+# spherical/ellipsoidal domes (zero boxy flat corners!):
+_dome_main = sphere(0.288, segs=18, rings=11)
+  | scale(1.00, 1.14, 1.01)
+  | move(0, 0.095, 0.925)
+
+# Swept rear aerodynamic tail-fairing dome curving smoothly behind Rayman's head
+_dome_nape = sphere(0.268, segs=14, rings=9)
+  | scale(0.96, 1.06, 0.88)
+  | move(0, 0.175, 0.865)
+
+# Swept twin rear dorsal aero-strakes flowing smoothly BEHIND the circular rotor turret
+_crest_prof = fillet2d([
+    (0.145, 1.185, 0.025),
+    (0.295, 1.168, 0.035),
+    (0.405, 1.005, 0.040),
+    (0.385, 0.850, 0.030),
+    (0.240, 0.860, 0.025),
+    (0.145, 1.040, 0.020)
+], segs=2)
+_crest_l = extrude2d(_crest_prof, -0.098, -0.056, plane="yz")
+_crest_r = extrude2d(_crest_prof,  0.056,  0.098, plane="yz")
+
+# Clean, unobstructed circular top rotor-mount turret collar (receives `slot 48` rotor base!)
+_socket_ring = revolve([
+    (0.000, 1.125),
+    (0.168, 1.125),
+    (0.174, 1.160),
+    (0.162, 1.192),
+    (0.140, 1.210),
+    (0.096, 1.210),
+    (0.086, 1.192),
+    (0.000, 1.192)
+], segs=16) | move(0, 0.072, 0.0)
+
+# Hollow inner cavity clearing Rayman's head, cheeks, eyes & brow cleanly
+_head_cavity = sphere(0.244, segs=14, rings=9)
+  | scale(1.01, 1.08, 1.02)
+  | move(0, 0.068, 0.915)
+
+# Wide curved front face/eye aperture so ZERO opaque shell blocks Rayman's eyes or snout
+_face_open_prof = fillet2d([
+    (-0.228, 0.620, 0.035),
+    ( 0.228, 0.620, 0.035),
+    ( 0.248, 0.975, 0.070),
+    ( 0.195, 1.122, 0.078),
+    (-0.195, 1.122, 0.078),
+    (-0.248, 0.975, 0.070)
+], segs=3)
+_face_cut = extrude2d(_face_open_prof, -0.45, 0.055, plane="xz")
+
+# Clean arched lower neck collar cut (tilted slightly downward at rear for an aviator profile!)
+_neck_cut = box(0.80, 1.05, 0.36) | rot(8, 0, 0) | move(0, 0.04, 0.505)
+
+crown_shell = (_dome_main | add(_dome_nape) | add(_crest_l) | add(_crest_r) | add(_socket_ring))
+  | cut(_head_cavity)
+  | cut(_face_cut)
+  | cut(_neck_cut)
+  | mat("mat_throttle_helmet", color=(0.36, 0.20, 0.52), metallic=0.45, roughness=0.28)
+  | group("helmet/crown")
+
+
+# ==============================================================================
+# 2. TWIN RETRO-AVIATOR EAR-PODS WITH GOLDEN-AMBER DOME CORES (`ear_pod_r`, `ear_pod_l`)
+# ==============================================================================
+_pod_lathe_proto = revolve([
+    (0.000, -0.048),
+    (0.156, -0.048),
+    (0.170, -0.022),
+    (0.174,  0.020),
+    (0.162,  0.046),
+    (0.144,  0.055),
+    (0.132,  0.044),
+    (0.122,  0.056),
+    (0.105,  0.082),
+    (0.076,  0.104),
+    (0.038,  0.116),
+    (0.000,  0.120)
+], segs=16)
+
+# Sleek chamfered rear aero intake fairing behind each ear-pod
+_ear_fin_prof = fillet2d([
+    (0.015, -0.082, 0.018),
+    (0.198, -0.058, 0.024),
+    (0.228,  0.020, 0.028),
+    (0.145,  0.092, 0.026),
+    (0.015,  0.078, 0.016)
+], segs=2)
+_ear_fin_proto = extrude2d(_ear_fin_prof, -0.028, 0.028, plane="yz")
+
+# Sculpted upper temple latch clasp bridging ear-pod cleanly into helmet brow
+_ear_clasp_proto = box(0.068, 0.072, 0.088) | bevel("all", 0.011, segs=1)
+
+def make_ear_pod(s=1) = (_pod_lathe_proto | rot(0, s * 90, 0) | move(s * 0.286, 0.068, 0.895)) | add(_ear_fin_proto | move(s * 0.282, 0.078, 0.895)) | add(_ear_clasp_proto | move(s * 0.264, 0.045, 1.036))
+
+ear_pod_r = make_ear_pod(1)
+  | intent("seated")
+  | mat("mat_throttle_orb", color=(0.94, 0.62, 0.14), metallic=0.35, roughness=0.22)
+  | group("helmet/ear_r")
+
+ear_pod_l = make_ear_pod(-1)
+  | intent("seated")
+  | mat("mat_throttle_orb", color=(0.94, 0.62, 0.14), metallic=0.35, roughness=0.22)
+  | group("helmet/ear_l")
+
+
+# ==============================================================================
+# 3. FLUSH CONTINUOUS MACHINED VISOR BROW BEZEL & HINGE FRAME (`visor_bezel`)
+# ==============================================================================
+# Single seamless horseshoe brow arc sweeping cleanly from left temple hinge across
+# the forehead to right temple hinge, gripping the top edge of `visor_glass` flush!
+_bz_ring_raw = torus(0.260, 0.022, segs=18, rings=6) | scale(1.01, 0.90, 1.0)
+_bz_front_clip = box(0.62, 0.34, 0.20) | move(0, -0.150, 0.0)
+_bz_arc = (_bz_ring_raw | intersect(_bz_front_clip))
+  | rot(-26, 0, 0)
+  | move(0, 0.058, 1.036)
+
+# Central machined forehead sensor/latch bridge seated squarely on the curved brow arc
+_brow_latch = box(0.082, 0.056, 0.044)
+  | bevel("all", 0.007, segs=1)
+  | rot(-26, 0, 0)
+  | move(0, -0.148, 1.136)
+
+# Twin cylindrical temple pivot bosses seated directly on the two ends of `_bz_arc`
+_hinge_r = cyl(0.036, 0.064, segs=10) | rot(0, 90, 0) | move( 0.258, 0.048, 1.036)
+_hinge_l = cyl(0.036, 0.064, segs=10) | rot(0, 90, 0) | move(-0.258, 0.048, 1.036)
+
+visor_bezel = (_bz_arc | add(_brow_latch) | add(_hinge_r) | add(_hinge_l))
+  | intent("seated")
+  | mat("mat_throttle_bezel", color=(0.30, 0.34, 0.42), metallic=0.88, roughness=0.22)
+  | group("helmet/bezel")
+
+
+# ==============================================================================
+# 4. REAL TRANSLUCENT TINTED CURVED PILOT VISOR (`visor_glass`)
+# ==============================================================================
+# Smooth thin optical polycarbonate fighter-pilot visor curving cleanly out from under
+# `visor_bezel` with ~14cm optical clearance in front of Rayman's real eyes and a sculpted
+# central nose-bridge arch clearing Rayman's nose cleanly!
+_v_outer = sphere(0.268, segs=18, rings=10)
+  | scale(1.01, 0.95, 1.05)
+  | move(0, 0.072, 0.960)
+_v_inner = sphere(0.256, segs=16, rings=9)
+  | scale(1.01, 0.95, 1.05)
+  | move(0, 0.072, 0.960)
+
+_v_front_keep = box(0.56, 0.36, 0.340) | move(0, -0.132, 1.000)
+# Match the exact -26° swept plane of `_bz_arc` so the glass tucks cleanly right inside the brow bezel!
+_v_top_trim   = box(0.64, 0.60, 0.24)  | move(0, 0.0, 0.12) | rot(-26, 0, 0) | move(0, 0.058, 1.040)
+_v_bot_trim   = box(0.60, 0.50, 0.22)  | move(0, -0.06, 0.748)
+_nose_arch    = cyl(0.088, 0.48, segs=12) | rot(90, 0, 0) | scale(1.18, 1.0, 0.72) | move(0, -0.14, 0.858)
+_cheek_r      = box(0.22, 0.42, 0.16) | rot(0,  34, 0) | move( 0.265, -0.12, 0.815)
+_cheek_l      = box(0.22, 0.42, 0.16) | rot(0, -34, 0) | move(-0.265, -0.12, 0.815)
+
+visor_glass = (_v_outer | cut(_v_inner))
+  | intersect(_v_front_keep)
+  | cut(_v_top_trim)
+  | cut(_v_bot_trim)
+  | cut(_nose_arch)
+  | cut(_cheek_r)
+  | cut(_cheek_l)
+  | intent("seated")
+  | mat("mat_throttle_visor", color=(0.16, 0.84, 0.90, 0.34), metallic=0.05, roughness=0.05, transmission=0.86, ior=1.16)
+  | group("helmet/visor")

@@ -47,6 +47,50 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.7.0",
+        title: "Experimental Ray Tracing Suite, Redesigned Powerup Suits, Display/Graphics Settings & Secret Finder",
+        date: "2026-12-28",
+        summary: "Adds an Experimental Ray Tracing suite (RT Global Illumination, RT Shadows, and RT Reflections) tuned for balanced zero-washout lighting across light-dense meadows, caves, and sunlit forests; splits Settings cleanly into Display and Graphics tabs; redesigns all 5 Rayman powerup suits (with new Sculta 3D Throttle Copter & LockJaw gear); remasters iconic enemy/boss inorganic props; adds Secret Finder cheat outlines, volumetric 3D steam, boss name health bars, and the complete 6-row 111-model Dev Playground.",
+        highlights: &[
+            "Experimental Ray Tracing suite in Graphics Settings (RT Global Illumination with F4 live toggle, soft RT Sun & Torch Shadows, and hybrid screen+world-space RT Reflections) tuned to stay vibrant with zero light washout.",
+            "Settings cleanly separated into Display and Graphics tabs across both the Main Menu and in-game Pause Menu.",
+            "Redesigned all 5 powerup suits with high-res PBR costumes, new Sculta 3D Throttle Copter helmet (translucent tinted visor) & LockJaw claws, plus upgraded Heavy Metal & Vortex shaders.",
+            "Hard-surface Sculta + MaterialCraft remasters for Bégoniax's Pitchfork & Cauldron, Reflux's Sceptre, Grim Keeper's Shield, Knaaren Gong, Razoff's Rifle & Teensie Staff, plus the 6-row 111-model Dev Playground.",
+            "New Secret Finder mode in Pause → Cheats, volumetric 3D steam plumes, named Boss Health Bar, opaque reflective floors, and fixes for Tower_10/menu_10 secrets, Wood_50 splats/ending, and first-person flames.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Experimental Ray Tracing group under Graphics Settings (default Off, auto-disabled in Classic 2003 F1 mode): RT Global Illumination (2-cascade world-space surfel SH-L1 probes + 4-ray screen-space multi-bounce + live volumetric torches + full-res albedo remodulation, F4 live toggle), soft RT Sun & Local Torch Shadows, and all-angle hybrid screen-space + world-space RT Reflections.",
+                    "Separated Display (Language, Fullscreen, VSync, FPS Cap, FOV, FPS Counter, UI Scale) and Graphics (Classic 2003, Quality, DLSS, Render Scale, Materials, Models, Shadows, Dynamic Lights, Water Ripples & Ray Tracing) tabs in both Main Menu Options and Pause Menu Settings.",
+                    "Redesigned all 5 Rayman Laser-Washing Powder powerup suits with high-resolution PBR normal/material costumes, new multi-part Sculta 3D Throttle Copter helmet (with translucent green-tinted visor showing Rayman's eyes) & rotor, sleek Sculta 3D LockJaw grappling claws, and enhanced metallic/energy shaders for original Heavy Metal Fist & Vortex gloves.",
+                    "Secret Finder mode in Pause → Cheats rendering glowing through-wall outlines and beacons around uncollected Matuvus, Tribelles, Teensie Cages, and stage secrets.",
+                    "Hard-surface Sculta + MaterialCraft PBR remasters with performance-baked normal/AO atlases for Bégoniax's Giant Pitchfork, Reflux's Leptys Sceptre, Grim Keeper's Shield, Knaaren Bronze Gong, Forest Teensie's Staff, plus Razoff's Sniper Rifle, Bégoniax's Copper Cauldron Hat, Spinneroo's Kettlebells, Hoodboom's Stilts, and Gumsi's Crown & Sceptre.",
+                    "Expanded Dev Playground to all 111 distinct Rayman 3 models across 6 compact, scale-matched showroom rows with per-row height-ruler walls and 3D bay selection.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Replaced flat 2D steam cards with animated 3D volumetric rising steam plumes.",
+                    "Removed regular targeted enemy HP bars and upgraded the Boss Health Bar with the boss's name displayed cleanly on top.",
+                    "Smoothed low-poly character and enemy silhouettes with Loop subdivision and richer PBR micro-detail.",
+                    "Energy-balanced RT-GI, RT Shadows, and RT Reflections across both dark/light-dense arenas (intro_15, Tower_10, Swamp_50) and bright sunlit levels (Wood_10) to prevent multi-light or sky-dome washout.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Fixed polished checkered and mirror floors rendering see-through instead of solid and reflective.",
+                    "Fixed geometry obstructing Rayman's path, corrected powerup suit names in Pause → Cheats, and refined Secret Finder so random gems are ignored while all Tribelles and secrets highlight reliably.",
+                    "Fixed Tower_10 mandatory break-doors falsely triggering a secret popup and fixed menu_10's basement secret room firing the Secret (1/1) stats popup.",
+                    "Fixed the stray first-person exit flame (LaunchAGO 10025), rendered Wood_50 stomped Hoodlum splats (LaunchAGO 157 / cagjuice.gf) as flat alpha-blended ground decals, and prevented Master Kaag's Wood_50 victory animation from gliding into the floor on incompatible skeleton morphs.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.6.0",
         title: "Full Character & Enemy PBR Material Overhaul, Pause Stats & Gameplay Fixes",
         date: "2026-12-27",

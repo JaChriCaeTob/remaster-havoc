@@ -245,20 +245,24 @@ impl Menu {
             "levels" => Page::Levels,
             "textures" => Page::Textures,
             "fonts" => Page::Fonts,
-            "options" => {
+            "options" | "display" => {
                 self.options_tab = 0;
                 Page::Options
             }
-            "audio" | "sound" => {
+            "graphics" | "video" => {
                 self.options_tab = 1;
                 Page::Options
             }
-            "controls" => {
+            "audio" | "sound" => {
                 self.options_tab = 2;
                 Page::Options
             }
-            "data" | "folder" | "updates" => {
+            "controls" => {
                 self.options_tab = 3;
+                Page::Options
+            }
+            "data" | "folder" | "updates" => {
+                self.options_tab = 4;
                 Page::Options
             }
             _ => Page::Home,
@@ -671,11 +675,11 @@ impl Menu {
             Page::Options => {
                 if self.rebinding_action.is_none() {
                     if pad.l1_pressed {
-                        self.options_tab = (self.options_tab + 3) % 4;
+                        self.options_tab = (self.options_tab + 4) % 5;
                         self.options_focus = 0;
                     }
                     if pad.r1_pressed {
-                        self.options_tab = (self.options_tab + 1) % 4;
+                        self.options_tab = (self.options_tab + 1) % 5;
                         self.options_focus = 0;
                     }
                 } else if let Some(captured) = ui.input(BindKey::capture_from_egui) {
@@ -1576,7 +1580,7 @@ impl Menu {
                             let fs_resp = ui.button("Folder Settings");
                             if f_fs.apply_ring(ui, &fs_resp) || fs_resp.clicked() {
                                 self.home_right_focused = false;
-                                self.options_tab = 3;
+                                self.options_tab = 4;
                                 self.options_focus = 0;
                                 self.page = Page::Options;
                             }
@@ -2115,9 +2119,9 @@ impl Menu {
                 bumper_badge(ui, lb);
                 ui.add_space(6.0);
             }
-            for (i, name) in ["Display", "Audio", "Controls", "Data & Updates"].iter().enumerate() {
+            for (i, name) in ["Display", "Graphics", "Audio", "Controls", "Data & Updates"].iter().enumerate() {
                 let sel = self.options_tab == i;
-                let text = egui::RichText::new(*name).font(display(28.0)).color(if sel { MIST } else { LILAC });
+                let text = egui::RichText::new(*name).font(display(24.0)).color(if sel { MIST } else { LILAC });
                 let resp = ui.add(egui::Button::new(text).frame(false));
                 if sel {
                     let r = resp.rect;
@@ -2131,7 +2135,7 @@ impl Menu {
                     self.options_tab = i;
                     self.options_focus = 0;
                 }
-                ui.add_space(12.0);
+                ui.add_space(10.0);
             }
             if pad.connected {
                 let rb = match pad_kind {
@@ -2234,6 +2238,48 @@ impl Menu {
                             toggle(ui, &mut settings.display.show_fps);
                         });
 
+                        let f = nav.slot();
+                        let mut size = MENU_SIZES
+                            .iter()
+                            .map(|(_, v)| *v)
+                            .min_by(|a, b| (a - settings.display.ui_scale).abs().total_cmp(&(b - settings.display.ui_scale).abs()))
+                            .unwrap_or(1.0);
+                        if let Some(d) = f.cycle_delta() {
+                            let vals = MENU_SIZES.map(|(_, v)| v);
+                            if cycle_option(&mut size, &vals, d) {
+                                settings.display.ui_scale = size;
+                            }
+                        }
+                        setting_row(ui, row_w, "Interface scale", "Overall size of menus and text.", f, |ui| {
+                            if segmented(ui, &mut size, &MENU_SIZES).changed() {
+                                settings.display.ui_scale = size;
+                            }
+                        });
+                    });
+            }
+            1 => {
+                egui::ScrollArea::vertical()
+                    .id_salt("options_graphics_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let row_w = (panel_w - 16.0).max(320.0);
+                        ui.set_width(row_w);
+
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.display.classic_graphics = !settings.display.classic_graphics;
+                        }
+                        setting_row(
+                            ui,
+                            row_w,
+                            "Classic 2003 graphics",
+                            "Authentic 2003 rendering. Toggle anytime in-game with F1.",
+                            f,
+                            |ui| {
+                                toggle(ui, &mut settings.display.classic_graphics);
+                            },
+                        );
+
                         let dlss_note = if dlss_available {
                             "AI upscaling and DLAA anti-aliasing. Off uses 4× MSAA."
                         } else {
@@ -2276,39 +2322,6 @@ impl Menu {
                                 f,
                             );
                         });
-
-                        let f = nav.slot();
-                        let mut size = MENU_SIZES
-                            .iter()
-                            .map(|(_, v)| *v)
-                            .min_by(|a, b| (a - settings.display.ui_scale).abs().total_cmp(&(b - settings.display.ui_scale).abs()))
-                            .unwrap_or(1.0);
-                        if let Some(d) = f.cycle_delta() {
-                            let vals = MENU_SIZES.map(|(_, v)| v);
-                            if cycle_option(&mut size, &vals, d) {
-                                settings.display.ui_scale = size;
-                            }
-                        }
-                        setting_row(ui, row_w, "Interface scale", "Overall size of menus and text.", f, |ui| {
-                            if segmented(ui, &mut size, &MENU_SIZES).changed() {
-                                settings.display.ui_scale = size;
-                            }
-                        });
-
-                        let f = nav.slot();
-                        if f.toggled() {
-                            settings.display.classic_graphics = !settings.display.classic_graphics;
-                        }
-                        setting_row(
-                            ui,
-                            row_w,
-                            "Classic 2003 graphics",
-                            "Authentic 2003 rendering. Toggle anytime in-game with F1.",
-                            f,
-                            |ui| {
-                                toggle(ui, &mut settings.display.classic_graphics);
-                            },
-                        );
 
                         let modern_enabled = !settings.display.classic_graphics;
                         ui.add_enabled_ui(modern_enabled, |ui| {
@@ -2411,10 +2424,71 @@ impl Menu {
                             setting_row(ui, row_w, "Water ripples", "Gentle ambient ripples across modern water surfaces.", f, |ui| {
                                 toggle(ui, &mut settings.display.ambient_ripples);
                             });
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("RAY TRACING")
+                                        .font(semibold(11.5))
+                                        .color(MIST),
+                                );
+                                ui.label(
+                                    egui::RichText::new("EXPERIMENTAL")
+                                        .font(semibold(10.5))
+                                        .color(ACCENT),
+                                );
+                            });
+                            ui.add_space(2.0);
+                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                            if f.toggled() {
+                                settings.display.rt_gi = !settings.display.rt_gi;
+                            }
+                            setting_row(
+                                ui,
+                                row_w,
+                                "RT Global Illumination",
+                                "Replaces baked ambient with real-time ray-traced multi-bounce lighting (F4 live toggle).",
+                                f,
+                                |ui| {
+                                    toggle(ui, &mut settings.display.rt_gi);
+                                },
+                            );
+
+                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                            if f.toggled() {
+                                settings.display.rt_shadows = !settings.display.rt_shadows;
+                            }
+                            setting_row(
+                                ui,
+                                row_w,
+                                "RT Shadows",
+                                "Real-time ray-traced soft sun & local torch shadows across geometry and characters.",
+                                f,
+                                |ui| {
+                                    toggle(ui, &mut settings.display.rt_shadows);
+                                },
+                            );
+
+                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                            if f.toggled() {
+                                settings.display.rt_reflections = !settings.display.rt_reflections;
+                            }
+                            setting_row(
+                                ui,
+                                row_w,
+                                "RT Reflections",
+                                "Hybrid screen-space + world-space ray-traced reflections on wet, icy, polished & metallic surfaces.",
+                                f,
+                                |ui| {
+                                    toggle(ui, &mut settings.display.rt_reflections);
+                                },
+                            );
                         });
                     });
             }
-            1 => {
+            2 => {
                 egui::ScrollArea::vertical()
                     .id_salt("options_audio_scroll")
                     .auto_shrink([false, false])
@@ -2453,7 +2527,7 @@ impl Menu {
                         slider_setting_row(ui, row_w, "Voices", "Character dialogue and Murfy's tips.", &mut settings.audio.voice, 0.0..=1.0, f);
                     });
             }
-            2 => {
+            3 => {
                 egui::ScrollArea::vertical()
                     .id_salt("options_controls_scroll")
                     .auto_shrink([false, false])
@@ -3052,7 +3126,7 @@ impl Menu {
                     paint_focus_ring(ui, resp.rect, 8.0);
                 }
                 if resp.clicked() || page_nav.activate {
-                    self.options_tab = 3;
+                    self.options_tab = 4;
                     self.options_focus = 0;
                     self.page = Page::Options;
                 }
@@ -3101,7 +3175,7 @@ impl Menu {
                 paint_focus_ring(ui, resp.rect, 8.0);
             }
             if resp.clicked() || page_nav.activate {
-                self.options_tab = 3;
+                self.options_tab = 4;
                 self.options_focus = 0;
                 self.page = Page::Options;
             }

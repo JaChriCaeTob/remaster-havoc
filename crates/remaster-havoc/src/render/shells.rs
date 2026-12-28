@@ -170,6 +170,7 @@ impl ShellPass {
         vis: Option<&VisibleSectors>,
         frustum: &Frustum,
         layer_scale: f32,
+        rt_gi: bool,
     ) {
         self.prepared.clear();
         if !scene.modern() || scene.shell_draws.is_empty() {
@@ -232,7 +233,7 @@ impl ShellPass {
                 ],
                 player: [player_xyz.x, player_xyz.y, player_xyz.z, heli],
                 sun_sway: [sun_to_light.x, sun_to_light.y, sun_to_light.z, d.spec.sway],
-                flags: [if player_active { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                flags: [if player_active { 1.0 } else { 0.0 }, if rt_gi { 1.0 } else { 0.0 }, 0.0, 0.0],
             };
             let offset = slot * UNIFORM_STRIDE;
             let bytes = bytemuck::bytes_of(&u);

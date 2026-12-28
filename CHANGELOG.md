@@ -2,6 +2,32 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.7.0] — 2026-12-28 — Experimental Ray Tracing Suite, Redesigned Powerup Suits, Display/Graphics Settings & Secret Finder
+
+### Added
+- **Experimental Ray Tracing Suite (`Graphics → Ray Tracing · Experimental`)** — Three independent real-time toggles (default Off, auto-disabled in Classic 2003 `F1` mode, `F4` live toggle for RT-GI):
+  - **RT Global Illumination (`gi_probes.rs`, `gi_probes.wgsl`, `ao.wgsl`)** — Replaces flat 2003 baked ambient lighting with a real-time 2-cascade world-space surfel SH-L1 probe clipmap (4,096 toroidal probes with recursive multi-bounce feedback and Chebychev anti-leaking), 4-ray spatiotemporal screen-space multi-bounce tracing, live flickering volumetric torches/portals, and crisp native-resolution demodulated albedo remodulation — carefully energy-balanced with soft multi-light highlight compression so light-dense meadows (`intro_15`), sunlit valleys (`Wood_10`), dark caves (`Tower_10`), and stained-glass halls (`Swamp_50`) all stay vibrant with zero light washout.
+  - **RT Shadows** — 10-step non-skipping world-space surfel DDA + 12-step screen-space soft ray-traced sun and local torch/point-light shadows with 3×3 temporal variance clamping.
+  - **RT Reflections** — All-angle hybrid screen-space + world-space surfel ray-traced reflections with probe fallback, tuned to biome surface glossiness, wet shorelines, ice, metal, and rain puddles.
+- **Separated `Display` & `Graphics` Settings Tabs** — Reorganized both the **Main Menu Options** (`Display`, `Graphics`, `Audio`, `Controls`, `Data & Updates`) and **Pause Menu Settings** (`Display`, `Graphics`, `Audio`, `Controls`) with independent scroll state, updated gamepad `L1/R1` cycling, and CLI `--pause-graphics` / `--pause-controls` support.
+- **Redesigned Laser-Washing Powder Powerup Suits & 3D Gear (`suit_costumes.rs`, `powerup_gear.rs`)** — High-resolution PBR costume texture & normal-map overhauls for all 5 Rayman powerup suits, brand-new hard-surface Sculta 3D models for **Throttle Copter** (multi-part helmet with translucent green-tinted visor showing Rayman's eyes + articulated rotor assembly) and **LockJaw** (sleek twin-jaw metallic grappling claws & wrist cuffs), and enhanced metallic/energy shaders on original **Heavy Metal Fist** & **Vortex** gloves.
+- **Secret Finder Mode (`Pause → Cheats`)** — Optional cheat toggle rendering glowing through-wall outlines and beacons (`outline.rs` / `outline.wgsl`) around uncollected Matuvus, Tribelles, Teensie Cages, and stage secrets while filtering out ordinary gems and inert markers.
+- **Hard-Surface Remastered Enemy & Boss Inorganic Props (`boss_props.rs`, `enemy_gear.rs`)** — Sculta CAD rebuilds with lean performance-baked silhouettes and dedicated 1024×1024 MaterialCraft PBR + OpenGL tangent-space normal atlases for Bégoniax's Giant Pitchfork, Reflux's Ceremonial Leptys Sceptre, Grim Keeper's Battle-Scarred Timber Shield, Knaaren Bronze Gong, and Forest Teensie's Carved Crook Staff, plus Razoff's Sniper Rifle, Bégoniax's Hammered Copper Cauldron Hat, Spinneroo's Kettlebells, Hoodboom's 6-bone Stilts, and Gumsi's Crown & Sceptre.
+- **Complete 6-Row Dev Playground (111 Models)** — Organized every distinct Rayman 3 model into 6 compact, scale-matched showroom rows with per-row height-ruler walls, 3D ray-picked bay selection, and quick-jump row buttons.
+
+### Improved
+- **Volumetric 3D Steam Plumes (`flame.wgsl`)** — Replaced flat 2D steam cards with animated volumetric rising steam clouds.
+- **Dedicated Boss Health Bar with Boss Name (`hud.rs`)** — Removed regular targeted enemy HP bars and kept a clean Boss Health Bar crowned with the active boss's name.
+- **Character & Enemy Silhouette Smoothing** — Smoothed low-poly organic artifacts across characters and enemies with Loop subdivision and richer PBR surface detail.
+
+### Fixed
+- **Polished Reflective Floors Looking See-Through** — Fixed polished checkered and mirror floors (`Swamp_50`, etc.) rendering solid and mirror-reflective instead of translucent (`water.wgsl` / `level.rs`).
+- **False Secret Triggers & Missing Secret Popups** — Fixed `Tower_10` mandatory break-doors falsely triggering a secret popup, fixed `menu_10` (Otto Psi's Office) basement secret triggering `Secret (1/1)`, and fixed Secret Finder highlighting random gems or missing Tribelles.
+- **Pause → Cheats Powerup Suit Names** — Corrected misassigned powerup suit labels in the Cheats menu.
+- **Gameplay, Effects & Geometry Fixes** — Fixed blocking level geometry obstructing Rayman's path, eliminated the stray flame when leaving first-person look mode (`LaunchAGO 10025`), rendered `Wood_50` stomped enemy juice splats (`LaunchAGO 157` / `cagjuice.gf`) as flat alpha-blended ground decals instead of glowing flames, and fixed Master Kaag's `Wood_50` victory animation gliding into the floor on incompatible skeleton-hierarchy morphs.
+
+---
+
 ## [1.6.0] — 2026-12-27 — Full Character & Enemy PBR Material Overhaul, Pause Stats & Gameplay Fixes
 
 ### Added

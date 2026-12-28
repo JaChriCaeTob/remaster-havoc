@@ -547,6 +547,7 @@ pub(super) fn get_or_register_switchball_material(scene: &mut LevelSceneData) ->
         cull: true,
         animation: Vec::new(),
         skin_textures: Vec::new(),
+        skin_layer1: Vec::new(),
         modern: Some(ModernLook::PbrCharacter(PbrCharacterLook {
             emissive_boost: 1.65,
             normal_strength: 1.25,

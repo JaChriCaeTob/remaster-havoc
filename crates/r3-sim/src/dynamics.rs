@@ -482,19 +482,38 @@ impl Move<'_> {
             resolve(self.collision, self.exclude_actor, self.allowed_sectors, step_prev, &mut centre, radius, sphere.flags, pass_grate, no_gravity, on_climb_wall, banked, &mut v, &mut report);
         }
         // Low step-up for grounded walking (e.g. stepping from grass onto raised
-        // wooden bridge planks in `Wood_10`): when a horizontal step hits a low
-        // lip (`<= STEP_UP`), sweep UP -> ACROSS -> DOWN and accept the stepped
-        // pose only if it makes strictly more horizontal progress onto genuinely
-        // walkable, non-slide, non-water ground without clipping a ceiling.
+        // wooden bridge planks in `Wood_10`, or stepping over a low architectural
+        // doorway threshold with a vertical riser face such as `Swamp_50`'s
+        // stained-glass-to-attic doorway at +0.17u): when a horizontal step hits a
+        // low lip (`<= max_step`), sweep UP -> ACROSS -> DOWN and accept the
+        // stepped pose only if it makes strictly more horizontal progress onto
+        // genuinely walkable, non-slide, non-water ground without clipping a ceiling.
+        let foot_z = prev_centre.z - radius;
+        let max_step_up = report.wall.and_then(|w| {
+            if w.actor.is_some() || w.flags & (surface::CLIMBABLE_WALL | surface::ELECTRIC) != 0 {
+                return None;
+            }
+            if w.normal.z >= 0.70 {
+                Some(STEP_UP)
+            } else if w.point.z <= foot_z + 0.36 {
+                // Vertical riser top edge within natural sphere roll-over height
+                // (e.g. +0.17u doorstep in `Swamp_50`): allow stepping up only up to
+                // 0.36u onto an actual flat floor (`g.normal.z >= 0.85`).
+                Some(0.36)
+            } else {
+                None
+            }
+        });
         if motion.on_ground
             && prev_slide_ground.is_none()
             && v_before_col.z <= 0.5
-            && report.wall.is_some_and(|w| w.actor.is_none() && w.normal.z >= 0.70)
+            && max_step_up.is_some()
             && !flag(mech::CLIMBING)
             && !flag(mech::SWIM)
             && !flag(mech::GYMNASTICS)
             && !flag(mech::SHOOT)
         {
+            let step_limit = max_step_up.unwrap();
             let delta_xy = Vec3::new(delta.x, delta.y, 0.0);
             let want_sq = delta_xy.length_squared();
             let blocked_prog = (centre - prev_centre).truncate().dot(delta_xy.truncate());
@@ -505,7 +524,7 @@ impl Move<'_> {
                 let up_steps = 2;
                 for _ in 0..up_steps {
                     let prev_s = sc;
-                    sc.z += STEP_UP / up_steps as f32;
+                    sc.z += step_limit / up_steps as f32;
                     resolve(self.collision, self.exclude_actor, self.allowed_sectors, prev_s, &mut sc, radius, sphere.flags, pass_grate, false, false, false, &mut sv, &mut srep);
                 }
                 let lifted = sc.z - prev_centre.z;
@@ -537,7 +556,7 @@ impl Move<'_> {
                     });
                     if walkable_step
                         && stepped_dz > 0.02
-                        && stepped_dz <= STEP_UP + 0.02
+                        && stepped_dz <= step_limit + 0.02
                         && step_prog > blocked_prog + 1e-4
                     {
                         centre = sc;

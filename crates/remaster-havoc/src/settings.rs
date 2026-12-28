@@ -482,6 +482,34 @@ pub struct Display {
     pub quality: GraphicsQuality,
     /// Internal render resolution scale (`0.50..=1.00`, used when DLSS is off/unavailable).
     pub render_scale: f32,
+    /// Experimental Ray Tracing: replaces baked ambient/hemisphere lighting with full
+    /// real-time ray-traced multi-bounce Global Illumination (`F4` live toggle).
+    #[serde(default, alias = "experimental_gi")]
+    pub rt_gi: bool,
+    /// Experimental Ray Tracing: real-time ray-traced soft sun & local torch shadows
+    /// across static level geometry, bridges, arches, foliage, and characters.
+    #[serde(default)]
+    pub rt_shadows: bool,
+    /// Experimental Ray Tracing: hybrid screen-space + world-space ray-traced reflections
+    /// on polished stone, marble, wet surfaces, ice, metal, and puddles at any angle.
+    #[serde(default)]
+    pub rt_reflections: bool,
+}
+
+/// Active per-feature experimental Ray Tracing toggles (all off in Classic 2003 mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RayTracingConfig {
+    pub gi: bool,
+    pub shadows: bool,
+    pub reflections: bool,
+}
+
+impl RayTracingConfig {
+    pub const OFF: Self = Self { gi: false, shadows: false, reflections: false };
+
+    pub fn any(self) -> bool {
+        self.gi || self.shadows || self.reflections
+    }
 }
 
 /// Optional frame-rate ceiling when VSync is disabled.
@@ -741,6 +769,19 @@ impl Display {
             0
         }
     }
+
+    /// Effective Experimental Ray Tracing toggles (all disabled automatically in Classic 2003 mode).
+    pub fn effective_ray_tracing(&self) -> RayTracingConfig {
+        if self.effective_modern() {
+            RayTracingConfig {
+                gi: self.rt_gi,
+                shadows: self.rt_shadows,
+                reflections: self.rt_reflections,
+            }
+        } else {
+            RayTracingConfig::OFF
+        }
+    }
 }
 
 impl Default for Display {
@@ -763,6 +804,9 @@ impl Default for Display {
             fps_cap: FpsCap::default(),
             quality: GraphicsQuality::default(),
             render_scale: 1.0,
+            rt_gi: false,
+            rt_shadows: false,
+            rt_reflections: false,
         }
     }
 }
@@ -928,6 +972,14 @@ dlss = "dlaa"
         s.display.fov_deg = 85.0;
         s.display.fps_cap = FpsCap::Fps144;
         s.display.render_scale = 0.75;
+        s.display.rt_gi = true;
+        s.display.rt_shadows = true;
+        s.display.rt_reflections = true;
+        let rt_on = s.display.effective_ray_tracing();
+        assert!(rt_on.gi && rt_on.shadows && rt_on.reflections && rt_on.any());
+        s.display.modern_materials = false;
+        assert!(!s.display.effective_ray_tracing().any());
+        s.display.modern_materials = true;
         GraphicsQuality::Low.apply_to(&mut s.display);
         assert_eq!(s.display.light_shadows, LightShadows::Off);
         assert!(!s.display.ambient_ripples);

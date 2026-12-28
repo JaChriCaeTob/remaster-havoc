@@ -51,54 +51,58 @@ pub fn superheli_pbr_spec() -> HeroPbrSpec {
     }
 }
 
-/// Hero PBR + 2-iteration Loop smoothing specification for Rayman's Heavy Metal Fist
-/// gauntlets (`charact/rayhands_forcefist.gf`).
+/// Hero PBR specification for Rayman's original Heavy Metal Fist gauntlets & thrown fist
+/// (`charact/rayhands_forcefist.gf`, paired with the bespoke 1024×1024 forged crimson-enamel
+/// & brushed-chrome PBR atlas in `suit_costumes.rs`).
 pub fn forcefist_hands_pbr_spec() -> HeroPbrSpec {
     HeroPbrSpec {
         target_tex: "charact/rayhands_forcefist.gf",
         pbr_tex_path: "procedural/hero_rayhands_forcefist_pbr.gf",
         pbr_png: &[],
-        normal_strength: 0.95,
+        normal_strength: 1.22,
         sss: 0.0,
         sss_tint: [0.0, 0.0, 0.0],
         sobel_weight: |_, _| 0.72,
         subrect: None,
         vertex_detail_scale: None,
-        flat_pbr: Some((0.72, 0.28)),
+        flat_pbr: Some((0.76, 0.22)),
     }
 }
 
-/// Hero PBR + 2-iteration Loop smoothing specification for Rayman's LockJaw clamping
-/// gauntlets (`charact/rayhands_grappin.gf`).
+/// Hero PBR + 2-iteration Loop smoothing specification for Rayman's LockJaw green
+/// articulated leather gloves (`charact/rayhands_grappin.gf`; steel gauntlet clamps are
+/// replaced with high-res Sculta armor in `powerup_gear.rs`).
 pub fn grappin_hands_pbr_spec() -> HeroPbrSpec {
     HeroPbrSpec {
         target_tex: "charact/rayhands_grappin.gf",
         pbr_tex_path: "procedural/hero_rayhands_grappin_pbr.gf",
         pbr_png: &[],
-        normal_strength: 0.90,
+        normal_strength: 0.85,
         sss: 0.0,
         sss_tint: [0.0, 0.0, 0.0],
-        sobel_weight: |_, _| 0.68,
+        sobel_weight: |_, _| 0.58,
         subrect: None,
         vertex_detail_scale: None,
-        flat_pbr: Some((0.58, 0.32)),
+        flat_pbr: Some((0.04, 0.48)),
     }
 }
 
-/// Hero PBR + 2-iteration Loop smoothing specification for Rayman's Vortex gauntlets
-/// (`charact/rayhands_tornado.gf`).
+/// Hero PBR specification for Rayman's original Vortex gauntlets & thrown tornado fist
+/// (`charact/rayhands_tornado.gf`, paired with the bespoke 1024×1024 metallic emerald,
+/// glowing cyclone medallion, checkered enamel & pebbled crimson leather PBR atlas in
+/// `suit_costumes.rs`).
 pub fn tornado_hands_pbr_spec() -> HeroPbrSpec {
     HeroPbrSpec {
         target_tex: "charact/rayhands_tornado.gf",
         pbr_tex_path: "procedural/hero_rayhands_tornado_pbr.gf",
         pbr_png: &[],
-        normal_strength: 0.85,
+        normal_strength: 1.18,
         sss: 0.0,
         sss_tint: [0.0, 0.0, 0.0],
-        sobel_weight: |_, _| 0.64,
+        sobel_weight: |_, _| 0.68,
         subrect: None,
         vertex_detail_scale: None,
-        flat_pbr: Some((0.35, 0.36)),
+        flat_pbr: Some((0.42, 0.26)),
     }
 }
 

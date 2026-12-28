@@ -513,6 +513,7 @@ pub(super) fn get_or_register_oil_lamp_material(scene: &mut LevelSceneData) -> u
         cull: true,
         animation: Vec::new(),
         skin_textures: Vec::new(),
+        skin_layer1: Vec::new(),
         modern: Some(ModernLook::PbrCharacter(PbrCharacterLook {
             emissive_boost: 2.6,
             normal_strength: 1.25,

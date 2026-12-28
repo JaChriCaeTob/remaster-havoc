@@ -34,31 +34,31 @@ use crate::modern::ModernMaterials;
 
 /// A triangle list of a character mesh with one material.
 #[derive(Debug, Clone)]
-struct MeshPart {
-    material: usize,
+pub(super) struct MeshPart {
+    pub(super) material: usize,
     /// Optional Character PBR + enhanced-albedo material used in Modern mode
     /// (`modern && updated_models`), keeping `material` intact for Classic 2003 mode
     /// with zero geometry modification!
-    modern_material: Option<usize>,
-    diffuse: [f32; 4],
+    pub(super) modern_material: Option<usize>,
+    pub(super) diffuse: [f32; 4],
     /// Self-illumination (`Material.ambient`, mapped to `D3DMATERIAL8.Emissive`
     /// in `Rayman3.exe` `0x4950ca..0x4950fd`).
-    ambient: [f32; 4],
+    pub(super) ambient: [f32; 4],
     /// True when CPA layer 0 uses `operation == 1` (additive `D3DTOP_SELECTARG1`
     /// of `D3DTA_TEXTURE` in `Rayman3.exe` `0x47f2ef`, unmodulated by lighting).
-    unlit_additive: bool,
+    pub(super) unlit_additive: bool,
     /// Per triangle corner: vertex index, texture coordinates of both layers.
-    corners: Vec<(u16, [f32; 2], [f32; 2])>,
+    pub(super) corners: Vec<(u16, [f32; 2], [f32; 2])>,
     /// True for opaque organic parts eligible for GPU adaptive PN-Triangle smoothing.
-    smoothable: bool,
+    pub(super) smoothable: bool,
     /// True for *Half-Life: Alyx* sloshing liquid-in-glass parts
     /// (`cagbomb_bottle.gf`, `cagoufiole.gf`), which pack per-vessel slosh plane
     /// height & agitation into `Vertex::wind` and render double-sided.
-    is_liquid_glass: bool,
+    pub(super) is_liquid_glass: bool,
     /// True for Reflux's concentric arcane rune shield (`charact/shield.gf`,
     /// `charact/shield_l15.gf`, `sfx/shlid.gf`), rendered double-sided through
     /// `crystal.wgsl` with per-ring bone IDs packed in `uv1`.
-    is_rune_shield: bool,
+    pub(super) is_rune_shield: bool,
 }
 
 /// Precomputed unit geodesic icosphere (`dirs` + outward CCW `tris`) shared by
@@ -95,9 +95,9 @@ pub(super) struct ReworkedCharacterMesh {
 }
 
 #[derive(Debug, Clone)]
-struct RefinedCharacterMesh {
-    inner: super::hero_subdiv::RefinedHeroMesh,
-    parts: Vec<MeshPart>,
+pub(super) struct RefinedCharacterMesh {
+    pub(super) inner: super::hero_subdiv::RefinedHeroMesh,
+    pub(super) parts: Vec<MeshPart>,
 }
 
 /// Sparse bone-aware morph-target transfer stencil for Blender-sculpted organic
@@ -523,6 +523,12 @@ impl CharacterRuntime {
     pub fn set_transform_only(&mut self, transform: Mat4) {
         self.transform = Some(transform);
     }
+
+    /// Sets object-table slot swaps (e.g. equipping Rayman's Throttle helmet `0<->37`
+    /// or powerup gauntlets `51<->34/35/36` in the Dev Playground).
+    pub fn set_object_swaps(&mut self, swaps: &[(u16, u16)]) {
+        self.object_swaps = if swaps.is_empty() { None } else { Some(Arc::new(swaps.to_vec())) };
+    }
 }
 
 /// Reusable per-frame scratch buffers for [`CharacterSceneData::pose_into_gpu`]
@@ -582,8 +588,9 @@ pub struct CharacterPoseCache {
     entries: Vec<Option<CachedCharPose>>,
 }
 
-/// A posed character draw: material, vertex range, centre, world AABB, and
-/// whether backface culling must be suppressed (e.g. camera-facing effect quads).
+/// A posed character draw: material, vertex range, centre, world AABB,
+/// whether backface culling must be suppressed (e.g. camera-facing effect quads),
+/// and the originating `CharacterRuntime` index (when emitted for an actor).
 #[derive(Clone)]
 pub struct PosedDraw {
     pub material: usize,
@@ -592,6 +599,7 @@ pub struct PosedDraw {
     pub lo: Vec3,
     pub hi: Vec3,
     pub force_double_sided: bool,
+    pub rt_index: Option<u32>,
 }
 
 impl CharacterSceneData {
@@ -872,7 +880,7 @@ impl CharacterSceneData {
             } else {
                 None
             };
-            let can_tessellate = parts.iter().any(|p| p.smoothable);
+            let mut can_tessellate = parts.iter().any(|p| p.smoothable);
             let (weld_of, weld_count) = if can_tessellate {
                 precompute_weld_groups(&verts)
             } else {
@@ -1065,6 +1073,21 @@ impl CharacterSceneData {
                     "charact/sceptre.gf" => {
                         return super::enemy_gear::try_build_gumsi_sceptre_rework(mesh, &bones, scene);
                     }
+                    // High-fidelity Sculta + 1024px Baked PBR Laser-Washing Powder Powerup Gear
+                    // (Throttle Rotor + Cutscene Helmet, LockJaw 3-Bone Claw + Cutscene;
+                    // Heavy Metal Fist & Vortex keep Ubisoft's original models with bespoke 1024px PBR shaders!)
+                    "charact/ray_heli_rotor.gf" if bones.len() == 9 => {
+                        return super::powerup_gear::try_build_throttle_rotor_rework(&bones, scene);
+                    }
+                    "charact/raybody_superheli.gf" if bones.is_empty() => {
+                        return super::powerup_gear::try_build_throttle_cutscene_rework(*at, &bones, &characters, scene);
+                    }
+                    "charact/rayhands_grappin.gf" if bones.len() == 3 => {
+                        return super::powerup_gear::try_build_lockjaw_claw_rework(*at, mesh, &bones, &characters, scene);
+                    }
+                    "charact/rayhands_grappin.gf" if bones.is_empty() => {
+                        return super::powerup_gear::try_build_lockjaw_cutscene_rework(*at, mesh, &bones, &characters, scene);
+                    }
                     _ => {}
                 }
                 None
@@ -1101,12 +1124,25 @@ impl CharacterSceneData {
                     if let Some(spec) = super::hero_pbr::hero_pbr_spec_for_texture(&tex0_path) {
                         let upgraded_mat = super::hero_pbr::register_hero_pbr_material(part.material, &spec, scene);
                         part.modern_material = Some(upgraded_mat);
+                        // Heavy Metal Fist & Vortex keep Ubisoft's exact original hard-surface geometry
+                        // untouched (no Loop subdivision melting spikes or turbine cuffs), using only
+                        // our upgraded 1024px PBR + clearcoat + anisotropic + emissive shaders!
+                        let keep_exact_orig_geo = matches!(
+                            tex0_path.as_str(),
+                            "charact/rayhands_forcefist.gf" | "charact/rayhands_tornado.gf"
+                        );
+                        if keep_exact_orig_geo {
+                            part.smoothable = false;
+                            can_tessellate = false;
+                        }
                         mat_overrides.push(upgraded_mat);
-                        part_is_upgraded.push(true);
-                        part_smoothable.push(part.smoothable);
+                        part_is_upgraded.push(!keep_exact_orig_geo);
+                        part_smoothable.push(if keep_exact_orig_geo { false } else { part.smoothable });
                         part_profiles.push(super::hero_subdiv::SubdivProfile::Organic);
                         part_use_uv1.push(false);
-                        any_upgraded = true;
+                        if !keep_exact_orig_geo {
+                            any_upgraded = true;
+                        }
                         if detail_scale_fn.is_none() {
                             detail_scale_fn = spec.vertex_detail_scale;
                         }
@@ -1176,6 +1212,42 @@ impl CharacterSceneData {
                 }
 
                 if any_upgraded {
+                    // For Rayman's worn powerup meshes (`slot 37` Throttle body+helmet, `slot 35` LockJaw
+                    // hands, `slot 36` Vortex hands), strip the low-poly 2003 hard-surface helmet/clamps/shrouds
+                    // from the Modern refined copy while preserving 100% of Rayman's original body, face,
+                    // eyes, pupils & articulated gloves (and keeping Classic 2003 `parts` completely untouched!).
+                    let mut powerup_attach: Option<&'static str> = None;
+                    let filtered_corners: Vec<Option<Vec<(u16, [f32; 2], [f32; 2])>>> = parts
+                        .iter()
+                        .map(|p| {
+                            let tex_p = scene
+                                .materials
+                                .get(p.material)
+                                .and_then(|m| m.layers.first())
+                                .and_then(|l| scene.textures.get(l.texture))
+                                .map(|t| t.path.as_str())
+                                .unwrap_or("");
+                            let strip_kind = match (tex_p, bones.len()) {
+                                ("charact/raybody_superheli.gf", 17) => Some("throttle_helmet"),
+                                ("charact/rayhands_grappin.gf", 7) => Some("lockjaw_worn"),
+                                _ => None,
+                            };
+                            if let Some(kind) = strip_kind {
+                                powerup_attach = Some(kind);
+                                let mut kept = Vec::with_capacity(p.corners.len());
+                                for tri in p.corners.chunks_exact(3) {
+                                    let uv_tri = [tri[0].1, tri[1].1, tri[2].1];
+                                    if !super::powerup_gear::should_strip_base_powerup_tri(tex_p, bones.len(), uv_tri) {
+                                        kept.extend_from_slice(tri);
+                                    }
+                                }
+                                Some(kept)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+
                     let inputs: Vec<super::hero_subdiv::HeroSubdivPartInput<'_>> = parts
                         .iter()
                         .enumerate()
@@ -1184,7 +1256,7 @@ impl CharacterSceneData {
                             diffuse: p.diffuse,
                             ambient: p.ambient,
                             unlit_additive: p.unlit_additive,
-                            corners: &p.corners,
+                            corners: filtered_corners[pi].as_deref().unwrap_or(&p.corners),
                             smoothable: part_smoothable[pi],
                             is_liquid_glass: p.is_liquid_glass,
                             is_rune_shield: p.is_rune_shield,
@@ -1243,7 +1315,13 @@ impl CharacterSceneData {
                                 is_rune_shield: sp.is_rune_shield,
                             })
                             .collect();
-                        RefinedCharacterMesh { inner, parts: rf_parts }
+                        let mut rf = RefinedCharacterMesh { inner, parts: rf_parts };
+                        match powerup_attach {
+                            Some("throttle_helmet") => super::powerup_gear::append_throttle_helmet_to_refined(&mut rf, scene),
+                            Some("lockjaw_worn") => super::powerup_gear::append_lockjaw_worn_to_refined(&mut rf, scene),
+                            _ => {}
+                        }
+                        rf
                     })
                 } else {
                     None
@@ -1771,6 +1849,7 @@ impl CharacterSceneData {
             None,
             None,
             None,
+            None,
             &mut scratch,
             &mut gpu_verts,
             &mut draws,
@@ -1818,7 +1897,7 @@ impl CharacterSceneData {
         let mut tess_draws = Vec::new();
         let mut tess_out_verts = 0u32;
         let mut scratch = CharacterPoseScratch::default();
-        self.pose_into_gpu(runtime, eye, cam_up, modern, modern, rayman_wetness, None, None, None, None, None, &mut scratch, &mut gpu_verts, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
+        self.pose_into_gpu(runtime, eye, cam_up, modern, modern, rayman_wetness, None, None, None, None, None, None, &mut scratch, &mut gpu_verts, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
         let vert_base = vertices.len() as u32;
         vertices.extend(gpu_verts.into_iter().map(GpuVertex::to_vertex));
         for d in draws.iter_mut() {
@@ -1862,6 +1941,7 @@ impl CharacterSceneData {
         updated_models: bool,
         rayman_wetness: f32,
         slosh_by_rt: Option<&HashMap<usize, ([f32; 2], f32)>>,
+        force_pose_rts: Option<&HashSet<usize>>,
         visibility: Option<(&super::environment::Environment, &super::environment::VisibleSectors)>,
         cull_frustums: Option<(&super::camera::Frustum, Option<&super::camera::Frustum>)>,
         mut pose_cache: Option<&mut CharacterPoseCache>,
@@ -1890,9 +1970,12 @@ impl CharacterSceneData {
             let char_pos = character.w_axis.truncate();
             let char_dist_sq = char_pos.distance_squared(eye);
             let cull_r = self.model_radii.get(model_idx).copied().unwrap_or(16.0);
+            let force_pose = force_pose_rts.is_some_and(|s| s.contains(&rt_idx));
+            let tagged_rt = force_pose.then_some(rt_idx as u32);
             // Skip skeletal posing, CPU skinning, and GPU uploads for distant characters
             // sitting inside culled sectors or completely behind both main and reflection frustums
-            // (keeps all nearby actors within 20u for close point-light & sun shadows).
+            // (keeps all nearby actors within 20u for close point-light & sun shadows, and keeps
+            // Secret Finder targets posed behind walls in adjacent sectors for X-ray outlines).
             if char_dist_sq > 20.0 * 20.0 {
                 if let Some((main_f, refl_f)) = cull_frustums {
                     if !main_f.intersects_sphere(char_pos, cull_r) && !refl_f.is_some_and(|rf| rf.intersects_sphere(char_pos, cull_r)) {
@@ -1900,7 +1983,7 @@ impl CharacterSceneData {
                     }
                 }
             }
-            if char_dist_sq > 45.0 * 45.0 {
+            if !force_pose && char_dist_sq > 45.0 * 45.0 {
                 if let Some((env, vis)) = visibility {
                     if !env.is_point_visible_fast(vis, char_pos) {
                         continue;
@@ -1963,6 +2046,7 @@ impl CharacterSceneData {
                         for d in &entry.draws {
                             draws.push(PosedDraw {
                                 vertices: (d.vertices.start + v_base)..(d.vertices.end + v_base),
+                                rt_index: tagged_rt,
                                 ..*d
                             });
                         }
@@ -1977,6 +2061,7 @@ impl CharacterSceneData {
                             for d in &entry.tess_draws {
                                 tess_draws.push(PosedDraw {
                                     vertices: (d.vertices.start + t_base)..(d.vertices.end + t_base),
+                                    rt_index: tagged_rt,
                                     ..*d
                                 });
                             }
@@ -2149,6 +2234,7 @@ impl CharacterSceneData {
                                     lo,
                                     hi,
                                     force_double_sided: false,
+                                    rt_index: tagged_rt,
                                 });
                             }
                             continue;
@@ -2198,6 +2284,7 @@ impl CharacterSceneData {
                                         lo,
                                         hi,
                                         force_double_sided: is_liq || part.is_rune_shield,
+                                        rt_index: tagged_rt,
                                     });
                                 }
                             }
@@ -2303,6 +2390,7 @@ impl CharacterSceneData {
                                     lo,
                                     hi,
                                     force_double_sided: is_liq || part.is_rune_shield,
+                                    rt_index: tagged_rt,
                                 });
                             }
                             continue;
@@ -2520,6 +2608,7 @@ impl CharacterSceneData {
                                 lo,
                                 hi,
                                 force_double_sided: false,
+                                rt_index: tagged_rt,
                             });
                         }
                     }
@@ -2617,6 +2706,7 @@ impl CharacterSceneData {
                                 lo,
                                 hi,
                                 force_double_sided: false,
+                                rt_index: tagged_rt,
                             });
                         }
                         continue;
@@ -2735,6 +2825,7 @@ impl CharacterSceneData {
                             lo,
                             hi,
                             force_double_sided: liquid_frame.is_some() || part.is_rune_shield,
+                            rt_index: tagged_rt,
                         });
                     }
                 }

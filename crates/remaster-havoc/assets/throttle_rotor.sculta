@@ -1,0 +1,119 @@
+# Rayman 3: Remaster Havoc — High-Fidelity 9-Bone Throttle Copter Rotor (Sculta-Pipe)
+# Authored directly in `YLT_RaymanModel` `slot 48` (`fix:0x0cb1a0`, 9 bones) rest-pose space:
+#   - `b0_base`:    Z [-0.010..0.052], R ~ 0.172 (helmet mount flange)
+#   - `b1_mast`:    Z [0.050..0.382],  R ~ 0.058 (telescopic chrome hydraulic shaft)
+#   - `b2_hub`:     Z [0.382..0.856],  R ~ 0.174 (swashplate, turbine hub, golden dome & yokes)
+#   - `b5_blade_r0` / `b4_blade_r1` / `b3_blade_r2`: right folding articulated airfoil blade (X +0.15..+1.16)
+#   - `b8_blade_l0` / `b7_blade_l1` / `b6_blade_l2`: left  folding articulated airfoil blade (X -0.15..-1.16)
+#
+# Every part maps 1:1 rigidly to its exact CPA bone `0..=8` so telescopic extend/retract,
+# blade unfolding, and high-speed helicopter spin animations run with zero distortion!
+
+smooth(45)
+
+# ==============================================================================
+# 1. BASE MOUNTING FLANGE (bone 0)
+# ==============================================================================
+b0_base = revolve([
+    (0.000, -0.010),
+    (0.174, -0.010),
+    (0.176,  0.006),
+    (0.154,  0.028),
+    (0.112,  0.040),
+    (0.088,  0.054),
+    (0.000,  0.054)
+], segs=14)
+  | mat("mat_rotor_metal", color=(0.38, 0.22, 0.56), metallic=0.65, roughness=0.28)
+  | group("b0_base")
+
+# ==============================================================================
+# 2. TELESCOPIC HYDRAULIC CHROME MAST (bone 1)
+# ==============================================================================
+b1_mast = revolve([
+    (0.000, 0.048),
+    (0.068, 0.048),
+    (0.072, 0.072),
+    (0.058, 0.086),
+    (0.056, 0.215),
+    (0.066, 0.228),
+    (0.066, 0.252),
+    (0.046, 0.264),
+    (0.044, 0.370),
+    (0.054, 0.382),
+    (0.000, 0.382)
+], segs=12)
+  | intent("seated")
+  | mat("mat_rotor_chrome", color=(0.78, 0.83, 0.90), metallic=0.94, roughness=0.18)
+  | group("b1_mast")
+
+# ==============================================================================
+# 3. ROTOR HEAD SWASHPLATE, TURBINE HUB & GOLDEN SPINNER DOME (bone 2)
+# ==============================================================================
+_hub_body = revolve([
+    (0.000, 0.382),
+    (0.074, 0.382),
+    (0.098, 0.415),
+    (0.086, 0.455),
+    (0.056, 0.480),
+    (0.052, 0.675),
+    (0.105, 0.705),
+    (0.165, 0.742),
+    (0.176, 0.768),
+    (0.176, 0.794),
+    (0.158, 0.818),
+    (0.118, 0.840),
+    (0.062, 0.854),
+    (0.000, 0.858)
+], segs=14)
+
+# Twin machined blade-pitch clevis yokes flanking the hub at X = ±0.16
+_yoke_r = box(0.092, 0.088, 0.056) | bevel("all", 0.009, segs=1) | move( 0.168, 0.0, 0.778)
+_yoke_l = box(0.092, 0.088, 0.056) | bevel("all", 0.009, segs=1) | move(-0.168, 0.0, 0.778)
+_pin_r  = cyl(0.022, 0.072, segs=8) | move( 0.175, 0.0, 0.778)
+_pin_l  = cyl(0.022, 0.072, segs=8) | move(-0.175, 0.0, 0.778)
+
+b2_hub = (_hub_body | add(_yoke_r) | add(_yoke_l) | add(_pin_r) | add(_pin_l))
+  | intent("seated")
+  | mat("mat_rotor_gold", color=(0.95, 0.68, 0.16), metallic=0.68, roughness=0.24)
+  | group("b2_hub")
+
+# ==============================================================================
+# 4. SIX ARTICULATED SWEPT AIRFOIL ROTOR BLADE SEGMENTS (bones 3..=8)
+# ==============================================================================
+# Cambered aerodynamic helicopter airfoil cross-section in XY (X = thickness, Y = chord),
+# lofted along Z then rotated by ±90° around Y so span is ±X, chord is Y, thickness is Z!
+def af_sec(c=0.14, t=0.026) = [(-t*0.08, -c*0.50), (t*0.48, -c*0.30), (t*0.44, c*0.12), (t*0.06, c*0.50), (-t*0.06, c*0.50), (-t*0.30, c*0.10), (-t*0.34, -c*0.32)]
+def blade_body(x0, x1, c0, c1, t, p, sgn) = (loft([(0.0, af_sec(c0, t)), (abs(x1 - x0), af_sec(c1, t * 0.88))]) | rot(0, sgn * 90, 0) | rot(p * sgn, 0, 0) | move(x0, 0.0, 0.778)) | add(cyl(t * 0.82, c0 * 0.58, segs=8) | rot(90, 0, 0) | move(x0 + sgn * 0.012, 0.0, 0.778))
+def blade_tip_cap(x1, c1, t, sgn) = box(0.036, c1 * 0.96, t * 1.55) | bevel("all", 0.008, segs=1) | rot(0, sgn * -22, 0) | move(x1 + sgn * 0.010, 0.0, 0.790)
+
+# Right folding blade (bones 5 = inner, 4 = mid, 3 = tip)
+b5_blade_r0 = blade_body(0.165, 0.435, 0.132, 0.162, 0.028, 8.0, 1.0)
+  | intent("seated")
+  | mat("mat_rotor_blade", color=(0.95, 0.70, 0.14), metallic=0.35, roughness=0.28)
+  | group("b5_blade_r0")
+
+b4_blade_r1 = blade_body(0.452, 0.765, 0.166, 0.198, 0.026, 7.0, 1.0)
+  | intent("seated")
+  | mat("mat_rotor_blade", color=(0.95, 0.70, 0.14), metallic=0.35, roughness=0.28)
+  | group("b4_blade_r1")
+
+b3_blade_r2 = (blade_body(0.785, 1.150, 0.202, 0.238, 0.024, 6.0, 1.0) | add(blade_tip_cap(1.150, 0.238, 0.024, 1.0)))
+  | intent("seated")
+  | mat("mat_rotor_blade", color=(0.95, 0.70, 0.14), metallic=0.35, roughness=0.28)
+  | group("b3_blade_r2")
+
+# Left folding blade (bones 8 = inner, 7 = mid, 6 = tip)
+b8_blade_l0 = blade_body(-0.165, -0.435, 0.132, 0.162, 0.028, 8.0, -1.0)
+  | intent("seated")
+  | mat("mat_rotor_blade", color=(0.95, 0.70, 0.14), metallic=0.35, roughness=0.28)
+  | group("b8_blade_l0")
+
+b7_blade_l1 = blade_body(-0.452, -0.765, 0.166, 0.198, 0.026, 7.0, -1.0)
+  | intent("seated")
+  | mat("mat_rotor_blade", color=(0.95, 0.70, 0.14), metallic=0.35, roughness=0.28)
+  | group("b7_blade_l1")
+
+b6_blade_l2 = (blade_body(-0.785, -1.150, 0.202, 0.238, 0.024, 6.0, -1.0) | add(blade_tip_cap(-1.150, 0.238, 0.024, -1.0)))
+  | intent("seated")
+  | mat("mat_rotor_blade", color=(0.95, 0.70, 0.14), metallic=0.35, roughness=0.28)
+  | group("b6_blade_l2")

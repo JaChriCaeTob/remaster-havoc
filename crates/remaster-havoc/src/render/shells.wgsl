@@ -536,7 +536,22 @@ fn shade_shell(in: VertexOut) -> vec4<f32> {
     // Warm, balanced root-to-tip shading matched to the underlying ground brightness so
     // grass blends seamlessly out of lit meadows without turning into dark speckles.
     let root_ao = mix(0.96, 1.18, pow(h, 0.72));
-    let baked = max(in.color.rgb, vec3<f32>(0.10));
+    var baked = max(in.color.rgb, vec3<f32>(0.10));
+    if (shell_u.flags.y > 0.5) {
+        let bp = max(baked.r, max(baked.g, baked.b));
+        let art_tint = mix(vec3<f32>(1.0), baked / max(bp, 0.08), 0.76);
+        let sky_luma = dot(camera.background.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let outdoor_sun = smoothstep(0.08, 0.30, sky_luma);
+        let ndl_s = max(dot(n, sun_dir), 0.0);
+        let sun_m = smoothstep(0.28, 0.88, bp);
+        let amb_f = mix(
+            mix(0.18, 0.40, smoothstep(0.08, 0.72, bp)),
+            mix(0.18, 0.28, smoothstep(0.08, 0.72, bp)),
+            outdoor_sun,
+        );
+        let rt_raw = art_tint * (amb_f + vec3<f32>(0.98, 0.92, 0.80) * (ndl_s * outdoor_sun * sun_m * 0.54));
+        baked = rt_raw / (vec3<f32>(1.0) + max(rt_raw - vec3<f32>(0.88), vec3<f32>(0.0)) * 0.75);
+    }
     var rgb = tex.rgb * baked * root_ao;
 
     if (is_velvet) {

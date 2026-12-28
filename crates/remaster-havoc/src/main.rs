@@ -210,16 +210,20 @@ impl App {
                     Some(v) => v.request_photo_mode(),
                     None => log::warn!("--photo-mode goes after --view"),
                 },
-                // after `--view`: open paused (optionally with Settings / Controls / Cheats or sample save toast)
-                "--pause" | "--pause-saved" | "--pause-settings" | "--pause-controls" | "--pause-cheats" => match &mut view {
+                // after `--view`: open paused (optionally with Settings / Graphics / Controls / Cheats or sample save toast)
+                "--pause" | "--pause-saved" | "--pause-settings" | "--pause-graphics" | "--pause-controls" | "--pause-cheats" => match &mut view {
                     Some(v) => {
                         if arg == "--pause-cheats" {
                             v.request_pause_cheats();
                         } else {
                             v.request_pause(
-                                arg == "--pause-settings" || arg == "--pause-controls",
+                                arg == "--pause-settings" || arg == "--pause-graphics" || arg == "--pause-controls",
                                 arg == "--pause-saved",
-                                if arg == "--pause-controls" { 2 } else { 0 },
+                                match arg.as_str() {
+                                    "--pause-graphics" => 1,
+                                    "--pause-controls" => 3,
+                                    _ => 0,
+                                },
                             );
                         }
                     }
@@ -316,6 +320,7 @@ impl App {
         r.renderer.set_dlss_mode(self.settings.display.dlss);
         r.renderer.set_quality(self.settings.display.quality);
         r.renderer.set_render_scale(self.settings.display.render_scale);
+        r.renderer.set_ray_tracing(self.settings.display.effective_ray_tracing());
     }
 
     fn pace_frame(&mut self) {
@@ -441,6 +446,7 @@ impl App {
             r.renderer.set_dlss_mode(self.settings.display.dlss);
             r.renderer.set_quality(self.settings.display.quality);
             r.renderer.set_render_scale(self.settings.display.render_scale);
+            r.renderer.set_ray_tracing(self.settings.display.effective_ray_tracing());
             if let Some(view) = &mut self.view {
                 let want_modern = self.settings.display.effective_modern();
                 let was_modern = view.scene().map(|s| s.modern());
@@ -958,6 +964,7 @@ impl ApplicationHandler for App {
         renderer.set_dlss_mode(self.settings.display.dlss);
         renderer.set_quality(self.settings.display.quality);
         renderer.set_render_scale(self.settings.display.render_scale);
+        renderer.set_ray_tracing(self.settings.display.effective_ray_tracing());
         self.running = Some(Running { renderer, egui_renderer, egui_input, egui, gpu, window });
     }
 

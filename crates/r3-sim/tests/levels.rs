@@ -1906,6 +1906,22 @@ fn swamp_50_arrival_completes_and_restores_player_control() {
         end_pos.distance(start_pos) > 2.5,
         "Rayman must walk cleanly out of the Swamp_50 entrance doorway (start={start_pos:.2}, end={end_pos:.2})"
     );
+
+    // Regression: stepping from the stained-glass ledge (`node=261`, z=-4.35)
+    // across the +0.17u wooden doorway threshold (`node=237`, y=-17.59, z=-4.18)
+    // into the upper barrel attic (`Sector 281`) must not be blocked by the low
+    // vertical riser face.
+    world.actors[ray].set_position(glam::Vec3::new(-71.2, -16.0, -4.1));
+    for _ in 0..90 {
+        world.input.stick = [0.0, 1.0];
+        world.input.world_stick = glam::Vec3::new(0.0, -1.0, 0.0);
+        world.step(1.0 / 60.0);
+    }
+    let after_door = world.actors[ray].position();
+    assert!(
+        after_door.y < -19.0,
+        "Rayman must step cleanly over the Swamp_50 stained-glass doorway lip into the barrel room (ended at {after_door:.2})"
+    );
 }
 
 #[test]

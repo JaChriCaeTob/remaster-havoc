@@ -190,6 +190,9 @@ enum ShowcaseEntry {
     /// Character bay pinned to a specific skin texture (e.g. Standard vs Elite Hoodmonger
     /// sharing `YAM_M_CagouSnipeBase`) so both Classic and Modern show each colorway separately.
     CharWithSkin(CharSpec, &'static str),
+    /// Character bay with an optional skin texture override AND object-table slot swaps
+    /// (used to display all 5 of Rayman's Laser-Washing Powder powerup suits side-by-side!).
+    CharWithSuit(CharSpec, Option<&'static str>, &'static [(u16, u16)]),
     Static(StaticSpec),
 }
 
@@ -254,7 +257,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Heavy Metal Fist",
-            subtitle: "Spiked Armored Red-Can Powerup Gauntlet (`YAM_Poing`)",
+            subtitle: "Original Model · 1024px Forged Crimson Lacquer & Brushed Chrome Clearcoat PBR",
             category: Upgraded,
             donor: "wood_10",
             model: "YAM_Poing",
@@ -267,7 +270,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "LockJaw Claw",
-            subtitle: "Electric Grapple-Jaw Blue-Can Gauntlet (`YAM_Poing`)",
+            subtitle: "Remodeled Sculta 3-Bone Articulated Bear-Trap Claw & Cyan Coil · 1024 PBR",
             category: Upgraded,
             donor: "wood_10",
             model: "YAM_Poing",
@@ -280,7 +283,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Vortex Tornado Fist",
-            subtitle: "Spinning Green-Can Vortex Gauntlet (`YAM_Poing`)",
+            subtitle: "Original Model · 1024px Metallic Emerald, Glowing Medallion & Checkered Enamel PBR",
             category: Upgraded,
             donor: "wood_10",
             model: "YAM_Poing",
@@ -290,6 +293,19 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             hover_z: Some(0.95),
             yaw_deg: 24.0,
             usage_note: "All 61 levels · Vortex tornado projectile",
+        }),
+        Char(CharSpec {
+            title: "Throttle Copter Rotor",
+            subtitle: "Remodeled Sculta 9-Bone Folding Airfoil Helicopter Rotor & Hydraulic Mast · 1024 PBR",
+            category: Upgraded,
+            donor: "wood_10",
+            model: "YLT_RaymanModel",
+            state: Some(135),
+            frame: 0.0,
+            keep_objects: Some(&[48]),
+            hover_z: Some(0.75),
+            yaw_deg: 20.0,
+            usage_note: "All 61 levels · Throttle Copter 9-bone folding rotor",
         }),
         Char(CharSpec {
             title: "Powerup Can — Red",
@@ -764,6 +780,91 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             yaw_deg: 0.0,
             usage_note: "All 61 levels · Scale benchmark",
         }),
+        CharWithSuit(
+            CharSpec {
+                title: "Rayman (Heavy Metal Suit)",
+                subtitle: "Redesigned 1024px Diamond-Quilted Crimson Suit + Original Gauntlets (1024px Clearcoat PBR)",
+                category: Characters,
+                donor: "wood_10",
+                model: "YLT_RaymanModel",
+                state: Some(0),
+                frame: 0.0,
+                keep_objects: None,
+                hover_z: None,
+                yaw_deg: 0.0,
+                usage_note: "Red Laser-Washing Powder · Heavy Metal Fist",
+            },
+            Some("charact/raybody_forcefist.gf"),
+            &[(51, 34)],
+        ),
+        CharWithSuit(
+            CharSpec {
+                title: "Rayman (LockJaw Suit)",
+                subtitle: "Redesigned 1024px Hex-Ripstop Storm Suit + Sculta Riveted Steel LockJaw Clamps & Cyan Core",
+                category: Characters,
+                donor: "wood_10",
+                model: "YLT_RaymanModel",
+                state: Some(0),
+                frame: 0.0,
+                keep_objects: None,
+                hover_z: None,
+                yaw_deg: 0.0,
+                usage_note: "Blue Laser-Washing Powder · LockJaw",
+            },
+            Some("charact/raybody_grappin.gf"),
+            &[(51, 35)],
+        ),
+        CharWithSuit(
+            CharSpec {
+                title: "Rayman (Vortex Suit)",
+                subtitle: "Redesigned 1024px Emerald Aero-Herringbone Suit + Original Gauntlets (1024px Glowing Cyclone PBR)",
+                category: Characters,
+                donor: "wood_10",
+                model: "YLT_RaymanModel",
+                state: Some(0),
+                frame: 0.0,
+                keep_objects: None,
+                hover_z: None,
+                yaw_deg: 0.0,
+                usage_note: "Green Laser-Washing Powder · Vortex",
+            },
+            Some("charact/raybody_tornado.gf"),
+            &[(51, 36)],
+        ),
+        CharWithSuit(
+            CharSpec {
+                title: "Rayman (Shock Rocket Suit)",
+                subtitle: "Redesigned 1024px Safety-Orange Nomex Aerospace Flight Suit + Titanium Bezel Chest O",
+                category: Characters,
+                donor: "wood_10",
+                model: "YLT_RaymanModel",
+                state: Some(0),
+                frame: 0.0,
+                keep_objects: None,
+                hover_z: None,
+                yaw_deg: 0.0,
+                usage_note: "Orange Laser-Washing Powder · Shock Rocket",
+            },
+            Some("charact/ray_snipingfist.gf"),
+            &[],
+        ),
+        CharWithSuit(
+            CharSpec {
+                title: "Rayman (Throttle Copter Suit)",
+                subtitle: "Redesigned 1024px Aviator Flight Suit + Sculta 5-Part Helmet, Real Translucent Visor & 9-Bone Rotor",
+                category: Characters,
+                donor: "wood_10",
+                model: "YLT_RaymanModel",
+                state: Some(135),
+                frame: 0.0,
+                keep_objects: None,
+                hover_z: None,
+                yaw_deg: 0.0,
+                usage_note: "Yellow Laser-Washing Powder · Throttle Copter",
+            },
+            None,
+            &[(0, 37)],
+        ),
         Char(CharSpec {
             title: "Globox",
             subtitle: "Loop-Subdivided Original Rig · 1024px Enhanced Texture + Subtle Scale PBR (Smooth Hands) + SSS",
@@ -2093,6 +2194,7 @@ fn register_dev_material(out: &mut LevelSceneData, path: &str, image: Image, rep
         cull: true,
         animation: Vec::new(),
         skin_textures: Vec::new(),
+        skin_layer1: Vec::new(),
         modern: None,
         receives_shadow,
         source: None,
@@ -2152,6 +2254,15 @@ pub fn build_dev_playground(
                 let dkey = c.donor.to_ascii_lowercase();
                 let list = donor_char_reqs.entry(dkey).or_default();
                 let key = (c.model, Some(*skin));
+                if !list.iter().any(|&(m, s)| m.eq_ignore_ascii_case(key.0) && s == key.1) {
+                    list.push(key);
+                }
+                c.donor
+            }
+            ShowcaseEntry::CharWithSuit(c, skin, _) => {
+                let dkey = c.donor.to_ascii_lowercase();
+                let list = donor_char_reqs.entry(dkey).or_default();
+                let key = (c.model, *skin);
                 if !list.iter().any(|&(m, s)| m.eq_ignore_ascii_case(key.0) && s == key.1) {
                     list.push(key);
                 }
@@ -2302,6 +2413,7 @@ pub fn build_dev_playground(
             spec: &'a CharSpec,
             model_idx: usize,
             hidden: Option<Arc<HashSet<i16>>>,
+            swaps: &'static [(u16, u16)],
             rot_z: Mat4,
             tris_orig: usize,
             tris_mod: usize,
@@ -2334,10 +2446,13 @@ pub fn build_dev_playground(
 
     for entry in &catalog {
         match entry {
-            ShowcaseEntry::Char(spec) | ShowcaseEntry::CharWithSkin(spec, _) => {
-                let skin_key = match entry {
-                    ShowcaseEntry::CharWithSkin(_, s) => Some(*s),
-                    _ => None,
+            ShowcaseEntry::Char(spec)
+            | ShowcaseEntry::CharWithSkin(spec, _)
+            | ShowcaseEntry::CharWithSuit(spec, _, _) => {
+                let (skin_key, swaps): (Option<&'static str>, &'static [(u16, u16)]) = match entry {
+                    ShowcaseEntry::CharWithSkin(_, s) => (Some(*s), &[]),
+                    ShowcaseEntry::CharWithSuit(_, s, sw) => (*s, *sw),
+                    _ => (None, &[]),
                 };
                 let key = (spec.donor.to_ascii_lowercase(), spec.model.to_ascii_lowercase(), skin_key);
                 let Some(&model_idx) = merged_models.get(&key) else {
@@ -2349,7 +2464,8 @@ pub fn build_dev_playground(
                     (!set.is_empty()).then(|| Arc::new(set))
                 });
                 let rot_z = Mat4::from_rotation_z(spec.yaw_deg.to_radians());
-                let probe_rt = out.characters.runtime_for_model(model_idx, spec.state, spec.frame, rot_z, hidden.clone());
+                let mut probe_rt = out.characters.runtime_for_model(model_idx, spec.state, spec.frame, rot_z, hidden.clone());
+                probe_rt.set_object_swaps(swaps);
                 let (bounds_mod, tris_mod) = out.characters.measure_pose(&[probe_rt.clone()], Vec3::new(0.0, -5.0, 1.5), true, true);
                 let (bounds_orig, tris_orig) = out.characters.measure_pose(&[probe_rt.clone()], Vec3::new(0.0, -5.0, 1.5), false, false);
                 let Some((lo, hi)) = bounds_mod.or(bounds_orig) else {
@@ -2374,6 +2490,7 @@ pub fn build_dev_playground(
                         spec,
                         model_idx,
                         hidden,
+                        swaps,
                         rot_z,
                         tris_orig,
                         tris_mod,
@@ -2534,9 +2651,10 @@ pub fn build_dev_playground(
             let dist = b.inspect_dist;
 
             match b.kind {
-                MeasuredKind::Char { spec, model_idx, hidden, rot_z, tris_orig, tris_mod, status, content_hash } => {
+                MeasuredKind::Char { spec, model_idx, hidden, swaps, rot_z, tris_orig, tris_mod, status, content_hash } => {
                     let base_transform = Mat4::from_translation(offset) * rot_z;
-                    let placed_rt = out.characters.runtime_for_model(model_idx, spec.state, spec.frame, base_transform, hidden);
+                    let mut placed_rt = out.characters.runtime_for_model(model_idx, spec.state, spec.frame, base_transform, hidden);
+                    placed_rt.set_object_swaps(swaps);
                     let rt_index = out.dev_showcase_runtimes.len();
                     out.dev_showcase_runtimes.push(placed_rt);
 
@@ -3233,6 +3351,7 @@ mod tests {
 
         let preview_dir = std::env::var_os("DEV_PREVIEW_DIR").map(std::path::PathBuf::from);
         let size = if preview_dir.is_some()
+            || std::env::var_os("SUIT_PREVIEW_DIR").is_some()
             || std::env::var_os("WAVE3_PREVIEW_DIR").is_some()
             || std::env::var_os("OVERNIGHT_PREVIEW_DIR").is_some()
             || std::env::var_os("MORNING_PREVIEW_DIR").is_some()
@@ -3577,6 +3696,61 @@ mod tests {
             snap_fx("Rayman", Vec3::new(-12.0, -18.0, 5.5), Vec3::new(6.0, 0.0, 2.5), true, true, 0.0, "dev_wall_overview.png");
             snap_fx("Reflux (Winged", Vec3::new(-24.0, -52.0, 16.0), Vec3::new(10.0, 0.0, 14.0), true, true, 0.0, "dev_bosses_row.png");
             snap_fx("Céloche", Vec3::new(-38.0, -76.0, 24.0), Vec3::new(-10.0, 0.0, 16.0), true, true, 0.0, "dev_celoche_row.png");
+        }
+
+        // 9. Optional Powerup Suits & Gear Redesign live Vulkan verification captures!
+        if let Some(s_dir) = std::env::var_os("SUIT_PREVIEW_DIR").map(std::path::PathBuf::from) {
+            let _ = std::fs::create_dir_all(&s_dir);
+            let look_cam = |eye: Vec3, tgt: Vec3| -> FlyCamera {
+                let d = (tgt - eye).normalize();
+                FlyCamera::new(eye, d.y.atan2(d.x), d.z.clamp(-0.99, 0.99).asin())
+            };
+            let bays = scene.dev_showcase().to_vec();
+            let mut snap_suit = |title_exact: &str, eye_off: Vec3, tgt_off: Vec3, is_modern: bool, updated: bool, fname: &str| {
+                if let Some(bay) = bays.iter().find(|b| b.title == title_exact) {
+                    let c = look_cam(bay.focus + eye_off, bay.focus + tgt_off);
+                    scene.set_modern(&device, &queue, &mut renderer, is_modern);
+                    scene.set_updated_models(&device, &queue, &mut renderer, updated);
+                    renderer.cancel_era_transition();
+                    scene.update_characters(&device, &queue, 0.0, &c, false);
+                    let mut u = super::super::CameraUniform {
+                        view_proj: c.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+                        eye: [c.position.x, c.position.y, c.position.z, 1.0],
+                        time: [1.5, if is_modern { 1.0 } else { 0.0 }, 0.0, 0.0],
+                        fog_color: [0.0; 4],
+                        fog: [0.0; 4],
+                        background: [0.64, 0.75, 0.88, 1.0],
+                        clip: [0.0; 4],
+                        wind: super::super::wind::WindUniform::CALM,
+                        water_boxes: [[0.0; 4]; 4],
+                        water_zs: [-1.0e9; 4],
+                        water_mask_rect: [0.0; 4],
+                    };
+                    u.set_fog(scene.fog_at(c.position));
+                    let wi = super::super::water::WaterInput { focus: c.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    let pre = renderer.draw(&device, &queue, &mut enc, &view, size, &scene, &u, &wi, super::super::post::PostOverrides::default());
+                    queue.submit(pre.into_iter().chain([enc.finish()]));
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                    crate::capture::save_png(&device, &queue, &tex, &s_dir.join(fname)).expect("save suit preview");
+                }
+            };
+            // All 5 redesigned Rayman powerup suits (3/4 hero views + close-up on Throttle translucent visor!)
+            snap_suit("Rayman (Heavy Metal Suit)", Vec3::new(-0.85, -2.55, 0.28), Vec3::new(0.0, 0.0, 0.0), true, true, "01_suit_heavymetal.png");
+            snap_suit("Rayman (LockJaw Suit)", Vec3::new(-0.85, -2.55, 0.28), Vec3::new(0.0, 0.0, 0.0), true, true, "02_suit_lockjaw.png");
+            snap_suit("Rayman (Vortex Suit)", Vec3::new(-0.85, -2.55, 0.28), Vec3::new(0.0, 0.0, 0.0), true, true, "03_suit_vortex.png");
+            snap_suit("Rayman (Shock Rocket Suit)", Vec3::new(-0.85, -2.55, 0.28), Vec3::new(0.0, 0.0, 0.0), true, true, "04_suit_shockrocket.png");
+            snap_suit("Rayman (Throttle Copter Suit)", Vec3::new(-1.05, -2.85, 0.35), Vec3::new(0.0, 0.0, 0.15), true, true, "05_suit_throttle_full.png");
+            snap_suit("Rayman (Throttle Copter Suit)", Vec3::new(-0.38, -1.15, 0.42), Vec3::new(0.0, -0.05, 0.25), true, true, "06_throttle_visor_closeup.png");
+            snap_suit("Rayman (Throttle Copter Suit)", Vec3::new(0.05, -1.05, 0.32), Vec3::new(0.0, -0.05, 0.24), true, true, "07_throttle_visor_front.png");
+            snap_suit("Rayman (Throttle Copter Suit)", Vec3::new(-1.05, -2.85, 0.35), Vec3::new(0.0, 0.0, 0.15), false, false, "08_throttle_classic.png");
+            // Row 1 Powerup Gear closeups (plus Classic 2003 comparisons for Heavy Metal & Vortex)!
+            snap_suit("Heavy Metal Fist", Vec3::new(-0.55, -1.25, 0.22), Vec3::new(0.0, 0.0, 0.02), true, true, "09_gear_heavymetal.png");
+            snap_suit("Heavy Metal Fist", Vec3::new(-0.55, -1.25, 0.22), Vec3::new(0.0, 0.0, 0.02), false, false, "09b_gear_heavymetal_classic.png");
+            snap_suit("LockJaw Claw", Vec3::new(-0.95, -1.55, 0.25), Vec3::new(0.0, 0.0, 0.0), true, true, "10_gear_lockjaw.png");
+            snap_suit("Vortex Tornado Fist", Vec3::new(-0.58, -1.25, 0.32), Vec3::new(0.0, 0.0, 0.02), true, true, "11_gear_vortex.png");
+            snap_suit("Vortex Tornado Fist", Vec3::new(-0.58, -1.25, 0.32), Vec3::new(0.0, 0.0, 0.02), false, false, "11b_gear_vortex_classic.png");
+            snap_suit("Throttle Copter Rotor", Vec3::new(-0.65, -2.25, 0.55), Vec3::new(0.0, 0.0, 0.10), true, true, "12_gear_rotor.png");
         }
     }
 }

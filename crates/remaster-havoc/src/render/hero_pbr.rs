@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use r3_data::gf::Image;
-use r3_data::level::geometry::Wrap;
 
 use super::level::{LayerData, LevelSceneData, MaterialData, TextureSlot};
 use super::texture::TextureData;
@@ -292,7 +291,11 @@ pub fn build_blended_hero_pbr_image(
 /// texture-only rework pass.
 pub fn hero_pbr_spec_for_texture(tex_path: &str) -> Option<HeroPbrSpec> {
     match tex_path {
-        "charact/rayman.gf" => Some(super::hero_rayman::hero_pbr_spec()),
+        "charact/rayman.gf"
+        | "charact/raybody_forcefist.gf"
+        | "charact/raybody_grappin.gf"
+        | "charact/raybody_tornado.gf"
+        | "charact/ray_snipingfist.gf" => Some(super::hero_rayman::hero_pbr_spec()),
         "charact/raybody_superheli.gf" => Some(super::hero_rayman::superheli_pbr_spec()),
         "charact/rayhands_forcefist.gf" => Some(super::hero_rayman::forcefist_hands_pbr_spec()),
         "charact/rayhands_grappin.gf" => Some(super::hero_rayman::grappin_hands_pbr_spec()),
@@ -354,10 +357,55 @@ fn ensure_enhanced_hero_albedo(orig_tex_slot: usize, out_size: u32, scene: &mut 
     slot
 }
 
+fn ensure_redesigned_suit_pair(orig_tex_slot: usize, scene: &mut LevelSceneData) -> Option<(usize, usize)> {
+    let (orig_path, orig_transparent, orig_light, src_bytes, sw, sh) = scene.textures.get(orig_tex_slot).and_then(|t| {
+        if t.data.format == egui_wgpu::wgpu::TextureFormat::Rgba8Unorm && t.data.width >= 16 && t.data.height >= 16 {
+            t.data.mips.first().map(|m| {
+                (
+                    t.path.clone(),
+                    t.transparent,
+                    t.light,
+                    m.clone(),
+                    t.data.width as usize,
+                    t.data.height as usize,
+                )
+            })
+        } else {
+            None
+        }
+    })?;
+    let alb_path = format!("redesigned_suit_alb/{orig_path}");
+    let pbr_path = format!("redesigned_suit_pbr/{orig_path}");
+    if let (Some(ap), Some(pp)) = (
+        scene.textures.iter().position(|t| t.path == alb_path),
+        scene.textures.iter().position(|t| t.path == pbr_path),
+    ) {
+        return Some((ap, pp));
+    }
+    let (alb_td, pbr_td) = super::suit_costumes::cached_redesigned_suit_pair(&orig_path, &src_bytes, sw, sh)?;
+    let alb_slot = scene.textures.len();
+    scene.textures.push(TextureSlot {
+        path: alb_path,
+        source: None,
+        data: alb_td,
+        transparent: orig_transparent,
+        light: orig_light,
+    });
+    let pbr_slot = scene.textures.len();
+    scene.textures.push(TextureSlot {
+        path: pbr_path,
+        source: None,
+        data: pbr_td,
+        transparent: false,
+        light: false,
+    });
+    Some((alb_slot, pbr_slot))
+}
+
 /// Clones `orig_mat_idx` into a modern Hero PBR material slot in `scene`, upgrading
 /// `tex0` AND ALL `skin_textures` (e.g. Rayman's 5 Laser-Washing Powder powerup suits!)
-/// to crisp bicubic-enhanced 1024px albedos while preserving `source`, `animation`,
-/// and attaching the RNM-blended 1024×1024 MaterialCraft PBR+Normal map as layer 1!
+/// to bespoke redesigned 1024px albedos + per-suit PBR/normal maps while preserving
+/// `source`, `animation`, and runtime `ChangeSkin` swaps!
 pub fn register_hero_pbr_material(
     orig_mat_idx: usize,
     spec: &HeroPbrSpec,
@@ -382,44 +430,69 @@ pub fn register_hero_pbr_material(
     };
     let orig_tex0_slot = layer0.texture;
     let alb_size = if spec.flat_pbr.is_some() { 512 } else { HERO_PBR_SIZE };
-    let tex0_slot = ensure_enhanced_hero_albedo(orig_tex0_slot, alb_size, scene);
-    let enh_skins: Vec<usize> = orig_skins
-        .iter()
-        .map(|&sk| ensure_enhanced_hero_albedo(sk, alb_size, scene))
-        .collect();
+
+    // If `orig_tex0_slot` itself is a redesigned powerup suit (e.g. Throttle Copter
+    // `raybody_superheli.gf` or Heavy Metal gauntlets `rayhands_forcefist.gf`), bind its
+    // bespoke 1024×1024 redesigned Albedo + PBR/Normal map directly!
+    let (tex0_slot, pbr_slot) = if let Some((suit_alb, suit_pbr)) = ensure_redesigned_suit_pair(orig_tex0_slot, scene) {
+        (suit_alb, suit_pbr)
+    } else {
+        let t0 = ensure_enhanced_hero_albedo(orig_tex0_slot, alb_size, scene);
+        let pbr = if let Some(pos) = scene.textures.iter().position(|t| t.path == spec.pbr_tex_path) {
+            pos
+        } else {
+            let src_info = scene.textures.get(orig_tex0_slot).and_then(|t| {
+                if t.data.format == egui_wgpu::wgpu::TextureFormat::Rgba8Unorm {
+                    t.data.mips.first().map(|m| (m.as_slice(), t.data.width as usize, t.data.height as usize))
+                } else {
+                    None
+                }
+            });
+            let img = build_blended_hero_pbr_image(spec, src_info);
+            let data = TextureData::from_images(vec![img]).expect("hero PBR mip chain");
+            let slot = scene.textures.len();
+            scene.textures.push(TextureSlot {
+                path: spec.pbr_tex_path.into(),
+                source: None,
+                data,
+                transparent: false,
+                light: false,
+            });
+            slot
+        };
+        (t0, pbr)
+    };
+
+    // Upgrade every skin in `orig_skins`, pairing each of Rayman's 4 Laser-Washing Powder
+    // body skins (`raybody_forcefist`, `raybody_grappin`, `raybody_tornado`, `ray_snipingfist`)
+    // with its OWN bespoke 1024×1024 redesigned Albedo + PBR/Normal map via `skin_layer1`!
+    let mut enh_skins = Vec::with_capacity(orig_skins.len());
+    let mut enh_skin_layer1 = Vec::with_capacity(orig_skins.len());
+    let mut any_custom_skin_pbr = false;
+    for &sk in &orig_skins {
+        if let Some((sa, sp)) = ensure_redesigned_suit_pair(sk, scene) {
+            enh_skins.push(sa);
+            enh_skin_layer1.push(sp);
+            any_custom_skin_pbr = true;
+        } else {
+            enh_skins.push(ensure_enhanced_hero_albedo(sk, alb_size, scene));
+            enh_skin_layer1.push(pbr_slot);
+        }
+    }
+    if !any_custom_skin_pbr {
+        enh_skin_layer1.clear();
+    }
+
     let enh_anim: Vec<(usize, f32)> = orig_anim
         .iter()
         .map(|&(an, dur)| (ensure_enhanced_hero_albedo(an, alb_size, scene), dur))
         .collect();
 
-    // Reuse an already-registered blended Hero PBR texture slot in this level if present.
-    let pbr_slot = if let Some(pos) = scene.textures.iter().position(|t| t.path == spec.pbr_tex_path) {
-        pos
-    } else {
-        let src_info = scene.textures.get(orig_tex0_slot).and_then(|t| {
-            if t.data.format == egui_wgpu::wgpu::TextureFormat::Rgba8Unorm {
-                t.data.mips.first().map(|m| (m.as_slice(), t.data.width as usize, t.data.height as usize))
-            } else {
-                None
-            }
-        });
-        let img = build_blended_hero_pbr_image(spec, src_info);
-        let data = TextureData::from_images(vec![img]).expect("hero PBR mip chain");
-        let slot = scene.textures.len();
-        scene.textures.push(TextureSlot {
-            path: spec.pbr_tex_path.into(),
-            source: None,
-            data,
-            transparent: false,
-            light: false,
-        });
-        slot
-    };
-
     // Avoid duplicating identical modern hero materials when multiple meshes share `orig_mat_idx`.
     if let Some(existing) = scene.materials.iter().position(|m| {
         m.source == orig_source
             && m.skin_textures == enh_skins
+            && m.skin_layer1 == enh_skin_layer1
             && m.layers.len() == 2
             && m.layers[0].texture == tex0_slot
             && m.layers[1].texture == pbr_slot
@@ -428,12 +501,7 @@ pub fn register_hero_pbr_material(
         return existing;
     }
 
-    let clamp_wrap = Wrap {
-        repeat_u: false,
-        repeat_v: false,
-        mirror_u: false,
-        mirror_v: false,
-    };
+    let pbr_wrap = layer0.wrap;
     let mut l0_upgraded = layer0;
     l0_upgraded.texture = tex0_slot;
     let mat_idx = scene.materials.len();
@@ -442,7 +510,7 @@ pub fn register_hero_pbr_material(
             l0_upgraded,
             LayerData {
                 texture: pbr_slot,
-                wrap: clamp_wrap,
+                wrap: pbr_wrap,
                 scroll: [0.0; 2],
                 sphere_map: false,
             },
@@ -454,6 +522,7 @@ pub fn register_hero_pbr_material(
         cull: orig_cull,
         animation: enh_anim,
         skin_textures: enh_skins,
+        skin_layer1: enh_skin_layer1,
         modern: Some(ModernLook::PbrCharacterOrganic(PbrCharacterOrganicLook {
             emissive_boost: 0.0, // installed-albedo PBR mode: never treat tex0.a as emissive glow!
             normal_strength: spec.normal_strength,

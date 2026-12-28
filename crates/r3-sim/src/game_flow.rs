@@ -730,6 +730,11 @@ pub struct HudSnapshot {
     pub target_name: Option<String>,
     pub target_hp: i32,
     pub target_hp_max: i32,
+    /// Active boss display name shown above the boss health bar (`None` outside
+    /// boss fights; regular targeted enemies never display an HP bar).
+    pub boss_name: Option<String>,
+    pub boss_hp: i32,
+    pub boss_hp_max: i32,
     pub texts: Vec<HudText>,
     pub sprites: Vec<HudSprite>,
     pub score_popups: Vec<ScorePopup>,
@@ -789,6 +794,11 @@ pub struct GameFlow {
     pub current_level: String,
     /// Pending live stat-update popups (Matuvu, Secret, Tribelle, Cage) for the HUD.
     pub pending_stat_updates: Vec<StatUpdateEvent>,
+    /// Cages freed during the current level run (even when replaying a stage already
+    /// recorded in persistent save state, so Secret Finder hides them once freed).
+    pub run_cages: BTreeSet<String>,
+    /// Secrets triggered during the current level run (even on stage replay).
+    pub run_secrets: BTreeSet<String>,
     /// Non-zero (`1..=9`) when replaying a previously unlocked earlier world
     /// (`PS2_MagicBox(6002)`), so `GlobalActorModel` keeps that world's score/cages
     /// intact and returns cleanly to the menu at the end of the world.
@@ -820,6 +830,8 @@ impl Default for GameFlow {
             save: SaveState::default(),
             current_level: String::new(),
             pending_stat_updates: Vec::new(),
+            run_cages: BTreeSet::new(),
+            run_secrets: BTreeSet::new(),
             revisit_env: 0,
             pending_map: None,
             reload_requested: false,
@@ -934,6 +946,7 @@ impl GameFlow {
     }
 
     pub(crate) fn record_cage(&mut self, actor_name: &str) {
+        self.run_cages.insert(actor_name.to_owned());
         let stage = self.current_level.clone();
         if self.save.record_stage_cage(&stage, actor_name) {
             self.emit_stat_update(StatUpdateKind::Cage);
@@ -955,6 +968,7 @@ impl GameFlow {
     }
 
     pub(crate) fn record_secret(&mut self, secret_key: &str) {
+        self.run_secrets.insert(secret_key.to_owned());
         let stage = self.current_level.clone();
         if self.save.record_stage_secret(&stage, secret_key) {
             self.emit_stat_update(StatUpdateKind::Secret);
@@ -1180,8 +1194,51 @@ impl World {
         }
     }
 
-    /// Extract HUD state (health, score, cages, target enemy, on-screen texts,
-    /// screen fade) for the viewer.
+    /// True if Teensie cage `actor_name` has already been freed during this level run.
+    pub fn is_cage_freed_this_run(&self, actor_name: &str) -> bool {
+        self.game_flow.run_cages.contains(actor_name)
+    }
+
+    /// True if secret `secret_key` has already been triggered during this level run.
+    pub fn is_secret_found_this_run(&self, secret_key: &str) -> bool {
+        self.game_flow.run_secrets.contains(secret_key)
+    }
+
+    /// Returns the clean display name of `actor` if it is currently an active
+    /// boss encounter target, or `None` for regular enemies, allies, props,
+    /// shadow clones, cutscene stand-ins, and captured player-controlled
+    /// contraptions.
+    fn active_boss_display_name(&self, a: &crate::Actor, dist: f32) -> Option<&'static str> {
+        let model = a.model.as_deref()?;
+        let display = boss_display_name(model, &a.name)?;
+        if model.eq_ignore_ascii_case("LAU_mMastercagSnipe") {
+            // Once Master Kaag is defeated and Rayman climbs inside to pilot
+            // the Stomper (`rule[15 | 18..=27 | 34]`), hide the boss bar.
+            let rule_idx = a
+                .mind
+                .as_ref()
+                .and_then(|m| m.rule)
+                .and_then(|r| self.ai.behavior_ref(r))
+                .filter(|b| !b.reflex)
+                .map(|b| b.index);
+            if matches!(rule_idx, Some(15 | 18..=27 | 34)) {
+                return None;
+            }
+        } else if model.eq_ignore_ascii_case("SET_mTwinBF") {
+            // Twin Hoodlum Airships (`knaar_70`, `mount_50`, `tower_20`): hide
+            // once shot down (bit 33) or while parked far outside the arena.
+            if (a.custom_bits & (1u64 << 33)) != 0 || (dist > 110.0 && a.hit_points >= a.hit_points_max) {
+                return None;
+            }
+        }
+        if dist > 260.0 {
+            return None;
+        }
+        Some(display)
+    }
+
+    /// Extract HUD state (health, score, cages, active boss health bar, on-screen
+    /// texts, screen fade) for the viewer.
     pub fn hud_snapshot(&self) -> HudSnapshot {
         // Rayman's live HP and max HP are tracked in `"global"` (`GlobalActorModel`)
         // DSG variables: `vars[60]` (`Int_60` = current HP) and `vars[61]` (`Int_61`
@@ -1295,10 +1352,14 @@ impl World {
         }
 
         // Find an active visible damaged enemy (or Rayman's strafe lock-on
-        // target) for the target health bar.
+        // target) for gamepad hit-rumble tracking (`viewer.rs`), plus detect
+        // any active boss fight for the boss-only HUD health bar.
         let mut target_name = None;
         let mut target_hp = 0;
         let mut target_hp_max = 0;
+        let mut boss_name = None;
+        let mut boss_hp = 0;
+        let mut boss_hp_max = 0;
         if let Some(main) = self.main_actor {
             let main_pos = self.actors[main].position();
             // Rayman stores his current lock-on target perso in DSG var 152 (or 147).
@@ -1308,16 +1369,33 @@ impl World {
                 .and_then(|m| m.vars.get(152).or_else(|| m.vars.get(147)))
                 .and_then(|v| self.actor_of_value(v));
             let mut best: Option<(f32, &crate::Actor)> = None;
+            let mut best_boss: Option<(f32, &'static str, i32, i32)> = None;
             for (idx, a) in self.actors.iter().enumerate() {
-                if idx == main || !a.active || !a.visible() || a.hit_points_max <= 0 || a.hit_points <= 0 {
+                if idx == main || !a.active || a.template || !a.visible() || a.hit_points <= 0 {
                     continue;
                 }
+                let dist = a.position().distance(main_pos);
                 let is_locked = locked_actor == Some(idx);
+
+                // Boss-only HUD health bar detection (generous range for arena-scale
+                // bosses like Céloche, Count Razoff, and Reflux).
+                if let Some(display_name) = self.active_boss_display_name(a, dist) {
+                    let eff_max = a.hit_points_max.max(a.hit_points_init.0).max(a.hit_points);
+                    if eff_max > 0 {
+                        let score = if is_locked { dist * 0.1 } else { dist };
+                        if best_boss.is_none_or(|(bd, _, _, _)| score < bd) {
+                            best_boss = Some((score, display_name, a.hit_points, eff_max));
+                        }
+                    }
+                }
+
+                if a.hit_points_max <= 0 {
+                    continue;
+                }
                 let damaged = a.hit_points < a.hit_points_max;
                 if !is_locked && !damaged {
                     continue;
                 }
-                let dist = a.position().distance(main_pos);
                 if dist > 30.0 {
                     continue;
                 }
@@ -1330,6 +1408,11 @@ impl World {
                 target_name = Some(enemy.family.clone().unwrap_or_else(|| enemy.name.clone()));
                 target_hp = enemy.hit_points;
                 target_hp_max = enemy.hit_points_max;
+            }
+            if let Some((_, bname, bhp, bmax)) = best_boss {
+                boss_name = Some(bname.to_owned());
+                boss_hp = bhp;
+                boss_hp_max = bmax;
             }
         }
 
@@ -1352,6 +1435,9 @@ impl World {
             target_name,
             target_hp,
             target_hp_max,
+            boss_name,
+            boss_hp,
+            boss_hp_max,
             texts,
             sprites: self.effects.hud_sprites.clone(),
             score_popups: self.effects.score_popups.clone(),
@@ -1803,11 +1889,62 @@ impl World {
     }
 }
 
+/// Maps a Rayman 3 boss AI model name to its player-facing display name for the
+/// boss health bar (`None` for regular enemies, props, and cutscene/shadow actors).
+pub fn boss_display_name(model: &str, instance_name: &str) -> Option<&'static str> {
+    if instance_name.to_ascii_lowercase().contains("shadow") {
+        return None;
+    }
+    if model.eq_ignore_ascii_case("LAU_mMastercagSnipe") {
+        Some("Master Kaag")
+    } else if model.eq_ignore_ascii_case("SET_mBego") {
+        Some("Bégoniax")
+    } else if model.eq_ignore_ascii_case("NIN_m_Razoff") || model.eq_ignore_ascii_case("NIN_m_RazoffFinal") {
+        Some("Count Razoff")
+    } else if model.eq_ignore_ascii_case("SET_mCeloche") {
+        Some("Céloche")
+    } else if model.eq_ignore_ascii_case("LAU_mRefluxPremier")
+        || model.eq_ignore_ascii_case("YAM_mRefluxTow40")
+        || model.eq_ignore_ascii_case("NIN_m_RefluxLept15")
+    {
+        Some("Reflux")
+    } else if model.eq_ignore_ascii_case("SET_mTwinBF") {
+        Some("Hoodlum Airship")
+    } else {
+        None
+    }
+}
+
 fn text_of(v: &Value) -> String {
     match v {
         Value::Text(s) => s.to_string(),
         Value::Int(i) => i.to_string(),
         Value::Float(f) => format!("{f}"),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod boss_hud_tests {
+    use super::boss_display_name;
+
+    #[test]
+    fn boss_display_names_match_all_bosses_and_exclude_regular_enemies() {
+        assert_eq!(boss_display_name("LAU_mMastercagSnipe", "LAU_mMastercagSnipe_I1"), Some("Master Kaag"));
+        assert_eq!(boss_display_name("SET_mBego", "SET_mBego_I2"), Some("Bégoniax"));
+        assert_eq!(boss_display_name("NIN_m_Razoff", "NIN_m_Razoff_I1"), Some("Count Razoff"));
+        assert_eq!(boss_display_name("NIN_m_RazoffFinal", "NIN_m_RazoffFinal_I1"), Some("Count Razoff"));
+        assert_eq!(boss_display_name("NIN_m_RazoffFinal", "NIN_m_BouletShadow"), None);
+        assert_eq!(boss_display_name("SET_mCeloche", "XAP_Celoche"), Some("Céloche"));
+        assert_eq!(boss_display_name("LAU_mRefluxPremier", "LAU_mRefluxPremier_I1"), Some("Reflux"));
+        assert_eq!(boss_display_name("YAM_mRefluxTow40", "YAM_mRefluxTow40_I1"), Some("Reflux"));
+        assert_eq!(boss_display_name("NIN_m_RefluxLept15", "NIN_m_RefluxLept15_I1"), Some("Reflux"));
+        assert_eq!(boss_display_name("SET_mTwinBF", "PSY_SET_mTwinBF_I1"), Some("Hoodlum Airship"));
+
+        // Regular enemies, cutscene clones, and props must NEVER trigger the boss bar.
+        assert_eq!(boss_display_name("NIN_m_Hrolk", "XAP_Hrolk"), None);
+        assert_eq!(boss_display_name("BEN_mCagoulard", "BEN_mCagoulard_I1"), None);
+        assert_eq!(boss_display_name("SET_mBegoCineFin", "SET_mBegoCineFin_I1"), None);
+        assert_eq!(boss_display_name("ODA_mTeenWoodCage", "ODA_mTeenWoodCage_I1"), None);
     }
 }

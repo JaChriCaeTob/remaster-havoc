@@ -88,6 +88,15 @@ pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
             vertex_detail_scale: None,
             classify: |_, _, _, _| MatSample::new(MatKind::IceCrystal, 0.65),
         },
+        "charact/chain_grapin.gf" => CharPbrSpec {
+            key: "chain_grapin",
+            normal_strength: 1.05,
+            sss: 0.0,
+            sss_tint: [0.0, 0.0, 0.0],
+            fur: None,
+            vertex_detail_scale: None,
+            classify: |_, _, _, _| MatSample::new(MatKind::MetalIron, 0.95),
+        },
         "charact/flab_body.gf" => CharPbrSpec {
             key: "flab_body",
             normal_strength: 0.95,

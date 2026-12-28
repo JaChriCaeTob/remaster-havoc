@@ -1,0 +1,130 @@
+# Rayman 3: Remaster Havoc — High-Fidelity 3-Bone Articulated LockJaw Claw (Sculta-Pipe, Pass 2)
+# Authored directly in assembled `YAM_Poing` `slot 3` (`Anim 181` frame 0 open-bite flight pose):
+#   - `b0_hub`    (bone 0): X [-0.17..0.17], Y [-0.34..0.04], Z [-0.25..-0.01]
+#   - `b1_lowjaw` (bone 1): X [-0.20..0.20], Y [-0.89..-0.17], Z [-0.59..-0.17]
+#   - `b2_upjaw`  (bone 2): X [-0.34..0.34], Y [-0.89..-0.09], Z [-0.22..+0.59]
+
+smooth(38)
+
+# ==============================================================================
+# 1. CENTRAL ARMORED HINGE HUB & ELECTROSTATIC COIL CORE (`b0_hub`, bone 0)
+# ==============================================================================
+_hub_body = box(0.32, 0.30, 0.22)
+  | bevel("all", 0.032, segs=1)
+  | move(0.0, -0.155, -0.130)
+
+_hub_axle = cyl(0.092, 0.40, segs=12) | rot(0, 90, 0) | move(0.0, -0.170, -0.125)
+_hub_cap_r = cyl(0.064, 0.43, segs=10) | rot(0, 90, 0) | move(0.0, -0.170, -0.125)
+_rear_col = cyl(0.088, 0.075, segs=12) | rot(90, 0, 0) | move(0.0, 0.005, -0.130)
+_shackle  = torus(0.068, 0.020, segs=12, rings=6) | rot(0, 90, 0) | move(0.0, 0.045, -0.130)
+_front_coil = cyl(0.074, 0.070, segs=12) | rot(90, 0, 0) | move(0.0, -0.315, -0.130)
+
+b0_hub = (_hub_body | add(_hub_axle) | add(_hub_cap_r) | add(_rear_col) | add(_shackle) | add(_front_coil))
+  | mat("mat_lockjaw_hub", color=(0.30, 0.40, 0.56), metallic=0.84, roughness=0.28)
+  | group("b0_hub")
+
+
+# ==============================================================================
+# 2. LOWER ARTICULATED SERRATED BEAR-TRAP JAW (`b1_lowjaw`, bone 1)
+# ==============================================================================
+_low_arm_prof = fillet2d([
+    (-0.20, -0.17, 0.025),
+    (-0.18, -0.27, 0.025),
+    (-0.62, -0.58, 0.045),
+    (-0.88, -0.45, 0.030),
+    (-0.82, -0.35, 0.025),
+    (-0.61, -0.46, 0.035),
+    (-0.26, -0.20, 0.020)
+], segs=2)
+_low_arm_r = extrude2d(_low_arm_prof,  0.135,  0.195, plane="yz")
+_low_arm_l = extrude2d(_low_arm_prof, -0.195, -0.135, plane="yz")
+
+_low_chin = box(0.388, 0.140, 0.112)
+  | bevel("all", 0.018, segs=1)
+  | rot(-32, 0, 0)
+  | move(0.0, -0.765, -0.470)
+
+_low_piv_r = cyl(0.068, 0.068, segs=10) | rot(0, 90, 0) | move( 0.165, -0.225, -0.215)
+_low_piv_l = cyl(0.068, 0.068, segs=10) | rot(0, 90, 0) | move(-0.165, -0.225, -0.215)
+
+def fang_up(w=0.058, d=0.052, h=0.155) = loft([(0.0, [(-w*0.5, -d*0.5), (w*0.5, -d*0.5), (w*0.5, d*0.5), (-w*0.5, d*0.5)]), (h*0.72, [(-w*0.26, -d*0.28), (w*0.26, -d*0.28), (w*0.20, d*0.26), (-w*0.20, d*0.26)]), (h, [(-0.004, -0.004), (0.004, -0.004), (0.004, 0.004), (-0.004, 0.004)])])
+
+_low_front_teeth = union([
+    fang_up(0.060, 0.052, 0.172) | rot(26, 0, 0) | move(-0.120 + i * 0.080, -0.785, -0.430)
+    for i in range(4)
+])
+_low_side_teeth_r = union([
+    fang_up(0.048, 0.056, 0.135) | rot(10, 0, 0) | move(0.165, -0.600 + i * 0.140, -0.495 + i * 0.085)
+    for i in range(3)
+])
+_low_side_teeth_l = union([
+    fang_up(0.048, 0.056, 0.135) | rot(10, 0, 0) | move(-0.165, -0.600 + i * 0.140, -0.495 + i * 0.085)
+    for i in range(3)
+])
+
+b1_lowjaw = (_low_arm_r | add(_low_arm_l) | add(_low_chin) | add(_low_piv_r) | add(_low_piv_l) | add(_low_front_teeth) | add(_low_side_teeth_r) | add(_low_side_teeth_l))
+  | intent("seated")
+  | mat("mat_lockjaw_steel", color=(0.64, 0.70, 0.78), metallic=0.88, roughness=0.25)
+  | group("b1_lowjaw")
+
+
+# ==============================================================================
+# 3. UPPER OVERARCHING ARMORED BEAR-TRAP JAW (`b2_upjaw`, bone 2)
+# ==============================================================================
+_up_arm_prof = fillet2d([
+    (-0.11, -0.06, 0.025),
+    (-0.14, -0.20, 0.025),
+    (-0.26, -0.15, 0.025),
+    (-0.62,  0.34, 0.040),
+    (-0.84,  0.22, 0.030),
+    (-0.88,  0.36, 0.035),
+    (-0.64,  0.58, 0.050),
+    (-0.22,  0.16, 0.035)
+], segs=2)
+_up_arm_r = extrude2d(_up_arm_prof,  0.215,  0.315, plane="yz")
+_up_arm_l = extrude2d(_up_arm_prof, -0.315, -0.215, plane="yz")
+
+# Contoured predatory swept dorsal brow hood (angled forward-down for fierce silhouette!)
+_up_brow_prof = fillet2d([
+    (-0.318,  0.235, 0.032),
+    (-0.220,  0.525, 0.042),
+    ( 0.000,  0.585, 0.052),
+    ( 0.220,  0.525, 0.042),
+    ( 0.318,  0.235, 0.032),
+    ( 0.222,  0.225, 0.020),
+    ( 0.160,  0.415, 0.030),
+    ( 0.000,  0.458, 0.035),
+    (-0.160,  0.415, 0.030),
+    (-0.222,  0.225, 0.020)
+], segs=2)
+_up_brow_raw = extrude2d(_up_brow_prof, -0.875, -0.575, plane="xz")
+# Trim upper front brow edge with a sleek predatory 24° bevel plane!
+_brow_trim = box(0.75, 0.45, 0.32) | rot(-24, 0, 0) | move(0.0, -0.82, 0.675)
+_up_brow = _up_brow_raw | cut(_brow_trim)
+
+_up_spine = box(0.095, 0.300, 0.064) | bevel("all", 0.012, segs=1) | rot(-22, 0, 0) | move(0.0, -0.715, 0.545)
+
+_up_piv_r = cyl(0.088, 0.098, segs=10) | rot(0, 90, 0) | move( 0.255, -0.170, -0.115)
+_up_piv_l = cyl(0.088, 0.098, segs=10) | rot(0, 90, 0) | move(-0.255, -0.170, -0.115)
+
+def fang_dn(w=0.076, d=0.066, h=0.235) = loft([(0.0, [(-w*0.5, -d*0.5), (w*0.5, -d*0.5), (w*0.5, d*0.5), (-w*0.5, d*0.5)]), (h*0.68, [(-w*0.26, -d*0.28), (w*0.26, -d*0.28), (w*0.20, d*0.26), (-w*0.20, d*0.26)]), (h, [(-0.005, -0.005), (0.005, -0.005), (0.005, 0.005), (-0.005, 0.005)])]) | rot(180, 0, 0)
+
+_up_fang_c  = fang_dn(0.084, 0.068, 0.240) | rot(-20, 0, 0) | move( 0.000, -0.775, 0.455)
+_up_fang_r1 = fang_dn(0.080, 0.066, 0.260) | rot(-18, 0, 0) | move( 0.145, -0.770, 0.420)
+_up_fang_l1 = fang_dn(0.080, 0.066, 0.260) | rot(-18, 0, 0) | move(-0.145, -0.770, 0.420)
+_up_fang_r2 = fang_dn(0.072, 0.060, 0.225) | rot(-12, 0, 0) | move( 0.260, -0.745, 0.305)
+_up_fang_l2 = fang_dn(0.072, 0.060, 0.225) | rot(-12, 0, 0) | move(-0.260, -0.745, 0.305)
+
+_up_side_r = union([
+    fang_dn(0.056, 0.058, 0.145) | rot(-36, 0, 0) | move( 0.265, -0.585 + i * 0.155, 0.295 - i * 0.135)
+    for i in range(2)
+])
+_up_side_l = union([
+    fang_dn(0.056, 0.058, 0.145) | rot(-36, 0, 0) | move(-0.265, -0.585 + i * 0.155, 0.295 - i * 0.135)
+    for i in range(2)
+])
+
+b2_upjaw = (_up_arm_r | add(_up_arm_l) | add(_up_brow) | add(_up_spine) | add(_up_piv_r) | add(_up_piv_l) | add(_up_fang_c) | add(_up_fang_r1) | add(_up_fang_l1) | add(_up_fang_r2) | add(_up_fang_l2) | add(_up_side_r) | add(_up_side_l))
+  | intent("seated")
+  | mat("mat_lockjaw_blade", color=(0.76, 0.82, 0.88), metallic=0.92, roughness=0.22)
+  | group("b2_upjaw")

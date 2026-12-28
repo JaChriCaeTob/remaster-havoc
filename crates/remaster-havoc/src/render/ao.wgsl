@@ -1,19 +1,13 @@
-// Screen-space ambient occlusion, screen-space contact shadows, 1-bounce SSGI,
-// and glossy floor SSR over a shared half-resolution Normal + R32Float Depth
-// G-buffer (`fs_half_gbuf`):
-// 0. `fs_half_gbuf`: reconstructs world normals ONCE at half resolution and
-//    exports single-sample R32Float depth (8× smaller than 4× MSAA depth).
-// 1. `fs_ao_ssgi`: half-res 12-tap hemisphere SSAO + 8-step contact shadow march
-//    + 8-tap 1-bounce diffuse SSGI using linear clip-space stepping.
-// 1b/1c. `fs_ao_blur_h` / `fs_ao_blur_v`: separable 9-tap plane+normal
-//    cross-bilateral filter at half-res (eliminates all IGN stipple &
-//    checkerboarding while preserving razor-sharp shoe & ledge silhouettes).
-// 2. `fs_ssr`: half-res upward-floor-gated glossy SSR + rain puddle reflections.
-// 4. `fs_combined_composite`: unified full-res exact 4-tap joint bilateral
-//    upsample (AO + SSGI) + 3×3 bilateral SSR composite.
+// Screen-space ambient occlusion, contact shadows, 1-bounce SSGI,
+// Experimental Hybrid RT Global Illumination (full lighting replacement with
+// demodulated full-res albedo remodulation + flickering torch lights + 2-cascade
+// world-space SH-L1 RT probes), Experimental RT Shadows (world-space surfel DDA +
+// screen-space soft sun & local torch shadows), and Experimental RT Reflections
+// (all-angle hybrid screen-space + world-space surfel ray-traced reflections).
 
 struct AoUniform {
     view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
     eye: vec4<f32>,
     // Exact infinite reverse-Z world-ray basis at d = 1:
     // world_pos(uv, d) = eye + (ray_tl + uv.x * ray_dx + uv.y * ray_dy) / d
@@ -28,6 +22,34 @@ struct AoUniform {
     sun_dir: vec4<f32>,
     // x: ssr strength (0..1), y: nearest water Z, z: 1 if water Z valid, w: elapsed time
     ssr: vec4<f32>,
+    // x: rt_gi (0 or 1), y: temporal frame index (0..63), z: history valid (0 or 1), w: probe strength
+    gi_cfg: vec4<f32>,
+    // x: rt_shadows (0 or 1), y: rt_reflections (0 or 1), z: sky luminance (0..1), w: reserved
+    rt_flags: vec4<f32>,
+};
+
+struct GiProbeUniform {
+    c0_origin: vec4<f32>,
+    c1_origin: vec4<f32>,
+    c0_prev_burst: vec4<f32>,
+    c1_prev_slice: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color_lights: vec4<f32>,
+    sky_zenith_cell: vec4<f32>,
+    sky_horizon_div: vec4<f32>,
+};
+
+struct RtSurfel {
+    pos_radius: vec4<f32>,
+    normal_emissive: vec4<f32>,
+    albedo_baked: vec4<f32>,
+};
+
+struct RtPointLight {
+    pos_near: vec4<f32>,
+    color_far: vec4<f32>,
+    box_lo: vec4<f32>,
+    box_hi: vec4<f32>,
 };
 
 struct RainInfo {
@@ -44,14 +66,28 @@ struct RainInfo {
 @group(0) @binding(5) var half_normal: texture_2d<f32>;
 
 // Group 1 auxiliary bindings:
-// - `fs_ssgi` / `fs_ssr`: binding 0 = opaque_resolved, binding 1 = linear_clamp
+// - `fs_ao_ssgi` / `fs_ssr`: binding 0 = half_color, binding 1 = linear_clamp, binding 2 = prev gi_hist
 // - `fs_combined_composite`: binding 0 = ao_view, binding 1 = linear_clamp,
-//   binding 2 = gi_view, binding 3 = ssr_view, binding 4 = half_depth
+//   binding 2 = gi_view/hist, binding 3 = ssr_view, binding 4 = half_depth,
+//   binding 5 = full-res opaque_resolved (for crisp demodulated RT-GI albedo remodulation)
 @group(1) @binding(0) var aux_tex: texture_2d<f32>;
 @group(1) @binding(1) var linear_clamp: sampler;
 @group(1) @binding(2) var gi_tex: texture_2d<f32>;
 @group(1) @binding(3) var ssr_tex: texture_2d<f32>;
 @group(1) @binding(4) var comp_half_depth: texture_2d<f32>;
+@group(1) @binding(5) var scene_opaque_tex: texture_2d<f32>;
+
+// Group 2 (`gi_probes::sample_layout`, bound by `fs_ao_ssgi` and `fs_ssr`):
+@group(2) @binding(0) var<uniform> gi_probe: GiProbeUniform;
+@group(2) @binding(1) var gi_sh_r: texture_3d<f32>;
+@group(2) @binding(2) var gi_sh_g: texture_3d<f32>;
+@group(2) @binding(3) var gi_sh_b: texture_3d<f32>;
+@group(2) @binding(4) var gi_meta: texture_3d<f32>;
+@group(2) @binding(5) var gi_probe_samp: sampler;
+@group(2) @binding(6) var<storage, read> rt_surfels: array<RtSurfel>;
+@group(2) @binding(7) var<storage, read> rt_hash_buckets: array<vec2<u32>>;
+@group(2) @binding(8) var<storage, read> rt_surfel_indices: array<u32>;
+@group(2) @binding(9) var<storage, read> rt_point_lights: array<RtPointLight>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -69,8 +105,9 @@ struct AoSsgiOut {
     @location(1) gi: vec4<f32>,
 };
 
+const RT_HASH_MASK: u32 = 16383u;
+
 // Precomputed golden-angle hemisphere directions (cos*xy*r_mul, sin*xy*r_mul, z*r_mul, is_wide).
-// Rotating the tangent basis once per pixel by `rot` eliminates 24 trig + 18 sqrt calls per pixel.
 const SSAO_DIRS = array<vec4<f32>, 12>(
     vec4<f32>( 0.113618,  0.000000,  0.149329, 0.0),
     vec4<f32>(-0.290003,  0.265666,  0.516909, 1.0),
@@ -97,8 +134,305 @@ const SSGI_DIRS = array<vec4<f32>, 8>(
     vec4<f32>(-4.685765, -9.022151,  3.389063, 10.716406),
 );
 
+// Cosine-weighted hemisphere basis directions for fast 4-ray spatiotemporal Hybrid RT-GI tracing
+const RTGI_DIRS = array<vec3<f32>, 4>(
+    vec3<f32>( 0.560,  0.000,  0.828),
+    vec3<f32>(-0.240,  0.710,  0.662),
+    vec3<f32>(-0.665, -0.455,  0.592),
+    vec3<f32>( 0.425, -0.765,  0.484),
+);
+
 fn decode_half_color(e: vec3<f32>) -> vec3<f32> {
     return e / max(vec3<f32>(1.0) - e, vec3<f32>(0.05));
+}
+
+fn wrap_probe(v: i32, size: i32) -> i32 {
+    return ((v % size) + size) % size;
+}
+
+fn rt_hash_cell(c: vec3<i32>) -> u32 {
+    let ux = bitcast<u32>(c.x) * 73856093u;
+    let uy = bitcast<u32>(c.y) * 19349663u;
+    let uz = bitcast<u32>(c.z) * 83492791u;
+    return (ux ^ uy ^ uz) & RT_HASH_MASK;
+}
+
+struct GiSh {
+    r: vec4<f32>,
+    g: vec4<f32>,
+    b: vec4<f32>,
+    /// `x`: cascade edge fade/weight, `y`: probe sky openness (`0` = enclosed cave, `1` = open sky)
+    info: vec2<f32>,
+};
+
+// Evaluates directional L1 SH diffuse radiance (`E(dir) / pi`) from pre-fetched probe coefficients in 3 dot products!
+fn eval_sh_dir(sh: GiSh, dir: vec3<f32>) -> vec3<f32> {
+    let r = max(sh.r.x * 0.282095 + dot(sh.r.yzw, dir) * 0.325735, 0.0);
+    let g = max(sh.g.x * 0.282095 + dot(sh.g.yzw, dir) * 0.325735, 0.0);
+    let b = max(sh.b.x * 0.282095 + dot(sh.b.yzw, dir) * 0.325735, 0.0);
+    return vec3<f32>(r, g, b);
+}
+
+// Gathers a single toroidal SH-L1 irradiance cascade ONCE per pixel using 2x2x2 trilinear
+// interpolation with normal-offset bias, inside-wall validity rejection, front-hemisphere
+// weighting, and Chebychev radial visibility to eliminate cave/wall light leaks.
+fn gather_gi_cascade(
+    cascade: i32,
+    origin_f: vec3<f32>,
+    spacing: f32,
+    p: vec3<f32>,
+    n: vec3<f32>,
+    view: vec3<f32>,
+) -> GiSh {
+    let empty = GiSh(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec2<f32>(0.0, 1.0));
+    let origin = vec3<i32>(origin_f);
+    let biased = p + n * (spacing * 0.42) + view * (spacing * 0.10);
+    let rel = biased / spacing - origin_f - vec3<f32>(0.5);
+    if (any(rel < vec3<f32>(0.0)) || any(rel > vec3<f32>(15.0, 15.0, 7.0))) {
+        return empty;
+    }
+    let base = vec3<i32>(floor(rel));
+    let f = clamp(rel - vec3<f32>(base), vec3<f32>(0.0), vec3<f32>(1.0));
+    let z_off = cascade * 8;
+
+    var acc_r = vec4<f32>(0.0);
+    var acc_g = vec4<f32>(0.0);
+    var acc_b = vec4<f32>(0.0);
+    var acc_sky = 0.0;
+    var w_sum = 0.0;
+
+    for (var dz = 0; dz <= 1; dz = dz + 1) {
+        let wz = select(1.0 - f.z, f.z, dz == 1);
+        for (var dy = 0; dy <= 1; dy = dy + 1) {
+            let wy = select(1.0 - f.y, f.y, dy == 1);
+            for (var dx = 0; dx <= 1; dx = dx + 1) {
+                let wx = select(1.0 - f.x, f.x, dx == 1);
+                let gc = origin + clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0), vec3<i32>(15, 15, 7));
+                let tc = vec3<i32>(wrap_probe(gc.x, 16), wrap_probe(gc.y, 16), wrap_probe(gc.z, 8) + z_off);
+                let pmeta = textureLoad(gi_meta, tc, 0);
+                let valid = pmeta.w;
+                if (valid < 0.05) {
+                    continue;
+                }
+                let probe_pos = (vec3<f32>(gc) + vec3<f32>(0.5)) * spacing;
+                let to_probe = probe_pos - p;
+                let dist = length(to_probe);
+                let dir_to_p = to_probe / max(dist, 1e-4);
+                let front = max(dot(dir_to_p, n) * 0.5 + 0.5, 0.0);
+                var w = wx * wy * wz * valid * (front * front + 0.04);
+
+                let mean_d = pmeta.x;
+                if (dist > mean_d) {
+                    let variance = max(abs(pmeta.y - mean_d * mean_d), 0.15);
+                    let diff = dist - mean_d;
+                    let cheb = variance / (variance + diff * diff);
+                    w *= max(cheb * cheb * cheb, 0.04);
+                }
+                if (w <= 1e-5) {
+                    continue;
+                }
+                acc_r += textureLoad(gi_sh_r, tc, 0) * w;
+                acc_g += textureLoad(gi_sh_g, tc, 0) * w;
+                acc_b += textureLoad(gi_sh_b, tc, 0) * w;
+                acc_sky += pmeta.z * w;
+                w_sum += w;
+            }
+        }
+    }
+    if (w_sum <= 1e-4) {
+        return empty;
+    }
+    let inv_w = 1.0 / w_sum;
+    let edge_xy = min(min(rel.x, 15.0 - rel.x), min(rel.y, 15.0 - rel.y));
+    let edge_z = min(rel.z, 7.0 - rel.z);
+    let fade = smoothstep(0.0, 1.5, min(edge_xy, edge_z));
+    return GiSh(acc_r * inv_w, acc_g * inv_w, acc_b * inv_w, vec2<f32>(fade, acc_sky * inv_w));
+}
+
+// Fetches the 2-cascade World-Space SH-L1 RT Probe Clipmap ONCE per pixel.
+fn eval_gi_sh(p: vec3<f32>, n: vec3<f32>, view: vec3<f32>) -> GiSh {
+    let c0 = gather_gi_cascade(0, gi_probe.c0_origin.xyz, gi_probe.c0_origin.w, p, n, view);
+    if (c0.info.x > 0.94) {
+        return c0;
+    }
+    let c1 = gather_gi_cascade(1, gi_probe.c1_origin.xyz, gi_probe.c1_origin.w, p, n, view);
+    let t = c0.info.x;
+    return GiSh(
+        mix(c1.r * c1.info.x, c0.r, t),
+        mix(c1.g * c1.info.x, c0.g, t),
+        mix(c1.b * c1.info.x, c0.b, t),
+        vec2<f32>(max(t, c1.info.x), mix(c1.info.y, c0.info.y, t)),
+    );
+}
+
+// Fast single-probe directional sample for off-screen reflection fallback.
+fn sample_gi_probe_fast(p: vec3<f32>, n: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+    let spacing = gi_probe.c0_origin.w;
+    let origin = vec3<i32>(gi_probe.c0_origin.xyz);
+    let rel = (p + n * (spacing * 0.45)) / spacing - gi_probe.c0_origin.xyz - vec3<f32>(0.5);
+    var cascade = 0;
+    var gc = origin + clamp(vec3<i32>(round(rel)), vec3<i32>(0), vec3<i32>(15, 15, 7));
+    if (any(rel < vec3<f32>(0.0)) || any(rel > vec3<f32>(15.0, 15.0, 7.0))) {
+        let sp1 = gi_probe.c1_origin.w;
+        let orig1 = vec3<i32>(gi_probe.c1_origin.xyz);
+        let rel1 = (p + n * (sp1 * 0.45)) / sp1 - gi_probe.c1_origin.xyz - vec3<f32>(0.5);
+        if (any(rel1 < vec3<f32>(0.0)) || any(rel1 > vec3<f32>(15.0, 15.0, 7.0))) {
+            return vec3<f32>(0.0);
+        }
+        cascade = 1;
+        gc = orig1 + clamp(vec3<i32>(round(rel1)), vec3<i32>(0), vec3<i32>(15, 15, 7));
+    }
+    let tc = vec3<i32>(wrap_probe(gc.x, 16), wrap_probe(gc.y, 16), wrap_probe(gc.z, 8) + cascade * 8);
+    let pmeta = textureLoad(gi_meta, tc, 0);
+    if (pmeta.w < 0.08) {
+        return vec3<f32>(0.0);
+    }
+    let sr = textureLoad(gi_sh_r, tc, 0);
+    let sg = textureLoad(gi_sh_g, tc, 0);
+    let sb = textureLoad(gi_sh_b, tc, 0);
+    let r = max(sr.x * 0.282095 + dot(sr.yzw, dir) * 0.325735, 0.0);
+    let g = max(sg.x * 0.282095 + dot(sg.yzw, dir) * 0.325735, 0.0);
+    let b = max(sb.x * 0.282095 + dot(sb.yzw, dir) * 0.325735, 0.0);
+    return vec3<f32>(r, g, b) * pmeta.w;
+}
+
+// Shades a static surfel hit by a world-space RT reflection ray.
+fn rt_shade_surfel(sf: RtSurfel) -> vec3<f32> {
+    let p = sf.pos_radius.xyz;
+    let n = sf.normal_emissive.xyz;
+    let alb = sf.albedo_baked.rgb;
+    let baked = sf.albedo_baked.w;
+    let em = sf.normal_emissive.w;
+
+    let ndl_sun = max(dot(n, gi_probe.sun_dir.xyz), 0.0);
+    let sun_lit = gi_probe.sun_color_lights.rgb * (ndl_sun * gi_probe.sun_dir.w * clamp(baked * 1.4, 0.05, 1.0));
+
+    var dyn_lit = vec3<f32>(0.0);
+    let n_lights = min(u32(gi_probe.sun_color_lights.w), 20u);
+    for (var li = 0u; li < n_lights; li = li + 1u) {
+        let pl = rt_point_lights[li];
+        if (any(p < pl.box_lo.xyz) || any(p > pl.box_hi.xyz)) {
+            continue;
+        }
+        let to_l = pl.pos_near.xyz - p;
+        let d2 = dot(to_l, to_l);
+        let far = pl.color_far.w;
+        if (d2 >= far * far || d2 < 1e-4) {
+            continue;
+        }
+        let d = sqrt(d2);
+        let ndl = max(dot(n, to_l / d), 0.0);
+        if (ndl <= 0.0) {
+            continue;
+        }
+        let t = clamp((d - pl.pos_near.w) / max(far - pl.pos_near.w, 0.25), 0.0, 1.0);
+        let att = (1.0 - t) * (1.0 - t);
+        let gain = select(1.25, 1.85, pl.box_lo.w > 0.5);
+        dyn_lit += pl.color_far.rgb * (ndl * att * gain);
+    }
+    dyn_lit = dyn_lit / (vec3<f32>(1.0) + dyn_lit * 0.55);
+
+    let dyn_peak = max(dyn_lit.r, max(dyn_lit.g, dyn_lit.b));
+    let baked_lit = clamp(baked, 0.06, 1.05) * (1.05 - clamp(dyn_peak * 0.40, 0.0, 0.55));
+    let rad = alb * (sun_lit + dyn_lit + vec3<f32>(baked_lit)) + alb * (em * 2.00);
+    let safe_r = rad / (vec3<f32>(1.0) + max(rad - vec3<f32>(1.35), vec3<f32>(0.0)) * 0.65);
+    // Gentle perceptual lift so off-screen linear surfel reflections match Rayman 3's gamma-space SSR seamlessly!
+    return pow(max(safe_r, vec3<f32>(0.0)), vec3<f32>(0.82)) * 1.04;
+}
+
+// Non-skipping world-space spatial-hash surfel shadow ray traversal (`0.0` = occluded, `1.0` = clear).
+// Stride stays strictly `< SURFEL_CELL` (`5.0u`) across all 10 steps so bridges, arches, and roofs are never missed!
+fn trace_surfel_shadow(orig: vec3<f32>, surf_n: vec3<f32>, dir: vec3<f32>, max_t: f32) -> f32 {
+    let cell_sz = max(gi_probe.sky_zenith_cell.w, 1.0);
+    let step_ts = array<f32, 10>(1.2, 3.6, 6.4, 9.6, 13.0, 16.6, 20.4, 24.4, 28.6, 33.0);
+    var prev_hc = vec3<i32>(999999, 999999, 999999);
+
+    for (var s = 0u; s < 10u; s = s + 1u) {
+        let st = step_ts[s];
+        if (st > max_t + cell_sz * 0.5) {
+            break;
+        }
+        let sample_p = orig + dir * min(st, max_t);
+        let hc = vec3<i32>(floor(sample_p / cell_sz));
+        if (all(hc == prev_hc)) {
+            continue;
+        }
+        prev_hc = hc;
+
+        let b = rt_hash_buckets[rt_hash_cell(hc)];
+        let start = b.x;
+        let cnt = min(b.y, 10u);
+        for (var k = 0u; k < cnt; k = k + 1u) {
+            let sf = rt_surfels[rt_surfel_indices[start + k]];
+            let sn = sf.normal_emissive.xyz;
+            let denom = dot(dir, sn);
+            if (abs(denom) < 0.08) {
+                continue;
+            }
+            let thit = dot(sf.pos_radius.xyz - orig, sn) / denom;
+            if (thit <= 0.42 || thit >= max_t) {
+                continue;
+            }
+            // Prevent curved-wall self-shadowing from coplanar surfels right next to origin
+            if (thit < 1.30 && abs(dot(sn, surf_n)) > 0.80) {
+                continue;
+            }
+            let off = (orig + dir * thit) - sf.pos_radius.xyz;
+            let rad = sf.pos_radius.w * 1.18;
+            if (dot(off, off) <= rad * rad) {
+                return 0.0;
+            }
+        }
+    }
+    return 1.0;
+}
+
+// Non-skipping world-space surfel reflection ray trace (`w > 0.5` when hit, `rgb` = shaded radiance).
+fn trace_surfel_radiance(orig: vec3<f32>, dir: vec3<f32>, max_t: f32) -> vec4<f32> {
+    let cell_sz = max(gi_probe.sky_zenith_cell.w, 1.0);
+    let step_ts = array<f32, 10>(1.4, 4.0, 7.0, 10.4, 14.0, 18.0, 22.2, 26.6, 31.2, 36.0);
+    var prev_hc = vec3<i32>(999999, 999999, 999999);
+    var best_t = max_t;
+    var best_si: i32 = -1;
+
+    for (var s = 0u; s < 10u; s = s + 1u) {
+        let st = step_ts[s];
+        if (st > best_t + cell_sz * 0.5) {
+            break;
+        }
+        let hc = vec3<i32>(floor((orig + dir * min(st, best_t)) / cell_sz));
+        if (all(hc == prev_hc)) {
+            continue;
+        }
+        prev_hc = hc;
+
+        let b = rt_hash_buckets[rt_hash_cell(hc)];
+        let start = b.x;
+        let cnt = min(b.y, 10u);
+        for (var k = 0u; k < cnt; k = k + 1u) {
+            let si = rt_surfel_indices[start + k];
+            let sf = rt_surfels[si];
+            let sn = sf.normal_emissive.xyz;
+            let denom = dot(dir, sn);
+            if (denom > -0.06) {
+                continue;
+            }
+            let thit = dot(sf.pos_radius.xyz - orig, sn) / denom;
+            if (thit <= 0.45 || thit >= best_t) {
+                continue;
+            }
+            let off = (orig + dir * thit) - sf.pos_radius.xyz;
+            let rad = sf.pos_radius.w * 1.24;
+            if (dot(off, off) <= rad * rad) {
+                best_t = thit;
+                best_si = i32(si);
+            }
+        }
+    }
+    if (best_si >= 0) {
+        return vec4<f32>(rt_shade_surfel(rt_surfels[u32(best_si)]), 1.0);
+    }
+    return vec4<f32>(0.0);
 }
 
 @vertex
@@ -181,6 +515,57 @@ fn load_half_normal(hpx: vec2<i32>) -> vec3<f32> {
     return normalize(textureLoad(half_normal, hpx, 0).xyz * 2.0 - vec3<f32>(1.0));
 }
 
+// Fast near-field screen-space shadow raymarch (catches character limbs, grass, crates, and pillars).
+fn trace_ss_shadow(
+    offset_eye: vec3<f32>,
+    p_clip: vec4<f32>,
+    vp_n: vec4<f32>,
+    n: vec3<f32>,
+    ray_dir: vec3<f32>,
+    max_len: f32,
+    steps: u32,
+    jitter: f32,
+) -> f32 {
+    let step_len = max_len / f32(steps);
+    let bias_n = 0.045 + length(offset_eye) * 0.0022;
+    let origin_off = offset_eye + n * bias_n;
+    let orig_clip = p_clip + vp_n * bias_n;
+    let dir_clip = ao.view_proj * vec4<f32>(ray_dir, 0.0);
+    var occ = 0.0;
+    for (var s = 0u; s < steps; s = s + 1u) {
+        let march_d = (f32(s) + 0.22 + jitter * 0.78) * step_len;
+        let clip = orig_clip + dir_clip * march_d;
+        if (clip.w <= 0.0) {
+            break;
+        }
+        let inv_w = 1.0 / clip.w;
+        let ndc_z = clip.z * inv_w;
+        let suv = vec2<f32>(clip.x * inv_w * 0.5 + 0.5, 0.5 - clip.y * inv_w * 0.5);
+        if (any(suv < vec2<f32>(0.004)) || any(suv > vec2<f32>(0.996))) {
+            break;
+        }
+        let sd = half_depth_uv(suv);
+        if (sd <= 0.0) {
+            continue;
+        }
+        if (sd > ndc_z) {
+            let ray_dist = length(origin_off + ray_dir * march_d);
+            let occ_dist = length(world_ray(suv)) / sd;
+            let thick = ray_dist - occ_dist;
+            let max_thick = 0.55 + march_d * 0.14;
+            if (thick > 0.025 && thick < max_thick) {
+                let dist_w = 1.0 - (march_d / max_len) * 0.55;
+                let thick_w = smoothstep(0.025, 0.08, thick) * (1.0 - smoothstep(max_thick * 0.55, max_thick, thick));
+                occ = max(occ, dist_w * thick_w);
+                if (occ > 0.95) {
+                    return 0.0;
+                }
+            }
+        }
+    }
+    return 1.0 - occ;
+}
+
 // ---- Pass 0: Shared Half-Res World Normal + Depth + L2-Hot Color Pre-Pass --
 @fragment
 fn fs_half_gbuf(in: VsOut) -> HalfGbufOut {
@@ -198,13 +583,13 @@ fn fs_half_gbuf(in: VsOut) -> HalfGbufOut {
     return HalfGbufOut(vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0), d, vec4<f32>(enc_col, 1.0));
 }
 
-// ---- Pass 1: Fused Half-Res SSAO + Contact Shadows + 1-Bounce Diffuse SSGI -
+// ---- Pass 1: Fused Half-Res SSAO + Contact/RT Shadows + SSGI / Full RT-GI -
 @fragment
 fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
     let hpx = vec2<i32>(in.clip.xy);
     let d = textureLoad(half_depth, hpx, 0).r;
     if (d <= 0.0) {
-        return AoSsgiOut(1.0, vec4<f32>(0.0));
+        return AoSsgiOut(1.0, vec4<f32>(0.0, 0.0, 0.0, 1.0));
     }
 
     let full_px = min(hpx * 2, vec2<i32>(ao.screen.xy) - vec2<i32>(1, 1));
@@ -214,7 +599,7 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
     let dist_eye = length(offset_eye);
     let dist_fade = 1.0 - smoothstep(ao.params.w * 0.45, ao.params.w, dist_eye);
     if (dist_fade <= 0.01) {
-        return AoSsgiOut(1.0, vec4<f32>(0.0));
+        return AoSsgiOut(1.0, vec4<f32>(0.0, 0.0, 0.0, 1.0));
     }
 
     let n = load_half_normal(hpx);
@@ -237,7 +622,7 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
     let rvp_t = vp_t * cr + vp_b * sr;
     let rvp_b = vp_b * cr - vp_t * sr;
 
-    // 1. Two-scale 12-tap hemisphere SSAO (zero trig / zero mat4 inside loop)
+    // 1. Two-scale 12-tap hemisphere SSAO
     var occ = 0.0;
     for (var i = 0u; i < 12u; i++) {
         let dir = SSAO_DIRS[i];
@@ -274,115 +659,267 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
     }
     let ao_vis = 1.0 - clamp(occ * (2.45 / 12.0), 0.0, 1.0) * dist_fade;
 
-    // 2. Screen-Space Contact Shadows: short 8-step raymarch toward the key sun
-    var contact_occ = 0.0;
+    let rt_gi_on = ao.gi_cfg.x > 0.5;
+    let rt_shadows_on = ao.rt_flags.x > 0.5;
     let sun_l = ao.sun_dir.xyz;
-    let cs_strength = ao.sun_dir.w;
     let ndl_sun = dot(n, sun_l);
-    if (cs_strength > 0.01 && dist_eye < 36.0 && ndl_sun > 0.08) {
-        let cs_fade = (1.0 - smoothstep(22.0, 36.0, dist_eye)) * smoothstep(0.08, 0.28, ndl_sun);
-        let max_len = clamp(0.85 + dist_eye * 0.016, 0.85, 1.65);
-        let step_len = max_len / 8.0;
-        let origin_off = offset_eye + n * (0.04 + dist_eye * 0.002);
-        let orig_clip = p_clip + vp_n * (0.04 + dist_eye * 0.002);
-        let sun_clip = ao.view_proj * vec4<f32>(sun_l, 0.0);
-        for (var s = 0u; s < 8u; s++) {
-            let march_d = (f32(s) + 0.25 + jitter * 0.75) * step_len;
-            let clip = orig_clip + sun_clip * march_d;
-            if (clip.w <= 0.0) {
-                break;
+    let frame_phase = ao.gi_cfg.y;
+    let st_jitter = ign(floor(in.clip.xy) + vec2<f32>(frame_phase * 5.588238, frame_phase * 3.713191));
+    let st_jitter2 = ign(floor(in.clip.xy) + vec2<f32>(frame_phase * 9.13721 + 17.3, frame_phase * 6.41893 + 5.7));
+
+    // 2. Contact Shadows (standard mode) OR Full Ray-Traced Soft Sun & Local Torch Shadows (`rt_shadows_on`)
+    var ao_out = ao_vis;
+    var rt_shadow_vis = 1.0;
+
+    if (rt_shadows_on) {
+        let sky_luma = ao.rt_flags.z;
+        let outdoor_sun = smoothstep(0.05, 0.22, sky_luma);
+        if (outdoor_sun > 0.01 && ndl_sun > 0.03 && dist_eye < 75.0) {
+            let sh_fade = (1.0 - smoothstep(50.0, 75.0, dist_eye)) * smoothstep(0.03, 0.16, ndl_sun) * outdoor_sun;
+            // Spatiotemporally rotated soft-sun cone (`~2.0°` angular radius -> natural soft penumbra!)
+            let ang = st_jitter * 6.2831853;
+            let rad_c = sqrt(st_jitter2) * 0.036;
+            let s_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(sun_l.z) > 0.92);
+            let s_t = normalize(cross(s_up, sun_l));
+            let s_b = cross(sun_l, s_t);
+            let j_sun = normalize(sun_l + (s_t * cos(ang) + s_b * sin(ang)) * rad_c);
+
+            // Near-field 12-step screen-space contact shadow (characters, props, foliage)
+            let ss_max = clamp(2.0 + dist_eye * 0.08, 2.0, 5.5);
+            let ss_vis = trace_ss_shadow(offset_eye, p_clip, vp_n, n, j_sun, ss_max, 12u, st_jitter);
+            // Far-field non-skipping world-space surfel shadow ray (bridges, cliffs, arches, off-screen roofs!)
+            var ws_vis = 1.0;
+            if (ss_vis > 0.12) {
+                ws_vis = trace_surfel_shadow(p + n * 0.32 + j_sun * 0.12, n, j_sun, 34.0);
             }
-            let inv_w = 1.0 / clip.w;
-            let ndc_z = clip.z * inv_w;
-            let suv = vec2<f32>(clip.x * inv_w * 0.5 + 0.5, 0.5 - clip.y * inv_w * 0.5);
-            if (any(suv < vec2<f32>(0.0)) || any(suv > vec2<f32>(1.0))) {
-                break;
-            }
-            let sd = half_depth_uv(suv);
-            if (sd <= 0.0) {
+            let sun_vis = min(ss_vis, ws_vis);
+            rt_shadow_vis = mix(1.0, sun_vis, sh_fade);
+        }
+    } else {
+        // Standard lightweight 8-step screen-space contact shadows
+        var contact_occ = 0.0;
+        let cs_strength = ao.sun_dir.w;
+        if (cs_strength > 0.01 && dist_eye < 36.0 && ndl_sun > 0.08) {
+            let cs_fade = (1.0 - smoothstep(22.0, 36.0, dist_eye)) * smoothstep(0.08, 0.28, ndl_sun);
+            let max_len = clamp(0.85 + dist_eye * 0.016, 0.85, 1.65);
+            let vis = trace_ss_shadow(offset_eye, p_clip, vp_n, n, sun_l, max_len, 8u, jitter);
+            contact_occ = (1.0 - vis) * cs_strength * cs_fade;
+        }
+        ao_out = clamp(ao_vis * (1.0 - contact_occ * 0.45), 0.0, 1.0);
+    }
+
+    // 2b. Evaluate real-time local torch / flame / point-light direct irradiance & local RT shadow
+    var torch_direct = vec3<f32>(0.0);
+    if (rt_gi_on || rt_shadows_on) {
+        let n_lights = min(u32(gi_probe.sun_color_lights.w), 20u);
+        var best_l_score = 0.0;
+        var best_l_dir = vec3<f32>(0.0, 0.0, 1.0);
+        var best_l_dist = 0.0;
+        for (var li = 0u; li < n_lights; li = li + 1u) {
+            let pl = rt_point_lights[li];
+            if (any(p < pl.box_lo.xyz) || any(p > pl.box_hi.xyz)) {
                 continue;
             }
-            if (sd > ndc_z) {
-                let ray_dist = length(origin_off + sun_l * march_d);
-                let occ_dist = length(world_ray(suv)) / sd;
-                let thickness = ray_dist - occ_dist;
-                if (thickness > 0.02 && thickness < 0.65) {
-                    let dist_w = 1.0 - (march_d / max_len) * 0.82;
-                    let thick_w = smoothstep(0.02, 0.075, thickness) * (1.0 - smoothstep(0.32, 0.65, thickness));
-                    contact_occ = max(contact_occ, dist_w * thick_w);
-                    if (contact_occ > 0.92) {
+            let to_l = pl.pos_near.xyz - p;
+            let d2 = dot(to_l, to_l);
+            let far = pl.color_far.w;
+            if (d2 >= far * far || d2 < 1e-4) {
+                continue;
+            }
+            let ld = sqrt(d2);
+            let ldir = to_l / ld;
+            let ndl = max(dot(n, ldir), 0.0);
+            if (ndl <= 0.01) {
+                continue;
+            }
+            let near = pl.pos_near.w;
+            let lt = clamp((ld - near) / max(far - near, 0.25), 0.0, 1.0);
+            let att = (1.0 - lt) * (1.0 - lt);
+            let is_flame = pl.box_lo.w > 0.5;
+            let contrib = pl.color_far.rgb * (ndl * att * select(1.10, 1.45, is_flame));
+            // Only add direct irradiance here for volumetric flame/torch emitters (`box_lo.w > 0.5`);
+            // static `level_lights` and transient lights are ALREADY directly shaded in `level.wgsl`!
+            if (is_flame) {
+                torch_direct += contrib;
+            }
+            let sc = max(contrib.r, max(contrib.g, contrib.b));
+            if (sc > best_l_score) {
+                best_l_score = sc;
+                best_l_dir = ldir;
+                best_l_dist = ld;
+            }
+        }
+        torch_direct = torch_direct / (vec3<f32>(1.0) + torch_direct * 0.55);
+        // Trace real-time soft shadow toward the strongest visible torch / point light!
+        if (rt_shadows_on && best_l_score > 0.025 && best_l_dist > 0.7 && dist_eye < 58.0) {
+            let lang = st_jitter2 * 6.2831853;
+            let lrad = sqrt(st_jitter) * 0.042;
+            let l_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(best_l_dir.z) > 0.92);
+            let l_t = normalize(cross(l_up, best_l_dir));
+            let l_b = cross(best_l_dir, l_t);
+            let j_ldir = normalize(best_l_dir + (l_t * cos(lang) + l_b * sin(lang)) * lrad);
+
+            let l_ss = trace_ss_shadow(offset_eye, p_clip, vp_n, n, j_ldir, min(best_l_dist - 0.30, 5.2), 10u, st_jitter2);
+            var l_ws = 1.0;
+            if (l_ss > 0.15 && best_l_dist > 1.6) {
+                l_ws = trace_surfel_shadow(p + n * 0.30 + j_ldir * 0.12, n, j_ldir, best_l_dist - 0.60);
+            }
+            let local_vis = min(l_ss, l_ws);
+            let local_w = smoothstep(0.025, 0.16, best_l_score) * (1.0 - smoothstep(40.0, 58.0, dist_eye));
+            // Shadow the direct torch contribution itself AND fold into `rt_shadow_vis`
+            torch_direct *= mix(1.0, local_vis, 0.86);
+            rt_shadow_vis = min(rt_shadow_vis, mix(1.0, local_vis, local_w * 0.85));
+        }
+    }
+
+    // 3. Diffuse Global Illumination:
+    //    - RT Global Illumination (`rt_gi_on`): Full demodulated real-time ray-traced irradiance
+    //      (4-ray screen-space multi-bounce + 2-cascade world-space SH-L1 RT probes + live flickering
+    //      torch/flame lights). Albedo is remodulated at full native resolution in `fs_combined_composite`!
+    //    - Standard mode (`!rt_gi_on`): existing 8-tap 1-bounce SSGI (unchanged).
+    var gi_packed = vec3<f32>(0.0);
+    let gi_fade = 1.0 - smoothstep(select(46.0, 75.0, rt_gi_on), select(86.0, 125.0, rt_gi_on), dist_eye);
+    if (gi_fade > 0.01) {
+        let dist_scale = clamp(0.65 + dist_eye * 0.024, 0.65, 1.85);
+        if (rt_gi_on) {
+            let view = -offset_eye / max(dist_eye, 1e-4);
+            // Gather world SH-L1 probe field ONCE per pixel
+            let sh = eval_gi_sh(p, n, view);
+
+            // Deepen crevice/cave occlusion cleanly so RT-GI dominates ambient fill
+            let sky_occ = mix(0.72, 0.98, smoothstep(0.05, 0.58, sh.info.y));
+            ao_out = clamp(pow(ao_out, 1.18) * sky_occ, 0.0, 1.0);
+
+            let st_rot = st_jitter * 6.2831853;
+            let scr = cos(st_rot);
+            let ssr = sin(st_rot);
+            let rt_t = t * scr + b * ssr;
+            let rt_b = b * scr - t * ssr;
+            let orig_p = p + n * (0.06 + dist_eye * 0.0025);
+            let orig_clip = ao.view_proj * vec4<f32>(orig_p, 1.0);
+            let step_dists = array<f32, 4>(0.65, 1.85, 4.40, 9.80);
+
+            var rt_acc = vec3<f32>(0.0);
+            for (var r = 0u; r < 4u; r = r + 1u) {
+                let ld = RTGI_DIRS[r];
+                let ray_dir = normalize(rt_t * ld.x + rt_b * ld.y + n * ld.z);
+                let ray_clip = ao.view_proj * vec4<f32>(ray_dir, 0.0);
+
+                var hit_rad = vec3<f32>(0.0);
+                var hit_found = false;
+                let step_jit = 0.72 + 0.56 * fract(st_jitter + f32(r) * 0.371);
+
+                for (var s = 0u; s < 4u; s = s + 1u) {
+                    let march_t = step_dists[s] * dist_scale * step_jit;
+                    let clip = orig_clip + ray_clip * march_t;
+                    if (clip.w <= 0.0) {
                         break;
                     }
-                }
-            }
-        }
-        contact_occ *= cs_strength * cs_fade;
-    }
-    let ao_out = clamp(ao_vis * (1.0 - contact_occ * 0.45), 0.0, 1.0);
-
-    // 3. 1-Bounce Diffuse SSGI (reuses `p`, `n`, `p_clip`, `rvp_t`, `rvp_b`, `vp_n`, and L2-hot `half_color`)
-    var gi = vec3<f32>(0.0);
-    let gi_fade = 1.0 - smoothstep(46.0, 86.0, dist_eye);
-    if (gi_fade > 0.01) {
-        let self_col = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, in.uv, 0.0).rgb);
-        let self_luma = dot(self_col, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let dark_gate = smoothstep(0.012, 0.14, self_luma);
-        if (dark_gate > 0.01) {
-            let headroom = 1.0 - smoothstep(0.60, 1.65, self_luma) * 0.62;
-            let max_c = max(self_col.r, max(self_col.g, self_col.b));
-            let recv_tint = clamp(self_col / max(max_c, 0.16), vec3<f32>(0.22), vec3<f32>(1.0));
-            let recv_albedo = mix(vec3<f32>(0.78), recv_tint, 0.62) * dark_gate * headroom;
-            let dist_scale = clamp(0.65 + dist_eye * 0.024, 0.65, 1.85);
-            for (var i = 0u; i < 8u; i++) {
-                let dir = SSGI_DIRS[i];
-                let clip = p_clip + (rvp_t * dir.x + rvp_b * dir.y + vp_n * dir.z) * dist_scale;
-                if (clip.w <= 0.0) {
-                    continue;
-                }
-                let inv_w = 1.0 / clip.w;
-                let suv = vec2<f32>(clip.x * inv_w * 0.5 + 0.5, 0.5 - clip.y * inv_w * 0.5);
-                if (any(suv < vec2<f32>(0.005)) || any(suv > vec2<f32>(0.995))) {
-                    continue;
-                }
-                let sd = half_depth_uv(suv);
-                if (sd <= 0.0) {
-                    continue;
-                }
-                let sender = world_pos(suv, sd);
-                let v = sender - p;
-                let v2 = dot(v, v);
-                let radius = dir.w * dist_scale;
-                let max_range = radius * 1.85;
-                if (v2 > 0.09 && v2 < max_range * max_range) {
-                    let vdn = dot(v, n);
-                    if (vdn > 0.0 && vdn * vdn > 0.0064 * v2) {
-                        let vlen = sqrt(v2);
-                        let cos_r = vdn / vlen;
-                        let att = (1.0 - smoothstep(radius * 0.35, max_range, vlen)) / (1.0 + vlen * 0.22);
-                        let raw_rad = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, suv, 0.0).rgb);
-                        let rad = raw_rad / (vec3<f32>(1.0) + max(raw_rad - vec3<f32>(1.15), vec3<f32>(0.0)) * 0.8);
-                        let rl = dot(rad, vec3<f32>(0.2126, 0.7152, 0.0722));
-                        let bounce = max(mix(vec3<f32>(rl), rad, 1.30), vec3<f32>(0.0));
-                        gi += bounce * cos_r * att;
+                    let inv_w = 1.0 / clip.w;
+                    let ndc_z = clip.z * inv_w;
+                    let suv = vec2<f32>(clip.x * inv_w * 0.5 + 0.5, 0.5 - clip.y * inv_w * 0.5);
+                    if (any(suv < vec2<f32>(0.006)) || any(suv > vec2<f32>(0.994))) {
+                        break;
+                    }
+                    let sd = half_depth_uv(suv);
+                    if (sd <= 0.0) {
+                        continue;
+                    }
+                    if (sd > ndc_z) {
+                        let ray_dist = length(offset_eye + n * (0.06 + dist_eye * 0.0025) + ray_dir * march_t);
+                        let occ_dist = length(world_ray(suv)) / sd;
+                        let thick = ray_dist - occ_dist;
+                        let max_thick = 0.65 + march_t * 0.18;
+                        if (thick > 0.02 && thick < max_thick) {
+                            let shpx = clamp(vec2<i32>(suv * ao.screen.zw), vec2<i32>(0), vec2<i32>(ao.screen.zw) - vec2<i32>(1, 1));
+                            let hit_n = load_half_normal(shpx);
+                            if (dot(hit_n, -ray_dir) > -0.15) {
+                                let raw_rad = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, suv, 0.0).rgb);
+                                // Energy-conserving multi-bounce feedback (strictly linear)
+                                let prev_irrad = textureSampleLevel(gi_tex, linear_clamp, suv, 0.0).rgb * (2.4 * 0.24 * ao.gi_cfg.z);
+                                let hit_albedo = clamp(raw_rad / max(max(raw_rad.r, max(raw_rad.g, raw_rad.b)), 0.24), vec3<f32>(0.0), vec3<f32>(1.0));
+                                let tot_rad = raw_rad + hit_albedo * prev_irrad;
+                                let safe_rad = tot_rad / (vec3<f32>(1.0) + max(tot_rad - vec3<f32>(1.25), vec3<f32>(0.0)) * 0.75);
+                                hit_rad = safe_rad / (1.0 + march_t * 0.065);
+                                hit_found = true;
+                                break;
+                            }
+                        }
                     }
                 }
+
+                if (!hit_found) {
+                    // World-space RT probe clipmap directional SH-L1 fallback in 3 dot products!
+                    hit_rad = eval_sh_dir(sh, ray_dir) * (1.28 * ao.gi_cfg.w);
+                }
+                rt_acc += hit_rad;
             }
-            gi = (gi * (0.56 / 8.0)) * recv_albedo * gi_fade;
-            gi = gi / (vec3<f32>(1.0) + gi * 0.90);
+
+            // Pure demodulated HDR irradiance (indirect bounce + world probes + live flickering torches!)
+            let probe_amb = eval_sh_dir(sh, n) * (0.64 * ao.gi_cfg.w * (0.38 + 0.62 * ao_vis));
+            let raw_irrad = ((rt_acc * (1.18 / 4.0)) + probe_amb + torch_direct) * gi_fade;
+            let safe_irrad = raw_irrad / (vec3<f32>(1.0) + raw_irrad * 0.48);
+            // Pack linear 0..2.4 irradiance cleanly into Rgba8Unorm (unpacked * 2.4 at full-res composite)
+            gi_packed = clamp(safe_irrad * (1.0 / 2.4), vec3<f32>(0.0), vec3<f32>(1.0));
+        } else {
+            let self_col = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, in.uv, 0.0).rgb);
+            let self_luma = dot(self_col, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let dark_gate = smoothstep(0.008, 0.10, self_luma);
+            if (dark_gate > 0.01) {
+                let headroom = 1.0 - smoothstep(0.60, 1.65, self_luma) * 0.60;
+                let max_c = max(self_col.r, max(self_col.g, self_col.b));
+                let recv_tint = clamp(self_col / max(max_c, 0.18), vec3<f32>(0.28), vec3<f32>(1.0));
+                let recv_albedo = mix(vec3<f32>(0.78), recv_tint, 0.55) * dark_gate * headroom;
+                var gi = vec3<f32>(0.0);
+                for (var i = 0u; i < 8u; i++) {
+                    let dir = SSGI_DIRS[i];
+                    let clip = p_clip + (rvp_t * dir.x + rvp_b * dir.y + vp_n * dir.z) * dist_scale;
+                    if (clip.w <= 0.0) {
+                        continue;
+                    }
+                    let inv_w = 1.0 / clip.w;
+                    let suv = vec2<f32>(clip.x * inv_w * 0.5 + 0.5, 0.5 - clip.y * inv_w * 0.5);
+                    if (any(suv < vec2<f32>(0.005)) || any(suv > vec2<f32>(0.995))) {
+                        continue;
+                    }
+                    let sd = half_depth_uv(suv);
+                    if (sd <= 0.0) {
+                        continue;
+                    }
+                    let sender = world_pos(suv, sd);
+                    let v = sender - p;
+                    let v2 = dot(v, v);
+                    let radius = dir.w * dist_scale;
+                    let max_range = radius * 1.85;
+                    if (v2 > 0.09 && v2 < max_range * max_range) {
+                        let vdn = dot(v, n);
+                        if (vdn > 0.0 && vdn * vdn > 0.0064 * v2) {
+                            let vlen = sqrt(v2);
+                            let cos_r = vdn / vlen;
+                            let att = (1.0 - smoothstep(radius * 0.35, max_range, vlen)) / (1.0 + vlen * 0.22);
+                            let raw_rad = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, suv, 0.0).rgb);
+                            let rad = raw_rad / (vec3<f32>(1.0) + max(raw_rad - vec3<f32>(1.15), vec3<f32>(0.0)) * 0.8);
+                            let rl = dot(rad, vec3<f32>(0.2126, 0.7152, 0.0722));
+                            let bounce = max(mix(vec3<f32>(rl), rad, 1.30), vec3<f32>(0.0));
+                            gi += bounce * cos_r * att;
+                        }
+                    }
+                }
+                gi = (gi * (0.56 / 8.0)) * recv_albedo * gi_fade;
+                gi = gi / (vec3<f32>(1.0) + gi * 0.90);
+                gi_packed = clamp(gi * 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
+            }
         }
     }
-    return AoSsgiOut(ao_out, vec4<f32>(clamp(gi * 0.5, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+    return AoSsgiOut(ao_out, vec4<f32>(gi_packed, clamp(rt_shadow_vis, 0.0, 1.0)));
 }
 
 // ---- Pass 1b / 1c: Half-Res Separable Plane+Normal Cross-Bilateral Blur ----
-// Runs H then V over the half-res AO + SSGI MRTs using point-to-plane distance
-// and normal alignment so slanted floors blur smoothly across all 9x9 neighbors
-// (completely eliminating IGN checkerboarding) while shoe & edge silhouettes
-// remain razor-sharp with zero dark haloing.
+// Blurs AO (R), GI irradiance (RGB), AND RT Shadow visibility (A) simultaneously!
 fn blur_ao_gi_1d(hpx: vec2<i32>, axis: vec2<i32>) -> AoSsgiOut {
     let d0 = textureLoad(half_depth, hpx, 0).r;
     if (d0 <= 0.0) {
-        return AoSsgiOut(1.0, vec4<f32>(0.0));
+        return AoSsgiOut(1.0, vec4<f32>(0.0, 0.0, 0.0, 1.0));
     }
     let max_hpx = vec2<i32>(ao.screen.zw) - vec2<i32>(1, 1);
     let max_full = vec2<i32>(ao.screen.xy) - vec2<i32>(1, 1);
@@ -395,7 +932,7 @@ fn blur_ao_gi_1d(hpx: vec2<i32>, axis: vec2<i32>) -> AoSsgiOut {
     let weights = array<f32, 5>(1.0, 0.88, 0.60, 0.32, 0.13);
 
     var ao_sum = textureLoad(aux_tex, hpx, 0).r;
-    var gi_sum = textureLoad(gi_tex, hpx, 0).rgb;
+    var gi_sum = textureLoad(gi_tex, hpx, 0);
     var w_sum = 1.0;
 
     for (var r = 1; r <= 4; r = r + 1) {
@@ -416,12 +953,12 @@ fn blur_ao_gi_1d(hpx: vec2<i32>, axis: vec2<i32>) -> AoSsgiOut {
             let w_n = ndn2 * ndn2;
             let w = gw * w_plane * w_n;
             ao_sum += textureLoad(aux_tex, spx, 0).r * w;
-            gi_sum += textureLoad(gi_tex, spx, 0).rgb * w;
+            gi_sum += textureLoad(gi_tex, spx, 0) * w;
             w_sum += w;
         }
     }
     let inv_w = 1.0 / w_sum;
-    return AoSsgiOut(ao_sum * inv_w, vec4<f32>(gi_sum * inv_w, 1.0));
+    return AoSsgiOut(ao_sum * inv_w, gi_sum * inv_w);
 }
 
 @fragment
@@ -434,7 +971,88 @@ fn fs_ao_blur_v(in: VsOut) -> AoSsgiOut {
     return blur_ao_gi_1d(vec2<i32>(in.clip.xy), vec2<i32>(0, 1));
 }
 
-// ---- Pass 3: Glossy Floor & Rain-Puddle SSR (Half-Resolution) --------------
+// ---- Pass 1d: Temporal GI & RT Shadow Accumulation + 3x3 Variance Clamp ----
+fn rgb_to_ycocg(c: vec3<f32>) -> vec3<f32> {
+    let co = c.r - c.b;
+    let t = c.b + co * 0.5;
+    let cg = c.g - t;
+    let y = t + cg * 0.5;
+    return vec3<f32>(y, co, cg);
+}
+
+fn ycocg_to_rgb(c: vec3<f32>) -> vec3<f32> {
+    let t = c.x - c.z * 0.5;
+    let g = c.z + t;
+    let b = t - c.y * 0.5;
+    let r = b + c.y;
+    return max(vec3<f32>(r, g, b), vec3<f32>(0.0));
+}
+
+@fragment
+fn fs_gi_temporal(in: VsOut) -> @location(0) vec4<f32> {
+    let hpx = vec2<i32>(in.clip.xy);
+    let max_hpx = vec2<i32>(ao.screen.zw) - vec2<i32>(1, 1);
+    let cur = textureLoad(aux_tex, hpx, 0);
+    let d0 = textureLoad(half_depth, hpx, 0).r;
+    if (d0 <= 0.0 || ao.gi_cfg.z < 0.5) {
+        return cur;
+    }
+
+    let full_px = min(hpx * 2, vec2<i32>(ao.screen.xy) - vec2<i32>(1, 1));
+    let p = world_pos((vec2<f32>(full_px) + 0.5) / ao.screen.xy, d0);
+    let p_prev = ao.prev_view_proj * vec4<f32>(p, 1.0);
+    if (p_prev.w <= 0.0) {
+        return cur;
+    }
+    let inv_w = 1.0 / p_prev.w;
+    let prev_ndc_z = p_prev.z * inv_w;
+    let prev_uv = vec2<f32>(p_prev.x * inv_w * 0.5 + 0.5, 0.5 - p_prev.y * inv_w * 0.5);
+    if (any(prev_uv < vec2<f32>(0.005)) || any(prev_uv > vec2<f32>(0.995))) {
+        return cur;
+    }
+
+    let prev_hpx = clamp(vec2<i32>(prev_uv * ao.screen.zw), vec2<i32>(0), max_hpx);
+    let prev_d = textureLoad(comp_half_depth, prev_hpx, 0).r;
+    let depth_rel = abs(prev_d - prev_ndc_z) / max(prev_ndc_z, 1e-4);
+    let disocc = 1.0 - smoothstep(0.03, 0.14, depth_rel);
+    if (disocc <= 0.02) {
+        return cur;
+    }
+
+    // 3x3 YCoCg variance clamp for GI RGB + 3x3 scalar variance clamp for RT Shadow alpha
+    var m1 = vec3<f32>(0.0);
+    var m2 = vec3<f32>(0.0);
+    var a1 = 0.0;
+    var a2 = 0.0;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+            let sc = clamp(hpx + vec2<i32>(dx, dy), vec2<i32>(0), max_hpx);
+            let sample4 = textureLoad(aux_tex, sc, 0);
+            let ycc = rgb_to_ycocg(sample4.rgb);
+            m1 += ycc;
+            m2 += ycc * ycc;
+            a1 += sample4.a;
+            a2 += sample4.a * sample4.a;
+        }
+    }
+    let mean = m1 * (1.0 / 9.0);
+    let sigma = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, vec3<f32>(0.0)));
+    let lo = mean - sigma * 1.45;
+    let hi = mean + sigma * 1.45;
+
+    let amean = a1 * (1.0 / 9.0);
+    let asigma = sqrt(max(a2 * (1.0 / 9.0) - amean * amean, 0.0));
+    let alo = clamp(amean - asigma * 1.50, 0.0, 1.0);
+    let ahi = clamp(amean + asigma * 1.50, 0.0, 1.0);
+
+    let raw_hist = textureSampleLevel(gi_tex, linear_clamp, prev_uv, 0.0);
+    let clamped_rgb = ycocg_to_rgb(clamp(rgb_to_ycocg(raw_hist.rgb), lo, hi));
+    let clamped_a = clamp(raw_hist.a, alo, ahi);
+    let blend = 0.84 * disocc;
+    return vec4<f32>(mix(cur.rgb, clamped_rgb, blend), mix(cur.a, clamped_a, blend));
+}
+
+// ---- Pass 3: Glossy Floor SSR / All-Angle Hybrid RT Reflections ------------
 
 fn ao_pcg(v: u32) -> u32 {
     let s = v * 747796405u + 2891336453u;
@@ -500,8 +1118,9 @@ fn ao_puddle_mask(p: vec3<f32>, moss_mask: f32, floor_luma: f32) -> f32 {
 
 @fragment
 fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
+    let rt_refl_on = ao.rt_flags.y > 0.5;
     let base_strength = ao.ssr.x;
-    if (base_strength <= 0.01 && rain_info.params.y <= 0.01) {
+    if (!rt_refl_on && base_strength <= 0.01 && rain_info.params.y <= 0.01) {
         return vec4<f32>(0.0);
     }
     let hpx = vec2<i32>(in.clip.xy);
@@ -510,46 +1129,60 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let n = load_half_normal(hpx);
-    // Early-out walls, ceilings, and characters before computing world pos or puddle noise
-    if (n.z < 0.82) {
+    // Standard SSR only reflects upward-facing floors; RT Reflections traces glossy/wet/metallic surfaces at ANY angle!
+    if (!rt_refl_on && n.z < 0.82) {
         return vec4<f32>(0.0);
     }
     let full_px = min(hpx * 2, vec2<i32>(ao.screen.xy) - vec2<i32>(1, 1));
     let offset_eye = world_ray((vec2<f32>(full_px) + 0.5) / ao.screen.xy) / d;
     let dist_eye = length(offset_eye);
-    if (dist_eye > 38.0 || dist_eye < 0.4) {
+    let max_dist = select(38.0, 56.0, rt_refl_on);
+    if (dist_eye > max_dist || dist_eye < 0.4) {
         return vec4<f32>(0.0);
     }
     let p = ao.eye.xyz + offset_eye;
     let view = -offset_eye / dist_eye;
     let ndv = clamp(dot(n, view), 0.0, 1.0);
-    let floor_col = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, in.uv, 0.0).rgb);
-    let moss_excess = floor_col.g - max(floor_col.r * 0.96, floor_col.b * 0.94);
-    let moss_mask = smoothstep(0.015, 0.085, moss_excess) * smoothstep(0.10, 0.28, floor_col.g);
-    let floor_luma = dot(floor_col, vec3<f32>(0.299, 0.587, 0.114));
-    let puddle = ao_puddle_mask(p, moss_mask, floor_luma);
-    if (ndv > 0.88 && puddle < 0.10) {
+    let surf_col = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, in.uv, 0.0).rgb);
+    let moss_excess = surf_col.g - max(surf_col.r * 0.96, surf_col.b * 0.94);
+    let moss_mask = smoothstep(0.015, 0.085, moss_excess) * smoothstep(0.08, 0.24, surf_col.g);
+    let surf_luma = dot(surf_col, vec3<f32>(0.299, 0.587, 0.114));
+    let puddle = select(0.0, ao_puddle_mask(p, moss_mask, surf_luma), n.z > 0.72);
+    if (!rt_refl_on && ndv > 0.88 && puddle < 0.10) {
         return vec4<f32>(0.0);
     }
+
+    let is_floor = smoothstep(0.72, 0.90, n.z);
     var eff_strength = base_strength;
-    if (ao.ssr.z > 0.5) {
+    if (ao.ssr.z > 0.5 && n.z > 0.70) {
         let above_w = p.z - ao.ssr.y;
-        if (above_w > -0.25 && above_w < 1.15) {
-            eff_strength = max(eff_strength, 0.58 * (1.0 - smoothstep(0.05, 1.15, above_w)));
+        if (above_w > -0.25 && above_w < 1.35) {
+            eff_strength = max(eff_strength, 0.68 * (1.0 - smoothstep(0.05, 1.35, above_w)));
         }
     }
-    eff_strength = max(eff_strength * (1.0 - moss_mask), puddle * 0.86);
-    if (eff_strength <= 0.01) {
+    let glossy_level = smoothstep(0.05, 0.30, eff_strength);
+    if (rt_refl_on) {
+        // Respect the biome's actual surface glossiness: polished tiles, wet dungeon stone,
+        // ice, metal, shorelines & rain puddles get crisp mirror-like RT reflections, while dry
+        // outdoor meadows and rough rock cliffs keep subtle grazing Fresnel sheen (never plastic!).
+        let floor_refl = mix(0.14, clamp(eff_strength * 1.55, 0.32, 0.72), glossy_level);
+        let wall_refl = mix(0.07, eff_strength * mix(0.32, 0.68, smoothstep(0.08, 0.45, surf_luma)), glossy_level);
+        eff_strength = max(mix(wall_refl, floor_refl, is_floor) * (1.0 - moss_mask * 0.94), puddle * 0.94);
+    } else {
+        eff_strength = max(eff_strength * (1.0 - moss_mask), puddle * 0.86);
+    }
+    if (eff_strength <= 0.015) {
         return vec4<f32>(0.0);
     }
+
     let refl_n = normalize(mix(n, vec3<f32>(0.0, 0.0, 1.0), puddle * 0.90));
     let refl = reflect(-view, refl_n);
-    if (refl.z < -0.05) {
+    if (!rt_refl_on && refl.z < -0.05) {
         return vec4<f32>(0.0);
     }
 
     let jitter = ign(floor(in.clip.xy));
-    let max_ray = clamp(12.0 + dist_eye * 0.35, 12.0, 24.0);
+    let max_ray = clamp(select(12.0, 16.0, rt_refl_on) + dist_eye * 0.40, 12.0, select(24.0, 32.0, rt_refl_on));
     let origin = p + n * 0.06;
     let orig_clip = ao.view_proj * vec4<f32>(origin, 1.0);
     let refl_clip = ao.view_proj * vec4<f32>(refl, 0.0);
@@ -558,9 +1191,9 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
     var found = false;
     var prev_t = 0.0;
 
-    // 12 accelerating raymarch steps + 3 binary refinement steps (zero mat4 multiplies inside loops)
-    for (var i = 1u; i <= 12u; i++) {
-        let frac = (f32(i) - 0.5 + jitter * 0.5) / 12.0;
+    let num_steps = select(12u, 16u, rt_refl_on);
+    for (var i = 1u; i <= num_steps; i++) {
+        let frac = (f32(i) - 0.5 + jitter * 0.5) / f32(num_steps);
         let t = max_ray * frac * frac;
         let clip = orig_clip + refl_clip * t;
         if (clip.w <= 0.0) {
@@ -585,7 +1218,7 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
                 var lo = prev_t;
                 var hi = t;
                 var best_uv = suv;
-                for (var b = 0u; b < 3u; b++) {
+                for (var b = 0u; b < 4u; b++) {
                     let mid = 0.5 * (lo + hi);
                     let mc = orig_clip + refl_clip * mid;
                     let m_inv_w = 1.0 / max(mc.w, 1e-5);
@@ -607,29 +1240,63 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
         }
         prev_t = t;
     }
+
+    let dist_fade = 1.0 - smoothstep(max_dist * 0.62, max_dist, dist_eye);
+    let fresnel_base = mix(pow(1.0 - ndv, 3.2), 0.14 + 0.86 * pow(1.0 - ndv, 2.6), puddle);
+    let fresnel_rt = mix(pow(1.0 - ndv, 3.8), 0.14 + 0.86 * pow(1.0 - ndv, 2.5), max(puddle, is_floor * glossy_level));
+    let fresnel = select(fresnel_base, fresnel_rt, rt_refl_on);
+
     if (!found) {
+        if (rt_refl_on) {
+            // World-space surfel ray trace for off-screen walls, ceilings, stained glass, and behind-camera geometry!
+            let ws_hit = trace_surfel_radiance(p + n * 0.25, refl, 38.0);
+            var ws_col = ws_hit.rgb;
+            if (ws_hit.w < 0.5) {
+                // Smooth fallback to 2-cascade RT probe directional SH-L1 + open sky dome
+                let probe_r = sample_gi_probe_fast(p, refl_n, refl) * (1.35 * ao.gi_cfg.w);
+                let sky_luma = ao.rt_flags.z;
+                let up_t = clamp(refl.z * 0.5 + 0.5, 0.0, 1.0);
+                let sky_r = mix(gi_probe.sky_horizon_div.rgb * 0.85, gi_probe.sky_zenith_cell.rgb * 1.15, up_t * up_t)
+                    * smoothstep(0.08, 0.28, sky_luma) * smoothstep(-0.05, 0.35, refl.z);
+                ws_col = max(probe_r, sky_r);
+            }
+            let alpha_cap = mix(mix(0.16, 0.34, glossy_level), mix(0.54, 0.72, puddle), is_floor);
+            let alpha = clamp(eff_strength * fresnel * dist_fade * mix(0.62, 0.92, is_floor), 0.0, alpha_cap);
+            let safe_col = ws_col / (vec3<f32>(1.0) + max(ws_col - vec3<f32>(1.25), vec3<f32>(0.0)) * 0.65);
+            return vec4<f32>(clamp(safe_col * alpha * 0.5, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
+        }
+        if (ao.gi_cfg.x > 0.5) {
+            let probe_refl = sample_gi_probe_fast(p, refl_n, refl) * (1.25 * ao.gi_cfg.w);
+            let floor_mask = smoothstep(0.82, 0.94, n.z);
+            let alpha = clamp(eff_strength * fresnel * dist_fade * floor_mask * mix(0.42, 0.64, puddle), 0.0, 0.42);
+            let safe_col = probe_refl / (vec3<f32>(1.0) + max(probe_refl - vec3<f32>(1.25), vec3<f32>(0.0)) * 0.65);
+            return vec4<f32>(clamp(safe_col * alpha * 0.5, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
+        }
         return vec4<f32>(0.0);
     }
 
     let hit_col = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, hit_uv, 0.0).rgb);
     let edge = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
-    let edge_fade = smoothstep(0.01, 0.14, edge);
-    let ray_fade = 1.0 - smoothstep(max_ray * 0.45, max_ray, hit_t);
-    let dist_fade = 1.0 - smoothstep(24.0, 38.0, dist_eye);
-    let fresnel = mix(pow(1.0 - ndv, 3.2), 0.14 + 0.86 * pow(1.0 - ndv, 2.8), puddle);
-    let floor_mask = smoothstep(0.82, 0.94, n.z);
-    let max_alpha = mix(0.44, 0.66, puddle);
-    let alpha = clamp(eff_strength * fresnel * edge_fade * ray_fade * dist_fade * floor_mask * mix(0.72, 1.05, puddle), 0.0, max_alpha);
-    let safe_col = hit_col / (vec3<f32>(1.0) + max(hit_col - vec3<f32>(1.8), vec3<f32>(0.0)) * 0.5);
-    // Linear 2x HDR packing into Rgba8Unorm (matches `gi_view` so bilateral filtering stays exact).
+    let edge_fade = smoothstep(0.01, 0.12, edge);
+    let ray_fade = 1.0 - smoothstep(max_ray * 0.55, max_ray, hit_t);
+    let angle_mask = select(smoothstep(0.82, 0.94, n.z), 1.0, rt_refl_on);
+    let max_alpha = select(mix(0.44, 0.66, puddle), mix(mix(0.18, 0.36, glossy_level), mix(0.60, 0.76, puddle), is_floor), rt_refl_on);
+    let alpha = clamp(eff_strength * fresnel * edge_fade * ray_fade * dist_fade * angle_mask * mix(0.76, 1.05, max(puddle, select(0.0, 0.40 * glossy_level, rt_refl_on))), 0.0, max_alpha);
+
+    // Blend seamlessly into world-space surfel hit near screen edges when RT Reflections is active!
+    var final_hit_col = hit_col;
+    if (rt_refl_on && edge_fade < 0.85) {
+        let ws_edge = trace_surfel_radiance(p + n * 0.25, refl, 34.0);
+        if (ws_edge.w > 0.5) {
+            final_hit_col = mix(ws_edge.rgb, hit_col, edge_fade);
+        }
+    }
+    let safe_col = final_hit_col / (vec3<f32>(1.0) + max(final_hit_col - vec3<f32>(1.35), vec3<f32>(0.0)) * 0.65);
     return vec4<f32>(clamp(safe_col * alpha * 0.5, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
 }
 
-// ---- Pass 4: Unified Full-Res Joint Bilateral Composite (AO + SSGI + SSR) --
-// Exact 4-tap bilinear joint bilateral upsample aligned to `fs_half_gbuf`'s
-// `full_px = hpx * 2` lattice (zero sub-pixel shift, zero checkerboard bias,
-// pixel-exact silhouettes). When glossy/puddle SSR is active, also applies a
-// full 3×3 (cardinal + diagonal) depth-aware filter to remove SSR IGN noise.
+// ---- Pass 4: Unified Full-Res Joint Bilateral Composite --------------------
+// Combines AO + Full-Res Albedo-Remodulated RT-GI + RT Soft Shadows + RT Reflections!
 @fragment
 fn fs_combined_composite(in: VsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.clip.xy);
@@ -638,7 +1305,11 @@ fn fs_combined_composite(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let use_ssr = ao.ssr.x > 0.01;
+    let rt_gi_on = ao.gi_cfg.x > 0.5;
+    let rt_shadows_on = ao.rt_flags.x > 0.5;
+    let rt_refl_on = ao.rt_flags.y > 0.5;
+    let use_ssr = ao.ssr.x > 0.01 || rt_refl_on;
+
     let h0 = px >> vec2<u32>(1u, 1u);
     let max_hpx = vec2<i32>(ao.screen.zw) - vec2<i32>(1, 1);
     let sub = vec2<f32>(px & vec2<i32>(1, 1));
@@ -660,7 +1331,7 @@ fn fs_combined_composite(in: VsOut) -> @location(0) vec4<f32> {
 
     let inv_d0 = 1.0 / max(d0, 1e-4);
     var ao_sum = 0.0;
-    var gi_sum = vec3<f32>(0.0);
+    var gi_sum = vec4<f32>(0.0);
     var wsum = 0.0;
     for (var i = 0; i < 4; i = i + 1) {
         let c = coords[i];
@@ -668,17 +1339,15 @@ fn fs_combined_composite(in: VsOut) -> @location(0) vec4<f32> {
         let dz = abs(sd - d0) * inv_d0;
         let w = (bws[i] + 1e-4) / (1.0 + dz * dz * 600.0);
         ao_sum += textureLoad(aux_tex, c, 0).r * w;
-        gi_sum += textureLoad(gi_tex, c, 0).rgb * w;
+        gi_sum += textureLoad(gi_tex, c, 0) * w;
         wsum += w;
     }
     let inv_w = 1.0 / max(wsum, 1e-5);
     let smooth_ao = ao_sum * inv_w;
-    let smooth_gi = gi_sum * (inv_w * 2.0);
+    let smooth_gi_raw = gi_sum * inv_w;
 
     var smooth_ssr = vec4<f32>(0.0);
     if (use_ssr) {
-        // Full 3×3 (center + 4 cardinal + 4 diagonal) depth-aware filter removes
-        // half-res SSR raymarch jitter cleanly with zero diagonal checkerboarding.
         let ssr_offs = array<vec2<i32>, 9>(
             vec2<i32>( 0,  0),
             vec2<i32>( 1,  0), vec2<i32>(-1,  0), vec2<i32>( 0,  1), vec2<i32>( 0, -1),
@@ -698,8 +1367,46 @@ fn fs_combined_composite(in: VsOut) -> @location(0) vec4<f32> {
         smooth_ssr = ssr_acc / max(ssr_w, 1e-5);
     }
 
-    let dark = clamp((1.0 - smooth_ao) * ao.params.z, 0.0, 0.72);
-    let out_a = 1.0 - (1.0 - dark) * (1.0 - clamp(smooth_ssr.a, 0.0, 0.60));
-    let out_rgb = smooth_gi + smooth_ssr.rgb * 2.0;
+    var dark = clamp(
+        (1.0 - smooth_ao) * ao.params.z * select(1.0, 1.08, rt_gi_on),
+        0.0,
+        select(0.72, 0.74, rt_gi_on),
+    );
+    if (rt_shadows_on) {
+        let rt_sh = clamp(smooth_gi_raw.a, 0.0, 1.0);
+        let sh_dark = (1.0 - rt_sh) * select(0.52, 0.62, rt_gi_on);
+        dark = clamp(1.0 - (1.0 - dark) * (1.0 - sh_dark), 0.0, 0.84);
+    }
+
+    var final_gi = smooth_gi_raw.rgb * 2.0;
+    if (rt_gi_on) {
+        // Full-resolution demodulated albedo remodulation: reads crisp native-res `opaque_resolved`
+        // so brick crevices, wood grain, painted murals, and Rayman's textures stay razor-sharp!
+        let max_full = vec2<i32>(ao.screen.xy) - vec2<i32>(1, 1);
+        let full_col = max(textureLoad(scene_opaque_tex, clamp(px, vec2<i32>(0), max_full), 0).rgb, vec3<f32>(0.0));
+        let full_peak = max(full_col.r, max(full_col.g, full_col.b));
+        let full_luma = dot(full_col, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let albedo_full = clamp(full_col / max(full_peak, 0.24), vec3<f32>(0.0), vec3<f32>(1.0))
+            * smoothstep(0.003, 0.028, full_peak);
+        let bright_metric = max(full_luma, full_peak * 0.85);
+        let headroom = 1.0 - smoothstep(0.36, 1.02, bright_metric) * 0.78;
+
+        // Bridge linear RT-GI probe irradiance smoothly into Rayman 3's gamma-space lighting buffer
+        // so shadowed caves/alcoves catch rich luminous bounce while bright direct-lit areas never blow out!
+        let irrad_lin = smooth_gi_raw.rgb * 2.4;
+        let irrad_disp = pow(max(irrad_lin, vec3<f32>(0.0)), vec3<f32>(0.80)) * 1.04;
+        // Hue-preserving vibrancy around equal-weight RGB average (never Rec.709 luma!)
+        let avg = (irrad_disp.r + irrad_disp.g + irrad_disp.b) * (1.0 / 3.0);
+        let irrad_vib = max(mix(vec3<f32>(avg), irrad_disp, 1.16), vec3<f32>(0.0));
+        let raw_add = albedo_full * irrad_vib * headroom;
+        // Soft highlight-preserving cap keeps light-dense meadows (e.g. `intro_15`) & sunlit glades (`Wood_10`)
+        // rich and saturated instead of overflowing into HDR white bloom while preserving full bounce in dark caves.
+        let room_left = max(vec3<f32>(1.10) - full_col * 0.86, vec3<f32>(0.08));
+        final_gi = raw_add * (room_left / (room_left + raw_add * 0.52));
+    }
+
+    let refl_a = clamp(smooth_ssr.a, 0.0, select(0.60, 0.72, rt_refl_on));
+    let out_a = 1.0 - (1.0 - dark) * (1.0 - refl_a);
+    let out_rgb = final_gi + smooth_ssr.rgb * 2.0;
     return vec4<f32>(out_rgb, out_a);
 }

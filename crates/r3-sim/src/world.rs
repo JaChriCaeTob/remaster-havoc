@@ -44,6 +44,9 @@ pub struct Cheats {
     pub instant_charge_fist: bool,
     /// Keeps an active combo gauge from expiring while chaining points.
     pub infinite_combo: bool,
+    /// Renders glowing 3D outlines (including through-wall silhouettes) around
+    /// uncollected Matuvus, Tribelles, Teensie Cages, and stage secrets.
+    pub secret_finder: bool,
 }
 
 impl Cheats {
@@ -61,6 +64,7 @@ impl Cheats {
             self.super_speed,
             self.instant_charge_fist,
             self.infinite_combo,
+            self.secret_finder,
         ]
         .into_iter()
         .filter(|&b| b)
@@ -3134,10 +3138,11 @@ impl World {
         }
     }
 
-    /// Equips a Laser-Washing Powder suit (`0` Heavy Metal Fist, `1` Throttle Copter,
-    /// `2` LockJaw, `3` Shock Rocket, `4` Vortex) or clears it (`None`).
-    /// `YLT_RaymanModel`'s reflex watches `global.Int_0 != Int_2` and automatically
-    /// switches Rayman's visual costume, gear, and capabilities on the next tick.
+    /// Equips a Laser-Washing Powder suit (CPA `global.Int_0`: `0` Vortex,
+    /// `1` Throttle Copter, `2` LockJaw, `3` Shock Rocket, `4` Heavy Metal Fist)
+    /// or clears it (`None`). `YLT_RaymanModel`'s reflex watches
+    /// `global.Int_0 != Int_2` and automatically switches Rayman's visual costume,
+    /// gear, and capabilities on the next tick.
     pub fn equip_suit(&mut self, kind: Option<u8>) {
         let ray_z = self.main_actor.map_or(0.0, |m| self.actors[m].position().z);
         let Some(g) = self.find_global() else { return };
@@ -3148,11 +3153,11 @@ impl World {
         match kind.filter(|&k| k <= 4) {
             Some(k) => {
                 let dur_ms = match k {
-                    0 => 24_000, // Heavy Metal Fist
+                    0 => 24_000, // Vortex
                     1 => 3_000,  // Throttle Copter
                     2 => 48_000, // LockJaw
                     3 => 15_000, // Shock Rocket
-                    _ => 12_000, // Vortex
+                    _ => 12_000, // Heavy Metal Fist
                 };
                 mind.vars[0] = Value::Int(k as i32);
                 mind.vars[1] = Value::Int(self.clock.time_ms as i32);
@@ -4060,8 +4065,8 @@ impl World {
         }
         self.refresh_infinite_suit_and_god_hp();
         if self.cheats.instant_charge_fist {
-            let vortex = self.active_suit() == Some(4);
-            let min_dmg = if vortex { 24.0 } else { 12.0 };
+            let heavy_metal = self.active_suit() == Some(4);
+            let min_dmg = if heavy_metal { 24.0 } else { 12.0 };
             for act in &mut self.actors {
                 if !act.active || act.template || act.model.as_deref() != Some("YAM_Poing") {
                     continue;

@@ -839,6 +839,10 @@ pub struct MaterialData {
     /// All texture slots in the material's skin/animation list, including when
     /// `animation_locked()` is set or durations are 0 (used by `SkinMaterial` + `SkinIndex`).
     pub skin_textures: Vec<usize>,
+    /// Optional per-skin layer-1 PBR/normal texture slots parallel to `skin_textures`
+    /// (empty = all skins share `layers[1].texture`; populated for Rayman's 5 redesigned
+    /// Laser-Washing Powder suits so each suit binds its own bespoke 1024×1024 PBR map).
+    pub skin_layer1: Vec<usize>,
     /// A modern look from `materials.toml`, used when modern materials are on.
     pub modern: Option<ModernLook>,
     /// Characters' shadows fall on it (everything but characters).
@@ -1392,6 +1396,7 @@ impl LevelSceneData {
                             cull: true,
                             animation: Vec::new(),
                             skin_textures: Vec::new(),
+                            skin_layer1: Vec::new(),
                             modern: Some(ModernLook::Crystal(crate::modern::CrystalLook {
                                 ior: 2.38,
                                 transparency: 0.94,
@@ -1869,7 +1874,33 @@ impl LevelSceneData {
                             }
                         }
                     }
-                    let is_volumetric_fx = is_torch_flame || portal_pal.is_some() || is_large_sparkle || is_factory_smoke || is_tower_fire;
+                    let is_grate_steam = !initially_hidden
+                        && !flipped
+                        && layer0_path.contains("mar_smoke2_spritegen")
+                        && box_h > 2.5;
+                    if is_grate_steam {
+                        // Replace flat 2D floor-grate steam cards (`maraisbego/mar_smoke2_spritegen.gf`,
+                        // e.g. `Swamp_50` nodes 429, 431, 435, 439, 442) with true 3D raymarched
+                        // volumetric rising steam plumes (`palette == 10`) in Modern mode.
+                        let hh = (box_h * 0.46).clamp(3.0, 5.2);
+                        let rad = (box_w * 0.56).clamp(1.35, 2.10);
+                        let c = Vec3::new(
+                            (lo.x + hi.x) * 0.5,
+                            (lo.y + hi.y) * 0.5,
+                            lo.z - 0.15 + hh,
+                        );
+                        let seed = (c.x * 1.37 + c.y * 2.13 + c.z * 0.79).sin() * 100.0;
+                        out.flames.push(super::flame::FlameInstance {
+                            center: c,
+                            radius: rad,
+                            half_height: hh,
+                            palette: 10,
+                            seed,
+                            sector,
+                            node: Some(inst.node),
+                        });
+                    }
+                    let is_volumetric_fx = is_torch_flame || portal_pal.is_some() || is_large_sparkle || is_factory_smoke || is_grate_steam || is_tower_fire;
                     if let (true, false, Some(palette)) = (is_torch_flame, is_tower_fire, flame_pal) {
                         let (c, half_height, radius) = if box_h > 5.5 {
                             // Tall outdoor campfire billboards (e.g. `Wood_10` nodes 259/296, h≈9.4u):
@@ -2063,6 +2094,7 @@ impl LevelSceneData {
                             cull: false,
                             animation: src.animation.clone(),
                             skin_textures: src.skin_textures.clone(),
+                            skin_layer1: src.skin_layer1.clone(),
                             modern: None,
                             receives_shadow: src.receives_shadow,
                             source: src.source,
@@ -2150,6 +2182,7 @@ impl LevelSceneData {
                                 cull: false,
                                 animation: Vec::new(),
                                 skin_textures: Vec::new(),
+                                skin_layer1: Vec::new(),
                                 modern: None,
                                 receives_shadow: false,
                                 source: Some(m.at),
@@ -2224,6 +2257,7 @@ impl LevelSceneData {
             cull: true,
             animation: Vec::new(),
             skin_textures: Vec::new(),
+            skin_layer1: Vec::new(),
             modern: Some(ModernLook::Bubble(crate::modern::BubbleLook {
                 ior: 1.36,
                 iridescence: 1.65,
@@ -2247,6 +2281,7 @@ impl LevelSceneData {
             cull: true,
             animation: Vec::new(),
             skin_textures: Vec::new(),
+            skin_layer1: Vec::new(),
             modern: Some(ModernLook::Bubble(crate::modern::BubbleLook {
                 ior: 1.38,
                 iridescence: 1.75,
@@ -2270,6 +2305,7 @@ impl LevelSceneData {
             cull: true,
             animation: Vec::new(),
             skin_textures: Vec::new(),
+            skin_layer1: Vec::new(),
             modern: Some(ModernLook::Shockwave(ShockwaveLook {
                 strength: 1.55,
                 dispersion: 0.72,
@@ -2289,6 +2325,7 @@ impl LevelSceneData {
             cull: false,
             animation: Vec::new(),
             skin_textures: Vec::new(),
+            skin_layer1: Vec::new(),
             modern: None,
             receives_shadow: false,
             source: None,
@@ -2347,6 +2384,7 @@ impl LevelSceneData {
             cull: false,
             animation: Vec::new(),
             skin_textures: Vec::new(),
+            skin_layer1: Vec::new(),
             modern: None,
             receives_shadow: false,
             source: None,
@@ -2426,6 +2464,7 @@ impl LevelSceneData {
                 cull: false,
                 animation: Vec::new(),
                 skin_textures: Vec::new(),
+                skin_layer1: Vec::new(),
                 modern: None,
                 receives_shadow: false,
                 source: None,
@@ -2584,6 +2623,7 @@ impl LevelSceneData {
             cull: true,
             animation: Vec::new(),
             skin_textures: Vec::new(),
+            skin_layer1: Vec::new(),
             modern: None,
             receives_shadow: false,
             source: None,
@@ -2628,6 +2668,7 @@ impl LevelSceneData {
             cull: false,
             animation: Vec::new(),
             skin_textures: Vec::new(),
+            skin_layer1: Vec::new(),
             modern: None,
             receives_shadow: false,
             source: None,
@@ -2647,6 +2688,7 @@ impl LevelSceneData {
             cull: true,
             animation: Vec::new(),
             skin_textures: Vec::new(),
+            skin_layer1: Vec::new(),
             modern: Some(ModernLook::Water(WaterLook {
                 color: Some([0.24, 0.92, 0.08]),
                 clarity: 0.42,
@@ -2687,6 +2729,7 @@ impl LevelSceneData {
             cull: false,
             animation: Vec::new(),
             skin_textures: Vec::new(),
+            skin_layer1: Vec::new(),
             modern: None,
             receives_shadow: false,
             source: None,
@@ -3002,6 +3045,7 @@ impl LevelSceneData {
             cull: false,
             animation: Vec::new(),
             skin_textures: Vec::new(),
+            skin_layer1: Vec::new(),
             modern: Some(ModernLook::Glass(crate::modern::GlassLook {
                 ior: 1.54,
                 transparency: 0.92,
@@ -3967,6 +4011,7 @@ impl LevelSceneData {
                 cull: false,
                 animation: Vec::new(),
                 skin_textures: Vec::new(),
+                skin_layer1: Vec::new(),
                 modern: None,
                 receives_shadow: true,
                 source: None,
@@ -4065,6 +4110,7 @@ impl LevelSceneData {
             source: Some(m.at),
             animation,
             skin_textures,
+            skin_layer1: Vec::new(),
             layer0_op,
             operation: m.layers.get(1).map_or(0, |l| l.operation as u32),
             layers,
@@ -4420,6 +4466,9 @@ pub struct LevelScene {
     /// Static instance buffer & sector batches for procedural 3D surface scatter props.
     pub scatter_buffer: Option<wgpu::Buffer>,
     pub scatter_batches: Vec<super::scatter::ScatterBatch>,
+    /// Per-frame Secret Finder 3D mesh outlines & trigger-only beacons (empty unless `Cheats::secret_finder`).
+    outline_draws: Vec<super::outline::OutlineDraw>,
+    outline_beacons: Vec<super::outline::OutlineBeacon>,
     /// True if any static draw in this level uses deformable snow/sand/mud (`deform > 0`).
     has_deform: bool,
     /// True if this level includes cathedral/mansion stained-glass textures (`vitrail`).
@@ -4464,6 +4513,8 @@ pub struct LevelScene {
     static_draws: usize,
     /// The level's point lights.
     pub lights: SceneLights,
+    /// Static world-space surfel cloud + O(1) spatial hash for Experimental RT-GI probes.
+    pub gi_surfels: super::gi_probes::SceneGiSurfels,
     /// Optional per-stage CPU microsecond breakdown (enabled during `--bench`).
     pub profile_update: bool,
     pub last_update_profile: UpdateProfile,
@@ -5289,6 +5340,8 @@ impl LevelScene {
                 0.14
             }
         };
+        // Extract static world-space surfels for Experimental RT-GI BEFORE freeing `data.vertices` & texture mips.
+        let gi_surfels = super::gi_probes::SceneGiSurfels::upload(device, &data);
         data.vertices = Vec::new();
         let textures = data
             .textures
@@ -5393,6 +5446,8 @@ impl LevelScene {
             shell_draws,
             scatter_buffer,
             scatter_batches,
+            outline_draws: Vec::new(),
+            outline_beacons: Vec::new(),
             has_deform,
             has_stained_glass,
             has_liquid_glass,
@@ -5427,6 +5482,7 @@ impl LevelScene {
             ai_on: true,
             static_draws: 0,
             lights,
+            gi_surfels,
             profile_update: false,
             last_update_profile: UpdateProfile::default(),
         };
@@ -5707,7 +5763,7 @@ impl LevelScene {
                 queue.write_buffer(uniform, 0, bytemuck::bytes_of(&u));
                 let layer1 = m.layers.get(1).unwrap_or(&m.layers[0]);
                 let (sampler0, sampler1) = (renderer.sampler(device, m.layers[0].wrap), renderer.sampler(device, layer1.wrap));
-                let group = |texture0: usize| {
+                let group = |texture0: usize, texture1: usize| {
                     device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("material"),
                         layout: &renderer.material_layout,
@@ -5715,21 +5771,29 @@ impl LevelScene {
                             wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.textures[texture0]) },
                             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler0) },
-                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.textures[layer1.texture]) },
+                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.textures[texture1]) },
                             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&sampler1) },
                         ],
                     })
                 };
                 let (bind_groups, frame_ends) = if m.animation.is_empty() {
-                    (vec![group(m.layers[0].texture)], vec![0.0])
+                    (vec![group(m.layers[0].texture, layer1.texture)], vec![0.0])
                 } else {
                     let ends = m.animation.iter().scan(0.0, |end, a| {
                         *end += a.1;
                         Some(*end)
                     });
-                    (m.animation.iter().map(|a| group(a.0)).collect(), ends.collect())
+                    (m.animation.iter().map(|a| group(a.0, layer1.texture)).collect(), ends.collect())
                 };
-                let skin_groups = m.skin_textures.iter().map(|&slot| group(slot)).collect();
+                let skin_groups = m
+                    .skin_textures
+                    .iter()
+                    .enumerate()
+                    .map(|(si, &slot)| {
+                        let l1 = m.skin_layer1.get(si).copied().unwrap_or(layer1.texture);
+                        group(slot, l1)
+                    })
+                    .collect();
                 let fur = if self.modern { m.fur() } else { None };
                 GpuMaterial { bind_groups, frame_ends, skin_groups, active_skin: self.skins[i], blend, fur }
             })
@@ -5799,7 +5863,11 @@ impl LevelScene {
                 .draws
                 .iter()
                 .enumerate()
-                .filter(|(_, d)| d.blend == Blend::Water && d.plane.is_some_and(|(n, _)| n.z > 0.7))
+                .filter(|(_, d)| {
+                    d.blend == Blend::Water
+                        && d.plane.is_some_and(|(n, _)| n.z > 0.7)
+                        && !is_polished_reflective_floor(&self.data.materials[d.material], &self.data.textures)
+                })
                 .map(|(i, d)| (i, d.center.z, d.lo, d.hi))
                 .collect();
             for &(i, z_i, lo_i, hi_i) in &planes {
@@ -5868,7 +5936,13 @@ impl LevelScene {
             }
             if d.blend == Blend::Water {
                 self.has_water_draws = true;
-                if let Some(w) = self.data.materials[d.material].water() {
+                let mat = &self.data.materials[d.material];
+                if is_polished_reflective_floor(mat, &self.data.textures) {
+                    self.any_solid_mirror_draws = true;
+                    if d.plane.is_some() {
+                        self.reflection_plane_draws.push(i);
+                    }
+                } else if let Some(w) = mat.water() {
                     let is_solid_mirror = w.portal && w.waves < 0.01;
                     if is_solid_mirror {
                         self.any_solid_mirror_draws = true;
@@ -6556,6 +6630,136 @@ impl LevelScene {
         if let Some(t0) = t_misc0 {
             self.last_update_profile.misc_us = t0.elapsed().as_secs_f64() * 1e6;
         }
+        // Secret Finder cheat: collect uncollected Matuvus, Tribelles, Teensie
+        // Cages, and stage secrets (including linked breakable doors/switches
+        // and fallback 3D beacons for trigger-only secrets).
+        self.outline_draws.clear();
+        self.outline_beacons.clear();
+        let mut outline_by_rt: HashMap<usize, ([f32; 4], f32, Option<&'static str>)> = HashMap::new();
+        let mut force_pose_rts: HashSet<usize> = HashSet::new();
+        let mut outlined_mover_slots: HashMap<u32, ([f32; 4], f32, &'static str)> = HashMap::new();
+        let mut secret_beacon_candidates: HashMap<&'static str, (Vec3, f32)> = HashMap::new();
+        let mut outlined_secret_keys: HashSet<&'static str> = HashSet::new();
+        if let Some(world) = self.world.as_ref().filter(|w| w.cheats.secret_finder) {
+            const COL_MATUVU: [f32; 4] = [0.30, 2.40, 1.85, 1.25];
+            const COL_TRIBELLE: [f32; 4] = [2.40, 0.72, 2.75, 1.25];
+            const COL_CAGE: [f32; 4] = [2.70, 1.95, 0.38, 1.30];
+            const COL_SECRET: [f32; 4] = [2.75, 1.18, 0.30, 1.35];
+
+            let stage_id = self.data.level_name.as_str();
+            let stage_has_cages = r3_sim::campaign::find_stage(stage_id).is_some_and(|(_, _, st)| st.cages > 0);
+            let mut actor_colors: HashMap<ActorId, ([f32; 4], f32, Option<&'static str>)> = HashMap::new();
+            let mut secret_trigger_positions: Vec<(&'static str, Vec3, f32)> = Vec::new();
+            let mut spo_idx_by_ptr: HashMap<r3_data::level::memory::Ptr, usize> = HashMap::new();
+            let mut mover_slot_by_spo: HashMap<usize, u32> = HashMap::new();
+            for (sidx, s) in world.spos.iter().enumerate() {
+                spo_idx_by_ptr.insert(s.at, sidx);
+            }
+            for m in &self.movers {
+                if let Some(part) = m.parts.first() {
+                    if let Some(&slot) = self.mover_slot_of_draw.get(&part.draw) {
+                        mover_slot_by_spo.insert(m.spo, slot);
+                    }
+                }
+            }
+            let mut bind_spo_tree = |root_idx: usize, key: &'static str, phase: f32| {
+                let mut stack = vec![root_idx];
+                while let Some(sidx) = stack.pop() {
+                    let Some(s) = world.spos.get(sidx) else { continue };
+                    if s.visible() {
+                        if let Some(&slot) = mover_slot_by_spo.get(&sidx) {
+                            outlined_mover_slots.entry(slot).or_insert((COL_SECRET, phase, key));
+                            outlined_secret_keys.insert(key);
+                        }
+                    }
+                    stack.extend_from_slice(&s.children);
+                }
+            };
+
+            for (aid, a) in world.actors.iter().enumerate() {
+                if !a.active || a.template {
+                    continue;
+                }
+                let phase = (aid as f32) * 1.17;
+                let model = a.model.as_deref().unwrap_or("");
+                if model.eq_ignore_ascii_case("NIK_mChameleon") {
+                    let collected = (a.custom_bits & (1u64 << 33)) != 0;
+                    if !collected && a.visible() {
+                        actor_colors.insert(aid, (COL_MATUVU, phase, None));
+                    }
+                } else if model.eq_ignore_ascii_case("NIK_mTribelle") {
+                    let collected = (a.custom_bits & (1u64 << 33)) != 0;
+                    if !collected && a.visible() {
+                        actor_colors.insert(aid, (COL_TRIBELLE, phase, None));
+                    }
+                } else if stage_has_cages && r3_sim::campaign::is_cage_model(model) {
+                    let collected = world.is_cage_freed_this_run(&a.name);
+                    if !collected && a.visible() && a.hit_points > 0 {
+                        actor_colors.insert(aid, (COL_CAGE, phase, None));
+                    }
+                } else if let Some(skey) = r3_sim::campaign::secret_key_for_trigger(stage_id, &a.name) {
+                    let found = world.is_secret_found_this_run(skey);
+                    if !found {
+                        let pos = a.position();
+                        secret_trigger_positions.push((skey, pos, phase));
+                        secret_beacon_candidates.entry(skey).or_insert((pos, phase));
+                        if a.visible() {
+                            actor_colors.insert(aid, (COL_SECRET, phase, Some(skey)));
+                        }
+                        if let Some(mind) = &a.mind {
+                            for v in &mind.vars {
+                                if let r3_sim::Value::Ptr(Some(ptr)) = v {
+                                    if let Some(&sidx) = spo_idx_by_ptr.get(ptr) {
+                                        bind_spo_tree(sidx, skey, phase);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Also bind breakable/secret door controllers (`NIK_mSpoBreakDoor` / `SecretDoor`)
+            // sitting right beside an unfound secret jingle trigger (e.g. `Wood_10` breakable cave).
+            if !secret_trigger_positions.is_empty() && !spo_idx_by_ptr.is_empty() {
+                for a in &world.actors {
+                    if !a.active || a.template {
+                        continue;
+                    }
+                    let m = a.model.as_deref().unwrap_or("");
+                    let is_door_ctrl = m.eq_ignore_ascii_case("NIK_mSpoBreakDoor")
+                        || m.to_ascii_lowercase().contains("secretdoor")
+                        || a.name.to_ascii_lowercase().contains("break")
+                        || a.name.to_ascii_lowercase().contains("secret");
+                    if !is_door_ctrl {
+                        continue;
+                    }
+                    let pos = a.position();
+                    if let Some(&(skey, _, phase)) = secret_trigger_positions
+                        .iter()
+                        .find(|(_, spos, _)| spos.distance_squared(pos) <= 14.0 * 14.0)
+                    {
+                        if let Some(mind) = &a.mind {
+                            for v in &mind.vars {
+                                if let r3_sim::Value::Ptr(Some(ptr)) = v {
+                                    if let Some(&sidx) = spo_idx_by_ptr.get(ptr) {
+                                        bind_spo_tree(sidx, skey, phase);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (rt_idx, opt_aid) in self.actor_of.iter().enumerate() {
+                if let Some(aid) = opt_aid {
+                    if let Some(&entry) = actor_colors.get(aid) {
+                        outline_by_rt.insert(rt_idx, entry);
+                        force_pose_rts.insert(rt_idx);
+                    }
+                }
+            }
+        }
+
         let t_pose0 = prof.then(std::time::Instant::now);
         self.data.characters.pose_into_gpu(
             &self.characters,
@@ -6565,6 +6769,7 @@ impl LevelScene {
             self.updated_models,
             self.rayman_wetness,
             has_liquid_glass.then_some(&slosh_map),
+            (!force_pose_rts.is_empty()).then_some(&force_pose_rts),
             visibility,
             cull_frustums,
             Some(&mut self.pose_cache),
@@ -6634,6 +6839,7 @@ impl LevelScene {
                     self.modern,
                     self.updated_models,
                     0.0,
+                    None,
                     None,
                     visibility,
                     cull_frustums,
@@ -6797,6 +7003,7 @@ impl LevelScene {
                     lo,
                     hi,
                     force_double_sided: false,
+                    rt_index: None,
                 });
             }
         }
@@ -6917,6 +7124,23 @@ impl LevelScene {
                         }
                     }
                 }
+                if let Some(rt_idx) = d.rt_index.map(|i| i as usize) {
+                    if blend != Blend::Additive {
+                        if let Some(&(col, phase, skey)) = outline_by_rt.get(&rt_idx) {
+                            self.outline_draws.push(super::outline::OutlineDraw {
+                                vertices: d.vertices.clone(),
+                                dynamic: true,
+                                mover_slot: 0,
+                                color: col,
+                                center: d.center,
+                                phase,
+                            });
+                            if let Some(k) = skey {
+                                outlined_secret_keys.insert(k);
+                            }
+                        }
+                    }
+                }
                 self.draws.push(GpuDraw {
                     vertices: d.vertices,
                     material: d.material,
@@ -6939,6 +7163,37 @@ impl LevelScene {
             if self.shadows_on && !points.is_empty() {
                 let sun = self.data.characters.sun_at(focus);
                 self.shadow = shadow::fit(&points, sun).map(|fit| ShadowView { fit, casters });
+            }
+        }
+        // Append static mover secret-door outlines & fallback 3D beacons for any
+        // unfound trigger-only secrets that had no character or mover geometry.
+        if !outlined_mover_slots.is_empty() {
+            for d in &self.draws[..self.static_draws] {
+                if d.vertices.is_empty() || d.blend == Blend::Additive || d.mover_slot == 0 {
+                    continue;
+                }
+                if let Some(&(color, phase, _)) = outlined_mover_slots.get(&d.mover_slot) {
+                    self.outline_draws.push(super::outline::OutlineDraw {
+                        vertices: d.vertices.clone(),
+                        dynamic: false,
+                        mover_slot: d.mover_slot,
+                        color,
+                        center: d.center,
+                        phase,
+                    });
+                }
+            }
+        }
+        if !secret_beacon_candidates.is_empty() {
+            const COL_SECRET: [f32; 4] = [2.75, 1.18, 0.30, 1.20];
+            for (key, (pos, phase)) in secret_beacon_candidates {
+                if !outlined_secret_keys.contains(key) {
+                    self.outline_beacons.push(super::outline::OutlineBeacon {
+                        position: pos,
+                        color: COL_SECRET,
+                        phase,
+                    });
+                }
             }
         }
         if let Some(t0) = t_up0 {
@@ -7153,9 +7408,9 @@ impl LevelScene {
             .iter()
             .filter(|d| {
                 d.blend == Blend::Water
-                    && !self.data.materials[d.material]
+                    && self.data.materials[d.material]
                         .water()
-                        .is_some_and(|w| w.lava || w.glacier || (w.portal && w.waves < 0.01))
+                        .is_some_and(|w| !w.lava && !w.glacier && !(w.portal && w.waves < 0.01))
             })
             .filter_map(|d| d.plane.filter(|(n, _)| n.z > 0.7).map(|p| (p, d.lo, d.hi)))
     }
@@ -7171,9 +7426,9 @@ impl LevelScene {
             if idx >= self.static_draws || d.dynamic || d.vertices.is_empty() || d.blend != Blend::Water {
                 continue;
             }
-            if self.data.materials[d.material]
+            if !self.data.materials[d.material]
                 .water()
-                .is_some_and(|w| w.lava || w.glacier || (w.portal && w.waves < 0.01))
+                .is_some_and(|w| !w.lava && !w.glacier && !(w.portal && w.waves < 0.01))
             {
                 continue;
             }
@@ -7326,15 +7581,54 @@ impl LevelScene {
         }
     }
 
+    /// Appends nearby visible volumetric torch flames, hearth fires, bulbs, and portals
+    /// as real-time flickering light emitters for Experimental Hybrid RT-GI so torches
+    /// around cave corners bounce genuine ray-traced colored light onto walls and floors.
+    pub fn collect_gi_flame_lights(&self, eye: Vec3, time: f32, out: &mut Vec<(Vec3, Vec3, f32)>) {
+        if !self.modern {
+            return;
+        }
+        let max_dist2 = 68.0f32 * 68.0f32;
+        for f in &self.data.flames {
+            let base_col = match f.palette {
+                0 => Vec3::new(1.55, 0.68, 0.16), // fiery orange torch
+                1 => Vec3::new(0.18, 0.58, 1.65), // mystic blue flame
+                2 => Vec3::new(0.06, 1.85, 0.38), // emerald green torch (Tower_10 etc.)
+                3 => Vec3::new(0.42, 0.90, 1.50), // Teensie aurora portal
+                5 => Vec3::new(0.92, 0.74, 1.35), // Teensie cage orb
+                7 => Vec3::new(0.10, 1.22, 1.55), // turquoise-cyan hearth fire
+                8 => Vec3::new(1.30, 0.88, 0.38), // warm industrial bulb
+                9 => Vec3::new(1.50, 0.20, 0.12), // red warning bulb
+                _ => continue,                    // skip stardust (4), smoke (6), steam (10)
+            };
+            let spo = f.node.and_then(|n| self.world.as_ref().and_then(|w| w.spo_for_node(n).map(|s| &w.spos[s])));
+            if spo.is_some_and(|s| !s.visible()) {
+                continue;
+            }
+            let center = spo.map_or(f.center, |s| s.delta().transform_point3(f.center));
+            if center.distance_squared(eye) > max_dist2 {
+                continue;
+            }
+            let flicker = if matches!(f.palette, 8 | 9) {
+                1.0
+            } else {
+                0.92 + 0.08 * (time * 5.8 + f.seed).sin()
+            };
+            let rad = (f.radius.max(f.half_height) * 10.5).clamp(13.0, 24.0);
+            out.push((center + Vec3::Z * (f.half_height * 0.35), base_col * flicker, rad));
+        }
+    }
+
     /// Whether draw `index` is a solid polished planar mirror (`portal && waves == 0.0`,
-    /// e.g. `Flash_30`'s mirror floors/walls) that renders into the backdrop before
-    /// `Blend::Crystal` glass so diamond platforms refract the mirror floor cleanly.
+    /// e.g. `Flash_30`'s mirror floors/walls, or polished `REFLECTION_MASK` floors like
+    /// `Swamp_50`'s checkered hall) that renders opaque & depth-writing into the backdrop.
     pub fn is_solid_mirror_draw(&self, index: usize) -> bool {
         self.draws.get(index).is_some_and(|d| {
             d.blend == Blend::Water
-                && self.data.materials[d.material]
+                && (self.data.materials[d.material]
                     .water()
                     .is_some_and(|w| w.portal && w.waves < 0.01)
+                    || is_polished_reflective_floor(&self.data.materials[d.material], &self.data.textures))
         })
     }
 
@@ -7352,6 +7646,14 @@ impl LevelScene {
     /// mirrors and vertical-only magic mirror portals).
     pub fn has_real_water(&self) -> bool {
         self.has_real_water_draws
+    }
+
+    pub fn outline_draws(&self) -> &[super::outline::OutlineDraw] {
+        &self.outline_draws
+    }
+
+    pub fn outline_beacons(&self) -> &[super::outline::OutlineBeacon] {
+        &self.outline_beacons
     }
 
     /// Pre-filtered & sorted `(draw_idx, is_foliage)` static world shadow casters.
@@ -8362,6 +8664,14 @@ pub(crate) fn reflection_scale(m: &MaterialData, textures: &[TextureSlot]) -> f3
     }
 }
 
+/// Polished indoor `REFLECTION_MASK` (`op=9`) floors (`Swamp_50` `raz_floor1.gf`,
+/// `Tower_30` `tow_wall01.gf + ptztow_a_reflect1.gf`) render through the opaque
+/// depth-writing planar mirror pipeline (`fs_solid_mirror`) so real mirrored
+/// reflections blend over the floor tiles with zero see-through cutouts.
+pub(crate) fn is_polished_reflective_floor(m: &MaterialData, textures: &[TextureSlot]) -> bool {
+    m.reflective() && m.water().is_none() && reflection_scale(m, textures) > 0.5
+}
+
 pub(crate) fn is_arcane_dissolve_tex(path: &str) -> bool {
     path == "sfx/gradiant.gf"
         || path == "sfx/gradiant.tga"
@@ -8376,7 +8686,10 @@ pub(crate) fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool)
     if modern && is_arcane_dissolve_tex(&textures[m.layers[0].texture].path) {
         return Blend::Alpha;
     }
-    if m.water().is_some_and(|w| w.portal && w.waves == 0.0) || (modern && m.water().is_some()) {
+    if m.water().is_some_and(|w| w.portal && w.waves == 0.0)
+        || is_polished_reflective_floor(m, textures)
+        || (modern && m.water().is_some())
+    {
         return Blend::Water;
     }
     // 3D soap bubbles, blast shockwaves, and Reflux's multi-color rune magic-wall
@@ -8391,8 +8704,14 @@ pub(crate) fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool)
     if modern && (m.crystal().is_some() || m.glass().is_some() || m.gold().is_some() || m.liquid_glass().is_some()) {
         return Blend::Crystal;
     }
-    if m.weighted || m.reflective() {
+    if m.weighted {
         return Blend::Alpha;
+    }
+    if m.reflective() {
+        // Rough outdoor cobblestone roads with a reflection mask (`moor_60`
+        // `lan_road30.gf`) have no mirrored room below them; keep them opaque
+        // so the skybox never bleeds through.
+        return Blend::Opaque;
     }
     // In `Rayman3.exe` (`0x47eb24`), layer 0 `operation == 2` is an opaque
     // base pass — textures with an alpha channel (such as `Tower_10`'s
@@ -8496,6 +8815,7 @@ mod tests {
             cull: true,
             animation: Vec::new(),
             skin_textures: Vec::new(),
+            skin_layer1: Vec::new(),
             modern: None,
             receives_shadow: true,
             source: None,
@@ -9318,6 +9638,7 @@ mod tests {
             true,
             true,
             0.0,
+            None,
             None,
             has_vis.then_some((&data.environment, &vis)),
             None,
@@ -11038,6 +11359,246 @@ mod tests {
                 "sfx/cagjuice.gf must also render with Blend::Alpha in Classic graphics"
             );
         }
+    }
+
+    #[test]
+    fn swamp_50_reflective_floor_volumetric_steam_and_secret_finder_outlines() {
+        use egui_wgpu::wgpu;
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+        else {
+            return;
+        };
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok() else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("swamp50_verify"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: Default::default(),
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        })) else {
+            return;
+        };
+        let preview_dir = std::env::var_os("VERIFY_PREVIEW_DIR").map(std::path::PathBuf::from);
+        let size = if preview_dir.is_some() { (1280, 720) } else { (320, 240) };
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("verify_target"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let mut renderer = super::super::Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup {
+                source: None,
+                images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+            }
+        };
+        let modern = ModernMaterials::load(&dir);
+
+        let render_shot = |renderer: &mut super::super::Renderer, scene: &LevelScene, cam: &FlyCamera, out_name: &str| {
+            let mut u = super::super::CameraUniform {
+                view_proj: cam.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+                eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                time: [2.4, 1.0, 0.0, 0.0],
+                fog_color: [0.0; 4],
+                fog: [0.0; 4],
+                background: [0.10, 0.06, 0.08, 1.0],
+                clip: [0.0; 4],
+                wind: super::super::wind::WindUniform::CALM,
+                water_boxes: [[0.0; 4]; 4],
+                water_zs: [-1.0e9; 4],
+                water_mask_rect: [0.0; 4],
+            };
+            u.set_fog(scene.fog_at(cam.position));
+            let wi = super::super::water::WaterInput { focus: cam.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+            let mut enc = device.create_command_encoder(&Default::default());
+            let pre = renderer.draw(&device, &queue, &mut enc, &view, size, scene, &u, &wi, super::super::post::PostOverrides::default());
+            queue.submit(pre.into_iter().chain([enc.finish()]));
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            if let Some(dir_out) = preview_dir.as_deref() {
+                let _ = std::fs::create_dir_all(dir_out);
+                crate::capture::save_png(&device, &queue, &tex, &dir_out.join(out_name)).expect("save verify png");
+            }
+        };
+
+        // --- 1 & 2. Swamp_50: opaque planar-reflective marble floor & volumetric grate steam ---
+        let level = r3_data::level::Level::load(&dir, "Swamp_50").expect("load Swamp_50");
+        let geo = StaticGeometry::read(&level).expect("Swamp_50 geo");
+        let chars = r3_data::level::character::Characters::read(&level).expect("Swamp_50 chars");
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).expect("Swamp_50 ai"));
+        let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).expect("Swamp_50 sectors");
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+        data.characters = super::super::characters::CharacterSceneData::build(&level, chars.clone(), &mut data, &modern, &mut lookup);
+        data.environment = crate::render::environment::Environment::new(&sectors);
+        data.world = Some(r3_sim::World::new(&level, ai, &chars));
+
+        // Verify all 5 Swamp_50 grate steam cards are replaced with palette-10 volumetric steam.
+        let steam_plumes = data.flames.iter().filter(|f| f.palette == 10).count();
+        assert_eq!(steam_plumes, 5, "all 5 Swamp_50 mar_smoke2_spritegen grate cards must emit volumetric steam (palette 10)");
+        let unreplaced_steam = data
+            .draws
+            .iter()
+            .filter(|d| {
+                !d.is_flame
+                    && data.materials[d.material]
+                        .layers
+                        .first()
+                        .is_some_and(|l| data.textures[l.texture].path.contains("mar_smoke2_spritegen"))
+            })
+            .count();
+        assert_eq!(unreplaced_steam, 0, "all 2D mar_smoke2_spritegen cards must be hidden in Modern mode");
+
+        let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+        scene.set_modern(&device, &queue, &mut renderer, true);
+        scene.set_updated_models(&device, &queue, &mut renderer, true);
+        renderer.cancel_era_transition();
+        assert!(scene.any_solid_mirror_draws(), "Swamp_50 polished marble floor must route through opaque solid mirror pass");
+        assert!(!scene.has_real_water(), "Swamp_50 marble floor must stay dry (no water ripple pass)");
+
+        // Screenshot 2 exact angle: [-61.4, 3.5, -16.5], facing 285°, -14°
+        let cam_floor = FlyCamera::new(Vec3::new(-61.4, 3.5, -16.5), 285.0f32.to_radians(), (-14.0f32).to_radians());
+        scene.update_characters(&device, &queue, 1.0 / 60.0, &cam_floor, false);
+        assert!(
+            scene.reflection_plane_fast(cam_floor.position, None).is_some_and(|(n, d)| n.z > 0.99 && (d + 19.45).abs() < 0.25),
+            "Swamp_50 hall must resolve a horizontal planar reflection at z ≈ -19.45"
+        );
+        render_shot(&mut renderer, &scene, &cam_floor, "01_swamp50_reflective_floor.png");
+
+        // Screenshot 3 exact angle: [82.8, 2.2, -1.5], facing 194°, -19°
+        let cam_steam = FlyCamera::new(Vec3::new(82.8, 2.2, -1.5), 194.0f32.to_radians(), (-19.0f32).to_radians());
+        scene.update_characters(&device, &queue, 1.0 / 60.0, &cam_steam, false);
+        render_shot(&mut renderer, &scene, &cam_steam, "02_swamp50_volumetric_steam.png");
+
+        // --- 3. Wood_10: Secret Finder cheat outlines Matuvus, Cages & Secrets ---
+        let w10 = r3_data::level::Level::load(&dir, "wood_10").expect("load wood_10");
+        let w10_geo = StaticGeometry::read(&w10).expect("wood_10 geo");
+        let w10_chars = r3_data::level::character::Characters::read(&w10).expect("wood_10 chars");
+        let w10_ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&w10).expect("wood_10 ai"));
+        let w10_secs = r3_data::level::sector::Sector::read_all(&w10.memory, &w10.scene).expect("wood_10 sectors");
+        let mut w10_data = LevelSceneData::build(&w10, &w10_geo, &modern, &mut lookup);
+        w10_data.characters = super::super::characters::CharacterSceneData::build(&w10, w10_chars.clone(), &mut w10_data, &modern, &mut lookup);
+        w10_data.environment = crate::render::environment::Environment::new(&w10_secs);
+        let mut w10_world = r3_sim::World::new(&w10, w10_ai, &w10_chars);
+        w10_world.cheats.secret_finder = true;
+        w10_data.world = Some(w10_world);
+        let mut w10_scene = LevelScene::upload(&device, &queue, &mut renderer, w10_data);
+        w10_scene.set_modern(&device, &queue, &mut renderer, true);
+        w10_scene.set_updated_models(&device, &queue, &mut renderer, true);
+        renderer.cancel_era_transition();
+
+        // Point camera toward the first uncollected Matuvu in wood_10.
+        let matuvu_pos = w10_scene
+            .world()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.active && a.visible() && a.model.as_deref() == Some("NIK_mChameleon"))
+            .map(|a| a.position())
+            .expect("wood_10 Matuvu");
+        let cam_mat = FlyCamera::looking_at(matuvu_pos + Vec3::new(4.5, -5.5, 1.4), matuvu_pos + Vec3::Z * 0.4);
+        for _ in 0..3 {
+            w10_scene.update_characters(&device, &queue, 1.0 / 60.0, &cam_mat, false);
+        }
+        assert!(
+            !w10_scene.outline_draws().is_empty(),
+            "Secret Finder cheat must emit 3D outline draws for uncollected wood_10 Matuvus/cages/secrets"
+        );
+        render_shot(&mut renderer, &w10_scene, &cam_mat, "03_wood10_secret_finder_matuvu.png");
+
+        // Also capture an uncollected Teensie Cage in wood_10 with Secret Finder ON.
+        if let Some(cage_pos) = w10_scene
+            .world()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.active && a.visible() && a.model.as_deref().is_some_and(r3_sim::campaign::is_cage_model))
+            .map(|a| a.position())
+        {
+            let cam_cage = FlyCamera::looking_at(cage_pos + Vec3::new(5.5, -5.5, 1.8), cage_pos + Vec3::Z * 1.1);
+            for _ in 0..2 {
+                w10_scene.update_characters(&device, &queue, 1.0 / 60.0, &cam_cage, false);
+            }
+            render_shot(&mut renderer, &w10_scene, &cam_cage, "04_wood10_secret_finder_cage.png");
+        }
+
+        // Regression A: Random `cheap_lists` green gems under the Wood_10 tower
+        // (`Camera 29.1, -10.5, -6.7`) must NEVER steal a Teensie Cage outline!
+        let cam_tower_gems = FlyCamera::new(Vec3::new(29.1, -10.5, -6.7), 171.0f32.to_radians(), (-7.0f32).to_radians());
+        for _ in 0..3 {
+            w10_scene.update_characters(&device, &queue, 1.0 / 60.0, &cam_tower_gems, false);
+        }
+        let tower_gem_area = Vec3::new(21.0, -9.0, -8.0);
+        let false_gem_outlines: Vec<_> = w10_scene
+            .outline_draws()
+            .iter()
+            .filter(|d| d.center.distance(tower_gem_area) < 10.0)
+            .collect();
+        assert!(
+            false_gem_outlines.is_empty(),
+            "cheap_lists green gems under Wood_10 tower must never receive false Secret Finder outlines (got {})",
+            false_gem_outlines.len()
+        );
+        render_shot(&mut renderer, &w10_scene, &cam_tower_gems, "05_wood10_gems_clean.png");
+
+        // Regression B: Live sleeping Tribelle (`BEN_tritribele` & `BEN_tribelle`) in
+        // Wood_10 must glow Orchid-Magenta even when replaying a save slot that already
+        // recorded those Tribelles in `stage_progress`.
+        if let Some(world) = w10_scene.world_mut() {
+            world.game_flow.save.record_stage_tribelle("wood_10", "BEN_tribelle");
+            world.game_flow.save.record_stage_tribelle("wood_10", "BEN_tritribele");
+        }
+        let trib_pos = w10_scene
+            .world()
+            .unwrap()
+            .actors
+            .iter()
+            .find(|a| a.active && a.visible() && a.model.as_deref() == Some("NIK_mTribelle"))
+            .map(|a| a.position())
+            .expect("visible wood_10 Tribelle");
+        let cam_trib = FlyCamera::looking_at(trib_pos + Vec3::new(-3.2, -3.5, 1.3), trib_pos + Vec3::Z * 0.25);
+        for _ in 0..3 {
+            w10_scene.update_characters(&device, &queue, 1.0 / 60.0, &cam_trib, false);
+        }
+        assert!(
+            w10_scene
+                .outline_draws()
+                .iter()
+                .any(|d| d.center.distance(trib_pos) < 3.0 && d.color[2] > 2.0 && d.color[0] > 2.0),
+            "live Tribelle must emit an Orchid-Magenta Secret Finder outline even on stage replay"
+        );
+        render_shot(&mut renderer, &w10_scene, &cam_trib, "06_wood10_tribelle_outlined.png");
     }
 }
 

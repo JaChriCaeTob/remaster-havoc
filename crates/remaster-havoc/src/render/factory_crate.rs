@@ -616,6 +616,7 @@ pub(super) fn get_or_register_crate_material(scene: &mut LevelSceneData) -> usiz
         cull: true,
         animation: Vec::new(),
         skin_textures: Vec::new(),
+        skin_layer1: Vec::new(),
         modern: Some(ModernLook::PbrCharacter(PbrCharacterLook {
             emissive_boost: 2.0,
             normal_strength: 1.25,

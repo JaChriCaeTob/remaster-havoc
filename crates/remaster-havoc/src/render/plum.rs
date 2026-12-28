@@ -424,6 +424,7 @@ fn get_or_register_plum_material(scene: &mut LevelSceneData) -> usize {
         cull: true,
         animation: Vec::new(),
         skin_textures: Vec::new(),
+        skin_layer1: Vec::new(),
         modern: Some(ModernLook::PbrCharacterOrganic(PbrCharacterOrganicLook {
             emissive_boost: 1.0,
             normal_strength: 1.18,

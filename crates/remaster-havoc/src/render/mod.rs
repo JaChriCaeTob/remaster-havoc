@@ -12,6 +12,7 @@
 //! opaque pass's depth.
 
 pub mod ao;
+pub mod gi_probes;
 pub mod black_lum;
 pub mod boss_props;
 pub mod bouncy_mushroom;
@@ -45,6 +46,7 @@ pub mod hoodlum_dirigible;
 pub mod hoodlum_weapons;
 pub mod light_pass;
 pub mod lighting;
+pub mod outline;
 pub mod lights;
 pub mod matuvu;
 pub mod particles;
@@ -52,6 +54,7 @@ pub mod piggy_bank;
 pub mod plum;
 pub mod plum_barrel;
 pub mod powerup_can;
+pub mod powerup_gear;
 pub mod rain;
 pub mod rocket;
 pub mod scatter;
@@ -60,6 +63,7 @@ pub mod shadow_map;
 pub mod shells;
 pub mod skin;
 pub mod static_geo;
+pub mod suit_costumes;
 pub mod switchball;
 pub mod teensie_cage;
 pub mod teensie_crown;
@@ -403,16 +407,19 @@ pub struct Renderer {
     water: water::Water,
     crystal: crystal::Crystal,
     flame: flame::FlamePass,
+    gi_probes: gi_probes::GiProbePass,
     ao: ao::AoPass,
     godrays: godrays::GodRayPass,
     particles: particles::AtmosphericParticles,
     rain: rain::RainSystem,
+    outline: outline::OutlinePass,
     skinner: skin::CharacterSkinner,
     tessellator: tessellate::Tessellator,
     dlss: dlss::DlssPass,
     dlss_mode: DlssMode,
     quality: GraphicsQuality,
     render_scale: f32,
+    ray_tracing: crate::settings::RayTracingConfig,
     post: post::PostPass,
     targets: Option<Targets>,
     targets_gen: u64,
@@ -530,9 +537,11 @@ impl Renderer {
         let water = water::Water::new(device, hdr_format, &camera_layout, &material_layout);
         let crystal = crystal::Crystal::new(device, hdr_format, &camera_layout, &material_layout);
         let flame = flame::FlamePass::new(device, hdr_format, &camera_layout);
-        let ao = ao::AoPass::new(device, hdr_format);
+        let gi_probes = gi_probes::GiProbePass::new(device);
+        let ao = ao::AoPass::new(device, hdr_format, &gi_probes.sample_layout);
         let godrays = godrays::GodRayPass::new(device, hdr_format);
         let particles = particles::AtmosphericParticles::new(device, hdr_format);
+        let outline = outline::OutlinePass::new(device, hdr_format, &camera_layout);
         let skinner = skin::CharacterSkinner::new(device);
         let tessellator = tessellate::Tessellator::new(device);
         let dlss = dlss::DlssPass::new(device);
@@ -558,16 +567,19 @@ impl Renderer {
             water,
             crystal,
             flame,
+            gi_probes,
             ao,
             godrays,
             particles,
             rain,
+            outline,
             skinner,
             tessellator,
             dlss,
             dlss_mode: DlssMode::Off,
             quality: GraphicsQuality::High,
             render_scale: 1.0,
+            ray_tracing: crate::settings::RayTracingConfig::OFF,
             post,
             targets: None,
             targets_gen: 0,
@@ -630,6 +642,14 @@ impl Renderer {
 
     pub fn set_render_scale(&mut self, scale: f32) {
         self.render_scale = if scale.is_finite() { scale.clamp(0.50, 1.0) } else { 1.0 };
+    }
+
+    pub fn set_ray_tracing(&mut self, rt: crate::settings::RayTracingConfig) {
+        if self.ray_tracing != rt {
+            self.ray_tracing = rt;
+            self.gi_probes.invalidate();
+            self.ao.reset_temporal();
+        }
     }
 
     /// Returns the currently active DLSS mode (or `None` when off, unavailable, or in Classic 2003 mode).
@@ -961,9 +981,10 @@ impl Renderer {
         let refl_frustum = mirrored_cam.map(|mc| camera::Frustum::from_view_proj(glam::Mat4::from_cols_array_2d(&mc.view_proj)));
 
         // characters' + static world/foliage sun shadows first: every pass below reads the maps
+        let rt_cfg = if scene.modern() { self.ray_tracing } else { crate::settings::RayTracingConfig::OFF };
         self.shadow.render(queue, encoder, scene, &cam, eye, vis_opt, time);
         ts!(3);
-        self.lights.render(queue, encoder, scene, eye, &main_frustum, refl_frustum.as_ref(), time);
+        self.lights.render(queue, encoder, scene, eye, &main_frustum, refl_frustum.as_ref(), time, rt_cfg);
         ts!(4);
 
         if scene.has_real_water() {
@@ -1061,9 +1082,9 @@ impl Renderer {
         let has_crystal = has_non_glass_crystal || has_glass;
         let need_scene_refract = has_crystal || has_water;
         let sun_to_light = post_overrides.sun_override.unwrap_or_else(|| scene.sun_to_light(eye));
-        self.shells.prepare(queue, scene, eye, sun_to_light, vis_opt, &main_frustum, self.quality.shell_layer_fraction());
+        self.shells.prepare(queue, scene, eye, sun_to_light, vis_opt, &main_frustum, self.quality.shell_layer_fraction(), rt_cfg.gi);
         self.fur.prepare(queue, scene, &self.order[..split], eye, sun_to_light, self.quality.shell_layer_fraction());
-        self.scatter.prepare(queue, scene, eye);
+        self.scatter.prepare(queue, scene, eye, rt_cfg.gi);
         let targets = self.targets.as_ref().unwrap();
         let render_extent = wgpu::Extent3d { width: render_size.0.max(1), height: render_size.1.max(1), depth_or_array_layers: 1 };
 
@@ -1104,11 +1125,45 @@ impl Renderer {
         }
         ts!(7);
 
-        // screen-space ambient occlusion, contact shadows, and glossy floor SSR
-        // over the opaque scene before crystals/blended/water/glows; also resolves
-        // `targets.color` into `targets.opaque_resolved` when crystals or refractive
-        // glacier/water surfaces need the opaque backdrop.
+        // screen-space ambient occlusion, contact shadows, Hybrid RT-GI, RT Shadows, and
+        // glossy floor SSR / Hybrid RT Reflections over the opaque scene before crystals/blended/water.
         if scene.modern() {
+            if rt_cfg.any() {
+                let mut dyn_pr = [[0.0f32; 4]; lights::MAX_DYNAMIC_LIGHTS];
+                let mut dyn_ci = [[0.0f32; 4]; lights::MAX_DYNAMIC_LIGHTS];
+                scene.fill_dynamic_lights(&mut dyn_pr, &mut dyn_ci);
+                let mut dyn_list = Vec::with_capacity(lights::MAX_DYNAMIC_LIGHTS);
+                for k in 0..lights::MAX_DYNAMIC_LIGHTS {
+                    let rad = dyn_pr[k][3];
+                    let inten = dyn_ci[k][3];
+                    if rad > 0.1 && inten > 0.01 {
+                        dyn_list.push((
+                            glam::Vec3::from_slice(&dyn_pr[k][..3]),
+                            glam::Vec3::from_slice(&dyn_ci[k][..3]) * inten,
+                            rad,
+                        ));
+                    }
+                }
+                let mut flame_list = Vec::with_capacity(16);
+                scene.collect_gi_flame_lights(eye, cam.time[0], &mut flame_list);
+                let sky_zenith = [cam.background[0], cam.background[1], cam.background[2]];
+                let sky_horizon = [cam.fog_color[0], cam.fog_color[1], cam.fog_color[2]];
+                self.gi_probes.update(
+                    device,
+                    queue,
+                    encoder,
+                    &scene.gi_surfels,
+                    &scene.lights.cpu.lights,
+                    &dyn_list,
+                    &flame_list,
+                    eye,
+                    sun_to_light,
+                    sky_zenith,
+                    sky_horizon,
+                    self.quality,
+                    rt_cfg.gi || rt_cfg.reflections,
+                );
+            }
             let ssr_strength = scene.ssr_strength() * self.quality.ssr_multiplier();
             self.ao.render(
                 device,
@@ -1118,6 +1173,8 @@ impl Renderer {
                 &cam,
                 sun_to_light,
                 ssr_strength,
+                rt_cfg,
+                self.gi_probes.sample_bind_group(),
                 &targets.depth,
                 &targets.color,
                 &targets.opaque_resolved,
@@ -1378,6 +1435,8 @@ impl Renderer {
         }
         ts!(9);
 
+        self.outline.prepare(device, queue, scene, time);
+
         // blended geometry, water, and 3D volumetric flames over opaque; depth is read-only; resolves into HDR buffer
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1434,6 +1493,8 @@ impl Renderer {
             }
             self.particles.draw(&mut pass, particle_preset, samples);
             self.rain.draw(&mut pass, samples);
+            pass.set_bind_group(0, &self.camera.group, &[]);
+            self.outline.draw(&mut pass, scene, samples);
         }
         ts!(10);
 

@@ -293,6 +293,7 @@ fn get_or_register_matuvu_material(scene: &mut LevelSceneData) -> usize {
         cull: true,
         animation: Vec::new(),
         skin_textures: Vec::new(),
+        skin_layer1: Vec::new(),
         modern: Some(ModernLook::PbrCharacterOrganic(PbrCharacterOrganicLook {
             // `emissive_boost > 0.001` uses full baked normal & roughness directly (tex0.a == 0 -> zero glow).
             emissive_boost: 0.1,

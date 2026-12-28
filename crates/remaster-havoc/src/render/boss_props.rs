@@ -327,6 +327,7 @@ fn get_or_register_atlas_material(
         cull: true,
         animation: Vec::new(),
         skin_textures: Vec::new(),
+        skin_layer1: Vec::new(),
         modern: Some(ModernLook::PbrCharacter(PbrCharacterLook {
             emissive_boost,
             normal_strength,

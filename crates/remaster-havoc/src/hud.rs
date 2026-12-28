@@ -75,7 +75,7 @@ pub fn draw(
         draw_health_bar(painter, screen, hud);
         draw_powerup_bar(painter, screen, hud);
         draw_bonus_gauge(painter, screen, hud);
-        draw_target_bar(painter, screen, hud);
+        draw_boss_bar(painter, screen, hud);
         draw_score_and_cages(painter, screen, hud);
     }
 
@@ -359,11 +359,11 @@ fn draw_powerup_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
         return;
     }
     let (label, accent) = match kind {
-        0 => ("HEAVY METAL FIST", Color32::from_rgb(236, 78, 82)),
+        0 => ("VORTEX", Color32::from_rgb(76, 224, 132)),
         1 => ("THROTTLE COPTER", Color32::from_rgb(252, 174, 48)),
         2 => ("LOCKJAW", Color32::from_rgb(76, 172, 255)),
         3 => ("SHOCK ROCKET", Color32::from_rgb(255, 118, 44)),
-        4 => ("VORTEX", Color32::from_rgb(76, 224, 132)),
+        4 => ("HEAVY METAL FIST", Color32::from_rgb(236, 78, 82)),
         _ => ("POWERUP", ACCENT),
     };
     let ratio = hud.powerup_fill.clamp(0.0, 1.0);
@@ -395,30 +395,47 @@ fn draw_powerup_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
     painter.rect_filled(fill, CornerRadius::same(5), accent);
 }
 
-fn draw_target_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
-    let Some(name) = &hud.target_name else { return };
-    if hud.target_hp_max <= 0 {
+fn draw_boss_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
+    let Some(name) = &hud.boss_name else { return };
+    if hud.boss_hp_max <= 0 || hud.boss_hp <= 0 {
         return;
     }
-    let ratio = (hud.target_hp as f32 / hud.target_hp_max as f32).clamp(0.0, 1.0);
-    let w = 220.0;
-    let card = Rect::from_min_size(Pos2::new(screen.center().x - w * 0.5, screen.min.y + 22.0), Vec2::new(w, 40.0));
-    painter.rect_filled(card, CornerRadius::same(10), Color32::from_rgba_unmultiplied(24, 12, 26, 195));
-    painter.rect_stroke(card, CornerRadius::same(10), Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 95, 110, 80)), egui::StrokeKind::Inside);
+    let ratio = (hud.boss_hp as f32 / hud.boss_hp_max as f32).clamp(0.0, 1.0);
+    let w = (screen.width() * 0.34).clamp(280.0, 420.0);
+    let cx = screen.center().x;
+    let name_y = screen.min.y + 24.0;
 
-    let clean_name = name.trim_start_matches("BEN_").trim_start_matches("Mic_").replace('_', " ");
-    painter.text(
-        Pos2::new(card.center().x, card.min.y + 11.0),
-        Align2::CENTER_CENTER,
-        clean_name,
-        semibold(12.0),
-        MIST,
+    // Boss name cleanly centered on top of the bar with crisp dark shadow for readability.
+    let font = display(18.0);
+    let shadow_col = Color32::from_rgba_unmultiplied(12, 6, 18, 225);
+    for (dx, dy) in [(-1.2, 0.0), (1.2, 0.0), (0.0, -1.2), (0.0, 1.4), (1.0, 1.4)] {
+        painter.text(Pos2::new(cx + dx, name_y + dy), Align2::CENTER_CENTER, name, font.clone(), shadow_col);
+    }
+    painter.text(Pos2::new(cx, name_y), Align2::CENTER_CENTER, name, font, Color32::from_rgb(255, 236, 198));
+
+    // Recessed boss health bar frame directly beneath the boss name.
+    let frame = Rect::from_min_size(Pos2::new(cx - w * 0.5, name_y + 15.0), Vec2::new(w, 16.0));
+    painter.rect_filled(frame, CornerRadius::same(8), Color32::from_rgba_unmultiplied(22, 10, 24, 215));
+    painter.rect_stroke(
+        frame,
+        CornerRadius::same(8),
+        Stroke::new(1.25, Color32::from_rgba_unmultiplied(238, 174, 96, 145)),
+        egui::StrokeKind::Inside,
     );
-    let bar_bg = Rect::from_min_max(Pos2::new(card.min.x + 12.0, card.min.y + 23.0), Pos2::new(card.max.x - 12.0, card.max.y - 8.0));
-    painter.rect_filled(bar_bg, CornerRadius::same(4), Color32::from_rgba_unmultiplied(255, 255, 255, 24));
+
+    let bar_bg = frame.shrink2(Vec2::new(3.0, 3.0));
+    painter.rect_filled(bar_bg, CornerRadius::same(5), Color32::from_rgba_unmultiplied(255, 255, 255, 18));
     if ratio > 0.0 {
         let fill = Rect::from_min_max(bar_bg.min, Pos2::new(bar_bg.min.x + bar_bg.width() * ratio, bar_bg.max.y));
-        painter.rect_filled(fill, CornerRadius::same(4), BERRY);
+        painter.rect_filled(fill, CornerRadius::same(5), Color32::from_rgb(214, 46, 68));
+        // Subtle glossy upper highlight sheen along the health fill.
+        let gloss = Rect::from_min_max(
+            fill.min + Vec2::new(1.0, 1.0),
+            Pos2::new((fill.max.x - 1.0).max(fill.min.x + 1.0), fill.min.y + fill.height() * 0.42),
+        );
+        if gloss.width() > 2.0 {
+            painter.rect_filled(gloss, CornerRadius::same(3), Color32::from_rgba_unmultiplied(255, 196, 188, 72));
+        }
     }
 }
 

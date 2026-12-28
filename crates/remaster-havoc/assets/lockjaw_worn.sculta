@@ -1,0 +1,120 @@
+# Rayman 3: Remaster Havoc — Sleek Form-Fitting Worn LockJaw Claw-Clamp (Sculta-Pipe, Pass 2)
+# Authored in `YLT_RaymanModel` `slot 35` (`bone 3` Right Palm) rest-pose space:
+#   - Rayman's real right green palm: X[0.411..0.622], Y[-0.076..0.314], Z[-0.316..+0.049]
+#   - Compact, curved, streamlined cyber-iron clamp hugging the dorsal back of his hand
+#     (X[0.515..0.715], Y[-0.085..0.320], Z[-0.352..-0.035]):
+#     - Gently domed multi-section curved saddle shell (zero flat blocky slab walls!)
+#     - Sleek tapered cheek straps curving naturally onto the wrist/sides (zero boxy U-prongs!)
+#     - Twin swept mechanical jaw-hinge linkage arms connecting the rotary hinge drums down
+#       to the curved lower fang bar
+#     - Recessed chamfered hexagonal dorsal crest with glowing cyan electrostatic plasma bar
+#     - 4 crisp razor-tapered forged-steel fangs tucked cleanly under the lower knuckle rim
+
+smooth(40)
+
+# 1. Sleek domed U-profile curved saddle shell (`X[0.52..0.70]`) via smooth tri-profile carve!
+_saddle_plan = fillet2d([
+    (0.515, -0.076, 0.012),
+    (0.618, -0.082, 0.022),
+    (0.695,  0.028, 0.032),
+    (0.695,  0.208, 0.032),
+    (0.618,  0.318, 0.022),
+    (0.515,  0.312, 0.012),
+    (0.515,  0.274, 0.010),
+    (0.605,  0.258, 0.018),
+    (0.635,  0.118, 0.022),
+    (0.605, -0.022, 0.018),
+    (0.515, -0.038, 0.010)
+], segs=2)
+_saddle_xy = extrude2d(_saddle_plan, -0.296, -0.042, plane="xy")
+
+# Smooth domed side silhouette in YZ (gently arched wrist crown, zero notch!)
+_saddle_yz_prof = fillet2d([
+    (-0.088, -0.282, 0.022),
+    ( 0.324, -0.282, 0.022),
+    ( 0.322, -0.130, 0.042),
+    ( 0.215, -0.046, 0.048),
+    ( 0.020, -0.046, 0.048),
+    (-0.086, -0.130, 0.042)
+], segs=2)
+_saddle_yz = extrude2d(_saddle_yz_prof, 0.495, 0.725, plane="yz")
+
+# Sleek rounded XZ arch (smoothly domed top crown, tapers snugly toward palm!)
+_saddle_xz_prof = fillet2d([
+    (0.505, -0.278, 0.016),
+    (0.676, -0.294, 0.022),
+    (0.706, -0.175, 0.034),
+    (0.684, -0.075, 0.034),
+    (0.585, -0.044, 0.034),
+    (0.505, -0.062, 0.022)
+], segs=2)
+_saddle_xz = extrude2d(_saddle_xz_prof, -0.110, 0.345, plane="xz")
+
+_saddle_body = (_saddle_xy | intersect(_saddle_yz)) | intersect(_saddle_xz)
+
+# Tapered beveled octagonal dorsal plasma-bay armor crest
+_crest_prof = fillet2d([
+    (-0.068, -0.236, 0.014),
+    ( 0.068, -0.236, 0.014),
+    ( 0.106, -0.168, 0.016),
+    ( 0.068, -0.098, 0.014),
+    (-0.068, -0.098, 0.014),
+    (-0.106, -0.168, 0.016)
+], segs=2)
+_crest = extrude2d(_crest_prof, 0.652, 0.710, plane="yz") | move(0.0, 0.118, 0.0)
+_coil_bezel = box(0.030, 0.140, 0.052) | bevel("all", 0.008, segs=1) | move(0.705, 0.118, -0.168)
+_coil_slot  = box(0.024, 0.110, 0.028) | move(0.716, 0.118, -0.168)
+_crest_full = (_crest | add(_coil_bezel)) | cut(_coil_slot)
+
+# Twin swept mechanical jaw-linkage arms connecting front & rear hinge drums to lower fang rail
+_arm_prof = fillet2d([
+    (0.618, -0.298, 0.010),
+    (0.686, -0.298, 0.012),
+    (0.678, -0.160, 0.014),
+    (0.618, -0.160, 0.014)
+], segs=2)
+_arm_f = extrude2d(_arm_prof, -0.072, -0.026, plane="xz")
+_arm_b = extrude2d(_arm_prof,  0.262,  0.308, plane="xz")
+
+# Sleek contoured lower fang carrier rail spanning between the two linkage arms
+_rail_prof = fillet2d([
+    (0.622, -0.298, 0.010),
+    (0.688, -0.298, 0.012),
+    (0.698, -0.256, 0.010),
+    (0.634, -0.254, 0.010)
+], segs=2)
+_jaw_rail = extrude2d(_rail_prof, -0.040, 0.276, plane="xz")
+
+lj_saddle = (_saddle_body | add(_crest_full) | add(_arm_f) | add(_arm_b) | add(_jaw_rail))
+  | mat("mat_lj_gunmetal", color=(0.34, 0.42, 0.54), metallic=0.88, roughness=0.28)
+  | group("worn_lockjaw/saddle")
+
+# 2. Compact lathed steel rotary hinge pins (front & rear) + recessed glowing cyan plasma bar
+_h_front = (cyl(0.032, 0.032, segs=10) | rot(90, 0, 0) | move(0.642, -0.070, -0.168))
+  | add(cyl(0.018, 0.048, segs=10) | rot(90, 0, 0) | move(0.642, -0.076, -0.168))
+_h_rear = (cyl(0.032, 0.032, segs=10) | rot(90, 0, 0) | move(0.642,  0.306, -0.168))
+  | add(cyl(0.018, 0.048, segs=10) | rot(90, 0, 0) | move(0.642,  0.312, -0.168))
+
+lj_hinge_f = _h_front | intent("seated")
+  | mat("mat_lj_steel", color=(0.70, 0.76, 0.84), metallic=0.94, roughness=0.18)
+  | group("worn_lockjaw/hardware")
+lj_hinge_b = _h_rear | intent("seated")
+  | mat("mat_lj_steel", color=(0.70, 0.76, 0.84), metallic=0.94, roughness=0.18)
+  | group("worn_lockjaw/hardware")
+
+lj_core = box(0.020, 0.106, 0.024) | bevel("all", 0.004, segs=1) | move(0.708, 0.118, -0.168)
+  | intent("seated")
+  | mat("mat_lj_cyan", color=(0.14, 0.92, 1.00), metallic=0.10, roughness=0.15)
+  | group("worn_lockjaw/core")
+
+# 3. Four crisp, compact curved bear-trap fangs seated cleanly into the lower fang rail!
+def sleek_fang(w=0.028, d=0.032, h=0.058) = loft([(0.0, [(-w*0.5, -d*0.5), (w*0.5, -d*0.5), (w*0.5, d*0.5), (-w*0.5, d*0.5)]), (h*0.58, [(-w*0.24, -d*0.26), (w*0.24, -d*0.26), (w*0.24, d*0.26), (-w*0.24, d*0.26)]), (h, [(-0.003, -0.003), (0.003, -0.003), (0.003, 0.003), (-0.003, 0.003)])]) | rot(180, 0, 0)
+
+lj_fang_0 = sleek_fang(0.028, 0.032, 0.056) | rot(0, -14, 0) | move(0.658,  0.006, -0.288)
+  | intent("seated") | mat("mat_lj_fang", color=(0.80, 0.86, 0.94), metallic=0.96, roughness=0.14) | group("worn_lockjaw/fangs")
+lj_fang_1 = sleek_fang(0.030, 0.034, 0.064) | rot(0, -14, 0) | move(0.662,  0.080, -0.288)
+  | intent("seated") | mat("mat_lj_fang", color=(0.80, 0.86, 0.94), metallic=0.96, roughness=0.14) | group("worn_lockjaw/fangs")
+lj_fang_2 = sleek_fang(0.030, 0.034, 0.064) | rot(0, -14, 0) | move(0.662,  0.156, -0.288)
+  | intent("seated") | mat("mat_lj_fang", color=(0.80, 0.86, 0.94), metallic=0.96, roughness=0.14) | group("worn_lockjaw/fangs")
+lj_fang_3 = sleek_fang(0.028, 0.032, 0.056) | rot(0, -14, 0) | move(0.658,  0.230, -0.288)
+  | intent("seated") | mat("mat_lj_fang", color=(0.80, 0.86, 0.94), metallic=0.96, roughness=0.14) | group("worn_lockjaw/fangs")

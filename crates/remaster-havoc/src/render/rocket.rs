@@ -1196,6 +1196,7 @@ fn register_rocket_material(scene: &mut LevelSceneData) -> usize {
         cull: true,
         animation: Vec::new(),
         skin_textures: Vec::new(),
+        skin_layer1: Vec::new(),
         modern: Some(ModernLook::PbrCharacter(PbrCharacterLook {
             emissive_boost: 4.5,
             normal_strength: 1.15,

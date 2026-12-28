@@ -116,6 +116,7 @@ fn fs_smoke(in: VertexOut) -> @location(0) vec4<f32> {
     let time = camera.time.x;
     let jitter = ign(in.clip.xy);
     let center_dist = distance(center, ro);
+    let is_steam = i32(round(in.height_seed_palette.z)) == 10;
     let steps = select(select(18, 13, center_dist > 38.0), 9, center_dist > 95.0);
     let dt = (t_far - t_near) / f32(steps);
     let norm_step = dt / max(radius * 1.15, 0.4);
@@ -123,6 +124,75 @@ fn fs_smoke(in: VertexOut) -> @location(0) vec4<f32> {
 
     var accum = vec3<f32>(0.0);
     var transmit = 1.0;
+
+    if (is_steam) {
+        // Palette 10: airy, wispy translucent rising steam billowing smoothly out of
+        // floor grates (`Swamp_50` Razoff's Mansion), soft-depth blended against walls
+        // and floor geometry with zero flat quad borders.
+        for (var i = 0; i < steps; i++) {
+            let t_ray = t_near + (f32(i) + jitter) * dt;
+            let p = lo + ld * t_ray;
+            let y_up = p.z * 0.5 + 0.5;
+            let p_r2 = dot(p.xy, p.xy);
+            if (p_r2 > 0.96 || y_up < 0.005 || y_up > 0.995) {
+                continue;
+            }
+
+            let rise_sway = vec2<f32>(
+                sin(time * 0.72 + seed + y_up * 4.2) * 0.13 + cos(time * 1.18 + seed * 1.9 + y_up * 2.5) * 0.05,
+                cos(time * 0.66 + seed * 1.4 + y_up * 3.7) * 0.13 + sin(time * 1.05 + seed * 0.7 + y_up * 2.9) * 0.05,
+            ) * smoothstep(0.0, 0.45, y_up) + wind_xy * (y_up * 0.75);
+
+            // Multi-scale rising 3D vapor curls + fine wispy filaments.
+            let n_coord = vec3<f32>(p.x * 2.25 + seed * 2.1, p.y * 2.25 - seed * 1.7, y_up * 2.95 - time * 0.68);
+            let n_a = fbm3(n_coord);
+            let n_b = noise3(n_coord * 2.35 + vec3<f32>(n_a * 1.75, -n_a * 1.65, -time * 0.55 + 4.9));
+            let n_c = noise3(n_coord * 4.10 + vec3<f32>(-n_b * 1.1, n_a * 1.1, -time * 0.92 + 11.3));
+            let wisp = n_a * 0.48 + n_b * 0.34 + n_c * 0.18;
+
+            let curl = (vec2<f32>(n_a, n_b) - vec2<f32>(0.5)) * (0.34 + 0.62 * y_up);
+            let q_xy = p.xy - rise_sway + curl;
+            let r = length(q_xy);
+
+            // Billowing vapor emerging across the whole floor grate, expanding into
+            // layered curling tendrils that dissolve completely before the box edges.
+            let cone_r = mix(0.46, 0.92, pow(y_up, 0.52)) * (0.76 + 0.42 * n_a);
+            let radial = smoothstep(cone_r, cone_r * 0.08, r) * smoothstep(0.96, 0.62, sqrt(p_r2));
+            let vertical = smoothstep(0.0, 0.07, y_up) * smoothstep(1.0, 0.16, y_up);
+            let puff = smoothstep(0.24, 0.74, wisp + (1.0 - y_up) * 0.14);
+            let soft_depth = smoothstep(0.0, 0.65, t_far - t_ray);
+            let density = radial * vertical * puff * soft_depth;
+
+            if (density > 0.004) {
+                // Soft directional self-scattering across steam wisps (warm ivory lit crest,
+                // cool muted misty core, gentle warm amber bounce near the floor grate).
+                let n_lit = noise3(n_coord + vec3<f32>(0.28, -0.22, 0.36));
+                let scatter = clamp(0.48 + (wisp - n_lit) * 1.35 + (1.0 - r) * 0.16, 0.0, 1.0);
+                let shade_col = vec3<f32>(0.46, 0.42, 0.41);
+                let lit_col = vec3<f32>(1.02, 0.96, 0.90);
+                var col = mix(shade_col, lit_col, scatter);
+                // Subtle warm glow right where steam exits the floor grate
+                let grate_warmth = pow(1.0 - clamp(y_up * 2.2, 0.0, 1.0), 1.6) * 0.18;
+                col += vec3<f32>(0.95, 0.72, 0.48) * grate_warmth;
+
+                let step_ext = density * norm_step * 1.28;
+                let step_trans = exp(-step_ext);
+                accum += col * (1.0 - step_trans) * transmit;
+                transmit *= step_trans;
+                if (transmit < 0.22) {
+                    break;
+                }
+            }
+        }
+
+        let alpha = clamp(1.0 - transmit, 0.0, 0.60);
+        if (alpha < 0.004) {
+            discard;
+        }
+        let fog = fog_amount(center_dist);
+        let out_rgb = mix(accum, camera.fog_color.rgb * alpha, fog * 0.72);
+        return vec4<f32>(out_rgb, alpha);
+    }
 
     for (var i = 0; i < steps; i++) {
         let t_ray = t_near + (f32(i) + jitter) * dt;

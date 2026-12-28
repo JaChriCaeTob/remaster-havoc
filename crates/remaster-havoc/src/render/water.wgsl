@@ -50,6 +50,8 @@ struct MoverTransform {
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var tex0: texture_2d<f32>;
 @group(1) @binding(2) var samp0: sampler;
+@group(1) @binding(3) var tex1: texture_2d<f32>;
+@group(1) @binding(4) var samp1: sampler;
 @group(2) @binding(0) var<uniform> water: Water;
 @group(2) @binding(1) var scene_depth: texture_depth_multisampled_2d;
 @group(2) @binding(2) var reflection: texture_2d<f32>;
@@ -85,6 +87,7 @@ struct VertexOut {
     @location(2) world: vec3<f32>,
     @location(3) normal: vec3<f32>,
     @location(4) weights: vec2<f32>,
+    @location(5) uv1: vec2<f32>,
 };
 
 @vertex
@@ -107,6 +110,7 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     out.world = pos;
     out.normal = norm;
     out.weights = v.weights;
+    out.uv1 = v.uv1;
     return out;
 }
 
@@ -457,13 +461,50 @@ fn shade_mirror_portal(
     screen_uv: vec2<f32>,
 ) -> vec4<f32> {
     // Solid polished temple mirror surface (`waves == 0.0`, e.g. `Flash_30` obsidian
-    // mirror floors & mirror wall): crisp, un-rippled planar reflection blended over
-    // the authored polished stone tile so reflection-only platforms read crystal-clear
-    // in both Classic and Modern modes.
+    // mirror floors & mirror wall) or opaque polished `REFLECTION_MASK` floor
+    // (`Swamp_50` Razoff's Mansion checkered marble hall, `Tower_30` temple floor):
+    // crisp live planar reflection blended over the solid opaque floor tiles so
+    // nothing beneath the floor ever bleeds through.
     if (material.water2.x < 0.01) {
-        let base_tex = textureSample(tex0, samp0, in.uv0).rgb * max(in.color.rgb, vec3<f32>(0.38));
+        let is_masked_floor = material.params.x > 1u && material.params.y == 9u;
+        let t0 = textureSample(tex0, samp0, in.uv0);
         let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
         let plane = water.reflect_plane;
+        if (is_masked_floor) {
+            let t1 = textureSample(tex1, samp1, in.uv1);
+            let base_col = t0.rgb * in.color.rgb;
+            let tile_luma = dot(t0.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            let grout_grad = clamp(vec2<f32>(dpdx(tile_luma), dpdy(tile_luma)) * 18.0, vec2<f32>(-1.0), vec2<f32>(1.0));
+            let bevel_uv = clamp(screen_uv + grout_grad * 0.0022, vec2<f32>(0.002), vec2<f32>(0.998));
+            var reflected = base_col * 0.72 + vec3<f32>(0.03, 0.025, 0.02);
+            var has_refl = 0.0;
+            if (water.screen.z > 0.0) {
+                let plane_dist = abs(dot(plane.xyz, in.world) - plane.w);
+                if (plane_dist < 2.6) {
+                    let sampled = textureSampleLevel(reflection, linear_clamp, bevel_uv, 0.0).rgb;
+                    let plane_w = 1.0 - smoothstep(0.4, 2.6, plane_dist);
+                    reflected = mix(reflected, sampled, plane_w);
+                    has_refl = plane_w;
+                }
+            }
+            // Respect the authored reflection mask (`t1.a * in.weights.y`) with a
+            // realistic Schlick-Fresnel response across polished marble squares,
+            // damping reflection inside darker recessed grout seams (`tile_luma`).
+            let raw_mask = clamp(t1.a * in.weights.y * material.offset.w, 0.0, 1.0);
+            let polish = smoothstep(0.06, 0.28, tile_luma);
+            let fres = pow(1.0 - ndv, 2.6);
+            let refl_w = clamp((raw_mask * mix(0.38, 0.78, fres) + fres * 0.16) * mix(0.35, 1.0, polish), 0.0, 0.82) * has_refl;
+            var rgb = mix(base_col, reflected, refl_w);
+            if (camera.time.y > 0.5) {
+                let light_dir = normalize(vec3<f32>(0.25, 0.35, 0.90));
+                let micro_n = normalize(n_smooth + vec3<f32>(-grout_grad.x, -grout_grad.y, 0.0) * 0.12);
+                let spec = pow(max(dot(micro_n, normalize(light_dir + view)), 0.0), 86.0) * (0.24 * mix(0.25, 1.0, polish));
+                rgb += vec3<f32>(1.0, 0.93, 0.82) * spec;
+            }
+            rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
+            return vec4<f32>(rgb, 1.0);
+        }
+        let base_tex = t0.rgb * max(in.color.rgb, vec3<f32>(0.38));
         var reflected = base_tex * 0.55 + vec3<f32>(0.04, 0.07, 0.13);
         var has_refl = 0.0;
         if (water.screen.z > 0.0) {

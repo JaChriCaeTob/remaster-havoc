@@ -70,11 +70,13 @@ pub struct ScatterUniform {
     /// Up to 4 secondary grass pushers (flying fist, Globox, Hoodlums, plums):
     /// xyz = world position, w = influence radius (<= 0.0 inactive)
     pub movers: [[f32; 4]; 4],
+    /// x = rt_gi lighting replacement (0 or 1), yzw = reserved
+    pub rt_flags: [f32; 4],
 }
 
 impl Default for ScatterUniform {
     fn default() -> Self {
-        Self { player: [0.0; 4], player_vel: [0.0; 4], movers: [[0.0; 4]; 4] }
+        Self { player: [0.0; 4], player_vel: [0.0; 4], movers: [[0.0; 4]; 4], rt_flags: [0.0; 4] }
     }
 }
 
@@ -112,7 +114,7 @@ impl ScatterPass {
             label: Some("scatter interaction"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -215,11 +217,12 @@ impl ScatterPass {
 
     /// Uploads Rayman's live position, velocity, helicopter downdraft, and nearby
     /// moving characters / flying fists for interactive 3D grass bending.
-    pub fn prepare(&self, queue: &wgpu::Queue, scene: &LevelScene, eye: Vec3) {
+    pub fn prepare(&self, queue: &wgpu::Queue, scene: &LevelScene, eye: Vec3, rt_gi: bool) {
         if !scene.modern() || scene.scatter_batches.is_empty() {
             return;
         }
-        let u = scene.scatter_interaction(eye);
+        let mut u = scene.scatter_interaction(eye);
+        u.rt_flags[0] = if rt_gi { 1.0 } else { 0.0 };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
     }
 
@@ -1093,7 +1096,7 @@ mod tests {
     fn scatter_layouts_and_archetype_meshes_are_valid() {
         assert_eq!(std::mem::size_of::<ScatterVertex>(), 40);
         assert_eq!(std::mem::size_of::<ScatterInstance>(), 64);
-        assert_eq!(std::mem::size_of::<ScatterUniform>(), 96);
+        assert_eq!(std::mem::size_of::<ScatterUniform>(), 112);
         let (verts, ranges) = build_archetype_meshes();
         for (i, r) in ranges.iter().enumerate() {
             assert!(!r.is_empty(), "archetype {i} must have non-empty geometry");

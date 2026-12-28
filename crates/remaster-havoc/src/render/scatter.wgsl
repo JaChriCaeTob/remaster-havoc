@@ -48,6 +48,8 @@ struct ScatterUniform {
     // Up to 4 secondary grass pushers (flying fist, Globox, Hoodlums, plums):
     // xyz = world pos, w = influence radius (<= 0 inactive)
     movers: array<vec4<f32>, 4>,
+    // x = rt_gi lighting replacement (0 or 1), yzw = reserved
+    rt_flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -366,13 +368,19 @@ fn eval_point_lights(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         if (d2 >= far * far) {
             continue;
         }
+        let e = min(world - l.lo_intensity.xyz, l.hi.xyz - world);
+        let inside = clamp(min(e.x, min(e.y, e.z)) * 0.5, 0.0, 1.0);
+        if (inside <= 0.001) {
+            continue;
+        }
         let dist = sqrt(d2);
         let ldir = to_l / max(dist, 1e-4);
-        let ndl = max(dot(n, ldir), 0.15);
-        let att = 1.0 - smoothstep(l.position_near.w, far, dist);
-        acc += l.color_far.rgb * (att * att * l.lo_intensity.w * ndl * 0.45);
+        let facing = clamp((dot(n, ldir) + 0.5) * (1.0 / 1.5), 0.0, 1.0);
+        let reach = 1.0 - smoothstep(l.position_near.w * 0.5, far, dist);
+        acc += max(l.color_far.rgb, vec3<f32>(0.0)) * (l.lo_intensity.w * reach * facing * inside);
     }
-    return acc * light_grid.look.x;
+    let s = acc * light_grid.look.x;
+    return s / (vec3<f32>(1.0) + 0.75 * max(s, vec3<f32>(0.0)));
 }
 
 fn fog_amount(d: f32) -> f32 {
@@ -402,7 +410,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let hemi = mix(0.76, 1.12, n.z * 0.5 + 0.5);
     let sh = in.light_sh.a;
 
-    var lit = in.albedo * in.params.x * (hemi * (0.72 + 0.36 * wrap * sh) + in.light_sh.rgb);
+    var lit = in.albedo * in.params.x * (hemi * (0.72 + 0.36 * wrap * sh) + in.light_sh.rgb * 0.65);
+    if (scatter_u.rt_flags.x > 0.5) {
+        let sky_luma = dot(camera.background.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let outdoor_sun = smoothstep(0.08, 0.30, sky_luma);
+        // `in.albedo` already carries host baked lighting; scale gently so grass tufts stay
+        // seamlessly matched to terrain in both dark/point-lit meadows (`intro_15`) and daylight (`Wood_10`).
+        let amb_f = mix(0.56, 0.36, outdoor_sun);
+        let sun_f = vec3<f32>(0.98, 0.92, 0.80) * (clamp((ndl + 0.25) / 1.25, 0.0, 1.0) * outdoor_sun * sh * 0.50);
+        let rt_lit = vec3<f32>(amb_f) + sun_f + in.light_sh.rgb * mix(0.82, 0.52, outdoor_sun);
+        let rt_safe = rt_lit / (vec3<f32>(1.0) + max(rt_lit - vec3<f32>(0.92), vec3<f32>(0.0)) * 0.72);
+        lit = in.albedo * in.params.x * rt_safe;
+    }
 
     // Specular / fresnel glaze on crystal & ice shards (`params.y > 0.5`) or subtle organic rim.
     let ndv = clamp(dot(n, view), 0.0, 1.0);

@@ -273,18 +273,28 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -
     let bevel_strength = clamp(bump_strength * 0.85, 0.15, 0.60) * glass_mask * uv_valid * dist_fade;
     let bevel_vec = (-t_uv * dh_du - b_uv * dh_dv) * bevel_strength;
 
+    let imp = clamp(material.water2.z, 0.0, 1.5);
+
+    // Optical curved polycarbonate visor mode (Throttle Copter flight visor:
+    // `transparency >= 0.88`, `bump <= 0.04`, `imperfections == 0.0`). Keeps
+    // architectural stained-glass (`bump >= 0.45`) and factory tubes untouched,
+    // while giving visors crystal-clear Beer-Lambert blue-teal tinting so
+    // Rayman's real eyes & dark pupils stay razor-sharp behind the curved glass.
+    let optical_visor = smoothstep(0.84, 0.90, base_transparency)
+                      * (1.0 - smoothstep(0.05, 0.14, bump_strength))
+                      * (1.0 - smoothstep(0.05, 0.15, imp));
+
     // Ultra-broad, low-amplitude crown-glass curvature for subtle optical refraction
     // on plain unframed clear windows (invisible as bumps, no repeating spots).
     let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(base_n.z) > 0.92);
     let w_tan = normalize(cross(up_ref, base_n));
     let w_bit = normalize(cross(base_n, w_tan));
     let gentle_wave = (w_tan * cos(in.world.x * 0.45 + in.world.y * 0.30)
-                     + w_bit * sin(in.world.z * 0.42 - in.world.x * 0.28)) * (0.028 * glass_mask * dist_fade);
+                     + w_bit * sin(in.world.z * 0.42 - in.world.x * 0.28)) * (0.028 * glass_mask * dist_fade * (1.0 - optical_visor));
 
     // Industrial blown-glass imperfections (Factory glass tubes, lamps, antique panes):
     // wavy borosilicate thickness ripples, trapped air bubbles, diagonal micro-scratches,
     // mineral grime streaks, and selective frosted refraction distortion.
-    let imp = clamp(material.water2.z, 0.0, 1.5);
     var imp_n = vec3<f32>(0.0);
     var scratch_glint = 0.0;
     var bubble_glint = 0.0;
@@ -344,9 +354,9 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -
         dot(bend, pass_data.view_right.xyz),
         -dot(bend, pass_data.view_up.xyz),
     );
-    let dist_scale = clamp((0.11 + 0.04 * imp) / clamp(dist * 0.08, 0.50, 3.5), 0.010, 0.095);
+    let dist_scale = clamp((0.11 + 0.04 * imp) / clamp(dist * 0.08, 0.50, 3.5), 0.010, 0.095) * mix(1.0, 0.14, optical_visor);
     let offset = bend_screen * dist_scale * glass_mask;
-    let disp = 0.06 + 0.08 * imp;
+    let disp = (0.06 + 0.08 * imp) * mix(1.0, 0.12, optical_visor);
     let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
     let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
     let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
@@ -366,23 +376,29 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -
     // Rich stained-glass colour filtering & backlit glow.
     // Over dark interior ceilings/walls, colored stained glass keeps its warm luminous
     // body instead of turning muddy; over bright sky/rooms, refracted light pours through.
+    // For optical visors, apply a pure Beer-Lambert tint filter so black pupils stay dark
+    // and white sclera glows crisp blue-emerald with zero milky haze.
     let stained_hue = rgb_tex / max(max_c, 0.08);
-    let stained_tint = mix(vec3<f32>(1.0), stained_hue, clamp(chroma * 1.25 + 0.16, 0.14, 0.84));
+    let tint_strength = mix(clamp(chroma * 1.25 + 0.16, 0.14, 0.84), 0.56, optical_visor);
+    let stained_tint = mix(vec3<f32>(1.0), stained_hue, tint_strength);
     let bevel_slope = clamp(length(vec2<f32>(dh_du, dh_dv)) * 1.4, 0.0, 1.0);
-    let bevel_relief = clamp(1.0 + (dh_dv * 0.14 - abs(dh_du) * 0.05) * glass_mask, 0.88, 1.14);
+    let bevel_relief = clamp(1.0 + (dh_dv * 0.14 - abs(dh_du) * 0.05) * glass_mask * (1.0 - optical_visor), 0.88, 1.14);
 
     let bg_luma = dot(refracted_bg, vec3<f32>(0.299, 0.587, 0.114));
-    let is_stained = smoothstep(0.08, 0.28, chroma);
+    let is_stained = smoothstep(0.08, 0.28, chroma) * (1.0 - optical_visor);
     let clear_tube = smoothstep(0.45, 0.90, imp) * (1.0 - is_stained);
     let bg_trans_factor = mix(1.0, smoothstep(0.03, 0.36, bg_luma) * 0.82 + 0.18, is_stained);
 
-    let transmitted = refracted_bg * stained_tint * bevel_relief;
+    // Subtle Beer-Lambert edge thickening on curved optical visors (clear center, deeper teal edges).
+    let visor_edge_abs = mix(vec3<f32>(1.0), mix(vec3<f32>(0.96, 1.0, 1.0), stained_hue * 0.62, pow(1.0 - ndv, 2.0)), optical_visor);
+    let transmitted = refracted_bg * stained_tint * visor_edge_abs * bevel_relief;
     let lit_surface = rgb_tex * max(in.color.rgb, vec3<f32>(0.54)) * bevel_relief;
-    let backlit = rgb_tex * stained_tint * smoothstep(0.14, 0.85, luma) * 0.32 * glass_mask * (1.0 - clear_tube);
+    let backlit = rgb_tex * stained_tint * smoothstep(0.14, 0.85, luma) * 0.32 * glass_mask * (1.0 - clear_tube) * (1.0 - optical_visor);
     let base_tw = clamp(base_transparency * (0.68 + 0.32 * ndv) * (1.0 - fresnel * 0.45) * bg_trans_factor, 0.0, 0.84);
     let tube_tw = clamp(0.96 * (1.0 - fresnel * 0.45), 0.45, 0.97);
-    let trans_weight = mix(base_tw, tube_tw, clear_tube) * glass_mask;
-    let body_tint_mix = mix(0.34, 0.01, clear_tube);
+    let visor_tw = clamp(0.96 * (1.0 - fresnel * 0.35), 0.58, 0.97);
+    let trans_weight = mix(mix(base_tw, tube_tw, clear_tube), visor_tw, optical_visor) * glass_mask;
+    let body_tint_mix = mix(mix(0.34, 0.01, clear_tube), 0.025, optical_visor);
     let glass_body = mix(lit_surface + backlit, transmitted + lit_surface * body_tint_mix, trans_weight);
 
     // Azimuth-symmetric glossy Fresnel reflection + gentle view-aligned bevel sheen.
@@ -390,7 +406,7 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -
     let sky_base = mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5);
     // Keep clear industrial tube reflections moody & deep so dark shafts never turn milky grey.
     let raw_env = glass_env(refl, sky_base) * mix(vec3<f32>(1.0), stained_tint, 0.30);
-    let env_refl = mix(raw_env, raw_env * vec3<f32>(0.26, 0.34, 0.36), clear_tube);
+    let env_refl = mix(mix(raw_env, raw_env * vec3<f32>(0.26, 0.34, 0.36), clear_tube), raw_env * vec3<f32>(0.36, 0.72, 0.78), optical_visor);
 
     let top_light = normalize(vec3<f32>(view.x, view.y, max(view.z, 0.0) + 0.85));
     let h_top = normalize(top_light + view);
@@ -412,16 +428,29 @@ fn shade_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -
                         + pow(max(dot(normal, h_cl), 0.0), 28.0) * vec3<f32>(0.50, 0.78, 0.88) * 0.08;
         tube_refl = (right_streak + left_streak) * clear_tube * (1.0 - grime * 0.65);
     }
+    var visor_refl = vec3<f32>(0.0);
+    if (optical_visor > 0.01) {
+        // Sleek upper-curve aviation visor specular glint + subtle curved-edge cyan rim,
+        // keeping the central eye window ultra-transparent so Rayman's eyes read clearly!
+        let v_key = normalize(view + pass_data.view_up.xyz * 0.62 + pass_data.view_right.xyz * 0.44);
+        let v_fill = normalize(view + pass_data.view_up.xyz * 0.45 - pass_data.view_right.xyz * 0.60);
+        let h_vk = normalize(v_key + view);
+        let h_vf = normalize(v_fill + view);
+        let glint = pow(max(dot(normal, h_vk), 0.0), 140.0) * vec3<f32>(0.86, 0.99, 1.0) * 0.95
+                  + pow(max(dot(normal, h_vf), 0.0), 90.0) * vec3<f32>(0.36, 0.92, 0.96) * 0.35;
+        let rim = stained_hue * (pow(1.0 - ndv, 2.8) * 0.42);
+        visor_refl = (glint + rim) * optical_visor;
+    }
 
     let imp_glints = vec3<f32>(0.86, 0.96, 0.94) * (bubble_glint * (0.22 + 0.55 * pow(1.0 - ndv, 1.6)) + scratch_glint * (0.14 + 0.55 * pow(1.0 - ndv, 2.2)));
-    let spec = sheen_color * soft_sheen * spec_strength * (1.0 - grime * 0.55) * (1.0 - clear_tube * 0.75) * glass_mask + tube_refl + imp_glints;
+    let spec = sheen_color * soft_sheen * spec_strength * (1.0 - grime * 0.55) * (1.0 - clear_tube * 0.75) * (1.0 - optical_visor * 0.88) * glass_mask + tube_refl + visor_refl + imp_glints;
 
     // Thick soda-lime borosilicate tube edge tint (deep emerald-teal strictly along curved flanks) + subtle smoky grime
     let soda_rim = vec3<f32>(0.24, 0.68, 0.58) * (pow(1.0 - ndv, mix(2.8, 3.2, clear_tube)) * mix(0.28, 0.44, clear_tube) * imp);
     let grime_lit = vec3<f32>(0.15, 0.17, 0.14) * max(in.color.rgb, vec3<f32>(0.45));
     let dirty_body = mix(glass_body, grime_lit, grime * mix(0.36, 0.24, clear_tube));
 
-    var rgb = mix(dirty_body, env_refl, clamp(fresnel * mix(0.56, 0.52, clear_tube) + 0.03 * glass_mask * (1.0 - clear_tube), 0.0, 0.66)) + spec + soda_rim;
+    var rgb = mix(dirty_body, env_refl, clamp(fresnel * mix(mix(0.56, 0.52, clear_tube), 0.42, optical_visor) + 0.03 * glass_mask * (1.0 - clear_tube) * (1.0 - optical_visor), 0.0, 0.66)) + spec + soda_rim;
     rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
     return vec4<f32>(rgb, 1.0);
 }

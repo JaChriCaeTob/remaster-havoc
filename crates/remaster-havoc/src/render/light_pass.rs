@@ -181,6 +181,7 @@ impl LightPass {
         frustum: &Frustum,
         refl_frustum: Option<&Frustum>,
         time: f32,
+        rt: crate::settings::RayTracingConfig,
     ) {
         let wanted = if scene.lights.on { scene.lights.shadow_slots.min(MAX_SLOTS) } else { 0 };
         if self.scene != scene.lights.id {
@@ -312,6 +313,10 @@ impl LightPass {
             }
         }
         scene.fill_dynamic_lights(&mut uniform.dyn_pos_radius, &mut uniform.dyn_color_intensity);
+        // Pack live experimental Ray Tracing mode flags into unused `slots[0].zw` so `level.wgsl`
+        // can replace flat 2003 baked ambient with direct-only lighting when RT-GI is enabled.
+        uniform.slots[0][2] = if rt.gi { 1.0 } else { 0.0 };
+        uniform.slots[0][3] = if rt.shadows { 1.0 } else { 0.0 };
         queue.write_buffer(&self.slots_buffer, 0, bytemuck::bytes_of(&uniform));
     }
 

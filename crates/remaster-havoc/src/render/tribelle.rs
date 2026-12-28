@@ -519,6 +519,7 @@ fn get_or_register_tribelle_materials(scene: &mut LevelSceneData) -> (usize, usi
         cull: true,
         animation: Vec::new(),
         skin_textures: Vec::new(),
+        skin_layer1: Vec::new(),
         modern: Some(modern),
         receives_shadow: true,
         source: None,

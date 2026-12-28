@@ -1938,9 +1938,11 @@ fn shade_pbr_character(
     dl.specular += tdl.specular;
     let dl_luma = dot(dl.diffuse, vec3<f32>(0.299, 0.587, 0.114));
     let baked_luma = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let world_sh = world_shadow_light(in.world, n_geo, baked_luma, dl_luma, true);
+    let rt_gi_replace = point_shadows.slots[0].z > 0.5;
+    let rt_shadows_on = point_shadows.slots[0].w > 0.5;
+    let world_sh_raw = world_shadow_light(in.world, n_geo, baked_luma, dl_luma, true);
+    let world_sh = select(world_sh_raw, mix(world_sh_raw, 1.0, 0.55), rt_shadows_on);
 
-    let sector_lit = max(in.color.rgb, vec3<f32>(0.28)) + select(vec3<f32>(0.0), dl.diffuse * 0.42, has_lights) + tdl.diffuse * 0.78;
     let sun_len = length(shadow.sun.xyz);
     let key_dir = select(normalize(vec3<f32>(0.30, -0.22, 0.92)), normalize(-shadow.sun.xyz), shadow.sun.w > 0.01 && sun_len > 0.1);
     let ndl_key = clamp((dot(n, key_dir) + 0.14) / 1.14, 0.0, 1.0);
@@ -1952,7 +1954,18 @@ fn shade_pbr_character(
     let cam_u = cam_u_raw * inverseSqrt(max(dot(cam_u_raw, cam_u_raw), 1e-12));
     let fill_dir = normalize(view + cam_u * 0.56 + cam_r * 0.38);
     let ndl_fill = clamp((dot(n, fill_dir) + 0.10) / 1.10, 0.0, 1.0);
-    let relief_lit = 0.28 + 0.54 * ndl_key * world_sh + 0.32 * ndl_fill;
+    let std_sector_lit = max(in.color.rgb, vec3<f32>(0.28)) + select(vec3<f32>(0.0), dl.diffuse * 0.42, has_lights) + tdl.diffuse * 0.78;
+    let sky_luma_ch = dot(camera.background.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let outdoor_ch = smoothstep(0.08, 0.30, sky_luma_ch);
+    let rt_sector_raw = vec3<f32>(0.26) + vec3<f32>(0.98, 0.92, 0.82) * (outdoor_ch * 0.44)
+        + select(vec3<f32>(0.0), dl.diffuse * mix(0.55, 0.40, outdoor_ch), has_lights) + tdl.diffuse * 0.85;
+    let rt_sector_lit = rt_sector_raw / (vec3<f32>(1.0) + max(rt_sector_raw - vec3<f32>(0.92), vec3<f32>(0.0)) * 0.65);
+    let sector_lit = select(std_sector_lit, rt_sector_lit, rt_gi_replace);
+    let relief_lit = select(
+        0.28 + 0.54 * ndl_key * world_sh + 0.32 * ndl_fill,
+        0.24 + 0.68 * ndl_key * world_sh + 0.10 * ndl_fill,
+        rt_gi_replace,
+    );
 
     // Physical Schlick Fresnel (`F0 = 0.04` dielectric clearcoat, `F0 = albedo` conductor).
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
@@ -2036,24 +2049,40 @@ fn shade_pbr_character(
     let spec_key = pow(max(dot(n, h_key), 0.0), spec_exp) * (0.55 + 1.55 * gloss) * spec_scale * hero_spec_cap * world_sh;
     let spec_fill = pow(max(dot(n, h_fill), 0.0), spec_exp * 0.65) * (0.32 + 0.85 * gloss) * spec_scale * hero_spec_cap;
 
-    // Subtle anisotropic tangent-stretched glint on brushed conductors & combed silky hair.
+    // Dual-light anisotropic tangent-stretched glint on brushed conductors & combed silky hair.
     var aniso_spec = 0.0;
     if (installed_albedo_mode && uv_valid > 0.5) {
-        let aniso_w = max(smoothstep(0.45, 0.78, metallic), (1.0 - smoothstep(0.04, 0.12, metallic)) * smoothstep(0.32, 0.42, eff_rough) * (1.0 - smoothstep(0.50, 0.60, eff_rough)) * 0.38);
-        let ht = dot(h_key, t_uv);
-        let ndh_a = max(dot(n, h_key), 0.0);
-        aniso_spec = exp(-ht * ht * 7.5) * pow(ndh_a, 16.0) * (0.28 * aniso_w * world_sh);
+        let metal_aniso = smoothstep(0.45, 0.78, metallic);
+        let hair_aniso = (1.0 - smoothstep(0.04, 0.12, metallic)) * smoothstep(0.32, 0.42, eff_rough) * (1.0 - smoothstep(0.50, 0.60, eff_rough)) * 0.38;
+        let aniso_w = max(metal_aniso, hair_aniso);
+        let ht_k = dot(h_key, t_uv);
+        let ndh_k = max(dot(n, h_key), 0.0);
+        let ht_f = dot(h_fill, t_uv);
+        let ndh_f = max(dot(n, h_fill), 0.0);
+        aniso_spec = exp(-ht_k * ht_k * 7.5) * pow(ndh_k, 16.0) * (0.34 * aniso_w * world_sh)
+            + exp(-ht_f * ht_f * 7.0) * pow(ndh_f, 14.0) * (0.20 * metal_aniso);
     }
 
-    // Wet eye cornea clearcoat + crisp twin catchlights strictly on mirror-smooth eyes (`eff_rough < 0.13`).
+    // Wet eye cornea clearcoat + crisp twin catchlights on mirror-smooth eyes (`eff_rough < 0.13`),
+    // PLUS automotive candy-lacquer / metallic-enamel clearcoat on glossy metallic armor
+    // (Heavy Metal forged crimson/chrome gauntlets, Vortex metallic emerald carapace, Razoff rifle, etc.).
     let coat_scale = select(0.65, 0.55 * smoothstep(0.16, 0.09, eff_rough), installed_albedo_mode);
     let eye_wet = select(0.0, smoothstep(0.12, 0.07, eff_rough) * (1.0 - smoothstep(0.02, 0.08, metallic)), installed_albedo_mode);
     let eye_catchlight = (pow(max(dot(n, h_key), 0.0), 360.0) * 0.72 * world_sh + pow(max(dot(n, h_fill), 0.0), 220.0) * 0.36) * eye_wet;
-    let clearcoat = (1.0 - metallic) * pow(max(dot(n, h_key), 0.0), 96.0) * (coat_scale * gloss * gloss) * spec_scale * world_sh + eye_catchlight;
+    let armor_coat_w = select(0.0, smoothstep(0.38, 0.62, metallic) * (1.0 - smoothstep(0.18, 0.32, eff_rough)), installed_albedo_mode);
+    let armor_clearcoat = (pow(max(dot(n, h_key), 0.0), 128.0) * 0.52 * world_sh
+        + pow(max(dot(n, h_fill), 0.0), 84.0) * 0.28) * armor_coat_w;
+    let clearcoat = (1.0 - metallic) * pow(max(dot(n, h_key), 0.0), 96.0) * (coat_scale * gloss * gloss) * spec_scale * world_sh
+        + eye_catchlight + armor_clearcoat;
 
     let spec_tint = mix(vec3<f32>(1.0, 0.99, 0.97), mix(albedo, vec3<f32>(1.0), 0.50), metallic);
     var direct_spec = (spec_tint * (spec_key + spec_fill + aniso_spec) + vec3<f32>(clearcoat)) * spec_aa * spec_cavity
         + dl.specular * (0.65 + 0.85 * gloss) * spec_scale * hero_spec_cap * spec_cavity * mix(vec3<f32>(1.0), albedo, metallic * 0.6);
+    if (armor_coat_w > 0.005) {
+        // Grazing automotive clearcoat sky Fresnel glint on lacquered metallic armor
+        let coat_fresnel = 0.04 + 0.96 * (om * om * om * om * om);
+        direct_spec += env_sharp * (coat_fresnel * 0.38 * armor_coat_w * spec_cavity) * env_lit_scale;
+    }
 
     // Subtle pearlescent thin-film iridescence on organic chitin shells, fish scales & ice crystals
     // (`installed_albedo_mode`, `metallic` tagged in `0.05..0.15`, `eff_rough < 0.50`).
@@ -2523,16 +2552,63 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
 
     var vertex_light = in.color;
     let baked_luma_in = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let rt_gi_replace = modern && point_shadows.slots[0].z > 0.5;
+    let rt_shadows_on = modern && point_shadows.slots[0].w > 0.5;
+    let is_skybox = material.fog_color.a < -0.5;
+    let rt_dist_w = select(1.0 - smoothstep(75.0, 125.0, dist_eye), 0.0, is_skybox);
     if (modern) {
         if (!is_character && !is_additive) {
             let baked = in.color.rgb;
             let room = 1.0 - 0.65 * clamp(baked_luma_in, 0.0, 1.0);
-            let base = select(baked, max(baked * light_grid.look.y + dl.diffuse * room, vec3<f32>(0.0)), has_lights);
-            vertex_light = vec4<f32>(base + tdl.diffuse, in.color.a);
+            let std_base = select(baked, max(baked * light_grid.look.y + dl.diffuse * room, vec3<f32>(0.0)), has_lights) + tdl.diffuse;
+            if (rt_gi_replace && rt_dist_w > 0.005) {
+                // Full RT-GI Lighting Replacement: strip Rayman 3's flat 2003 baked ambient while
+                // preserving artistic vertex surface hue, real outdoor directional sun, live
+                // dynamic point lights, and bright self-lit hotspots (stained glass / torch walls).
+                // All ambient fill, colored wall/moss/cliff/stained-glass bounce, and live torch
+                // illumination are supplied by the full-res demodulated RT-GI pass!
+                let baked_peak = max(baked.r, max(baked.g, baked.b));
+                let art_tint = mix(vec3<f32>(1.0), baked / max(baked_peak, 0.08), 0.76);
+                let sun_l = select(key_dir, normalize(-shadow.sun.xyz), shadow.sun.w > 0.01 && length(shadow.sun.xyz) > 0.1);
+                let sky_luma = dot(camera.background.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+                let outdoor_sun = smoothstep(0.08, 0.30, sky_luma);
+                let ndl_sun = max(dot(n, sun_l), 0.0);
+                let baked_sun_mask = smoothstep(0.28, 0.88, baked_peak);
+                let dl_rt = select(vec3<f32>(0.0), dl.diffuse * mix(0.88, 0.60, outdoor_sun), has_lights);
+                let dl_peak = max(dl_rt.r, max(dl_rt.g, dl_rt.b));
+                let direct_sun = vec3<f32>(0.98, 0.92, 0.80) * (ndl_sun * outdoor_sun * baked_sun_mask * 0.54 * (1.0 - clamp(dl_peak * 0.45, 0.0, 0.40)));
+                // Suppress baked hotspot where live sector point lights already illuminate the surface
+                // so light-dense arenas (`intro_15`) and sunlit glades (`Wood_10`) never double-count!
+                let hotspot = baked * (smoothstep(0.68, 1.25, baked_peak) * mix(0.42, 0.20, outdoor_sun) * (1.0 - clamp(dl_peak * 0.85, 0.0, 0.75)));
+                // Preserve a sculptural trace of authored lighting contrast while stripping ~65% of flat
+                // 2003 baked ambient so RT-GI dominates shadows and colored indirect bounce cleanly.
+                let ambient_floor = mix(
+                    mix(0.18, 0.40, smoothstep(0.08, 0.72, baked_peak)),
+                    mix(0.18, 0.28, smoothstep(0.08, 0.72, baked_peak)),
+                    outdoor_sun,
+                );
+                let rt_raw = art_tint * (ambient_floor + direct_sun) + hotspot + dl_rt + tdl.diffuse * 0.95;
+                let rt_base = rt_raw / (vec3<f32>(1.0) + max(rt_raw - vec3<f32>(0.88), vec3<f32>(0.0)) * 0.75);
+                vertex_light = vec4<f32>(mix(std_base, rt_base, rt_dist_w), in.color.a);
+            } else {
+                vertex_light = vec4<f32>(std_base, in.color.a);
+            }
         } else if (is_character && !is_additive) {
-            // Characters pick up warm/cool glow from nearby static & transient dynamic lights
-            let static_b = select(vec3<f32>(0.0), dl.diffuse * 0.36, has_lights);
-            vertex_light = vec4<f32>(in.color.rgb + static_b + tdl.diffuse * 0.72, in.color.a);
+            // Characters pick up warm/cool glow from nearby static & transient dynamic lights;
+            // in RT-GI mode, lower flat 2003 ambient so Rayman & enemies catch real world bounce!
+            if (rt_gi_replace) {
+                let sun_l = select(key_dir, normalize(-shadow.sun.xyz), shadow.sun.w > 0.01 && length(shadow.sun.xyz) > 0.1);
+                let sky_luma = dot(camera.background.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+                let outdoor_sun = smoothstep(0.08, 0.30, sky_luma);
+                let static_b = select(vec3<f32>(0.0), dl.diffuse * mix(0.55, 0.40, outdoor_sun), has_lights);
+                let ndl_c = clamp((dot(n_geo, sun_l) + 0.12) / 1.12, 0.0, 1.0);
+                let rt_char_raw = vec3<f32>(0.26) + vec3<f32>(0.98, 0.92, 0.82) * (ndl_c * outdoor_sun * 0.48) + static_b + tdl.diffuse * 0.80;
+                let rt_char_lit = rt_char_raw / (vec3<f32>(1.0) + max(rt_char_raw - vec3<f32>(0.92), vec3<f32>(0.0)) * 0.65);
+                vertex_light = vec4<f32>(rt_char_lit, in.color.a);
+            } else {
+                let static_b = select(vec3<f32>(0.0), dl.diffuse * 0.36, has_lights);
+                vertex_light = vec4<f32>(in.color.rgb + static_b + tdl.diffuse * 0.72, in.color.a);
+            }
         }
     } else if (!is_additive) {
         // Authentic Classic 2003 shading (no normal maps, POM, PBR, SSAO, or shadow cubes):
@@ -2577,7 +2653,10 @@ fn shade_fragment(in: VertexOut) -> vec4<f32> {
         let dl_luma = dot(dl.diffuse, vec3<f32>(0.299, 0.587, 0.114));
         let baked_luma = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
         let char_sh = shadow_light(in.world, n_geo, dl_luma);
-        let world_sh = select(1.0, world_shadow_light(in.world, n_geo, baked_luma, dl_luma, is_character), modern);
+        let world_sh_raw = select(1.0, world_shadow_light(in.world, n_geo, baked_luma, dl_luma, is_character), modern);
+        // When RT Shadows is enabled, soften the coarse static world shadow map so crisp
+        // ray-traced sun & torch soft shadows lead without double-darkening or acne.
+        let world_sh = select(world_sh_raw, mix(world_sh_raw, 1.0, 0.45), rt_shadows_on);
         let shadow_vis = min(char_sh, world_sh);
         c = vec4<f32>(c.rgb * (shadow_vis * pom_shadow), c.a);
 

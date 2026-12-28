@@ -652,6 +652,7 @@ fn make_black_lum_material(tex0_slot: usize, tex1_slot: usize, modern: ModernLoo
         cull: true,
         animation: Vec::new(),
         skin_textures: Vec::new(),
+        skin_layer1: Vec::new(),
         modern: Some(modern),
         receives_shadow: true,
         source: None,

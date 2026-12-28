@@ -27,7 +27,11 @@ pub struct FlameInstance {
     /// `4` = standalone 3D volumetric stardust orb cluster (e.g. `ship_map`),
     /// `5` = Teensie cage conjuration orb,
     /// `6` = premultiplied-alpha 3D volumetric industrial furnace smoke plume (e.g. `Fact_55`),
+    /// `6` = volumetric furnace/chimney billowing smoke (`Fact_55` `fac_smoke2.gf`),
     /// `7` = turquoise-cyan / electric-blue hearth fire (e.g. `Tower_10` `tow_fire_spritegen`),
+    /// `8` = warm golden volumetric lamp light core,
+    /// `9` = crimson volumetric furnace lantern light core,
+    /// `10` = wispy translucent rising volumetric steam plume (`Swamp_50` `mar_smoke2_spritegen.gf`).
     /// `8` = warm amber-white glowing factory lamp bulb (e.g. `Fact_40` hanging lamps),
     /// `9` = crimson-red glowing factory furnace lantern bulb (e.g. `Fact_40` red cage lanterns).
     pub palette: u32,
@@ -541,7 +545,7 @@ impl FlamePass {
                 center_radius: [f.center.x, f.center.y, f.center.z, f.radius],
                 height_seed_palette: [f.half_height, f.seed, f.palette as f32, 0.0],
             };
-            if f.palette == 6 {
+            if f.palette == 6 || f.palette == 10 {
                 smoke_sorted.push((f.center.distance_squared(eye), gpu));
             } else {
                 self.staging.push(gpu);

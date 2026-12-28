@@ -1577,6 +1577,29 @@ impl LevelView {
             );
         }
 
+        // Global in-game Experimental RT Global Illumination live A/B toggle (`F4`)
+        if self.rebinding_action.is_none() && ui.input(|i| i.key_pressed(Key::F4)) {
+            if settings.display.effective_modern() {
+                settings.display.rt_gi = !settings.display.rt_gi;
+                let on = settings.display.rt_gi;
+                self.set_quicksave_toast(
+                    if on {
+                        "RT Global Illumination: ON  ·  F4"
+                    } else {
+                        "RT Global Illumination: OFF  ·  F4"
+                    },
+                    if on { EMERALD } else { egui::Color32::from_rgb(180, 198, 224) },
+                );
+                settings_changed = true;
+                log::info!("{}: RT Global Illumination toggled {}", self.name, if on { "ON" } else { "OFF" });
+            } else {
+                self.set_quicksave_toast(
+                    "Ray Tracing requires Remastered mode (F1)",
+                    egui::Color32::from_rgb(248, 202, 118),
+                );
+            }
+        }
+
         // Read configurable keyboard bindings + mouse & arrow fallbacks
         let kb = settings.keybinds;
         let keys = ui.input(|i| {
@@ -3514,11 +3537,11 @@ impl LevelView {
         let mut moved = false;
         if self.rebinding_action.is_none() {
             if pad.l1_pressed {
-                self.pause_settings_tab = (self.pause_settings_tab + 2) % 3;
+                self.pause_settings_tab = (self.pause_settings_tab + 3) % 4;
                 self.pause_settings_focus = 0;
             }
             if pad.r1_pressed {
-                self.pause_settings_tab = (self.pause_settings_tab + 1) % 3;
+                self.pause_settings_tab = (self.pause_settings_tab + 1) % 4;
                 self.pause_settings_focus = 0;
             }
             let count = self.pause_settings_item_count.max(1);
@@ -3600,7 +3623,7 @@ impl LevelView {
                                 bumper_badge(ui, lb);
                                 ui.add_space(4.0);
                             }
-                            for (i, label) in ["Display", "Audio", "Controls"].iter().enumerate() {
+                            for (i, label) in ["Display", "Graphics", "Audio", "Controls"].iter().enumerate() {
                                 let sel = self.pause_settings_tab == i;
                                 let text = egui::RichText::new(*label)
                                     .font(semibold(17.0))
@@ -3637,7 +3660,7 @@ impl LevelView {
                         ui.add_space(8.0);
 
                         egui::ScrollArea::vertical()
-                            .id_salt("pause_settings_scroll")
+                            .id_salt(("pause_settings_scroll", self.pause_settings_tab))
                             .min_scrolled_height(body_max_h)
                             .max_height(body_max_h)
                             .auto_shrink([false, false])
@@ -3720,6 +3743,45 @@ impl LevelView {
                                             toggle(ui, &mut settings.display.show_fps);
                                         });
 
+                                        let f = nav.slot();
+                                        let mut size = MENU_SIZES
+                                            .iter()
+                                            .map(|(_, v)| *v)
+                                            .min_by(|a, b| (a - settings.display.ui_scale).abs().total_cmp(&(b - settings.display.ui_scale).abs()))
+                                            .unwrap_or(1.0);
+                                        if let Some(d) = f.cycle_delta() {
+                                            let vals = MENU_SIZES.map(|(_, v)| v);
+                                            if cycle_option(&mut size, &vals, d) {
+                                                settings.display.ui_scale = size;
+                                            }
+                                        }
+                                        pause_setting_row(ui, row_w, "Interface scale", "Overall size of menus and text.", f, |ui| {
+                                            if segmented(ui, &mut size, &MENU_SIZES).changed() {
+                                                settings.display.ui_scale = size;
+                                            }
+                                        });
+                                    }
+                                    1 => {
+                                        let f = nav.slot();
+                                        let mut classic_flipped = false;
+                                        if f.toggled() {
+                                            settings.display.classic_graphics = !settings.display.classic_graphics;
+                                            classic_flipped = true;
+                                        }
+                                        pause_setting_row(ui, row_w, "Classic 2003 graphics", "Authentic 2003 visuals (F1 / D-Pad → anytime).", f, |ui| {
+                                            if toggle(ui, &mut settings.display.classic_graphics).changed() {
+                                                classic_flipped = true;
+                                            }
+                                        });
+                                        if classic_flipped {
+                                            self.graphics_toast = Some((settings.display.classic_graphics, Instant::now()));
+                                            log::info!(
+                                                "{}: graphics toggled via Pause Settings to {}",
+                                                self.name,
+                                                if settings.display.classic_graphics { "Classic (2003)" } else { "Remastered" }
+                                            );
+                                        }
+
                                         let dlss_note = if dlss_available {
                                             "AI upscaling & DLAA anti-aliasing (Off = 4× MSAA)."
                                         } else {
@@ -3762,44 +3824,6 @@ impl LevelView {
                                                 f,
                                             );
                                         });
-
-                                        let f = nav.slot();
-                                        let mut size = MENU_SIZES
-                                            .iter()
-                                            .map(|(_, v)| *v)
-                                            .min_by(|a, b| (a - settings.display.ui_scale).abs().total_cmp(&(b - settings.display.ui_scale).abs()))
-                                            .unwrap_or(1.0);
-                                        if let Some(d) = f.cycle_delta() {
-                                            let vals = MENU_SIZES.map(|(_, v)| v);
-                                            if cycle_option(&mut size, &vals, d) {
-                                                settings.display.ui_scale = size;
-                                            }
-                                        }
-                                        pause_setting_row(ui, row_w, "Interface scale", "Overall size of menus and text.", f, |ui| {
-                                            if segmented(ui, &mut size, &MENU_SIZES).changed() {
-                                                settings.display.ui_scale = size;
-                                            }
-                                        });
-
-                                        let f = nav.slot();
-                                        let mut classic_flipped = false;
-                                        if f.toggled() {
-                                            settings.display.classic_graphics = !settings.display.classic_graphics;
-                                            classic_flipped = true;
-                                        }
-                                        pause_setting_row(ui, row_w, "Classic 2003 graphics", "Authentic 2003 visuals (F1 / D-Pad → anytime).", f, |ui| {
-                                            if toggle(ui, &mut settings.display.classic_graphics).changed() {
-                                                classic_flipped = true;
-                                            }
-                                        });
-                                        if classic_flipped {
-                                            self.graphics_toast = Some((settings.display.classic_graphics, Instant::now()));
-                                            log::info!(
-                                                "{}: graphics toggled via Pause Settings to {}",
-                                                self.name,
-                                                if settings.display.classic_graphics { "Classic (2003)" } else { "Remastered" }
-                                            );
-                                        }
 
                                         let modern_en = !settings.display.classic_graphics;
                                         ui.add_enabled_ui(modern_en, |ui| {
@@ -3874,9 +3898,69 @@ impl LevelView {
                                             pause_setting_row(ui, row_w, "Water ripples", "Gentle ambient ripples on modern water surfaces.", f, |ui| {
                                                 toggle(ui, &mut settings.display.ambient_ripples);
                                             });
+
+                                            ui.add_space(8.0);
+                                            ui.separator();
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("RAY TRACING")
+                                                        .font(semibold(11.0))
+                                                        .color(MIST),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new("EXPERIMENTAL")
+                                                        .font(semibold(10.0))
+                                                        .color(ACCENT),
+                                                );
+                                            });
+                                            let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
+                                            if f.toggled() {
+                                                settings.display.rt_gi = !settings.display.rt_gi;
+                                            }
+                                            pause_setting_row(
+                                                ui,
+                                                row_w,
+                                                "RT Global Illumination",
+                                                "Replaces baked ambient with real-time ray-traced multi-bounce lighting (F4).",
+                                                f,
+                                                |ui| {
+                                                    toggle(ui, &mut settings.display.rt_gi);
+                                                },
+                                            );
+
+                                            let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
+                                            if f.toggled() {
+                                                settings.display.rt_shadows = !settings.display.rt_shadows;
+                                            }
+                                            pause_setting_row(
+                                                ui,
+                                                row_w,
+                                                "RT Shadows",
+                                                "Real-time ray-traced soft sun & local torch shadows.",
+                                                f,
+                                                |ui| {
+                                                    toggle(ui, &mut settings.display.rt_shadows);
+                                                },
+                                            );
+
+                                            let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
+                                            if f.toggled() {
+                                                settings.display.rt_reflections = !settings.display.rt_reflections;
+                                            }
+                                            pause_setting_row(
+                                                ui,
+                                                row_w,
+                                                "RT Reflections",
+                                                "Hybrid screen-space + world-space ray-traced reflections at all angles.",
+                                                f,
+                                                |ui| {
+                                                    toggle(ui, &mut settings.display.rt_reflections);
+                                                },
+                                            );
                                         });
                                     }
-                                    1 => {
+                                    2 => {
                                         let f = nav.slot();
                                         if f.toggled() {
                                             settings.audio.muted = !settings.audio.muted;
@@ -4129,11 +4213,11 @@ impl LevelView {
 
     /// Embedded in-game Cheats overlay opened from the Pause Menu:
     /// toggles (God Mode, One-Hit Kill, Infinite Suit Time, Super Jump, Infinite
-    /// Helicopter, Super Speed, Always Max Charge Fist, Infinite Combo Timer),
-    /// Powerup Suit quick-equip, and instant refill/unlock actions.
+    /// Helicopter, Super Speed, Always Max Charge Fist, Infinite Combo Timer,
+    /// Secret Finder), Powerup Suit quick-equip, and instant refill/unlock actions.
     fn pause_cheats_frame(&mut self, ui: &mut egui::Ui, screen: egui::Rect, pad: GamepadFrame) {
-        // 8 toggles + 1 suit selector row + 3 instant action buttons = 12 focus slots
-        const TOGGLE_COUNT: usize = 8;
+        // 9 toggles + 1 suit selector row + 3 instant action buttons = 13 focus slots
+        const TOGGLE_COUNT: usize = 9;
         const ROW_COUNT: usize = TOGGLE_COUNT + 4;
         if pad.nav_down {
             self.pause_cheats_focus = (self.pause_cheats_focus + 1) % ROW_COUNT;
@@ -4169,8 +4253,10 @@ impl LevelView {
                 5 if pad_toggle => cheats.super_speed = !cheats.super_speed,
                 6 if pad_toggle => cheats.instant_charge_fist = !cheats.instant_charge_fist,
                 7 if pad_toggle => cheats.infinite_combo = !cheats.infinite_combo,
-                8 if pad.nav_left || pad.nav_right || pad.south_pressed => {
-                    let order: [Option<u8>; 6] = [None, Some(0), Some(1), Some(2), Some(3), Some(4)];
+                8 if pad_toggle => cheats.secret_finder = !cheats.secret_finder,
+                9 if pad.nav_left || pad.nav_right || pad.south_pressed => {
+                    // Match CPA `global.Int_0`: 4=Heavy Metal, 1=Throttle, 2=LockJaw, 3=Shock Rocket, 0=Vortex.
+                    let order: [Option<u8>; 6] = [Some(4), Some(1), Some(2), Some(3), Some(0), None];
                     let cur = order.iter().position(|&s| s == active_suit).unwrap_or(0);
                     let next = if pad.nav_left {
                         (cur + order.len() - 1) % order.len()
@@ -4179,9 +4265,9 @@ impl LevelView {
                     };
                     pending_suit = Some(order[next]);
                 }
-                9 if pad.south_pressed => do_max_hp = true,
-                10 if pad.south_pressed => do_grimace = true,
-                11 if pad.south_pressed => do_score = true,
+                10 if pad.south_pressed => do_max_hp = true,
+                11 if pad.south_pressed => do_grimace = true,
+                12 if pad.south_pressed => do_score = true,
                 _ => {}
             }
         }
@@ -4313,6 +4399,11 @@ impl LevelView {
                                         "Active combo gauge never runs out while chaining points.",
                                         &mut cheats.infinite_combo,
                                     ),
+                                    (
+                                        "Secret Finder",
+                                        "Renders glowing outlines around uncollected Matuvus, Tribelles, Teensie Cages, and secrets.",
+                                        &mut cheats.secret_finder,
+                                    ),
                                 ];
                                 for (idx, (label, note, val)) in rows.into_iter().enumerate() {
                                     let focused = self.using_gamepad && self.pause_cheats_focus == idx;
@@ -4322,7 +4413,7 @@ impl LevelView {
                                 }
 
                                 ui.add_space(10.0);
-                                let suit_focused = self.using_gamepad && self.pause_cheats_focus == 8;
+                                let suit_focused = self.using_gamepad && self.pause_cheats_focus == 9;
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         egui::RichText::new("Equip Laser-Washing Powder Suit")
@@ -4338,11 +4429,11 @@ impl LevelView {
                                 });
                                 ui.add_space(6.0);
                                 let suits: [(&str, Option<u8>); 6] = [
-                                    ("Heavy Metal", Some(0)),
+                                    ("Heavy Metal", Some(4)),
                                     ("Throttle", Some(1)),
                                     ("LockJaw", Some(2)),
                                     ("Shock Rocket", Some(3)),
-                                    ("Vortex", Some(4)),
+                                    ("Vortex", Some(0)),
                                     ("Clear", None),
                                 ];
                                 ui.horizontal_wrapped(|ui| {
@@ -4359,7 +4450,7 @@ impl LevelView {
                                         }
                                         let r = ui.add(btn);
                                         if r.hovered() {
-                                            self.pause_cheats_focus = 8;
+                                            self.pause_cheats_focus = 9;
                                         }
                                         if r.clicked() {
                                             pending_suit = Some(s_kind);
@@ -4374,9 +4465,9 @@ impl LevelView {
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     let actions: [(usize, String, bool); 3] = [
-                                        (9, "Full & Max Health".to_owned(), false),
+                                        (10, "Full & Max Health".to_owned(), false),
                                         (
-                                            10,
+                                            11,
                                             if grimace_unlocked {
                                                 "Grimace Unlocked".to_owned()
                                             } else {
@@ -4384,7 +4475,7 @@ impl LevelView {
                                             },
                                             grimace_unlocked,
                                         ),
-                                        (11, "+10,000 Score".to_owned(), false),
+                                        (12, "+10,000 Score".to_owned(), false),
                                     ];
                                     for (idx, lbl, done) in actions {
                                         let focused = self.using_gamepad && self.pause_cheats_focus == idx;
@@ -4407,9 +4498,9 @@ impl LevelView {
                                         }
                                         if r.clicked() {
                                             match idx {
-                                                9 => do_max_hp = true,
-                                                10 => do_grimace = true,
-                                                11 => do_score = true,
+                                                10 => do_max_hp = true,
+                                                11 => do_grimace = true,
+                                                12 => do_score = true,
                                                 _ => {}
                                             }
                                         }
@@ -4429,11 +4520,11 @@ impl LevelView {
                 }
             }
             let msg = match suit_choice {
-                Some(0) => "Equipped Heavy Metal Fist!",
+                Some(4) => "Equipped Heavy Metal Fist!",
                 Some(1) => "Equipped Throttle Copter!",
                 Some(2) => "Equipped LockJaw!",
                 Some(3) => "Equipped Shock Rocket!",
-                Some(4) => "Equipped Vortex!",
+                Some(0) => "Equipped Vortex!",
                 _ => "Cleared active suit.",
             };
             self.cheat_note = Some((msg.to_owned(), Instant::now()));
