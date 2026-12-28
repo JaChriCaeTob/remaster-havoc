@@ -16,6 +16,7 @@ mod fps;
 mod gamepad;
 mod gpu;
 mod hud;
+mod hud_classic;
 mod launcher;
 mod logging;
 mod modern;
@@ -266,6 +267,13 @@ impl App {
                 // start directly in Classic 2003 or Remastered graphics mode (same as pressing F1 in-game)
                 "--classic" => settings.display.classic_graphics = true,
                 "--modern" => settings.display.classic_graphics = false,
+                "--hud" => {
+                    if let Some(style) = args.next().as_deref().and_then(settings::HudStyle::from_cli) {
+                        settings.display.hud_style = style;
+                    } else {
+                        log::warn!("--hud wants auto|modern|classic");
+                    }
+                }
                 "--dlss" => {
                     if let Some(m) = args.next().as_deref().and_then(settings::DlssMode::from_cli) {
                         settings.display.dlss = m;

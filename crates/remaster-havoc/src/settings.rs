@@ -502,6 +502,12 @@ pub struct Display {
     /// at once (toggled anytime in-game with `F1`) without forgetting the
     /// individual modern preferences below.
     pub classic_graphics: bool,
+    /// Gameplay HUD & Pause frame presentation: `Auto` uses the authentic
+    /// 2003 Rayman 3 HUD whenever Classic 2003 graphics are active and the
+    /// Remastered HUD otherwise; `Classic` keeps the 2003 HUD even with
+    /// Remastered graphics.
+    #[serde(default)]
+    pub hud_style: HudStyle,
     /// Modern looks for the materials listed in `materials.toml` (water, plants and cloth in the wind);
     /// off draws every material as the original did.
     pub modern_materials: bool,
@@ -558,6 +564,30 @@ impl RayTracingConfig {
 
     pub fn any(self) -> bool {
         self.gi || self.shadows || self.reflections
+    }
+}
+
+/// Gameplay HUD presentation style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudStyle {
+    /// Automatically matches Graphics Mode (Classic 2003 HUD in Classic mode, Remastered HUD otherwise).
+    #[default]
+    Auto,
+    /// Clean modern widescreen HUD regardless of Graphics Mode.
+    Modern,
+    /// Authentic 2003 Rayman 3 HUD (mechanical score odometer, Rayman eyes lifebar, rainbow superpower wheel).
+    Classic,
+}
+
+impl HudStyle {
+    pub fn from_cli(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "modern" | "remastered" => Some(Self::Modern),
+            "classic" | "2003" | "original" => Some(Self::Classic),
+            _ => None,
+        }
     }
 }
 
@@ -819,6 +849,15 @@ impl Display {
         }
     }
 
+    /// Whether the authentic 2003 Rayman 3 in-game HUD and classic pause frame are active.
+    pub fn effective_classic_hud(&self) -> bool {
+        match self.hud_style {
+            HudStyle::Auto => self.classic_graphics,
+            HudStyle::Modern => false,
+            HudStyle::Classic => true,
+        }
+    }
+
     /// Effective Experimental Ray Tracing toggles (all disabled automatically in Classic 2003 mode).
     pub fn effective_ray_tracing(&self) -> RayTracingConfig {
         if self.effective_modern() {
@@ -840,6 +879,7 @@ impl Default for Display {
             vsync: true,
             ui_scale: 1.0,
             classic_graphics: false,
+            hud_style: HudStyle::Auto,
             modern_materials: true,
             updated_models: true,
             ambient_ripples: true,
@@ -1012,6 +1052,14 @@ rumble_strength = 0.50
 
         d.classic_graphics = true;
         assert!(!d.effective_modern());
+        assert!(d.effective_classic_hud(), "Auto HUD style must switch to Classic 2003 HUD in Classic graphics mode");
+        d.hud_style = HudStyle::Modern;
+        assert!(!d.effective_classic_hud());
+        d.classic_graphics = false;
+        d.hud_style = HudStyle::Classic;
+        assert!(d.effective_classic_hud(), "Classic HUD style must remain active even in Remastered graphics");
+        d.hud_style = HudStyle::Auto;
+        d.classic_graphics = true;
         assert!(!d.effective_updated_models());
         assert!(d.effective_character_shadows(), "Classic 2003 mode keeps authentic character drop shadows");
         assert!(d.effective_dynamic_lights(), "Classic 2003 mode keeps unshadowed diffuse sector lights");

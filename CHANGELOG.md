@@ -2,6 +2,21 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.9.1] — 2026-12-28 — Classic 2003 Rayman 3 HUD (`F2`), macOS Release Fix & Automated Release Checksums / VirusTotal
+
+### Added
+- **Authentic Classic 2003 Rayman 3 In-Game HUD (`F2` Live Toggle, `hud_classic.rs`)** — Decodes the original 2003 HUD sprite sheets directly from the player's installed `tex32_*.cnt` archives (`sfx/ago_lifebar.gf`, `sfx/ago_score2.gf`, `sfx/score.gf`, `sfx/medaillon_sm.gf`):
+  - **Top-Left Mechanical Odometer & Combo Meter:** Wooden-and-steel rolling-drum Score counter (auto-expanding cleanly to 6 drums at `100,000+`) plus the Purple→Gold `COMBO` mechanical 4-drum counter and glowing countdown timer bar.
+  - **Bottom-Right Extending Lifebar, Superpower Wheel & Boss Bar:** Rayman's yellow capsule lifebar extending leftward with 6-cage upgrades, Rayman's eyes portrait medallion, concentric rainbow Laser-Washing Powder timer wheel with glowing `x2` multiplier badge, and stacked red Boss lifebar with villain portrait icon & nameplate.
+  - **Original 3D Score Popups, Teensie Medallion & Zoom Bar:** Uses `sfx/score.gf` (`+10`, `+10 x2`, `+30`, `+30 x2`, `+100`, `+100 x2`, `+250`, `+250 x2`, `+1500`, `+1500 x2`, `-1`), top-right `medaillon_sm.gf` cage counter, and classic `- [L1] [R1] +` first-person zoom bar.
+  - **Flexible Switching (`F2` & `HUD style` Setting):** Defaults to `Auto` (matches `F1` Classic 2003 graphics), and pressing **`F2`** anytime toggles Classic 2003 HUD ↔ Remastered HUD independently so players can also pair the Classic 2003 HUD with Remastered graphics (Photo Mode moved cleanly to **`F6`**).
+- **Release `SHA256SUMS.txt` & Automated VirusTotal Scan Table (`release.yml`)** — Every GitHub Release now publishes full SHA-256 checksums and clickable per-platform VirusTotal report links (automatically uploading builds via VirusTotal v3 API whenever `VIRUSTOTAL_API_KEY` is configured as a repository secret).
+
+### Fixed
+- **macOS GitHub Actions Queue Cancellations (`ci.yml`, `release.yml`)** — Consolidated macOS `arm64` + `x86_64` release packaging onto a single `macos-15` runner (sharing one Cargo cache and cutting runner contention in half) while moving CI to the separate `macos-14` runner pool with branch concurrency cancellation so macOS builds publish reliably alongside Linux and Windows.
+
+---
+
 ## [1.9.0] — 2026-12-28 — RecompLauncher Integration, 26 Achievements (Recomp + Standalone), Linux AppImage, Volumetric God Rays, Ocean Water & Bouncy Webs
 
 ### Added

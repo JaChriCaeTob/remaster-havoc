@@ -47,6 +47,33 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.9.1",
+        title: "Classic 2003 Rayman 3 HUD (F2), macOS Release Fix & Release Checksums",
+        date: "2026-12-28",
+        summary: "Adds the authentic 2003 Rayman 3 in-game HUD decoded directly from installed game archives (mechanical rolling-drum score odometer, purple/gold combo counter, Rayman eyes extending lifebar, rainbow superpower ring, stacked boss bar, and score.gf popups) with an instant F2 toggle and HUD style selector, fixes macOS GitHub Actions runner cancellations, and adds SHA256SUMS.txt + VirusTotal scan reporting to releases.",
+        highlights: &[
+            "Authentic 2003 Rayman 3 HUD toggled anytime with F2 (or Options → Graphics → HUD style): rolling mechanical score odometer, purple/gold COMBO counter, bottom-right Rayman eyes lifebar, circular rainbow superpower wheel with x2 badge, stacked boss bar, and score.gf popups.",
+            "Mix and match freely: Auto follows F1 Classic Graphics, or press F2 anytime to use the Classic 2003 HUD right over Remastered visuals (Photo Mode moved cleanly to F6).",
+            "Fixed macOS release builds on GitHub Actions (single unified macos-15 arm64 + x86_64 job + separate macos-14 CI pool) and added automatic SHA256SUMS.txt + VirusTotal links to every release.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Authentic Classic 2003 Rayman 3 HUD (hud_classic.rs): decodes sfx/ago_lifebar.gf, sfx/ago_score2.gf, sfx/score.gf, and sfx/medaillon_sm.gf from the player's installed archives for a faithful rolling-drum score odometer, purple/gold COMBO counter, extending yellow lifebar, rainbow superpower wheel with x2 badge, stacked red boss bar, original score popups, Teensie medallion, and wooden zoom bar.",
+                    "Independent F2 live HUD toggle & HUD style setting (Auto / Modern / Classic) in Main Menu Options, Pause Settings, CLI (--hud), and recomplauncher.json (Photo Mode moved cleanly to F6).",
+                    "Automated SHA256SUMS.txt checksums and per-platform VirusTotal report links (with automatic v3 API uploads when VIRUSTOTAL_API_KEY is set) in GitHub Releases.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Fixed macOS GitHub Actions release runs getting cancelled in the hosted runner queue by consolidating arm64 + x86_64 builds onto a single macos-15 runner and separating CI onto macos-14 with branch concurrency.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.9.0",
         title: "RecompLauncher Full Support, 26 Achievements (Recomp + Standalone), Linux AppImage, God Rays & Ocean Water",
         date: "2026-12-28",

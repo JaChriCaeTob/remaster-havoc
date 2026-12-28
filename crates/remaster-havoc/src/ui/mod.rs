@@ -1527,7 +1527,8 @@ impl Menu {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         for (key, desc) in [
                             ("F1 / D-Pad →", "Switch between Remastered and Classic 2003 graphics anytime in-game"),
-                            ("F2 / Select", "Open Photo Mode with free camera, Depth of Field, and custom sun angle"),
+                            ("F2", "Toggle between Classic 2003 Rayman 3 UI and Remastered UI anytime"),
+                            ("F6 / Select", "Open Photo Mode with free camera, Depth of Field, and custom sun angle"),
                             ("F5 / F9", "Quicksave & Quickload your exact spot while grounded on foot"),
                             ("Esc / Start", "Pause menu with live Settings, Controls, and Cheats"),
                         ] {
@@ -2512,6 +2513,27 @@ impl Menu {
                             },
                         );
 
+                        let f = nav.slot();
+                        let hud_opts = [
+                            ("Auto", crate::settings::HudStyle::Auto),
+                            ("Modern", crate::settings::HudStyle::Modern),
+                            ("Classic", crate::settings::HudStyle::Classic),
+                        ];
+                        if let Some(d) = f.cycle_delta() {
+                            let vals = hud_opts.map(|(_, v)| v);
+                            cycle_option(&mut settings.display.hud_style, &vals, d);
+                        }
+                        setting_row(
+                            ui,
+                            row_w,
+                            "HUD style",
+                            "Classic 2003 or Remastered UI (toggle live in-game with F2).",
+                            f,
+                            |ui| {
+                                segmented(ui, &mut settings.display.hud_style, &hud_opts);
+                            },
+                        );
+
                         let dlss_note = if dlss_available {
                             "AI upscaling and DLAA anti-aliasing. Off uses 4× MSAA."
                         } else {
@@ -2955,7 +2977,7 @@ impl Menu {
                         ui.label(egui::RichText::new("Controller & System Shortcuts").font(semibold(15.5)).color(MIST));
                         ui.add_space(4.0);
                         let ps = detected_kind == ControllerKind::PlayStation;
-                        let binds: [(&str, &str, &str); 9] = if ps {
+                        let binds: [(&str, &str, &str); 10] = if ps {
                             [
                                 ("Camera & Distance", "R-Stick · R3 recenter · D-Pad ↑↓", "Mouse · Scroll zoom"),
                                 ("Jump / Shoot / Grimace", "Cross / Square / Circle", "Custom keys"),
@@ -2963,8 +2985,9 @@ impl Menu {
                                 ("Rocket Boost", "Hold Square in flight", "Hold Left Click"),
                                 ("Free Camera", "D-Pad ←", "P"),
                                 ("Classic / Remastered", "D-Pad →", "F1"),
+                                ("Classic / Modern UI", "—", "F2"),
                                 ("Skip Cutscene", "Cross", "Enter / Tab"),
-                                ("Photo Mode", "Create / Select", "F2"),
+                                ("Photo Mode", "Create / Select", "F6"),
                                 ("Pause Menu", "Options / Start", "Esc"),
                             ]
                         } else {
@@ -2975,8 +2998,9 @@ impl Menu {
                                 ("Rocket Boost", "Hold X in flight", "Hold Left Click"),
                                 ("Free Camera", "D-Pad ←", "P"),
                                 ("Classic / Remastered", "D-Pad →", "F1"),
+                                ("Classic / Modern UI", "—", "F2"),
                                 ("Skip Cutscene", "A / Cross", "Enter / Tab"),
-                                ("Photo Mode", "View / Select", "F2"),
+                                ("Photo Mode", "View / Select", "F6"),
                                 ("Pause Menu", "Menu / Start", "Esc"),
                             ]
                         };

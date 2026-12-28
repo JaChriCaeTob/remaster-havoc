@@ -18,6 +18,7 @@ use glam::Mat4;
 use r3_data::level::memory::Ptr;
 use r3_sim::{campaign, CineComboHud, HudSnapshot, StatUpdateEvent, StatUpdateKind, TextAlign};
 
+use crate::hud_classic::{self, ClassicHudAnim, ClassicHudTextures};
 use crate::ui::theme::{ACCENT, BERRY, EMERALD, LILAC, MIST, NIGHT_DEEP, body, display, semibold};
 
 /// How long an in-game collectible/secret stat-update popup remains visible.
@@ -46,7 +47,9 @@ pub struct HudSpriteImage {
 }
 
 /// Draws gameplay HUD, script `JffTxt` overlays, save toast, cutscene skip
-/// prompt, and screen fade.
+/// prompt, and screen fade. When `classic` is `Some`, renders the authentic
+/// 2003 Rayman 3 HUD sprites (`ago_lifebar.gf`, `ago_score2.gf`, `score.gf`,
+/// `medaillon_sm.gf`) instead of the Remastered HUD.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     painter: &egui::Painter,
@@ -59,11 +62,16 @@ pub fn draw(
     fp_zoom: Option<f32>,
     sprite_textures: &HashMap<Ptr, egui::TextureHandle>,
     view_proj: Option<Mat4>,
+    classic: Option<(&ClassicHudTextures, &ClassicHudAnim)>,
 ) {
     // 0. Floating 3D world-space score popups (`LaunchAGO(10027)`) projected to screen.
     if let Some(vp) = view_proj {
         if !hud.score_popups.is_empty() {
-            draw_score_popups(painter, screen, hud, vp);
+            if let Some((ctex, _)) = classic {
+                hud_classic::draw_classic_score_popups(painter, screen, hud, vp, ctex);
+            } else {
+                draw_score_popups(painter, screen, hud, vp);
+            }
         }
     }
 
@@ -72,27 +80,35 @@ pub fn draw(
         if let (Some(reticle), Some(vp)) = (hud.turret_reticle, view_proj) {
             draw_turret_reticle(painter, screen, reticle, vp);
         }
-        draw_health_bar(painter, screen, hud);
-        draw_powerup_bar(painter, screen, hud);
-        if hud.boss_name.is_none() {
-            draw_bonus_gauge(painter, screen, hud);
+        if let Some((ctex, canim)) = classic {
+            hud_classic::draw_classic_gameplay_hud(painter, screen, hud, canim, ctex);
+        } else {
+            draw_health_bar(painter, screen, hud);
+            draw_powerup_bar(painter, screen, hud);
+            if hud.boss_name.is_none() {
+                draw_bonus_gauge(painter, screen, hud);
+            }
+            draw_boss_bar(painter, screen, hud);
+            draw_score_and_cages(painter, screen, hud);
         }
-        draw_boss_bar(painter, screen, hud);
-        draw_score_and_cages(painter, screen, hud);
     }
 
     // 1b. Cutscene score & combo meter tutorial (`LaunchAGO(10028/10029)` —
     // shown during cinemascope or when scaled up for Murfy's combo tutorial in
     // `intro_15`; during normal play `draw_score_and_cages` renders the HUD).
+    let safe = safe_16_9_rect(screen);
     if let Some(combo) = hud.cine_combo_hud {
         if cinemascope || combo.scale > 22.0 {
-            draw_cine_combo_hud(painter, screen, combo);
+            if let Some((ctex, _)) = classic {
+                hud_classic::draw_classic_cine_combo_hud(painter, screen, safe, combo, ctex);
+            } else {
+                draw_cine_combo_hud(painter, screen, combo);
+            }
         }
     }
 
     // 2. Script-driven 2D HUD sprites (`LaunchAGO(125)`) and `JffTxt_Affiche`
     // text overlays (mapped onto a centered 16:9 safe frame).
-    let safe = safe_16_9_rect(screen);
     for s in &hud.sprites {
         if s.alpha <= 0.01 {
             continue;
@@ -161,7 +177,11 @@ pub fn draw(
     }
 
     if let Some(zoom) = fp_zoom {
-        draw_fp_zoom_meter(painter, screen, zoom);
+        if let Some((ctex, _)) = classic {
+            hud_classic::draw_classic_fp_zoom_meter(painter, screen, zoom, &ctex.lifebar);
+        } else {
+            draw_fp_zoom_meter(painter, screen, zoom);
+        }
     }
 
     // 3. Subtle save indicator toast in the bottom-right corner.
@@ -902,6 +922,7 @@ pub fn draw_stat_popups(
     hud: &HudSnapshot,
     playing: bool,
     cinemascope: bool,
+    classic_hud: bool,
 ) {
     if popups.is_empty() {
         return;
@@ -911,11 +932,18 @@ pub fn draw_stat_popups(
     let card_h = 74.0;
     let gap = 10.0;
 
-    // Anchor directly beneath the Score/Cages/Combo card when visible, or cleanly below the FPS pill.
+    // Anchor directly beneath the Score/Cages/Combo card (Remastered) or beneath the
+    // compact Teensie medallion (Classic HUD), or cleanly below the FPS pill.
     let show_score_card = playing && !cinemascope;
     let combo_visible = hud.combo_active || hud.combo_points > 0;
     let mut y = screen.min.y + if show_score_card {
-        if combo_visible { 120.0 } else { 84.0 }
+        if classic_hud {
+            92.0
+        } else if combo_visible {
+            120.0
+        } else {
+            84.0
+        }
     } else {
         48.0
     };
@@ -1345,7 +1373,7 @@ mod tests {
         hud.combo_points = 500;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter();
-            draw_stat_popups(painter, screen, &popups, &hud, true, false);
+            draw_stat_popups(painter, screen, &popups, &hud, true, false, false);
         });
         assert!(!out.shapes.is_empty(), "stat popups must emit painted HUD shapes");
         out.textures_delta.clear();

@@ -10,7 +10,7 @@ Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Ho
 
 ---
 
-## Highlights (v1.9.0)
+## Highlights (v1.9.1)
 
 - **Full RecompLauncher Support & Portable Linux AppImage** — Ships `recomplauncher.json` in every release archive (Linux `.AppImage` & `.tar.gz`, Windows `.zip`, macOS `arm64`/`x86_64` `.tar.gz`) with Easy Setup, Straight to Game, full in-launcher Display/Graphics/Audio/Controls/Keybinds/Ray Tracing settings, Cloud Saves, folder & cache actions, optional Windows NVIDIA DLSS fetch, and strict opt-in `{data}` isolation.
 - **26 Achievements & Leaderboards (Standalone + Recomp Achievements)** — Earn 26 Rayman 3 achievements (gems, Teensies, secrets, Matuvus, Tribelles, Teensie Highways, powerup suits, all 9 worlds, and bonus challenges) both standalone via **Extras → Achievements** + golden in-game toasts and live in RecompLauncher via the Recomp Achievements v1 protocol (`achievements.json`, rich presence, and score leaderboards).
@@ -26,7 +26,8 @@ Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Ho
 - **Built-in Version Check & Automatic Self-Updater** — Checks GitHub Releases in the background on startup, displays an outdated-version warning in the Main Menu, and downloads, verifies, installs, and immediately restarts into the new version across Linux, Windows, and macOS.
 - **Native Widescreen HUD & 5-Language Support** — Crisp scaling UI across 16:9, 16:10, and ultrawide displays with English, Français, Español, Italiano, and Deutsch menus, subtitles, and spoken dialogue.
 - **Full Controller & Customizable Keyboard/Mouse Support** — Complete controller & keyboard-arrow navigation across the entire Main Menu and in-game Pause Settings (`L1/R1` or `LB/RB` tab switching, highlighted rows/buttons, live slider adjustments), automatic PlayStation, Xbox, and Nintendo button prompts, **dual-motor controller rumble**, **D-Pad camera distance (`↑↓`), Free Camera (`←`), and Classic/Remastered (`→`) shortcuts**, **rebindable keyboard controls** (with one-click **WASD / ZQSD AZERTY** presets), mouse sensitivity & Invert Y/X toggles, modern 360° orbit camera, analog tiptoe sneaking, first-person Look Mode with zoom, and hot-plug USB/Bluetooth controller support.
-- **Photo Mode (`F2`) & Pause Cheats** — Freeze-frame free camera with adjustable FOV, Bokeh Depth of Field, custom sun angle, and PNG capture (`F12`), plus an in-game Cheats menu (God Mode, One-Hit Kill, Infinite Suit Time, Super Jump, Low Gravity, Infinite Helicopter, Super Speed, Instant Max Charge Fist, Suit Equip, and more).
+- **Photo Mode (`F6`) & Post-Game Cheats** — Freeze-frame free camera with adjustable FOV, Bokeh Depth of Field, custom sun angle, and PNG capture (`F12`), plus an in-game Cheats menu unlocked after beating the campaign.
+- **Classic 2003 UI Toggle (`F2`)** — Switch live anytime between the authentic 2003 Rayman 3 HUD (mechanical rolling-drum score odometer, purple/gold combo counter, Rayman eyes lifebar, rainbow superpower ring, and `score.gf` popups) and the Remastered HUD, independent of `F1` Classic Graphics.
 - **Live Modding & Rework Studio** — Drop custom HD PNG textures, `.obj` mesh overrides, or TrueType/OpenType fonts into `rework/` with hot reloading and built-in **Extras → Texture Studio / Level Explorer / Custom Fonts**.
 
 ---
@@ -147,7 +148,8 @@ To uninstall cleanly at any time:
 | Skip Cutscene | `Enter` / `Tab` | Cross | `A` |
 | Free Camera | `P` (`Scroll` speed) | `D-Pad ←` (`D-Pad ↑/↓` speed) | `D-Pad ←` (`D-Pad ↑/↓` speed) |
 | Classic ↔ Remastered Graphics | `F1` | `D-Pad →` | `D-Pad →` |
-| Photo Mode | `F2` (`H` hide UI, `F12` save PNG) | Create / Select | View / Select |
+| Classic ↔ Remastered UI | `F2` | — | — |
+| Photo Mode | `F6` (`H` hide UI, `F12` save PNG) | Create / Select | View / Select |
 | Framerate Counter | `F3` | — | — |
 | Quicksave / Quickload | `F5` / `F9` | — | — |
 | Pause Menu | `Esc` | Options / Start | Menu / Start |

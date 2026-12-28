@@ -143,6 +143,18 @@
       ]
     },
     {
+      "id": "hud_style",
+      "label": "HUD Style",
+      "help": "Choose Classic 2003 Rayman 3 HUD, Remastered HUD, or Auto (match graphics). Toggle anytime in-game with F2.",
+      "group": "Graphics",
+      "defaults": { "display/hud_style": "\"auto\"" },
+      "choices": [
+        { "label": "Auto (Match Graphics)", "set": { "display/hud_style": "\"auto\"" } },
+        { "label": "Remastered", "set": { "display/hud_style": "\"modern\"" } },
+        { "label": "Classic 2003", "set": { "display/hud_style": "\"classic\"" } }
+      ]
+    },
+    {
       "id": "quality",
       "label": "Quality Preset",
       "group": "Graphics",

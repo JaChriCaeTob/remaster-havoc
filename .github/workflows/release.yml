@@ -16,6 +16,7 @@ jobs:
   build-linux:
     name: Build linux-x86_64
     runs-on: ubuntu-22.04
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -44,37 +45,35 @@ jobs:
             dist/*.AppImage
 
   build-macos:
-    name: Build ${{ matrix.label }}
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: macos-arm64
-            target: aarch64-apple-darwin
-          - label: macos-x86_64
-            target: x86_64-apple-darwin
-
+    name: Build macos (arm64 + x86_64)
+    # Single macos-15 runner builds both Apple Silicon and Intel targets back-to-back,
+    # sharing one Cargo cache and avoiding GitHub's hosted macOS runner queue cap.
+    runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build & package archive
-        run: ./packaging/package-release.sh --target "${{ matrix.target }}"
+      - name: Build & package macOS arm64 archive
+        run: ./packaging/package-release.sh --target "aarch64-apple-darwin"
+
+      - name: Build & package macOS x86_64 archive
+        run: ./packaging/package-release.sh --target "x86_64-apple-darwin"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.label }}
+          name: release-macos
           path: dist/*.tar.gz
 
   build-windows:
     name: Build windows-x86_64
     runs-on: windows-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -124,8 +123,8 @@ jobs:
             dist/RemasterHavoc-Setup-*.exe
 
   publish-release:
-    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-linux.result == 'success' || needs.build-windows.result == 'success')
-    needs: [build-linux, build-windows]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-linux.result == 'success' || needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
+    needs: [build-linux, build-windows, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -133,24 +132,100 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Create GitHub Release (Linux & Windows)
+      - name: Compute SHA-256 checksums & VirusTotal reports
+        env:
+          VT_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, time, urllib.request, urllib.error, subprocess
+          from pathlib import Path
+
+          art_dir = Path("artifacts")
+          files = sorted(p for p in art_dir.iterdir() if p.is_file() and p.name != "SHA256SUMS.txt")
+          vt_key = os.environ.get("VT_API_KEY", "").strip()
+
+          sums_lines = []
+          rows = []
+          for idx, path in enumerate(files):
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              sha = h.hexdigest()
+              sums_lines.append(f"{sha}  {path.name}")
+              vt_url = f"https://www.virustotal.com/gui/file/{sha}"
+              status = "Lookup link (add `VIRUSTOTAL_API_KEY` repo secret to auto-upload)"
+
+              if vt_key:
+                  # Check if VirusTotal already has this SHA-256; otherwise upload via v3 large-file URL.
+                  req = urllib.request.Request(
+                      f"https://www.virustotal.com/api/v3/files/{sha}",
+                      headers={"x-apikey": vt_key},
+                  )
+                  already = False
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          if resp.status == 200:
+                              already = True
+                              status = f"[Report]({vt_url})"
+                  except urllib.error.HTTPError as e:
+                      if e.code != 404:
+                          status = f"[Lookup]({vt_url}) (API HTTP {e.code})"
+                  except Exception as e:
+                      status = f"[Lookup]({vt_url}) (check error)"
+
+                  if not already:
+                      try:
+                          size = path.stat().st_size
+                          if size > 32 * 1024 * 1024:
+                              u_req = urllib.request.Request(
+                                  "https://www.virustotal.com/api/v3/files/upload_url",
+                                  headers={"x-apikey": vt_key},
+                              )
+                              with urllib.request.urlopen(u_req, timeout=30) as resp:
+                                  upload_url = json.loads(resp.read().decode())["data"]
+                          else:
+                              upload_url = "https://www.virustotal.com/api/v3/files"
+                          # Upload via curl for streaming large files cleanly without high RAM use.
+                          r = subprocess.run(
+                              ["curl", "-fsS", "-X", "POST", upload_url,
+                               "-H", f"x-apikey: {vt_key}",
+                               "-F", f"file=@{path}"],
+                              capture_output=True, text=True, timeout=300
+                          )
+                          if r.returncode == 0:
+                              status = f"[Uploaded & scanning]({vt_url})"
+                          else:
+                              status = f"[Lookup]({vt_url}) (upload failed)"
+                      except Exception as e:
+                          status = f"[Lookup]({vt_url}) (upload error)"
+                      # Respect VirusTotal free-tier rate limit (4 requests/min).
+                      if idx + 1 < len(files):
+                          time.sleep(16)
+              else:
+                  status = f"[VirusTotal]({vt_url})"
+
+              size_mb = path.stat().st_size / (1024 * 1024)
+              rows.append(f"| `{path.name}` | {size_mb:.1f} MB | `{sha[:16]}…` | {status} |")
+
+          (art_dir / "SHA256SUMS.txt").write_text("\n".join(sums_lines) + "\n")
+
+          body = [
+              "### Platform Downloads, Checksums & VirusTotal",
+              "",
+              "| File | Size | SHA-256 | VirusTotal |",
+              "| --- | --- | --- | --- |",
+              *rows,
+              "",
+              "Full checksums are attached in `SHA256SUMS.txt`.",
+          ]
+          Path("release_checksums.md").write_text("\n".join(body) + "\n")
+          print(Path("release_checksums.md").read_text())
+          PY
+
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: artifacts/*
-
-  publish-macos:
-    if: startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success'
-    needs: [build-macos, publish-release]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: release-macos-*
-          path: artifacts
-          merge-multiple: true
-
-      - name: Attach macOS Archives to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
+          body_path: release_checksums.md
           files: artifacts/*

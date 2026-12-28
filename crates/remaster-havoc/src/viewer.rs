@@ -281,6 +281,10 @@ pub struct LevelView {
     pending_hud_images: HashMap<r3_data::level::memory::Ptr, crate::hud::HudSpriteImage>,
     /// Uploaded `egui` textures for script-driven 2D HUD sprites (`LaunchAGO(125)`).
     hud_textures: HashMap<r3_data::level::memory::Ptr, egui::TextureHandle>,
+    /// Lazily decoded authentic 2003 Rayman 3 HUD & classic pause frame textures (`tex32_*.cnt`).
+    classic_hud_textures: Option<crate::hud_classic::ClassicHudTextures>,
+    /// Rolling odometer & pulse animation state for the classic 2003 HUD.
+    classic_hud_anim: crate::hud_classic::ClassicHudAnim,
     /// Active text & voice language.
     language: Language,
     /// Interactive Photo Mode (`F2`).
@@ -415,6 +419,8 @@ impl LevelView {
             skipping_cutscene: false,
             pending_hud_images: HashMap::new(),
             hud_textures: HashMap::new(),
+            classic_hud_textures: None,
+            classic_hud_anim: crate::hud_classic::ClassicHudAnim::default(),
             language,
             photo: PhotoMode::default(),
             graphics_toast: None,
@@ -1493,6 +1499,19 @@ impl LevelView {
         self.photo.active && (self.photo.hide_hud || self.photo.pending_capture.is_some())
     }
 
+    /// Ensures the authentic 2003 Rayman 3 HUD sprite sheets are decoded & uploaded
+    /// whenever Classic HUD mode is active (reloading if original vs rework mode changes).
+    fn ensure_classic_hud_textures(&mut self, ctx: &egui::Context, original_mode: bool) {
+        let needs_load = match &self.classic_hud_textures {
+            Some(t) => t.original_mode != original_mode,
+            None => true,
+        };
+        if needs_load {
+            self.classic_hud_textures =
+                crate::hud_classic::ClassicHudTextures::load(ctx, &self.archives, &self.assets, original_mode);
+        }
+    }
+
     /// Draws the brief top-center badge after toggling Classic ↔ Remastered graphics (`F1`),
     /// animated in sync with the GPU cinematic era transition.
     fn draw_graphics_toast(&self, painter: &egui::Painter, screen: egui::Rect) {
@@ -1689,6 +1708,30 @@ impl LevelView {
             );
         }
 
+        // Global in-game Classic (2003) ↔ Remastered UI/HUD toggle (`F2`)
+        if self.rebinding_action.is_none() && ui.input(|i| i.key_pressed(Key::F2)) {
+            let next_classic = !settings.display.effective_classic_hud();
+            settings.display.hud_style = if next_classic {
+                crate::settings::HudStyle::Classic
+            } else {
+                crate::settings::HudStyle::Modern
+            };
+            self.set_quicksave_toast(
+                if next_classic {
+                    "Classic 2003 UI  ·  F2"
+                } else {
+                    "Remastered UI  ·  F2"
+                },
+                if next_classic {
+                    egui::Color32::from_rgb(248, 202, 118)
+                } else {
+                    egui::Color32::from_rgb(132, 228, 255)
+                },
+            );
+            settings_changed = true;
+            log::info!("{}: HUD style toggled via F2 to {}", self.name, if next_classic { "Classic (2003)" } else { "Remastered" });
+        }
+
         // Global in-game Experimental RT Global Illumination live A/B toggle (`F4`)
         if self.rebinding_action.is_none() && ui.input(|i| i.key_pressed(Key::F4)) {
             if settings.display.effective_modern() {
@@ -1772,9 +1815,9 @@ impl LevelView {
         keys.crouch |= crouch;
         keys.walk |= walk;
         keys.grimace |= grimace;
-        let f2_pressed = ui.input(|i| i.key_pressed(Key::F2));
+        let photo_key_pressed = self.rebinding_action.is_none() && ui.input(|i| i.key_pressed(Key::F6));
         let pad_photo = !self.paused && pad.select_pressed;
-        if matches!(self.state, State::Ready(_)) && (f2_pressed || pad_photo || std::mem::take(&mut self.photo.requested)) {
+        if matches!(self.state, State::Ready(_)) && (photo_key_pressed || pad_photo || std::mem::take(&mut self.photo.requested)) {
             self.toggle_photo_mode();
         }
         if self.photo.active {
@@ -1956,7 +1999,7 @@ impl LevelView {
         top.extend(lines.into_iter().map(|l| (painter.layout_no_wrap(l, body(14.0), LILAC), 2.0)));
         panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 8.0), top);
         let hint = if is_dev_playground {
-            "Drag to look · WASD move · E/Q up/down · [ / ] prev/next model · M updated models · F1 classic · T spin · F2 photo · Esc back"
+            "Drag to look · WASD move · E/Q up/down · [ / ] prev/next model · M updated models · F1 classic · F2 UI · T spin · F6 photo · Esc back"
         } else if self.using_gamepad {
             let ps = pad_kind == ControllerKind::PlayStation;
             if ps {
@@ -1965,7 +2008,7 @@ impl LevelView {
                 "Free Camera · L-Stick move · R-Stick look · RB/LB up/down · X fast · D-Pad ↑↓ speed · D-Pad ← play Rayman · D-Pad → graphics · View photo · Menu back"
             }
         } else {
-            "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · G gust · F1 graphics · F2 photo · P play Rayman · Esc back"
+            "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · G gust · F1 graphics · F2 UI · F6 photo · P play Rayman · Esc back"
         };
         let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
         let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
@@ -1985,13 +2028,25 @@ impl LevelView {
                 self.hud_textures.insert(ptr, handle);
             }
         }
+        let classic_hud_on = settings.display.effective_classic_hud();
+        if classic_hud_on {
+            self.ensure_classic_hud_textures(ui.ctx(), settings.display.classic_graphics);
+        }
         if let State::Ready(scene) = &self.state {
             if let Some(world) = scene.world() {
                 let hud = world.hud_snapshot();
+                if classic_hud_on {
+                    self.classic_hud_anim.step(&hud, (self.frame_ms / 1000.0).clamp(0.001, 0.05));
+                }
                 let toast = self.last_saved.map_or(0.0, |t| (1.0 - (t.elapsed().as_secs_f32() - 1.5).max(0.0) / 0.8).clamp(0.0, 1.0));
                 let aspect = screen.width() / screen.height().max(1.0);
                 let vp = self.camera.view_proj(aspect);
-                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, None, &self.hud_textures, Some(vp));
+                let classic_arg = if classic_hud_on {
+                    self.classic_hud_textures.as_ref().map(|t| (t, &self.classic_hud_anim))
+                } else {
+                    None
+                };
+                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, None, &self.hud_textures, Some(vp), classic_arg);
                 if !world.cinemascope && !scene.secret_finder_targets().is_empty() {
                     crate::hud::draw_secret_finder_guides(
                         &painter,
@@ -2003,7 +2058,7 @@ impl LevelView {
                     );
                 }
                 if !self.stat_popups.is_empty() {
-                    crate::hud::draw_stat_popups(&painter, screen, &self.stat_popups, &hud, false, world.cinemascope);
+                    crate::hud::draw_stat_popups(&painter, screen, &self.stat_popups, &hud, false, world.cinemascope, classic_hud_on);
                     ui.ctx().request_repaint();
                 }
             }
@@ -2669,8 +2724,21 @@ impl LevelView {
                 self.hud_textures.insert(ptr, handle);
             }
         }
+        let classic_hud_on = settings.display.effective_classic_hud();
+        if classic_hud_on {
+            crate::hud_classic::ClassicHudTextures::ensure(
+                &mut self.classic_hud_textures,
+                ui.ctx(),
+                &self.archives,
+                &self.assets,
+                settings.display.classic_graphics,
+            );
+        }
         if let Some(world) = scene.world() {
             let hud = world.hud_snapshot();
+            if classic_hud_on {
+                self.classic_hud_anim.step(&hud, (self.frame_ms / 1000.0).clamp(0.001, 0.05));
+            }
             let toast = self.last_saved.map_or(0.0, |t| (1.0 - (t.elapsed().as_secs_f32() - 1.5).max(0.0) / 0.8).clamp(0.0, 1.0));
             let skip_hint = if let Some(stage) = skippable_stage {
                 let prompt = match stage {
@@ -2714,7 +2782,12 @@ impl LevelView {
             };
             let aspect = screen.width() / screen.height().max(1.0);
             let vp = self.camera.view_proj(aspect);
-            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, now_fp.then_some(fp_zoom), &self.hud_textures, Some(vp));
+            let classic_arg = if classic_hud_on {
+                self.classic_hud_textures.as_ref().map(|t| (t, &self.classic_hud_anim))
+            } else {
+                None
+            };
+            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, now_fp.then_some(fp_zoom), &self.hud_textures, Some(vp), classic_arg);
             if !cinemascope && !scene.secret_finder_targets().is_empty() {
                 crate::hud::draw_secret_finder_guides(
                     &painter,
@@ -2726,7 +2799,7 @@ impl LevelView {
                 );
             }
             if !self.stat_popups.is_empty() {
-                crate::hud::draw_stat_popups(&painter, screen, &self.stat_popups, &hud, true, cinemascope);
+                crate::hud::draw_stat_popups(&painter, screen, &self.stat_popups, &hud, true, cinemascope, classic_hud_on);
                 ui.ctx().request_repaint();
             }
         }
@@ -2854,7 +2927,7 @@ impl LevelView {
             } else if now_fp {
                 "First-person look · Mouse look · Scroll zoom · MClick exit · F1 graphics · Esc pause"
             } else {
-                "WASD move · Alt sneak · Space jump · Click shoot · RMB strafe · C crouch · G grimace · MClick look · F1 graphics · F2 photo · F5/F9 quicksave · Esc pause"
+                "WASD move · Alt sneak · Space jump · Click shoot · RMB strafe · C crouch · G grimace · MClick look · F1 graphics · F2 UI · F6 photo · F5/F9 quicksave · Esc pause"
             };
             let hint = painter.layout_no_wrap(hint.to_owned(), body(13.0), LILAC.gamma_multiply(0.85));
             let at = screen.left_bottom() + egui::vec2(pad_margin + 10.0, -pad_margin - 6.0 - hint.size().y);
@@ -3503,7 +3576,7 @@ impl LevelView {
                                             }
                                         }
                                     }
-                                    PauseItem::PhotoMode => ("Photo Mode (F2)".to_owned(), MIST, DUSK, 15.0),
+                                    PauseItem::PhotoMode => ("Photo Mode (F6)".to_owned(), MIST, DUSK, 15.0),
                                     PauseItem::SkipCredits => ("Finish Credits".to_owned(), MIST, DUSK, 15.0),
                                     PauseItem::Restart => ("Restart Stage".to_owned(), MIST, DUSK, 15.0),
                                     PauseItem::FreeCam => ("Free Camera (P)".to_owned(), LILAC, NIGHT_DEEP, 15.0),
@@ -3946,6 +4019,27 @@ impl LevelView {
                                             );
                                         }
 
+                                        let f = nav.slot();
+                                        let hud_opts = [
+                                            ("Auto", crate::settings::HudStyle::Auto),
+                                            ("Modern", crate::settings::HudStyle::Modern),
+                                            ("Classic", crate::settings::HudStyle::Classic),
+                                        ];
+                                        if let Some(d) = f.cycle_delta() {
+                                            let vals = hud_opts.map(|(_, v)| v);
+                                            cycle_option(&mut settings.display.hud_style, &vals, d);
+                                        }
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            "HUD style",
+                                            "Classic 2003 or Remastered UI (toggle anytime with F2).",
+                                            f,
+                                            |ui| {
+                                                segmented(ui, &mut settings.display.hud_style, &hud_opts);
+                                            },
+                                        );
+
                                         let dlss_note = if dlss_available {
                                             "AI upscaling & DLAA anti-aliasing (Off = 4× MSAA)."
                                         } else {
@@ -4320,13 +4414,14 @@ impl LevelView {
                                         }
                                         ui.add_space(6.0);
                                         let ps = detected_kind == ControllerKind::PlayStation;
-                                        let binds: [(&str, &str, &str); 7] = if ps {
+                                        let binds: [(&str, &str, &str); 8] = if ps {
                                             [
                                                 ("Skip Cutscene", "Cross", "Enter / Tab"),
                                                 ("Camera Distance", "D-Pad ↑ / ↓", "Scroll Wheel"),
                                                 ("Free Camera", "D-Pad ←", "P"),
                                                 ("Classic / Remastered", "D-Pad →", "F1"),
-                                                ("Photo Mode", "Create / Select", "F2"),
+                                                ("Classic / Modern UI", "—", "F2"),
+                                                ("Photo Mode", "Create / Select", "F6"),
                                                 ("Pause Menu", "Options / Start", "Esc"),
                                                 ("Camera Recenter", "R3", "Auto-drift"),
                                             ]
@@ -4336,7 +4431,8 @@ impl LevelView {
                                                 ("Camera Distance", "D-Pad ↑ / ↓", "Scroll Wheel"),
                                                 ("Free Camera", "D-Pad ←", "P"),
                                                 ("Classic / Remastered", "D-Pad →", "F1"),
-                                                ("Photo Mode", "View / Select", "F2"),
+                                                ("Classic / Modern UI", "—", "F2"),
+                                                ("Photo Mode", "View / Select", "F6"),
                                                 ("Pause Menu", "Menu / Start", "Esc"),
                                                 ("Camera Recenter", "R3", "Auto-drift"),
                                             ]
@@ -4859,7 +4955,7 @@ impl LevelView {
                     if ui.button("Hide UI (H)").clicked() {
                         self.photo.hide_hud = true;
                     }
-                    if ui.button("Exit (F2)").clicked() {
+                    if ui.button("Exit (F6)").clicked() {
                         exit_now = true;
                     }
                 });
@@ -4880,7 +4976,7 @@ impl LevelView {
         self.draw_graphics_toast(&painter, screen);
         self.draw_quicksave_toast(&painter, screen);
         let hint = painter.layout_no_wrap(
-            "Photo Mode · Drag look · WASD/E/Q move · Space freeze · F1 graphics · H hide UI · F12 save PNG · F2/Esc exit".to_owned(),
+            "Photo Mode · Drag look · WASD/E/Q move · Space freeze · F1 graphics · H hide UI · F12 save PNG · F6/Esc exit".to_owned(),
             body(13.0),
             LILAC.gamma_multiply(0.9),
         );
