@@ -4940,6 +4940,83 @@ fn menu_20_real_powerup_both_chimney_switches_preserve_tilt_and_open_secret() {
 }
 
 #[test]
+fn menu_20_quicksave_repairs_flattened_mural_switchballs_and_opens_secret() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "menu_20").expect("load menu_20");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut w = World::new(&level, ai.clone(), &chars);
+
+    let spo4_y0 = w.spos[4].world.y_axis.truncate().normalize();
+    let spo5_y0 = w.spos[5].world.y_axis.truncate().normalize();
+    for t in 0..240 {
+        w.step(1.0 / 60.0);
+        if t > 30 && !w.cinemascope && w.cine.active_names().is_empty() {
+            break;
+        }
+    }
+    w.end_cine("");
+    w.cinemascope = false;
+
+    // Simulate a pre-`v1.9.0` quicksave where `FRG_Switch_Mural_02` was already hit
+    // (`b32=true`), `FRG_Switch_Mural_01` is still unhit (`b32=false`), and BOTH
+    // switchballs (`SPO[6]` & `SPO[7]`) were flattened horizontally (`y.z ~ 0`).
+    let sw1 = w.find("FRG_Switch_Mural_01").expect("FRG_Switch_Mural_01");
+    let sw2 = w.find("FRG_Switch_Mural_02").expect("FRG_Switch_Mural_02");
+    w.actors[sw2].custom_bits |= 1u64 << 32;
+    w.spos[6].world = glam::Mat4::from_cols(
+        glam::Vec4::new(-0.58, 0.81, 0.0, 0.0),
+        glam::Vec4::new(-0.81, -0.58, -0.05, 0.0),
+        glam::Vec4::new(0.0, 0.0, 1.0, 0.0),
+        w.spos[6].world.w_axis,
+    );
+    w.spos[7].world = glam::Mat4::from_cols(
+        glam::Vec4::new(0.30, -0.95, 0.0, 0.0),
+        glam::Vec4::new(-0.95, -0.30, 0.0, 0.0),
+        glam::Vec4::new(0.0, 0.0, 1.0, 0.0),
+        w.spos[7].world.w_axis,
+    );
+
+    let qs_bytes = w.capture_quicksave_bytes();
+    let mut w2 = World::new(&level, ai, &chars);
+    w2.restore_quicksave_bytes(&qs_bytes).expect("restore quicksave");
+
+    let spo6_y = w2.spos[6].world.y_axis.truncate().normalize();
+    let spo7_y = w2.spos[7].world.y_axis.truncate().normalize();
+    assert!(
+        spo6_y.dot(-spo5_y0) > 0.99,
+        "restored already-flipped SPO[6] must face emerald-green down shaft (-spo5_y0), got {spo6_y:?} vs {:?}",
+        -spo5_y0
+    );
+    assert!(
+        spo7_y.dot(spo4_y0) > 0.99,
+        "restored unhit SPO[7] must face red down shaft (+spo4_y0), got {spo7_y:?} vs {spo4_y0:?}"
+    );
+
+    // Triggering the remaining left chimney switch (`FRG_Switch_Mural_01`) opens the secret door!
+    w2.actors[sw1].collider = Some(r3_sim::Collider {
+        hit: true,
+        priority: 250,
+        kind: 0,
+        reals: [32.0, 255.0, 0.0, 0.0],
+        vectors: [glam::Vec3::ZERO; 4],
+        actors: [w2.main_actor, None, None, None],
+    });
+    let et = w2.find("FRG_GenEt_Secret_Door").expect("FRG_GenEt_Secret_Door");
+    let grat = w2.find("FRG_GenGratPonctuel_Secret").expect("FRG_GenGratPonctuel_Secret");
+    for _ in 0..420 {
+        w2.step(1.0 / 60.0);
+        if (w2.actors[grat].custom_bits & (1u64 << 32)) != 0 {
+            break;
+        }
+    }
+    assert_ne!(w2.actors[sw1].custom_bits & (1u64 << 32), 0, "left chimney switch must flip");
+    assert_ne!(w2.actors[et].custom_bits & (1u64 << 32), 0, "FRG_GenEt_Secret_Door must activate");
+    assert!(w2.spos[0].world.w_axis.z > -91.0, "secret door must rise open");
+    assert!(w2.is_secret_found_this_run("menu_20_secret"), "menu_20_secret must be recorded");
+}
+
+#[test]
 fn menu_30_staircase_red_gems_stay_awake_and_collectible() {
     let Some(dir) = data() else { return };
     let level = Level::load(&dir, "menu_30").expect("load menu_30");

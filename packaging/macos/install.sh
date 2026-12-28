@@ -282,7 +282,20 @@ fi
 if [[ "$CREATE_APP" -eq 1 ]]; then
     BIN_DIR="$HOME/.local/bin"
     APP_BUNDLE="$HOME/Applications/Remaster Havoc.app"
-    mkdir -p "$BIN_DIR" "$APP_BUNDLE/Contents/MacOS"
+    mkdir -p "$BIN_DIR" "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+
+    ICON_ICNS=""
+    if [[ -f "$SCRIPT_DIR/icon.icns" ]]; then
+        ICON_ICNS="$SCRIPT_DIR/icon.icns"
+    elif [[ -n "$REPO_ROOT" && -f "$REPO_ROOT/crates/remaster-havoc/assets/icon.icns" ]]; then
+        ICON_ICNS="$REPO_ROOT/crates/remaster-havoc/assets/icon.icns"
+    fi
+    ICON_PLIST=""
+    if [[ -n "$ICON_ICNS" ]]; then
+        install -m 0644 "$ICON_ICNS" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+        ICON_PLIST="    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>"
+    fi
 
     LAUNCHER="$BIN_DIR/remaster-havoc"
     cat > "$LAUNCHER" <<EOF
@@ -303,6 +316,7 @@ EOF
     <string>Rayman 3: Remaster Havoc</string>
     <key>CFBundleExecutable</key>
     <string>remaster-havoc-launcher</string>
+${ICON_PLIST}
     <key>CFBundleIdentifier</key>
     <string>org.remasterhavoc.app</string>
     <key>CFBundleInfoDictionaryVersion</key>

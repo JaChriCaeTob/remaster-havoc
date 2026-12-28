@@ -129,6 +129,7 @@ struct PhotoMode {
     frozen_time: f32,
     pending_capture: Option<PathBuf>,
     saved_toast: Option<(String, Instant)>,
+    shutter_flash: Option<Instant>,
     /// CLI option `--photo-mode`: open directly into Photo Mode once the level is ready.
     requested: bool,
 }
@@ -150,6 +151,7 @@ impl Default for PhotoMode {
             frozen_time: 0.0,
             pending_capture: None,
             saved_toast: None,
+            shutter_flash: None,
             requested: false,
         }
     }
@@ -285,6 +287,8 @@ pub struct LevelView {
     classic_hud_textures: Option<crate::hud_classic::ClassicHudTextures>,
     /// Rolling odometer & pulse animation state for the classic 2003 HUD.
     classic_hud_anim: crate::hud_classic::ClassicHudAnim,
+    /// Cached embedded Remaster Havoc graphic logo for the in-game Pause Menu.
+    brand_logo: Option<egui::TextureHandle>,
     /// Active text & voice language.
     language: Language,
     /// Interactive Photo Mode (`F2`).
@@ -421,6 +425,7 @@ impl LevelView {
             hud_textures: HashMap::new(),
             classic_hud_textures: None,
             classic_hud_anim: crate::hud_classic::ClassicHudAnim::default(),
+            brand_logo: None,
             language,
             photo: PhotoMode::default(),
             graphics_toast: None,
@@ -733,6 +738,26 @@ impl LevelView {
         self.photo.dof_enabled = true;
     }
 
+    /// Whether Photo Mode's HUD overlay is currently hidden (`H`).
+    pub fn is_photo_hud_hidden(&self) -> bool {
+        self.photo.active && self.photo.hide_hud
+    }
+
+    /// Whether the level is ready to snap a clean UI-free PNG screenshot
+    /// (`F12` / `PrintScreen` anywhere in Play Mode, Free Camera, or Photo Mode).
+    pub fn is_ready_for_screenshot(&self) -> bool {
+        matches!(self.state, State::Ready(_)) && self.rebinding_action.is_none() && self.active_video.is_none()
+    }
+
+    /// Queues a clean UI-free PNG screenshot from a direct OS/winit key event
+    /// (`F12`, `PrintScreen`, or `Enter` in hidden-UI Photo Mode) so Wayland/focus
+    /// quirks can never swallow screenshot triggers.
+    pub fn request_screenshot_from_key(&mut self) {
+        if self.is_ready_for_screenshot() {
+            self.queue_photo_capture();
+        }
+    }
+
     /// Takes any pending Photo Mode PNG capture path requested this frame.
     pub fn take_photo_capture(&mut self) -> Option<PathBuf> {
         self.photo.pending_capture.take()
@@ -740,7 +765,9 @@ impl LevelView {
 
     /// Records the saved screenshot toast after `capture::save_png` finishes.
     pub fn note_photo_saved(&mut self, msg: String) {
-        self.photo.saved_toast = Some((msg, Instant::now()));
+        let now = Instant::now();
+        self.photo.saved_toast = Some((msg, now));
+        self.photo.shutter_flash = Some(now);
     }
 
     /// Starts playing Rayman once the level is shown (developer option);
@@ -924,6 +951,11 @@ impl LevelView {
     }
 
     fn queue_photo_capture(&mut self) {
+        // Deduplicate multiple triggers on the same frame (e.g. winit `KeyCode::F12`
+        // + egui `Key::F12`).
+        if self.photo.pending_capture.is_some() {
+            return;
+        }
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -931,7 +963,17 @@ impl LevelView {
             .or_else(|| dirs::picture_dir().map(|p| p.join("Remaster Havoc")))
             .or_else(|| dirs::data_local_dir().map(|p| p.join("remaster-havoc").join("screenshots")))
             .unwrap_or_else(|| PathBuf::from("screenshots"));
-        let path = dir.join(format!("remaster_{}_{ts}.png", self.name.to_ascii_lowercase()));
+        let stem = format!("remaster_{}_{ts}", self.name.to_ascii_lowercase());
+        let mut path = dir.join(format!("{stem}.png"));
+        if path.exists() {
+            for n in 2..=99 {
+                let candidate = dir.join(format!("{stem}_{n}.png"));
+                if !candidate.exists() {
+                    path = candidate;
+                    break;
+                }
+            }
+        }
         self.photo.pending_capture = Some(path);
     }
 
@@ -1494,9 +1536,38 @@ impl LevelView {
         scene.update_cloth(queue, 0.0, self.shown.elapsed().as_secs_f32(), &wind, self.camera.position);
     }
 
-    /// True when Photo Mode is hiding overlays or taking a clean PNG screenshot.
+    /// True when Photo Mode is hiding overlays or any UI-free PNG screenshot is pending.
     pub fn hide_global_hud(&self) -> bool {
-        self.photo.active && (self.photo.hide_hud || self.photo.pending_capture.is_some())
+        self.photo.pending_capture.is_some() || (self.photo.active && self.photo.hide_hud)
+    }
+
+    /// Draws the subtle shutter flash & `"Saved ..."` toast on frames *after* a
+    /// clean UI-free PNG screenshot finishes (never baked into the saved PNG).
+    fn draw_screenshot_feedback(&self, painter: &egui::Painter, screen: egui::Rect, draw_toast: bool) {
+        if self.photo.pending_capture.is_some() {
+            return;
+        }
+        if let Some(at) = self.photo.shutter_flash {
+            let age = at.elapsed().as_secs_f32();
+            if age < 0.20 {
+                let alpha = (1.0 - age / 0.20).powi(2) * 0.34;
+                painter.rect_filled(screen, 0.0, egui::Color32::WHITE.gamma_multiply(alpha));
+            }
+        }
+        if draw_toast {
+            if let Some((msg, at)) = &self.photo.saved_toast {
+                let age = at.elapsed().as_secs_f32();
+                if age < 3.2 {
+                    let fade = (1.0 - ((age - 2.3).max(0.0) / 0.9)).clamp(0.0, 1.0);
+                    let g = painter.layout_no_wrap(msg.clone(), body(13.0), EMERALD.gamma_multiply(fade));
+                    let at_pos = egui::pos2(screen.center().x - g.size().x * 0.5, screen.bottom() - 18.0 - g.size().y - 8.0);
+                    let bg = egui::Rect::from_min_size(at_pos, g.size()).expand2(egui::vec2(12.0, 6.0));
+                    painter.rect_filled(bg, 8.0, NIGHT.gamma_multiply(0.76 * fade));
+                    painter.rect_stroke(bg, 8.0, egui::Stroke::new(1.0, EMERALD.gamma_multiply(0.55 * fade)), egui::StrokeKind::Inside);
+                    painter.galley(at_pos, g, EMERALD.gamma_multiply(fade));
+                }
+            }
+        }
     }
 
     /// Ensures the authentic 2003 Rayman 3 HUD sprite sheets are decoded & uploaded
@@ -1732,6 +1803,12 @@ impl LevelView {
             log::info!("{}: HUD style toggled via F2 to {}", self.name, if next_classic { "Classic (2003)" } else { "Remastered" });
         }
 
+        // Global in-game clean UI-free PNG screenshot (`F12`) works in Play Mode,
+        // Free Camera, and Photo Mode (`main.rs` captures before `egui` renders).
+        if self.is_ready_for_screenshot() && ui.input(|i| i.key_pressed(Key::F12)) {
+            self.queue_photo_capture();
+        }
+
         // Global in-game Experimental RT Global Illumination live A/B toggle (`F4`)
         if self.rebinding_action.is_none() && ui.input(|i| i.key_pressed(Key::F4)) {
             if settings.display.effective_modern() {
@@ -1840,6 +1917,11 @@ impl LevelView {
         }
         if self.play.is_some() {
             let (play_action, play_settings_changed) = self.play_frame(ui, dt, keys, settings, dlss_available, pad, controller_name);
+            let fg = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("screenshot_feedback"),
+            ));
+            self.draw_screenshot_feedback(&fg, screen, true);
             return (play_action, settings_changed || play_settings_changed);
         }
         let (mut input, fast, wheel, esc, splash_key, gust_key) = ui.input(|i| {
@@ -2020,6 +2102,7 @@ impl LevelView {
         }
         self.draw_graphics_toast(&painter, screen);
         self.draw_quicksave_toast(&painter, screen);
+        self.draw_screenshot_feedback(&painter, screen, true);
         if !self.pending_hud_images.is_empty() {
             let ctx = ui.ctx();
             for (ptr, img) in self.pending_hud_images.drain() {
@@ -3487,6 +3570,11 @@ impl LevelView {
             .filter(|(_, at)| at.elapsed().as_secs_f32() < 3.5)
             .map(|(note, _)| note.clone());
 
+        if self.brand_logo.is_none() {
+            self.brand_logo = crate::ui::load_brand_logo(ui.ctx());
+        }
+        let pause_logo = self.brand_logo.clone();
+
         egui::Area::new(egui::Id::unique("pause_menu_card"))
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .order(egui::Order::Foreground)
@@ -3495,11 +3583,22 @@ impl LevelView {
                     .fill(NIGHT.gamma_multiply(0.95))
                     .stroke(egui::Stroke::new(1.5, DUSK))
                     .corner_radius(14.0)
-                    .inner_margin(egui::Margin::symmetric(26, 22))
+                    .inner_margin(egui::Margin::symmetric(26, 20))
                     .show(ui, |ui| {
                         ui.set_width(card_inner_w);
                         ui.vertical_centered(|ui| {
-                            ui.label(egui::RichText::new("Paused").font(display(40.0)).color(MIST));
+                            if let Some(logo) = &pause_logo {
+                                let sz = logo.resolution_vec2();
+                                let aspect = (sz.x / sz.y.max(1.0)).max(0.5);
+                                let lh = 88.0f32;
+                                let lw = (lh * aspect).min(card_inner_w * 0.65);
+                                let lh = lw / aspect;
+                                ui.add(egui::Image::new((logo.id(), egui::vec2(lw, lh))));
+                                ui.add_space(4.0);
+                                ui.label(egui::RichText::new("PAUSED").font(semibold(13.5)).color(LILAC));
+                            } else {
+                                ui.label(egui::RichText::new("Paused").font(display(40.0)).color(MIST));
+                            }
                             ui.add_space(4.0);
                             ui.label(egui::RichText::new(&stage_label).font(semibold(16.0)).color(ACCENT));
                             let meta = match self.session {
@@ -4840,6 +4939,7 @@ impl LevelView {
         cam_sens: f32,
     ) -> (Option<ViewAction>, bool) {
         let mut display_changed = false;
+        let egui_wants_kb = ui.ctx().egui_wants_keyboard_input();
         let (mut input, fast, wheel, esc, hide_key, freeze_key, shot_key) = ui.input(|i| {
             let axis = |pos: &[Key], neg: &[Key]| {
                 let down = |ks: &[Key]| ks.iter().any(|k| i.key_down(*k));
@@ -4850,6 +4950,7 @@ impl LevelView {
                 axis(&[Key::W, Key::ArrowUp], &[Key::S, Key::ArrowDown]),
                 axis(&[Key::E], &[Key::Q]),
             );
+            let enter_snap = (self.photo.hide_hud || !egui_wants_kb) && i.key_pressed(Key::Enter);
             (
                 input,
                 i.modifiers.shift,
@@ -4857,7 +4958,7 @@ impl LevelView {
                 i.key_pressed(Key::Escape),
                 i.key_pressed(Key::H),
                 i.key_pressed(Key::Space),
-                i.key_pressed(Key::F12),
+                i.key_pressed(Key::F12) || enter_snap,
             )
         });
         if esc || pad.east_pressed || pad.start_pressed {
@@ -4900,13 +5001,21 @@ impl LevelView {
             self.camera.speed = (self.camera.speed * (1.0 + wheel * 0.002)).clamp(1.0, 200.0);
         }
 
-        // Keep the capture frame 100% UI-free when saving a Photo Mode PNG.
+        let screen = ui.max_rect();
+        let pad_px = 18.0;
+        let painter = ui.painter().clone();
+
+        // Always draw subtle non-captured shutter flash & saved-screenshot confirmation
+        // even when `hide_hud` is active (`main.rs` captures the pure 3D scene BEFORE
+        // `egui` renders, so neither the flash nor toast can ever appear in a PNG!).
+        let show_toast_here = self.photo.hide_hud;
+        self.draw_screenshot_feedback(&painter, screen, show_toast_here);
+
+        // Keep the hidden-HUD state clean (no Photo Mode panel or hint bar).
         if self.photo.hide_hud || self.photo.pending_capture.is_some() {
             return (None, display_changed);
         }
 
-        let screen = ui.max_rect();
-        let pad = 18.0;
         let ctx = ui.ctx().clone();
         let mut capture_now = false;
         let mut exit_now = false;
@@ -4915,7 +5024,7 @@ impl LevelView {
             .corner_radius(10.0)
             .inner_margin(12.0);
         egui::Window::new("Photo Mode")
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-pad, pad))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-pad_px, pad_px))
             .resizable(false)
             .collapsible(false)
             .default_width(275.0)
@@ -4972,15 +5081,23 @@ impl LevelView {
             self.toggle_photo_mode();
         }
 
-        let painter = ui.painter().clone();
         self.draw_graphics_toast(&painter, screen);
         self.draw_quicksave_toast(&painter, screen);
+        let hint_text = if self.using_gamepad {
+            if pad.kind == ControllerKind::PlayStation {
+                "Photo Mode · L-Stick move · R-Stick look · Cross freeze · Square hide UI · Triangle save PNG · Circle exit"
+            } else {
+                "Photo Mode · L-Stick move · R-Stick look · A freeze · X hide UI · Y save PNG · B exit"
+            }
+        } else {
+            "Photo Mode · Drag look · WASD/E/Q move · Space freeze · F1 graphics · H hide UI · F12/Enter save PNG · F6/Esc exit"
+        };
         let hint = painter.layout_no_wrap(
-            "Photo Mode · Drag look · WASD/E/Q move · Space freeze · F1 graphics · H hide UI · F12 save PNG · F6/Esc exit".to_owned(),
+            hint_text.to_owned(),
             body(13.0),
             LILAC.gamma_multiply(0.9),
         );
-        let at = screen.left_bottom() + egui::vec2(pad + 10.0, -pad - 6.0 - hint.size().y);
+        let at = screen.left_bottom() + egui::vec2(pad_px + 10.0, -pad_px - 6.0 - hint.size().y);
         let rect = egui::Rect::from_min_size(at, hint.size()).expand2(egui::vec2(10.0, 5.0));
         painter.rect_filled(rect, 8.0, NIGHT.gamma_multiply(0.65));
         painter.galley(at, hint, MIST);

@@ -1221,6 +1221,43 @@ impl World {
             self.spos[i].flags = flags;
             self.spos[i].version = self.spos[i].version.wrapping_add(1);
         }
+        // Repair tilted ceiling mural switchballs (`MAT_Gen_Switch_Mural`, e.g. `menu_20`
+        // `SPO[6]`/`SPO[7]`) saved by pre-`v1.9.0` builds where `ChangeSPOSighting`
+        // flattened pitched SPOs horizontally: restore their true tilted alignment to
+        // match `+frame` (unhit/red) or `-frame` (hit/emerald-green).
+        for a in &self.actors {
+            if !a.active
+                || a.template
+                || !a.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("MAT_Gen_Switch_Mural"))
+            {
+                continue;
+            }
+            let Some(mind) = a.mind.as_ref() else { continue };
+            let (Some(frame_ptr), Some(ball_ptr)) = (
+                mind.vars.first().and_then(|v| v.ptr()),
+                mind.vars.get(1).and_then(|v| v.ptr()),
+            ) else {
+                continue;
+            };
+            let (Some(fi), Some(bi)) = (
+                self.spos.iter().position(|s| s.at == frame_ptr),
+                self.spos.iter().position(|s| s.at == ball_ptr),
+            ) else {
+                continue;
+            };
+            let fm = self.spos[fi].world;
+            let bm = self.spos[bi].world;
+            if fm.y_axis.z.abs() > 0.35 && bm.y_axis.z.abs() < 0.25 {
+                let flipped = (a.custom_bits & (1u64 << 32)) != 0;
+                let fixed = if flipped {
+                    Mat4::from_cols(fm.x_axis, -fm.y_axis, -fm.z_axis, bm.w_axis)
+                } else {
+                    Mat4::from_cols(fm.x_axis, fm.y_axis, fm.z_axis, bm.w_axis)
+                };
+                self.spos[bi].world = fixed;
+                self.spos[bi].version = self.spos[bi].version.wrapping_add(1);
+            }
+        }
         self.collision.follow(&self.spos);
         self.collision.follow_actors(&self.actors);
 

@@ -105,6 +105,9 @@ install -m 0644 "$REPO_ROOT/THIRD_PARTY_LICENSES.txt" "$STAGE_DIR/THIRD_PARTY_LI
 if [[ -f "$REPO_ROOT/crates/remaster-havoc/assets/icon.png" ]]; then
     install -m 0644 "$REPO_ROOT/crates/remaster-havoc/assets/icon.png" "$STAGE_DIR/icon.png"
 fi
+if [[ "$OS_TAG" == "macos" && -f "$REPO_ROOT/crates/remaster-havoc/assets/icon.icns" ]]; then
+    install -m 0644 "$REPO_ROOT/crates/remaster-havoc/assets/icon.icns" "$STAGE_DIR/icon.icns"
+fi
 
 if [[ -n "$REWORK_SRC" ]]; then
     if [[ ! -d "$REWORK_SRC" ]]; then

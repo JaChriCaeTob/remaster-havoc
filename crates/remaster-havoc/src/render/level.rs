@@ -2672,8 +2672,8 @@ impl LevelSceneData {
         if super::rain::rain_preset_for_level(&out.level_name).active() {
             out.sky_height_map = super::rain::SkyHeightMap::build(&out);
         }
-        super::static_geo::refine_static_geometry(&mut out);
         out.darken_peeking_eye_hollows();
+        super::static_geo::refine_static_geometry(&mut out);
         out.pin_deform_boundaries();
         out
     }
@@ -4969,48 +4969,44 @@ impl LevelSceneData {
                     let to_hollow = (c + n * 0.20 - tc).normalize_or_zero();
                     let faces_hollow = tri_n.dot(to_hollow);
 
-                    // Case A: Deep recessed inner hollow back-wall strictly behind the eye plane
-                    // (e.g. hollow log interior at `intro_15` `(-36.4, 30.1, 4.1)`), facing directly
-                    // into the bore and NOT protruding onto outer cave walls.
-                    let is_deep_inner_back = max_a <= -0.18
-                        && min_a >= -6.4
-                        && tc_rad <= r * 1.40
-                        && min_rad <= r * 0.92
-                        && faces_hollow > 0.14;
+                    // Case A: Deep recessed inner hollow back-wall cone strictly behind the eye
+                    // plane (e.g. hollow log interior at `intro_15` `(-30.5, 26.0, 4.6)` and cave
+                    // alcoves at `(130.8, 76.8, 22.0)`). All vertices of this closed back-wall
+                    // cone sit strictly inside the hollow (`min_rad <= 0.80 * r`, `faces_hollow >= 0.82`),
+                    // cleanly disjoint from outer cave walls (`min_rad >= 1.28 * r`).
+                    let is_deep_inner_back = max_a <= 0.12
+                        && min_a >= -5.2
+                        && min_rad <= r * 0.80
+                        && max_rad <= r * 2.55
+                        && faces_hollow >= 0.82
+                        && facing_out >= 0.40;
                     if is_deep_inner_back {
+                        v_black = [1.0, 1.0, 1.0];
+                        continue;
+                    }
+
+                    // Case B: Cylindrical inner-bore sleeve walls right inside the hole opening
+                    // (`|facing_out| <= 0.36`, facing strongly inward `faces_hollow >= 0.45`,
+                    // compact radius `max_rad <= 2.15 * r`). Strictly disjoint from outer bark
+                    // lips (`facing_out ~ 1.0, faces_hollow < 0`), outer tree bark (`faces_hollow < 0`),
+                    // and outer cave walls (`facing_out >= 0.70` or `max_rad >= 2.5 * r`).
+                    let is_inner_sleeve = facing_out.abs() <= 0.36
+                        && faces_hollow >= 0.45
+                        && max_rad <= r * 2.15
+                        && min_a >= -2.5
+                        && min_a <= 0.30
+                        && max_a <= 0.95;
+                    if is_inner_sleeve {
+                        // Smooth natural shadow falloff from 100% pitch black deep inside the bore
+                        // (`alongs <= 0.15`) to 0% right at the opening rim (`max_a`) so the hollow
+                        // plunges organically into pitch darkness with zero hard seam line at the lip!
+                        let rim_span = (max_a - 0.12).max(0.25);
                         for k in 0..3 {
-                            let rad_w = 1.0 - ((rads[k] - r * 1.05) / (r * 0.65).max(0.35)).clamp(0.0, 1.0);
-                            let s_r = rad_w * rad_w * (3.0 - 2.0 * rad_w);
-                            v_black[k] = v_black[k].max(s_r);
+                            let front_w = 1.0 - ((alongs[k] - 0.12) / rim_span).clamp(0.0, 1.0);
+                            let s_f = front_w * front_w * (3.0 - 2.0 * front_w);
+                            v_black[k] = v_black[k].max(s_f);
                         }
                         continue;
-                    }
-
-                    // Case B: Tight inner throat right around the circular eye bore; strictly rejects
-                    // large outer cave/wall triangles that flare outside the hole rim.
-                    if min_rad > r * 0.96 || max_rad > r * 1.95 {
-                        continue;
-                    }
-                    if min_a > 0.22 && facing_out > 0.25 {
-                        continue;
-                    }
-                    if faces_hollow < -0.05 && facing_out < 0.15 {
-                        continue;
-                    }
-                    if max_a < -3.4 || min_a > 0.55 {
-                        continue;
-                    }
-
-                    // Smooth per-vertex darkening strictly confined inside the recessed eye cavity
-                    // bore (`rads[k] <= r * 1.18`) and behind/at the eye plane (`alongs[k] <= 0.18`).
-                    for k in 0..3 {
-                        let rad_w = 1.0 - ((rads[k] - r * 0.72) / (r * 0.46).max(0.28)).clamp(0.0, 1.0);
-                        let front_w = 1.0 - ((alongs[k] - 0.02) / 0.24).clamp(0.0, 1.0);
-                        let back_w = ((alongs[k] + 3.4) / 1.1).clamp(0.0, 1.0);
-                        let s_r = rad_w * rad_w * (3.0 - 2.0 * rad_w);
-                        let s_f = front_w * front_w * (3.0 - 2.0 * front_w);
-                        let s_b = back_w * back_w * (3.0 - 2.0 * back_w);
-                        v_black[k] = v_black[k].max(s_r * s_f * s_b);
                     }
                 }
                 for k in 0..3 {
@@ -5622,7 +5618,14 @@ impl LevelSceneData {
             return slot;
         }
         let resolved = resolve(&path);
-        let data = resolved.images.and_then(TextureData::from_images);
+        let is_peeking_eye = is_peeking_eye_tex(&path);
+        let images = resolved.images.map(|mut imgs| {
+            if is_peeking_eye {
+                key_peeking_eye_alpha(&mut imgs);
+            }
+            imgs
+        });
+        let data = images.and_then(TextureData::from_images);
         let slot = match data {
             Some(data) => {
                 let is_cagjuice = path == "sfx/cagjuice.gf";
@@ -5630,7 +5633,7 @@ impl LevelSceneData {
                     path: path.clone(),
                     source: resolved.source,
                     data,
-                    transparent: is_cagjuice || info.flags & (1 << 3) != 0,
+                    transparent: is_cagjuice || is_peeking_eye || info.flags & (1 << 3) != 0,
                     // Bit 5 (`0x20`): light sprite. Bit 19 (`0x80000`): CPA `*_reflect2`
                     // black-background reflection glow cards (`lan_reflect2.gf`,
                     // `mar_moon_reflect2.gf`, etc.) that blend additively so their pure
@@ -10817,8 +10820,116 @@ pub(crate) fn is_arcane_dissolve_tex(path: &str) -> bool {
         || path == "sfx/pafgradiant.tga"
 }
 
+/// Peeking-eye wall/log cards (`wood/wood_oeil_01.gf`, `wood/wood_oeil_02.gf`)
+/// are authored as opaque 64×64 RGB888 quads with pure-black outer margins.
+pub(crate) fn is_peeking_eye_tex(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("wood_oeil")
+}
+
+/// Converts the border-connected solid-black rectangular margin of peeking-eye
+/// cards (`wood/wood_oeil_01.gf`, `wood/wood_oeil_02.gf`) into smooth alpha
+/// transparency while keeping the eyeball, eyelids, and interior dark pupil
+/// 100% opaque so rectangular card borders can never appear against lit wood.
+fn key_peeking_eye_alpha(images: &mut [Image]) {
+    use std::collections::VecDeque;
+    for img in images.iter_mut() {
+        let w = img.width as usize;
+        let h = img.height as usize;
+        if w < 4 || h < 4 || img.rgba.len() != w * h * 4 {
+            continue;
+        }
+        let n = w * h;
+        let mut exterior = vec![false; n];
+        let mut q = VecDeque::new();
+        let is_bg = |idx: usize, rgba: &[u8]| {
+            let p = idx * 4;
+            rgba[p].max(rgba[p + 1]).max(rgba[p + 2]) <= 12
+        };
+        for x in 0..w {
+            for y in [0, h - 1] {
+                let idx = y * w + x;
+                if !exterior[idx] && is_bg(idx, &img.rgba) {
+                    exterior[idx] = true;
+                    q.push_back(idx);
+                }
+            }
+        }
+        for y in 1..h - 1 {
+            for x in [0, w - 1] {
+                let idx = y * w + x;
+                if !exterior[idx] && is_bg(idx, &img.rgba) {
+                    exterior[idx] = true;
+                    q.push_back(idx);
+                }
+            }
+        }
+        if q.is_empty() {
+            continue;
+        }
+        while let Some(idx) = q.pop_front() {
+            let x = idx % w;
+            let y = idx / w;
+            let neighbors = [
+                (x > 0).then(|| idx - 1),
+                (x + 1 < w).then(|| idx + 1),
+                (y > 0).then(|| idx - w),
+                (y + 1 < h).then(|| idx + w),
+            ];
+            for nb in neighbors.into_iter().flatten() {
+                if !exterior[nb] && is_bg(nb, &img.rgba) {
+                    exterior[nb] = true;
+                    q.push_back(nb);
+                }
+            }
+        }
+        // Multi-source BFS inward from the exterior mask to feather a 2px soft
+        // anti-aliased transition across the outer eyelid silhouette.
+        let mut dist = vec![u8::MAX; n];
+        for (i, &is_ext) in exterior.iter().enumerate() {
+            if is_ext {
+                dist[i] = 0;
+                q.push_back(i);
+            }
+        }
+        while let Some(idx) = q.pop_front() {
+            let d = dist[idx];
+            if d >= 3 {
+                continue;
+            }
+            let x = idx % w;
+            let y = idx / w;
+            let neighbors = [
+                (x > 0).then(|| idx - 1),
+                (x + 1 < w).then(|| idx + 1),
+                (y > 0).then(|| idx - w),
+                (y + 1 < h).then(|| idx + w),
+            ];
+            for nb in neighbors.into_iter().flatten() {
+                if dist[nb] == u8::MAX {
+                    dist[nb] = d + 1;
+                    q.push_back(nb);
+                }
+            }
+        }
+        for i in 0..n {
+            let p = i * 4;
+            let peak = img.rgba[p].max(img.rgba[p + 1]).max(img.rgba[p + 2]) as f32;
+            let a = match dist[i] {
+                0 => 0.0,
+                1 => (peak / 28.0).clamp(0.20, 1.0),
+                2 => (peak / 20.0).clamp(0.62, 1.0),
+                _ => 1.0,
+            };
+            img.rgba[p + 3] = (a * 255.0).round() as u8;
+        }
+    }
+}
+
 pub(crate) fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
     if modern && (m.cobweb().is_some() || m.insect_wing().is_some()) {
+        return Blend::Alpha;
+    }
+    if is_peeking_eye_tex(&textures[m.layers[0].texture].path) && textures[m.layers[0].texture].transparent {
         return Blend::Alpha;
     }
     if modern && is_arcane_dissolve_tex(&textures[m.layers[0].texture].path) {
@@ -15525,6 +15636,171 @@ mod tests {
             "remaining target must be FRG_Switch_Mural_01, got {:?}",
             scene.secret_finder_targets()[0]
         );
+    }
+
+    #[test]
+    fn peeking_eye_textures_key_outer_black_and_preserve_pupil() {
+        // Synthetic 16×16 eyeball: black border, bright yellow sclera ring, black interior pupil.
+        let (w, h) = (16usize, 16usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f32 - 7.5;
+                let dy = y as f32 - 7.5;
+                let r = dx.hypot(dy);
+                let p = (y * w + x) * 4;
+                if r < 2.0 {
+                    // Black pupil strictly inside the bright sclera must stay opaque!
+                    rgba[p..p + 4].copy_from_slice(&[0, 0, 0, 255]);
+                } else if r < 5.5 {
+                    // Bright yellow sclera
+                    rgba[p..p + 4].copy_from_slice(&[240, 200, 70, 255]);
+                } else {
+                    // Pure-black outer rectangular margin must become transparent!
+                    rgba[p..p + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+        let mut mips = vec![Image { width: w as u32, height: h as u32, rgba }];
+        key_peeking_eye_alpha(&mut mips);
+        let out = &mips[0].rgba;
+        assert_eq!(out[3], 0, "top-left corner must be keyed transparent");
+        assert_eq!(out[((h - 1) * w + (w - 1)) * 4 + 3], 0, "bottom-right corner must be keyed transparent");
+        assert_eq!(out[(7 * w + 7) * 4 + 3], 255, "interior black pupil must stay 100% opaque");
+        assert_eq!(out[(7 * w + 4) * 4 + 3], 255, "yellow sclera must stay 100% opaque");
+
+        // Also check real `wood/wood_oeil_01.gf` & `wood/wood_oeil_02.gf` when game data is installed.
+        let Some(dir) = r3_data::install::guess() else { return };
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        for name in ["wood/wood_oeil_01.gf", "wood/wood_oeil_02.gf"] {
+            let bytes = archives
+                .iter()
+                .find_map(|a| a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(name)).and_then(|e| a.read(e).ok()))
+                .expect("peeking eye gf");
+            let mut mips = r3_data::gf::decode(&bytes).expect("decode gf").mips;
+            key_peeking_eye_alpha(&mut mips);
+            let m0 = &mips[0];
+            let mw = m0.width as usize;
+            let mh = m0.height as usize;
+            assert_eq!(m0.rgba[3], 0, "{name}: corner (0,0) must be transparent");
+            assert_eq!(m0.rgba[((mh - 1) * mw + (mw - 1)) * 4 + 3], 0, "{name}: corner (w-1,h-1) must be transparent");
+            assert_eq!(m0.rgba[((mh / 2) * mw + (mw / 2)) * 4 + 3], 255, "{name}: center eye pixel must stay opaque");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn v192_peeking_eyes_verification() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let Some(save_dir) = std::env::var_os("RH_VERIFY_V192_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&save_dir);
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("assets/materials.toml"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup { source: None, images: None }
+        };
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("device");
+        let (w, h) = (1280u32, 720u32);
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("v192 verify color"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut renderer = crate::render::Renderer::new(&device, fmt);
+        renderer.set_quality(crate::settings::GraphicsQuality::Ultra);
+        let empty_wi = crate::render::water::WaterInput::default();
+
+        let level = r3_data::level::Level::load(&dir, "intro_15").unwrap();
+        let geo = StaticGeometry::read(&level).unwrap();
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+        let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+        data.environment = Environment::new(&sectors);
+        data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+        let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+        scene.set_character_ai(false);
+        scene.set_modern(&device, &queue, &mut renderer, true);
+        scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+        renderer.cancel_era_transition();
+
+        let render_shot = |renderer: &mut crate::render::Renderer,
+                               scene: &mut LevelScene,
+                               cam: &crate::render::FlyCamera,
+                               t: f32,
+                               save_name: Option<&str>| {
+            let mut u = crate::render::CameraUniform {
+                view_proj: cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
+                eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                time: [t, 0.0, 0.0, 0.0],
+                fog_color: [0.0; 4],
+                fog: [0.0; 4],
+                background: [0.0, 0.0, 0.0, 1.0],
+                clip: [0.0, 0.0, 0.0, -1.0],
+                wind: crate::render::wind::WindUniform::CALM,
+                water_boxes: [[0.0; 4]; 4],
+                water_zs: [-1.0e9; 4],
+                water_mask_rect: [0.0; 4],
+            };
+            u.set_fog(scene.fog_at(cam.position));
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("v192 verify") });
+            let pre = renderer.draw(&device, &queue, &mut enc, &color_view, (w, h), scene, &u, &empty_wi, crate::render::post::PostOverrides::default());
+            queue.submit(pre.into_iter().chain(std::iter::once(enc.finish())));
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            if let Some(name) = save_name {
+                let _ = crate::capture::save_png(&device, &queue, &color_tex, &save_dir.join(name));
+            }
+        };
+
+        // Test BOTH standard Remastered and full Ray Tracing (matching user's settings.toml!).
+        let rt_all = crate::settings::RayTracingConfig { gi: true, shadows: true, reflections: true };
+        for (tag, rt) in [("rt", rt_all), ("std", crate::settings::RayTracingConfig::default())] {
+            renderer.set_ray_tracing(rt);
+            // User's exact hollow-log screenshot camera: (-37.2, 28.6, 4.8) facing 335°, -1°
+            // Capture eyes wide OPEN (t ~ 1.4s) AND blinking CLOSED (t ~ 2.1s).
+            let cam_log = crate::render::FlyCamera::new(Vec3::new(-37.2, 28.6, 4.8), 335.0f32.to_radians(), -1.0f32.to_radians());
+            for f in 0..8 {
+                render_shot(&mut renderer, &mut scene, &cam_log, 1.3 + f as f32 / 60.0, (f == 7).then(|| format!("intro15_log_{tag}.png")).as_deref());
+            }
+            if tag == "rt" {
+                render_shot(&mut renderer, &mut scene, &cam_log, 2.10, Some("intro15_log_blink_rt.png"));
+            }
+            // User's exact cave peeking-eyes camera: (124.6, 80.4, 21.4) facing 343°, -3°
+            let cam_cave = crate::render::FlyCamera::new(Vec3::new(124.6, 80.4, 21.4), 343.0f32.to_radians(), -3.0f32.to_radians());
+            for f in 0..8 {
+                render_shot(&mut renderer, &mut scene, &cam_cave, 1.3 + f as f32 / 60.0, (f == 7).then(|| format!("intro15_cave_{tag}.png")).as_deref());
+            }
+        }
     }
 }
 

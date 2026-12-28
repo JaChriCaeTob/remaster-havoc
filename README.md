@@ -1,8 +1,18 @@
-# Remaster Havoc
+<p align="center">
+  <img src="assets/branding/logo.png" alt="Remaster Havoc" width="380" />
+</p>
 
-**A native modern remaster engine for *Rayman 3: Hoodlum Havoc* — written in Rust.**
+<p align="center">
+  <strong>A native modern remaster engine for <em>Rayman 3: Hoodlum Havoc</em> — written in Rust.</strong>
+</p>
 
-<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+<p align="center">
+  <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+</p>
+
+<p align="center">
+  <img src="assets/branding/banner.jpg" alt="Remaster Havoc — Rayman 3: Hoodlum Havoc Remastered" width="100%" />
+</p>
 
 Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Hoodlum Havoc* and runs the entire 9-world campaign natively on **Windows**, **Linux**, and **macOS** with modern widescreen rendering, real-time lighting, PBR materials, 3D positional audio, full controller support, and an instant **`F1`** toggle back to authentic Classic 2003 visuals at any time.
 

@@ -615,7 +615,7 @@ impl App {
                 .cloned();
             let photo_capture = self.view.as_mut().and_then(|v| v.take_photo_capture());
             let surface_can_copy = frame.texture.usage().contains(wgpu::TextureUsages::COPY_SRC);
-            let need_offscreen_capture = !surface_can_copy && (photo_capture.is_some() || dev_shot_due.is_some());
+            let need_offscreen_dev = !surface_can_copy && dev_shot_due.is_some();
 
             let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
             let mut encoder = r.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
@@ -633,6 +633,51 @@ impl App {
                 let overrides = view.post_overrides();
                 render_cmds = r.renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &target, size, scene, &camera, &water_input, overrides);
             }
+            // Capture Photo Mode screenshots BEFORE drawing the `egui` overlay so PNGs
+            // are ALWAYS 100% UI-free (whether triggered via `Save PNG (F12)`, `F12`,
+            // `Enter`, `PrintScreen`, or gamepad, with HUD shown or hidden via `H`).
+            let photo_clean_tex = if photo_capture.is_some() {
+                if surface_can_copy {
+                    let extent = frame.texture.size();
+                    let tex = r.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("photo clean capture"),
+                        size: extent,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: frame.texture.format(),
+                        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    });
+                    encoder.copy_texture_to_texture(
+                        frame.texture.as_image_copy(),
+                        tex.as_image_copy(),
+                        extent,
+                    );
+                    Some(tex)
+                } else {
+                    let tex = r.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("photo offscreen clean capture"),
+                        size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: r.gpu.config.format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    });
+                    let off_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    if let Some((view, scene)) = scene {
+                        let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
+                        let overrides = view.post_overrides();
+                        let extra_cap = r.renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &off_view, size, scene, &camera, &water_input, overrides);
+                        render_cmds.extend(extra_cap);
+                    }
+                    Some(tex)
+                }
+            } else {
+                None
+            };
             // the UI goes over the level, when one was drawn
             let load = if scene.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
             {
@@ -653,10 +698,10 @@ impl App {
                 r.egui_renderer.render(&mut pass, &primitives, &screen);
             }
             // When the swapchain does not support `COPY_SRC` (some DX12/Wayland/Metal configs),
-            // render an identical offscreen `COPY_SRC` copy so Photo Mode (`F12`) still works.
-            let offscreen_tex = if need_offscreen_capture {
+            // render an identical offscreen `COPY_SRC` copy for CLI `--screenshot` captures.
+            let offscreen_dev_tex = if need_offscreen_dev {
                 let tex = r.gpu.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("offscreen capture"),
+                    label: Some("offscreen dev capture"),
                     size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: 1,
@@ -694,9 +739,9 @@ impl App {
                 None
             };
             r.gpu.queue.submit(extra.into_iter().chain(render_cmds).chain([encoder.finish()]));
-            let capture_src = offscreen_tex.as_ref().unwrap_or(&frame.texture);
             if let Some(path) = photo_capture {
-                match capture::save_png(&r.gpu.device, &r.gpu.queue, capture_src, &path) {
+                let photo_src = photo_clean_tex.as_ref().unwrap_or(&frame.texture);
+                match capture::save_png(&r.gpu.device, &r.gpu.queue, photo_src, &path) {
                     Ok(()) => {
                         let msg = format!("Saved {}", path.display());
                         log::info!("{msg}");
@@ -714,7 +759,8 @@ impl App {
                 }
             }
             if let Some(path) = dev_shot_due.as_ref() {
-                match capture::save_bmp(&r.gpu.device, &r.gpu.queue, capture_src, path) {
+                let dev_src = offscreen_dev_tex.as_ref().unwrap_or(&frame.texture);
+                match capture::save_bmp(&r.gpu.device, &r.gpu.queue, dev_src, path) {
                     Ok(()) => log::info!("screenshot saved to {}", path.display()),
                     Err(e) => log::error!("screenshot: {e}"),
                 }
@@ -1014,6 +1060,15 @@ impl ApplicationHandler for App {
             .with_title("Remaster Havoc")
             .with_inner_size(winit::dpi::LogicalSize::new(init_w, init_h))
             .with_min_inner_size(winit::dpi::LogicalSize::new(800.0, 480.0));
+        // Bind Wayland `app_id` and X11 `WM_CLASS` to `"remaster-havoc"` so Linux
+        // taskbars/docks always match `remaster-havoc.desktop` and show our icon.
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = WindowAttributesExtWayland::with_name(attrs, "remaster-havoc", "");
+            attrs = WindowAttributesExtX11::with_name(attrs, "remaster-havoc", "remaster-havoc");
+        }
         if let Some(icon) = load_window_icon() {
             attrs = attrs.with_window_icon(Some(icon));
         }
@@ -1079,6 +1134,33 @@ impl ApplicationHandler for App {
                     let _ = r.window.set_cursor_grab(CursorGrabMode::None);
                     r.window.set_cursor_visible(true);
                     self.mouse_locked = false;
+                }
+            }
+            WindowEvent::KeyboardInput { event: key_ev, .. } => {
+                if key_ev.state == winit::event::ElementState::Pressed && !key_ev.repeat {
+                    if let Some(view) = &mut self.view {
+                        if view.is_ready_for_screenshot() {
+                            use winit::keyboard::{KeyCode, NamedKey, PhysicalKey};
+                            let is_shot_key = matches!(
+                                key_ev.physical_key,
+                                PhysicalKey::Code(KeyCode::F12 | KeyCode::PrintScreen)
+                            ) || matches!(
+                                key_ev.logical_key,
+                                winit::keyboard::Key::Named(NamedKey::F12 | NamedKey::PrintScreen)
+                            ) || (view.is_photo_hud_hidden()
+                                && matches!(
+                                    key_ev.physical_key,
+                                    PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)
+                                ));
+                            if is_shot_key {
+                                view.request_screenshot_from_key();
+                                r.window.request_redraw();
+                            }
+                        }
+                    }
+                }
+                if response.repaint {
+                    r.window.request_redraw();
                 }
             }
             WindowEvent::RedrawRequested => self.redraw(event_loop),

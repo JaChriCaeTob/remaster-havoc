@@ -162,6 +162,32 @@ pub struct Menu {
     ffmpeg_installer: FfmpegInstaller,
     /// Background GitHub version check & automatic updater.
     updater: Updater,
+    /// Cached embedded Remaster Havoc graphic logo (`assets/logo.png`).
+    brand_logo: Option<egui::TextureHandle>,
+}
+
+/// Decodes the embedded Remaster Havoc graphic logo (`assets/logo.png`) once into
+/// an `egui` texture for crisp display in the Main Menu and in-game Pause Menu.
+pub fn load_brand_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    const LOGO_PNG: &[u8] = include_bytes!("../../assets/logo.png");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(LOGO_PNG));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => buf[..info.buffer_size()]
+            .chunks_exact(3)
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect(),
+        _ => return None,
+    };
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [info.width as usize, info.height as usize],
+        &rgba,
+    );
+    Some(ctx.load_texture("remaster_havoc_brand_logo", image, egui::TextureOptions::LINEAR))
 }
 
 impl Menu {
@@ -202,6 +228,7 @@ impl Menu {
             ffmpeg_available: None,
             ffmpeg_installer: FfmpegInstaller::new(),
             updater: Updater::new(),
+            brand_logo: None,
         }
     }
 
@@ -447,16 +474,74 @@ impl Menu {
             painter.circle_filled(glow, 16.0 * k as f32, egui::Color32::from_rgba_unmultiplied(0x6b, 0x4f, 0xa8, 3));
         }
 
+        if self.brand_logo.is_none() {
+            self.brand_logo = load_brand_logo(ui.ctx());
+        }
+
         let left = screen.min.x + (screen.width() * 0.06).max(36.0);
-        let top = screen.min.y + (screen.height() * 0.075).max(32.0);
-        painter.text(Pos2::new(left - 2.0, top), Align2::LEFT_TOP, "Remaster Havoc", display(62.0), MIST);
-        painter.text(
-            Pos2::new(left, top + 70.0),
-            Align2::LEFT_TOP,
-            "Rayman 3: Hoodlum Havoc · Remastered",
-            semibold(17.0),
-            ACCENT,
-        );
+        let top = screen.min.y + (screen.height() * 0.055).max(20.0);
+        let right_x = (screen.min.x + screen.width() * 0.27).max(left + 266.0);
+        let full_screen_tool = self.page.is_full_screen();
+        let (nav_top_y, content_top_y) = if let Some(logo) = &self.brand_logo {
+            let sz = logo.resolution_vec2();
+            let aspect = (sz.x / sz.y.max(1.0)).max(0.5);
+            if full_screen_tool {
+                let lh = 72.0f32;
+                let lw = lh * aspect;
+                let rect = Rect::from_min_size(Pos2::new(left - 4.0, top), Vec2::new(lw, lh));
+                painter.image(
+                    logo.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                painter.text(
+                    Pos2::new(rect.max.x + 16.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "Rayman 3: Hoodlum Havoc · Remastered",
+                    semibold(16.0),
+                    ACCENT,
+                );
+                (rect.max.y + 24.0, rect.max.y + 18.0)
+            } else {
+                let lh = (screen.height() * 0.175).clamp(96.0, 176.0);
+                let max_w = (right_x - left - 34.0).clamp(210.0, 290.0);
+                let lw = (lh * aspect).min(max_w);
+                let lh = lw / aspect;
+                let rect = Rect::from_min_size(Pos2::new(left - 6.0, top), Vec2::new(lw, lh));
+                painter.image(
+                    logo.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                let logo_resp = ui
+                    .interact(rect, ui.scope_id().with("brand_logo_home"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if logo_resp.clicked() && self.page != Page::Home {
+                    self.page = Page::Home;
+                    self.home_right_focused = false;
+                }
+                painter.text(
+                    Pos2::new(left, rect.max.y + 8.0),
+                    Align2::LEFT_TOP,
+                    "Rayman 3 · Remastered",
+                    semibold(15.5),
+                    ACCENT,
+                );
+                (rect.max.y + 46.0, top + 40.0)
+            }
+        } else {
+            painter.text(Pos2::new(left - 2.0, top), Align2::LEFT_TOP, "Remaster Havoc", display(62.0), MIST);
+            painter.text(
+                Pos2::new(left, top + 70.0),
+                Align2::LEFT_TOP,
+                "Rayman 3: Hoodlum Havoc · Remastered",
+                semibold(17.0),
+                ACCENT,
+            );
+            (top + 144.0, top + 112.0)
+        };
 
         // Keyboard + controller navigation (suppress arrow/enter nav while typing in a TextEdit or rebinding)
         let typing = ui.ctx().egui_wants_keyboard_input() || self.rebinding_action.is_some();
@@ -550,7 +635,7 @@ impl Menu {
         // Full-screen Extras tools (Level Explorer & Texture Studio)
         if self.page.is_full_screen() {
             let area = Rect::from_min_max(
-                Pos2::new(left, top + 114.0),
+                Pos2::new(left, content_top_y),
                 Pos2::new(screen.max.x - 36.0, screen.max.y - 54.0),
             );
             match data {
@@ -586,7 +671,7 @@ impl Menu {
         }
 
         // Left navigation column
-        let y0 = top + 144.0;
+        let y0 = nav_top_y;
         let step = 56.0;
         let x = left + 32.0;
         let mut mouse_hover = None;
@@ -658,10 +743,9 @@ impl Menu {
             self.world_covers.ensure_loaded(ui.ctx(), d, assets);
         }
 
-        // Right content column: starts cleanly below the header, with generous horizontal room
-        let right_x = (screen.min.x + screen.width() * 0.27).max(left + 266.0);
+        // Right content column: starts cleanly alongside the left logo rail, with generous room
         let right = Rect::from_min_max(
-            Pos2::new(right_x, top + 112.0),
+            Pos2::new(right_x, content_top_y),
             Pos2::new(screen.max.x - (screen.width() * 0.045).max(30.0), screen.max.y - 54.0),
         );
 

@@ -100,6 +100,7 @@ Comment=Native modern remaster engine for Rayman 3: Hoodlum Havoc
 Exec=remaster-havoc
 Icon=remaster-havoc
 Categories=Game;ActionGame;
+StartupWMClass=remaster-havoc
 Terminal=false
 EOF
 

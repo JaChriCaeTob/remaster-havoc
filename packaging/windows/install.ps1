@@ -232,6 +232,7 @@ if (-not $NoShortcuts) {
         $sc1 = $wsh.CreateShortcut($desktopLink)
         $sc1.TargetPath = $exePath
         $sc1.WorkingDirectory = $TargetRoot
+        $sc1.IconLocation = "$exePath,0"
         $sc1.Description = "Rayman 3: Remaster Havoc"
         $sc1.Save()
         $Shortcuts += $desktopLink
@@ -242,6 +243,7 @@ if (-not $NoShortcuts) {
         $sc2 = $wsh.CreateShortcut($startLink)
         $sc2.TargetPath = $exePath
         $sc2.WorkingDirectory = $TargetRoot
+        $sc2.IconLocation = "$exePath,0"
         $sc2.Description = "Rayman 3: Remaster Havoc"
         $sc2.Save()
         $Shortcuts += $startLink
