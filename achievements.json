@@ -1,0 +1,245 @@
+{
+  "format": 1,
+  "game": "remaster-havoc",
+  "source": "events",
+  "versions": ">=1.9.0",
+  "achievements": [
+    {
+      "id": 1,
+      "title": "Shiny Beginnings",
+      "description": "Collect your first gem.",
+      "points": 5,
+      "icon": "gem:gold",
+      "event": "first_gem"
+    },
+    {
+      "id": 2,
+      "title": "Glade Jeweler",
+      "description": "Collect one of each gem tier: Yellow, Red, and Green.",
+      "points": 10,
+      "icon": "sparkles:green",
+      "event": "gem_rainbow"
+    },
+    {
+      "id": 3,
+      "title": "Jailbreak in Clearleaf",
+      "description": "Free your first Teensie from a Hoodlum cage.",
+      "points": 5,
+      "type": "progression",
+      "icon": "unlock:blue",
+      "event": "first_cage"
+    },
+    {
+      "id": 4,
+      "title": "Teensie Liberator",
+      "description": "Free 30 Teensies across the Glade of Dreams.",
+      "points": 25,
+      "icon": "key:cyan",
+      "event": "half_cages"
+    },
+    {
+      "id": 5,
+      "title": "Grand Minimus's Hero",
+      "description": "Free all 60 Teensies across every world.",
+      "points": 50,
+      "icon": "crown:gold",
+      "event": "all_cages"
+    },
+    {
+      "id": 6,
+      "title": "Off the Beaten Glade",
+      "description": "Discover your first hidden secret.",
+      "points": 5,
+      "icon": "secret:purple",
+      "event": "first_secret"
+    },
+    {
+      "id": 7,
+      "title": "Master of Mysteries",
+      "description": "Discover all 16 hidden secrets across every world.",
+      "points": 50,
+      "icon": "compass:purple",
+      "event": "all_secrets"
+    },
+    {
+      "id": 8,
+      "title": "I Spy a Matuvu",
+      "description": "Spot your first hidden Matuvu in First-Person Look Mode.",
+      "points": 5,
+      "icon": "target:green",
+      "event": "first_matuvu"
+    },
+    {
+      "id": 9,
+      "title": "Eagle-Eyed Glade Watcher",
+      "description": "Spot all 40 hidden Matuvus across every world.",
+      "points": 50,
+      "icon": "crosshair:green",
+      "event": "all_matuvus"
+    },
+    {
+      "id": 10,
+      "title": "Tiptoe Through the Tulips",
+      "description": "Sneak up on and catch your first shy Tribelle.",
+      "points": 5,
+      "icon": "leaf:pink",
+      "event": "first_tribelle"
+    },
+    {
+      "id": 11,
+      "title": "Whispering Footsteps",
+      "description": "Catch all 13 shy Tribelles across every world.",
+      "points": 25,
+      "icon": "sparkles:pink",
+      "event": "all_tribelles"
+    },
+    {
+      "id": 12,
+      "title": "Funky Fresh Cruiser",
+      "description": "Complete a Teensie Highway.",
+      "points": 10,
+      "type": "progression",
+      "icon": "music:cyan",
+      "event": "highway_clear"
+    },
+    {
+      "id": 13,
+      "title": "Disco Highway Legend",
+      "description": "Complete all three Teensie Highways.",
+      "points": 25,
+      "icon": "fast:cyan",
+      "event": "all_highways"
+    },
+    {
+      "id": 14,
+      "title": "No Time for Murfy",
+      "description": "Skip a cutscene.",
+      "points": 5,
+      "icon": "fast:orange",
+      "event": "skip_cutscene"
+    },
+    {
+      "id": 15,
+      "title": "Laser-Washing Connoisseur",
+      "description": "Equip all five Laser-Washing Powder combat fatigues.",
+      "points": 10,
+      "icon": "bolt:orange",
+      "event": "all_powerups"
+    },
+    {
+      "id": 16,
+      "title": "Council Adjourned",
+      "description": "Complete The Fairy Council.",
+      "points": 10,
+      "type": "progression",
+      "icon": "star:blue",
+      "event": "world_fairy_council"
+    },
+    {
+      "id": 17,
+      "title": "Timber Toppler",
+      "description": "Defeat Master Kaag and complete Clearleaf Forest.",
+      "points": 10,
+      "type": "progression",
+      "icon": "shield:green",
+      "event": "world_clearleaf"
+    },
+    {
+      "id": 18,
+      "title": "Hunter Becomes the Hunted",
+      "description": "Defeat Count Razoff and complete The Bog of Murk.",
+      "points": 10,
+      "type": "progression",
+      "icon": "crosshair:purple",
+      "event": "world_bog"
+    },
+    {
+      "id": 19,
+      "title": "Sunk the Sub",
+      "description": "Defeat Céloche and complete The Land of the Livid Dead.",
+      "points": 10,
+      "type": "progression",
+      "icon": "anchor:blue",
+      "event": "world_livid"
+    },
+    {
+      "id": 20,
+      "title": "Champion of the Arena",
+      "description": "Defeat Reflux in the Knaaren Arena and claim the Power of the Leptys.",
+      "points": 25,
+      "type": "progression",
+      "icon": "swords:orange",
+      "event": "world_knaaren"
+    },
+    {
+      "id": 21,
+      "title": "No Longer a Shortcut",
+      "description": "Complete The Longest Shortcut.",
+      "points": 10,
+      "type": "progression",
+      "icon": "map:gold",
+      "event": "world_shortcut"
+    },
+    {
+      "id": 22,
+      "title": "Peak Performance",
+      "description": "Complete The Summit Beyond the Clouds.",
+      "points": 10,
+      "type": "progression",
+      "icon": "mountain:cyan",
+      "event": "world_summit"
+    },
+    {
+      "id": 23,
+      "title": "Shutting Down the Factory",
+      "description": "Destroy the Horrible Machine and complete Hoodlum Headquarters.",
+      "points": 25,
+      "type": "progression",
+      "icon": "bomb:red",
+      "event": "world_hq"
+    },
+    {
+      "id": 24,
+      "title": "Savior of the Glade",
+      "description": "Defeat Reflux atop the Tower of the Leptys and beat Rayman 3.",
+      "points": 50,
+      "type": "win",
+      "icon": "trophy:gold",
+      "event": "beat_game"
+    },
+    {
+      "id": 25,
+      "title": "Postcard from the Glade",
+      "description": "Capture a snapshot in Photo Mode.",
+      "points": 5,
+      "bonus": true,
+      "icon": "sun:gold",
+      "event": "photo_snap"
+    },
+    {
+      "id": 26,
+      "title": "Time Traveler (2003)",
+      "description": "Switch live between Remastered and Classic 2003 visuals.",
+      "points": 5,
+      "bonus": true,
+      "icon": "hourglass:blue",
+      "event": "classic_toggle"
+    }
+  ],
+  "leaderboards": [
+    {
+      "id": 1,
+      "title": "Total Campaign Score",
+      "description": "Highest combined campaign score across all 9 worlds.",
+      "format": "score",
+      "lower_is_better": false
+    },
+    {
+      "id": 2,
+      "title": "Highest Single-World Score",
+      "description": "Best score achieved in any individual world.",
+      "format": "score",
+      "lower_is_better": false
+    }
+  ]
+}

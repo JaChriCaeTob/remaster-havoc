@@ -373,7 +373,9 @@ impl World {
         let actor = &mut self.actors[rocket_id];
         let sighting = actor.sighting().normalize_or(Vec3::Y);
         let yaw = sighting.y.atan2(sighting.x) - dx * ROCKET_MOUSE_SENS;
-        let pitch = (sighting.z.clamp(-0.98, 0.98).asin() - dy * ROCKET_MOUSE_SENS).clamp(-1.25, 1.25);
+        // Allow pitching up to ±83° so players can smoothly fly Shock Rockets
+        // straight up steep ceiling shafts like `menu_20`'s twin chimneys.
+        let pitch = (sighting.z.clamp(-0.995, 0.995).asin() - dy * ROCKET_MOUSE_SENS).clamp(-1.45, 1.45);
         let new_sight = Vec3::new(pitch.cos() * yaw.cos(), pitch.cos() * yaw.sin(), pitch.sin());
         let y = -new_sight;
         let x = y.cross(Vec3::Z).normalize_or(Vec3::X);

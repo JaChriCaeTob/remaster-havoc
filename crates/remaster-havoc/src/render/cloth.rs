@@ -271,15 +271,28 @@ impl Cloth {
     }
 
     /// Lets `dt` seconds pass. `air(point, time)` is the wind's velocity.
+    #[cfg(test)]
     pub fn advance(&mut self, dt: f32, time: f32, air: &dyn Fn(Vec3, f32) -> Vec3) {
+        self.advance_with_pushers(dt, time, air, &[]);
+    }
+
+    /// Lets `dt` seconds pass under wind and live character/projectile body pushes
+    /// `(world_pos, velocity, radius)` so Rayman sweeps curtains & banners aside.
+    pub fn advance_with_pushers(
+        &mut self,
+        dt: f32,
+        time: f32,
+        air: &dyn Fn(Vec3, f32) -> Vec3,
+        pushers: &[(Vec3, Vec3, f32)],
+    ) {
         self.owed = (self.owed + dt).min(STEP * MAX_STEPS as f32);
         while self.owed >= STEP {
             self.owed -= STEP;
-            self.step(time - self.owed, air);
+            self.step(time - self.owed, air, pushers);
         }
     }
 
-    fn step(&mut self, time: f32, air: &dyn Fn(Vec3, f32) -> Vec3) {
+    fn step(&mut self, time: f32, air: &dyn Fn(Vec3, f32) -> Vec3, pushers: &[(Vec3, Vec3, f32)]) {
         let n = self.pos.len();
         // air pushing on each triangle, by how fast it moves against the air
         let mut force = vec![Vec3::ZERO; n];
@@ -307,7 +320,22 @@ impl Cloth {
                 continue;
             }
             let acceleration = force[i] / self.mass[i] + (self.rest[i] - self.pos[i]) * self.hold_k;
-            let next = self.pos[i] + (self.pos[i] - self.prev[i]) * damping + acceleration * (STEP * STEP);
+            let mut next = self.pos[i] + (self.pos[i] - self.prev[i]) * damping + acceleration * (STEP * STEP);
+            // Smooth character/projectile sphere push so Rayman & fists sweep hanging cloth aside.
+            for &(p_pos, p_vel, p_rad) in pushers {
+                let rel = next - p_pos;
+                let d2 = rel.length_squared();
+                if d2 < p_rad * p_rad {
+                    let d = d2.sqrt();
+                    let dir = if d > 1e-4 {
+                        rel / d
+                    } else {
+                        p_vel.normalize_or(Vec3::X)
+                    };
+                    let pen = p_rad - d;
+                    next += dir * (pen * 0.65) + p_vel * (STEP * 0.35 * (pen / p_rad.max(0.1)));
+                }
+            }
             self.prev[i] = self.pos[i];
             self.pos[i] = next;
         }

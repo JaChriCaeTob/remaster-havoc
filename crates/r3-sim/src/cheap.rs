@@ -289,9 +289,23 @@ impl World {
             "ActivateCheapCharacter" | "DesactivateCheapCharacter" => {
                 let on = name == "ActivateCheapCharacter";
                 let idx = usize::try_from(arg(1).int()).ok();
+                let mut collected_owner: Option<ActorId> = None;
                 if let (Some(i), Some(l)) = (idx, self.cheap_list_mut(args)) {
+                    let owner = l.owner;
+                    let was_closest = l.closest == i;
                     if let Some(item) = l.items.get_mut(i) {
+                        if !on && item.active && was_closest {
+                            collected_owner = Some(owner);
+                        }
                         item.active = on;
+                    }
+                }
+                if let Some(owner) = collected_owner {
+                    if let Some(actor) = self.actors.get(owner) {
+                        if actor.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("NIK_mPickup")) {
+                            let aname = actor.name.clone();
+                            self.game_flow.record_gem_pickup(&aname, None);
+                        }
                     }
                 }
             }

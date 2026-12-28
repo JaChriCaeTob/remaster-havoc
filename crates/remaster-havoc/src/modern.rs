@@ -25,6 +25,8 @@ pub struct WaterLook {
     pub portal: bool,
     /// Solid translucent alpine glacier ice (e.g. `mount_50` frozen river & icefall).
     pub glacier: bool,
+    /// Open-sea animated 3D trochoidal Gerstner ocean waves (`sea_10` boat ride).
+    pub ocean: bool,
 }
 
 /// A plant that moves in the wind.
@@ -186,6 +188,9 @@ pub struct CobwebLook {
     pub density: f32,
     /// Gentle cave-draft sway amplitude (0..2).
     pub sway: f32,
+    /// Horizontal bouncy spider-web trampoline (`wood/wood_spyderfil2.gf`) with
+    /// hi-res braided orb silk and outward radial wave deformation on jump impact.
+    pub trampoline: bool,
 }
 
 /// Physically inspired modern surface response in `level.wgsl`: steep Parallax
@@ -326,6 +331,8 @@ struct Entry {
     lava: Option<bool>,
     portal: Option<bool>,
     glacier: Option<bool>,
+    ocean: Option<bool>,
+    trampoline: Option<bool>,
     sway: Option<f32>,
     flutter: Option<f32>,
     hanging: Option<bool>,
@@ -396,6 +403,7 @@ impl ModernMaterials {
                     lava: e.lava.unwrap_or(false),
                     portal: e.portal.unwrap_or(false),
                     glacier: e.glacier.unwrap_or(false),
+                    ocean: e.ocean.unwrap_or(false),
                 }),
                 "foliage" => ModernLook::Foliage(FoliageLook {
                     sway: e.sway.unwrap_or(0.6).clamp(0.0, 2.0),
@@ -466,6 +474,7 @@ impl ModernMaterials {
                 "cobweb" => ModernLook::Cobweb(CobwebLook {
                     density: e.density.unwrap_or(1.0).clamp(0.1, 2.5),
                     sway: e.sway.unwrap_or(1.0).clamp(0.0, 2.5),
+                    trampoline: e.trampoline.unwrap_or(false),
                 }),
                 "surface" => ModernLook::Surface(SurfaceLook {
                     pom: e.pom.unwrap_or(0.03).clamp(0.0, 0.08),

@@ -4624,6 +4624,322 @@ fn menu_20_shock_rocket_ceiling_switch_and_boost() {
 }
 
 #[test]
+fn menu_20_shock_rocket_off_center_wall_detonation_triggers_mural_switch() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "menu_20").expect("load menu_20");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut w = World::new(&level, ai, &chars);
+    for t in 0..300 {
+        w.step(1.0 / 60.0);
+        if t > 30 && !w.cinemascope && w.cine.active_names().is_empty() {
+            break;
+        }
+    }
+    w.end_cine("");
+    w.cinemascope = false;
+    let ray = w.main_actor.expect("Rayman");
+    let sw = w.find("FRG_Switch_Mural_02").expect("FRG_Switch_Mural_02");
+    let sw_pos = w.actors[sw].position();
+    // Stand below the chimney shaft, equip Shock Rocket, and fire slightly OFF-CENTER so the
+    // rocket hits the chimney wall / niche frame right next to `FRG_Switch_Mural_02` and hides
+    // itself while transitioning to `rule[10]`. Our blast-splash assist must STILL flip the switch!
+    let launch_pos = glam::Vec3::new(151.5, -284.7, -112.0);
+    w.actors[ray].set_position(launch_pos);
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    w.actors[ray].speed = glam::Vec3::ZERO;
+    for _ in 0..160 {
+        w.step(1.0 / 60.0);
+        if w.describe(ray).contains("rule[2]") && w.actors[ray].motion.report.ground.is_some() {
+            break;
+        }
+    }
+    w.equip_suit(Some(3));
+    for _ in 0..10 {
+        w.step(1.0 / 60.0);
+    }
+    let aim_xy = glam::Vec3::new(sw_pos.x - launch_pos.x, sw_pos.y - launch_pos.y, 0.0).normalize();
+    w.actors[ray].transform = {
+        let mut m = w.actors[ray].transform;
+        let x = aim_xy.cross(glam::Vec3::Z).normalize();
+        m.x_axis = x.extend(0.0);
+        m.y_axis = (-aim_xy).extend(0.0);
+        m.z_axis = glam::Vec3::Z.extend(0.0);
+        m
+    };
+    let shoot_key = w.controls.key_for("Key_Tirer").expect("Key_Tirer");
+    let mut rocket_id: Option<usize> = None;
+    let mut aim_ticks = 0u32;
+    for t in 0..380 {
+        let in_r6 = rocket_id.is_some_and(|p| w.describe(p).contains("rule[6]"));
+        let in_r4 = rocket_id.is_some_and(|p| w.describe(p).contains("rule[4]"));
+        if !in_r6 && !in_r4 {
+            let press = (2..8).contains(&t);
+            if press {
+                w.input.keys.insert(shoot_key);
+                w.input.mouse_buttons.insert(0);
+                w.input.pad_buttons.insert(15);
+            } else {
+                w.input.keys.remove(&shoot_key);
+                w.input.mouse_buttons.remove(&0);
+                w.input.pad_buttons.remove(&15);
+            }
+        } else if in_r6 {
+            aim_ticks += 1;
+            if let Some(poing) = rocket_id {
+                // Aim slightly off the exact switchball center (0.7u offset) so it strikes the
+                // recessed chimney niche wall/frame right beside `FRG_Switch_Mural_02`!
+                let off_target = sw_pos + glam::Vec3::new(0.65, -0.45, -0.55);
+                let dir = (off_target - w.actors[poing].position()).normalize_or(glam::Vec3::Z);
+                w.actors[poing].transform = {
+                    let pos = w.actors[poing].position();
+                    let up_ref = if dir.z.abs() > 0.95 { glam::Vec3::Y } else { glam::Vec3::Z };
+                    let x = dir.cross(up_ref).normalize();
+                    let z = x.cross(dir).normalize();
+                    glam::Mat4::from_cols(x.extend(0.0), (-dir).extend(0.0), z.extend(0.0), pos.extend(1.0))
+                };
+            }
+            let fire = (8..13).contains(&aim_ticks);
+            if fire {
+                w.input.keys.insert(shoot_key);
+                w.input.mouse_buttons.insert(0);
+                w.input.pad_buttons.insert(15);
+            } else {
+                w.input.keys.remove(&shoot_key);
+                w.input.mouse_buttons.remove(&0);
+                w.input.pad_buttons.remove(&15);
+            }
+        } else {
+            w.input.keys.remove(&shoot_key);
+            w.input.mouse_buttons.remove(&0);
+            w.input.pad_buttons.remove(&15);
+        }
+        w.step(1.0 / 60.0);
+        if rocket_id.is_none() {
+            rocket_id = w.shock_rocket_actor();
+        }
+        if w.actors[sw].custom_bits & (1u64 << 32) != 0 {
+            break;
+        }
+    }
+    assert!(
+        w.actors[sw].custom_bits & (1u64 << 32) != 0,
+        "off-center Shock Rocket impact on chimney wall beside FRG_Switch_Mural_02 must still trigger switch (ray={}, sw={}, poing={:?})",
+        w.describe(ray),
+        w.describe(sw),
+        rocket_id.map(|p| (w.describe(p), w.actors[p].position(), w.actors[p].position().distance(sw_pos)))
+    );
+    // Simulate a rocket collider landing directly on `FRG_Switch_Mural_01` (which sleeps with
+    // `NO_AI` set across the room, 43u away from Rayman!): `World::awake` must wake it so BOTH
+    // switches activate `FRG_GenEt_Secret_Door` and open `FRG_SpoAutomaticDoor_Secret_Door`!
+    let sw1 = w.find("FRG_Switch_Mural_01").expect("FRG_Switch_Mural_01");
+    w.actors[sw1].collider = Some(r3_sim::Collider {
+        hit: true,
+        priority: 250,
+        kind: 0,
+        reals: [32.0, 255.0, 0.0, 0.0],
+        vectors: [glam::Vec3::ZERO; 4],
+        actors: [rocket_id, None, None, None],
+    });
+    for _ in 0..180 {
+        w.step(1.0 / 60.0);
+    }
+    let door = w.find("FRG_SpoAutomaticDoor_Secret_Door").expect("secret door");
+    let et = w.find("FRG_GenEt_Secret_Door").expect("FRG_GenEt_Secret_Door");
+    assert!(
+        w.actors[sw1].custom_bits & (1u64 << 32) != 0,
+        "FRG_Switch_Mural_01 must flip when hit by Shock Rocket (got {})",
+        w.describe(sw1)
+    );
+    assert!(
+        w.actors[et].custom_bits & (1u64 << 32) != 0 || w.is_secret_found_this_run("menu_20_secret"),
+        "Both menu_20 chimney switches must activate FRG_GenEt_Secret_Door & open FRG_SpoAutomaticDoor_Secret_Door (et={}, door={}, secret={})",
+        w.describe(et),
+        w.describe(door),
+        w.is_secret_found_this_run("menu_20_secret")
+    );
+}
+
+#[test]
+fn menu_20_real_powerup_both_chimney_switches_preserve_tilt_and_open_secret() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "menu_20").expect("load menu_20");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut w = World::new(&level, ai.clone(), &chars);
+
+    let spo5_y0 = w.spos[5].world.y_axis.truncate().normalize();
+    let spo4_y0 = w.spos[4].world.y_axis.truncate().normalize();
+    let ray = w.main_actor.expect("Rayman");
+    for t in 0..350 {
+        w.step(1.0 / 60.0);
+        if t > 30 && !w.cinemascope && w.cine.active_names().is_empty() {
+            break;
+        }
+    }
+    w.end_cine("");
+    w.cinemascope = false;
+    for _ in 0..160 {
+        w.step(1.0 / 60.0);
+        if (w.describe(ray).contains("rule[1]") || w.describe(ray).contains("rule[2]"))
+            && w.actors[ray].motion.report.ground.is_some()
+        {
+            break;
+        }
+    }
+    // Verify `MAT_Gen_Switch_Mural.rule[0]`'s `ChangeSPOSighting(SuperObject_1, GetSPOSighting(SuperObject_0))`
+    // preserved the 61°/66° authored ceiling tilt of both switchballs (`SPO[6]` & `SPO[7]`) instead of flattening them!
+    let spo6_y = w.spos[6].world.y_axis.truncate().normalize();
+    let spo7_y = w.spos[7].world.y_axis.truncate().normalize();
+    assert!(
+        spo6_y.dot(spo5_y0) > 0.99,
+        "FRG_Switch_Mural_02 switchball (SPO[6]) must keep tilted ceiling alignment matching frame SPO[5]: got {spo6_y:?} vs {spo5_y0:?}"
+    );
+    assert!(
+        spo7_y.dot(spo4_y0) > 0.99,
+        "FRG_Switch_Mural_01 switchball (SPO[7]) must keep tilted ceiling alignment matching frame SPO[4]: got {spo7_y:?} vs {spo4_y0:?}"
+    );
+
+    let can = w.find("FRG_Powerz_LumsSnipe").expect("Shock Rocket can");
+    let can_pos = w.actors[can].position();
+    let sw1 = w.find("FRG_Switch_Mural_01").expect("FRG_Switch_Mural_01");
+    let sw2 = w.find("FRG_Switch_Mural_02").expect("FRG_Switch_Mural_02");
+    let et = w.find("FRG_GenEt_Secret_Door").expect("FRG_GenEt_Secret_Door");
+    let door = w.find("FRG_SpoAutomaticDoor_Secret_Door").expect("FRG_SpoAutomaticDoor_Secret_Door");
+    let grat = w.find("FRG_GenGratPonctuel_Secret").expect("FRG_GenGratPonctuel_Secret");
+    let shoot_key = w.controls.key_for("Key_Tirer").expect("Key_Tirer");
+
+    let run_real_rocket = |w: &mut World, launch_pos: glam::Vec3, wp: glam::Vec3, target_pt: glam::Vec3, target_sw: usize| {
+        w.actors[ray].set_position(can_pos);
+        w.actors[ray].prev_transform = w.actors[ray].transform;
+        for _ in 0..12 {
+            w.step(1.0 / 60.0);
+        }
+        w.actors[ray].set_position(launch_pos);
+        w.actors[ray].prev_transform = w.actors[ray].transform;
+        w.actors[ray].speed = glam::Vec3::ZERO;
+        let aim_xy = glam::Vec3::new(wp.x - launch_pos.x, wp.y - launch_pos.y, 0.0).normalize();
+        w.actors[ray].transform = {
+            let mut m = w.actors[ray].transform;
+            let x = aim_xy.cross(glam::Vec3::Z).normalize();
+            m.x_axis = x.extend(0.0);
+            m.y_axis = (-aim_xy).extend(0.0);
+            m.z_axis = glam::Vec3::Z.extend(0.0);
+            m
+        };
+        for _ in 0..10 {
+            w.step(1.0 / 60.0);
+        }
+        let mut rocket_id: Option<usize> = None;
+        let mut aim_ticks = 0u32;
+        for t in 0..380 {
+            let in_r6 = rocket_id.is_some_and(|p| w.describe(p).contains("rule[6]"));
+            let in_r4 = rocket_id.is_some_and(|p| w.describe(p).contains("rule[4]"));
+            if !in_r6 && !in_r4 {
+                let press = (2..8).contains(&t);
+                if press {
+                    w.input.keys.insert(shoot_key);
+                    w.input.mouse_buttons.insert(0);
+                    w.input.pad_buttons.insert(15);
+                } else {
+                    w.input.keys.remove(&shoot_key);
+                    w.input.mouse_buttons.remove(&0);
+                    w.input.pad_buttons.remove(&15);
+                }
+            } else if in_r6 {
+                aim_ticks += 1;
+                if let Some(rid) = rocket_id {
+                    let rpos = w.actors[rid].position();
+                    let sight = w.actors[rid].sighting().normalize_or(glam::Vec3::Y);
+                    let want = (wp - rpos).normalize_or(glam::Vec3::Z);
+                    let mut dyaw = want.y.atan2(want.x) - sight.y.atan2(sight.x);
+                    while dyaw > std::f32::consts::PI { dyaw -= std::f32::consts::TAU; }
+                    while dyaw < -std::f32::consts::PI { dyaw += std::f32::consts::TAU; }
+                    let dpitch = want.z.clamp(-0.99, 0.99).asin() - sight.z.clamp(-0.99, 0.99).asin();
+                    w.steer_shock_rocket((-dyaw / 0.0024).clamp(-90.0, 90.0), (-dpitch / 0.0024).clamp(-90.0, 90.0));
+                }
+                let fire = (14..18).contains(&aim_ticks);
+                if fire {
+                    w.input.keys.insert(shoot_key);
+                    w.input.mouse_buttons.insert(0);
+                    w.input.pad_buttons.insert(15);
+                } else {
+                    w.input.keys.remove(&shoot_key);
+                    w.input.mouse_buttons.remove(&0);
+                    w.input.pad_buttons.remove(&15);
+                }
+            } else {
+                w.input.keys.remove(&shoot_key);
+                w.input.mouse_buttons.remove(&0);
+                w.input.pad_buttons.remove(&15);
+                if let Some(rid) = w.shock_rocket_actor() {
+                    let rpos = w.actors[rid].position();
+                    let sight = w.actors[rid].sighting().normalize_or(glam::Vec3::Y);
+                    let dest = if rpos.z < -95.0 && rpos.distance(wp) > 3.5 { wp } else { target_pt };
+                    let want = (dest - rpos).normalize_or(glam::Vec3::Z);
+                    let mut dyaw = want.y.atan2(want.x) - sight.y.atan2(sight.x);
+                    while dyaw > std::f32::consts::PI { dyaw -= std::f32::consts::TAU; }
+                    while dyaw < -std::f32::consts::PI { dyaw += std::f32::consts::TAU; }
+                    let dpitch = want.z.clamp(-0.99, 0.99).asin() - sight.z.clamp(-0.99, 0.99).asin();
+                    w.steer_shock_rocket((-dyaw / 0.0024).clamp(-90.0, 90.0), (-dpitch / 0.0024).clamp(-90.0, 90.0));
+                }
+            }
+            w.step(1.0 / 60.0);
+            if rocket_id.is_none() {
+                rocket_id = w.shock_rocket_actor();
+            }
+            if w.actors[target_sw].custom_bits & (1u64 << 32) != 0 {
+                break;
+            }
+        }
+    };
+
+    let spo6_pos = w.spos[6].world.w_axis.truncate();
+    let spo7_pos = w.spos[7].world.w_axis.truncate();
+    // 1. Hit right chimney switch (`FRG_Switch_Mural_02`) with a real Shock Rocket from `FRG_Powerz_LumsSnipe`.
+    run_real_rocket(&mut w, glam::Vec3::new(153.5, -282.0, -104.0), glam::Vec3::new(157.5, -278.0, -96.0), spo6_pos, sw2);
+    assert_ne!(
+        w.actors[sw2].custom_bits & (1u64 << 32),
+        0,
+        "FRG_Switch_Mural_02 must flip on real Shock Rocket hit (ray={}, sw2={}, bits={:#x})",
+        w.describe(ray),
+        w.describe(sw2),
+        w.actors[sw2].custom_bits
+    );
+    // Verify `SPO[6]` rotated ~180° around its true tilted X axis (pointing `-spo5_y0`)!
+    let spo6_after = w.spos[6].world.y_axis.truncate().normalize();
+    assert!(
+        spo6_after.dot(-spo5_y0) > 0.95,
+        "FRG_Switch_Mural_02 switchball must flip 180° around its tilted axle to face emerald-green down the shaft (got {spo6_after:?} vs {:?})",
+        -spo5_y0
+    );
+
+    // 2. Hit left chimney switch (`FRG_Switch_Mural_01`) with a second real Shock Rocket.
+    if let Some(sniper5) = w.find("FRG_CagouSnipeBase_05") {
+        w.actors[sniper5].active = false;
+    }
+    run_real_rocket(&mut w, glam::Vec3::new(126.0, -284.0, -104.0), glam::Vec3::new(121.5, -281.5, -92.5), spo7_pos, sw1);
+    assert_ne!(w.actors[sw1].custom_bits & (1u64 << 32), 0, "FRG_Switch_Mural_01 must flip on real Shock Rocket hit");
+
+    // 3. Step until the secret door finishes rising (`+10u`) and `FRG_GenGratPonctuel_Secret` fires!
+    for _ in 0..420 {
+        w.step(1.0 / 60.0);
+        if (w.actors[grat].custom_bits & (1u64 << 32)) != 0 {
+            break;
+        }
+    }
+    assert_ne!(w.actors[et].custom_bits & (1u64 << 32), 0, "FRG_GenEt_Secret_Door must activate once both switches flip");
+    assert!(
+        w.spos[0].world.w_axis.z > -91.0,
+        "FRG_SpoAutomaticDoor_Secret_Door must rise open +10u (got z={:.2})",
+        w.spos[0].world.w_axis.z
+    );
+    assert_ne!(w.actors[door].custom_bits & (1u64 << 32), 0, "FRG_SpoAutomaticDoor_Secret_Door must finish opening");
+    assert_ne!(w.actors[grat].custom_bits & (1u64 << 32), 0, "FRG_GenGratPonctuel_Secret must fire secret gratification");
+    assert!(w.is_secret_found_this_run("menu_20_secret"), "menu_20_secret must be recorded as found");
+}
+
+#[test]
 fn menu_30_staircase_red_gems_stay_awake_and_collectible() {
     let Some(dir) = data() else { return };
     let level = Level::load(&dir, "menu_30").expect("load menu_30");

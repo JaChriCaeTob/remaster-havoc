@@ -2089,6 +2089,54 @@ fn player_is_dead_and_bonus_gauge_5606() {
     ticks(&mut w, 1);
     assert!(w.game_flow.take_reload_requested(), "PlayerIsDeadWithPlacement must request level reload");
     assert_eq!(w.hud_snapshot().bonus_gauge, None, "LaunchAGO(5606) with value 0 must clear bonus_gauge");
+
+    // Non-minigame actors (`ODA_Director` targeted-enemy bar & boss scripts like `NIN_m_Razoff`)
+    // must NEVER populate `bonus_gauge` (which otherwise overlaps the boss health bar).
+    for suppressed_model in ["ODA_Director", "NIN_m_Razoff", "SET_mBego"] {
+        let r = behavior(
+            1,
+            vec![vec![proc(
+                "LaunchAGO",
+                vec![
+                    int(5606),
+                    vec3(92.0, 83.0, 0.0),
+                    vec3(50.0, 100.0, 0.0),
+                    pointer(NodeKind::VisualMaterial, ptr(0x109300)),
+                    real(1.0),
+                ],
+            )]],
+        );
+        let mut w2 = simple(vec![r], &[]);
+        w2.actors[0].model = Some(suppressed_model.to_owned());
+        ticks(&mut w2, 1);
+        assert_eq!(
+            w2.hud_snapshot().bonus_gauge,
+            None,
+            "{suppressed_model} calling LaunchAGO(5606) must be suppressed so it never shows a targeted-enemy/duplicate boss bar"
+        );
+    }
+
+    // Minigame HUD interfaces (`ZHT_BonusInterface`) still drive `bonus_gauge` cleanly.
+    let r_bonus = behavior(
+        1,
+        vec![vec![proc(
+            "LaunchAGO",
+            vec![
+                int(5606),
+                vec3(92.0, 83.0, 0.0),
+                vec3(75.0, 100.0, 0.0),
+                pointer(NodeKind::VisualMaterial, ptr(0x109300)),
+                real(1.0),
+            ],
+        )]],
+    );
+    let mut wb = simple(vec![r_bonus], &[]);
+    wb.actors[0].model = Some("ZHT_BonusInterface".to_owned());
+    ticks(&mut wb, 1);
+    assert!(
+        (wb.hud_snapshot().bonus_gauge.unwrap_or(-1.0) - 0.75).abs() < 1e-4,
+        "ZHT_BonusInterface must still populate minigame bonus_gauge"
+    );
 }
 
 #[test]

@@ -2,13 +2,19 @@
 
 **A native modern remaster engine for *Rayman 3: Hoodlum Havoc* — written in Rust.**
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Hoodlum Havoc* and runs the entire 9-world campaign natively on **Windows**, **Linux**, and **macOS** with modern widescreen rendering, real-time lighting, PBR materials, 3D positional audio, full controller support, and an instant **`F1`** toggle back to authentic Classic 2003 visuals at any time.
 
 > **Pre-installed game required:** Remaster Havoc contains **no** original Rayman 3 assets. You must already own and have a PC installation of *Rayman 3: Hoodlum Havoc* (GOG, Ubisoft Connect, Steam, or Retail) on your system. Original game files are read-only and never modified.
 
 ---
 
-## Highlights (v1.4.0)
+## Highlights (v1.9.0)
+
+- **Full RecompLauncher Support & Portable Linux AppImage** — Ships `recomplauncher.json` in every release archive (Linux `.AppImage` & `.tar.gz`, Windows `.zip`, macOS `arm64`/`x86_64` `.tar.gz`) with Easy Setup, Straight to Game, full in-launcher Display/Graphics/Audio/Controls/Keybinds/Ray Tracing settings, Cloud Saves, folder & cache actions, optional Windows NVIDIA DLSS fetch, and strict opt-in `{data}` isolation.
+- **26 Achievements & Leaderboards (Standalone + Recomp Achievements)** — Earn 26 Rayman 3 achievements (gems, Teensies, secrets, Matuvus, Tribelles, Teensie Highways, powerup suits, all 9 worlds, and bonus challenges) both standalone via **Extras → Achievements** + golden in-game toasts and live in RecompLauncher via the Recomp Achievements v1 protocol (`achievements.json`, rich presence, and score leaderboards).
+- **Volumetric God Rays, Gerstner Ocean Water, Deformable Webs & Experimental Ray Tracing** — Game-wide volumetric god rays & light-colored lens flares, Gerstner waves & parting water froth, high-res deformable bouncy spider webs, 3D LockJaw chain meshes, optional Experimental Ray Tracing (RT Global Illumination, RT Shadows, RT Reflections), and 1-click FFmpeg setup across Windows, Linux, and macOS.
 
 - **Optional Reworked 3D PBR Models (`Updated Models` / `M`) & Dev Playground Showcase** — First wave of MaterialCraft-textured 3D models (**Shock Rocket + 6-part Cutscene Rocket**, **all 5 Laser-Washing Powder Conserve Cans**, and **Factory Roundflask Shipping Crates** with forged iron corner brackets and 44 packed 3D flasks), plus a metric **Dev Playground** model showcase and dedicated **Dev** menu tab.
 
@@ -32,7 +38,7 @@ Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Ho
   - **Windows:** DirectX 12 or Vulkan 1.2
   - **Linux:** Vulkan 1.2
   - **macOS:** Apple Metal (macOS 12+ on Apple Silicon or Intel)
-- **Optional:** `ffmpeg` and `ffprobe` for pre-rendered `.bik` FMV cutscenes (auto-detected from system/WinGet/Scoop/Homebrew paths, or installable in one click on Windows/macOS under **Options → Data & Updates**).
+- **Optional:** `ffmpeg` and `ffprobe` for pre-rendered `.bik` FMV cutscenes (auto-detected from system/WinGet/Scoop/Homebrew paths, or installable in one click on Windows, Linux, and macOS under **Options → Data & Updates**).
 - **Optional (Linux & Windows NVIDIA RTX):** NVIDIA NGX / DLSS runtime (`libnvidia-ngx-dlss.so*` on Linux, `nvngx_dlss.dll` on Windows) for DLSS / DLAA upscaling; automatically falls back to native 4× MSAA + FXAA everywhere else.
 - **Building from source:** Stable Rust toolchain (`rustup` / `cargo`). On Linux, also install ALSA/udev/xkb dev headers (`libasound2-dev libudev-dev pkg-config libxkbcommon-dev` on Debian/Ubuntu, or `alsa-lib-devel systemd-devel libxkbcommon-devel` on Fedora).
 

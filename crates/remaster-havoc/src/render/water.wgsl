@@ -21,7 +21,7 @@ struct Material {
     params: vec4<u32>,
     // rgb: the water's colour, a: clarity (units seen into the water)
     water: vec4<f32>,
-    // x: wave strength, y: 1.0 acid, z: 1.0 magic mirror portal / 2.0 alpine glacier ice, w: 1.0 glowing molten lava
+    // x: wave strength, y: 1.0 acid, z: 1.0 magic mirror portal / 2.0 alpine glacier ice / 3.0 CRT monitor / 4.0 Gerstner ocean, w: 1.0 glowing molten lava
     water2: vec4<f32>,
     wind: vec4<f32>,
     offset: vec4<f32>,
@@ -117,11 +117,68 @@ struct VertexOut {
     @location(5) uv1: vec2<f32>,
 };
 
+struct GerstnerEval {
+    disp: vec3<f32>,
+    normal: vec3<f32>,
+    crest: f32,
+};
+
+// 6-wave summed multi-directional trochoidal Gerstner ocean swells (`sea_10` boat ride):
+// produces authentic rolling 3D swells with sharp sunlit ridges and wide deep troughs,
+// exact analytical surface normals, and Jacobian crest-compression foam factor (`crest`).
+fn eval_gerstner_ocean(p_xy: vec2<f32>, t: f32, amp_scale: f32) -> GerstnerEval {
+    var disp = vec3<f32>(0.0);
+    var tangent_x = vec3<f32>(1.0, 0.0, 0.0);
+    var tangent_y = vec3<f32>(0.0, 1.0, 0.0);
+    var crest_accum = 0.0;
+
+    // 6 non-collinear ocean wave trains traveling past the pirate ship (predominantly -Y/+X)
+    let dirs = array<vec2<f32>, 6>(
+        vec2<f32>( 0.28, -0.96),
+        vec2<f32>(-0.34, -0.94),
+        vec2<f32>( 0.62, -0.78),
+        vec2<f32>(-0.58, -0.81),
+        vec2<f32>( 0.85, -0.52),
+        vec2<f32>(-0.14, -0.99),
+    );
+    let wavelengths = array<f32, 6>(74.0, 48.0, 31.0, 21.5, 14.5, 9.6);
+    let steepness = array<f32, 6>(0.21, 0.19, 0.16, 0.14, 0.11, 0.09);
+    let amps = array<f32, 6>(1.32, 0.88, 0.54, 0.34, 0.20, 0.11);
+    let speeds = array<f32, 6>(1.15, 1.32, 1.55, 1.78, 2.05, 2.35);
+
+    for (var i = 0; i < 6; i++) {
+        let d = normalize(dirs[i]);
+        let k = 6.2831853 / wavelengths[i];
+        let a = amps[i] * amp_scale;
+        let q = steepness[i] / max(k * a * 6.0, 0.001);
+        let qa = min(q * a, a * 2.1);
+        let phase = k * dot(d, p_xy) - t * speeds[i] * sqrt(9.8 * k) * 0.44 + f32(i) * 1.37;
+        let c = cos(phase);
+        let s = sin(phase);
+
+        disp.x += d.x * qa * c;
+        disp.y += d.y * qa * c;
+        disp.z += a * s;
+
+        let wa = k * a;
+        let qwa = k * qa;
+        tangent_x += vec3<f32>(-d.x * d.x * qwa * s, -d.x * d.y * qwa * s, d.x * wa * c);
+        tangent_y += vec3<f32>(-d.x * d.y * qwa * s, -d.y * d.y * qwa * s, d.y * wa * c);
+        // Positive `s` at crest peaks + steep horizontal compression drives breaking whitecaps!
+        crest_accum += max(s, 0.0) * steepness[i] * 1.45;
+    }
+
+    let n = normalize(cross(tangent_x, tangent_y));
+    return GerstnerEval(disp, n, clamp(crest_accum, 0.0, 1.4));
+}
+
 @vertex
 fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     var out: VertexOut;
     var pos = v.position;
     var norm = v.normal;
+    var uv1 = v.uv1;
+    var weights = v.weights;
     if (inst > 0u) {
         let mv = movers[inst];
         pos = (mv.model * vec4<f32>(pos, 1.0)).xyz;
@@ -131,13 +188,29 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
             norm = select(vec3<f32>(0.0), wn * inverseSqrt(wn2), wn2 > 1e-8);
         }
     }
+    if (material.water2.z > 3.5) {
+        // 3D Gerstner open-ocean vertex displacement (`sea_10` boat ride):
+        // gently attenuated near the far horizon perimeter (> 580u) so the sea meets
+        // the sky seamlessly, and hushed inside the pirate ship's inner hull hold (`v.wind.x`)
+        // so tall swells lap naturally against the hull sides without flooding the lower deck.
+        let dist_origin = length(pos.xy);
+        let horizon_fade = 1.0 - smoothstep(520.0, 880.0, dist_origin);
+        let hull_amp = select(1.0, v.wind.x, v.wind.x > 0.001);
+        let amp_scale = clamp(material.water2.x, 0.25, 1.25) * horizon_fade * hull_amp;
+        let g = eval_gerstner_ocean(pos.xy, camera.time.x, amp_scale);
+        pos += g.disp;
+        norm = g.normal;
+        // Pack `(wave_height, crest_jacobian)` in `uv1` and `(hull_amp, wake_flag)` in `weights`.
+        uv1 = vec2<f32>(g.disp.z, g.crest * horizon_fade);
+        weights = vec2<f32>(hull_amp, v.wind.y);
+    }
     out.clip = camera.view_proj * vec4<f32>(pos, 1.0);
     out.color = v.color;
     out.uv0 = v.uv0;
     out.world = pos;
     out.normal = norm;
-    out.weights = v.weights;
-    out.uv1 = v.uv1;
+    out.weights = weights;
+    out.uv1 = uv1;
     return out;
 }
 
@@ -1640,19 +1713,169 @@ fn shade_glacier(
     return vec4<f32>(rgb, 1.0) * (edge_mask * shore_feather);
 }
 
+// Modern GTA 6 / Command & Conquer: Red Alert 3 ocean shader (`sea_10` boat ride,
+// `material.water2.z > 3.5`): combines 6-wave trochoidal 3D Gerstner swells with
+// crisp multi-octave capillary ripples, deep sapphire-cobalt troughs, glowing
+// backlit turquoise-aquamarine subsurface crest scattering, sunlit breaking
+// whitecaps, wind-driven Langmuir foam streaks, ship bow spray & stern V-wake,
+// planar/sky Fresnel reflections, and a sparkling golden sun glitter path!
+fn shade_ocean(in: VertexOut, t: f32, n_gerstner: vec3<f32>, view: vec3<f32>, screen_uv: vec2<f32>, footprint: f32) -> vec4<f32> {
+    let p = in.world.xy;
+    let wave_h = in.uv1.x;
+    let crest_j = in.uv1.y;
+    let wake_enabled = in.weights.y > 0.5;
+    let dist_eye = distance(camera.eye.xyz, in.world);
+
+    // 1. Multi-octave animated capillary micro-ripples & wind chop layered cleanly
+    //    over the smooth analytical 3D Gerstner swell normal (anti-aliased by `footprint`).
+    let ship_flow = vec2<f32>(0.0, -14.5);
+    let chop_a = flowing_slope(p * 0.42, ship_flow * 0.14, t * 1.15, footprint * 0.42);
+    let chop_b = wave_slope(p * 1.35 + vec2<f32>(t * 1.6, -t * 5.2), t * 1.45, footprint * 1.35);
+    let glint_vis = 1.0 - smoothstep(0.18, 0.85, footprint);
+    let fine_n = noised(p * 3.1 + vec2<f32>(t * 1.1, -t * 7.8)).yz * (0.048 * glint_vis);
+    let micro_slope = chop_a * 0.62 + chop_b * 0.34 + fine_n;
+    let normal = normalize(vec3<f32>(
+        n_gerstner.x - micro_slope.x * 0.65,
+        n_gerstner.y - micro_slope.y * 0.65,
+        max(n_gerstner.z, 0.35),
+    ));
+
+    // Align primary ocean sun direction with `sea_10`'s golden sun (`(32.6, 524.8, 244.0)`)
+    let sun_dir = normalize(vec3<f32>(0.06, 0.90, 0.42));
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+    let ndl = max(dot(normal, sun_dir), 0.0);
+
+    // 2. Signature GTA 6 / Red Alert 3 Jewel-Blue Depth Gradient & Subsurface Crest Glow:
+    //    deep marine cobalt troughs -> vivid azure ocean body -> glowing backlit aquamarine crests!
+    let deep_cobalt = vec3<f32>(0.008, 0.072, 0.210);
+    let mid_azure = vec3<f32>(0.016, 0.235, 0.455);
+    let crest_aqua = vec3<f32>(0.032, 0.665, 0.720);
+    let backlit_emerald = vec3<f32>(0.085, 0.840, 0.760);
+
+    let h_norm = clamp((wave_h + 1.4) / 3.4, 0.0, 1.0);
+    var body = mix(deep_cobalt, mid_azure, smoothstep(0.12, 0.72, h_norm) * 0.80 + ndl * 0.20);
+
+    // Beer-Lambert forward subsurface sunlight transmission shining THROUGH thin steep crests
+    let scatter_dir = normalize(-sun_dir + normal * 0.48);
+    let fwd_sss = pow(clamp(dot(view, scatter_dir), 0.0, 1.0), 2.8);
+    let thin_crest = smoothstep(0.28, 1.15, wave_h * 0.55 + crest_j * 0.85);
+    let sss_amount = thin_crest * (0.36 + 0.88 * fwd_sss) * (0.45 + 0.55 * (1.0 - ndv));
+    body = mix(body, crest_aqua, clamp(thin_crest * 0.48, 0.0, 0.62));
+    body += backlit_emerald * (sss_amount * 0.58);
+
+    // 3. Physical Schlick Fresnel + Crisp Sky Gradient & Live Pirate-Ship Planar Reflection
+    let fresnel = clamp(0.024 + 0.94 * pow(1.0 - ndv, 4.4), 0.024, 0.96);
+    let refl_dir = reflect(-view, normal);
+    let sky_up = clamp(refl_dir.z, 0.0, 1.0);
+    let sky_horizon = mix(camera.fog_color.rgb, vec3<f32>(0.56, 0.80, 0.96), 0.48);
+    let sky_zenith = vec3<f32>(0.09, 0.34, 0.72);
+    var reflected = mix(sky_horizon, sky_zenith, pow(sky_up, 0.55));
+    let sun_halo = pow(max(dot(refl_dir, sun_dir), 0.0), 18.0);
+    reflected += vec3<f32>(1.15, 0.92, 0.60) * (sun_halo * 0.42);
+
+    if (water.screen.z > 0.0) {
+        let refl_off = clamp(vec2<f32>(normal.x, normal.y) * 0.065, vec2<f32>(-0.07), vec2<f32>(0.07));
+        let ruv = clamp(screen_uv + refl_off, vec2<f32>(0.002), vec2<f32>(0.998));
+        let sampled = textureSampleLevel(reflection, linear_clamp, ruv, 0.0).rgb;
+        // Blend live pirate-ship reflection near the ship, fading cleanly into pure sky at sea!
+        let ship_refl_w = (1.0 - smoothstep(110.0, 260.0, length(p))) * 0.72;
+        reflected = mix(reflected, sampled, ship_refl_w);
+    }
+
+    var rgb = mix(body, reflected, fresnel);
+
+    // 4. Crisp Sunlit Dual-Lobe Ocean Sun Glitter Path (dancing micro-sparkles on wave crests!)
+    let half_v = normalize(sun_dir + view);
+    let ndh = max(dot(normal, half_v), 0.0);
+    let glitter_sharp = pow(ndh, 460.0) * (3.6 + 1.8 * glint_vis);
+    let glitter_mid = pow(ndh, 52.0) * 0.42;
+    let sun_col = vec3<f32>(1.0, 0.94, 0.80);
+    rgb += sun_col * (glitter_sharp + glitter_mid);
+
+    // 5. Crisp Lacy Breaking Whitecaps & Wind-Driven Langmuir Sea-Foam Streaks
+    let fp_foam = p + vec2<f32>(0.0, t * 7.8);
+    let f_warp = noised(fp_foam * 0.11 + vec2<f32>(t * 0.14, -t * 0.22)).yz;
+    let f_lo = noised(fp_foam * 0.20 + f_warp * 0.55).x * 0.5 + 0.5;
+    let f_hi = noised(fp_foam * 0.72 - f_warp * 0.45 + vec2<f32>(4.2, -3.7)).x * 0.5 + 0.5;
+    let f_lace = 1.0 - abs(noised(fp_foam * 1.45 + f_warp * 0.80).x);
+    let lacy_cells = clamp(smoothstep(0.36, 0.76, f_lo * 0.46 + f_hi * 0.54) * (0.45 + 0.75 * pow(f_lace, 2.2)), 0.0, 1.0);
+    let foam_dist_fade = 1.0 - smoothstep(260.0, 620.0, dist_eye);
+    // Breaking whitecaps right on steep Gerstner peaks
+    let whitecap = smoothstep(0.52, 1.02, crest_j + (f_lo - 0.5) * 0.34) * (0.28 + 0.85 * lacy_cells) * foam_dist_fade;
+    // Delicate wind-blown Langmuir foam lanes drifting along the swell backs
+    let streak_n = noised(vec2<f32>(p.x * 0.24 + f_warp.x * 0.9, p.y * 0.048 + t * 0.28)).x * 0.5 + 0.5;
+    let langmuir = smoothstep(0.74, 0.92, streak_n) * smoothstep(0.46, 0.82, f_hi) * 0.32 * foam_dist_fade;
+
+    // 6. Pirate-Ship Hull Bow Collar Spray & Churning Trailing Stern V-Wake (`sea_10`)
+    var wake_foam = 0.0;
+    var wake_churn = 0.0;
+    if (wake_enabled) {
+        // Ship hull ellipse: `x ∈ [-24, 24], y ∈ [-63, 57]` sailing forward (`+Y` toward `lum_sun`)
+        let hx = p.x / 23.2;
+        let hy = (p.y + 3.0) / 58.5;
+        let hull_r = sqrt(hx * hx + hy * hy);
+        // Tight frothy waterline collar hugging the hull sides & splashing bow wave
+        let collar = exp(-pow((hull_r - 1.03) * 5.8, 2.0)) * (0.62 + 0.38 * smoothstep(0.0, 0.85, hy));
+        let bow_spray = exp(-pow(length(vec2<f32>(p.x * 0.095, (p.y - 58.0) * 0.075)), 2.0)) * 0.95;
+
+        // Diverging Kelvin V-wake trailing behind the stern (`y < 44`, fanning out in `-Y`)
+        let behind_bow = max(56.0 - p.y, 0.0);
+        let behind_stern = max(-54.0 - p.y, 0.0);
+        let v_width = 16.5 + behind_bow * 0.30;
+        let arm_dist = abs(abs(p.x) - v_width);
+        let v_arm = exp(-pow(arm_dist / (4.6 + behind_bow * 0.040), 2.0))
+            * smoothstep(6.0, 26.0, behind_bow)
+            * (1.0 - smoothstep(140.0, 320.0, behind_bow));
+        // Swirling turbulent center trail directly behind the stern
+        let stern_trail = exp(-pow(p.x / (11.5 + behind_stern * 0.075), 2.0))
+            * smoothstep(0.0, 12.0, behind_stern)
+            * (1.0 - smoothstep(110.0, 270.0, behind_stern));
+
+        // High-frequency crisp bubbly seafoam filaments (no blurry cloudy patches!)
+        let wake_tex = noised(vec2<f32>(p.x * 0.30, p.y * 0.18 + t * 2.8) + f_warp * 0.65).x * 0.5 + 0.5;
+        let wake_fine = noised(vec2<f32>(p.x * 1.15, p.y * 0.82 + t * 5.4)).x * 0.5 + 0.5;
+        let wake_web = pow(1.0 - abs(noised(vec2<f32>(p.x * 1.85, p.y * 1.35 + t * 6.4) + f_warp).x), 2.4);
+        let lacy_wake = clamp(smoothstep(0.32, 0.78, wake_tex * 0.42 + wake_fine * 0.58) * (0.35 + 0.95 * wake_web), 0.0, 1.0);
+        wake_churn = clamp(stern_trail * 0.72 + v_arm * 0.52 + collar * 0.78, 0.0, 1.0);
+        wake_foam = clamp((collar * 0.95 + bow_spray + v_arm * 0.88 + stern_trail * 0.76) * lacy_wake, 0.0, 1.0);
+    }
+
+    // Churning aerated turquoise-aqua turbulence right beneath the wake foam!
+    let aerated_aqua = vec3<f32>(0.08, 0.64, 0.70);
+    rgb = mix(rgb, aerated_aqua, clamp(wake_churn * 0.36, 0.0, 0.40));
+
+    let total_foam = clamp(whitecap * 0.86 + langmuir + wake_foam * 0.92, 0.0, 0.96);
+    let foam_lit = mix(vec3<f32>(0.76, 0.88, 0.95), vec3<f32>(0.99, 0.98, 0.95), 0.35 + 0.65 * ndl);
+    rgb = mix(rgb, foam_lit, total_foam);
+
+    // 7. Horizon Atmospheric Haze Integration
+    let fog_w = clamp(fog_amount(in.world) * 0.82 + smoothstep(420.0, 920.0, dist_eye) * 0.65, 0.0, 0.94);
+    rgb = mix(rgb, sky_horizon, fog_w);
+    return vec4<f32>(rgb, 1.0);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let t = camera.time.x;
+    let screen_uv = in.clip.xy / water.screen.xy;
+    let dpx = dpdx(in.world);
+    let dpy = dpdy(in.world);
+    let view = normalize(camera.eye.xyz - in.world);
+
+    // Open-sea 3D Gerstner ocean shader (`sea_10` boat ride, `ocean = true` -> `water2.z = 4.0`).
+    if (material.water2.z > 3.5) {
+        let footprint = max(length(dpx), length(dpy));
+        let n_gerstner = select(vec3<f32>(0.0, 0.0, 1.0), normalize(in.normal), dot(in.normal, in.normal) > 0.001);
+        return shade_ocean(in, t, n_gerstner, view, screen_uv, footprint);
+    }
+
     // the original texture, for a hint of its pattern in the colour
     let original = textureSample(tex0, samp0, in.uv0 + material.scroll.xy * t).rgb;
 
     // the surface's frame and the original's scroll direction in world space
-    let dpx = dpdx(in.world);
-    let dpy = dpdy(in.world);
     let duvx = dpdx(in.uv0);
     let duvy = dpdy(in.uv0);
     var n_geo = normalize(cross(dpx, dpy));
-    let view = normalize(camera.eye.xyz - in.world);
     if (dot(n_geo, view) < 0.0) {
         n_geo = -n_geo;
     }
@@ -1672,7 +1895,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     // Gate solid polished planar mirrors, vertical mirrors & waterfalls BEFORE
     // `flowing_slope` + `ripple_field` so they never waste 8× `noised` + 5 ripple fetches.
-    let screen_uv = in.clip.xy / water.screen.xy;
     var n_smooth = n_geo;
     if (dot(in.normal, in.normal) > 0.001) {
         n_smooth = normalize(in.normal);
@@ -1681,8 +1903,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
     // Solid polished temple mirrors (`Flash_30` mirror floors & walls: `portal && waves == 0.0`)
-    // and live CRT security surveillance monitors (`water2.z > 2.5`): always 100% opaque.
-    if (material.water2.w <= 0.5 && material.water2.y <= 0.5 && ((material.water2.z > 0.5 && material.water2.x < 0.01 && material.water2.z < 1.5) || material.water2.z > 2.5)) {
+    // and live CRT security surveillance monitors (`water2.z == 3.0`): always 100% opaque.
+    if (material.water2.w <= 0.5 && material.water2.y <= 0.5 && ((material.water2.z > 0.5 && material.water2.x < 0.01 && material.water2.z < 1.5) || (material.water2.z > 2.5 && material.water2.z < 3.5))) {
         return shade_mirror_portal(in, t, n_smooth, view, screen_uv, vec3<f32>(0.0), vec3<f32>(0.0), 1.0);
     }
     let is_lava = material.water2.w > 0.5;
@@ -1727,15 +1949,26 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var slope = flowing_slope(in.world.xy, flow, t, footprint) * strength * 0.90;
     let field_uv = (in.world.xy - water.ripples.xy) / water.ripples.z;
     var ripple = 0.0;
+    var part_mask = 0.0;
+    var wake_froth = 0.0;
+    var part_grad = vec2<f32>(0.0);
     if (all(field_uv > vec2<f32>(0.0)) && all(field_uv < vec2<f32>(1.0))) {
         let e = water.ripples.w * 1.5;
         let texel_units = water.ripples.z * e;
         let edge = min(min(field_uv.x, 1.0 - field_uv.x), min(field_uv.y, 1.0 - field_uv.y));
         let fade = smoothstep(0.0, 0.22, edge);
-        let hx = ripple_height(field_uv + vec2<f32>(e, 0.0)) - ripple_height(field_uv - vec2<f32>(e, 0.0));
-        let hy = ripple_height(field_uv + vec2<f32>(0.0, e)) - ripple_height(field_uv - vec2<f32>(0.0, e));
+        let rf_r = textureSampleLevel(ripple_field, linear_clamp, field_uv + vec2<f32>(e, 0.0), 0.0);
+        let rf_l = textureSampleLevel(ripple_field, linear_clamp, field_uv - vec2<f32>(e, 0.0), 0.0);
+        let rf_u = textureSampleLevel(ripple_field, linear_clamp, field_uv + vec2<f32>(0.0, e), 0.0);
+        let rf_d = textureSampleLevel(ripple_field, linear_clamp, field_uv - vec2<f32>(0.0, e), 0.0);
+        let hx = rf_r.x - rf_l.x;
+        let hy = rf_u.x - rf_d.x;
         slope += vec2<f32>(hx, hy) / (2.0 * texel_units) * fade * 0.65;
-        ripple = abs(ripple_height(field_uv)) * fade;
+        let rf = textureSampleLevel(ripple_field, linear_clamp, field_uv, 0.0);
+        ripple = abs(rf.x) * fade;
+        part_mask = clamp(rf.z, 0.0, 1.0) * fade;
+        wake_froth = clamp(rf.w, 0.0, 1.0) * fade;
+        part_grad = vec2<f32>(rf_r.z - rf_l.z, rf_u.z - rf_d.z) * fade;
     }
     let normal = normalize(n_geo + vec3<f32>(-slope, 0.0));
     let clarity = material.water.a;
@@ -1807,18 +2040,81 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let caustic = (c1 * 0.58 + c2 * 0.42) * smoothstep(0.0, 0.25, below) * (0.35 + 0.65 * transmit) * (1.0 - fresnel) * 0.30;
     let body = shallow_tint * light * pattern * wave_shade + (material.water.rgb * 0.65 + vec3<f32>(0.24, 0.42, 0.50)) * light * caustic;
 
-    // Soft organic foam along true shallow shorelines and strong splashes only
-    let shore = (1.0 - smoothstep(0.0, 0.14, below)) * smoothstep(0.0, 0.02, below);
-    let fp = vec2<f32>(0.8 * in.world.x - 0.6 * in.world.y, 0.6 * in.world.x + 0.8 * in.world.y) * 1.6;
-    let foam_noise = noised(fp + flow * t * 0.7 + vec2<f32>(t * 0.12, -t * 0.09)).x * 0.5 + 0.5;
-    var foam = shore * smoothstep(0.42, 0.74, foam_noise);
-    foam = max(foam, smoothstep(0.12, 0.26, ripple) * 0.42);
-    foam = clamp(foam, 0.0, 1.0) * 0.52;
-    let foam_color = light * 0.82 + vec3<f32>(0.12, 0.16, 0.22);
+    // Counter-Strike 2-style interactive floating surface froth, organic marsh slush & wake:
+    // murky swamp/bog water carries soft organic froth & duckweed rafts while clear forest
+    // streams stay crystal-clear with only delicate wispy bank froth. When Rayman wades or
+    // splashes through, turbulent eddies physically part the floating froth aside along
+    // `part_grad` to expose a DARK, GLOSSY, MIRROR-REFLECTIVE wake channel with organically
+    // pushed slush edges (ZERO geometric oval outline or milky fill!), slowly creeping back!
+    let shore = (1.0 - smoothstep(0.0, 0.16, below)) * smoothstep(0.0, 0.02, below);
+    let base_drift = in.world.xy + flow * t * 0.28;
+    // Domain-warp the parting boundary with fluid turbulence so the cleared trail has
+    // natural swirling eddies instead of a smooth stadium-pill border!
+    let eddy_a = noised(base_drift * 0.85 + vec2<f32>(t * 0.04, -t * 0.03)).x;
+    let eddy_b = noised(base_drift * 1.95 - vec2<f32>(t * 0.06, t * 0.05) + vec2<f32>(eddy_a * 1.1, -eddy_a * 0.9)).x;
+    let part_turb = eddy_a * 0.62 + eddy_b * 0.38;
+    // Gently push floating froth UVs outward from the wake (clamped so UVs never streak)
+    let push_vec = clamp(part_grad * 1.25, vec2<f32>(-0.55), vec2<f32>(0.55));
+    let drift_uv = base_drift + push_vec;
+    let fp = vec2<f32>(0.8 * drift_uv.x - 0.6 * drift_uv.y, 0.6 * drift_uv.x + 0.8 * drift_uv.y);
+
+    // Smooth organic multi-scale surface froth & duckweed (soft wispy clusters + bright
+    // foam filigree, ZERO sharp dark stipple dots!)
+    let warp_n = vec2<f32>(
+        noised(fp * 0.68 + vec2<f32>(1.7, -t * 0.024)).x,
+        noised(fp * 0.68 + vec2<f32>(-3.1, t * 0.020)).x,
+    );
+    let fp_w = fp + warp_n * 0.62;
+    let slush_macro = noised(fp * 0.30 + vec2<f32>(t * 0.018, -t * 0.014)).x * 0.5 + 0.5;
+    let slush_mid = noised(fp_w * 1.15 - vec2<f32>(t * 0.030, t * 0.022)).x * 0.5 + 0.5;
+    let slush_fine = noised(fp_w * 3.4 + vec2<f32>(t * 0.045, -t * 0.035)).x * 0.5 + 0.5;
+    let foam_micro = noised(fp_w * 7.8 - vec2<f32>(t * 0.07, t * 0.05)).x * 0.5 + 0.5;
+    let froth_tex = clamp(slush_mid * 0.52 + slush_fine * 0.32 + foam_micro * 0.16, 0.0, 1.0);
+    // Delicate foamy lace highlights on the crests of floating slush patches
+    let lace_filigree = smoothstep(0.46, 0.82, slush_fine * 0.58 + foam_micro * 0.42);
+
+    // Strict biome adaptation:
+    // - Swamp / Bog / Murky ponds (`murkiness` / `green_marsh`): organic floating marsh froth & algae rafts
+    // - Clear forest / alpine streams (`Wood_10`, `Intro_*`): ZERO heavy scum, only sparse wispy eddy foam!
+    let murkiness = clamp(1.0 - (clarity - 1.4) / 4.2, 0.0, 1.0);
+    let green_marsh = smoothstep(0.02, 0.14, material.water.g - material.water.b * 0.82);
+    let swamp_factor = clamp(murkiness * 0.82 + green_marsh * 0.42, 0.0, 1.0);
+    let shallow_zone = 1.0 - smoothstep(0.30, 2.6, below);
+    let raft_field = slush_macro * 0.62 + slush_mid * 0.28 + slush_fine * 0.10;
+    let thresh = mix(0.72, 0.41, swamp_factor);
+    let raft_raw = smoothstep(thresh, thresh + 0.19, raft_field) * smoothstep(0.26, 0.70, froth_tex);
+
+    // Turbulent fluid parting: cleanly wipes floating froth open inside the wake into dark
+    // reflective water, and organically piles displaced froth ONLY where froth actually existed!
+    let part_wavy = clamp(part_mask + part_turb * 0.34 * smoothstep(0.02, 0.30, part_mask), 0.0, 1.0);
+    let parted = smoothstep(0.10, 0.44, part_wavy);
+    let rim_band = smoothstep(0.04, 0.24, part_wavy) * (1.0 - smoothstep(0.24, 0.54, part_wavy));
+    let displaced_rim = rim_band * smoothstep(0.03, 0.40, raft_raw) * (0.50 + 0.50 * lace_filigree);
+    let biome_strength = mix(0.14 * shallow_zone, 0.86, swamp_factor);
+    let slush_amt = clamp((raft_raw * (1.0 - parted) + displaced_rim * 1.05) * biome_strength, 0.0, 0.78) * edge_soft;
+
+    // Delicate lacy white wake bubbles ONLY at strong splashes/footsteps (keeps parted lane dark & glossy!)
+    let wake_filigree = smoothstep(0.42, 0.86, froth_tex * 0.55 + foam_micro * 0.45);
+    let wake_foam = wake_froth * wake_filigree * (1.0 - smoothstep(0.28, 0.72, part_wavy) * 0.80) * 0.48;
+    let shore_foam = shore * smoothstep(0.38, 0.76, froth_tex) * (1.0 - parted * 0.80);
+    let ripple_foam = smoothstep(0.12, 0.26, ripple) * 0.42 * (0.35 + 0.65 * lace_filigree);
+    let foam = clamp(max(max(shore_foam, ripple_foam), wake_foam), 0.0, 1.0) * 0.65;
+
+    // Tactile shading: lush bog-olive/sage duckweed & creamy froth vs dark mirror-reflective water
+    let slush_swamp_col = mix(vec3<f32>(0.30, 0.42, 0.22), vec3<f32>(0.68, 0.76, 0.54), lace_filigree * 0.65 + slush_fine * 0.35);
+    let slush_clear_col = mix(vec3<f32>(0.68, 0.76, 0.76), vec3<f32>(0.90, 0.94, 0.92), lace_filigree);
+    let slush_tint = mix(slush_clear_col, slush_swamp_col, clamp(swamp_factor * 0.88, 0.0, 0.88));
+    let slush_col = slush_tint * light * (0.86 + 0.30 * lace_filigree);
+    let foam_color = light * 0.88 + vec3<f32>(0.14, 0.18, 0.24);
+
+    let cover = clamp(slush_amt + foam * (1.0 - slush_amt * 0.52), 0.0, 0.82);
+    let surface_cover_col = mix(slush_col, foam_color, clamp(foam / max(cover, 0.001), 0.0, 1.0));
 
     let body_opacity = clamp((1.0 - transmit) * edge_soft, 0.0, 1.0);
-    let through = (1.0 - body_opacity) * (1.0 - fresnel) * (1.0 - foam);
-    var rgb = (body * body_opacity * (1.0 - fresnel) + reflected * fresnel) * (1.0 - foam) + foam_color * foam + spec_color * spec * (1.0 - foam);
+    let through = (1.0 - body_opacity) * (1.0 - fresnel) * (1.0 - cover);
+    var rgb = (body * body_opacity * (1.0 - fresnel) + reflected * fresnel) * (1.0 - cover)
+        + surface_cover_col * cover
+        + spec_color * spec * (1.0 - cover * 0.78);
     let alpha = clamp(1.0 - through, 0.0, 1.0);
     rgb = mix(rgb, fog_tint(in.world) * alpha, fog_amount(in.world));
     let flat_out = vec4<f32>(rgb, alpha);

@@ -23,6 +23,9 @@ pub fn default_log_path() -> PathBuf {
             return PathBuf::from(p);
         }
     }
+    if let Some(dir) = crate::launcher::logs_dir() {
+        return dir.join("latest.log");
+    }
     dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("remaster-havoc").join("logs").join("latest.log")
 }
 

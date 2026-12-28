@@ -137,52 +137,54 @@ impl ChangelogView {
                     {
                         trigger_open_url = Some(updater::RELEASES_PAGE_URL.to_owned());
                     }
-                    match &updater.state {
-                        UpdateState::ReadyToRestart { exe_path, version } => {
-                            let btn = ui.add(
-                                egui::Button::new(
-                                    RichText::new(format!("Restart to v{version}")).font(semibold(12.5)).color(NIGHT),
-                                )
-                                .fill(EMERALD)
-                                .corner_radius(7.0)
-                                .min_size(Vec2::new(0.0, 28.0)),
-                            );
-                            if btn.clicked() {
-                                trigger_restart = Some(exe_path.clone());
-                            }
-                        }
-                        UpdateState::Available(info) if info.asset.is_some() => {
-                            let btn = ui.add(
-                                egui::Button::new(
-                                    RichText::new(format!("Update to {}", info.tag_name))
-                                        .font(semibold(12.5))
-                                        .color(NIGHT),
-                                )
-                                .fill(ACCENT)
-                                .corner_radius(7.0)
-                                .min_size(Vec2::new(0.0, 28.0)),
-                            );
-                            if btn.clicked() {
-                                trigger_install = Some(info.clone());
-                            }
-                        }
-                        _ => {
-                            let busy = updater.is_busy();
-                            let label = match &updater.state {
-                                UpdateState::Checking { .. } => "Checking…",
-                                UpdateState::Downloading { .. } => "Downloading…",
-                                UpdateState::Installing { .. } => "Installing…",
-                                _ => "Check for Updates",
-                            };
-                            let btn = ui.add_enabled(
-                                !busy,
-                                egui::Button::new(RichText::new(label).font(semibold(12.5)).color(MIST))
-                                    .fill(DUSK_HI)
+                    if !crate::launcher::is_managed() {
+                        match &updater.state {
+                            UpdateState::ReadyToRestart { exe_path, version } => {
+                                let btn = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(format!("Restart to v{version}")).font(semibold(12.5)).color(NIGHT),
+                                    )
+                                    .fill(EMERALD)
                                     .corner_radius(7.0)
                                     .min_size(Vec2::new(0.0, 28.0)),
-                            );
-                            if btn.clicked() {
-                                trigger_check = true;
+                                );
+                                if btn.clicked() {
+                                    trigger_restart = Some(exe_path.clone());
+                                }
+                            }
+                            UpdateState::Available(info) if info.asset.is_some() => {
+                                let btn = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(format!("Update to {}", info.tag_name))
+                                            .font(semibold(12.5))
+                                            .color(NIGHT),
+                                    )
+                                    .fill(ACCENT)
+                                    .corner_radius(7.0)
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                                );
+                                if btn.clicked() {
+                                    trigger_install = Some(info.clone());
+                                }
+                            }
+                            _ => {
+                                let busy = updater.is_busy();
+                                let label = match &updater.state {
+                                    UpdateState::Checking { .. } => "Checking…",
+                                    UpdateState::Downloading { .. } => "Downloading…",
+                                    UpdateState::Installing { .. } => "Installing…",
+                                    _ => "Check for Updates",
+                                };
+                                let btn = ui.add_enabled(
+                                    !busy,
+                                    egui::Button::new(RichText::new(label).font(semibold(12.5)).color(MIST))
+                                        .fill(DUSK_HI)
+                                        .corner_radius(7.0)
+                                        .min_size(Vec2::new(0.0, 28.0)),
+                                );
+                                if btn.clicked() {
+                                    trigger_check = true;
+                                }
                             }
                         }
                     }
@@ -192,33 +194,40 @@ impl ChangelogView {
 
         ui.add_space(4.0);
         // Live update status subtitle line
-        let (status_line, status_col) = match &updater.state {
-            UpdateState::Available(info) => (
-                format!("Newer release {} is available on GitHub — select it on the left to view notes or install.", info.tag_name),
-                ACCENT,
-            ),
-            UpdateState::Downloading { info, downloaded, total } => {
-                let pct = if *total > 0 { ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32 } else { 0 };
-                (format!("Downloading Remaster Havoc {}… {pct}%", info.tag_name), ACCENT)
+        let (status_line, status_col) = if crate::launcher::is_managed() {
+            (
+                "RecompLauncher keeps Remaster Havoc up to date.".to_owned(),
+                EMERALD.gamma_multiply(0.9),
+            )
+        } else {
+            match &updater.state {
+                UpdateState::Available(info) => (
+                    format!("Newer release {} is available on GitHub — select it on the left to view notes or install.", info.tag_name),
+                    ACCENT,
+                ),
+                UpdateState::Downloading { info, downloaded, total } => {
+                    let pct = if *total > 0 { ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32 } else { 0 };
+                    (format!("Downloading Remaster Havoc {}… {pct}%", info.tag_name), ACCENT)
+                }
+                UpdateState::Installing { info } => (format!("Installing Remaster Havoc {}…", info.tag_name), ACCENT),
+                UpdateState::ReadyToRestart { version, .. } => (
+                    format!("Remaster Havoc v{version} is installed and ready — click Restart to apply."),
+                    EMERALD,
+                ),
+                UpdateState::UpToDate { latest, .. } => {
+                    let tail = latest
+                        .as_deref()
+                        .map(|t| format!(" (latest published release: {t})"))
+                        .unwrap_or_default();
+                    (format!("You are running the latest version of Remaster Havoc{tail}."), EMERALD.gamma_multiply(0.9))
+                }
+                UpdateState::Failed { message, .. } => (format!("Update check note: {message}"), BERRY),
+                UpdateState::Checking { .. } => ("Checking GitHub for newer releases…".to_owned(), ACCENT),
+                UpdateState::Idle => (
+                    format!("Browse release highlights and full patch notes across all {} versions.", RELEASES.len()),
+                    LILAC,
+                ),
             }
-            UpdateState::Installing { info } => (format!("Installing Remaster Havoc {}…", info.tag_name), ACCENT),
-            UpdateState::ReadyToRestart { version, .. } => (
-                format!("Remaster Havoc v{version} is installed and ready — click Restart to apply."),
-                EMERALD,
-            ),
-            UpdateState::UpToDate { latest, .. } => {
-                let tail = latest
-                    .as_deref()
-                    .map(|t| format!(" (latest published release: {t})"))
-                    .unwrap_or_default();
-                (format!("You are running the latest version of Remaster Havoc{tail}."), EMERALD.gamma_multiply(0.9))
-            }
-            UpdateState::Failed { message, .. } => (format!("Update check note: {message}"), BERRY),
-            UpdateState::Checking { .. } => ("Checking GitHub for newer releases…".to_owned(), ACCENT),
-            UpdateState::Idle => (
-                format!("Browse release highlights and full patch notes across all {} versions.", RELEASES.len()),
-                LILAC,
-            ),
         };
         ui.label(RichText::new(status_line).font(body(13.2)).color(status_col));
         ui.add_space(10.0);

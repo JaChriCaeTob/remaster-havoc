@@ -2,6 +2,25 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.9.0] — 2026-12-28 — RecompLauncher Integration, 26 Achievements (Recomp + Standalone), Linux AppImage, Volumetric God Rays, Ocean Water & Bouncy Webs
+
+### Added
+- **Full RecompLauncher Support (`recomplauncher.json`, `launcher.rs`)** — Ships `recomplauncher.json` at the top of every release archive (Linux `.AppImage` & `.tar.gz`, Windows `.zip`, macOS `arm64`/`x86_64` `.tar.gz`) with Easy Setup (`Gamedatabin/fix.lvl` verification + optional Windows `nvidia.dlss` runtime), Straight to Game (`opens: "game"`), full Game Settings (Display, Graphics, Audio, Controls, Keyboard Bindings, and advanced Experimental Ray Tracing), Cloud Saves (`{data}/saves`), folder actions (**Open Mods Folder**, Saves, Logs, Screenshots, Clear Texture & NGX Cache), strict opt-in `{data}` write isolation (`RECOMPLAUNCHER_DATA` / `--data-dir`), Big Picture & controller glyph defaults (`RECOMPLAUNCHER_MODE` / `RECOMPLAUNCHER_PAD`), and automatic self-updater suppression under `RECOMPLAUNCHER=1`.
+- **26 Achievements & Score Leaderboards — Standalone & Recomp Achievements (`achievements.rs`, `achievements.json`, `Extras → Achievements`)** — Track 26 catchy Rayman 3 milestones (*Shiny Beginnings*, *Glade Jeweler*, *Jailbreak in Clearleaf*, *Grand Minimus's Hero*, *Off the Beaten Glade*, *Master of Mysteries*, *I Spy a Matuvu*, *Eagle-Eyed Glade Watcher*, *Tiptoe Through the Tulips*, *Whispering Footsteps*, *Funky Fresh Cruiser*, *Disco Highway Legend*, *No Time for Murfy*, *Laser-Washing Connoisseur*, all 8 world clears, *Savior of the Glade*, plus *Postcard from the Glade* and *Time Traveler (2003)* bonus achievements) both locally (persisted in `saves/achievements.toml` with celebratory golden in-game toasts and an in-game **Extras → Achievements** trophy gallery) and live over the Recomp Achievements v1 IPC channel (`RL_SESSION`, rich presence, leaderboards, Ranked/Casual tracking, and `RL_ACH_TEST` test mode).
+- **Portable Linux AppImage Packaging (`packaging/package-appimage.sh`, `release.yml`)** — Publishes a Type-2 SquashFS `remaster-havoc-<version>-linux-x86_64.AppImage` built on Ubuntu 22.04 (glibc 2.35) with `recomplauncher.json` at the AppDir root and an unpacked-safe `AppRun` entrypoint.
+- **Linux 1-Click Static FFmpeg Installer (`video.rs`)** — Adds automatic 1-click download and installation of static LGPL `ffmpeg`/`ffprobe` binaries into the managed tools folder (`{data}/tools/ffmpeg` under RecompLauncher) for Bink `.bik` cutscenes on x86_64 and aarch64 Linux.
+- **Game-Wide Volumetric God Rays & Colored Lens Flares (`flame.rs`, `flame.wgsl`, `effects.rs`)** — Replaced legacy 2D light-shaft cards everywhere with animated volumetric god rays and replaced legacy shimmer billboards with subtle light-source-colored optical lens flares.
+- **Gerstner Ocean Water Shader & Interactive Water Froth (`water.wgsl`, `ripples.wgsl`, `level.rs`)** — Upgraded the Looming Sea (`sea_10`) boat ride with multi-octave Gerstner swells, deep ocean scattering, specular glints, and wake foam, and added self-healing parting water froth/slush across shallow waterways.
+- **High-Res Deformable Spider Webs & Repeatable 3D LockJaw Chain (`deform.rs`, `level.wgsl`, `effects.rs`)** — Reworked bouncy spider webs with high-resolution silk strands and radial outward wave deformation when Rayman jumps on them, added soft parting/deforming cobweb cloth physics, and replaced the LockJaw tether sprite with a repeatable 3D metallic chain-link mesh cut dynamically to tether length.
+- **High-Contrast Secret Finder Beacons & Directional Edge Arrows (`outline.rs`, `outline.wgsl`, `hud.rs`)** — Improved Secret Finder readability against bright backgrounds with high-contrast outlines and on-screen / screen-edge directional arrows pointing toward the nearest remaining secret or collectible.
+- **Post-Game Cheats Unlock (`viewer.rs`, `main.rs`)** — The Pause → Cheats menu now unlocks automatically after finishing the Rayman 3 campaign (carried across all saves once beaten).
+
+### Fixed
+- **`menu_20` Ceiling Chimney Secret Rocket Trigger (`r3-sim`)** — Fixed Roméo Patti's Office ceiling chimney switch failing to trigger the hidden secret when struck with a Shock Rocket.
+- **Boss-Only Health Bar & Peeking-Eye Splotches (`hud.rs`, `level.rs`)** — Removed targeted regular-enemy names above the boss bar so only active bosses display their name and health bar, eliminated dark splotches around peeking eyes (`intro_15`), fixed seamless non-cutoff cobweb borders, and refined walking/running water foley realism.
+
+---
+
 ## [1.8.0] — 2026-12-28 — Ray-Tracing Stability, Mirrors & CRT Monitor, Dancing Flame Lights, Cast Bronze Statues & Realistic Water Foley
 
 ### Added

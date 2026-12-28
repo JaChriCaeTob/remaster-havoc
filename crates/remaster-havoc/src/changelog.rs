@@ -47,6 +47,36 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.9.0",
+        title: "RecompLauncher Full Support, 26 Achievements (Recomp + Standalone), Linux AppImage, God Rays & Ocean Water",
+        date: "2026-12-28",
+        summary: "Adds full RecompLauncher support (recomplauncher.json, keybinds, strict {data} isolation, portable Linux AppImage, and automatic self-updater handoff), 26 catchy Rayman 3 achievements working both standalone (in-game trophy gallery & golden toasts) and live via Recomp Achievements, 1-click Linux static FFmpeg setup, volumetric god rays & colored lens flares, Gerstner ocean water & parting froth, deformable bouncy spider webs, 3D LockJaw chains, Secret Finder edge arrows, and menu_20 secret & boss-HUD fixes.",
+        highlights: &[
+            "Full RecompLauncher support: recomplauncher.json bundled in every Windows/Linux/macOS release (including new portable Linux .AppImage), Easy Setup, full TOML settings & keybinds, Cloud Saves, and strict {data} isolation.",
+            "26 catchy Achievements + Score Leaderboards: works both standalone (Extras → Achievements gallery + golden in-game toasts) and synced live with Recomp Achievements (RL_SESSION IPC, Rich Presence & Ranked/Casual rules).",
+            "Visual & physics leap: volumetric god rays & colored lens flares everywhere, Gerstner ocean waves on The Looming Sea, self-healing parting water froth, high-res deformable bouncy spider webs & cobwebs, and 3D LockJaw chain meshes.",
+            "1-click Linux static LGPL FFmpeg download for Bink cutscenes, high-contrast Secret Finder arrows, post-game Cheats unlock (after finishing the campaign), boss-only health bar fix, and menu_20 ceiling rocket secret fix.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Full RecompLauncher integration: recomplauncher.json in every release archive (Easy Setup, Straight to Game, Display/Graphics/Audio/Controls/Keybinds/Ray Tracing settings, Cloud Saves, Open Mods Folder & Clear Cache actions, optional Windows NVIDIA DLSS fetch, strict {data} isolation, and disabled self-updater under RECOMPLAUNCHER=1).",
+                    "26 Rayman 3 achievements (Shiny Beginnings, Glade Jeweler, Jailbreak in Clearleaf, Grand Minimus's Hero, Off the Beaten Glade, Master of Mysteries, I Spy a Matuvu, Eagle-Eyed Glade Watcher, Tiptoe Through the Tulips, Whispering Footsteps, Funky Fresh Cruiser, Disco Highway Legend, No Time for Murfy, Laser-Washing Connoisseur, all 8 world clears, Savior of the Glade, plus 2 bonus trophies) with local saves/achievements.toml persistence, Extras → Achievements gallery, golden standalone toasts, and full Recomp Achievements v1 IPC.",
+                    "Portable Type-2 SquashFS Linux AppImage build (packaging/package-appimage.sh & CI release workflow) alongside .tar.gz archives, plus 1-click static LGPL FFmpeg auto-install on Linux.",
+                    "Game-wide volumetric 3D god rays and light-colored optical lens flares replacing legacy 2D shimmer/shaft cards, Gerstner ocean waves on sea_10, self-healing parting water froth/slush, high-res radially deforming bouncy spider webs, repeatable 3D LockJaw metallic chain meshes, and Secret Finder contrast outlines + directional edge arrows.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Fixed menu_20 (Roméo Patti's Office) ceiling chimney secret failing to trigger on Shock Rocket hits.",
+                    "Removed targeted regular-enemy names above the boss bar so only active bosses show name + HP, removed dark splotches around intro_15 peeking eyes, eliminated cobweb edge cutoffs, and refined realistic water walking/running foley.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.8.0",
         title: "Ray-Tracing Stability, Mirrors & CRT Monitor, Dancing Flame Lights, Cast Bronze Statues & Realistic Water Foley",
         date: "2026-12-28",

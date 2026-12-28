@@ -794,6 +794,8 @@ pub struct GameFlow {
     pub current_level: String,
     /// Pending live stat-update popups (Matuvu, Secret, Tribelle, Cage) for the HUD.
     pub pending_stat_updates: Vec<StatUpdateEvent>,
+    /// Newly collected gem tier bits since last drain (bit 0 = Yellow, bit 1 = Red, bit 2 = Green).
+    pub pending_gem_mask: u8,
     /// Cages freed during the current level run (even when replaying a stage already
     /// recorded in persistent save state, so Secret Finder hides them once freed).
     pub run_cages: BTreeSet<String>,
@@ -830,6 +832,7 @@ impl Default for GameFlow {
             save: SaveState::default(),
             current_level: String::new(),
             pending_stat_updates: Vec::new(),
+            pending_gem_mask: 0,
             run_cages: BTreeSet::new(),
             run_secrets: BTreeSet::new(),
             revisit_env: 0,
@@ -887,6 +890,33 @@ impl GameFlow {
     /// Drains any newly triggered collectible/secret stat-update popups since last frame.
     pub fn take_stat_updates(&mut self) -> Vec<StatUpdateEvent> {
         std::mem::take(&mut self.pending_stat_updates)
+    }
+
+    /// Drains newly collected gem tier bits since last frame
+    /// (bit 0 = Yellow, bit 1 = Red, bit 2 = Green).
+    pub fn take_gem_mask(&mut self) -> u8 {
+        std::mem::take(&mut self.pending_gem_mask)
+    }
+
+    /// Records a collected `NIK_mPickup` gem tier from its actor name and/or
+    /// `LaunchAGO(10027)` point award (`10/20` Yellow, `30/60` Red, `1500/3000` Green).
+    pub(crate) fn record_gem_pickup(&mut self, actor_name: &str, points: Option<i32>) {
+        let lower = actor_name.to_ascii_lowercase();
+        let bit = if lower.contains("green") || lower.contains("vert") || lower.contains("emeraude") {
+            1 << 2
+        } else if lower.contains("red") || lower.contains("rouge") || lower.contains("rubis") {
+            1 << 1
+        } else if lower.contains("yellow") || lower.contains("jaune") || lower.contains("gold") {
+            1 << 0
+        } else {
+            match points {
+                Some(p) if p >= 1000 => 1 << 2,
+                Some(30 | 60) => 1 << 1,
+                Some(10 | 20) => 1 << 0,
+                _ => 0,
+            }
+        };
+        self.pending_gem_mask |= bit;
     }
 
     fn emit_stat_update(&mut self, kind: StatUpdateKind) {

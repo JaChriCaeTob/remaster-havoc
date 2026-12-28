@@ -503,7 +503,26 @@ impl World {
                 if let Some(i) = self.spo_arg(args, 0) {
                     let forward = arg(1).vector();
                     let upright = !name.contains("Any");
-                    if let Some(delta) = self.spo_edit(i, |m| facing(m, forward, upright)) {
+                    let edit = |m: &Mat4| -> Mat4 {
+                        if upright {
+                            let f = forward.normalize_or_zero();
+                            if f != Vec3::ZERO {
+                                let cur_sight = (-rot_of(m).y_axis).normalize_or_zero();
+                                // Preserve authored 3D pitch/roll when the SPO is already
+                                // aligned with `forward` (or steeply pitched, e.g.
+                                // `MAT_Gen_Switch_Mural.rule[0]` copying `GetSPOSighting(SuperObject_0)`
+                                // onto tilted ceiling chimney switchballs in `menu_20`).
+                                if cur_sight.dot(f) > 0.999 {
+                                    return *m;
+                                }
+                                if f.z.abs() > 0.35 {
+                                    return facing(m, forward, false);
+                                }
+                            }
+                        }
+                        facing(m, forward, upright)
+                    };
+                    if let Some(delta) = self.spo_edit(i, edit) {
                         if name.contains("Type") {
                             self.spo_move_passengers(delta, args.get(2), args.get(3));
                         }

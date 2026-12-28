@@ -423,13 +423,24 @@ impl SoundBank {
     /// Resolve a `Play_*` event ID to concrete audio segment(s), picking
     /// localized streams for `lang` and resolving random/switch/program graphs.
     pub fn resolve(&self, event_id: u32, lang: LangTag, rng_seed: u64) -> Option<ResolvedSound> {
+        self.resolve_with_switch(event_id, None, lang, rng_seed)
+    }
+
+    /// Resolve a `Play_*` event ID while selecting an explicit DARE `CSwitchResData`
+    /// surface/material branch `switch_key` (e.g. `13` = soft water, `14` = hard water
+    /// on Rayman's `Play_SWs_Rm*`, `Play_SRs_Rm*`, and `Play_SLs_RmLanding` footstep banks).
+    pub fn resolve_switch(&self, event_id: u32, switch_key: u32, lang: LangTag, rng_seed: u64) -> Option<ResolvedSound> {
+        self.resolve_with_switch(event_id, Some(switch_key), lang, rng_seed)
+    }
+
+    fn resolve_with_switch(&self, event_id: u32, switch_key: Option<u32>, lang: LangTag, rng_seed: u64) -> Option<ResolvedSound> {
         let ev = self.events.get(&event_id)?;
         if ev.action != EventAction::Play {
             return None;
         }
         let is_program = self.programs.contains_key(&ev.target);
         let mut segments = Vec::new();
-        self.collect_target(ev.target, lang, rng_seed, 0, &mut segments);
+        self.collect_target(ev.target, switch_key, lang, rng_seed, 0, &mut segments);
         if segments.is_empty() {
             return None;
         }
@@ -442,7 +453,7 @@ impl SoundBank {
         })
     }
 
-    fn collect_target(&self, target: Uuid, lang: LangTag, rng_seed: u64, depth: u8, out: &mut Vec<ResolvedSegment>) {
+    fn collect_target(&self, target: Uuid, switch_key: Option<u32>, lang: LangTag, rng_seed: u64, depth: u8, out: &mut Vec<ResolvedSegment>) {
         if depth > 8 {
             return;
         }
@@ -494,19 +505,26 @@ impl SoundBank {
             } else {
                 rnd.entries[(rng_seed as usize) % rnd.entries.len()].1
             };
-            self.collect_target(chosen, lang, rng_seed.wrapping_add(1), depth + 1, out);
+            self.collect_target(chosen, switch_key, lang, rng_seed.wrapping_add(1), depth + 1, out);
             return;
         }
         if let Some(sw) = self.switches.get(&target) {
-            if let Some(&(_, child)) = sw.entries.first() {
-                self.collect_target(child, lang, rng_seed.wrapping_add(1), depth + 1, out);
+            // Honor explicit surface switch key (e.g. 13/14 = Water Soft/Hard); otherwise
+            // prefer key 0 (`Generic`, e.g. `SR_RmGeneric1L`) rather than `entries[0]`
+            // (which in `FIXE.HXC` is key 33 `Fire` crackle!).
+            let chosen = switch_key
+                .and_then(|want| sw.entries.iter().find(|&&(k, _)| k == want))
+                .or_else(|| sw.entries.iter().find(|&&(k, _)| k == 0))
+                .or_else(|| sw.entries.first());
+            if let Some(&(_, child)) = chosen {
+                self.collect_target(child, switch_key, lang, rng_seed.wrapping_add(1), depth + 1, out);
             }
             return;
         }
         if let Some(prog) = self.programs.get(&target) {
             let start = out.len();
             for (i, &dep) in prog.deps.iter().enumerate() {
-                self.collect_target(dep, lang, rng_seed.wrapping_add(i as u64 + 1), depth + 1, out);
+                self.collect_target(dep, switch_key, lang, rng_seed.wrapping_add(i as u64 + 1), depth + 1, out);
             }
             // DARE music programs list outro segments (`*_Ou`, `*_Outro`) alongside
             // loop segments in directory order; drop outros from continuous playback
@@ -1238,5 +1256,25 @@ mod tests {
                 "event {ev:#x} played {pct}% of 1000 rolls (expected {min_pct}..={max_pct}%)"
             );
         }
+    }
+
+    #[test]
+    fn footstep_switch_selects_real_water_and_generic_branches() {
+        let Some(data_dir) = crate::install::guess() else { return };
+        let bank = SoundBank::load_for_level(&data_dir, "wood_10").expect("load wood_10 sound bank");
+        // Default resolution must hit `Generic` (key 0), NOT `Fire` (key 33)!
+        let def_run = bank.resolve(0x000c_0003, *b"ENGL", 1).expect("resolve Play_SRs_RmLeft default");
+        assert!(
+            def_run.segments[0].wav_name.contains("Generic"),
+            "default footstep must resolve to Generic, got {}",
+            def_run.segments[0].wav_name
+        );
+        // Explicit water switch keys 13/14 must resolve to studio-recorded water walk/run/land samples!
+        let walk_w = bank.resolve_switch(0x000c_0001, 13, *b"ENGL", 1).expect("resolve Play_SWs_RmLeft water");
+        let run_w = bank.resolve_switch(0x000c_0002, 14, *b"ENGL", 1).expect("resolve Play_SRs_RmRight water");
+        let land_w = bank.resolve_switch(0x000c_0004, 14, *b"ENGL", 1).expect("resolve Play_SLs_RmLanding water");
+        assert!(walk_w.segments[0].wav_name.contains("Water"), "got {}", walk_w.segments[0].wav_name);
+        assert!(run_w.segments[0].wav_name.contains("Water"), "got {}", run_w.segments[0].wav_name);
+        assert!(land_w.segments[0].wav_name.contains("Water"), "got {}", land_w.segments[0].wav_name);
     }
 }

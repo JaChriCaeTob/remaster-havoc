@@ -33,10 +33,15 @@ jobs:
       - name: Build & package archive
         run: ./packaging/package-release.sh --target "x86_64-unknown-linux-gnu"
 
+      - name: Build Linux AppImage
+        run: ./packaging/package-appimage.sh --skip-build --target "x86_64-unknown-linux-gnu"
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-x86_64
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.AppImage
 
   build-macos:
     name: Build ${{ matrix.label }}
@@ -88,6 +93,7 @@ jobs:
           $stageDir = Join-Path "dist" $stageName
           New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
           Copy-Item "target\release\remaster-havoc.exe" (Join-Path $stageDir "remaster-havoc.exe")
+          Copy-Item "recomplauncher.json" (Join-Path $stageDir "recomplauncher.json")
           Copy-Item "packaging\windows\install.ps1" (Join-Path $stageDir "install.ps1")
           Copy-Item "packaging\windows\uninstall.ps1" (Join-Path $stageDir "uninstall.ps1")
           Copy-Item "README.md" (Join-Path $stageDir "README.txt")

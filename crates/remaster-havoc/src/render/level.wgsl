@@ -78,10 +78,18 @@ struct Shadow {
 @group(2) @binding(0) var<uniform> shadow: Shadow;
 @group(2) @binding(1) var shadow_map: texture_depth_2d;
 @group(2) @binding(2) var shadow_sampler: sampler_comparison;
-// Interactive snow / sand / mud deformation heightfield (deform.rs)
+// Interactive snow / sand / mud deformation heightfield & non-permanent cobweb tears (deform.rs)
 struct DeformInfo {
     // xy = field world min corner, z = world span, w = 1 when active else 0
     rect: vec4<f32>,
+    // Up to 8 active cobweb tears/pushes: xyz = world pos, w = strength (0..1, slowly self-heals)
+    tear_pos: array<vec4<f32>, 8>,
+    // xyz = push velocity direction, w = tear radius
+    tear_dir: array<vec4<f32>, 8>,
+    // Up to 2 bouncy spider-web trampoline radial waves: xyz = impact pos, w = age_secs (< 0 inactive)
+    web_wave_pos: array<vec4<f32>, 2>,
+    // x = amplitude, y = radius, zw = unused
+    web_wave_amp: array<vec4<f32>, 2>,
 };
 @group(2) @binding(3) var<uniform> deform_info: DeformInfo;
 @group(2) @binding(4) var deform_tex: texture_2d<f32>;
@@ -158,7 +166,8 @@ struct VertexOut {
     @location(4) world: vec3<f32>,
     @location(5) normal: vec3<f32>,
     // characters: x = dynamic wetness (0..1), y = skin/fabric SSS hint
-    @location(6) extra: vec2<f32>,
+    // cobwebs: [free_left, free_right, free_bottom, free_top] (1 = floating in mid-air, 0 = anchored to wall)
+    @location(6) extra: vec4<f32>,
 };
 
 // ---- wind -----------------------------------------------------------------
@@ -292,18 +301,79 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
             normal = select(vec3<f32>(0.0), wn * inverseSqrt(wn2), wn2 > 1e-8);
         }
     }
+    var trampoline_wave_energy = 0.0;
     if (material.wind.x > 0.0 && camera.wind_steady.w > 0.0) {
         position += wind_offset(position, v.wind);
-    } else if (material.params.z != 1u && material.params.z != 3u && material.water2.x > 3.5 && material.water2.x < 4.5 && material.water.y > 0.0) {
-        // Gentle cave-draft billow on hanging cobweb curtains: top edge (uv0.y == 0)
-        // stays anchored to the rock vault while lower tattered drapes drift softly.
+    } else if (material.params.z != 1u && material.params.z != 3u && material.water2.x > 3.5 && material.water2.x < 4.5 && material.water2.y > 0.5) {
+        // Horizontal bouncy spider-web trampoline (`wood/wood_spyderfil2.gf`):
+        // outer borders stay anchored to wooden branches (`pin_w = v.wind.w = 0`), while
+        // jumping on the web triggers a damped outward-propagating radial elastic wave!
         let t = camera.time.x;
-        let hang = clamp(v.uv0.y, 0.0, 1.0);
+        let pin_w = clamp(v.wind.w, 0.0, 1.0);
+        var dz = sin(t * 1.45 + position.x * 0.35 + position.y * 0.28) * 0.035 * pin_w;
+        var dxy_pull = vec2<f32>(0.0);
+        var grad_xy = vec2<f32>(0.0);
+        for (var wi = 0u; wi < 2u; wi = wi + 1u) {
+            let wp = deform_info.web_wave_pos[wi];
+            let age = wp.w;
+            if (age >= 0.0 && age < 2.8) {
+                let amp = deform_info.web_wave_amp[wi].x;
+                let dxy = position.xy - wp.xy;
+                let r = length(dxy);
+                let rdir = select(vec2<f32>(1.0, 0.0), dxy / max(r, 0.001), r > 0.001);
+                let wave_front = age * 11.5;
+                let front_env = smoothstep(wave_front + 0.85, wave_front - 1.35, r);
+                let decay = exp(-age * 1.55) * exp(-r * 0.13);
+                let k = 2.65;
+                let phase = r * k - age * 18.5;
+                // Dramatic elastic trampoline depression + traveling circular wave ripple!
+                let dip = -1.25 * exp(-r * r * 0.22) * exp(-age * 3.4) * cos(age * 10.5);
+                let ripple = sin(phase) * 0.78 * front_env;
+                let d_local = (dip + ripple) * amp * decay * pin_w;
+                dz += d_local;
+                // In-plane radial membrane stretch pulls threads visibly outward/inward as rings pass!
+                dxy_pull += rdir * (0.34 * cos(phase) * front_env * amp * decay * pin_w);
+                let d_dr = (cos(phase) * k * 0.78 * front_env + 0.55 * r * exp(-r * r * 0.22) * exp(-age * 3.4)) * amp * decay * pin_w;
+                grad_xy += rdir * d_dr;
+                trampoline_wave_energy = max(
+                    trampoline_wave_energy,
+                    clamp(ripple * amp * decay * pin_w * 1.45 + abs(d_local) * 0.65, -1.0, 1.5),
+                );
+            }
+        }
+        position.x += dxy_pull.x;
+        position.y += dxy_pull.y;
+        position.z += dz;
+        normal = normalize(vec3<f32>(-grad_xy.x, -grad_xy.y, 1.0));
+    } else if (material.params.z != 1u && material.params.z != 3u && material.water2.x > 3.5 && material.water2.x < 4.5 && material.water.y > 0.0) {
+        // Gentle cave-draft billow + interactive character cloth push on hanging cobweb curtains:
+        // anchored wall/rafter borders stay pinned while free drapes sway and billow when Rayman
+        // or a thrown fist brushes/tears through them!
+        let t = camera.time.x;
+        let hang = clamp(v.uv1.y, 0.0, 1.0);
         let sway_w = hang * hang * material.water.y;
         let gust = sin(t * 0.95 + position.x * 0.19 + position.y * 0.13) * 0.65
             + sin(t * 1.75 + position.y * 0.27 - position.x * 0.11) * 0.35;
         let cross_w = cos(t * 0.72 + position.x * 0.15 - position.z * 0.18);
-        position += vec3<f32>(gust * 0.18 * sway_w, cross_w * 0.14 * sway_w, sin(t * 1.3 + position.x * 0.2) * 0.05 * sway_w);
+        var web_off = vec3<f32>(gust * 0.18 * sway_w, cross_w * 0.14 * sway_w, sin(t * 1.3 + position.x * 0.2) * 0.05 * sway_w);
+        // Pin slightly less along free interiors when a character/fist sweeps through the web
+        let anchor_free = clamp(0.25 + 0.75 * max(hang, max(v.wind.x * (1.0 - v.uv1.x), v.wind.y * v.uv1.x)), 0.15, 1.0);
+        for (var ti = 0u; ti < 8u; ti = ti + 1u) {
+            let tp = deform_info.tear_pos[ti];
+            if (tp.w > 0.01) {
+                let td = deform_info.tear_dir[ti];
+                let rel = position - tp.xyz;
+                let rad = max(td.w, 0.6) * 2.2;
+                let dist = length(rel);
+                if (dist < rad) {
+                    let fall = pow(1.0 - dist / rad, 1.6) * tp.w;
+                    let flutter = 1.0 + 0.22 * sin(t * 9.5 + position.x * 2.1 + f32(ti) * 1.7) * tp.w;
+                    let radial_dir = select(vec3<f32>(0.0, 0.0, -1.0), rel / max(dist, 0.01), dist > 0.05);
+                    web_off += (td.xyz * 0.58 + radial_dir * 0.22) * (fall * anchor_free * flutter);
+                }
+            }
+        }
+        position += web_off;
     } else if (camera.time.y > 0.5 && material.water.w > 0.01 && deform_info.rect.w > 0.5 && normal.z > 0.48 && v.wind.w > 0.01) {
         // Physical snow / sand / mud vertex depression into carved footprint tracks + raised displaced rim.
         // `v.wind.w` is pinned to 0.0 along non-deformable material/sector/wall boundaries so snow
@@ -324,8 +394,15 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     out.weights = v.weights;
     out.world = position;
     out.normal = normal;
-    // Characters pack `(wetness, sss_hint)` in `v.wind.xy`.
-    out.extra = select(vec2<f32>(0.0), v.wind.xy, (material.params.w & 1u) != 0u);
+    // Characters pack `(wetness, sss_hint)` in `v.wind.xy`; cobwebs pack free-air edge flags in `v.wind`
+    // (or trampoline webs pack `[pin_w, wave_energy]` in `.zw`).
+    let is_web_vs = material.params.z != 1u && material.params.z != 3u && material.water2.x > 3.5 && material.water2.x < 4.5;
+    let is_tramp_vs = is_web_vs && material.water2.y > 0.5;
+    out.extra = select(
+        select(vec4<f32>(0.0), vec4<f32>(v.wind.xy, 0.0, 0.0), (material.params.w & 1u) != 0u),
+        select(v.wind, vec4<f32>(v.wind.w, trampoline_wave_energy, 0.0, 0.0), is_tramp_vs),
+        is_web_vs,
+    );
     return out;
 }
 
@@ -850,7 +927,7 @@ fn orb_web_layer(p: vec2<f32>, center: vec2<f32>, radius: f32, spokes: f32, ring
     if (r > radius * 1.15) {
         return 0.0;
     }
-    let ang = atan2(d.y, d.x);
+    let ang = atan2(d.y, d.x) + seed * 0.73;
     let wob = (noise2(d * 9.0 + vec2<f32>(seed, seed * 1.7)) - 0.5) * 0.048;
     let rw = max(r + wob * r, 0.001);
     // Keep spider silk airy & hair-thin at every distance (sub-pixel dimming instead of chalky thick lines)
@@ -895,15 +972,118 @@ fn catenary_strand(u: f32, v: f32, span_freq: f32, phase: f32, top_y: f32, sag: 
     return max(main_thread, sub_thread) * anchor_soft * fine_cov;
 }
 
+// High-resolution procedural bouncy spider-web trampoline (`wood/wood_spyderfil2.gf`):
+// fine multi-ply braided radial anchor cables, delicate scalloped concentric orb-web
+// capture spirals, secondary capture filaments, sparkling morning dewdrops, organic
+// scalloped open borders (anchored firmly to the wooden branches), and sunlit elastic
+// wave-crest shimmer whenever Rayman jumps across the web.
+fn shade_trampoline_web(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dl: DynamicLight, modern: bool) -> vec4<f32> {
+    let uv = clamp(in.uv1, vec2<f32>(0.0), vec2<f32>(1.0));
+    let q = (uv - vec2<f32>(0.5)) * 2.0; // [-1, 1]^2 centered at web hub
+    let r = length(q);
+    let ang = atan2(q.y, q.x);
+    let aa = clamp(max(length(vec2<f32>(dpdx(q.x), dpdy(q.x))), length(vec2<f32>(dpdx(q.y), dpdy(q.y)))), 0.0010, 0.0065);
+
+    // Organic curved boundary mask: connects cleanly to the wooden anchor branches on the
+    // left/right sides while forming graceful concave spider-web anchor scallops on open edges!
+    let arch_u = 1.0 - 0.14 * (1.0 - q.x * q.x);
+    let arch_v = 1.0 - 0.14 * (1.0 - q.y * q.y);
+    let web_wob = (noise2(uv * 10.5 + vec2<f32>(1.7, -3.1)) - 0.5) * 0.04;
+    let bound_x = smoothstep(arch_v + 0.03 + web_wob, arch_v - 0.02 + web_wob, abs(q.x));
+    let bound_y = smoothstep(arch_u + 0.03 + web_wob, arch_u - 0.02 + web_wob, abs(q.y));
+    let organic_bound = bound_x * bound_y;
+
+    // 1. 18 fine braided radial tension cables spanning cleanly from hub to outer branch anchors
+    let spoke_count = 18.0;
+    let sect = 6.2831853 / spoke_count;
+    let a_warp = ang + 0.014 * sin(r * 8.5 + ang * 3.0) + (noise2(q * 5.2) - 0.5) * 0.018;
+    let a_cell = (fract(a_warp / sect + 0.5) - 0.5) * sect;
+    let d_spoke = abs(a_cell) * max(r, 0.035);
+    let spoke_w = max(mix(0.0056, 0.0040, clamp(r, 0.0, 1.0)), aa * 0.70);
+    let spoke_cov = 1.0 - smoothstep(spoke_w * 0.30, spoke_w * 1.55, d_spoke);
+    let braid_s = 0.82 + 0.18 * sin(r * 95.0 + a_cell * 60.0);
+
+    // 2. 14 delicate taut scalloped concentric elastic capture spirals sagging inward between spokes
+    let norm_a = abs(a_cell) / (sect * 0.5);
+    let scallop = (1.0 - norm_a * norm_a) * 0.044 * smoothstep(0.06, 0.88, r);
+    let r_sc = max(r + scallop, 0.0);
+    let ring_freq = 14.0;
+    let ring_pos = r_sc * ring_freq;
+    let ring_id = floor(ring_pos + 0.5);
+    let ring_jitter = (hash2(vec2<i32>(i32(ring_id), 19)) - 0.5) * 0.16;
+    let d_ring = abs(fract(ring_pos + 0.5 + ring_jitter) - 0.5) / ring_freq;
+    let ring_w = max(mix(0.0036, 0.0046, clamp(r, 0.0, 1.0)), aa * 0.65);
+    let ring_mask = smoothstep(0.055, 0.12, r) * (1.0 - smoothstep(1.08, 1.30, r));
+    let ring_cov = (1.0 - smoothstep(ring_w * 0.28, ring_w * 1.55, d_ring)) * ring_mask;
+
+    // 3. Ultra-fine secondary sticky cross-silk & delicate center hub knot weave
+    let fine_pos = r_sc * 28.0;
+    let d_fine = abs(fract(fine_pos + 0.5) - 0.5) / 28.0;
+    let fine_cov = (1.0 - smoothstep(aa * 0.38, max(0.0022, aa * 1.20), d_fine)) * 0.28 * ring_mask;
+    let hub_rings = (1.0 - smoothstep(0.0025, 0.0085, abs(r - 0.055))) * 0.65
+        + (1.0 - smoothstep(0.02, 0.11, r)) * (0.28 + 0.30 * fbm2(q * 22.0));
+
+    // 4. Curved scalloped outer perimeter guy-line framing the organic concave edge cleanly
+    let d_edge_x = abs(abs(q.x) - (arch_v + web_wob));
+    let d_edge_y = abs(abs(q.y) - (arch_u + web_wob));
+    let d_frame = min(d_edge_x, d_edge_y);
+    let frame_w = max(0.0065, aa * 0.85);
+    let frame_cable = (1.0 - smoothstep(frame_w * 0.35, frame_w * 1.65, d_frame)) * 0.85;
+
+    // 5. Crisp sparkling morning dewdrops beaded along silk strands
+    let dew_cell = vec2<f32>(floor(a_warp / sect * 2.0), floor(ring_pos));
+    let dew_h = hash2(vec2<i32>(i32(dew_cell.x * 7.0) + 13, i32(dew_cell.y * 11.0) + 29));
+    let dew_phase = fract(r * 14.0 + dew_h * 0.85) - 0.5;
+    let dew_dist = length(vec2<f32>(d_spoke * 28.0, dew_phase * 2.8));
+    let dew_drop = smoothstep(0.28, 0.05, dew_dist) * step(0.56, dew_h) * ring_mask;
+
+    let raw_silk = clamp(max(max(spoke_cov * braid_s, ring_cov), max(frame_cable, max(fine_cov, hub_rings))), 0.0, 1.0);
+    // Very faint sheer dusty-silk tension sheen near the hub (leaves open gaps truly transparent!)
+    let gossamer = fbm2(uv * 13.0 + vec2<f32>(2.4, -1.7)) * 0.09 * (1.0 - smoothstep(0.32, 0.92, r));
+    let alpha = clamp((raw_silk * 0.84 + gossamer * 0.26 + dew_drop * 0.52) * material.water.x * organic_bound, 0.0, 0.92);
+    if (alpha < 0.015) {
+        return vec4<f32>(0.0);
+    }
+
+    // Physical sunlit forest silk + dynamic wave-crest tension sheen & ripple relief!
+    let wave_energy = in.extra.y;
+    let s_raw = -shadow.sun.xyz;
+    let sun_dir = select(normalize(vec3<f32>(0.30, 0.40, 0.86)), normalize(s_raw), dot(s_raw, s_raw) > 1e-4);
+    let half_v = normalize(sun_dir + view);
+    let n_silk = normalize(n_geo);
+    let ndh = max(dot(n_silk, half_v), 0.0);
+    let spec_silk = pow(ndh, 32.0) * (0.40 + 0.70 * raw_silk + 1.15 * max(wave_energy, 0.0));
+    let spec_dew = pow(ndh, 110.0) * dew_drop * 2.8;
+    let rim = pow(1.0 - abs(dot(n_silk, view)), 2.2);
+
+    let silk_col = mix(vec3<f32>(0.80, 0.79, 0.70), vec3<f32>(0.97, 0.96, 0.90), raw_silk);
+    let wave_mod = clamp(1.0 + wave_energy * 0.32, 0.74, 1.48);
+    let ambient = max(in.color.rgb, vec3<f32>(0.40, 0.42, 0.36));
+    let sun_lit = max(dot(n_silk, sun_dir), 0.0) * 0.52 + 0.48;
+    let lit = silk_col * (ambient * sun_lit * wave_mod + dl.diffuse * 0.65)
+        + vec3<f32>(1.0, 0.98, 0.90) * (spec_silk * 0.72 + spec_dew + rim * 0.24)
+        + vec3<f32>(0.88, 1.0, 0.94) * (max(wave_energy, 0.0) * 0.28 * raw_silk);
+
+    let dist_w = distance(in.world, camera.eye.xyz);
+    let fog = fog_amount(in.world, dist_w);
+    let rgb = mix(lit, fog_tint(dist_w), fog);
+    return vec4<f32>(rgb * alpha, alpha);
+}
+
 fn shade_cobweb(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dl: DynamicLight, modern: bool) -> vec4<f32> {
+    if (material.water2.y > 0.5) {
+        return shade_trampoline_web(in, n_geo, view, dl, modern);
+    }
     let t = camera.time.x;
-    let raw_u = in.uv0.x;
-    let v = clamp(in.uv0.y, 0.0, 1.0);
-    let u_edge_dist = min(clamp(raw_u, 0.0, 1.0), 1.0 - clamp(raw_u, 0.0, 1.0));
+    // Use geometry-normalized sheet coordinates (`in.uv1 in [0..1]^2`) so webs whose
+    // authored `uv0.y` starts negative or exceeds 1.0 NEVER clamp into a flat straight
+    // horizontal streak across mid-air!
+    let raw_u = in.uv1.x;
+    let v = clamp(in.uv1.y, 0.0, 1.0);
     let du_dx = dpdx(raw_u);
     let du_dy = dpdy(raw_u);
-    let dv_dx = dpdx(in.uv0.y);
-    let dv_dy = dpdy(in.uv0.y);
+    let dv_dx = dpdx(in.uv1.y);
+    let dv_dy = dpdy(in.uv1.y);
     let dx = dpdx(in.world);
     let dy = dpdy(in.world);
 
@@ -935,22 +1115,76 @@ fn shade_cobweb(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dl: DynamicLig
     let xm = xm_raw + draft;
     let p = vec2<f32>(xm, v);
 
+    // Geometry-aware normalized sheet bounds (`in.uv1 in [0..1]^2`) & free-air edge flags
+    // (`in.extra = [free_left, free_right, free_bottom, free_top]`) so cobwebs anchored to
+    // wooden beams/walls attach cleanly while edges floating in mid-air dissolve into
+    // ragged organic spider-silk fringes with ZERO straight scissor cutoffs!
+    let u_norm = clamp(in.uv1.x, 0.0, 1.0);
+    let v_norm = clamp(in.uv1.y, 0.0, 1.0);
+    let free_l = in.extra.x;
+    let free_r = in.extra.y;
+    let free_b = in.extra.z;
+    let free_t = in.extra.w;
+    let edge_tatter_l = fbm2(vec2<f32>(v_norm * 5.8 + wseed.y, wseed.x * 1.7 + 1.3));
+    let edge_tatter_r = fbm2(vec2<f32>(v_norm * 5.8 - wseed.x, wseed.y * 1.7 + 4.9));
+    let edge_tatter_t = fbm2(vec2<f32>(xm * 4.4 + wseed.x, wseed.y + 7.1));
+    let top_sag = 0.08 * sin(u_norm * 3.1415927);
+    let left_cut = mix(0.015, 0.22 + 0.16 * edge_tatter_l, free_l);
+    let right_cut = mix(0.015, 0.22 + 0.16 * edge_tatter_r, free_r);
+    let top_cut = mix(0.0, 0.06 + 0.08 * edge_tatter_t + top_sag, free_t);
+    let left_guard = smoothstep(0.01, left_cut + 0.12 * free_l, u_norm);
+    let right_guard = smoothstep(0.01, right_cut + 0.12 * free_r, 1.0 - u_norm);
+    let top_guard = smoothstep(0.015 * free_t, top_cut + 0.075 * free_t, v_norm);
+    let side_guard = left_guard * right_guard * top_guard;
+
     // Ragged scalloped hanging silhouette: deeper near anchor ends, arched smoothly across spans,
-    // with zero hard bottom box edge and soft side taper only on narrow single-tile cards.
-    let single_u = clamp(raw_u, 0.0, 1.0);
-    let edge_hang = 0.18 * pow(abs(single_u * 2.0 - 1.0), 1.65);
+    // with zero hard bottom box edge and soft organic taper along every free-air boundary.
+    let single_u = u_norm;
+    let edge_hang = 0.18 * pow(abs(single_u * 2.0 - 1.0), 1.65) * (1.0 - 0.55 * max(free_l, free_r));
     let scallop_a = 0.14 * abs(sin(xm * 3.1415927 + 0.55));
     let scallop_b = 0.08 * abs(sin(xm * 5.236 + 1.45));
     let tatter = 0.18 * fbm2(vec2<f32>(xm * 4.2 + wseed.x * 1.4, wseed.y * 1.4 + 2.1));
-    let max_v = clamp(0.48 + edge_hang + scallop_a + scallop_b + tatter, 0.28, 0.91);
-    let bottom_guard = 1.0 - smoothstep(0.84, 0.97, v);
-    let side_guard = select(1.0, smoothstep(0.0, 0.018, u_edge_dist), raw_u >= 0.0 && raw_u <= 1.0 && aspect < 1.35);
-    let curtain_mask = (1.0 - smoothstep(max_v - 0.22, max_v, v)) * bottom_guard * side_guard;
+    let max_v = clamp(0.48 + edge_hang + scallop_a + scallop_b + tatter, 0.28, 0.88);
+    let bottom_guard = 1.0 - smoothstep(mix(0.84, 0.72, free_b), 0.96, v_norm);
+    let curtain_mask = (1.0 - smoothstep(max_v - 0.22, max_v, v_norm)) * bottom_guard * side_guard;
+
+    // Non-permanent interactive cobweb tearing & parting when Rayman or a thrown fist
+    // moves through a cobweb: snaps a jagged ragged hole, elastically recoils the torn
+    // spider-web threads outward, and trembles crisp frayed silk fibers along the rim
+    // (zero foggy white halo) before slowly knitting back together over ~9 seconds.
+    var tear_keep = 1.0;
+    var tear_rim = 0.0;
+    var tear_warp = vec2<f32>(0.0);
+    for (var ti = 0u; ti < 8u; ti = ti + 1u) {
+        let tp = deform_info.tear_pos[ti];
+        if (tp.w > 0.01) {
+            let td = deform_info.tear_dir[ti];
+            let delta = in.world - tp.xyz;
+            let d_tear = length(delta);
+            let max_r = max(td.w, 0.55) * (0.45 + 0.72 * tp.w);
+            if (d_tear < max_r * 1.85) {
+                let tn = fbm2(vec2<f32>(xm * 7.5 + f32(ti) * 3.1, v * 7.5 - t * 0.38 * tp.w));
+                let ragged_r = max_r * (0.66 + 0.48 * tn);
+                let hole = smoothstep(ragged_r * 0.76, ragged_r * 1.14, d_tear);
+                tear_keep = min(tear_keep, hole);
+                let rim_band = smoothstep(ragged_r * 0.74, ragged_r * 1.04, d_tear)
+                    * (1.0 - smoothstep(ragged_r * 1.08, ragged_r * 1.65, d_tear));
+                // Elastic silk recoil pulls surviving strands slightly outward & droops them
+                let push_u = clamp((delta.x + delta.y) / max(d_tear, 0.25), -1.0, 1.0);
+                let flutter = sin(t * 7.2 + xm * 14.0 + v * 11.0 + f32(ti)) * 0.018 * tp.w;
+                tear_warp += vec2<f32>(push_u * 0.075 + flutter, 0.055 + flutter * 0.6) * (rim_band * tp.w);
+                tear_rim = max(tear_rim, rim_band * tp.w);
+            }
+        }
+    }
+    let xm_t = xm - tear_warp.x;
+    let v_t = clamp(v - tear_warp.y, 0.0, 1.0);
+    let p_t = vec2<f32>(xm_t, v_t);
 
     // 1. Aspect-correct seamlessly tiled circular spider orb-webs (each metric tile ~0.78 wide).
     //    Checking current cell + 2 immediate neighbors allows organic overlap with zero clipping seams!
     let tile_w = 0.78;
-    let base_cell = floor(xm / tile_w);
+    let base_cell = floor(xm_t / tile_w);
     var orbs = 0.0;
     for (var dc = -1; dc <= 1; dc = dc + 1) {
         let cid = base_cell + f32(dc);
@@ -962,29 +1196,36 @@ fn shade_cobweb(in: VertexOut, n_geo: vec3<f32>, view: vec3<f32>, dl: DynamicLig
         let rad = 0.34 + 0.18 * h2;
         let spokes = 12.0 + floor(h0 * 5.0);
         let rings = 10.0 + floor(h1 * 6.0);
-        orbs = max(orbs, orb_web_layer(p, vec2<f32>(cx, cy), rad, spokes, rings, 1.7 + cid * 2.9, uv_aa));
+        orbs = max(orbs, orb_web_layer(p_t, vec2<f32>(cx, cy), rad, spokes, rings, 1.7 + cid * 2.9, uv_aa));
     }
 
     // 2. Metric-scaled sweeping catenary silk festoons (scaled to real span width — zero vertical streaks!)
-    let wob1 = (noise2(vec2<f32>(xm * 7.5 + wseed.x, v * 7.0 + 3.1)) - 0.5) * 0.022;
-    let wob2 = (noise2(vec2<f32>(xm * 11.5 - wseed.y, v * 10.0 + 9.4)) - 0.5) * 0.014;
+    let wob1 = (noise2(vec2<f32>(xm_t * 7.5 + wseed.x, v_t * 7.0 + 3.1)) - 0.5) * 0.022;
+    let wob2 = (noise2(vec2<f32>(xm_t * 11.5 - wseed.y, v_t * 10.0 + 9.4)) - 0.5) * 0.014;
     var festoons = 0.0;
-    festoons = max(festoons, catenary_strand(xm, v, 0.76, 0.05, 0.04, 0.36, 0.00120, wob1, uv_aa));
-    festoons = max(festoons, catenary_strand(xm, v, 1.32, 0.27, 0.03, 0.42, 0.00105, wob2, uv_aa));
-    festoons = max(festoons, catenary_strand(xm, v, 2.05, 0.61, 0.07, 0.28, 0.00095, wob1 * 0.8, uv_aa));
-    festoons = max(festoons, catenary_strand(xm, v, 1.02, 0.78, 0.11, 0.44, 0.00100, wob2, uv_aa));
+    festoons = max(festoons, catenary_strand(xm_t, v_t, 0.76, 0.05, 0.04, 0.36, 0.00120, wob1, uv_aa));
+    festoons = max(festoons, catenary_strand(xm_t, v_t, 1.32, 0.27, 0.03, 0.42, 0.00105, wob2, uv_aa));
+    festoons = max(festoons, catenary_strand(xm_t, v_t, 2.05, 0.61, 0.07, 0.28, 0.00095, wob1 * 0.8, uv_aa));
+    festoons = max(festoons, catenary_strand(xm_t, v_t, 1.02, 0.78, 0.11, 0.44, 0.00100, wob2, uv_aa));
 
     // 3. Torn dusty gossamer silk membrane concentrated near ceiling anchor & corners
-    let veil_n = fbm2(vec2<f32>(xm * 3.6 + wseed.x, v * 5.6 + wseed.y));
-    let holes = fbm2(vec2<f32>(xm * 8.5 - wseed.y, v * 10.2 + 4.7));
-    let top_drape = 1.0 - smoothstep(0.08, 0.58, v);
-    let corner_drape = pow(abs(single_u * 2.0 - 1.0), 1.9) * (1.0 - smoothstep(0.25, 0.76, v));
+    let veil_n = fbm2(vec2<f32>(xm_t * 3.6 + wseed.x, v_t * 5.6 + wseed.y));
+    let holes = fbm2(vec2<f32>(xm_t * 8.5 - wseed.y, v_t * 10.2 + 4.7));
+    let top_drape = (1.0 - smoothstep(0.08, 0.58, v_norm)) * (1.0 - 0.85 * free_t);
+    let corner_drape = pow(abs(single_u * 2.0 - 1.0), 1.9) * (1.0 - smoothstep(0.25, 0.76, v_norm)) * (1.0 - 0.70 * max(free_l, free_r));
     let tattered = smoothstep(0.36, 0.68, veil_n) * smoothstep(0.32, 0.62, holes);
-    let gossamer = tattered * clamp(top_drape * 0.82 + corner_drape * 0.58 + 0.14, 0.0, 1.0) * curtain_mask;
+    let gossamer = tattered * clamp(top_drape * 0.82 + corner_drape * 0.58 + 0.14, 0.0, 1.0) * curtain_mask * tear_keep;
 
-    // Fine dusty micro-filaments inside the veil
-    let micro_s = smoothstep(0.68, 0.92, noise2(vec2<f32>(xm * 20.0 + wob1 * 10.0, v * 23.0 + wseed.x)));
-    let threads = clamp(max(orbs, festoons) * (0.48 + 0.52 * curtain_mask) + micro_s * gossamer * 0.45, 0.0, 1.0) * bottom_guard * side_guard;
+    // Fine dusty micro-filaments + crisp frayed silk threads along the torn hole rim (zero blurry haze!)
+    let micro_s = smoothstep(0.68, 0.92, noise2(vec2<f32>(xm_t * 20.0 + wob1 * 10.0, v_t * 23.0 + wseed.x)));
+    let raw_strands = max(orbs, festoons);
+    let fray_hair = 1.0 - smoothstep(0.001, 0.032, abs(fract(xm_t * 9.5 + noise2(vec2<f32>(xm_t * 8.0, v_t * 11.0 - t * 1.4)) * 0.55) - 0.5));
+    let torn_strands = (raw_strands * 0.55 + fray_hair * 0.35 * smoothstep(0.38, 0.82, holes)) * tear_rim * tear_keep * curtain_mask;
+    let threads = clamp(
+        (raw_strands * (0.48 + 0.52 * curtain_mask) + micro_s * gossamer * 0.45) * tear_keep + torn_strands,
+        0.0,
+        1.0,
+    ) * bottom_guard * side_guard;
 
     let alpha = clamp((threads * 0.78 + gossamer * 0.26) * material.water.x, 0.0, 0.80);
     if (alpha < 0.015) {

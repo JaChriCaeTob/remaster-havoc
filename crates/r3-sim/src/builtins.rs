@@ -717,6 +717,15 @@ impl World {
                 let dir = arg(2).vector();
                 let mat = arg(3).ptr();
                 let val = arg(4).float();
+                if kind == 10027
+                    && self.actors[me]
+                        .model
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("NIK_mPickup"))
+                {
+                    let name = self.actors[me].name.clone();
+                    self.game_flow.record_gem_pickup(&name, Some(val.round() as i32));
+                }
                 // Lock-on reticle effects (`10005` outer ring, `10033` inner
                 // crosshair): Rayman's script also emits them for passive
                 // pre-targets (`Perso_152`). Gate emissions to active strafe
@@ -839,6 +848,18 @@ impl World {
                     // `Knaar_60` `LAU_mRefluxPremier.rule[14]` scepter-to-hand lightning:
                     // render as 3D volumetric storm lightning (`2025`), not LockJaw chains.
                     self.effects.launch(2025, pos, dir, mat, val.abs().max(1.2));
+                } else if kind == 5606 {
+                    // Only minigame interfaces (`ZHT_BonusInterface`, `Levelballmap`) drive
+                    // the centered timer/progress gauge; suppress legacy targeted-enemy and
+                    // duplicate boss HP gauges emitted by `ODA_Director` and boss scripts.
+                    let is_minigame_gauge = model.is_none_or(|m| {
+                        m.eq_ignore_ascii_case("ZHT_BonusInterface")
+                            || m.eq_ignore_ascii_case("Levelballmap")
+                            || m.to_ascii_lowercase().contains("bonus")
+                    });
+                    if is_minigame_gauge {
+                        self.effects.launch(kind, pos, dir, mat, val);
+                    }
                 } else if !self.effects.launch(kind, pos, dir, mat, val) {
                     self.missing("Procedure", "LaunchAGO (other kinds)");
                 }
@@ -997,8 +1018,16 @@ impl World {
                 if let Some(a) = self.arg_actor(&args, 0) {
                     if self.actors[a].model.as_deref() == Some("NIK_mPickup") {
                         let stage = self.game_flow.current_level.clone();
-                        if let Some(key) = crate::campaign::secret_key_for_trigger(&stage, &self.actors[a].name) {
+                        let name = self.actors[a].name.clone();
+                        if let Some(key) = crate::campaign::secret_key_for_trigger(&stage, &name) {
                             self.game_flow.record_secret(key);
+                        }
+                        let near_player = a == me
+                            || self.main_actor.is_some_and(|p| {
+                                self.actors[a].position().distance_squared(self.actors[p].position()) < 18.0 * 18.0
+                            });
+                        if near_player {
+                            self.game_flow.record_gem_pickup(&name, None);
                         }
                     }
                     self.kill_actor(a);

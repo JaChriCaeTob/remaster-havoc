@@ -85,6 +85,9 @@ fn parse_fps(raw: &str) -> f64 {
 /// Per-user folder where Remaster Havoc stores an automatically downloaded
 /// `ffmpeg` + `ffprobe` pair when no system installation is found.
 pub fn managed_ffmpeg_dir() -> Option<PathBuf> {
+    if let Some(dir) = crate::launcher::ffmpeg_dir() {
+        return Some(dir);
+    }
     dirs::data_local_dir()
         .or_else(dirs::data_dir)
         .map(|d| d.join("remaster-havoc").join("ffmpeg"))
@@ -106,6 +109,11 @@ pub fn resolve_tool_path(name: &str) -> PathBuf {
             search_dirs.push(parent.join("ffmpeg"));
             search_dirs.push(parent.join("ffmpeg").join("bin"));
         }
+    }
+    if let Some(appdir) = std::env::var_os("APPDIR").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(appdir);
+        search_dirs.push(base.join("usr").join("bin"));
+        search_dirs.push(base.join("ffmpeg").join("bin"));
     }
     if let Some(dir) = managed_ffmpeg_dir() {
         search_dirs.push(dir.clone());
@@ -196,7 +204,7 @@ impl FfmpegInstaller {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            false
+            cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
         }
     }
 
@@ -206,8 +214,10 @@ impl FfmpegInstaller {
         }
         let msg = if cfg!(target_os = "windows") {
             "Downloading FFmpeg essentials for Windows…".to_owned()
-        } else {
+        } else if cfg!(target_os = "macos") {
             "Installing FFmpeg via Homebrew…".to_owned()
+        } else {
+            "Downloading static FFmpeg (LGPL) for Linux…".to_owned()
         };
         self.state = FfmpegInstallState::Working(msg);
         let (tx, rx) = mpsc::channel();
@@ -318,7 +328,76 @@ fn install_ffmpeg_blocking() -> Result<(), String> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        Err("Install `ffmpeg` using your distribution package manager (e.g. `sudo apt install ffmpeg` or `sudo dnf install ffmpeg`).".to_owned())
+        use std::os::unix::fs::PermissionsExt;
+
+        let url = if cfg!(target_arch = "aarch64") {
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-lgpl.tar.xz"
+        } else if cfg!(target_arch = "x86_64") {
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-lgpl.tar.xz"
+        } else {
+            return Err("Automatic FFmpeg download is supported on x86_64 and aarch64 Linux; install `ffmpeg` via your package manager.".to_owned());
+        };
+
+        let dir = managed_ffmpeg_dir().ok_or_else(|| "Could not determine local app data directory.".to_owned())?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+        let archive = dir.join("ffmpeg-linux-lgpl.tar.xz.part");
+        let _ = std::fs::remove_file(&archive);
+
+        let dl_ok = Command::new("curl")
+            .args(["-fSL", "--connect-timeout", "15", "--max-time", "600", "-o"])
+            .arg(&archive)
+            .arg(url)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !dl_ok {
+            let _ = std::fs::remove_file(&archive);
+            return Err("Could not download static Linux FFmpeg build (check internet connection or install `ffmpeg` via your package manager).".to_owned());
+        }
+
+        let extract_dir = dir.join("extract.tmp");
+        let _ = std::fs::remove_dir_all(&extract_dir);
+        std::fs::create_dir_all(&extract_dir).map_err(|e| format!("Could not create {}: {e}", extract_dir.display()))?;
+
+        let tar_ok = Command::new("tar")
+            .arg("-xJf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&extract_dir)
+            .arg("--wildcards")
+            .arg("*/bin/ffmpeg")
+            .arg("*/bin/ffprobe")
+            .status()
+            .is_ok_and(|s| s.success());
+        let _ = std::fs::remove_file(&archive);
+        if !tar_ok {
+            let _ = std::fs::remove_dir_all(&extract_dir);
+            return Err("Could not extract FFmpeg binaries (ensure `tar` and `xz` are installed, or install `ffmpeg` via your package manager).".to_owned());
+        }
+
+        let mut moved = 0usize;
+        if let Ok(top) = std::fs::read_dir(&extract_dir) {
+            for entry in top.flatten() {
+                let bin_dir = entry.path().join("bin");
+                for name in ["ffmpeg", "ffprobe"] {
+                    let src = bin_dir.join(name);
+                    if src.is_file() {
+                        let dst = dir.join(name);
+                        let _ = std::fs::remove_file(&dst);
+                        if std::fs::rename(&src, &dst).or_else(|_| std::fs::copy(&src, &dst).map(|_| ())).is_ok() {
+                            let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+                            moved += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&extract_dir);
+
+        if moved == 2 && is_ffmpeg_available() {
+            Ok(())
+        } else {
+            Err("Extracted static FFmpeg binaries failed verification.".to_owned())
+        }
     }
 }
 

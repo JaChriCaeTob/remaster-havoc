@@ -267,7 +267,7 @@ impl GamepadManager {
             gilrs,
             active: None,
             active_name: None,
-            active_kind: ControllerKind::Generic,
+            active_kind: crate::launcher::pad_hint().unwrap_or(ControllerKind::Generic),
             prev: PrevButtons::default(),
             nav: NavRepeater::default(),
             active_rumble: None,
@@ -361,7 +361,10 @@ impl GamepadManager {
             });
         if let Some((id, gp)) = best {
             let name = gp.name().to_owned();
-            let kind = ControllerKind::from_name(&name);
+            let kind = match ControllerKind::from_name(&name) {
+                ControllerKind::Generic => crate::launcher::pad_hint().unwrap_or(ControllerKind::Generic),
+                detected => detected,
+            };
             log::info!("gamepad connected: {name} ({kind:?}, mapping={:?})", gp.mapping_source());
             self.active = Some(id);
             self.active_name = Some(name);
@@ -379,10 +382,14 @@ impl GamepadManager {
             self.stop_rumble();
         }
         let Some(gilrs) = self.gilrs.as_mut() else {
-            return GamepadFrame::default();
+            return GamepadFrame { kind: self.active_kind, ..GamepadFrame::default() };
         };
         let jitter = Jitter { threshold: 0.004 };
         let mut hotplug_changed = false;
+        let resolve_kind = |name: &str| match ControllerKind::from_name(name) {
+            ControllerKind::Generic => crate::launcher::pad_hint().unwrap_or(ControllerKind::Generic),
+            detected => detected,
+        };
         while let Some(ev) = gilrs
             .next_event()
             .filter_ev(&axis_dpad_to_button, gilrs)
@@ -397,7 +404,7 @@ impl GamepadManager {
                 EventType::Connected => {
                     if is_usable_gamepad(&gp) {
                         let name = gp.name().to_owned();
-                        let kind = ControllerKind::from_name(&name);
+                        let kind = resolve_kind(&name);
                         log::info!("gamepad connected: {name} ({kind:?})");
                         if self.active.is_none() {
                             self.active = Some(ev.id);
@@ -412,7 +419,7 @@ impl GamepadManager {
                         log::info!("gamepad disconnected: {}", self.active_name.as_deref().unwrap_or("unknown"));
                         self.active = None;
                         self.active_name = None;
-                        self.active_kind = ControllerKind::Generic;
+                        self.active_kind = crate::launcher::pad_hint().unwrap_or(ControllerKind::Generic);
                         self.prev = PrevButtons::default();
                     }
                     hotplug_changed = true;
@@ -420,7 +427,7 @@ impl GamepadManager {
                 EventType::ButtonPressed(_, _) => {
                     if is_usable_gamepad(&gp) && self.active != Some(ev.id) {
                         let name = gp.name().to_owned();
-                        let kind = ControllerKind::from_name(&name);
+                        let kind = resolve_kind(&name);
                         log::info!("gamepad switched to: {name} ({kind:?})");
                         self.active = Some(ev.id);
                         self.active_name = Some(name);
@@ -431,7 +438,7 @@ impl GamepadManager {
                 EventType::AxisChanged(_, val, _) if val.abs() > 0.35 => {
                     if is_usable_gamepad(&gp) && self.active != Some(ev.id) {
                         let name = gp.name().to_owned();
-                        let kind = ControllerKind::from_name(&name);
+                        let kind = resolve_kind(&name);
                         log::info!("gamepad switched to: {name} ({kind:?})");
                         self.active = Some(ev.id);
                         self.active_name = Some(name);
@@ -448,7 +455,7 @@ impl GamepadManager {
             if self.active.is_some_and(|id| !gilrs.gamepad(id).is_connected()) {
                 self.active = None;
                 self.active_name = None;
-                self.active_kind = ControllerKind::Generic;
+                self.active_kind = crate::launcher::pad_hint().unwrap_or(ControllerKind::Generic);
                 self.prev = PrevButtons::default();
             }
             if self.active.is_none() {
@@ -458,7 +465,7 @@ impl GamepadManager {
 
         let Some(id) = self.active else {
             self.nav.update([0, 0], dt);
-            return GamepadFrame::default();
+            return GamepadFrame { kind: self.active_kind, ..GamepadFrame::default() };
         };
         let gp = self.gilrs.as_ref().unwrap().gamepad(id);
         let dz = settings.deadzone.clamp(0.05, 0.35);

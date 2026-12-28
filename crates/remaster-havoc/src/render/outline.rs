@@ -37,6 +37,44 @@ pub struct OutlineBeacon {
     pub phase: f32,
 }
 
+/// Category of an uncollected Secret Finder target (used for HUD directional
+/// compass arrows and high-contrast color coding).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretFinderKind {
+    Matuvu,
+    Tribelle,
+    Cage,
+    Secret,
+}
+
+impl SecretFinderKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Matuvu => "Matuvu",
+            Self::Tribelle => "Tribelle",
+            Self::Cage => "Teensie Cage",
+            Self::Secret => "Secret",
+        }
+    }
+
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::Matuvu => [54, 244, 198],
+            Self::Tribelle => [246, 114, 255],
+            Self::Cage => [255, 212, 68],
+            Self::Secret => [255, 146, 52],
+        }
+    }
+}
+
+/// World-space position and category of one active uncollected Secret Finder
+/// target, fed to the HUD compass/arrow overlay.
+#[derive(Clone, Copy, Debug)]
+pub struct SecretFinderTarget {
+    pub position: Vec3,
+    pub kind: SecretFinderKind,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct OutlineUniform {
@@ -46,7 +84,9 @@ struct OutlineUniform {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum OutlineMode {
+    XrayDark,
     Xray,
+    DarkHull,
     Hull,
     Rim,
 }
@@ -117,8 +157,22 @@ impl OutlinePass {
 
         let mut pipelines = HashMap::new();
         for samples in [1, SAMPLES] {
-            for mode in [OutlineMode::Xray, OutlineMode::Hull, OutlineMode::Rim] {
+            for mode in [
+                OutlineMode::XrayDark,
+                OutlineMode::Xray,
+                OutlineMode::DarkHull,
+                OutlineMode::Hull,
+                OutlineMode::Rim,
+            ] {
                 let (vs, fs, cull, depth_cmp, blend, bias) = match mode {
+                    OutlineMode::XrayDark => (
+                        "vs_surface",
+                        "fs_xray_dark",
+                        Some(wgpu::Face::Back),
+                        wgpu::CompareFunction::Less,
+                        wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+                        wgpu::DepthBiasState::default(),
+                    ),
                     OutlineMode::Xray => (
                         "vs_surface",
                         "fs_xray",
@@ -133,6 +187,14 @@ impl OutlinePass {
                             },
                             alpha: wgpu::BlendComponent::OVER,
                         },
+                        wgpu::DepthBiasState::default(),
+                    ),
+                    OutlineMode::DarkHull => (
+                        "vs_dark_hull",
+                        "fs_dark_hull",
+                        Some(wgpu::Face::Front),
+                        wgpu::CompareFunction::GreaterEqual,
+                        wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
                         wgpu::DepthBiasState::default(),
                     ),
                     OutlineMode::Hull => (
@@ -163,7 +225,9 @@ impl OutlinePass {
                 };
                 let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(match mode {
+                        OutlineMode::XrayDark => "outline xray dark",
                         OutlineMode::Xray => "outline xray",
+                        OutlineMode::DarkHull => "outline dark hull",
                         OutlineMode::Hull => "outline hull",
                         OutlineMode::Rim => "outline rim",
                     }),
@@ -317,7 +381,13 @@ impl OutlinePass {
         }
         let n_draws = self.draw_offsets.len().min(draws.len());
 
-        for mode in [OutlineMode::Xray, OutlineMode::Hull, OutlineMode::Rim] {
+        for mode in [
+            OutlineMode::XrayDark,
+            OutlineMode::Xray,
+            OutlineMode::DarkHull,
+            OutlineMode::Hull,
+            OutlineMode::Rim,
+        ] {
             pass.set_pipeline(&self.pipelines[&(mode, samples)]);
             let mut cur_buf: Option<bool> = None;
             for i in 0..n_draws {

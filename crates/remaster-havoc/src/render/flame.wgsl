@@ -856,3 +856,361 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(accum, front_reverse_z(ro, rd, t_near, t_far));
 }
+
+// ---- Oriented 3D Volumetric Ray-Marched Godray Beams -----------------------
+// Replaces flat 2D window/skylight/forest light-beam cards (`raz_light_adnzw`,
+// `mar_lucarn_light`, `ptz_lucarn_light*`, `wood_ray*`, etc.) with true 3D
+// volume-scattered sunbeams featuring window-pane crepuscular streaks, swirling
+// 3D sunlit dust clouds, twinkling suspended motes, Henyey-Greenstein forward
+// scattering, and soft depth intersection against rafters, crates & Rayman.
+
+struct BeamVertexIn {
+    @location(0) local_pos: vec3<f32>,
+    // xyz = world OBB center, w = deterministic seed
+    @location(1) center_seed: vec4<f32>,
+    // xyz = half-width axis (along window width), w = intensity
+    @location(2) axis_u: vec4<f32>,
+    // xyz = half-thickness axis (volumetric depth), w = top aperture taper (0.4..0.85)
+    @location(3) axis_v: vec4<f32>,
+    // xyz = half-length axis pointing FROM window origin (-1) DOWN toward floor (+1), w = striation freq
+    @location(4) axis_w: vec4<f32>,
+    // rgb = linear sunlit beam color, a = dust mote amount
+    @location(5) color_dust: vec4<f32>,
+};
+
+struct BeamVertexOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) center_seed: vec4<f32>,
+    @location(2) axis_u: vec4<f32>,
+    @location(3) axis_v: vec4<f32>,
+    @location(4) axis_w: vec4<f32>,
+    @location(5) color_dust: vec4<f32>,
+};
+
+@vertex
+fn vs_beam(in: BeamVertexIn) -> BeamVertexOut {
+    let world = in.center_seed.xyz
+        + in.axis_u.xyz * in.local_pos.x
+        + in.axis_v.xyz * in.local_pos.y
+        + in.axis_w.xyz * in.local_pos.z;
+    var out: BeamVertexOut;
+    out.clip = camera.view_proj * vec4<f32>(world, 1.0);
+    out.world = world;
+    out.center_seed = in.center_seed;
+    out.axis_u = in.axis_u;
+    out.axis_v = in.axis_v;
+    out.axis_w = in.axis_w;
+    out.color_dust = in.color_dust;
+    return out;
+}
+
+@fragment
+fn fs_beam(in: BeamVertexOut) -> @location(0) vec4<f32> {
+    let center = in.center_seed.xyz;
+    let seed = in.center_seed.w;
+    let u = in.axis_u.xyz;
+    let v = in.axis_v.xyz;
+    let w = in.axis_w.xyz;
+    let intensity = in.axis_u.w;
+    let taper = clamp(in.axis_v.w, 0.35, 0.92);
+    let striation_freq = max(in.axis_w.w, 1.0);
+
+    let uu = max(dot(u, u), 1e-4);
+    let vv = max(dot(v, v), 1e-4);
+    let ww = max(dot(w, w), 1e-4);
+    let half_u = sqrt(uu);
+    let half_v = sqrt(vv);
+    let half_w = sqrt(ww);
+    let w_dir = w / half_w;
+
+    let ro = camera.eye.xyz;
+    let to_frag = in.world - ro;
+    let frag_dist = length(to_frag);
+    if (frag_dist < 1e-4) {
+        discard;
+    }
+    let rd = to_frag / frag_dist;
+
+    // Transform camera ray into the beam's canonical unit OBB `[-1, 1]^3`
+    let rel_o = ro - center;
+    let lo = vec3<f32>(dot(rel_o, u) / uu, dot(rel_o, v) / vv, dot(rel_o, w) / ww);
+    let ld = vec3<f32>(dot(rd, u) / uu, dot(rd, v) / vv, dot(rd, w) / ww);
+    let inv_ld = 1.0 / select(ld, vec3<f32>(1e-6), abs(ld) < vec3<f32>(1e-6));
+    let t0 = (-vec3<f32>(1.0) - lo) * inv_ld;
+    let t1 = ( vec3<f32>(1.0) - lo) * inv_ld;
+    let tmin = min(t0, t1);
+    let tmax = max(t0, t1);
+    let t_near = max(max(max(tmin.x, tmin.y), tmin.z), 0.0);
+    var t_far = min(min(tmax.x, tmax.y), tmax.z);
+
+    // Clamp strictly against scene opaque depth so crates, beams & Rayman slice into the light!
+    let hpx = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0), vec2<i32>(flame_scene.screen.zw) - vec2<i32>(1));
+    let depth = textureLoad(half_depth, hpx, 0).r;
+    if (depth > 0.0) {
+        let screen_uv = in.clip.xy / flame_scene.screen.zw;
+        let ray = flame_scene.ray_tl.xyz + screen_uv.x * flame_scene.ray_dx.xyz + screen_uv.y * flame_scene.ray_dy.xyz;
+        let t_scene = length(ray) / depth;
+        t_far = min(t_far, t_scene);
+    }
+
+    if (t_far <= t_near + 0.01) {
+        discard;
+    }
+
+    let time = camera.time.x;
+    let jitter = ign(in.clip.xy);
+    let center_dist = distance(center, ro);
+    let steps = select(select(20, 14, center_dist > 36.0), 10, center_dist > 85.0);
+    let dt = (t_far - t_near) / f32(steps);
+    let thick_ref = max((half_u + half_v) * 0.92, 1.5);
+    let norm_step = dt / thick_ref;
+
+    // Henyey-Greenstein anisotropic forward scattering toward the window/sun aperture (`-w_dir`)
+    let cos_t = dot(rd, -w_dir);
+    let g = 0.44;
+    let hg_den = max(1.0 + g * g - 2.0 * g * cos_t, 0.14);
+    let hg = (1.0 - g * g) / (4.0 * 3.14159265 * pow(hg_den, 1.5));
+    let phase = clamp(0.76 + hg * 1.25, 0.68, 1.55);
+
+    let beam_col = in.color_dust.rgb;
+    let mote_amt = in.color_dust.a;
+    var accum = vec3<f32>(0.0);
+
+    for (var i = 0; i < steps; i++) {
+        let t_ray = t_near + (f32(i) + jitter) * dt;
+        let p = lo + ld * t_ray;
+        // `along = 0.0` at the bright window aperture, `1.0` at the far room/floor end
+        let along = p.z * 0.5 + 0.5;
+        if (along <= 0.002 || along >= 0.998) {
+            continue;
+        }
+
+        // Gently flaring soft-superellipse volumetric frustum (fits tall rectangular windows
+        // AND circular forest openings naturally, reaching 0.0 cleanly inside every OBB face!).
+        let spread_x = mix(taper, 0.94, along);
+        let spread_y = mix(taper * 0.92, 0.94, along);
+        let qx = p.x / spread_x;
+        let qy = p.y / spread_y;
+        let r_ell = pow(pow(abs(qx), 2.5) + pow(abs(qy), 2.5), 0.40);
+        let box_guard = smoothstep(0.99, 0.72, max(abs(p.x), abs(p.y)));
+        let radial = smoothstep(0.98, 0.14, r_ell) * box_guard;
+        if (radial <= 0.002) {
+            continue;
+        }
+
+        // Luminous warm entrance right at the window glass, streaming clearly across the room air
+        let top_soft = smoothstep(0.0, 0.065, along);
+        let bot_soft = (1.0 - smoothstep(0.60, 0.98, along)) * pow(1.0 - along * 0.44, 1.12);
+        let axial = top_soft * bot_soft;
+
+        // Distinct crepuscular parallel sub-shafts (mullion / foliage shadow bands streaming
+        // along the true 3D light direction, gently drifting as dust swirls through them)
+        let s_coord = vec3<f32>(qx * striation_freq + seed * 1.7, qy * (striation_freq * 0.90) - seed * 1.3, along * 0.25);
+        let sub_a = noise3(s_coord);
+        let sub_b = noise3(s_coord * 2.25 + vec3<f32>(4.3, -2.7, 1.9));
+        let mullion_x = 1.0 - 0.38 * exp(-qx * qx * 26.0) * (1.0 - along * 0.58);
+        let mullion_y = 1.0 - 0.32 * exp(-qy * qy * 22.0) * (1.0 - along * 0.58);
+        let shafts = (0.40 + 0.92 * smoothstep(0.18, 0.80, sub_a * 0.60 + sub_b * 0.40)) * mullion_x * mullion_y;
+
+        // Slow 3D swirling volumetric dust haze inside the sunlit shaft
+        let wp = ro + rd * t_ray;
+        let d_coord = wp * 0.22 + vec3<f32>(time * 0.055, -time * 0.04, -time * 0.075 + seed);
+        let dust_haze = 0.72 + 0.52 * fbm3(d_coord);
+
+        // Sparkling suspended sunlit dust motes drifting lazily through the shaft
+        var mote = 0.0;
+        if (mote_amt > 0.05 && center_dist < 44.0 && r_ell < 0.84) {
+            let mp = wp * 1.25 + vec3<f32>(sin(time * 0.35 + wp.z) * 0.18, cos(time * 0.28 + wp.x) * 0.18, -time * 0.20);
+            let mn = noise3(mp * 2.4 + vec3<f32>(seed * 3.1));
+            mote = smoothstep(0.82, 0.94, mn) * mote_amt * 1.75;
+        }
+
+        // Silky soft depth fade against rafters, crates, floor, and Rayman
+        let soft_depth = smoothstep(0.0, 0.60, t_far - t_ray) * smoothstep(0.0, 0.35, t_ray);
+        let density = radial * axial * shafts * dust_haze * soft_depth;
+        let warm_core = mix(beam_col, vec3<f32>(1.0, 0.97, 0.86), (1.0 - along) * 0.24 * (1.0 - min(r_ell, 1.0)));
+        let sample_col = warm_core * (density * (0.76 + 0.58 * (1.0 - along)))
+            + mix(beam_col, vec3<f32>(1.0, 0.99, 0.90), 0.65) * (mote * radial * axial * soft_depth);
+        accum += sample_col * (norm_step * intensity * phase);
+    }
+
+    // Filmic shoulder keeps overlapping attic sunbeams rich and golden without washing out wood/crates
+    let fog = fog_amount(center_dist);
+    accum = (accum / (vec3<f32>(1.0) + accum * 0.88)) * (1.0 - fog * 0.70);
+    if (dot(accum, vec3<f32>(1.0)) < 0.002) {
+        discard;
+    }
+    return vec4<f32>(accum, front_reverse_z(ro, rd, t_near, t_far));
+}
+
+// ---- Subtle Colored Depth-Occluded Lens Flares -----------------------------
+// Replaces legacy flat glare/halo billboards (`wood_eclat`, `sfx/lens_ad`,
+// `lep_glow`, `eclat*_spritegen`) with subtle, light-source-colored optical
+// flares snapped cleanly to the actual lamp/flame/point-light and smoothly
+// occluded against scene geometry via 5-tap `half_depth` sampling.
+
+struct FlareVertexIn {
+    // xyz = world light center, w = world radius scale
+    @location(0) pos_radius: vec4<f32>,
+    // rgb = linear light source tint, a = intensity multiplier
+    @location(1) color_intensity: vec4<f32>,
+};
+
+struct FlareVertexOut {
+    @builtin(position) clip: vec4<f32>,
+    // local quad coords in [-1, 1]^2 (stretched horizontally for anamorphic streak)
+    @location(0) uv: vec2<f32>,
+    // xy = projected light center in half-res pixel coords, z = light reverse-Z depth, w = quad kind (0 = core/streak, 1 = ghost)
+    @location(1) center_depth_kind: vec4<f32>,
+    // rgb = light color, a = effective intensity (attenuated by distance & screen edge)
+    @location(2) color_alpha: vec4<f32>,
+};
+
+@vertex
+fn vs_flare(in: FlareVertexIn, @builtin(vertex_index) vid: u32) -> FlareVertexOut {
+    var out: FlareVertexOut;
+    let clip_c = camera.view_proj * vec4<f32>(in.pos_radius.xyz, 1.0);
+    if (clip_c.w <= 0.15) {
+        out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+        out.uv = vec2<f32>(0.0);
+        out.center_depth_kind = vec4<f32>(0.0);
+        out.color_alpha = vec4<f32>(0.0);
+        return out;
+    }
+    let ndc = clip_c.xyz / clip_c.w;
+    if (abs(ndc.x) > 1.25 || abs(ndc.y) > 1.25 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+        out.uv = vec2<f32>(0.0);
+        out.center_depth_kind = vec4<f32>(0.0);
+        out.color_alpha = vec4<f32>(0.0);
+        return out;
+    }
+
+    let is_ghost = vid >= 6u;
+    let qid = vid % 6u;
+    var corner = vec2<f32>(-1.0, -1.0);
+    if (qid == 1u) { corner = vec2<f32>(1.0, -1.0); }
+    else if (qid == 2u) { corner = vec2<f32>(1.0, 1.0); }
+    else if (qid == 3u) { corner = vec2<f32>(-1.0, -1.0); }
+    else if (qid == 4u) { corner = vec2<f32>(1.0, 1.0); }
+    else if (qid == 5u) { corner = vec2<f32>(-1.0, 1.0); }
+
+    // Pull the depth-occlusion test point slightly toward the camera (onto the front
+    // glass surface of a lantern/lamp) so a lens flare centered inside a lantern never
+    // self-occludes against its own fixture, while branches, walls, and Rayman in front
+    // still smoothly occlude it!
+    let to_eye = camera.eye.xyz - in.pos_radius.xyz;
+    let dist = length(to_eye);
+    let view_dir = to_eye / max(dist, 1e-4);
+    let pull = min(dist * 0.35, max(in.pos_radius.w * 0.58, 1.45));
+    let probe_clip = camera.view_proj * vec4<f32>(in.pos_radius.xyz + view_dir * pull, 1.0);
+    let probe_z = clamp(probe_clip.z / max(probe_clip.w, 0.05), 0.0, 1.0);
+
+    let aspect = max(flame_scene.screen.x / max(flame_scene.screen.y, 1.0), 0.5);
+    // Perspective-aware subtle screen size clamped so flares stay delicate at every range.
+    let base_ndc = clamp((in.pos_radius.w * 0.46) / max(dist, 2.5), 0.055, 0.27);
+    let edge_fade = smoothstep(1.22, 0.78, max(abs(ndc.x), abs(ndc.y)));
+    let dist_fade = smoothstep(140.0, 22.0, dist) * smoothstep(0.9, 3.0, dist);
+    let fog = fog_amount(dist);
+    let alpha = in.color_intensity.a * edge_fade * dist_fade * (1.0 - fog * 0.80);
+
+    var center_ndc = ndc.xy;
+    var half_ext = vec2<f32>(base_ndc * 2.85 / aspect, base_ndc * 1.25);
+    if (is_ghost) {
+        // Subtle optical ghost mirrored gently along the camera optical axis
+        center_ndc = -ndc.xy * 0.44;
+        half_ext = vec2<f32>(base_ndc * 0.96 / aspect, base_ndc * 0.96);
+    }
+
+    let half_px = vec2<f32>(
+        (ndc.x * 0.5 + 0.5) * flame_scene.screen.z,
+        (0.5 - ndc.y * 0.5) * flame_scene.screen.w,
+    );
+    out.clip = vec4<f32>(center_ndc + corner * half_ext, ndc.z, 1.0);
+    out.uv = corner;
+    out.center_depth_kind = vec4<f32>(half_px.x, half_px.y, probe_z, select(0.0, 1.0, is_ghost));
+    out.color_alpha = vec4<f32>(in.color_intensity.rgb, alpha);
+    return out;
+}
+
+@fragment
+fn fs_flare(in: FlareVertexOut) -> @location(0) vec4<f32> {
+    let alpha = in.color_alpha.a;
+    if (alpha < 0.004) {
+        discard;
+    }
+    let dims = vec2<i32>(flame_scene.screen.zw);
+    let cpx = vec2<i32>(in.center_depth_kind.xy);
+    let light_z = in.center_depth_kind.z;
+    // Soft 5-tap reverse-Z occlusion test around the front surface of the light source:
+    // branches, walls, or Rayman passing in front smoothly dim the lens flare.
+    let z_tol = max(light_z * 0.06, 0.0004);
+    var vis = 0.0;
+    let offs = array<vec2<i32>, 5>(
+        vec2<i32>(0, 0),
+        vec2<i32>(2, 0),
+        vec2<i32>(-2, 0),
+        vec2<i32>(0, 2),
+        vec2<i32>(0, -2),
+    );
+    for (var i = 0; i < 5; i++) {
+        let p = clamp(cpx + offs[i], vec2<i32>(0), dims - vec2<i32>(1));
+        let d = textureLoad(half_depth, p, 0).r;
+        // Reverse-Z: larger depth = closer to camera; visible if scene depth <= light_z + tol.
+        vis += select(0.0, 0.2, d <= light_z + z_tol);
+    }
+    if (vis <= 0.02) {
+        discard;
+    }
+
+    let col = in.color_alpha.rgb;
+    let is_ghost = in.center_depth_kind.w > 0.5;
+    let uv = in.uv;
+    var rgb = vec3<f32>(0.0);
+
+    if (!is_ghost) {
+        // Aspect-corrected radial distance (`uv.x` is stretched horizontally for anamorphic streak)
+        let p_rad = vec2<f32>(uv.x * 2.28, uv.y);
+        let r = length(p_rad);
+        let edge_box = smoothstep(1.0, 0.72, max(abs(uv.x), abs(uv.y)));
+
+        // 1. Delicate luminous core & tight atmospheric halo tinted to the light source
+        let core = exp(-r * r * 11.5) * 0.52;
+        let halo = exp(-r * 2.75) * 0.24 * smoothstep(1.18, 0.0, r);
+
+        // 2. Subtle horizontal anamorphic optical shimmer with delicate chromatic wing tint
+        let streak_y = exp(-abs(uv.y) * 16.0);
+        let streak_x = exp(-abs(uv.x) * 2.35) * smoothstep(1.0, 0.10, abs(uv.x));
+        let streak = streak_y * streak_x * 0.44;
+        let wing_tint = mix(col, vec3<f32>(col.r * 1.12, col.g * 1.04, col.b * 1.24), clamp(abs(uv.x) * 0.7, 0.0, 0.55));
+
+        // 3. Delicate 6-ray aperture diffraction shimmer (gentle breathe over time)
+        let ang = atan2(p_rad.y, p_rad.x);
+        let star_rays = pow(abs(cos(ang * 3.0 + 0.14)), 16.0) * exp(-r * 3.3) * 0.16;
+        let shimmer = 0.92 + 0.08 * sin(camera.time.x * 3.2 + in.center_depth_kind.x * 0.07);
+
+        let warm_center = mix(col, vec3<f32>(1.0, 0.99, 0.96), 0.35);
+        rgb = (warm_center * core + col * (halo + star_rays) + wing_tint * streak) * (edge_box * shimmer);
+    } else {
+        // Subtle translucent optical ghost ring + soft chromatic disc mirrored across screen center
+        let r = length(uv);
+        if (r >= 0.98) {
+            discard;
+        }
+        let ring = exp(-pow((r - 0.64) * 11.5, 2.0)) * 0.090;
+        let disc = smoothstep(0.46, 0.0, r) * 0.048;
+        let chroma = vec3<f32>(
+            exp(-pow((r - 0.66) * 12.0, 2.0)),
+            exp(-pow((r - 0.64) * 12.0, 2.0)),
+            exp(-pow((r - 0.62) * 12.0, 2.0)),
+        );
+        rgb = (col * (ring + disc) + col * chroma * 0.048) * smoothstep(0.98, 0.72, r);
+    }
+
+    rgb *= alpha * vis;
+    if (dot(rgb, vec3<f32>(1.0)) < 0.001) {
+        discard;
+    }
+    return vec4<f32>(rgb, light_z);
+}

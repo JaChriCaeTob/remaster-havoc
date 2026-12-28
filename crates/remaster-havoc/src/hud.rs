@@ -74,7 +74,9 @@ pub fn draw(
         }
         draw_health_bar(painter, screen, hud);
         draw_powerup_bar(painter, screen, hud);
-        draw_bonus_gauge(painter, screen, hud);
+        if hud.boss_name.is_none() {
+            draw_bonus_gauge(painter, screen, hud);
+        }
         draw_boss_bar(painter, screen, hud);
         draw_score_and_cages(painter, screen, hud);
     }
@@ -660,6 +662,159 @@ fn draw_bonus_gauge(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
     }
 }
 
+/// High-contrast Secret Finder directional guide pointing to the closest
+/// uncollected Matuvu, Tribelle, Teensie Cage, or stage Secret:
+/// - **Off-screen:** sleek dark-bordered arrow chevron clamped to the screen
+///   border pointing directly toward the closest secret, paired with a dark
+///   distance pill (`"Matuvu · 24m"`).
+/// - **On-screen:** gently bobbing high-contrast downward chevron & pill above
+///   the closest secret so it pops cleanly even over bright snow or sky.
+pub fn draw_secret_finder_guides(
+    painter: &egui::Painter,
+    screen: Rect,
+    targets: &[crate::render::outline::SecretFinderTarget],
+    focus_pos: glam::Vec3,
+    view_proj: Mat4,
+    time: f32,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let Some((closest, dist)) = targets
+        .iter()
+        .map(|t| (t, t.position.distance(focus_pos)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+    else {
+        return;
+    };
+
+    let [r, g, b] = closest.kind.rgb();
+    let accent = Color32::from_rgb(r, g, b);
+    let dark_outline = Color32::from_rgba_unmultiplied(10, 6, 20, 242);
+    let dark_fill = Color32::from_rgba_unmultiplied(14, 10, 26, 224);
+
+    let world_pt = closest.position + glam::Vec3::Z * 0.85;
+    let clip = view_proj * world_pt.extend(1.0);
+    let behind = clip.w <= 0.05;
+    let mut ndc = if !behind {
+        clip.truncate() / clip.w
+    } else {
+        let inv_w = (-clip.w).max(0.05);
+        glam::Vec3::new(-clip.x / inv_w, -clip.y / inv_w, 0.5)
+    };
+    let mut sx = screen.min.x + (ndc.x * 0.5 + 0.5) * screen.width();
+    let mut sy = screen.min.y + (0.5 - ndc.y * 0.5) * screen.height();
+
+    let safe_on = screen.shrink(46.0);
+    let on_screen = !behind && ndc.z > 0.0 && ndc.z < 1.0 && safe_on.contains(Pos2::new(sx, sy));
+    let meters = dist.round().max(1.0) as i32;
+    let label = if targets.len() > 1 {
+        format!("{} · {}m ({} left)", closest.kind.label(), meters, targets.len())
+    } else {
+        format!("{} · {}m", closest.kind.label(), meters)
+    };
+
+    if on_screen {
+        if dist < 2.2 {
+            return;
+        }
+        let bob = (time * 4.2).sin() * 4.0;
+        let tip = Pos2::new(sx, (sy - 26.0 + bob).clamp(screen.min.y + 52.0, screen.max.y - 36.0));
+        // High-contrast downward chevron pointing right onto the closest secret.
+        let tri = vec![
+            tip,
+            Pos2::new(tip.x - 11.0, tip.y - 16.0),
+            Pos2::new(tip.x + 11.0, tip.y - 16.0),
+        ];
+        let outer = vec![
+            Pos2::new(tip.x, tip.y + 3.5),
+            Pos2::new(tip.x - 14.5, tip.y - 18.5),
+            Pos2::new(tip.x + 14.5, tip.y - 18.5),
+        ];
+        painter.add(egui::Shape::convex_polygon(outer, dark_outline, Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(tri, accent, Stroke::new(1.5, Color32::WHITE)));
+
+        // Compact dark-backed pill label directly above the chevron.
+        let font = semibold(12.0);
+        let galley = painter.layout_no_wrap(label, font.clone(), Color32::WHITE);
+        let pw = galley.size().x + 18.0;
+        let ph = 22.0;
+        let pill_x = (tip.x - pw * 0.5).clamp(screen.min.x + 14.0, screen.max.x - pw - 14.0);
+        let pill_y = (tip.y - 23.0 - ph).max(screen.min.y + 12.0);
+        let pill = Rect::from_min_size(Pos2::new(pill_x, pill_y), Vec2::new(pw, ph));
+        painter.rect_filled(pill, CornerRadius::same(11), dark_fill);
+        painter.rect_stroke(pill, CornerRadius::same(11), Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+        painter.galley(
+            Pos2::new(pill.min.x + 9.0, pill.center().y - galley.size().y * 0.5),
+            galley,
+            Color32::WHITE,
+        );
+        return;
+    }
+
+    // Off-screen (or behind camera): clamp ray from screen center to edge inset.
+    let center = screen.center();
+    let mut dx = sx - center.x;
+    let mut dy = sy - center.y;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-3 {
+        // Directly behind camera: point downward cleanly.
+        ndc = glam::Vec3::new(0.0, -1.0, 0.5);
+        dx = 0.0;
+        dy = 1.0;
+        let _ = ndc;
+    } else {
+        dx /= len;
+        dy /= len;
+    }
+    let margin_x = 46.0;
+    let margin_y = 52.0;
+    let half_w = (screen.width() * 0.5 - margin_x).max(24.0);
+    let half_h = (screen.height() * 0.5 - margin_y).max(24.0);
+    let tx = if dx.abs() > 1e-4 { half_w / dx.abs() } else { f32::INFINITY };
+    let ty = if dy.abs() > 1e-4 { half_h / dy.abs() } else { f32::INFINITY };
+    let t = tx.min(ty);
+    sx = center.x + dx * t;
+    sy = center.y + dy * t;
+
+    let pulse = 1.0 + 0.10 * (time * 5.0).sin();
+    let tip_len = 16.0 * pulse;
+    let back_len = 11.0 * pulse;
+    let wing = 11.5 * pulse;
+    let perp_x = -dy;
+    let perp_y = dx;
+
+    let arrow_pts = |scale: f32| {
+        vec![
+            Pos2::new(sx + dx * tip_len * scale, sy + dy * tip_len * scale),
+            Pos2::new(sx - dx * back_len * scale + perp_x * wing * scale, sy - dy * back_len * scale + perp_y * wing * scale),
+            Pos2::new(sx - dx * (back_len * 0.42) * scale, sy - dy * (back_len * 0.42) * scale),
+            Pos2::new(sx - dx * back_len * scale - perp_x * wing * scale, sy - dy * back_len * scale - perp_y * wing * scale),
+        ]
+    };
+    let outer = arrow_pts(1.28);
+    let inner = arrow_pts(1.0);
+    painter.add(egui::Shape::convex_polygon(vec![outer[0], outer[1], outer[3]], dark_outline, Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(vec![inner[0], inner[1], inner[2]], accent, Stroke::new(1.2, Color32::WHITE)));
+    painter.add(egui::Shape::convex_polygon(vec![inner[0], inner[2], inner[3]], accent, Stroke::new(1.2, Color32::WHITE)));
+
+    // Place the compact dark-backed label cleanly inward from the edge arrow.
+    let font = semibold(12.0);
+    let galley = painter.layout_no_wrap(label, font, Color32::WHITE);
+    let pw = galley.size().x + 18.0;
+    let ph = 22.0;
+    let lx = (sx - dx * (pw * 0.5 + 24.0) - pw * 0.5).clamp(screen.min.x + 16.0, screen.max.x - pw - 16.0);
+    let ly = (sy - dy * 30.0 - ph * 0.5).clamp(screen.min.y + 16.0, screen.max.y - ph - 16.0);
+    let pill = Rect::from_min_size(Pos2::new(lx, ly), Vec2::new(pw, ph));
+    painter.rect_filled(pill, CornerRadius::same(11), dark_fill);
+    painter.rect_stroke(pill, CornerRadius::same(11), Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+    painter.galley(
+        Pos2::new(pill.min.x + 9.0, pill.center().y - galley.size().y * 0.5),
+        galley,
+        Color32::WHITE,
+    );
+}
+
 /// High-contrast 3D-projected aiming reticle for Upper Spire (`Tower_30`)'s
 /// Armaguiddon rear turret (`Mic_mRazorFly.rule[2]`).
 ///
@@ -941,6 +1096,108 @@ pub fn draw_stat_popups(
         }
 
         y += card_h + gap;
+    }
+}
+
+/// Draws celebratory standalone Achievement Unlocked toasts cleanly centered near
+/// the bottom of the screen (automatically skipped when RecompLauncher sends `quiet`).
+pub fn draw_achievement_toasts(
+    painter: &egui::Painter,
+    screen: Rect,
+    toasts: &[crate::achievements::AchievementToast],
+) {
+    if toasts.is_empty() {
+        return;
+    }
+    let card_w = 388.0f32.min((screen.width() - 36.0).max(260.0));
+    let card_h = 74.0;
+    let gap = 10.0;
+    let mut bottom_y = screen.max.y - 34.0;
+
+    for toast in toasts.iter().rev() {
+        let elapsed = toast.spawned.elapsed().as_secs_f32();
+        if elapsed < 0.0 || elapsed >= crate::achievements::TOAST_LIFETIME_SECS {
+            continue;
+        }
+        let fade_in = (elapsed / 0.26).clamp(0.0, 1.0);
+        let ease_in = 1.0 - (1.0 - fade_in).powi(3);
+        let fade_out = (1.0 - ((elapsed - (crate::achievements::TOAST_LIFETIME_SECS - 0.72)).max(0.0) / 0.72)).clamp(0.0, 1.0);
+        let alpha = (ease_in * fade_out).clamp(0.0, 1.0);
+        if alpha <= 0.01 {
+            continue;
+        }
+        let slide_y = (1.0 - ease_in) * 28.0 + (1.0 - fade_out) * 14.0;
+        let x = screen.center().x - card_w * 0.5;
+        let y = bottom_y - card_h + slide_y;
+        let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, card_h));
+
+        let gold = Color32::from_rgb(0xff, 0xc8, 0x45);
+        let accent = if toast.def.bonus {
+            Color32::from_rgb(0x6e, 0xd8, 0xff)
+        } else {
+            gold
+        };
+        let flash = (1.0 - (elapsed / 0.85).clamp(0.0, 1.0)).powi(2);
+        let bg = Color32::from_rgba_unmultiplied(18, 14, 34, (232.0 * alpha).round() as u8);
+        let border = accent.gamma_multiply(((0.60 + 0.40 * flash) * alpha).clamp(0.0, 1.0));
+
+        if flash > 0.02 {
+            painter.rect_stroke(
+                card.expand(3.0),
+                CornerRadius::same(15),
+                Stroke::new(4.0, accent.gamma_multiply(0.30 * flash * alpha)),
+                egui::StrokeKind::Outside,
+            );
+        }
+        painter.rect_filled(card, CornerRadius::same(13), bg);
+        painter.rect_stroke(card, CornerRadius::same(13), Stroke::new(1.5 + 0.8 * flash, border), egui::StrokeKind::Inside);
+
+        let icon_rect = Rect::from_min_size(Pos2::new(card.min.x + 14.0, card.center().y - 21.0), Vec2::splat(42.0));
+        painter.rect_filled(icon_rect, CornerRadius::same(11), accent.gamma_multiply(0.18 * alpha));
+        painter.rect_stroke(icon_rect, CornerRadius::same(11), Stroke::new(1.2, accent.gamma_multiply(0.65 * alpha)), egui::StrokeKind::Inside);
+
+        let c = icon_rect.center();
+        let outer_r = 12.5f32;
+        let inner_r = 5.4f32;
+        let mut pts = Vec::with_capacity(10);
+        for i in 0..10 {
+            let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+            let r = if i % 2 == 0 { outer_r } else { inner_r };
+            pts.push(Pos2::new(c.x + ang.cos() * r, c.y + ang.sin() * r));
+        }
+        let fg = accent.gamma_multiply(alpha);
+        for i in 0..5 {
+            let a = pts[i * 2];
+            let b = pts[(i * 2 + 1) % 10];
+            let prev = pts[(i * 2 + 9) % 10];
+            painter.add(egui::Shape::convex_polygon(vec![c, prev, a, b], fg, Stroke::NONE));
+        }
+
+        let text_x = icon_rect.max.x + 12.0;
+        let header = format!("ACHIEVEMENT UNLOCKED  ·  +{} PTS", toast.def.points);
+        painter.text(
+            Pos2::new(text_x, card.min.y + 11.0),
+            Align2::LEFT_TOP,
+            header,
+            semibold(11.0),
+            accent.gamma_multiply(alpha),
+        );
+        painter.text(
+            Pos2::new(text_x, card.min.y + 27.0),
+            Align2::LEFT_TOP,
+            toast.def.title,
+            semibold(16.0),
+            MIST.gamma_multiply(alpha),
+        );
+        painter.text(
+            Pos2::new(text_x, card.min.y + 48.0),
+            Align2::LEFT_TOP,
+            toast.def.description,
+            body(12.2),
+            LILAC.gamma_multiply(0.92 * alpha),
+        );
+
+        bottom_y -= card_h + gap;
     }
 }
 

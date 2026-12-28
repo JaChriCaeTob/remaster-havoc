@@ -1,0 +1,1304 @@
+//! Recomp Achievements v1 protocol client + local achievement tracker.
+//!
+//! Implements the exact line-delimited JSON IPC specification from
+//! <https://github.com/elripalda/RecompAchievements/blob/main/docs/SPEC.md>
+//! (`RL_SESSION` Unix domain socket on Linux/macOS, Windows named pipe
+//! `\\.\pipe\...` on Windows, `tcp:<port>:<key>` for local TCP testing,
+//! plus `RL_ACH_TEST` Test Mode) without extra dependencies.
+//!
+//! - When launched under RecompLauncher with `RL_SESSION`, events, leaderboards,
+//!   rich presence, `save_loaded`, and `casual` signals stream live to the
+//!   launcher, and RecompLauncher's `{"t":"quiet"}` automatically silences our
+//!   built-in toast so players never see duplicate popups.
+//! - When launched standalone (no `RL_SESSION`), unlocks persist locally under
+//!   `saves/achievements.toml` and display crisp native in-game toasts.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use r3_sim::SaveState;
+use serde::{Deserialize, Serialize};
+
+pub const SDK_VERSION: u32 = 1;
+pub const GAME_ID: &str = "remaster-havoc";
+const QUEUE_MAX: usize = 4096;
+const RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const PRESENCE_MIN_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_INBUF: usize = 256 * 1024;
+pub const TOAST_LIFETIME_SECS: f32 = 4.6;
+
+/// Definition of one Remaster Havoc achievement, matching root `achievements.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AchievementDef {
+    pub id: u32,
+    pub event: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub points: u32,
+    pub kind: Option<&'static str>,
+    pub bonus: bool,
+    pub icon: &'static str,
+}
+
+/// Complete canonical achievement catalog (kept in 1:1 sync with `achievements.json`).
+pub const ACHIEVEMENTS: &[AchievementDef] = &[
+    AchievementDef {
+        id: 1,
+        event: "first_gem",
+        title: "Shiny Beginnings",
+        description: "Collect your first gem.",
+        points: 5,
+        kind: None,
+        bonus: false,
+        icon: "gem:gold",
+    },
+    AchievementDef {
+        id: 2,
+        event: "gem_rainbow",
+        title: "Glade Jeweler",
+        description: "Collect one of each gem tier: Yellow, Red, and Green.",
+        points: 10,
+        kind: None,
+        bonus: false,
+        icon: "sparkles:green",
+    },
+    AchievementDef {
+        id: 3,
+        event: "first_cage",
+        title: "Jailbreak in Clearleaf",
+        description: "Free your first Teensie from a Hoodlum cage.",
+        points: 5,
+        kind: Some("progression"),
+        bonus: false,
+        icon: "unlock:blue",
+    },
+    AchievementDef {
+        id: 4,
+        event: "half_cages",
+        title: "Teensie Liberator",
+        description: "Free 30 Teensies across the Glade of Dreams.",
+        points: 25,
+        kind: None,
+        bonus: false,
+        icon: "key:cyan",
+    },
+    AchievementDef {
+        id: 5,
+        event: "all_cages",
+        title: "Grand Minimus's Hero",
+        description: "Free all 60 Teensies across every world.",
+        points: 50,
+        kind: None,
+        bonus: false,
+        icon: "crown:gold",
+    },
+    AchievementDef {
+        id: 6,
+        event: "first_secret",
+        title: "Off the Beaten Glade",
+        description: "Discover your first hidden secret.",
+        points: 5,
+        kind: None,
+        bonus: false,
+        icon: "secret:purple",
+    },
+    AchievementDef {
+        id: 7,
+        event: "all_secrets",
+        title: "Master of Mysteries",
+        description: "Discover all 16 hidden secrets across every world.",
+        points: 50,
+        kind: None,
+        bonus: false,
+        icon: "compass:purple",
+    },
+    AchievementDef {
+        id: 8,
+        event: "first_matuvu",
+        title: "I Spy a Matuvu",
+        description: "Spot your first hidden Matuvu in First-Person Look Mode.",
+        points: 5,
+        kind: None,
+        bonus: false,
+        icon: "target:green",
+    },
+    AchievementDef {
+        id: 9,
+        event: "all_matuvus",
+        title: "Eagle-Eyed Glade Watcher",
+        description: "Spot all 40 hidden Matuvus across every world.",
+        points: 50,
+        kind: None,
+        bonus: false,
+        icon: "crosshair:green",
+    },
+    AchievementDef {
+        id: 10,
+        event: "first_tribelle",
+        title: "Tiptoe Through the Tulips",
+        description: "Sneak up on and catch your first shy Tribelle.",
+        points: 5,
+        kind: None,
+        bonus: false,
+        icon: "leaf:pink",
+    },
+    AchievementDef {
+        id: 11,
+        event: "all_tribelles",
+        title: "Whispering Footsteps",
+        description: "Catch all 13 shy Tribelles across every world.",
+        points: 25,
+        kind: None,
+        bonus: false,
+        icon: "sparkles:pink",
+    },
+    AchievementDef {
+        id: 12,
+        event: "highway_clear",
+        title: "Funky Fresh Cruiser",
+        description: "Complete a Teensie Highway.",
+        points: 10,
+        kind: Some("progression"),
+        bonus: false,
+        icon: "music:cyan",
+    },
+    AchievementDef {
+        id: 13,
+        event: "all_highways",
+        title: "Disco Highway Legend",
+        description: "Complete all three Teensie Highways.",
+        points: 25,
+        kind: None,
+        bonus: false,
+        icon: "fast:cyan",
+    },
+    AchievementDef {
+        id: 14,
+        event: "skip_cutscene",
+        title: "No Time for Murfy",
+        description: "Skip a cutscene.",
+        points: 5,
+        kind: None,
+        bonus: false,
+        icon: "fast:orange",
+    },
+    AchievementDef {
+        id: 15,
+        event: "all_powerups",
+        title: "Laser-Washing Connoisseur",
+        description: "Equip all five Laser-Washing Powder combat fatigues.",
+        points: 10,
+        kind: None,
+        bonus: false,
+        icon: "bolt:orange",
+    },
+    AchievementDef {
+        id: 16,
+        event: "world_fairy_council",
+        title: "Council Adjourned",
+        description: "Complete The Fairy Council.",
+        points: 10,
+        kind: Some("progression"),
+        bonus: false,
+        icon: "star:blue",
+    },
+    AchievementDef {
+        id: 17,
+        event: "world_clearleaf",
+        title: "Timber Toppler",
+        description: "Defeat Master Kaag and complete Clearleaf Forest.",
+        points: 10,
+        kind: Some("progression"),
+        bonus: false,
+        icon: "shield:green",
+    },
+    AchievementDef {
+        id: 18,
+        event: "world_bog",
+        title: "Hunter Becomes the Hunted",
+        description: "Defeat Count Razoff and complete The Bog of Murk.",
+        points: 10,
+        kind: Some("progression"),
+        bonus: false,
+        icon: "crosshair:purple",
+    },
+    AchievementDef {
+        id: 19,
+        event: "world_livid",
+        title: "Sunk the Sub",
+        description: "Defeat Céloche and complete The Land of the Livid Dead.",
+        points: 10,
+        kind: Some("progression"),
+        bonus: false,
+        icon: "anchor:blue",
+    },
+    AchievementDef {
+        id: 20,
+        event: "world_knaaren",
+        title: "Champion of the Arena",
+        description: "Defeat Reflux in the Knaaren Arena and claim the Power of the Leptys.",
+        points: 25,
+        kind: Some("progression"),
+        bonus: false,
+        icon: "swords:orange",
+    },
+    AchievementDef {
+        id: 21,
+        event: "world_shortcut",
+        title: "No Longer a Shortcut",
+        description: "Complete The Longest Shortcut.",
+        points: 10,
+        kind: Some("progression"),
+        bonus: false,
+        icon: "map:gold",
+    },
+    AchievementDef {
+        id: 22,
+        event: "world_summit",
+        title: "Peak Performance",
+        description: "Complete The Summit Beyond the Clouds.",
+        points: 10,
+        kind: Some("progression"),
+        bonus: false,
+        icon: "mountain:cyan",
+    },
+    AchievementDef {
+        id: 23,
+        event: "world_hq",
+        title: "Shutting Down the Factory",
+        description: "Destroy the Horrible Machine and complete Hoodlum Headquarters.",
+        points: 25,
+        kind: Some("progression"),
+        bonus: false,
+        icon: "bomb:red",
+    },
+    AchievementDef {
+        id: 24,
+        event: "beat_game",
+        title: "Savior of the Glade",
+        description: "Defeat Reflux atop the Tower of the Leptys and beat Rayman 3.",
+        points: 50,
+        kind: Some("win"),
+        bonus: false,
+        icon: "trophy:gold",
+    },
+    AchievementDef {
+        id: 25,
+        event: "photo_snap",
+        title: "Postcard from the Glade",
+        description: "Capture a snapshot in Photo Mode.",
+        points: 5,
+        kind: None,
+        bonus: true,
+        icon: "sun:gold",
+    },
+    AchievementDef {
+        id: 26,
+        event: "classic_toggle",
+        title: "Time Traveler (2003)",
+        description: "Switch live between Remastered and Classic 2003 visuals.",
+        points: 5,
+        kind: None,
+        bonus: true,
+        icon: "hourglass:blue",
+    },
+];
+
+pub fn find_by_event(event: &str) -> Option<&'static AchievementDef> {
+    ACHIEVEMENTS.iter().find(|a| a.event == event)
+}
+
+/// Active on-screen achievement banner for standalone mode (hidden when RecompLauncher sends `quiet`).
+#[derive(Debug, Clone)]
+pub struct AchievementToast {
+    pub def: &'static AchievementDef,
+    pub spawned: Instant,
+}
+
+impl AchievementToast {
+    pub fn is_expired(&self) -> bool {
+        self.spawned.elapsed().as_secs_f32() >= TOAST_LIFETIME_SECS
+    }
+}
+
+/// Persistent local achievement unlock & multi-step tracker (`saves/achievements.toml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct LocalStore {
+    unlocked: BTreeSet<String>,
+    /// Collected gem tier bitmask: bit 0 = Yellow, bit 1 = Red, bit 2 = Green.
+    gems_mask: u8,
+    /// Equipped Laser-Washing Powder bitmask: bits 0..=4.
+    powerups_mask: u8,
+    best_total_score: i32,
+    best_world_score: i32,
+}
+
+fn local_store_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("RH_SAVE_FILE") {
+        if !p.is_empty() {
+            let base = PathBuf::from(p);
+            let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("save");
+            return Some(base.with_file_name(format!("{stem}_achievements.toml")));
+        }
+    }
+    if let Some(dir) = crate::launcher::saves_dir() {
+        return Some(dir.join("achievements.toml"));
+    }
+    dirs::data_local_dir().map(|d| d.join("remaster-havoc").join("saves").join("achievements.toml"))
+}
+
+fn load_local_store() -> LocalStore {
+    let Some(path) = local_store_path() else { return LocalStore::default() };
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|txt| toml::from_str(&txt).ok())
+        .unwrap_or_default()
+}
+
+fn save_local_store(store: &LocalStore) {
+    let Some(path) = local_store_path() else { return };
+    if let Ok(text) = toml::to_string_pretty(store) {
+        let _ = crate::save::write_atomic(&path, &text);
+    }
+}
+
+/// Escapes a Rust string as a JSON string literal (including quotes).
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Platform transport for the Recomp Achievements IPC channel.
+enum Transport {
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+    Tcp(std::net::TcpStream),
+    #[cfg(windows)]
+    Pipe(win_pipe::PipeHandle),
+}
+
+#[cfg(windows)]
+mod win_pipe {
+    use std::ffi::CString;
+    use std::io;
+
+    type Handle = *mut std::ffi::c_void;
+    const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const ERROR_PIPE_BUSY: u32 = 231;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_NOWAIT: u32 = 0x0000_0001;
+
+    extern "system" {
+        fn CreateFileA(
+            name: *const i8,
+            access: u32,
+            share: u32,
+            sec: *mut std::ffi::c_void,
+            disp: u32,
+            flags: u32,
+            tmpl: Handle,
+        ) -> Handle;
+        fn WaitNamedPipeA(name: *const i8, timeout: u32) -> i32;
+        fn SetNamedPipeHandleState(
+            pipe: Handle,
+            mode: *const u32,
+            max_count: *const u32,
+            collect_data_timeout: *const u32,
+        ) -> i32;
+        fn PeekNamedPipe(
+            pipe: Handle,
+            buf: *mut u8,
+            size: u32,
+            bytes_read: *mut u32,
+            avail: *mut u32,
+            left: *mut u32,
+        ) -> i32;
+        fn ReadFile(
+            file: Handle,
+            buf: *mut u8,
+            to_read: u32,
+            read: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn WriteFile(
+            file: Handle,
+            buf: *const u8,
+            to_write: u32,
+            written: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    pub struct PipeHandle(Handle);
+
+    impl PipeHandle {
+        pub fn connect(name: &str, wait: bool) -> Option<Self> {
+            let full = if name.starts_with(r"\\.\pipe\") {
+                name.to_owned()
+            } else {
+                format!(r"\\.\pipe\{name}")
+            };
+            let c_name = CString::new(full).ok()?;
+            let tries = if wait { 4 } else { 1 };
+            for _ in 0..tries {
+                let h = unsafe {
+                    CreateFileA(
+                        c_name.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        0,
+                        std::ptr::null_mut(),
+                        OPEN_EXISTING,
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if h != INVALID_HANDLE_VALUE {
+                    let mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
+                    unsafe {
+                        SetNamedPipeHandleState(h, &mode, std::ptr::null(), std::ptr::null());
+                    }
+                    return Some(Self(h));
+                }
+                if !wait || unsafe { GetLastError() } != ERROR_PIPE_BUSY {
+                    break;
+                }
+                if unsafe { WaitNamedPipeA(c_name.as_ptr(), 1000) } == 0 {
+                    break;
+                }
+            }
+            None
+        }
+
+        pub fn write_nonblocking(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut written: u32 = 0;
+            let ok = unsafe {
+                WriteFile(
+                    self.0,
+                    buf.as_ptr(),
+                    buf.len().min(u32::MAX as usize) as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                Ok(written as usize)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        pub fn read_nonblocking(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut avail: u32 = 0;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    self.0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if avail == 0 {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            let want = (avail as usize).min(buf.len()) as u32;
+            let mut got: u32 = 0;
+            let rok = unsafe { ReadFile(self.0, buf.as_mut_ptr(), want, &mut got, std::ptr::null_mut()) };
+            if rok != 0 {
+                Ok(got as usize)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+    }
+
+    impl Drop for PipeHandle {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+}
+
+impl Transport {
+    fn connect(addr: &str, wait: bool) -> Option<Self> {
+        if let Some(rest) = addr.strip_prefix("tcp:") {
+            let (port_str, key) = rest.split_once(':')?;
+            let port: u16 = port_str.parse().ok()?;
+            if port == 0 || key.is_empty() || key.len() > 128 || key.contains('\n') {
+                return None;
+            }
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+            stream.write_all(key.as_bytes()).ok()?;
+            stream.write_all(b"\n").ok()?;
+            stream.flush().ok()?;
+            stream.set_nonblocking(true).ok()?;
+            return Some(Self::Tcp(stream));
+        }
+        #[cfg(windows)]
+        {
+            win_pipe::PipeHandle::connect(addr, wait).map(Self::Pipe)
+        }
+        #[cfg(unix)]
+        {
+            let _ = wait;
+            let stream = std::os::unix::net::UnixStream::connect(addr).ok()?;
+            stream.set_nonblocking(true).ok()?;
+            Some(Self::Unix(stream))
+        }
+    }
+
+    fn write_some(&mut self, buf: &[u8]) -> Result<usize, ()> {
+        let res = match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(windows)]
+            Self::Pipe(p) => p.write_nonblocking(buf),
+        };
+        match res {
+            Ok(n) => Ok(n),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(0),
+            Err(_) => Err(()),
+        }
+    }
+
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+        let res = match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(windows)]
+            Self::Pipe(p) => p.read_nonblocking(buf),
+        };
+        match res {
+            Ok(0) => Err(()),
+            Ok(n) => Ok(n),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(0),
+            Err(_) => Err(()),
+        }
+    }
+}
+
+struct TestMode {
+    log_file: Option<std::fs::File>,
+    known_events: Option<BTreeSet<String>>,
+}
+
+impl TestMode {
+    fn from_env() -> Option<Self> {
+        let spec = std::env::var("RL_ACH_TEST").ok()?;
+        let spec = spec.trim();
+        if spec.is_empty() || spec == "0" {
+            return None;
+        }
+        let log_path = std::env::var("RL_ACH_TEST_LOG")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "rl_achievements_test.log".to_owned());
+        let log_file = std::fs::File::create(&log_path).ok();
+        let known_events = if spec != "1" {
+            parse_test_list_events(Path::new(spec))
+        } else {
+            None
+        };
+        let mut tm = Self { log_file, known_events };
+        tm.say("Test Mode: no launcher, every unlock is written here (events only)");
+        if spec != "1" {
+            match &tm.known_events {
+                Some(set) => tm.say(&format!("List: {} event achievements loaded from {spec}", set.len())),
+                None => tm.say(&format!("PROBLEM: couldn't read the list at {spec} (missing or invalid JSON)")),
+            }
+        }
+        Some(tm)
+    }
+
+    fn say(&mut self, msg: &str) {
+        eprintln!("[Recomp Achievements] {msg}");
+        if let Some(f) = &mut self.log_file {
+            let _ = writeln!(f, "{msg}");
+            let _ = f.flush();
+        }
+    }
+}
+
+/// Minimal dependency-free extractor for `"event": "..."` entries in a Recomp Achievements JSON list.
+fn parse_test_list_events(path: &Path) -> Option<BTreeSet<String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if !text.contains("\"achievements\"") {
+        return None;
+    }
+    let mut set = BTreeSet::new();
+    let mut rest = text.as_str();
+    while let Some(idx) = rest.find("\"event\"") {
+        rest = &rest[idx + "\"event\"".len()..];
+        let after_colon = rest.trim_start().strip_prefix(':')?.trim_start();
+        if let Some(q) = after_colon.strip_prefix('"') {
+            if let Some(end) = q.find('"') {
+                set.insert(q[..end].to_owned());
+                rest = &q[end + 1..];
+            }
+        }
+    }
+    Some(set)
+}
+
+/// Session-scoped Recomp Achievements client + local unlock persistence + HUD toasts.
+pub struct Achievements {
+    addr: Option<String>,
+    conn: Option<Transport>,
+    retry_at: Instant,
+    queue: VecDeque<String>,
+    qoff: usize,
+    inbuf: Vec<u8>,
+    frame: u64,
+    quiet: bool,
+    test: Option<TestMode>,
+    last_presence: String,
+    last_presence_at: Option<Instant>,
+    sent_live_events: BTreeSet<String>,
+    sent_casual_reasons: BTreeSet<String>,
+    store: LocalStore,
+    toasts: Vec<AchievementToast>,
+}
+
+impl Achievements {
+    /// Initializes Recomp Achievements from `RL_SESSION` (or `RL_ACH_TEST` when
+    /// running outside RecompLauncher) and loads local standalone progress.
+    pub fn new() -> Self {
+        let session = std::env::var("RL_SESSION").ok().filter(|s| !s.trim().is_empty());
+        Self::with_session(session, true)
+    }
+
+    /// Creates a client bound to an explicit session address (used by tests).
+    pub fn with_session(session: Option<String>, load_disk: bool) -> Self {
+        let test = if session.is_none() { TestMode::from_env() } else { None };
+        let store = if load_disk { load_local_store() } else { LocalStore::default() };
+        let mut ach = Self {
+            addr: session,
+            conn: None,
+            retry_at: Instant::now(),
+            queue: VecDeque::new(),
+            qoff: 0,
+            inbuf: Vec::new(),
+            frame: 0,
+            quiet: false,
+            test,
+            last_presence: String::new(),
+            last_presence_at: None,
+            sent_live_events: BTreeSet::new(),
+            sent_casual_reasons: BTreeSet::new(),
+            store,
+            toasts: Vec::new(),
+        };
+        if let Some(addr) = ach.addr.clone() {
+            if let Some(conn) = Transport::connect(&addr, true) {
+                ach.conn = Some(conn);
+                ach.push_front(ach.hello_line());
+                ach.flush();
+            } else {
+                ach.retry_at = Instant::now() + RETRY_INTERVAL;
+            }
+        }
+        ach
+    }
+
+    fn hello_line(&self) -> String {
+        format!(
+            "{{\"t\":\"hello\",\"sdk\":{},\"console\":\"\",\"memory\":false,\"game\":{},\"version\":{}}}\n",
+            SDK_VERSION,
+            json_str(GAME_ID),
+            json_str(env!("CARGO_PKG_VERSION")),
+        )
+    }
+
+    fn push_front(&mut self, line: String) {
+        if self.queue.len() >= QUEUE_MAX {
+            self.queue.pop_back();
+        }
+        self.queue.push_front(line);
+        self.qoff = 0;
+    }
+
+    fn send_line(&mut self, line: String, keep_offline: bool) {
+        if self.addr.is_none() {
+            return;
+        }
+        if keep_offline || self.conn.is_some() {
+            if self.queue.len() < QUEUE_MAX {
+                self.queue.push_back(line);
+            }
+        }
+        self.flush();
+    }
+
+    fn close_conn(&mut self) {
+        self.conn = None;
+        self.qoff = 0;
+        self.inbuf.clear();
+    }
+
+    fn try_reconnect(&mut self) {
+        let Some(addr) = self.addr.as_deref() else { return };
+        if self.conn.is_some() || Instant::now() < self.retry_at {
+            return;
+        }
+        self.retry_at = Instant::now() + RETRY_INTERVAL;
+        if let Some(conn) = Transport::connect(addr, false) {
+            self.conn = Some(conn);
+            self.qoff = 0;
+            self.inbuf.clear();
+            self.last_presence.clear();
+            self.push_front(self.hello_line());
+        }
+    }
+
+    fn flush(&mut self) {
+        self.try_reconnect();
+        while let Some(front) = self.queue.front() {
+            let Some(conn) = self.conn.as_mut() else { break };
+            let bytes = front.as_bytes();
+            let slice = &bytes[self.qoff..];
+            match conn.write_some(slice) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.qoff += n;
+                    if self.qoff >= bytes.len() {
+                        self.queue.pop_front();
+                        self.qoff = 0;
+                    }
+                }
+                Err(()) => {
+                    self.close_conn();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn pump_incoming(&mut self) {
+        if self.conn.is_none() {
+            return;
+        }
+        let mut chunk = [0u8; 4096];
+        loop {
+            let Some(conn) = self.conn.as_mut() else { break };
+            match conn.read_some(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if self.inbuf.len() + n > MAX_INBUF {
+                        self.inbuf.clear();
+                        continue;
+                    }
+                    self.inbuf.extend_from_slice(&chunk[..n]);
+                }
+                Err(()) => {
+                    self.close_conn();
+                    break;
+                }
+            }
+        }
+        while let Some(pos) = self.inbuf.iter().position(|&b| b == b'\n') {
+            let raw = self.inbuf.drain(..=pos).collect::<Vec<u8>>();
+            if let Ok(line) = std::str::from_utf8(&raw[..raw.len().saturating_sub(1)]) {
+                self.handle_incoming_line(line.trim());
+            }
+        }
+    }
+
+    fn handle_incoming_line(&mut self, line: &str) {
+        if line.is_empty() {
+            return;
+        }
+        if line.contains("\"t\":\"quiet\"") || line.contains("\"t\": \"quiet\"") {
+            self.quiet = true;
+            self.toasts.clear();
+        } else if line.contains("\"t\":\"list\"") || line.contains("\"t\": \"list\"") {
+            self.send_line(
+                "{\"t\":\"list_ok\",\"rules\":0,\"boards\":0,\"presence\":false}\n".to_owned(),
+                false,
+            );
+        }
+    }
+
+    /// True when RecompLauncher asked the game to hide its own achievement toasts.
+    pub fn quiet_toasts(&self) -> bool {
+        self.quiet
+    }
+
+    /// Active standalone achievement unlock toasts for HUD rendering.
+    pub fn active_toasts(&self) -> &[AchievementToast] {
+        &self.toasts
+    }
+
+    /// True if the achievement identified by `event` has been unlocked locally.
+    pub fn is_unlocked(&self, event: &str) -> bool {
+        self.store.unlocked.contains(event)
+    }
+
+    /// Number of unlocked achievements (`0..=ACHIEVEMENTS.len()`).
+    pub fn unlocked_count(&self) -> usize {
+        ACHIEVEMENTS.iter().filter(|a| self.store.unlocked.contains(a.event)).count()
+    }
+
+    /// Earned achievement points and total available points.
+    pub fn points_summary(&self) -> (u32, u32) {
+        let mut earned = 0;
+        let mut total = 0;
+        for a in ACHIEVEMENTS {
+            total += a.points;
+            if self.store.unlocked.contains(a.event) {
+                earned += a.points;
+            }
+        }
+        (earned, total)
+    }
+
+    /// True when every `progression` achievement and at least one `win` achievement are unlocked.
+    pub fn is_beaten(&self) -> bool {
+        let all_prog = ACHIEVEMENTS
+            .iter()
+            .filter(|a| a.kind == Some("progression"))
+            .all(|a| self.store.unlocked.contains(a.event));
+        let any_win = ACHIEVEMENTS
+            .iter()
+            .filter(|a| a.kind == Some("win"))
+            .any(|a| self.store.unlocked.contains(a.event));
+        all_prog && any_win
+    }
+
+    /// True when every non-bonus achievement has been unlocked.
+    pub fn is_mastered(&self) -> bool {
+        ACHIEVEMENTS
+            .iter()
+            .filter(|a| !a.bonus)
+            .all(|a| self.store.unlocked.contains(a.event))
+    }
+
+    /// Collected gem tier bitmask (`bit 0` Yellow, `bit 1` Red, `bit 2` Green).
+    pub fn gems_mask(&self) -> u8 {
+        self.store.gems_mask
+    }
+
+    /// Equipped Laser-Washing Powder suit bitmask (`bits 0..=4`).
+    pub fn powerups_mask(&self) -> u8 {
+        self.store.powerups_mask
+    }
+
+    /// True when connected live to a RecompLauncher achievement session.
+    pub fn is_connected_to_launcher(&self) -> bool {
+        self.conn.is_some()
+    }
+
+    /// Advances the frame counter, reads launcher messages, flushes queued lines,
+    /// and expires finished HUD toasts. Call once per rendered frame.
+    pub fn tick(&mut self) {
+        self.frame = self.frame.saturating_add(1);
+        self.pump_incoming();
+        self.flush();
+        self.toasts.retain(|t| !t.is_expired());
+    }
+
+    /// Notifies RecompLauncher that a save was loaded, then reports any
+    /// achievements already satisfied by `save` with `earlier: true` (Casual).
+    pub fn on_save_loaded(&mut self, save: &SaveState) {
+        let line = format!("{{\"t\":\"save_loaded\",\"frame\":{}}}\n", self.frame);
+        if let Some(tm) = &mut self.test {
+            tm.say("Save loaded: unlocks in the next few seconds count as Casual");
+        }
+        self.send_line(line, true);
+        self.sync_save_milestones(save, false);
+    }
+
+    /// Marks the current session as Casual (cheats, quicksave/save-state, sandbox).
+    pub fn on_casual(&mut self, reason: &str) {
+        if !self.sent_casual_reasons.insert(reason.to_owned()) {
+            return;
+        }
+        if let Some(tm) = &mut self.test {
+            tm.say(&format!("From now on unlocks count as Casual ({reason})"));
+        }
+        let line = format!("{{\"t\":\"casual\",\"reason\":{}}}\n", json_str(reason));
+        self.send_line(line, true);
+    }
+
+    /// Fires a live achievement event (and shows an in-game toast if standalone).
+    pub fn unlock(&mut self, event: &str) {
+        if self.sent_live_events.insert(event.to_owned()) {
+            if let Some(tm) = &mut self.test {
+                let def = find_by_event(event);
+                match (&tm.known_events, def) {
+                    (Some(set), _) if !set.contains(event) => {
+                        tm.say(&format!(
+                            "PROBLEM: event \"{event}\" isn't on your list, so it unlocks nothing."
+                        ));
+                    }
+                    (_, Some(d)) => {
+                        tm.say(&format!(
+                            "Unlocked #{} \"{}\" from event \"{event}\"",
+                            d.id, d.title
+                        ));
+                    }
+                    _ => tm.say(&format!("Event \"{event}\"")),
+                }
+            }
+            let line = format!(
+                "{{\"t\":\"event\",\"name\":{},\"frame\":{}}}\n",
+                json_str(event),
+                self.frame
+            );
+            self.send_line(line, true);
+        }
+
+        if self.store.unlocked.insert(event.to_owned()) {
+            save_local_store(&self.store);
+            if !self.quiet {
+                if let Some(def) = find_by_event(event) {
+                    if self.toasts.len() >= 3 {
+                        self.toasts.remove(0);
+                    }
+                    self.toasts.push(AchievementToast { def, spawned: Instant::now() });
+                }
+            }
+        }
+    }
+
+    /// Reports an achievement the loaded save already satisfied (`earlier: true`).
+    pub fn unlock_earlier(&mut self, event: &str) {
+        if self.sent_live_events.contains(event) {
+            return;
+        }
+        if let Some(tm) = &mut self.test {
+            if let Some(d) = find_by_event(event) {
+                tm.say(&format!(
+                    "Unlocked #{} \"{}\" from event \"{event}\" (already had it: kept, never Ranked)",
+                    d.id, d.title
+                ));
+            }
+        }
+        let line = format!(
+            "{{\"t\":\"event\",\"name\":{},\"earlier\":true,\"frame\":{}}}\n",
+            json_str(event),
+            self.frame
+        );
+        self.send_line(line, true);
+        if self.store.unlocked.insert(event.to_owned()) {
+            save_local_store(&self.store);
+        }
+    }
+
+    /// Submits a leaderboard score (board 1 = Total Campaign Score, board 2 = Best World Score).
+    pub fn submit_leaderboard(&mut self, board_id: u32, value: i32) {
+        if value <= 0 {
+            return;
+        }
+        if let Some(tm) = &mut self.test {
+            tm.say(&format!("Leaderboard #{board_id}: {value}"));
+        }
+        let line = format!(
+            "{{\"t\":\"lboard\",\"id\":{board_id},\"value\":{value},\"frame\":{}}}\n",
+            self.frame
+        );
+        self.send_line(line, true);
+    }
+
+    /// Updates RecompLauncher's rich presence line (throttled to every 5s when changed).
+    pub fn set_presence(&mut self, text: &str) {
+        if text.is_empty() || text == self.last_presence {
+            return;
+        }
+        if self
+            .last_presence_at
+            .is_some_and(|t| t.elapsed() < PRESENCE_MIN_INTERVAL)
+        {
+            return;
+        }
+        self.last_presence = text.to_owned();
+        self.last_presence_at = Some(Instant::now());
+        if let Some(tm) = &mut self.test {
+            tm.say(&format!("Now playing: {text}"));
+        }
+        let line = format!("{{\"t\":\"presence\",\"text\":{}}}\n", json_str(text));
+        self.send_line(line, false);
+    }
+
+    /// Records newly collected gem tier bits (bit 0 = Yellow, bit 1 = Red, bit 2 = Green).
+    pub fn record_gems(&mut self, mask: u8) {
+        let relevant = mask & 0x07;
+        if relevant == 0 {
+            return;
+        }
+        let prev = self.store.gems_mask;
+        self.store.gems_mask |= relevant;
+        if self.store.gems_mask != prev {
+            save_local_store(&self.store);
+        }
+        self.unlock("first_gem");
+        if (self.store.gems_mask & 0x07) == 0x07 {
+            self.unlock("gem_rainbow");
+        }
+    }
+
+    /// Records equipping a Laser-Washing Powder combat fatigue (`0..=4`).
+    pub fn record_powerup(&mut self, kind: u8) {
+        if kind >= 5 {
+            return;
+        }
+        let bit = 1u8 << kind;
+        let prev = self.store.powerups_mask;
+        self.store.powerups_mask |= bit;
+        if self.store.powerups_mask != prev {
+            save_local_store(&self.store);
+        }
+        if (self.store.powerups_mask & 0x1f) == 0x1f {
+            self.unlock("all_powerups");
+        }
+    }
+
+    /// Evaluates collectible, highway, world completion, endgame, and score milestones
+    /// from `save`. When `live` is `false` (save-load sync), sends `earlier: true`.
+    pub fn sync_save_milestones(&mut self, save: &SaveState, live: bool) {
+        let mut fire = |event: &str| {
+            if live {
+                self.unlock(event);
+            } else {
+                self.unlock_earlier(event);
+            }
+        };
+
+        let counts = save.campaign_counts();
+        let cages = counts.cages_found.max(save.total_cages().max(0) as usize);
+        if cages >= 1 {
+            fire("first_cage");
+        }
+        if cages >= 30 {
+            fire("half_cages");
+        }
+        if cages >= r3_sim::campaign::TOTAL_CAMPAIGN_CAGES as usize {
+            fire("all_cages");
+        }
+        if counts.secrets_found >= 1 {
+            fire("first_secret");
+        }
+        if counts.secrets_found >= r3_sim::campaign::TOTAL_CAMPAIGN_SECRETS {
+            fire("all_secrets");
+        }
+        if counts.matuvus_found >= 1 {
+            fire("first_matuvu");
+        }
+        if counts.matuvus_found >= r3_sim::campaign::TOTAL_CAMPAIGN_MATUVUS {
+            fire("all_matuvus");
+        }
+        if counts.tribelles_found >= 1 {
+            fire("first_tribelle");
+        }
+        if counts.tribelles_found >= r3_sim::campaign::TOTAL_CAMPAIGN_TRIBELLES {
+            fire("all_tribelles");
+        }
+
+        let has_stage = |id: &str| save.completed_levels.contains(id);
+        let sk8_count = ["sk8_00", "sk8_10", "sk8_20"]
+            .into_iter()
+            .filter(|id| has_stage(id))
+            .count();
+        if sk8_count >= 1 {
+            fire("highway_clear");
+        }
+        if sk8_count >= 3 {
+            fire("all_highways");
+        }
+
+        if has_stage("sk8_00") || has_stage("menu_00") || save.furthest_env() >= 2 {
+            fire("world_fairy_council");
+        }
+        if has_stage("wood_50") || has_stage("sk8_10") || save.furthest_env() >= 3 {
+            fire("world_clearleaf");
+        }
+        if has_stage("swamp_51") || save.furthest_env() >= 4 {
+            fire("world_bog");
+        }
+        if has_stage("moor_60") || has_stage("sk8_20") || save.furthest_env() >= 5 {
+            fire("world_livid");
+        }
+        if has_stage("knaar_60") || has_stage("knaar_70") || save.furthest_env() >= 6 {
+            fire("world_knaaren");
+        }
+        if has_stage("flash_10") || save.furthest_env() >= 7 {
+            fire("world_shortcut");
+        }
+        if has_stage("mount_4x") || save.furthest_env() >= 8 {
+            fire("world_summit");
+        }
+        if has_stage("fact_22") || save.furthest_env() >= 9 {
+            fire("world_hq");
+        }
+        if save.end_of_game || has_stage("lept_15") {
+            fire("beat_game");
+        }
+
+        if live {
+            let total_score = save.total_score();
+            if total_score > self.store.best_total_score {
+                self.store.best_total_score = total_score;
+                save_local_store(&self.store);
+                self.submit_leaderboard(1, total_score);
+            }
+            let best_world = (1u8..=9)
+                .map(|env| save.world_score(env))
+                .max()
+                .unwrap_or(0);
+            if best_world > self.store.best_world_score {
+                self.store.best_world_score = best_world;
+                save_local_store(&self.store);
+                self.submit_leaderboard(2, best_world);
+            }
+        }
+    }
+
+    /// Flushes queued messages for up to 250ms and closes the launcher channel.
+    pub fn shutdown(&mut self) {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while !self.queue.is_empty() && self.conn.is_some() && Instant::now() < deadline {
+            self.flush();
+            if !self.queue.is_empty() && self.conn.is_some() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.close_conn();
+        self.addr = None;
+        if let Some(tm) = &mut self.test {
+            tm.say("Test Mode: game closed");
+        }
+    }
+}
+
+impl Drop for Achievements {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn achievements_catalog_matches_root_achievements_json() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("achievements.json");
+        let text = std::fs::read_to_string(&manifest_path)
+            .expect("root achievements.json must exist");
+        let valid_points = [5u32, 10, 25, 50];
+        let mut ids = BTreeSet::new();
+        let mut events = BTreeSet::new();
+        for def in ACHIEVEMENTS {
+            assert!(valid_points.contains(&def.points), "invalid points on {}", def.event);
+            assert!(ids.insert(def.id), "duplicate id {}", def.id);
+            assert!(events.insert(def.event), "duplicate event {}", def.event);
+            assert!(
+                text.contains(&format!("\"event\": \"{}\"", def.event)),
+                "achievements.json missing event {}",
+                def.event
+            );
+            assert!(
+                text.contains(&format!("\"title\": \"{}\"", def.title)),
+                "achievements.json missing title {}",
+                def.title
+            );
+        }
+        assert_eq!(ids.len(), 26);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_channel_sends_hello_events_presence_lboard_and_honors_quiet() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("rh-ach-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("rl.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut lines = Vec::new();
+            let mut buf = String::new();
+            while reader.read_line(&mut buf).unwrap_or(0) > 0 {
+                let trimmed = buf.trim().to_owned();
+                if trimmed.contains("\"t\":\"hello\"") {
+                    let _ = stream.write_all(b"{\"t\":\"quiet\"}\n");
+                    let _ = stream.write_all(b"{\"t\":\"list\",\"achievements\":[]}\n");
+                    let _ = stream.flush();
+                }
+                lines.push(trimmed);
+                buf.clear();
+            }
+            lines
+        });
+
+        let mut ach = Achievements::with_session(Some(sock.to_string_lossy().into_owned()), false);
+        for _ in 0..20 {
+            ach.tick();
+            if ach.quiet_toasts() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ach.quiet_toasts(), "launcher quiet message must silence local toasts");
+        ach.record_gems(0b111);
+        ach.unlock("skip_cutscene");
+        ach.submit_leaderboard(1, 42_000);
+        ach.set_presence("Clearleaf Forest — Hoodlum Outpost (12/60 Cages)");
+        ach.on_casual("cheats");
+        ach.shutdown();
+
+        let got = server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(got.iter().any(|l| l.contains("\"t\":\"hello\"") && l.contains("\"sdk\":1")));
+        assert!(got.iter().any(|l| l.contains("\"t\":\"list_ok\"")));
+        assert!(got.iter().any(|l| l.contains("\"t\":\"event\"") && l.contains("\"name\":\"first_gem\"")));
+        assert!(got.iter().any(|l| l.contains("\"t\":\"event\"") && l.contains("\"name\":\"gem_rainbow\"")));
+        assert!(got.iter().any(|l| l.contains("\"t\":\"event\"") && l.contains("\"name\":\"skip_cutscene\"")));
+        assert!(got.iter().any(|l| l.contains("\"t\":\"lboard\"") && l.contains("\"value\":42000")));
+        assert!(got.iter().any(|l| l.contains("\"t\":\"presence\"") && l.contains("Clearleaf Forest")));
+        assert!(got.iter().any(|l| l.contains("\"t\":\"casual\"") && l.contains("\"reason\":\"cheats\"")));
+        assert!(ach.active_toasts().is_empty(), "quiet mode must not enqueue local toasts");
+    }
+}

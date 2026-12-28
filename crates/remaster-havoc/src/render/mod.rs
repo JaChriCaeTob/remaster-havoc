@@ -439,6 +439,8 @@ pub struct Renderer {
     order_under: Vec<usize>,
     order_rest: Vec<usize>,
     flames_buf: Vec<flame::FlameInstance>,
+    godray_beams_buf: Vec<flame::GodrayBeamInstance>,
+    lens_flares_buf: Vec<flame::LensFlareInstance>,
     heat_buf: Vec<[f32; 4]>,
     /// Temporally smoothed sun direction/strength so crossing sector boundaries
     /// glides world/character/RT shadows smoothly instead of snapping in 1 frame.
@@ -604,6 +606,8 @@ impl Renderer {
             order_under: Vec::with_capacity(64),
             order_rest: Vec::with_capacity(128),
             flames_buf: Vec::with_capacity(64),
+            godray_beams_buf: Vec::with_capacity(32),
+            lens_flares_buf: Vec::with_capacity(32),
             heat_buf: Vec::with_capacity(post::MAX_HEAT_EMITTERS),
             smoothed_sun: None,
             last_sun_scene: 0,
@@ -997,12 +1001,15 @@ impl Renderer {
             }
         }
 
-        // Interactive snow / sand / mud deformation heightfield (zero GPU & VRAM cost in other levels)
+        // Interactive snow / sand / mud deformation heightfield, non-permanent cobweb tears,
+        // and bouncy spider-web trampoline radial waves
+        let (web_tear_pos, web_tear_dir) = scene.web_tear_uniforms();
+        let (web_wave_pos, web_wave_amp) = scene.web_wave_uniforms();
         if scene.has_deform() {
             let (center, stamps) = scene.deform_stamps(eye);
-            self.deform.step(device, queue, encoder, center, scene.last_dt(), &stamps);
+            self.deform.step(device, queue, encoder, center, scene.last_dt(), &stamps, web_tear_pos, web_tear_dir, web_wave_pos, web_wave_amp);
         } else {
-            self.deform.set_inactive(queue);
+            self.deform.set_inactive(queue, web_tear_pos, web_tear_dir, web_wave_pos, web_wave_amp);
         }
         let shadow_receive_idx = self.deform.current_index();
         ts!(1);
@@ -1365,6 +1372,8 @@ impl Renderer {
         // flames with chromatic dispersion; then depth-aware composite into `targets.color`
         // in `level blended` skips double-adding flames occluded behind crystals/bubbles.
         scene.visible_flames_into(eye, vis_opt, Some(&main_frustum), &mut self.flames_buf);
+        scene.visible_godray_beams_into(eye, vis_opt, Some(&main_frustum), &mut self.godray_beams_buf);
+        scene.visible_lens_flares_into(eye, vis_opt, Some(&main_frustum), &mut self.lens_flares_buf);
         let has_flames = if let Some((half_depth, half_depth_gen)) = self.ao.half_depth_view() {
             self.flame.render_half(
                 device,
@@ -1380,6 +1389,8 @@ impl Renderer {
                 samples,
                 scene.scene_id(),
                 &self.flames_buf,
+                &self.godray_beams_buf,
+                &self.lens_flares_buf,
             )
         } else {
             false

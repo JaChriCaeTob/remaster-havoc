@@ -5,11 +5,12 @@ Remaster Havoc ships as a native remaster engine that installs cleanly **over an
 ## Contents
 
 - `install.sh` (repo root) — Universal installer entrypoint that auto-detects Linux, macOS, or Windows shells and runs the matching platform script (automatically compiling from source if no prebuilt binary is present).
-- `packaging/package-release.sh` — Builds the optimized release binary, stages a clean bundle in `dist/`, runs an automated ship-safety audit (confirming zero proprietary Rayman 3 files exist), and creates a `.tar.gz` archive on both Linux and macOS.
+- `packaging/package-release.sh` — Builds the optimized release binary, stages a clean bundle in `dist/` (including `recomplauncher.json` beside the executable for RecompLauncher support), runs an automated ship-safety audit (confirming zero proprietary Rayman 3 files exist), and creates a `.tar.gz` archive on both Linux and macOS.
+- `packaging/package-appimage.sh` — Builds a portable Type-2 SquashFS Linux `.AppImage` with `recomplauncher.json` at the AppDir root and an `AppRun` entrypoint that runs unpacked cleanly inside RecompLauncher without FUSE.
 - `packaging/linux/install.sh` & `uninstall.sh` — Interactive and scriptable Linux installer/uninstaller supporting Steam/Proton, Lutris, Heroic (native & Flatpak), Bottles (native & Flatpak), Wine, and custom directories.
 - `packaging/macos/install.sh` & `uninstall.sh` — Interactive and scriptable macOS installer/uninstaller supporting CrossOver, Whisky, Heroic, Wine, `/Applications`, and custom directories, creating `~/Applications/Remaster Havoc.app` and `~/.local/bin/remaster-havoc`.
 - `packaging/windows/install.ps1` & `uninstall.ps1` — Standalone Windows PowerShell installer/uninstaller supporting both portable `.zip` releases and source checkouts (via `-Build`).
-- `packaging/windows/remaster-havoc.iss` — Inno Setup 6 installer script for creating `RemasterHavoc-Setup-1.8.0.exe` (auto-detects GOG, Ubisoft Connect, Steam, and Retail installs, validates `Gamedatabin\fix.lvl` and core `.cnt` archives, and cleanly restores backups on uninstall).
+- `packaging/windows/remaster-havoc.iss` — Inno Setup 6 installer script for creating `RemasterHavoc-Setup-1.9.0.exe` (auto-detects GOG, Ubisoft Connect, Steam, and Retail installs, validates `Gamedatabin\fix.lvl` and core `.cnt` archives, and cleanly restores backups on uninstall).
 
 ---
 
@@ -37,7 +38,7 @@ Outputs are written to `dist/`:
 
 ---
 
-## Building the Windows Installer (`RemasterHavoc-Setup-1.8.0.exe`)
+## Building the Windows Installer (`RemasterHavoc-Setup-1.9.0.exe`)
 
 1. Build the Windows release binary on Windows (or via an `x86_64-pc-windows-msvc` / `gnu` toolchain):
    ```powershell
@@ -45,6 +46,7 @@ Outputs are written to `dist/`:
    ```
 2. Stage the Windows payload in `dist\windows-stage\` containing:
    - `remaster-havoc.exe` (from `target\release\remaster-havoc.exe`)
+   - `recomplauncher.json` (RecompLauncher manifest — included automatically in every release archive)
    - `README.txt` (copy of `README.md`)
    - `THIRD_PARTY_LICENSES.txt`
    - `install.ps1` and `uninstall.ps1` (from `packaging\windows\`)
@@ -53,13 +55,13 @@ Outputs are written to `dist/`:
    ```powershell
    iscc packaging\windows\remaster-havoc.iss
    ```
-   The resulting `dist\RemasterHavoc-Setup-1.8.0.exe` auto-detects existing Rayman 3 installations, refuses to install into any folder missing `Gamedatabin\fix.lvl` and core archives, and installs non-destructively alongside the original game.
+   The resulting `dist\RemasterHavoc-Setup-1.9.0.exe` auto-detects existing Rayman 3 installations, refuses to install into any folder missing `Gamedatabin\fix.lvl` and core archives, and installs non-destructively alongside the original game.
 
 ---
 
 ## Automated GitHub Releases
 
-Pushing a version tag (`git tag v1.8.0 && git push origin v1.8.0`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds and publishes verified archives for:
-- Linux (`x86_64`)
+Pushing a version tag (`git tag v1.9.0 && git push origin v1.9.0`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds and publishes verified archives for:
+- Linux (`x86_64` — portable `.AppImage` + `.tar.gz`)
 - macOS (`arm64` Apple Silicon & `x86_64` Intel)
-- Windows (`x86_64`)
+- Windows (`x86_64` — portable `.zip` + Inno Setup `.exe`)

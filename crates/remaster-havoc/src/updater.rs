@@ -234,8 +234,9 @@ impl Updater {
     }
 
     /// Starts a non-blocking background version check against GitHub.
+    /// Disabled automatically when managed by RecompLauncher (`RECOMPLAUNCHER=1`).
     pub fn start_check(&mut self, manual: bool) {
-        if self.is_busy() {
+        if crate::launcher::is_managed() || self.is_busy() {
             return;
         }
         self.manual_request = manual;
@@ -260,8 +261,9 @@ impl Updater {
     }
 
     /// Starts downloading, extracting, and atomically installing `info`.
+    /// Disabled automatically when managed by RecompLauncher (`RECOMPLAUNCHER=1`).
     pub fn start_update(&mut self, info: UpdateInfo) {
-        if self.is_busy() {
+        if crate::launcher::is_managed() || self.is_busy() {
             return;
         }
         let Some(asset) = info.asset.clone() else {
@@ -308,6 +310,9 @@ impl Updater {
 
     /// Polls background worker events. Returns `true` while active work needs redraws.
     pub fn poll(&mut self, auto_update: bool) -> bool {
+        if crate::launcher::is_managed() {
+            return false;
+        }
         let mut trigger_auto: Option<UpdateInfo> = None;
         let mut disconnect = false;
 
@@ -416,7 +421,11 @@ impl Updater {
 
 /// Removes leftover `.old` backup binaries or partial download files next to the
 /// running executable after a previous automatic update.
+/// No-op when managed by RecompLauncher (`RECOMPLAUNCHER=1`).
 pub fn cleanup_previous_binary() {
+    if crate::launcher::is_managed() {
+        return;
+    }
     let Ok(exe) = resolved_current_exe() else { return };
     for candidate in backup_cleanup_paths(&exe) {
         if candidate.is_file() {
@@ -427,6 +436,9 @@ pub fn cleanup_previous_binary() {
 
 /// Relaunches the newly installed binary preserving user CLI flags (e.g. `--game-dir`).
 pub fn relaunch_updated(exe_path: &Path) -> Result<(), String> {
+    if crate::launcher::is_managed() {
+        return Err("RecompLauncher manages updates for Remaster Havoc.".to_owned());
+    }
     let args = forwarded_relaunch_args(std::env::args_os().skip(1));
     let mut cmd = Command::new(exe_path);
     cmd.args(&args);

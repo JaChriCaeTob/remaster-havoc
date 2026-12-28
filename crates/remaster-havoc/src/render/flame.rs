@@ -43,11 +43,61 @@ pub struct FlameInstance {
     pub node: Option<NodeId>,
 }
 
+/// One oriented 3D volumetric ray-marched godray shaft extracted from flat 2D
+/// window/skylight/forest light-beam cards (`raz_light_adnzw`, `mar_lucarn_light`,
+/// `ptz_lucarn_light*`, `wood_ray*`, etc.).
+#[derive(Debug, Clone, Copy)]
+pub struct GodrayBeamInstance {
+    pub center: Vec3,
+    pub axis_u: Vec3,
+    pub axis_v: Vec3,
+    /// Points FROM bright window/skylight origin (`-1`) DOWN toward floor/room (`+1`).
+    pub axis_w: Vec3,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub taper: f32,
+    pub striation: f32,
+    pub dust: f32,
+    pub seed: f32,
+    pub sector: Option<NodeId>,
+    pub node: Option<NodeId>,
+}
+
+/// One subtle, light-source-colored, depth-occluded optical lens flare replacing
+/// legacy flat glare/halo billboards (`wood_eclat`, `sfx/lens_ad`, `lep_glow`,
+/// `eclat*_spritegen`), snapped cleanly onto the true light source.
+#[derive(Debug, Clone, Copy)]
+pub struct LensFlareInstance {
+    pub position: Vec3,
+    pub color: [f32; 3],
+    pub radius: f32,
+    pub intensity: f32,
+    pub sector: Option<NodeId>,
+    pub node: Option<NodeId>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuFlareInstance {
+    pos_radius: [f32; 4],
+    color_intensity: [f32; 4],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuFlameInstance {
     center_radius: [f32; 4],
     height_seed_palette: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuBeamInstance {
+    center_seed: [f32; 4],
+    axis_u: [f32; 4],
+    axis_v: [f32; 4],
+    axis_w: [f32; 4],
+    color_dust: [f32; 4],
 }
 
 #[repr(C)]
@@ -106,6 +156,8 @@ struct FlameTarget {
 
 pub struct FlamePass {
     half_pipeline: wgpu::RenderPipeline,
+    beam_half_pipeline: wgpu::RenderPipeline,
+    flare_half_pipeline: wgpu::RenderPipeline,
     smoke_half_pipeline: wgpu::RenderPipeline,
     comp_bg_plain_pipeline: wgpu::RenderPipeline,
     comp_bg_depth_pipeline: wgpu::RenderPipeline,
@@ -127,10 +179,18 @@ pub struct FlamePass {
     instance_buffer: Option<wgpu::Buffer>,
     instance_capacity: usize,
     staging: Vec<GpuFlameInstance>,
+    beam_instance_buffer: Option<wgpu::Buffer>,
+    beam_instance_capacity: usize,
+    beam_staging: Vec<GpuBeamInstance>,
+    flare_instance_buffer: Option<wgpu::Buffer>,
+    flare_instance_capacity: usize,
+    flare_staging: Vec<GpuFlareInstance>,
     smoke_instance_buffer: Option<wgpu::Buffer>,
     smoke_instance_capacity: usize,
     smoke_staging: Vec<GpuFlameInstance>,
     has_flames: bool,
+    has_beams: bool,
+    has_flares: bool,
     has_smoke: bool,
     last_scene_id: u64,
     target: Option<FlameTarget>,
@@ -152,7 +212,7 @@ impl FlamePass {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -236,6 +296,8 @@ impl FlamePass {
         });
         let cube_attrs = wgpu::vertex_attr_array![0 => Float32x3];
         let inst_attrs = wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4];
+        let beam_attrs = wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4];
+        let flare_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
         let half_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("flame volumetric half"),
             layout: Some(&half_layout),
@@ -279,6 +341,103 @@ impl FlamePass {
                             operation: wgpu::BlendOperation::Add,
                         },
                         // Store nearest flame front reverse-Z depth across overlapping boxes.
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Max,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let beam_half_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("godray beam volumetric half"),
+            layout: Some(&half_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_beam"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<[f32; 3]>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &cube_attrs,
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<GpuBeamInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &beam_attrs,
+                    }),
+                ],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Front),
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_beam"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: FLAME_HALF_FORMAT,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Max,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let flare_half_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lens flare half"),
+            layout: Some(&half_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_flare"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GpuFlareInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &flare_attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_flare"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: FLAME_HALF_FORMAT,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
                         alpha: wgpu::BlendComponent {
                             src_factor: wgpu::BlendFactor::One,
                             dst_factor: wgpu::BlendFactor::One,
@@ -458,6 +617,8 @@ impl FlamePass {
         });
         Self {
             half_pipeline,
+            beam_half_pipeline,
+            flare_half_pipeline,
             smoke_half_pipeline,
             comp_bg_plain_pipeline,
             comp_bg_depth_pipeline,
@@ -479,10 +640,18 @@ impl FlamePass {
             instance_buffer: None,
             instance_capacity: 0,
             staging: Vec::with_capacity(64),
+            beam_instance_buffer: None,
+            beam_instance_capacity: 0,
+            beam_staging: Vec::with_capacity(32),
+            flare_instance_buffer: None,
+            flare_instance_capacity: 0,
+            flare_staging: Vec::with_capacity(32),
             smoke_instance_buffer: None,
             smoke_instance_capacity: 0,
             smoke_staging: Vec::with_capacity(16),
             has_flames: false,
+            has_beams: false,
+            has_flares: false,
             has_smoke: false,
             last_scene_id: 0,
             target: None,
@@ -491,13 +660,16 @@ impl FlamePass {
 
     pub fn release_targets(&mut self) {
         self.has_flames = false;
+        self.has_beams = false;
+        self.has_flares = false;
         self.has_smoke = false;
         self.target = None;
     }
 
-    /// Uploads visible flames and raymarches ALL of them ONCE into the half-resolution
-    /// `Rgba16Float` buffer (`rgb` = radiance, `a` = nearest front reverse-Z depth).
-    /// Returns `true` when flames were rendered and need compositing.
+    /// Uploads visible flames, smoke/steam plumes, and oriented 3D volumetric godray
+    /// beams and raymarches ALL of them ONCE into the half-resolution `Rgba16Float`
+    /// buffers (`rgb` = radiance, `a` = nearest front reverse-Z depth / smoke alpha).
+    /// Returns `true` when any volumetric primitive was rendered and needs compositing.
     #[allow(clippy::too_many_arguments)]
     pub fn render_half(
         &mut self,
@@ -514,14 +686,18 @@ impl FlamePass {
         samples: u32,
         scene_id: u64,
         flames: &[FlameInstance],
+        beams: &[GodrayBeamInstance],
+        flares: &[LensFlareInstance],
     ) -> bool {
         if scene_id != self.last_scene_id {
             self.last_scene_id = scene_id;
             // Free half-res flame/smoke targets from the previous level if unused here.
             self.target = None;
         }
-        if flames.is_empty() {
+        if flames.is_empty() && beams.is_empty() && flares.is_empty() {
             self.has_flames = false;
+            self.has_beams = false;
+            self.has_flares = false;
             self.has_smoke = false;
             return false;
         }
@@ -538,6 +714,8 @@ impl FlamePass {
         queue.write_buffer(&self.scene_buffer, 0, bytemuck::bytes_of(&uniform));
 
         self.staging.clear();
+        self.beam_staging.clear();
+        self.flare_staging.clear();
         self.smoke_staging.clear();
         let mut smoke_sorted: Vec<(f32, GpuFlameInstance)> = Vec::new();
         for f in flames {
@@ -551,10 +729,27 @@ impl FlamePass {
                 self.staging.push(gpu);
             }
         }
+        for b in beams {
+            self.beam_staging.push(GpuBeamInstance {
+                center_seed: [b.center.x, b.center.y, b.center.z, b.seed],
+                axis_u: [b.axis_u.x, b.axis_u.y, b.axis_u.z, b.intensity],
+                axis_v: [b.axis_v.x, b.axis_v.y, b.axis_v.z, b.taper],
+                axis_w: [b.axis_w.x, b.axis_w.y, b.axis_w.z, b.striation],
+                color_dust: [b.color[0], b.color[1], b.color[2], b.dust],
+            });
+        }
+        for fl in flares {
+            self.flare_staging.push(GpuFlareInstance {
+                pos_radius: [fl.position.x, fl.position.y, fl.position.z, fl.radius],
+                color_intensity: [fl.color[0], fl.color[1], fl.color[2], fl.intensity],
+            });
+        }
         // Sort premultiplied-alpha volumetric smoke plumes back-to-front for clean overlap.
         smoke_sorted.sort_by(|a, b| b.0.total_cmp(&a.0));
         self.smoke_staging.extend(smoke_sorted.into_iter().map(|(_, g)| g));
         self.has_flames = !self.staging.is_empty();
+        self.has_beams = !self.beam_staging.is_empty();
+        self.has_flares = !self.flare_staging.is_empty();
         self.has_smoke = !self.smoke_staging.is_empty();
 
         if self.has_flames {
@@ -569,6 +764,32 @@ impl FlamePass {
                 self.instance_capacity = cap;
             }
             queue.write_buffer(self.instance_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&self.staging));
+        }
+        if self.has_beams {
+            if self.beam_instance_capacity < self.beam_staging.len() {
+                let cap = self.beam_staging.len().next_power_of_two().max(16);
+                self.beam_instance_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("godray beam instances"),
+                    size: (cap * std::mem::size_of::<GpuBeamInstance>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.beam_instance_capacity = cap;
+            }
+            queue.write_buffer(self.beam_instance_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&self.beam_staging));
+        }
+        if self.has_flares {
+            if self.flare_instance_capacity < self.flare_staging.len() {
+                let cap = self.flare_staging.len().next_power_of_two().max(16);
+                self.flare_instance_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("lens flare instances"),
+                    size: (cap * std::mem::size_of::<GpuFlareInstance>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.flare_instance_capacity = cap;
+            }
+            queue.write_buffer(self.flare_instance_buffer.as_ref().unwrap(), 0, bytemuck::cast_slice(&self.flare_staging));
         }
         if self.has_smoke {
             if self.smoke_instance_capacity < self.smoke_staging.len() {
@@ -622,7 +843,8 @@ impl FlamePass {
                 .create_view(&Default::default())
         };
         let target = self.target.as_mut().unwrap();
-        if self.has_flames && target.flame.is_none() {
+        let has_additive = self.has_flames || self.has_beams || self.has_flares;
+        if has_additive && target.flame.is_none() {
             let half_view = make_half("flame half");
             let comp_plain_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("flame comp plain"),
@@ -657,11 +879,10 @@ impl FlamePass {
         }
 
         let target = self.target.as_ref().unwrap();
-        if self.has_flames {
+        if has_additive {
             let (half_view, _, _) = target.flame.as_ref().unwrap();
-            let instances = self.instance_buffer.as_ref().unwrap();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("flame volumetric half"),
+                label: Some("flame & godray volumetric half"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: half_view,
                     depth_slice: None,
@@ -673,12 +894,27 @@ impl FlamePass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.half_pipeline);
             pass.set_bind_group(0, camera_group, &[]);
             pass.set_bind_group(1, &target.scene_bg, &[]);
             pass.set_vertex_buffer(0, self.cube_buffer.slice(..));
-            pass.set_vertex_buffer(1, instances.slice(..));
-            pass.draw(0..36, 0..self.staging.len() as u32);
+            if self.has_flames {
+                let instances = self.instance_buffer.as_ref().unwrap();
+                pass.set_pipeline(&self.half_pipeline);
+                pass.set_vertex_buffer(1, instances.slice(..));
+                pass.draw(0..36, 0..self.staging.len() as u32);
+            }
+            if self.has_beams {
+                let instances = self.beam_instance_buffer.as_ref().unwrap();
+                pass.set_pipeline(&self.beam_half_pipeline);
+                pass.set_vertex_buffer(1, instances.slice(..));
+                pass.draw(0..36, 0..self.beam_staging.len() as u32);
+            }
+            if self.has_flares {
+                let instances = self.flare_instance_buffer.as_ref().unwrap();
+                pass.set_pipeline(&self.flare_half_pipeline);
+                pass.set_vertex_buffer(0, instances.slice(..));
+                pass.draw(0..12, 0..self.flare_staging.len() as u32);
+            }
         }
         if self.has_smoke {
             let (smoke_half_view, _) = target.smoke.as_ref().unwrap();
@@ -703,10 +939,10 @@ impl FlamePass {
             pass.set_vertex_buffer(1, instances.slice(..));
             pass.draw(0..36, 0..self.smoke_staging.len() as u32);
         }
-        self.has_flames || self.has_smoke
+        has_additive || self.has_smoke
     }
 
-    /// Cheaply composites the pre-rendered half-res smoke & flame buffers into
+    /// Cheaply composites the pre-rendered half-res smoke & flame/godray buffers into
     /// a 1× single-sample HDR backdrop (`targets.opaque_resolved` for crystal/glass refraction).
     pub fn composite_bg<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, depth_clip: bool, samples: u32) {
         let Some(t) = self.target.as_ref() else { return };
@@ -717,7 +953,7 @@ impl FlamePass {
                 pass.draw(0..3, 0..1);
             }
         }
-        if self.has_flames {
+        if self.has_flames || self.has_beams || self.has_flares {
             if let Some((_, comp_plain_bg, comp_depth_bg)) = t.flame.as_ref() {
                 if depth_clip {
                     pass.set_pipeline(if samples == 1 { &self.comp_bg_depth_pipeline_1x } else { &self.comp_bg_depth_pipeline });
@@ -731,7 +967,7 @@ impl FlamePass {
         }
     }
 
-    /// Cheaply composites the pre-rendered half-res smoke & flame buffers into
+    /// Cheaply composites the pre-rendered half-res smoke & flame/godray buffers into
     /// the `level blended` color target (`samples == 1` or `SAMPLES`, depth-clipped
     /// against crystal front depth when `depth_clip == true`).
     pub fn composite_scene<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, depth_clip: bool, samples: u32) {
@@ -743,7 +979,7 @@ impl FlamePass {
                 pass.draw(0..3, 0..1);
             }
         }
-        if self.has_flames {
+        if self.has_flames || self.has_beams || self.has_flares {
             if let Some((_, comp_plain_bg, comp_depth_bg)) = t.flame.as_ref() {
                 if depth_clip {
                     pass.set_pipeline(if samples == 1 { &self.comp_1x_depth_pipeline } else { &self.comp_msaa_depth_pipeline });
@@ -766,9 +1002,55 @@ impl FlamePass {
             None => 0,
         };
         let bufs = self.instance_buffer.as_ref().map_or(0, |b| b.size())
+            + self.beam_instance_buffer.as_ref().map_or(0, |b| b.size())
+            + self.flare_instance_buffer.as_ref().map_or(0, |b| b.size())
             + self.smoke_instance_buffer.as_ref().map_or(0, |b| b.size());
         tgt + bufs
     }
+}
+
+/// Identifies legacy flat shimmering glare/halo cards (`wood_eclat`, `sfx/lens_ad`,
+/// `lep_glow`, `eclat*_spritegen`) that should be replaced by subtle, light-source-colored,
+/// depth-occluded optical lens flares snapped directly onto their real light source.
+pub fn is_lens_flare_card_texture(tex_path: &str) -> bool {
+    tex_path.contains("wood_eclat")
+        || tex_path.eq_ignore_ascii_case("sfx/lens_ad.gf")
+        || tex_path.contains("lep_glow")
+        || tex_path.contains("eclat2_spritegen")
+        || tex_path.contains("eclat3_spritegen")
+}
+
+/// Identifies flat 2D window/skylight/forest/tower/factory light-beam cards
+/// across all levels that should be upgraded to true 3D volumetric ray-marched
+/// godray shafts in Modern mode.
+pub fn is_godray_beam_texture(tex_path: &str) -> bool {
+    tex_path.contains("raz_light_adnzw")
+        || tex_path.contains("mar_lucarn_light")
+        || tex_path.contains("mar_cocon_light2")
+        || tex_path.contains("mar_cocon_light02")
+        || tex_path.contains("mar_lightwoogla")
+        || tex_path.contains("ptz_lucarn_light")
+        || tex_path.contains("ptz_light2_ad")
+        || tex_path.contains("ptz_light3_ad")
+        || tex_path.contains("con_doorlight")
+        || tex_path.contains("wood_ray")
+        || tex_path.contains("wood_light_boss_01")
+        || tex_path.contains("wood_light_boss_02")
+        || tex_path.contains("mo_light1_adnzw")
+        || tex_path.contains("lum_raylight")
+        || tex_path.contains("kna_light")
+        || tex_path.ends_with("/lan_light.gf")
+        || tex_path.ends_with("/lan_light00.gf")
+        || tex_path.ends_with("/lan_light01.gf")
+        || tex_path.contains("tow_beam")
+        || tex_path.contains("tow_light2")
+        || tex_path.contains("tow_lighting")
+        || tex_path.contains("fac_beam")
+        || tex_path.contains("factory/beam2")
+        || tex_path.contains("factory/beam3")
+        || tex_path.contains("sk8_light")
+        || tex_path.contains("ball_light_ad")
+        || tex_path.contains("astro_light1")
 }
 
 /// Identifies torch/brazier flame textures and returns their volumetric color

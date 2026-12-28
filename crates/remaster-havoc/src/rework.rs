@@ -48,6 +48,11 @@ impl Rework {
     /// data directory (`~/.local/share/remaster-havoc/rework` on Linux,
     /// `%APPDATA%\remaster-havoc\rework` on Windows).
     pub fn default_root() -> PathBuf {
+        // Explicit `--data-dir` / `RECOMPLAUNCHER_DATA` always wins over a
+        // portable `rework/` folder beside the executable.
+        if let Some(dir) = crate::launcher::rework_dir() {
+            return dir;
+        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
                 let local = parent.join("rework");
@@ -188,12 +193,14 @@ fn load_png_cached(rework_root: &Path, path: &Path) -> Result<Image, String> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
 
-    // Only cache larger textures (>= 64 KB PNG, e.g. 512px–2048px HD reworks)
+    // Only cache larger textures (>= 64 KB PNG, e.g. 512px–2048px HD reworks).
+    // Under `--data-dir` / `RECOMPLAUNCHER_DATA`, keep caches inside `{data}/cache/textures/`
+    // so cloud saves and mod folders stay clean and Clear Cache wipes them.
     let cache_path = (src_len >= 65_536).then(|| {
-        rework_root
-            .join(".cache")
-            .join("textures")
-            .join(format!("{:016x}.r3tex", cache_key_for(path)))
+        let base = crate::launcher::cache_dir()
+            .map(|c| c.join("textures"))
+            .unwrap_or_else(|| rework_root.join(".cache").join("textures"));
+        base.join(format!("{:016x}.r3tex", cache_key_for(path)))
     });
 
     if let Some(cp) = &cache_path {

@@ -131,6 +131,16 @@ impl World {
                     m.kind = kind;
                     if kind == 0 {
                         self.actors[me].last_collider_from_player = caller_is_player;
+                        if caller_is_player
+                            && self.actors[me]
+                                .model
+                                .as_deref()
+                                .is_some_and(|md| md.eq_ignore_ascii_case("MAT_Gen_Switch_Mural"))
+                        {
+                            // Mural switches (`menu_20`, etc.) sleep with `NO_AI` in `rule[1]`
+                            // until struck by a Shock Rocket; wake them when hit!
+                            self.actors[me].custom_bits &= !crate::world::custom_bits::NO_AI;
+                        }
                     }
                 }
             }

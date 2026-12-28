@@ -1644,6 +1644,310 @@ pub fn water_splashes(
     }
 }
 
+/// Emits a true 3D repeatable interlocking forged-metal LockJaw chain mesh for
+/// flying fist chains (`kind == 10999`) and grapple-swing chains (`kind == 10020`).
+///
+/// Every chain link is a beveled 3D oval-stadium torus tiled at constant physical
+/// pitch (`LINK_PITCH = 0.27u`) with alternating `0° / 90°` interlocking roll along
+/// a parallel-transported curve frame. Links are anchored to the fist/grapple end
+/// (`s = total_len`) and cleanly cut/clipped right at Rayman's gauntlet cuff (`s = 0`),
+/// so links NEVER stretch, squash, or pop as the chain extends and retracts.
+pub fn lockjaw_chains(
+    beams: &[BeamEffect],
+    elapsed: f32,
+    chain_material: usize,
+    vertices: &mut Vec<Vertex>,
+    draws: &mut Vec<PosedDraw>,
+) {
+    // 1. Collect continuous chain polylines:
+    //    - Each `10999` flying fist beam forms one curved whip/catenary polyline.
+    //    - Consecutive `10020` grapple-swing segments whose endpoints meet within
+    //      `0.45u` are stitched into one continuous polyline so links interlock seamlessly!
+    let mut polylines: Vec<(Vec<Vec3>, f32)> = Vec::new();
+    let mut swing_segs: Vec<(Vec3, Vec3, f32)> = Vec::new();
+
+    for b in beams {
+        let delta = b.end - b.start;
+        let dist = delta.length();
+        if dist < 0.08 {
+            continue;
+        }
+        if b.kind == 10999 {
+            let dir = delta / dist;
+            let up_ref = if dir.z.abs() > 0.92 { Vec3::X } else { Vec3::Z };
+            let perp_a = up_ref.cross(dir).normalize_or(Vec3::X);
+            let steps = (dist / 0.35).ceil().clamp(6.0, 48.0) as usize;
+            let hand_phase = if b.width < 0.0 { -1.2 } else { 1.2 };
+            let sag_amp = 0.20 * (dist / 10.0).clamp(0.12, 1.2);
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let frac = i as f32 / steps as f32;
+                let mut p = b.start.lerp(b.end, frac);
+                if i > 0 && i < steps {
+                    let env = (frac * std::f32::consts::PI).sin();
+                    let whip = (elapsed * 15.0 - frac * 8.0 + hand_phase).sin() * 0.11 * env;
+                    p += perp_a * whip - Vec3::Z * (sag_amp * env);
+                }
+                pts.push(p);
+            }
+            polylines.push((pts, b.width.abs().clamp(0.18, 0.34)));
+        } else if b.kind == 10020 {
+            swing_segs.push((b.start, b.end, b.width.abs().clamp(0.18, 0.34)));
+        }
+    }
+
+    // Stitch `10020` swing segments into continuous chains
+    if !swing_segs.is_empty() {
+        let mut cur_pts: Vec<Vec3> = Vec::new();
+        let mut cur_w = 0.24f32;
+        for (s, e, w) in swing_segs {
+            if let Some(&last) = cur_pts.last() {
+                if last.distance_squared(s) <= 0.45 * 0.45 {
+                    cur_pts.push(e);
+                    continue;
+                }
+                if cur_pts.len() >= 2 {
+                    polylines.push((std::mem::take(&mut cur_pts), cur_w));
+                }
+            }
+            cur_pts.clear();
+            cur_pts.push(s);
+            cur_pts.push(e);
+            cur_w = w;
+        }
+        if cur_pts.len() >= 2 {
+            polylines.push((cur_pts, cur_w));
+        }
+    }
+
+    if polylines.is_empty() {
+        return;
+    }
+
+    // Stadium-torus 3D chain link geometry constants (scaled mildly by beam width).
+    const LINK_PITCH: f32 = 0.27;
+    const HALF_STRAIGHT: f32 = 0.088;
+    const BEND_R: f32 = 0.068;
+    const WIRE_R: f32 = 0.036;
+    const LOOP_SEGS: usize = 16;
+    const TUBE_SIDES: usize = 6;
+
+    // Precompute canonical stadium loop centerline points `(s_local, radial_local)` and tangents
+    // in local link space (`x` = along chain axis, `y` = in link plane, `z` = normal to link plane).
+    let perimeter = 4.0 * HALF_STRAIGHT + std::f32::consts::TAU * BEND_R;
+    let mut loop_pts: [(f32, f32, f32, f32); LOOP_SEGS] = [(0.0, 0.0, 1.0, 0.0); LOOP_SEGS];
+    for i in 0..LOOP_SEGS {
+        let d = (i as f32 / LOOP_SEGS as f32) * perimeter;
+        let arc_half = std::f32::consts::PI * BEND_R;
+        let s0 = 2.0 * HALF_STRAIGHT;
+        let s1 = s0 + arc_half;
+        let s2 = s1 + 2.0 * HALF_STRAIGHT;
+        let (x, y, nx, ny) = if d < s0 {
+            let t = d / s0;
+            (-HALF_STRAIGHT + t * 2.0 * HALF_STRAIGHT, BEND_R, 0.0, 1.0)
+        } else if d < s1 {
+            let a = std::f32::consts::FRAC_PI_2 - ((d - s0) / arc_half) * std::f32::consts::PI;
+            let (sa, ca) = a.sin_cos();
+            (HALF_STRAIGHT + ca * BEND_R, sa * BEND_R, ca, sa)
+        } else if d < s2 {
+            let t = (d - s1) / (2.0 * HALF_STRAIGHT);
+            (HALF_STRAIGHT - t * 2.0 * HALF_STRAIGHT, -BEND_R, 0.0, -1.0)
+        } else {
+            let a = -std::f32::consts::FRAC_PI_2 - ((d - s2) / arc_half) * std::f32::consts::PI;
+            let (sa, ca) = a.sin_cos();
+            (-HALF_STRAIGHT + ca * BEND_R, sa * BEND_R, ca, sa)
+        };
+        loop_pts[i] = (x, y, nx, ny);
+    }
+
+    let start_vert = vertices.len() as u32;
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut sum = Vec3::ZERO;
+    let mut count = 0u32;
+
+    for (pts, width_ref) in polylines {
+        if pts.len() < 2 {
+            continue;
+        }
+        // Build cumulative arc-length table & parallel-transported frame along the polyline.
+        let mut cum = Vec::with_capacity(pts.len());
+        cum.push(0.0f32);
+        for i in 1..pts.len() {
+            let seg = pts[i].distance(pts[i - 1]);
+            cum.push(cum[i - 1] + seg);
+        }
+        let total_len = *cum.last().unwrap_or(&0.0);
+        if total_len < 0.08 {
+            continue;
+        }
+
+        let mut tangents = Vec::with_capacity(pts.len());
+        for i in 0..pts.len() {
+            let t = if i == 0 {
+                (pts[1] - pts[0]).normalize_or(Vec3::Y)
+            } else if i + 1 == pts.len() {
+                (pts[i] - pts[i - 1]).normalize_or(Vec3::Y)
+            } else {
+                (pts[i + 1] - pts[i - 1]).normalize_or(Vec3::Y)
+            };
+            tangents.push(t);
+        }
+        let mut frames_u = Vec::with_capacity(pts.len());
+        let mut frames_v = Vec::with_capacity(pts.len());
+        let up0 = if tangents[0].z.abs() > 0.92 { Vec3::X } else { Vec3::Z };
+        let mut u = up0.cross(tangents[0]).normalize_or(Vec3::X);
+        let mut v = tangents[0].cross(u).normalize_or(Vec3::Y);
+        frames_u.push(u);
+        frames_v.push(v);
+        for i in 1..pts.len() {
+            let t = tangents[i];
+            u = (u - t * u.dot(t)).normalize_or_zero();
+            if u.length_squared() < 0.25 {
+                let ref_up = if t.z.abs() > 0.92 { Vec3::X } else { Vec3::Z };
+                u = ref_up.cross(t).normalize_or(Vec3::X);
+            }
+            v = t.cross(u).normalize_or(Vec3::Y);
+            frames_u.push(u);
+            frames_v.push(v);
+        }
+
+        let sample_curve = |s_raw: f32| -> (Vec3, Vec3, Vec3, Vec3) {
+            let s = s_raw.clamp(0.0, total_len);
+            let idx = match cum.binary_search_by(|a| a.total_cmp(&s)) {
+                Ok(i) => i.min(pts.len() - 2),
+                Err(i) => i.saturating_sub(1).min(pts.len() - 2),
+            };
+            let s0 = cum[idx];
+            let s1 = cum[idx + 1];
+            let frac = if (s1 - s0) > 1e-5 { ((s - s0) / (s1 - s0)).clamp(0.0, 1.0) } else { 0.0 };
+            let p = pts[idx].lerp(pts[idx + 1], frac);
+            let t = tangents[idx].lerp(tangents[idx + 1], frac).normalize_or(tangents[idx]);
+            let uu = frames_u[idx].lerp(frames_u[idx + 1], frac);
+            let u_orth = (uu - t * uu.dot(t)).normalize_or(frames_u[idx]);
+            let v_orth = t.cross(u_orth).normalize_or(frames_v[idx]);
+            (p, t, u_orth, v_orth)
+        };
+
+        let link_scale = (width_ref / 0.24).clamp(0.85, 1.35);
+        let pitch = LINK_PITCH * link_scale;
+        let max_links = ((total_len / pitch).ceil() as usize).clamp(1, 96);
+
+        // Anchor link 0 at the fist/hook end (`total_len`) stepping backward to Rayman's
+        // gauntlet (`s = 0`), cleanly cutting/trimming the final link at `s = 0.0`!
+        for link_idx in 0..max_links {
+            let s_center = total_len - (link_idx as f32 + 0.5) * pitch;
+            if s_center + (HALF_STRAIGHT + BEND_R + WIRE_R) * link_scale <= 0.0 {
+                break;
+            }
+            let flip_90 = (link_idx & 1) == 1;
+            let (center_p, t_dir, u_base, v_base) = sample_curve(s_center.max(0.0));
+            let (plane_u, plane_n) = if flip_90 { (v_base, -u_base) } else { (u_base, v_base) };
+
+            let mut rings: [[(Vec3, Vec3, [f32; 4]); TUBE_SIDES]; LOOP_SEGS] =
+                [[(Vec3::ZERO, Vec3::Z, [1.0; 4]); TUBE_SIDES]; LOOP_SEGS];
+
+            for i in 0..LOOP_SEGS {
+                let (lx_raw, ly_raw, lnx, lny) = loop_pts[i];
+                let lx = lx_raw * link_scale;
+                let ly = ly_raw * link_scale;
+                let s_vert = s_center + lx;
+                // Clean cut at the gauntlet cuff (`s = 0`) and fist socket (`s = total_len`):
+                // vertices past the cut plane clamp flush onto the cuff plane with zero stretching!
+                let (p_curve, t_v, u_v, v_v) = if s_vert <= 0.0 {
+                    sample_curve(0.0)
+                } else if s_vert >= total_len {
+                    sample_curve(total_len)
+                } else {
+                    (center_p + t_dir * lx, t_dir, u_base, v_base)
+                };
+                let (pu, pn) = if s_vert <= 0.0 || s_vert >= total_len {
+                    if flip_90 { (v_v, -u_v) } else { (u_v, v_v) }
+                } else {
+                    (plane_u, plane_n)
+                };
+                let cut_scale = if s_vert < 0.0 {
+                    // Gently taper cleanly into the gauntlet socket across the cut plane
+                    (1.0 + s_vert / (WIRE_R * link_scale * 2.5)).clamp(0.15, 1.0)
+                } else {
+                    1.0
+                };
+                let spine_p = p_curve + pu * (ly * cut_scale);
+                let out_in_plane = (t_v * lnx + pu * lny).normalize_or(pu);
+
+                for j in 0..TUBE_SIDES {
+                    // Offset by half-facet so links show crisp chamfered forged-steel ridges
+                    let phi = ((j as f32 + 0.5) / TUBE_SIDES as f32) * std::f32::consts::TAU;
+                    let (sp, cp) = phi.sin_cos();
+                    let n_world = (out_in_plane * cp + pn * sp).normalize_or(pn);
+                    let pos = spine_p + n_world * (WIRE_R * link_scale * cut_scale);
+                    // Subtle forged-metal cavity AO inside the inner bore (`cp < 0`) + cool
+                    // LockJaw titanium-steel highlight along outer bevels (`cp > 0`)!
+                    let ao = 0.52 + 0.48 * (cp * 0.5 + 0.5);
+                    let sheen = if flip_90 { 0.96 } else { 1.04 };
+                    let col = [
+                        (0.76 * ao * sheen).clamp(0.22, 1.0),
+                        (0.86 * ao * sheen).clamp(0.28, 1.0),
+                        (0.98 * ao * sheen).clamp(0.36, 1.0),
+                        1.0,
+                    ];
+                    rings[i][j] = (pos, n_world, col);
+                }
+            }
+
+            let mut push_v = |p: Vec3, n: Vec3, col: [f32; 4], u_tex: f32, v_tex: f32| {
+                lo = lo.min(p);
+                hi = hi.max(p);
+                sum += p;
+                count += 1;
+                vertices.push(Vertex {
+                    position: p.into(),
+                    color: col,
+                    uv0: [u_tex, v_tex],
+                    uv1: [u_tex, v_tex],
+                    weights: [1.0, 0.0],
+                    wind: [0.0; 4],
+                    normal: n.into(),
+                });
+            };
+
+            for i in 0..LOOP_SEGS {
+                let i_next = (i + 1) % LOOP_SEGS;
+                let u0 = i as f32 / LOOP_SEGS as f32;
+                let u1 = (i + 1) as f32 / LOOP_SEGS as f32;
+                for j in 0..TUBE_SIDES {
+                    let j_next = (j + 1) % TUBE_SIDES;
+                    let v0 = j as f32 / TUBE_SIDES as f32;
+                    let v1 = (j + 1) as f32 / TUBE_SIDES as f32;
+                    let (p00, n00, c00) = rings[i][j];
+                    let (p10, n10, c10) = rings[i_next][j];
+                    let (p11, n11, c11) = rings[i_next][j_next];
+                    let (p01, n01, c01) = rings[i][j_next];
+                    push_v(p00, n00, c00, u0, v0);
+                    push_v(p11, n11, c11, u1, v1);
+                    push_v(p10, n10, c10, u1, v0);
+                    push_v(p00, n00, c00, u0, v0);
+                    push_v(p01, n01, c01, u0, v1);
+                    push_v(p11, n11, c11, u1, v1);
+                }
+            }
+        }
+    }
+
+    let end_vert = vertices.len() as u32;
+    if end_vert > start_vert && count > 0 {
+        draws.push(PosedDraw {
+            material: chain_material,
+            vertices: start_vert..end_vert,
+            center: sum / (count as f32),
+            lo,
+            hi,
+            force_double_sided: false,
+            rt_index: None,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1960,5 +2264,56 @@ mod tests {
             rmv.iter().all(|v| v.color[0] >= v.color[2]),
             "Shock Rocket fiery blast ring & embers must stay warm amber/gold, never electric blue"
         );
+    }
+
+    #[test]
+    fn lockjaw_chains_tiles_interlocking_3d_links_cut_to_length() {
+        let short_beam = BeamEffect {
+            handle: 1,
+            kind: 10999,
+            start: Vec3::ZERO,
+            end: Vec3::new(0.0, 2.0, 0.0),
+            width: 0.24,
+            material: None,
+            ttl: 1.0,
+            age: 0.0,
+        };
+        let long_beam = BeamEffect {
+            handle: 2,
+            kind: 10999,
+            start: Vec3::ZERO,
+            end: Vec3::new(0.0, 6.0, 0.0),
+            width: 0.24,
+            material: None,
+            ttl: 1.0,
+            age: 0.0,
+        };
+        let (mut vs, mut ds) = (Vec::new(), Vec::new());
+        lockjaw_chains(&[short_beam], 1.2, 77, &mut vs, &mut ds);
+        let (mut vl, mut dl) = (Vec::new(), Vec::new());
+        lockjaw_chains(&[long_beam], 1.2, 77, &mut vl, &mut dl);
+
+        assert_eq!(ds.len(), 1);
+        assert_eq!(dl.len(), 1);
+        assert_eq!(ds[0].material, 77);
+        assert!(!ds[0].force_double_sided, "3D solid forged-metal chain links use backface culling");
+        // Longer chain MUST emit proportionally more tiled links (not stretched single links!)
+        assert!(vl.len() > vs.len() * 2, "longer chain must tile more links (short={}, long={})", vs.len(), vl.len());
+        // Verify clean cut at gauntlet start (y >= -0.05) and no NaN positions/normals
+        for v in &vs {
+            assert!(v.position.iter().all(|x| x.is_finite()));
+            assert!(v.normal.iter().all(|x| x.is_finite()));
+            assert!(v.position[1] >= -0.06, "link must be cleanly trimmed at gauntlet start (got y={})", v.position[1]);
+        }
+
+        // Verify consecutive `10020` grapple-swing segments stitch cleanly into one chain
+        let swing = [
+            BeamEffect { handle: 3, kind: 10020, start: Vec3::new(0.0, 0.0, 0.0), end: Vec3::new(0.0, 1.5, 1.5), width: 0.24, material: None, ttl: 1.0, age: 0.0 },
+            BeamEffect { handle: 4, kind: 10020, start: Vec3::new(0.0, 1.5, 1.5), end: Vec3::new(0.0, 3.0, 3.5), width: 0.24, material: None, ttl: 1.0, age: 0.0 },
+        ];
+        let (mut vsw, mut dsw) = (Vec::new(), Vec::new());
+        lockjaw_chains(&swing, 0.5, 77, &mut vsw, &mut dsw);
+        assert_eq!(dsw.len(), 1);
+        assert!(vsw.len() > 2000, "stitched grapple swing chain must emit full interlocking 3D links");
     }
 }

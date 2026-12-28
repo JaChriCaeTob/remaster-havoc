@@ -90,8 +90,14 @@ ARCHIVE_PATH="$DIST_DIR/${STAGE_NAME}.tar.gz"
 rm -rf "$STAGE_DIR" "$ARCHIVE_PATH"
 mkdir -p "$STAGE_DIR"
 
+if [[ ! -f "$REPO_ROOT/recomplauncher.json" ]]; then
+    echo "Error: recomplauncher.json missing at $REPO_ROOT/recomplauncher.json" >&2
+    exit 1
+fi
+
 echo "==> Staging release payload into $STAGE_DIR..."
 install -m 0755 "$BIN_PATH" "$STAGE_DIR/remaster-havoc"
+install -m 0644 "$REPO_ROOT/recomplauncher.json" "$STAGE_DIR/recomplauncher.json"
 install -m 0755 "$REPO_ROOT/packaging/${OS_TAG}/install.sh" "$STAGE_DIR/install.sh"
 install -m 0755 "$REPO_ROOT/packaging/${OS_TAG}/uninstall.sh" "$STAGE_DIR/uninstall.sh"
 install -m 0644 "$REPO_ROOT/README.md" "$STAGE_DIR/README.txt"

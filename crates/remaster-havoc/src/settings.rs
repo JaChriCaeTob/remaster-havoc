@@ -103,12 +103,61 @@ impl Default for MouseSettings {
 pub enum BindKey {
     A, B, C, D, E, F, G, H, I, J, K, L, M,
     N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
-    Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9,
-    Space, Tab, Enter, Backspace,
-    Shift, Ctrl, Alt,
-    ArrowUp, ArrowDown, ArrowLeft, ArrowRight,
+    #[serde(alias = "0")]
+    Num0,
+    #[serde(alias = "1")]
+    Num1,
+    #[serde(alias = "2")]
+    Num2,
+    #[serde(alias = "3")]
+    Num3,
+    #[serde(alias = "4")]
+    Num4,
+    #[serde(alias = "5")]
+    Num5,
+    #[serde(alias = "6")]
+    Num6,
+    #[serde(alias = "7")]
+    Num7,
+    #[serde(alias = "8")]
+    Num8,
+    #[serde(alias = "9")]
+    Num9,
+    #[serde(alias = "Spacebar")]
+    Space,
+    Tab,
+    #[serde(alias = "Return")]
+    Enter,
+    Backspace,
+    Shift,
+    #[serde(alias = "Control")]
+    Ctrl,
+    Alt,
+    #[serde(alias = "Up")]
+    ArrowUp,
+    #[serde(alias = "Down")]
+    ArrowDown,
+    #[serde(alias = "Left")]
+    ArrowLeft,
+    #[serde(alias = "Right")]
+    ArrowRight,
     F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
-    Minus, Equals, Comma, Period, Slash, Semicolon, OpenBracket, CloseBracket,
+    #[serde(alias = "-")]
+    Minus,
+    #[serde(alias = "=")]
+    Equals,
+    #[serde(alias = ",")]
+    Comma,
+    #[serde(alias = ".")]
+    Period,
+    #[serde(alias = "/")]
+    Slash,
+    #[serde(alias = ";")]
+    Semicolon,
+    #[serde(alias = "[")]
+    OpenBracket,
+    #[serde(alias = "]")]
+    CloseBracket,
 }
 
 impl BindKey {
@@ -812,6 +861,9 @@ impl Default for Display {
 }
 
 fn path() -> Option<PathBuf> {
+    if let Some(p) = crate::launcher::settings_path() {
+        return Some(p);
+    }
     dirs::config_dir().map(|d| d.join("remaster-havoc").join("settings.toml"))
 }
 
@@ -844,7 +896,13 @@ impl Settings {
                 log::warn!("{}: {e}; using defaults", path.display());
                 Self::default()
             }),
-            Err(_) => Self::default(),
+            Err(_) => {
+                let mut defaults = Self::default();
+                if crate::launcher::is_big_picture() {
+                    defaults.display.fullscreen = true;
+                }
+                defaults
+            }
         };
         settings.sanitize();
         settings
@@ -877,6 +935,69 @@ mod tests {
         }
         assert_eq!(names.len(), 5);
         assert_eq!(tags.len(), 5);
+    }
+
+    #[test]
+    fn partial_recomplauncher_toml_parses_with_defaults() {
+        let sample = r#"
+game_dir = "C:/Games/Rayman 3"
+language = "german"
+
+[display]
+fullscreen = true
+vsync = false
+fps_cap = "fps144"
+fov_deg = 75.0
+ui_scale = 1.25
+show_fps = false
+classic_graphics = false
+quality = "ultra"
+updated_models = true
+dlss = "ultra_performance"
+render_scale = 0.85
+light_shadows = "many"
+rt_gi = true
+rt_shadows = true
+rt_reflections = false
+
+[audio]
+muted = false
+master = 0.75
+music = 0.60
+sfx = 0.90
+voice = 1.00
+
+[mouse]
+sensitivity = 1.5
+invert_y = true
+
+[controller]
+camera_sensitivity = 1.3
+deadzone = 0.12
+invert_y = true
+rumble = true
+rumble_strength = 0.50
+"#;
+        let parsed: Settings = toml::from_str(sample).expect("partial RecompLauncher TOML must parse");
+        assert_eq!(parsed.game_dir, Some(PathBuf::from("C:/Games/Rayman 3")));
+        assert_eq!(parsed.language, Language::German);
+        assert!(parsed.display.fullscreen);
+        assert!(!parsed.display.vsync);
+        assert_eq!(parsed.display.fps_cap, FpsCap::Fps144);
+        assert!((parsed.display.fov_deg - 75.0).abs() < 1e-4);
+        assert!((parsed.display.ui_scale - 1.25).abs() < 1e-4);
+        assert!(!parsed.display.show_fps);
+        assert_eq!(parsed.display.quality, GraphicsQuality::Ultra);
+        assert_eq!(parsed.display.dlss, DlssMode::UltraPerformance);
+        assert!((parsed.display.render_scale - 0.85).abs() < 1e-4);
+        assert_eq!(parsed.display.light_shadows, LightShadows::Many);
+        assert!(parsed.display.rt_gi && parsed.display.rt_shadows && !parsed.display.rt_reflections);
+        assert!((parsed.audio.master - 0.75).abs() < 1e-4);
+        assert!((parsed.mouse.sensitivity - 1.5).abs() < 1e-4);
+        assert!(parsed.mouse.invert_y);
+        assert!((parsed.controller.deadzone - 0.12).abs() < 1e-4);
+        assert_eq!(parsed.keybinds, KeyBindings::default());
+        assert_eq!(parsed.updates, UpdateSettings::default());
     }
 
     #[test]

@@ -1082,6 +1082,9 @@ mod vulkan_ngx {
                 direct.push(parent.to_path_buf());
             }
         }
+        if let Some(data_dir) = crate::launcher::data_dir() {
+            direct.push(data_dir.join("ngx"));
+        }
         if let Some(data_dir) = dirs::data_dir() {
             direct.push(data_dir.join("remaster-havoc").join("ngx"));
         }
@@ -1151,6 +1154,9 @@ mod vulkan_ngx {
     }
 
     fn ngx_cache_dir() -> PathBuf {
+        if let Some(cache) = crate::launcher::cache_dir() {
+            return cache.join("ngx");
+        }
         dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("remaster-havoc")

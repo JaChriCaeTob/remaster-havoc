@@ -82,6 +82,23 @@ fn vs_surface(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
 }
 
 @vertex
+fn vs_dark_hull(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
+    let pn = world_pos_norm(v, inst);
+    let pos = pn[0];
+    let n = pn[1];
+    let dist = distance(pos, camera.eye.xyz);
+    // Wider outer obsidian rim frames the glowing hull so silhouettes pop cleanly
+    // against blinding snow, sunlit grass, and bright skies.
+    let thickness = clamp(dist * 0.0112, 0.032, 0.19) * max(outline.color.a, 0.5);
+    let extruded = pos + n * thickness;
+    var out: VertexOut;
+    out.world = extruded;
+    out.normal = n;
+    out.clip = camera.view_proj * vec4<f32>(extruded, 1.0);
+    return out;
+}
+
+@vertex
 fn vs_hull(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     let pn = world_pos_norm(v, inst);
     let pos = pn[0];
@@ -89,7 +106,7 @@ fn vs_hull(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     let dist = distance(pos, camera.eye.xyz);
     // Distance-compensated outward extrusion so silhouettes read consistently crisp
     // both up close (2m) and across large rooms (45m+).
-    let thickness = clamp(dist * 0.0068, 0.018, 0.12) * max(outline.color.a, 0.5);
+    let thickness = clamp(dist * 0.0072, 0.020, 0.13) * max(outline.color.a, 0.5);
     let extruded = pos + n * thickness;
     var out: VertexOut;
     out.world = extruded;
@@ -99,20 +116,49 @@ fn vs_hull(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
 }
 
 @fragment
+fn fs_xray_dark(in: VertexOut) -> @location(0) vec4<f32> {
+    let to_eye = camera.eye.xyz - in.world;
+    let dist = length(to_eye);
+    let view = to_eye / max(dist, 1e-4);
+    let n = normalize(in.normal);
+    let ndv = abs(dot(n, view));
+    let rim = pow(clamp(1.0 - ndv, 0.0, 1.0), 1.45);
+    let dist_fade = smoothstep(155.0, 26.0, dist);
+    let alpha = clamp((rim * 0.58 + 0.24) * dist_fade, 0.0, 0.68);
+    if (alpha < 0.01) {
+        discard;
+    }
+    let dark = vec3<f32>(0.014, 0.010, 0.028);
+    return vec4<f32>(dark * alpha, alpha);
+}
+
+@fragment
 fn fs_xray(in: VertexOut) -> @location(0) vec4<f32> {
     let to_eye = camera.eye.xyz - in.world;
     let dist = length(to_eye);
     let view = to_eye / max(dist, 1e-4);
     let n = normalize(in.normal);
     let ndv = abs(dot(n, view));
-    let rim = pow(clamp(1.0 - ndv, 0.0, 1.0), 1.9);
-    let pulse = 0.78 + 0.22 * sin(camera.time.x * 3.4 + outline.center_phase.w);
-    let dist_fade = smoothstep(145.0, 26.0, dist);
-    let intensity = (rim * 0.78 + 0.10) * pulse * dist_fade;
+    let rim = pow(clamp(1.0 - ndv, 0.0, 1.0), 1.85);
+    let pulse = 0.80 + 0.20 * sin(camera.time.x * 3.4 + outline.center_phase.w);
+    let dist_fade = smoothstep(155.0, 26.0, dist);
+    let intensity = (rim * 0.86 + 0.14) * pulse * dist_fade;
     if (intensity < 0.01) {
         discard;
     }
-    return vec4<f32>(outline.color.rgb * intensity, clamp(intensity, 0.0, 0.85));
+    return vec4<f32>(outline.color.rgb * intensity, clamp(intensity, 0.0, 0.88));
+}
+
+@fragment
+fn fs_dark_hull(in: VertexOut) -> @location(0) vec4<f32> {
+    let dist = distance(camera.eye.xyz, in.world);
+    let dist_fade = smoothstep(168.0, 24.0, dist);
+    let alpha = clamp(0.92 * dist_fade, 0.0, 0.94);
+    if (alpha < 0.01) {
+        discard;
+    }
+    let dark = vec3<f32>(0.012, 0.008, 0.024);
+    return vec4<f32>(dark * alpha, alpha);
 }
 
 @fragment

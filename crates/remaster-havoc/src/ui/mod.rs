@@ -60,6 +60,7 @@ enum Page {
     LevelSelect,
     Options,
     Extras,
+    Achievements,
     Dev,
     Levels,
     Textures,
@@ -89,7 +90,7 @@ impl Page {
             Page::Play => Some(Page::Play),
             Page::LevelSelect => Some(Page::LevelSelect),
             Page::Options => Some(Page::Options),
-            Page::Extras | Page::Levels => Some(Page::Extras),
+            Page::Extras | Page::Levels | Page::Achievements => Some(Page::Extras),
             Page::Dev | Page::Textures | Page::Fonts => Some(Page::Dev),
             Page::Changelog => None,
             Page::Quit => Some(Page::Quit),
@@ -206,6 +207,9 @@ impl Menu {
 
     /// Triggers the non-blocking startup version check against GitHub Releases.
     pub fn start_startup_update_check(&mut self) {
+        if crate::launcher::is_managed() {
+            return;
+        }
         self.updater.start_check(false);
     }
 
@@ -241,6 +245,7 @@ impl Menu {
                 Page::Changelog
             }
             "extras" => Page::Extras,
+            "achievements" | "trophies" | "badges" => Page::Achievements,
             "dev" | "playground" | "rework" | "models" => Page::Dev,
             "levels" => Page::Levels,
             "textures" => Page::Textures,
@@ -370,6 +375,7 @@ impl Menu {
         data: &Result<GameData, String>,
         assets: &Arc<Assets>,
         saves: &SaveBank,
+        achievements: &crate::achievements::Achievements,
         dlss_available: bool,
         pad: GamepadFrame,
         controller_name: Option<&str>,
@@ -499,7 +505,7 @@ impl Menu {
                 back_consumed = true;
             } else if self.page != Page::Home {
                 self.page = match self.page {
-                    Page::Levels => Page::Extras,
+                    Page::Levels | Page::Achievements => Page::Extras,
                     Page::Textures | Page::Fonts => Page::Dev,
                     _ => Page::Home,
                 };
@@ -663,7 +669,8 @@ impl Menu {
             Page::Home => self.home_page(ui, settings, data, saves, page_nav, &mut actions),
             Page::Play => self.play_page(ui, data, saves, pad, page_nav, &mut actions),
             Page::LevelSelect => self.level_select_page(ui, data, saves, pad, page_nav, &mut actions),
-            Page::Extras => self.extras_page(ui, data, page_nav),
+            Page::Extras => self.extras_page(ui, data, achievements, page_nav),
+            Page::Achievements => self.achievements_page(ui, achievements),
             Page::Dev => self.dev_page(ui, settings, data, assets, page_nav, &mut actions),
             Page::Fonts => self.fonts_page(ui, assets),
             Page::Changelog => {
@@ -789,59 +796,68 @@ impl Menu {
         let footer_y = screen.max.y - 26.0;
 
         // Interactive version/update status indicator on far right of footer
-        let (status_label, status_col, status_tip, status_clickable) = match &self.updater.state {
-            UpdateState::Checking { .. } => (
-                "Checking updates…".to_owned(),
-                LILAC.gamma_multiply(0.82),
-                "Checking GitHub for newer releases…".to_owned(),
+        let (status_label, status_col, status_tip, status_clickable) = if crate::launcher::is_managed() {
+            (
+                "Managed by RecompLauncher".to_owned(),
+                EMERALD.gamma_multiply(0.85),
+                "RecompLauncher keeps Remaster Havoc up to date.".to_owned(),
                 false,
-            ),
-            UpdateState::Available(info) => (
-                format!("Update {} available", info.tag_name),
-                ACCENT,
-                format!("Update {} available — click to view or install automatically", info.tag_name),
-                true,
-            ),
-            UpdateState::Downloading { downloaded, total, .. } => {
-                let pct = if *total > 0 { ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32 } else { 0 };
-                (
-                    format!("Updating… {pct}%"),
+            )
+        } else {
+            match &self.updater.state {
+                UpdateState::Checking { .. } => (
+                    "Checking updates…".to_owned(),
+                    LILAC.gamma_multiply(0.82),
+                    "Checking GitHub for newer releases…".to_owned(),
+                    false,
+                ),
+                UpdateState::Available(info) => (
+                    format!("Update {} available", info.tag_name),
                     ACCENT,
-                    "Downloading update in background…".to_owned(),
+                    format!("Update {} available — click to view or install automatically", info.tag_name),
                     true,
-                )
+                ),
+                UpdateState::Downloading { downloaded, total, .. } => {
+                    let pct = if *total > 0 { ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32 } else { 0 };
+                    (
+                        format!("Updating… {pct}%"),
+                        ACCENT,
+                        "Downloading update in background…".to_owned(),
+                        true,
+                    )
+                }
+                UpdateState::Installing { .. } => (
+                    "Installing update…".to_owned(),
+                    ACCENT,
+                    "Verifying and installing updated binary…".to_owned(),
+                    false,
+                ),
+                UpdateState::ReadyToRestart { version, .. } => (
+                    format!("Restart to apply v{version}"),
+                    EMERALD,
+                    format!("Remaster Havoc v{version} is installed — click to restart now"),
+                    true,
+                ),
+                UpdateState::UpToDate { latest, .. } => {
+                    let tip = match latest {
+                        Some(tag) => format!("Up to date (latest on GitHub: {tag}) · Click to check again"),
+                        None => "Up to date · Click to check GitHub for updates".to_owned(),
+                    };
+                    ("Up to date".to_owned(), EMERALD.gamma_multiply(0.85), tip, true)
+                }
+                UpdateState::Failed { message, .. } => (
+                    "Check updates".to_owned(),
+                    LILAC.gamma_multiply(0.84),
+                    format!("{message} · Click to retry"),
+                    true,
+                ),
+                UpdateState::Idle => (
+                    "Check updates".to_owned(),
+                    LILAC.gamma_multiply(0.84),
+                    "Click to check GitHub for a newer release".to_owned(),
+                    true,
+                ),
             }
-            UpdateState::Installing { .. } => (
-                "Installing update…".to_owned(),
-                ACCENT,
-                "Verifying and installing updated binary…".to_owned(),
-                false,
-            ),
-            UpdateState::ReadyToRestart { version, .. } => (
-                format!("Restart to apply v{version}"),
-                EMERALD,
-                format!("Remaster Havoc v{version} is installed — click to restart now"),
-                true,
-            ),
-            UpdateState::UpToDate { latest, .. } => {
-                let tip = match latest {
-                    Some(tag) => format!("Up to date (latest on GitHub: {tag}) · Click to check again"),
-                    None => "Up to date · Click to check GitHub for updates".to_owned(),
-                };
-                ("Up to date".to_owned(), EMERALD.gamma_multiply(0.85), tip, true)
-            }
-            UpdateState::Failed { message, .. } => (
-                "Check updates".to_owned(),
-                LILAC.gamma_multiply(0.84),
-                format!("{message} · Click to retry"),
-                true,
-            ),
-            UpdateState::Idle => (
-                "Check updates".to_owned(),
-                LILAC.gamma_multiply(0.84),
-                "Click to check GitHub for a newer release".to_owned(),
-                true,
-            ),
         };
         let status_size = painter
             .layout_no_wrap(status_label.clone(), semibold(13.0), status_col)
@@ -964,6 +980,9 @@ impl Menu {
         nav: &mut RowNav,
         actions: &mut Vec<Action>,
     ) {
+        if crate::launcher::is_managed() {
+            return;
+        }
         let mut start_download: Option<updater::UpdateInfo> = None;
         let mut cancel_download = false;
         let mut retry_check = false;
@@ -1590,36 +1609,61 @@ impl Menu {
         }
     }
 
-    fn extras_page(&mut self, ui: &mut egui::Ui, data: &Result<GameData, String>, page_nav: PageNav) {
+    fn extras_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &Result<GameData, String>,
+        achievements: &crate::achievements::Achievements,
+        page_nav: PageNav,
+    ) {
         if page_nav.down {
-            self.extras_focus = (self.extras_focus + 1) % 2;
+            self.extras_focus = (self.extras_focus + 1) % 3;
         }
         if page_nav.up {
-            self.extras_focus = (self.extras_focus + 1) % 2;
+            self.extras_focus = (self.extras_focus + 2) % 3;
+        }
+        if self.extras_focus >= 3 {
+            self.extras_focus = 0;
         }
         let panel_w = ui.max_rect().width().min(760.0);
         ui.set_max_width(panel_w);
         ui.add_space(4.0);
         ui.label(egui::RichText::new("Extras").font(display(38.0)).color(MIST));
         ui.label(
-            egui::RichText::new("Explore any stage freely in 3D sandbox mode or browse full release patch notes.")
+            egui::RichText::new("Track your achievements, explore any stage freely in 3D sandbox mode, or browse full release patch notes.")
                 .font(body(14.5))
                 .color(LILAC),
         );
         ui.add_space(16.0);
 
         let ready = data.is_ok();
-        let cards: [(&str, &str, &str, bool, Page); 2] = [
+        let (pts_earned, pts_total) = achievements.points_summary();
+        let ach_desc = format!(
+            "Track all {} Remaster Havoc achievements locally (and synced live when launched via RecompLauncher) — {}/{} unlocked · {}/{} pts.",
+            crate::achievements::ACHIEVEMENTS.len(),
+            achievements.unlocked_count(),
+            crate::achievements::ACHIEVEMENTS.len(),
+            pts_earned,
+            pts_total,
+        );
+        let cards: [(&str, String, &str, bool, Page); 3] = [
+            (
+                "Achievements",
+                ach_desc,
+                "View Trophies",
+                true,
+                Page::Achievements,
+            ),
             (
                 "Level Explorer",
-                "Browse all 61 stages, inspect their scene graphs, or jump into 3D free camera and sandbox play without touching campaign saves.",
+                "Browse all 61 stages, inspect their scene graphs, or jump into 3D free camera and sandbox play without touching campaign saves.".to_owned(),
                 "Open Explorer",
                 ready,
                 Page::Levels,
             ),
             (
                 "Version History & Patch Notes",
-                "View what changed in the current release and browse full patch notes across all previous versions.",
+                "View what changed in the current release and browse full patch notes across all previous versions.".to_owned(),
                 "Open Changelog",
                 true,
                 Page::Changelog,
@@ -1640,7 +1684,7 @@ impl Menu {
                             ui.set_max_width((panel_w - 200.0).max(180.0));
                             ui.label(egui::RichText::new(title).font(semibold(19.0)).color(MIST));
                             ui.add_space(3.0);
-                            ui.label(egui::RichText::new(desc).font(body(13.5)).color(LILAC));
+                            ui.label(egui::RichText::new(&desc).font(body(13.5)).color(LILAC));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let resp = ui.add_enabled(
@@ -1652,7 +1696,7 @@ impl Menu {
                                 )
                                 .fill(if enabled { ACCENT } else { NIGHT_DEEP })
                                 .stroke(if focused && enabled { egui::Stroke::new(2.0, MIST) } else { egui::Stroke::NONE })
-                                .min_size(egui::vec2(126.0, 34.0)),
+                                .min_size(egui::vec2(134.0, 34.0)),
                             );
                             if resp.hovered() {
                                 self.extras_focus = idx;
@@ -1681,6 +1725,194 @@ impl Menu {
                     .color(BERRY),
             );
         }
+    }
+
+    fn achievements_page(&mut self, ui: &mut egui::Ui, achievements: &crate::achievements::Achievements) {
+        let panel_w = ui.max_rect().width().min(920.0);
+        ui.set_max_width(panel_w);
+        ui.add_space(4.0);
+
+        let total_count = crate::achievements::ACHIEVEMENTS.len();
+        let unlocked_count = achievements.unlocked_count();
+        let (pts_earned, pts_total) = achievements.points_summary();
+        let beaten = achievements.is_beaten();
+        let mastered = achievements.is_mastered();
+        let gold = egui::Color32::from_rgb(0xff, 0xc8, 0x45);
+        let cyan = egui::Color32::from_rgb(0x6e, 0xd8, 0xff);
+
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Achievements").font(display(36.0)).color(MIST));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Back").clicked() {
+                    self.page = Page::Extras;
+                }
+                if achievements.is_connected_to_launcher() {
+                    status_pill(ui, "RecompLauncher Sync", EMERALD);
+                } else {
+                    status_pill(ui, "Local Profile", LILAC);
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        // Summary header card with progress bar, Beaten/Mastered pills, and gem/suit sub-trackers.
+        egui::Frame::NONE
+            .fill(DUSK.gamma_multiply(0.94))
+            .stroke(egui::Stroke::new(1.0, DUSK_HI))
+            .corner_radius(12.0)
+            .inner_margin(egui::Margin::symmetric(18, 14))
+            .show(ui, |ui| {
+                let inner_w = (panel_w - 36.0).max(260.0);
+                ui.set_width(inner_w);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{unlocked_count} / {total_count} Unlocked"))
+                            .font(semibold(17.0))
+                            .color(MIST),
+                    );
+                    ui.add_space(8.0);
+                    status_pill(ui, &format!("{pts_earned} / {pts_total} pts"), gold);
+                    ui.add_space(4.0);
+                    status_pill(
+                        ui,
+                        if beaten { "Beaten" } else { "Story In Progress" },
+                        if beaten { EMERALD } else { LILAC.gamma_multiply(0.65) },
+                    );
+                    ui.add_space(4.0);
+                    status_pill(
+                        ui,
+                        if mastered { "Mastered!" } else { "Not Yet Mastered" },
+                        if mastered { gold } else { LILAC.gamma_multiply(0.65) },
+                    );
+                });
+                ui.add_space(8.0);
+                let frac = if total_count > 0 { unlocked_count as f32 / total_count as f32 } else { 0.0 };
+                let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(inner_w, 8.0), egui::Sense::hover());
+                ui.painter().rect_filled(bar_rect, 4.0, NIGHT_DEEP);
+                if frac > 0.001 {
+                    let fill = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac, bar_rect.height()));
+                    ui.painter().rect_filled(fill, 4.0, gold);
+                }
+                ui.add_space(10.0);
+                let gmask = achievements.gems_mask();
+                let pmask = achievements.powerups_mask();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Gem Tiers:").font(semibold(12.5)).color(LILAC));
+                    for (bit, name, col) in [
+                        (0u8, "Yellow", gold),
+                        (1u8, "Red", egui::Color32::from_rgb(0xff, 0x62, 0x62)),
+                        (2u8, "Green", EMERALD),
+                    ] {
+                        let have = (gmask & (1 << bit)) != 0;
+                        status_pill(ui, name, if have { col } else { LILAC.gamma_multiply(0.45) });
+                    }
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("Combat Fatigues:").font(semibold(12.5)).color(LILAC));
+                    for (bit, name) in [
+                        (0u8, "Vortex"),
+                        (1u8, "Throttle"),
+                        (2u8, "LockJaw"),
+                        (3u8, "Shock Rocket"),
+                        (4u8, "Heavy Metal"),
+                    ] {
+                        let have = (pmask & (1 << bit)) != 0;
+                        status_pill(ui, name, if have { cyan } else { LILAC.gamma_multiply(0.45) });
+                    }
+                });
+            });
+
+        ui.add_space(12.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("achievements_list_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let row_w = (panel_w - 14.0).max(280.0);
+                ui.set_width(row_w);
+                for def in crate::achievements::ACHIEVEMENTS {
+                    let unlocked = achievements.is_unlocked(def.event);
+                    let accent = if def.bonus { cyan } else { gold };
+                    let fill = if unlocked { DUSK.gamma_multiply(0.95) } else { NIGHT_DEEP.gamma_multiply(0.84) };
+                    let stroke_col = if unlocked { accent.gamma_multiply(0.75) } else { DUSK_HI.gamma_multiply(0.7) };
+
+                    egui::Frame::NONE
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(if unlocked { 1.3 } else { 1.0 }, stroke_col))
+                        .corner_radius(11.0)
+                        .inner_margin(egui::Margin::symmetric(16, 12))
+                        .show(ui, |ui| {
+                            ui.set_width((row_w - 32.0).max(240.0));
+                            ui.horizontal(|ui| {
+                                // Left trophy/star emblem
+                                let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
+                                let tile_col = if unlocked { accent } else { LILAC.gamma_multiply(0.45) };
+                                ui.painter().rect_filled(icon_rect, 9.0, tile_col.gamma_multiply(0.16));
+                                ui.painter().rect_stroke(
+                                    icon_rect,
+                                    9.0,
+                                    egui::Stroke::new(1.0, tile_col.gamma_multiply(0.55)),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let c = icon_rect.center();
+                                let mut pts = Vec::with_capacity(10);
+                                for i in 0..10 {
+                                    let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                                    let r = if i % 2 == 0 { 11.0 } else { 4.8 };
+                                    pts.push(Pos2::new(c.x + ang.cos() * r, c.y + ang.sin() * r));
+                                }
+                                for i in 0..5 {
+                                    let a = pts[i * 2];
+                                    let b = pts[(i * 2 + 1) % 10];
+                                    let prev = pts[(i * 2 + 9) % 10];
+                                    ui.painter().add(egui::Shape::convex_polygon(
+                                        vec![c, prev, a, b],
+                                        tile_col,
+                                        egui::Stroke::NONE,
+                                    ));
+                                }
+                                ui.add_space(10.0);
+
+                                ui.vertical(|ui| {
+                                    ui.set_max_width((row_w - 230.0).max(150.0));
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(def.title)
+                                                .font(semibold(16.0))
+                                                .color(if unlocked { MIST } else { LILAC.gamma_multiply(0.86) }),
+                                        );
+                                        if let Some(kind) = def.kind {
+                                            let tag = if kind == "win" { "Clear" } else { "Story" };
+                                            status_pill(ui, tag, if unlocked { EMERALD } else { LILAC.gamma_multiply(0.55) });
+                                        } else if def.bonus {
+                                            status_pill(ui, "Bonus", if unlocked { cyan } else { LILAC.gamma_multiply(0.55) });
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        egui::RichText::new(def.description)
+                                            .font(body(13.0))
+                                            .color(if unlocked { LILAC } else { LILAC.gamma_multiply(0.68) }),
+                                    );
+                                });
+
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    status_pill(
+                                        ui,
+                                        if unlocked { "Unlocked" } else { "Locked" },
+                                        if unlocked { EMERALD } else { LILAC.gamma_multiply(0.5) },
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(format!("+{} pts", def.points))
+                                            .font(semibold(13.0))
+                                            .color(if unlocked { accent } else { LILAC.gamma_multiply(0.6) }),
+                                    );
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+            });
     }
 
     fn dev_page(
@@ -2966,127 +3198,158 @@ impl Menu {
                                 .color(MIST),
                         );
                         ui.add_space(6.0);
-                        let mut opt_check = false;
-                        let mut opt_install: Option<updater::UpdateInfo> = None;
-                        let mut opt_restart: Option<PathBuf> = None;
-                        let mut opt_open_url: Option<String> = None;
-                        match &self.updater.state {
-                            UpdateState::Checking { .. } => {
-                                status_pill(ui, "Checking GitHub for updates…", ACCENT);
+                        if crate::launcher::is_managed() {
+                            status_pill(ui, "Managed by RecompLauncher", EMERALD);
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("RecompLauncher keeps Remaster Havoc up to date.")
+                                    .font(body(13.5))
+                                    .color(LILAC),
+                            );
+                            ui.add_space(10.0);
+                            let mut opt_open_url: Option<String> = None;
+                            ui.horizontal_wrapped(|ui| {
+                                let f_cl = nav.slot();
+                                nav.horizontal_step(f_cl, false, true);
+                                let r_cl = ui.button("Version History & Patch Notes");
+                                if f_cl.apply_ring(ui, &r_cl) || r_cl.clicked() {
+                                    self.changelog_return_page = Page::Options;
+                                    self.changelog.reset(false);
+                                    self.page = Page::Changelog;
+                                }
+                                let f_gh = nav.slot();
+                                nav.horizontal_step(f_gh, true, false);
+                                let r_gh = ui.button("GitHub Releases");
+                                if f_gh.apply_ring(ui, &r_gh) || r_gh.clicked() {
+                                    opt_open_url = Some(updater::RELEASES_PAGE_URL.to_owned());
+                                }
+                            });
+                            if let Some(url) = opt_open_url {
+                                open_external_url(&url);
                             }
-                            UpdateState::Available(info) => {
-                                status_pill(ui, &format!("Update available: {}", info.tag_name), ACCENT);
+                        } else {
+                            let mut opt_check = false;
+                            let mut opt_install: Option<updater::UpdateInfo> = None;
+                            let mut opt_restart: Option<PathBuf> = None;
+                            let mut opt_open_url: Option<String> = None;
+                            match &self.updater.state {
+                                UpdateState::Checking { .. } => {
+                                    status_pill(ui, "Checking GitHub for updates…", ACCENT);
+                                }
+                                UpdateState::Available(info) => {
+                                    status_pill(ui, &format!("Update available: {}", info.tag_name), ACCENT);
+                                }
+                                UpdateState::Downloading { downloaded, total, .. } => {
+                                    let pct = if *total > 0 { ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32 } else { 0 };
+                                    status_pill(ui, &format!("Downloading update… {pct}%"), ACCENT);
+                                }
+                                UpdateState::Installing { .. } => {
+                                    status_pill(ui, "Installing update…", ACCENT);
+                                }
+                                UpdateState::ReadyToRestart { version, .. } => {
+                                    status_pill(ui, &format!("v{version} installed — restart required"), EMERALD);
+                                }
+                                UpdateState::UpToDate { latest, .. } => {
+                                    let label = match latest {
+                                        Some(tag) => format!("Up to date (latest on GitHub: {tag})"),
+                                        None => "Up to date".to_owned(),
+                                    };
+                                    status_pill(ui, &label, EMERALD);
+                                }
+                                UpdateState::Failed { message, .. } => {
+                                    status_pill(ui, message, BERRY);
+                                }
+                                UpdateState::Idle => {
+                                    status_pill(ui, "Not checked yet", LILAC);
+                                }
                             }
-                            UpdateState::Downloading { downloaded, total, .. } => {
-                                let pct = if *total > 0 { ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32 } else { 0 };
-                                status_pill(ui, &format!("Downloading update… {pct}%"), ACCENT);
-                            }
-                            UpdateState::Installing { .. } => {
-                                status_pill(ui, "Installing update…", ACCENT);
-                            }
-                            UpdateState::ReadyToRestart { version, .. } => {
-                                status_pill(ui, &format!("v{version} installed — restart required"), EMERALD);
-                            }
-                            UpdateState::UpToDate { latest, .. } => {
-                                let label = match latest {
-                                    Some(tag) => format!("Up to date (latest on GitHub: {tag})"),
-                                    None => "Up to date".to_owned(),
-                                };
-                                status_pill(ui, &label, EMERALD);
-                            }
-                            UpdateState::Failed { message, .. } => {
-                                status_pill(ui, message, BERRY);
-                            }
-                            UpdateState::Idle => {
-                                status_pill(ui, "Not checked yet", LILAC);
-                            }
-                        }
-                        ui.add_space(10.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let busy = self.updater.is_busy();
-                            let f_chk = nav.slot();
-                            nav.horizontal_step(f_chk, false, true);
-                            let r_chk = ui.add_enabled(!busy, egui::Button::new(if busy { "Working…" } else { "Check for Updates" }));
-                            if (f_chk.apply_ring(ui, &r_chk) && !busy) || r_chk.clicked() {
-                                opt_check = true;
-                            }
-                            if let UpdateState::Available(info) = &self.updater.state {
-                                if info.asset.is_some() {
-                                    let f_up = nav.slot();
-                                    nav.horizontal_step(f_up, true, true);
-                                    let r_up = primary_button(ui, &format!("Update & Restart ({})", info.tag_name));
-                                    if f_up.apply_ring(ui, &r_up) || r_up.clicked() {
-                                        opt_install = Some(info.clone());
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let busy = self.updater.is_busy();
+                                let f_chk = nav.slot();
+                                nav.horizontal_step(f_chk, false, true);
+                                let r_chk = ui.add_enabled(!busy, egui::Button::new(if busy { "Working…" } else { "Check for Updates" }));
+                                if (f_chk.apply_ring(ui, &r_chk) && !busy) || r_chk.clicked() {
+                                    opt_check = true;
+                                }
+                                if let UpdateState::Available(info) = &self.updater.state {
+                                    if info.asset.is_some() {
+                                        let f_up = nav.slot();
+                                        nav.horizontal_step(f_up, true, true);
+                                        let r_up = primary_button(ui, &format!("Update & Restart ({})", info.tag_name));
+                                        if f_up.apply_ring(ui, &r_up) || r_up.clicked() {
+                                            opt_install = Some(info.clone());
+                                        }
                                     }
                                 }
-                            }
-                            if let UpdateState::ReadyToRestart { exe_path, .. } = &self.updater.state {
-                                let f_rs = nav.slot();
-                                nav.horizontal_step(f_rs, true, true);
-                                let r_rs = ui.add(
-                                    egui::Button::new(egui::RichText::new("Restart Now").color(NIGHT).font(semibold(15.0)))
-                                        .fill(EMERALD),
-                                );
-                                if f_rs.apply_ring(ui, &r_rs) || r_rs.clicked() {
-                                    opt_restart = Some(exe_path.clone());
+                                if let UpdateState::ReadyToRestart { exe_path, .. } = &self.updater.state {
+                                    let f_rs = nav.slot();
+                                    nav.horizontal_step(f_rs, true, true);
+                                    let r_rs = ui.add(
+                                        egui::Button::new(egui::RichText::new("Restart Now").color(NIGHT).font(semibold(15.0)))
+                                            .fill(EMERALD),
+                                    );
+                                    if f_rs.apply_ring(ui, &r_rs) || r_rs.clicked() {
+                                        opt_restart = Some(exe_path.clone());
+                                    }
                                 }
+                                let f_cl = nav.slot();
+                                nav.horizontal_step(f_cl, true, true);
+                                let r_cl = ui.button("Version History & Patch Notes");
+                                if f_cl.apply_ring(ui, &r_cl) || r_cl.clicked() {
+                                    self.changelog_return_page = Page::Options;
+                                    self.changelog.reset(false);
+                                    self.page = Page::Changelog;
+                                }
+                                let f_gh = nav.slot();
+                                nav.horizontal_step(f_gh, true, false);
+                                let r_gh = ui.button("GitHub Releases");
+                                if f_gh.apply_ring(ui, &r_gh) || r_gh.clicked() {
+                                    opt_open_url = Some(updater::RELEASES_PAGE_URL.to_owned());
+                                }
+                            });
+                            if opt_check {
+                                self.updater.start_check(true);
                             }
-                            let f_cl = nav.slot();
-                            nav.horizontal_step(f_cl, true, true);
-                            let r_cl = ui.button("Version History & Patch Notes");
-                            if f_cl.apply_ring(ui, &r_cl) || r_cl.clicked() {
-                                self.changelog_return_page = Page::Options;
-                                self.changelog.reset(false);
-                                self.page = Page::Changelog;
+                            if let Some(info) = opt_install {
+                                self.updater.start_update(info);
                             }
-                            let f_gh = nav.slot();
-                            nav.horizontal_step(f_gh, true, false);
-                            let r_gh = ui.button("GitHub Releases");
-                            if f_gh.apply_ring(ui, &r_gh) || r_gh.clicked() {
-                                opt_open_url = Some(updater::RELEASES_PAGE_URL.to_owned());
+                            if let Some(exe) = opt_restart {
+                                action = Some(Action::RestartAfterUpdate(exe));
                             }
-                        });
-                        if opt_check {
-                            self.updater.start_check(true);
+                            if let Some(url) = opt_open_url {
+                                open_external_url(&url);
+                            }
+                            ui.add_space(10.0);
+                            let f = nav.slot();
+                            if f.toggled() {
+                                settings.updates.check_on_startup = !settings.updates.check_on_startup;
+                            }
+                            setting_row(
+                                ui,
+                                row_w,
+                                "Check for updates on startup",
+                                "Check GitHub in the background when opening the main menu.",
+                                f,
+                                |ui| {
+                                    toggle(ui, &mut settings.updates.check_on_startup);
+                                },
+                            );
+                            let f = nav.slot();
+                            if f.toggled() {
+                                settings.updates.auto_update = !settings.updates.auto_update;
+                            }
+                            setting_row(
+                                ui,
+                                row_w,
+                                "Auto-update automatically",
+                                "Download and install new releases automatically when found.",
+                                f,
+                                |ui| {
+                                    toggle(ui, &mut settings.updates.auto_update);
+                                },
+                            );
                         }
-                        if let Some(info) = opt_install {
-                            self.updater.start_update(info);
-                        }
-                        if let Some(exe) = opt_restart {
-                            action = Some(Action::RestartAfterUpdate(exe));
-                        }
-                        if let Some(url) = opt_open_url {
-                            open_external_url(&url);
-                        }
-                        ui.add_space(10.0);
-                        let f = nav.slot();
-                        if f.toggled() {
-                            settings.updates.check_on_startup = !settings.updates.check_on_startup;
-                        }
-                        setting_row(
-                            ui,
-                            row_w,
-                            "Check for updates on startup",
-                            "Check GitHub in the background when opening the main menu.",
-                            f,
-                            |ui| {
-                                toggle(ui, &mut settings.updates.check_on_startup);
-                            },
-                        );
-                        let f = nav.slot();
-                        if f.toggled() {
-                            settings.updates.auto_update = !settings.updates.auto_update;
-                        }
-                        setting_row(
-                            ui,
-                            row_w,
-                            "Auto-update automatically",
-                            "Download and install new releases automatically when found.",
-                            f,
-                            |ui| {
-                                toggle(ui, &mut settings.updates.auto_update);
-                            },
-                        );
                     });
             }
         }

@@ -2,6 +2,7 @@
 //! Requires a pre-installed copy of Rayman 3; no original game assets are bundled.
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
+mod achievements;
 mod assets;
 mod audio;
 mod bench;
@@ -15,6 +16,7 @@ mod fps;
 mod gamepad;
 mod gpu;
 mod hud;
+mod launcher;
 mod logging;
 mod modern;
 mod play;
@@ -96,16 +98,16 @@ struct App {
     fps: fps::FpsCounter,
     /// Frame-pacing deadline for FPS cap and automatic Main Menu frame cap.
     next_frame_deadline: Option<std::time::Instant>,
+    /// Recomp Achievements IPC channel + standalone local tracker & toasts.
+    achievements: achievements::Achievements,
 }
 
 impl App {
     fn new() -> Self {
         let mut settings = Settings::load();
         let raw_args: Vec<String> = std::env::args().skip(1).collect();
-        if let Some(pos) = raw_args.iter().position(|a| a == "--game-dir") {
-            if let Some(p) = raw_args.get(pos + 1).filter(|s| !s.trim().is_empty()) {
-                settings.game_dir = Some(std::path::PathBuf::from(p));
-            }
+        if let Some(p) = launcher::extract_path_arg(&raw_args, &["--game-dir", "--game"]) {
+            settings.game_dir = Some(p);
         }
         // Prefer an explicit `R3_DATA` override if valid; otherwise auto-detect
         // when unset or when a previously saved path no longer exists (including
@@ -134,9 +136,10 @@ impl App {
         let mut args = raw_args.into_iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--game-dir" => {
+                "--game-dir" | "--game" | "--data-dir" => {
                     let _ = args.next();
                 }
+                a if a.starts_with("--game-dir=") || a.starts_with("--game=") || a.starts_with("--data-dir=") => {}
                 "--screenshot" => dev.screenshot = args.next().map(Into::into),
                 "--wait" => dev.wait = args.next().and_then(|s| s.parse().ok()),
                 // `--page home|play|levels|textures|fonts|options|data`
@@ -287,8 +290,12 @@ impl App {
         }
         if let Some(ver) = dev_update_banner {
             menu.simulate_update_banner(&ver);
-        } else if dev.screenshot.is_none() && settings.updates.check_on_startup {
+        } else if !launcher::is_managed() && dev.screenshot.is_none() && settings.updates.check_on_startup {
             menu.start_startup_update_check();
+        }
+        let mut achievements = achievements::Achievements::new();
+        if view.is_some() {
+            achievements.on_casual("sandbox");
         }
         Self {
             settings,
@@ -306,6 +313,7 @@ impl App {
             cheats: r3_sim::Cheats::default(),
             fps: fps::FpsCounter::new(),
             next_frame_deadline: None,
+            achievements,
         }
     }
 
@@ -379,6 +387,15 @@ impl App {
             }
             view.sync_quicksave_if_needed(&r.gpu.device, &r.gpu.queue);
         }
+        self.achievements.tick();
+        let cheats_unlocked = self.achievements.is_unlocked("beat_game")
+            || self.saves.slots.iter().flatten().any(|s| s.end_of_game);
+        if let Some(view) = &mut self.view {
+            view.set_cheats_unlocked(cheats_unlocked);
+            self.achievements.set_presence(&view.presence_text());
+        } else {
+            self.achievements.set_presence("Main Menu");
+        }
         let now_frame = std::time::Instant::now();
         self.fps.tick(now_frame);
         let pad_dt = self.last_pad_poll.map_or(1.0 / 60.0, |t| (now_frame - t).as_secs_f32()).min(0.1);
@@ -393,8 +410,20 @@ impl App {
         let mut fps_toggled = false;
         let dlss_available = r.renderer.dlss_available();
         let active_dlss = r.renderer.active_dlss_mode(self.settings.display.effective_modern());
-        let (settings, data, saves, menu, view, fps) =
-            (&mut self.settings, &self.data, &self.saves, &mut self.menu, &mut self.view, &mut self.fps);
+        let (settings, data, saves, menu, view, fps, achievements) = (
+            &mut self.settings,
+            &self.data,
+            &self.saves,
+            &mut self.menu,
+            &mut self.view,
+            &mut self.fps,
+            &self.achievements,
+        );
+        let ach_toasts = if achievements.quiet_toasts() {
+            &[][..]
+        } else {
+            achievements.active_toasts()
+        };
         let mut output = r.egui.run_ui(raw_input, |ui| {
             if ui.input(|i| i.key_pressed(egui::Key::F3) && !i.modifiers.shift) {
                 settings.display.show_fps = !settings.display.show_fps;
@@ -406,17 +435,61 @@ impl App {
                     view_action = act;
                     view_settings_changed = changed;
                 }
-                None => actions = menu.show(ui, settings, data, &assets, saves, dlss_available, pad, controller_name.as_deref()),
+                None => {
+                    actions = menu.show(
+                        ui,
+                        settings,
+                        data,
+                        &assets,
+                        saves,
+                        achievements,
+                        dlss_available,
+                        pad,
+                        controller_name.as_deref(),
+                    )
+                }
             }
             let hide_fps = view.as_ref().is_some_and(|v| v.hide_global_hud());
             if settings.display.show_fps && !hide_fps {
                 fps.draw(ui.ctx(), now_frame, active_dlss);
+            }
+            if !ach_toasts.is_empty() && !hide_fps {
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::unique("achievement_toasts"),
+                ));
+                hud::draw_achievement_toasts(&painter, ui.ctx().content_rect(), ach_toasts);
             }
         });
         if fps_toggled {
             self.settings.save();
         }
         if let Some(view) = &mut self.view {
+            let ach_ev = view.take_achievement_events();
+            if ach_ev.cheats_used {
+                self.achievements.on_casual("cheats");
+            }
+            if ach_ev.quickloaded {
+                self.achievements.on_casual("save_state");
+            }
+            if ach_ev.stage_skipped {
+                self.achievements.on_casual("stage_skip");
+            }
+            if ach_ev.gems_mask != 0 {
+                self.achievements.record_gems(ach_ev.gems_mask);
+            }
+            if let Some(pw) = ach_ev.powerup_kind {
+                self.achievements.record_powerup(pw);
+            }
+            if ach_ev.skipped_cutscene {
+                self.achievements.unlock("skip_cutscene");
+            }
+            if ach_ev.toggled_classic {
+                self.achievements.unlock("classic_toggle");
+            }
+            if let Some(snap) = ach_ev.save_snapshot {
+                self.achievements.sync_save_milestones(&snap, true);
+            }
             self.cheats = view.cheats();
             if view.is_paused() {
                 self.gamepad.stop_rumble();
@@ -425,6 +498,7 @@ impl App {
             }
             if let Some((slot, state)) = view.take_saved_sync() {
                 if slot < save::SLOT_COUNT {
+                    self.achievements.sync_save_milestones(&state, true);
                     self.saves.slots[slot] = Some(state);
                 }
             }
@@ -618,6 +692,7 @@ impl App {
                     Ok(()) => {
                         let msg = format!("Saved {}", path.display());
                         log::info!("{msg}");
+                        self.achievements.unlock("photo_snap");
                         if let Some(v) = &mut self.view {
                             v.note_photo_saved(msg);
                         }
@@ -653,6 +728,7 @@ impl App {
         match view_action {
             Some(viewer::ViewAction::Close { save: latest_save }) => {
                 if let Some((slot, s)) = latest_save {
+                    self.achievements.sync_save_milestones(&s, true);
                     self.saves.save_slot(slot, s);
                 }
                 self.saves.refresh_quicksave();
@@ -668,6 +744,7 @@ impl App {
                     r.renderer.reset_dlss();
                 }
                 if let (Ok(d), Some(qs)) = (&self.data, save::load_quicksave()) {
+                    self.achievements.on_casual("save_state");
                     if let Some(slot) = qs.meta.slot {
                         if slot < save::SLOT_COUNT {
                             self.saves.select_slot(slot);
@@ -680,6 +757,7 @@ impl App {
             }
             Some(viewer::ViewAction::ChangeLevel { name, play, save: next_save, session }) => {
                 if let viewer::PlaySession::Campaign { slot, .. } = session {
+                    self.achievements.sync_save_milestones(&next_save, true);
                     self.saves.save_slot(slot, next_save.clone());
                 }
                 if let Some(r) = &mut self.running {
@@ -721,6 +799,7 @@ impl App {
                         r.renderer.reset_dlss();
                     }
                     if let Ok(d) = &self.data {
+                        self.achievements.on_casual("sandbox");
                         let sandbox_save = self.saves.active().cloned().unwrap_or_default();
                         let mut v = viewer::LevelView::open_session(
                             render::dev_playground::DEV_PLAYGROUND_LEVEL,
@@ -740,6 +819,7 @@ impl App {
                         r.renderer.reset_dlss();
                     }
                     if let Ok(d) = &self.data {
+                        self.achievements.on_casual("sandbox");
                         let sandbox_save = self.saves.active().cloned().unwrap_or_default();
                         let mut v = viewer::LevelView::open_session(
                             &name,
@@ -790,6 +870,7 @@ impl App {
                         r.renderer.reset_dlss();
                     }
                     if let (Ok(d), Some(qs)) = (&self.data, save::load_quicksave()) {
+                        self.achievements.on_casual("save_state");
                         if let Some(slot) = qs.meta.slot {
                             if slot < save::SLOT_COUNT {
                                 self.saves.select_slot(slot);
@@ -812,6 +893,7 @@ impl App {
                             .slot(slot)
                             .cloned()
                             .unwrap_or_else(|| self.saves.start_new_campaign(slot));
+                        self.achievements.on_save_loaded(&state);
                         let cont = state.continue_level();
                         let target = d
                             .levels
@@ -845,6 +927,7 @@ impl App {
                                 .slot(slot)
                                 .cloned()
                                 .unwrap_or_else(|| self.saves.start_new_campaign(slot));
+                            self.achievements.on_save_loaded(&state);
                             let revisit_env = if revisit {
                                 r3_sim::campaign::find_stage(&real).map_or(0, |(_, w, _)| i32::from(w.env))
                             } else {
@@ -1009,6 +1092,7 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.achievements.shutdown();
         // release the window, surface and clipboard while the display connection
         // is still open; dropping them after the event loop crashes on Wayland
         self.running = None;
@@ -1023,15 +1107,21 @@ impl ApplicationHandler for App {
 }
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    launcher::init_from_args(&raw_args);
     logging::init();
-    updater::cleanup_previous_binary();
+    if !launcher::is_managed() {
+        updater::cleanup_previous_binary();
+    }
     // Headless CLI utility: `--export-meshes <level|all>` exports deduplicated
     // CPA character/prop & static meshes as `.obj` into `rework/meshes/exported/`
     // for automated batch remeshing (`tools/batch_rework_meshes.py`) and exits.
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(pos) = raw_args.iter().position(|a| a == "--export-meshes") {
         let target = raw_args.get(pos + 1).map(String::as_str).unwrap_or("all");
         let mut settings = Settings::load();
+        if let Some(p) = launcher::extract_path_arg(&raw_args, &["--game-dir", "--game"]) {
+            settings.game_dir = Some(p);
+        }
         if settings.game_dir.is_none() {
             settings.game_dir = r3_data::install::guess();
         }
@@ -1104,6 +1194,9 @@ fn main() {
             .and_then(|s| s.parse::<f32>().ok())
             .map(|t| t.clamp(0.0, 1.0));
         let mut settings = Settings::load();
+        if let Some(p) = launcher::extract_path_arg(&raw_args, &["--game-dir", "--game"]) {
+            settings.game_dir = Some(p);
+        }
         if settings.game_dir.is_none() {
             settings.game_dir = r3_data::install::guess();
         }

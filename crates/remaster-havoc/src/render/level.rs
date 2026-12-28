@@ -1132,6 +1132,10 @@ pub struct LevelSceneData {
     pub plant_triangles: usize,
     /// Flags, banners, tents and curtains that the wind moves.
     pub cloths: Vec<ClothPiece>,
+    /// World AABBs of cobweb draws so per-frame non-permanent tearing skips cobweb-free levels.
+    pub cobweb_bounds: Vec<(Vec3, Vec3)>,
+    /// World AABBs of bouncy spider-web trampolines (`wood/wood_spyderfil2.gf`) for outward bounce ripples.
+    pub trampoline_web_bounds: Vec<(Vec3, Vec3)>,
     /// Texture names that couldn't be found or read.
     pub missing: Vec<String>,
     /// Fog and background colour by sector.
@@ -1163,8 +1167,15 @@ pub struct LevelSceneData {
     pub teensie_magic_material: usize,
     /// Alpha-blended torn-rubber flake material for popped balloons (`LaunchAGO(3500)`).
     pub balloon_shred_material: usize,
+    /// Opaque forged-steel metallic PBR material for repeatable 3D interlocking
+    /// LockJaw chains (`LaunchAGO(10999)` & `LaunchAGO(10020)`).
+    pub lockjaw_chain_material: usize,
     /// Volumetric 3D torch/brazier flames extracted from level fire IPOs.
     pub flames: Vec<super::flame::FlameInstance>,
+    /// Oriented 3D volumetric ray-marched godray shafts replacing flat 2D window/skylight light cards.
+    pub godray_beams: Vec<super::flame::GodrayBeamInstance>,
+    /// Subtle light-source-colored depth-occluded lens flares replacing flat glare/halo cards.
+    pub lens_flares: Vec<super::flame::LensFlareInstance>,
     /// Static `look_at != 0` billboard IPOs oriented toward the camera per frame.
     pub static_billboards: Vec<StaticBillboard>,
     /// Static boiling cauldron potion surfaces animated directly in 3D geometry.
@@ -1224,6 +1235,8 @@ impl LevelSceneData {
             modern_triangles: 0,
             plant_triangles: 0,
             cloths: Vec::new(),
+            cobweb_bounds: Vec::new(),
+            trampoline_web_bounds: Vec::new(),
             missing: Vec::new(),
             environment: Environment::default(),
             camera_collision: CollisionWorld::default(),
@@ -1237,7 +1250,10 @@ impl LevelSceneData {
             shockwave_refract_material: 0,
             teensie_magic_material: 0,
             balloon_shred_material: 0,
+            lockjaw_chain_material: 0,
             flames: Vec::new(),
+            godray_beams: Vec::new(),
+            lens_flares: Vec::new(),
             static_billboards: Vec::new(),
             boiling_surfaces: Vec::new(),
             cauldron_water_material: None,
@@ -1371,6 +1387,7 @@ impl LevelSceneData {
                             lava: false,
                             portal: true,
                             glacier: false,
+                            ocean: false,
                         }));
                         out.materials.push(data);
                         out.materials.len() - 1
@@ -1907,7 +1924,42 @@ impl LevelSceneData {
                             node: Some(inst.node),
                         });
                     }
-                    let is_volumetric_fx = is_torch_flame || portal_pal.is_some() || is_large_sparkle || is_factory_smoke || is_grate_steam || is_tower_fire;
+                    let is_godray_card = !initially_hidden
+                        && !flipped
+                        && matches!(mesh.look_at, 0 | 2)
+                        && super::flame::is_godray_beam_texture(&layer0_path)
+                        && (out.materials[index].additive
+                            || out.materials[index].layer0_op == 0
+                            || out.materials[index].layer0_op == 1);
+                    let mut extracted_godrays = false;
+                    if is_godray_card {
+                        let before_len = out.godray_beams.len();
+                        let (tex_tint, v_bright_at_zero) = sample_beam_texture_info(
+                            out.materials[index]
+                                .layers
+                                .first()
+                                .and_then(|l| out.textures.get(l.texture))
+                                .map(|t| &t.data),
+                        );
+                        extract_volumetric_godray_beams(
+                            &out.vertices[start as usize..end as usize],
+                            tex_tint,
+                            v_bright_at_zero,
+                            mesh.look_at == 2,
+                            layer0_path.contains("lum_raylight"),
+                            sector,
+                            Some(inst.node),
+                            &mut out.godray_beams,
+                        );
+                        extracted_godrays = out.godray_beams.len() > before_len;
+                    }
+                    let is_volumetric_fx = is_torch_flame
+                        || portal_pal.is_some()
+                        || is_large_sparkle
+                        || is_factory_smoke
+                        || is_grate_steam
+                        || is_tower_fire
+                        || extracted_godrays;
                     if let (true, false, Some(palette)) = (is_torch_flame, is_tower_fire, flame_pal) {
                         let (c, half_height, radius) = if box_h > 5.5 {
                             // Tall outdoor campfire billboards (e.g. `Wood_10` nodes 259/296, h≈9.4u):
@@ -2055,6 +2107,7 @@ impl LevelSceneData {
                                     lava: false,
                                     portal: true,
                                     glacier: false,
+                                    ocean: false,
                                 })),
                                 receives_shadow: false,
                                 source: src.source,
@@ -2501,6 +2554,28 @@ impl LevelSceneData {
             sector_fog: SectorFogOverride::Inherit,
             glitch_wall: false,
         });
+        out.lockjaw_chain_material = out.materials.len();
+        out.materials.push(MaterialData {
+            layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false }],
+            layer0_op: 2,
+            operation: 0,
+            additive: false,
+            weighted: false,
+            cull: true,
+            animation: Vec::new(),
+            skin_textures: Vec::new(),
+            skin_layer1: Vec::new(),
+            modern: Some(ModernLook::Metal(crate::modern::MetalLook {
+                color: [0.66, 0.80, 0.96],
+                polish: 0.88,
+                patina: 0.24,
+                specular: 2.15,
+            })),
+            receives_shadow: false,
+            source: None,
+            sector_fog: SectorFogOverride::Inherit,
+            glitch_wall: false,
+        });
         out.build_custom_cauldrons(&legacy_cauldrons, &mut mirrored);
         // Merge co-located flat 2D portal layers (sparkle clouds + shootingstar
         // ribbons + rainbow crown) into one cohesive 3D volumetric portal instance.
@@ -2587,9 +2662,12 @@ impl LevelSceneData {
         out.build_factory_lava_pours(&mut mirrored);
         out.build_factory_lamp_glows(&sectors);
         out.align_corner_pivoted_lens_flares();
+        out.extract_and_snap_lens_flares(&sectors);
         out.recess_coplanar_riverbeds();
         out.split_swamp50_doorway_grout_seam();
         out.build_cloth(&mirrored);
+        out.annotate_cobwebs();
+        out.subdivide_ocean_surfaces();
         out.camera_collision = out.solid_surfaces();
         if super::rain::rain_preset_for_level(&out.level_name).active() {
             out.sky_height_map = super::rain::SkyHeightMap::build(&out);
@@ -2702,6 +2780,8 @@ impl LevelSceneData {
             modern_triangles: 0,
             plant_triangles: 0,
             cloths: Vec::new(),
+            cobweb_bounds: Vec::new(),
+            trampoline_web_bounds: Vec::new(),
             missing: Vec::new(),
             environment: Environment::default(),
             camera_collision: CollisionWorld::default(),
@@ -2715,7 +2795,10 @@ impl LevelSceneData {
             shockwave_refract_material: 0,
             teensie_magic_material: 0,
             balloon_shred_material: 0,
+            lockjaw_chain_material: 0,
             flames: Vec::new(),
+            godray_beams: Vec::new(),
+            lens_flares: Vec::new(),
             static_billboards: Vec::new(),
             boiling_surfaces: Vec::new(),
             cauldron_water_material: None,
@@ -2810,6 +2893,7 @@ impl LevelSceneData {
                 portal: false,
                 lava: false,
                 glacier: false,
+                ocean: false,
             })),
             receives_shadow: false,
             source: None,
@@ -3897,6 +3981,408 @@ impl LevelSceneData {
         self.static_billboards.extend(new_billboards);
     }
 
+    /// Subdivides open-sea ocean water surfaces (`ocean = true`, e.g. `sea_10`
+    /// `lumsea/lum_water.gf`) into a crack-free non-uniform high-density rectilinear
+    /// mesh in `d.modern_vertices` (leaving original `d.vertices` untouched for
+    /// Classic 2003!) so 3D vertex-displaced trochoidal Gerstner waves roll smoothly
+    /// around the pirate ship without faceting or clipping inside the lower deck hold.
+    fn subdivide_ocean_surfaces(&mut self) {
+        let is_sea10 = self.level_name == "sea_10";
+        for draw in 0..self.draws.len() {
+            if self.draws[draw].initially_hidden || self.draws[draw].modern_vertices.is_some() {
+                continue;
+            }
+            let Some(w) = self.materials[self.draws[draw].material].water() else {
+                continue;
+            };
+            if !w.ocean {
+                continue;
+            }
+            let lo = Vec3::from(self.draws[draw].lo);
+            let hi = Vec3::from(self.draws[draw].hi);
+            let span_x = hi.x - lo.x;
+            let span_y = hi.y - lo.y;
+            let span_z = hi.z - lo.z;
+            if span_x < 120.0 || span_y < 120.0 || span_z > 1.5 {
+                continue;
+            }
+            let range = self.draws[draw].vertices.clone();
+            if range.len() < 3 {
+                continue;
+            }
+            // Derive world-to-UV scale from the first non-degenerate authored ocean triangle
+            // so scrolling flow directions in `water.wgsl` match the authored ocean identically.
+            let mut uv_scale = [0.025f32, 0.025f32];
+            for tri in self.vertices[range.start as usize..range.end as usize].chunks_exact(3) {
+                let dx = tri[1].position[0] - tri[0].position[0];
+                let dy = tri[2].position[1] - tri[0].position[1];
+                let du = tri[1].uv0[0] - tri[0].uv0[0];
+                let dv = tri[2].uv0[1] - tri[0].uv0[1];
+                if dx.abs() > 1.0 && du.abs() > 1e-4 {
+                    uv_scale[0] = du / dx;
+                }
+                if dy.abs() > 1.0 && dv.abs() > 1e-4 {
+                    uv_scale[1] = dv / dy;
+                }
+                if dx.abs() > 1.0 && dy.abs() > 1.0 {
+                    break;
+                }
+            }
+
+            let z_level = (lo.z + hi.z) * 0.5;
+            let cx = if is_sea10 { 0.0 } else { (lo.x + hi.x) * 0.5 };
+            let cy = if is_sea10 { -3.0 } else { (lo.y + hi.y) * 0.5 };
+            let half_x_neg = (cx - lo.x).max(1.0);
+            let half_x_pos = (hi.x - cx).max(1.0);
+            let half_y_neg = (cy - lo.y).max(1.0);
+            let half_y_pos = (hi.y - cy).max(1.0);
+
+            // Smooth cubic-blended grid spacing: dense (~2.2u) within ±180u of the ship,
+            // smoothly expanding to the exact horizon perimeter (`lo..hi`) with zero seams!
+            const N: usize = 152;
+            let map_axis = |idx: usize, c: f32, h_neg: f32, h_pos: f32| -> f32 {
+                let s = (idx as f32 / N as f32) * 2.0 - 1.0; // [-1, 1]
+                let warp = s * (0.20 + 0.80 * s * s);
+                if warp < 0.0 {
+                    c + warp * h_neg
+                } else {
+                    c + warp * h_pos
+                }
+            };
+
+            let mut xs = Vec::with_capacity(N + 1);
+            let mut ys = Vec::with_capacity(N + 1);
+            for i in 0..=N {
+                xs.push(map_axis(i, cx, half_x_neg, half_x_pos));
+                ys.push(map_axis(i, cy, half_y_neg, half_y_pos));
+            }
+
+            let make_ocean_v = |x: f32, y: f32| -> Vertex {
+                // In `sea_10`, the pirate ship hull (`node=57`) sits at `x ∈ [-24, 24], y ∈ [-63, 57]`:
+                // - `hull_amp` (`wind[0]`): 0.05 inside the inner hull floor cavity so big 3D wave
+                //   crests never poke up through the wooden deck floor, ramping smoothly to 1.0
+                //   right along the outer hull waterline!
+                // - `wake_flag` (`wind[1]`): 1.0 in `sea_10` so `water.wgsl` enables bow spray & stern V-wake!
+                let (hull_amp, wake_flag) = if is_sea10 {
+                    let hx = (x - 0.0) / 19.5;
+                    let hy = (y + 3.0) / 53.0;
+                    let ell = (hx * hx + hy * hy).sqrt();
+                    let t = ((ell - 0.64) / 0.28).clamp(0.0, 1.0);
+                    let smooth = t * t * (3.0 - 2.0 * t);
+                    (0.18 + 0.82 * smooth, 1.0)
+                } else {
+                    (1.0, 0.0)
+                };
+                Vertex {
+                    position: [x, y, z_level],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    uv0: [(x - lo.x) * uv_scale[0], (y - lo.y) * uv_scale[1]],
+                    uv1: [0.0, 0.0],
+                    weights: [1.0, hull_amp],
+                    wind: [hull_amp, wake_flag, 0.0, 0.0],
+                    normal: [0.0, 0.0, 1.0],
+                }
+            };
+
+            let mod_start = self.vertices.len() as u32;
+            self.vertices.reserve(N * N * 6);
+            for iy in 0..N {
+                let y0 = ys[iy];
+                let y1 = ys[iy + 1];
+                for ix in 0..N {
+                    let x0 = xs[ix];
+                    let x1 = xs[ix + 1];
+                    let v00 = make_ocean_v(x0, y0);
+                    let v10 = make_ocean_v(x1, y0);
+                    let v11 = make_ocean_v(x1, y1);
+                    let v01 = make_ocean_v(x0, y1);
+                    self.vertices.push(v00);
+                    self.vertices.push(v10);
+                    self.vertices.push(v11);
+                    self.vertices.push(v00);
+                    self.vertices.push(v11);
+                    self.vertices.push(v01);
+                }
+            }
+            let mod_end = self.vertices.len() as u32;
+            self.draws[draw].modern_vertices = Some(mod_start..mod_end);
+            // Expand vertical AABB cleanly so frustum culling keeps displaced 3D wave crests visible!
+            self.draws[draw].lo[2] = z_level - 4.5;
+            self.draws[draw].hi[2] = z_level + 4.5;
+        }
+    }
+
+    /// Replaces legacy flat glare/halo billboards (`wood_eclat`, `sfx/lens_ad`,
+    /// `lep_glow`, `eclat*_spritegen`) with subtle, light-source-colored optical
+    /// lens flares snapped cleanly onto the actual flame, glowing lantern/lamp,
+    /// or sector point light (fixing off-center shimmer cards like `intro_15`).
+    fn extract_and_snap_lens_flares(&mut self, sectors: &[r3_data::level::sector::Sector]) {
+        // 1. Gather true light-source anchors: volumetric flames, small glowing lamp/lantern
+        //    meshes, and active spherical sector point lights.
+        let flame_anchors: Vec<(Vec3, Vec3)> = self
+            .flames
+            .iter()
+            .filter(|f| f.palette != 6 && f.palette != 10)
+            .map(|f| {
+                let col = match f.palette {
+                    1 => Vec3::new(0.45, 0.78, 1.0),
+                    2 => Vec3::new(0.45, 1.0, 0.42),
+                    7 => Vec3::new(0.35, 0.92, 1.0),
+                    9 => Vec3::new(1.0, 0.30, 0.22),
+                    _ => Vec3::new(1.0, 0.78, 0.40),
+                };
+                (f.center, col)
+            })
+            .collect();
+
+        let point_lights: Vec<(Vec3, Vec3)> = sectors
+            .iter()
+            .flat_map(|s| s.lights.iter())
+            .filter(|l| {
+                l.on && l.kind == r3_data::level::sector::LightKind::Spherical
+                    && l.color[0].max(l.color[1]).max(l.color[2]) > 0.12
+            })
+            .map(|l| {
+                let c = Vec3::new(l.color[0], l.color[1], l.color[2]);
+                let pk = c.x.max(c.y).max(c.z).max(0.1);
+                (Vec3::from(l.transform.position()), (c / pk).clamp(Vec3::splat(0.18), Vec3::ONE))
+            })
+            .collect();
+
+        // Small glowing lantern / lamp / crystal fixture clusters in static geometry.
+        let mut lamp_anchors: Vec<(Vec3, Vec3)> = Vec::new();
+        for d in &self.draws {
+            if d.initially_hidden || d.is_flame || d.vertices.is_empty() {
+                continue;
+            }
+            let Some(m) = self.materials.get(d.material) else { continue };
+            let Some(l0) = m.layers.first() else { continue };
+            let path = self.textures[l0.texture].path.to_ascii_lowercase();
+            if super::flame::is_lens_flare_card_texture(&path) || super::flame::is_godray_beam_texture(&path) {
+                continue;
+            }
+            let is_fixture = path.contains("lantern")
+                || path.contains("lampe")
+                || path.contains("lamp")
+                || path.contains("luciole")
+                || path.contains("bougie")
+                || path.contains("candle")
+                || path.contains("lums")
+                || path.contains("torche")
+                || path.contains("light");
+            let ext = Vec3::from(d.hi) - Vec3::from(d.lo);
+            let max_e = ext.max_element();
+            if !is_fixture || max_e < 0.35 || max_e > 9.0 {
+                continue;
+            }
+            let avg_c = self.textures[l0.texture]
+                .data
+                .average_color()
+                .map(Vec3::from)
+                .unwrap_or(Vec3::ONE);
+            let pk = avg_c.x.max(avg_c.y).max(avg_c.z).max(0.15);
+            let tint = (avg_c / pk).clamp(Vec3::splat(0.20), Vec3::ONE);
+            lamp_anchors.push(((Vec3::from(d.lo) + Vec3::from(d.hi)) * 0.5, tint));
+        }
+
+        let snap_flare = |raw_pos: Vec3, raw_col: Vec3| -> (Vec3, [f32; 3]) {
+            let mut pos = raw_pos;
+            let mut col = raw_col;
+            if let Some(&(fp, fc)) = flame_anchors
+                .iter()
+                .min_by(|a, b| a.0.distance_squared(raw_pos).total_cmp(&b.0.distance_squared(raw_pos)))
+                .filter(|&&(fp, _)| fp.distance_squared(raw_pos) <= 3.6 * 3.6)
+            {
+                pos = fp;
+                col = fc * 0.70 + raw_col * 0.30;
+            } else if let Some(&(lp, lc)) = lamp_anchors
+                .iter()
+                .min_by(|a, b| a.0.distance_squared(raw_pos).total_cmp(&b.0.distance_squared(raw_pos)))
+                .filter(|&&(lp, _)| lp.distance_squared(raw_pos) <= 6.8 * 6.8)
+            {
+                pos = lp;
+                if let Some(&(_, plc)) = point_lights
+                    .iter()
+                    .min_by(|a, b| a.0.distance_squared(lp).total_cmp(&b.0.distance_squared(lp)))
+                    .filter(|&&(plp, _)| plp.distance_squared(lp) <= 8.0 * 8.0)
+                {
+                    col = plc * 0.55 + lc * 0.25 + raw_col * 0.20;
+                } else {
+                    col = lc * 0.55 + raw_col * 0.45;
+                }
+            } else if let Some(&(plp, plc)) = point_lights
+                .iter()
+                .min_by(|a, b| a.0.distance_squared(raw_pos).total_cmp(&b.0.distance_squared(raw_pos)))
+                .filter(|&&(plp, _)| plp.distance_squared(raw_pos) <= 6.5 * 6.5)
+            {
+                pos = plp;
+                col = plc * 0.65 + raw_col * 0.35;
+            }
+            let pk = col.x.max(col.y).max(col.z).max(0.15);
+            let norm = (col / pk).clamp(Vec3::splat(0.16), Vec3::ONE);
+            (pos, norm.into())
+        };
+
+        let mut extracted: Vec<super::flame::LensFlareInstance> = Vec::new();
+        let push_dedup = |list: &mut Vec<super::flame::LensFlareInstance>, fl: super::flame::LensFlareInstance| {
+            if let Some(existing) = list.iter_mut().find(|e| e.position.distance_squared(fl.position) < 1.35 * 1.35) {
+                existing.radius = existing.radius.max(fl.radius);
+                existing.intensity = existing.intensity.max(fl.intensity);
+            } else {
+                list.push(fl);
+            }
+        };
+
+        // 2. Replace `StaticBillboard` flare cards (`wood_eclat`, `sfx/lens_ad`, `lep_glow`, etc.).
+        for bb in &mut self.static_billboards {
+            if bb.is_flame || bb.local_vertices.is_empty() {
+                continue;
+            }
+            let Some(m) = self.materials.get(bb.material) else { continue };
+            let Some(l0) = m.layers.first() else { continue };
+            let path = self.textures[l0.texture].path.to_ascii_lowercase();
+            if !super::flame::is_lens_flare_card_texture(&path) {
+                continue;
+            }
+            bb.is_flame = true;
+            let (tex_tint, _) = sample_beam_texture_info(Some(&self.textures[l0.texture].data));
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            let mut c_sum = Vec3::ZERO;
+            let mut c_w = 0.0f32;
+            for v in &bb.local_vertices {
+                let wp = bb.transform.transform_point3(Vec3::from(v.position));
+                lo = lo.min(wp);
+                hi = hi.max(wp);
+                let vc = Vec3::new(v.color[0], v.color[1], v.color[2]);
+                let lum = vc.x.max(vc.y).max(vc.z);
+                if lum > 0.06 {
+                    c_sum += vc * lum;
+                    c_w += lum;
+                }
+            }
+            let raw_center = (lo + hi) * 0.5;
+            let vcol = if c_w > 1e-4 {
+                let c = c_sum / c_w;
+                let pk = c.x.max(c.y).max(c.z).max(0.15);
+                (c / pk).clamp(Vec3::splat(0.20), Vec3::ONE)
+            } else {
+                Vec3::ONE
+            };
+            let (pos, color) = snap_flare(raw_center, vcol * tex_tint);
+            let span = (hi - lo).length();
+            let radius = (span * 0.28).clamp(1.5, 4.2);
+            let is_candle = path.ends_with("lens_ad.gf") && span < 3.6;
+            push_dedup(
+                &mut extracted,
+                super::flame::LensFlareInstance {
+                    position: pos,
+                    color,
+                    radius,
+                    intensity: if is_candle { 0.58 } else { 0.78 },
+                    sector: bb.sector,
+                    node: Some(bb.node),
+                },
+            );
+        }
+
+        // 3. Replace static-draw flare cards (`sfx/lens_ad.gf`, `wood_eclat.gf`, `lep_glow.gf`).
+        for d in &mut self.draws {
+            if d.initially_hidden || d.is_flame || d.vertices.is_empty() {
+                continue;
+            }
+            let Some(m) = self.materials.get(d.material) else { continue };
+            let Some(l0) = m.layers.first() else { continue };
+            let path = self.textures[l0.texture].path.to_ascii_lowercase();
+            if !super::flame::is_lens_flare_card_texture(&path) {
+                continue;
+            }
+            let slice = &self.vertices[d.vertices.start as usize..d.vertices.end as usize];
+            let tri_count = slice.len() / 3;
+            if tri_count == 0 {
+                continue;
+            }
+            d.is_flame = true;
+            let (tex_tint, _) = sample_beam_texture_info(Some(&self.textures[l0.texture].data));
+            let mut parent: Vec<usize> = (0..tri_count).collect();
+            fn find_c(p: &mut [usize], mut x: usize) -> usize {
+                while p[x] != x {
+                    p[x] = p[p[x]];
+                    x = p[x];
+                }
+                x
+            }
+            let mut cell: HashMap<[i32; 3], usize> = HashMap::with_capacity(tri_count * 3);
+            for (ti, tri) in slice.chunks_exact(3).enumerate() {
+                for v in tri {
+                    let k = [
+                        (v.position[0] / 0.45).round() as i32,
+                        (v.position[1] / 0.45).round() as i32,
+                        (v.position[2] / 0.45).round() as i32,
+                    ];
+                    if let Some(&prev) = cell.get(&k) {
+                        let ra = find_c(&mut parent, ti);
+                        let rb = find_c(&mut parent, prev);
+                        if ra != rb {
+                            parent[ra] = rb;
+                        }
+                    } else {
+                        cell.insert(k, ti);
+                    }
+                }
+            }
+            let mut comps: HashMap<usize, Vec<usize>> = HashMap::new();
+            for ti in 0..tri_count {
+                comps.entry(find_c(&mut parent, ti)).or_default().push(ti);
+            }
+            for tris in comps.values() {
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                let mut c_sum = Vec3::ZERO;
+                let mut c_w = 0.0f32;
+                for &ti in tris {
+                    for k in 0..3 {
+                        let v = slice[ti * 3 + k];
+                        let p = Vec3::from(v.position);
+                        lo = lo.min(p);
+                        hi = hi.max(p);
+                        let vc = Vec3::new(v.color[0], v.color[1], v.color[2]);
+                        let lum = vc.x.max(vc.y).max(vc.z);
+                        if lum > 0.06 {
+                            c_sum += vc * lum;
+                            c_w += lum;
+                        }
+                    }
+                }
+                let span = (hi - lo).length();
+                if span < 0.25 || span > 26.0 {
+                    continue;
+                }
+                let vcol = if c_w > 1e-4 {
+                    let c = c_sum / c_w;
+                    let pk = c.x.max(c.y).max(c.z).max(0.15);
+                    (c / pk).clamp(Vec3::splat(0.20), Vec3::ONE)
+                } else {
+                    Vec3::ONE
+                };
+                let (pos, color) = snap_flare((lo + hi) * 0.5, vcol * tex_tint);
+                let radius = (span * 0.26).clamp(1.4, 4.0);
+                push_dedup(
+                    &mut extracted,
+                    super::flame::LensFlareInstance {
+                        position: pos,
+                        color,
+                        radius,
+                        intensity: 0.70,
+                        sector: d.sector,
+                        node: Some(d.node),
+                    },
+                );
+            }
+        }
+        self.lens_flares.extend(extracted);
+    }
+
     /// Emits centered 3D volumetric glowing light cores inside hanging Factory
     /// cage lanterns (`factory/fac_lantern1.gf`) and hanging pendant lamp shades
     /// (`factory/fac_machine8.gf`) whose dead quarter-UV `sfx/lens_ad.gf` halos
@@ -4458,12 +4944,11 @@ impl LevelSceneData {
                 let tri_n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
                 let mut v_black = [0.0f32; 3];
                 for &(c, n, r) in pockets {
-                    // Quick bounding rejection against a generous hollow envelope.
-                    let max_env = r + 7.5;
-                    if tc.distance_squared(c) > (max_env + 6.0) * (max_env + 6.0) {
+                    // Tight bounding rejection: never touch distant outer wall geometry.
+                    let max_env = r + 5.8;
+                    if tc.distance_squared(c) > (max_env + 2.5) * (max_env + 2.5) {
                         continue;
                     }
-                    let ps = [p0, p1, p2];
                     let alongs = [
                         (p0 - c).dot(n),
                         (p1 - c).dot(n),
@@ -4479,47 +4964,53 @@ impl LevelSceneData {
                     let min_a = alongs[0].min(alongs[1]).min(alongs[2]);
                     let max_a = alongs[0].max(alongs[1]).max(alongs[2]);
                     let min_rad = rads[0].min(rads[1]).min(rads[2]).min(tc_rad);
+                    let max_rad = rads[0].max(rads[1]).max(rads[2]);
                     let facing_out = tri_n.dot(n);
-                    // Interior hollow walls face INWARD toward the eye/cavity center (`c + n * 0.25`),
-                    // whereas the curving outer tree trunk shell faces OUTWARD away from the hollow!
-                    let to_hollow = (c + n * 0.25 - tc).normalize_or_zero();
+                    let to_hollow = (c + n * 0.20 - tc).normalize_or_zero();
                     let faces_hollow = tri_n.dot(to_hollow);
 
-                    // Never darken outer front-facing or outward-facing tree bark outside the opening.
-                    if min_a > 0.20 && facing_out > 0.30 {
-                        continue;
-                    }
-                    if faces_hollow < -0.08 && min_rad > r + 0.65 {
+                    // Case A: Deep recessed inner hollow back-wall strictly behind the eye plane
+                    // (e.g. hollow log interior at `intro_15` `(-36.4, 30.1, 4.1)`), facing directly
+                    // into the bore and NOT protruding onto outer cave walls.
+                    let is_deep_inner_back = max_a <= -0.18
+                        && min_a >= -6.4
+                        && tc_rad <= r * 1.40
+                        && min_rad <= r * 0.92
+                        && faces_hollow > 0.14;
+                    if is_deep_inner_back {
+                        for k in 0..3 {
+                            let rad_w = 1.0 - ((rads[k] - r * 1.05) / (r * 0.65).max(0.35)).clamp(0.0, 1.0);
+                            let s_r = rad_w * rad_w * (3.0 - 2.0 * rad_w);
+                            v_black[k] = v_black[k].max(s_r);
+                        }
                         continue;
                     }
 
-                    // Case 1: Interior hollow back-wall / roof / floor / inner cavity triangle sitting
-                    // at or behind the eye plane and facing INTO the hollow (even if a tall interior
-                    // back-wall triangle's upper vertices extend several units above the eyes!).
-                    let inside_back_depth = max_a <= 0.45 && min_a >= -8.5 && tc_a >= -7.5;
-                    if inside_back_depth && faces_hollow > 0.02 && min_rad <= r + 1.45 && tc_rad <= r + 2.35 {
-                        v_black = [1.0, 1.0, 1.0];
+                    // Case B: Tight inner throat right around the circular eye bore; strictly rejects
+                    // large outer cave/wall triangles that flare outside the hole rim.
+                    if min_rad > r * 0.96 || max_rad > r * 1.95 {
+                        continue;
+                    }
+                    if min_a > 0.22 && facing_out > 0.25 {
+                        continue;
+                    }
+                    if faces_hollow < -0.05 && facing_out < 0.15 {
+                        continue;
+                    }
+                    if max_a < -3.4 || min_a > 0.55 {
                         continue;
                     }
 
-                    // Case 2: Inner tunnel throat triangle bridging from behind the eyes toward the
-                    // hole lip (inward-facing, strictly within the hollow bore radius).
-                    if min_a <= 0.35 && max_a <= 1.65 && facing_out < 0.40 && faces_hollow > -0.05 && min_rad <= r + 1.20 {
-                        for k in 0..3 {
-                            let rad_w = 1.0 - ((rads[k] - (r + 0.65)) / 0.85).clamp(0.0, 1.0);
-                            let along_w = 1.0 - ((alongs[k] - 0.18) / 0.55).clamp(0.0, 1.0);
-                            let w = (rad_w * rad_w * (3.0 - 2.0 * rad_w))
-                                * (along_w * along_w * (3.0 - 2.0 * along_w));
-                            v_black[k] = v_black[k].max(w);
-                        }
-                    } else if min_a <= 0.10 && faces_hollow > 0.05 && tc_rad <= r + 1.65 && tc_a <= 0.30 && tc_a >= -6.0 {
-                        // Fallback for any large inward-facing back-wall triangle right behind the eyes.
-                        for k in 0..3 {
-                            let rel_k = ps[k] - c;
-                            if rel_k.length() <= r + 4.8 && alongs[k] <= 0.35 && rads[k] <= r + 2.6 {
-                                v_black[k] = 1.0;
-                            }
-                        }
+                    // Smooth per-vertex darkening strictly confined inside the recessed eye cavity
+                    // bore (`rads[k] <= r * 1.18`) and behind/at the eye plane (`alongs[k] <= 0.18`).
+                    for k in 0..3 {
+                        let rad_w = 1.0 - ((rads[k] - r * 0.72) / (r * 0.46).max(0.28)).clamp(0.0, 1.0);
+                        let front_w = 1.0 - ((alongs[k] - 0.02) / 0.24).clamp(0.0, 1.0);
+                        let back_w = ((alongs[k] + 3.4) / 1.1).clamp(0.0, 1.0);
+                        let s_r = rad_w * rad_w * (3.0 - 2.0 * rad_w);
+                        let s_f = front_w * front_w * (3.0 - 2.0 * front_w);
+                        let s_b = back_w * back_w * (3.0 - 2.0 * back_w);
+                        v_black[k] = v_black[k].max(s_r * s_f * s_b);
                     }
                 }
                 for k in 0..3 {
@@ -4663,6 +5154,292 @@ impl LevelSceneData {
         }
         if made + still > 0 {
             log::info!("cloth: {made} pieces move, {still} stay still (nothing holds them)");
+        }
+    }
+
+    /// Computes normalized `[0..1]×[0..1]` sheet coordinates (`v.uv1`) and per-edge
+    /// free-air flags (`v.wind = [free_l, free_r, free_b, free_t]`) for every cobweb
+    /// draw by testing edge contacts against nearby solid walls & rafters. Edges
+    /// anchored to wood/stone connect cleanly; edges hanging free in mid-air dissolve
+    /// into ragged organic spider-silk fringes with zero straight scissor cutoffs.
+    fn annotate_cobwebs(&mut self) {
+        for draw in 0..self.draws.len() {
+            let Some(cw) = self.materials[self.draws[draw].material].cobweb() else {
+                continue;
+            };
+            let range = self.draws[draw].vertices.clone();
+            if range.len() < 3 {
+                continue;
+            }
+            let dlo = Vec3::from(self.draws[draw].lo);
+            let dhi = Vec3::from(self.draws[draw].hi);
+            if cw.trampoline {
+                // Horizontal bouncy spider-web trampoline (`wood/wood_spyderfil2.gf`):
+                // subdivide into a smooth high-density mesh in `modern_vertices` (keeping
+                // original `vertices` untouched for Classic 2003!) with smooth `[0..1]×[0..1]`
+                // sheet coordinates in `uv1` and branch-pinned edge mask in `wind[3]` so
+                // jumping on the web ripples smoothly outward in a concentric radial wave!
+                self.trampoline_web_bounds.push((dlo, dhi));
+                let orig: Vec<Vertex> = self.vertices[range.start as usize..range.end as usize].to_vec();
+                let mut n_sum = Vec3::ZERO;
+                for tri in orig.chunks_exact(3) {
+                    let p0 = Vec3::from(tri[0].position);
+                    let p1 = Vec3::from(tri[1].position);
+                    let p2 = Vec3::from(tri[2].position);
+                    n_sum += (p1 - p0).cross(p2 - p0);
+                }
+                let mut sheet_n = n_sum.normalize_or(Vec3::Z);
+                if sheet_n.z < 0.0 {
+                    sheet_n = -sheet_n;
+                }
+                // Principal horizontal axes of the rectangular/quad trampoline span
+                let mut best_u = Vec3::X;
+                let mut best_d2 = 0.0f32;
+                for tri in orig.chunks_exact(3) {
+                    for &(a, b) in &[(0, 1), (1, 2), (2, 0)] {
+                        let e = Vec3::from(tri[b].position) - Vec3::from(tri[a].position);
+                        let ep = e - sheet_n * e.dot(sheet_n);
+                        let d2 = ep.length_squared();
+                        if d2 > best_d2 && (tri[a].uv0[0] - tri[b].uv0[0]).abs() > (tri[a].uv0[1] - tri[b].uv0[1]).abs() * 0.5 {
+                            best_d2 = d2;
+                            best_u = ep.normalize_or(Vec3::X);
+                        }
+                    }
+                }
+                let u_axis = best_u.normalize_or(Vec3::X);
+                let v_axis = sheet_n.cross(u_axis).normalize_or(Vec3::Y);
+                let (mut pu_lo, mut pu_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                let (mut pv_lo, mut pv_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                for v in &orig {
+                    let p = Vec3::from(v.position);
+                    pu_lo = pu_lo.min(p.dot(u_axis));
+                    pu_hi = pu_hi.max(p.dot(u_axis));
+                    pv_lo = pv_lo.min(p.dot(v_axis));
+                    pv_hi = pv_hi.max(p.dot(v_axis));
+                }
+                let inv_u = 1.0 / (pu_hi - pu_lo).max(0.05);
+                let inv_v = 1.0 / (pv_hi - pv_lo).max(0.05);
+
+                // Subdivide every triangle into `N×N` sub-triangles (`N = 14` -> ~392 tris per quad!)
+                const SUB: usize = 14;
+                let mod_start = self.vertices.len() as u32;
+                let make_v = |a: &Vertex, b: &Vertex, c: &Vertex, wa: f32, wb: f32, wc: f32| -> Vertex {
+                    let p = Vec3::from(a.position) * wa + Vec3::from(b.position) * wb + Vec3::from(c.position) * wc;
+                    let col = [
+                        a.color[0] * wa + b.color[0] * wb + c.color[0] * wc,
+                        a.color[1] * wa + b.color[1] * wb + c.color[1] * wc,
+                        a.color[2] * wa + b.color[2] * wb + c.color[2] * wc,
+                        a.color[3] * wa + b.color[3] * wb + c.color[3] * wc,
+                    ];
+                    let uv0 = [
+                        a.uv0[0] * wa + b.uv0[0] * wb + c.uv0[0] * wc,
+                        a.uv0[1] * wa + b.uv0[1] * wb + c.uv0[1] * wc,
+                    ];
+                    let un = ((p.dot(u_axis) - pu_lo) * inv_u).clamp(0.0, 1.0);
+                    let vn = ((p.dot(v_axis) - pv_lo) * inv_v).clamp(0.0, 1.0);
+                    let sin_u = (un * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+                    let sin_v = (vn * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+                    let pin_w = (sin_u * sin_v).powf(0.68);
+                    Vertex {
+                        position: p.into(),
+                        color: col,
+                        uv0,
+                        uv1: [un, vn],
+                        weights: [1.0, 0.0],
+                        wind: [0.0, 0.0, 0.0, pin_w],
+                        normal: sheet_n.into(),
+                    }
+                };
+                for tri in orig.chunks_exact(3) {
+                    let n_f = SUB as f32;
+                    for i in 0..SUB {
+                        for j in 0..(SUB - i) {
+                            let bary = |ii: usize, jj: usize| {
+                                let wb = ii as f32 / n_f;
+                                let wc = jj as f32 / n_f;
+                                (1.0 - wb - wc, wb, wc)
+                            };
+                            let (a0, b0, c0) = bary(i, j);
+                            let (a1, b1, c1) = bary(i + 1, j);
+                            let (a2, b2, c2) = bary(i, j + 1);
+                            self.vertices.push(make_v(&tri[0], &tri[1], &tri[2], a0, b0, c0));
+                            self.vertices.push(make_v(&tri[0], &tri[1], &tri[2], a1, b1, c1));
+                            self.vertices.push(make_v(&tri[0], &tri[1], &tri[2], a2, b2, c2));
+                            if i + j + 1 < SUB {
+                                let (a3, b3, c3) = bary(i + 1, j + 1);
+                                self.vertices.push(make_v(&tri[0], &tri[1], &tri[2], a1, b1, c1));
+                                self.vertices.push(make_v(&tri[0], &tri[1], &tri[2], a3, b3, c3));
+                                self.vertices.push(make_v(&tri[0], &tri[1], &tri[2], a2, b2, c2));
+                            }
+                        }
+                    }
+                }
+                let mod_end = self.vertices.len() as u32;
+                self.draws[draw].modern_vertices = Some(mod_start..mod_end);
+                continue;
+            }
+            self.cobweb_bounds.push((dlo, dhi));
+
+            // Gather nearby solid wall/rafter/ceiling triangles within 0.85u.
+            let pad = Vec3::splat(0.85);
+            let mut solids: Vec<[Vec3; 3]> = Vec::new();
+            for (i, d) in self.draws.iter().enumerate() {
+                if i == draw
+                    || d.initially_hidden
+                    || !self.materials[d.material].solid()
+                    || Vec3::from(d.lo).cmpgt(dhi + pad).any()
+                    || Vec3::from(d.hi).cmplt(dlo - pad).any()
+                {
+                    continue;
+                }
+                for tri in self.vertices[d.vertices.start as usize..d.vertices.end as usize].chunks_exact(3) {
+                    let t = [Vec3::from(tri[0].position), Vec3::from(tri[1].position), Vec3::from(tri[2].position)];
+                    let tlo = t[0].min(t[1]).min(t[2]);
+                    let thi = t[0].max(t[1]).max(t[2]);
+                    if thi.cmpge(dlo - pad).all() && tlo.cmple(dhi + pad).all() {
+                        solids.push(t);
+                    }
+                }
+            }
+
+            let slice = &mut self.vertices[range.start as usize..range.end as usize];
+            let ntris = slice.len() / 3;
+            let mut parent: Vec<usize> = (0..ntris).collect();
+            fn find(p: &mut [usize], mut x: usize) -> usize {
+                while p[x] != x {
+                    p[x] = p[p[x]];
+                    x = p[x];
+                }
+                x
+            }
+            let mut cell: HashMap<[i32; 3], usize> = HashMap::with_capacity(ntris * 3);
+            for (ti, tri) in slice.chunks_exact(3).enumerate() {
+                for v in tri {
+                    let k = [
+                        (v.position[0] * 10.0).round() as i32,
+                        (v.position[1] * 10.0).round() as i32,
+                        (v.position[2] * 10.0).round() as i32,
+                    ];
+                    if let Some(&prev) = cell.get(&k) {
+                        let ra = find(&mut parent, ti);
+                        let rb = find(&mut parent, prev);
+                        if ra != rb {
+                            parent[ra] = rb;
+                        }
+                    } else {
+                        cell.insert(k, ti);
+                    }
+                }
+            }
+            let mut comps: HashMap<usize, Vec<usize>> = HashMap::new();
+            for ti in 0..ntris {
+                comps.entry(find(&mut parent, ti)).or_default().push(ti);
+            }
+
+            let is_near_solid = |p: Vec3| -> bool {
+                let reach_sq = 0.68 * 0.68;
+                for t in &solids {
+                    // Quick AABB check before exact point-to-triangle distance.
+                    let tlo = t[0].min(t[1]).min(t[2]) - Vec3::splat(0.70);
+                    let thi = t[0].max(t[1]).max(t[2]) + Vec3::splat(0.70);
+                    if p.cmplt(tlo).any() || p.cmpgt(thi).any() {
+                        continue;
+                    }
+                    let q = closest_point_on_tri(p, t[0], t[1], t[2]);
+                    if p.distance_squared(q) <= reach_sq {
+                        return true;
+                    }
+                }
+                false
+            };
+
+            for tris in comps.values() {
+                // Compute average sheet normal & clean `(u_axis, v_axis)` frame for this cobweb.
+                let mut n_sum = Vec3::ZERO;
+                let mut pts: Vec<Vec3> = Vec::with_capacity(tris.len() * 3);
+                for &ti in tris {
+                    let p0 = Vec3::from(slice[ti * 3].position);
+                    let p1 = Vec3::from(slice[ti * 3 + 1].position);
+                    let p2 = Vec3::from(slice[ti * 3 + 2].position);
+                    n_sum += (p1 - p0).cross(p2 - p0);
+                    pts.extend_from_slice(&[p0, p1, p2]);
+                }
+                let sheet_n = n_sum.normalize_or(Vec3::Y);
+                let (u_axis, v_axis) = if sheet_n.z.abs() < 0.78 {
+                    // Hanging curtain/wall cobweb: `u_axis` horizontal, `v_axis` downward (`-Z` projected).
+                    let u = Vec3::Z.cross(sheet_n).normalize_or(Vec3::X);
+                    let mut v = sheet_n.cross(u).normalize_or(Vec3::NEG_Z);
+                    if v.z > 0.0 {
+                        v = -v;
+                    }
+                    (u, v)
+                } else {
+                    // Overhead horizontal ceiling cobweb: choose longest horizontal span as `u_axis`.
+                    let u = Vec3::X.cross(sheet_n).normalize_or(Vec3::Y);
+                    let v = sheet_n.cross(u).normalize_or(Vec3::X);
+                    (u, v)
+                };
+                let (mut pu_lo, mut pu_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                let (mut pv_lo, mut pv_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                let mut pn_sum = 0.0f32;
+                for &p in &pts {
+                    pu_lo = pu_lo.min(p.dot(u_axis));
+                    pu_hi = pu_hi.max(p.dot(u_axis));
+                    pv_lo = pv_lo.min(p.dot(v_axis));
+                    pv_hi = pv_hi.max(p.dot(v_axis));
+                    pn_sum += p.dot(sheet_n);
+                }
+                let pn_avg = pn_sum / (pts.len().max(1) as f32);
+                let span_u = (pu_hi - pu_lo).max(0.05);
+                let span_v = (pv_hi - pv_lo).max(0.05);
+                let inv_u = 1.0 / span_u;
+                let inv_v = 1.0 / span_v;
+
+                // Test 3 interior midpoints (`t = 0.25, 0.50, 0.75`) along each of the 4
+                // sheet borders (instead of corner vertices, which falsely report a floating
+                // top edge as anchored whenever its left/right corners touch side walls!).
+                let is_edge_anchored = |un_vals: [f32; 3], vn_vals: [f32; 3]| -> bool {
+                    let mut hits = 0u32;
+                    for s in 0..3 {
+                        let un = un_vals[s];
+                        let vn = vn_vals[s];
+                        // Sample exact interpolated triangle position if available, else sheet plane.
+                        let mut sample_p = sheet_n * pn_avg
+                            + u_axis * (pu_lo + un * span_u)
+                            + v_axis * (pv_lo + vn * span_v);
+                        let mut best_d2 = f32::INFINITY;
+                        for &ti in tris {
+                            let p0 = Vec3::from(slice[ti * 3].position);
+                            let p1 = Vec3::from(slice[ti * 3 + 1].position);
+                            let p2 = Vec3::from(slice[ti * 3 + 2].position);
+                            let q = closest_point_on_tri(sample_p, p0, p1, p2);
+                            let d2 = q.distance_squared(sample_p);
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                                sample_p = q;
+                            }
+                        }
+                        if is_near_solid(sample_p) {
+                            hits += 1;
+                        }
+                    }
+                    hits >= 2
+                };
+                let free_l = if is_edge_anchored([0.02, 0.02, 0.02], [0.25, 0.50, 0.75]) { 0.0 } else { 1.0 };
+                let free_r = if is_edge_anchored([0.98, 0.98, 0.98], [0.25, 0.50, 0.75]) { 0.0 } else { 1.0 };
+                let free_t = if is_edge_anchored([0.25, 0.50, 0.75], [0.02, 0.02, 0.02]) { 0.0 } else { 1.0 };
+                let free_b = if is_edge_anchored([0.25, 0.50, 0.75], [0.98, 0.98, 0.98]) { 0.0 } else { 1.0 };
+                for &ti in tris {
+                    for k in 0..3 {
+                        let v = &mut slice[ti * 3 + k];
+                        let p = Vec3::from(v.position);
+                        let un = ((p.dot(u_axis) - pu_lo) * inv_u).clamp(0.0, 1.0);
+                        let vn = ((p.dot(v_axis) - pv_lo) * inv_v).clamp(0.0, 1.0);
+                        v.uv1 = [un, vn];
+                        v.wind = [free_l, free_r, free_b, free_t];
+                    }
+                }
+            }
         }
     }
 
@@ -5104,6 +5881,13 @@ pub struct LevelScene {
     updated_models: bool,
     /// Cloth in the wind, with the vertices it moves.
     cloths: Vec<ClothRuntime>,
+    /// Active non-permanent cobweb tear/push impulses (`MAX_WEB_TEARS` slots, smoothly self-healing).
+    web_tears: [WebTearSlot; super::deform::MAX_WEB_TEARS],
+    web_tear_cursor: usize,
+    trampoline_waves: [TrampolineWaveSlot; super::deform::MAX_WEB_WAVES],
+    trampoline_wave_cursor: usize,
+    prev_ray_vz: f32,
+    trampoline_wave_cooldown: f32,
     /// Boiling cauldron liquid meshes whose 3D geometry animates each frame.
     boiling: Vec<BoilingRuntime>,
     /// GPU ripple drops emitted when 3D cauldron boil blisters burst.
@@ -5186,6 +5970,7 @@ pub struct LevelScene {
     /// Per-frame Secret Finder 3D mesh outlines & trigger-only beacons (empty unless `Cheats::secret_finder`).
     outline_draws: Vec<super::outline::OutlineDraw>,
     outline_beacons: Vec<super::outline::OutlineBeacon>,
+    secret_finder_targets: Vec<super::outline::SecretFinderTarget>,
     /// True if any static draw in this level uses deformable snow/sand/mud (`deform > 0`).
     has_deform: bool,
     /// True if this level includes cathedral/mansion stained-glass textures (`vitrail`).
@@ -5532,6 +6317,60 @@ fn moved_vertices_into(rest: &[Vertex], delta: Mat4, visible: bool, out: &mut Ve
         }
         out.push(v);
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct WebTearSlot {
+    pos: Vec3,
+    dir: Vec3,
+    radius: f32,
+    strength: f32,
+}
+
+#[derive(Clone, Copy)]
+struct TrampolineWaveSlot {
+    pos: Vec3,
+    age: f32,
+    amp: f32,
+    radius: f32,
+}
+
+impl Default for TrampolineWaveSlot {
+    fn default() -> Self {
+        Self { pos: Vec3::ZERO, age: -1.0, amp: 0.0, radius: 7.5 }
+    }
+}
+
+fn closest_point_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let (ab, ac, ap) = (b - a, c - a, p - a);
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return a + ab * (d1 / (d1 - d3));
+    }
+    let cp = p - c;
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return a + ac * (d2 / (d2 - d6));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+    let denom = 1.0 / (va + vb + vc).max(1e-8);
+    a + ab * (vb * denom) + ac * (vc * denom)
 }
 
 struct ClothRuntime {
@@ -6122,6 +6961,12 @@ impl LevelScene {
             modern: true,
             updated_models: true,
             cloths,
+            web_tears: [WebTearSlot::default(); super::deform::MAX_WEB_TEARS],
+            web_tear_cursor: 0,
+            trampoline_waves: [TrampolineWaveSlot::default(); super::deform::MAX_WEB_WAVES],
+            trampoline_wave_cursor: 0,
+            prev_ray_vz: 0.0,
+            trampoline_wave_cooldown: 0.0,
             boiling,
             cauldron_drops: Vec::new(),
             prev_boiling_time: 0.0,
@@ -6167,6 +7012,7 @@ impl LevelScene {
             scatter_batches,
             outline_draws: Vec::new(),
             outline_beacons: Vec::new(),
+            secret_finder_targets: Vec::new(),
             has_deform,
             has_stained_glass,
             has_liquid_glass,
@@ -6364,7 +7210,9 @@ impl LevelScene {
                             [
                                 w.waves,
                                 if w.acid { 1.0 } else { 0.0 },
-                                if w.glacier {
+                                if w.ocean {
+                                    4.0
+                                } else if w.glacier {
                                     2.0
                                 } else if w.portal && w.clarity < -0.5 {
                                     3.0
@@ -6396,7 +7244,11 @@ impl LevelScene {
                         None,
                     ),
                     (None, None, None, None, None, None, Some(g), _, _, _, _) => ([g.color[0], g.color[1], g.color[2], g.specular], [3.0, g.polish, 0.0, 0.0], None),
-                    (None, None, None, None, None, None, None, Some(cw), _, _, _) if self.modern => ([cw.density, cw.sway, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0], None),
+                    (None, None, None, None, None, None, None, Some(cw), _, _, _) if self.modern => (
+                        [cw.density, cw.sway, 0.0, 0.0],
+                        [4.0, if cw.trampoline { 1.0 } else { 0.0 }, 0.0, 0.0],
+                        None,
+                    ),
                     (None, None, None, None, None, None, None, Some(_), _, _, _) => ([0.0; 4], [0.0; 4], None),
                     (None, None, None, None, None, None, None, None, Some(lq), _, _) => {
                         let c = lq.color.unwrap_or([0.0, 0.0, 0.0]);
@@ -6757,11 +7609,94 @@ impl LevelScene {
         self.cloths.len()
     }
 
-    /// Lets the cloth near the eye move in the wind and uploads where it is,
-    /// keeping cloth attached to moving SPOs (`Tower_10` rotating sail lift, etc.)
-    /// rigidly transformed with their parent object.
+    /// Lets the cloth near the eye move in the wind and respond physically to
+    /// Rayman & thrown fists, while also updating non-permanent interactive
+    /// cobweb tears that billow, part open, and slowly knit back together.
     pub fn update_cloth(&mut self, queue: &wgpu::Queue, dt: f32, time: f32, wind: &WindUniform, eye: Vec3) {
         let t0 = self.profile_update.then(std::time::Instant::now);
+        // Gather live character/projectile pushers (Rayman's torso, active fists, nearby actors).
+        let mut pushers: Vec<(Vec3, Vec3, f32)> = Vec::new();
+        if let Some(w) = self.world.as_ref() {
+            if let Some(main_id) = w.main_actor {
+                let a = &w.actors[main_id];
+                if a.active {
+                    let pos = a.transform.w_axis.truncate();
+                    pushers.push((pos + Vec3::Z * 1.15, a.speed, 1.35));
+                }
+            }
+            for (i, a) in w.actors.iter().enumerate() {
+                if !a.active || Some(i) == w.main_actor {
+                    continue;
+                }
+                let pos = a.transform.w_axis.truncate();
+                let spd2 = a.speed.length_squared();
+                if spd2 > 1.0 && pos.distance_squared(eye) < CLOTH_RANGE * CLOTH_RANGE {
+                    pushers.push((pos + Vec3::Z * 0.9, a.speed, 1.15));
+                }
+            }
+        }
+        // Decay existing cobweb tears (~9.5s smooth CS2-style self-healing) and stamp new tears
+        // wherever Rayman or a moving character/fist passes through any cobweb AABB.
+        if dt > 0.0 {
+            for slot in &mut self.web_tears {
+                if slot.strength > 0.0 {
+                    slot.strength = (slot.strength - dt * 0.105).max(0.0);
+                }
+            }
+            for slot in &mut self.trampoline_waves {
+                if slot.age >= 0.0 {
+                    slot.age += dt;
+                    if slot.age > 2.8 {
+                        slot.age = -1.0;
+                    }
+                }
+            }
+            self.trampoline_wave_cooldown = (self.trampoline_wave_cooldown - dt).max(0.0);
+        }
+        if self.modern && !self.data.trampoline_web_bounds.is_empty() {
+            if let Some(w) = self.world.as_ref() {
+                if let Some(main_id) = w.main_actor {
+                    let a = &w.actors[main_id];
+                    if a.active {
+                        let feet = a.transform.w_axis.truncate();
+                        let vz = a.speed.z;
+                        let bounced = self.prev_ray_vz < -1.8 && vz > self.prev_ray_vz + 3.5;
+                        let fast_contact = vz.abs() > 3.2;
+                        if (bounced || fast_contact) && self.trampoline_wave_cooldown <= 0.0 {
+                            if let Some(&(lo, hi)) = self.data.trampoline_web_bounds.iter().find(|&&(lo, hi)| {
+                                feet.x >= lo.x - 1.2
+                                    && feet.x <= hi.x + 1.2
+                                    && feet.y >= lo.y - 1.2
+                                    && feet.y <= hi.y + 1.2
+                                    && feet.z >= lo.z - 2.0
+                                    && feet.z <= hi.z + 2.2
+                            }) {
+                                let impact_z = (lo.z + hi.z) * 0.5;
+                                let strength = ((self.prev_ray_vz.abs().max(vz.abs())) / 14.0).clamp(0.75, 1.45);
+                                self.stamp_trampoline_wave(Vec3::new(feet.x, feet.y, impact_z), strength);
+                                self.trampoline_wave_cooldown = 0.24;
+                            }
+                        }
+                        self.prev_ray_vz = vz;
+                    }
+                }
+            }
+        }
+        if self.modern && !self.data.cobweb_bounds.is_empty() && !pushers.is_empty() {
+            for &(p_pos, p_vel, p_rad) in &pushers {
+                let pad = Vec3::splat(p_rad + 0.35);
+                let hits_web = self
+                    .data
+                    .cobweb_bounds
+                    .iter()
+                    .any(|&(lo, hi)| p_pos.cmpge(lo - pad).all() && p_pos.cmple(hi + pad).all());
+                if hits_web {
+                    let dir = p_vel.normalize_or(Vec3::Y);
+                    self.stamp_web_tear(p_pos, dir, p_rad.max(1.25));
+                }
+            }
+        }
+
         let world = self.world.as_ref();
         for c in &mut self.cloths {
             let (delta, visible) = match (c.spo, world) {
@@ -6775,7 +7710,7 @@ impl LevelScene {
                 continue;
             }
             let world_centre = delta.transform_point3(c.piece.cloth.centre());
-            let active = self.modern && wind.steady[3] != 0.0 && world_centre.distance(eye) < CLOTH_RANGE;
+            let active = self.modern && (wind.steady[3] != 0.0 || !pushers.is_empty()) && world_centre.distance(eye) < CLOTH_RANGE;
             if !active {
                 // modern off or moving SPO out of cloth range: return to authored pose
                 // (transformed by live SPO delta), once.
@@ -6787,13 +7722,23 @@ impl LevelScene {
                 continue;
             }
             if c.spo.is_some() {
+                let inv = delta.inverse();
                 let inv_rot = glam::Mat3::from_mat4(delta).inverse();
-                c.piece.cloth.advance(dt, time, &|p, t| {
-                    let wp = delta.transform_point3(p);
-                    inv_rot * cloth::air_velocity(wind, wp, t)
-                });
+                let local_pushers: Vec<(Vec3, Vec3, f32)> = pushers
+                    .iter()
+                    .map(|&(p, v, r)| (inv.transform_point3(p), inv_rot * v, r))
+                    .collect();
+                c.piece.cloth.advance_with_pushers(
+                    dt,
+                    time,
+                    &|p, t| {
+                        let wp = delta.transform_point3(p);
+                        inv_rot * cloth::air_velocity(wind, wp, t)
+                    },
+                    &local_pushers,
+                );
             } else {
-                c.piece.cloth.advance(dt, time, &|p, t| cloth::air_velocity(wind, p, t));
+                c.piece.cloth.advance_with_pushers(dt, time, &|p, t| cloth::air_velocity(wind, p, t), &pushers);
             }
             c.at_rest = false;
             Self::write_cloth(queue, &self.vertex_buffer, c, delta);
@@ -6801,6 +7746,87 @@ impl LevelScene {
         if let Some(t0) = t0 {
             self.last_update_profile.cloth_us = t0.elapsed().as_secs_f64() * 1e6;
         }
+    }
+
+    /// Stamps or refreshes a non-permanent cobweb tear/billow at `pos` moving along `dir`.
+    pub fn stamp_web_tear(&mut self, pos: Vec3, dir: Vec3, radius: f32) {
+        // Refresh an existing nearby slot so walking steadily doesn't exhaust all 8 slots.
+        for slot in &mut self.web_tears {
+            if slot.strength > 0.15 && slot.pos.distance_squared(pos) < 0.75 * 0.75 {
+                slot.pos = slot.pos.lerp(pos, 0.5);
+                slot.dir = dir.normalize_or(slot.dir);
+                slot.radius = slot.radius.max(radius);
+                slot.strength = 1.0;
+                return;
+            }
+        }
+        let idx = self
+            .web_tears
+            .iter()
+            .position(|s| s.strength <= 0.01)
+            .unwrap_or_else(|| {
+                let i = self.web_tear_cursor % self.web_tears.len();
+                self.web_tear_cursor = self.web_tear_cursor.wrapping_add(1);
+                i
+            });
+        self.web_tears[idx] = WebTearSlot {
+            pos,
+            dir: dir.normalize_or(Vec3::Y),
+            radius,
+            strength: 1.0,
+        };
+    }
+
+    /// Packs active non-permanent cobweb tears into `DeformInfoUniform` arrays.
+    pub fn web_tear_uniforms(&self) -> ([[f32; 4]; super::deform::MAX_WEB_TEARS], [[f32; 4]; super::deform::MAX_WEB_TEARS]) {
+        let mut pos_arr = [[0.0f32; 4]; super::deform::MAX_WEB_TEARS];
+        let mut dir_arr = [[0.0f32; 4]; super::deform::MAX_WEB_TEARS];
+        if !self.modern {
+            return (pos_arr, dir_arr);
+        }
+        for (i, s) in self.web_tears.iter().enumerate() {
+            if s.strength > 0.005 {
+                pos_arr[i] = [s.pos.x, s.pos.y, s.pos.z, s.strength.clamp(0.0, 1.0)];
+                dir_arr[i] = [s.dir.x, s.dir.y, s.dir.z, s.radius];
+            }
+        }
+        (pos_arr, dir_arr)
+    }
+
+    /// Triggers an outward-propagating radial elastic wave across a bouncy spider-web
+    /// trampoline (`wood/wood_spyderfil2.gf`) centered at Rayman's impact point `pos`.
+    pub fn stamp_trampoline_wave(&mut self, pos: Vec3, amp: f32) {
+        let idx = self
+            .trampoline_waves
+            .iter()
+            .position(|s| s.age < 0.0)
+            .unwrap_or_else(|| {
+                let i = self.trampoline_wave_cursor % self.trampoline_waves.len();
+                self.trampoline_wave_cursor = self.trampoline_wave_cursor.wrapping_add(1);
+                i
+            });
+        self.trampoline_waves[idx] = TrampolineWaveSlot {
+            pos,
+            age: 0.0,
+            amp: amp.clamp(0.3, 1.8),
+            radius: 8.5,
+        };
+    }
+
+    /// Packs active bouncy spider-web trampoline waves into `DeformInfoUniform` arrays.
+    pub fn web_wave_uniforms(&self) -> ([[f32; 4]; super::deform::MAX_WEB_WAVES], [[f32; 4]; super::deform::MAX_WEB_WAVES]) {
+        let mut pos_arr = [[-1.0f32; 4]; super::deform::MAX_WEB_WAVES];
+        let mut amp_arr = [[0.0f32; 4]; super::deform::MAX_WEB_WAVES];
+        if !self.modern {
+            return (pos_arr, amp_arr);
+        }
+        for (i, s) in self.trampoline_waves.iter().enumerate() {
+            if s.age >= 0.0 {
+                pos_arr[i] = [s.pos.x, s.pos.y, s.pos.z, s.age];
+                amp_arr[i] = [s.amp, s.radius, 0.0, 0.0];
+            }
+        }
+        (pos_arr, amp_arr)
     }
 
     fn write_cloth(queue: &wgpu::Queue, buffer: &wgpu::Buffer, c: &mut ClothRuntime, delta: Mat4) {
@@ -7368,11 +8394,14 @@ impl LevelScene {
         // and fallback 3D beacons for trigger-only secrets).
         self.outline_draws.clear();
         self.outline_beacons.clear();
+        self.secret_finder_targets.clear();
         let mut outline_by_rt: HashMap<usize, ([f32; 4], f32, Option<&'static str>)> = HashMap::new();
         let mut force_pose_rts: HashSet<usize> = HashSet::new();
         let mut outlined_mover_slots: HashMap<u32, ([f32; 4], f32, &'static str)> = HashMap::new();
         let mut secret_beacon_candidates: HashMap<&'static str, (Vec3, f32)> = HashMap::new();
         let mut outlined_secret_keys: HashSet<&'static str> = HashSet::new();
+        let mut secret_target_positions: HashMap<&'static str, Vec3> = HashMap::new();
+        let mut secret_switch_targets: HashMap<&'static str, Vec<(usize, Vec3)>> = HashMap::new();
         if let Some(world) = self.world.as_ref().filter(|w| w.cheats.secret_finder) {
             const COL_MATUVU: [f32; 4] = [0.30, 2.40, 1.85, 1.25];
             const COL_TRIBELLE: [f32; 4] = [2.40, 0.72, 2.75, 1.25];
@@ -7426,15 +8455,25 @@ impl LevelScene {
                     || model.eq_ignore_ascii_case("ODA_GenCamera")
                     || model.eq_ignore_ascii_case("YAM_GenInterrupteurBox")
             };
+            let is_logic_relay = |model: &str| -> bool {
+                model.eq_ignore_ascii_case("YAM_GenEt")
+                    || model.eq_ignore_ascii_case("NIK_mSwitchDelay")
+            };
+            let is_secret_switch = |model: &str| -> bool {
+                !is_logic_relay(model)
+                    && (model.eq_ignore_ascii_case("MAT_Gen_Switch_Mural")
+                        || model.eq_ignore_ascii_case("MAT_Gen_Switch_Ground")
+                        || model.eq_ignore_ascii_case("LAU_mGenBoutonPoussoir")
+                        || model.to_ascii_lowercase().contains("switch"))
+            };
             let is_valid_linked_secret_actor = |model: &str| -> bool {
                 !model.eq_ignore_ascii_case("YLT_RaymanModel")
                     && !model.eq_ignore_ascii_case("ODA_GenCamera")
                     && !model.eq_ignore_ascii_case("ODA_BotKnaaren")
                     && !model.eq_ignore_ascii_case("EbK_Knaaren_Simple")
+                    && !model.eq_ignore_ascii_case("ODA_DeathChecker")
                     && !model.eq_ignore_ascii_case("NIK_mGenSoundJingle")
                     && !model.eq_ignore_ascii_case("YAM_GenGratPonctuel")
-                    && !model.eq_ignore_ascii_case("YAM_GenEt")
-                    && !model.eq_ignore_ascii_case("NIK_mSwitchDelay")
             };
             let collect_mind_ptrs = |a: &r3_sim::Actor| -> Vec<r3_data::level::memory::Ptr> {
                 let mut out = Vec::new();
@@ -7464,19 +8503,31 @@ impl LevelScene {
                 let phase = (aid as f32) * 1.17;
                 let model = a.model.as_deref().unwrap_or("");
                 if model.eq_ignore_ascii_case("NIK_mChameleon") {
-                    let collected = (a.custom_bits & (1u64 << 33)) != 0;
+                    let collected = (a.custom_bits & (1u64 << 32)) != 0;
                     if !collected && a.visible() {
                         actor_colors.insert(aid, (COL_MATUVU, phase, None));
+                        self.secret_finder_targets.push(super::outline::SecretFinderTarget {
+                            position: a.position(),
+                            kind: super::outline::SecretFinderKind::Matuvu,
+                        });
                     }
                 } else if model.eq_ignore_ascii_case("NIK_mTribelle") {
-                    let collected = (a.custom_bits & (1u64 << 33)) != 0;
+                    let collected = (a.custom_bits & (1u64 << 32)) != 0;
                     if !collected && a.visible() {
                         actor_colors.insert(aid, (COL_TRIBELLE, phase, None));
+                        self.secret_finder_targets.push(super::outline::SecretFinderTarget {
+                            position: a.position(),
+                            kind: super::outline::SecretFinderKind::Tribelle,
+                        });
                     }
                 } else if stage_has_cages && r3_sim::campaign::is_cage_model(model) {
                     let collected = world.is_cage_freed_this_run(&a.name);
                     if !collected && a.visible() && a.hit_points > 0 {
                         actor_colors.insert(aid, (COL_CAGE, phase, None));
+                        self.secret_finder_targets.push(super::outline::SecretFinderTarget {
+                            position: a.position(),
+                            kind: super::outline::SecretFinderKind::Cage,
+                        });
                     }
                 } else if let Some(skey) = r3_sim::campaign::secret_key_for_trigger(stage_id, &a.name) {
                     let found = world.is_secret_found_this_run(skey);
@@ -7494,26 +8545,65 @@ impl LevelScene {
                         if a.visible() && rt_by_actor.contains_key(&aid) && !is_invisible_controller(model) {
                             actor_colors.insert(aid, (COL_SECRET, phase, Some(skey)));
                         }
-                        // Follow `mind.vars` pointers across both direct SPOs AND linked
-                        // interactive Actors -> their SPOs (e.g. `NIK_mGenSoundJingle` ->
-                        // `NIK_mSpoBreakDoor` / `NIK_mSpoAutomaticDoor` / `MAT_Gen_Switch_Ground`
-                        // / `LAU_mGenBoutonPoussoir`).
-                        let mut linked_actors: Vec<usize> = Vec::new();
+                        // Follow `mind.vars` pointers across direct SPOs AND linked
+                        // interactive Actors -> logic relays (`YAM_GenEt`, `NIK_mSwitchDelay`)
+                        // -> their switches & SPOs (e.g. `menu_20`'s `FRG_SpoAutomaticDoor_Secret_Door`
+                        // -> `FRG_GenEt_Secret_Door` -> `[FRG_Switch_Mural_01, FRG_Switch_Mural_02]`).
+                        let mut visited_linked: HashSet<usize> = HashSet::from([aid]);
+                        let mut queue_linked: Vec<(usize, u8)> = Vec::new();
                         for ptr in collect_mind_ptrs(a) {
                             if let Some(&sidx) = spo_idx_by_ptr.get(&ptr) {
                                 bind_spo_tree(sidx, skey, phase);
                             } else if let Some(&other_aid) = actor_idx_by_ptr.get(&ptr) {
-                                if other_aid != aid {
+                                if visited_linked.insert(other_aid) {
                                     let om = world.actors[other_aid].model.as_deref().unwrap_or("");
                                     if is_valid_linked_secret_actor(om) {
-                                        linked_actors.push(other_aid);
+                                        queue_linked.push((other_aid, 1));
                                     }
                                 }
                             }
                         }
-                        for other_aid in linked_actors {
+                        while let Some((other_aid, depth)) = queue_linked.pop() {
                             let oa = &world.actors[other_aid];
+                            let om = oa.model.as_deref().unwrap_or("");
+                            if is_logic_relay(om) {
+                                // Pure logic gate (e.g. `YAM_GenEt` AND-gate): don't beacon the
+                                // invisible gate itself; traverse into its input switches/doors.
+                                if depth < 3 {
+                                    for ptr2 in collect_mind_ptrs(oa) {
+                                        if let Some(&next_aid) = actor_idx_by_ptr.get(&ptr2) {
+                                            if visited_linked.insert(next_aid) {
+                                                let nm = world.actors[next_aid].model.as_deref().unwrap_or("");
+                                                if is_valid_linked_secret_actor(nm) {
+                                                    queue_linked.push((next_aid, depth + 1));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            let is_sw = is_secret_switch(om);
+                            let sw_done = is_sw && (oa.custom_bits & (1u64 << 32)) != 0;
+                            if sw_done {
+                                // Already flipped/activated switch: clear its outline & arrow
+                                // so Secret Finder guides the player directly to remaining switches!
+                                continue;
+                            }
                             let opos = oa.position();
+                            if is_sw {
+                                // Prefer actual SPO geometry center (e.g. `SuperObject_1` switchball)
+                                // for the HUD arrow so it points right at the visible switch.
+                                let sw_target = collect_mind_ptrs(oa)
+                                    .into_iter()
+                                    .filter_map(|p| spo_idx_by_ptr.get(&p).copied())
+                                    .last()
+                                    .map_or(opos, |sidx| world.spos[sidx].world.w_axis.truncate());
+                                let sw_entry = secret_switch_targets.entry(skey).or_default();
+                                if !sw_entry.iter().any(|(id, _)| *id == other_aid) {
+                                    sw_entry.push((other_aid, sw_target));
+                                }
+                            }
                             secret_beacon_candidates.entry(skey).or_insert((opos, phase));
                             if oa.visible() && rt_by_actor.contains_key(&other_aid) {
                                 actor_colors.entry(other_aid).or_insert((COL_SECRET, phase, Some(skey)));
@@ -7521,6 +8611,15 @@ impl LevelScene {
                             for ptr2 in collect_mind_ptrs(oa) {
                                 if let Some(&sidx) = spo_idx_by_ptr.get(&ptr2) {
                                     bind_spo_tree(sidx, skey, phase);
+                                } else if depth < 3 {
+                                    if let Some(&next_aid) = actor_idx_by_ptr.get(&ptr2) {
+                                        if visited_linked.insert(next_aid) {
+                                            let nm = world.actors[next_aid].model.as_deref().unwrap_or("");
+                                            if is_logic_relay(nm) || is_secret_switch(nm) {
+                                                queue_linked.push((next_aid, depth + 1));
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -7666,8 +8765,35 @@ impl LevelScene {
             }
             let fx_base_vert = gpu_verts.len() as u32;
             let fx_base_draw = posed.len();
+            // In Modern mode, suppress flat 2D `sfx/ray_chain.gf` LockJaw chain sprites
+            // because `effects::lockjaw_chains` replaces them with true repeatable 3D
+            // interlocking forged-metal chain links cut to exact live length!
+            let filtered_sprites: Vec<r3_sim::effects::Sprite>;
+            let sprites_ref: &[r3_sim::effects::Sprite] = if self.modern
+                && world.effects.beams.iter().any(|b| b.kind == 10999 || b.kind == 10020)
+            {
+                filtered_sprites = sprites
+                    .iter()
+                    .copied()
+                    .filter(|s| {
+                        if s.material.is_none() && s.look == r3_sim::effects::TrailLook::Beam {
+                            return false;
+                        }
+                        let is_chain_card = s
+                            .material
+                            .and_then(|p| self.data.effect_materials.get(&p))
+                            .and_then(|&mi| self.data.materials.get(mi))
+                            .and_then(|m| m.layers.first())
+                            .is_some_and(|l| self.data.textures[l.texture].path.contains("ray_chain"));
+                        !is_chain_card
+                    })
+                    .collect();
+                &filtered_sprites
+            } else {
+                &sprites
+            };
             super::effects::squares_with_water(
-                &sprites,
+                sprites_ref,
                 &self.data.effect_materials,
                 Some(self.data.balloon_shred_material),
                 &self.water_planes_cache,
@@ -7677,6 +8803,15 @@ impl LevelScene {
                 &mut vertices,
                 &mut posed,
             );
+            if self.modern && world.effects.beams.iter().any(|b| b.kind == 10999 || b.kind == 10020) {
+                super::effects::lockjaw_chains(
+                    &world.effects.beams,
+                    world.effects.elapsed,
+                    self.data.lockjaw_chain_material,
+                    &mut vertices,
+                    &mut posed,
+                );
+            }
             if self.modern && !world.effects.beams.is_empty() {
                 super::effects::sorcerer_bubbles(
                     &world.effects.beams,
@@ -7948,6 +9083,7 @@ impl LevelScene {
                             });
                             if let Some(k) = skey {
                                 outlined_secret_keys.insert(k);
+                                secret_target_positions.entry(k).or_insert(d.center);
                             }
                         }
                     }
@@ -7983,7 +9119,11 @@ impl LevelScene {
                 if d.vertices.is_empty() || d.blend == Blend::Additive || d.mover_slot == 0 {
                     continue;
                 }
-                if let Some(&(color, phase, _)) = outlined_mover_slots.get(&d.mover_slot) {
+                if let Some(&(color, phase, skey)) = outlined_mover_slots.get(&d.mover_slot) {
+                    let world_center = self.mover_transforms
+                        .get(d.mover_slot as usize)
+                        .map_or(d.center, |m| Mat4::from_cols_array_2d(&m.model).transform_point3(d.center));
+                    secret_target_positions.entry(skey).or_insert(world_center);
                     self.outline_draws.push(super::outline::OutlineDraw {
                         vertices: d.vertices.clone(),
                         dynamic: false,
@@ -7998,6 +9138,7 @@ impl LevelScene {
         if !secret_beacon_candidates.is_empty() {
             const COL_SECRET: [f32; 4] = [2.75, 1.18, 0.30, 1.20];
             for (key, (pos, phase)) in secret_beacon_candidates {
+                secret_target_positions.entry(key).or_insert(pos);
                 if !outlined_secret_keys.contains(key) {
                     self.outline_beacons.push(super::outline::OutlineBeacon {
                         position: pos,
@@ -8005,6 +9146,29 @@ impl LevelScene {
                         phase,
                     });
                 }
+            }
+        }
+        for (skey, pos) in secret_target_positions {
+            if let Some(switches) = secret_switch_targets.remove(skey) {
+                for (_, sw_pos) in switches {
+                    self.secret_finder_targets.push(super::outline::SecretFinderTarget {
+                        position: sw_pos,
+                        kind: super::outline::SecretFinderKind::Secret,
+                    });
+                }
+            } else {
+                self.secret_finder_targets.push(super::outline::SecretFinderTarget {
+                    position: pos,
+                    kind: super::outline::SecretFinderKind::Secret,
+                });
+            }
+        }
+        for (_, switches) in secret_switch_targets {
+            for (_, sw_pos) in switches {
+                self.secret_finder_targets.push(super::outline::SecretFinderTarget {
+                    position: sw_pos,
+                    kind: super::outline::SecretFinderKind::Secret,
+                });
             }
         }
         if let Some(t0) = t_up0 {
@@ -8501,6 +9665,14 @@ impl LevelScene {
 
     pub fn outline_beacons(&self) -> &[super::outline::OutlineBeacon] {
         &self.outline_beacons
+    }
+
+    pub fn secret_finder_targets(&self) -> &[super::outline::SecretFinderTarget] {
+        &self.secret_finder_targets
+    }
+
+    pub fn elapsed(&self) -> f32 {
+        self.elapsed
     }
 
     /// Pre-filtered & sorted `(draw_idx, is_foliage)` static world shadow casters.
@@ -9252,6 +10424,96 @@ impl LevelScene {
                     });
                 }
             }
+        }
+    }
+
+    /// Visible oriented 3D volumetric ray-marched godray shafts replacing flat 2D
+    /// window, skylight, and forest light-beam cards in Modern mode.
+    pub fn visible_godray_beams_into(
+        &self,
+        eye: Vec3,
+        vis: Option<&VisibleSectors>,
+        frustum: Option<&Frustum>,
+        out: &mut Vec<super::flame::GodrayBeamInstance>,
+    ) {
+        out.clear();
+        if !self.modern {
+            return;
+        }
+        for &raw in &self.data.godray_beams {
+            let mut b = raw;
+            let spo = b.node.and_then(|n| self.world.as_ref().and_then(|w| w.spo_for_node(n).map(|s| &w.spos[s])));
+            if spo.is_some_and(|s| !s.visible()) {
+                continue;
+            }
+            let moved = spo.is_some_and(|s| s.version > 0);
+            if !moved {
+                if let (Some(set), Some(sec)) = (vis, b.sector) {
+                    if !set.contains(sec) {
+                        continue;
+                    }
+                }
+            }
+            if let Some(s) = spo {
+                let delta = s.delta();
+                b.center = delta.transform_point3(b.center);
+                b.axis_u = delta.transform_vector3(b.axis_u);
+                b.axis_v = delta.transform_vector3(b.axis_v);
+                b.axis_w = delta.transform_vector3(b.axis_w);
+            }
+            let bound_r = b.axis_u.length() + b.axis_v.length() + b.axis_w.length();
+            let max_dist = 240.0 + bound_r;
+            if b.center.distance_squared(eye) >= max_dist * max_dist {
+                continue;
+            }
+            if let Some(fr) = frustum {
+                if !fr.intersects_sphere(b.center, bound_r) {
+                    continue;
+                }
+            }
+            out.push(b);
+        }
+    }
+
+    /// Visible subtle light-source-colored depth-occluded lens flares replacing
+    /// legacy flat glare/halo cards in Modern mode.
+    pub fn visible_lens_flares_into(
+        &self,
+        eye: Vec3,
+        vis: Option<&VisibleSectors>,
+        frustum: Option<&Frustum>,
+        out: &mut Vec<super::flame::LensFlareInstance>,
+    ) {
+        out.clear();
+        if !self.modern {
+            return;
+        }
+        for &raw in &self.data.lens_flares {
+            let mut fl = raw;
+            let spo = fl.node.and_then(|n| self.world.as_ref().and_then(|w| w.spo_for_node(n).map(|s| &w.spos[s])));
+            if spo.is_some_and(|s| !s.visible()) {
+                continue;
+            }
+            let moved = spo.is_some_and(|s| s.version > 0);
+            if !moved {
+                if let (Some(set), Some(sec)) = (vis, fl.sector) {
+                    if !set.contains(sec) {
+                        continue;
+                    }
+                }
+            }
+            if let Some(s) = spo {
+                fl.position = s.delta().transform_point3(fl.position);
+            }
+            if fl.position.distance_squared(eye) >= 140.0 * 140.0 {
+                continue;
+            }
+            if let Some(fr) = frustum {
+                if !fr.intersects_sphere(fl.position, fl.radius * 1.6) {
+                    continue;
+                }
+            }
+            out.push(fl);
         }
     }
 
@@ -13698,6 +14960,886 @@ mod tests {
             let cam_eye = crate::render::FlyCamera::new(Vec3::new(-36.4, 30.1, 4.1), 323.0f32.to_radians(), 1.0f32.to_radians());
             let _ = render_shot(&mut renderer, &mut scene, &cam_eye, 1.5, 6, Some("11_intro15_eyes.png"));
         }
+    }
+
+    #[test]
+    fn v181_godrays_cobwebs_and_water_slush_verification() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("assets/materials.toml"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup { source: None, images: None }
+        };
+
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else { return; };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else { return; };
+        let save_dir = std::env::var_os("RH_VERIFY_V181_DIR").map(std::path::PathBuf::from);
+        let (w, h) = if save_dir.is_some() { (1280u32, 720u32) } else { (320u32, 180u32) };
+        if let Some(ref sd) = save_dir {
+            let _ = std::fs::create_dir_all(sd);
+        }
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("verify_v181"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let mut renderer = crate::render::Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+        renderer.set_ray_tracing(crate::settings::RayTracingConfig { gi: true, shadows: true, reflections: true });
+
+        let render_with_water = |renderer: &mut crate::render::Renderer,
+                                 scene: &mut LevelScene,
+                                 cam: &crate::render::FlyCamera,
+                                 t: f32,
+                                 wi: &crate::render::water::WaterInput,
+                                 save_name: Option<&str>| {
+            let fog = scene.data.environment.fog_at(cam.position);
+            let bg = fog.map_or([0.05f32, 0.04, 0.06], |f| f.background);
+            let u = crate::render::CameraUniform {
+                view_proj: cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
+                eye: [cam.position.x, cam.position.y, cam.position.z, 0.0],
+                time: [t, 1.0, 0.0, 0.0],
+                background: [bg[0], bg[1], bg[2], 1.0],
+                fog_color: fog.map_or([bg[0], bg[1], bg[2], 0.0], |f| [f.color[0], f.color[1], f.color[2], 1.0]),
+                fog: fog.map_or([0.0; 4], |f| [f.near, f.far, f.blend_near, f.blend_far]),
+                wind: bytemuck::Zeroable::zeroed(),
+                clip: [0.0; 4],
+                water_boxes: [[0.0; 4]; 4],
+                water_zs: [-1.0e9; 4],
+                water_mask_rect: [0.0; 4],
+            };
+            let mut enc = device.create_command_encoder(&Default::default());
+            let pre = renderer.draw(&device, &queue, &mut enc, &color_view, (w, h), scene, &u, wi, crate::render::post::PostOverrides::default());
+            queue.submit(pre.into_iter().chain(std::iter::once(enc.finish())));
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            if let (Some(sd), Some(name)) = (save_dir.as_ref(), save_name) {
+                let _ = crate::capture::save_png(&device, &queue, &color_tex, &sd.join(name));
+            }
+        };
+
+        // ---- 1. Swamp_50: Volumetric 3D Godrays + Cobweb Free-Edge Fade & Non-Permanent Tearing ----
+        {
+            let level = r3_data::level::Level::load(&dir, "Swamp_50").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            data.environment = Environment::new(&sectors);
+            data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+
+            assert!(
+                !data.godray_beams.is_empty(),
+                "Swamp_50 attic window shafts must be promoted to 3D volumetric godray beams"
+            );
+
+            let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+            scene.set_character_ai(false);
+            scene.set_modern(&device, &queue, &mut renderer, true);
+            scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+            renderer.cancel_era_transition();
+
+            let empty_wi = crate::render::water::WaterInput::default();
+            // User's exact attic godray camera: (5.3, 82.9, 9.8) facing 126°, -8°
+            let cam_rays = crate::render::FlyCamera::new(Vec3::new(5.3, 82.9, 9.8), 126.0f32.to_radians(), -8.0f32.to_radians());
+            for f in 0..4 {
+                render_with_water(&mut renderer, &mut scene, &cam_rays, 2.0 + f as f32 / 60.0, &empty_wi, (f == 3).then_some("01_swamp50_attic_godrays.png"));
+            }
+
+            // User's exact attic cobweb camera: (-5.3, 86.2, 20.4) facing 333°, -25°
+            let cam_web = crate::render::FlyCamera::new(Vec3::new(-5.3, 86.2, 20.4), 333.0f32.to_radians(), -25.0f32.to_radians());
+            for f in 0..3 {
+                render_with_water(&mut renderer, &mut scene, &cam_web, 2.5 + f as f32 / 60.0, &empty_wi, (f == 2).then_some("02_swamp50_attic_cobweb_intact.png"));
+            }
+            // Stamp an interactive non-permanent tear right through the center of the attic web!
+            scene.stamp_web_tear(Vec3::new(-0.7, 82.3, 16.5), Vec3::X, 1.85);
+            let (tp, _) = scene.web_tear_uniforms();
+            assert!(tp[0][3] > 0.5, "web tear slot must be active immediately after stamping");
+            for f in 0..3 {
+                render_with_water(&mut renderer, &mut scene, &cam_web, 2.6 + f as f32 / 60.0, &empty_wi, (f == 2).then_some("03_swamp50_attic_cobweb_torn.png"));
+            }
+            // Simulate 10.5 seconds of cloth updates -> tear heals cleanly back to 0!
+            for i in 0..630 {
+                scene.update_cloth(&queue, 1.0 / 60.0, 2.7 + i as f32 / 60.0, &crate::render::wind::WindUniform::CALM, cam_web.position);
+            }
+            let (tp_healed, _) = scene.web_tear_uniforms();
+            assert!(tp_healed[0][3] <= 0.01, "non-permanent web tear must self-heal after ~10s (got {})", tp_healed[0][3]);
+            render_with_water(&mut renderer, &mut scene, &cam_web, 13.1, &empty_wi, Some("04_swamp50_attic_cobweb_healed.png"));
+
+            // Second cobweb check (stairs)
+            let cam_web2 = crate::render::FlyCamera::new(Vec3::new(-51.6, 73.2, 4.9), 90.0f32.to_radians(), 0.0f32.to_radians());
+            render_with_water(&mut renderer, &mut scene, &cam_web2, 13.2, &empty_wi, Some("05_swamp50_cobweb_stairs.png"));
+        }
+
+        // ---- 2. Swamp_60 & Wood_10: CS2-Style Interactive Parting Water Froth/Slush + Wake Foam ----
+        for (lvl_name, prefix) in [("Swamp_60", "06_swamp60"), ("Wood_10", "09_wood10")] {
+            let level = r3_data::level::Level::load(&dir, lvl_name).unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            data.environment = Environment::new(&sectors);
+            data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+            if lvl_name == "Wood_10" {
+                eprintln!("WOOD_10 godray_beams count = {}", data.godray_beams.len());
+            }
+            let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+            scene.set_character_ai(false);
+            scene.set_modern(&device, &queue, &mut renderer, true);
+            scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+            renderer.cancel_era_transition();
+
+            // Pick the largest water surface in this level and frame an unobstructed overview over open water.
+            let best_surf = scene
+                .water_surfaces()
+                .max_by(|a, b| {
+                    let aa = (a.2.x - a.1.x).max(0.0) * (a.2.y - a.1.y).max(0.0);
+                    let ba = (b.2.x - b.1.x).max(0.0) * (b.2.y - b.1.y).max(0.0);
+                    aa.partial_cmp(&ba).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            let Some(((_, wz), lo, hi)) = best_surf else {
+                continue;
+            };
+            let mut center_xy = (lo.truncate() + hi.truncate()) * 0.5;
+            if lvl_name == "Swamp_60" {
+                // Shift right into the open marsh water beside the wooden dock so the full parted slush trail is clear!
+                center_xy += Vec2::new(7.5, 2.5);
+            }
+            let cam_pos = Vec3::new(center_xy.x, center_xy.y - 9.5, wz + 6.8);
+            let cam = crate::render::FlyCamera::new(cam_pos, 90.0f32.to_radians(), -34.0f32.to_radians());
+
+            // Undisturbed shot (warm up ripple field cleanly around center_xy)
+            let idle_wi = crate::render::water::WaterInput { focus: center_xy, dt: 1.0 / 60.0, drops: Vec::new() };
+            for f in 0..8 {
+                render_with_water(
+                    &mut renderer,
+                    &mut scene,
+                    &cam,
+                    1.0 + f as f32 / 60.0,
+                    &idle_wi,
+                    (f == 7 && lvl_name == "Swamp_60").then_some("06_swamp60_water_undisturbed.png"),
+                );
+            }
+
+            // Simulate Rayman wading diagonally across the water for 75 frames -> carves parted wake trail!
+            let mut act = crate::water_activity::WaterActivity::default();
+            let mut p_xy = center_xy + Vec2::new(-5.0, -2.0);
+            let vel_xy = Vec2::new(7.2, 2.8);
+            let mut t = 1.2f32;
+            for f in 0..75 {
+                let dt = 1.0 / 60.0;
+                p_xy += vel_xy * dt;
+                t += dt;
+                let ps = crate::water_activity::PlayerWaterState {
+                    feet: Vec3::new(p_xy.x, p_xy.y, wz - 0.12),
+                    facing: Vec3::new(vel_xy.x, vel_xy.y, 0.0).normalize(),
+                    velocity: Vec3::new(vel_xy.x, vel_xy.y, 0.0),
+                    grounded: true,
+                    helicoptering: false,
+                };
+                let _ = act.update(&scene, cam.position, cam.forward(), dt, false, false, Some(ps));
+                let mut wi = act.take();
+                wi.focus = center_xy;
+                let fname = (f == 74).then(|| format!("{prefix}_water_parted.png"));
+                render_with_water(&mut renderer, &mut scene, &cam, t, &wi, fname.as_deref());
+            }
+
+            // For Swamp_60, simulate 300 idle frames (~5s) to verify the parted froth creeps back!
+            if lvl_name == "Swamp_60" {
+                for f in 0..300 {
+                    t += 1.0 / 60.0;
+                    render_with_water(
+                        &mut renderer,
+                        &mut scene,
+                        &cam,
+                        t,
+                        &idle_wi,
+                        (f == 299).then_some("08_swamp60_water_healing.png"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn v190_visual_verification() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let Some(save_dir) = std::env::var_os("RH_VERIFY_V190_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&save_dir);
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("assets/materials.toml"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup { source: None, images: None }
+        };
+
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("device");
+        let (w, h) = (1280u32, 720u32);
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("verify_v190"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let mut renderer = crate::render::Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+        renderer.set_ray_tracing(crate::settings::RayTracingConfig { gi: true, shadows: true, reflections: true });
+        let empty_wi = crate::render::water::WaterInput::default();
+
+        let render_shot = |renderer: &mut crate::render::Renderer,
+                           scene: &mut LevelScene,
+                           cam: &crate::render::FlyCamera,
+                           t: f32,
+                           save_name: Option<&str>| {
+            let fog = scene.data.environment.fog_at(cam.position);
+            let bg = fog.map_or([0.05f32, 0.04, 0.06], |f| f.background);
+            let u = crate::render::CameraUniform {
+                view_proj: cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
+                eye: [cam.position.x, cam.position.y, cam.position.z, 0.0],
+                time: [t, 1.0, 0.0, 0.0],
+                background: [bg[0], bg[1], bg[2], 1.0],
+                fog_color: fog.map_or([bg[0], bg[1], bg[2], 0.0], |f| [f.color[0], f.color[1], f.color[2], 1.0]),
+                fog: fog.map_or([0.0; 4], |f| [f.near, f.far, f.blend_near, f.blend_far]),
+                wind: bytemuck::Zeroable::zeroed(),
+                clip: [0.0; 4],
+                water_boxes: [[0.0; 4]; 4],
+                water_zs: [-1.0e9; 4],
+                water_mask_rect: [0.0; 4],
+            };
+            let mut enc = device.create_command_encoder(&Default::default());
+            let pre = renderer.draw(&device, &queue, &mut enc, &color_view, (w, h), scene, &u, &empty_wi, crate::render::post::PostOverrides::default());
+            queue.submit(pre.into_iter().chain(std::iter::once(enc.finish())));
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            if let Some(name) = save_name {
+                let _ = crate::capture::save_png(&device, &queue, &color_tex, &save_dir.join(name));
+            }
+        };
+
+        // 1. `intro_15`: Colored depth-occluded lens flare on lantern + peeking eyes cave & log checks!
+        {
+            let level = r3_data::level::Level::load(&dir, "intro_15").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            data.environment = Environment::new(&sectors);
+            data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+            eprintln!("intro_15 lens_flares={} godray_beams={}", data.lens_flares.len(), data.godray_beams.len());
+            for (i, fl) in data.lens_flares.iter().enumerate() {
+                eprintln!("  flare[{i}] pos={:?} col={:?} r={:.2} int={:.2}", fl.position, fl.color, fl.radius, fl.intensity);
+            }
+            let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+            scene.set_character_ai(false);
+            scene.set_modern(&device, &queue, &mut renderer, true);
+            scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+            renderer.cancel_era_transition();
+
+            // Shot 1: User's exact lantern lens-flare camera (75.5, 72.4, 25.0) facing 271°, -38°
+            let cam1 = crate::render::FlyCamera::new(Vec3::new(75.5, 72.4, 25.0), 271.0f32.to_radians(), -38.0f32.to_radians());
+            for f in 0..4 {
+                render_shot(&mut renderer, &mut scene, &cam1, 2.0 + f as f32 / 60.0, (f == 3).then_some("01_intro15_lantern_lensflare.png"));
+            }
+            // Shot 2: User's exact cave peeking eyes camera (124.6, 80.4, 21.4) facing 343°, -3°
+            let cam2 = crate::render::FlyCamera::new(Vec3::new(124.6, 80.4, 21.4), 343.0f32.to_radians(), -3.0f32.to_radians());
+            for f in 0..3 {
+                render_shot(&mut renderer, &mut scene, &cam2, 2.2 + f as f32 / 60.0, (f == 2).then_some("02_intro15_eyes_cave.png"));
+            }
+            // Shot 3: Original wooden log hollow eyes (-36.4, 30.1, 4.1) facing 323°, 1°
+            let cam3 = crate::render::FlyCamera::new(Vec3::new(-36.4, 30.1, 4.1), 323.0f32.to_radians(), 1.0f32.to_radians());
+            for f in 0..3 {
+                render_shot(&mut renderer, &mut scene, &cam3, 2.3 + f as f32 / 60.0, (f == 2).then_some("03_intro15_eyes_log.png"));
+            }
+        }
+
+        // 2. `Swamp_50`: Cobweb top-edge fix at user's exact camera (-28.0, 28.7, 3.7) facing 277°, 34°
+        {
+            let level = r3_data::level::Level::load(&dir, "Swamp_50").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            data.environment = Environment::new(&sectors);
+            data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+            eprintln!("Swamp_50 lens_flares={} godray_beams={}", data.lens_flares.len(), data.godray_beams.len());
+            let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+            scene.set_character_ai(false);
+            scene.set_modern(&device, &queue, &mut renderer, true);
+            scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+            renderer.cancel_era_transition();
+
+            let cam4 = crate::render::FlyCamera::new(Vec3::new(-28.0, 28.7, 3.7), 277.0f32.to_radians(), 34.0f32.to_radians());
+            for f in 0..3 {
+                render_shot(&mut renderer, &mut scene, &cam4, 2.5 + f as f32 / 60.0, (f == 2).then_some("04_swamp50_cobweb_top.png"));
+            }
+            let cam4b = crate::render::FlyCamera::new(Vec3::new(-28.0, 28.7, 3.7), 277.0f32.to_radians(), 16.0f32.to_radians());
+            for f in 0..3 {
+                render_shot(&mut renderer, &mut scene, &cam4b, 2.6 + f as f32 / 60.0, (f == 2).then_some("04b_swamp50_cobweb_mid.png"));
+            }
+        }
+
+        // 3. `Wood_10`: Hi-res spider-web trampoline (still + active outward radial wave!),
+        //    game-wide godrays, 3D Lockjaw chain, & high-contrast Secret Finder outline!
+        {
+            let level = r3_data::level::Level::load(&dir, "Wood_10").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            let chars = r3_data::level::character::Characters::read(&level).unwrap();
+            let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+            let mut world = r3_sim::World::new(&level, ai, &chars);
+            world.cheats.secret_finder = true;
+            data.environment = Environment::new(&sectors);
+            data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+            data.characters = crate::render::characters::CharacterSceneData::build(&level, chars, &mut data, &modern, &mut lookup);
+            data.world = Some(world);
+            eprintln!("Wood_10 trampoline_webs={} godray_beams={} lens_flares={}", data.trampoline_web_bounds.len(), data.godray_beams.len(), data.lens_flares.len());
+            let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+            scene.set_character_ai(false);
+            scene.set_modern(&device, &queue, &mut renderer, true);
+            scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+            renderer.cancel_era_transition();
+
+            // Shot 5 & 6: User's exact spider-web trampoline camera (63.9, -165.8, -17.2) facing 228°, -52°
+            let cam_web = crate::render::FlyCamera::new(Vec3::new(63.9, -165.8, -17.2), 228.0f32.to_radians(), -52.0f32.to_radians());
+            scene.update_characters(&device, &queue, 1.0 / 60.0, &cam_web, false);
+            for f in 0..3 {
+                render_shot(&mut renderer, &mut scene, &cam_web, 2.0 + f as f32 / 60.0, (f == 2).then_some("05_wood10_trampoline_still.png"));
+            }
+            // Stamp an outward radial bounce wave right at the center of the trampoline web!
+            scene.stamp_trampoline_wave(Vec3::new(58.5, -169.1, -27.0), 1.35);
+            for f in 0..14 {
+                scene.update_cloth(&queue, 1.0 / 60.0, 2.2 + f as f32 / 60.0, &crate::render::wind::WindUniform::CALM, cam_web.position);
+                render_shot(&mut renderer, &mut scene, &cam_web, 2.2 + f as f32 / 60.0, (f == 13).then_some("06_wood10_trampoline_wave.png"));
+            }
+
+            // Shot 7: 3D Repeatable LockJaw Chain close-up right in front of the camera!
+            scene.set_character_ai(true);
+            if let Some(w_ref) = scene.world.as_mut() {
+                w_ref.effects.beams.push(r3_sim::effects::BeamEffect {
+                    handle: 9001,
+                    kind: 10999,
+                    start: Vec3::new(56.6, -168.0, -23.0),
+                    end: Vec3::new(60.2, -168.0, -22.3),
+                    width: 0.25,
+                    material: None,
+                    ttl: 2.0,
+                    age: 0.0,
+                });
+                w_ref.effects.elapsed = 1.4;
+            }
+            let cam_chain = crate::render::FlyCamera::new(Vec3::new(58.4, -165.8, -22.2), 270.0f32.to_radians(), -12.0f32.to_radians());
+            scene.update_characters(&device, &queue, 1.0 / 60.0, &cam_chain, false);
+            for f in 0..3 {
+                render_shot(&mut renderer, &mut scene, &cam_chain, 3.0 + f as f32 / 60.0, (f == 2).then_some("07_lockjaw_3d_chain.png"));
+            }
+            scene.set_character_ai(false);
+            if let Some(w_ref) = scene.world.as_mut() {
+                w_ref.effects.beams.clear();
+            }
+
+            // Shot 8: Secret Finder high-contrast outline over bright daytime Clearleaf Forest!
+            if let Some(t0) = scene.secret_finder_targets().first().copied() {
+                let cam_sf = crate::render::FlyCamera::new(t0.position + Vec3::new(0.0, -6.5, 2.2), 90.0f32.to_radians(), -14.0f32.to_radians());
+                scene.update_characters(&device, &queue, 1.0 / 60.0, &cam_sf, false);
+                for f in 0..3 {
+                    render_shot(&mut renderer, &mut scene, &cam_sf, 3.2 + f as f32 / 60.0, (f == 2).then_some("08_secret_finder_contrast.png"));
+                }
+            }
+        }
+
+        // 4. `sea_10`: GTA 6 / Red Alert 3 Gerstner Ocean Shader + Volumetric Sea Sky Godrays!
+        {
+            let level = r3_data::level::Level::load(&dir, "sea_10").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            data.environment = Environment::new(&sectors);
+            data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+            eprintln!("sea_10 godray_beams={} lens_flares={}", data.godray_beams.len(), data.lens_flares.len());
+            let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+            scene.set_character_ai(false);
+            scene.set_modern(&device, &queue, &mut renderer, true);
+            scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+            renderer.cancel_era_transition();
+
+            // Shot 9: Wide deck & bow view looking across the pirate ship + rolling 3D Gerstner ocean + golden sun glitter!
+            let cam_sea1 = crate::render::FlyCamera::new(Vec3::new(36.0, -48.0, 82.0), 112.0f32.to_radians(), -20.0f32.to_radians());
+            for f in 0..4 {
+                render_shot(&mut renderer, &mut scene, &cam_sea1, 4.0 + f as f32 / 60.0, (f == 3).then_some("09_sea10_gerstner_ocean_wide.png"));
+            }
+            // Shot 10: Low water-skimming close-up of rolling 3D swells, turquoise backlit SSS crests, whitecaps & stern V-wake!
+            let cam_sea2 = crate::render::FlyCamera::new(Vec3::new(38.0, -78.0, 62.5), 115.0f32.to_radians(), -12.0f32.to_radians());
+            for f in 0..4 {
+                render_shot(&mut renderer, &mut scene, &cam_sea2, 5.2 + f as f32 / 60.0, (f == 3).then_some("10_sea10_gerstner_ocean_wake.png"));
+            }
+        }
+
+        // 5. `Swamp_81`: Verify `look_at == 2` vertical billboard godrays upgraded to 3D volumetric shafts!
+        {
+            let level = r3_data::level::Level::load(&dir, "Swamp_81").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            data.environment = Environment::new(&sectors);
+            data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+            eprintln!("Swamp_81 godray_beams={}", data.godray_beams.len());
+            assert!(!data.godray_beams.is_empty(), "Swamp_81 vertical light-shaft billboards must be upgraded to 3D godray beams!");
+            if let Some(b0) = data.godray_beams.first().copied() {
+                let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+                scene.set_character_ai(false);
+                scene.set_modern(&device, &queue, &mut renderer, true);
+                scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+                renderer.cancel_era_transition();
+                let eye = b0.center + Vec3::new(0.0, -18.0, 2.0);
+                let cam_g = crate::render::FlyCamera::new(eye, 90.0f32.to_radians(), -5.0f32.to_radians());
+                for f in 0..3 {
+                    render_shot(&mut renderer, &mut scene, &cam_g, 2.0 + f as f32 / 60.0, (f == 2).then_some("11_swamp81_godrays.png"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn menu_20_secret_finder_tracks_both_chimney_switches_and_clears_as_flipped() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+            return;
+        };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("assets/materials.toml"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup { source: None, images: None }
+        };
+        let mut renderer = crate::render::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let level = r3_data::level::Level::load(&dir, "menu_20").unwrap();
+        let geo = StaticGeometry::read(&level).unwrap();
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+        let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+        let mut world = r3_sim::World::new(&level, ai, &chars);
+        world.cheats.secret_finder = true;
+        data.environment = Environment::new(&sectors);
+        data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+        data.characters = crate::render::characters::CharacterSceneData::build(&level, chars, &mut data, &modern, &mut lookup);
+        data.world = Some(world);
+        let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+        let cam = crate::render::FlyCamera::new(Vec3::new(141.0, -295.0, -100.0), 90.0f32.to_radians(), 10.0f32.to_radians());
+        for _ in 0..5 {
+            scene.update_characters(&device, &queue, 1.0 / 60.0, &cam, false);
+        }
+        // Both un-flipped chimney switches (`FRG_Switch_Mural_01` and `FRG_Switch_Mural_02`) must be targeted (deduplicated: exactly 2)!
+        assert_eq!(
+            scene.secret_finder_targets().len(),
+            2,
+            "menu_20 Secret Finder must target both un-flipped chimney switches, got {:?}",
+            scene.secret_finder_targets()
+        );
+        // Flip `FRG_Switch_Mural_02` -> only `FRG_Switch_Mural_01` should remain!
+        if let Some(w) = scene.world_mut() {
+            let sw2 = w.find("FRG_Switch_Mural_02").unwrap();
+            w.actors[sw2].custom_bits |= 1u64 << 32;
+        }
+        scene.update_characters(&device, &queue, 1.0 / 60.0, &cam, false);
+        assert_eq!(
+            scene.secret_finder_targets().len(),
+            1,
+            "after flipping FRG_Switch_Mural_02, Secret Finder must point exclusively to FRG_Switch_Mural_01, got {:?}",
+            scene.secret_finder_targets()
+        );
+        assert!(
+            scene.secret_finder_targets()[0].position.distance(Vec3::new(117.22, -279.05, -85.38)) < 1.5,
+            "remaining target must be FRG_Switch_Mural_01, got {:?}",
+            scene.secret_finder_targets()[0]
+        );
+    }
+}
+
+/// Extracts the bright dominant RGB hue AND whether UV `v = 0` is the bright aperture
+/// edge (vs `v = 1`) from a light-beam texture (`mips[0]`) so warm sunlit shafts,
+/// emerald woodland beams, and cool moonlit rays keep their authored color and exact
+/// 3D travel orientation when upgraded to 3D volumetric godrays.
+fn sample_beam_texture_info(tex: Option<&TextureData>) -> (Vec3, bool) {
+    let default_tint = Vec3::new(1.0, 0.92, 0.72);
+    let Some(t) = tex else {
+        return (default_tint, true);
+    };
+    let Some(mip0) = t.mips.first() else {
+        return (default_tint, true);
+    };
+    let w = t.width.max(1) as usize;
+    let h = t.height.max(1) as usize;
+    let mut sum = Vec3::ZERO;
+    let mut weight_sum = 0.0f32;
+    let mut top_lum = 0.0f32;
+    let mut bot_lum = 0.0f32;
+    let mut top_n = 0.0f32;
+    let mut bot_n = 0.0f32;
+    let step_x = (w / 32).max(1);
+    let step_y = (h / 32).max(1);
+    let mut y = 0usize;
+    while y < h {
+        let mut x = 0usize;
+        while x < w {
+            let i = (y * w + x) * 4;
+            if i + 3 < mip0.len() {
+                let r = mip0[i] as f32 / 255.0;
+                let g = mip0[i + 1] as f32 / 255.0;
+                let b = mip0[i + 2] as f32 / 255.0;
+                let a = mip0[i + 3] as f32 / 255.0;
+                let peak = r.max(g).max(b);
+                let energy = peak * a;
+                if y * 4 < h {
+                    top_lum += energy;
+                    top_n += 1.0;
+                } else if y * 4 >= h * 3 {
+                    bot_lum += energy;
+                    bot_n += 1.0;
+                }
+                if peak > 0.15 && a > 0.08 {
+                    let wt = peak * peak * a;
+                    sum += Vec3::new(r, g, b) * wt;
+                    weight_sum += wt;
+                }
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    let v_bright_at_zero = (top_lum / top_n.max(1.0)) >= (bot_lum / bot_n.max(1.0));
+    if weight_sum <= 1e-4 {
+        return (default_tint, v_bright_at_zero);
+    }
+    let avg = sum / weight_sum;
+    let peak = avg.x.max(avg.y).max(avg.z).max(0.1);
+    ((avg / peak).clamp(Vec3::splat(0.18), Vec3::ONE), v_bright_at_zero)
+}
+
+/// Clusters a flat 2D window/skylight/forest light-beam mesh into individual
+/// oriented 3D volumetric ray-marched godray shafts (`GodrayBeamInstance`).
+fn extract_volumetric_godray_beams(
+    verts: &[Vertex],
+    tex_tint: Vec3,
+    v_bright_at_zero: bool,
+    is_vertical_billboard: bool,
+    allow_tall_sky_shaft: bool,
+    sector: Option<NodeId>,
+    node: Option<NodeId>,
+    out: &mut Vec<super::flame::GodrayBeamInstance>,
+) {
+    let tri_count = verts.len() / 3;
+    if tri_count == 0 {
+        return;
+    }
+    // Union-Find connected triangle clustering by shared quantized vertices (0.45u cell)
+    // so multi-window draws like `Swamp_50 node=378` split cleanly into 1 beam per window.
+    let mut parent: Vec<usize> = (0..tri_count).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let mut cell_owner: HashMap<[i32; 3], usize> = HashMap::with_capacity(tri_count * 3);
+    for (ti, tri) in verts.chunks_exact(3).enumerate() {
+        for v in tri {
+            let k = [
+                (v.position[0] / 0.45).round() as i32,
+                (v.position[1] / 0.45).round() as i32,
+                (v.position[2] / 0.45).round() as i32,
+            ];
+            if let Some(&prev) = cell_owner.get(&k) {
+                let ra = find(&mut parent, ti);
+                let rb = find(&mut parent, prev);
+                if ra != rb {
+                    parent[ra] = rb;
+                }
+            } else {
+                cell_owner.insert(k, ti);
+            }
+        }
+    }
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for ti in 0..tri_count {
+        groups.entry(find(&mut parent, ti)).or_default().push(ti);
+    }
+
+    for tris in groups.values() {
+        let mut pts: Vec<(Vec3, Vec3, Vec2)> = Vec::with_capacity(tris.len() * 3);
+        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        let (mut u_lo, mut u_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut v_lo, mut v_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut lum_lo, mut lum_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for &ti in tris {
+            for k in 0..3 {
+                let v = verts[ti * 3 + k];
+                let p = Vec3::from(v.position);
+                let c = Vec3::new(v.color[0], v.color[1], v.color[2]);
+                let uv = Vec2::from(v.uv0);
+                let lum = c.x.max(c.y).max(c.z);
+                lo = lo.min(p);
+                hi = hi.max(p);
+                u_lo = u_lo.min(uv.x);
+                u_hi = u_hi.max(uv.x);
+                v_lo = v_lo.min(uv.y);
+                v_hi = v_hi.max(uv.y);
+                lum_lo = lum_lo.min(lum);
+                lum_hi = lum_hi.max(lum);
+                pts.push((p, c, uv));
+            }
+        }
+        let ext = hi - lo;
+        let max_ext = ext.max_element();
+        let min_ext = ext.min_element();
+        // Skip tiny flares, giant skyboxes, or flat distant sky-glow window backdrops
+        // (e.g. `Swamp_50 node=384`: 2 tris, 36u wide × 0.3u deep, constant UV).
+        let max_allowed = if allow_tall_sky_shaft { 165.0 } else { 105.0 };
+        if ext.length() < 2.6 || max_ext > max_allowed {
+            continue;
+        }
+        if tris.len() <= 4 && min_ext < 0.55 && max_ext > 20.0 && (u_hi - u_lo) < 0.12 {
+            continue;
+        }
+
+        let mut col_sum = Vec3::ZERO;
+        let mut col_w = 0.0f32;
+        for &(_, c, _) in &pts {
+            let lum = c.x.max(c.y).max(c.z);
+            if lum > 0.08 {
+                col_sum += c * lum;
+                col_w += lum;
+            }
+        }
+
+        // Determine exact 3D light-travel axis `w_dir` (from bright window/skylight aperture
+        // toward the faded room end):
+        // 1. Primary: UV `v` gradient (`v = 0` window opening -> `v = 1` faded tail, flipped
+        //    automatically when the texture's bright end is at `v = 1`). This recovers exact
+        //    slanted dormer & horizontal doorway directions (e.g. `Swamp_50 node=378`!).
+        // 2. Secondary: vertex brightness gradient (`bright -> dim`) when UV `v` is constant.
+        // 3. Fallback: top-to-bottom (`hi.z -> lo.z`).
+        let mut w_raw = Vec3::ZERO;
+        let v_span = v_hi - v_lo;
+        if v_span > 0.18 {
+            let (mut a_sum, mut a_n, mut b_sum, mut b_n) = (Vec3::ZERO, 0.0f32, Vec3::ZERO, 0.0f32);
+            let va_cut = v_lo + v_span * 0.28;
+            let vb_cut = v_hi - v_span * 0.28;
+            for &(p, _, uv) in &pts {
+                if uv.y <= va_cut {
+                    a_sum += p;
+                    a_n += 1.0;
+                }
+                if uv.y >= vb_cut {
+                    b_sum += p;
+                    b_n += 1.0;
+                }
+            }
+            if a_n > 0.0 && b_n > 0.0 {
+                let d = (b_sum / b_n) - (a_sum / a_n);
+                let dir_v = if v_bright_at_zero { d } else { -d };
+                if dir_v.length() > 0.9 {
+                    w_raw = dir_v;
+                }
+            }
+        }
+        if w_raw.length_squared() < 0.5 && (lum_hi - lum_lo) > 0.18 {
+            let mid_lum = 0.5 * (lum_lo + lum_hi);
+            let (mut b_sum, mut b_n, mut d_sum, mut d_n) = (Vec3::ZERO, 0.0f32, Vec3::ZERO, 0.0f32);
+            for &(p, c, _) in &pts {
+                if c.x.max(c.y).max(c.z) >= mid_lum {
+                    b_sum += p;
+                    b_n += 1.0;
+                } else {
+                    d_sum += p;
+                    d_n += 1.0;
+                }
+            }
+            if b_n > 0.0 && d_n > 0.0 {
+                let d = (d_sum / d_n) - (b_sum / b_n);
+                if d.length() > 0.9 {
+                    w_raw = d;
+                }
+            }
+        }
+        if w_raw.length_squared() < 0.5 {
+            let z_span = hi.z - lo.z;
+            let z_top = hi.z - z_span * 0.35;
+            let z_bot = lo.z + z_span * 0.35;
+            let (mut t_sum, mut t_n, mut b_sum, mut b_n) = (Vec3::ZERO, 0.0f32, Vec3::ZERO, 0.0f32);
+            for &(p, _, _) in &pts {
+                if p.z >= z_top {
+                    t_sum += p;
+                    t_n += 1.0;
+                }
+                if p.z <= z_bot {
+                    b_sum += p;
+                    b_n += 1.0;
+                }
+            }
+            let tc = if t_n > 0.0 { t_sum / t_n } else { Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, hi.z) };
+            let bc = if b_n > 0.0 { b_sum / b_n } else { Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, lo.z) };
+            w_raw = bc - tc;
+        }
+        let w_dir = w_raw.normalize_or(Vec3::NEG_Z);
+
+        // Find widest perpendicular axis `u_dir` across the beam cross-section (e.g. window height
+        // on tall dormers or width on wide skylights), and orthogonal `v_dir = w × u`.
+        let mut best_u = Vec3::ZERO;
+        let mut best_d2 = 0.0f32;
+        for i in 0..pts.len() {
+            for j in (i + 1)..pts.len() {
+                let d = pts[j].0 - pts[i].0;
+                let perp = d - w_dir * d.dot(w_dir);
+                let d2 = perp.length_squared();
+                if d2 > best_d2 {
+                    best_d2 = d2;
+                    best_u = perp;
+                }
+            }
+        }
+        let fallback_up = if w_dir.z.abs() > 0.90 { Vec3::X } else { Vec3::Z };
+        let u_dir = best_u.normalize_or_zero();
+        let u_dir = if u_dir.length_squared() > 0.5 {
+            u_dir
+        } else {
+            w_dir.cross(fallback_up).normalize_or(Vec3::X)
+        };
+        let v_dir = w_dir.cross(u_dir).normalize_or(Vec3::Y);
+
+        let (mut pu_lo, mut pu_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut pv_lo, mut pv_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut pw_lo, mut pw_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for &(p, _, _) in &pts {
+            let pu = p.dot(u_dir);
+            let pv = p.dot(v_dir);
+            let pw = p.dot(w_dir);
+            pu_lo = pu_lo.min(pu);
+            pu_hi = pu_hi.max(pu);
+            pv_lo = pv_lo.min(pv);
+            pv_hi = pv_hi.max(pv);
+            pw_lo = pw_lo.min(pw);
+            pw_hi = pw_hi.max(pw);
+        }
+        let raw_w = ((pw_hi - pw_lo) * 0.5).max(1.8);
+        let raw_u = ((pu_hi - pu_lo) * 0.5).clamp(0.85, 16.0);
+        let raw_v = (pv_hi - pv_lo) * 0.5;
+        // Extend softly slightly beyond the card end so the shaft fades smoothly into air
+        // with zero abrupt card cutoff; inflate flat 2D cards into real 3D volumetric tubes!
+        let half_w = raw_w * 1.34;
+        let half_u = raw_u * 1.18;
+        let half_v = if is_vertical_billboard {
+            // Vertical Z-axis billboard shafts (`look_at == 2`, e.g. `Swamp_81`, `Flash_10`, `Moor_19`)
+            // were originally cylindrical sunbeams spinning around Z: give them a true circular 3D cross-section!
+            half_u.clamp(1.25, 12.0)
+        } else if raw_v > 0.45 {
+            (raw_v * 1.28).clamp(1.15, 12.0)
+        } else {
+            (raw_u * 0.58).clamp(1.25, 10.0)
+        };
+        let center = u_dir * (0.5 * (pu_lo + pu_hi))
+            + v_dir * (0.5 * (pv_lo + pv_hi))
+            + w_dir * (0.5 * (pw_lo + pw_hi) + raw_w * 0.16);
+
+        let vcol = if col_w > 1e-4 {
+            let c = col_sum / col_w;
+            let pk = c.x.max(c.y).max(c.z).max(0.2);
+            (c / pk).clamp(Vec3::splat(0.22), Vec3::ONE)
+        } else {
+            Vec3::ONE
+        };
+        let raw_col = (vcol * tex_tint).clamp(Vec3::splat(0.08), Vec3::ONE);
+        let pk = raw_col.x.max(raw_col.y).max(raw_col.z).max(0.15);
+        let beam_col = (raw_col / pk).clamp(Vec3::splat(0.16), Vec3::ONE);
+        let seed = (center.x * 1.13 + center.y * 1.79 + center.z * 0.67).sin() * 100.0;
+
+        out.push(super::flame::GodrayBeamInstance {
+            center,
+            axis_u: u_dir * half_u,
+            axis_v: v_dir * half_v,
+            axis_w: w_dir * half_w,
+            color: beam_col.into(),
+            intensity: 2.95,
+            taper: 0.66,
+            striation: 2.7,
+            dust: 1.0,
+            seed,
+            sector,
+            node,
+        });
     }
 }
 

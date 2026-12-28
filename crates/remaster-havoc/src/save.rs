@@ -290,6 +290,9 @@ fn legacy_save_path() -> Option<PathBuf> {
     if std::env::var_os("RH_SAVE_FILE").is_some_and(|p| !p.is_empty()) {
         return None;
     }
+    if crate::launcher::saves_dir().is_some() {
+        return None;
+    }
     dirs::data_local_dir().map(|d| d.join("remaster-havoc").join("save.toml"))
 }
 
@@ -309,6 +312,9 @@ pub fn slot_path(slot: usize) -> Option<PathBuf> {
             return Some(base.with_file_name(format!("{stem}_{}.{ext}", slot + 1)));
         }
     }
+    if let Some(dir) = crate::launcher::saves_dir() {
+        return Some(dir.join(format!("slot_{}.toml", slot + 1)));
+    }
     dirs::data_local_dir().map(|d| {
         d.join("remaster-havoc")
             .join("saves")
@@ -327,6 +333,9 @@ fn active_slot_path() -> Option<PathBuf> {
             let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("save");
             return Some(base.with_file_name(format!("{stem}_active.txt")));
         }
+    }
+    if let Some(dir) = crate::launcher::saves_dir() {
+        return Some(dir.join("active.txt"));
     }
     dirs::data_local_dir().map(|d| d.join("remaster-havoc").join("saves").join("active.txt"))
 }
@@ -723,6 +732,9 @@ pub fn quicksave_path() -> Option<PathBuf> {
             let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("save");
             return Some(base.with_file_name(format!("{stem}_quicksave.r3qs")));
         }
+    }
+    if let Some(dir) = crate::launcher::saves_dir() {
+        return Some(dir.join("quicksave.r3qs"));
     }
     dirs::data_local_dir().map(|d| d.join("remaster-havoc").join("saves").join("quicksave.r3qs"))
 }

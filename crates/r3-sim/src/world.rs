@@ -1854,10 +1854,34 @@ impl World {
     ///   `YAM_GenGratificator_I1`, pickups, and enemies run their init `rule[0]`
     ///   at level start before setting `NO_AI_TOO_FAR` themselves).
     pub fn awake(&self, a: ActorId) -> bool {
+        let actor = &self.actors[a];
+        // A mural switch struck by a Shock Rocket (`MAT_Gen_Switch_Mural`, e.g. `menu_20`
+        // ceiling chimney switches) sleeps with `NO_AI` / `NO_AI_TOO_FAR` until hit:
+        // always wake it to consume its incoming hit collider AND finish its `rule[2]`
+        // flip/activation animation (which sets bit 33 and notifies `FRG_GenEt_Secret_Door`),
+        // even when struck from a long-range rocket launched in an adjacent sector!
+        if actor.active
+            && !actor.template
+            && actor
+                .model
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("MAT_Gen_Switch_Mural"))
+        {
+            let has_hit = actor.collider.is_some_and(|c| c.hit);
+            let flipping = (actor.custom_bits & (1u64 << 32)) == 0
+                && actor
+                    .mind
+                    .as_ref()
+                    .and_then(|m| m.rule)
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .is_some_and(|b| !b.reflex && b.index == 2);
+            if has_hit || flipping {
+                return true;
+            }
+        }
         if !self.in_active_sector(a) {
             return false;
         }
-        let actor = &self.actors[a];
         let bits = actor.custom_bits;
         if bits & custom_bits::NO_AI != 0 || (bits & custom_bits::FROZEN_PAIR) == custom_bits::FROZEN_PAIR {
             return false;
@@ -3193,7 +3217,28 @@ impl World {
     ///    `MAT_Gen_Switch_Mural` when a rocket strikes the switch's SPO or
     ///    detonates right beside it (`rule[4]` / `rule[10]`).
     fn assist_shock_rocket(&mut self) {
-        let Some(rid) = self.shock_rocket_actor() else {
+        // Also catch an exploding rocket whose `rule[4]` script hid its SPO
+        // (`ActChangeSpoFlag(1, 1)`) and transitioned to `rule[10]` on impact
+        // before `assist_shock_rocket` ran (otherwise `shock_rocket_actor()`
+        // returns `None` on the exact impact tick and skips mural switch hits!).
+        let rid = self.shock_rocket_actor().or_else(|| {
+            self.actors.iter().position(|a| {
+                if !a.active || a.template || a.model.as_deref() != Some("YAM_Poing") {
+                    return false;
+                }
+                let Some(mind) = a.mind.as_ref() else { return false };
+                if !mind.vars.get(3).is_some_and(Value::truthy) {
+                    return false;
+                }
+                let r_idx = mind
+                    .rule
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .filter(|b| !b.reflex)
+                    .map(|b| b.index);
+                r_idx == Some(10) || (r_idx == Some(4) && !a.motion.report.nothing())
+            })
+        });
+        let Some(rid) = rid else {
             self.shock_rocket_boost_armed = false;
             return;
         };
@@ -3212,7 +3257,7 @@ impl World {
         }
 
         // 1. Flight boost on Left Click / Square (PS5) / X (Xbox) during `YAM_Poing.rule[4]`.
-        if rule_idx == Some(4) {
+        if rule_idx == Some(4) && self.actors[rid].visible() {
             if !shoot_held {
                 self.shock_rocket_boost_armed = true;
             }
@@ -3299,12 +3344,14 @@ impl World {
                 if !sw.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("MAT_Gen_Switch_Mural")) {
                     continue;
                 }
-                // Already triggered (`bit 33`) or no longer a target (`extended bit 13` = bit 45).
-                if sw.custom_bits & (1u64 << 32) != 0 || sw.custom_bits & (1u64 << 45) == 0 {
+                // Already triggered (`bit 33` = `1 << 32`).
+                if sw.custom_bits & (1u64 << 32) != 0 {
                     continue;
                 }
+                let sw_spo0 = sw.mind.as_ref().and_then(|m| m.vars.first()).and_then(|v| v.ptr());
                 let sw_spo1 = sw.mind.as_ref().and_then(|m| m.vars.get(1)).and_then(|v| v.ptr());
-                let direct_spo_hit = sw_spo1.is_some() && hit_spos.contains(&sw_spo1);
+                let direct_spo_hit = (sw_spo0.is_some() && hit_spos.contains(&sw_spo0))
+                    || (sw_spo1.is_some() && hit_spos.contains(&sw_spo1));
                 let local_center = sw
                     .zones
                     .as_ref()
@@ -3317,7 +3364,9 @@ impl World {
                     .unwrap_or(Vec3::ZERO);
                 let world_center = sw.position() + sw.rotation() * local_center;
                 let dist = rpos.distance(world_center).min(rpos.distance(sw.position()));
-                if (direct_spo_hit || dist <= 3.2) && best_sw.is_none_or(|(_, bd)| dist < bd) {
+                let targetable = (sw.custom_bits & (1u64 << 45)) != 0;
+                let splash_r = if targetable { 5.8 } else { 4.2 };
+                if (direct_spo_hit || dist <= splash_r) && best_sw.is_none_or(|(_, bd)| dist < bd) {
                     best_sw = Some((sw_id, dist));
                 }
             }

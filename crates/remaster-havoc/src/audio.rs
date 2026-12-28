@@ -1061,9 +1061,17 @@ fn is_one_shot_music(category: SoundCategory, event_name: &str, playlist: &[Play
     false
 }
 
-/// Authentic Rayman 3 water plunge event in `FIXE.HXC` (`Play_BLr_SplashIn01`).
+/// Authentic Rayman 3 water & footstep switch events in `FIXE.HXC`.
 const EV_WATER_SPLASH_IN: u32 = 0x000e_0029;
-/// Synthetic event IDs for procedural water foley clips (outside DARE's range).
+const EV_RM_WALK_RIGHT: u32 = 0x000c_0000; // Play_SWs_RmRight (CSwitchResData)
+const EV_RM_WALK_LEFT: u32 = 0x000c_0001;  // Play_SWs_RmLeft  (CSwitchResData)
+const EV_RM_RUN_RIGHT: u32 = 0x000c_0002;  // Play_SRs_RmRight (CSwitchResData)
+const EV_RM_RUN_LEFT: u32 = 0x000c_0003;   // Play_SRs_RmLeft  (CSwitchResData)
+const EV_RM_LANDING: u32 = 0x000c_0004;    // Play_SLs_RmLanding (CSwitchResData)
+/// `FIXE.HXC` `CSwitchResData` surface keys for Rayman's studio-recorded water footsteps.
+const SWITCH_WATER_SOFT: u32 = 13; // *_RmWaterS1*
+const SWITCH_WATER_HARD: u32 = 14; // *_RmWaterH1*
+/// Synthetic event IDs for procedural water foley fallback clips (used only if `FIXE.HXC` lacks water waves).
 const SYNTH_EV_WATER_JUMP: u32 = 0xF001_0001;
 const SYNTH_EV_WATER_RUN: u32 = 0xF001_0002;
 const SYNTH_EV_WATER_WALK: u32 = 0xF001_0003;
@@ -1454,7 +1462,20 @@ pub struct AudioEngine {
     last_globox_laugh: Option<std::time::Instant>,
     /// Last pushed acoustic environment (only sends `MixerOp` on change).
     last_env: AudioEnvironment,
-    /// Pre-synthesized procedural water splash / run / walk foley bank.
+    /// Live player-in-water surface state so Rayman's animation footstep events
+    /// (`Play_SWs_Rm*`, `Play_SRs_Rm*`, `Play_SLs_RmLanding`) route directly to
+    /// `FIXE.HXC`'s real studio-recorded water branches (keys 13 & 14).
+    player_in_water: bool,
+    player_water_deep: bool,
+    /// Alternates left/right foot when triggering bank water footsteps directly.
+    water_step_left: bool,
+    /// Timestamp of the latest animation-triggered water footstep so `WaterActivity`
+    /// never double-triggers on top of Rayman's animation footfalls.
+    last_anim_water_step: Option<std::time::Instant>,
+    /// Timestamp of the latest water footstep from *either* animation or `WaterActivity`,
+    /// enforcing a natural minimum stride interval so water footsteps never flam/machine-gun.
+    last_water_step_played: Option<std::time::Instant>,
+    /// Pre-synthesized procedural water splash / run / walk foley bank (fallback).
     water_foley: WaterFoleyBank,
 }
 
@@ -1553,13 +1574,28 @@ impl AudioEngine {
             last_knaaren_banter: None,
             last_globox_laugh: None,
             last_env: AudioEnvironment::DRY,
+            player_in_water: false,
+            player_water_deep: false,
+            water_step_left: false,
+            last_anim_water_step: None,
+            last_water_step_played: None,
             water_foley: WaterFoleyBank::generate(),
         }
     }
 
+    /// Updates whether Rayman's boots are currently touching water (`in_water`) and
+    /// wading deeper (`deep`), routing Rayman's animation footstep switches directly
+    /// to `FIXE.HXC`'s studio-recorded water footstep waves (`SW/SR/SL_RmWater*`).
+    pub fn set_player_water_state(&mut self, in_water: bool, deep: bool) {
+        self.player_in_water = in_water;
+        self.player_water_deep = deep;
+    }
+
     /// Plays a spatialized 3D water interaction sound (jumping/diving splash,
-    /// brisk running splash footstep, or gentle walking slosh footstep) routed
-    /// through `SoundCategory::Sound` and biome Schroeder reverb.
+    /// running water footstep, or walking water footstep) using Rayman 3's
+    /// authentic studio-recorded `FIXE.HXC` water samples (`Play_BLr_SplashIn01`,
+    /// `SR_RmWater*`, `SW_RmWater*`, `SL_RmWater*`), falling back to procedural
+    /// liquid foley only when the bank lacks them.
     pub fn play_water_sound(&mut self, event: WaterSoundEvent) {
         if self.op_tx.is_none() {
             return;
@@ -1567,64 +1603,115 @@ impl AudioEngine {
         let rolloff = (8.0, 42.0);
         match event {
             WaterSoundEvent::JumpSplash { pos, intensity } => {
-                let gain = intensity.clamp(0.40, 1.25);
-                // If authentic `Play_BLr_SplashIn01` is in `FIXE.HXC` and not already
-                // triggered by CPA scripts this instant, play it for classic weight and
-                // layer a subtle 44.1 kHz spray accent; otherwise play the full synth splash.
+                let gain = intensity.clamp(0.45, 1.25);
                 let already_playing_bank = self.is_event_active_on_bus(SoundCategory::Sound, EV_WATER_SPLASH_IN);
                 let mut played_bank = false;
                 if !already_playing_bank {
                     self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1);
                     if let Some(resolved) = self.bank.resolve(EV_WATER_SPLASH_IN, self.lang, self.rng) {
-                        let req = DecodeRequest {
-                            handle: self.water_foley.alloc_handle(),
-                            category: SoundCategory::Sound,
-                            resolved,
-                            actor: None,
-                            position: Some(pos),
-                            rolloff,
-                            voice_gen: 0,
-                        };
-                        if let Some(mut voice) = build_voice(&self.archives, &self.cache, req) {
-                            for seg in &mut voice.playlist {
-                                seg.gain_linear *= gain * 0.90;
-                            }
-                            self.send_op(MixerOp::AddVoice(voice));
+                        if self.play_resolved_water_clip(resolved, pos, rolloff, gain * 0.95) {
                             played_bank = true;
                         }
                     }
                 }
-                let idx = WaterFoleyBank::pick_non_repeating(
-                    &mut self.rng,
-                    &mut self.water_foley.last_jump,
-                    self.water_foley.jump_splash.len(),
-                );
-                let clip = self.water_foley.jump_splash[idx].clone();
-                let synth_gain = if played_bank || already_playing_bank { gain * 0.36 } else { gain * 0.85 };
-                self.play_foley_clip(SYNTH_EV_WATER_JUMP, clip, pos, rolloff, synth_gain);
+                if !played_bank && !already_playing_bank {
+                    let idx = WaterFoleyBank::pick_non_repeating(
+                        &mut self.rng,
+                        &mut self.water_foley.last_jump,
+                        self.water_foley.jump_splash.len(),
+                    );
+                    let clip = self.water_foley.jump_splash[idx].clone();
+                    self.play_foley_clip(SYNTH_EV_WATER_JUMP, clip, pos, rolloff, gain * 0.85);
+                }
             }
             WaterSoundEvent::RunStep { pos, speed } => {
+                // Defer to Rayman's animation-synced studio water footsteps whenever
+                // animation footfalls are actively firing (zero double-triggering),
+                // and enforce a natural minimum step spacing (~240 ms) so running in
+                // water never flams or sounds drum-like.
+                if self.last_anim_water_step.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(520)) {
+                    return;
+                }
+                if self.last_water_step_played.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(240)) {
+                    return;
+                }
+                self.water_step_left = !self.water_step_left;
+                let ev_id = if self.water_step_left { EV_RM_RUN_LEFT } else { EV_RM_RUN_RIGHT };
+                let sw_key = if self.player_water_deep || speed > 8.5 { SWITCH_WATER_HARD } else { SWITCH_WATER_SOFT };
+                self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let jitter = 0.92 + (((self.rng >> 20) & 0xff) as f32 / 255.0) * 0.16;
+                // `FIXE.HXC` `SR_RmWater*` waves carry a quiet 0.31 bank gain; lift them
+                // to a crisp, natural running-through-water volume (~-25 dBFS RMS).
+                let bank_gain = ((1.75 + ((speed - 5.8) / 7.5).clamp(0.0, 1.0) * 0.35) * jitter).clamp(1.60, 2.25);
+                if let Some(resolved) = self.bank.resolve_switch(ev_id, sw_key, self.lang, self.rng) {
+                    if self.play_resolved_water_clip(resolved, pos, rolloff, bank_gain) {
+                        self.last_water_step_played = Some(std::time::Instant::now());
+                        return;
+                    }
+                }
                 let idx = WaterFoleyBank::pick_non_repeating(
                     &mut self.rng,
                     &mut self.water_foley.last_run,
                     self.water_foley.run_step.len(),
                 );
                 let clip = self.water_foley.run_step[idx].clone();
-                let jitter = 0.88 + (((self.rng >> 20) & 0xff) as f32 / 255.0) * 0.24;
-                let gain = ((0.50 + ((speed - 5.0) / 8.0).clamp(0.0, 1.0) * 0.28) * jitter).clamp(0.42, 0.84);
-                self.play_foley_clip(SYNTH_EV_WATER_RUN, clip, pos, rolloff, gain);
+                self.play_foley_clip(SYNTH_EV_WATER_RUN, clip, pos, rolloff, 0.58 * jitter);
+                self.last_water_step_played = Some(std::time::Instant::now());
             }
             WaterSoundEvent::WalkStep { pos, speed } => {
+                // Defer to Rayman's animation-synced studio water walk steps when active,
+                // and enforce natural walking cadence (~340 ms minimum spacing).
+                if self.last_anim_water_step.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(780)) {
+                    return;
+                }
+                if self.last_water_step_played.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(340)) {
+                    return;
+                }
+                self.water_step_left = !self.water_step_left;
+                let ev_id = if self.water_step_left { EV_RM_WALK_LEFT } else { EV_RM_WALK_RIGHT };
+                let sw_key = if self.player_water_deep { SWITCH_WATER_HARD } else { SWITCH_WATER_SOFT };
+                self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let jitter = 0.92 + (((self.rng >> 20) & 0xff) as f32 / 255.0) * 0.16;
+                // `FIXE.HXC` `SW_RmWater*` waves carry a quiet 0.31 bank gain (`eff_rms ~ 0.016`);
+                // lift them so gentle walking sloshes are clearly audible above music.
+                let bank_gain = ((1.85 + (speed / 6.0).clamp(0.0, 1.0) * 0.35) * jitter).clamp(1.70, 2.35);
+                if let Some(resolved) = self.bank.resolve_switch(ev_id, sw_key, self.lang, self.rng) {
+                    if self.play_resolved_water_clip(resolved, pos, rolloff, bank_gain) {
+                        self.last_water_step_played = Some(std::time::Instant::now());
+                        return;
+                    }
+                }
                 let idx = WaterFoleyBank::pick_non_repeating(
                     &mut self.rng,
                     &mut self.water_foley.last_walk,
                     self.water_foley.walk_step.len(),
                 );
                 let clip = self.water_foley.walk_step[idx].clone();
-                let jitter = 0.90 + (((self.rng >> 20) & 0xff) as f32 / 255.0) * 0.20;
-                let gain = ((0.40 + (speed / 5.0).clamp(0.0, 1.0) * 0.22) * jitter).clamp(0.36, 0.64);
-                self.play_foley_clip(SYNTH_EV_WATER_WALK, clip, pos, rolloff, gain);
+                self.play_foley_clip(SYNTH_EV_WATER_WALK, clip, pos, rolloff, 0.56 * jitter);
+                self.last_water_step_played = Some(std::time::Instant::now());
             }
+        }
+    }
+
+    fn play_resolved_water_clip(&mut self, resolved: ResolvedSound, pos: Vec3, rolloff: (f32, f32), gain_mul: f32) -> bool {
+        let req = DecodeRequest {
+            handle: self.water_foley.alloc_handle(),
+            category: SoundCategory::Sound,
+            resolved,
+            actor: None,
+            position: Some(pos),
+            rolloff,
+            voice_gen: 0,
+        };
+        if let Some(mut voice) = build_voice(&self.archives, &self.cache, req) {
+            voice.fade_rate = 160.0;
+            for seg in &mut voice.playlist {
+                seg.gain_linear *= gain_mul;
+            }
+            self.send_op(MixerOp::AddVoice(voice));
+            true
+        } else {
+            false
         }
     }
 
@@ -1928,9 +2015,51 @@ impl AudioEngine {
                 }
 
                 self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let Some(resolved) = self.bank.resolve(event_id, self.lang, self.rng) else {
+                let is_rm_footstep = matches!(
+                    event_id,
+                    EV_RM_WALK_RIGHT | EV_RM_WALK_LEFT | EV_RM_RUN_RIGHT | EV_RM_RUN_LEFT | EV_RM_LANDING
+                );
+                let mut water_step_gain_boost = 1.0f32;
+                let resolved = if is_rm_footstep && self.player_in_water {
+                    // Enforce natural minimum cadence between animation water steps too,
+                    // preventing rapid animation-blend double-hits.
+                    let min_gap_ms = if matches!(event_id, EV_RM_WALK_RIGHT | EV_RM_WALK_LEFT) {
+                        240
+                    } else if event_id == EV_RM_LANDING {
+                        120
+                    } else {
+                        180
+                    };
+                    if self.last_water_step_played.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(min_gap_ms)) {
+                        return;
+                    }
+                    let sw_key = if self.player_water_deep || matches!(event_id, EV_RM_RUN_RIGHT | EV_RM_RUN_LEFT | EV_RM_LANDING) {
+                        SWITCH_WATER_HARD
+                    } else {
+                        SWITCH_WATER_SOFT
+                    };
+                    let now = std::time::Instant::now();
+                    self.last_anim_water_step = Some(now);
+                    self.last_water_step_played = Some(now);
+                    water_step_gain_boost = if matches!(event_id, EV_RM_WALK_RIGHT | EV_RM_WALK_LEFT) {
+                        2.05
+                    } else {
+                        1.90
+                    };
+                    self.bank
+                        .resolve_switch(event_id, sw_key, self.lang, self.rng)
+                        .or_else(|| self.bank.resolve(event_id, self.lang, self.rng))
+                } else {
+                    self.bank.resolve(event_id, self.lang, self.rng)
+                };
+                let Some(mut resolved) = resolved else {
                     return;
                 };
+                if water_step_gain_boost != 1.0 {
+                    for seg in &mut resolved.segments {
+                        seg.gain_linear *= water_step_gain_boost;
+                    }
+                }
                 if is_knaaren_banter {
                     self.last_knaaren_banter = Some(std::time::Instant::now());
                 }
@@ -2321,6 +2450,49 @@ mod tests {
         assert!(bank.jump_splash[0].duration_secs() > 0.55, "jump splash must have full plunge tail");
         assert_ne!(bank.run_step[0].samples, bank.run_step[1].samples, "step variants must differ naturally");
         assert_ne!(bank.walk_step[0].samples, bank.walk_step[1].samples, "walk variants must differ naturally");
+    }
+
+    #[test]
+    fn installed_fixe_water_footsteps_and_splash_decode_cleanly() {
+        let Some(data_dir) = r3_data::install::guess() else { return };
+        let bank = SoundBank::load_for_level(&data_dir, "wood_10").expect("load wood_10 bank");
+        let archives = AudioArchives::open(&data_dir).expect("open audio archives");
+        let cases = [
+            ("walk_L_soft", EV_RM_WALK_LEFT, Some(SWITCH_WATER_SOFT)),
+            ("walk_R_soft", EV_RM_WALK_RIGHT, Some(SWITCH_WATER_SOFT)),
+            ("walk_L_hard", EV_RM_WALK_LEFT, Some(SWITCH_WATER_HARD)),
+            ("run_L_soft", EV_RM_RUN_LEFT, Some(SWITCH_WATER_SOFT)),
+            ("run_R_hard", EV_RM_RUN_RIGHT, Some(SWITCH_WATER_HARD)),
+            ("land_hard", EV_RM_LANDING, Some(SWITCH_WATER_HARD)),
+            ("splash_in", EV_WATER_SPLASH_IN, None),
+        ];
+        for (label, ev, sw) in cases {
+            let resolved = match sw {
+                Some(k) => bank.resolve_switch(ev, k, *b"ENGL", 7),
+                None => bank.resolve(ev, *b"ENGL", 7),
+            }
+            .unwrap_or_else(|| panic!("failed to resolve {label} ({ev:#x})"));
+            assert!(!resolved.segments.is_empty(), "{label} has no segments");
+            let seg = &resolved.segments[0];
+            let dec = archives.decode(&seg.wave).unwrap_or_else(|e| panic!("decode {label} ({}): {e}", seg.wav_name));
+            let rms = (dec.samples.iter().map(|&s| {
+                let f = s as f32 / 32768.0;
+                f * f
+            }).sum::<f32>() / dec.samples.len().max(1) as f32).sqrt();
+            let peak = dec.samples.iter().map(|&s| (s as f32 / 32768.0).abs()).fold(0.0f32, f32::max);
+            eprintln!(
+                "WATER_PCM {label}: wav={} sr={} ch={} dur={:.3}s gain={:.3} rms={:.4} peak={:.4} eff_rms={:.4}",
+                seg.wav_name,
+                dec.sample_rate,
+                dec.channels,
+                dec.duration_secs(),
+                seg.gain_linear,
+                rms,
+                peak,
+                rms * seg.gain_linear
+            );
+            assert!(dec.samples.len() > 200 && rms > 0.005, "{label} decoded empty/silent (rms={rms})");
+        }
     }
 
     #[test]

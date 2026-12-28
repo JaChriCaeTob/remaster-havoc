@@ -67,8 +67,8 @@ pub struct WaterActivity {
 }
 
 /// Horizontal speed threshold (game units / second) separating gentle walking
-/// slosh footsteps from brisk running splash footsteps in water.
-pub const RUN_STEP_SPEED_THRESHOLD: f32 = 5.0;
+/// footsteps from brisk running footsteps in water.
+pub const RUN_STEP_SPEED_THRESHOLD: f32 = 6.2;
 
 /// Maximum height (game units) above a water surface at which Rayman's
 /// helicopter hair generates downdraft ripples directly underneath him.
@@ -234,12 +234,12 @@ impl WaterActivity {
 
         // 2. Alternating left/right boot footstep ripple rings + walk/run water sounds
         //    while walking/running in shallow ankle puddles OR deeper wading water.
-        if feet_in_water && p.grounded && horiz_speed > 0.35 {
-            let base_stride = 1.28 + (horiz_speed * 0.085).min(0.75);
-            let stride = base_stride * (0.90 + self.random() * 0.20);
+        if feet_in_water && p.grounded && horiz_speed > 0.25 {
+            let base_stride = 1.55 + (horiz_speed * 0.115).min(1.15);
+            let stride = base_stride * (0.92 + self.random() * 0.16);
             self.step_accum += horiz_speed * dt;
             if self.step_accum >= stride {
-                self.step_accum = (self.step_accum - stride).min(stride * 0.40);
+                self.step_accum = (self.step_accum - stride).min(stride * 0.35);
                 self.step_side = if self.step_side >= 0.0 { -1.0 } else { 1.0 };
                 let fwd = if horiz_speed > 0.2 {
                     horiz_vel / horiz_speed
@@ -248,7 +248,7 @@ impl WaterActivity {
                 };
                 let right = Vec2::new(fwd.y, -fwd.x);
                 let foot_xy = p.feet.truncate() + right * (self.step_side * 0.24) + fwd * 0.14;
-                let speed_t = ((horiz_speed - 0.35) / 8.0).clamp(0.0, 1.0);
+                let speed_t = ((horiz_speed - 0.25) / 8.0).clamp(0.0, 1.0);
                 let radius = 0.54 + 0.14 * speed_t;
                 let depth = (0.09 + 0.095 * speed_t).clamp(0.09, 0.185);
                 let step_drop = Drop { position: foot_xy, radius, depth };
@@ -265,17 +265,18 @@ impl WaterActivity {
                 }
             }
         } else if !feet_in_water || horiz_speed <= 0.2 {
-            // Prime half a stride so the very first step after pausing ripples promptly.
-            self.step_accum = self.step_accum.min(0.65);
+            // Prime most of a stride so the very first step after pausing sounds promptly.
+            self.step_accum = self.step_accum.min(1.05);
         }
 
-        // 3. Continuous trailing wake while wading/swimming deeper through water.
-        if self.wake_in <= 0.0 && dz_feet >= -1.35 && dz_feet <= 0.08 && horiz_speed > 1.4 {
-            self.wake_in = 0.11;
+        // 3. Continuous trailing wake & CS2-style slush/froth parting path while
+        //    walking, wading, or swimming through water (even slow wading parts floating froth!).
+        if self.wake_in <= 0.0 && dz_feet >= -1.35 && dz_feet <= 0.22 && horiz_speed > 0.35 {
+            self.wake_in = 0.055;
             self.push(Drop {
                 position: p.feet.truncate(),
-                radius: 0.72,
-                depth: (horiz_speed * 0.013).min(0.11),
+                radius: 0.78 + (horiz_speed * 0.022).min(0.22),
+                depth: (0.055 + horiz_speed * 0.009).clamp(0.055, 0.13),
             });
         }
 
@@ -356,7 +357,7 @@ mod tests {
         // 1. Walk across ankle-deep shallow water (`feet.z = water_z + 0.08`, previously missed!).
         let mut drops = Vec::new();
         let mut x = 0.0f32;
-        for _ in 0..90 {
+        for _ in 0..140 {
             x += 5.0 * dt;
             let p = PlayerWaterState {
                 feet: Vec3::new(x, 0.0, water_z + 0.08),

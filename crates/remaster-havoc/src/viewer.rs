@@ -98,6 +98,19 @@ enum State {
     Failed(String),
 }
 
+/// Achievement-relevant gameplay signals drained each frame by `App::redraw`.
+#[derive(Debug, Default)]
+pub struct AchievementEvents {
+    pub gems_mask: u8,
+    pub powerup_kind: Option<u8>,
+    pub skipped_cutscene: bool,
+    pub toggled_classic: bool,
+    pub cheats_used: bool,
+    pub quickloaded: bool,
+    pub stage_skipped: bool,
+    pub save_snapshot: Option<SaveState>,
+}
+
 /// Interactive Photo Mode (`F2`): freezes gameplay, unlocks free camera,
 /// exposes FOV / Bokeh DoF / custom Sun Angle sliders, HUD toggle (`H`), and clean PNG capture (`F12`).
 struct PhotoMode {
@@ -242,6 +255,8 @@ pub struct LevelView {
     pause_cheats_focus: usize,
     /// Active gameplay cheats (synced onto `World::cheats` on load & live).
     cheats: r3_sim::Cheats,
+    /// True once the player has beaten Rayman 3 (or explicitly opened via `--pause-cheats`).
+    cheats_unlocked: bool,
     /// Brief feedback note inside Pause Cheats (e.g. `"Equipped LockJaw!"`).
     cheat_note: Option<(String, Instant)>,
     /// Focused button index inside the Pause Menu for controller D-Pad/stick navigation.
@@ -305,6 +320,10 @@ pub struct LevelView {
     /// boundaries in open spaces glides smoothly instead of snapping in 1 frame.
     smoothed_fog: Option<crate::render::environment::Fog>,
     last_fog_eye: Vec3,
+    /// Queued achievement events drained each frame by `App::redraw`.
+    ach_events: AchievementEvents,
+    /// Prevents cheat-equipped suits from counting toward `all_powerups`.
+    cheat_equipped_suit: Option<u8>,
 }
 
 impl LevelView {
@@ -382,6 +401,7 @@ impl LevelView {
             pause_cheats_open: false,
             pause_cheats_focus: 0,
             cheats: r3_sim::Cheats::default(),
+            cheats_unlocked: false,
             cheat_note: None,
             pause_focus: 0,
             pause_settings_focus: 0,
@@ -417,6 +437,8 @@ impl LevelView {
             dev_animate: false,
             smoothed_fog: None,
             last_fog_eye: Vec3::ZERO,
+            ach_events: AchievementEvents::default(),
+            cheat_equipped_suit: None,
         }
     }
 
@@ -591,6 +613,7 @@ impl LevelView {
                     _ => PlaySession::Sandbox,
                 };
                 self.needs_quicksave_scene_sync = true;
+                self.ach_events.quickloaded = true;
                 if let Some(play) = self.play.as_mut() {
                     play.restore_camera_orbit(qs.meta.cam_yaw, qs.meta.cam_pitch, qs.meta.cam_distance);
                 } else {
@@ -618,6 +641,28 @@ impl LevelView {
 
     fn set_quicksave_toast(&mut self, msg: impl Into<String>, color: egui::Color32) {
         self.quicksave_toast = Some((msg.into(), color, Instant::now()));
+    }
+
+    /// Drains queued achievement events since the previous frame.
+    pub fn take_achievement_events(&mut self) -> AchievementEvents {
+        std::mem::take(&mut self.ach_events)
+    }
+
+    /// Rich presence text describing the player's current world & stage.
+    pub fn presence_text(&self) -> String {
+        if self.name == crate::render::dev_playground::DEV_PLAYGROUND_LEVEL {
+            return "Dev Playground".to_owned();
+        }
+        let cages = self
+            .scene()
+            .and_then(|s| s.world())
+            .map(|w| w.save_state().total_cages().max(0))
+            .unwrap_or(0);
+        if let Some((_, world, stage)) = r3_sim::campaign::find_stage(&self.name) {
+            format!("{} — {} ({cages}/60 Cages)", world.name, stage.title)
+        } else {
+            format!("Exploring {}", self.name)
+        }
     }
 
     /// Injects sample Matuvu & Secret stat-update popups for visual verification (`--dev-stat-popup`).
@@ -718,7 +763,25 @@ impl LevelView {
         self.play_requested = true;
         self.pause_requested = true;
         self.pause_settings_open = false;
+        self.cheats_unlocked = true;
         self.pause_cheats_open = true;
+    }
+
+    /// Updates whether the Pause → Cheats menu is unlocked (after beating the game).
+    pub fn set_cheats_unlocked(&mut self, unlocked: bool) {
+        if unlocked {
+            self.cheats_unlocked = true;
+        }
+    }
+
+    /// True if cheats are unlocked (campaign beaten in any slot, `beat_game` unlocked,
+    /// or the currently loaded save has `end_of_game`).
+    fn are_cheats_unlocked(&self) -> bool {
+        self.cheats_unlocked
+            || self
+                .scene()
+                .and_then(|s| s.world())
+                .is_some_and(|w| w.save_state().end_of_game)
     }
 
     /// Active gameplay cheats toggled in Pause → Cheats.
@@ -858,8 +921,8 @@ impl LevelView {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let dir = dirs::picture_dir()
-            .map(|p| p.join("Remaster Havoc"))
+        let dir = crate::launcher::screenshots_dir()
+            .or_else(|| dirs::picture_dir().map(|p| p.join("Remaster Havoc")))
             .or_else(|| dirs::data_local_dir().map(|p| p.join("remaster-havoc").join("screenshots")))
             .unwrap_or_else(|| PathBuf::from("screenshots"));
         let path = dir.join(format!("remaster_{}_{ts}.png", self.name.to_ascii_lowercase()));
@@ -1066,9 +1129,19 @@ impl LevelView {
             }
             let listener_underwater = scene.modern() && scene.is_point_underwater(self.camera.position);
             let env_audio = AudioEnvironment::for_level(&self.name, listener_underwater, scene.modern());
+            let (player_in_water, player_water_deep) = scene
+                .world()
+                .and_then(|w| w.main_actor.map(|a| w.actors[a].position()))
+                .map_or((false, false), |feet| {
+                    scene.water_height_at(feet.truncate(), feet.z).map_or((false, false), |wh| {
+                        let dz = feet.z - wh;
+                        ((-1.45..=0.32).contains(&dz), dz < -0.18)
+                    })
+                });
             if let (Some(audio), Some(world)) = (&mut self.audio, scene.world_mut()) {
                 audio.set_user_settings(audio_settings);
                 audio.set_environment(env_audio);
+                audio.set_player_water_state(player_in_water, player_water_deep);
                 audio.update(world, self.camera.position, self.camera.right(), self.skipping_cutscene);
             }
             let mut start_videos: Option<(Vec<VideoRequest>, Option<ViewAction>, usize)> = None;
@@ -1077,6 +1150,10 @@ impl LevelView {
             }
             self.stat_popups.retain(|p| !p.is_expired());
             if let Some(world) = scene.world_mut() {
+                let gem_mask = world.game_flow.take_gem_mask();
+                if gem_mask != 0 {
+                    self.ach_events.gems_mask |= gem_mask;
+                }
                 // Drain newly discovered Matuvu / Secret / Tribelle / Cage popups.
                 let new_stats = world.game_flow.take_stat_updates();
                 if !new_stats.is_empty() {
@@ -1100,6 +1177,7 @@ impl LevelView {
                             delay_secs: i as f32 * 0.14,
                         });
                     }
+                    self.ach_events.save_snapshot = Some(world.save_state().clone());
                 }
                 if matches!(self.session, PlaySession::Campaign { .. }) && self.play.is_some() && sim_dt > 0.0 {
                     world.game_flow.save.play_time_secs += sim_dt as f64;
@@ -1602,6 +1680,7 @@ impl LevelView {
         if (self.rebinding_action.is_none() && ui.input(|i| i.key_pressed(Key::F1))) || pad_graphics {
             settings.display.classic_graphics = !settings.display.classic_graphics;
             self.graphics_toast = Some((settings.display.classic_graphics, Instant::now()));
+            self.ach_events.toggled_classic = true;
             settings_changed = true;
             log::info!(
                 "{}: graphics toggled to {}",
@@ -1913,6 +1992,16 @@ impl LevelView {
                 let aspect = screen.width() / screen.height().max(1.0);
                 let vp = self.camera.view_proj(aspect);
                 crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, None, &self.hud_textures, Some(vp));
+                if !world.cinemascope && !scene.secret_finder_targets().is_empty() {
+                    crate::hud::draw_secret_finder_guides(
+                        &painter,
+                        screen,
+                        scene.secret_finder_targets(),
+                        self.camera.position,
+                        vp,
+                        scene.elapsed(),
+                    );
+                }
                 if !self.stat_popups.is_empty() {
                     crate::hud::draw_stat_popups(&painter, screen, &self.stat_popups, &hud, false, world.cinemascope);
                     ui.ctx().request_repaint();
@@ -2414,7 +2503,15 @@ impl LevelView {
                 if let Some(prev_pw) = self.rumble_prev_powerup {
                     if snap.powerup_kind.is_some() && snap.powerup_kind != prev_pw {
                         push_rumble(0.28, 0.65, 145);
+                        if let Some(k) = snap.powerup_kind {
+                            if self.cheat_equipped_suit != Some(k) {
+                                self.ach_events.powerup_kind = Some(k);
+                            }
+                        }
                     }
+                }
+                if snap.powerup_kind != self.cheat_equipped_suit {
+                    self.cheat_equipped_suit = None;
                 }
                 if let Some(prev_thp) = self.rumble_prev_target_hp {
                     if snap.target_hp > 0 && snap.target_hp < prev_thp {
@@ -2454,6 +2551,7 @@ impl LevelView {
             if skip_key || pad_skip {
                 if let Some(world) = scene.world_mut() {
                     if let Some((kind, target)) = world.skip_stage_with_full_score() {
+                        self.ach_events.stage_skipped = true;
                         log::info!("{}: player skipped stage {:?} -> `{target}`", self.name, kind);
                     }
                 }
@@ -2461,6 +2559,9 @@ impl LevelView {
         } else if is_skippable {
             if skip_key || pad.south_pressed {
                 self.skipping_cutscene = !self.skipping_cutscene;
+                if self.skipping_cutscene {
+                    self.ach_events.skipped_cutscene = true;
+                }
                 log::info!("{}: cutscene skip {}", self.name, if self.skipping_cutscene { "started" } else { "paused" });
             }
         } else {
@@ -2614,6 +2715,16 @@ impl LevelView {
             let aspect = screen.width() / screen.height().max(1.0);
             let vp = self.camera.view_proj(aspect);
             crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, now_fp.then_some(fp_zoom), &self.hud_textures, Some(vp));
+            if !cinemascope && !scene.secret_finder_targets().is_empty() {
+                crate::hud::draw_secret_finder_guides(
+                    &painter,
+                    screen,
+                    scene.secret_finder_targets(),
+                    position,
+                    vp,
+                    scene.elapsed(),
+                );
+            }
             if !self.stat_popups.is_empty() {
                 crate::hud::draw_stat_popups(&painter, screen, &self.stat_popups, &hud, true, cinemascope);
                 ui.ctx().request_repaint();
@@ -2781,6 +2892,7 @@ impl LevelView {
             }
             let can_skip = vid.started.elapsed().as_secs_f32() > 0.45;
             if can_skip && (skip_key || skip_pad) {
+                self.ach_events.skipped_cutscene = true;
                 log::info!("{}: user skipped video cutscene `{}`", self.name, vid.player.filename);
                 advance = true;
             } else if let Some(tex) = vid.player.poll(ui.ctx()) {
@@ -3380,11 +3492,15 @@ impl LevelView {
                                     }
                                     PauseItem::Settings => ("Settings".to_owned(), MIST, DUSK, 15.0),
                                     PauseItem::Cheats => {
-                                        let active = self.cheats.active_count();
-                                        if active > 0 {
-                                            (format!("Cheats ({active} active)"), ACCENT, DUSK, 15.0)
+                                        if !self.are_cheats_unlocked() {
+                                            ("Cheats (Beat Game to Unlock)".to_owned(), LILAC.gamma_multiply(0.6), NIGHT_DEEP, 14.5)
                                         } else {
-                                            ("Cheats".to_owned(), MIST, DUSK, 15.0)
+                                            let active = self.cheats.active_count();
+                                            if active > 0 {
+                                                (format!("Cheats ({active} active)"), ACCENT, DUSK, 15.0)
+                                            } else {
+                                                ("Cheats".to_owned(), MIST, DUSK, 15.0)
+                                            }
                                         }
                                     }
                                     PauseItem::PhotoMode => ("Photo Mode (F2)".to_owned(), MIST, DUSK, 15.0),
@@ -3428,6 +3544,7 @@ impl LevelView {
             Some(PauseItem::SkipCutscene) => {
                 self.paused = false;
                 self.skipping_cutscene = true;
+                self.ach_events.skipped_cutscene = true;
             }
             Some(PauseItem::SkipStage(_)) => {
                 self.paused = false;
@@ -3453,9 +3570,13 @@ impl LevelView {
                 self.pause_settings_focus_visible = self.using_gamepad || pad.connected;
             }
             Some(PauseItem::Cheats) => {
-                self.pause_cheats_open = true;
-                self.pause_cheats_focus = 0;
-                self.cheat_note = None;
+                if self.are_cheats_unlocked() {
+                    self.pause_cheats_open = true;
+                    self.pause_cheats_focus = 0;
+                    self.cheat_note = None;
+                } else {
+                    self.pause_note = Some(("Finish the campaign to unlock Cheats!".to_owned(), Instant::now()));
+                }
             }
             Some(PauseItem::PhotoMode) => {
                 self.paused = false;
@@ -4555,8 +4676,15 @@ impl LevelView {
 
         if cheats != self.cheats {
             self.set_cheats(cheats);
+            if cheats != r3_sim::Cheats::default() {
+                self.ach_events.cheats_used = true;
+            }
         }
         if let Some(suit_choice) = pending_suit {
+            if suit_choice.is_some() {
+                self.ach_events.cheats_used = true;
+            }
+            self.cheat_equipped_suit = suit_choice;
             if let State::Ready(scene) = &mut self.state {
                 if let Some(world) = scene.world_mut() {
                     world.equip_suit(suit_choice);
@@ -4573,6 +4701,7 @@ impl LevelView {
             self.cheat_note = Some((msg.to_owned(), Instant::now()));
         }
         if do_max_hp {
+            self.ach_events.cheats_used = true;
             if let State::Ready(scene) = &mut self.state {
                 if let Some(world) = scene.world_mut() {
                     world.refill_and_max_health();
@@ -4581,6 +4710,7 @@ impl LevelView {
             self.cheat_note = Some(("Health restored and maximized!".to_owned(), Instant::now()));
         }
         if do_grimace {
+            self.ach_events.cheats_used = true;
             if let State::Ready(scene) = &mut self.state {
                 if let Some(world) = scene.world_mut() {
                     world.unlock_grimace();
@@ -4589,6 +4719,7 @@ impl LevelView {
             self.cheat_note = Some(("Grimace unlocked!".to_owned(), Instant::now()));
         }
         if do_score {
+            self.ach_events.cheats_used = true;
             if let State::Ready(scene) = &mut self.state {
                 if let Some(world) = scene.world_mut() {
                     world.add_cheat_score(10_000);

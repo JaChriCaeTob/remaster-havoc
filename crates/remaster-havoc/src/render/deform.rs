@@ -13,6 +13,8 @@ use glam::Vec2;
 pub const FIELD_TEXELS: u32 = 512;
 pub const FIELD_SPAN: f32 = 96.0;
 pub const MAX_STAMPS: usize = 32;
+pub const MAX_WEB_TEARS: usize = 8;
+pub const MAX_WEB_WAVES: usize = 2;
 
 /// One footprint / contact stamp in world XY.
 #[derive(Debug, Clone, Copy)]
@@ -36,6 +38,14 @@ struct DeformStepUniform {
 pub struct DeformInfoUniform {
     /// `xy` = field world min corner, `z` = world span, `w` = `1.0` when active else `0.0`.
     pub rect: [f32; 4],
+    /// Interactive non-permanent cobweb tears/pushes: `xyz = world pos`, `w = strength (0..1)`.
+    pub tear_pos: [[f32; 4]; MAX_WEB_TEARS],
+    /// `xyz = push velocity dir`, `w = tear radius`.
+    pub tear_dir: [[f32; 4]; MAX_WEB_TEARS],
+    /// Bouncy spider-web trampoline outward wave impacts: `xyz = world impact pos`, `w = age_secs` (`< 0` inactive).
+    pub web_wave_pos: [[f32; 4]; MAX_WEB_WAVES],
+    /// `x = wave amplitude`, `y = outer radius`, `zw` unused.
+    pub web_wave_amp: [[f32; 4]; MAX_WEB_WAVES],
 }
 
 struct LiveField {
@@ -55,6 +65,8 @@ pub struct DeformField {
     origin_tx: Option<[i32; 2]>,
     active: bool,
     gen: u64,
+    last_tears: ([[f32; 4]; MAX_WEB_TEARS], [[f32; 4]; MAX_WEB_TEARS]),
+    last_waves: ([[f32; 4]; MAX_WEB_WAVES], [[f32; 4]; MAX_WEB_WAVES]),
 }
 
 impl DeformField {
@@ -155,6 +167,8 @@ impl DeformField {
             origin_tx: None,
             active: false,
             gen: 1,
+            last_tears: ([[0.0; 4]; MAX_WEB_TEARS], [[0.0; 4]; MAX_WEB_TEARS]),
+            last_waves: ([[-1.0; 4]; MAX_WEB_WAVES], [[0.0; 4]; MAX_WEB_WAVES]),
         }
     }
 
@@ -219,20 +233,39 @@ impl DeformField {
     }
 
     /// Disables terrain deformation sampling and frees the 512×512 ping-pong textures
-    /// for levels without snow/sand/mud (zero GPU & VRAM cost).
-    pub fn set_inactive(&mut self, queue: &wgpu::Queue) {
-        if self.active || self.origin_tx.is_some() || self.live.is_some() {
+    /// for levels without snow/sand/mud (zero GPU & VRAM cost), while still uploading
+    /// active interactive cobweb tears when present.
+    pub fn set_inactive(
+        &mut self,
+        queue: &wgpu::Queue,
+        tear_pos: [[f32; 4]; MAX_WEB_TEARS],
+        tear_dir: [[f32; 4]; MAX_WEB_TEARS],
+        web_wave_pos: [[f32; 4]; MAX_WEB_WAVES],
+        web_wave_amp: [[f32; 4]; MAX_WEB_WAVES],
+    ) {
+        let tears_changed = self.last_tears.0 != tear_pos || self.last_tears.1 != tear_dir;
+        let waves_changed = self.last_waves.0 != web_wave_pos || self.last_waves.1 != web_wave_amp;
+        if self.active || self.origin_tx.is_some() || self.live.is_some() || tears_changed || waves_changed {
             self.active = false;
             self.origin_tx = None;
             if self.live.take().is_some() {
                 self.gen = self.gen.wrapping_add(1);
             }
-            let info = DeformInfoUniform { rect: [0.0, 0.0, FIELD_SPAN, 0.0] };
+            self.last_tears = (tear_pos, tear_dir);
+            self.last_waves = (web_wave_pos, web_wave_amp);
+            let info = DeformInfoUniform {
+                rect: [0.0, 0.0, FIELD_SPAN, 0.0],
+                tear_pos,
+                tear_dir,
+                web_wave_pos,
+                web_wave_amp,
+            };
             queue.write_buffer(&self.info_buffer, 0, bytemuck::bytes_of(&info));
         }
     }
 
     /// Advances the sliding heightfield and stamps new footprints/tracks.
+    #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
         device: &wgpu::Device,
@@ -241,6 +274,10 @@ impl DeformField {
         center: Vec2,
         dt: f32,
         stamps: &[DeformStamp],
+        tear_pos: [[f32; 4]; MAX_WEB_TEARS],
+        tear_dir: [[f32; 4]; MAX_WEB_TEARS],
+        web_wave_pos: [[f32; 4]; MAX_WEB_WAVES],
+        web_wave_amp: [[f32; 4]; MAX_WEB_WAVES],
     ) {
         self.ensure_live(device);
         let texel_world = FIELD_SPAN / FIELD_TEXELS as f32;
@@ -289,7 +326,15 @@ impl DeformField {
         }
         self.current = 1 - self.current;
 
-        let info = DeformInfoUniform { rect: [origin.x, origin.y, FIELD_SPAN, 1.0] };
+        self.last_tears = (tear_pos, tear_dir);
+        self.last_waves = (web_wave_pos, web_wave_amp);
+        let info = DeformInfoUniform {
+            rect: [origin.x, origin.y, FIELD_SPAN, 1.0],
+            tear_pos,
+            tear_dir,
+            web_wave_pos,
+            web_wave_amp,
+        };
         queue.write_buffer(&self.info_buffer, 0, bytemuck::bytes_of(&info));
     }
 }
@@ -301,6 +346,6 @@ mod tests {
     #[test]
     fn deform_uniform_layouts_match_wgsl() {
         assert_eq!(std::mem::size_of::<DeformStepUniform>(), 16 + 16 + MAX_STAMPS * 16);
-        assert_eq!(std::mem::size_of::<DeformInfoUniform>(), 16);
+        assert_eq!(std::mem::size_of::<DeformInfoUniform>(), 16 + MAX_WEB_TEARS * 32 + MAX_WEB_WAVES * 32);
     }
 }
