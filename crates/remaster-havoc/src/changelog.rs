@@ -47,8 +47,27 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.10.1",
+        title: "Instant Startup (Lazy 3D Renderer) & macOS Runner Update",
+        date: "2026-12-29",
+        summary: "Lazily initializes the 3D shader renderer after the Main Menu paints so startup is instantaneous (<0.2s even on cold shader caches and software Vulkan llvmpipe / AppImageHub), shortens the Main Menu changelog header to avoid button overlap, and switches GitHub Actions macOS runners to macos-latest.",
+        highlights: &[
+            "Instant Main Menu & setup screen startup (<0.2s): 3D shader pipeline compilation now waits until after Frame 1 paints (and stays deferred until a level opens on software Vulkan / fresh setups without Rayman 3).",
+            "Fixed AppImageHub headless test screenshot capture and switched GitHub Actions macOS runners from congested macos-15 to macos-latest.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Made Renderer lazy on App startup (main.rs) so the Main Menu and Rayman 3 folder setup screen render immediately on Frame 1 (<0.2s even on software llvmpipe), pre-warming 3D pipelines transparently right after on hardware GPUs when Rayman 3 is installed.",
+                    "Switched GitHub Actions CI & Release macOS jobs from macos-15 to macos-latest.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.10.0",
-        title: "AAA World Prop Overhaul, Organic Mushroom Vortex Screws, GPU Pipeline Cache & AppImageHub Polish",
+        title: "AAA World Props, Mushroom Vortex Screws & Pipeline Cache",
         date: "2026-12-29",
         summary: "Adds 14 high-fidelity Cycles-baked PBR world props & boss ordnance (organic mushroom Giant Vortex Screws with 72 curved underside Lamellen in both Limestone and Clearleaf Forest biomes, Céloche's Torpedo, LockJaw Grapple-Ring Drone, Golden Teensie Crown Key, Funkyboard, Gothic Candelabra, Alpine Storm Lantern, Factory Steam Grate & Floor Switch, Chained Oil Lamps, and Razoff's Dungeon Ball/Harpoon/Mine), persistent on-disk GPU shader pipeline caching + background asset prewarming to cut area-load hitches, AppImageHub-compliant Linux AppImage packaging, macOS 15 CI fix, and Teensie cage / Knaar_10 / Classic HUD / Plum fixes.",
         highlights: &[

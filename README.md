@@ -22,7 +22,7 @@ Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Ho
 
 ---
 
-## Highlights (v1.10.0)
+## Highlights (v1.10.1)
 
 - **14 High-Fidelity Cycles-Baked 3D World Props & Organic Mushroom Vortex Screws (`Updated Models` / `M`)** — Reworked world props, relics, and boss ordnance baked from high-poly Blender sculpts with 2048→1024 normal + raytraced AO + MaterialCraft PBR atlases (**Organic Mushroom Giant Vortex Screws** with 72 curved *Lamellen* gills across Limestone and Clearleaf Forest biomes, **Céloche's Torpedo**, **LockJaw Grapple-Ring Drone**, **Golden Teensie Crown Key**, **Jet Funkyboard & Snowboard**, **Mansion Gothic Floor Candelabra**, **Alpine Storm Lantern**, **Factory Steam Grate & Floor Switch**, **Chained Oil Lamps**, and **Razoff's Dungeon Gear**), all toggleable back to 2003 models via `M` or `F1`.
 - **Persistent GPU Pipeline Cache & Faster Area Loading** — Saves compiled shader pipelines on disk and prewarms embedded 3D models/PBR atlases in the background at startup to reduce area-transition stutters.
@@ -65,10 +65,10 @@ Remaster Havoc installs directly alongside your existing Rayman 3 files without 
 
 ### Linux (Steam / Proton, Lutris, Heroic, Bottles, Wine)
 
-**From a release archive (or portable AppImage `Remaster_Havoc-1.10.0-x86_64.AppImage`):**
+**From a release archive (or portable AppImage `Remaster_Havoc-1.10.1-x86_64.AppImage`):**
 ```sh
-tar -xzf remaster-havoc-1.10.0-linux-x86_64.tar.gz
-cd remaster-havoc-1.10.0-linux-x86_64
+tar -xzf remaster-havoc-1.10.1-linux-x86_64.tar.gz
+cd remaster-havoc-1.10.1-linux-x86_64
 ./install.sh
 ```
 
@@ -94,7 +94,7 @@ To uninstall cleanly at any time:
 
 **Option A — Windows Installer (`.exe`):**
 1. Ensure *Rayman 3: Hoodlum Havoc* is already installed.
-2. Run `RemasterHavoc-Setup-1.10.0.exe`.
+2. Run `RemasterHavoc-Setup-1.10.1.exe`.
 3. Confirm or browse to your Rayman 3 folder (e.g., `C:\GOG Games\Rayman 3`). Setup verifies `Gamedatabin\fix.lvl` and core archives before installing.
 4. Launch **Rayman 3: Remaster Havoc** from the Desktop or Start Menu shortcut.
 
@@ -121,8 +121,8 @@ Have your PC copy of Rayman 3's `Gamedatabin` (and optional `videos/`) available
 
 **From a release archive:**
 ```sh
-tar -xzf remaster-havoc-1.10.0-macos-arm64.tar.gz   # or macos-x86_64
-cd remaster-havoc-1.10.0-macos-arm64
+tar -xzf remaster-havoc-1.10.1-macos-arm64.tar.gz   # or macos-x86_64
+cd remaster-havoc-1.10.1-macos-arm64
 ./install.sh
 ```
 

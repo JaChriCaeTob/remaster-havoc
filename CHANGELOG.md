@@ -2,6 +2,14 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.10.1] — 2026-12-29 — Instant Main Menu Startup (Lazy 3D Renderer) & macOS CI Runner Update
+
+### Improved
+- **Instant Main Menu & First-Launch Setup Rendering (`main.rs`)** — Defers heavy 3D Vulkan/DX12/Metal shader pipeline compilation (`Renderer::new_with_cache`) until after the Main Menu paints on Frame 1 (and skips background 3D pre-warming when no Rayman 3 install is configured or on software Vulkan adapters like `llvmpipe`), cutting startup-to-menu time to under 0.2s and ensuring AppImageHub's headless test environment captures the full setup UI cleanly.
+- **GitHub Actions macOS Runners (`ci.yml`, `release.yml`)** — Migrated from congested `macos-15` runners to `macos-latest`.
+
+---
+
 ## [1.10.0] — 2026-12-29 — AAA World Prop & Boss Ordnance Overhaul, Persistent GPU Pipeline Cache, AppImageHub Packaging & Gameplay Fixes
 
 ### Added

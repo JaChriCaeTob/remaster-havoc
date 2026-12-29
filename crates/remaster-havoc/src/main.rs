@@ -47,12 +47,29 @@ use settings::Settings;
 struct Running {
     // Drop `renderer` (which shuts down NVIDIA NGX on the Vulkan device) and
     // `egui_renderer` BEFORE `gpu` drops the underlying `wgpu::Device`.
-    renderer: render::Renderer,
+    // Lazily initialized so the Main Menu & setup screen render immediately on Frame 1
+    // (critical on cold shader caches and software Vulkan adapters such as llvmpipe).
+    renderer: Option<render::Renderer>,
     egui_renderer: egui_wgpu::Renderer,
     egui_input: egui_winit::State,
     egui: egui::Context,
     gpu: gpu::Gpu,
     window: Arc<Window>,
+    frames_presented: u32,
+}
+
+impl Running {
+    fn ensure_renderer(&mut self, display: &settings::Display) {
+        if self.renderer.is_none() {
+            let mut renderer =
+                render::Renderer::new_with_cache(&self.gpu.device, self.gpu.config.format, Some(&self.gpu.adapter_info));
+            renderer.set_dlss_mode(display.dlss);
+            renderer.set_quality(display.quality);
+            renderer.set_render_scale(display.render_scale);
+            renderer.set_ray_tracing(display.effective_ray_tracing());
+            self.renderer = Some(renderer);
+        }
+    }
 }
 
 /// Developer options from the command line.
@@ -334,10 +351,12 @@ impl App {
             r.window.set_fullscreen(want_fullscreen.then_some(Fullscreen::Borderless(None)));
         }
         r.egui.set_zoom_factor(self.settings.display.ui_scale);
-        r.renderer.set_dlss_mode(self.settings.display.dlss);
-        r.renderer.set_quality(self.settings.display.quality);
-        r.renderer.set_render_scale(self.settings.display.render_scale);
-        r.renderer.set_ray_tracing(self.settings.display.effective_ray_tracing());
+        if let Some(renderer) = r.renderer.as_mut() {
+            renderer.set_dlss_mode(self.settings.display.dlss);
+            renderer.set_quality(self.settings.display.quality);
+            renderer.set_render_scale(self.settings.display.render_scale);
+            renderer.set_ray_tracing(self.settings.display.effective_ray_tracing());
+        }
     }
 
     fn pace_frame(&mut self) {
@@ -384,8 +403,17 @@ impl App {
             ui::theme::install_fonts(&r.egui, &assets.fonts);
             self.fonts_installed = Some(assets.fonts_version);
         }
+        if self.view.is_some()
+            || (r.renderer.is_none()
+                && r.frames_presented >= 2
+                && self.data.is_ok()
+                && r.gpu.adapter_info.device_type != wgpu::DeviceType::Cpu)
+        {
+            r.ensure_renderer(&self.settings.display);
+        }
         if let Some(view) = &mut self.view {
-            view.update(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &assets, &self.settings.display, self.settings.audio, self.settings.language);
+            let renderer = r.renderer.as_mut().expect("renderer initialized for active 3D view");
+            view.update(&r.gpu.device, &r.gpu.queue, renderer, &assets, &self.settings.display, self.settings.audio, self.settings.language);
             if let Some((slot, state)) = view.take_saved_sync() {
                 if slot < save::SLOT_COUNT {
                     self.saves.slots[slot] = Some(state);
@@ -417,8 +445,11 @@ impl App {
         let mut view_action = None;
         let mut view_settings_changed = false;
         let mut fps_toggled = false;
-        let dlss_available = r.renderer.dlss_available();
-        let active_dlss = r.renderer.active_dlss_mode(self.settings.display.effective_modern());
+        let dlss_available = r.renderer.as_ref().is_some_and(|ren| ren.dlss_available());
+        let active_dlss = r
+            .renderer
+            .as_ref()
+            .and_then(|ren| ren.active_dlss_mode(self.settings.display.effective_modern()));
         let (settings, data, saves, menu, view, fps, achievements) = (
             &mut self.settings,
             &self.data,
@@ -526,11 +557,15 @@ impl App {
                 r.window.set_fullscreen(want_fullscreen.then_some(Fullscreen::Borderless(None)));
             }
             r.egui.set_zoom_factor(self.settings.display.ui_scale);
-            r.renderer.set_dlss_mode(self.settings.display.dlss);
-            r.renderer.set_quality(self.settings.display.quality);
-            r.renderer.set_render_scale(self.settings.display.render_scale);
-            r.renderer.set_ray_tracing(self.settings.display.effective_ray_tracing());
+            if let Some(renderer) = r.renderer.as_mut() {
+                renderer.set_dlss_mode(self.settings.display.dlss);
+                renderer.set_quality(self.settings.display.quality);
+                renderer.set_render_scale(self.settings.display.render_scale);
+                renderer.set_ray_tracing(self.settings.display.effective_ray_tracing());
+            }
             if let Some(view) = &mut self.view {
+                r.ensure_renderer(&self.settings.display);
+                let renderer = r.renderer.as_mut().expect("renderer initialized");
                 let want_modern = self.settings.display.effective_modern();
                 let was_modern = view.scene().map(|s| s.modern());
                 if was_modern == Some(!want_modern) {
@@ -539,7 +574,7 @@ impl App {
                     let water_input = view.water_input();
                     let overrides = view.post_overrides();
                     if let Some(scene) = view.scene() {
-                        r.renderer.capture_era_snapshot(
+                        renderer.capture_era_snapshot(
                             &r.gpu.device,
                             &r.gpu.queue,
                             size,
@@ -552,7 +587,7 @@ impl App {
                         );
                     }
                 }
-                view.sync_display(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &self.settings.display);
+                view.sync_display(&r.gpu.device, &r.gpu.queue, renderer, &self.settings.display);
             }
         }
         // Optional deterministic dev transition capture (`--era-transition <0..1>`): once the
@@ -561,6 +596,8 @@ impl App {
             if !self.dev.era_transition_armed {
                 if let Some(view) = &mut self.view {
                     if view.scene().is_some() {
+                        r.ensure_renderer(&self.settings.display);
+                        let renderer = r.renderer.as_mut().expect("renderer initialized");
                         let size = (r.gpu.config.width, r.gpu.config.height);
                         let target_modern = self.settings.display.effective_modern();
                         let mut prev_display = self.settings.display.clone();
@@ -571,12 +608,12 @@ impl App {
                             prev_display.classic_graphics = false;
                             prev_display.modern_materials = true;
                         }
-                        view.sync_display(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &prev_display);
+                        view.sync_display(&r.gpu.device, &r.gpu.queue, renderer, &prev_display);
                         let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
                         let water_input = view.water_input();
                         let overrides = view.post_overrides();
                         if let Some(scene) = view.scene() {
-                            r.renderer.capture_era_snapshot(
+                            renderer.capture_era_snapshot(
                                 &r.gpu.device,
                                 &r.gpu.queue,
                                 size,
@@ -588,7 +625,7 @@ impl App {
                                 Some(fixed_t),
                             );
                         }
-                        view.sync_display(&r.gpu.device, &r.gpu.queue, &mut r.renderer, &self.settings.display);
+                        view.sync_display(&r.gpu.device, &r.gpu.queue, renderer, &self.settings.display);
                         self.dev.era_transition_armed = true;
                     }
                 }
@@ -632,7 +669,8 @@ impl App {
             if let Some((view, scene)) = scene {
                 let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
                 let overrides = view.post_overrides();
-                render_cmds = r.renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &target, size, scene, &camera, &water_input, overrides);
+                let renderer = r.renderer.as_mut().expect("renderer initialized for active 3D scene");
+                render_cmds = renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &target, size, scene, &camera, &water_input, overrides);
             }
             // Capture Photo Mode screenshots BEFORE drawing the `egui` overlay so PNGs
             // are ALWAYS 100% UI-free (whether triggered via `Save PNG (F12)`, `F12`,
@@ -671,7 +709,8 @@ impl App {
                     if let Some((view, scene)) = scene {
                         let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
                         let overrides = view.post_overrides();
-                        let extra_cap = r.renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &off_view, size, scene, &camera, &water_input, overrides);
+                        let renderer = r.renderer.as_mut().expect("renderer initialized for active 3D scene");
+                        let extra_cap = renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &off_view, size, scene, &camera, &water_input, overrides);
                         render_cmds.extend(extra_cap);
                     }
                     Some(tex)
@@ -715,7 +754,8 @@ impl App {
                 if let Some((view, scene)) = scene {
                     let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
                     let overrides = view.post_overrides();
-                    let extra_cap = r.renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &off_view, size, scene, &camera, &water_input, overrides);
+                    let renderer = r.renderer.as_mut().expect("renderer initialized for active 3D scene");
+                    let extra_cap = renderer.draw(&r.gpu.device, &r.gpu.queue, &mut encoder, &off_view, size, scene, &camera, &water_input, overrides);
                     render_cmds.extend(extra_cap);
                 }
                 {
@@ -769,12 +809,18 @@ impl App {
             }
             r.window.pre_present_notify();
             r.gpu.queue.present(frame);
+            r.frames_presented = r.frames_presented.saturating_add(1);
         }
         for id in output.textures_delta.free.drain() {
             r.egui_renderer.free_texture(&id);
         }
+        let need_bg_renderer_warm = r.renderer.is_none()
+            && r.frames_presented <= 2
+            && self.data.is_ok()
+            && r.gpu.adapter_info.device_type != wgpu::DeviceType::Cpu;
+        let era_active = r.renderer.as_ref().is_some_and(|ren| ren.era_transition_active());
         let repaint = output.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay);
-        if repaint.is_some_and(|d| d.is_zero()) || self.dev.screenshot.is_some() || r.renderer.era_transition_active() {
+        if repaint.is_some_and(|d| d.is_zero()) || self.dev.screenshot.is_some() || era_active || need_bg_renderer_warm {
             r.window.request_redraw();
         } else if let Some(d) = repaint.filter(|d| *d < std::time::Duration::from_secs(10)) {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::wait_duration(d));
@@ -788,15 +834,19 @@ impl App {
                 }
                 self.saves.refresh_quicksave();
                 if let Some(r) = &mut self.running {
-                    r.renderer.cancel_era_transition();
-                    r.renderer.reset_dlss();
+                    if let Some(renderer) = r.renderer.as_mut() {
+                        renderer.cancel_era_transition();
+                        renderer.reset_dlss();
+                    }
                 }
                 self.view = None;
             }
             Some(viewer::ViewAction::LoadQuicksave) => {
                 if let Some(r) = &mut self.running {
-                    r.renderer.cancel_era_transition();
-                    r.renderer.reset_dlss();
+                    if let Some(renderer) = r.renderer.as_mut() {
+                        renderer.cancel_era_transition();
+                        renderer.reset_dlss();
+                    }
                 }
                 if let (Ok(d), Some(qs)) = (&self.data, save::load_quicksave()) {
                     self.achievements.on_casual("save_state");
@@ -816,8 +866,10 @@ impl App {
                     self.saves.save_slot(slot, next_save.clone());
                 }
                 if let Some(r) = &mut self.running {
-                    r.renderer.cancel_era_transition();
-                    r.renderer.reset_dlss();
+                    if let Some(renderer) = r.renderer.as_mut() {
+                        renderer.cancel_era_transition();
+                        renderer.reset_dlss();
+                    }
                 }
                 if let Ok(d) = &self.data {
                     let mut next = viewer::LevelView::open_session(&name, d, assets.clone(), next_save, session, self.settings.language);
@@ -850,8 +902,10 @@ impl App {
                 ui::Action::Quit => event_loop.exit(),
                 ui::Action::OpenDevTestMap => {
                     if let Some(r) = &mut self.running {
-                        r.renderer.cancel_era_transition();
-                        r.renderer.reset_dlss();
+                        if let Some(renderer) = r.renderer.as_mut() {
+                            renderer.cancel_era_transition();
+                            renderer.reset_dlss();
+                        }
                     }
                     if let Ok(d) = &self.data {
                         self.achievements.on_casual("sandbox");
@@ -870,8 +924,10 @@ impl App {
                 }
                 ui::Action::ViewLevel(name) => {
                     if let Some(r) = &mut self.running {
-                        r.renderer.cancel_era_transition();
-                        r.renderer.reset_dlss();
+                        if let Some(renderer) = r.renderer.as_mut() {
+                            renderer.cancel_era_transition();
+                            renderer.reset_dlss();
+                        }
                     }
                     if let Ok(d) = &self.data {
                         self.achievements.on_casual("sandbox");
@@ -896,8 +952,10 @@ impl App {
                 }
                 ui::Action::NewCampaign { slot } => {
                     if let Some(r) = &mut self.running {
-                        r.renderer.cancel_era_transition();
-                        r.renderer.reset_dlss();
+                        if let Some(renderer) = r.renderer.as_mut() {
+                            renderer.cancel_era_transition();
+                            renderer.reset_dlss();
+                        }
                     }
                     if let Ok(d) = &self.data {
                         let fresh = self.saves.start_new_campaign(slot);
@@ -921,8 +979,10 @@ impl App {
                 }
                 ui::Action::LoadQuicksave => {
                     if let Some(r) = &mut self.running {
-                        r.renderer.cancel_era_transition();
-                        r.renderer.reset_dlss();
+                        if let Some(renderer) = r.renderer.as_mut() {
+                            renderer.cancel_era_transition();
+                            renderer.reset_dlss();
+                        }
                     }
                     if let (Ok(d), Some(qs)) = (&self.data, save::load_quicksave()) {
                         self.achievements.on_casual("save_state");
@@ -938,8 +998,10 @@ impl App {
                 }
                 ui::Action::ContinueCampaign { slot } => {
                     if let Some(r) = &mut self.running {
-                        r.renderer.cancel_era_transition();
-                        r.renderer.reset_dlss();
+                        if let Some(renderer) = r.renderer.as_mut() {
+                            renderer.cancel_era_transition();
+                            renderer.reset_dlss();
+                        }
                     }
                     if let Ok(d) = &self.data {
                         self.saves.select_slot(slot);
@@ -971,8 +1033,10 @@ impl App {
                 }
                 ui::Action::PlayCampaignStage { slot, level, revisit } => {
                     if let Some(r) = &mut self.running {
-                        r.renderer.cancel_era_transition();
-                        r.renderer.reset_dlss();
+                        if let Some(renderer) = r.renderer.as_mut() {
+                            renderer.cancel_era_transition();
+                            renderer.reset_dlss();
+                        }
                     }
                     if let Ok(d) = &self.data {
                         self.saves.select_slot(slot);
@@ -1107,12 +1171,15 @@ impl ApplicationHandler for App {
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
         let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, gpu.config.format, egui_wgpu::RendererOptions::default());
-        let mut renderer = render::Renderer::new_with_cache(&gpu.device, gpu.config.format, Some(&gpu.adapter_info));
-        renderer.set_dlss_mode(self.settings.display.dlss);
-        renderer.set_quality(self.settings.display.quality);
-        renderer.set_render_scale(self.settings.display.render_scale);
-        renderer.set_ray_tracing(self.settings.display.effective_ray_tracing());
-        self.running = Some(Running { renderer, egui_renderer, egui_input, egui, gpu, window });
+        self.running = Some(Running {
+            renderer: None,
+            egui_renderer,
+            egui_input,
+            egui,
+            gpu,
+            window,
+            frames_presented: 0,
+        });
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {

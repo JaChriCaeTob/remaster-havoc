@@ -20,8 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Use macos-latest (actively provisioned flagship pool; macos-15 arm64 faces queue timeouts).
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Use macos-15-intel to avoid GitHub's congested macOS arm64 runner queue timeouts.
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
 
     steps:
       - uses: actions/checkout@v4
