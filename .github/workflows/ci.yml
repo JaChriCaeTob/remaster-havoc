@@ -20,8 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # GitHub retired macos-14; match Release's macos-15 arm64 runner.
-        os: [ubuntu-latest, windows-latest, macos-15]
+        # Use macos-latest (actively provisioned flagship pool; macos-15 arm64 faces queue timeouts).
+        os: [ubuntu-latest, windows-latest, macos-latest]
 
     steps:
       - uses: actions/checkout@v4

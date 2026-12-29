@@ -49,9 +49,9 @@ jobs:
 
   build-macos:
     name: Build macos (arm64 + x86_64)
-    # Single macos-15 runner builds both Apple Silicon and Intel targets back-to-back,
-    # sharing one Cargo cache and avoiding GitHub's hosted macOS runner queue cap.
-    runs-on: macos-15
+    # Single macos-latest runner builds both Apple Silicon and Intel targets back-to-back,
+    # sharing one Cargo cache and avoiding deprecated macos-15 arm64 queue contention.
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
