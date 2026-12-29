@@ -1135,9 +1135,17 @@ Language=French\r\n";
 
         let info = read_ubi_ini(Some(&data_dir)).expect("must discover prefix UBI.INI");
         assert_eq!(info.language, Some(DetectedLanguage::French));
-        assert_eq!(info.source, ini_path);
+        // Use canonicalize so case-insensitive filesystems (Windows NTFS, macOS APFS)
+        // match `drive_c/windows/Ubisoft/ubi.ini` with `drive_c/Windows/UBISOFT/UBI.INI`.
+        assert_eq!(
+            std::fs::canonicalize(&info.source).unwrap(),
+            std::fs::canonicalize(&ini_path).unwrap(),
+        );
         #[cfg(not(target_os = "windows"))]
-        assert_eq!(info.directory, Some(drive_c.join("GOG Games").join("Rayman 3")));
+        assert_eq!(
+            std::fs::canonicalize(info.directory.as_ref().unwrap()).unwrap(),
+            std::fs::canonicalize(drive_c.join("GOG Games").join("Rayman 3")).unwrap(),
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1160,15 +1168,27 @@ Language=French\r\n";
             // Mixed-case Windows path must resolve case-insensitively inside `drive_c` and validate.
             let resolved = resolve_ubi_directory(r"C:\CUSTOM GAMES\rayman 3\", &ini_path)
                 .expect("C:\\ path inside Wine prefix must resolve");
-            assert_eq!(resolved, game_root);
-            assert_eq!(validate_install(&resolved), Ok(data));
+            assert_eq!(
+                std::fs::canonicalize(&resolved).unwrap(),
+                std::fs::canonicalize(&game_root).unwrap(),
+            );
+            assert_eq!(
+                std::fs::canonicalize(validate_install(&resolved).unwrap()).unwrap(),
+                std::fs::canonicalize(&data).unwrap(),
+            );
         }
         #[cfg(target_os = "windows")]
         {
             let resolved = resolve_ubi_directory(&game_root.to_string_lossy(), &ini_path)
                 .expect("Windows path must resolve directly");
-            assert_eq!(resolved, game_root);
-            assert_eq!(validate_install(&resolved), Ok(data));
+            assert_eq!(
+                std::fs::canonicalize(&resolved).unwrap(),
+                std::fs::canonicalize(&game_root).unwrap(),
+            );
+            assert_eq!(
+                std::fs::canonicalize(validate_install(&resolved).unwrap()).unwrap(),
+                std::fs::canonicalize(&data).unwrap(),
+            );
         }
 
         let _ = std::fs::remove_dir_all(&root);
