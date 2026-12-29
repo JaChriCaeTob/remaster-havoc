@@ -47,6 +47,32 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.12.1",
+        title: "Shock Rocket Aiming Heat Haze, Aim-Cancel & macOS CI Reliability",
+        date: "2026-12-29",
+        summary: "Adds unmistakable angle-independent optical heat haze directly behind the Shock Rocket exhaust bell & booster pods during Aiming mode (and chase-cam flight/boost), adds clean campaign Shock Rocket Aim-Cancel (Right Click / C / Circle / B) preserving the suit timer, and switches CI/Release macOS builds to fast macos-14 Apple Silicon runners with automatic macos-15 fallback.",
+        highlights: &[
+            "Optical heat haze now shimmers clearly directly behind the Shock Rocket's main exhaust nozzle & 3 booster pods in Aiming mode as well as Flight, Boost, and docked views.",
+            "Shock Rocket Aim-Cancel: press Right Click / C (KB/M) or Circle / B (controller) while aiming the campaign Shock Rocket powerup to cancel cleanly without losing the suit.",
+            "Switched macOS CI & Release builds to Apple Silicon macos-14 with automatic macos-15 fallback on GitHub Actions queue cancellations.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Shock Rocket Aim-Cancel (camera.rs, viewer.rs): Right Click / C or Circle / B cancels campaign Shock Rocket aiming cleanly, restoring Rayman, hand module, and camera while keeping the Shock Rocket suit active (disabled in snipe_00 minigame).",
+                    "Aiming & Chase-Cam Shock Rocket Heat Haze (heat_haze.rs, crystal.wgsl, level.rs): Adds camera-facing convective shimmer puffs behind the main rear exhaust bell and 3 booster micro-nozzles cleanly clear of the rear aiming/chase camera.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Resilient macOS CI & Release workflows (.github/workflows/ci.yml, release.yml): Switched from macos-15-intel to macos-14 Apple Silicon with automatic macos-15 fallback in release.yml.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.12.0",
         title: "Optical Heat Haze, Climbing & Audio Overhauls, Fire Jets & Adaptive Theme",
         date: "2026-12-29",

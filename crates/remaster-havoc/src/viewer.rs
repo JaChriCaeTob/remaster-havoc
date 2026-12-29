@@ -2474,12 +2474,14 @@ impl LevelView {
         pad: GamepadFrame,
         controller_name: Option<&str>,
     ) -> (Option<ViewAction>, bool) {
-        let (esc, wheel, skip_key, rmb_down) = ui.input(|i| {
+        let (esc, wheel, skip_key, rmb_down, rmb_pressed, cancel_aim_key) = ui.input(|i| {
             (
                 i.key_pressed(Key::Escape),
                 i.smooth_scroll_delta().y,
                 i.key_pressed(Key::Enter) || i.key_pressed(Key::Tab),
                 i.pointer.secondary_down(),
+                i.pointer.secondary_pressed(),
+                i.key_pressed(Key::C),
             )
         });
         if self.sk8_skip_prompt {
@@ -2523,7 +2525,8 @@ impl LevelView {
             return (None, false);
         };
         let is_scripted = scene.world().is_some_and(|w| w.is_camera_scripted());
-        let is_shock_rocket = scene.world().is_some_and(|w| w.shock_rocket_actor().is_some());
+        let mut is_shock_rocket = scene.world().is_some_and(|w| w.shock_rocket_actor().is_some());
+        let can_cancel_rocket_aim = scene.world().is_some_and(|w| w.can_cancel_shock_rocket_aim());
         let razorfly_mode = scene.world().and_then(|w| w.razorfly_mode());
         let can_first_person = scene.world().is_some_and(|w| w.can_first_person_look());
         let skippable_stage = scene.world().and_then(|w| w.skippable_stage());
@@ -2597,6 +2600,13 @@ impl LevelView {
             self.play = None;
             return (None, false);
         };
+        if can_cancel_rocket_aim && (rmb_pressed || cancel_aim_key || pad.east_pressed) && world.cancel_shock_rocket_aim() {
+            is_shock_rocket = false;
+            play.recenter_behind(facing);
+            // Consume the cancel press cleanly so Rayman doesn't also strafe/crouch/grimace on this frame.
+            input.mouse_buttons.remove(&1);
+            input.pad_buttons.remove(&16);
+        }
         world.input = input;
         if is_shock_rocket {
             // Direct steering for Shock Rocket (mouse, Left Stick, Right Stick, or movement keys;
@@ -2932,16 +2942,26 @@ impl LevelView {
             panel(screen.left_top() + egui::vec2(pad + 12.0, pad + 64.0), top);
         }
         if let Some(rocket_state) = scene.world().and_then(|w| w.shock_rocket_state()) {
+            let can_cancel = scene.world().is_some_and(|w| w.can_cancel_shock_rocket_aim());
             let ps = pad.kind == ControllerKind::PlayStation;
             let btn = if self.using_gamepad {
                 if ps { "Square" } else { "X" }
             } else {
                 "Left Click"
             };
+            let cancel_btn = if self.using_gamepad {
+                if ps { "Circle" } else { "B" }
+            } else {
+                "Right Click"
+            };
             let (tag, detail, active) = match rocket_state {
                 r3_sim::ShockRocketState::Aiming => (
                     "SHOCK ROCKET",
-                    format!("{btn} Fire  ·  Hold {btn} in flight to Boost"),
+                    if can_cancel {
+                        format!("{btn} Fire  ·  {cancel_btn} Cancel  ·  Hold {btn} in flight to Boost")
+                    } else {
+                        format!("{btn} Fire  ·  Hold {btn} in flight to Boost")
+                    },
                     false,
                 ),
                 r3_sim::ShockRocketState::Flying { boosting: false } => (
@@ -2983,8 +3003,15 @@ impl LevelView {
                         "End Credits · A Finish · Start Pause"
                     }
                 } else if is_shock_rocket {
+                    let can_cancel = scene.world().is_some_and(|w| w.can_cancel_shock_rocket_aim());
                     if ps {
-                        "Shock Rocket · Stick steer · Square Fire / Hold Boost · Options Pause"
+                        if can_cancel {
+                            "Shock Rocket · Stick steer · Square Fire · Circle Cancel · Options Pause"
+                        } else {
+                            "Shock Rocket · Stick steer · Square Fire / Hold Boost · Options Pause"
+                        }
+                    } else if can_cancel {
+                        "Shock Rocket · Stick steer · X Fire · B Cancel · Start Pause"
                     } else {
                         "Shock Rocket · Stick steer · X Fire / Hold Boost · Start Pause"
                     }
@@ -3011,7 +3038,11 @@ impl LevelView {
             } else if is_credits {
                 "End Credits · Enter or Space to finish · Esc pause"
             } else if is_shock_rocket {
-                "Shock Rocket · Mouse / WASD steer · LMB fire / hold boost · F1 graphics · Esc pause"
+                if scene.world().is_some_and(|w| w.can_cancel_shock_rocket_aim()) {
+                    "Shock Rocket · Mouse / WASD steer · LMB fire · RMB / C cancel · F1 graphics · Esc pause"
+                } else {
+                    "Shock Rocket · Mouse / WASD steer · LMB fire / hold boost · F1 graphics · Esc pause"
+                }
             } else if let Some(rf_mode) = razorfly_mode {
                 match rf_mode {
                     r3_sim::RazorFlyMode::Turret => {

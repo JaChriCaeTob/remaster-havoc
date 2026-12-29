@@ -1996,14 +1996,14 @@ fn shade_heat_haze(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32
     let t = camera.time.x;
     let screen_uv = in.clip.xy * pass_data.screen.zw;
 
-    let near_fade = smoothstep(0.28, 1.05, dist);
+    let mode = material.crystal.w;
+    let near_fade = select(smoothstep(0.28, 1.05, dist), smoothstep(0.16, 0.50, dist), mode >= 0.5);
     let far_fade = 1.0 - smoothstep(42.0, 118.0, dist);
     let dist_gate = near_fade * far_fade;
     if (dist_gate <= 0.002) {
         discard;
     }
 
-    let mode = material.crystal.w;
     let ndv_abs = abs(dot(n_smooth, view));
     var envelope = 0.0;
 
@@ -2027,8 +2027,8 @@ fn shade_heat_haze(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32
         // silhouette fade (`ndv -> 0` along the entire 360-deg boundary) guarantees
         // zero hard cone edges from side, 3/4, AND direct chase-cam angles!
         let ax = clamp(in.uv0.y, 0.0, 1.0);
-        let axial_env = smoothstep(0.0, 0.12, ax) * pow(1.0 - smoothstep(0.16, 0.98, ax), 1.55);
-        let sil_env = pow(smoothstep(0.04, 0.56, clamp(dot(n_smooth, view), 0.0, 1.0)), 1.25);
+        let axial_env = smoothstep(0.0, 0.12, ax) * pow(1.0 - smoothstep(0.16, 0.98, ax), 1.45);
+        let sil_env = pow(smoothstep(0.03, 0.42, clamp(dot(n_smooth, view), 0.0, 1.0)), 1.15);
         let alpha_mod = clamp(in.color.a, 0.0, 1.6);
         envelope = axial_env * sil_env * alpha_mod;
     } else {

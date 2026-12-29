@@ -1176,6 +1176,9 @@ pub struct LevelSceneData {
     /// Synthetic optical heat-haze material (`crystal.wgsl` mode 8) for the
     /// high-velocity trailing exhaust wake of a flying Shock Rocket (`rule[4]`).
     pub rocket_flight_haze_material: usize,
+    /// Synthetic camera-facing optical heat-haze puff material (`crystal.wgsl` mode 8)
+    /// directly behind the Shock Rocket rear nozzle during Aiming (`rule[6]`) & Flight (`rule[4]`).
+    pub rocket_exhaust_puff_haze_material: usize,
     /// Synthetic unlit HDR additive material for freed Teensie 3D arcane lightning
     /// bolts, spiralling plasma streams, and conjuration halo rings (`LaunchAGO(2026/3500)`).
     pub teensie_magic_material: usize,
@@ -1295,6 +1298,7 @@ impl LevelSceneData {
             shockwave_refract_material: 0,
             fire_jet_heat_haze_material: 0,
             rocket_flight_haze_material: 0,
+            rocket_exhaust_puff_haze_material: 0,
             teensie_magic_material: 0,
             balloon_shred_material: 0,
             lockjaw_chain_material: 0,
@@ -2647,6 +2651,11 @@ impl LevelSceneData {
             super::heat_haze::ROCKET_FLIGHT_HEAT_HAZE_LOOK,
             true,
         );
+        out.rocket_exhaust_puff_haze_material = super::heat_haze::register_heat_haze_material(
+            &mut out,
+            super::heat_haze::ROCKET_EXHAUST_PUFF_HAZE_LOOK,
+            false,
+        );
         out.teensie_magic_material = out.materials.len();
         out.materials.push(MaterialData {
             layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false }],
@@ -2965,6 +2974,7 @@ impl LevelSceneData {
             shockwave_refract_material: 0,
             fire_jet_heat_haze_material: 0,
             rocket_flight_haze_material: 0,
+            rocket_exhaust_puff_haze_material: 0,
             teensie_magic_material: 0,
             balloon_shred_material: 0,
             lockjaw_chain_material: 0,
@@ -3018,6 +3028,11 @@ impl LevelSceneData {
             &mut out,
             super::heat_haze::ROCKET_FLIGHT_HEAT_HAZE_LOOK,
             true,
+        );
+        out.rocket_exhaust_puff_haze_material = super::heat_haze::register_heat_haze_material(
+            &mut out,
+            super::heat_haze::ROCKET_EXHAUST_PUFF_HAZE_LOOK,
+            false,
         );
         out.teensie_magic_material = out.materials.len();
         out.materials.push(white_mat());
@@ -9272,13 +9287,16 @@ impl LevelScene {
                 );
             }
             if self.modern {
-                if let Some(rid) = world.shock_rocket_actor() {
+                if let (Some(rid), Some(rocket_state)) = (world.shock_rocket_actor(), world.shock_rocket_state()) {
                     let rocket_m = world.display_transform(rid, self.sim_time, SIM_STEP);
-                    let boosting = world.actors[rid].motion.overrides.speed_max.is_some();
-                    super::heat_haze::rocket_flight_wake_draws(
+                    super::heat_haze::rocket_exhaust_haze_draws(
                         rocket_m,
-                        boosting,
+                        rocket_state,
+                        eye,
+                        right,
+                        up,
                         self.data.rocket_flight_haze_material,
+                        self.data.rocket_exhaust_puff_haze_material,
                         &mut vertices,
                         &mut posed,
                     );

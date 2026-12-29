@@ -50,10 +50,38 @@ jobs:
 
   build-macos:
     name: Build macos (arm64 + x86_64)
-    # Single macos-15-intel runner builds both Apple Silicon (cross-compiled via universal macOS SDK)
-    # and Intel targets back-to-back, avoiding GitHub's congested macOS arm64 queue timeouts.
-    runs-on: macos-15-intel
-    timeout-minutes: 45
+    # Single Apple Silicon macos-14 runner builds both arm64 natively and x86_64 via universal
+    # macOS SDK (~2.5x faster than Intel with higher runner availability).
+    runs-on: macos-14
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build & package macOS arm64 archive
+        run: ./packaging/package-release.sh --target "aarch64-apple-darwin"
+
+      - name: Build & package macOS x86_64 archive
+        run: ./packaging/package-release.sh --target "x86_64-apple-darwin"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*.tar.gz
+
+  build-macos-fallback:
+    name: Build macos fallback (macos-15)
+    # If GitHub's macos-14 queue drops the job at the 15-minute acquisition cap,
+    # automatically retry on the separate macos-15 runner pool before publishing.
+    needs: [build-macos]
+    if: always() && needs.build-macos.result == 'cancelled'
+    runs-on: macos-15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -127,8 +155,8 @@ jobs:
             dist/RemasterHavoc-Setup-*.exe
 
   publish-release:
-    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-linux.result == 'success' || needs.build-windows.result == 'success' || needs.build-macos.result == 'success')
-    needs: [build-linux, build-windows, build-macos]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-linux.result == 'success' || needs.build-windows.result == 'success' || needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')
+    needs: [build-linux, build-windows, build-macos, build-macos-fallback]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

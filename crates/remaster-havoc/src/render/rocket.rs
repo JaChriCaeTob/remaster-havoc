@@ -2205,6 +2205,80 @@ mod tests {
         render_shot(&mut renderer, &mut scene, &cam_macro, true, preview_dir.as_deref().map(|d| d.join("ingame_rocket_macro.png")).as_deref());
         render_shot(&mut renderer, &mut scene, &cam_rear, false, preview_dir.as_deref().map(|d| d.join("ingame_rocket_classic.png")).as_deref());
 
+        // Exact `YAM_Poing.rule[6]` Aiming-mode chase view (`local (0, +2.0, +0.5)` looking straight
+        // down the rocket's rear exhaust bell) with live `menu_20` aiming heat-haze puffs!
+        if let Some(dir_out) = preview_dir.as_deref() {
+            let m20 = r3_data::level::Level::load(&dir, "menu_20").expect("load menu_20");
+            let m20_geo = r3_data::level::geometry::StaticGeometry::read(&m20).expect("m20 geo");
+            let m20_chars = r3_data::level::character::Characters::read(&m20).expect("m20 chars");
+            let m20_ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&m20).expect("m20 ai"));
+            let mut m20_data = super::super::level::LevelSceneData::build(&m20, &m20_geo, &modern, &mut lookup);
+            m20_data.characters = super::super::characters::CharacterSceneData::build(&m20, m20_chars.clone(), &mut m20_data, &modern, &mut lookup);
+            let w = r3_sim::World::new(&m20, m20_ai, &m20_chars);
+            m20_data.world = Some(w);
+            let mut m20_scene = super::super::level::LevelScene::upload(&device, &queue, &mut renderer, m20_data);
+            m20_scene.set_modern(&device, &queue, &mut renderer, true);
+            {
+                let w = m20_scene.world_mut().unwrap();
+                for t in 0..300 {
+                    w.step(1.0 / 60.0);
+                    if t > 30 && !w.cinemascope && w.cine.active_names().is_empty() {
+                        break;
+                    }
+                }
+                w.end_cine("");
+                w.cinemascope = false;
+                let ray = w.main_actor.expect("Rayman");
+                w.actors[ray].set_position(Vec3::new(151.5, -284.7, -112.0));
+                w.actors[ray].prev_transform = w.actors[ray].transform;
+                w.actors[ray].speed = Vec3::ZERO;
+                for _ in 0..160 {
+                    w.step(1.0 / 60.0);
+                    if w.describe(ray).contains("rule[2]") && w.actors[ray].motion.report.ground.is_some() {
+                        break;
+                    }
+                }
+                w.equip_suit(Some(3));
+                for _ in 0..10 {
+                    w.step(1.0 / 60.0);
+                }
+                let shoot_key = w.controls.key_for("Key_Tirer").expect("Key_Tirer");
+                for t in 0..30 {
+                    if t < 6 {
+                        w.input.keys.insert(shoot_key);
+                        w.input.mouse_buttons.insert(0);
+                        w.input.pad_buttons.insert(15);
+                    } else {
+                        w.input.keys.remove(&shoot_key);
+                        w.input.mouse_buttons.remove(&0);
+                        w.input.pad_buttons.remove(&15);
+                    }
+                    w.step(1.0 / 60.0);
+                    if w.shock_rocket_state() == Some(r3_sim::ShockRocketState::Aiming) {
+                        w.input.keys.remove(&shoot_key);
+                        w.input.mouse_buttons.remove(&0);
+                        w.input.pad_buttons.remove(&15);
+                        break;
+                    }
+                }
+                assert_eq!(w.shock_rocket_state(), Some(r3_sim::ShockRocketState::Aiming));
+                for _ in 0..12 {
+                    w.step(1.0 / 60.0);
+                }
+            }
+            let rid = m20_scene.world().unwrap().shock_rocket_actor().unwrap();
+            let rtf = m20_scene.world().unwrap().actors[rid].transform;
+            let aim_eye = rtf.transform_point3(Vec3::new(0.0, 2.0, 0.5));
+            let aim_tgt = rtf.transform_point3(Vec3::new(0.0, 0.0, 0.05));
+            let aim_d = (aim_tgt - aim_eye).normalize();
+            let aim_cam = super::super::FlyCamera::new(
+                aim_eye,
+                aim_d.y.atan2(aim_d.x),
+                aim_d.z.clamp(-0.99, 0.99).asin(),
+            );
+            render_shot(&mut renderer, &mut m20_scene, &aim_cam, true, Some(&dir_out.join("ingame_rocket_aiming.png")));
+        }
+
         // Also render Rayman's first-pickup Shock Rocket transformation cutscene (`anim=128`)
         // both mid-assembly (frame 12: clamshells flying open!) and snapped shut (frame 60)!
         if let Some(ray_idx) = scene.test_characters_mut().iter().position(|r| {

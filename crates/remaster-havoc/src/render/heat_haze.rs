@@ -20,6 +20,7 @@ use r3_data::gf::Image;
 use r3_data::level::geometry::Wrap;
 use r3_data::level::memory::Ptr;
 use r3_sim::effects::ParticleEffect;
+use r3_sim::ShockRocketState;
 
 use super::characters::PosedDraw;
 use super::level::{DrawData, LayerData, LevelSceneData, MaterialData, SectorFogOverride, TextureSlot, Vertex};
@@ -63,6 +64,17 @@ pub const ROCKET_FLIGHT_HEAT_HAZE_LOOK: HeatHazeLook = HeatHazeLook {
     wave_freq: 3.40,
     mode: 1,
     warmth: 0.65,
+};
+
+/// Camera-facing convective thermal shimmer puffs directly behind the Shock Rocket
+/// exhaust nozzle & booster pods — clearly visible from dead-on rear Aiming (`rule[6]`)
+/// and rear-chase Flying (`rule[4]`) angles where an axial cone alone would be viewed edge-on.
+pub const ROCKET_EXHAUST_PUFF_HAZE_LOOK: HeatHazeLook = HeatHazeLook {
+    strength: 0.0088,
+    rise_speed: 5.20,
+    wave_freq: 4.10,
+    mode: 2,
+    warmth: 0.58,
 };
 
 #[inline]
@@ -811,71 +823,189 @@ pub fn append_rocket_exhaust_plume(
 /// an actively flying Shock Rocket (`YAM_Poing.rule[4]`), extending further and
 /// shimmering stronger when `boosting` is active!
 ///
-/// Works seamlessly alongside the tight nozzle-lip plume rigged directly onto
-/// `rocket.rs` (which covers docked/idle, aiming, flying, cutscene, & Dev Playground).
-pub fn rocket_flight_wake_draws(
+/// Emits optical heat-haze distortion directly behind an active Shock Rocket in BOTH
+/// **Aiming mode (`YAM_Poing.rule[6]`)** and **Flight / Boost mode (`YAM_Poing.rule[4]`)**:
+///
+/// - **Camera-facing convective exhaust puffs (`puff_material`, `mode = 2`, `cull = false`):**
+///   Placed strictly between the rear exhaust bell (`y = +0.50`) and `y = +1.35..1.55`
+///   (safely in front of the rear aiming/chase camera at local `(0, +2.0, +0.5)` so they
+///   never clip the lens or suffer grazing-angle silhouette dropoff!). In Aiming mode, hot
+///   air gently rises in world `+Z` right out of the primed nozzle & 3 booster pods; in
+///   Flying/Boost mode, faster stronger ripples stream straight aft.
+/// - **Aerodynamic axial wake sheath (`plume_material`, `mode = 1`, `cull = true`):**
+///   Adds crisp 3D depth volume from oblique and side-on views (clamped clear of the chase
+///   camera at `y = +2.0` so the camera is never trapped inside a back-face culled cone).
+#[allow(clippy::too_many_arguments)]
+pub fn rocket_exhaust_haze_draws(
     rocket_transform: Mat4,
-    boosting: bool,
-    haze_material: usize,
+    state: ShockRocketState,
+    eye: Vec3,
+    right: Vec3,
+    up: Vec3,
+    plume_material: usize,
+    puff_material: usize,
     vertices: &mut Vec<Vertex>,
     draws: &mut Vec<PosedDraw>,
 ) {
-    let mut pts = Vec::with_capacity(140);
-    let mut nrms = Vec::with_capacity(140);
-    let mut corners = Vec::with_capacity(600);
-    let nrm_xform = Mat3::from_mat4(rocket_transform).inverse().transpose();
-    let y_end = if boosting { 4.25 } else { 3.05 };
-    let r_max = if boosting { 0.54 } else { 0.40 };
-    let intensity = if boosting { 1.35 } else { 0.92 };
+    let (boosting, is_aiming) = match state {
+        ShockRocketState::Aiming => (false, true),
+        ShockRocketState::Flying { boosting } => (boosting, false),
+    };
 
-    append_rocket_exhaust_plume(
-        &mut pts,
-        &mut nrms,
-        None,
-        &mut corners,
-        0,
-        [0.0, 0.027],
-        0.48,
-        y_end,
-        r_max,
-        14,
-        9,
-        rocket_transform,
-        nrm_xform,
-    );
-    if corners.is_empty() {
-        return;
-    }
+    // 1. Camera-facing convective puffs directly behind the main exhaust bell & 3 booster pods.
+    //    Guarantees unmistakable, angle-independent thermal shimmer from the rear Aiming camera!
+    let puff_start = vertices.len() as u32;
+    let mut plo = Vec3::splat(f32::INFINITY);
+    let mut phi = Vec3::splat(f32::NEG_INFINITY);
+    let mut psum = Vec3::ZERO;
+    let mut pcount = 0u32;
 
-    let start = vertices.len() as u32;
-    let mut lo = Vec3::splat(f32::INFINITY);
-    let mut hi = Vec3::splat(f32::NEG_INFINITY);
-    let col = [1.0, 1.0, 1.0, intensity];
-    for &(vi, uv) in &corners {
-        let p = pts[vi as usize];
-        let n = nrms[vi as usize];
-        lo = lo.min(p);
-        hi = hi.max(p);
-        vertices.push(Vertex {
-            position: p.to_array(),
+    let mut push_puff = |world_pos: Vec3, radius: f32, alpha: f32, phase: [f32; 2]| {
+        // Keep every puff safely in front of the eye so it never clips the near plane.
+        let to_eye = eye - world_pos;
+        if to_eye.length_squared() < 0.35 * 0.35 {
+            return;
+        }
+        let a = right * radius;
+        let mut b = up * radius;
+        if a.cross(b).dot(to_eye) < 0.0 {
+            b = -b;
+        }
+        let n = to_eye.normalize_or(Vec3::Y).to_array();
+        let col = [1.0, 1.0, 1.0, alpha];
+        let mk = |pt: Vec3, uv0: [f32; 2]| Vertex {
+            position: pt.to_array(),
             color: col,
-            uv0: uv,
-            uv1: uv,
+            uv0,
+            uv1: phase,
             weights: [1.0; 2],
             wind: [0.0; 4],
-            normal: n.to_array(),
+            normal: n,
+        };
+        let tl = world_pos - a + b;
+        let tr = world_pos + a + b;
+        let bl = world_pos - a - b;
+        let br = world_pos + a - b;
+        plo = plo.min(tl).min(tr).min(bl).min(br);
+        phi = phi.max(tl).max(tr).max(bl).max(br);
+        psum += world_pos;
+        pcount += 1;
+        let vtl = mk(tl, [0.0, 0.0]);
+        let vtr = mk(tr, [1.0, 0.0]);
+        let vbl = mk(bl, [0.0, 1.0]);
+        let vbr = mk(br, [1.0, 1.0]);
+        vertices.extend([vtl, vbl, vbr, vtl, vbr, vtr]);
+    };
+
+    if is_aiming {
+        // Core nozzle idling convective column rising gently off the glowing rear bell
+        // (`local y = +0.52..+1.26`, always cleanly in front of the camera at `y = +2.0`).
+        const AIM_PUFFS: [(f32, f32, f32, f32, [f32; 2]); 4] = [
+            (0.52, 0.03, 0.44, 1.10, [0.13, 0.27]),
+            (0.76, 0.09, 0.52, 1.00, [0.47, 0.61]),
+            (1.00, 0.17, 0.58, 0.85, [0.79, 0.19]),
+            (1.24, 0.27, 0.62, 0.64, [0.31, 0.83]),
+        ];
+        for (ly, lift_z, radius, alpha, phase) in AIM_PUFFS {
+            let p = rocket_transform.transform_point3(Vec3::new(0.0, ly, 0.027)) + Vec3::Z * lift_z;
+            push_puff(p, radius, alpha, phase);
+        }
+        // Subtle heat shimmer right behind the 3 outer booster micro-nozzles (top, lower-left, lower-right)
+        for k in 0..3 {
+            let deg = [0.0f32, 120.0, -120.0][k];
+            let (sd, cd) = deg.to_radians().sin_cos();
+            let pod_pt = Vec3::new(0.24 * sd, 0.56, 0.027 + 0.24 * cd);
+            let p = rocket_transform.transform_point3(pod_pt) + Vec3::Z * 0.06;
+            push_puff(p, 0.26, 0.72, [0.21 + k as f32 * 0.29, 0.53 + k as f32 * 0.17]);
+        }
+    } else {
+        // Active flight / afterburner boost exhaust stream trailing aft behind the rocket.
+        let r_scale = if boosting { 1.28 } else { 1.0 };
+        let a_scale = if boosting { 1.32 } else { 1.05 };
+        const FLIGHT_PUFFS: [(f32, f32, f32, [f32; 2]); 5] = [
+            (0.52, 0.44, 1.15, [0.11, 0.37]),
+            (0.78, 0.52, 1.05, [0.43, 0.71]),
+            (1.04, 0.58, 0.90, [0.73, 0.23]),
+            (1.30, 0.62, 0.72, [0.29, 0.89]),
+            (1.54, 0.64, 0.50, [0.61, 0.41]),
+        ];
+        for (ly, radius, alpha, phase) in FLIGHT_PUFFS {
+            let p = rocket_transform.transform_point3(Vec3::new(0.0, ly, 0.027));
+            push_puff(p, radius * r_scale, alpha * a_scale, phase);
+        }
+    }
+
+    let puff_end = vertices.len() as u32;
+    if puff_end > puff_start && pcount > 0 {
+        draws.push(PosedDraw {
+            material: puff_material,
+            vertices: puff_start..puff_end,
+            center: psum / pcount as f32,
+            lo: plo,
+            hi: phi,
+            force_double_sided: true,
+            rt_index: None,
         });
     }
-    let end = vertices.len() as u32;
-    draws.push(PosedDraw {
-        material: haze_material,
-        vertices: start..end,
-        center: 0.5 * (lo + hi),
-        lo,
-        hi,
-        force_double_sided: false,
-        rt_index: None,
-    });
+
+    // 2. Smooth closed 3D aerodynamic exhaust wake sheath (kept strictly in front of the
+    //    `y = +2.0` chase camera during flight/boost so it never gets back-face culled!).
+    if !is_aiming {
+        let mut pts = Vec::with_capacity(140);
+        let mut nrms = Vec::with_capacity(140);
+        let mut corners = Vec::with_capacity(600);
+        let nrm_xform = Mat3::from_mat4(rocket_transform).inverse().transpose();
+        let y_end = if boosting { 1.85 } else { 1.68 };
+        let r_max = if boosting { 0.48 } else { 0.36 };
+        let intensity = if boosting { 1.35 } else { 0.96 };
+
+        append_rocket_exhaust_plume(
+            &mut pts,
+            &mut nrms,
+            None,
+            &mut corners,
+            0,
+            [0.0, 0.027],
+            0.46,
+            y_end,
+            r_max,
+            14,
+            9,
+            rocket_transform,
+            nrm_xform,
+        );
+        if !corners.is_empty() {
+            let start = vertices.len() as u32;
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            let col = [1.0, 1.0, 1.0, intensity];
+            for &(vi, uv) in &corners {
+                let p = pts[vi as usize];
+                let n = nrms[vi as usize];
+                lo = lo.min(p);
+                hi = hi.max(p);
+                vertices.push(Vertex {
+                    position: p.to_array(),
+                    color: col,
+                    uv0: uv,
+                    uv1: uv,
+                    weights: [1.0; 2],
+                    wind: [0.0; 4],
+                    normal: n.to_array(),
+                });
+            }
+            let end = vertices.len() as u32;
+            draws.push(PosedDraw {
+                material: plume_material,
+                vertices: start..end,
+                center: 0.5 * (lo + hi),
+                lo,
+                hi,
+                force_double_sided: false,
+                rt_index: None,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -971,20 +1101,38 @@ mod tests {
     }
 
     #[test]
-    fn rocket_flight_wake_has_outward_unit_normals_and_trails_aft() {
-        let mut verts = Vec::new();
-        let mut draws = Vec::new();
-        rocket_flight_wake_draws(Mat4::IDENTITY, false, 7, &mut verts, &mut draws);
-        assert_eq!(draws.len(), 1);
-        assert!(draws[0].lo.y >= 0.45 && draws[0].hi.y > 2.9, "wake must trail behind +Y tail: {:?}..{:?}", draws[0].lo, draws[0].hi);
-        for v in &verts {
+    fn rocket_exhaust_haze_covers_aiming_and_flight_cleanly_in_front_of_chase_camera() {
+        // Aiming / chase camera sits at local (0, +2.0, +0.5) per `macro@fix:0x0f9030`.
+        let eye = Vec3::new(0.0, 2.0, 0.5);
+        let right = Vec3::X;
+        let up = Vec3::Z;
+
+        // 1. Aiming mode: emits camera-facing convective puffs cleanly behind the nozzle & 3 pods,
+        //    strictly in front of the `y = +2.0` camera so nothing clips or backface-culls.
+        let mut verts_aim = Vec::new();
+        let mut draws_aim = Vec::new();
+        rocket_exhaust_haze_draws(Mat4::IDENTITY, ShockRocketState::Aiming, eye, right, up, 7, 8, &mut verts_aim, &mut draws_aim);
+        assert_eq!(draws_aim.len(), 1, "Aiming mode must emit convective exhaust puffs in 1 draw");
+        assert_eq!(draws_aim[0].material, 8);
+        assert_eq!(verts_aim.len(), 7 * 6, "4 core + 3 booster-pod aiming puffs = 7 quads");
+        assert!(draws_aim[0].lo.y >= 0.45 && draws_aim[0].hi.y < 1.85, "aiming haze must sit strictly behind nozzle and in front of y=2.0 camera");
+
+        // 2. Flying & Boosting modes: emits BOTH camera-facing puffs AND sleek axial wake sheath.
+        let mut verts_fly = Vec::new();
+        let mut draws_fly = Vec::new();
+        rocket_exhaust_haze_draws(Mat4::IDENTITY, ShockRocketState::Flying { boosting: false }, eye, right, up, 7, 8, &mut verts_fly, &mut draws_fly);
+        assert_eq!(draws_fly.len(), 2, "Flying mode must emit convective puffs + axial sheath");
+        assert!(draws_fly[1].lo.y >= 0.44 && draws_fly[1].hi.y < 1.95, "flight wake must stay clear of y=2.0 chase camera");
+        for v in &verts_fly {
             let n = Vec3::from(v.normal);
             assert!((n.length() - 1.0).abs() < 1e-3 && n.is_finite(), "normal must be finite unit vec: {n:?}");
         }
+
         let mut verts_boost = Vec::new();
         let mut draws_boost = Vec::new();
-        rocket_flight_wake_draws(Mat4::IDENTITY, true, 7, &mut verts_boost, &mut draws_boost);
-        assert!(draws_boost[0].hi.y > draws[0].hi.y + 0.8, "boosted flight wake must extend further aft");
+        rocket_exhaust_haze_draws(Mat4::IDENTITY, ShockRocketState::Flying { boosting: true }, eye, right, up, 7, 8, &mut verts_boost, &mut draws_boost);
+        assert_eq!(draws_boost.len(), 2);
+        assert!(draws_boost[1].hi.y > draws_fly[1].hi.y + 0.1, "boosted wake must extend further aft");
     }
 
     #[test]

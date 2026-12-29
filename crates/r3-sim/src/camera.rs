@@ -328,6 +328,128 @@ impl World {
         }
     }
 
+    /// True when the player is currently aiming the campaign Shock Rocket powerup
+    /// (`YAM_Poing.rule[6]` with `Rayman.Boolean_132 == true`) and can cleanly cancel
+    /// aiming back to normal movement while keeping the Shock Rocket suit active.
+    /// Returns `false` in the `snipe_00` rocket minigame where aiming is the core loop.
+    pub fn can_cancel_shock_rocket_aim(&self) -> bool {
+        if self.shock_rocket_state() != Some(ShockRocketState::Aiming) {
+            return false;
+        }
+        self.main_actor.is_some_and(|ray| {
+            self.actors[ray]
+                .mind
+                .as_ref()
+                .and_then(|m| m.vars.get(132))
+                .is_some_and(Value::truthy)
+        })
+    }
+
+    /// Cleanly cancels campaign Shock Rocket aiming mode (`YAM_Poing.rule[6]`),
+    /// restoring Rayman's visibility, movement, hand module, and camera while keeping
+    /// the orange Shock Rocket powerup suit (`global.UByte_0 == 3`) and remaining timer intact.
+    /// Mirrors `YAM_Poing.rule[6] script 2` + `macro@fix:0x0f9048` / `0x0f9018` / `0x0f9010`.
+    pub fn cancel_shock_rocket_aim(&mut self) -> bool {
+        if !self.can_cancel_shock_rocket_aim() {
+            return false;
+        }
+        let Some(rid) = self.shock_rocket_actor() else {
+            return false;
+        };
+        let Some(ray) = self.main_actor else {
+            return false;
+        };
+
+        // Read `YAM_Poing`'s hand flag (`Boolean_0`: true = left hand 0xa, false = right hand 0xb)
+        // and saved pre-aim camera position (`Vector_88`) before killing the aiming rocket actor.
+        let (left_hand, saved_cam_pos) = self.actors[rid]
+            .mind
+            .as_ref()
+            .map(|m| {
+                let lh = m.vars.get(0).is_some_and(Value::truthy);
+                let cam = m.vars.get(88).map(Value::vector).unwrap_or(Vec3::ZERO);
+                (lh, cam)
+            })
+            .unwrap_or((false, Vec3::ZERO));
+        let rpos = self.actors[rid].position();
+
+        // Clear rocket DSG state before destroying the aiming instance.
+        if let Some(m) = self.actors[rid].mind.as_mut() {
+            if let Some(v) = m.vars.get_mut(3) {
+                *v = match v {
+                    Value::Bool(_) => Value::Bool(false),
+                    _ => Value::Int(0),
+                };
+            }
+            if let Some(v) = m.vars.get_mut(21) {
+                *v = Value::NOBODY;
+            }
+        }
+
+        // Restore Rayman (unhide SPO, clear aiming lock bits 14/16/17, re-enable bit 33,
+        // clear `Boolean_132` & hand-rocket references, restore hand channel).
+        self.actors[ray].spo_flags &= !crate::world::Spo::INVISIBLE;
+        self.actors[ray].custom_bits &= !((1u64 << 14) | (1u64 << 16) | (1u64 << 17));
+        self.actors[ray].custom_bits |= 1u64 << 33;
+        let hand_ch: i16 = if left_hand { 0x0a } else { 0x0b };
+        self.actors[ray].hidden_channels.remove(&hand_ch);
+        if let Some(m) = self.actors[ray].mind.as_mut() {
+            if let Some(v) = m.vars.get_mut(132) {
+                *v = match v {
+                    Value::Bool(_) => Value::Bool(false),
+                    _ => Value::Int(0),
+                };
+            }
+            let hand_slot = if left_hand { 145 } else { 140 };
+            if let Some(v) = m.vars.get_mut(hand_slot) {
+                *v = Value::NOBODY;
+            }
+            if let Some(v) = m.vars.get_mut(147) {
+                if matches!(v, Value::Ptr(_)) {
+                    *v = Value::NOBODY;
+                }
+            }
+        }
+        // Match `YAM_Poing.rule[6] script 2`: clear Rayman's aiming collider lock.
+        self.collider_procedure("SetColliderType", &[Value::Int(250), Value::Int(12)], ray, rid);
+        self.collider_procedure("SetColliderReal", &[Value::Int(250), Value::Int(0), Value::Float(0.0)], ray, rid);
+
+        // Restore `StdCamer` & `ODA_Director` (matching `macro@fix:0x0f9018`).
+        if let Some(cam_id) = self.find("StdCamer") {
+            if saved_cam_pos.length_squared() > 1e-4 {
+                self.actors[cam_id].set_position(saved_cam_pos);
+                self.actors[cam_id].prev_transform = self.actors[cam_id].transform;
+            }
+            self.collider_procedure("SetColliderType", &[Value::Int(100), Value::Int(3)], cam_id, rid);
+        }
+        for layer in &mut self.camera.layers {
+            if layer.target_actor == Some(rid) {
+                layer.target_actor = Some(ray);
+            }
+            layer.forced_position = None;
+            layer.forced_target = None;
+            layer.ref_axis = None;
+            layer.flags = 0;
+        }
+        if let Some(dir_id) = self.find("ODA_Director") {
+            if let Some(m) = self.actors[dir_id].mind.as_mut() {
+                if let Some(v) = m.vars.get_mut(2) {
+                    *v = match v {
+                        Value::Bool(_) => Value::Bool(false),
+                        _ => Value::Int(0),
+                    };
+                }
+            }
+        }
+
+        // Play the authentic Shock Rocket retract/cancel cue (`0x003f_0012` from `macro@fix:0x0f9048`).
+        self.sound
+            .emit_play(crate::sound::SoundCategory::Sound, 0x003f_0012, Some(ray), Some(rpos));
+        self.shock_rocket_boost_armed = false;
+        self.kill_actor(rid);
+        true
+    }
+
     /// Active Shock Rocket actor (`ALW_Poing_I2` / `YAM_Poing` with `Boolean_3 == true`
     /// while active, visible, and awake), covering both the campaign Shock Rocket
     /// powerup (`YLT_RaymanModel` sets `Boolean_132 = 1`) and the `snipe_00` Rocket

@@ -2,6 +2,17 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.12.1] — 2026-12-29 — Shock Rocket Aiming Heat Haze, Aim-Cancel & Resilient macOS CI/Releases
+
+### Added
+- **Shock Rocket Aim-Cancel (`r3-sim/src/camera.rs`, `viewer.rs`)** — Press **Right Click** or **`C`** on keyboard/mouse, or **Circle (PlayStation) / B (Xbox)** on controller while aiming the campaign Shock Rocket powerup (`YAM_Poing.rule[6]`) to cleanly exit aiming back to normal movement while preserving your orange Shock Rocket suit & remaining timer (automatically disabled inside the `snipe_00` rocket minigame where aiming is the core loop).
+- **Angle-Independent Shock Rocket Aiming & Chase-Cam Heat Haze (`heat_haze.rs`, `crystal.wgsl`, `level.rs`)** — Emits camera-facing convective thermal shimmer puffs directly behind the Shock Rocket's main rear exhaust bell and 3 outer booster micro-nozzles (safely clear of the `local (0, +2.0, +0.5)` rear aiming/chase camera) so wavy heat shimmer is clearly visible in **Aiming mode**, **Flight**, and **Boost** as well as side/docked/cutscene views.
+
+### Improved
+- **Resilient macOS GitHub Actions CI & Releases (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)** — Migrated from legacy `macos-15-intel` to Apple Silicon `macos-14` (~2.5× faster Rust compilation & higher capacity) and added an automatic `macos-15` fallback job in `release.yml` if `macos-14` ever hits GitHub's 15-minute runner queue timeout.
+
+---
+
 ## [1.12.0] — 2026-12-29 — Optical Heat Haze, Climbing & Audio Overhauls, Directional Fire/Steam Fix, Lens Flares, Adaptive Theme & AppImageUpdate
 
 ### Added

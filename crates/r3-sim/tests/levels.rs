@@ -1101,6 +1101,7 @@ fn snipe_00_shock_rocket_minigame_starts_and_steers_with_mouse() {
     let rocket = world.shock_rocket_actor().expect("snipe_00 must detect active Shock Rocket without Rayman.Boolean_132");
     assert!(world.is_camera_scripted(), "camera must follow the Shock Rocket in snipe_00");
     assert!(!world.is_cutscene_skippable(), "Shock Rocket minigame must not offer cutscene skip");
+    assert!(!world.can_cancel_shock_rocket_aim(), "snipe_00 minigame must not allow cancelling Shock Rocket aiming");
 
     // Mouse aiming in rule[6] must steer the rocket smoothly and persist across sim ticks.
     let before_aim = world.actors[rocket].sighting();
@@ -4621,6 +4622,83 @@ fn menu_20_shock_rocket_ceiling_switch_and_boost() {
     assert!(saw_rocket_fire, "Shock Rocket detonation must emit 3D volumetric BlastFireball");
     assert!(saw_rocket_smoke, "Shock Rocket detonation must emit 3D volumetric BlastSmoke");
     assert!(w.effects.beams.is_empty(), "Shock Rocket hit/detonation must not spawn electric lightning beams");
+}
+
+#[test]
+fn menu_20_shock_rocket_cancel_aiming_preserves_suit_and_re_aims() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "menu_20").expect("load menu_20");
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut w = World::new(&level, ai, &chars);
+    for t in 0..300 {
+        w.step(1.0 / 60.0);
+        if t > 30 && !w.cinemascope && w.cine.active_names().is_empty() {
+            break;
+        }
+    }
+    w.end_cine("");
+    w.cinemascope = false;
+    let ray = w.main_actor.expect("Rayman");
+    let launch_pos = glam::Vec3::new(151.5, -284.7, -112.0);
+    w.actors[ray].set_position(launch_pos);
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    w.actors[ray].speed = glam::Vec3::ZERO;
+    for _ in 0..160 {
+        w.step(1.0 / 60.0);
+        if w.describe(ray).contains("rule[2]") && w.actors[ray].motion.report.ground.is_some() {
+            break;
+        }
+    }
+    w.equip_suit(Some(3));
+    for _ in 0..10 {
+        w.step(1.0 / 60.0);
+    }
+
+    let shoot_key = w.controls.key_for("Key_Tirer").expect("Key_Tirer");
+    let enter_aim = |w: &mut World| -> bool {
+        for t in 0..30 {
+            if t < 6 {
+                w.input.keys.insert(shoot_key);
+                w.input.mouse_buttons.insert(0);
+                w.input.pad_buttons.insert(15);
+            } else {
+                w.input.keys.remove(&shoot_key);
+                w.input.mouse_buttons.remove(&0);
+                w.input.pad_buttons.remove(&15);
+            }
+            w.step(1.0 / 60.0);
+            if w.shock_rocket_state() == Some(r3_sim::ShockRocketState::Aiming) {
+                w.input.keys.remove(&shoot_key);
+                w.input.mouse_buttons.remove(&0);
+                w.input.pad_buttons.remove(&15);
+                return true;
+            }
+        }
+        false
+    };
+
+    assert!(enter_aim(&mut w), "1st Shoot press with Shock Rocket suit must enter Aiming mode");
+    assert!(w.can_cancel_shock_rocket_aim(), "campaign Shock Rocket Aiming must allow cancelling");
+    assert!(w.cancel_shock_rocket_aim(), "cancel_shock_rocket_aim must succeed in Aiming mode");
+    assert_eq!(w.shock_rocket_state(), None, "cancelling must exit Shock Rocket Aiming immediately");
+    assert!(w.shock_rocket_actor().is_none(), "cancelling must clear active aiming rocket actor");
+    assert!(w.actors[ray].visible(), "cancelling must unhide Rayman");
+    assert_eq!(w.actors[ray].custom_bits & ((1u64 << 16) | (1u64 << 17)), 0, "cancelling must unlock Rayman movement & body");
+
+    // Step 20 ticks after cancel: Rayman must remain visible, unlocked, and keep his orange Shock Rocket suit!
+    for _ in 0..20 {
+        w.step(1.0 / 60.0);
+    }
+    assert!(w.actors[ray].visible(), "Rayman must stay visible after stepping post-cancel");
+    let global_id = w.find("global").expect("global");
+    let suit = w.actors[global_id].mind.as_ref().and_then(|m| m.vars.get(0)).map(r3_sim::Value::int);
+    assert_eq!(suit, Some(3), "cancelling aim must preserve the orange Shock Rocket suit");
+    assert!(!w.can_cancel_shock_rocket_aim(), "cannot cancel when not aiming");
+
+    // Pressing Shoot again must cleanly re-enter Shock Rocket Aiming mode!
+    assert!(enter_aim(&mut w), "2nd Shoot press after cancel must cleanly re-enter Shock Rocket Aiming");
+    assert!(w.can_cancel_shock_rocket_aim());
 }
 
 #[test]
